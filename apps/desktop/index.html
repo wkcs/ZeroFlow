@@ -1,9 +1,32 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="codex" data-mode="dark" data-density="comfortable">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>ZeroFlow — Dynamic Workflow Workbench</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>ZeroFlow</title>
+    <script>
+      (function () {
+        try {
+          var mode = localStorage.getItem("zeroflow.appearance") || "dark";
+          var theme = localStorage.getItem("zeroflow.theme") || "codex";
+          var density = localStorage.getItem("zeroflow.density") || "comfortable";
+          var resolved =
+            mode === "system"
+              ? window.matchMedia("(prefers-color-scheme: dark)").matches
+                ? "dark"
+                : "light"
+              : mode === "light"
+              ? "light"
+              : "dark";
+          var root = document.documentElement;
+          root.dataset.mode = resolved;
+          root.dataset.theme = theme;
+          root.dataset.density = density;
+          root.style.colorScheme = resolved;
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

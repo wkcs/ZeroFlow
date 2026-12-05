@@ -1,16 +1,35 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   Bot,
   FileCode2,
+  FileText,
   GitBranch,
-  Play,
+  PanelRightClose,
+  PanelRightOpen,
+  Radio,
   RotateCcw,
-  Send,
   ShieldAlert,
 } from "lucide-react";
 import { api, subscribeTauriEvent } from "../api";
-import type { FlowDetail, TranscriptItemRecord } from "../types";
+import { ChatComposer } from "../components/chat/ChatComposer";
+import { CodexChatTimeline } from "../components/chat/CodexChatTimeline";
+import type { ChatAttachment, SlashCommandDef } from "../components/chat/chatTypes";
+import { FlowTopologyGraph } from "../components/flow/FlowTopologyGraph";
+import {
+  Badge,
+  Button,
+  Card,
+  CodeBlock,
+  EmptyState,
+  Panel,
+  PanelBody,
+  PanelHeader,
+  SegmentedControl,
+  StatusBadge,
+  ToastBanner,
+} from "../components/ui";
+import type { FlowDetail, RuntimeInfo, TranscriptItemRecord } from "../types";
 
 interface AgentStreamDeltaPayload {
   flow_id: string;
@@ -24,34 +43,48 @@ interface AgentStreamDeltaPayload {
 interface Props {
   workspaceId: string;
   flowId: string;
+  runtimes: RuntimeInfo[];
   onBack: () => void;
   onOpenApprovals: () => void;
 }
 
-export function FlowDetailView({ workspaceId, flowId, onBack, onOpenApprovals }: Props) {
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function FlowDetailView({
+  workspaceId,
+  flowId,
+  runtimes,
+  onBack,
+  onOpenApprovals,
+}: Props) {
   const [detail, setDetail] = useState<FlowDetail | null>(null);
   const [selectedNode, setSelectedNode] = useState<string | null>(null);
   const [orchMessages, setOrchMessages] = useState<TranscriptItemRecord[]>([]);
   const [subMessages, setSubMessages] = useState<TranscriptItemRecord[]>([]);
   const [liveBuffer, setLiveBuffer] = useState<string>("");
-  const [runtimeChoice, setRuntimeChoice] = useState<string>("zero");
+  const [runtimeChoice, setRuntimeChoice] = useState<string>("codex");
+  const [modelChoice, setModelChoice] = useState<string>("gpt-5-codex");
+  const [rightOpen, setRightOpen] = useState(true);
   const [rightTab, setRightTab] = useState<"subagent" | "artifacts" | "docs">("subagent");
-  const [chatInput, setChatInput] = useState("");
+  const [docTab, setDocTab] = useState<"readme" | "resume">("readme");
   const [diffText, setDiffText] = useState<string | null>(null);
+  const [diffArtifact, setDiffArtifact] = useState<string | null>(null);
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
 
   const pendingDeltasRef = useRef<AgentStreamDeltaPayload[]>([]);
   const rafScheduledRef = useRef(false);
 
-  const loadAll = async () => {
+  const loadAll = useCallback(async () => {
     const d = await api.getFlowDetail(workspaceId, flowId);
     setDetail(d);
-    if (!selectedNode && d.nodes[0]) {
-      setSelectedNode(d.nodes[0].node_key);
-    }
+    setSelectedNode((prev) => prev ?? d.nodes[0]?.node_key ?? null);
     const orch = await api.listTranscripts(flowId, "orchestrator");
     setOrchMessages(orch);
-  };
+  }, [workspaceId, flowId]);
 
   useEffect(() => {
     void loadAll();
@@ -73,7 +106,10 @@ export function FlowDetailView({ workspaceId, flowId, onBack, onOpenApprovals }:
           const batch = pendingDeltasRef.current.splice(0);
           if (batch.length === 0) return;
           const appended = batch
-            .map((d) => `[${d.node_key}${d.step_key ? `/${d.step_key}` : ""} | ${d.role}] ${d.content}`)
+            .map(
+              (d) =>
+                `[${d.node_key}${d.step_key ? `/${d.step_key}` : ""} | ${d.role}] ${d.content}`
+            )
             .join("\n");
           setLiveBuffer((prev) => `${prev ? `${prev}\n` : ""}${appended}`.slice(-12000));
         });
@@ -84,405 +120,420 @@ export function FlowDetailView({ workspaceId, flowId, onBack, onOpenApprovals }:
       active = false;
       for (const fn of cleanups) fn();
     };
-  }, [workspaceId, flowId]);
+  }, [workspaceId, flowId, loadAll]);
 
   useEffect(() => {
     if (!selectedNode) return;
     void api.listTranscripts(flowId, "subagent", selectedNode).then(setSubMessages);
   }, [flowId, selectedNode, detail?.flow.updated_at]);
 
-  const handleSendChat = async () => {
-    if (!chatInput.trim()) return;
-    const msg = chatInput.trim();
-    setChatInput("");
-    await api.chatOrchestrator(workspaceId, flowId, msg);
+  const handleSendChat = async ({
+    text,
+    attachments,
+    slashCommand,
+  }: {
+    text: string;
+    attachments: ChatAttachment[];
+    slashCommand?: string;
+  }) => {
+    const parts: string[] = [];
+    if (modelChoice) parts.push(`[model:${modelChoice}]`);
+    if (attachments.length > 0) {
+      parts.push(`[files:${attachments.map((a) => a.name).join(",")}]`);
+    }
+    const baseText = text || (slashCommand ?? "");
+    parts.push(baseText);
+
+    const textAttachments = attachments.filter((a) => a.textPreview);
+    if (textAttachments.length > 0) {
+      const snippets = textAttachments
+        .map((a) => `\n\n--- ${a.name} ---\n${a.textPreview!.slice(0, 4000)}`)
+        .join("");
+      parts.push(snippets);
+    }
+
+    await api.chatOrchestrator(workspaceId, flowId, parts.join(" "));
     await loadAll();
   };
 
-  const handleRunNode = async (nodeKey: string) => {
-    const rtOverride = runtimeChoice || undefined;
-    setLiveBuffer("");
-    setBusyMsg(`正在通过 ${rtOverride ?? "工作流默认"} Runtime 执行 ${nodeKey}...`);
-    try {
-      await api.executeNodeWithRuntime(
-        workspaceId,
-        flowId,
-        nodeKey,
-        `执行节点 ${nodeKey} 任务`,
-        rtOverride
-      );
-      await loadAll();
-    } catch (e) {
-      setBusyMsg(`执行反馈: ${String(e)}`);
-      await loadAll();
-      return;
-    }
-    setBusyMsg(null);
-  };
+  const handleRunNode = useCallback(
+    async (nodeKey: string) => {
+      const rtOverride = runtimeChoice || undefined;
+      setLiveBuffer("");
+      setBusyMsg(`${nodeKey} → ${rtOverride ?? "default"}`);
+      try {
+        await api.executeNodeWithRuntime(
+          workspaceId,
+          flowId,
+          nodeKey,
+          `执行节点 ${nodeKey}`,
+          rtOverride
+        );
+        await loadAll();
+        setBusyMsg(null);
+      } catch (e) {
+        setBusyMsg(String(e));
+        await loadAll();
+      }
+    },
+    [workspaceId, flowId, runtimeChoice, loadAll]
+  );
 
-  const handleRunStep = async (stepKey: string) => {
-    const rtOverride = runtimeChoice || undefined;
-    setLiveBuffer("");
-    setBusyMsg(`正在通过 ${rtOverride ?? "工作流默认"} Runtime 执行 Step ${stepKey}...`);
-    try {
-      await api.executeStepWithRuntime(
-        workspaceId,
-        flowId,
-        stepKey,
-        `执行 Step ${stepKey} 任务`,
-        rtOverride
-      );
-      await loadAll();
-    } catch (e) {
-      setBusyMsg(`Step 执行反馈: ${String(e)}`);
-      await loadAll();
-      return;
-    }
-    setBusyMsg(null);
-  };
+  const handleRunStep = useCallback(
+    async (stepKey: string) => {
+      const rtOverride = runtimeChoice || undefined;
+      setLiveBuffer("");
+      setBusyMsg(`${stepKey} → ${rtOverride ?? "default"}`);
+      try {
+        await api.executeStepWithRuntime(
+          workspaceId,
+          flowId,
+          stepKey,
+          `执行 Step ${stepKey}`,
+          rtOverride
+        );
+        await loadAll();
+        setBusyMsg(null);
+      } catch (e) {
+        setBusyMsg(String(e));
+        await loadAll();
+      }
+    },
+    [workspaceId, flowId, runtimeChoice, loadAll]
+  );
 
-  const handleExpandDynamic = async (containerKey: string) => {
-    setBusyMsg(`正在展开动态节点 ${containerKey}...`);
-    try {
-      await api.expandDynamicNode(workspaceId, flowId, containerKey);
-      await loadAll();
-      setBusyMsg(null);
-    } catch (e) {
-      setBusyMsg(`展开失败: ${String(e)}`);
-    }
-  };
+  const handleExpandDynamic = useCallback(
+    async (containerKey: string) => {
+      setBusyMsg(`正在展开 ${containerKey}...`);
+      try {
+        await api.expandDynamicNode(workspaceId, flowId, containerKey);
+        await loadAll();
+        setBusyMsg(null);
+      } catch (e) {
+        setBusyMsg(String(e));
+      }
+    },
+    [workspaceId, flowId, loadAll]
+  );
 
-  const handleRework = async (nodeKey: string) => {
-    await api.triggerRework(workspaceId, flowId, nodeKey, "工作台手动触发定向返工");
-    await loadAll();
-  };
+  const handleRework = useCallback(
+    async (nodeKey: string) => {
+      await api.triggerRework(workspaceId, flowId, nodeKey, "手动触发局部返工");
+      await loadAll();
+    },
+    [workspaceId, flowId, loadAll]
+  );
 
   const handleRecover = async () => {
     const rec = await api.recoverFlow(workspaceId, flowId);
-    setBusyMsg(`崩溃恢复扫描完成，中断步: ${rec.interrupted_steps.join(", ") || "无"}`);
+    setBusyMsg(
+      rec.interrupted_steps.length > 0
+        ? `中断步: ${rec.interrupted_steps.join(", ")}`
+        : "恢复扫描完成，无中断步"
+    );
     await loadAll();
   };
 
+  const handleExecuteSlash = async (cmd: SlashCommandDef): Promise<boolean> => {
+    if (!detail) return false;
+    switch (cmd.command) {
+      case "/expand": {
+        const readyDyn = detail.nodes.find(
+          (n) => n.mode === "dynamic_dag" && n.status === "ready"
+        );
+        if (readyDyn) {
+          await handleExpandDynamic(readyDyn.node_key);
+        } else {
+          setBusyMsg("当前没有处于就绪状态的 dynamic_dag 节点");
+        }
+        return true;
+      }
+      case "/dispatch": {
+        const readyNode = detail.nodes.find(
+          (n) => n.mode !== "dynamic_dag" && (n.status === "ready" || n.status === "reworking")
+        );
+        if (readyNode) {
+          await handleRunNode(readyNode.node_key);
+        } else {
+          setBusyMsg("当前没有可派发的就绪节点");
+        }
+        return true;
+      }
+      case "/rework": {
+        if (selectedNode) {
+          await handleRework(selectedNode);
+        } else {
+          setBusyMsg("请先在左侧流程图选中节点");
+        }
+        return true;
+      }
+      case "/diff": {
+        setRightOpen(true);
+        setRightTab("artifacts");
+        return true;
+      }
+      case "/recover": {
+        await handleRecover();
+        return true;
+      }
+      default:
+        return false;
+    }
+  };
+
   if (!detail) {
-    return <div style={{ color: "var(--text-muted)" }}>加载工作流详情中...</div>;
+    return (
+      <Card padding="lg" style={{ margin: "32px auto", maxWidth: 360 }}>
+        <EmptyState title="加载中..." />
+      </Card>
+    );
   }
 
+  const pendingApprovals = detail.approvals.filter((a) => a.status === "pending").length;
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 10, height: "100%" }}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <button className="btn" onClick={onBack}>
-            <ArrowLeft size={14} /> 返回看板
-          </button>
-          <strong style={{ fontSize: 15 }}>{detail.flow.workflow_name}</strong>
-          <span className="badge">{detail.flow.flow_id}</span>
-          <span className="badge badge-ok">{detail.flow.status}</span>
+    <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
+      <div className="zf-view-header">
+        <div className="zf-view-title-group">
+          <Button variant="secondary" size="sm" onClick={onBack}>
+            <ArrowLeft size={14} /> 返回
+          </Button>
+          <h2 className="zf-view-title">{detail.flow.workflow_name}</h2>
+          <Badge variant="neutral" mono>
+            {detail.flow.flow_id}
+          </Badge>
+          <StatusBadge status={detail.flow.status} />
         </div>
-        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-          <select
-            className="select"
-            style={{ width: 155, fontSize: 12 }}
-            value={runtimeChoice}
-            onChange={(e) => setRuntimeChoice(e.target.value)}
-            title="选择节点/Step 派发时使用的 Runtime"
-          >
-            <option value="">工作流默认 Runtime</option>
-            <option value="zero">zero (内置仿真)</option>
-            <option value="claude-code">claude-code</option>
-            <option value="codex">codex</option>
-            <option value="opencode">opencode</option>
-            <option value="cursor">cursor</option>
-          </select>
-          {detail.approvals.some((a) => a.status === "pending") && (
-            <button className="btn btn-primary" onClick={onOpenApprovals}>
-              <ShieldAlert size={14} /> 处理待审批项 (
-              {detail.approvals.filter((a) => a.status === "pending").length})
-            </button>
+
+        <div className="zf-view-actions">
+          {pendingApprovals > 0 && (
+            <Button variant="primary" size="sm" onClick={onOpenApprovals}>
+              <ShieldAlert size={14} /> 待审批 ({pendingApprovals})
+            </Button>
           )}
-          <button className="btn" onClick={handleRecover}>
-            <RotateCcw size={14} /> 断点恢复扫描
-          </button>
+          <Button variant="secondary" size="sm" onClick={() => void handleRecover()}>
+            <RotateCcw size={14} /> 恢复扫描
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            title={rightOpen ? "收起右侧面板" : "展开右侧面板"}
+            aria-label="切换右侧面板"
+            onClick={() => setRightOpen((prev) => !prev)}
+          >
+            {rightOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
+          </Button>
         </div>
       </div>
 
       {busyMsg && (
-        <div className="card" style={{ padding: "8px 12px", fontSize: 12.5, borderColor: "var(--accent)" }}>
+        <ToastBanner tone="info" onClose={() => setBusyMsg(null)}>
           {busyMsg}
-        </div>
+        </ToastBanner>
       )}
 
-      <div className="flow-detail-grid">
-        {/* 左栏：节点与动态子图树 */}
-        <div className="panel-col">
-          <div className="panel-header">
-            <span>
-              <GitBranch size={14} style={{ verticalAlign: "middle", marginRight: 6 }} />
-              节点与 Step 拓扑
-            </span>
-          </div>
-          <div className="panel-body">
-            {detail.nodes.map((n) => {
-              const isSelected = selectedNode === n.node_key;
-              const nodeSteps = detail.steps.filter((s) => s.node_key === n.node_key);
-              return (
-                <div
-                  key={n.node_key}
-                  className="card"
-                  style={{
-                    cursor: "pointer",
-                    marginLeft: n.parent_node_key ? 14 : 0,
-                    borderColor: isSelected ? "var(--accent)" : "var(--border)",
-                  }}
-                  onClick={() => setSelectedNode(n.node_key)}
-                >
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <strong style={{ fontSize: 12.5 }}>{n.title}</strong>
-                    <span className="badge">{n.status}</span>
-                  </div>
-                  <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
-                    {n.node_key} · {n.runtime_id ?? "-"} · 运行 {n.attempts} · 返工 {n.rework_count}
-                  </div>
-                  {nodeSteps.length > 0 && (
-                    <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 3 }}>
-                      {nodeSteps.map((s) => (
-                        <div
-                          key={s.step_key}
-                          style={{
-                            fontSize: 11,
-                            display: "flex",
-                            justifyContent: "space-between",
-                            alignItems: "center",
-                            padding: "2px 6px",
-                            background: "var(--bg)",
-                            borderRadius: 4,
-                            gap: 6,
-                          }}
-                        >
-                          <span>↳ {s.step_id}</span>
-                          <span style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                            <span>{s.status}</span>
-                            {(s.status === "ready" || s.status === "reworking") && (
-                              <button
-                                className="btn"
-                                style={{ padding: "1px 6px", fontSize: 10 }}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleRunStep(s.step_key);
-                                }}
-                              >
-                                执行
-                              </button>
-                            )}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
-                    {n.mode === "dynamic_dag" && n.status === "ready" && (
-                      <button
-                        className="btn btn-primary"
-                        style={{ padding: "3px 8px", fontSize: 11 }}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleExpandDynamic(n.node_key);
-                        }}
-                      >
-                        展开动态子图
-                      </button>
-                    )}
-                    {n.mode !== "dynamic_dag" && (n.status === "ready" || n.status === "reworking") && (
-                      <button
-                        className="btn"
-                        style={{ padding: "3px 8px", fontSize: 11 }}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleRunNode(n.node_key);
-                        }}
-                      >
-                        <Play size={11} /> 派发执行
-                      </button>
-                    )}
-                    {n.status === "completed" && (
-                      <button
-                        className="btn"
-                        style={{ padding: "3px 8px", fontSize: 11 }}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleRework(n.node_key);
-                        }}
-                      >
-                        局部返工
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* 中栏：总编排 Agent 对话区 */}
-        <div className="panel-col">
-          <div className="panel-header">
-            <span>
-              <Bot size={14} style={{ verticalAlign: "middle", marginRight: 6 }} />
-              编排 Agent 主对话（唯一人工指令入口）
-            </span>
-          </div>
-          <div className="panel-body">
-            {orchMessages.length === 0 ? (
-              <div style={{ color: "var(--text-muted)", fontSize: 12.5 }}>
-                向编排 Agent 发送指令以查询工作流状态、调整上下文或协调返工。
-              </div>
-            ) : (
-              orchMessages.map((m) => (
-                <div
-                  key={m.id}
-                  className="card"
-                  style={{
-                    background: m.role === "human" ? "var(--accent-soft)" : "var(--bg-panel)",
-                  }}
-                >
-                  <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>
-                    {m.role === "human" ? "人类用户" : "ZeroFlow 编排 Agent"} · {m.created_at}
-                  </div>
-                  <div style={{ fontSize: 13, whiteSpace: "pre-wrap" }}>{m.content}</div>
-                </div>
-              ))
-            )}
-          </div>
-          <div
-            style={{
-              padding: 10,
-              borderTop: "1px solid var(--border)",
-              display: "flex",
-              gap: 8,
-            }}
-          >
-            <input
-              className="input"
-              placeholder="输入消息给编排 Agent（如：汇报当前状态）..."
-              value={chatInput}
-              onChange={(e) => setChatInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void handleSendChat();
-              }}
+      <div className={`zf-flow-detail-grid ${rightOpen ? "" : "is-right-collapsed"}`.trim()}>
+        {/* 左栏：动态带箭头拓扑流程图 */}
+        <Panel>
+          <PanelHeader
+            title="节点拓扑"
+            icon={<GitBranch size={14} />}
+            actions={
+              <Badge variant="neutral" className="zf-tabular">
+                {detail.nodes.length}
+              </Badge>
+            }
+          />
+          <div style={{ flex: 1, minHeight: 0, position: "relative" }}>
+            <FlowTopologyGraph
+              nodes={detail.nodes}
+              steps={detail.steps}
+              selectedNodeKey={selectedNode}
+              onSelectNode={setSelectedNode}
+              onRunNode={(nk) => void handleRunNode(nk)}
+              onRunStep={(sk) => void handleRunStep(sk)}
+              onExpandDynamic={(nk) => void handleExpandDynamic(nk)}
+              onRework={(nk) => void handleRework(nk)}
             />
-            <button className="btn btn-primary" onClick={handleSendChat}>
-              <Send size={14} /> 发送
-            </button>
           </div>
-        </div>
+        </Panel>
 
-        {/* 右栏：执行 Agent 只读观测 / 交付件 / README & RESUME */}
-        <div className="panel-col">
-          <div className="panel-header" style={{ gap: 6 }}>
-            <button
-              className={`btn ${rightTab === "subagent" ? "btn-primary" : ""}`}
-              style={{ padding: "4px 8px", fontSize: 11.5 }}
-              onClick={() => setRightTab("subagent")}
-            >
-              Agent 详情
-            </button>
-            <button
-              className={`btn ${rightTab === "artifacts" ? "btn-primary" : ""}`}
-              style={{ padding: "4px 8px", fontSize: 11.5 }}
-              onClick={() => setRightTab("artifacts")}
-            >
-              交付件 ({detail.artifacts.length})
-            </button>
-            <button
-              className={`btn ${rightTab === "docs" ? "btn-primary" : ""}`}
-              style={{ padding: "4px 8px", fontSize: 11.5 }}
-              onClick={() => setRightTab("docs")}
-            >
-              README / RESUME
-            </button>
-          </div>
+        {/* 中栏：Codex 风格对话区 + 增强输入器 */}
+        <Panel>
+          <PanelHeader
+            title="编排会话"
+            icon={<Bot size={14} />}
+            actions={
+              <Badge variant="neutral" mono>
+                {modelChoice}
+              </Badge>
+            }
+          />
 
-          <div className="panel-body">
-            {rightTab === "subagent" && (
-              <>
-                <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                  节点 <code>{selectedNode ?? "-"}</code> 只读执行轨迹：
-                </div>
-                {liveBuffer && (
-                  <div className="card" style={{ padding: 8, borderColor: "var(--accent)" }}>
-                    <div style={{ fontSize: 11, color: "var(--accent)", marginBottom: 4 }}>
-                      实时流式输出（120Hz 合并缓冲）
-                    </div>
-                    <pre className="mono-box">{liveBuffer}</pre>
+          <CodexChatTimeline items={orchMessages} />
+
+          <ChatComposer
+            runtimes={runtimes}
+            selectedRuntimeId={runtimeChoice}
+            selectedModelId={modelChoice}
+            onSelectModel={(rtId, mId) => {
+              setRuntimeChoice(rtId);
+              setModelChoice(mId);
+            }}
+            onSend={handleSendChat}
+            onExecuteSlash={handleExecuteSlash}
+          />
+        </Panel>
+
+        {/* 右栏：轨迹 / 产物 / 文档 */}
+        {rightOpen && (
+          <Panel>
+            <PanelHeader>
+              <SegmentedControl<"subagent" | "artifacts" | "docs">
+                fullWidth
+                value={rightTab}
+                onChange={setRightTab}
+                options={[
+                  { value: "subagent", label: "轨迹" },
+                  { value: "artifacts", label: "交付件", count: detail.artifacts.length },
+                  { value: "docs", label: "文档" },
+                ]}
+              />
+            </PanelHeader>
+
+            <PanelBody>
+              {rightTab === "subagent" && (
+                <>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      fontSize: "var(--zf-text-xs)",
+                      color: "var(--zf-text-muted)",
+                    }}
+                  >
+                    <code className="zf-inline-code">{selectedNode ?? "-"}</code>
+                    <Badge variant="neutral">Read-Only</Badge>
                   </div>
-                )}
-                {subMessages.length === 0 ? (
-                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>暂无子 Agent 对话记录。</div>
-                ) : (
-                  subMessages.map((item) => (
-                    <div key={item.id} className="card" style={{ padding: 8 }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11 }}>
-                        <span className="badge">{item.role}</span>
-                        <span style={{ color: "var(--text-muted)" }}>{item.runtime_id}</span>
-                      </div>
-                      <pre className="mono-box" style={{ marginTop: 6 }}>
-                        {item.content}
-                      </pre>
-                    </div>
-                  ))
-                )}
-              </>
-            )}
 
-            {rightTab === "artifacts" && (
-              <>
-                {detail.artifacts.map((a) => (
-                  <div key={`${a.artifact_key}@${a.version}`} className="card" style={{ padding: 8 }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
-                      <strong>
-                        <FileCode2 size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
-                        {a.artifact_key} (v{a.version})
-                      </strong>
-                      <span className="badge">{a.artifact_type}</span>
-                    </div>
-                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
-                      {a.relative_path} · {a.size_bytes} bytes
-                    </div>
-                    {a.artifact_type !== "binary" && (
-                      <button
-                        className="btn"
-                        style={{ marginTop: 6, padding: "3px 8px", fontSize: 11 }}
-                        onClick={async () => {
-                          const d = await api.getArtifactDiff(
-                            workspaceId,
-                            flowId,
-                            a.artifact_key,
-                            a.version > 1 ? a.version - 1 : 0,
-                            a.version
-                          );
-                          setDiffText(d);
+                  {liveBuffer && (
+                    <Card variant="subtle" padding="sm" style={{ borderColor: "var(--zf-info-border)" }}>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          fontSize: "var(--zf-text-2xs)",
+                          color: "var(--zf-info-fg)",
+                          marginBottom: 6,
                         }}
                       >
-                        查看版本 Diff
-                      </button>
-                    )}
-                  </div>
-                ))}
-                {diffText !== null && <pre className="mono-box">{diffText || "(无文本差异)"}</pre>}
-              </>
-            )}
+                        <Radio size={12} /> 实时流
+                      </div>
+                      <CodeBlock code={liveBuffer} maxHeight={200} />
+                    </Card>
+                  )}
 
-            {rightTab === "docs" && (
-              <>
-                <div className="nav-section-title">README.md (自动物化)</div>
-                <pre className="mono-box">{detail.readme_md}</pre>
-                <div className="nav-section-title" style={{ marginTop: 8 }}>
-                  RESUME.md (断点恢复指南)
-                </div>
-                <pre className="mono-box">{detail.resume_md}</pre>
-              </>
-            )}
-          </div>
-        </div>
+                  {subMessages.length === 0 ? (
+                    <EmptyState icon={<Bot size={16} />} title="暂无轨迹" />
+                  ) : (
+                    <CodexChatTimeline items={subMessages} />
+                  )}
+                </>
+              )}
+
+              {rightTab === "artifacts" && (
+                <>
+                  {detail.artifacts.length === 0 ? (
+                    <EmptyState icon={<FileCode2 size={16} />} title="暂无交付件" />
+                  ) : (
+                    detail.artifacts.map((a) => (
+                      <Card
+                        key={`${a.artifact_key}@${a.version}`}
+                        variant="subtle"
+                        padding="sm"
+                        style={{ display: "flex", flexDirection: "column", gap: 6 }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                          <strong
+                            className="zf-mono"
+                            style={{
+                              fontSize: "var(--zf-text-xs)",
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 5,
+                            }}
+                          >
+                            <FileCode2 size={13} />
+                            {a.artifact_key} (v{a.version})
+                          </strong>
+                          <Badge variant={a.artifact_type === "code" ? "accent" : "neutral"}>
+                            {a.artifact_type}
+                          </Badge>
+                        </div>
+                        <div
+                          className="zf-mono"
+                          style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
+                        >
+                          {a.relative_path} · {formatBytes(a.size_bytes)}
+                        </div>
+                        {a.artifact_type !== "binary" && (
+                          <div>
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              onClick={async () => {
+                                const d = await api.getArtifactDiff(
+                                  workspaceId,
+                                  flowId,
+                                  a.artifact_key,
+                                  a.version > 1 ? a.version - 1 : 0,
+                                  a.version
+                                );
+                                setDiffArtifact(`${a.artifact_key} v${a.version}`);
+                                setDiffText(d);
+                              }}
+                            >
+                              Diff
+                            </Button>
+                          </div>
+                        )}
+                      </Card>
+                    ))
+                  )}
+                  {diffText !== null && (
+                    <CodeBlock
+                      title={diffArtifact ?? "Diff"}
+                      language="diff"
+                      code={diffText || "(无文本差异)"}
+                      maxHeight={260}
+                    />
+                  )}
+                </>
+              )}
+
+              {rightTab === "docs" && (
+                <>
+                  <SegmentedControl<"readme" | "resume">
+                    fullWidth
+                    value={docTab}
+                    onChange={setDocTab}
+                    options={[
+                      { value: "readme", label: "README.md", icon: <FileText size={12} /> },
+                      { value: "resume", label: "RESUME.md", icon: <RotateCcw size={12} /> },
+                    ]}
+                  />
+                  <CodeBlock
+                    title={docTab === "readme" ? "README.md" : "RESUME.md"}
+                    language="markdown"
+                    code={docTab === "readme" ? detail.readme_md : detail.resume_md}
+                  />
+                </>
+              )}
+            </PanelBody>
+          </Panel>
+        )}
       </div>
     </div>
   );

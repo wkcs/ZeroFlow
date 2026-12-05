@@ -1,7 +1,33 @@
-import { useEffect, useState } from "react";
-import { CheckCircle2, MessageSquarePlus, XCircle } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  CheckCircle2,
+  GitCompare,
+  Inbox,
+  MessageSquare,
+  MessageSquarePlus,
+  Plus,
+  ShieldCheck,
+  Trash2,
+  XCircle,
+} from "lucide-react";
 import { api } from "../api";
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  Field,
+  Input,
+  Panel,
+  PanelBody,
+  PanelHeader,
+  SegmentedControl,
+  Select,
+  StatusBadge,
+  Textarea,
+} from "../components/ui";
 import type {
+  ApprovalKind,
   ApprovalRecord,
   DraftInlineComment,
   InlineCommentThread,
@@ -13,7 +39,15 @@ interface Props {
   onRefresh: () => Promise<void>;
 }
 
+const KIND_LABELS: Record<ApprovalKind, string> = {
+  question: "AI 提问",
+  permission: "权限审批",
+  plan_gate: "Plan 门禁",
+  artifact_review: "Gerrit 评审",
+};
+
 export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props) {
+  const [filter, setFilter] = useState<"all" | "pending" | "resolved">("all");
   const [selectedId, setSelectedId] = useState<string | null>(approvals[0]?.approval_id ?? null);
   const [answers, setAnswers] = useState<Record<string, unknown>>({});
   const [summary, setSummary] = useState("");
@@ -30,13 +64,22 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
     "suggestion"
   );
 
-  const selected = approvals.find((a) => a.approval_id === selectedId) ?? approvals[0] ?? null;
+  const filteredApprovals = useMemo(() => {
+    if (filter === "pending") return approvals.filter((a) => a.status === "pending");
+    if (filter === "resolved") return approvals.filter((a) => a.status !== "pending");
+    return approvals;
+  }, [approvals, filter]);
+
+  const selected =
+    filteredApprovals.find((a) => a.approval_id === selectedId) ??
+    filteredApprovals[0] ??
+    null;
 
   useEffect(() => {
-    if (!selected && approvals[0]) {
-      setSelectedId(approvals[0].approval_id);
+    if (!selected && filteredApprovals[0]) {
+      setSelectedId(filteredApprovals[0].approval_id);
     }
-  }, [approvals]);
+  }, [filteredApprovals, selected]);
 
   useEffect(() => {
     if (!selected || !workspaceId) return;
@@ -118,67 +161,113 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
   };
 
   if (!workspaceId) {
-    return <div style={{ color: "var(--text-muted)" }}>请先选择或绑定工作空间。</div>;
+    return (
+      <Card padding="lg" style={{ maxWidth: 440, margin: "48px auto" }}>
+        <EmptyState icon={<ShieldCheck size={20} />} title="未选择工作空间" />
+      </Card>
+    );
   }
 
+  const pendingTotal = approvals.filter((a) => a.status === "pending").length;
+
   return (
-    <div style={{ display: "grid", gridTemplateColumns: "300px 1fr", gap: 12, height: "100%" }}>
-      <div className="panel-col">
-        <div className="panel-header">
-          <span>待处理审批队列</span>
-          <span className="badge badge-warn">{approvals.filter((a) => a.status === "pending").length}</span>
+    <div className="zf-approval-grid">
+      <Panel>
+        <PanelHeader
+          title="审批队列"
+          icon={<Inbox size={14} />}
+          actions={
+            <Badge variant={pendingTotal > 0 ? "warn" : "neutral"} className="zf-tabular">
+              {pendingTotal}
+            </Badge>
+          }
+        />
+        <div
+          style={{
+            padding: "8px var(--zf-panel-pad-x)",
+            borderBottom: "1px solid var(--zf-border-subtle)",
+          }}
+        >
+          <SegmentedControl<"all" | "pending" | "resolved">
+            fullWidth
+            value={filter}
+            onChange={setFilter}
+            options={[
+              { value: "all", label: "全部", count: approvals.length },
+              { value: "pending", label: "待处理", count: pendingTotal },
+              { value: "resolved", label: "已处理", count: approvals.length - pendingTotal },
+            ]}
+          />
         </div>
-        <div className="panel-body">
-          {approvals.length === 0 ? (
-            <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>当前没有审批记录。</div>
+
+        <PanelBody>
+          {filteredApprovals.length === 0 ? (
+            <EmptyState icon={<CheckCircle2 size={18} />} title="暂无审批" />
           ) : (
-            approvals.map((a) => (
-              <div
+            filteredApprovals.map((a) => (
+              <Card
                 key={a.approval_id}
-                className="card"
-                style={{
-                  cursor: "pointer",
-                  borderColor: selected?.approval_id === a.approval_id ? "var(--accent)" : "var(--border)",
-                }}
+                variant="interactive"
+                padding="sm"
+                selected={selected?.approval_id === a.approval_id}
+                style={{ display: "flex", flexDirection: "column", gap: 6 }}
                 onClick={() => setSelectedId(a.approval_id)}
               >
-                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
-                  <span className="badge">{a.kind}</span>
-                  <span className={`badge ${a.status === "pending" ? "badge-warn" : "badge-ok"}`}>
-                    {a.status}
-                  </span>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                  <Badge variant="accent">{KIND_LABELS[a.kind] ?? a.kind}</Badge>
+                  <StatusBadge status={a.status} />
                 </div>
-                <div style={{ fontSize: 13, fontWeight: 600, marginTop: 6 }}>{a.payload.title}</div>
-                <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
+                <div
+                  style={{
+                    fontSize: "var(--zf-text-sm)",
+                    fontWeight: 600,
+                    color: "var(--zf-text-primary)",
+                    lineHeight: 1.35,
+                  }}
+                >
+                  {a.payload.title}
+                </div>
+                <div
+                  className="zf-mono"
+                  style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
+                >
                   {a.flow_id} · {a.node_key}
                 </div>
-              </div>
+              </Card>
             ))
           )}
-        </div>
-      </div>
+        </PanelBody>
+      </Panel>
 
-      <div className="panel-col">
+      <Panel>
         {!selected ? (
-          <div style={{ padding: 24, color: "var(--text-muted)" }}>请选择左侧审批项。</div>
+          <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
+            <EmptyState icon={<ShieldCheck size={20} />} title="选择左侧审批项" />
+          </div>
         ) : (
           <>
-            <div className="panel-header">
-              <span>
-                {selected.payload.title} ({selected.approval_id})
-              </span>
-              <span className="badge">{selected.status}</span>
-            </div>
-            <div className="panel-body">
+            <PanelHeader
+              title={
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  <span>{selected.payload.title}</span>
+                  <Badge variant="neutral" mono>
+                    {selected.approval_id}
+                  </Badge>
+                </span>
+              }
+              actions={<StatusBadge status={selected.status} />}
+            />
+
+            <PanelBody style={{ gap: 12 }}>
               {selected.payload.kind === "question" && (
-                <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  <div style={{ fontSize: 13 }}>{selected.payload.prompt}</div>
+                <Card variant="subtle" padding="md" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <div style={{ fontSize: "var(--zf-text-base)", color: "var(--zf-text-primary)" }}>
+                    {selected.payload.prompt}
+                  </div>
                   {selected.payload.fields.map((f) => (
-                    <div key={f.key}>
-                      <div className="nav-section-title">{f.label}</div>
+                    <Field key={f.key} label={f.label} hint={f.required ? "必填" : "可选"}>
                       {f.field_type === "single_select" ? (
-                        <select
-                          className="select"
+                        <Select
                           value={String(answers[f.key] ?? f.default_value ?? f.options[0] ?? "")}
                           onChange={(e) => setAnswers({ ...answers, [f.key]: e.target.value })}
                         >
@@ -187,42 +276,70 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
                               {opt}
                             </option>
                           ))}
-                        </select>
+                        </Select>
+                      ) : f.field_type === "confirm" ? (
+                        <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "var(--zf-text-sm)" }}>
+                          <input
+                            type="checkbox"
+                            checked={Boolean(answers[f.key] ?? f.default_value ?? false)}
+                            onChange={(e) => setAnswers({ ...answers, [f.key]: e.target.checked })}
+                          />
+                          确认执行
+                        </label>
                       ) : (
-                        <input
-                          className="input"
-                          value={String(answers[f.key] ?? "")}
+                        <Input
+                          value={String(answers[f.key] ?? f.default_value ?? "")}
                           onChange={(e) => setAnswers({ ...answers, [f.key]: e.target.value })}
                         />
                       )}
-                    </div>
+                    </Field>
                   ))}
+
                   {selected.status === "pending" && (
-                    <button
-                      className="btn btn-primary"
-                      onClick={async () => {
-                        await api.submitApproval(workspaceId, selected.approval_id, {
-                          verdict: "answered",
-                          answers,
-                        });
-                        await onRefresh();
-                      }}
-                    >
-                      提交回答并唤醒 AI
-                    </button>
+                    <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                      <Button
+                        variant="primary"
+                        onClick={async () => {
+                          await api.submitApproval(workspaceId, selected.approval_id, {
+                            verdict: "answered",
+                            answers,
+                          });
+                          await onRefresh();
+                        }}
+                      >
+                        <CheckCircle2 size={14} /> 提交回答并唤醒 AI
+                      </Button>
+                    </div>
                   )}
-                </div>
+                </Card>
               )}
 
               {selected.payload.kind === "permission" && (
-                <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  <div>动作：<code>{selected.payload.action}</code></div>
-                  <div>资源：<code>{selected.payload.resource}</code></div>
-                  <div>说明：{selected.payload.reason}</div>
+                <Card variant="subtle" padding="md" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "90px 1fr",
+                      gap: "8px 12px",
+                      fontSize: "var(--zf-text-sm)",
+                    }}
+                  >
+                    <span style={{ color: "var(--zf-text-muted)" }}>请求动作</span>
+                    <span>
+                      <code className="zf-inline-code">{selected.payload.action}</code>
+                    </span>
+                    <span style={{ color: "var(--zf-text-muted)" }}>目标资源</span>
+                    <span>
+                      <code className="zf-inline-code">{selected.payload.resource}</code>
+                    </span>
+                    <span style={{ color: "var(--zf-text-muted)" }}>申请原因</span>
+                    <span style={{ color: "var(--zf-text-primary)" }}>{selected.payload.reason}</span>
+                  </div>
+
                   {selected.status === "pending" && (
-                    <div style={{ display: "flex", gap: 8 }}>
-                      <button
-                        className="btn btn-ok"
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", paddingTop: 4 }}>
+                      <Button
+                        variant="success"
                         onClick={async () => {
                           await api.submitApproval(workspaceId, selected.approval_id, {
                             verdict: "allow_once",
@@ -231,9 +348,9 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
                         }}
                       >
                         允许本次
-                      </button>
-                      <button
-                        className="btn btn-primary"
+                      </Button>
+                      <Button
+                        variant="primary"
                         onClick={async () => {
                           await api.submitApproval(workspaceId, selected.approval_id, {
                             verdict: "allow_for_flow",
@@ -242,9 +359,9 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
                         }}
                       >
                         本工作流允许
-                      </button>
-                      <button
-                        className="btn btn-danger"
+                      </Button>
+                      <Button
+                        variant="danger"
                         onClick={async () => {
                           await api.submitApproval(workspaceId, selected.approval_id, {
                             verdict: "deny",
@@ -253,40 +370,53 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
                           await onRefresh();
                         }}
                       >
-                        拒绝
-                      </button>
+                        拒绝授权
+                      </Button>
                     </div>
                   )}
-                </div>
+                </Card>
               )}
 
               {selected.payload.kind === "plan_gate" && (
-                <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  <div>规划摘要：{selected.payload.summary}</div>
-                  {selected.payload.tasks.map((t) => (
-                    <div
-                      key={t.id}
-                      style={{
-                        padding: 8,
-                        borderRadius: 6,
-                        background: "var(--bg)",
-                        display: "flex",
-                        justifyContent: "space-between",
-                        fontSize: 12.5,
-                      }}
-                    >
-                      <span>
-                        <strong>{t.id}</strong> — {t.title}
-                      </span>
-                      <span style={{ color: "var(--text-muted)" }}>
-                        依赖: {t.depends_on.length > 0 ? t.depends_on.join(", ") : "无"}
-                      </span>
-                    </div>
-                  ))}
+                <Card variant="subtle" padding="md" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <div style={{ fontSize: "var(--zf-text-base)", color: "var(--zf-text-primary)" }}>
+                    {selected.payload.summary}
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {selected.payload.tasks.map((t, index) => (
+                      <Card
+                        key={t.id}
+                        variant="default"
+                        padding="sm"
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 10,
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <Badge variant="neutral" mono>
+                            #{index + 1}
+                          </Badge>
+                          <strong className="zf-mono" style={{ fontSize: "var(--zf-text-xs)" }}>
+                            {t.id}
+                          </strong>
+                          <span style={{ fontSize: "var(--zf-text-sm)" }}>{t.title}</span>
+                        </div>
+                        <span
+                          className="zf-mono"
+                          style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
+                        >
+                          依赖: {t.depends_on.length > 0 ? t.depends_on.join(", ") : "无"}
+                        </span>
+                      </Card>
+                    ))}
+                  </div>
                   {selected.status === "pending" && (
                     <div style={{ display: "flex", gap: 8 }}>
-                      <button
-                        className="btn btn-ok"
+                      <Button
+                        variant="success"
                         onClick={async () => {
                           await api.submitApproval(workspaceId, selected.approval_id, {
                             verdict: "approve",
@@ -296,9 +426,9 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
                         }}
                       >
                         <CheckCircle2 size={14} /> 批准展开子 DAG
-                      </button>
-                      <button
-                        className="btn btn-danger"
+                      </Button>
+                      <Button
+                        variant="danger"
                         onClick={async () => {
                           await api.submitApproval(workspaceId, selected.approval_id, {
                             verdict: "request_changes",
@@ -309,80 +439,122 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
                         }}
                       >
                         <XCircle size={14} /> 打回重新拆分
-                      </button>
+                      </Button>
                     </div>
                   )}
-                </div>
+                </Card>
               )}
 
               {selected.payload.kind === "artifact_review" && (
                 <>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                    <div style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12 }}>
-                      <span>PatchSet 对比:</span>
-                      <input
-                        className="input"
-                        style={{ width: 64 }}
-                        type="number"
-                        min={0}
-                        value={fromVer}
-                        onChange={(e) => void reloadCustomDiff(Number(e.target.value), toVer)}
-                      />
-                      <span>vs</span>
-                      <input
-                        className="input"
-                        style={{ width: 64 }}
-                        type="number"
-                        min={1}
-                        value={toVer}
-                        onChange={(e) => void reloadCustomDiff(fromVer, Number(e.target.value))}
-                      />
-                    </div>
-                    <div style={{ display: "flex", gap: 6 }}>
-                      <button
-                        className={`btn ${diffMode === "unified" ? "btn-primary" : ""}`}
-                        onClick={() => setDiffMode("unified")}
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 5,
+                          fontSize: "var(--zf-text-xs)",
+                          color: "var(--zf-text-muted)",
+                        }}
                       >
-                        Unified
-                      </button>
-                      <button
-                        className={`btn ${diffMode === "split" ? "btn-primary" : ""}`}
-                        onClick={() => setDiffMode("split")}
+                        <GitCompare size={13} /> PatchSet 对比
+                      </span>
+                      <div style={{ width: 68 }}>
+                        <Input
+                          type="number"
+                          min={0}
+                          value={fromVer}
+                          onChange={(e) => void reloadCustomDiff(Number(e.target.value), toVer)}
+                        />
+                      </div>
+                      <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
+                        vs
+                      </span>
+                      <div style={{ width: 68 }}>
+                        <Input
+                          type="number"
+                          min={1}
+                          value={toVer}
+                          onChange={(e) => void reloadCustomDiff(fromVer, Number(e.target.value))}
+                        />
+                      </div>
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        onClick={() => {
+                          const latest =
+                            selected.payload.kind === "artifact_review"
+                              ? selected.payload.patchset_version
+                              : toVer;
+                          void reloadCustomDiff(Math.max(0, latest - 1), latest);
+                        }}
                       >
-                        Split
-                      </button>
+                        上次 vs 最新
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        onClick={() => {
+                          const latest =
+                            selected.payload.kind === "artifact_review"
+                              ? selected.payload.patchset_version
+                              : toVer;
+                          void reloadCustomDiff(0, latest);
+                        }}
+                      >
+                        Base vs 最新
+                      </Button>
                     </div>
+
+                    <SegmentedControl<"unified" | "split">
+                      value={diffMode}
+                      onChange={setDiffMode}
+                      options={[
+                        { value: "unified", label: "Unified" },
+                        { value: "split", label: "Split" },
+                      ]}
+                    />
                   </div>
 
-                  {/* Gerrit Diff 表格（点击行号添加行级批注） */}
-                  <div className="diff-table">
+                  {/* Gerrit Diff 表格 */}
+                  <div className="zf-diff-table">
                     {diffText.split("\n").map((line, idx) => {
                       const cls = line.startsWith("@@")
-                        ? "hunk"
+                        ? "is-hunk"
                         : line.startsWith("+")
-                        ? "add"
+                        ? "is-add"
                         : line.startsWith("-")
-                        ? "del"
+                        ? "is-del"
                         : "";
                       return (
-                        <div key={idx} className={`diff-line ${cls}`}>
+                        <div key={idx} className={`zf-diff-line ${cls}`.trim()}>
                           <span
-                            className="diff-line-no"
+                            className="zf-diff-gutter zf-tabular"
                             title="点击添加行级批注"
                             onClick={() => {
                               setCommentLine(idx + 1);
                               setCommentSnippet(line);
                             }}
                           >
-                            +{idx + 1}
+                            <Plus size={10} />
+                            {idx + 1}
                           </span>
                           {diffMode === "split" ? (
-                            <span style={{ display: "grid", gridTemplateColumns: "1fr 1fr", width: "100%" }}>
+                            <span className="zf-diff-split">
                               <span>{line.startsWith("+") ? "" : line}</span>
                               <span>{line.startsWith("-") ? "" : line}</span>
                             </span>
                           ) : (
-                            <span>{line}</span>
+                            <span className="zf-diff-code">{line}</span>
                           )}
                         </div>
                       );
@@ -390,75 +562,135 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
                   </div>
 
                   {commentLine !== null && (
-                    <div className="card" style={{ borderColor: "var(--accent)", display: "flex", flexDirection: "column", gap: 8 }}>
-                      <div style={{ fontSize: 12 }}>
-                        添加行级批注（第 {commentLine} 行）：<code>{commentSnippet}</code>
+                    <Card
+                      variant="elevated"
+                      padding="md"
+                      style={{
+                        borderColor: "var(--zf-accent-border)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)" }}>
+                        添加第 {commentLine} 行批注：
+                        <code className="zf-inline-code" style={{ marginLeft: 6 }}>
+                          {commentSnippet}
+                        </code>
                       </div>
-                      <select
-                        className="select"
-                        value={commentSeverity}
-                        onChange={(e) =>
-                          setCommentSeverity(e.target.value as "blocker" | "suggestion" | "info")
-                        }
-                      >
-                        <option value="blocker">BLOCKER（阻塞问题）</option>
-                        <option value="suggestion">SUGGESTION（修改建议）</option>
-                        <option value="info">INFO（提示信息）</option>
-                      </select>
-                      <textarea
-                        className="textarea"
-                        placeholder="输入批注内容..."
-                        value={commentBody}
-                        onChange={(e) => setCommentBody(e.target.value)}
-                      />
+                      <Field label="严重级别">
+                        <Select
+                          value={commentSeverity}
+                          onChange={(e) =>
+                            setCommentSeverity(e.target.value as "blocker" | "suggestion" | "info")
+                          }
+                        >
+                          <option value="blocker">BLOCKER（阻塞问题）</option>
+                          <option value="suggestion">SUGGESTION（修改建议）</option>
+                          <option value="info">INFO（提示信息）</option>
+                        </Select>
+                      </Field>
+                      <Field label="批注内容">
+                        <Textarea
+                          placeholder="输入行级修改意见或审阅备注..."
+                          value={commentBody}
+                          onChange={(e) => setCommentBody(e.target.value)}
+                        />
+                      </Field>
                       <div style={{ display: "flex", gap: 8 }}>
-                        <button className="btn btn-primary" onClick={addDraft}>
+                        <Button variant="primary" size="sm" onClick={addDraft}>
                           <MessageSquarePlus size={14} /> 暂存草稿批注
-                        </button>
-                        <button className="btn" onClick={() => setCommentLine(null)}>
+                        </Button>
+                        <Button variant="ghost" size="sm" onClick={() => setCommentLine(null)}>
                           取消
-                        </button>
+                        </Button>
                       </div>
-                    </div>
+                    </Card>
                   )}
 
                   {drafts.length > 0 && (
-                    <div className="card">
-                      <div className="nav-section-title">待随审阅提交的草稿批注 ({drafts.length})</div>
+                    <Card variant="subtle" padding="sm" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      <div style={{ fontSize: "var(--zf-text-xs)", fontWeight: 600 }}>
+                        待随审阅提交的草稿批注 ({drafts.length})
+                      </div>
                       {drafts.map((d, i) => (
-                        <div key={i} style={{ fontSize: 12, padding: "4px 0" }}>
-                          <strong>[{d.severity.toUpperCase()}] 行 {d.line_start}:</strong> {d.body}
+                        <div
+                          key={i}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            padding: "6px 8px",
+                            borderRadius: "var(--zf-radius-sm)",
+                            background: "var(--zf-bg-inset)",
+                            fontSize: "var(--zf-text-xs)",
+                          }}
+                        >
+                          <div>
+                            <Badge
+                              variant={
+                                d.severity === "blocker"
+                                  ? "err"
+                                  : d.severity === "suggestion"
+                                  ? "warn"
+                                  : "info"
+                              }
+                            >
+                              {d.severity.toUpperCase()} · L{d.line_start}
+                            </Badge>
+                            <span style={{ marginLeft: 8 }}>{d.body}</span>
+                          </div>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            aria-label="移除草稿"
+                            onClick={() =>
+                              setDrafts((prev) => prev.filter((_, idx) => idx !== i))
+                            }
+                          >
+                            <Trash2 size={12} />
+                          </Button>
                         </div>
                       ))}
-                    </div>
+                    </Card>
                   )}
 
                   {threads.length > 0 && (
-                    <div className="card">
-                      <div className="nav-section-title">已有讨论线程 ({threads.length})</div>
+                    <Card variant="subtle" padding="sm" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      <div style={{ fontSize: "var(--zf-text-xs)", fontWeight: 600 }}>
+                        已有讨论线程 ({threads.length})
+                      </div>
                       {threads.map((t) => (
                         <div
                           key={t.thread_id}
                           style={{
-                            padding: 8,
-                            marginTop: 6,
-                            background: "var(--bg)",
-                            borderRadius: 6,
+                            padding: "8px 10px",
+                            borderRadius: "var(--zf-radius-sm)",
+                            background: "var(--zf-bg-inset)",
+                            border: "1px solid var(--zf-border-subtle)",
                             display: "flex",
                             justifyContent: "space-between",
                             alignItems: "center",
-                            fontSize: 12,
+                            gap: 8,
+                            fontSize: "var(--zf-text-xs)",
                           }}
                         >
-                          <div>
-                            <span className="badge">{t.status}</span>{" "}
-                            <strong>L{t.line_start}:</strong> {t.comments[0]?.body}
+                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <StatusBadge status={t.status} />
+                            <strong className="zf-mono">L{t.line_start}</strong>
+                            <span>{t.comments[0]?.body}</span>
                           </div>
                           {t.status === "open" && (
-                            <button
-                              className="btn"
+                            <Button
+                              variant="outline"
+                              size="xs"
                               onClick={async () => {
-                                await api.resolveReviewThread(workspaceId, selected.flow_id, t.thread_id);
+                                await api.resolveReviewThread(
+                                  workspaceId,
+                                  selected.flow_id,
+                                  t.thread_id
+                                );
                                 const updated = await api.listReviewThreads(
                                   selected.flow_id,
                                   t.artifact_key
@@ -467,43 +699,44 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
                               }}
                             >
                               Resolve
-                            </button>
+                            </Button>
                           )}
                         </div>
                       ))}
-                    </div>
+                    </Card>
                   )}
 
                   {selected.status === "pending" && (
-                    <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      <textarea
-                        className="textarea"
-                        placeholder="填写本次 Gerrit Submit Review 总评语..."
-                        value={summary}
-                        onChange={(e) => setSummary(e.target.value)}
-                      />
-                      <div style={{ display: "flex", gap: 8 }}>
-                        <button className="btn btn-ok" onClick={() => void handleSubmitReview("approve")}>
-                          <CheckCircle2 size={14} /> Approve (通过)
-                        </button>
-                        <button
-                          className="btn btn-danger"
+                    <Card variant="subtle" padding="md" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                      <Field label="Gerrit Submit Review 总评语">
+                        <Textarea
+                          placeholder="填写本次产物评审结论与补充要求..."
+                          value={summary}
+                          onChange={(e) => setSummary(e.target.value)}
+                        />
+                      </Field>
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                        <Button variant="success" onClick={() => void handleSubmitReview("approve")}>
+                          <CheckCircle2 size={14} /> Approve
+                        </Button>
+                        <Button
+                          variant="danger"
                           onClick={() => void handleSubmitReview("request_changes")}
                         >
-                          <XCircle size={14} /> Request Changes (打回修改)
-                        </button>
-                        <button className="btn" onClick={() => void handleSubmitReview("comment")}>
-                          Comment (仅评论)
-                        </button>
+                          <XCircle size={14} /> Request Changes
+                        </Button>
+                        <Button variant="secondary" onClick={() => void handleSubmitReview("comment")}>
+                          <MessageSquare size={14} /> Comment
+                        </Button>
                       </div>
-                    </div>
+                    </Card>
                   )}
                 </>
               )}
-            </div>
+            </PanelBody>
           </>
         )}
-      </div>
+      </Panel>
     </div>
   );
 }
