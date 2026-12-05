@@ -1,0 +1,156 @@
+schema: zeroflow/v1
+id: feature-delivery
+name: 标准特性研发交付流
+version: 1.0.0
+description: 从需求澄清、方案设计到动态拆分开发子任务并集成验收的端到端工作流
+
+inputs:
+  requirement:
+    type: markdown
+    required: true
+    label: 原始需求描述
+  target_branch:
+    type: string
+    default: main
+
+orchestrator:
+  agent: builtins/agents/orchestrator.md
+  runtime: claude-code
+  model: claude-sonnet-4-6
+
+shared:
+  runtime: claude-code
+  model: claude-sonnet-4-6
+  skills:
+    - zf-artifact-protocol
+    - zf-approval-protocol
+  hooks:
+    - protect-zeroflow-dir
+    - block-native-subagent-and-ask
+    - audit-and-telemetry
+    - stop-deliverable-guard
+  cli:
+    - zf
+  mcp:
+    - zeroflow-core
+
+security_floor:
+  readonly_zeroflow: true
+  disallow_native_subagent: true
+  disallow_native_ask: true
+  allow_orchestrator_patch: false
+
+nodes:
+  - id: clarify
+    order: 1
+    name: 需求澄清
+    agent: builtins/agents/analyst.md
+    artifacts:
+      - name: prd
+        type: markdown
+        template: builtins/templates/prd.md
+        path: review/prd.md
+    review_gate:
+      artifacts:
+        - prd
+      required: true
+      title: 请评审需求澄清文档 (PRD)
+
+  - id: design
+    order: 2
+    name: 方案设计
+    depends_on:
+      - clarify
+    agent: builtins/agents/architect.md
+    artifacts:
+      - name: tech-spec
+        type: markdown
+        template: builtins/templates/tech-spec.md
+        path: design/tech-spec.md
+    review_gate:
+      artifacts:
+        - tech-spec
+      required: true
+      title: 请评审技术方案 (Tech Spec)
+
+  - id: task-split
+    order: 3
+    name: 开发任务拆分
+    depends_on:
+      - design
+    agent: builtins/agents/planner.md
+    skills:
+      - zf-dynamic-planning
+    artifacts:
+      - name: task-plan
+        type: markdown
+        template: builtins/templates/task-plan.md
+        path: plan/tasks.md
+    review_gate:
+      artifacts:
+        - task-plan
+      required: true
+      title: 请评审任务拆分计划
+
+  - id: dev-tasks
+    order: 4
+    name: 开发任务执行
+    depends_on:
+      - task-split
+    mode: dynamic_dag
+    plan_source: task-split.task-plan
+    constraints:
+      max_nodes: 30
+      max_concurrency: 3
+      require_acyclic: true
+      approve_plan_before_expand: true
+    join_policy: all_success
+    item_template:
+      worktree: isolated
+      steps:
+        - id: implement
+          order: 1
+          name: 编码实现
+          agent: builtins/agents/developer.md
+          runtime: codex
+          model: gpt-5.3-codex
+          prompt_brief: "实现子任务 {{task.id}} ({{task.title}})，作用范围：{{task.inputs.scope}}"
+          artifacts:
+            - name: code-changes
+              type: code
+              path: impl/changes.patch
+        - id: self-verify
+          order: 2
+          name: 单元测试与自查
+          depends_on:
+            - implement
+          agent: builtins/agents/reviewer.md
+          runtime: claude-code
+          artifacts:
+            - name: verify-report
+              type: markdown
+              template: builtins/templates/verify.md
+              path: verify/report.md
+      review_gate:
+        artifacts:
+          - code-changes
+        required: true
+
+  - id: integration-test
+    order: 5
+    name: 集成测试
+    depends_on:
+      - dev-tasks
+    agent: builtins/agents/tester.md
+    artifacts:
+      - name: test-report
+        type: markdown
+        template: builtins/templates/test-report.md
+        path: report/integration.md
+      - name: test-bundle
+        type: binary
+        path: artifacts/trace-and-logs.zip
+    on_failure:
+      rework_to: dev-tasks
+      max_reworks: 3
+      strategy: targeted_subtasks

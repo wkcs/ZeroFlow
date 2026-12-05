@@ -1,0 +1,262 @@
+//! `zeroflow-plan/v1` 动态子图计划解析、无环/安全校验与模板变量替换。
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::dsl::DynamicConstraints;
+use crate::yaml::from_yaml_str;
+
+#[derive(Debug, Error)]
+pub enum PlanError {
+    #[error("Markdown 中未找到 ```zeroflow-plan 代码块")]
+    MissingPlanBlock,
+    #[error("Plan YAML 解析失败: {0}")]
+    InvalidYaml(String),
+    #[error("Plan schema 必须为 `zeroflow-plan/v1`，实际为 `{0}`")]
+    InvalidSchema(String),
+    #[error("Plan 任务列表不能为空")]
+    EmptyTasks,
+    #[error("动态任务数量 `{actual}` 超过节点上限 `{limit}`")]
+    TooManyTasks { actual: usize, limit: u32 },
+    #[error("动态任务 ID `{0}` 重复或格式非法")]
+    InvalidTaskId(String),
+    #[error("动态任务 `{task}` 依赖不存在的任务 `{dep}`")]
+    MissingDependency { task: String, dep: String },
+    #[error("动态任务依赖图存在环: {0}")]
+    CycleDetected(String),
+    #[error("动态任务 `{task}` 请求的 runtime `{runtime}` 不在允许白名单内")]
+    DisallowedRuntime { task: String, runtime: String },
+    #[error("动态任务 `{task}` 请求的 agent `{agent}` 不在允许白名单内")]
+    DisallowedAgent { task: String, agent: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DynamicPlan {
+    pub schema: String,
+    #[serde(default)]
+    pub summary: String,
+    pub tasks: Vec<DynamicTaskSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DynamicTaskSpec {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub inputs: BTreeMap<String, serde_json::Value>,
+}
+
+pub fn extract_plan_from_markdown(markdown: &str) -> Result<DynamicPlan, PlanError> {
+    let normalized = markdown.replace("\r\n", "\n");
+    let marker = "```zeroflow-plan\n";
+    let start = normalized
+        .find(marker)
+        .ok_or(PlanError::MissingPlanBlock)?
+        + marker.len();
+    let rest = &normalized[start..];
+    let end = rest.find("\n```").ok_or(PlanError::MissingPlanBlock)?;
+    let yaml_block = &rest[..end];
+    let plan: DynamicPlan =
+        from_yaml_str(yaml_block).map_err(|e| PlanError::InvalidYaml(e.to_string()))?;
+    Ok(plan)
+}
+
+pub fn validate_plan(plan: &DynamicPlan, constraints: &DynamicConstraints) -> Result<Vec<String>, PlanError> {
+    if plan.schema != "zeroflow-plan/v1" {
+        return Err(PlanError::InvalidSchema(plan.schema.clone()));
+    }
+    if plan.tasks.is_empty() {
+        return Err(PlanError::EmptyTasks);
+    }
+    if plan.tasks.len() > constraints.max_nodes as usize {
+        return Err(PlanError::TooManyTasks {
+            actual: plan.tasks.len(),
+            limit: constraints.max_nodes,
+        });
+    }
+
+    let mut seen = HashSet::new();
+    for t in &plan.tasks {
+        if !is_valid_slug(&t.id) || !seen.insert(t.id.clone()) {
+            return Err(PlanError::InvalidTaskId(t.id.clone()));
+        }
+        if let Some(rt) = &t.runtime {
+            if !constraints.allowed_runtimes.is_empty()
+                && !constraints.allowed_runtimes.iter().any(|a| a == rt)
+            {
+                return Err(PlanError::DisallowedRuntime {
+                    task: t.id.clone(),
+                    runtime: rt.clone(),
+                });
+            }
+        }
+        if let Some(ag) = &t.agent {
+            if !constraints.allowed_agents.is_empty()
+                && !constraints.allowed_agents.iter().any(|a| a == ag)
+            {
+                return Err(PlanError::DisallowedAgent {
+                    task: t.id.clone(),
+                    agent: ag.clone(),
+                });
+            }
+        }
+    }
+
+    // 构建邻接表并执行 Kahn 拓扑排序检测环
+    let mut indegree: HashMap<String, usize> = HashMap::new();
+    let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+    for t in &plan.tasks {
+        indegree.entry(t.id.clone()).or_insert(0);
+        adj.entry(t.id.clone()).or_default();
+        for dep in &t.depends_on {
+            if !seen.contains(dep) {
+                return Err(PlanError::MissingDependency {
+                    task: t.id.clone(),
+                    dep: dep.clone(),
+                });
+            }
+            if dep == &t.id {
+                return Err(PlanError::CycleDetected(t.id.clone()));
+            }
+            adj.entry(dep.clone()).or_default().push(t.id.clone());
+            *indegree.entry(t.id.clone()).or_insert(0) += 1;
+        }
+    }
+
+    let mut q: VecDeque<String> = plan
+        .tasks
+        .iter()
+        .filter(|t| indegree.get(&t.id).copied().unwrap_or(0) == 0)
+        .map(|t| t.id.clone())
+        .collect();
+    let mut topo_order = Vec::with_capacity(plan.tasks.len());
+
+    while let Some(u) = q.pop_front() {
+        topo_order.push(u.clone());
+        if let Some(neighbors) = adj.get(&u) {
+            for v in neighbors {
+                let deg = indegree.get_mut(v).expect("exists");
+                *deg -= 1;
+                if *deg == 0 {
+                    q.push_back(v.clone());
+                }
+            }
+        }
+    }
+
+    if constraints.require_acyclic && topo_order.len() != plan.tasks.len() {
+        let stuck: Vec<String> = indegree
+            .into_iter()
+            .filter_map(|(k, d)| if d > 0 { Some(k) } else { None })
+            .collect();
+        return Err(PlanError::CycleDetected(stuck.join(", ")));
+    }
+
+    Ok(topo_order)
+}
+
+pub fn render_task_template(template: &str, task: &DynamicTaskSpec) -> String {
+    let mut out = template
+        .replace("{{task.id}}", &task.id)
+        .replace("{{task.title}}", &task.title);
+    for (k, v) in &task.inputs {
+        let placeholder = format!("{{{{task.inputs.{k}}}}}");
+        let rep = match v {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        out = out.replace(&placeholder, &rep);
+    }
+    out
+}
+
+pub fn is_valid_slug(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    let first = bytes[0] as char;
+    if !first.is_ascii_lowercase() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| (*b as char).is_ascii_lowercase() || (*b as char).is_ascii_digit() || *b == b'-' || *b == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_and_validate_dag_plan() {
+        let md = r#"
+# 任务拆分
+
+```zeroflow-plan
+schema: zeroflow-plan/v1
+summary: 3 任务图
+tasks:
+  - id: auth-module
+    title: 鉴权模块
+    depends_on: []
+    inputs:
+      scope: "crates/auth/**"
+  - id: db-schema
+    title: 数据库表
+    depends_on: []
+  - id: billing-api
+    title: 账单接口
+    depends_on: [auth-module, db-schema]
+```
+"#;
+        let plan = extract_plan_from_markdown(md).unwrap();
+        let topo = validate_plan(&plan, &DynamicConstraints::default()).unwrap();
+        assert_eq!(topo.len(), 3);
+        assert_eq!(topo[2], "billing-api");
+        let rendered = render_task_template("实现 {{task.id}}: {{task.inputs.scope}}", &plan.tasks[0]);
+        assert_eq!(rendered, "实现 auth-module: crates/auth/**");
+    }
+
+    #[test]
+    fn reject_cycle_in_plan() {
+        let plan = DynamicPlan {
+            schema: "zeroflow-plan/v1".into(),
+            summary: String::new(),
+            tasks: vec![
+                DynamicTaskSpec {
+                    id: "a".into(),
+                    title: "A".into(),
+                    depends_on: vec!["b".into()],
+                    agent: None,
+                    runtime: None,
+                    model: None,
+                    inputs: BTreeMap::new(),
+                },
+                DynamicTaskSpec {
+                    id: "b".into(),
+                    title: "B".into(),
+                    depends_on: vec!["a".into()],
+                    agent: None,
+                    runtime: None,
+                    model: None,
+                    inputs: BTreeMap::new(),
+                },
+            ],
+        };
+        assert!(matches!(
+            validate_plan(&plan, &DynamicConstraints::default()),
+            Err(PlanError::CycleDetected(_))
+        ));
+    }
+}

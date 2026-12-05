@@ -1,0 +1,1043 @@
+//! SQLite WAL 存储访问封装与投影查询。
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use zf_contracts::model::{
+    ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict, ArtifactType,
+    ArtifactVersionMeta, CommentSeverity, DiffSide, FlowEvent, InlineComment, InlineCommentThread,
+    ThreadStatus,
+};
+
+use crate::render::{render_readme, render_resume};
+use crate::schema::INIT_SQL;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("SQLite 错误: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("序列化错误: {0}")]
+    Serde(#[from] serde_json::Error),
+    #[error("记录不存在: {0}")]
+    NotFound(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceRecord {
+    pub id: String,
+    pub name: String,
+    pub root_path: String,
+    pub default_runtime: String,
+    pub max_concurrency: u32,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlowRecord {
+    pub flow_id: String,
+    pub workspace_id: String,
+    pub workflow_id: String,
+    pub workflow_name: String,
+    pub workflow_version: String,
+    pub status: String,
+    pub workflow_yaml: String,
+    pub inputs_json: String,
+    pub orchestrator_session_id: Option<String>,
+    pub active_node_key: Option<String>,
+    pub total_reworks: u32,
+    pub total_human_turns: u32,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeRecord {
+    pub flow_id: String,
+    pub node_key: String,
+    pub parent_node_key: Option<String>,
+    pub node_id: String,
+    pub title: String,
+    pub dir_rel_path: String,
+    pub mode: String,
+    pub status: String,
+    pub depends_on: Vec<String>,
+    pub agent_id: Option<String>,
+    pub runtime_id: Option<String>,
+    pub model_id: Option<String>,
+    pub attempts: u32,
+    pub rework_count: u32,
+    pub human_turns: u32,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepRecord {
+    pub flow_id: String,
+    pub node_key: String,
+    pub step_key: String,
+    pub step_id: String,
+    pub title: String,
+    pub dir_rel_path: String,
+    pub status: String,
+    pub depends_on: Vec<String>,
+    pub agent_id: Option<String>,
+    pub runtime_id: Option<String>,
+    pub model_id: Option<String>,
+    pub resume_session_id: Option<String>,
+    pub attempts: u32,
+    pub rework_count: u32,
+    pub human_turns: u32,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactVersionRecord {
+    pub flow_id: String,
+    pub artifact_key: String,
+    pub version: u32,
+    pub node_key: String,
+    pub step_key: Option<String>,
+    pub name: String,
+    pub artifact_type: ArtifactType,
+    pub relative_path: String,
+    pub blake3: String,
+    pub size_bytes: u64,
+    pub mime: String,
+    pub git_checkpoint_ref: Option<String>,
+    pub changed_files: Vec<String>,
+    pub registered_by: String,
+    pub metadata: BTreeMap<String, serde_json::Value>,
+    pub created_at: String,
+}
+
+impl From<&ArtifactVersionRecord> for ArtifactVersionMeta {
+    fn from(r: &ArtifactVersionRecord) -> Self {
+        Self {
+            artifact_key: r.artifact_key.clone(),
+            version: r.version,
+            artifact_type: r.artifact_type,
+            relative_path: r.relative_path.clone(),
+            blake3: r.blake3.clone(),
+            size_bytes: r.size_bytes,
+            mime: r.mime.clone(),
+            git_checkpoint_ref: r.git_checkpoint_ref.clone(),
+            changed_files: r.changed_files.clone(),
+            registered_by: r.registered_by.clone(),
+            created_at: DateTime::parse_from_rfc3339(&r.created_at)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now()),
+            metadata: r.metadata.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalRecord {
+    pub approval_id: String,
+    pub flow_id: String,
+    pub node_key: String,
+    pub step_key: Option<String>,
+    pub kind: ApprovalKind,
+    pub status: ApprovalStatus,
+    pub payload: ApprovalPayload,
+    pub verdict: Option<ApprovalVerdict>,
+    pub resume_session_id: Option<String>,
+    pub created_at: String,
+    pub resolved_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrchestratorNoteRecord {
+    pub id: i64,
+    pub flow_id: String,
+    pub note: String,
+    pub created_at: String,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(INIT_SQL)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(INIT_SQL)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn upsert_workspace(&self, ws: &WorkspaceRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO workspaces (id, name, root_path, default_runtime, max_concurrency, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, root_path = excluded.root_path,
+               default_runtime = excluded.default_runtime, max_concurrency = excluded.max_concurrency",
+            params![ws.id, ws.name, ws.root_path, ws.default_runtime, ws.max_concurrency, ws.created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_workspace(&self, id: &str) -> Result<Option<WorkspaceRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, name, root_path, default_runtime, max_concurrency, created_at FROM workspaces WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok(WorkspaceRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    root_path: row.get(2)?,
+                    default_runtime: row.get(3)?,
+                    max_concurrency: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn insert_flow(&self, flow: &FlowRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO flows (flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                flow.flow_id,
+                flow.workspace_id,
+                flow.workflow_id,
+                flow.workflow_name,
+                flow.workflow_version,
+                flow.status,
+                flow.workflow_yaml,
+                flow.inputs_json,
+                flow.orchestrator_session_id,
+                flow.active_node_key,
+                flow.total_reworks,
+                flow.total_human_turns,
+                flow.created_at,
+                flow.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_flow(&self, flow_id: &str) -> Result<FlowRecord, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, created_at, updated_at FROM flows WHERE flow_id = ?1",
+            params![flow_id],
+            |row| {
+                Ok(FlowRecord {
+                    flow_id: row.get(0)?,
+                    workspace_id: row.get(1)?,
+                    workflow_id: row.get(2)?,
+                    workflow_name: row.get(3)?,
+                    workflow_version: row.get(4)?,
+                    status: row.get(5)?,
+                    workflow_yaml: row.get(6)?,
+                    inputs_json: row.get(7)?,
+                    orchestrator_session_id: row.get(8)?,
+                    active_node_key: row.get(9)?,
+                    total_reworks: row.get(10)?,
+                    total_human_turns: row.get(11)?,
+                    created_at: row.get(12)?,
+                    updated_at: row.get(13)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("flow {flow_id}")))
+    }
+
+    pub fn list_flows_by_workspace(&self, workspace_id: &str) -> Result<Vec<FlowRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, created_at, updated_at FROM flows WHERE workspace_id = ?1 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![workspace_id], |row| {
+            Ok(FlowRecord {
+                flow_id: row.get(0)?,
+                workspace_id: row.get(1)?,
+                workflow_id: row.get(2)?,
+                workflow_name: row.get(3)?,
+                workflow_version: row.get(4)?,
+                status: row.get(5)?,
+                workflow_yaml: row.get(6)?,
+                inputs_json: row.get(7)?,
+                orchestrator_session_id: row.get(8)?,
+                active_node_key: row.get(9)?,
+                total_reworks: row.get(10)?,
+                total_human_turns: row.get(11)?,
+                created_at: row.get(12)?,
+                updated_at: row.get(13)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_flow_status(
+        &self,
+        flow_id: &str,
+        status: &str,
+        active_node_key: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE flows SET status = ?2, active_node_key = ?3, updated_at = ?4 WHERE flow_id = ?1",
+            params![flow_id, status, active_node_key, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_flow_workflow_yaml(&self, flow_id: &str, yaml: &str) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE flows SET workflow_yaml = ?2, updated_at = ?3 WHERE flow_id = ?1",
+            params![flow_id, yaml, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn increment_flow_counters(
+        &self,
+        flow_id: &str,
+        rework_delta: u32,
+        human_delta: u32,
+    ) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE flows SET total_reworks = total_reworks + ?2, total_human_turns = total_human_turns + ?3, updated_at = ?4 WHERE flow_id = ?1",
+            params![flow_id, rework_delta, human_delta, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn append_event(
+        &self,
+        flow_id: &str,
+        event_type: &str,
+        actor: &str,
+        node_key: Option<&str>,
+        step_key: Option<&str>,
+        payload: &serde_json::Value,
+    ) -> Result<FlowEvent, StoreError> {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let payload_json = serde_json::to_string(payload)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO flow_events (flow_id, event_type, actor, node_key, step_key, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![flow_id, event_type, actor, node_key, step_key, payload_json, now_str],
+        )?;
+        let seq = conn.last_insert_rowid();
+        Ok(FlowEvent {
+            seq,
+            flow_id: flow_id.to_string(),
+            event_type: event_type.to_string(),
+            actor: actor.to_string(),
+            node_key: node_key.map(ToString::to_string),
+            step_key: step_key.map(ToString::to_string),
+            payload: payload.clone(),
+            created_at: now,
+        })
+    }
+
+    pub fn list_events(&self, flow_id: &str) -> Result<Vec<FlowEvent>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT seq, flow_id, event_type, actor, node_key, step_key, payload_json, created_at FROM flow_events WHERE flow_id = ?1 ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![flow_id], |row| {
+            let payload_str: String = row.get(6)?;
+            let created_str: String = row.get(7)?;
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                payload_str,
+                created_str,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (seq, flow_id, event_type, actor, node_key, step_key, payload_str, created_str) = r?;
+            out.push(FlowEvent {
+                seq,
+                flow_id,
+                event_type,
+                actor,
+                node_key,
+                step_key,
+                payload: serde_json::from_str(&payload_str)?,
+                created_at: DateTime::parse_from_rfc3339(&created_str)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_node(&self, node: &NodeRecord) -> Result<(), StoreError> {
+        let deps_json = serde_json::to_string(&node.depends_on)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO node_instances (flow_id, node_key, parent_node_key, node_id, title, dir_rel_path, mode, status, depends_on_json, agent_id, runtime_id, model_id, attempts, rework_count, human_turns, started_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ON CONFLICT(flow_id, node_key) DO UPDATE SET
+               status = excluded.status,
+               depends_on_json = excluded.depends_on_json,
+               agent_id = excluded.agent_id,
+               runtime_id = excluded.runtime_id,
+               model_id = excluded.model_id,
+               attempts = excluded.attempts,
+               rework_count = excluded.rework_count,
+               human_turns = excluded.human_turns,
+               started_at = excluded.started_at,
+               finished_at = excluded.finished_at",
+            params![
+                node.flow_id,
+                node.node_key,
+                node.parent_node_key,
+                node.node_id,
+                node.title,
+                node.dir_rel_path,
+                node.mode,
+                node.status,
+                deps_json,
+                node.agent_id,
+                node.runtime_id,
+                node.model_id,
+                node.attempts,
+                node.rework_count,
+                node.human_turns,
+                node.started_at,
+                node.finished_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_nodes(&self, flow_id: &str) -> Result<Vec<NodeRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT flow_id, node_key, parent_node_key, node_id, title, dir_rel_path, mode, status, depends_on_json, agent_id, runtime_id, model_id, attempts, rework_count, human_turns, started_at, finished_at
+             FROM node_instances WHERE flow_id = ?1 ORDER BY dir_rel_path ASC",
+        )?;
+        let rows = stmt.query_map(params![flow_id], |row| {
+            let deps_str: String = row.get(8)?;
+            Ok((
+                NodeRecord {
+                    flow_id: row.get(0)?,
+                    node_key: row.get(1)?,
+                    parent_node_key: row.get(2)?,
+                    node_id: row.get(3)?,
+                    title: row.get(4)?,
+                    dir_rel_path: row.get(5)?,
+                    mode: row.get(6)?,
+                    status: row.get(7)?,
+                    depends_on: Vec::new(),
+                    agent_id: row.get(9)?,
+                    runtime_id: row.get(10)?,
+                    model_id: row.get(11)?,
+                    attempts: row.get(12)?,
+                    rework_count: row.get(13)?,
+                    human_turns: row.get(14)?,
+                    started_at: row.get(15)?,
+                    finished_at: row.get(16)?,
+                },
+                deps_str,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (mut node, deps_str) = r?;
+            node.depends_on = serde_json::from_str(&deps_str)?;
+            out.push(node);
+        }
+        Ok(out)
+    }
+
+    pub fn get_node(&self, flow_id: &str, node_key: &str) -> Result<NodeRecord, StoreError> {
+        self.list_nodes(flow_id)?
+            .into_iter()
+            .find(|n| n.node_key == node_key)
+            .ok_or_else(|| StoreError::NotFound(format!("node {flow_id}:{node_key}")))
+    }
+
+    pub fn upsert_step(&self, step: &StepRecord) -> Result<(), StoreError> {
+        let deps_json = serde_json::to_string(&step.depends_on)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO step_runs (flow_id, node_key, step_key, step_id, title, dir_rel_path, status, depends_on_json, agent_id, runtime_id, model_id, resume_session_id, attempts, rework_count, human_turns, started_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ON CONFLICT(flow_id, step_key) DO UPDATE SET
+               status = excluded.status,
+               depends_on_json = excluded.depends_on_json,
+               agent_id = excluded.agent_id,
+               runtime_id = excluded.runtime_id,
+               model_id = excluded.model_id,
+               resume_session_id = excluded.resume_session_id,
+               attempts = excluded.attempts,
+               rework_count = excluded.rework_count,
+               human_turns = excluded.human_turns,
+               started_at = excluded.started_at,
+               finished_at = excluded.finished_at",
+            params![
+                step.flow_id,
+                step.node_key,
+                step.step_key,
+                step.step_id,
+                step.title,
+                step.dir_rel_path,
+                step.status,
+                deps_json,
+                step.agent_id,
+                step.runtime_id,
+                step.model_id,
+                step.resume_session_id,
+                step.attempts,
+                step.rework_count,
+                step.human_turns,
+                step.started_at,
+                step.finished_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_steps(&self, flow_id: &str) -> Result<Vec<StepRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT flow_id, node_key, step_key, step_id, title, dir_rel_path, status, depends_on_json, agent_id, runtime_id, model_id, resume_session_id, attempts, rework_count, human_turns, started_at, finished_at
+             FROM step_runs WHERE flow_id = ?1 ORDER BY dir_rel_path ASC",
+        )?;
+        let rows = stmt.query_map(params![flow_id], |row| {
+            let deps_str: String = row.get(7)?;
+            Ok((
+                StepRecord {
+                    flow_id: row.get(0)?,
+                    node_key: row.get(1)?,
+                    step_key: row.get(2)?,
+                    step_id: row.get(3)?,
+                    title: row.get(4)?,
+                    dir_rel_path: row.get(5)?,
+                    status: row.get(6)?,
+                    depends_on: Vec::new(),
+                    agent_id: row.get(8)?,
+                    runtime_id: row.get(9)?,
+                    model_id: row.get(10)?,
+                    resume_session_id: row.get(11)?,
+                    attempts: row.get(12)?,
+                    rework_count: row.get(13)?,
+                    human_turns: row.get(14)?,
+                    started_at: row.get(15)?,
+                    finished_at: row.get(16)?,
+                },
+                deps_str,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (mut s, deps_str) = r?;
+            s.depends_on = serde_json::from_str(&deps_str)?;
+            out.push(s);
+        }
+        Ok(out)
+    }
+
+    pub fn get_step(&self, flow_id: &str, step_key: &str) -> Result<StepRecord, StoreError> {
+        self.list_steps(flow_id)?
+            .into_iter()
+            .find(|s| s.step_key == step_key)
+            .ok_or_else(|| StoreError::NotFound(format!("step {flow_id}:{step_key}")))
+    }
+
+    pub fn insert_artifact_version(&self, art: &ArtifactVersionRecord) -> Result<(), StoreError> {
+        let type_str = serde_json::to_string(&art.artifact_type)?;
+        let changed_json = serde_json::to_string(&art.changed_files)?;
+        let meta_json = serde_json::to_string(&art.metadata)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO artifact_versions (flow_id, artifact_key, version, node_key, step_key, name, artifact_type, relative_path, blake3, size_bytes, mime, git_checkpoint_ref, changed_files_json, registered_by, metadata_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                art.flow_id,
+                art.artifact_key,
+                art.version,
+                art.node_key,
+                art.step_key,
+                art.name,
+                type_str,
+                art.relative_path,
+                art.blake3,
+                art.size_bytes as i64,
+                art.mime,
+                art.git_checkpoint_ref,
+                changed_json,
+                art.registered_by,
+                meta_json,
+                art.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_artifact_versions(&self, flow_id: &str) -> Result<Vec<ArtifactVersionRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT flow_id, artifact_key, version, node_key, step_key, name, artifact_type, relative_path, blake3, size_bytes, mime, git_checkpoint_ref, changed_files_json, registered_by, metadata_json, created_at
+             FROM artifact_versions WHERE flow_id = ?1 ORDER BY artifact_key ASC, version ASC",
+        )?;
+        let rows = stmt.query_map(params![flow_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u32>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, i64>(9)?,
+                row.get::<_, String>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, String>(12)?,
+                row.get::<_, String>(13)?,
+                row.get::<_, String>(14)?,
+                row.get::<_, String>(15)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (
+                flow_id,
+                artifact_key,
+                version,
+                node_key,
+                step_key,
+                name,
+                type_str,
+                relative_path,
+                blake3,
+                size_bytes,
+                mime,
+                git_checkpoint_ref,
+                changed_json,
+                registered_by,
+                meta_json,
+                created_at,
+            ) = r?;
+            out.push(ArtifactVersionRecord {
+                flow_id,
+                artifact_key,
+                version,
+                node_key,
+                step_key,
+                name,
+                artifact_type: serde_json::from_str(&type_str)?,
+                relative_path,
+                blake3,
+                size_bytes: size_bytes as u64,
+                mime,
+                git_checkpoint_ref,
+                changed_files: serde_json::from_str(&changed_json)?,
+                registered_by,
+                metadata: serde_json::from_str(&meta_json)?,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn latest_artifact_version(
+        &self,
+        flow_id: &str,
+        artifact_key: &str,
+    ) -> Result<Option<ArtifactVersionRecord>, StoreError> {
+        Ok(self
+            .list_artifact_versions(flow_id)?
+            .into_iter()
+            .filter(|a| a.artifact_key == artifact_key)
+            .max_by_key(|a| a.version))
+    }
+
+    pub fn upsert_file_baseline(
+        &self,
+        flow_id: &str,
+        rel_path: &str,
+        blake3: &str,
+    ) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO file_baselines (flow_id, rel_path, blake3, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(flow_id, rel_path) DO UPDATE SET blake3 = excluded.blake3, updated_at = excluded.updated_at",
+            params![flow_id, rel_path, blake3, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_file_baselines(&self, flow_id: &str) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT rel_path, blake3 FROM file_baselines WHERE flow_id = ?1 ORDER BY rel_path ASC",
+        )?;
+        let rows = stmt.query_map(params![flow_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_approval(&self, apr: &ApprovalRecord) -> Result<(), StoreError> {
+        let kind_json = serde_json::to_string(&apr.kind)?;
+        let status_json = serde_json::to_string(&apr.status)?;
+        let payload_json = serde_json::to_string(&apr.payload)?;
+        let verdict_json = apr
+            .verdict
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO approvals (approval_id, flow_id, node_key, step_key, kind, status, payload_json, verdict_json, resume_session_id, created_at, resolved_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(approval_id) DO UPDATE SET
+               status = excluded.status,
+               verdict_json = excluded.verdict_json,
+               resume_session_id = excluded.resume_session_id,
+               resolved_at = excluded.resolved_at",
+            params![
+                apr.approval_id,
+                apr.flow_id,
+                apr.node_key,
+                apr.step_key,
+                kind_json,
+                status_json,
+                payload_json,
+                verdict_json,
+                apr.resume_session_id,
+                apr.created_at,
+                apr.resolved_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_approval(&self, approval_id: &str) -> Result<ApprovalRecord, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT approval_id, flow_id, node_key, step_key, kind, status, payload_json, verdict_json, resume_session_id, created_at, resolved_at FROM approvals WHERE approval_id = ?1",
+                params![approval_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, String>(9)?,
+                        row.get::<_, Option<String>>(10)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("approval {approval_id}")))?;
+        Ok(ApprovalRecord {
+            approval_id: row.0,
+            flow_id: row.1,
+            node_key: row.2,
+            step_key: row.3,
+            kind: serde_json::from_str(&row.4)?,
+            status: serde_json::from_str(&row.5)?,
+            payload: serde_json::from_str(&row.6)?,
+            verdict: row.7.as_deref().map(serde_json::from_str).transpose()?,
+            resume_session_id: row.8,
+            created_at: row.9,
+            resolved_at: row.10,
+        })
+    }
+
+    pub fn list_approvals(&self, flow_id: &str) -> Result<Vec<ApprovalRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT approval_id, flow_id, node_key, step_key, kind, status, payload_json, verdict_json, resume_session_id, created_at, resolved_at FROM approvals WHERE flow_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![flow_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, Option<String>>(10)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let row = r?;
+            out.push(ApprovalRecord {
+                approval_id: row.0,
+                flow_id: row.1,
+                node_key: row.2,
+                step_key: row.3,
+                kind: serde_json::from_str(&row.4)?,
+                status: serde_json::from_str(&row.5)?,
+                payload: serde_json::from_str(&row.6)?,
+                verdict: row.7.as_deref().map(serde_json::from_str).transpose()?,
+                resume_session_id: row.8,
+                created_at: row.9,
+                resolved_at: row.10,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_review_thread(&self, t: &InlineCommentThread) -> Result<(), StoreError> {
+        let side_json = serde_json::to_string(&t.side)?;
+        let sev_json = serde_json::to_string(&t.severity)?;
+        let status_json = serde_json::to_string(&t.status)?;
+        let comments_json = serde_json::to_string(&t.comments)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO review_threads (thread_id, flow_id, artifact_key, patchset_version, file_path, side, line_start, line_end, quoted_snippet, severity, status, comments_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(thread_id) DO UPDATE SET status = excluded.status, comments_json = excluded.comments_json",
+            params![
+                t.thread_id,
+                t.flow_id,
+                t.artifact_key,
+                t.patchset_version,
+                t.file_path,
+                side_json,
+                t.line_start,
+                t.line_end,
+                t.quoted_snippet,
+                sev_json,
+                status_json,
+                comments_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_review_threads(
+        &self,
+        flow_id: &str,
+        artifact_key: Option<&str>,
+    ) -> Result<Vec<InlineCommentThread>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT thread_id, flow_id, artifact_key, patchset_version, file_path, side, line_start, line_end, quoted_snippet, severity, status, comments_json
+             FROM review_threads WHERE flow_id = ?1 ORDER BY patchset_version ASC, line_start ASC",
+        )?;
+        let rows = stmt.query_map(params![flow_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, u32>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, u32>(6)?,
+                row.get::<_, u32>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, String>(10)?,
+                row.get::<_, String>(11)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let row = r?;
+            if let Some(filter) = artifact_key {
+                if row.2 != filter {
+                    continue;
+                }
+            }
+            let side: DiffSide = serde_json::from_str(&row.5)?;
+            let severity: CommentSeverity = serde_json::from_str(&row.9)?;
+            let status: ThreadStatus = serde_json::from_str(&row.10)?;
+            let comments: Vec<InlineComment> = serde_json::from_str(&row.11)?;
+            out.push(InlineCommentThread {
+                thread_id: row.0,
+                flow_id: row.1,
+                artifact_key: row.2,
+                patchset_version: row.3,
+                file_path: row.4,
+                side,
+                line_start: row.6,
+                line_end: row.7,
+                quoted_snippet: row.8,
+                severity,
+                status,
+                comments,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn append_orchestrator_note(&self, flow_id: &str, note: &str) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO orchestrator_notes (flow_id, note, created_at) VALUES (?1, ?2, ?3)",
+            params![flow_id, note, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_orchestrator_notes(
+        &self,
+        flow_id: &str,
+    ) -> Result<Vec<OrchestratorNoteRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, flow_id, note, created_at FROM orchestrator_notes WHERE flow_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![flow_id], |row| {
+            Ok(OrchestratorNoteRecord {
+                id: row.get(0)?,
+                flow_id: row.get(1)?,
+                note: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 确定性渲染该工作流的 `README.md` 与 `RESUME.md`。
+    pub fn render_flow_docs(&self, flow_id: &str) -> Result<(String, String), StoreError> {
+        let flow = self.get_flow(flow_id)?;
+        let nodes = self.list_nodes(flow_id)?;
+        let steps = self.list_steps(flow_id)?;
+        let artifacts = self.list_artifact_versions(flow_id)?;
+        let approvals = self.list_approvals(flow_id)?;
+        let notes = self.list_orchestrator_notes(flow_id)?;
+        let readme = render_readme(&flow, &nodes, &steps, &artifacts, &approvals, &notes);
+        let resume = render_resume(&flow, &nodes, &steps, &artifacts, &approvals);
+        Ok((readme, resume))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::{NOTES_END_MARKER, NOTES_START_MARKER};
+
+    #[test]
+    fn sqlite_wal_store_and_render_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+        store
+            .upsert_workspace(&WorkspaceRecord {
+                id: "ws-1".into(),
+                name: "demo".into(),
+                root_path: dir.path().display().to_string(),
+                default_runtime: "claude-code".into(),
+                max_concurrency: 3,
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+        store
+            .insert_flow(&FlowRecord {
+                flow_id: "20261205-001".into(),
+                workspace_id: "ws-1".into(),
+                workflow_id: "feature-delivery".into(),
+                workflow_name: "标准特性研发交付流".into(),
+                workflow_version: "1.0.0".into(),
+                status: "running".into(),
+                workflow_yaml: "schema: zeroflow/v1".into(),
+                inputs_json: "{}".into(),
+                orchestrator_session_id: Some("claude:orch-1".into()),
+                active_node_key: Some("clarify".into()),
+                total_reworks: 0,
+                total_human_turns: 1,
+                created_at: "2026-12-05T14:00:00+08:00".into(),
+                updated_at: "2026-12-05T14:05:00+08:00".into(),
+            })
+            .unwrap();
+        store
+            .upsert_node(&NodeRecord {
+                flow_id: "20261205-001".into(),
+                node_key: "clarify".into(),
+                parent_node_key: None,
+                node_id: "clarify".into(),
+                title: "需求澄清".into(),
+                dir_rel_path: "01-clarify".into(),
+                mode: "standard".into(),
+                status: "completed".into(),
+                depends_on: vec![],
+                agent_id: Some("analyst".into()),
+                runtime_id: Some("claude-code".into()),
+                model_id: Some("claude-sonnet-4-6".into()),
+                attempts: 1,
+                rework_count: 0,
+                human_turns: 1,
+                started_at: Some("2026-12-05T14:00:00+08:00".into()),
+                finished_at: Some("2026-12-05T14:05:00+08:00".into()),
+            })
+            .unwrap();
+        store
+            .append_orchestrator_note("20261205-001", "确认采用无状态 JWT")
+            .unwrap();
+
+        let (readme, resume) = store.render_flow_docs("20261205-001").unwrap();
+        assert!(readme.contains("需求澄清"));
+        assert!(readme.contains(NOTES_START_MARKER));
+        assert!(readme.contains("确认采用无状态 JWT"));
+        assert!(readme.contains(NOTES_END_MARKER));
+        assert!(resume.contains("claude:orch-1"));
+        assert!(resume.contains("`clarify`"));
+    }
+}

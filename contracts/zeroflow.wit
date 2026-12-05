@@ -1,0 +1,239 @@
+/// ZeroFlow 核心插件契约集（基于 ZeroPluginFW WIT 规范，见 docs/design/07）。
+package zeroflow:runtime@1.0.0;
+
+interface types {
+  record runtime-capability {
+    supports-resume: bool,
+    supports-tool-blacklist: bool,
+    supports-hooks: bool,
+    supports-mcp: bool,
+  }
+
+  record model-descriptor {
+    id: string,
+    display-name: string,
+    context-window: u32,
+  }
+
+  record runtime-info {
+    id: string,
+    display-name: string,
+    cli-version: option<string>,
+    authenticated: bool,
+    status-message: option<string>,
+    capabilities: runtime-capability,
+    models: list<model-descriptor>,
+  }
+
+  record env-pair {
+    key: string,
+    value: string,
+  }
+
+  record exec-request {
+    cwd: string,
+    model: string,
+    system-prompt: string,
+    prompt: string,
+    env: list<env-pair>,
+    mcp-config-path: option<string>,
+    hooks-config-path: option<string>,
+    skills-dirs: list<string>,
+    disallowed-tools: list<string>,
+    resume-session-id: option<string>,
+    timeout-ms: u64,
+    semantic-inactivity-ms: u64,
+  }
+
+  record token-usage {
+    input-tokens: u64,
+    output-tokens: u64,
+    cache-read-tokens: u64,
+  }
+
+  /// 开放变体（ZPF ADR-015）：未来新增遥测事件仅升 minor。
+  /// @open
+  variant agent-event {
+    session-bound(string),
+    thinking-delta(string),
+    text-delta(string),
+    tool-started(tuple<string, string>),
+    tool-finished(tuple<string, bool, string>),
+    usage(token-usage),
+    warning(string),
+    completed(option<string>),
+    failed(string),
+  }
+}
+
+interface adapter {
+  use types.{runtime-info, exec-request, agent-event};
+
+  /// 探测本机运行时可用性、版本与已登录状态。
+  /// @idempotent
+  /// @timeout(10s)
+  probe: func() -> runtime-info;
+
+  /// 受控执行会话能力对象：丢弃 own<agent-session> 自动触发 $release 清理子进程。
+  resource agent-session {
+    events: func() -> stream<agent-event>;
+    send-followup: func(message: string) -> result<_, string>;
+    interrupt: func() -> result<_, string>;
+  }
+
+  /// 启动或恢复一次执行会话。
+  /// @timeout(none)
+  execute: func(req: exec-request) -> result<own<agent-session>, string>;
+}
+
+package zeroflow:hook@1.0.0 {
+  interface types {
+    record hook-context {
+      flow-id: string,
+      node-id: string,
+      step-id: option<string>,
+      agent-id: string,
+      runtime-id: string,
+      workspace-root: string,
+    }
+
+    record tool-invocation {
+      call-id: string,
+      tool-name: string,
+      arguments-json: string,
+    }
+
+    /// 安全决策保持封闭（ZPF ADR-015），禁止标注 @open。
+    variant hook-decision {
+      allow,
+      deny(string),
+      rewrite(string),
+      require-approval(string),
+    }
+  }
+
+  interface interceptor {
+    use types.{hook-context, tool-invocation, hook-decision};
+
+    /// @timeout(none)
+    before-tool: func(ctx: hook-context, call: tool-invocation) -> hook-decision;
+
+    after-tool: func(ctx: hook-context, call: tool-invocation, is-error: bool, output: string);
+
+    /// 退出前守卫：若必选交付件未登记且无挂起审批，阻断过早退出。
+    before-stop: func(ctx: hook-context, pending-artifacts: list<string>, has-open-approval: bool) -> hook-decision;
+  }
+}
+
+package zeroflow:checker@1.0.0 {
+  interface checker {
+    enum artifact-kind {
+      markdown,
+      code,
+      binary,
+    }
+
+    enum severity {
+      info,
+      warning,
+      error,
+    }
+
+    record check-finding {
+      severity: severity,
+      path: string,
+      line: option<u32>,
+      message: string,
+    }
+
+    record check-request {
+      flow-id: string,
+      node-id: string,
+      artifact-name: string,
+      kind: artifact-kind,
+      file-path: string,
+      template-path: option<string>,
+      config-json: string,
+    }
+
+    record check-result {
+      passed: bool,
+      findings: list<check-finding>,
+    }
+
+    /// @timeout(120s)
+    verify: func(req: check-request) -> result<check-result, string>;
+  }
+}
+
+package zeroflow:vcs@1.0.0 {
+  interface vcs {
+    record worktree-spec {
+      repo-root: string,
+      flow-id: string,
+      task-key: string,
+      base-ref: string,
+      target-dir: string,
+    }
+
+    record checkpoint-result {
+      ref-name: string,
+      commit-oid: string,
+      unified-diff: string,
+      changed-files: list<string>,
+    }
+
+    resource worktree-lease {
+      path: func() -> string;
+      capture-checkpoint: func(ref-path: string, base-ref: option<string>) -> result<checkpoint-result, string>;
+      merge-into: func(target-branch: string) -> result<bool, string>;
+    }
+
+    acquire-worktree: func(spec: worktree-spec) -> result<own<worktree-lease>, string>;
+
+    capture-direct: func(repo-root: string, ref-path: string, base-ref: option<string>) -> result<checkpoint-result, string>;
+  }
+}
+
+package zeroflow:market@1.0.0 {
+  interface registry-source {
+    record workflow-summary {
+      id: string,
+      name: string,
+      version: string,
+      publisher: string,
+      description: string,
+      tags: list<string>,
+    }
+
+    /// @idempotent
+    search: func(query: string) -> result<list<workflow-summary>, string>;
+
+    fetch-package: func(id: string, version: string, dest-dir: string) -> result<string, string>;
+
+    publish-package: func(zfw-archive-path: string) -> result<string, string>;
+  }
+}
+
+package zeroflow:notifier@1.0.0 {
+  interface notifier {
+    /// @open
+    variant notify-kind {
+      approval-requested,
+      review-requested,
+      flow-completed,
+      flow-failed,
+    }
+
+    record notification {
+      kind: notify-kind,
+      flow-id: string,
+      workspace-name: string,
+      title: string,
+      summary: string,
+      action-id: option<string>,
+    }
+
+    send: func(msg: notification) -> result<_, string>;
+  }
+}

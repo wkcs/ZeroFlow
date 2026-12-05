@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zf-contracts",
+    "crates/zf-store",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "1"
+yaml-rust = "0.4"
+
+# ZeroPluginFW 公开 crate（相对路径引用同级项目）
+zpf-bindgen = { path = "../ZeroPluginFW/crates/zpf-bindgen" }
+zpf-codec = { path = "../ZeroPluginFW/crates/zpf-codec", default-features = false }
+zpf-sdk = { path = "../ZeroPluginFW/crates/zpf-sdk" }
+
+# ZeroFlow 内部 crate
+zf-contracts = { path = "crates/zf-contracts" }
