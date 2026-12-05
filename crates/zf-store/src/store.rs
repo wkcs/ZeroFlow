@@ -914,7 +914,7 @@ impl Store {
         conn.execute(
             "INSERT INTO review_threads (thread_id, flow_id, artifact_key, patchset_version, file_path, side, line_start, line_end, quoted_snippet, severity, status, comments_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-             ON CONFLICT(thread_id) DO UPDATE SET status = excluded.status, comments_json = excluded.comments_json",
+             ON CONFLICT(thread_id) DO UPDATE SET patchset_version = excluded.patchset_version, line_start = excluded.line_start, line_end = excluded.line_end, status = excluded.status, comments_json = excluded.comments_json",
             params![
                 t.thread_id,
                 t.flow_id,

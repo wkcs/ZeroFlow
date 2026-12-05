@@ -8,7 +8,10 @@ use zf_contracts::dsl::parse_workflow_yaml;
 use zf_contracts::ipc::{IpcCommand, IpcEnvelope, IpcResponse, RecallLevel};
 use zf_contracts::model::ApprovalPayload;
 use zf_host::send_ipc_request;
-use zf_market::{pack_workflow_dir, LocalMarketCatalog};
+use zf_market::{
+    pack_signed_workflow_dir, verify_and_extract_zfw_with_trust, LocalMarketCatalog,
+    SigningKeyPair, TrustPolicy,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "zf", about = "ZeroFlow 工作流金库、审批与编排 CLI")]
@@ -70,11 +73,18 @@ enum TopCmd {
 
 #[derive(Debug, Subcommand)]
 enum MarketCmd {
+    /// 生成 Ed25519 签名私钥（PKCS#8）并输出 publisher 公钥标识
+    Keygen {
+        #[arg(long)]
+        out: PathBuf,
+    },
     Pack {
         #[arg(long)]
         src: PathBuf,
         #[arg(long)]
         out: PathBuf,
+        #[arg(long)]
+        key: Option<PathBuf>,
     },
     Publish {
         #[arg(long)]
@@ -97,6 +107,14 @@ enum MarketCmd {
         version: String,
         #[arg(long)]
         dest: PathBuf,
+    },
+    Verify {
+        #[arg(long)]
+        archive: PathBuf,
+        #[arg(long)]
+        require_signed: bool,
+        #[arg(long)]
+        trust_publisher: Vec<String>,
     },
 }
 
@@ -228,9 +246,32 @@ async fn main() -> Result<()> {
 
     if let TopCmd::Market { sub } = &cli.cmd {
         match sub {
-            MarketCmd::Pack { src, out } => {
-                let man = pack_workflow_dir(src, out)?;
-                println!("打包成功: {}@{} -> {}", man.id, man.version, out.display());
+            MarketCmd::Keygen { out } => {
+                let (kp, pkcs8) = SigningKeyPair::generate()?;
+                if let Some(parent) = out.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(out, &pkcs8)?;
+                println!("publisher={}", kp.publisher_id());
+                println!("key_file={}", out.display());
+            }
+            MarketCmd::Pack { src, out, key } => {
+                let kp_opt = match key {
+                    Some(k) => {
+                        let bytes = std::fs::read(k)
+                            .with_context(|| format!("读取签名私钥 {} 失败", k.display()))?;
+                        Some(SigningKeyPair::from_pkcs8(&bytes)?)
+                    }
+                    None => None,
+                };
+                let man = pack_signed_workflow_dir(src, out, kp_opt.as_ref())?;
+                println!(
+                    "打包成功: {}@{} (signed={}) -> {}",
+                    man.id,
+                    man.version,
+                    kp_opt.is_some(),
+                    out.display()
+                );
             }
             MarketCmd::Publish { catalog, archive } => {
                 let cat = LocalMarketCatalog::open(catalog)?;
@@ -251,6 +292,29 @@ async fn main() -> Result<()> {
                 let cat = LocalMarketCatalog::open(catalog)?;
                 let man = cat.install(id, version, dest)?;
                 println!("安装成功: {}@{} -> {}", man.id, man.version, dest.display());
+            }
+            MarketCmd::Verify {
+                archive,
+                require_signed,
+                trust_publisher,
+            } => {
+                let policy = if *require_signed {
+                    TrustPolicy::strict(trust_publisher.iter().cloned())
+                } else {
+                    TrustPolicy {
+                        allow_unsigned: true,
+                        trusted_publishers: trust_publisher.iter().cloned().collect(),
+                    }
+                };
+                let tmp = std::env::temp_dir().join(format!("zf-verify-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&tmp);
+                let res = verify_and_extract_zfw_with_trust(archive, &tmp, &policy);
+                let _ = std::fs::remove_dir_all(&tmp);
+                let (man, signed) = res?;
+                println!(
+                    "验证通过: {}@{} publisher={} signed={}",
+                    man.id, man.version, man.publisher, signed
+                );
             }
         }
         return Ok(());

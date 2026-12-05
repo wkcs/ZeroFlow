@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   Bot,
@@ -9,8 +9,17 @@ import {
   Send,
   ShieldAlert,
 } from "lucide-react";
-import { api } from "../api";
+import { api, subscribeTauriEvent } from "../api";
 import type { FlowDetail, TranscriptItemRecord } from "../types";
+
+interface AgentStreamDeltaPayload {
+  flow_id: string;
+  node_key: string;
+  step_key: string | null;
+  role: string;
+  runtime_id: string;
+  content: string;
+}
 
 interface Props {
   workspaceId: string;
@@ -24,10 +33,15 @@ export function FlowDetailView({ workspaceId, flowId, onBack, onOpenApprovals }:
   const [selectedNode, setSelectedNode] = useState<string | null>(null);
   const [orchMessages, setOrchMessages] = useState<TranscriptItemRecord[]>([]);
   const [subMessages, setSubMessages] = useState<TranscriptItemRecord[]>([]);
+  const [liveBuffer, setLiveBuffer] = useState<string>("");
+  const [runtimeChoice, setRuntimeChoice] = useState<string>("zero");
   const [rightTab, setRightTab] = useState<"subagent" | "artifacts" | "docs">("subagent");
   const [chatInput, setChatInput] = useState("");
   const [diffText, setDiffText] = useState<string | null>(null);
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
+
+  const pendingDeltasRef = useRef<AgentStreamDeltaPayload[]>([]);
+  const rafScheduledRef = useRef(false);
 
   const loadAll = async () => {
     const d = await api.getFlowDetail(workspaceId, flowId);
@@ -41,6 +55,35 @@ export function FlowDetailView({ workspaceId, flowId, onBack, onOpenApprovals }:
 
   useEffect(() => {
     void loadAll();
+    let active = true;
+    const cleanups: Array<() => void> = [];
+    void subscribeTauriEvent<string>("zeroflow://flow-updated", (fid) => {
+      if (active && fid === flowId) {
+        void loadAll();
+      }
+    }).then((fn) => cleanups.push(fn));
+
+    void subscribeTauriEvent<AgentStreamDeltaPayload>("zeroflow://agent-delta", (delta) => {
+      if (!active || delta.flow_id !== flowId) return;
+      pendingDeltasRef.current.push(delta);
+      if (!rafScheduledRef.current) {
+        rafScheduledRef.current = true;
+        requestAnimationFrame(() => {
+          rafScheduledRef.current = false;
+          const batch = pendingDeltasRef.current.splice(0);
+          if (batch.length === 0) return;
+          const appended = batch
+            .map((d) => `[${d.node_key}${d.step_key ? `/${d.step_key}` : ""} | ${d.role}] ${d.content}`)
+            .join("\n");
+          setLiveBuffer((prev) => `${prev ? `${prev}\n` : ""}${appended}`.slice(-12000));
+        });
+      }
+    }).then((fn) => cleanups.push(fn));
+
+    return () => {
+      active = false;
+      for (const fn of cleanups) fn();
+    };
   }, [workspaceId, flowId]);
 
   useEffect(() => {
@@ -56,19 +99,42 @@ export function FlowDetailView({ workspaceId, flowId, onBack, onOpenApprovals }:
     await loadAll();
   };
 
-  const handleRunZero = async (nodeKey: string) => {
-    setBusyMsg(`正在通过 Zero Runtime 执行 ${nodeKey}...`);
+  const handleRunNode = async (nodeKey: string) => {
+    const rtOverride = runtimeChoice || undefined;
+    setLiveBuffer("");
+    setBusyMsg(`正在通过 ${rtOverride ?? "工作流默认"} Runtime 执行 ${nodeKey}...`);
     try {
       await api.executeNodeWithRuntime(
         workspaceId,
         flowId,
         nodeKey,
         `执行节点 ${nodeKey} 任务`,
-        "zero"
+        rtOverride
       );
       await loadAll();
     } catch (e) {
       setBusyMsg(`执行反馈: ${String(e)}`);
+      await loadAll();
+      return;
+    }
+    setBusyMsg(null);
+  };
+
+  const handleRunStep = async (stepKey: string) => {
+    const rtOverride = runtimeChoice || undefined;
+    setLiveBuffer("");
+    setBusyMsg(`正在通过 ${rtOverride ?? "工作流默认"} Runtime 执行 Step ${stepKey}...`);
+    try {
+      await api.executeStepWithRuntime(
+        workspaceId,
+        flowId,
+        stepKey,
+        `执行 Step ${stepKey} 任务`,
+        rtOverride
+      );
+      await loadAll();
+    } catch (e) {
+      setBusyMsg(`Step 执行反馈: ${String(e)}`);
       await loadAll();
       return;
     }
@@ -112,7 +178,21 @@ export function FlowDetailView({ workspaceId, flowId, onBack, onOpenApprovals }:
           <span className="badge">{detail.flow.flow_id}</span>
           <span className="badge badge-ok">{detail.flow.status}</span>
         </div>
-        <div style={{ display: "flex", gap: 8 }}>
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <select
+            className="select"
+            style={{ width: 155, fontSize: 12 }}
+            value={runtimeChoice}
+            onChange={(e) => setRuntimeChoice(e.target.value)}
+            title="选择节点/Step 派发时使用的 Runtime"
+          >
+            <option value="">工作流默认 Runtime</option>
+            <option value="zero">zero (内置仿真)</option>
+            <option value="claude-code">claude-code</option>
+            <option value="codex">codex</option>
+            <option value="opencode">opencode</option>
+            <option value="cursor">cursor</option>
+          </select>
           {detail.approvals.some((a) => a.status === "pending") && (
             <button className="btn btn-primary" onClick={onOpenApprovals}>
               <ShieldAlert size={14} /> 处理待审批项 (
@@ -171,13 +251,29 @@ export function FlowDetailView({ workspaceId, flowId, onBack, onOpenApprovals }:
                             fontSize: 11,
                             display: "flex",
                             justifyContent: "space-between",
+                            alignItems: "center",
                             padding: "2px 6px",
                             background: "var(--bg)",
                             borderRadius: 4,
+                            gap: 6,
                           }}
                         >
                           <span>↳ {s.step_id}</span>
-                          <span>{s.status}</span>
+                          <span style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                            <span>{s.status}</span>
+                            {(s.status === "ready" || s.status === "reworking") && (
+                              <button
+                                className="btn"
+                                style={{ padding: "1px 6px", fontSize: 10 }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleRunStep(s.step_key);
+                                }}
+                              >
+                                执行
+                              </button>
+                            )}
+                          </span>
                         </div>
                       ))}
                     </div>
@@ -201,10 +297,10 @@ export function FlowDetailView({ workspaceId, flowId, onBack, onOpenApprovals }:
                         style={{ padding: "3px 8px", fontSize: 11 }}
                         onClick={(e) => {
                           e.stopPropagation();
-                          void handleRunZero(n.node_key);
+                          void handleRunNode(n.node_key);
                         }}
                       >
-                        <Play size={11} /> Zero 执行
+                        <Play size={11} /> 派发执行
                       </button>
                     )}
                     {n.status === "completed" && (
@@ -311,6 +407,14 @@ export function FlowDetailView({ workspaceId, flowId, onBack, onOpenApprovals }:
                 <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
                   节点 <code>{selectedNode ?? "-"}</code> 只读执行轨迹：
                 </div>
+                {liveBuffer && (
+                  <div className="card" style={{ padding: 8, borderColor: "var(--accent)" }}>
+                    <div style={{ fontSize: 11, color: "var(--accent)", marginBottom: 4 }}>
+                      实时流式输出（120Hz 合并缓冲）
+                    </div>
+                    <pre className="mono-box">{liveBuffer}</pre>
+                  </div>
+                )}
                 {subMessages.length === 0 ? (
                   <div style={{ fontSize: 12, color: "var(--text-muted)" }}>暂无子 Agent 对话记录。</div>
                 ) : (

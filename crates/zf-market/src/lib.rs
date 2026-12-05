@@ -1,12 +1,15 @@
-//! ZeroFlow 工作流市场打包（`.zfw` = `tar + zstd + CHECKSUMS.blake3`）、防篡改校验与本地目录索引。
+//! ZeroFlow 工作流市场打包（`.zfw` = `tar + zstd + CHECKSUMS.blake3 + SIGNATURE.toml`）、
+//! Ed25519 签名/信任策略校验与本地目录索引。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
-use tar::{Archive, Builder, Header};
+use tar::{Archive, Builder, EntryType, Header};
 use thiserror::Error;
 use zf_contracts::agent::parse_agent_markdown;
 use zf_contracts::dsl::parse_workflow_yaml;
@@ -27,6 +30,14 @@ pub enum MarketError {
         expected: String,
         actual: String,
     },
+    #[error("密码学错误: {0}")]
+    Crypto(String),
+    #[error("Ed25519 签名校验失败: {0}")]
+    SignatureInvalid(String),
+    #[error("发布者 `{0}` 不在信任策略允许名单中")]
+    UntrustedPublisher(String),
+    #[error("工作流归档未包含 SIGNATURE.toml 签名，严格模式拒绝加载")]
+    UnsignedArchive,
     #[error("工作流包 `{0}` 未在市场中找到")]
     NotFound(String),
 }
@@ -52,6 +63,107 @@ fn default_entry() -> String {
     "workflow.zf.yaml".to_string()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignatureFile {
+    pub schema: u32,
+    pub publisher: String,
+    pub checksums_blake3: String,
+    pub signature_hex: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrustPolicy {
+    pub allow_unsigned: bool,
+    pub trusted_publishers: BTreeSet<String>,
+}
+
+impl TrustPolicy {
+    /// 宽松策略：允许未签名本地归档，但若存在 `SIGNATURE.toml` 仍强制密码学验签。
+    pub fn permissive() -> Self {
+        Self {
+            allow_unsigned: true,
+            trusted_publishers: BTreeSet::new(),
+        }
+    }
+
+    /// 严格策略：必须包含有效 Ed25519 签名，且发布者在受信公钥白名单内（非空时校验）。
+    pub fn strict(trusted: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            allow_unsigned: false,
+            trusted_publishers: trusted.into_iter().collect(),
+        }
+    }
+}
+
+pub struct SigningKeyPair {
+    inner: Ed25519KeyPair,
+}
+
+impl SigningKeyPair {
+    pub fn generate() -> Result<(Self, Vec<u8>), MarketError> {
+        let rng = SystemRandom::new();
+        let doc = Ed25519KeyPair::generate_pkcs8(&rng)
+            .map_err(|_| MarketError::Crypto("生成 Ed25519 PKCS#8 密钥对失败".into()))?;
+        let pkcs8 = doc.as_ref().to_vec();
+        let inner = Ed25519KeyPair::from_pkcs8(&pkcs8)
+            .map_err(|e| MarketError::Crypto(format!("加载 Ed25519 密钥对失败: {e}")))?;
+        Ok((Self { inner }, pkcs8))
+    }
+
+    pub fn from_pkcs8(bytes: &[u8]) -> Result<Self, MarketError> {
+        let inner = Ed25519KeyPair::from_pkcs8(bytes)
+            .map_err(|e| MarketError::Crypto(format!("解析 PKCS#8 私钥失败: {e}")))?;
+        Ok(Self { inner })
+    }
+
+    pub fn public_key_bytes(&self) -> &[u8] {
+        self.inner.public_key().as_ref()
+    }
+
+    pub fn publisher_id(&self) -> String {
+        format!("ed25519:{}", hex::encode(self.public_key_bytes()))
+    }
+
+    pub fn sign_checksums_hash(&self, checksums_blake3: &str) -> String {
+        let msg = signing_message(checksums_blake3);
+        let sig = self.inner.sign(msg.as_bytes());
+        hex::encode(sig.as_ref())
+    }
+}
+
+fn signing_message(checksums_blake3: &str) -> String {
+    format!("zeroflow-zfw-v1\n{checksums_blake3}")
+}
+
+/// 校验证书格式 `ed25519:<64-hex>` 与 `checksums_blake3` 签名匹配。
+pub fn verify_ed25519_signature(
+    publisher_id: &str,
+    checksums_blake3: &str,
+    sig_hex: &str,
+) -> Result<(), MarketError> {
+    let hex_pk = publisher_id.strip_prefix("ed25519:").ok_or_else(|| {
+        MarketError::SignatureInvalid(format!(
+            "publisher 标识 `{publisher_id}` 必须以 `ed25519:` 开头"
+        ))
+    })?;
+    let pk_bytes = hex::decode(hex_pk).map_err(|e| {
+        MarketError::SignatureInvalid(format!("解码 publisher hex 公钥失败: {e}"))
+    })?;
+    if pk_bytes.len() != 32 {
+        return Err(MarketError::SignatureInvalid(format!(
+            "Ed25519 公钥长度必须为 32 字节，实际 {} 字节",
+            pk_bytes.len()
+        )));
+    }
+    let sig_bytes = hex::decode(sig_hex.trim())
+        .map_err(|e| MarketError::SignatureInvalid(format!("解码签名 hex 失败: {e}")))?;
+
+    let msg = signing_message(checksums_blake3);
+    UnparsedPublicKey::new(&ED25519, &pk_bytes)
+        .verify(msg.as_bytes(), &sig_bytes)
+        .map_err(|_| MarketError::SignatureInvalid("Ed25519 签名验证未通过".into()))
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MarketCatalogFile {
     pub schema: u32,
@@ -70,12 +182,23 @@ pub struct CatalogEntry {
     pub tags: Vec<String>,
     pub archive_rel_path: String,
     pub blake3: String,
+    #[serde(default)]
+    pub signed: bool,
 }
 
-/// 将源工作流目录打包为确定性 `.zfw` 归档（`tar + zstd` + `CHECKSUMS.blake3`）。
+/// 将源工作流目录打包为确定性 `.zfw` 归档（`tar + zstd` + `CHECKSUMS.blake3`，未签名）。
 pub fn pack_workflow_dir(
     src_dir: &Path,
     out_zfw_path: &Path,
+) -> Result<WorkflowPackageManifest, MarketError> {
+    pack_signed_workflow_dir(src_dir, out_zfw_path, None)
+}
+
+/// 将源工作流目录打包为确定性 `.zfw` 归档；若传入 `signer`，校验 publisher 一致并写入 `SIGNATURE.toml`。
+pub fn pack_signed_workflow_dir(
+    src_dir: &Path,
+    out_zfw_path: &Path,
+    signer: Option<&SigningKeyPair>,
 ) -> Result<WorkflowPackageManifest, MarketError> {
     let manifest_raw = fs::read_to_string(src_dir.join("zfw.toml"))?;
     let manifest: WorkflowPackageManifest =
@@ -85,6 +208,15 @@ pub fn pack_workflow_dir(
             "zfw.toml schema 必须为 1，实际为 {}",
             manifest.schema
         )));
+    }
+    if let Some(kp) = signer {
+        let expected_pub = kp.publisher_id();
+        if manifest.publisher != expected_pub {
+            return Err(MarketError::Validation(format!(
+                "zfw.toml publisher `{}` 与签名私钥公钥 `{}` 不一致",
+                manifest.publisher, expected_pub
+            )));
+        }
     }
 
     // 校验入口工作流 YAML
@@ -113,6 +245,7 @@ pub fn pack_workflow_dir(
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     collect_files_sorted(src_dir, src_dir, &mut files)?;
     files.remove("CHECKSUMS.blake3");
+    files.remove("SIGNATURE.toml");
 
     let mut checksums_txt = String::new();
     for (rel, bytes) in &files {
@@ -136,16 +269,40 @@ pub fn pack_workflow_dir(
         checksums_txt.as_bytes(),
     )?;
 
+    if let Some(kp) = signer {
+        let checksums_blake3 = blake3::hash(checksums_txt.as_bytes()).to_hex().to_string();
+        let sig_file = SignatureFile {
+            schema: 1,
+            publisher: kp.publisher_id(),
+            checksums_blake3: checksums_blake3.clone(),
+            signature_hex: kp.sign_checksums_hash(&checksums_blake3),
+        };
+        let sig_toml =
+            toml::to_string_pretty(&sig_file).map_err(|e| MarketError::Toml(e.to_string()))?;
+        append_bytes_deterministic(&mut tar_builder, "SIGNATURE.toml", sig_toml.as_bytes())?;
+    }
+
     let encoder = tar_builder.into_inner()?;
     encoder.finish()?;
     Ok(manifest)
 }
 
-/// 防御性解包 `.zfw` 并严格验证 `CHECKSUMS.blake3` 完整性。
+/// 防御性解包 `.zfw` 并严格验证 `CHECKSUMS.blake3` 与可选签名（宽松模式）。
 pub fn verify_and_extract_zfw(
     zfw_path: &Path,
     dest_dir: &Path,
 ) -> Result<WorkflowPackageManifest, MarketError> {
+    let (manifest, _) =
+        verify_and_extract_zfw_with_trust(zfw_path, dest_dir, &TrustPolicy::permissive())?;
+    Ok(manifest)
+}
+
+/// 防御性解包 `.zfw` 并按 `TrustPolicy` 验证 `CHECKSUMS.blake3` + `SIGNATURE.toml`。
+pub fn verify_and_extract_zfw_with_trust(
+    zfw_path: &Path,
+    dest_dir: &Path,
+    policy: &TrustPolicy,
+) -> Result<(WorkflowPackageManifest, bool), MarketError> {
     let file = File::open(zfw_path)?;
     let decoder = zstd::stream::Decoder::new(file)?;
     let mut archive = Archive::new(decoder);
@@ -153,20 +310,26 @@ pub fn verify_and_extract_zfw(
     let mut extracted: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
-        if !entry.header().entry_type().is_file() {
+        let raw_path = entry.path()?.into_owned();
+        let entry_type = entry.header().entry_type();
+        // 拒绝任何符号链接 / 硬链接，避免跨目录写穿
+        if entry_type == EntryType::Symlink || entry_type == EntryType::Link {
+            return Err(MarketError::UnsafePath(raw_path.display().to_string()));
+        }
+        let rel = normalize_safe_rel(&raw_path)?;
+        if !entry_type.is_file() {
             continue;
         }
-        let raw_path = entry.path()?.into_owned();
-        let rel = normalize_safe_rel(&raw_path)?;
         let mut buf = Vec::new();
         entry.read_to_end(&mut buf)?;
         extracted.insert(rel, buf);
     }
 
+    let sig_bytes_opt = extracted.remove("SIGNATURE.toml");
     let checksums_bytes = extracted
         .remove("CHECKSUMS.blake3")
         .ok_or_else(|| MarketError::Validation("归档缺少 CHECKSUMS.blake3".into()))?;
-    let checksums_str = String::from_utf8(checksums_bytes)
+    let checksums_str = String::from_utf8(checksums_bytes.clone())
         .map_err(|_| MarketError::Validation("CHECKSUMS.blake3 非 UTF-8".into()))?;
 
     let mut expected_map: BTreeMap<String, String> = BTreeMap::new();
@@ -201,6 +364,60 @@ pub fn verify_and_extract_zfw(
         }
     }
 
+    let manifest_bytes = extracted
+        .get("zfw.toml")
+        .ok_or_else(|| MarketError::Validation("归档缺少 zfw.toml".into()))?;
+    let manifest_raw = String::from_utf8(manifest_bytes.clone())
+        .map_err(|_| MarketError::Validation("zfw.toml 非 UTF-8".into()))?;
+    let manifest: WorkflowPackageManifest =
+        toml::from_str(&manifest_raw).map_err(|e| MarketError::Toml(e.to_string()))?;
+
+    let is_signed = if let Some(sig_bytes) = sig_bytes_opt {
+        let sig_str = String::from_utf8(sig_bytes)
+            .map_err(|_| MarketError::Validation("SIGNATURE.toml 非 UTF-8".into()))?;
+        let sig_file: SignatureFile =
+            toml::from_str(&sig_str).map_err(|e| MarketError::Toml(e.to_string()))?;
+        if sig_file.schema != 1 {
+            return Err(MarketError::SignatureInvalid(format!(
+                "SIGNATURE.toml schema 必须为 1，实际 {}",
+                sig_file.schema
+            )));
+        }
+        if sig_file.publisher != manifest.publisher {
+            return Err(MarketError::SignatureInvalid(format!(
+                "SIGNATURE.toml publisher `{}` 与 zfw.toml `{}` 不一致",
+                sig_file.publisher, manifest.publisher
+            )));
+        }
+        let actual_checksums_hash = blake3::hash(&checksums_bytes).to_hex().to_string();
+        if sig_file.checksums_blake3 != actual_checksums_hash {
+            return Err(MarketError::SignatureInvalid(
+                "SIGNATURE.toml 中 checksums_blake3 与归档内容不匹配".into(),
+            ));
+        }
+        verify_ed25519_signature(
+            &sig_file.publisher,
+            &sig_file.checksums_blake3,
+            &sig_file.signature_hex,
+        )?;
+        if !policy.trusted_publishers.is_empty()
+            && !policy.trusted_publishers.contains(&sig_file.publisher)
+        {
+            return Err(MarketError::UntrustedPublisher(sig_file.publisher));
+        }
+        true
+    } else {
+        if !policy.allow_unsigned {
+            return Err(MarketError::UnsignedArchive);
+        }
+        if !policy.trusted_publishers.is_empty()
+            && !policy.trusted_publishers.contains(&manifest.publisher)
+        {
+            return Err(MarketError::UntrustedPublisher(manifest.publisher.clone()));
+        }
+        false
+    };
+
     fs::create_dir_all(dest_dir)?;
     for (rel, bytes) in &extracted {
         let target = dest_dir.join(rel);
@@ -211,10 +428,7 @@ pub fn verify_and_extract_zfw(
         f.write_all(bytes)?;
     }
 
-    let manifest_raw = fs::read_to_string(dest_dir.join("zfw.toml"))?;
-    let manifest: WorkflowPackageManifest =
-        toml::from_str(&manifest_raw).map_err(|e| MarketError::Toml(e.to_string()))?;
-    Ok(manifest)
+    Ok((manifest, is_signed))
 }
 
 pub struct LocalMarketCatalog {
@@ -243,9 +457,18 @@ impl LocalMarketCatalog {
     }
 
     pub fn publish_archive(&self, zfw_path: &Path) -> Result<CatalogEntry, MarketError> {
+        self.publish_archive_with_policy(zfw_path, &TrustPolicy::permissive())
+    }
+
+    pub fn publish_archive_with_policy(
+        &self,
+        zfw_path: &Path,
+        policy: &TrustPolicy,
+    ) -> Result<CatalogEntry, MarketError> {
         let tmp = tempfile_dir("zfw-pub");
-        let manifest = verify_and_extract_zfw(zfw_path, &tmp)?;
+        let res = verify_and_extract_zfw_with_trust(zfw_path, &tmp, policy);
         let _ = fs::remove_dir_all(&tmp);
+        let (manifest, signed) = res?;
 
         let bytes = fs::read(zfw_path)?;
         let digest = blake3::hash(&bytes).to_hex().to_string();
@@ -262,6 +485,7 @@ impl LocalMarketCatalog {
             tags: manifest.tags.clone(),
             archive_rel_path: rel,
             blake3: digest,
+            signed,
         };
 
         let mut cat = self.load_catalog()?;
@@ -299,6 +523,16 @@ impl LocalMarketCatalog {
         version: &str,
         dest_dir: &Path,
     ) -> Result<WorkflowPackageManifest, MarketError> {
+        self.install_with_policy(id, version, dest_dir, &TrustPolicy::permissive())
+    }
+
+    pub fn install_with_policy(
+        &self,
+        id: &str,
+        version: &str,
+        dest_dir: &Path,
+        policy: &TrustPolicy,
+    ) -> Result<WorkflowPackageManifest, MarketError> {
         let cat = self.load_catalog()?;
         let found = cat
             .packages
@@ -315,7 +549,32 @@ impl LocalMarketCatalog {
                 actual,
             });
         }
-        verify_and_extract_zfw(&zfw_path, dest_dir)
+        let (manifest, _) = verify_and_extract_zfw_with_trust(&zfw_path, dest_dir, policy)?;
+        Ok(manifest)
+    }
+
+    /// 读取已发布包中的画布布局文件（若归档中包含 `.zf.layout.json` 或 `layout.zf.layout.json`）。
+    pub fn read_layout_json(
+        &self,
+        id: &str,
+        version: &str,
+    ) -> Result<Option<String>, MarketError> {
+        let tmp = tempfile_dir("zfw-layout");
+        let res = self.install(id, version, &tmp);
+        if let Err(e) = res {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
+        let mut found_layout = None;
+        for candidate in [".zf.layout.json", "layout.zf.layout.json", "workflow.zf.layout.json"] {
+            let p = tmp.join(candidate);
+            if p.is_file() {
+                found_layout = Some(fs::read_to_string(p)?);
+                break;
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
+        Ok(found_layout)
     }
 }
 
@@ -389,22 +648,21 @@ fn tempfile_dir(prefix: &str) -> PathBuf {
 mod tests {
     use super::*;
 
-    #[test]
-    fn pack_verify_tamper_reject_and_catalog_lifecycle() {
-        let tmp = tempfile::tempdir().unwrap();
-        let pkg_src = tmp.path().join("src_pkg");
+    fn write_sample_pkg(pkg_src: &Path, publisher: &str) {
         fs::create_dir_all(pkg_src.join("templates")).unwrap();
         fs::write(
             pkg_src.join("zfw.toml"),
-            r#"
+            format!(
+                r#"
 schema = 1
 id = "demo-flow"
 name = "示例市场工作流"
 version = "1.0.0"
-publisher = "ed25519:7q3kx2ab"
+publisher = "{publisher}"
 description = "测试打包发布与安装"
 tags = ["rust", "delivery"]
-"#,
+"#
+            ),
         )
         .unwrap();
         fs::write(
@@ -423,15 +681,37 @@ nodes:
 "#,
         )
         .unwrap();
+        fs::write(
+            pkg_src.join(".zf.layout.json"),
+            r#"{"schema":"zeroflow-layout/v1","nodes":{"step1":{"x":120,"y":80,"collapsed":false}}}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn pack_verify_tamper_reject_and_catalog_lifecycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg_src = tmp.path().join("src_pkg");
+        write_sample_pkg(&pkg_src, "ed25519:7q3kx2ab");
 
         let zfw_out = tmp.path().join("demo-flow-1.0.0.zfw");
         let man = pack_workflow_dir(&pkg_src, &zfw_out).unwrap();
         assert_eq!(man.id, "demo-flow");
 
-        // 解包验签成功
         let market = LocalMarketCatalog::open(tmp.path().join("market")).unwrap();
         let published = market.publish_archive(&zfw_out).unwrap();
         assert_eq!(published.id, "demo-flow");
+        assert!(!published.signed);
+
+        // 严格策略拒绝未签名包
+        assert!(matches!(
+            verify_and_extract_zfw_with_trust(
+                &zfw_out,
+                &tmp.path().join("strict_fail"),
+                &TrustPolicy::strict([])
+            ),
+            Err(MarketError::UnsignedArchive)
+        ));
 
         let hits = market.search("delivery").unwrap();
         assert_eq!(hits.len(), 1);
@@ -440,6 +720,11 @@ nodes:
         let installed = market.install("demo-flow", "1.0.0", &install_dest).unwrap();
         assert_eq!(installed.version, "1.0.0");
         assert!(install_dest.join("workflow.zf.yaml").exists());
+        assert!(market
+            .read_layout_json("demo-flow", "1.0.0")
+            .unwrap()
+            .unwrap()
+            .contains("step1"));
 
         // 篡改市场归档字节后必须被拒绝
         let archive_file = tmp.path().join("market").join(&published.archive_rel_path);
@@ -448,5 +733,66 @@ nodes:
         raw[last] ^= 0xff;
         fs::write(&archive_file, raw).unwrap();
         assert!(market.install("demo-flow", "1.0.0", &tmp.path().join("bad")).is_err());
+    }
+
+    #[test]
+    fn ed25519_signed_pack_and_forged_signature_rejection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (kp, pkcs8) = SigningKeyPair::generate().unwrap();
+        let reloaded = SigningKeyPair::from_pkcs8(&pkcs8).unwrap();
+        assert_eq!(kp.publisher_id(), reloaded.publisher_id());
+
+        let pkg_src = tmp.path().join("signed_pkg");
+        write_sample_pkg(&pkg_src, &kp.publisher_id());
+
+        let signed_zfw = tmp.path().join("signed.zfw");
+        pack_signed_workflow_dir(&pkg_src, &signed_zfw, Some(&kp)).unwrap();
+
+        // 信任该公钥时校验通过
+        let (man, is_signed) = verify_and_extract_zfw_with_trust(
+            &signed_zfw,
+            &tmp.path().join("ok_out"),
+            &TrustPolicy::strict([kp.publisher_id()]),
+        )
+        .unwrap();
+        assert_eq!(man.id, "demo-flow");
+        assert!(is_signed);
+
+        // 非信任名单公钥拒绝
+        let (other_kp, _) = SigningKeyPair::generate().unwrap();
+        assert!(matches!(
+            verify_and_extract_zfw_with_trust(
+                &signed_zfw,
+                &tmp.path().join("untrusted_out"),
+                &TrustPolicy::strict([other_kp.publisher_id()])
+            ),
+            Err(MarketError::UntrustedPublisher(_))
+        ));
+
+        // 伪造签名错误
+        let bad_sig = format!("{:0128x}", 0);
+        assert!(matches!(
+            verify_ed25519_signature(&kp.publisher_id(), "abc", &bad_sig),
+            Err(MarketError::SignatureInvalid(_))
+        ));
+
+        // 验证构造路径穿越归档会被拒绝
+        let bad_tar = tmp.path().join("traversal.zfw");
+        let f = File::create(&bad_tar).unwrap();
+        let enc = zstd::stream::Encoder::new(f, 1).unwrap();
+        let mut tb = Builder::new(enc);
+        let mut h = Header::new_gnu();
+        let payload = b"evil";
+        h.set_size(payload.len() as u64);
+        h.set_mode(0o644);
+        h.set_entry_type(EntryType::Symlink);
+        h.set_cksum();
+        tb.append_link(&mut h, "link", "../etc/passwd").unwrap();
+        tb.into_inner().unwrap().finish().unwrap();
+
+        assert!(matches!(
+            verify_and_extract_zfw(&bad_tar, &tmp.path().join("trav_out")),
+            Err(MarketError::UnsafePath(_))
+        ));
     }
 }

@@ -66,12 +66,16 @@ nodes:
             description: "来自桌面端编排器发布",
             tags: vec!["custom".into()],
             workflow_yaml: custom_yaml,
-            layout_json: None,
+            layout_json: Some(r#"{"schema":"zeroflow-layout/v1","nodes":{"clarify":{"x":120,"y":80}}}"#.into()),
         })
         .unwrap();
     assert_eq!(published.id, "quick-check");
 
-    // 4. 从市场读取 YAML 并在工作空间启动实例
+    // 4. 从市场读取 YAML 与布局并在工作空间启动实例
+    let loaded_layout = state
+        .svc_market_get_layout("quick-check", Some("1.0.0"))
+        .unwrap();
+    assert!(loaded_layout.unwrap().contains("\"clarify\""));
     let loaded_yaml = state.svc_market_get_yaml("quick-check", Some("1.0.0")).unwrap();
     let flow = state
         .svc_start_flow(

@@ -5,8 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use zf_contracts::contracts_dir;
+use zf_contracts::zeroflow_checker::checker::{self, CheckerClient};
 use zf_contracts::zeroflow_hook::interceptor::InterceptorClient;
 use zf_contracts::zeroflow_market::registry_source::{self, RegistrySourceClient};
+use zf_contracts::zeroflow_notifier::notifier::{self, NotifierClient};
 use zf_contracts::zeroflow_runtime::adapter::{self, AdapterClient};
 use zf_contracts::zeroflow_runtime::types::RuntimeInfo;
 use zf_contracts::zeroflow_vcs::vcs::VcsClient;
@@ -82,6 +84,8 @@ loader = "native"
 "zeroflow.vcs" = "^1.0"
 "zeroflow.runtime" = "^1.0"
 "zeroflow.market" = "^1.0"
+"zeroflow.checker" = "^1.0"
+"zeroflow.notifier" = "^1.0"
 
 [[requires]]
 interface = "zeroflow.hook/interceptor@^1.0"
@@ -96,6 +100,16 @@ when = "lazy"
 
 [[requires]]
 interface = "zeroflow.market/registry-source@^1.0"
+cardinality = "many"
+when = "lazy"
+
+[[requires]]
+interface = "zeroflow.checker/checker@^1.0"
+cardinality = "many"
+when = "lazy"
+
+[[requires]]
+interface = "zeroflow.notifier/notifier@^1.0"
 cardinality = "many"
 when = "lazy"
 "#
@@ -139,6 +153,8 @@ impl ZeroFlowZpfHost {
             ("zeroflow-vcs", "zeroflow.vcs", "zeroflow:vcs"),
             ("zeroflow-runtime", "zeroflow.runtime", "zeroflow:runtime"),
             ("zeroflow-market", "zeroflow.market", "zeroflow:market"),
+            ("zeroflow-checker", "zeroflow.checker", "zeroflow:checker"),
+            ("zeroflow-notifier", "zeroflow.notifier", "zeroflow:notifier"),
         ] {
             let pdir = runtime_dir.join("plugins").join(dir_name);
             std::fs::create_dir_all(&pdir)?;
@@ -152,6 +168,11 @@ impl ZeroFlowZpfHost {
 
         let ws_escaped = workspace_dir.display().to_string().replace('\\', "/");
         let mkt_escaped = market_dir.display().to_string().replace('\\', "/");
+        let git_mkt_escaped = runtime_dir
+            .join("market-git")
+            .display()
+            .to_string()
+            .replace('\\', "/");
         let profile_path = runtime_dir.join("zpf.app.toml");
         let profile_toml = format!(
             r#"schema = 1
@@ -172,6 +193,8 @@ catalogs = ["dir:./plugins"]
 "zeroflow.vcs"        = {{ version = "^1.0", publisher = "zeroflow" }}
 "zeroflow.runtime"    = {{ version = "^1.0", publisher = "zeroflow" }}
 "zeroflow.market"     = {{ version = "^1.0", publisher = "zeroflow" }}
+"zeroflow.checker"    = {{ version = "^1.0", publisher = "zeroflow" }}
+"zeroflow.notifier"   = {{ version = "^1.0", publisher = "zeroflow" }}
 "zf.hook.builtin"     = {{ version = "^0.1", publisher = "zeroflow" }}
 "zf.vcs.git"          = {{ version = "^0.1", publisher = "zeroflow" }}
 "zf.runtime.zero"     = {{ version = "^0.1", publisher = "zeroflow" }}
@@ -180,6 +203,9 @@ catalogs = ["dir:./plugins"]
 "zf.runtime.opencode" = {{ version = "^0.1", publisher = "zeroflow" }}
 "zf.runtime.cursor"   = {{ version = "^0.1", publisher = "zeroflow" }}
 "zf.market.local"     = {{ version = "^0.1", publisher = "zeroflow", config = {{ catalog_dir = "{mkt_escaped}" }} }}
+"zf.market.git"       = {{ version = "^0.1", publisher = "zeroflow", config = {{ cache_dir = "{git_mkt_escaped}" }} }}
+"zf.checker.builtin"  = {{ version = "^0.1", publisher = "zeroflow" }}
+"zf.notifier.desktop" = {{ version = "^0.1", publisher = "zeroflow" }}
 "#
         );
         std::fs::write(&profile_path, profile_toml)?;
@@ -195,6 +221,9 @@ catalogs = ["dir:./plugins"]
             .static_plugin(&zf_runtime_opencode::PLUGIN)
             .static_plugin(&zf_runtime_cursor::PLUGIN)
             .static_plugin(&zf_market_local::PLUGIN)
+            .static_plugin(&zf_market_git::PLUGIN)
+            .static_plugin(&zf_checker_builtin::PLUGIN)
+            .static_plugin(&zf_notifier_desktop::PLUGIN)
             .profile(&profile_path)
             .into_builder()
             .with_context(|| format!("加载 ZPF 应用配置 {} 失败", profile_path.display()))?
@@ -254,6 +283,28 @@ catalogs = ["dir:./plugins"]
             .collect())
     }
 
+    pub fn checker_clients(&self) -> Result<Vec<CheckerClient>> {
+        let svcs = self
+            .ctx
+            .lookup_all(checker::REQUIREMENT, "")
+            .map_err(|e| anyhow::anyhow!("查询检查器插件失败: {e}"))?;
+        Ok(svcs
+            .into_iter()
+            .map(|svc| CheckerClient::with_service(&self.ctx, svc))
+            .collect())
+    }
+
+    pub fn notifier_clients(&self) -> Result<Vec<NotifierClient>> {
+        let svcs = self
+            .ctx
+            .lookup_all(notifier::REQUIREMENT, "")
+            .map_err(|e| anyhow::anyhow!("查询通知插件失败: {e}"))?;
+        Ok(svcs
+            .into_iter()
+            .map(|svc| NotifierClient::with_service(&self.ctx, svc))
+            .collect())
+    }
+
     pub async fn shutdown(self) {
         let _ = self.kernel.shutdown().await;
     }
@@ -277,7 +328,49 @@ mod tests {
         assert!(runtimes.iter().any(|r| r.id == "codex"));
         assert!(runtimes.iter().any(|r| r.id == "opencode"));
         assert!(runtimes.iter().any(|r| r.id == "cursor"));
-        assert_eq!(host.market_clients().unwrap().len(), 1);
+        assert_eq!(host.market_clients().unwrap().len(), 2);
+        assert_eq!(host.checker_clients().unwrap().len(), 1);
+        assert_eq!(host.notifier_clients().unwrap().len(), 1);
+
+        // 实测 ZPF 调用 checker 与 notifier
+        let sample_md = dir.path().join("sample.md");
+        std::fs::write(&sample_md, "# 标题\n正文无秘钥\n").unwrap();
+        let chk = &host.checker_clients().unwrap()[0];
+        let chk_res = chk
+            .verify(
+                zf_contracts::zeroflow_checker::checker::CheckRequest {
+                    flow_id: "flow-1".into(),
+                    node_id: "clarify".into(),
+                    artifact_name: "prd".into(),
+                    kind: zf_contracts::zeroflow_checker::checker::ArtifactKind::Markdown,
+                    file_path: sample_md.display().to_string(),
+                    template_path: None,
+                    config_json: "{}".into(),
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(chk_res, zpf_codec::WitResult::Ok(r) if r.passed));
+
+        let mut rx_note = zf_notifier_desktop::subscribe_notifications();
+        let ntf = &host.notifier_clients().unwrap()[0];
+        let ntf_res = ntf
+            .send(
+                zf_contracts::zeroflow_notifier::notifier::Notification {
+                    kind: zf_contracts::zeroflow_notifier::notifier::NotifyKind::ReviewRequested,
+                    flow_id: "flow-1".into(),
+                    workspace_name: "ws".into(),
+                    title: "需要评审".into(),
+                    summary: "PRD 已就绪".into(),
+                    action_id: Some("apr-1".into()),
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(ntf_res, zpf_codec::WitResult::Ok(())));
+        assert_eq!(rx_note.recv().await.unwrap().flow_id, "flow-1");
 
         let hook = host.hook_client().unwrap();
         let hctx = HookContext {

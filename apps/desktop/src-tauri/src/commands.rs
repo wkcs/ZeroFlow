@@ -1,15 +1,17 @@
 //! Tauri v2 前端 IPC Commands 与可直接用于集成测试的服务方法。
 
 use std::fs;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{Emitter, State};
 use zf_contracts::dsl::parse_workflow_yaml;
 use zf_contracts::model::{ApprovalVerdict, InlineCommentThread};
 use zf_contracts::zeroflow_runtime::types::{ModelDescriptor, RuntimeCapability};
 use zf_host::ZF_PUBLISHER;
 use zf_market::{pack_workflow_dir, CatalogEntry};
+use zf_orchestrator::AgentDeltaCallback;
 use zf_store::{
     ApprovalRecord, ArtifactVersionRecord, FlowRecord, NodeRecord, StepRecord,
     TranscriptItemRecord, WorkspaceRecord,
@@ -142,9 +144,11 @@ impl DesktopAppState {
                 &uuid::Uuid::new_v4().simple().to_string()[..4]
             )
         });
-        engine
+        let flow = engine
             .start_flow(&fid, workflow_yaml, inputs)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", flow.flow_id.clone());
+        Ok(flow)
     }
 
     pub async fn svc_get_flow_detail(
@@ -222,9 +226,21 @@ impl DesktopAppState {
             .get_workspace_services(workspace_id)
             .await
             .map_err(|e| e.to_string())?;
-        engine
+        let node = engine
             .expand_dynamic_node(flow_id, container_key)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        self.emit_event("zeroflow://approval-updated", flow_id.to_string());
+        Ok(node)
+    }
+
+    fn make_delta_callback(&self) -> AgentDeltaCallback {
+        let slot = self.handle_slot();
+        Arc::new(move |delta| {
+            if let Some(handle) = slot.read().unwrap().as_ref() {
+                let _ = handle.emit("zeroflow://agent-delta", delta);
+            }
+        })
     }
 
     pub async fn svc_execute_node_with_runtime(
@@ -239,16 +255,52 @@ impl DesktopAppState {
             .get_workspace_services(workspace_id)
             .await
             .map_err(|e| e.to_string())?;
-        let out = orch
-            .execute_node_with_runtime(
+        let cb = self.make_delta_callback();
+        let res = orch
+            .execute_node_with_runtime_streaming(
                 flow_id,
                 node_key,
                 brief,
                 runtime_override,
                 Duration::from_secs(300),
+                Some(cb),
             )
+            .await;
+        self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        self.emit_event("zeroflow://approval-updated", flow_id.to_string());
+        let out = res.map_err(|e| e.to_string())?;
+        Ok(ExecuteOutcomeDto {
+            session_id: out.session_id,
+            final_summary: out.final_summary,
+        })
+    }
+
+    pub async fn svc_execute_step_with_runtime(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        step_key: &str,
+        brief: &str,
+        runtime_override: Option<&str>,
+    ) -> Result<ExecuteOutcomeDto, String> {
+        let (_, orch) = self
+            .get_workspace_services(workspace_id)
             .await
             .map_err(|e| e.to_string())?;
+        let cb = self.make_delta_callback();
+        let res = orch
+            .execute_step_with_runtime_streaming(
+                flow_id,
+                step_key,
+                brief,
+                runtime_override,
+                Duration::from_secs(300),
+                Some(cb),
+            )
+            .await;
+        self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        self.emit_event("zeroflow://approval-updated", flow_id.to_string());
+        let out = res.map_err(|e| e.to_string())?;
         Ok(ExecuteOutcomeDto {
             session_id: out.session_id,
             final_summary: out.final_summary,
@@ -266,9 +318,11 @@ impl DesktopAppState {
             .get_workspace_services(workspace_id)
             .await
             .map_err(|e| e.to_string())?;
-        engine
+        let node = engine
             .trigger_rework(flow_id, target_node_key, reason, 5)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        Ok(node)
     }
 
     pub async fn svc_recover_flow(
@@ -298,9 +352,13 @@ impl DesktopAppState {
             .get_workspace_services(workspace_id)
             .await
             .map_err(|e| e.to_string())?;
-        orch.chat_with_orchestrator(flow_id, message)
+        let rec = orch
+            .chat_with_orchestrator(flow_id, message)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        self.emit_event("zeroflow://approval-updated", flow_id.to_string());
+        Ok(rec)
     }
 
     pub fn svc_list_transcripts(
@@ -391,6 +449,8 @@ impl DesktopAppState {
         let out = engine
             .submit_approval(approval_id, verdict)
             .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", out.record.flow_id.clone());
+        self.emit_event("zeroflow://approval-updated", out.record.flow_id.clone());
         Ok(out.record)
     }
 
@@ -455,6 +515,16 @@ impl DesktopAppState {
         let raw = fs::read_to_string(dest.join(&man.entry)).map_err(|e| e.to_string())?;
         let _ = fs::remove_dir_all(&dest);
         Ok(raw)
+    }
+
+    pub fn svc_market_get_layout(
+        &self,
+        id: &str,
+        version: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        self.market
+            .read_layout_json(id, version.unwrap_or("latest"))
+            .map_err(|e| e.to_string())
     }
 
     pub fn svc_market_publish_from_yaml(
@@ -648,6 +718,26 @@ pub async fn execute_node_with_runtime(
 }
 
 #[tauri::command]
+pub async fn execute_step_with_runtime(
+    state: State<'_, DesktopAppState>,
+    workspace_id: String,
+    flow_id: String,
+    step_key: String,
+    brief: String,
+    runtime_override: Option<String>,
+) -> Result<ExecuteOutcomeDto, String> {
+    state
+        .svc_execute_step_with_runtime(
+            &workspace_id,
+            &flow_id,
+            &step_key,
+            &brief,
+            runtime_override.as_deref(),
+        )
+        .await
+}
+
+#[tauri::command]
 pub async fn trigger_rework(
     state: State<'_, DesktopAppState>,
     workspace_id: String,
@@ -796,6 +886,15 @@ pub fn market_get_yaml(
     version: Option<String>,
 ) -> Result<String, String> {
     state.svc_market_get_yaml(&id, version.as_deref())
+}
+
+#[tauri::command]
+pub fn market_get_layout(
+    state: State<'_, DesktopAppState>,
+    id: String,
+    version: Option<String>,
+) -> Result<Option<String>, String> {
+    state.svc_market_get_layout(&id, version.as_deref())
 }
 
 #[tauri::command]

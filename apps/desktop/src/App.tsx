@@ -8,7 +8,7 @@ import {
   Store,
   Workflow,
 } from "lucide-react";
-import { api, isTauriEnv } from "./api";
+import { api, isTauriEnv, subscribeTauriEvent } from "./api";
 import type {
   ApprovalRecord,
   FlowRecord,
@@ -72,6 +72,31 @@ export function App() {
 
   useEffect(() => {
     void loadBootstrap();
+    let active = true;
+    const cleanups: Array<() => void> = [];
+    void subscribeTauriEvent<{
+      title: string;
+      summary: string;
+      flow_id: string;
+    }>("zeroflow://notification", (msg) => {
+      if (!active) return;
+      setBanner(`[通知 · ${msg.flow_id}] ${msg.title} — ${msg.summary}`);
+      void api.listApprovals().then((aprs) => {
+        if (active) setApprovals(aprs);
+      });
+    }).then((fn) => cleanups.push(fn));
+
+    void subscribeTauriEvent<string>("zeroflow://approval-updated", () => {
+      if (!active) return;
+      void api.listApprovals().then((aprs) => {
+        if (active) setApprovals(aprs);
+      });
+    }).then((fn) => cleanups.push(fn));
+
+    return () => {
+      active = false;
+      for (const fn of cleanups) fn();
+    };
   }, []);
 
   useEffect(() => {
@@ -217,8 +242,26 @@ export function App() {
 
         <div className="content-scroll">
           {banner && (
-            <div className="card" style={{ marginBottom: 12, borderColor: "var(--warn)", fontSize: 12.5 }}>
-              {banner}
+            <div
+              className="card"
+              style={{
+                marginBottom: 12,
+                borderColor: "var(--warn)",
+                fontSize: 12.5,
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 12,
+              }}
+            >
+              <span>{banner}</span>
+              <button
+                className="btn"
+                style={{ padding: "2px 8px", fontSize: 11 }}
+                onClick={() => setBanner(null)}
+              >
+                关闭
+              </button>
             </div>
           )}
 
@@ -264,6 +307,7 @@ export function App() {
 
           {tab === "studio" && (
             <WorkflowStudioView
+              marketEntries={marketEntries}
               onPublished={async () => {
                 const mkts = await api.marketSearch("");
                 setMarketEntries(mkts);

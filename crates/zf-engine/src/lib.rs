@@ -5,7 +5,10 @@ pub mod decider;
 pub mod engine;
 pub mod ipc_handler;
 
-pub use approval::{ApprovalError, ApprovalHub, SubmitOutcome, WaitOutcome};
+pub use approval::{
+    relocate_line_with_diff, render_review_feedback, ApprovalError, ApprovalHub, SubmitOutcome,
+    WaitOutcome,
+};
 pub use decider::DeciderError;
 pub use engine::{
     EngineError, HotWaitApprovalParams, RecoveryPlan, RegisterArtifactParams, WorkflowEngine,

@@ -13,6 +13,9 @@ members = [
     "plugins/zf-hook-builtin",
     "plugins/zf-vcs-git",
     "plugins/zf-market-local",
+    "plugins/zf-market-git",
+    "plugins/zf-checker-builtin",
+    "plugins/zf-notifier-desktop",
     "plugins/zf-runtime-zero",
     "plugins/zf-runtime-claude",
     "plugins/zf-runtime-codex",
@@ -31,6 +34,8 @@ async-trait = "0.1"
 blake3 = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -62,6 +67,9 @@ zf-orchestrator = { path = "crates/zf-orchestrator" }
 zf-hook-builtin = { path = "plugins/zf-hook-builtin" }
 zf-vcs-git = { path = "plugins/zf-vcs-git" }
 zf-market-local = { path = "plugins/zf-market-local" }
+zf-market-git = { path = "plugins/zf-market-git" }
+zf-checker-builtin = { path = "plugins/zf-checker-builtin" }
+zf-notifier-desktop = { path = "plugins/zf-notifier-desktop" }
 zf-runtime-zero = { path = "plugins/zf-runtime-zero" }
 zf-runtime-claude = { path = "plugins/zf-runtime-claude" }
 zf-runtime-codex = { path = "plugins/zf-runtime-codex" }

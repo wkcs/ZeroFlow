@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 blake3.workspace = true
+hex.workspace = true
+ring.workspace = true
 serde.workspace = true
 tar.workspace = true
 thiserror.workspace = true

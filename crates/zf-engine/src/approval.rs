@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
+use similar::{ChangeTag, TextDiff};
 use thiserror::Error;
 use tokio::sync::oneshot;
 use zf_contracts::model::{
@@ -294,6 +295,79 @@ impl ApprovalHub {
         self.store.upsert_review_thread(&thread)?;
         Ok(thread)
     }
+
+    /// 新版本交付件提交后，使用 Line Diff 将未关闭（`Open`）的批注线程行号重定位到新版本坐标系。
+    pub fn relocate_open_threads(
+        &self,
+        flow_id: &str,
+        artifact_key: &str,
+        new_version: u32,
+        old_text: &str,
+        new_text: &str,
+    ) -> Result<usize, ApprovalError> {
+        let threads = self
+            .store
+            .list_review_threads(flow_id, Some(artifact_key))?;
+        let mut relocated = 0usize;
+        for mut thr in threads {
+            if thr.status != ThreadStatus::Open || thr.patchset_version >= new_version {
+                continue;
+            }
+            let (new_start, drifted_start) =
+                relocate_line_with_diff(old_text, new_text, thr.line_start.max(1));
+            let (new_end_raw, drifted_end) =
+                relocate_line_with_diff(old_text, new_text, thr.line_end.max(thr.line_start));
+            thr.line_start = new_start;
+            thr.line_end = new_end_raw.max(new_start);
+            thr.patchset_version = new_version;
+            if drifted_start || drifted_end {
+                thr.comments.push(InlineComment {
+                    author: "system".into(),
+                    created_at: Utc::now(),
+                    body: format!(
+                        "[自动重定位] v{new_version} 修改了原批注行周边代码，已锚定至 L{}-L{}。",
+                        thr.line_start, thr.line_end
+                    ),
+                });
+            }
+            self.store.upsert_review_thread(&thr)?;
+            relocated += 1;
+        }
+        Ok(relocated)
+    }
+}
+
+/// 基于行级 Diff 将旧版本 1-based 行号映射至新版本坐标系；若原行被删除则吸附到相邻新行并标记 `drifted = true`。
+pub fn relocate_line_with_diff(old_text: &str, new_text: &str, old_line: u32) -> (u32, bool) {
+    if old_line == 0 {
+        return (1, false);
+    }
+    let diff = TextDiff::from_lines(old_text, new_text);
+    let mut cur_old: u32 = 0;
+    let mut cur_new: u32 = 0;
+    let total_new = new_text.lines().count().max(1) as u32;
+
+    for ch in diff.iter_all_changes() {
+        match ch.tag() {
+            ChangeTag::Equal => {
+                cur_old += 1;
+                cur_new += 1;
+                if cur_old == old_line {
+                    return (cur_new, false);
+                }
+            }
+            ChangeTag::Delete => {
+                cur_old += 1;
+                if cur_old == old_line {
+                    return (cur_new.max(1).min(total_new), true);
+                }
+            }
+            ChangeTag::Insert => {
+                cur_new += 1;
+            }
+        }
+    }
+    (cur_new.max(1).min(total_new), old_line > cur_old)
 }
 
 pub fn render_review_feedback(
@@ -334,4 +408,21 @@ pub fn render_review_feedback(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_relocation_tracks_insertions_and_deletions() {
+        let v1 = "line1\nline2\nline3\nline4\n";
+        let v2 = "headerA\nheaderB\nline1\nline2\nline3\nline4\n";
+        assert_eq!(relocate_line_with_diff(v1, v2, 2), (4, false));
+
+        let v3 = "headerA\nheaderB\nline1\nline4\n";
+        let (mapped, drifted) = relocate_line_with_diff(v2, v3, 4);
+        assert!(drifted);
+        assert_eq!(mapped, 3);
+    }
 }

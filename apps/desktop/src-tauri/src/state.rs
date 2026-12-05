@@ -3,10 +3,12 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
 use chrono::Utc;
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 use zf_contracts::dsl::parse_workflow_yaml;
 use zf_engine::{EngineIpcHandler, WorkflowEngine};
@@ -26,6 +28,7 @@ pub struct DesktopAppState {
     pub signer: RunTokenSigner,
     pub market: LocalMarketCatalog,
     engines: Mutex<HashMap<String, CachedWorkspace>>,
+    app_handle: Arc<RwLock<Option<AppHandle>>>,
 }
 
 struct CachedWorkspace {
@@ -60,7 +63,22 @@ impl DesktopAppState {
             signer,
             market,
             engines: Mutex::new(HashMap::new()),
+            app_handle: Arc::new(RwLock::new(None)),
         })
+    }
+
+    pub fn attach_app_handle(&self, handle: AppHandle) {
+        *self.app_handle.write().unwrap() = Some(handle);
+    }
+
+    pub fn handle_slot(&self) -> Arc<RwLock<Option<AppHandle>>> {
+        Arc::clone(&self.app_handle)
+    }
+
+    pub fn emit_event<S: Serialize + Clone>(&self, event: &str, payload: S) {
+        if let Some(handle) = self.app_handle.read().unwrap().as_ref() {
+            let _ = handle.emit(event, payload);
+        }
     }
 
     pub fn register_workspace(&self, name: &str, root_path: &str) -> Result<WorkspaceRecord> {
