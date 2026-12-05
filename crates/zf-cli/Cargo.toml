@@ -1,0 +1,24 @@
+[package]
+name = "zf-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zf"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+zf-contracts.workspace = true
+zf-host.workspace = true
+zf-store.workspace = true
+zf-vault.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+tempfile.workspace = true

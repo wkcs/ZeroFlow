@@ -1,0 +1,16 @@
+[package]
+name = "zf-hook-builtin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+zpf_export = []
+
+[dependencies]
+serde_json.workspace = true
+zf-contracts.workspace = true
+zpf-sdk.workspace = true

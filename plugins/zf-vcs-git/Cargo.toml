@@ -1,0 +1,17 @@
+[package]
+name = "zf-vcs-git"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+zpf_export = []
+
+[dependencies]
+zf-contracts.workspace = true
+zf-vault.workspace = true
+zpf-codec.workspace = true
+zpf-sdk.workspace = true

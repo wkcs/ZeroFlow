@@ -1,0 +1,832 @@
+//! `.zeroflow` 只读交付金库管理器：代理写入、版本快照、完整性审计、渐进式召回与 Diff。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use similar::TextDiff;
+use thiserror::Error;
+use zf_contracts::dsl::{ArtifactSpec, WorkflowSpec};
+use zf_contracts::ipc::RecallLevel;
+use zf_contracts::model::ArtifactType;
+use zf_contracts::plan::extract_plan_from_markdown;
+use zf_store::{ArtifactVersionRecord, Store, StoreError};
+
+use crate::git_checkpoint::{capture_git_checkpoint, is_git_repo, GitCaptureError};
+use crate::template::{validate_markdown_against_template, TemplateError};
+
+#[derive(Debug, Error)]
+pub enum VaultError {
+    #[error("I/O 错误: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("存储错误: {0}")]
+    Store(#[from] StoreError),
+    #[error("模板校验失败: {0}")]
+    Template(#[from] TemplateError),
+    #[error("Git Checkpoint 失败: {0}")]
+    Git(#[from] GitCaptureError),
+    #[error("安全告警: `.zeroflow` 受管文件 `{path}` 遭到旁路篡改（预期 {expected}，实际 {actual}）")]
+    TamperDetected {
+        path: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("找不到交付件声明或实例 `{0}`")]
+    ArtifactNotFound(String),
+    #[error("节点 `{node}` 缺少必填交付件: {missing:?}")]
+    MissingRequiredArtifacts { node: String, missing: Vec<String> },
+    #[error("交付件版本 `{key}@v{version}` 不存在")]
+    VersionNotFound { key: String, version: u32 },
+    #[error("校验失败: {0}")]
+    Validation(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceToml {
+    pub schema: u32,
+    pub workspace_id: String,
+    pub name: String,
+    pub default_runtime: String,
+    pub max_concurrency: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegisterInput {
+    pub flow_id: String,
+    pub node_key: String,
+    pub step_key: Option<String>,
+    pub spec: ArtifactSpec,
+    pub dir_rel_path: String,
+    pub from_path: Option<PathBuf>,
+    pub from_git: bool,
+    pub registered_by: String,
+    pub template_root: PathBuf,
+    pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecallOutput {
+    pub artifact_key: String,
+    pub version: u32,
+    pub artifact_type: ArtifactType,
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub headings: Vec<String>,
+    pub content: String,
+    pub truncated: bool,
+}
+
+#[derive(Clone)]
+pub struct ArtifactVault {
+    workspace_root: PathBuf,
+    store: Store,
+}
+
+impl ArtifactVault {
+    pub fn new(workspace_root: impl Into<PathBuf>, store: Store) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+            store,
+        }
+    }
+
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    pub fn zeroflow_dir(&self) -> PathBuf {
+        self.workspace_root.join(".zeroflow")
+    }
+
+    pub fn flow_dir(&self, flow_id: &str) -> PathBuf {
+        self.zeroflow_dir().join("flows").join(flow_id)
+    }
+
+    pub fn init_workspace(&self, cfg: &WorkspaceToml) -> Result<PathBuf, VaultError> {
+        let zf_dir = self.zeroflow_dir();
+        fs::create_dir_all(zf_dir.join("flows"))?;
+        let cfg_path = zf_dir.join("workspace.toml");
+        let toml_str = toml::to_string_pretty(cfg)
+            .map_err(|e| VaultError::Validation(format!("序列化 workspace.toml 失败: {e}")))?;
+        write_readonly_file(&cfg_path, toml_str.as_bytes())?;
+        Ok(zf_dir)
+    }
+
+    pub fn init_flow_space(
+        &self,
+        flow_id: &str,
+        workflow_yaml: &str,
+        node_dirs: &[String],
+    ) -> Result<PathBuf, VaultError> {
+        let fdir = self.flow_dir(flow_id);
+        fs::create_dir_all(fdir.join(".versions"))?;
+        for rel in node_dirs {
+            fs::create_dir_all(fdir.join(rel))?;
+        }
+
+        self.write_managed_file(flow_id, "flow.yaml", workflow_yaml.as_bytes())?;
+        let events_path = fdir.join("events.jsonl");
+        if !events_path.exists() {
+            self.write_managed_file(flow_id, "events.jsonl", b"")?;
+        }
+        self.refresh_flow_docs(flow_id)?;
+        Ok(fdir)
+    }
+
+    pub fn ensure_sub_dir(&self, flow_id: &str, rel_dir: &str) -> Result<(), VaultError> {
+        fs::create_dir_all(self.flow_dir(flow_id).join(rel_dir))?;
+        Ok(())
+    }
+
+    /// 登记交付件：校验类型/模板、落盘 `.versions/`、更新工作副本并记录私有 BLAKE3 基线。
+    pub fn register_artifact(&self, input: RegisterInput) -> Result<ArtifactVersionRecord, VaultError> {
+        let artifact_key = match &input.step_key {
+            Some(sk) => format!("{sk}.{}", input.spec.name),
+            None => format!("{}.{}", input.node_key, input.spec.name),
+        };
+        let prev = self
+            .store
+            .latest_artifact_version(&input.flow_id, &artifact_key)?;
+        let next_version = prev.as_ref().map_or(1, |p| p.version + 1);
+
+        let (payload_bytes, mime, git_ref, changed_files) = match input.spec.artifact_type {
+            ArtifactType::Markdown => {
+                let src = input.from_path.as_ref().ok_or_else(|| {
+                    VaultError::Validation("markdown 类型交付件必须提供 `--from <path>`".into())
+                })?;
+                let bytes = fs::read(src)?;
+                let text = String::from_utf8(bytes.clone()).map_err(|_| {
+                    VaultError::Validation("markdown 交付件必须是合法 UTF-8 文本".into())
+                })?;
+                if let Some(tpl_rel) = &input.spec.template {
+                    let tpl_path = resolve_template_path(&input.template_root, tpl_rel);
+                    let tpl_raw = fs::read_to_string(&tpl_path).map_err(|e| TemplateError::Io {
+                        path: tpl_path.display().to_string(),
+                        reason: e.to_string(),
+                    })?;
+                    validate_markdown_against_template(&text, &tpl_raw)?;
+                }
+                // 如果文档中包含 zeroflow-plan 块，登记前立即验证语法
+                if text.contains("```zeroflow-plan") {
+                    extract_plan_from_markdown(&text)
+                        .map_err(|e| VaultError::Validation(format!("Plan 块校验失败: {e}")))?;
+                }
+                (bytes, "text/markdown".to_string(), None, Vec::new())
+            }
+            ArtifactType::Code => match (input.from_git, &input.from_path) {
+                (false, Some(src)) => {
+                    let bytes = fs::read(src)?;
+                    (bytes, "text/x-diff".to_string(), None, Vec::new())
+                }
+                _ => {
+                    if !is_git_repo(&self.workspace_root) {
+                        return Err(VaultError::Validation(
+                            "工作空间不是 Git 仓库，请通过 `--from <patch_file>` 提供代码补丁".into(),
+                        ));
+                    }
+                    let sanitized_key = artifact_key.replace('.', "/");
+                    let ref_path = format!(
+                        "refs/zf/checkpoints/{}/{}/v{}",
+                        input.flow_id, sanitized_key, next_version
+                    );
+                    let prev_ref = prev.as_ref().and_then(|p| p.git_checkpoint_ref.as_deref());
+                    let captured =
+                        capture_git_checkpoint(&self.workspace_root, &ref_path, prev_ref)?;
+                    (
+                        captured.unified_diff.into_bytes(),
+                        "text/x-diff".to_string(),
+                        captured.ref_name,
+                        captured.changed_files,
+                    )
+                }
+            },
+            ArtifactType::Binary => {
+                let src = input.from_path.as_ref().ok_or_else(|| {
+                    VaultError::Validation("binary 类型交付件必须提供 `--from <path>`".into())
+                })?;
+                let bytes = fs::read(src)?;
+                let mime = guess_binary_mime(src);
+                (bytes, mime, None, Vec::new())
+            }
+        };
+
+        let digest = blake3::hash(&payload_bytes).to_hex().to_string();
+        let size_bytes = payload_bytes.len() as u64;
+
+        // 1. 写入不可变版本快照目录 `.versions/<artifact_key>/v<N>/`
+        let ver_rel_dir = format!(".versions/{artifact_key}/v{next_version}");
+        let payload_name = match input.spec.artifact_type {
+            ArtifactType::Markdown => "payload.md",
+            ArtifactType::Code => "payload.patch",
+            ArtifactType::Binary => "payload.bin",
+        };
+        let ver_payload_rel = format!("{ver_rel_dir}/{payload_name}");
+        self.write_managed_file(&input.flow_id, &ver_payload_rel, &payload_bytes)?;
+
+        // 2. 物化工作副本到 `<node_or_step_dir>/<spec.path>`
+        let target_rel = format!("{}/{}", input.dir_rel_path, input.spec.path);
+        self.write_managed_file(&input.flow_id, &target_rel, &payload_bytes)?;
+
+        let now = Utc::now().to_rfc3339();
+        let record = ArtifactVersionRecord {
+            flow_id: input.flow_id.clone(),
+            artifact_key: artifact_key.clone(),
+            version: next_version,
+            node_key: input.node_key.clone(),
+            step_key: input.step_key.clone(),
+            name: input.spec.name.clone(),
+            artifact_type: input.spec.artifact_type,
+            relative_path: target_rel,
+            blake3: digest,
+            size_bytes,
+            mime,
+            git_checkpoint_ref: git_ref,
+            changed_files,
+            registered_by: input.registered_by.clone(),
+            metadata: input.metadata,
+            created_at: now,
+        };
+
+        let meta_json = serde_json::to_vec_pretty(&record)
+            .map_err(|e| VaultError::Validation(e.to_string()))?;
+        let meta_rel = format!("{ver_rel_dir}/meta.json");
+        self.write_managed_file(&input.flow_id, &meta_rel, &meta_json)?;
+
+        self.store.insert_artifact_version(&record)?;
+        self.append_event_and_refresh(
+            &input.flow_id,
+            "artifact_registered",
+            &input.registered_by,
+            Some(&input.node_key),
+            input.step_key.as_deref(),
+            &serde_json::json!({
+                "artifact_key": artifact_key,
+                "version": next_version,
+                "blake3": record.blake3,
+            }),
+        )?;
+
+        Ok(record)
+    }
+
+    /// 核查工作流或特定节点：校验 `.zeroflow` 文件完整性基线 + 必填交付件是否齐全。
+    pub fn verify_artifacts(
+        &self,
+        flow_id: &str,
+        wf: &WorkflowSpec,
+        target_node: Option<&str>,
+    ) -> Result<Vec<String>, VaultError> {
+        // 1. 核对私有库中记录的全部受管文件 BLAKE3 哈希，抓包 AI 旁路篡改
+        for (rel, expected_hash) in self.store.list_file_baselines(flow_id)? {
+            let full = self.flow_dir(flow_id).join(&rel);
+            let actual_bytes = fs::read(&full).map_err(|_| VaultError::TamperDetected {
+                path: rel.clone(),
+                expected: expected_hash.clone(),
+                actual: "<missing>".into(),
+            })?;
+            let actual_hash = blake3::hash(&actual_bytes).to_hex().to_string();
+            if actual_hash != expected_hash {
+                return Err(VaultError::TamperDetected {
+                    path: rel,
+                    expected: expected_hash,
+                    actual: actual_hash,
+                });
+            }
+        }
+
+        // 2. 校验必填交付件是否已登记
+        let all_versions = self.store.list_artifact_versions(flow_id)?;
+        let mut verified = Vec::new();
+        for node in &wf.nodes {
+            if let Some(target) = target_node {
+                if node.id != target {
+                    continue;
+                }
+            }
+            let mut missing = Vec::new();
+            for art in &node.artifacts {
+                if art.required {
+                    let key = format!("{}.{}", node.id, art.name);
+                    if !all_versions.iter().any(|v| v.artifact_key == key) {
+                        missing.push(key);
+                    } else {
+                        verified.push(format!("{}.{}", node.id, art.name));
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                return Err(VaultError::MissingRequiredArtifacts {
+                    node: node.id.clone(),
+                    missing,
+                });
+            }
+        }
+        Ok(verified)
+    }
+
+    pub fn recall_artifact(
+        &self,
+        flow_id: &str,
+        artifact_key: &str,
+        level: RecallLevel,
+        section: Option<&str>,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<RecallOutput, VaultError> {
+        let rec = self
+            .store
+            .latest_artifact_version(flow_id, artifact_key)?
+            .ok_or_else(|| VaultError::ArtifactNotFound(artifact_key.to_string()))?;
+
+        if rec.artifact_type == ArtifactType::Binary {
+            return Ok(RecallOutput {
+                artifact_key: rec.artifact_key,
+                version: rec.version,
+                artifact_type: rec.artifact_type,
+                relative_path: rec.relative_path,
+                size_bytes: rec.size_bytes,
+                headings: Vec::new(),
+                content: format!(
+                    "[Binary Artifact] mime={}, size={} bytes, blake3={}",
+                    rec.mime, rec.size_bytes, rec.blake3
+                ),
+                truncated: false,
+            });
+        }
+
+        let text = fs::read_to_string(self.flow_dir(flow_id).join(&rec.relative_path))?;
+        let headings: Vec<String> = text
+            .lines()
+            .filter(|l| l.starts_with('#'))
+            .map(|l| l.trim().to_string())
+            .collect();
+
+        let (content, truncated) = match level {
+            RecallLevel::Summary => {
+                let preview: String = text.lines().take(20).collect::<Vec<_>>().join("\n");
+                let has_more = text.lines().count() > 20;
+                (preview, has_more)
+            }
+            RecallLevel::Section => {
+                let needle = section.unwrap_or("");
+                let slice = extract_markdown_section(&text, needle);
+                (slice, false)
+            }
+            RecallLevel::Full => {
+                let lines: Vec<&str> = text.lines().collect();
+                let start = offset.unwrap_or(0).min(lines.len());
+                let end = limit.map_or(lines.len(), |l| (start + l).min(lines.len()));
+                let sliced = lines[start..end].join("\n");
+                (sliced, end < lines.len())
+            }
+        };
+
+        Ok(RecallOutput {
+            artifact_key: rec.artifact_key,
+            version: rec.version,
+            artifact_type: rec.artifact_type,
+            relative_path: rec.relative_path,
+            size_bytes: rec.size_bytes,
+            headings,
+            content,
+            truncated,
+        })
+    }
+
+    pub fn diff_artifact(
+        &self,
+        flow_id: &str,
+        artifact_key: &str,
+        from_version: Option<u32>,
+        to_version: Option<u32>,
+    ) -> Result<String, VaultError> {
+        let versions: Vec<ArtifactVersionRecord> = self
+            .store
+            .list_artifact_versions(flow_id)?
+            .into_iter()
+            .filter(|v| v.artifact_key == artifact_key)
+            .collect();
+        if versions.is_empty() {
+            return Err(VaultError::ArtifactNotFound(artifact_key.to_string()));
+        }
+        let to_ver = to_version.unwrap_or_else(|| versions.last().unwrap().version);
+        let from_ver = from_version.unwrap_or_else(|| to_ver.saturating_sub(1));
+
+        let to_rec = versions
+            .iter()
+            .find(|v| v.version == to_ver)
+            .ok_or_else(|| VaultError::VersionNotFound {
+                key: artifact_key.to_string(),
+                version: to_ver,
+            })?;
+        if to_rec.artifact_type == ArtifactType::Binary {
+            return Err(VaultError::Validation(
+                "binary 交付件不支持文本 Diff".into(),
+            ));
+        }
+
+        let old_text = if from_ver == 0 {
+            String::new()
+        } else {
+            let from_rec = versions.iter().find(|v| v.version == from_ver).ok_or_else(|| {
+                VaultError::VersionNotFound {
+                    key: artifact_key.to_string(),
+                    version: from_ver,
+                }
+            })?;
+            self.read_version_payload(flow_id, from_rec)?
+        };
+        let new_text = self.read_version_payload(flow_id, to_rec)?;
+
+        let diff = TextDiff::from_lines(&old_text, &new_text);
+        Ok(diff
+            .unified_diff()
+            .context_radius(3)
+            .header(
+                &format!("{}@v{}", to_rec.relative_path, from_ver),
+                &format!("{}@v{}", to_rec.relative_path, to_ver),
+            )
+            .to_string())
+    }
+
+    pub fn read_version_payload(
+        &self,
+        flow_id: &str,
+        rec: &ArtifactVersionRecord,
+    ) -> Result<String, VaultError> {
+        let fname = match rec.artifact_type {
+            ArtifactType::Markdown => "payload.md",
+            ArtifactType::Code => "payload.patch",
+            ArtifactType::Binary => {
+                return Err(VaultError::Validation("binary 不支持按文本读取".into()))
+            }
+        };
+        let p = self
+            .flow_dir(flow_id)
+            .join(".versions")
+            .join(&rec.artifact_key)
+            .join(format!("v{}", rec.version))
+            .join(fname);
+        Ok(fs::read_to_string(p)?)
+    }
+
+    pub fn append_event_and_refresh(
+        &self,
+        flow_id: &str,
+        event_type: &str,
+        actor: &str,
+        node_key: Option<&str>,
+        step_key: Option<&str>,
+        payload: &serde_json::Value,
+    ) -> Result<(), VaultError> {
+        let ev = self
+            .store
+            .append_event(flow_id, event_type, actor, node_key, step_key, payload)?;
+        let line = serde_json::to_string(&ev).map_err(|e| VaultError::Validation(e.to_string()))?;
+        let events_path = self.flow_dir(flow_id).join("events.jsonl");
+        let mut existing = if events_path.exists() {
+            fs::read_to_string(&events_path)?
+        } else {
+            String::new()
+        };
+        existing.push_str(&line);
+        existing.push('\n');
+        self.write_managed_file(flow_id, "events.jsonl", existing.as_bytes())?;
+        self.refresh_flow_docs(flow_id)?;
+        Ok(())
+    }
+
+    pub fn refresh_flow_docs(&self, flow_id: &str) -> Result<(), VaultError> {
+        let (readme, resume) = self.store.render_flow_docs(flow_id)?;
+        self.write_managed_file(flow_id, "README.md", readme.as_bytes())?;
+        self.write_managed_file(flow_id, "RESUME.md", resume.as_bytes())?;
+        Ok(())
+    }
+
+    pub fn write_managed_file(
+        &self,
+        flow_id: &str,
+        rel_path: &str,
+        bytes: &[u8],
+    ) -> Result<(), VaultError> {
+        let norm_rel = rel_path.replace('\\', "/");
+        let full = self.flow_dir(flow_id).join(&norm_rel);
+        write_readonly_file(&full, bytes)?;
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        self.store
+            .upsert_file_baseline(flow_id, &norm_rel, &hash)?;
+        Ok(())
+    }
+}
+
+fn resolve_template_path(root: &Path, rel: &str) -> PathBuf {
+    let direct = root.join(rel);
+    if direct.exists() {
+        return direct;
+    }
+    root.join("builtins").join("templates").join(rel)
+}
+
+fn write_readonly_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if path.exists() {
+        let mut perms = fs::metadata(path)?.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            fs::set_permissions(path, perms)?;
+        }
+    }
+    fs::write(path, bytes)?;
+    let mut perms = fs::metadata(path)?.permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(path, perms)?;
+    Ok(())
+}
+
+fn extract_markdown_section(markdown: &str, needle: &str) -> String {
+    if needle.is_empty() {
+        return markdown.to_string();
+    }
+    let mut capturing = false;
+    let mut target_level = 0usize;
+    let mut buf = Vec::new();
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            let level = trimmed.chars().take_while(|c| *c == '#').count();
+            if capturing && level <= target_level {
+                break;
+            }
+            if !capturing && trimmed.contains(needle) {
+                capturing = true;
+                target_level = level;
+            }
+        }
+        if capturing {
+            buf.push(line);
+        }
+    }
+    buf.join("\n")
+}
+
+fn guess_binary_mime(path: &Path) -> String {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("zip") => "application/zip",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("pdf") => "application/pdf",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use zf_contracts::dsl::parse_workflow_yaml;
+    use zf_store::{FlowRecord, NodeRecord, WorkspaceRecord};
+
+    fn setup_flow(dir: &Path) -> (ArtifactVault, WorkflowSpec, PathBuf) {
+        let store = Store::open(&dir.join("private_state.db")).unwrap();
+        let ws_id = "ws-test";
+        store
+            .upsert_workspace(&WorkspaceRecord {
+                id: ws_id.into(),
+                name: "test".into(),
+                root_path: dir.display().to_string(),
+                default_runtime: "claude-code".into(),
+                max_concurrency: 2,
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+
+        let wf_yaml = r#"
+schema: zeroflow/v1
+id: vault-test
+name: 金库测试
+version: 1.0.0
+orchestrator:
+  agent: builtins/agents/orchestrator.md
+nodes:
+  - id: clarify
+    order: 1
+    name: 需求澄清
+    artifacts:
+      - name: prd
+        type: markdown
+        template: templates/prd.md
+        path: review/prd.md
+  - id: impl
+    order: 2
+    name: 实现
+    depends_on: [clarify]
+    artifacts:
+      - name: patch
+        type: code
+        path: impl/changes.patch
+"#;
+        let wf = parse_workflow_yaml(wf_yaml).unwrap();
+        store
+            .insert_flow(&FlowRecord {
+                flow_id: "flow-001".into(),
+                workspace_id: ws_id.into(),
+                workflow_id: wf.id.clone(),
+                workflow_name: wf.name.clone(),
+                workflow_version: wf.version.clone(),
+                status: "running".into(),
+                workflow_yaml: wf_yaml.into(),
+                inputs_json: "{}".into(),
+                orchestrator_session_id: None,
+                active_node_key: Some("clarify".into()),
+                total_reworks: 0,
+                total_human_turns: 0,
+                created_at: Utc::now().to_rfc3339(),
+                updated_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+        store
+            .upsert_node(&NodeRecord {
+                flow_id: "flow-001".into(),
+                node_key: "clarify".into(),
+                parent_node_key: None,
+                node_id: "clarify".into(),
+                title: "需求澄清".into(),
+                dir_rel_path: "01-clarify".into(),
+                mode: "standard".into(),
+                status: "running".into(),
+                depends_on: vec![],
+                agent_id: Some("analyst".into()),
+                runtime_id: Some("claude-code".into()),
+                model_id: None,
+                attempts: 1,
+                rework_count: 0,
+                human_turns: 0,
+                started_at: Some(Utc::now().to_rfc3339()),
+                finished_at: None,
+            })
+            .unwrap();
+
+        let tpl_root = dir.join("tpl_root");
+        fs::create_dir_all(tpl_root.join("templates")).unwrap();
+        fs::write(
+            tpl_root.join("templates/prd.md"),
+            "---\nzf_template:\n  required_frontmatter: [title]\n  required_sections:\n    - \"## 1. 背景\"\n---\n# {{title}}\n## 1. 背景\n",
+        )
+        .unwrap();
+
+        let vault = ArtifactVault::new(dir, store);
+        vault
+            .init_workspace(&WorkspaceToml {
+                schema: 1,
+                workspace_id: ws_id.into(),
+                name: "test".into(),
+                default_runtime: "claude-code".into(),
+                max_concurrency: 2,
+            })
+            .unwrap();
+        vault
+            .init_flow_space("flow-001", wf_yaml, &["01-clarify".into(), "02-impl".into()])
+            .unwrap();
+        (vault, wf, tpl_root)
+    }
+
+    #[test]
+    fn markdown_versioning_recall_and_tamper_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vault, wf, tpl_root) = setup_flow(dir.path());
+
+        let stage = dir.path().join("stage");
+        fs::create_dir_all(&stage).unwrap();
+
+        // 缺章校验应失败
+        let bad_file = stage.join("bad.md");
+        fs::write(&bad_file, "---\ntitle: 测试\n---\n缺少章节").unwrap();
+        let err = vault
+            .register_artifact(RegisterInput {
+                flow_id: "flow-001".into(),
+                node_key: "clarify".into(),
+                step_key: None,
+                spec: wf.nodes[0].artifacts[0].clone(),
+                dir_rel_path: "01-clarify".into(),
+                from_path: Some(bad_file),
+                from_git: false,
+                registered_by: "analyst".into(),
+                template_root: tpl_root.clone(),
+                metadata: BTreeMap::new(),
+            })
+            .unwrap_err();
+        assert!(matches!(err, VaultError::Template(_)));
+
+        // v1 登记成功
+        let v1_file = stage.join("prd_v1.md");
+        fs::write(&v1_file, "---\ntitle: 登录\n---\n# 登录\n## 1. 背景\n初版内容\n").unwrap();
+        let r1 = vault
+            .register_artifact(RegisterInput {
+                flow_id: "flow-001".into(),
+                node_key: "clarify".into(),
+                step_key: None,
+                spec: wf.nodes[0].artifacts[0].clone(),
+                dir_rel_path: "01-clarify".into(),
+                from_path: Some(v1_file),
+                from_git: false,
+                registered_by: "analyst".into(),
+                template_root: tpl_root.clone(),
+                metadata: BTreeMap::new(),
+            })
+            .unwrap();
+        assert_eq!(r1.version, 1);
+
+        // v2 登记与 Diff
+        let v2_file = stage.join("prd_v2.md");
+        fs::write(&v2_file, "---\ntitle: 登录\n---\n# 登录\n## 1. 背景\n修订后内容\n").unwrap();
+        let r2 = vault
+            .register_artifact(RegisterInput {
+                flow_id: "flow-001".into(),
+                node_key: "clarify".into(),
+                step_key: None,
+                spec: wf.nodes[0].artifacts[0].clone(),
+                dir_rel_path: "01-clarify".into(),
+                from_path: Some(v2_file),
+                from_git: false,
+                registered_by: "analyst".into(),
+                template_root: tpl_root,
+                metadata: BTreeMap::new(),
+            })
+            .unwrap();
+        assert_eq!(r2.version, 2);
+
+        let diff = vault
+            .diff_artifact("flow-001", "clarify.prd", Some(1), Some(2))
+            .unwrap();
+        assert!(diff.contains("-初版内容"));
+        assert!(diff.contains("+修订后内容"));
+
+        let recalled = vault
+            .recall_artifact("flow-001", "clarify.prd", RecallLevel::Section, Some("背景"), None, None)
+            .unwrap();
+        assert!(recalled.content.contains("修订后内容"));
+
+        // 验证未篡改通过
+        vault.verify_artifacts("flow-001", &wf, Some("clarify")).unwrap();
+
+        // 模拟恶意 AI 绕过只读属性直接篡改 .zeroflow 文件，verify 必须抓包拦截
+        let target_file = vault.flow_dir("flow-001").join("01-clarify/review/prd.md");
+        let mut perms = fs::metadata(&target_file).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&target_file, perms).unwrap();
+        fs::write(&target_file, "tampered!").unwrap();
+
+        let tamper_err = vault.verify_artifacts("flow-001", &wf, Some("clarify")).unwrap_err();
+        assert!(matches!(tamper_err, VaultError::TamperDetected { .. }));
+    }
+
+    #[test]
+    fn git_checkpoint_code_artifact_does_not_touch_user_index() {
+        let dir = tempfile::tempdir().unwrap();
+        Command::new("git").arg("init").arg(dir.path()).output().unwrap();
+        Command::new("git").arg("-C").arg(dir.path()).args(["config", "user.email", "t@e.com"]).output().unwrap();
+        Command::new("git").arg("-C").arg(dir.path()).args(["config", "user.name", "T"]).output().unwrap();
+        fs::write(dir.path().join("src.rs"), "fn main() {}\n").unwrap();
+        Command::new("git").arg("-C").arg(dir.path()).args(["add", "src.rs"]).output().unwrap();
+        Command::new("git").arg("-C").arg(dir.path()).args(["commit", "-m", "init"]).output().unwrap();
+
+        let (vault, wf, tpl_root) = setup_flow(dir.path());
+        // 修改已有文件 + 新增未跟踪文件
+        fs::write(dir.path().join("src.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
+        fs::write(dir.path().join("extra.rs"), "pub fn x() -> i32 { 1 }\n").unwrap();
+
+        let rec = vault
+            .register_artifact(RegisterInput {
+                flow_id: "flow-001".into(),
+                node_key: "impl".into(),
+                step_key: None,
+                spec: wf.nodes[1].artifacts[0].clone(),
+                dir_rel_path: "02-impl".into(),
+                from_path: None,
+                from_git: true,
+                registered_by: "developer".into(),
+                template_root: tpl_root,
+                metadata: BTreeMap::new(),
+            })
+            .unwrap();
+        assert_eq!(rec.version, 1);
+        assert!(rec.git_checkpoint_ref.is_some());
+        assert!(rec.changed_files.contains(&"extra.rs".to_string()));
+
+        // 确保用户暂存区没有任何被 staged 的改动
+        let staged = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["diff", "--cached", "--name-only"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&staged.stdout).trim().is_empty());
+    }
+}

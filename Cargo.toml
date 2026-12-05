@@ -3,6 +3,11 @@ resolver = "2"
 members = [
     "crates/zf-contracts",
     "crates/zf-store",
+    "crates/zf-vault",
+    "crates/zf-host",
+    "crates/zf-cli",
+    "plugins/zf-hook-builtin",
+    "plugins/zf-vcs-git",
 ]
 
 [workspace.package]
@@ -11,18 +16,33 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+blake3 = "1"
 chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+similar = { version = "2.7", features = ["inline"] }
 tempfile = "3"
 thiserror = "1"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
 yaml-rust = "0.4"
 
 # ZeroPluginFW 公开 crate（相对路径引用同级项目）
 zpf-bindgen = { path = "../ZeroPluginFW/crates/zpf-bindgen" }
 zpf-codec = { path = "../ZeroPluginFW/crates/zpf-codec", default-features = false }
+zpf-contract-kernel = { path = "../ZeroPluginFW/crates/zpf-contract-kernel" }
+zpf-kernel = { path = "../ZeroPluginFW/crates/zpf-kernel" }
 zpf-sdk = { path = "../ZeroPluginFW/crates/zpf-sdk" }
 
-# ZeroFlow 内部 crate
+# ZeroFlow 内部 crate & 插件
 zf-contracts = { path = "crates/zf-contracts" }
+zf-store = { path = "crates/zf-store" }
+zf-vault = { path = "crates/zf-vault" }
+zf-host = { path = "crates/zf-host" }
+zf-hook-builtin = { path = "plugins/zf-hook-builtin" }
+zf-vcs-git = { path = "plugins/zf-vcs-git" }
