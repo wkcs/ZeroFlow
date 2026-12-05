@@ -603,6 +603,29 @@
   will-change: transform;
 }
 
+.zf-spinner-sm {
+  width: 10px;
+  height: 10px;
+  border-width: 1.5px;
+}
+
+.zf-spinner-info,
+.zf-badge-info .zf-spinner {
+  border-color: var(--zf-info-border);
+  border-top-color: var(--zf-info);
+}
+
+.zf-live-modal-stream {
+  height: min(62vh, 560px);
+  min-height: 320px;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-lg);
+  background: var(--zf-bg-canvas);
+  overflow: hidden;
+}
+
 /* Markdown Typography */
 .zf-md {
   display: flex;

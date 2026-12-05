@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Brain,
@@ -16,7 +16,7 @@ import type { TranscriptItemRecord } from "../../types";
 import { Badge, EmptyState } from "../ui";
 import { MarkdownContent } from "./MarkdownContent";
 import {
-  parseTranscriptItem,
+  groupTranscriptItems,
   type LiveStreamingTurn,
   type ToolCallItem,
   type ToolKind,
@@ -189,7 +189,9 @@ export function CodexChatTimeline({
     liveTurn?.warnings.length,
   ]);
 
-  if (items.length === 0 && !liveTurn) {
+  const turns = useMemo(() => groupTranscriptItems(items), [items]);
+
+  if (turns.length === 0 && !liveTurn) {
     return (
       <div className="zf-codex-stream" style={{ justifyContent: "center" }}>
         <EmptyState title={emptyTitle} />
@@ -212,8 +214,7 @@ export function CodexChatTimeline({
 
   return (
     <div ref={streamRef} className="zf-codex-stream">
-      {items.map((raw) => {
-        const turn = parseTranscriptItem(raw);
+      {turns.map((turn) => {
 
         if (turn.role === "human") {
           return (

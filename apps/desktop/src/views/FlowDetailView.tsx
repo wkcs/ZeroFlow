@@ -9,7 +9,6 @@ import {
   GitBranch,
   PanelRightClose,
   PanelRightOpen,
-  Radio,
   RotateCcw,
   ShieldAlert,
   Trash2,
@@ -25,6 +24,7 @@ import {
   type SlashCommandDef,
 } from "../components/chat/chatTypes";
 import { FlowTopologyGraph } from "../components/flow/FlowTopologyGraph";
+import type { LiveOutputTarget } from "../components/flow/FlowTopologyNode";
 import {
   Badge,
   Button,
@@ -175,7 +175,9 @@ export function FlowDetailView({
   const [optimisticHuman, setOptimisticHuman] = useState<TranscriptItemRecord | null>(null);
   const [liveTurn, setLiveTurn] = useState<LiveStreamingTurn | null>(null);
   const [subMessages, setSubMessages] = useState<TranscriptItemRecord[]>([]);
-  const [liveBuffer, setLiveBuffer] = useState<string>("");
+  const [liveSubTurns, setLiveSubTurns] = useState<Record<string, LiveStreamingTurn>>({});
+  const [inspectTarget, setInspectTarget] = useState<LiveOutputTarget | null>(null);
+  const [inspectMessages, setInspectMessages] = useState<TranscriptItemRecord[]>([]);
   const [runtimeChoice, setRuntimeChoice] = useState<string>("");
   const [modelChoice, setModelChoice] = useState<string>("");
   const [effortChoice, setEffortChoice] = useState<string>("");
@@ -277,13 +279,18 @@ export function FlowDetailView({
           }
 
           if (subBatch.length > 0) {
-            const appended = subBatch
-              .map(
-                (d) =>
-                  `[${d.node_key}${d.step_key ? `/${d.step_key}` : ""} | ${d.role}] ${d.content}`
-              )
-              .join("\n");
-            setLiveBuffer((prev) => `${prev ? `${prev}\n` : ""}${appended}`.slice(-12000));
+            setLiveSubTurns((prev) => {
+              const next = { ...prev };
+              for (const d of subBatch) {
+                const nKey = `node:${d.node_key}`;
+                next[nKey] = applyDeltaBatchToLiveTurn(next[nKey] ?? null, [d]);
+                if (d.step_key) {
+                  const sKey = `step:${d.step_key}`;
+                  next[sKey] = applyDeltaBatchToLiveTurn(next[sKey] ?? null, [d]);
+                }
+              }
+              return next;
+            });
           }
         });
       }
@@ -299,6 +306,39 @@ export function FlowDetailView({
     if (!selectedNode) return;
     void api.listTranscripts(flowId, "subagent", selectedNode).then(setSubMessages);
   }, [flowId, selectedNode, detail?.flow.updated_at]);
+
+  useEffect(() => {
+    if (!inspectTarget) {
+      setInspectMessages([]);
+      return;
+    }
+    void api
+      .listTranscripts(flowId, "subagent", inspectTarget.nodeKey, inspectTarget.stepKey)
+      .then(setInspectMessages);
+  }, [flowId, inspectTarget?.nodeKey, inspectTarget?.stepKey, detail?.flow.updated_at]);
+
+  useEffect(() => {
+    if (!detail) return;
+    const runningNodes = new Set(
+      detail.nodes.filter((n) => n.status === "running").map((n) => `node:${n.node_key}`)
+    );
+    const runningSteps = new Set(
+      detail.steps.filter((s) => s.status === "running").map((s) => `step:${s.step_key}`)
+    );
+    setLiveSubTurns((prev) => {
+      let changed = false;
+      const next: Record<string, LiveStreamingTurn> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        const alive = runningNodes.has(k) || runningSteps.has(k);
+        if (alive) {
+          next[k] = v;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [detail]);
 
   const handleSendChat = async ({
     text,
@@ -377,7 +417,22 @@ export function FlowDetailView({
   const handleRunNode = useCallback(
     async (nodeKey: string) => {
       const rtOverride = runtimeChoice || undefined;
-      setLiveBuffer("");
+      const seedKey = `node:${nodeKey}`;
+      setLiveSubTurns((prev) => ({
+        ...prev,
+        [seedKey]: {
+          runtime_id: rtOverride || "runtime",
+          model_id: modelChoice || null,
+          startedAt: Date.now(),
+          thinking: "",
+          thinkingStartedAt: null,
+          thinkingDoneAt: null,
+          tool_calls: [],
+          content: "",
+          statusText: "正在启动 Agent...",
+          warnings: [],
+        },
+      }));
       setBusyMsg(`${nodeKey} → ${rtOverride ?? "default"}`);
       try {
         await api.executeNodeWithRuntime(
@@ -393,7 +448,13 @@ export function FlowDetailView({
         setBusyMsg(null);
       } catch (e) {
         setBusyMsg(String(e));
-        await loadAll();
+        await loadAll().catch(() => {});
+      } finally {
+        setLiveSubTurns((prev) => {
+          const next = { ...prev };
+          delete next[seedKey];
+          return next;
+        });
       }
     },
     [workspaceId, flowId, runtimeChoice, modelChoice, effortChoice, loadAll]
@@ -402,7 +463,26 @@ export function FlowDetailView({
   const handleRunStep = useCallback(
     async (stepKey: string) => {
       const rtOverride = runtimeChoice || undefined;
-      setLiveBuffer("");
+      const stepRec = detail?.steps.find((s) => s.step_key === stepKey);
+      const seedStepKey = `step:${stepKey}`;
+      const seedNodeKey = stepRec ? `node:${stepRec.node_key}` : null;
+      const initialTurn: LiveStreamingTurn = {
+        runtime_id: rtOverride || "runtime",
+        model_id: modelChoice || null,
+        startedAt: Date.now(),
+        thinking: "",
+        thinkingStartedAt: null,
+        thinkingDoneAt: null,
+        tool_calls: [],
+        content: "",
+        statusText: "正在启动 Agent...",
+        warnings: [],
+      };
+      setLiveSubTurns((prev) => ({
+        ...prev,
+        [seedStepKey]: initialTurn,
+        ...(seedNodeKey ? { [seedNodeKey]: initialTurn } : {}),
+      }));
       setBusyMsg(`${stepKey} → ${rtOverride ?? "default"}`);
       try {
         await api.executeStepWithRuntime(
@@ -418,10 +498,17 @@ export function FlowDetailView({
         setBusyMsg(null);
       } catch (e) {
         setBusyMsg(String(e));
-        await loadAll();
+        await loadAll().catch(() => {});
+      } finally {
+        setLiveSubTurns((prev) => {
+          const next = { ...prev };
+          delete next[seedStepKey];
+          if (seedNodeKey) delete next[seedNodeKey];
+          return next;
+        });
       }
     },
-    [workspaceId, flowId, runtimeChoice, modelChoice, effortChoice, loadAll]
+    [workspaceId, flowId, detail, runtimeChoice, modelChoice, effortChoice, loadAll]
   );
 
   const handleExpandDynamic = useCallback(
@@ -545,6 +632,41 @@ export function FlowDetailView({
     ? [...orchMessages, optimisticHuman]
     : orchMessages;
 
+  const inspectNodeRec = inspectTarget
+    ? detail.nodes.find((n) => n.node_key === inspectTarget.nodeKey) ?? null
+    : null;
+  const inspectStepRec =
+    inspectTarget?.kind === "step" && inspectTarget.stepKey
+      ? detail.steps.find((s) => s.step_key === inspectTarget.stepKey) ?? null
+      : null;
+  const inspectStatus = inspectStepRec?.status ?? inspectNodeRec?.status ?? "pending";
+  const inspectRuntimeId =
+    inspectStepRec?.runtime_id ?? inspectNodeRec?.runtime_id ?? runtimeChoice ?? "runtime";
+  const inspectModelId = inspectStepRec?.model_id ?? inspectNodeRec?.model_id ?? null;
+  const inspectLiveKey = inspectTarget
+    ? inspectTarget.kind === "step" && inspectTarget.stepKey
+      ? `step:${inspectTarget.stepKey}`
+      : `node:${inspectTarget.nodeKey}`
+    : null;
+  const activeInspectLiveTurn: LiveStreamingTurn | null = inspectLiveKey
+    ? liveSubTurns[inspectLiveKey] ??
+      (inspectStatus === "running"
+        ? {
+            runtime_id: inspectRuntimeId,
+            model_id: inspectModelId,
+            startedAt: Date.now(),
+            thinking: "",
+            thinkingStartedAt: null,
+            thinkingDoneAt: null,
+            tool_calls: [],
+            content: "",
+            statusText: "Agent 运行中，等待输出...",
+            warnings: [],
+          }
+        : null)
+    : null;
+  const activeRightSubTurn = selectedNode ? liveSubTurns[`node:${selectedNode}`] ?? null : null;
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
       <div className="zf-view-header">
@@ -615,6 +737,10 @@ export function FlowDetailView({
               onRunStep={(sk) => void handleRunStep(sk)}
               onExpandDynamic={(nk) => void handleExpandDynamic(nk)}
               onRework={(nk) => void handleRework(nk)}
+              onOpenLiveOutput={(target) => {
+                setSelectedNode(target.nodeKey);
+                setInspectTarget(target);
+              }}
             />
           </div>
         </Panel>
@@ -682,29 +808,11 @@ export function FlowDetailView({
                     <Badge variant="neutral">Read-Only</Badge>
                   </div>
 
-                  {liveBuffer && (
-                    <Card variant="subtle" padding="sm" style={{ borderColor: "var(--zf-info-border)" }}>
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 6,
-                          fontSize: "var(--zf-text-2xs)",
-                          color: "var(--zf-info-fg)",
-                          marginBottom: 6,
-                        }}
-                      >
-                        <Radio size={12} /> 实时流
-                      </div>
-                      <CodeBlock code={liveBuffer} maxHeight={200} />
-                    </Card>
-                  )}
-
-                  {subMessages.length === 0 ? (
-                    <EmptyState icon={<Bot size={16} />} title="暂无轨迹" />
-                  ) : (
-                    <CodexChatTimeline items={subMessages} />
-                  )}
+                  <CodexChatTimeline
+                    items={subMessages}
+                    liveTurn={activeRightSubTurn}
+                    emptyTitle="暂无轨迹"
+                  />
                 </>
               )}
 
@@ -800,6 +908,44 @@ export function FlowDetailView({
           </Panel>
         )}
       </div>
+
+      <Modal
+        open={Boolean(inspectTarget)}
+        onClose={() => setInspectTarget(null)}
+        size="xl"
+        title={
+          inspectTarget ? (
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <span>{inspectTarget.title}</span>
+              <StatusBadge status={inspectStatus} />
+            </span>
+          ) : (
+            ""
+          )
+        }
+        subtitle={
+          inspectTarget ? (
+            <span className="zf-mono">
+              {inspectTarget.stepKey ?? inspectTarget.nodeKey}
+              {inspectRuntimeId ? ` · ${inspectRuntimeId}` : ""}
+              {inspectModelId ? ` · ${inspectModelId}` : ""}
+            </span>
+          ) : undefined
+        }
+        footer={
+          <Button variant="secondary" size="sm" onClick={() => setInspectTarget(null)}>
+            关闭
+          </Button>
+        }
+      >
+        <div className="zf-live-modal-stream">
+          <CodexChatTimeline
+            items={inspectMessages}
+            liveTurn={activeInspectLiveTurn}
+            emptyTitle="暂无输出"
+          />
+        </div>
+      </Modal>
 
       <Modal
         open={deleteModalOpen}

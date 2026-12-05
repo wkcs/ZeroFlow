@@ -111,9 +111,9 @@ pre,
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *:not(.zf-spin):not(.zf-spinner),
-  *::before,
-  *::after {
+  *:not(.zf-spin):not(.zf-spinner):not(.zf-dot-pulse):not(.react-flow__edge-path):not(.zf-step-arrow-flow):not(.zf-step-arrow-chevron),
+  *:not(.zf-step-arrow-flow)::before,
+  *:not(.zf-step-arrow-flow)::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;

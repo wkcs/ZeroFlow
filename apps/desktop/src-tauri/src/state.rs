@@ -12,13 +12,15 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 use zf_contracts::agent::{parse_agent_markdown, AgentHookConfig, AgentHookKind};
 use zf_contracts::dsl::parse_workflow_yaml;
+use zf_contracts::ipc::{IpcCommand, IpcResponse};
+use zf_contracts::model::RunTokenClaims;
 use zf_engine::{EngineIpcHandler, WorkflowEngine};
 use zf_host::{
-    default_socket_endpoint, start_ipc_server, IpcServerHandle, RunTokenSigner, ZeroFlowZpfHost,
-    ZF_PUBLISHER,
+    default_socket_endpoint, start_ipc_server, IpcCommandHandler, IpcServerHandle, RunTokenSigner,
+    ZeroFlowZpfHost, ZF_PUBLISHER,
 };
 use zf_market::{pack_workflow_dir, LocalMarketCatalog};
-use zf_orchestrator::{default_mandatory_agent_hooks, OrchestratorService};
+use zf_orchestrator::{default_mandatory_agent_hooks, AgentDeltaCallback, OrchestratorService};
 use zf_store::{
     AgentProfileRecord, RuntimeConfigRecord, SharedMcpRecord, SharedSkillRecord, Store,
     WorkspaceRecord,
@@ -150,21 +152,31 @@ impl DesktopAppState {
             self.store.clone(),
         )?;
         let endpoint = default_socket_endpoint(&ws.id);
-        let ipc_srv = start_ipc_server(
-            endpoint.clone(),
-            self.signer.clone(),
-            Arc::new(EngineIpcHandler {
-                engine: engine.clone(),
-            }),
-        )
-        .await?;
+        let flow_slot = Arc::clone(&self.app_handle);
         let orchestrator = OrchestratorService::new(
             engine.clone(),
             Arc::clone(&self.zpf_host),
             self.signer.clone(),
             &endpoint,
             &ws.id,
-        );
+        )
+        .with_flow_updated_callback(Arc::new(move |fid| {
+            if let Some(handle) = flow_slot.read().unwrap().as_ref() {
+                let _ = handle.emit("zeroflow://flow-updated", fid);
+            }
+        }));
+        let ipc_srv = start_ipc_server(
+            endpoint.clone(),
+            self.signer.clone(),
+            Arc::new(DesktopIpcHandler {
+                inner: EngineIpcHandler {
+                    engine: engine.clone(),
+                },
+                orchestrator: orchestrator.clone(),
+                app_handle: Arc::clone(&self.app_handle),
+            }),
+        )
+        .await?;
         guard.insert(
             workspace_id.to_string(),
             CachedWorkspace {
@@ -187,6 +199,106 @@ impl DesktopAppState {
         if let Ok(host) = Arc::try_unwrap(self.zpf_host) {
             host.shutdown().await;
         }
+    }
+}
+
+struct DesktopIpcHandler {
+    inner: EngineIpcHandler,
+    orchestrator: OrchestratorService,
+    app_handle: Arc<RwLock<Option<AppHandle>>>,
+}
+
+#[async_trait::async_trait]
+impl IpcCommandHandler for DesktopIpcHandler {
+    async fn handle(&self, claims: &RunTokenClaims, cmd: IpcCommand) -> IpcResponse {
+        let dispatch_args = match &cmd {
+            IpcCommand::DispatchRun { target, brief } => Some((target.clone(), brief.clone())),
+            _ => None,
+        };
+        let is_ask = matches!(&cmd, IpcCommand::Ask { .. });
+        let is_mutating = matches!(
+            &cmd,
+            IpcCommand::DispatchRun { .. }
+                | IpcCommand::ArtifactRegister { .. }
+                | IpcCommand::FlowRework { .. }
+                | IpcCommand::GraphPatch { .. }
+                | IpcCommand::Ask { .. }
+        );
+
+        let resp = self.inner.handle(claims, cmd).await;
+
+        if let Some((target, brief)) = dispatch_args {
+            if matches!(resp, IpcResponse::Ok { .. }) {
+                let flow_id = claims.flow_id.clone();
+                if let Some(handle) = self.app_handle.read().unwrap().as_ref() {
+                    let _ = handle.emit("zeroflow://flow-updated", flow_id.clone());
+                }
+                let orch = self.orchestrator.clone();
+                let slot = Arc::clone(&self.app_handle);
+                tokio::spawn(async move {
+                    let delta_slot = Arc::clone(&slot);
+                    let delta_cb: AgentDeltaCallback = Arc::new(move |delta| {
+                        if let Some(handle) = delta_slot.read().unwrap().as_ref() {
+                            let _ = handle.emit("zeroflow://agent-delta", delta);
+                        }
+                    });
+                    let exec_brief = if brief.trim().is_empty() {
+                        format!("执行任务 `{target}`")
+                    } else {
+                        brief
+                    };
+                    if target.contains('.') {
+                        if let Ok(step_rec) = orch.engine().store().get_step(&flow_id, &target) {
+                            let _ = orch
+                                .run_dispatched_step_streaming(
+                                    &flow_id,
+                                    step_rec,
+                                    &exec_brief,
+                                    None,
+                                    None,
+                                    None,
+                                    std::time::Duration::from_secs(300),
+                                    Some(delta_cb),
+                                )
+                                .await;
+                        }
+                    } else if let Ok(node_rec) = orch.engine().store().get_node(&flow_id, &target) {
+                        let _ = orch
+                            .run_dispatched_node_streaming(
+                                &flow_id,
+                                node_rec,
+                                &exec_brief,
+                                None,
+                                None,
+                                None,
+                                std::time::Duration::from_secs(300),
+                                Some(delta_cb),
+                            )
+                            .await;
+                    }
+                    if let Some(handle) = slot.read().unwrap().as_ref() {
+                        let _ = handle.emit("zeroflow://flow-updated", flow_id.clone());
+                        let _ = handle.emit("zeroflow://approval-updated", flow_id);
+                    }
+                });
+            }
+        } else if is_mutating
+            && matches!(
+                resp,
+                IpcResponse::Ok { .. }
+                    | IpcResponse::Approved { .. }
+                    | IpcResponse::Suspended { .. }
+            )
+        {
+            if let Some(handle) = self.app_handle.read().unwrap().as_ref() {
+                let _ = handle.emit("zeroflow://flow-updated", claims.flow_id.clone());
+                if is_ask {
+                    let _ = handle.emit("zeroflow://approval-updated", claims.flow_id.clone());
+                }
+            }
+        }
+
+        resp
     }
 }
 
