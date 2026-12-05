@@ -1,4 +1,6 @@
 import type {
+  AgentProfile,
+  AgentProfileInput,
   ApprovalRecord,
   ApprovalVerdict,
   ArtifactVersionRecord,
@@ -6,11 +8,20 @@ import type {
   FlowRecord,
   InlineCommentThread,
   MarketEntry,
+  MergedConfigPreview,
   NodeRecord,
+  PluginDescriptor,
+  RuntimeConfigInput,
   RuntimeInfo,
+  RuntimeView,
+  SharedMcpInput,
+  SharedMcpServer,
+  SharedSkill,
+  SharedSkillInput,
   StepRecord,
   TranscriptItemRecord,
   WorkflowValidationResult,
+  WorkspaceConfigInput,
   WorkspaceRecord,
 } from "../types";
 
@@ -148,6 +159,11 @@ const state: {
   market: MarketEntry[];
   marketYamls: Record<string, string>;
   runtimes: RuntimeInfo[];
+  runtimeConfigs: RuntimeView[];
+  plugins: PluginDescriptor[];
+  agents: AgentProfile[];
+  sharedSkills: SharedSkill[];
+  sharedMcps: SharedMcpServer[];
 } = {
   workspaces: [
     {
@@ -155,7 +171,14 @@ const state: {
       name: "ZeroFlow Core",
       root_path: "E:\\projects\\Zero\\ZeroFlow",
       default_runtime: "codex",
+      default_model: "gpt-6.2-sol",
+      default_reasoning_effort: "medium",
       max_concurrency: 3,
+      skills: ["zf-artifact-protocol", "zf-approval-protocol"],
+      mcps: ["zeroflow-core"],
+      hooks: [],
+      cli_tools: ["zf", "cargo"],
+      env: {},
       created_at: "2026-12-04T09:12:00Z",
     },
     {
@@ -163,7 +186,14 @@ const state: {
       name: "ZeroPluginFW",
       root_path: "E:\\projects\\Zero\\ZeroPluginFW",
       default_runtime: "claude-code",
+      default_model: "sonnet",
+      default_reasoning_effort: "medium",
       max_concurrency: 2,
+      skills: ["zf-artifact-protocol"],
+      mcps: ["zeroflow-core"],
+      hooks: [],
+      cli_tools: ["zf"],
+      env: {},
       created_at: "2026-12-03T16:40:00Z",
     },
   ],
@@ -812,81 +842,259 @@ const state: {
   runtimes: [
     {
       id: "zero",
-      display_name: "ZeroFlow Built-in (ZPF)",
-      cli_version: "0.1.0-builtin",
+      display_name: "ZeroAgent Builtin Runtime",
+      cli_version: "0.1.0",
+      binary_path: "builtin://zf.runtime.zero",
+      online: true,
       authenticated: true,
+      account_label: "ZeroPluginFW 内核内置",
       status_message: "内置确定性 ZeroPluginFW Runtime 已就绪（零外部依赖）",
       capabilities: {
         supports_resume: true,
         supports_tool_blacklist: true,
         supports_hooks: true,
         supports_mcp: true,
+        supports_reasoning_effort: false,
       },
       models: [
-        { id: "zero/deterministic-v1", display_name: "Zero Deterministic v1", context_window: 128000 },
+        {
+          id: "zero/deterministic-v1",
+          display_name: "Zero Deterministic v1",
+          context_window: 128000,
+          description: "确定性本地仿真",
+          is_default: true,
+          default_reasoning_effort: null,
+          supported_reasoning_efforts: [],
+        },
       ],
     },
     {
       id: "codex",
       display_name: "OpenAI Codex CLI",
-      cli_version: "0.28.0",
+      cli_version: "0.172.0",
+      binary_path: "D:\\Users\\nick\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin\\codex.exe",
+      online: true,
       authenticated: true,
-      status_message: "已检测本机 Codex CLI 与凭据，支持隔离沙箱与断点 Resume",
+      account_label: "huqihan@live.com (chatgpt · plus)",
+      status_message: "在线就绪 · 已发现 2 个真实模型（预览模式）",
       capabilities: {
         supports_resume: true,
         supports_tool_blacklist: true,
         supports_hooks: true,
         supports_mcp: true,
+        supports_reasoning_effort: true,
       },
       models: [
-        { id: "gpt-5-codex", display_name: "GPT-5 Codex", context_window: 256000 },
-        { id: "o4-mini", display_name: "o4-mini", context_window: 200000 },
+        {
+          id: "gpt-6.2-sol",
+          display_name: "GPT-6.2-Sol",
+          context_window: 272000,
+          description: "Fast, go-to model for coding",
+          is_default: true,
+          default_reasoning_effort: "low",
+          supported_reasoning_efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+        },
+        {
+          id: "gpt-6.2-astra",
+          display_name: "GPT-6.2-Astra",
+          context_window: 272000,
+          description: "Deep reasoning model",
+          is_default: false,
+          default_reasoning_effort: "low",
+          supported_reasoning_efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+        },
       ],
     },
     {
       id: "claude-code",
-      display_name: "Claude Code",
-      cli_version: "1.0.42",
+      display_name: "Claude Code CLI",
+      cli_version: "2.1.336",
+      binary_path: "D:\\Users\\nick\\.vscode\\extensions\\anthropic.claude-code-2.1.336-win32-x64\\resources\\native-binary\\claude.exe",
+      online: true,
       authenticated: true,
-      status_message: "已连接 Claude Code CLI，PreToolUse Hook 与 Subagent 禁用策略生效",
+      account_label: "firstParty · oauth_token",
+      status_message: "在线就绪 · 已发现 2 个真实模型（预览模式）",
       capabilities: {
         supports_resume: true,
         supports_tool_blacklist: true,
         supports_hooks: true,
         supports_mcp: true,
+        supports_reasoning_effort: true,
       },
       models: [
-        { id: "claude-sonnet-4", display_name: "Claude Sonnet 4", context_window: 200000 },
-        { id: "claude-opus-4", display_name: "Claude Opus 4", context_window: 200000 },
+        {
+          id: "sonnet",
+          display_name: "Sonnet",
+          context_window: 1000000,
+          description: "Custom Sonnet model",
+          is_default: true,
+          default_reasoning_effort: "medium",
+          supported_reasoning_efforts: ["low", "medium", "high", "xhigh", "max"],
+        },
+        {
+          id: "opus",
+          display_name: "Opus",
+          context_window: 1000000,
+          description: "Custom Opus model",
+          is_default: false,
+          default_reasoning_effort: "medium",
+          supported_reasoning_efforts: ["low", "medium", "high", "xhigh", "max"],
+        },
       ],
     },
     {
       id: "opencode",
-      display_name: "OpenCode",
-      cli_version: "0.6.3",
+      display_name: "OpenCode CLI",
+      cli_version: null,
+      binary_path: null,
+      online: false,
       authenticated: false,
-      status_message: "已检测到 CLI 二进制，但尚未配置 Provider API Key",
+      account_label: null,
+      status_message: "未检测到 opencode CLI",
       capabilities: {
         supports_resume: true,
         supports_tool_blacklist: false,
-        supports_hooks: true,
+        supports_hooks: false,
         supports_mcp: true,
+        supports_reasoning_effort: false,
       },
-      models: [{ id: "opencode/default", display_name: "OpenCode Default", context_window: 128000 }],
+      models: [],
     },
     {
       id: "cursor",
-      display_name: "Cursor Agent",
+      display_name: "Cursor Agent CLI",
       cli_version: null,
+      binary_path: null,
+      online: false,
       authenticated: false,
-      status_message: "未在 PATH 中检测到 cursor-agent CLI",
+      account_label: null,
+      status_message: "未检测到 cursor-agent CLI",
       capabilities: {
-        supports_resume: false,
-        supports_tool_blacklist: true,
+        supports_resume: true,
+        supports_tool_blacklist: false,
         supports_hooks: false,
         supports_mcp: true,
+        supports_reasoning_effort: false,
       },
-      models: [{ id: "cursor-small", display_name: "Cursor Small", context_window: 128000 }],
+      models: [],
+    },
+  ],
+  runtimeConfigs: [],
+  plugins: [
+    {
+      name: "zf.runtime.claude",
+      version: "0.1.0",
+      state: "Active",
+      category: "runtime_adapter",
+      description: "提供 Claude Code CLI 协议适配能力（需在「运行时」页面扫描并配置本机 CLI）",
+      interfaces: ["zeroflow:runtime/adapter@1.0.0"],
+      attributes: { runtime: "claude-code" },
+    },
+    {
+      name: "zf.runtime.codex",
+      version: "0.1.0",
+      state: "Active",
+      category: "runtime_adapter",
+      description: "提供 OpenAI Codex App-Server JSON-RPC 适配能力（需在「运行时」页面扫描就绪）",
+      interfaces: ["zeroflow:runtime/adapter@1.0.0"],
+      attributes: { runtime: "codex" },
+    },
+    {
+      name: "zf.hook.builtin",
+      version: "0.1.0",
+      state: "Active",
+      category: "hook",
+      description: "强制保护 .zeroflow 只读金库、禁用原生 Subagent/Ask 与交付守卫",
+      interfaces: ["zeroflow:hook/interceptor@1.0.0"],
+      attributes: {},
+    },
+    {
+      name: "zf.vcs.git",
+      version: "0.1.0",
+      state: "Active",
+      category: "vcs",
+      description: "Git Worktree 隔离租约与隐藏 Checkpoint Ref 版本管理",
+      interfaces: ["zeroflow:vcs/vcs@1.0.0"],
+      attributes: {},
+    },
+  ],
+  agents: [
+    {
+      id: "developer",
+      name: "工程实现 Agent",
+      description: "高质量代码实现与单元测试交付",
+      role_kind: "executor",
+      source: "builtin",
+      runtime_id: "codex",
+      model_id: null,
+      reasoning_effort: "medium",
+      skills: ["zf-artifact-protocol", "zf-approval-protocol"],
+      mcps: ["zeroflow-core"],
+      hooks: [
+        {
+          id: "protect-zeroflow-dir",
+          kind: "builtin",
+          event: "PreToolUse",
+          matcher: "*",
+          command: "",
+          enabled: true,
+        },
+      ],
+      cli_tools: ["zf"],
+      tools_policy: {
+        allow_shell: true,
+        allow_file_write: true,
+        worktree_isolation: "isolated",
+        disallowed_tools: [],
+      },
+      env: {},
+      system_prompt: "你是负责高质量代码实现的 Developer Agent。",
+      created_at: "2026-12-05T00:00:00Z",
+      updated_at: "2026-12-05T00:00:00Z",
+    },
+  ],
+  sharedSkills: [
+    {
+      id: "zf-artifact-protocol",
+      name: "ZeroFlow 交付件登记协议",
+      description: "指导 Agent 写草稿至 $ZF_STAGE_DIR 并调用 zf artifact register",
+      source: "builtin",
+      source_path: null,
+      content_md: "# Artifact Protocol\nUse `zf artifact register`.",
+      tags: ["builtin"],
+      enabled: true,
+      created_at: "2026-12-05T00:00:00Z",
+      updated_at: "2026-12-05T00:00:00Z",
+    },
+    {
+      id: "zf-approval-protocol",
+      name: "ZeroFlow 审批与提问协议",
+      description: "指导 Agent 通过 zf ask / zf permission request 上报审批中心",
+      source: "builtin",
+      source_path: null,
+      content_md: "# Approval Protocol\nUse `zf ask`.",
+      tags: ["builtin"],
+      enabled: true,
+      created_at: "2026-12-05T00:00:00Z",
+      updated_at: "2026-12-05T00:00:00Z",
+    },
+  ],
+  sharedMcps: [
+    {
+      id: "zeroflow-core",
+      name: "ZeroFlow Core MCP",
+      description: "ZeroFlow 内置核心协议 MCP",
+      transport: "stdio",
+      command: "zf",
+      args: ["mcp"],
+      url: null,
+      headers: {},
+      env: {},
+      source: "builtin",
+      enabled: true,
+      tags: ["builtin"],
+      created_at: "2026-12-05T00:00:00Z",
+      updated_at: "2026-12-05T00:00:00Z",
     },
   ],
 };
@@ -926,7 +1134,14 @@ export const mockBackend = {
       name,
       root_path: rootPath,
       default_runtime: "codex",
+      default_model: null,
+      default_reasoning_effort: null,
       max_concurrency: 3,
+      skills: [],
+      mcps: ["zeroflow-core"],
+      hooks: [],
+      cli_tools: ["zf"],
+      env: {},
       created_at: new Date().toISOString(),
     };
     state.workspaces = [ws, ...state.workspaces];
@@ -1126,6 +1341,31 @@ export const mockBackend = {
       .map((a) => a.approval_id),
   }),
 
+  archiveFlow: async (_ws: string, flowId: string): Promise<FlowRecord> => {
+    const target = state.flows.find((f) => f.flow_id === flowId);
+    if (!target) throw new Error(`Flow not found: ${flowId}`);
+    target.status = "archived";
+    target.updated_at = new Date().toISOString();
+    return { ...target };
+  },
+
+  unarchiveFlow: async (_ws: string, flowId: string): Promise<FlowRecord> => {
+    const target = state.flows.find((f) => f.flow_id === flowId);
+    if (!target) throw new Error(`Flow not found: ${flowId}`);
+    target.status = "paused";
+    target.updated_at = new Date().toISOString();
+    return { ...target };
+  },
+
+  deleteFlow: async (_ws: string, flowId: string): Promise<void> => {
+    state.flows = state.flows.filter((f) => f.flow_id !== flowId);
+    delete state.nodesByFlow[flowId];
+    delete state.stepsByFlow[flowId];
+    delete state.artifactsByFlow[flowId];
+    state.approvals = state.approvals.filter((a) => a.flow_id !== flowId);
+    state.transcripts = state.transcripts.filter((t) => t.flow_id !== flowId);
+  },
+
   chatOrchestrator: async (
     _ws: string,
     flowId: string,
@@ -1318,5 +1558,180 @@ export const mockBackend = {
     return entry;
   },
 
+  marketDeleteWorkflow: async (id: string, version: string): Promise<void> => {
+    state.market = state.market.filter((m) => !(m.id === id && m.version === version));
+  },
+
   probeRuntimes: async (): Promise<RuntimeInfo[]> => [...state.runtimes],
+
+  listPlugins: async (): Promise<PluginDescriptor[]> => [...state.plugins],
+
+  listRuntimeConfigs: async (): Promise<RuntimeView[]> => {
+    if (state.runtimeConfigs.length === 0) {
+      state.runtimeConfigs = state.runtimes.map((rt) => ({
+        runtime_id: rt.id,
+        display_name: rt.display_name,
+        adapter_id: rt.id,
+        enabled: true,
+        status: !rt.online ? "offline" : !rt.authenticated ? "need_login" : "ready",
+        binary_path: rt.binary_path,
+        default_model: rt.models.find((m) => m.is_default)?.id ?? rt.models[0]?.id ?? null,
+        default_reasoning_effort:
+          rt.models.find((m) => m.is_default)?.default_reasoning_effort ?? null,
+        env: {},
+        extra_args: [],
+        last_scanned_at: new Date().toISOString(),
+        scan: rt,
+      }));
+    }
+    return [...state.runtimeConfigs];
+  },
+
+  scanRuntime: async (runtimeId: string): Promise<RuntimeView> => {
+    const list = await mockBackend.listRuntimeConfigs();
+    return list.find((r) => r.runtime_id === runtimeId) ?? list[0];
+  },
+
+  scanLocalRuntimes: async (): Promise<RuntimeView[]> => mockBackend.listRuntimeConfigs(),
+
+  saveRuntimeConfig: async (input: RuntimeConfigInput): Promise<RuntimeView> => {
+    const list = await mockBackend.listRuntimeConfigs();
+    const idx = list.findIndex((r) => r.runtime_id === input.runtime_id);
+    if (idx >= 0) {
+      const updated: RuntimeView = {
+        ...list[idx],
+        display_name: input.display_name || list[idx].display_name,
+        enabled: input.enabled,
+        binary_path: input.binary_path ?? null,
+        default_model: input.default_model ?? null,
+        default_reasoning_effort: input.default_reasoning_effort ?? null,
+        env: input.env,
+        extra_args: input.extra_args,
+        status: !input.enabled
+          ? "disabled"
+          : !list[idx].scan?.online
+            ? "offline"
+            : !list[idx].scan?.authenticated
+              ? "need_login"
+              : "ready",
+      };
+      state.runtimeConfigs[idx] = updated;
+      return updated;
+    }
+    throw new Error(`Unknown runtime ${input.runtime_id}`);
+  },
+
+  updateWorkspaceConfig: async (input: WorkspaceConfigInput): Promise<WorkspaceRecord> => {
+    const idx = state.workspaces.findIndex((w) => w.id === input.workspace_id);
+    if (idx < 0) throw new Error(`Workspace not found: ${input.workspace_id}`);
+    const updated: WorkspaceRecord = {
+      ...state.workspaces[idx],
+      name: input.name,
+      default_runtime: input.default_runtime,
+      default_model: input.default_model ?? null,
+      default_reasoning_effort: input.default_reasoning_effort ?? null,
+      max_concurrency: input.max_concurrency,
+      skills: input.skills,
+      mcps: input.mcps,
+      hooks: input.hooks,
+      cli_tools: input.cli_tools,
+      env: input.env,
+    };
+    state.workspaces[idx] = updated;
+    return updated;
+  },
+
+  listAgents: async (): Promise<AgentProfile[]> => [...state.agents],
+
+  saveAgent: async (input: AgentProfileInput): Promise<AgentProfile> => {
+    const now = new Date().toISOString();
+    const existing = state.agents.find((a) => a.id === input.id);
+    const rec: AgentProfile = {
+      ...input,
+      source: existing?.source ?? "custom",
+      created_at: existing?.created_at ?? now,
+      updated_at: now,
+    };
+    state.agents = [rec, ...state.agents.filter((a) => a.id !== input.id)];
+    return rec;
+  },
+
+  deleteAgent: async (id: string): Promise<void> => {
+    state.agents = state.agents.filter((a) => a.id !== id);
+  },
+
+  resetBuiltinAgent: async (id: string): Promise<AgentProfile> => {
+    const found = state.agents.find((a) => a.id === id);
+    if (!found) throw new Error(`Agent not found: ${id}`);
+    return found;
+  },
+
+  previewMergedAgentConfig: async (
+    workspaceId: string,
+    agentId: string
+  ): Promise<MergedConfigPreview> => {
+    const ws = state.workspaces.find((w) => w.id === workspaceId);
+    const agent = state.agents.find((a) => a.id === agentId);
+    return {
+      runtime: agent?.runtime_id ?? ws?.default_runtime ?? "zero",
+      model: agent?.model_id ?? ws?.default_model ?? null,
+      reasoning_effort: agent?.reasoning_effort ?? ws?.default_reasoning_effort ?? null,
+      agent: agentId,
+      skills: Array.from(new Set([...(ws?.skills ?? []), ...(agent?.skills ?? [])])),
+      hooks: Array.from(new Set(["protect-zeroflow-dir", ...(ws?.hooks ?? [])])),
+      custom_hooks: agent?.hooks.filter((h) => h.kind === "command") ?? [],
+      mcp: Array.from(new Set(["zeroflow-core", ...(ws?.mcps ?? []), ...(agent?.mcps ?? [])])),
+      cli: Array.from(new Set(["zf", ...(ws?.cli_tools ?? []), ...(agent?.cli_tools ?? [])])),
+      env: { ...(ws?.env ?? {}), ...(agent?.env ?? {}) },
+      disallowed_tools: ["Agent", "Task", "AskUserQuestion", "spawn_agent"],
+      tools_policy: agent?.tools_policy ?? {
+        allow_shell: true,
+        allow_file_write: true,
+        disallowed_tools: [],
+      },
+    };
+  },
+
+  listSharedSkills: async (): Promise<SharedSkill[]> => [...state.sharedSkills],
+
+  saveSharedSkill: async (input: SharedSkillInput): Promise<SharedSkill> => {
+    const now = new Date().toISOString();
+    const existing = state.sharedSkills.find((s) => s.id === input.id);
+    const rec: SharedSkill = {
+      ...input,
+      source: existing?.source ?? "custom",
+      source_path: existing?.source_path ?? null,
+      created_at: existing?.created_at ?? now,
+      updated_at: now,
+    };
+    state.sharedSkills = [rec, ...state.sharedSkills.filter((s) => s.id !== input.id)];
+    return rec;
+  },
+
+  deleteSharedSkill: async (id: string): Promise<void> => {
+    state.sharedSkills = state.sharedSkills.filter((s) => s.id !== id);
+  },
+
+  scanLocalSkills: async (): Promise<SharedSkill[]> => [...state.sharedSkills],
+
+  listSharedMcps: async (): Promise<SharedMcpServer[]> => [...state.sharedMcps],
+
+  saveSharedMcp: async (input: SharedMcpInput): Promise<SharedMcpServer> => {
+    const now = new Date().toISOString();
+    const existing = state.sharedMcps.find((m) => m.id === input.id);
+    const rec: SharedMcpServer = {
+      ...input,
+      source: existing?.source ?? "custom",
+      created_at: existing?.created_at ?? now,
+      updated_at: now,
+    };
+    state.sharedMcps = [rec, ...state.sharedMcps.filter((m) => m.id !== input.id)];
+    return rec;
+  },
+
+  deleteSharedMcp: async (id: string): Promise<void> => {
+    state.sharedMcps = state.sharedMcps.filter((m) => m.id !== id);
+  },
+
+  scanLocalMcps: async (): Promise<SharedMcpServer[]> => [...state.sharedMcps],
 };

@@ -13,6 +13,7 @@ const STATUS_MAP: Record<
   completed: { label: "已完成", variant: "ok", dot: true },
   failed: { label: "失败", variant: "err", dot: true },
   cancelled: { label: "已取消", variant: "neutral" },
+  archived: { label: "已归档", variant: "neutral" },
   resolved: { label: "已处理", variant: "ok", dot: true },
   open: { label: "待解决", variant: "warn", dot: true },
 };

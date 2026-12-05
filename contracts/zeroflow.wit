@@ -7,19 +7,27 @@ interface types {
     supports-tool-blacklist: bool,
     supports-hooks: bool,
     supports-mcp: bool,
+    supports-reasoning-effort: bool,
   }
 
   record model-descriptor {
     id: string,
     display-name: string,
     context-window: u32,
+    description: option<string>,
+    is-default: bool,
+    default-reasoning-effort: option<string>,
+    supported-reasoning-efforts: list<string>,
   }
 
   record runtime-info {
     id: string,
     display-name: string,
     cli-version: option<string>,
+    binary-path: option<string>,
+    online: bool,
     authenticated: bool,
+    account-label: option<string>,
     status-message: option<string>,
     capabilities: runtime-capability,
     models: list<model-descriptor>,
@@ -33,6 +41,9 @@ interface types {
   record exec-request {
     cwd: string,
     model: string,
+    reasoning-effort: option<string>,
+    binary-path: option<string>,
+    extra-args: list<string>,
     system-prompt: string,
     prompt: string,
     env: list<env-pair>,
@@ -67,12 +78,17 @@ interface types {
 }
 
 interface adapter {
-  use types.{runtime-info, exec-request, agent-event};
+  use types.{runtime-info, exec-request, agent-event, env-pair};
 
   /// 探测本机运行时可用性、版本与已登录状态。
   /// @idempotent
   /// @timeout(10s)
   probe: func() -> runtime-info;
+
+  /// 使用自定义二进制路径和环境变量探测本机运行时。
+  /// @idempotent
+  /// @timeout(15s)
+  probe-with-config: func(binary-path: option<string>, env: list<env-pair>) -> runtime-info;
 
   /// 受控执行会话能力对象：丢弃 own<agent-session> 自动触发 $release 清理子进程。
   resource agent-session {

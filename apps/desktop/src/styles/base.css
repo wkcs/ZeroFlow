@@ -111,7 +111,7 @@ pre,
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *,
+  *:not(.zf-spin):not(.zf-spinner),
   *::before,
   *::after {
     animation-duration: 0.01ms !important;

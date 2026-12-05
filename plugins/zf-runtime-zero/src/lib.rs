@@ -10,7 +10,7 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, ExecRequest, ModelDescriptor, RuntimeCapability, RuntimeInfo, TokenUsage,
+    AgentEvent, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability, RuntimeInfo, TokenUsage,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -163,22 +163,38 @@ struct ZeroRuntimeImpl;
 #[zpf_sdk::async_trait]
 impl Adapter for ZeroRuntimeImpl {
     async fn probe(&self) -> Result<RuntimeInfo> {
+        self.probe_with_config(None, Vec::new()).await
+    }
+
+    async fn probe_with_config(
+        &self,
+        _binary_path: Option<String>,
+        _env: Vec<EnvPair>,
+    ) -> Result<RuntimeInfo> {
         Ok(RuntimeInfo {
             id: "zero".into(),
             display_name: "ZeroAgent Builtin Runtime".into(),
             cli_version: Some(env!("CARGO_PKG_VERSION").into()),
+            binary_path: Some("builtin://zf.runtime.zero".into()),
+            online: true,
             authenticated: true,
+            account_label: Some("ZeroPluginFW 内核内置".into()),
             status_message: Some("内置纯插件运行时就绪（零外部依赖）".into()),
             capabilities: RuntimeCapability {
                 supports_resume: true,
                 supports_tool_blacklist: true,
                 supports_hooks: true,
                 supports_mcp: true,
+                supports_reasoning_effort: false,
             },
             models: vec![ModelDescriptor {
                 id: "zero/deterministic-v1".into(),
                 display_name: "Zero Deterministic v1".into(),
                 context_window: 128_000,
+                description: Some("确定性本地仿真与协议执行引擎".into()),
+                is_default: true,
+                default_reasoning_effort: None,
+                supported_reasoning_efforts: Vec::new(),
             }],
         })
     }

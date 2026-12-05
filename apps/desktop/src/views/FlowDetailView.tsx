@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Archive,
+  ArchiveRestore,
   ArrowLeft,
   Bot,
   FileCode2,
@@ -10,11 +12,18 @@ import {
   Radio,
   RotateCcw,
   ShieldAlert,
+  Trash2,
 } from "lucide-react";
 import { api, subscribeTauriEvent } from "../api";
 import { ChatComposer } from "../components/chat/ChatComposer";
 import { CodexChatTimeline } from "../components/chat/CodexChatTimeline";
-import type { ChatAttachment, SlashCommandDef } from "../components/chat/chatTypes";
+import {
+  inferToolKind,
+  type AgentStreamDeltaPayload,
+  type ChatAttachment,
+  type LiveStreamingTurn,
+  type SlashCommandDef,
+} from "../components/chat/chatTypes";
 import { FlowTopologyGraph } from "../components/flow/FlowTopologyGraph";
 import {
   Badge,
@@ -22,6 +31,7 @@ import {
   Card,
   CodeBlock,
   EmptyState,
+  Modal,
   Panel,
   PanelBody,
   PanelHeader,
@@ -29,21 +39,18 @@ import {
   StatusBadge,
   ToastBanner,
 } from "../components/ui";
-import type { FlowDetail, RuntimeInfo, TranscriptItemRecord } from "../types";
-
-interface AgentStreamDeltaPayload {
-  flow_id: string;
-  node_key: string;
-  step_key: string | null;
-  role: string;
-  runtime_id: string;
-  content: string;
-}
+import type {
+  FlowDetail,
+  RuntimeView,
+  TranscriptItemRecord,
+  WorkspaceRecord,
+} from "../types";
 
 interface Props {
   workspaceId: string;
   flowId: string;
-  runtimes: RuntimeInfo[];
+  runtimeConfigs: RuntimeView[];
+  activeWorkspace: WorkspaceRecord | null;
   onBack: () => void;
   onOpenApprovals: () => void;
 }
@@ -54,29 +61,181 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function applyDeltaBatchToLiveTurn(
+  prev: LiveStreamingTurn | null,
+  batch: AgentStreamDeltaPayload[]
+): LiveStreamingTurn {
+  const first = batch[0];
+  let next: LiveStreamingTurn = prev
+    ? {
+        ...prev,
+        tool_calls: prev.tool_calls.map((t) => ({ ...t })),
+        warnings: [...prev.warnings],
+      }
+    : {
+        runtime_id: first.runtime_id,
+        model_id: first.model_id ?? null,
+        startedAt: Date.now(),
+        thinking: "",
+        thinkingStartedAt: null,
+        thinkingDoneAt: null,
+        tool_calls: [],
+        content: "",
+        statusText: null,
+        warnings: [],
+      };
+
+  for (const d of batch) {
+    if (d.model_id) next.model_id = d.model_id;
+    switch (d.role) {
+      case "thinking": {
+        if (next.thinkingStartedAt == null) {
+          next.thinkingStartedAt = Date.now();
+        }
+        next.thinking += d.content;
+        next.statusText = null;
+        break;
+      }
+      case "assistant": {
+        if (next.thinkingStartedAt != null && next.thinkingDoneAt == null) {
+          next.thinkingDoneAt = Date.now();
+        }
+        next.content += d.content;
+        next.statusText = null;
+        break;
+      }
+      case "tool_call": {
+        const cid = d.call_id ?? `tc-${Date.now()}-${next.tool_calls.length}`;
+        const title = d.tool_name ?? "tool";
+        const idx = next.tool_calls.findIndex((t) => t.id === cid);
+        if (idx >= 0) {
+          next.tool_calls[idx] = {
+            ...next.tool_calls[idx],
+            title,
+            target: d.content || next.tool_calls[idx].target,
+            status: "running",
+          };
+        } else {
+          next.tool_calls.push({
+            id: cid,
+            kind: inferToolKind(title),
+            title,
+            target: d.content || undefined,
+            status: "running",
+          });
+        }
+        next.statusText = null;
+        break;
+      }
+      case "tool_result": {
+        const cid = d.call_id;
+        const idx = cid
+          ? next.tool_calls.findIndex((t) => t.id === cid)
+          : next.tool_calls.length - 1;
+        if (idx >= 0) {
+          next.tool_calls[idx] = {
+            ...next.tool_calls[idx],
+            status: d.is_error ? "error" : "done",
+            output: d.content || next.tool_calls[idx].output,
+          };
+        }
+        next.statusText = null;
+        break;
+      }
+      case "status": {
+        if (!next.thinking && next.tool_calls.length === 0 && !next.content) {
+          next.statusText = d.content.trim() || null;
+        }
+        break;
+      }
+      case "system": {
+        if (d.content.trim()) {
+          next.warnings.push(d.content.trim());
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  return next;
+}
+
 export function FlowDetailView({
   workspaceId,
   flowId,
-  runtimes,
+  runtimeConfigs,
+  activeWorkspace,
   onBack,
   onOpenApprovals,
 }: Props) {
   const [detail, setDetail] = useState<FlowDetail | null>(null);
   const [selectedNode, setSelectedNode] = useState<string | null>(null);
   const [orchMessages, setOrchMessages] = useState<TranscriptItemRecord[]>([]);
+  const [optimisticHuman, setOptimisticHuman] = useState<TranscriptItemRecord | null>(null);
+  const [liveTurn, setLiveTurn] = useState<LiveStreamingTurn | null>(null);
   const [subMessages, setSubMessages] = useState<TranscriptItemRecord[]>([]);
   const [liveBuffer, setLiveBuffer] = useState<string>("");
-  const [runtimeChoice, setRuntimeChoice] = useState<string>("codex");
-  const [modelChoice, setModelChoice] = useState<string>("gpt-5-codex");
+  const [runtimeChoice, setRuntimeChoice] = useState<string>("");
+  const [modelChoice, setModelChoice] = useState<string>("");
+  const [effortChoice, setEffortChoice] = useState<string>("");
   const [rightOpen, setRightOpen] = useState(true);
   const [rightTab, setRightTab] = useState<"subagent" | "artifacts" | "docs">("subagent");
   const [docTab, setDocTab] = useState<"readme" | "resume">("readme");
   const [diffText, setDiffText] = useState<string | null>(null);
   const [diffArtifact, setDiffArtifact] = useState<string | null>(null);
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
 
   const pendingDeltasRef = useRef<AgentStreamDeltaPayload[]>([]);
   const rafScheduledRef = useRef(false);
+
+  useEffect(() => {
+    if (runtimeChoice || runtimeConfigs.length === 0) return;
+
+    const wsRt = activeWorkspace?.default_runtime
+      ? runtimeConfigs.find((r) => r.runtime_id === activeWorkspace.default_runtime)
+      : undefined;
+
+    const chosenRt =
+      (wsRt && wsRt.enabled && (wsRt.scan?.models.length ?? 0) > 0 ? wsRt : undefined) ??
+      runtimeConfigs.find(
+        (r) =>
+          r.enabled &&
+          r.status === "ready" &&
+          (r.runtime_id === "claude-code" || r.runtime_id === "codex") &&
+          (r.scan?.models.length ?? 0) > 0
+      ) ??
+      runtimeConfigs.find(
+        (r) => r.enabled && r.status === "ready" && (r.scan?.models.length ?? 0) > 0
+      ) ??
+      runtimeConfigs.find((r) => r.enabled && (r.scan?.models.length ?? 0) > 0) ??
+      runtimeConfigs[0];
+
+    if (!chosenRt) return;
+    const models = chosenRt.scan?.models ?? [];
+    const wsModel =
+      activeWorkspace?.default_model &&
+      models.some((m) => m.id === activeWorkspace.default_model)
+        ? activeWorkspace.default_model
+        : null;
+    const pickedModel =
+      wsModel ??
+      chosenRt.default_model ??
+      models.find((m) => m.is_default)?.id ??
+      models[0]?.id ??
+      "";
+    const modelObj = models.find((m) => m.id === pickedModel);
+    const pickedEffort =
+      activeWorkspace?.default_reasoning_effort ??
+      chosenRt.default_reasoning_effort ??
+      modelObj?.default_reasoning_effort ??
+      "";
+
+    setRuntimeChoice(chosenRt.runtime_id);
+    setModelChoice(pickedModel);
+    setEffortChoice(pickedEffort);
+  }, [runtimeChoice, runtimeConfigs, activeWorkspace]);
 
   const loadAll = useCallback(async () => {
     const d = await api.getFlowDetail(workspaceId, flowId);
@@ -105,13 +264,27 @@ export function FlowDetailView({
           rafScheduledRef.current = false;
           const batch = pendingDeltasRef.current.splice(0);
           if (batch.length === 0) return;
-          const appended = batch
-            .map(
-              (d) =>
-                `[${d.node_key}${d.step_key ? `/${d.step_key}` : ""} | ${d.role}] ${d.content}`
-            )
-            .join("\n");
-          setLiveBuffer((prev) => `${prev ? `${prev}\n` : ""}${appended}`.slice(-12000));
+
+          const orchBatch = batch.filter(
+            (d) => d.channel === "orchestrator" || d.node_key === "_orchestrator"
+          );
+          const subBatch = batch.filter(
+            (d) => d.channel !== "orchestrator" && d.node_key !== "_orchestrator"
+          );
+
+          if (orchBatch.length > 0) {
+            setLiveTurn((prev) => applyDeltaBatchToLiveTurn(prev, orchBatch));
+          }
+
+          if (subBatch.length > 0) {
+            const appended = subBatch
+              .map(
+                (d) =>
+                  `[${d.node_key}${d.step_key ? `/${d.step_key}` : ""} | ${d.role}] ${d.content}`
+              )
+              .join("\n");
+            setLiveBuffer((prev) => `${prev ? `${prev}\n` : ""}${appended}`.slice(-12000));
+          }
         });
       }
     }).then((fn) => cleanups.push(fn));
@@ -137,7 +310,6 @@ export function FlowDetailView({
     slashCommand?: string;
   }) => {
     const parts: string[] = [];
-    if (modelChoice) parts.push(`[model:${modelChoice}]`);
     if (attachments.length > 0) {
       parts.push(`[files:${attachments.map((a) => a.name).join(",")}]`);
     }
@@ -152,8 +324,54 @@ export function FlowDetailView({
       parts.push(snippets);
     }
 
-    await api.chatOrchestrator(workspaceId, flowId, parts.join(" "));
-    await loadAll();
+    const displayPrompt = baseText || "(附件)";
+    setOptimisticHuman({
+      id: -Date.now(),
+      flow_id: flowId,
+      channel: "orchestrator",
+      node_key: null,
+      step_key: null,
+      attempt: 1,
+      role: "human",
+      runtime_id: runtimeChoice || null,
+      model_id: modelChoice || null,
+      content: displayPrompt,
+      metadata_json: JSON.stringify({
+        attachments: attachments.map((a) => ({ id: a.id, name: a.name, size: a.size, mime: a.mime })),
+        slash_command: slashCommand,
+      }),
+      created_at: new Date().toISOString(),
+    });
+    setLiveTurn({
+      runtime_id: runtimeChoice || "runtime",
+      model_id: modelChoice || null,
+      startedAt: Date.now(),
+      thinking: "",
+      thinkingStartedAt: null,
+      thinkingDoneAt: null,
+      tool_calls: [],
+      content: "",
+      statusText: null,
+      warnings: [],
+    });
+
+    try {
+      await api.chatOrchestrator(
+        workspaceId,
+        flowId,
+        parts.join(" "),
+        runtimeChoice || undefined,
+        modelChoice || undefined,
+        effortChoice || undefined
+      );
+      await loadAll();
+    } catch (e) {
+      setBusyMsg(String(e));
+      await loadAll().catch(() => {});
+    } finally {
+      setOptimisticHuman(null);
+      setLiveTurn(null);
+    }
   };
 
   const handleRunNode = useCallback(
@@ -167,7 +385,9 @@ export function FlowDetailView({
           flowId,
           nodeKey,
           `执行节点 ${nodeKey}`,
-          rtOverride
+          rtOverride,
+          modelChoice || undefined,
+          effortChoice || undefined
         );
         await loadAll();
         setBusyMsg(null);
@@ -176,7 +396,7 @@ export function FlowDetailView({
         await loadAll();
       }
     },
-    [workspaceId, flowId, runtimeChoice, loadAll]
+    [workspaceId, flowId, runtimeChoice, modelChoice, effortChoice, loadAll]
   );
 
   const handleRunStep = useCallback(
@@ -190,7 +410,9 @@ export function FlowDetailView({
           flowId,
           stepKey,
           `执行 Step ${stepKey}`,
-          rtOverride
+          rtOverride,
+          modelChoice || undefined,
+          effortChoice || undefined
         );
         await loadAll();
         setBusyMsg(null);
@@ -199,7 +421,7 @@ export function FlowDetailView({
         await loadAll();
       }
     },
-    [workspaceId, flowId, runtimeChoice, loadAll]
+    [workspaceId, flowId, runtimeChoice, modelChoice, effortChoice, loadAll]
   );
 
   const handleExpandDynamic = useCallback(
@@ -232,6 +454,31 @@ export function FlowDetailView({
         : "恢复扫描完成，无中断步"
     );
     await loadAll();
+  };
+
+  const handleToggleArchive = async () => {
+    if (!detail) return;
+    try {
+      if (detail.flow.status === "archived") {
+        await api.unarchiveFlow(workspaceId, flowId);
+      } else {
+        await api.archiveFlow(workspaceId, flowId);
+      }
+      await loadAll();
+    } catch (e) {
+      setBusyMsg(String(e));
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    try {
+      await api.deleteFlow(workspaceId, flowId);
+      setDeleteModalOpen(false);
+      onBack();
+    } catch (e) {
+      setBusyMsg(String(e));
+      setDeleteModalOpen(false);
+    }
   };
 
   const handleExecuteSlash = async (cmd: SlashCommandDef): Promise<boolean> => {
@@ -290,6 +537,13 @@ export function FlowDetailView({
   }
 
   const pendingApprovals = detail.approvals.filter((a) => a.status === "pending").length;
+  const headerBadgeText = `${runtimeChoice || "default"}${modelChoice ? ` · ${modelChoice}` : ""}${
+    effortChoice ? ` · ${effortChoice}` : ""
+  }`;
+  const isArchived = detail.flow.status === "archived";
+  const displayedOrchMessages = optimisticHuman
+    ? [...orchMessages, optimisticHuman]
+    : orchMessages;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
@@ -313,6 +567,13 @@ export function FlowDetailView({
           )}
           <Button variant="secondary" size="sm" onClick={() => void handleRecover()}>
             <RotateCcw size={14} /> 恢复扫描
+          </Button>
+          <Button variant="secondary" size="sm" onClick={() => void handleToggleArchive()}>
+            {isArchived ? <ArchiveRestore size={14} /> : <Archive size={14} />}
+            {isArchived ? "恢复" : "归档"}
+          </Button>
+          <Button variant="danger" size="sm" onClick={() => setDeleteModalOpen(true)}>
+            <Trash2 size={14} /> 删除
           </Button>
           <Button
             variant="ghost"
@@ -358,30 +619,34 @@ export function FlowDetailView({
           </div>
         </Panel>
 
-        {/* 中栏：Codex 风格对话区 + 增强输入器 */}
+        {/* 中栏：实时流式对话区 */}
         <Panel>
           <PanelHeader
             title="编排会话"
             icon={<Bot size={14} />}
             actions={
               <Badge variant="neutral" mono>
-                {modelChoice}
+                {headerBadgeText}
               </Badge>
             }
           />
 
-          <CodexChatTimeline items={orchMessages} />
+          <CodexChatTimeline items={displayedOrchMessages} liveTurn={liveTurn} />
 
           <ChatComposer
-            runtimes={runtimes}
+            runtimeConfigs={runtimeConfigs}
             selectedRuntimeId={runtimeChoice}
             selectedModelId={modelChoice}
-            onSelectModel={(rtId, mId) => {
+            selectedEffort={effortChoice}
+            onSelectModel={(rtId, mId, defEffort) => {
               setRuntimeChoice(rtId);
               setModelChoice(mId);
+              setEffortChoice(defEffort ?? "");
             }}
+            onSelectEffort={setEffortChoice}
             onSend={handleSendChat}
             onExecuteSlash={handleExecuteSlash}
+            disabled={Boolean(liveTurn)}
           />
         </Panel>
 
@@ -535,6 +800,26 @@ export function FlowDetailView({
           </Panel>
         )}
       </div>
+
+      <Modal
+        open={deleteModalOpen}
+        onClose={() => setDeleteModalOpen(false)}
+        title="删除工作流"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setDeleteModalOpen(false)}>
+              取消
+            </Button>
+            <Button variant="danger" onClick={() => void handleConfirmDelete()}>
+              删除
+            </Button>
+          </>
+        }
+      >
+        <div style={{ fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
+          确定永久删除 <strong className="zf-mono">{detail.flow.flow_id}</strong>（{detail.flow.workflow_name}）？此操作不可撤销。
+        </div>
+      </Modal>
     </div>
   );
 }

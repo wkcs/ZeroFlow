@@ -1,5 +1,6 @@
 //! OpenCode CLI Runtime 适配器（通过隔离 `XDG_CONFIG_HOME` 注入受限 `opencode.json`）。
 
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -10,7 +11,7 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, ExecRequest, ModelDescriptor, RuntimeCapability, RuntimeInfo,
+    AgentEvent, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability, RuntimeInfo,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -117,30 +118,59 @@ struct OpenCodeRuntimeImpl;
 #[zpf_sdk::async_trait]
 impl Adapter for OpenCodeRuntimeImpl {
     async fn probe(&self) -> Result<RuntimeInfo> {
-        let bin = find_binary("opencode");
-        let ver = bin.as_deref().and_then(read_version);
+        self.probe_with_config(None, Vec::new()).await
+    }
+
+    async fn probe_with_config(
+        &self,
+        binary_path: Option<String>,
+        env: Vec<EnvPair>,
+    ) -> Result<RuntimeInfo> {
+        let custom = binary_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && Path::new(s).is_file())
+            .map(ToString::to_string);
+        let bin = custom.or_else(|| find_binary("opencode"));
+        let ver = bin.as_deref().and_then(|b| read_version(b, &env));
+        let online = bin.is_some() && ver.is_some();
+        let models = if online {
+            read_opencode_models(bin.as_deref().unwrap(), &env)
+        } else {
+            Vec::new()
+        };
         Ok(RuntimeInfo {
             id: "opencode".into(),
             display_name: "OpenCode CLI".into(),
             cli_version: ver,
-            authenticated: bin.is_some(),
-            status_message: Some(if bin.is_some() { "就绪" } else { "未检测到 opencode CLI" }.into()),
+            binary_path: bin,
+            online,
+            authenticated: online,
+            account_label: None,
+            status_message: Some(if online {
+                format!("在线就绪 · 已发现 {} 个模型", models.len())
+            } else {
+                "未检测到 opencode CLI".into()
+            }),
             capabilities: RuntimeCapability {
                 supports_resume: true,
                 supports_tool_blacklist: false,
                 supports_hooks: false,
                 supports_mcp: true,
+                supports_reasoning_effort: false,
             },
-            models: vec![ModelDescriptor {
-                id: "opencode/default".into(),
-                display_name: "OpenCode Default".into(),
-                context_window: 128_000,
-            }],
+            models,
         })
     }
 
     async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
-        let Some(binary) = find_binary("opencode") else {
+        let custom = req
+            .binary_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && Path::new(s).is_file())
+            .map(ToString::to_string);
+        let Some(binary) = custom.or_else(|| find_binary("opencode")) else {
             return Ok(WitResult::Err("未在本机 PATH 中找到 `opencode` CLI".into()));
         };
         Ok(WitResult::Ok(AgentSession::local(OpenCodeSession {
@@ -149,6 +179,39 @@ impl Adapter for OpenCodeRuntimeImpl {
             child: Arc::new(Mutex::new(None)),
         })))
     }
+}
+
+fn read_opencode_models(bin: &str, env: &[EnvPair]) -> Vec<ModelDescriptor> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("models");
+    for kv in env {
+        cmd.env(&kv.key, &kv.value);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && l.contains('/'))
+        .map(|id| ModelDescriptor {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            context_window: 0,
+            description: None,
+            is_default: false,
+            default_reasoning_effort: None,
+            supported_reasoning_efforts: Vec::new(),
+        })
+        .collect()
 }
 
 fn find_binary(name: &str) -> Option<String> {
@@ -173,9 +236,12 @@ fn find_binary(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn read_version(bin: &str) -> Option<String> {
+fn read_version(bin: &str, env: &[EnvPair]) -> Option<String> {
     let mut cmd = std::process::Command::new(bin);
     cmd.arg("--version");
+    for kv in env {
+        cmd.env(&kv.key, &kv.value);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -185,7 +251,8 @@ fn read_version(bin: &str) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
 }
 
 pub struct OpenCodeRuntimePlugin {

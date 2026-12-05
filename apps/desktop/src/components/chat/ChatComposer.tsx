@@ -15,9 +15,10 @@ import {
   FileText,
   Paperclip,
   Slash,
+  Sparkles,
   X,
 } from "lucide-react";
-import type { RuntimeInfo } from "../../types";
+import type { RuntimeStatus, RuntimeView } from "../../types";
 import {
   SLASH_COMMANDS,
   type ChatAttachment,
@@ -25,10 +26,12 @@ import {
 } from "./chatTypes";
 
 interface Props {
-  runtimes: RuntimeInfo[];
+  runtimeConfigs: RuntimeView[];
   selectedRuntimeId: string;
   selectedModelId: string;
-  onSelectModel: (runtimeId: string, modelId: string) => void;
+  selectedEffort: string;
+  onSelectModel: (runtimeId: string, modelId: string, defaultEffort?: string) => void;
+  onSelectEffort: (effort: string) => void;
   onSend: (payload: {
     text: string;
     attachments: ChatAttachment[];
@@ -37,6 +40,20 @@ interface Props {
   onExecuteSlash?: (cmd: SlashCommandDef, args: string) => Promise<boolean> | boolean;
   disabled?: boolean;
 }
+
+const STATUS_DOT_COLOR: Record<RuntimeStatus, string> = {
+  ready: "var(--zf-ok)",
+  need_login: "var(--zf-warn)",
+  offline: "var(--zf-err)",
+  disabled: "var(--zf-text-faint)",
+};
+
+const STATUS_TEXT: Record<RuntimeStatus, string> = {
+  ready: "就绪",
+  need_login: "需登录",
+  offline: "离线",
+  disabled: "禁用",
+};
 
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes}B`;
@@ -75,10 +92,12 @@ async function fileToAttachment(file: File): Promise<ChatAttachment> {
 }
 
 export function ChatComposer({
-  runtimes,
+  runtimeConfigs,
   selectedRuntimeId,
   selectedModelId,
+  selectedEffort,
   onSelectModel,
+  onSelectEffort,
   onSend,
   onExecuteSlash,
   disabled = false,
@@ -87,6 +106,7 @@ export function ChatComposer({
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [dragging, setDragging] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
+  const [effortOpen, setEffortOpen] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
   const [forceSlashOpen, setForceSlashOpen] = useState(false);
   const [sending, setSending] = useState(false);
@@ -118,6 +138,7 @@ export function ChatComposer({
     const onDocClick = (e: MouseEvent) => {
       if (!composerRef.current?.contains(e.target as Node)) {
         setModelOpen(false);
+        setEffortOpen(false);
         setForceSlashOpen(false);
       }
     };
@@ -240,9 +261,13 @@ export function ChatComposer({
     }
   };
 
-  const activeRuntime = runtimes.find((r) => r.id === selectedRuntimeId);
-  const activeModelObj = activeRuntime?.models.find((m) => m.id === selectedModelId);
-  const displayModel = activeModelObj?.display_name ?? selectedModelId ?? selectedRuntimeId;
+  const activeRuntime = runtimeConfigs.find((r) => r.runtime_id === selectedRuntimeId);
+  const activeModels = activeRuntime?.scan?.models ?? [];
+  const activeModelObj = activeModels.find((m) => m.id === selectedModelId);
+  const supportedEfforts = activeModelObj?.supported_reasoning_efforts ?? [];
+  const displayModel =
+    activeModelObj?.display_name ??
+    (selectedModelId || activeRuntime?.display_name || selectedRuntimeId || "选择运行时");
 
   return (
     <div
@@ -278,43 +303,102 @@ export function ChatComposer({
       {/* Model & Runtime Popover */}
       {modelOpen && (
         <div className="zf-composer-popover zf-model-menu">
-          {runtimes.map((rt) => (
-            <div key={rt.id} className="zf-model-group">
-              <div className="zf-model-group-head">
-                <span>{rt.display_name}</span>
-                <span
-                  className="zf-dot"
-                  style={{
-                    background: rt.authenticated ? "var(--zf-ok)" : "var(--zf-warn)",
-                  }}
-                />
-              </div>
-              {rt.models.map((m) => {
-                const isSelected =
-                  selectedRuntimeId === rt.id && selectedModelId === m.id;
-                return (
-                  <button
-                    key={`${rt.id}/${m.id}`}
-                    type="button"
-                    className={`zf-model-item ${isSelected ? "is-selected" : ""}`.trim()}
-                    onClick={() => {
-                      onSelectModel(rt.id, m.id);
-                      setModelOpen(false);
+          {runtimeConfigs.map((rt) => {
+            const models = rt.scan?.models ?? [];
+            return (
+              <div key={rt.runtime_id} className="zf-model-group">
+                <div className="zf-model-group-head">
+                  <span>
+                    {rt.display_name} · {STATUS_TEXT[rt.status]}
+                  </span>
+                  <span
+                    className="zf-dot"
+                    style={{
+                      background: STATUS_DOT_COLOR[rt.status],
+                    }}
+                  />
+                </div>
+                {models.length === 0 ? (
+                  <div
+                    style={{
+                      padding: "5px 8px",
+                      fontSize: "var(--zf-text-2xs)",
+                      color: "var(--zf-text-faint)",
                     }}
                   >
-                    <span className="zf-model-item-main">
-                      <span>{m.display_name}</span>
-                      <code className="zf-model-id">{m.id}</code>
-                    </span>
-                    <span className="zf-model-item-meta">
-                      <span className="zf-tabular">{formatCtx(m.context_window)}</span>
-                      {isSelected && <Check size={13} style={{ color: "var(--zf-accent)" }} />}
-                    </span>
-                  </button>
-                );
-              })}
+                    未发现可用模型（请在「运行时」页扫描）
+                  </div>
+                ) : (
+                  models.map((m) => {
+                    const isSelected =
+                      selectedRuntimeId === rt.runtime_id && selectedModelId === m.id;
+                    return (
+                      <button
+                        key={`${rt.runtime_id}/${m.id}`}
+                        type="button"
+                        disabled={!rt.enabled}
+                        className={`zf-model-item ${isSelected ? "is-selected" : ""}`.trim()}
+                        onClick={() => {
+                          onSelectModel(
+                            rt.runtime_id,
+                            m.id,
+                            m.default_reasoning_effort ?? rt.default_reasoning_effort ?? ""
+                          );
+                          setModelOpen(false);
+                        }}
+                      >
+                        <span className="zf-model-item-main">
+                          <span>{m.display_name}</span>
+                          <code className="zf-model-id">{m.id}</code>
+                        </span>
+                        <span className="zf-model-item-meta">
+                          {m.context_window > 0 && (
+                            <span className="zf-tabular">{formatCtx(m.context_window)}</span>
+                          )}
+                          {isSelected && <Check size={13} style={{ color: "var(--zf-accent)" }} />}
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Reasoning Effort Popover */}
+      {effortOpen && supportedEfforts.length > 0 && (
+        <div className="zf-composer-popover zf-model-menu">
+          <div className="zf-model-group">
+            <div className="zf-model-group-head">
+              <span>思考等级 · {activeModelObj?.display_name}</span>
             </div>
-          ))}
+            {supportedEfforts.map((eff) => {
+              const isSelected = selectedEffort === eff;
+              return (
+                <button
+                  key={eff}
+                  type="button"
+                  className={`zf-model-item ${isSelected ? "is-selected" : ""}`.trim()}
+                  onClick={() => {
+                    onSelectEffort(eff);
+                    setEffortOpen(false);
+                  }}
+                >
+                  <span className="zf-model-item-main">
+                    <span>
+                      {eff}
+                      {activeModelObj?.default_reasoning_effort === eff ? " (默认)" : ""}
+                    </span>
+                  </span>
+                  <span className="zf-model-item-meta">
+                    {isSelected && <Check size={13} style={{ color: "var(--zf-accent)" }} />}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -397,6 +481,8 @@ export function ChatComposer({
               } else {
                 if (!text.startsWith("/")) setText("/");
                 setForceSlashOpen(true);
+                setModelOpen(false);
+                setEffortOpen(false);
                 textareaRef.current?.focus();
               }
             }}
@@ -410,6 +496,7 @@ export function ChatComposer({
             title="切换 Runtime / 模型"
             onClick={() => {
               setModelOpen((prev) => !prev);
+              setEffortOpen(false);
               setForceSlashOpen(false);
             }}
           >
@@ -417,6 +504,23 @@ export function ChatComposer({
             <span>{displayModel}</span>
             <ChevronDown size={12} />
           </button>
+
+          {supportedEfforts.length > 0 && (
+            <button
+              type="button"
+              className={`zf-composer-pill ${effortOpen ? "is-active" : ""}`.trim()}
+              title="切换思考等级 (Reasoning Effort)"
+              onClick={() => {
+                setEffortOpen((prev) => !prev);
+                setModelOpen(false);
+                setForceSlashOpen(false);
+              }}
+            >
+              <Sparkles size={12} />
+              <span>{selectedEffort || activeModelObj?.default_reasoning_effort || "effort"}</span>
+              <ChevronDown size={12} />
+            </button>
+          )}
         </div>
 
         <button

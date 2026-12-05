@@ -1,10 +1,11 @@
 //! 隔离执行环境装配（`execenv`）：生成独立 `mcp.json`、`hooks.json`、`ZF_STAGE_DIR`、Skills 注入与系统提示词。
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use zf_contracts::agent::parse_agent_markdown;
+use zf_contracts::agent::{normalize_agent_id, parse_agent_markdown, AgentHookKind};
 use zf_contracts::dsl::EffectiveStepConfig;
 use zf_contracts::zeroflow_runtime::types::{EnvPair, ExecRequest};
 
@@ -16,6 +17,23 @@ pub enum ExecEnvError {
     Agent(#[from] zf_contracts::agent::AgentParseError),
 }
 
+#[derive(Debug, Clone)]
+pub struct ResolvedSkillContent {
+    pub id: String,
+    pub content_md: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedMcpServer {
+    pub id: String,
+    pub transport: String,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub url: Option<String>,
+    pub headers: BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
+}
+
 pub struct ExecEnvSpec<'a> {
     pub workspace_root: &'a Path,
     pub templates_and_builtins_root: &'a Path,
@@ -25,6 +43,8 @@ pub struct ExecEnvSpec<'a> {
     pub node_key: &'a str,
     pub step_key: Option<&'a str>,
     pub eff: &'a EffectiveStepConfig,
+    pub resolved_skills: &'a [ResolvedSkillContent],
+    pub resolved_mcps: &'a [ResolvedMcpServer],
     pub prompt: String,
     pub upstream_recall_hints: &'a [String],
     pub rework_context: Option<&'a str>,
@@ -55,69 +75,222 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
     fs::create_dir_all(&stage_dir)?;
     fs::create_dir_all(&skills_root)?;
 
-    // 1. 生成专属 mcp.json（注入 zeroflow-core MCP Server 及环境变量）
+    let zf_bin = resolve_zf_binary(spec.templates_and_builtins_root);
+
+    // 1. 生成专属 mcp.json（注入 zeroflow-core + 所有已启用合并 MCP Servers）
     let mcp_config_path = root_dir.join("mcp.json");
-    let mcp_json = serde_json::json!({
-        "mcpServers": {
-            "zeroflow-core": {
-                "command": "zf",
-                "args": ["mcp"],
-                "env": {
-                    "ZF_SOCKET": spec.socket_endpoint,
-                    "ZF_RUN_TOKEN": spec.run_token,
-                    "ZF_FLOW_ID": spec.flow_id,
-                    "ZF_NODE_ID": spec.node_key,
-                    "ZF_STEP_ID": spec.step_key.unwrap_or(""),
-                    "ZF_STAGE_DIR": stage_dir.display().to_string(),
-                    "ZF_WORKSPACE": spec.workspace_root.display().to_string(),
-                }
+    let mut mcp_servers = serde_json::Map::new();
+    mcp_servers.insert(
+        "zeroflow-core".to_string(),
+        serde_json::json!({
+            "command": zf_bin,
+            "args": ["mcp"],
+            "env": {
+                "ZF_SOCKET": spec.socket_endpoint,
+                "ZF_RUN_TOKEN": spec.run_token,
+                "ZF_FLOW_ID": spec.flow_id,
+                "ZF_NODE_ID": spec.node_key,
+                "ZF_STEP_ID": spec.step_key.unwrap_or(""),
+                "ZF_STAGE_DIR": stage_dir.display().to_string(),
+                "ZF_WORKSPACE": spec.workspace_root.display().to_string(),
             }
+        }),
+    );
+    for srv in spec.resolved_mcps {
+        if srv.id == "zeroflow-core" {
+            continue;
         }
-    });
+        if srv.transport == "stdio" {
+            if let Some(cmd) = &srv.command {
+                mcp_servers.insert(
+                    srv.id.clone(),
+                    serde_json::json!({
+                        "command": cmd,
+                        "args": srv.args,
+                        "env": srv.env,
+                    }),
+                );
+            }
+        } else if let Some(url) = &srv.url {
+            mcp_servers.insert(
+                srv.id.clone(),
+                serde_json::json!({
+                    "type": srv.transport,
+                    "url": url,
+                    "headers": srv.headers,
+                }),
+            );
+        }
+    }
+    let mcp_json = serde_json::json!({ "mcpServers": mcp_servers });
     fs::write(
         &mcp_config_path,
         serde_json::to_string_pretty(&mcp_json).unwrap_or_default(),
     )?;
 
-    // 2. 生成专属 hooks.json（禁权提示 + .zeroflow 保护声明）
-    let hooks_config_path = root_dir.join("hooks.json");
-    let hooks_json = serde_json::json!({
-        "zeroflow": {
-            "readonly_zeroflow": true,
-            "disallow_native_subagent": true,
-            "disallow_native_ask": true,
-            "hooks": spec.eff.hooks,
+    // 2. 先计算禁用/允许工具集合，再生成符合 Claude Code `--settings` 规范的 hooks.json
+    let mut disallowed_tools = spec.eff.disallowed_tools.clone();
+    for mandatory in ["Agent", "Task", "AskUserQuestion", "spawn_agent"] {
+        if !disallowed_tools.iter().any(|t| t == mandatory) {
+            disallowed_tools.push(mandatory.to_string());
         }
+    }
+    if !spec.eff.tools_policy.allow_shell {
+        for sh in ["Bash", "PowerShell", "shell"] {
+            if !disallowed_tools.iter().any(|t| t == sh) {
+                disallowed_tools.push(sh.to_string());
+            }
+        }
+    }
+    if !spec.eff.tools_policy.allow_file_write {
+        for wr in ["Write", "Edit", "NotebookEdit"] {
+            if !disallowed_tools.iter().any(|t| t == wr) {
+                disallowed_tools.push(wr.to_string());
+            }
+        }
+    }
+
+    let mut allowed_tools = Vec::new();
+    for server_id in mcp_servers.keys() {
+        allowed_tools.push(format!("mcp__{server_id}"));
+        allowed_tools.push(format!("mcp__{server_id}__*"));
+    }
+    for tool in [
+        "Read",
+        "Glob",
+        "Grep",
+        "LS",
+        "WebSearch",
+        "WebFetch",
+        "TodoWrite",
+        "ToolSearch",
+    ] {
+        if !disallowed_tools.iter().any(|d| d == tool) {
+            allowed_tools.push(tool.to_string());
+        }
+    }
+    if spec.eff.tools_policy.allow_file_write {
+        for tool in ["Edit", "Write", "MultiEdit", "NotebookEdit"] {
+            if !disallowed_tools.iter().any(|d| d == tool) {
+                allowed_tools.push(tool.to_string());
+            }
+        }
+    }
+    if spec.eff.tools_policy.allow_shell {
+        for tool in ["Bash", "PowerShell"] {
+            if !disallowed_tools.iter().any(|d| d == tool) {
+                allowed_tools.push(tool.to_string());
+            }
+        }
+    }
+
+    let hooks_config_path = root_dir.join("hooks.json");
+    let mut hooks_by_event: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    for h in &spec.eff.custom_hooks {
+        if !h.enabled || h.kind != AgentHookKind::Command || h.command.trim().is_empty() {
+            continue;
+        }
+        let event_key = if h.event.trim().is_empty() {
+            "PreToolUse"
+        } else {
+            h.event.trim()
+        };
+        let timeout_sec = h
+            .timeout_ms
+            .map(|ms| (ms / 1000).max(1))
+            .unwrap_or(30);
+        let matcher = if h.matcher.trim().is_empty() {
+            "*"
+        } else {
+            h.matcher.trim()
+        };
+        let entry = serde_json::json!({
+            "matcher": matcher,
+            "hooks": [{
+                "type": "command",
+                "command": h.command,
+                "timeout": timeout_sec,
+            }]
+        });
+        let arr = hooks_by_event
+            .entry(event_key.to_string())
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        if let Some(vec) = arr.as_array_mut() {
+            vec.push(entry);
+        }
+    }
+    let hooks_settings_json = serde_json::json!({
+        "permissions": {
+            "allow": allowed_tools,
+            "deny": disallowed_tools,
+        },
+        "hooks": hooks_by_event,
     });
     fs::write(
         &hooks_config_path,
-        serde_json::to_string_pretty(&hooks_json).unwrap_or_default(),
+        serde_json::to_string_pretty(&hooks_settings_json).unwrap_or_default(),
     )?;
+    let guard_meta_path = root_dir.join("zeroflow-guard.json");
+    let guard_meta = serde_json::json!({
+        "readonly_zeroflow": true,
+        "disallow_native_subagent": true,
+        "disallow_native_ask": true,
+        "hooks": spec.eff.hooks,
+    });
+    let _ = fs::write(
+        &guard_meta_path,
+        serde_json::to_string_pretty(&guard_meta).unwrap_or_default(),
+    );
 
-    // 3. 装配 Skills
+    // 3. 装配 Skills（优先公共库解析内容，回退 builtins/skills）
     let mut skills_dirs = Vec::new();
     let mut skill_prompts = String::new();
     for sk in &spec.eff.skills {
-        let src_skill = spec
-            .templates_and_builtins_root
-            .join("builtins")
-            .join("skills")
-            .join(sk)
-            .join("SKILL.md");
-        if src_skill.is_file() {
+        let content_opt = spec
+            .resolved_skills
+            .iter()
+            .find(|s| s.id == *sk)
+            .map(|s| s.content_md.clone())
+            .or_else(|| {
+                let src_skill = spec
+                    .templates_and_builtins_root
+                    .join("builtins")
+                    .join("skills")
+                    .join(sk)
+                    .join("SKILL.md");
+                if src_skill.is_file() {
+                    fs::read_to_string(&src_skill).ok()
+                } else {
+                    None
+                }
+            });
+        if let Some(content) = content_opt {
             let dest_dir = skills_root.join(sk);
             fs::create_dir_all(&dest_dir)?;
-            let content = fs::read_to_string(&src_skill)?;
             fs::write(dest_dir.join("SKILL.md"), &content)?;
             skills_dirs.push(dest_dir.display().to_string());
             skill_prompts.push_str(&format!("\n### Skill: {sk}\n{content}\n"));
         }
     }
 
-    // 4. 组装 System Prompt（agent.md + 协议守则 + 上游召回指针 + 返工上下文）
+    // 4. 组装 System Prompt（结构化 Agent / agent.md + 协议守则 + CLI 工具 + Skills + 上游召回 + 返工上下文）
     let mut sys_prompt = String::new();
-    if let Some(agent_rel) = &spec.eff.agent {
-        let candidate = spec.templates_and_builtins_root.join(agent_rel);
+    if let Some(override_sp) = spec
+        .eff
+        .system_prompt_override
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        sys_prompt.push_str(override_sp.trim());
+        sys_prompt.push('\n');
+    } else if let Some(agent_ref) = &spec.eff.agent {
+        let direct = spec.templates_and_builtins_root.join(agent_ref);
+        let fallback = spec
+            .templates_and_builtins_root
+            .join("builtins")
+            .join("agents")
+            .join(format!("{}.md", normalize_agent_id(agent_ref)));
+        let candidate = if direct.is_file() { direct } else { fallback };
         if candidate.is_file() {
             let raw = fs::read_to_string(&candidate)?;
             let def = parse_agent_markdown(&raw)?;
@@ -125,11 +298,24 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
             sys_prompt.push('\n');
         }
     }
+
     sys_prompt.push_str(
         "\n[ZeroFlow 系统约束]\n\
          - `.zeroflow/` 对所有 AI 严格只读，写入草稿至 `$ZF_STAGE_DIR` 并调用 `zf artifact register`；\n\
          - 禁止调用原生 Subagent 或 Ask 工具，人工确认必须调用 `zf ask` 或 `zf permission request`。\n",
     );
+    if !spec.eff.cli.is_empty() {
+        sys_prompt.push_str(&format!(
+            "- 允许使用的 CLI 工具集：{}\n",
+            spec.eff.cli.join(", ")
+        ));
+    }
+    if !spec.eff.tools_policy.allow_shell {
+        sys_prompt.push_str("- 当前 Agent 策略禁止执行 Shell/命令工具。\n");
+    }
+    if !spec.eff.tools_policy.allow_file_write {
+        sys_prompt.push_str("- 当前 Agent 策略禁止直接修改工作区代码文件。\n");
+    }
     if !skill_prompts.is_empty() {
         sys_prompt.push_str(&skill_prompts);
     }
@@ -145,56 +331,53 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         sys_prompt.push('\n');
     }
 
-    let env = vec![
-        EnvPair {
-            key: "ZF_SOCKET".into(),
-            value: spec.socket_endpoint.to_string(),
-        },
-        EnvPair {
-            key: "ZF_RUN_TOKEN".into(),
-            value: spec.run_token.to_string(),
-        },
-        EnvPair {
-            key: "ZF_FLOW_ID".into(),
-            value: spec.flow_id.to_string(),
-        },
-        EnvPair {
-            key: "ZF_NODE_ID".into(),
-            value: spec.node_key.to_string(),
-        },
-        EnvPair {
-            key: "ZF_STEP_ID".into(),
-            value: spec.step_key.unwrap_or("").to_string(),
-        },
-        EnvPair {
-            key: "ZF_STAGE_DIR".into(),
-            value: stage_dir.display().to_string(),
-        },
-        EnvPair {
-            key: "ZF_WORKSPACE".into(),
-            value: spec.workspace_root.display().to_string(),
-        },
-    ];
+    // 5. 合并环境变量（先用户/层配置 env，再注入 zf 所在目录到 PATH，最后锁定 ZF_* 系统环境变量）
+    let mut merged_env = spec.eff.env.clone();
+    if let Some(zf_parent) = Path::new(&zf_bin).parent().filter(|_| Path::new(&zf_bin).is_absolute()) {
+        let mut paths = vec![zf_parent.to_path_buf()];
+        let existing_path = merged_env
+            .get("PATH")
+            .cloned()
+            .or_else(|| std::env::var("PATH").ok())
+            .unwrap_or_default();
+        if !existing_path.is_empty() {
+            paths.extend(std::env::split_paths(&existing_path));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            merged_env.insert("PATH".into(), joined.to_string_lossy().into_owned());
+        }
+    }
+    merged_env.insert("ZF_SOCKET".into(), spec.socket_endpoint.to_string());
+    merged_env.insert("ZF_RUN_TOKEN".into(), spec.run_token.to_string());
+    merged_env.insert("ZF_FLOW_ID".into(), spec.flow_id.to_string());
+    merged_env.insert("ZF_NODE_ID".into(), spec.node_key.to_string());
+    merged_env.insert(
+        "ZF_STEP_ID".into(),
+        spec.step_key.unwrap_or("").to_string(),
+    );
+    merged_env.insert("ZF_STAGE_DIR".into(), stage_dir.display().to_string());
+    merged_env.insert(
+        "ZF_WORKSPACE".into(),
+        spec.workspace_root.display().to_string(),
+    );
+    let env: Vec<EnvPair> = merged_env
+        .into_iter()
+        .map(|(key, value)| EnvPair { key, value })
+        .collect();
 
     let request = ExecRequest {
         cwd: spec.workspace_root.display().to_string(),
-        model: spec
-            .eff
-            .model
-            .clone()
-            .unwrap_or_else(|| "zero/deterministic-v1".into()),
+        model: spec.eff.model.clone().unwrap_or_default(),
+        reasoning_effort: spec.eff.reasoning_effort.clone(),
+        binary_path: spec.eff.binary_path.clone(),
+        extra_args: spec.eff.extra_args.clone(),
         system_prompt: sys_prompt,
         prompt: spec.prompt,
         env,
         mcp_config_path: Some(mcp_config_path.display().to_string()),
         hooks_config_path: Some(hooks_config_path.display().to_string()),
         skills_dirs,
-        disallowed_tools: vec![
-            "Agent".into(),
-            "Task".into(),
-            "AskUserQuestion".into(),
-            "spawn_agent".into(),
-        ],
+        disallowed_tools,
         resume_session_id: spec.resume_session_id,
         timeout_ms: spec.timeout_ms,
         semantic_inactivity_ms: spec.semantic_inactivity_ms,
@@ -209,22 +392,75 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
     })
 }
 
+fn resolve_zf_binary(templates_root: &Path) -> String {
+    if let Ok(env_bin) = std::env::var("ZF_BIN") {
+        let p = PathBuf::from(env_bin.trim());
+        if p.is_file() {
+            return p.display().to_string();
+        }
+    }
+    let bin_name = if cfg!(windows) { "zf.exe" } else { "zf" };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(bin_name);
+            if sibling.is_file() {
+                return sibling.display().to_string();
+            }
+            if let Some(parent_dir) = dir.parent() {
+                let parent_sib = parent_dir.join(bin_name);
+                if parent_sib.is_file() {
+                    return parent_sib.display().to_string();
+                }
+            }
+        }
+    }
+    for sub in ["target/release", "target/debug"] {
+        let candidate = templates_root.join(sub).join(bin_name);
+        if candidate.is_file() {
+            return candidate.display().to_string();
+        }
+    }
+    "zf".to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zf_contracts::agent::{AgentHookConfig, AgentHookKind, ToolsPolicy};
     use zf_contracts::dsl::EffectiveStepConfig;
 
     #[test]
-    fn execenv_injects_blacklist_and_zeroflow_core_mcp() {
+    fn execenv_injects_blacklist_shared_mcps_skills_and_hooks() {
         let dir = tempfile::tempdir().unwrap();
         let eff = EffectiveStepConfig {
             agent: None,
             runtime: "claude-code".into(),
-            model: Some("claude-sonnet-4-6".into()),
-            skills: vec![],
-            hooks: vec![],
-            mcp: vec![],
-            cli: vec![],
+            model: Some("sonnet".into()),
+            reasoning_effort: Some("high".into()),
+            skills: vec!["custom-skill".into()],
+            hooks: vec!["protect-zeroflow-dir".into()],
+            custom_hooks: vec![AgentHookConfig {
+                id: "lint".into(),
+                kind: AgentHookKind::Command,
+                event: "PreToolUse".into(),
+                matcher: "Bash".into(),
+                command: "echo checking".into(),
+                timeout_ms: Some(5000),
+                enabled: true,
+            }],
+            mcp: vec!["zeroflow-core".into(), "github".into()],
+            cli: vec!["zf".into(), "cargo".into()],
+            env: BTreeMap::from([("CUSTOM_ENV".into(), "ok".into())]),
+            disallowed_tools: vec![],
+            tools_policy: ToolsPolicy {
+                allow_shell: false,
+                allow_file_write: true,
+                worktree_isolation: None,
+                disallowed_tools: vec![],
+            },
+            binary_path: Some("C:/bin/claude.exe".into()),
+            extra_args: vec!["--max-turns".into(), "5".into()],
+            system_prompt_override: Some("自定义 Agent 系统提示词".into()),
         };
         let prep = prepare_exec_env(ExecEnvSpec {
             workspace_root: dir.path(),
@@ -235,6 +471,19 @@ mod tests {
             node_key: "clarify",
             step_key: None,
             eff: &eff,
+            resolved_skills: &[ResolvedSkillContent {
+                id: "custom-skill".into(),
+                content_md: "# Custom Skill Guide".into(),
+            }],
+            resolved_mcps: &[ResolvedMcpServer {
+                id: "github".into(),
+                transport: "stdio".into(),
+                command: Some("npx".into()),
+                args: vec!["-y".into(), "gh-mcp".into()],
+                url: None,
+                headers: BTreeMap::new(),
+                env: BTreeMap::new(),
+            }],
             prompt: "task".into(),
             upstream_recall_hints: &[],
             rework_context: None,
@@ -244,14 +493,33 @@ mod tests {
         })
         .unwrap();
 
-        for banned in ["Agent", "Task", "AskUserQuestion", "spawn_agent"] {
+        for banned in ["Agent", "Task", "AskUserQuestion", "spawn_agent", "Bash"] {
             assert!(prep.request.disallowed_tools.iter().any(|t| t == banned));
         }
+        assert_eq!(prep.request.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(prep.request.binary_path.as_deref(), Some("C:/bin/claude.exe"));
+        assert_eq!(prep.request.extra_args, vec!["--max-turns", "5"]);
+        assert!(prep.request.system_prompt.contains("自定义 Agent 系统提示词"));
+        assert!(prep.request.system_prompt.contains("Custom Skill Guide"));
+        assert!(prep.request.system_prompt.contains("cargo"));
+        assert!(prep.request.env.iter().any(|e| e.key == "CUSTOM_ENV" && e.value == "ok"));
+
         let mcp_raw = fs::read_to_string(&prep.mcp_config_path).unwrap();
         assert!(mcp_raw.contains("zeroflow-core"));
         assert!(mcp_raw.contains("ZF_RUN_TOKEN"));
+        assert!(mcp_raw.contains("github"));
+
         let hooks_raw = fs::read_to_string(&prep.hooks_config_path).unwrap();
-        assert!(hooks_raw.contains("disallow_native_subagent"));
-        assert!(hooks_raw.contains("readonly_zeroflow"));
+        assert!(hooks_raw.contains("PreToolUse"));
+        assert!(hooks_raw.contains("echo checking"));
+        assert!(hooks_raw.contains("\"permissions\""));
+        assert!(hooks_raw.contains("mcp__zeroflow-core__*"));
+        assert!(hooks_raw.contains("mcp__github__*"));
+        assert!(hooks_raw.contains("\"Read\""));
+        assert!(hooks_raw.contains("\"Edit\""));
+        let parsed_hooks: serde_json::Value = serde_json::from_str(&hooks_raw).unwrap();
+        let allow_list = parsed_hooks["permissions"]["allow"].as_array().unwrap();
+        assert!(!allow_list.iter().any(|v| v.as_str() == Some("Bash")));
+        assert!(!allow_list.iter().any(|v| v.as_str() == Some("Agent")));
     }
 }

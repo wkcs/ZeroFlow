@@ -1,18 +1,21 @@
 //! Codex App Server Runtime 适配器（`codex app-server` v2 JSON-RPC 2.0 over stdio）。
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::Mutex;
 use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, ExecRequest, ModelDescriptor, RuntimeCapability, RuntimeInfo, TokenUsage,
+    AgentEvent, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability, RuntimeInfo, TokenUsage,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -25,6 +28,7 @@ struct CodexSession {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     child: Arc<Mutex<Option<tokio::process::Child>>>,
     thread_id: Arc<Mutex<Option<String>>>,
+    turn_id: Arc<Mutex<Option<String>>>,
 }
 
 impl CodexSession {
@@ -48,6 +52,19 @@ impl CodexSession {
 impl AgentSessionResource for CodexSession {
     async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
         let mut cmd = Command::new(&self.binary);
+
+        // 将 mcp.json 中的 MCP Servers 通过 `-c mcp_servers.<name>.*=...` 注入 Codex
+        if let Some(mcp_path) = &self.req.mcp_config_path {
+            for (k, v) in build_codex_mcp_overrides(Path::new(mcp_path)) {
+                cmd.arg("-c").arg(format!("{k}={v}"));
+            }
+        }
+        for arg in &self.req.extra_args {
+            if !arg.trim().is_empty() {
+                cmd.arg(arg);
+            }
+        }
+
         cmd.arg("app-server")
             .current_dir(&self.req.cwd)
             .stdin(Stdio::piped())
@@ -73,6 +90,22 @@ impl AgentSessionResource for CodexSession {
 
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
+        let stderr_handle = child.stderr.take().map(|mut err| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = err.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if buf.len() < 16_384 {
+                        let remain = 16_384 - buf.len();
+                        buf.extend_from_slice(&chunk[..n.min(remain)]);
+                    }
+                }
+                String::from_utf8_lossy(&buf).trim().to_string()
+            })
+        });
         *self.stdin.lock().await = stdin;
         *self.child.lock().await = Some(child);
 
@@ -84,14 +117,21 @@ impl AgentSessionResource for CodexSession {
             return Ok(());
         };
 
-        // 1. initialize -> thread/start 或 thread/resume
+        // 1. 先发送 `initialize` 握手，等服务端响应后再发 `initialized` + `thread/start|resume`
         let init_id = self.alloc_id();
         if let Err(e) = self
             .send_rpc(&json!({
                 "jsonrpc": "2.0",
                 "id": init_id,
                 "method": "initialize",
-                "params": { "clientInfo": { "name": "zeroflow", "version": env!("CARGO_PKG_VERSION") } }
+                "params": {
+                    "clientInfo": {
+                        "name": "zeroflow",
+                        "title": "ZeroFlow Desktop",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "capabilities": { "experimentalApi": true }
+                }
             }))
             .await
         {
@@ -100,31 +140,12 @@ impl AgentSessionResource for CodexSession {
             return Ok(());
         }
 
-        let thread_req_id = self.alloc_id();
-        let thread_rpc = if let Some(rsid) = &self.req.resume_session_id {
-            json!({
-                "jsonrpc": "2.0",
-                "id": thread_req_id,
-                "method": "thread/resume",
-                "params": { "threadId": rsid, "cwd": self.req.cwd }
-            })
-        } else {
-            json!({
-                "jsonrpc": "2.0",
-                "id": thread_req_id,
-                "method": "thread/start",
-                "params": {
-                    "cwd": self.req.cwd,
-                    "model": self.req.model,
-                    "approvalPolicy": "on-request",
-                    "developerInstructions": self.req.system_prompt
-                }
-            })
-        };
-        let _ = self.send_rpc(&thread_rpc).await;
-
         let mut lines = BufReader::new(stdout).lines();
+        let mut thread_req_id: Option<u64> = None;
+        let mut turn_req_id: Option<u64> = None;
         let mut turn_started = false;
+        let mut terminal_sent = false;
+
         while let Ok(Some(line)) = lines.next_line().await {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -134,28 +155,104 @@ impl AgentSessionResource for CodexSession {
                 continue;
             };
 
-            // 处理 thread/start 或 thread/resume 应答并立即发起 turn/start
-            if msg.get("id").and_then(|v| v.as_u64()) == Some(thread_req_id) && !turn_started {
-                if let Some(tid) = msg
-                    .pointer("/result/thread/id")
-                    .or_else(|| msg.pointer("/result/threadId"))
-                    .and_then(|v| v.as_str())
-                {
-                    *self.thread_id.lock().await = Some(tid.to_string());
-                    let _ = out.send(&AgentEvent::SessionBound(tid.to_string())).await;
-                    let turn_id = self.alloc_id();
+            // A) 处理 Client -> Server 请求的响应
+            if msg.get("method").is_none() && msg.get("id").is_some() {
+                let resp_id = msg.get("id").and_then(|v| v.as_u64());
+                if let Some(err) = msg.get("error") {
+                    let err_msg = err
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("codex RPC 错误");
+                    let _ = out.send(&AgentEvent::Failed(err_msg.to_string())).await;
+                    terminal_sent = true;
+                    break;
+                }
+
+                if resp_id == Some(init_id) {
                     let _ = self
                         .send_rpc(&json!({
                             "jsonrpc": "2.0",
-                            "id": turn_id,
-                            "method": "turn/start",
-                            "params": {
-                                "threadId": tid,
-                                "input": [{ "type": "text", "text": self.req.prompt }]
-                            }
+                            "method": "initialized",
+                            "params": {}
                         }))
                         .await;
-                    turn_started = true;
+
+                    let req_id = self.alloc_id();
+                    thread_req_id = Some(req_id);
+                    let mut thread_params = if let Some(rsid) = &self.req.resume_session_id {
+                        json!({
+                            "threadId": rsid,
+                            "cwd": self.req.cwd,
+                            "approvalPolicy": "never"
+                        })
+                    } else {
+                        json!({
+                            "cwd": self.req.cwd,
+                            "approvalPolicy": "never",
+                            "developerInstructions": self.req.system_prompt
+                        })
+                    };
+                    if !self.req.model.trim().is_empty() {
+                        thread_params["model"] = json!(self.req.model);
+                    }
+                    let method_name = if self.req.resume_session_id.is_some() {
+                        "thread/resume"
+                    } else {
+                        "thread/start"
+                    };
+                    let _ = self
+                        .send_rpc(&json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "method": method_name,
+                            "params": thread_params
+                        }))
+                        .await;
+                } else if resp_id == thread_req_id && !turn_started {
+                    if let Some(tid) = msg
+                        .pointer("/result/thread/id")
+                        .or_else(|| msg.pointer("/result/threadId"))
+                        .and_then(|v| v.as_str())
+                    {
+                        *self.thread_id.lock().await = Some(tid.to_string());
+                        let _ = out.send(&AgentEvent::SessionBound(tid.to_string())).await;
+                        let tid_req = self.alloc_id();
+                        turn_req_id = Some(tid_req);
+                        let mut turn_params = json!({
+                            "threadId": tid,
+                            "cwd": self.req.cwd,
+                            "approvalPolicy": "never",
+                            "input": [{ "type": "text", "text": self.req.prompt }]
+                        });
+                        if !self.req.model.trim().is_empty() {
+                            turn_params["model"] = json!(self.req.model);
+                        }
+                        if let Some(eff) = self
+                            .req
+                            .reasoning_effort
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            turn_params["effort"] = json!(eff);
+                        }
+                        let _ = self
+                            .send_rpc(&json!({
+                                "jsonrpc": "2.0",
+                                "id": tid_req,
+                                "method": "turn/start",
+                                "params": turn_params
+                            }))
+                            .await;
+                        turn_started = true;
+                    }
+                } else if resp_id == turn_req_id {
+                    if let Some(turn_id) = msg
+                        .pointer("/result/turn/id")
+                        .or_else(|| msg.pointer("/result/turnId"))
+                        .and_then(|v| v.as_str())
+                    {
+                        *self.turn_id.lock().await = Some(turn_id.to_string());
+                    }
                 }
                 continue;
             }
@@ -163,6 +260,11 @@ impl AgentSessionResource for CodexSession {
             let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
             let params = msg.get("params").cloned().unwrap_or(Value::Null);
             match method {
+                "turn/started" => {
+                    if let Some(tid) = params.pointer("/turn/id").and_then(|v| v.as_str()) {
+                        *self.turn_id.lock().await = Some(tid.to_string());
+                    }
+                }
                 "item/agentMessage/delta" => {
                     if let Some(d) = params.get("delta").and_then(|v| v.as_str()) {
                         let _ = out.send(&AgentEvent::TextDelta(d.to_string())).await;
@@ -184,9 +286,28 @@ impl AgentSessionResource for CodexSession {
                         .and_then(|v| v.as_str())
                         .unwrap_or("tool");
                     if kind != "agentMessage" && kind != "reasoning" {
-                        let _ = out
-                            .send(&AgentEvent::ToolStarted((cid, kind.to_string())))
-                            .await;
+                        let item = params.get("item");
+                        let detail_part = item
+                            .and_then(|i| {
+                                i.get("command")
+                                    .or_else(|| i.get("path"))
+                                    .or_else(|| i.get("query"))
+                                    .or_else(|| i.get("name"))
+                                    .or_else(|| i.get("tool"))
+                                    .and_then(|v| v.as_str())
+                                    .map(ToString::to_string)
+                                    .or_else(|| {
+                                        i.get("arguments").map(|a| a.to_string())
+                                    })
+                            });
+                        let tool_name = item
+                            .and_then(|i| i.get("tool").or_else(|| i.get("name")).and_then(|v| v.as_str()))
+                            .unwrap_or(kind);
+                        let detail = match detail_part {
+                            Some(d) if d != tool_name => format!("{tool_name}:{d}"),
+                            _ => tool_name.to_string(),
+                        };
+                        let _ = out.send(&AgentEvent::ToolStarted((cid, detail))).await;
                     }
                 }
                 "item/completed" => {
@@ -200,25 +321,42 @@ impl AgentSessionResource for CodexSession {
                         .and_then(|v| v.as_str())
                         .unwrap_or("tool");
                     if kind != "agentMessage" && kind != "reasoning" {
+                        let status_s = params
+                            .pointer("/item/status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("completed");
+                        let is_err = status_s == "failed" || status_s == "declined";
+                        let summary = params
+                            .pointer("/item/aggregatedOutput")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.chars().take(500).collect::<String>())
+                            .unwrap_or_else(|| status_s.to_string());
                         let _ = out
-                            .send(&AgentEvent::ToolFinished((cid, false, "done".into())))
+                            .send(&AgentEvent::ToolFinished((cid, is_err, summary)))
                             .await;
                     }
                 }
                 "thread/tokenUsage/updated" => {
                     let in_t = params
                         .pointer("/tokenUsage/last/inputTokens")
+                        .or_else(|| params.pointer("/tokenUsage/total/inputTokens"))
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
                     let out_t = params
                         .pointer("/tokenUsage/last/outputTokens")
+                        .or_else(|| params.pointer("/tokenUsage/total/outputTokens"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let cached = params
+                        .pointer("/tokenUsage/last/cachedInputTokens")
+                        .or_else(|| params.pointer("/tokenUsage/total/cachedInputTokens"))
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
                     let _ = out
                         .send(&AgentEvent::Usage(TokenUsage {
                             input_tokens: in_t,
                             output_tokens: out_t,
-                            cache_read_tokens: 0,
+                            cache_read_tokens: cached,
                         }))
                         .await;
                 }
@@ -241,8 +379,28 @@ impl AgentSessionResource for CodexSession {
                     }
                 }
                 "turn/completed" => {
-                    let _ = out.send(&AgentEvent::Completed(None)).await;
+                    let status_s = params
+                        .pointer("/turn/status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("completed");
+                    if status_s == "failed" || status_s == "interrupted" {
+                        let err_txt = params
+                            .pointer("/turn/error/message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Codex 回合未成功完成");
+                        let _ = out.send(&AgentEvent::Failed(err_txt.to_string())).await;
+                    } else {
+                        let _ = out.send(&AgentEvent::Completed(None)).await;
+                    }
+                    terminal_sent = true;
                     break;
+                }
+                "error" => {
+                    let err_txt = params
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Codex 报告运行错误");
+                    let _ = out.send(&AgentEvent::Warning(err_txt.to_string())).await;
                 }
                 _ => {}
             }
@@ -250,6 +408,19 @@ impl AgentSessionResource for CodexSession {
 
         if let Some(mut c) = self.child.lock().await.take() {
             let _ = c.kill().await;
+            let _ = c.wait().await;
+        }
+        let stderr_text = match stderr_handle {
+            Some(h) => h.await.unwrap_or_default(),
+            None => String::new(),
+        };
+        if !terminal_sent {
+            let msg = if stderr_text.is_empty() {
+                "Codex app-server 会话提前结束".into()
+            } else {
+                format!("Codex app-server 失败: {stderr_text}")
+            };
+            let _ = out.send(&AgentEvent::Failed(msg)).await;
         }
         let _ = out.end();
         Ok(())
@@ -259,16 +430,20 @@ impl AgentSessionResource for CodexSession {
         let Some(tid) = self.thread_id.lock().await.clone() else {
             return Ok(WitResult::Err("Codex 尚未绑定 threadId".into()));
         };
+        let mut params = json!({
+            "threadId": tid,
+            "input": [{ "type": "text", "text": message }]
+        });
+        if let Some(turn_id) = self.turn_id.lock().await.clone() {
+            params["expectedTurnId"] = json!(turn_id);
+        }
         let id = self.alloc_id();
         match self
             .send_rpc(&json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "method": "turn/steer",
-                "params": {
-                    "threadId": tid,
-                    "input": [{ "type": "text", "text": message }]
-                }
+                "params": params
             }))
             .await
         {
@@ -280,12 +455,16 @@ impl AgentSessionResource for CodexSession {
     async fn interrupt(&self) -> Result<WitResult<(), String>> {
         if let Some(tid) = self.thread_id.lock().await.clone() {
             let id = self.alloc_id();
+            let mut params = json!({ "threadId": tid });
+            if let Some(turn_id) = self.turn_id.lock().await.clone() {
+                params["turnId"] = json!(turn_id);
+            }
             let _ = self
                 .send_rpc(&json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "method": "turn/interrupt",
-                    "params": { "threadId": tid }
+                    "params": params
                 }))
                 .await;
         }
@@ -307,42 +486,22 @@ struct CodexRuntimeImpl;
 #[zpf_sdk::async_trait]
 impl Adapter for CodexRuntimeImpl {
     async fn probe(&self) -> Result<RuntimeInfo> {
-        let bin = find_binary("codex");
-        let ver = bin.as_deref().and_then(read_version);
-        Ok(RuntimeInfo {
-            id: "codex".into(),
-            display_name: "OpenAI Codex CLI".into(),
-            cli_version: ver,
-            authenticated: bin.is_some(),
-            status_message: if bin.is_some() {
-                Some("本机检测到 codex CLI".into())
-            } else {
-                Some("未检测到 codex CLI".into())
-            },
-            capabilities: RuntimeCapability {
-                supports_resume: true,
-                supports_tool_blacklist: true,
-                supports_hooks: true,
-                supports_mcp: true,
-            },
-            models: vec![
-                ModelDescriptor {
-                    id: "gpt-5.3-codex".into(),
-                    display_name: "GPT-5.3 Codex".into(),
-                    context_window: 256_000,
-                },
-                ModelDescriptor {
-                    id: "gpt-5.2-codex".into(),
-                    display_name: "GPT-5.2 Codex".into(),
-                    context_window: 256_000,
-                },
-            ],
-        })
+        self.probe_with_config(None, Vec::new()).await
+    }
+
+    async fn probe_with_config(
+        &self,
+        binary_path: Option<String>,
+        env: Vec<EnvPair>,
+    ) -> Result<RuntimeInfo> {
+        Ok(probe_codex_runtime(binary_path.as_deref(), &env).await)
     }
 
     async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
-        let Some(binary) = find_binary("codex") else {
-            return Ok(WitResult::Err("未在本机 PATH 中找到 `codex` CLI".into()));
+        let Some(binary) = resolve_codex_binary(req.binary_path.as_deref()) else {
+            return Ok(WitResult::Err(
+                "未在本机找到 `codex` CLI（已扫描 PATH 及标准安装目录）".into(),
+            ));
         };
         let session = AgentSession::local(CodexSession {
             req,
@@ -351,9 +510,465 @@ impl Adapter for CodexRuntimeImpl {
             stdin: Arc::new(Mutex::new(None)),
             child: Arc::new(Mutex::new(None)),
             thread_id: Arc::new(Mutex::new(None)),
+            turn_id: Arc::new(Mutex::new(None)),
         });
         Ok(WitResult::Ok(session))
     }
+}
+
+async fn probe_codex_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> RuntimeInfo {
+    let bin = resolve_codex_binary(override_bin);
+    let Some(bin_path) = bin else {
+        return RuntimeInfo {
+            id: "codex".into(),
+            display_name: "OpenAI Codex CLI".into(),
+            cli_version: None,
+            binary_path: None,
+            online: false,
+            authenticated: false,
+            account_label: None,
+            status_message: Some(
+                "未检测到 codex CLI，请安装 OpenAI Codex CLI 或在配置中指定可执行路径".into(),
+            ),
+            capabilities: RuntimeCapability {
+                supports_resume: true,
+                supports_tool_blacklist: true,
+                supports_hooks: true,
+                supports_mcp: true,
+                supports_reasoning_effort: true,
+            },
+            models: Vec::new(),
+        };
+    };
+
+    let cli_version = read_version(&bin_path, env);
+    let rpc_probe = probe_codex_app_server(&bin_path, env).await;
+
+    let has_api_key_env = env
+        .iter()
+        .any(|kv| kv.key == "OPENAI_API_KEY" && !kv.value.trim().is_empty())
+        || std::env::var("OPENAI_API_KEY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+
+    let (authenticated, account_label, models, rpc_err) = match rpc_probe {
+        Ok(res) => (
+            res.authenticated || has_api_key_env,
+            res.account_label,
+            res.models,
+            None,
+        ),
+        Err(e) => (has_api_key_env, None, Vec::new(), Some(e)),
+    };
+
+    let online = cli_version.is_some() || !models.is_empty();
+    let status_message = if !online {
+        Some(format!(
+            "检测到可执行文件 `{bin_path}` 但无法运行{}",
+            rpc_err.map(|e| format!(": {e}")).unwrap_or_default()
+        ))
+    } else if !authenticated {
+        Some(format!(
+            "已检测到 Codex CLI ({bin_path})，但尚未登录，请运行 `codex login`"
+        ))
+    } else if models.is_empty() {
+        Some(format!(
+            "Codex 已连接 ({bin_path})，但 `model/list` 未返回模型{}",
+            rpc_err.map(|e| format!(" ({e})")).unwrap_or_default()
+        ))
+    } else {
+        Some(format!("在线就绪 · 已发现 {} 个真实模型", models.len()))
+    };
+
+    RuntimeInfo {
+        id: "codex".into(),
+        display_name: "OpenAI Codex CLI".into(),
+        cli_version,
+        binary_path: Some(bin_path),
+        online,
+        authenticated,
+        account_label,
+        status_message,
+        capabilities: RuntimeCapability {
+            supports_resume: true,
+            supports_tool_blacklist: true,
+            supports_hooks: true,
+            supports_mcp: true,
+            supports_reasoning_effort: models
+                .iter()
+                .any(|m| !m.supported_reasoning_efforts.is_empty()),
+        },
+        models,
+    }
+}
+
+struct CodexProbeResult {
+    authenticated: bool,
+    account_label: Option<String>,
+    models: Vec<ModelDescriptor>,
+}
+
+async fn probe_codex_app_server(
+    bin: &str,
+    env: &[EnvPair],
+) -> std::result::Result<CodexProbeResult, String> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("app-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for kv in env {
+        cmd.env(&kv.key, &kv.value);
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 codex app-server 失败: {e}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "codex stdin 不可用".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "codex stdout 不可用".to_string())?;
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "clientInfo": { "name": "zeroflow-probe", "version": env!("CARGO_PKG_VERSION") },
+            "capabilities": { "experimentalApi": true }
+        }
+    });
+    let mut init_bytes = serde_json::to_vec(&init_req).map_err(|e| e.to_string())?;
+    init_bytes.push(b'\n');
+    stdin
+        .write_all(&init_bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    stdin.flush().await.map_err(|e| e.to_string())?;
+
+    let ctx_map = read_codex_models_cache_context();
+    let mut lines = BufReader::new(stdout).lines();
+
+    let res = tokio::time::timeout(Duration::from_secs(8), async {
+        let mut got_account = false;
+        let mut got_models = false;
+        let mut authenticated = false;
+        let mut account_label = None;
+        let mut models = Vec::new();
+
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let id = v.get("id").and_then(|x| x.as_u64());
+            if id == Some(1) {
+                for msg in [
+                    json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+                    json!({ "jsonrpc": "2.0", "id": 2, "method": "account/read", "params": {} }),
+                    json!({ "jsonrpc": "2.0", "id": 3, "method": "model/list", "params": { "includeHidden": false } }),
+                ] {
+                    let mut b = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
+                    b.push(b'\n');
+                    stdin.write_all(&b).await.map_err(|e| e.to_string())?;
+                }
+                stdin.flush().await.map_err(|e| e.to_string())?;
+            } else if id == Some(2) {
+                got_account = true;
+                if let Some(res) = v.get("result") {
+                    let requires_auth = res
+                        .get("requiresOpenaiAuth")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(true);
+                    let acc = res.get("account").filter(|a| !a.is_null());
+                    authenticated = acc.is_some() || !requires_auth;
+                    if let Some(a) = acc {
+                        let email = a.get("email").and_then(|s| s.as_str());
+                        let typ = a.get("type").and_then(|s| s.as_str());
+                        let plan = a.get("planType").and_then(|s| s.as_str());
+                        account_label = match (email, typ, plan) {
+                            (Some(e), Some(t), Some(p)) => Some(format!("{e} ({t} · {p})")),
+                            (Some(e), Some(t), None) => Some(format!("{e} ({t})")),
+                            (Some(e), None, _) => Some(e.to_string()),
+                            (None, Some(t), Some(p)) => Some(format!("{t} · {p}")),
+                            (None, Some(t), None) => Some(t.to_string()),
+                            _ => None,
+                        };
+                    }
+                }
+            } else if id == Some(3) {
+                got_models = true;
+                if let Some(arr) = v.pointer("/result/data").and_then(|d| d.as_array()) {
+                    for item in arr {
+                        let Some(model_id) = item
+                            .get("id")
+                            .or_else(|| item.get("model"))
+                            .and_then(|s| s.as_str())
+                        else {
+                            continue;
+                        };
+                        let display_name = item
+                            .get("displayName")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or(model_id)
+                            .to_string();
+                        let description = item
+                            .get("description")
+                            .and_then(|s| s.as_str())
+                            .map(ToString::to_string);
+                        let is_default = item
+                            .get("isDefault")
+                            .and_then(|b| b.as_bool())
+                            .unwrap_or(false);
+                        let default_effort = item
+                            .get("defaultReasoningEffort")
+                            .and_then(|s| s.as_str())
+                            .map(ToString::to_string);
+                        let supported_efforts = item
+                            .get("supportedReasoningEfforts")
+                            .and_then(|a| a.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|e| {
+                                        e.get("reasoningEffort")
+                                            .and_then(|s| s.as_str())
+                                            .map(ToString::to_string)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        let context_window = ctx_map.get(model_id).copied().unwrap_or(0);
+                        models.push(ModelDescriptor {
+                            id: model_id.to_string(),
+                            display_name,
+                            context_window,
+                            description,
+                            is_default,
+                            default_reasoning_effort: default_effort,
+                            supported_reasoning_efforts: supported_efforts,
+                        });
+                    }
+                }
+            }
+
+            if got_account && got_models {
+                break;
+            }
+        }
+
+        Ok::<_, String>(CodexProbeResult {
+            authenticated,
+            account_label,
+            models,
+        })
+    })
+    .await;
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    match res {
+        Ok(Ok(ok)) => Ok(ok),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err("codex app-server 探测超时".into()),
+    }
+}
+
+fn codex_home_dir() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(|h| PathBuf::from(h).join(".codex"))
+        })
+}
+
+fn read_codex_models_cache_context() -> HashMap<String, u32> {
+    let mut map = HashMap::new();
+    let Some(path) = codex_home_dir().map(|d| d.join("models_cache.json")) else {
+        return map;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return map;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return map;
+    };
+    if let Some(arr) = val.get("models").and_then(|m| m.as_array()) {
+        for m in arr {
+            if let (Some(slug), Some(cw)) = (
+                m.get("slug").and_then(|s| s.as_str()),
+                m.get("context_window").and_then(|n| n.as_u64()),
+            ) {
+                map.insert(slug.to_string(), cw as u32);
+            }
+        }
+    }
+    map
+}
+
+/// 将 `mcp.json`（`{ "mcpServers": { ... } }`）编码为 Codex `-c mcp_servers.<k>.*=<TOML>` 覆写项。
+pub fn build_codex_mcp_overrides(mcp_json_path: &Path) -> Vec<(String, String)> {
+    let Ok(raw) = std::fs::read_to_string(mcp_json_path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(servers) = val.get("mcpServers").and_then(|s| s.as_object()) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for (name, spec) in servers {
+        let Some(obj) = spec.as_object() else {
+            continue;
+        };
+        let key_seg = format_toml_key_segment(name);
+        let prefix = format!("mcp_servers.{key_seg}");
+
+        if let Some(cmd) = obj.get("command").and_then(|v| v.as_str()) {
+            out.push((
+                format!("{prefix}.command"),
+                toml::Value::String(cmd.to_string()).to_string(),
+            ));
+        }
+        if let Some(args) = obj.get("args").and_then(|v| v.as_array()) {
+            let toml_arr = toml::Value::Array(
+                args.iter()
+                    .filter_map(|a| a.as_str().map(|s| toml::Value::String(s.to_string())))
+                    .collect(),
+            );
+            out.push((format!("{prefix}.args"), toml_arr.to_string()));
+        }
+        if let Some(url) = obj.get("url").and_then(|v| v.as_str()) {
+            out.push((
+                format!("{prefix}.url"),
+                toml::Value::String(url.to_string()).to_string(),
+            ));
+        }
+        if let Some(env_map) = obj.get("env").and_then(|v| v.as_object()) {
+            for (ek, ev) in env_map {
+                if let Some(s) = ev.as_str() {
+                    let ek_seg = format_toml_key_segment(ek);
+                    out.push((
+                        format!("{prefix}.env.{ek_seg}"),
+                        toml::Value::String(s.to_string()).to_string(),
+                    ));
+                }
+            }
+        }
+        if let Some(headers_map) = obj.get("headers").and_then(|v| v.as_object()) {
+            for (hk, hv) in headers_map {
+                if let Some(s) = hv.as_str() {
+                    let hk_seg = format_toml_key_segment(hk);
+                    out.push((
+                        format!("{prefix}.http_headers.{hk_seg}"),
+                        toml::Value::String(s.to_string()).to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn format_toml_key_segment(raw: &str) -> String {
+    if !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        raw.to_string()
+    } else {
+        toml::Value::String(raw.to_string()).to_string()
+    }
+}
+
+/// 跨平台扫描本机 `codex` CLI：自定义路径 > 环境变量 > PATH > 标准安装目录。
+pub fn resolve_codex_binary(override_path: Option<&str>) -> Option<String> {
+    if let Some(custom) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if Path::new(custom).is_file() {
+            return Some(custom.to_string());
+        }
+    }
+    for env_key in ["CODEX_CLI_PATH", "ZEROFLOW_CODEX_BIN"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    if let Some(in_path) = find_binary("codex") {
+        return Some(in_path);
+    }
+
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+
+    #[cfg(windows)]
+    {
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            let p = local_app
+                .join("Programs")
+                .join("OpenAI")
+                .join("Codex")
+                .join("bin")
+                .join("codex.exe");
+            if p.is_file() {
+                return Some(p.display().to_string());
+            }
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            let p = appdata.join("npm").join("codex.cmd");
+            if p.is_file() {
+                return Some(p.display().to_string());
+            }
+        }
+    }
+
+    if let Some(ref h) = home {
+        let exe_name = if cfg!(windows) { "codex.exe" } else { "codex" };
+        let local_bin = h.join(".local").join("bin").join(exe_name);
+        if local_bin.is_file() {
+            return Some(local_bin.display().to_string());
+        }
+        let pkg_root = h.join(".codex").join("packages").join("standalone").join("releases");
+        if let Ok(entries) = std::fs::read_dir(&pkg_root) {
+            let mut vers: Vec<(String, PathBuf)> = Vec::new();
+            for entry in entries.flatten() {
+                let p = entry.path().join("bin").join(exe_name);
+                if p.is_file() {
+                    vers.push((entry.file_name().to_string_lossy().to_string(), p));
+                }
+            }
+            vers.sort_by(|a, b| b.0.cmp(&a.0));
+            if let Some((_, best)) = vers.into_iter().next() {
+                return Some(best.display().to_string());
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    for p in ["/usr/local/bin/codex", "/opt/homebrew/bin/codex"] {
+        if Path::new(p).is_file() {
+            return Some(p.to_string());
+        }
+    }
+
+    None
 }
 
 fn find_binary(name: &str) -> Option<String> {
@@ -373,14 +988,16 @@ fn find_binary(name: &str) -> Option<String> {
     }
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .next()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .find(|s| !s.is_empty() && Path::new(s).is_file())
 }
 
-fn read_version(bin: &str) -> Option<String> {
+fn read_version(bin: &str, env: &[EnvPair]) -> Option<String> {
     let mut cmd = std::process::Command::new(bin);
     cmd.arg("--version");
+    for kv in env {
+        cmd.env(&kv.key, &kv.value);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -390,7 +1007,12 @@ fn read_version(bin: &str) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
 pub struct CodexRuntimePlugin {
@@ -415,5 +1037,43 @@ impl Plugin for CodexRuntimePlugin {
 
     async fn open_stream(&self, call: Call, end: StreamEnd) -> Result<()> {
         self.server.dispatch_stream(call, end).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_mcp_json_into_codex_toml_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let mcp_path = dir.path().join("mcp.json");
+        std::fs::write(
+            &mcp_path,
+            serde_json::json!({
+                "mcpServers": {
+                    "zeroflow-core": {
+                        "command": "zf",
+                        "args": ["mcp"],
+                        "env": {
+                            "ZF_SOCKET": "\\\\.\\pipe\\zf-test"
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let overrides = build_codex_mcp_overrides(&mcp_path);
+        assert!(overrides
+            .iter()
+            .any(|(k, v)| k == "mcp_servers.zeroflow-core.command" && v == "\"zf\""));
+        assert!(overrides
+            .iter()
+            .any(|(k, v)| k == "mcp_servers.zeroflow-core.args" && v == "[\"mcp\"]"));
+        assert!(overrides
+            .iter()
+            .any(|(k, _)| k == "mcp_servers.zeroflow-core.env.ZF_SOCKET"));
     }
 }

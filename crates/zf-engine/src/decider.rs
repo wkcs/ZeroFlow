@@ -32,6 +32,7 @@ pub fn parse_flow_status(s: &str) -> FlowStatus {
         "completed" => FlowStatus::Completed,
         "failed" => FlowStatus::Failed,
         "cancelled" => FlowStatus::Cancelled,
+        "archived" => FlowStatus::Archived,
         _ => FlowStatus::Pending,
     }
 }
@@ -45,6 +46,7 @@ pub fn flow_status_str(s: FlowStatus) -> &'static str {
         FlowStatus::Completed => "completed",
         FlowStatus::Failed => "failed",
         FlowStatus::Cancelled => "cancelled",
+        FlowStatus::Archived => "archived",
     }
 }
 
@@ -136,6 +138,24 @@ pub fn ensure_flow_transition(from: FlowStatus, to: FlowStatus) -> Result<(), De
                 FlowStatus::Running | FlowStatus::Paused | FlowStatus::Failed | FlowStatus::Cancelled
             )
             | (FlowStatus::Paused, FlowStatus::Running | FlowStatus::Cancelled)
+            | (
+                FlowStatus::Pending
+                | FlowStatus::Running
+                | FlowStatus::WaitingApproval
+                | FlowStatus::Paused
+                | FlowStatus::Completed
+                | FlowStatus::Failed
+                | FlowStatus::Cancelled,
+                FlowStatus::Archived,
+            )
+            | (
+                FlowStatus::Archived,
+                FlowStatus::Paused
+                    | FlowStatus::Completed
+                    | FlowStatus::Cancelled
+                    | FlowStatus::Pending
+                    | FlowStatus::Running,
+            )
     );
     if ok {
         Ok(())

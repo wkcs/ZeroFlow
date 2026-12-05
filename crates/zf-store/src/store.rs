@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zf_contracts::agent::{AgentHookConfig, ToolsPolicy};
 use zf_contracts::model::{
     ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict, ArtifactType,
     ArtifactVersionMeta, CommentSeverity, DiffSide, FlowEvent, InlineComment, InlineCommentThread,
@@ -33,8 +34,99 @@ pub struct WorkspaceRecord {
     pub name: String,
     pub root_path: String,
     pub default_runtime: String,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_reasoning_effort: Option<String>,
     pub max_concurrency: u32,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default = "default_workspace_mcps")]
+    pub mcps: Vec<String>,
+    #[serde(default)]
+    pub hooks: Vec<String>,
+    #[serde(default = "default_workspace_cli")]
+    pub cli_tools: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     pub created_at: String,
+}
+
+fn default_workspace_mcps() -> Vec<String> {
+    vec!["zeroflow-core".to_string()]
+}
+
+fn default_workspace_cli() -> Vec<String> {
+    vec!["zf".to_string()]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeConfigRecord {
+    pub runtime_id: String,
+    pub display_name: String,
+    pub adapter_id: String,
+    pub enabled: bool,
+    pub binary_path: Option<String>,
+    pub default_model: Option<String>,
+    pub default_reasoning_effort: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub extra_args: Vec<String>,
+    pub last_scanned_at: Option<String>,
+    pub cached_scan_json: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentProfileRecord {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub role_kind: String,
+    pub source: String,
+    pub runtime_id: Option<String>,
+    pub model_id: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub skills: Vec<String>,
+    pub mcps: Vec<String>,
+    pub hooks: Vec<AgentHookConfig>,
+    pub cli_tools: Vec<String>,
+    pub tools_policy: ToolsPolicy,
+    pub env: BTreeMap<String, String>,
+    pub system_prompt: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedSkillRecord {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub source_path: Option<String>,
+    pub content_md: String,
+    pub tags: Vec<String>,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedMcpRecord {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub transport: String,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub url: Option<String>,
+    pub headers: BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
+    pub source: String,
+    pub enabled: bool,
+    pub tags: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,6 +295,7 @@ impl Store {
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(INIT_SQL)?;
+        ensure_workspace_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -211,63 +304,840 @@ impl Store {
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(INIT_SQL)?;
+        ensure_workspace_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
     }
 
     pub fn upsert_workspace(&self, ws: &WorkspaceRecord) -> Result<(), StoreError> {
+        let skills_json = serde_json::to_string(&ws.skills)?;
+        let mcps_json = serde_json::to_string(&ws.mcps)?;
+        let hooks_json = serde_json::to_string(&ws.hooks)?;
+        let cli_json = serde_json::to_string(&ws.cli_tools)?;
+        let env_json = serde_json::to_string(&ws.env)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO workspaces (id, name, root_path, default_runtime, max_concurrency, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO workspaces (id, name, root_path, default_runtime, default_model, default_reasoning_effort, max_concurrency, skills_json, mcps_json, hooks_json, cli_tools_json, env_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, root_path = excluded.root_path,
-               default_runtime = excluded.default_runtime, max_concurrency = excluded.max_concurrency",
-            params![ws.id, ws.name, ws.root_path, ws.default_runtime, ws.max_concurrency, ws.created_at],
+               default_runtime = excluded.default_runtime,
+               default_model = excluded.default_model,
+               default_reasoning_effort = excluded.default_reasoning_effort,
+               max_concurrency = excluded.max_concurrency,
+               skills_json = excluded.skills_json,
+               mcps_json = excluded.mcps_json,
+               hooks_json = excluded.hooks_json,
+               cli_tools_json = excluded.cli_tools_json,
+               env_json = excluded.env_json",
+            params![
+                ws.id,
+                ws.name,
+                ws.root_path,
+                ws.default_runtime,
+                ws.default_model,
+                ws.default_reasoning_effort,
+                ws.max_concurrency,
+                skills_json,
+                mcps_json,
+                hooks_json,
+                cli_json,
+                env_json,
+                ws.created_at
+            ],
         )?;
         Ok(())
     }
 
     pub fn get_workspace(&self, id: &str) -> Result<Option<WorkspaceRecord>, StoreError> {
         let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT id, name, root_path, default_runtime, max_concurrency, created_at FROM workspaces WHERE id = ?1",
-            params![id],
-            |row| {
-                Ok(WorkspaceRecord {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    root_path: row.get(2)?,
-                    default_runtime: row.get(3)?,
-                    max_concurrency: row.get(4)?,
-                    created_at: row.get(5)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(Into::into)
+        let row_opt = conn
+            .query_row(
+                "SELECT id, name, root_path, default_runtime, default_model, default_reasoning_effort, max_concurrency, skills_json, mcps_json, hooks_json, cli_tools_json, env_json, created_at FROM workspaces WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, u32>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
+                        row.get::<_, String>(10)?,
+                        row.get::<_, String>(11)?,
+                        row.get::<_, String>(12)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            id,
+            name,
+            root_path,
+            default_runtime,
+            default_model,
+            default_reasoning_effort,
+            max_concurrency,
+            skills_json,
+            mcps_json,
+            hooks_json,
+            cli_json,
+            env_json,
+            created_at,
+        )) = row_opt
+        else {
+            return Ok(None);
+        };
+        Ok(Some(WorkspaceRecord {
+            id,
+            name,
+            root_path,
+            default_runtime,
+            default_model,
+            default_reasoning_effort,
+            max_concurrency,
+            skills: serde_json::from_str(&skills_json)?,
+            mcps: serde_json::from_str(&mcps_json)?,
+            hooks: serde_json::from_str(&hooks_json)?,
+            cli_tools: serde_json::from_str(&cli_json)?,
+            env: serde_json::from_str(&env_json)?,
+            created_at,
+        }))
     }
 
     pub fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, root_path, default_runtime, max_concurrency, created_at FROM workspaces ORDER BY created_at DESC",
+            "SELECT id, name, root_path, default_runtime, default_model, default_reasoning_effort, max_concurrency, skills_json, mcps_json, hooks_json, cli_tools_json, env_json, created_at FROM workspaces ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], |row| {
-            Ok(WorkspaceRecord {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                root_path: row.get(2)?,
-                default_runtime: row.get(3)?,
-                max_concurrency: row.get(4)?,
-                created_at: row.get(5)?,
-            })
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, u32>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, String>(10)?,
+                row.get::<_, String>(11)?,
+                row.get::<_, String>(12)?,
+            ))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r?);
+            let (
+                id,
+                name,
+                root_path,
+                default_runtime,
+                default_model,
+                default_reasoning_effort,
+                max_concurrency,
+                skills_json,
+                mcps_json,
+                hooks_json,
+                cli_json,
+                env_json,
+                created_at,
+            ) = r?;
+            out.push(WorkspaceRecord {
+                id,
+                name,
+                root_path,
+                default_runtime,
+                default_model,
+                default_reasoning_effort,
+                max_concurrency,
+                skills: serde_json::from_str(&skills_json)?,
+                mcps: serde_json::from_str(&mcps_json)?,
+                hooks: serde_json::from_str(&hooks_json)?,
+                cli_tools: serde_json::from_str(&cli_json)?,
+                env: serde_json::from_str(&env_json)?,
+                created_at,
+            });
         }
         Ok(out)
+    }
+
+    // ---- Runtime Configs CRUD ----
+
+    pub fn upsert_runtime_config(&self, cfg: &RuntimeConfigRecord) -> Result<(), StoreError> {
+        let env_json = serde_json::to_string(&cfg.env)?;
+        let args_json = serde_json::to_string(&cfg.extra_args)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO runtime_configs (runtime_id, display_name, adapter_id, enabled, binary_path, default_model, default_reasoning_effort, env_json, extra_args_json, last_scanned_at, cached_scan_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(runtime_id) DO UPDATE SET
+               display_name = excluded.display_name,
+               adapter_id = excluded.adapter_id,
+               enabled = excluded.enabled,
+               binary_path = excluded.binary_path,
+               default_model = excluded.default_model,
+               default_reasoning_effort = excluded.default_reasoning_effort,
+               env_json = excluded.env_json,
+               extra_args_json = excluded.extra_args_json,
+               last_scanned_at = excluded.last_scanned_at,
+               cached_scan_json = excluded.cached_scan_json,
+               updated_at = excluded.updated_at",
+            params![
+                cfg.runtime_id,
+                cfg.display_name,
+                cfg.adapter_id,
+                if cfg.enabled { 1i64 } else { 0i64 },
+                cfg.binary_path,
+                cfg.default_model,
+                cfg.default_reasoning_effort,
+                env_json,
+                args_json,
+                cfg.last_scanned_at,
+                cfg.cached_scan_json,
+                cfg.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_runtime_config(&self, runtime_id: &str) -> Result<Option<RuntimeConfigRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row_opt = conn
+            .query_row(
+                "SELECT runtime_id, display_name, adapter_id, enabled, binary_path, default_model, default_reasoning_effort, env_json, extra_args_json, last_scanned_at, cached_scan_json, updated_at
+                 FROM runtime_configs WHERE runtime_id = ?1",
+                params![runtime_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, Option<String>>(9)?,
+                        row.get::<_, Option<String>>(10)?,
+                        row.get::<_, String>(11)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            runtime_id,
+            display_name,
+            adapter_id,
+            enabled,
+            binary_path,
+            default_model,
+            default_reasoning_effort,
+            env_json,
+            args_json,
+            last_scanned_at,
+            cached_scan_json,
+            updated_at,
+        )) = row_opt
+        else {
+            return Ok(None);
+        };
+        Ok(Some(RuntimeConfigRecord {
+            runtime_id,
+            display_name,
+            adapter_id,
+            enabled: enabled != 0,
+            binary_path,
+            default_model,
+            default_reasoning_effort,
+            env: serde_json::from_str(&env_json)?,
+            extra_args: serde_json::from_str(&args_json)?,
+            last_scanned_at,
+            cached_scan_json,
+            updated_at,
+        }))
+    }
+
+    pub fn list_runtime_configs(&self) -> Result<Vec<RuntimeConfigRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT runtime_id, display_name, adapter_id, enabled, binary_path, default_model, default_reasoning_effort, env_json, extra_args_json, last_scanned_at, cached_scan_json, updated_at
+             FROM runtime_configs ORDER BY runtime_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, String>(11)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (
+                runtime_id,
+                display_name,
+                adapter_id,
+                enabled,
+                binary_path,
+                default_model,
+                default_reasoning_effort,
+                env_json,
+                args_json,
+                last_scanned_at,
+                cached_scan_json,
+                updated_at,
+            ) = r?;
+            out.push(RuntimeConfigRecord {
+                runtime_id,
+                display_name,
+                adapter_id,
+                enabled: enabled != 0,
+                binary_path,
+                default_model,
+                default_reasoning_effort,
+                env: serde_json::from_str(&env_json)?,
+                extra_args: serde_json::from_str(&args_json)?,
+                last_scanned_at,
+                cached_scan_json,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    // ---- Agents CRUD ----
+
+    pub fn upsert_agent(&self, agent: &AgentProfileRecord) -> Result<(), StoreError> {
+        let skills_json = serde_json::to_string(&agent.skills)?;
+        let mcps_json = serde_json::to_string(&agent.mcps)?;
+        let hooks_json = serde_json::to_string(&agent.hooks)?;
+        let cli_json = serde_json::to_string(&agent.cli_tools)?;
+        let policy_json = serde_json::to_string(&agent.tools_policy)?;
+        let env_json = serde_json::to_string(&agent.env)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO agents (id, name, description, role_kind, source, runtime_id, model_id, reasoning_effort, skills_json, mcps_json, hooks_json, cli_tools_json, tools_policy_json, env_json, system_prompt, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               description = excluded.description,
+               role_kind = excluded.role_kind,
+               source = excluded.source,
+               runtime_id = excluded.runtime_id,
+               model_id = excluded.model_id,
+               reasoning_effort = excluded.reasoning_effort,
+               skills_json = excluded.skills_json,
+               mcps_json = excluded.mcps_json,
+               hooks_json = excluded.hooks_json,
+               cli_tools_json = excluded.cli_tools_json,
+               tools_policy_json = excluded.tools_policy_json,
+               env_json = excluded.env_json,
+               system_prompt = excluded.system_prompt,
+               updated_at = excluded.updated_at",
+            params![
+                agent.id,
+                agent.name,
+                agent.description,
+                agent.role_kind,
+                agent.source,
+                agent.runtime_id,
+                agent.model_id,
+                agent.reasoning_effort,
+                skills_json,
+                mcps_json,
+                hooks_json,
+                cli_json,
+                policy_json,
+                env_json,
+                agent.system_prompt,
+                agent.created_at,
+                agent.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_agent(&self, id: &str) -> Result<Option<AgentProfileRecord>, StoreError> {
+        let norm = zf_contracts::agent::normalize_agent_id(id);
+        let conn = self.conn.lock().unwrap();
+        let row_opt = conn
+            .query_row(
+                "SELECT id, name, description, role_kind, source, runtime_id, model_id, reasoning_effort, skills_json, mcps_json, hooks_json, cli_tools_json, tools_policy_json, env_json, system_prompt, created_at, updated_at
+                 FROM agents WHERE id = ?1 OR id = ?2",
+                params![id, norm],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
+                        row.get::<_, String>(10)?,
+                        row.get::<_, String>(11)?,
+                        row.get::<_, String>(12)?,
+                        row.get::<_, String>(13)?,
+                        row.get::<_, String>(14)?,
+                        row.get::<_, String>(15)?,
+                        row.get::<_, String>(16)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            id,
+            name,
+            description,
+            role_kind,
+            source,
+            runtime_id,
+            model_id,
+            reasoning_effort,
+            skills_json,
+            mcps_json,
+            hooks_json,
+            cli_json,
+            policy_json,
+            env_json,
+            system_prompt,
+            created_at,
+            updated_at,
+        )) = row_opt
+        else {
+            return Ok(None);
+        };
+        Ok(Some(AgentProfileRecord {
+            id,
+            name,
+            description,
+            role_kind,
+            source,
+            runtime_id,
+            model_id,
+            reasoning_effort,
+            skills: serde_json::from_str(&skills_json)?,
+            mcps: serde_json::from_str(&mcps_json)?,
+            hooks: serde_json::from_str(&hooks_json)?,
+            cli_tools: serde_json::from_str(&cli_json)?,
+            tools_policy: serde_json::from_str(&policy_json)?,
+            env: serde_json::from_str(&env_json)?,
+            system_prompt,
+            created_at,
+            updated_at,
+        }))
+    }
+
+    pub fn list_agents(&self) -> Result<Vec<AgentProfileRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, description, role_kind, source, runtime_id, model_id, reasoning_effort, skills_json, mcps_json, hooks_json, cli_tools_json, tools_policy_json, env_json, system_prompt, created_at, updated_at
+             FROM agents ORDER BY source ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, String>(10)?,
+                row.get::<_, String>(11)?,
+                row.get::<_, String>(12)?,
+                row.get::<_, String>(13)?,
+                row.get::<_, String>(14)?,
+                row.get::<_, String>(15)?,
+                row.get::<_, String>(16)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (
+                id,
+                name,
+                description,
+                role_kind,
+                source,
+                runtime_id,
+                model_id,
+                reasoning_effort,
+                skills_json,
+                mcps_json,
+                hooks_json,
+                cli_json,
+                policy_json,
+                env_json,
+                system_prompt,
+                created_at,
+                updated_at,
+            ) = r?;
+            out.push(AgentProfileRecord {
+                id,
+                name,
+                description,
+                role_kind,
+                source,
+                runtime_id,
+                model_id,
+                reasoning_effort,
+                skills: serde_json::from_str(&skills_json)?,
+                mcps: serde_json::from_str(&mcps_json)?,
+                hooks: serde_json::from_str(&hooks_json)?,
+                cli_tools: serde_json::from_str(&cli_json)?,
+                tools_policy: serde_json::from_str(&policy_json)?,
+                env: serde_json::from_str(&env_json)?,
+                system_prompt,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn delete_agent(&self, id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM agents WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // ---- Shared Skills CRUD ----
+
+    pub fn upsert_shared_skill(&self, skill: &SharedSkillRecord) -> Result<(), StoreError> {
+        let tags_json = serde_json::to_string(&skill.tags)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO shared_skills (id, name, description, source, source_path, content_md, tags_json, enabled, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               description = excluded.description,
+               source = excluded.source,
+               source_path = excluded.source_path,
+               content_md = excluded.content_md,
+               tags_json = excluded.tags_json,
+               enabled = excluded.enabled,
+               updated_at = excluded.updated_at",
+            params![
+                skill.id,
+                skill.name,
+                skill.description,
+                skill.source,
+                skill.source_path,
+                skill.content_md,
+                tags_json,
+                if skill.enabled { 1i64 } else { 0i64 },
+                skill.created_at,
+                skill.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_shared_skill(&self, id: &str) -> Result<Option<SharedSkillRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row_opt = conn
+            .query_row(
+                "SELECT id, name, description, source, source_path, content_md, tags_json, enabled, created_at, updated_at
+                 FROM shared_skills WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            id,
+            name,
+            description,
+            source,
+            source_path,
+            content_md,
+            tags_json,
+            enabled,
+            created_at,
+            updated_at,
+        )) = row_opt
+        else {
+            return Ok(None);
+        };
+        Ok(Some(SharedSkillRecord {
+            id,
+            name,
+            description,
+            source,
+            source_path,
+            content_md,
+            tags: serde_json::from_str(&tags_json)?,
+            enabled: enabled != 0,
+            created_at,
+            updated_at,
+        }))
+    }
+
+    pub fn list_shared_skills(&self) -> Result<Vec<SharedSkillRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, description, source, source_path, content_md, tags_json, enabled, created_at, updated_at
+             FROM shared_skills ORDER BY source ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (
+                id,
+                name,
+                description,
+                source,
+                source_path,
+                content_md,
+                tags_json,
+                enabled,
+                created_at,
+                updated_at,
+            ) = r?;
+            out.push(SharedSkillRecord {
+                id,
+                name,
+                description,
+                source,
+                source_path,
+                content_md,
+                tags: serde_json::from_str(&tags_json)?,
+                enabled: enabled != 0,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn delete_shared_skill(&self, id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM shared_skills WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // ---- Shared MCPs CRUD ----
+
+    pub fn upsert_shared_mcp(&self, mcp: &SharedMcpRecord) -> Result<(), StoreError> {
+        let args_json = serde_json::to_string(&mcp.args)?;
+        let headers_json = serde_json::to_string(&mcp.headers)?;
+        let env_json = serde_json::to_string(&mcp.env)?;
+        let tags_json = serde_json::to_string(&mcp.tags)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO shared_mcps (id, name, description, transport, command, args_json, url, headers_json, env_json, source, enabled, tags_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               description = excluded.description,
+               transport = excluded.transport,
+               command = excluded.command,
+               args_json = excluded.args_json,
+               url = excluded.url,
+               headers_json = excluded.headers_json,
+               env_json = excluded.env_json,
+               source = excluded.source,
+               enabled = excluded.enabled,
+               tags_json = excluded.tags_json,
+               updated_at = excluded.updated_at",
+            params![
+                mcp.id,
+                mcp.name,
+                mcp.description,
+                mcp.transport,
+                mcp.command,
+                args_json,
+                mcp.url,
+                headers_json,
+                env_json,
+                mcp.source,
+                if mcp.enabled { 1i64 } else { 0i64 },
+                tags_json,
+                mcp.created_at,
+                mcp.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_shared_mcp(&self, id: &str) -> Result<Option<SharedMcpRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row_opt = conn
+            .query_row(
+                "SELECT id, name, description, transport, command, args_json, url, headers_json, env_json, source, enabled, tags_json, created_at, updated_at
+                 FROM shared_mcps WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
+                        row.get::<_, i64>(10)?,
+                        row.get::<_, String>(11)?,
+                        row.get::<_, String>(12)?,
+                        row.get::<_, String>(13)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            id,
+            name,
+            description,
+            transport,
+            command,
+            args_json,
+            url,
+            headers_json,
+            env_json,
+            source,
+            enabled,
+            tags_json,
+            created_at,
+            updated_at,
+        )) = row_opt
+        else {
+            return Ok(None);
+        };
+        Ok(Some(SharedMcpRecord {
+            id,
+            name,
+            description,
+            transport,
+            command,
+            args: serde_json::from_str(&args_json)?,
+            url,
+            headers: serde_json::from_str(&headers_json)?,
+            env: serde_json::from_str(&env_json)?,
+            source,
+            enabled: enabled != 0,
+            tags: serde_json::from_str(&tags_json)?,
+            created_at,
+            updated_at,
+        }))
+    }
+
+    pub fn list_shared_mcps(&self) -> Result<Vec<SharedMcpRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, description, transport, command, args_json, url, headers_json, env_json, source, enabled, tags_json, created_at, updated_at
+             FROM shared_mcps ORDER BY source ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, i64>(10)?,
+                row.get::<_, String>(11)?,
+                row.get::<_, String>(12)?,
+                row.get::<_, String>(13)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (
+                id,
+                name,
+                description,
+                transport,
+                command,
+                args_json,
+                url,
+                headers_json,
+                env_json,
+                source,
+                enabled,
+                tags_json,
+                created_at,
+                updated_at,
+            ) = r?;
+            out.push(SharedMcpRecord {
+                id,
+                name,
+                description,
+                transport,
+                command,
+                args: serde_json::from_str(&args_json)?,
+                url,
+                headers: serde_json::from_str(&headers_json)?,
+                env: serde_json::from_str(&env_json)?,
+                source,
+                enabled: enabled != 0,
+                tags: serde_json::from_str(&tags_json)?,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn delete_shared_mcp(&self, id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM shared_mcps WHERE id = ?1", params![id])?;
+        Ok(())
     }
 
     pub fn insert_flow(&self, flow: &FlowRecord) -> Result<(), StoreError> {
@@ -365,6 +1235,15 @@ impl Store {
             "UPDATE flows SET status = ?2, active_node_key = ?3, updated_at = ?4 WHERE flow_id = ?1",
             params![flow_id, status, active_node_key, now],
         )?;
+        Ok(())
+    }
+
+    pub fn delete_flow(&self, flow_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let affected = conn.execute("DELETE FROM flows WHERE flow_id = ?1", params![flow_id])?;
+        if affected == 0 {
+            return Err(StoreError::NotFound(format!("flow {flow_id}")));
+        }
         Ok(())
     }
 
@@ -1169,6 +2048,46 @@ impl Store {
     }
 }
 
+fn ensure_workspace_columns(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(workspaces)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let migrations = [
+        ("default_model", "ALTER TABLE workspaces ADD COLUMN default_model TEXT"),
+        (
+            "default_reasoning_effort",
+            "ALTER TABLE workspaces ADD COLUMN default_reasoning_effort TEXT",
+        ),
+        (
+            "skills_json",
+            "ALTER TABLE workspaces ADD COLUMN skills_json TEXT NOT NULL DEFAULT '[]'",
+        ),
+        (
+            "mcps_json",
+            "ALTER TABLE workspaces ADD COLUMN mcps_json TEXT NOT NULL DEFAULT '[\"zeroflow-core\"]'",
+        ),
+        (
+            "hooks_json",
+            "ALTER TABLE workspaces ADD COLUMN hooks_json TEXT NOT NULL DEFAULT '[]'",
+        ),
+        (
+            "cli_tools_json",
+            "ALTER TABLE workspaces ADD COLUMN cli_tools_json TEXT NOT NULL DEFAULT '[\"zf\"]'",
+        ),
+        (
+            "env_json",
+            "ALTER TABLE workspaces ADD COLUMN env_json TEXT NOT NULL DEFAULT '{}'",
+        ),
+    ];
+    for (col_name, sql) in migrations {
+        if !cols.iter().any(|c| c == col_name) {
+            conn.execute(sql, [])?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1184,7 +2103,14 @@ mod tests {
                 name: "demo".into(),
                 root_path: dir.path().display().to_string(),
                 default_runtime: "claude-code".into(),
+                default_model: None,
+                default_reasoning_effort: None,
                 max_concurrency: 3,
+                skills: Vec::new(),
+                mcps: vec!["zeroflow-core".into()],
+                hooks: Vec::new(),
+                cli_tools: vec!["zf".into()],
+                env: BTreeMap::new(),
                 created_at: Utc::now().to_rfc3339(),
             })
             .unwrap();
@@ -1260,5 +2186,112 @@ mod tests {
             .unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].content, "请启动需求澄清");
+    }
+
+    #[test]
+    fn runtime_agent_shared_assets_crud_and_legacy_workspace_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE workspaces (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    root_path TEXT NOT NULL UNIQUE,
+                    default_runtime TEXT NOT NULL DEFAULT 'claude-code',
+                    max_concurrency INTEGER NOT NULL DEFAULT 3,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO workspaces (id, name, root_path, default_runtime, max_concurrency, created_at)
+                VALUES ('ws-old', 'OldWS', 'E:/old', 'codex', 2, '2026-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db_path).unwrap();
+        let ws = store.get_workspace("ws-old").unwrap().unwrap();
+        assert_eq!(ws.default_runtime, "codex");
+        assert_eq!(ws.mcps, vec!["zeroflow-core"]);
+
+        let now = Utc::now().to_rfc3339();
+        store
+            .upsert_runtime_config(&RuntimeConfigRecord {
+                runtime_id: "codex".into(),
+                display_name: "Codex".into(),
+                adapter_id: "codex".into(),
+                enabled: true,
+                binary_path: Some("C:/codex.exe".into()),
+                default_model: Some("gpt-6.2-sol".into()),
+                default_reasoning_effort: Some("high".into()),
+                env: BTreeMap::from([("A".into(), "1".into())]),
+                extra_args: vec![],
+                last_scanned_at: Some(now.clone()),
+                cached_scan_json: None,
+                updated_at: now.clone(),
+            })
+            .unwrap();
+        assert_eq!(
+            store.get_runtime_config("codex").unwrap().unwrap().default_model.as_deref(),
+            Some("gpt-6.2-sol")
+        );
+
+        store
+            .upsert_shared_skill(&SharedSkillRecord {
+                id: "rust-pro".into(),
+                name: "Rust Pro".into(),
+                description: "Rust skill".into(),
+                source: "custom".into(),
+                source_path: None,
+                content_md: "# Rust".into(),
+                tags: vec!["rust".into()],
+                enabled: true,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+        assert_eq!(store.list_shared_skills().unwrap().len(), 1);
+
+        store
+            .upsert_shared_mcp(&SharedMcpRecord {
+                id: "github".into(),
+                name: "GitHub".into(),
+                description: "GH MCP".into(),
+                transport: "stdio".into(),
+                command: Some("npx".into()),
+                args: vec!["-y".into(), "@modelcontextprotocol/server-github".into()],
+                url: None,
+                headers: BTreeMap::new(),
+                env: BTreeMap::new(),
+                source: "custom".into(),
+                enabled: true,
+                tags: vec![],
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+        assert_eq!(store.list_shared_mcps().unwrap().len(), 1);
+
+        store
+            .upsert_agent(&AgentProfileRecord {
+                id: "dev-1".into(),
+                name: "Dev".into(),
+                description: "Coder".into(),
+                role_kind: "executor".into(),
+                source: "custom".into(),
+                runtime_id: Some("codex".into()),
+                model_id: Some("gpt-6.2-sol".into()),
+                reasoning_effort: Some("high".into()),
+                skills: vec!["rust-pro".into()],
+                mcps: vec!["github".into()],
+                hooks: vec![],
+                cli_tools: vec!["cargo".into()],
+                tools_policy: ToolsPolicy::default(),
+                env: BTreeMap::new(),
+                system_prompt: "Write Rust".into(),
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .unwrap();
+        assert_eq!(store.get_agent("dev-1").unwrap().unwrap().skills, vec!["rust-pro"]);
     }
 }

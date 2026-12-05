@@ -1,5 +1,16 @@
 import { useMemo, useState } from "react";
-import { ChevronRight, FolderKanban, Play, Plus, RefreshCw, Search } from "lucide-react";
+import {
+  Archive,
+  ArchiveRestore,
+  ChevronRight,
+  FolderKanban,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  Trash2,
+} from "lucide-react";
+import { api } from "../api";
 import {
   Badge,
   Button,
@@ -8,7 +19,9 @@ import {
   Field,
   Input,
   Modal,
+  SegmentedControl,
   Select,
+  StatusBadge,
   Textarea,
   ToastBanner,
 } from "../components/ui";
@@ -64,6 +77,7 @@ export function KanbanBoardView({
   onSelectFlow,
   onStartFromMarket,
 }: Props) {
+  const [viewMode, setViewMode] = useState<"active" | "archived">("active");
   const [search, setSearch] = useState("");
   const [modalOpen, setModalOpen] = useState(false);
   const [selectedMarket, setSelectedMarket] = useState(marketEntries[0]?.id ?? "");
@@ -71,6 +85,7 @@ export function KanbanBoardView({
   const [requirement, setRequirement] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<FlowRecord | null>(null);
 
   const filteredFlows = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -83,6 +98,15 @@ export function KanbanBoardView({
         (f.active_node_key ?? "").toLowerCase().includes(q)
     );
   }, [flows, search]);
+
+  const activeFlows = useMemo(
+    () => filteredFlows.filter((f) => f.status !== "archived"),
+    [filteredFlows]
+  );
+  const archivedFlows = useMemo(
+    () => filteredFlows.filter((f) => f.status === "archived"),
+    [filteredFlows]
+  );
 
   const handleStart = async () => {
     const chosenId = selectedMarket || marketEntries[0]?.id;
@@ -106,6 +130,38 @@ export function KanbanBoardView({
     }
   };
 
+  const handleArchive = async (f: FlowRecord) => {
+    if (!workspaceId) return;
+    try {
+      await api.archiveFlow(workspaceId, f.flow_id);
+      onRefresh();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleUnarchive = async (f: FlowRecord) => {
+    if (!workspaceId) return;
+    try {
+      await api.unarchiveFlow(workspaceId, f.flow_id);
+      onRefresh();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!workspaceId || !deleteTarget) return;
+    try {
+      await api.deleteFlow(workspaceId, deleteTarget.flow_id);
+      setDeleteTarget(null);
+      onRefresh();
+    } catch (e) {
+      setError(String(e));
+      setDeleteTarget(null);
+    }
+  };
+
   if (!workspaceId) {
     return (
       <Card style={{ maxWidth: 440, margin: "48px auto" }} padding="lg">
@@ -118,14 +174,19 @@ export function KanbanBoardView({
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
       <div className="zf-view-header">
         <div className="zf-view-title-group">
-          <h2 className="zf-view-title">工作流看板</h2>
-          <Badge variant="neutral" className="zf-tabular">
-            {filteredFlows.length}
-          </Badge>
+          <h2 className="zf-view-title">工作流</h2>
+          <SegmentedControl<"active" | "archived">
+            value={viewMode}
+            onChange={setViewMode}
+            options={[
+              { value: "active", label: "活跃", count: activeFlows.length },
+              { value: "archived", label: "已归档", count: archivedFlows.length },
+            ]}
+          />
         </div>
 
         <div className="zf-view-actions">
-          <div style={{ width: 210 }}>
+          <div style={{ width: 200 }}>
             <Input
               leftIcon={<Search size={13} />}
               placeholder="筛选..."
@@ -150,86 +211,148 @@ export function KanbanBoardView({
         </div>
       </div>
 
-      <div className="zf-kanban-grid">
-        {COLUMNS.map((col) => {
-          const colFlows = filteredFlows.filter((f) => col.statuses.includes(f.status));
-          return (
-            <div key={col.key} className="zf-kanban-col">
-              <div className="zf-kanban-col-head">
-                <span className="zf-kanban-col-title">
-                  <span
-                    className={`zf-dot ${col.key === "running" ? "zf-dot-pulse" : ""}`}
-                    style={{ background: col.dotColor }}
-                  />
-                  <span>{col.title}</span>
-                </span>
-                <Badge variant="neutral" className="zf-tabular">
-                  {colFlows.length}
-                </Badge>
-              </div>
+      {viewMode === "active" ? (
+        <div className="zf-kanban-grid">
+          {COLUMNS.map((col) => {
+            const colFlows = activeFlows.filter((f) => col.statuses.includes(f.status));
+            return (
+              <div key={col.key} className="zf-kanban-col">
+                <div className="zf-kanban-col-head">
+                  <span className="zf-kanban-col-title">
+                    <span
+                      className={`zf-dot ${col.key === "running" ? "zf-dot-pulse" : ""}`}
+                      style={{ background: col.dotColor }}
+                    />
+                    <span>{col.title}</span>
+                  </span>
+                  <Badge variant="neutral" className="zf-tabular">
+                    {colFlows.length}
+                  </Badge>
+                </div>
 
-              <div className="zf-kanban-col-body">
-                {colFlows.map((f) => (
-                  <Card
-                    key={f.flow_id}
-                    variant="interactive"
-                    padding="sm"
-                    style={{ display: "flex", flexDirection: "column", gap: 6 }}
-                    onClick={() => onSelectFlow(f.flow_id)}
-                  >
-                    <div className="zf-flow-card-meta">
-                      <Badge variant="neutral" mono>
-                        {f.flow_id}
-                      </Badge>
-                      <ChevronRight size={14} style={{ color: "var(--zf-text-faint)" }} />
-                    </div>
-
-                    <div
-                      style={{
-                        fontSize: "var(--zf-text-base)",
-                        fontWeight: 600,
-                        color: "var(--zf-text-primary)",
-                        lineHeight: 1.35,
-                      }}
+                <div className="zf-kanban-col-body">
+                  {colFlows.map((f) => (
+                    <Card
+                      key={f.flow_id}
+                      variant="interactive"
+                      padding="sm"
+                      style={{ display: "flex", flexDirection: "column", gap: 6 }}
+                      onClick={() => onSelectFlow(f.flow_id)}
                     >
-                      {f.workflow_name}
-                    </div>
-
-                    <div
-                      className="zf-mono"
-                      style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
-                    >
-                      {f.workflow_id}@{f.workflow_version}
-                    </div>
-
-                    {(f.active_node_key || f.total_reworks > 0 || f.total_human_turns > 0) && (
-                      <div className="zf-flow-card-footer">
-                        <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
-                          {f.active_node_key && (
-                            <Badge variant="info" mono>
-                              {f.active_node_key}
-                            </Badge>
-                          )}
-                          {f.total_reworks > 0 && (
-                            <Badge variant="warn" className="zf-tabular">
-                              返工 {f.total_reworks}
-                            </Badge>
-                          )}
-                          {f.total_human_turns > 0 && (
-                            <Badge variant="neutral" className="zf-tabular">
-                              人工 {f.total_human_turns}
-                            </Badge>
-                          )}
+                      <div className="zf-flow-card-meta">
+                        <Badge variant="neutral" mono>
+                          {f.flow_id}
+                        </Badge>
+                        <div
+                          style={{ display: "inline-flex", alignItems: "center", gap: 2 }}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            title="归档"
+                            aria-label={`归档 ${f.flow_id}`}
+                            onClick={() => void handleArchive(f)}
+                          >
+                            <Archive size={12} />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            title="删除"
+                            aria-label={`删除 ${f.flow_id}`}
+                            onClick={() => setDeleteTarget(f)}
+                          >
+                            <Trash2 size={12} />
+                          </Button>
+                          <ChevronRight size={14} style={{ color: "var(--zf-text-faint)" }} />
                         </div>
                       </div>
-                    )}
-                  </Card>
-                ))}
+
+                      <div
+                        style={{
+                          fontSize: "var(--zf-text-base)",
+                          fontWeight: 600,
+                          color: "var(--zf-text-primary)",
+                          lineHeight: 1.35,
+                        }}
+                      >
+                        {f.workflow_name}
+                      </div>
+
+                      <div
+                        className="zf-mono"
+                        style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
+                      >
+                        {f.workflow_id}@{f.workflow_version}
+                      </div>
+
+                      {(f.active_node_key || f.total_reworks > 0 || f.total_human_turns > 0) && (
+                        <div className="zf-flow-card-footer">
+                          <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                            {f.active_node_key && (
+                              <Badge variant="info" mono>
+                                {f.active_node_key}
+                              </Badge>
+                            )}
+                            {f.total_reworks > 0 && (
+                              <Badge variant="warn" className="zf-tabular">
+                                返工 {f.total_reworks}
+                              </Badge>
+                            )}
+                            {f.total_human_turns > 0 && (
+                              <Badge variant="neutral" className="zf-tabular">
+                                人工 {f.total_human_turns}
+                              </Badge>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </Card>
+                  ))}
+                </div>
               </div>
-            </div>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      ) : archivedFlows.length === 0 ? (
+        <Card padding="lg" style={{ margin: "32px auto", maxWidth: 360 }}>
+          <EmptyState icon={<Archive size={18} />} title="暂无已归档工作流" />
+        </Card>
+      ) : (
+        <div className="zf-card-grid" style={{ overflowY: "auto", paddingBottom: 8 }}>
+          {archivedFlows.map((f) => (
+            <Card
+              key={f.flow_id}
+              variant="subtle"
+              padding="md"
+              style={{ display: "flex", flexDirection: "column", gap: 10 }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                <Badge variant="neutral" mono>
+                  {f.flow_id}
+                </Badge>
+                <StatusBadge status={f.status} />
+              </div>
+              <strong style={{ fontSize: "var(--zf-text-md)" }}>{f.workflow_name}</strong>
+              <div className="zf-mono" style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
+                {f.workflow_id}@{f.workflow_version}
+              </div>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", paddingTop: 6, borderTop: "1px solid var(--zf-border-subtle)" }}>
+                <Button variant="secondary" size="xs" onClick={() => onSelectFlow(f.flow_id)}>
+                  查看
+                </Button>
+                <Button variant="outline" size="xs" onClick={() => void handleUnarchive(f)}>
+                  <ArchiveRestore size={12} /> 恢复
+                </Button>
+                <Button variant="danger" size="xs" onClick={() => setDeleteTarget(f)}>
+                  <Trash2 size={12} /> 删除
+                </Button>
+              </div>
+            </Card>
+          ))}
+        </div>
+      )}
 
       <Modal
         open={modalOpen}
@@ -267,7 +390,7 @@ export function KanbanBoardView({
           />
         </Field>
 
-        <Field label="初始输入 (requirement)">
+        <Field label="初始输入">
           <Textarea
             placeholder="输入目标或约束..."
             value={requirement}
@@ -276,6 +399,28 @@ export function KanbanBoardView({
         </Field>
 
         {error && <ToastBanner tone="err">{error}</ToastBanner>}
+      </Modal>
+
+      <Modal
+        open={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        title="删除工作流"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setDeleteTarget(null)}>
+              取消
+            </Button>
+            <Button variant="danger" onClick={() => void handleConfirmDelete()}>
+              删除
+            </Button>
+          </>
+        }
+      >
+        <div style={{ fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
+          确定永久删除{" "}
+          <strong className="zf-mono">{deleteTarget?.flow_id}</strong>
+          （{deleteTarget?.workflow_name}）？此操作不可撤销。
+        </div>
       </Modal>
     </div>
   );

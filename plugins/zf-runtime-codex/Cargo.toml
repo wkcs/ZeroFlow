@@ -13,6 +13,10 @@ zpf_export = []
 [dependencies]
 serde_json.workspace = true
 tokio.workspace = true
+toml.workspace = true
 zf-contracts.workspace = true
 zpf-codec.workspace = true
 zpf-sdk.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

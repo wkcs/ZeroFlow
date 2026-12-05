@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
+  BookOpen,
+  Bot,
   CheckSquare,
   Cpu,
   FolderGit2,
@@ -11,11 +13,15 @@ import {
   Palette,
   PanelLeftClose,
   PanelLeftOpen,
+  Plug,
+  Puzzle,
+  Settings2,
   Store,
   Sun,
   Workflow,
 } from "lucide-react";
 import { api, isTauriEnv, subscribeTauriEvent } from "./api";
+import { WorkspaceConfigModal } from "./components/WorkspaceConfigModal";
 import {
   Badge,
   BrandMark,
@@ -29,20 +35,38 @@ import {
 import { THEME_PRESETS } from "./theme/themeConfig";
 import { useTheme } from "./theme/ThemeProvider";
 import type {
+  AgentProfile,
   ApprovalRecord,
   FlowRecord,
   MarketEntry,
-  RuntimeInfo,
+  PluginDescriptor,
+  RuntimeView,
+  SharedMcpServer,
+  SharedSkill,
   WorkspaceRecord,
 } from "./types";
+import { AgentsView } from "./views/AgentsView";
 import { ApprovalCenterView } from "./views/ApprovalCenterView";
 import { FlowDetailView } from "./views/FlowDetailView";
 import { KanbanBoardView } from "./views/KanbanBoardView";
 import { MarketView } from "./views/MarketView";
-import { RuntimesPluginsView } from "./views/RuntimesPluginsView";
+import { McpView } from "./views/McpView";
+import { PluginsView } from "./views/PluginsView";
+import { RuntimesView } from "./views/RuntimesView";
+import { SkillsView } from "./views/SkillsView";
 import { WorkflowStudioView } from "./views/WorkflowStudioView";
 
-type Tab = "board" | "flow" | "approvals" | "studio" | "market" | "runtimes";
+type Tab =
+  | "board"
+  | "flow"
+  | "approvals"
+  | "studio"
+  | "market"
+  | "runtimes"
+  | "agents"
+  | "skills"
+  | "mcps"
+  | "plugins";
 
 const NAV_LABELS: Record<Tab, string> = {
   board: "看板",
@@ -50,7 +74,11 @@ const NAV_LABELS: Record<Tab, string> = {
   approvals: "审批",
   studio: "编排器",
   market: "市场",
-  runtimes: "Runtimes",
+  runtimes: "运行时",
+  agents: "Agents",
+  skills: "Skills",
+  mcps: "MCP",
+  plugins: "插件",
 };
 
 export function App() {
@@ -65,26 +93,45 @@ export function App() {
   const [activeFlowId, setActiveFlowId] = useState<string | null>(null);
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
   const [marketEntries, setMarketEntries] = useState<MarketEntry[]>([]);
-  const [runtimes, setRuntimes] = useState<RuntimeInfo[]>([]);
+  const [runtimeConfigs, setRuntimeConfigs] = useState<RuntimeView[]>([]);
+  const [plugins, setPlugins] = useState<PluginDescriptor[]>([]);
+  const [agents, setAgents] = useState<AgentProfile[]>([]);
+  const [sharedSkills, setSharedSkills] = useState<SharedSkill[]>([]);
+  const [sharedMcps, setSharedMcps] = useState<SharedMcpServer[]>([]);
   const [wsModalOpen, setWsModalOpen] = useState(false);
+  const [wsConfigOpen, setWsConfigOpen] = useState(false);
   const [newWsName, setNewWsName] = useState("");
   const [newWsPath, setNewWsPath] = useState("");
   const [banner, setBanner] = useState<{ tone: "info" | "warn"; text: string } | null>(null);
 
   const loadBootstrap = async () => {
     try {
-      const [wsList, aprs, mkts, rts] = await Promise.all([
+      const [wsList, aprs, mkts, rtConfigs, plgs, ags, sks, mcps] = await Promise.all([
         api.listWorkspaces(),
         api.listApprovals(),
         api.marketSearch(""),
-        api.probeRuntimes(),
+        api.listRuntimeConfigs(),
+        api.listPlugins(),
+        api.listAgents(),
+        api.listSharedSkills(),
+        api.listSharedMcps(),
       ]);
       setWorkspaces(wsList);
       setApprovals(aprs);
       setMarketEntries(mkts);
-      setRuntimes(rts);
+      setRuntimeConfigs(rtConfigs);
+      setPlugins(plgs);
+      setAgents(ags);
+      setSharedSkills(sks);
+      setSharedMcps(mcps);
       if (!activeWsId && wsList[0]) {
         setActiveWsId(wsList[0].id);
+      }
+      if (rtConfigs.length > 0 && rtConfigs.every((r) => !r.last_scanned_at)) {
+        void api
+          .scanLocalRuntimes()
+          .then(setRuntimeConfigs)
+          .catch(() => {});
       }
     } catch (e) {
       setBanner({ tone: "warn", text: String(e) });
@@ -169,7 +216,8 @@ export function App() {
   };
 
   const pendingCount = approvals.filter((a) => a.status === "pending").length;
-  const readyRuntimesCount = runtimes.filter((r) => r.authenticated).length;
+  const readyRuntimesCount = runtimeConfigs.filter((r) => r.status === "ready").length;
+  const enabledRuntimesCount = runtimeConfigs.filter((r) => r.enabled).length;
   const activeWs = workspaces.find((w) => w.id === activeWsId) ?? null;
   const currentPreset = THEME_PRESETS.find((p) => p.id === theme) ?? THEME_PRESETS[0];
   const swatchColor = currentPreset.preview[resolvedMode].accent;
@@ -327,20 +375,92 @@ export function App() {
                 {!sidebarCollapsed && <span className="zf-nav-label">市场</span>}
               </span>
             </button>
+          </div>
+
+          <div className="zf-nav-group">
+            {!sidebarCollapsed && <div className="zf-nav-group-header">配置</div>}
 
             <button
               type="button"
-              title="Runtimes"
+              title="运行时"
               className={`zf-nav-item ${tab === "runtimes" ? "is-active" : ""}`.trim()}
               onClick={() => setTab("runtimes")}
             >
               <span className="zf-nav-item-main">
                 <Cpu size={15} style={{ flexShrink: 0 }} />
-                {!sidebarCollapsed && <span className="zf-nav-label">Runtimes</span>}
+                {!sidebarCollapsed && <span className="zf-nav-label">运行时</span>}
               </span>
-              {!sidebarCollapsed && runtimes.length > 0 && (
+              {!sidebarCollapsed && runtimeConfigs.length > 0 && (
                 <Badge variant="neutral" mono className="zf-tabular">
-                  {readyRuntimesCount}/{runtimes.length}
+                  {readyRuntimesCount}/{enabledRuntimesCount}
+                </Badge>
+              )}
+            </button>
+
+            <button
+              type="button"
+              title="Agents"
+              className={`zf-nav-item ${tab === "agents" ? "is-active" : ""}`.trim()}
+              onClick={() => setTab("agents")}
+            >
+              <span className="zf-nav-item-main">
+                <Bot size={15} style={{ flexShrink: 0 }} />
+                {!sidebarCollapsed && <span className="zf-nav-label">Agents</span>}
+              </span>
+              {!sidebarCollapsed && agents.length > 0 && (
+                <Badge variant="neutral" mono className="zf-tabular">
+                  {agents.length}
+                </Badge>
+              )}
+            </button>
+
+            <button
+              type="button"
+              title="Skills"
+              className={`zf-nav-item ${tab === "skills" ? "is-active" : ""}`.trim()}
+              onClick={() => setTab("skills")}
+            >
+              <span className="zf-nav-item-main">
+                <BookOpen size={15} style={{ flexShrink: 0 }} />
+                {!sidebarCollapsed && <span className="zf-nav-label">Skills</span>}
+              </span>
+              {!sidebarCollapsed && sharedSkills.length > 0 && (
+                <Badge variant="neutral" mono className="zf-tabular">
+                  {sharedSkills.length}
+                </Badge>
+              )}
+            </button>
+
+            <button
+              type="button"
+              title="MCP"
+              className={`zf-nav-item ${tab === "mcps" ? "is-active" : ""}`.trim()}
+              onClick={() => setTab("mcps")}
+            >
+              <span className="zf-nav-item-main">
+                <Plug size={15} style={{ flexShrink: 0 }} />
+                {!sidebarCollapsed && <span className="zf-nav-label">MCP</span>}
+              </span>
+              {!sidebarCollapsed && sharedMcps.length > 0 && (
+                <Badge variant="neutral" mono className="zf-tabular">
+                  {sharedMcps.length}
+                </Badge>
+              )}
+            </button>
+
+            <button
+              type="button"
+              title="插件"
+              className={`zf-nav-item ${tab === "plugins" ? "is-active" : ""}`.trim()}
+              onClick={() => setTab("plugins")}
+            >
+              <span className="zf-nav-item-main">
+                <Puzzle size={15} style={{ flexShrink: 0 }} />
+                {!sidebarCollapsed && <span className="zf-nav-label">插件</span>}
+              </span>
+              {!sidebarCollapsed && plugins.length > 0 && (
+                <Badge variant="neutral" mono className="zf-tabular">
+                  {plugins.length}
                 </Badge>
               )}
             </button>
@@ -392,6 +512,14 @@ export function App() {
                 <span className="zf-topbar-ws-path" title={activeWs.root_path}>
                   {activeWs.root_path}
                 </span>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  title="工作空间配置"
+                  onClick={() => setWsConfigOpen(true)}
+                >
+                  <Settings2 size={13} /> 配置
+                </Button>
               </>
             ) : (
               <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
@@ -449,7 +577,8 @@ export function App() {
             <FlowDetailView
               workspaceId={activeWsId}
               flowId={activeFlowId}
-              runtimes={runtimes}
+              runtimeConfigs={runtimeConfigs}
+              activeWorkspace={activeWs}
               onBack={() => {
                 setTab("board");
                 void refreshWorkspaceFlows(activeWsId);
@@ -473,6 +602,10 @@ export function App() {
           {tab === "studio" && (
             <WorkflowStudioView
               marketEntries={marketEntries}
+              runtimeConfigs={runtimeConfigs}
+              agents={agents}
+              sharedSkills={sharedSkills}
+              sharedMcps={sharedMcps}
               onPublished={async () => {
                 const mkts = await api.marketSearch("");
                 setMarketEntries(mkts);
@@ -489,18 +622,36 @@ export function App() {
                 setMarketEntries(mkts);
               }}
               onInstantiate={(mid, ver) => handleStartFromMarket(mid, ver, {})}
+              onDeleted={async () => {
+                const mkts = await api.marketSearch("");
+                setMarketEntries(mkts);
+              }}
             />
           )}
 
           {tab === "runtimes" && (
-            <RuntimesPluginsView
-              runtimes={runtimes}
-              onRefresh={async () => {
-                const rts = await api.probeRuntimes();
-                setRuntimes(rts);
-              }}
+            <RuntimesView runtimeConfigs={runtimeConfigs} onUpdated={setRuntimeConfigs} />
+          )}
+
+          {tab === "agents" && (
+            <AgentsView
+              agents={agents}
+              runtimeConfigs={runtimeConfigs}
+              sharedSkills={sharedSkills}
+              sharedMcps={sharedMcps}
+              onUpdated={setAgents}
             />
           )}
+
+          {tab === "skills" && (
+            <SkillsView skills={sharedSkills} onUpdated={setSharedSkills} />
+          )}
+
+          {tab === "mcps" && (
+            <McpView mcps={sharedMcps} onUpdated={setSharedMcps} />
+          )}
+
+          {tab === "plugins" && <PluginsView plugins={plugins} onUpdated={setPlugins} />}
         </div>
       </main>
 
@@ -550,6 +701,19 @@ export function App() {
           </div>
         </Field>
       </Modal>
+
+      <WorkspaceConfigModal
+        open={wsConfigOpen}
+        workspace={activeWs}
+        runtimeConfigs={runtimeConfigs}
+        sharedSkills={sharedSkills}
+        sharedMcps={sharedMcps}
+        onClose={() => setWsConfigOpen(false)}
+        onSaved={(updated) => {
+          setWorkspaces((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
+          setBanner({ tone: "info", text: `已保存 ${updated.name}` });
+        }}
+      />
 
       <ThemePopover open={themeOpen} onClose={() => setThemeOpen(false)} />
     </div>

@@ -15,6 +15,7 @@ pub enum FlowStatus {
     Completed,
     Failed,
     Cancelled,
+    Archived,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::agent::AgentManifest;
+use crate::agent::{AgentHookConfig, AgentManifest, ToolsPolicy};
 use crate::expr::validate_expr;
 use crate::model::ArtifactType;
 use crate::plan::is_valid_slug;
@@ -83,6 +83,8 @@ pub struct OrchestratorSpec {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
     pub extra_prompt: Option<String>,
 }
 
@@ -92,6 +94,8 @@ pub struct SharedConfig {
     pub runtime: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub skills: Vec<String>,
     #[serde(default)]
@@ -208,6 +212,8 @@ pub struct DynamicItemTemplate {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
     pub steps: Vec<StepSpec>,
     #[serde(default)]
     pub artifacts: Vec<ArtifactSpec>,
@@ -233,11 +239,17 @@ pub struct NodeSpec {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
     pub skills: Vec<String>,
     #[serde(default)]
     pub hooks: Vec<String>,
     #[serde(default)]
     pub mcp: Vec<String>,
+    #[serde(default)]
+    pub cli: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub worktree: WorktreeMode,
     #[serde(default)]
@@ -276,11 +288,17 @@ pub struct StepSpec {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
     pub skills: Vec<String>,
     #[serde(default)]
     pub hooks: Vec<String>,
     #[serde(default)]
     pub mcp: Vec<String>,
+    #[serde(default)]
+    pub cli: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub artifacts: Vec<ArtifactSpec>,
     #[serde(default)]
@@ -332,16 +350,84 @@ fn default_max_reworks() -> u32 {
     3
 }
 
+/// 工作空间级合并层配置。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceMergeLayer {
+    pub default_runtime: Option<String>,
+    pub default_model: Option<String>,
+    pub default_reasoning_effort: Option<String>,
+    pub skills: Vec<String>,
+    pub mcps: Vec<String>,
+    pub hooks: Vec<String>,
+    pub cli: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+/// 运行时级默认配置层（来自用户扫描与选择的 Runtime 配置）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RuntimeDefaultsLayer {
+    pub runtime_id: String,
+    pub binary_path: Option<String>,
+    pub default_model: Option<String>,
+    pub default_reasoning_effort: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub extra_args: Vec<String>,
+}
+
+/// 富结构化 Agent 配置层（可来自数据库或 agent.md）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentConfigLayer {
+    pub id: String,
+    pub runtime_id: Option<String>,
+    pub model_id: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub skills: Vec<String>,
+    pub mcps: Vec<String>,
+    pub hooks: Vec<String>,
+    pub custom_hooks: Vec<AgentHookConfig>,
+    pub cli: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub tools_policy: ToolsPolicy,
+    pub system_prompt: Option<String>,
+}
+
+impl From<&AgentManifest> for AgentConfigLayer {
+    fn from(m: &AgentManifest) -> Self {
+        Self {
+            id: m.id.clone(),
+            runtime_id: m.default_runtime.clone(),
+            model_id: m.default_model.clone(),
+            reasoning_effort: m.default_reasoning_effort.clone(),
+            skills: m.skills.clone(),
+            mcps: m.mcp.clone(),
+            hooks: m.hooks.clone(),
+            custom_hooks: m.custom_hooks.clone(),
+            cli: m.cli.clone(),
+            env: m.env.clone(),
+            tools_policy: m.tools_policy.clone(),
+            system_prompt: None,
+        }
+    }
+}
+
 /// 合并后的有效 Step 执行配置。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EffectiveStepConfig {
     pub runtime: String,
     pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub agent: Option<String>,
     pub skills: Vec<String>,
     pub hooks: Vec<String>,
+    pub custom_hooks: Vec<AgentHookConfig>,
     pub mcp: Vec<String>,
     pub cli: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub disallowed_tools: Vec<String>,
+    pub tools_policy: ToolsPolicy,
+    pub binary_path: Option<String>,
+    pub extra_args: Vec<String>,
+    pub system_prompt_override: Option<String>,
 }
 
 pub fn parse_workflow_yaml(raw: &str) -> Result<WorkflowSpec, DslError> {
@@ -576,12 +662,21 @@ where
     Ok(())
 }
 
-/// 按 `Workflow.shared < Node < agent.md < Step` 计算有效配置并保留安全不可削弱集合。
-pub fn resolve_effective_step_config(
+/// 强制不可削弱的内置安全 Hooks。
+pub const MANDATORY_SECURITY_HOOKS: &[&str] = &[
+    "protect-zeroflow-dir",
+    "block-native-subagent-and-ask",
+    "stop-deliverable-guard",
+];
+
+/// 按 `Workspace < Workflow.shared < Node < Agent < Step` 与 `RuntimeDefaults` 计算有效配置并保留安全不可削弱集合。
+pub fn resolve_merged_execution_config(
+    workspace: Option<&WorkspaceMergeLayer>,
+    runtime_defaults: Option<&RuntimeDefaultsLayer>,
     wf: &WorkflowSpec,
     node: &NodeSpec,
     step: Option<&StepSpec>,
-    agent_manifest: Option<&AgentManifest>,
+    agent_layer: Option<&AgentConfigLayer>,
 ) -> EffectiveStepConfig {
     let agent = step
         .and_then(|s| s.agent.clone())
@@ -589,21 +684,36 @@ pub fn resolve_effective_step_config(
 
     let runtime = step
         .and_then(|s| s.runtime.clone())
-        .or_else(|| agent_manifest.and_then(|a| a.default_runtime.clone()))
         .or_else(|| node.runtime.clone())
+        .or_else(|| agent_layer.and_then(|a| a.runtime_id.clone()))
         .or_else(|| wf.shared.runtime.clone())
+        .or_else(|| workspace.and_then(|w| w.default_runtime.clone()))
+        .or_else(|| runtime_defaults.map(|r| r.runtime_id.clone()))
         .unwrap_or_else(|| "zero".to_string());
 
     let model = step
         .and_then(|s| s.model.clone())
-        .or_else(|| agent_manifest.and_then(|a| a.default_model.clone()))
         .or_else(|| node.model.clone())
-        .or_else(|| wf.shared.model.clone());
+        .or_else(|| agent_layer.and_then(|a| a.model_id.clone()))
+        .or_else(|| wf.shared.model.clone())
+        .or_else(|| workspace.and_then(|w| w.default_model.clone()))
+        .or_else(|| runtime_defaults.and_then(|r| r.default_model.clone()));
+
+    let reasoning_effort = step
+        .and_then(|s| s.reasoning_effort.clone())
+        .or_else(|| node.reasoning_effort.clone())
+        .or_else(|| agent_layer.and_then(|a| a.reasoning_effort.clone()))
+        .or_else(|| wf.shared.reasoning_effort.clone())
+        .or_else(|| workspace.and_then(|w| w.default_reasoning_effort.clone()))
+        .or_else(|| runtime_defaults.and_then(|r| r.default_reasoning_effort.clone()));
 
     let mut skills = Vec::new();
+    if let Some(ws) = workspace {
+        push_unique(&mut skills, &ws.skills);
+    }
     push_unique(&mut skills, &wf.shared.skills);
     push_unique(&mut skills, &node.skills);
-    if let Some(a) = agent_manifest {
+    if let Some(a) = agent_layer {
         push_unique(&mut skills, &a.skills);
     }
     if let Some(s) = step {
@@ -612,42 +722,137 @@ pub fn resolve_effective_step_config(
 
     let mut hooks = Vec::new();
     // 强制安全 Hook 置顶且不可去除
-    push_unique(
-        &mut hooks,
-        &[
-            "protect-zeroflow-dir".to_string(),
-            "block-native-subagent-and-ask".to_string(),
-            "stop-deliverable-guard".to_string(),
-        ],
-    );
+    for h in MANDATORY_SECURITY_HOOKS {
+        let s = (*h).to_string();
+        if !hooks.contains(&s) {
+            hooks.push(s);
+        }
+    }
+    if let Some(ws) = workspace {
+        push_unique(&mut hooks, &ws.hooks);
+    }
     push_unique(&mut hooks, &wf.shared.hooks);
     push_unique(&mut hooks, &node.hooks);
-    if let Some(a) = agent_manifest {
+    if let Some(a) = agent_layer {
         push_unique(&mut hooks, &a.hooks);
     }
     if let Some(s) = step {
         push_unique(&mut hooks, &s.hooks);
     }
 
+    let custom_hooks = agent_layer
+        .map(|a| a.custom_hooks.clone())
+        .unwrap_or_default();
+
     let mut mcp = vec!["zeroflow-core".to_string()];
+    if let Some(ws) = workspace {
+        push_unique(&mut mcp, &ws.mcps);
+    }
     push_unique(&mut mcp, &wf.shared.mcp);
     push_unique(&mut mcp, &node.mcp);
+    if let Some(a) = agent_layer {
+        push_unique(&mut mcp, &a.mcps);
+    }
     if let Some(s) = step {
         push_unique(&mut mcp, &s.mcp);
     }
 
     let mut cli = vec!["zf".to_string()];
+    if let Some(ws) = workspace {
+        push_unique(&mut cli, &ws.cli);
+    }
     push_unique(&mut cli, &wf.shared.cli);
+    push_unique(&mut cli, &node.cli);
+    if let Some(a) = agent_layer {
+        push_unique(&mut cli, &a.cli);
+    }
+    if let Some(s) = step {
+        push_unique(&mut cli, &s.cli);
+    }
+
+    // 环境变量合并：RuntimeDefaults < Workspace < Workflow.shared < Node < Agent < Step
+    let mut env = BTreeMap::new();
+    if let Some(rt) = runtime_defaults {
+        for (k, v) in &rt.env {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(ws) = workspace {
+        for (k, v) in &ws.env {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in &wf.shared.env {
+        env.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &node.env {
+        env.insert(k.clone(), v.clone());
+    }
+    if let Some(a) = agent_layer {
+        for (k, v) in &a.env {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(s) = step {
+        for (k, v) in &s.env {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+
+    let tools_policy = agent_layer
+        .map(|a| a.tools_policy.clone())
+        .unwrap_or_default();
+
+    let mut disallowed_tools = vec![
+        "Agent".to_string(),
+        "Task".to_string(),
+        "AskUserQuestion".to_string(),
+        "spawn_agent".to_string(),
+    ];
+    push_unique(&mut disallowed_tools, &tools_policy.disallowed_tools);
 
     EffectiveStepConfig {
         runtime,
         model,
+        reasoning_effort,
         agent,
         skills,
         hooks,
+        custom_hooks,
         mcp,
         cli,
+        env,
+        disallowed_tools,
+        tools_policy,
+        binary_path: runtime_defaults.and_then(|r| r.binary_path.clone()),
+        extra_args: runtime_defaults
+            .map(|r| r.extra_args.clone())
+            .unwrap_or_default(),
+        system_prompt_override: agent_layer.and_then(|a| a.system_prompt.clone()),
     }
+}
+
+/// 按 `Workflow.shared < Node < agent.md < Step` 计算有效配置并保留安全不可削弱集合。
+pub fn resolve_effective_step_config(
+    wf: &WorkflowSpec,
+    node: &NodeSpec,
+    step: Option<&StepSpec>,
+    agent_manifest: Option<&AgentManifest>,
+) -> EffectiveStepConfig {
+    let agent_layer = agent_manifest.map(AgentConfigLayer::from);
+    // 兼容既有优先级：agent_manifest 的 runtime/model 仅在 node 未显式指定时生效（由调用方或此处保留）
+    let mut eff = resolve_merged_execution_config(None, None, wf, node, step, agent_layer.as_ref());
+    if step.and_then(|s| s.runtime.as_ref()).is_none() {
+        if let Some(rt) = agent_manifest.and_then(|a| a.default_runtime.as_ref()) {
+            eff.runtime = rt.clone();
+        }
+    }
+    if step.and_then(|s| s.model.as_ref()).is_none() {
+        if let Some(m) = agent_manifest.and_then(|a| a.default_model.as_ref()) {
+            eff.model = Some(m.clone());
+        }
+    }
+    eff
 }
 
 fn push_unique(dest: &mut Vec<String>, items: &[String]) {
@@ -734,5 +939,119 @@ nodes:
             parse_workflow_yaml(yaml),
             Err(DslError::CycleDetected(_))
         ));
+    }
+
+    #[test]
+    fn merge_workspace_runtime_workflow_node_agent_step_layers() {
+        let yaml = r#"
+schema: zeroflow/v1
+id: merge-test
+name: Merge Test
+version: 1.0.0
+orchestrator:
+  agent: orchestrator
+shared:
+  runtime: claude-code
+  skills: [wf-skill]
+  mcp: [wf-mcp]
+  hooks: [wf-hook]
+  cli: [git]
+  env:
+    SHARED_VAR: from_wf
+    OVERRIDE_ME: from_wf
+nodes:
+  - id: build
+    order: 1
+    name: Build
+    agent: developer
+    skills: [node-skill]
+    mcp: [node-mcp]
+    env:
+      OVERRIDE_ME: from_node
+    steps:
+      - id: code
+        order: 1
+        name: Code
+        reasoning_effort: high
+        skills: [step-skill]
+        mcp: [step-mcp]
+        cli: [cargo]
+        env:
+          STEP_VAR: from_step
+"#;
+        let wf = parse_workflow_yaml(yaml).unwrap();
+        let node = &wf.nodes[0];
+        let step = &node.steps[0];
+
+        let ws = WorkspaceMergeLayer {
+            default_runtime: Some("zero".into()),
+            default_model: Some("ws-model".into()),
+            default_reasoning_effort: Some("low".into()),
+            skills: vec!["ws-skill".into()],
+            mcps: vec!["ws-mcp".into()],
+            hooks: vec!["ws-hook".into()],
+            cli: vec!["rg".into()],
+            env: BTreeMap::from([
+                ("WS_VAR".into(), "from_ws".into()),
+                ("SHARED_VAR".into(), "from_ws".into()),
+            ]),
+        };
+
+        let rt = RuntimeDefaultsLayer {
+            runtime_id: "codex".into(),
+            binary_path: Some("C:/codex.exe".into()),
+            default_model: Some("gpt-6.2-sol".into()),
+            default_reasoning_effort: Some("medium".into()),
+            env: BTreeMap::from([("RT_VAR".into(), "from_rt".into())]),
+            extra_args: vec!["--flag".into()],
+        };
+
+        let agent = AgentConfigLayer {
+            id: "developer".into(),
+            runtime_id: Some("codex".into()),
+            model_id: Some("gpt-6.2-astra".into()),
+            reasoning_effort: Some("medium".into()),
+            skills: vec!["agent-skill".into()],
+            mcps: vec!["agent-mcp".into()],
+            hooks: vec!["agent-hook".into()],
+            custom_hooks: vec![],
+            cli: vec!["rustc".into()],
+            env: BTreeMap::from([("OVERRIDE_ME".into(), "from_agent".into())]),
+            tools_policy: crate::agent::ToolsPolicy::default(),
+            system_prompt: Some("custom prompt".into()),
+        };
+
+        let eff = resolve_merged_execution_config(
+            Some(&ws),
+            Some(&rt),
+            &wf,
+            node,
+            Some(step),
+            Some(&agent),
+        );
+
+        assert_eq!(eff.runtime, "codex");
+        assert_eq!(eff.model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(eff.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(eff.binary_path.as_deref(), Some("C:/codex.exe"));
+        assert_eq!(eff.extra_args, vec!["--flag"]);
+        assert_eq!(eff.system_prompt_override.as_deref(), Some("custom prompt"));
+
+        for s in ["ws-skill", "wf-skill", "node-skill", "agent-skill", "step-skill"] {
+            assert!(eff.skills.contains(&s.to_string()), "missing skill {s}");
+        }
+        for m in ["zeroflow-core", "ws-mcp", "wf-mcp", "node-mcp", "agent-mcp", "step-mcp"] {
+            assert!(eff.mcp.contains(&m.to_string()), "missing mcp {m}");
+        }
+        for h in ["protect-zeroflow-dir", "block-native-subagent-and-ask", "stop-deliverable-guard", "ws-hook", "wf-hook", "agent-hook"] {
+            assert!(eff.hooks.contains(&h.to_string()), "missing hook {h}");
+        }
+        for c in ["zf", "rg", "git", "rustc", "cargo"] {
+            assert!(eff.cli.contains(&c.to_string()), "missing cli {c}");
+        }
+        assert_eq!(eff.env.get("RT_VAR").map(String::as_str), Some("from_rt"));
+        assert_eq!(eff.env.get("SHARED_VAR").map(String::as_str), Some("from_wf"));
+        assert_eq!(eff.env.get("OVERRIDE_ME").map(String::as_str), Some("from_agent"));
+        assert_eq!(eff.env.get("STEP_VAR").map(String::as_str), Some("from_step"));
     }
 }

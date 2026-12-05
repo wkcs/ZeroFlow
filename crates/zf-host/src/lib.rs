@@ -9,4 +9,4 @@ pub use ipc::{
     IpcServerHandle, VaultIpcHandler,
 };
 pub use token::{RunTokenSigner, TokenError};
-pub use zpf_host::{ZeroFlowZpfHost, ZF_PUBLISHER};
+pub use zpf_host::{PluginDescriptor, ZeroFlowZpfHost, ZF_PUBLISHER};

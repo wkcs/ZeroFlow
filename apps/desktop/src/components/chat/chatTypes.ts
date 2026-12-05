@@ -19,6 +19,55 @@ export interface ThinkingBlockData {
   content: string;
 }
 
+export interface AgentStreamDeltaPayload {
+  flow_id: string;
+  channel?: string;
+  node_key: string;
+  step_key: string | null;
+  role: string;
+  runtime_id: string;
+  model_id?: string | null;
+  call_id?: string | null;
+  tool_name?: string | null;
+  is_error?: boolean | null;
+  content: string;
+}
+
+export interface LiveStreamingTurn {
+  runtime_id: string;
+  model_id: string | null;
+  startedAt: number;
+  thinking: string;
+  thinkingStartedAt: number | null;
+  thinkingDoneAt: number | null;
+  tool_calls: ToolCallItem[];
+  content: string;
+  statusText: string | null;
+  warnings: string[];
+}
+
+export function inferToolKind(name: string): ToolKind {
+  const lower = name.toLowerCase();
+  if (lower.includes("read") || lower.includes("view") || lower.includes("cat")) {
+    return "read";
+  }
+  if (lower.includes("write") || lower.includes("edit") || lower.includes("patch")) {
+    return "edit";
+  }
+  if (
+    lower.includes("search") ||
+    lower.includes("grep") ||
+    lower.includes("glob") ||
+    lower.includes("find")
+  ) {
+    return "search";
+  }
+  if (lower.includes("dispatch") || lower.includes("expand")) {
+    return "dispatch";
+  }
+  return "command";
+}
+
 export interface ChatAttachment {
   id: string;
   name: string;

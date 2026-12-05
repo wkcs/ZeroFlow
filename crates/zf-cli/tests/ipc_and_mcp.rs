@@ -22,7 +22,14 @@ async fn ipc_rbac_and_mcp_stdio_roundtrip() {
             name: "demo".into(),
             root_path: dir.path().display().to_string(),
             default_runtime: "claude-code".into(),
+            default_model: None,
+            default_reasoning_effort: None,
             max_concurrency: 2,
+            skills: Vec::new(),
+            mcps: vec!["zeroflow-core".into()],
+            hooks: Vec::new(),
+            cli_tools: vec!["zf".into()],
+            env: Default::default(),
             created_at: Utc::now().to_rfc3339(),
         })
         .unwrap();
@@ -91,7 +98,13 @@ nodes:
             workspace_id: "ws-1".into(),
             name: "demo".into(),
             default_runtime: "claude-code".into(),
+            default_model: None,
+            default_reasoning_effort: None,
             max_concurrency: 2,
+            skills: Vec::new(),
+            mcps: vec!["zeroflow-core".into()],
+            hooks: Vec::new(),
+            cli_tools: vec!["zf".into()],
         })
         .unwrap();
     vault
