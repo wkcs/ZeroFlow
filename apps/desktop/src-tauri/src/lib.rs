@@ -25,6 +25,22 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            #[cfg(dev)]
+            {
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 1420));
+                if std::net::TcpStream::connect_timeout(
+                    &addr,
+                    std::time::Duration::from_millis(100),
+                )
+                .is_err()
+                {
+                    eprintln!(
+                        "[ZeroFlow] 提示：当前以 dev 模式启动，但未检测到 http://localhost:1420 开发服务器。\n\
+                         - 直接运行已构建前端（无需 Vite）：cargo run --manifest-path 'e:\\projects\\Zero\\ZeroFlow\\Cargo.toml' -p zeroflow-desktop --features custom-protocol\n\
+                         - 热重载开发模式：yarn --cwd 'e:\\projects\\Zero\\ZeroFlow\\apps\\desktop' tauri dev"
+                    );
+                }
+            }
             let data_dir = app
                 .path()
                 .app_data_dir()
