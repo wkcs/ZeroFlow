@@ -1,0 +1,7 @@
+//! ZeroFlow `.zeroflow` 只读交付金库。
+
+pub mod git_checkpoint;
+pub mod template;
+pub mod vault;
+
+pub use vault::{ArtifactVault, RecallOutput, RegisterInput, VaultError, WorkspaceToml};
