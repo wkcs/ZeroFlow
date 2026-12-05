@@ -1,0 +1,337 @@
+//! 审批中心（提问、权限、Plan 展开门禁、Gerrit 风格产物评审）与热等待/长挂起唤醒机制。
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::Utc;
+use thiserror::Error;
+use tokio::sync::oneshot;
+use zf_contracts::model::{
+    ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict, ArtifactType, CommentSeverity,
+    InlineComment, InlineCommentThread, PlanGateTaskSummary, ThreadStatus,
+};
+use zf_store::{ApprovalRecord, Store, StoreError};
+
+#[derive(Debug, Error)]
+pub enum ApprovalError {
+    #[error("存储错误: {0}")]
+    Store(#[from] StoreError),
+    #[error("审批单 `{0}` 不存在或已处理")]
+    NotPending(String),
+    #[error("交付件 `{key}` 类型为 binary，仅允许对 markdown 与 code 类型发起 Gerrit 评审")]
+    BinaryNotReviewable { key: String },
+    #[error("交付件 `{0}` 尚无已登记版本，无法发起评审")]
+    ArtifactNotRegistered(String),
+    #[error("评审线程 `{0}` 不存在")]
+    ThreadNotFound(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum WaitOutcome {
+    Resolved {
+        approval_id: String,
+        verdict: ApprovalVerdict,
+        threads: Vec<InlineCommentThread>,
+    },
+    Suspended {
+        approval_id: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct SubmitOutcome {
+    pub record: ApprovalRecord,
+    pub created_threads: Vec<InlineCommentThread>,
+    pub feedback_markdown: Option<String>,
+}
+
+type WaiterMap =
+    Arc<Mutex<HashMap<String, oneshot::Sender<(ApprovalVerdict, Vec<InlineCommentThread>)>>>>;
+
+#[derive(Clone)]
+pub struct ApprovalHub {
+    store: Store,
+    waiters: WaiterMap,
+}
+
+impl ApprovalHub {
+    pub fn new(store: Store) -> Self {
+        Self {
+            store,
+            waiters: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn create_approval(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        step_key: Option<&str>,
+        kind: ApprovalKind,
+        payload: ApprovalPayload,
+        resume_session_id: Option<&str>,
+    ) -> Result<ApprovalRecord, ApprovalError> {
+        let approval_id = format!("apr-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let record = ApprovalRecord {
+            approval_id,
+            flow_id: flow_id.to_string(),
+            node_key: node_key.to_string(),
+            step_key: step_key.map(ToString::to_string),
+            kind,
+            status: ApprovalStatus::Pending,
+            payload,
+            verdict: None,
+            resume_session_id: resume_session_id.map(ToString::to_string),
+            created_at: Utc::now().to_rfc3339(),
+            resolved_at: None,
+        };
+        self.store.upsert_approval(&record)?;
+        self.store.increment_flow_counters(flow_id, 0, 1)?;
+        Ok(record)
+    }
+
+    pub fn create_plan_gate(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        summary: &str,
+        tasks: Vec<PlanGateTaskSummary>,
+    ) -> Result<ApprovalRecord, ApprovalError> {
+        self.create_approval(
+            flow_id,
+            node_key,
+            None,
+            ApprovalKind::PlanGate,
+            ApprovalPayload::PlanGate {
+                title: format!("请确认动态工作流展开计划 ({node_key})"),
+                summary: summary.to_string(),
+                tasks,
+            },
+            None,
+        )
+    }
+
+    /// 发起 Gerrit 风格产物评审：严格校验仅限 `markdown` 与 `code`。
+    pub fn create_artifact_review(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        step_key: Option<&str>,
+        artifact_key: &str,
+        patchset_version: Option<u32>,
+        title: Option<&str>,
+    ) -> Result<ApprovalRecord, ApprovalError> {
+        let versions: Vec<_> = self
+            .store
+            .list_artifact_versions(flow_id)?
+            .into_iter()
+            .filter(|a| a.artifact_key == artifact_key)
+            .collect();
+        let target_ver = match patchset_version {
+            Some(v) => versions.into_iter().find(|a| a.version == v),
+            None => versions.into_iter().max_by_key(|a| a.version),
+        }
+        .ok_or_else(|| ApprovalError::ArtifactNotRegistered(artifact_key.to_string()))?;
+
+        if target_ver.artifact_type == ArtifactType::Binary {
+            return Err(ApprovalError::BinaryNotReviewable {
+                key: artifact_key.to_string(),
+            });
+        }
+
+        let compare_from = if target_ver.version > 1 {
+            Some(target_ver.version - 1)
+        } else {
+            None
+        };
+        self.create_approval(
+            flow_id,
+            node_key,
+            step_key,
+            ApprovalKind::ArtifactReview,
+            ApprovalPayload::ArtifactReview {
+                title: title
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("评审交付件 {artifact_key} (v{})", target_ver.version)),
+                artifact_key: artifact_key.to_string(),
+                artifact_type: target_ver.artifact_type,
+                patchset_version: target_ver.version,
+                compare_from_version: compare_from,
+            },
+            None,
+        )
+    }
+
+    /// 短窗口热等待；超时后释放等待通道返回 `Suspended`，交由引擎持久化 `resume_session_id`。
+    pub async fn wait_hot(
+        &self,
+        approval_id: &str,
+        hot_wait: Duration,
+    ) -> Result<WaitOutcome, ApprovalError> {
+        let existing = self.store.get_approval(approval_id)?;
+        if existing.status == ApprovalStatus::Resolved {
+            if let Some(verdict) = existing.verdict {
+                let threads = self.store.list_review_threads(&existing.flow_id, None)?;
+                return Ok(WaitOutcome::Resolved {
+                    approval_id: existing.approval_id,
+                    verdict,
+                    threads,
+                });
+            }
+        }
+
+        let (tx, rx) = oneshot::channel();
+        self.waiters
+            .lock()
+            .unwrap()
+            .insert(approval_id.to_string(), tx);
+
+        match tokio::time::timeout(hot_wait, rx).await {
+            Ok(Ok((verdict, threads))) => Ok(WaitOutcome::Resolved {
+                approval_id: approval_id.to_string(),
+                verdict,
+                threads,
+            }),
+            _ => {
+                self.waiters.lock().unwrap().remove(approval_id);
+                Ok(WaitOutcome::Suspended {
+                    approval_id: approval_id.to_string(),
+                })
+            }
+        }
+    }
+
+    /// 人类提交裁决或 Gerrit Review（支持草稿批注随 `RequestChanges`/`Comment` 原子落盘）。
+    pub fn submit_decision(
+        &self,
+        approval_id: &str,
+        verdict: ApprovalVerdict,
+    ) -> Result<SubmitOutcome, ApprovalError> {
+        let mut record = self.store.get_approval(approval_id)?;
+        if record.status != ApprovalStatus::Pending {
+            return Err(ApprovalError::NotPending(approval_id.to_string()));
+        }
+
+        let mut created_threads = Vec::new();
+        let mut feedback_markdown = None;
+
+        if let ApprovalPayload::ArtifactReview {
+            artifact_key,
+            patchset_version,
+            ..
+        } = &record.payload
+        {
+            let draft_comments = match &verdict {
+                ApprovalVerdict::RequestChanges { comments, .. }
+                | ApprovalVerdict::Comment { comments, .. } => comments.as_slice(),
+                _ => &[],
+            };
+            for c in draft_comments {
+                let thread = InlineCommentThread {
+                    thread_id: format!("thr-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                    flow_id: record.flow_id.clone(),
+                    artifact_key: artifact_key.clone(),
+                    patchset_version: *patchset_version,
+                    file_path: c.file_path.clone(),
+                    side: c.side,
+                    line_start: c.line_start,
+                    line_end: c.line_end,
+                    quoted_snippet: c.quoted_snippet.clone(),
+                    severity: c.severity,
+                    status: ThreadStatus::Open,
+                    comments: vec![InlineComment {
+                        author: "human".into(),
+                        created_at: Utc::now(),
+                        body: c.body.clone(),
+                    }],
+                };
+                self.store.upsert_review_thread(&thread)?;
+                created_threads.push(thread);
+            }
+
+            if let ApprovalVerdict::RequestChanges { summary, .. } = &verdict {
+                let all_open: Vec<InlineCommentThread> = self
+                    .store
+                    .list_review_threads(&record.flow_id, Some(artifact_key))?
+                    .into_iter()
+                    .filter(|t| t.status == ThreadStatus::Open)
+                    .collect();
+                feedback_markdown = Some(render_review_feedback(
+                    approval_id,
+                    artifact_key,
+                    *patchset_version,
+                    summary,
+                    &all_open,
+                ));
+            }
+        }
+
+        record.status = ApprovalStatus::Resolved;
+        record.verdict = Some(verdict.clone());
+        record.resolved_at = Some(Utc::now().to_rfc3339());
+        self.store.upsert_approval(&record)?;
+
+        if let Some(tx) = self.waiters.lock().unwrap().remove(approval_id) {
+            let _ = tx.send((verdict, created_threads.clone()));
+        }
+
+        Ok(SubmitOutcome {
+            record,
+            created_threads,
+            feedback_markdown,
+        })
+    }
+
+    pub fn resolve_thread(&self, flow_id: &str, thread_id: &str) -> Result<InlineCommentThread, ApprovalError> {
+        let mut thread = self
+            .store
+            .list_review_threads(flow_id, None)?
+            .into_iter()
+            .find(|t| t.thread_id == thread_id)
+            .ok_or_else(|| ApprovalError::ThreadNotFound(thread_id.to_string()))?;
+        thread.status = ThreadStatus::Resolved;
+        self.store.upsert_review_thread(&thread)?;
+        Ok(thread)
+    }
+}
+
+pub fn render_review_feedback(
+    approval_id: &str,
+    artifact_key: &str,
+    patchset_version: u32,
+    summary: &str,
+    threads: &[InlineCommentThread],
+) -> String {
+    let mut out = String::new();
+    out.push_str("## 人工产物评审结果：Request Changes\n");
+    out.push_str(&format!("- **评审单号**：`{approval_id}`\n"));
+    out.push_str(&format!(
+        "- **交付件**：`{artifact_key}`（评审版本：`v{patchset_version}`）\n"
+    ));
+    out.push_str(&format!("- **总评**：{summary}\n\n"));
+    if !threads.is_empty() {
+        out.push_str(&format!("### 行级批注清单（共 {} 条待解决）\n", threads.len()));
+        for (idx, t) in threads.iter().enumerate() {
+            let sev = match t.severity {
+                CommentSeverity::Blocker => "BLOCKER",
+                CommentSeverity::Suggestion => "SUGGESTION",
+                CommentSeverity::Info => "INFO",
+            };
+            let body = t.comments.first().map_or("", |c| c.body.as_str());
+            out.push_str(&format!(
+                "{}. **[{sev} | `{}`] `{}:{}-{}`**\n",
+                idx + 1,
+                t.thread_id,
+                t.file_path,
+                t.line_start,
+                t.line_end
+            ));
+            if !t.quoted_snippet.is_empty() {
+                out.push_str(&format!("   - 引用：`{}`\n", t.quoted_snippet));
+            }
+            out.push_str(&format!("   - 批注：{body}\n"));
+        }
+    }
+    out
+}

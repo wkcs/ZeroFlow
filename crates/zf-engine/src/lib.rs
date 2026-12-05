@@ -1,0 +1,13 @@
+//! ZeroFlow 确定性 DAG 编排引擎、`dynamic_dag` 动态展开、局部返工与审批中心。
+
+pub mod approval;
+pub mod decider;
+pub mod engine;
+pub mod ipc_handler;
+
+pub use approval::{ApprovalError, ApprovalHub, SubmitOutcome, WaitOutcome};
+pub use decider::DeciderError;
+pub use engine::{
+    EngineError, HotWaitApprovalParams, RecoveryPlan, RegisterArtifactParams, WorkflowEngine,
+};
+pub use ipc_handler::EngineIpcHandler;
