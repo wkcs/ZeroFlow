@@ -1,0 +1,214 @@
+//! OpenCode CLI Runtime 适配器（通过隔离 `XDG_CONFIG_HOME` 注入受限 `opencode.json`）。
+
+use std::process::Stdio;
+use std::sync::Arc;
+
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::Mutex;
+use zf_contracts::zeroflow_runtime::adapter::{
+    self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
+};
+use zf_contracts::zeroflow_runtime::types::{
+    AgentEvent, ExecRequest, ModelDescriptor, RuntimeCapability, RuntimeInfo,
+};
+use zpf_codec::WitResult;
+use zpf_sdk::contract::TypedSender;
+use zpf_sdk::prelude::*;
+
+struct OpenCodeSession {
+    req: ExecRequest,
+    binary: String,
+    child: Arc<Mutex<Option<tokio::process::Child>>>,
+}
+
+#[zpf_sdk::async_trait]
+impl AgentSessionResource for OpenCodeSession {
+    async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
+        let isolated_xdg = std::env::temp_dir().join(format!("zf-opencode-{}", std::process::id()));
+        let cfg_dir = isolated_xdg.join("opencode");
+        let _ = std::fs::create_dir_all(&cfg_dir);
+        let cfg_json = serde_json::json!({
+            "$schema": "https://opencode.ai/config.json",
+            "mcp": if let Some(mcp_path) = &self.req.mcp_config_path {
+                serde_json::json!({ "zeroflow-core": { "type": "local", "command": ["zf", "mcp"], "config": mcp_path } })
+            } else {
+                serde_json::json!({})
+            },
+            "permission": { "task": "deny", "question": "deny" }
+        });
+        let _ = std::fs::write(cfg_dir.join("opencode.json"), cfg_json.to_string());
+
+        let mut cmd = Command::new(&self.binary);
+        cmd.current_dir(&self.req.cwd)
+            .args(["run", "--format", "json", "--model", &self.req.model])
+            .arg(&self.req.prompt)
+            .env("XDG_CONFIG_HOME", &isolated_xdg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(rsid) = &self.req.resume_session_id {
+            cmd.args(["--session", rsid]);
+        }
+        for kv in &self.req.env {
+            cmd.env(&kv.key, &kv.value);
+        }
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = out
+                    .send(&AgentEvent::Failed(format!("启动 `opencode` 失败: {e}")))
+                    .await;
+                let _ = out.end();
+                return Ok(());
+            }
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = out.send(&AgentEvent::Failed("opencode stdout 不可用".into())).await;
+            let _ = out.end();
+            return Ok(());
+        };
+        *self.child.lock().await = Some(child);
+
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                if let Some(sid) = v.get("sessionID").and_then(|s| s.as_str()) {
+                    let _ = out.send(&AgentEvent::SessionBound(sid.to_string())).await;
+                }
+                if let Some(txt) = v.pointer("/part/text").and_then(|s| s.as_str()) {
+                    let _ = out.send(&AgentEvent::TextDelta(txt.to_string())).await;
+                }
+            }
+        }
+        if let Some(mut c) = self.child.lock().await.take() {
+            let _ = c.wait().await;
+        }
+        let _ = std::fs::remove_dir_all(&isolated_xdg);
+        let _ = out.send(&AgentEvent::Completed(None)).await;
+        let _ = out.end();
+        Ok(())
+    }
+
+    async fn send_followup(&self, _message: String) -> Result<WitResult<(), String>> {
+        Ok(WitResult::Err("OpenCode run 模式请通过 `--session` 恢复".into()))
+    }
+
+    async fn interrupt(&self) -> Result<WitResult<(), String>> {
+        if let Some(mut c) = self.child.lock().await.take() {
+            let _ = c.kill().await;
+        }
+        Ok(WitResult::Ok(()))
+    }
+
+    async fn on_release(&self) {
+        if let Some(mut c) = self.child.lock().await.take() {
+            let _ = c.kill().await;
+        }
+    }
+}
+
+struct OpenCodeRuntimeImpl;
+
+#[zpf_sdk::async_trait]
+impl Adapter for OpenCodeRuntimeImpl {
+    async fn probe(&self) -> Result<RuntimeInfo> {
+        let bin = find_binary("opencode");
+        let ver = bin.as_deref().and_then(read_version);
+        Ok(RuntimeInfo {
+            id: "opencode".into(),
+            display_name: "OpenCode CLI".into(),
+            cli_version: ver,
+            authenticated: bin.is_some(),
+            status_message: Some(if bin.is_some() { "就绪" } else { "未检测到 opencode CLI" }.into()),
+            capabilities: RuntimeCapability {
+                supports_resume: true,
+                supports_tool_blacklist: false,
+                supports_hooks: false,
+                supports_mcp: true,
+            },
+            models: vec![ModelDescriptor {
+                id: "opencode/default".into(),
+                display_name: "OpenCode Default".into(),
+                context_window: 128_000,
+            }],
+        })
+    }
+
+    async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
+        let Some(binary) = find_binary("opencode") else {
+            return Ok(WitResult::Err("未在本机 PATH 中找到 `opencode` CLI".into()));
+        };
+        Ok(WitResult::Ok(AgentSession::local(OpenCodeSession {
+            req,
+            binary,
+            child: Arc::new(Mutex::new(None)),
+        })))
+    }
+}
+
+fn find_binary(name: &str) -> Option<String> {
+    #[cfg(windows)]
+    let out = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("where.exe")
+            .arg(name)
+            .creation_flags(0x0800_0000)
+            .output()
+            .ok()?
+    };
+    #[cfg(not(windows))]
+    let out = std::process::Command::new("which").arg(name).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_version(bin: &str) -> Option<String> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("--version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub struct OpenCodeRuntimePlugin {
+    server: AdapterServer<OpenCodeRuntimeImpl>,
+}
+
+#[zpf_plugin]
+#[zpf_sdk::async_trait]
+impl Plugin for OpenCodeRuntimePlugin {
+    async fn init(ctx: &HostContext) -> Result<Self> {
+        let base = adapter::register_attributes();
+        let attrs = [base[0], base[1], ("runtime", "opencode")];
+        ctx.register(adapter::INTERFACE, &attrs)?;
+        Ok(Self {
+            server: adapter::serve_adapter(ctx, OpenCodeRuntimeImpl),
+        })
+    }
+
+    async fn invoke(&self, call: Call) -> Result<Reply> {
+        self.server.dispatch(call).await
+    }
+
+    async fn open_stream(&self, call: Call, end: StreamEnd) -> Result<()> {
+        self.server.dispatch_stream(call, end).await
+    }
+}

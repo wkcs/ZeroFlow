@@ -158,4 +158,22 @@ CREATE TABLE IF NOT EXISTS orchestrator_notes (
     created_at TEXT NOT NULL,
     FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS transcript_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    flow_id TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    node_key TEXT,
+    step_key TEXT,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    role TEXT NOT NULL,
+    runtime_id TEXT,
+    model_id TEXT,
+    content TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_transcript_flow ON transcript_items(flow_id, channel, id);
 "#;

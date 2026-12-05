@@ -161,6 +161,36 @@ pub struct OrchestratorNoteRecord {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscriptItemRecord {
+    pub id: i64,
+    pub flow_id: String,
+    pub channel: String,
+    pub node_key: Option<String>,
+    pub step_key: Option<String>,
+    pub attempt: u32,
+    pub role: String,
+    pub runtime_id: Option<String>,
+    pub model_id: Option<String>,
+    pub content: String,
+    pub metadata_json: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewTranscriptItem<'a> {
+    pub flow_id: &'a str,
+    pub channel: &'a str,
+    pub node_key: Option<&'a str>,
+    pub step_key: Option<&'a str>,
+    pub attempt: u32,
+    pub role: &'a str,
+    pub runtime_id: Option<&'a str>,
+    pub model_id: Option<&'a str>,
+    pub content: &'a str,
+    pub metadata: serde_json::Value,
+}
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -216,6 +246,28 @@ impl Store {
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    pub fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, root_path, default_runtime, max_concurrency, created_at FROM workspaces ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(WorkspaceRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                root_path: row.get(2)?,
+                default_runtime: row.get(3)?,
+                max_concurrency: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     pub fn insert_flow(&self, flow: &FlowRecord) -> Result<(), StoreError> {
@@ -585,6 +637,20 @@ impl Store {
             .ok_or_else(|| StoreError::NotFound(format!("step {flow_id}:{step_key}")))
     }
 
+    pub fn update_step_resume_session(
+        &self,
+        flow_id: &str,
+        step_key: &str,
+        session_id: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE step_runs SET resume_session_id = ?3 WHERE flow_id = ?1 AND step_key = ?2",
+            params![flow_id, step_key, session_id],
+        )?;
+        Ok(())
+    }
+
     pub fn insert_artifact_version(&self, art: &ArtifactVersionRecord) -> Result<(), StoreError> {
         let type_str = serde_json::to_string(&art.artifact_type)?;
         let changed_json = serde_json::to_string(&art.changed_files)?;
@@ -923,6 +989,139 @@ impl Store {
         Ok(out)
     }
 
+    pub fn list_all_pending_approvals(&self) -> Result<Vec<ApprovalRecord>, StoreError> {
+        let pending_status = serde_json::to_string(&ApprovalStatus::Pending)?;
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT approval_id, flow_id, node_key, step_key, kind, status, payload_json, verdict_json, resume_session_id, created_at, resolved_at FROM approvals WHERE status = ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![pending_status], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, Option<String>>(10)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let row = r?;
+            out.push(ApprovalRecord {
+                approval_id: row.0,
+                flow_id: row.1,
+                node_key: row.2,
+                step_key: row.3,
+                kind: serde_json::from_str(&row.4)?,
+                status: serde_json::from_str(&row.5)?,
+                payload: serde_json::from_str(&row.6)?,
+                verdict: row.7.as_deref().map(serde_json::from_str).transpose()?,
+                resume_session_id: row.8,
+                created_at: row.9,
+                resolved_at: row.10,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn append_transcript_item(
+        &self,
+        item: &NewTranscriptItem<'_>,
+    ) -> Result<TranscriptItemRecord, StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let meta_json = serde_json::to_string(&item.metadata)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO transcript_items (flow_id, channel, node_key, step_key, attempt, role, runtime_id, model_id, content, metadata_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                item.flow_id,
+                item.channel,
+                item.node_key,
+                item.step_key,
+                item.attempt,
+                item.role,
+                item.runtime_id,
+                item.model_id,
+                item.content,
+                meta_json,
+                now,
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(TranscriptItemRecord {
+            id,
+            flow_id: item.flow_id.to_string(),
+            channel: item.channel.to_string(),
+            node_key: item.node_key.map(ToString::to_string),
+            step_key: item.step_key.map(ToString::to_string),
+            attempt: item.attempt,
+            role: item.role.to_string(),
+            runtime_id: item.runtime_id.map(ToString::to_string),
+            model_id: item.model_id.map(ToString::to_string),
+            content: item.content.to_string(),
+            metadata_json: meta_json,
+            created_at: now,
+        })
+    }
+
+    pub fn list_transcript_items(
+        &self,
+        flow_id: &str,
+        channel: Option<&str>,
+        node_key: Option<&str>,
+        step_key: Option<&str>,
+    ) -> Result<Vec<TranscriptItemRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, flow_id, channel, node_key, step_key, attempt, role, runtime_id, model_id, content, metadata_json, created_at
+             FROM transcript_items WHERE flow_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![flow_id], |row| {
+            Ok(TranscriptItemRecord {
+                id: row.get(0)?,
+                flow_id: row.get(1)?,
+                channel: row.get(2)?,
+                node_key: row.get(3)?,
+                step_key: row.get(4)?,
+                attempt: row.get(5)?,
+                role: row.get(6)?,
+                runtime_id: row.get(7)?,
+                model_id: row.get(8)?,
+                content: row.get(9)?,
+                metadata_json: row.get(10)?,
+                created_at: row.get(11)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let rec = r?;
+            if let Some(ch) = channel {
+                if rec.channel != ch {
+                    continue;
+                }
+            }
+            if let Some(nk) = node_key {
+                if rec.node_key.as_deref() != Some(nk) {
+                    continue;
+                }
+            }
+            if let Some(sk) = step_key {
+                if rec.step_key.as_deref() != Some(sk) {
+                    continue;
+                }
+            }
+            out.push(rec);
+        }
+        Ok(out)
+    }
+
     pub fn append_orchestrator_note(&self, flow_id: &str, note: &str) -> Result<(), StoreError> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
@@ -1039,5 +1238,27 @@ mod tests {
         assert!(readme.contains(NOTES_END_MARKER));
         assert!(resume.contains("claude:orch-1"));
         assert!(resume.contains("`clarify`"));
+
+        // 测试 transcript 与多空间/全局待办查询
+        assert_eq!(store.list_workspaces().unwrap().len(), 1);
+        store
+            .append_transcript_item(&NewTranscriptItem {
+                flow_id: "20261205-001",
+                channel: "orchestrator",
+                node_key: None,
+                step_key: None,
+                attempt: 1,
+                role: "human",
+                runtime_id: Some("claude-code"),
+                model_id: Some("claude-sonnet-4-6"),
+                content: "请启动需求澄清",
+                metadata: serde_json::json!({}),
+            })
+            .unwrap();
+        let items = store
+            .list_transcript_items("20261205-001", Some("orchestrator"), None, None)
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].content, "请启动需求澄清");
     }
 }

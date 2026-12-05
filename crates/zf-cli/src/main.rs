@@ -8,6 +8,7 @@ use zf_contracts::dsl::parse_workflow_yaml;
 use zf_contracts::ipc::{IpcCommand, IpcEnvelope, IpcResponse, RecallLevel};
 use zf_contracts::model::ApprovalPayload;
 use zf_host::send_ipc_request;
+use zf_market::{pack_workflow_dir, LocalMarketCatalog};
 
 #[derive(Debug, Parser)]
 #[command(name = "zf", about = "ZeroFlow 工作流金库、审批与编排 CLI")]
@@ -58,8 +59,45 @@ enum TopCmd {
         #[command(subcommand)]
         sub: DispatchCmd,
     },
+    /// 工作流市场打包、检索、发布与安装
+    Market {
+        #[command(subcommand)]
+        sub: MarketCmd,
+    },
     /// 以 stdio MCP Server 模式运行
     Mcp,
+}
+
+#[derive(Debug, Subcommand)]
+enum MarketCmd {
+    Pack {
+        #[arg(long)]
+        src: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    Publish {
+        #[arg(long)]
+        catalog: PathBuf,
+        #[arg(long)]
+        archive: PathBuf,
+    },
+    Search {
+        #[arg(long)]
+        catalog: PathBuf,
+        #[arg(long, default_value = "")]
+        query: String,
+    },
+    Install {
+        #[arg(long)]
+        catalog: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long, default_value = "latest")]
+        version: String,
+        #[arg(long)]
+        dest: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -188,6 +226,36 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let TopCmd::Market { sub } = &cli.cmd {
+        match sub {
+            MarketCmd::Pack { src, out } => {
+                let man = pack_workflow_dir(src, out)?;
+                println!("打包成功: {}@{} -> {}", man.id, man.version, out.display());
+            }
+            MarketCmd::Publish { catalog, archive } => {
+                let cat = LocalMarketCatalog::open(catalog)?;
+                let entry = cat.publish_archive(archive)?;
+                println!("发布成功: {}@{} ({})", entry.id, entry.version, entry.blake3);
+            }
+            MarketCmd::Search { catalog, query } => {
+                let cat = LocalMarketCatalog::open(catalog)?;
+                let hits = cat.search(query)?;
+                println!("{}", serde_json::to_string_pretty(&hits)?);
+            }
+            MarketCmd::Install {
+                catalog,
+                id,
+                version,
+                dest,
+            } => {
+                let cat = LocalMarketCatalog::open(catalog)?;
+                let man = cat.install(id, version, dest)?;
+                println!("安装成功: {}@{} -> {}", man.id, man.version, dest.display());
+            }
+        }
+        return Ok(());
+    }
+
     let socket = cli
         .socket
         .or_else(|| std::env::var("ZF_SOCKET").ok())
@@ -278,7 +346,7 @@ async fn main() -> Result<()> {
             DispatchCmd::Resume { target } => IpcCommand::DispatchResume { target },
             DispatchCmd::Cancel { target } => IpcCommand::DispatchCancel { target },
         },
-        TopCmd::Mcp => unreachable!(),
+        TopCmd::Market { .. } | TopCmd::Mcp => unreachable!(),
     };
 
     let resp = send_ipc_request(&socket, &IpcEnvelope { token, command }).await?;

@@ -1,0 +1,24 @@
+[package]
+name = "zf-orchestrator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+zf-contracts.workspace = true
+zf-engine.workspace = true
+zf-host.workspace = true
+zf-store.workspace = true
+zf-vault.workspace = true
+zpf-codec.workspace = true
+zpf-sdk.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

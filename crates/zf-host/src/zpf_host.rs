@@ -1,4 +1,4 @@
-//! ZeroPluginFW 微内核嵌入宿主：加载内置安全 Hook 与 Git VCS 插件并提供强类型客户端。
+//! ZeroPluginFW 微内核嵌入宿主：加载安全 Hook、VCS、5 大 Runtime 及工作流市场插件。
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -6,6 +6,9 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use zf_contracts::contracts_dir;
 use zf_contracts::zeroflow_hook::interceptor::InterceptorClient;
+use zf_contracts::zeroflow_market::registry_source::{self, RegistrySourceClient};
+use zf_contracts::zeroflow_runtime::adapter::{self, AdapterClient};
+use zf_contracts::zeroflow_runtime::types::RuntimeInfo;
 use zf_contracts::zeroflow_vcs::vcs::VcsClient;
 use zpf_contract_kernel::DirContractRegistry;
 use zpf_kernel::boot::Boot;
@@ -77,12 +80,24 @@ loader = "native"
 [contracts]
 "zeroflow.hook" = "^1.0"
 "zeroflow.vcs" = "^1.0"
+"zeroflow.runtime" = "^1.0"
+"zeroflow.market" = "^1.0"
 
 [[requires]]
 interface = "zeroflow.hook/interceptor@^1.0"
 
 [[requires]]
 interface = "zeroflow.vcs/vcs@^1.0"
+
+[[requires]]
+interface = "zeroflow.runtime/adapter@^1.0"
+cardinality = "many"
+when = "lazy"
+
+[[requires]]
+interface = "zeroflow.market/registry-source@^1.0"
+cardinality = "many"
+when = "lazy"
 "#
     );
     let manifest = Manifest::parse(&raw, "<zf.host.driver>").expect("内置驱动清单合法");
@@ -105,14 +120,25 @@ pub struct ZeroFlowZpfHost {
 }
 
 impl ZeroFlowZpfHost {
-    /// 启动内嵌 `zpf-kernel` 并装载内置安全 Hook 与 VCS 插件。
+    /// 启动内嵌 `zpf-kernel` 并装载全部官方核心插件。
     pub async fn boot(runtime_dir: &Path, workspace_dir: &Path) -> Result<Self> {
+        let market_dir = runtime_dir.join("market");
+        Self::boot_with_market_dir(runtime_dir, workspace_dir, &market_dir).await
+    }
+
+    pub async fn boot_with_market_dir(
+        runtime_dir: &Path,
+        workspace_dir: &Path,
+        market_dir: &Path,
+    ) -> Result<Self> {
         let _guard = BOOT_LOCK.lock().await;
         *CAPTURED_CTX.lock().unwrap() = None;
 
         for (dir_name, pkg_name, wit_pkg) in [
             ("zeroflow-hook", "zeroflow.hook", "zeroflow:hook"),
             ("zeroflow-vcs", "zeroflow.vcs", "zeroflow:vcs"),
+            ("zeroflow-runtime", "zeroflow.runtime", "zeroflow:runtime"),
+            ("zeroflow-market", "zeroflow.market", "zeroflow:market"),
         ] {
             let pdir = runtime_dir.join("plugins").join(dir_name);
             std::fs::create_dir_all(&pdir)?;
@@ -125,6 +151,7 @@ impl ZeroFlowZpfHost {
         }
 
         let ws_escaped = workspace_dir.display().to_string().replace('\\', "/");
+        let mkt_escaped = market_dir.display().to_string().replace('\\', "/");
         let profile_path = runtime_dir.join("zpf.app.toml");
         let profile_toml = format!(
             r#"schema = 1
@@ -141,10 +168,18 @@ zeroflow = {{ key = "{ZF_PUBLISHER}", trust = "full" }}
 catalogs = ["dir:./plugins"]
 
 [plugins]
-"zeroflow.hook"    = {{ version = "^1.0", publisher = "zeroflow" }}
-"zeroflow.vcs"     = {{ version = "^1.0", publisher = "zeroflow" }}
-"zf.hook.builtin"  = {{ version = "^0.1", publisher = "zeroflow" }}
-"zf.vcs.git"       = {{ version = "^0.1", publisher = "zeroflow" }}
+"zeroflow.hook"       = {{ version = "^1.0", publisher = "zeroflow" }}
+"zeroflow.vcs"        = {{ version = "^1.0", publisher = "zeroflow" }}
+"zeroflow.runtime"    = {{ version = "^1.0", publisher = "zeroflow" }}
+"zeroflow.market"     = {{ version = "^1.0", publisher = "zeroflow" }}
+"zf.hook.builtin"     = {{ version = "^0.1", publisher = "zeroflow" }}
+"zf.vcs.git"          = {{ version = "^0.1", publisher = "zeroflow" }}
+"zf.runtime.zero"     = {{ version = "^0.1", publisher = "zeroflow" }}
+"zf.runtime.claude"   = {{ version = "^0.1", publisher = "zeroflow" }}
+"zf.runtime.codex"    = {{ version = "^0.1", publisher = "zeroflow" }}
+"zf.runtime.opencode" = {{ version = "^0.1", publisher = "zeroflow" }}
+"zf.runtime.cursor"   = {{ version = "^0.1", publisher = "zeroflow" }}
+"zf.market.local"     = {{ version = "^0.1", publisher = "zeroflow", config = {{ catalog_dir = "{mkt_escaped}" }} }}
 "#
         );
         std::fs::write(&profile_path, profile_toml)?;
@@ -154,6 +189,12 @@ catalogs = ["dir:./plugins"]
             .contracts(contracts)
             .static_plugin(&zf_hook_builtin::PLUGIN)
             .static_plugin(&zf_vcs_git::PLUGIN)
+            .static_plugin(&zf_runtime_zero::PLUGIN)
+            .static_plugin(&zf_runtime_claude::PLUGIN)
+            .static_plugin(&zf_runtime_codex::PLUGIN)
+            .static_plugin(&zf_runtime_opencode::PLUGIN)
+            .static_plugin(&zf_runtime_cursor::PLUGIN)
+            .static_plugin(&zf_market_local::PLUGIN)
             .profile(&profile_path)
             .into_builder()
             .with_context(|| format!("加载 ZPF 应用配置 {} 失败", profile_path.display()))?
@@ -180,6 +221,39 @@ catalogs = ["dir:./plugins"]
             .map_err(|e| anyhow::anyhow!("查找 zf.vcs.git 失败: {e}"))
     }
 
+    pub fn runtime_adapter(&self, runtime_id: &str) -> Result<AdapterClient> {
+        let selector = format!("runtime={runtime_id}");
+        AdapterClient::lookup(&self.ctx, Some(&selector))
+            .map_err(|e| anyhow::anyhow!("查找 Runtime `{runtime_id}` 失败: {e}"))
+    }
+
+    pub async fn probe_all_runtimes(&self) -> Result<Vec<RuntimeInfo>> {
+        let svcs = self
+            .ctx
+            .lookup_all(adapter::REQUIREMENT, "")
+            .map_err(|e| anyhow::anyhow!("查询全部 Runtime 失败: {e}"))?;
+        let mut out = Vec::with_capacity(svcs.len());
+        for svc in svcs {
+            let client = AdapterClient::with_service(&self.ctx, svc);
+            if let Ok(info) = client.probe(InvokeOpts::default()).await {
+                out.push(info);
+            }
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(out)
+    }
+
+    pub fn market_clients(&self) -> Result<Vec<RegistrySourceClient>> {
+        let svcs = self
+            .ctx
+            .lookup_all(registry_source::REQUIREMENT, "")
+            .map_err(|e| anyhow::anyhow!("查询市场插件失败: {e}"))?;
+        Ok(svcs
+            .into_iter()
+            .map(|svc| RegistrySourceClient::with_service(&self.ctx, svc))
+            .collect())
+    }
+
     pub async fn shutdown(self) {
         let _ = self.kernel.shutdown().await;
     }
@@ -191,11 +265,21 @@ mod tests {
     use zf_contracts::zeroflow_hook::types::{HookContext, HookDecision, ToolInvocation};
 
     #[tokio::test]
-    async fn zpf_host_boots_and_enforces_builtin_hooks() {
+    async fn zpf_host_boots_all_five_runtimes_and_enforces_hooks() {
         let dir = tempfile::tempdir().unwrap();
         let host = ZeroFlowZpfHost::boot(dir.path(), dir.path()).await.unwrap();
-        let hook = host.hook_client().unwrap();
 
+        let runtimes = host.probe_all_runtimes().await.unwrap();
+        assert_eq!(runtimes.len(), 5);
+        let zero = runtimes.iter().find(|r| r.id == "zero").unwrap();
+        assert!(zero.authenticated);
+        assert!(runtimes.iter().any(|r| r.id == "claude-code"));
+        assert!(runtimes.iter().any(|r| r.id == "codex"));
+        assert!(runtimes.iter().any(|r| r.id == "opencode"));
+        assert!(runtimes.iter().any(|r| r.id == "cursor"));
+        assert_eq!(host.market_clients().unwrap().len(), 1);
+
+        let hook = host.hook_client().unwrap();
         let hctx = HookContext {
             flow_id: "flow-1".into(),
             node_id: "clarify".into(),
@@ -205,7 +289,6 @@ mod tests {
             workspace_root: dir.path().display().to_string(),
         };
 
-        // 1. 禁止原生 Task / AskUserQuestion
         let d1 = hook
             .before_tool(
                 hctx.clone(),
@@ -220,7 +303,6 @@ mod tests {
             .unwrap();
         assert!(matches!(d1, HookDecision::Deny(_)));
 
-        // 2. 拦截直写 .zeroflow
         let d2 = hook
             .before_tool(
                 hctx.clone(),
@@ -235,7 +317,6 @@ mod tests {
             .unwrap();
         assert!(matches!(d2, HookDecision::Deny(_)));
 
-        // 3. 允许普通文件写入
         let d3 = hook
             .before_tool(
                 hctx,
