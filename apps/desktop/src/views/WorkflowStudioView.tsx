@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Background,
+  BackgroundVariant,
   Controls,
   MarkerType,
   ReactFlow,
@@ -12,10 +13,27 @@ import {
   type Node,
   type NodeChange,
 } from "@xyflow/react";
-import "@xyflow/react/dist/style.css";
 import yaml from "js-yaml";
-import { Check, LayoutGrid, Plus, Trash2, Upload } from "lucide-react";
+import { Check, Code2, LayoutGrid, Plus, SlidersHorizontal, Trash2, Upload } from "lucide-react";
 import { api } from "../api";
+import {
+  StudioFlowNode,
+  type StudioFlowNodeData,
+} from "../components/studio/StudioFlowNode";
+import {
+  Button,
+  EmptyState,
+  Field,
+  Input,
+  Panel,
+  PanelBody,
+  PanelHeader,
+  SegmentedControl,
+  Select,
+  Textarea,
+  ToastBanner,
+} from "../components/ui";
+import { useTheme } from "../theme/ThemeProvider";
 import type { MarketEntry, WorkflowValidationResult } from "../types";
 
 interface StudioArtifact {
@@ -71,6 +89,10 @@ interface StudioWorkflowDoc {
   shared?: { runtime?: string; model?: string; skills?: string[]; hooks?: string[] };
   nodes: StudioNodeData[];
 }
+
+const NODE_TYPES = {
+  studioNode: StudioFlowNode,
+};
 
 const DEFAULT_STUDIO_YAML = `schema: zeroflow/v1
 id: custom-delivery
@@ -135,10 +157,12 @@ interface Props {
 }
 
 export function WorkflowStudioView({ marketEntries, onPublished }: Props) {
+  const { resolvedMode } = useTheme();
   const [yamlText, setYamlText] = useState(DEFAULT_STUDIO_YAML);
-  const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
+  const [nodes, setNodes, onNodesChange] = useNodesState<Node<StudioFlowNodeData>>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [inspectorTab, setInspectorTab] = useState<"props" | "yaml">("yaml");
   const [loadEntryKey, setLoadEntryKey] = useState<string>("");
   const [validation, setValidation] = useState<WorkflowValidationResult | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -153,7 +177,7 @@ export function WorkflowStudioView({ marketEntries, onPublished }: Props) {
   };
 
   const handleNodesChange = useCallback(
-    (changes: NodeChange<Node>[]) => {
+    (changes: NodeChange<Node<StudioFlowNodeData>>[]) => {
       for (const ch of changes) {
         if (ch.type === "position" && ch.position) {
           positionsRef.current[ch.id] = { x: ch.position.x, y: ch.position.y };
@@ -169,27 +193,20 @@ export function WorkflowStudioView({ marketEntries, onPublished }: Props) {
       try {
         const doc = yaml.load(sourceYaml) as StudioWorkflowDoc;
         if (!doc || !Array.isArray(doc.nodes)) return;
-        const rfNodes: Node[] = doc.nodes.map((n, idx) => {
+        const rfNodes: Node<StudioFlowNodeData>[] = doc.nodes.map((n, idx) => {
           const saved = explicitPositions?.[n.id] ?? positionsRef.current[n.id];
-          const pos = saved ?? { x: 60 + idx * 240, y: 120 + (idx % 2) * 40 };
+          const pos = saved ?? { x: 60 + idx * 270, y: 120 + (idx % 2) * 50 };
           positionsRef.current[n.id] = pos;
           return {
             id: n.id,
+            type: "studioNode",
             position: pos,
             data: {
-              label: `${String(n.order).padStart(2, "0")}-${n.name}${
-                n.mode === "dynamic_dag" ? " [动态DAG]" : ""
-              }`,
-            },
-            style: {
-              background: n.mode === "dynamic_dag" ? "#1e1b4b" : "#161c2c",
-              color: "#e6edf7",
-              border:
-                n.mode === "dynamic_dag" ? "2px dashed #a855f7" : "1px solid #4f8cff",
-              borderRadius: 8,
-              padding: 10,
-              minWidth: 165,
-              fontSize: 12.5,
+              order: n.order ?? idx + 1,
+              title: n.name,
+              mode: n.mode === "dynamic_dag" ? "dynamic_dag" : "standard",
+              runtime: n.runtime ?? doc.shared?.runtime,
+              agent: n.agent,
             },
           };
         });
@@ -207,7 +224,7 @@ export function WorkflowStudioView({ marketEntries, onPublished }: Props) {
         setNodes(rfNodes);
         setEdges(rfEdges);
       } catch {
-        // 用户编辑中间态语法错误时不覆盖画布
+        // ignore syntax errors while typing YAML
       }
     },
     [setNodes, setEdges]
@@ -235,7 +252,7 @@ export function WorkflowStudioView({ marketEntries, onPublished }: Props) {
       const col = calcDepth(n.id);
       const row = rowCounters.get(col) ?? 0;
       rowCounters.set(col, row + 1);
-      nextPositions[n.id] = { x: 60 + col * 250, y: 80 + row * 120 };
+      nextPositions[n.id] = { x: 60 + col * 280, y: 80 + row * 135 };
     }
     positionsRef.current = nextPositions;
     syncGraphFromYaml(yamlText, nextPositions);
@@ -268,7 +285,16 @@ export function WorkflowStudioView({ marketEntries, onPublished }: Props) {
     setSelectedNodeId(null);
     setYamlText(loadedYaml);
     syncGraphFromYaml(loadedYaml, parsedPos);
-    setStatusMsg(`已从市场载入 ${id}@${version}（含保存的节点布局）`);
+    setStatusMsg(`已从市场载入 ${id}@${version}（含节点拓扑布局）`);
+  };
+
+  const updateDoc = (mutator: (doc: StudioWorkflowDoc) => void) => {
+    const doc = parseDoc();
+    if (!doc) return;
+    mutator(doc);
+    const nextYaml = yaml.dump(doc, { lineWidth: 100 });
+    setYamlText(nextYaml);
+    syncGraphFromYaml(nextYaml);
   };
 
   const deleteNode = (nodeId: string) => {
@@ -283,20 +309,12 @@ export function WorkflowStudioView({ marketEntries, onPublished }: Props) {
       delete positionsRef.current[nodeId];
     });
     setSelectedNodeId(null);
+    setInspectorTab("yaml");
   };
 
   useEffect(() => {
     syncGraphFromYaml(yamlText);
-  }, []);
-
-  const updateDoc = (mutator: (doc: StudioWorkflowDoc) => void) => {
-    const doc = parseDoc();
-    if (!doc) return;
-    mutator(doc);
-    const nextYaml = yaml.dump(doc, { lineWidth: 100 });
-    setYamlText(nextYaml);
-    syncGraphFromYaml(nextYaml);
-  };
+  }, [syncGraphFromYaml]);
 
   const onConnect = (conn: Connection) => {
     if (!conn.source || !conn.target || conn.source === conn.target) return;
@@ -341,6 +359,7 @@ export function WorkflowStudioView({ marketEntries, onPublished }: Props) {
             };
       doc.nodes.push(newNode);
       setSelectedNodeId(id);
+      setInspectorTab("props");
     });
   };
 
@@ -382,166 +401,204 @@ export function WorkflowStudioView({ marketEntries, onPublished }: Props) {
   const activeNode = doc?.nodes.find((n) => n.id === selectedNodeId) ?? null;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 10, height: "100%" }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-          <button className="btn" onClick={() => addNode("standard")}>
-            <Plus size={14} /> 添加标准节点
-          </button>
-          <button className="btn" onClick={() => addNode("dynamic_dag")}>
-            <Plus size={14} /> 添加 dynamic_dag 容器
-          </button>
-          <button className="btn" onClick={autoTopologicalLayout}>
-            <LayoutGrid size={14} /> 自动拓扑布局
-          </button>
-          <select
-            className="select"
-            style={{ width: 200 }}
-            value={loadEntryKey}
-            onChange={(e) => void handleLoadFromMarket(e.target.value)}
-          >
-            <option value="">从市场载入模板...</option>
-            {marketEntries.map((m) => (
-              <option key={`${m.id}@${m.version}`} value={`${m.id}@${m.version}`}>
-                {m.name} ({m.id}@{m.version})
-              </option>
-            ))}
-          </select>
+    <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
+      <div className="zf-view-header">
+        <div className="zf-view-actions">
+          <Button variant="secondary" size="sm" onClick={() => addNode("standard")}>
+            <Plus size={14} /> 节点
+          </Button>
+          <Button variant="secondary" size="sm" onClick={() => addNode("dynamic_dag")}>
+            <Plus size={14} /> 动态 DAG
+          </Button>
+          <Button variant="secondary" size="sm" onClick={autoTopologicalLayout}>
+            <LayoutGrid size={14} /> 自动布局
+          </Button>
+          <div style={{ width: 200 }}>
+            <Select
+              value={loadEntryKey}
+              onChange={(e) => void handleLoadFromMarket(e.target.value)}
+            >
+              <option value="">载入模板...</option>
+              {marketEntries.map((m) => (
+                <option key={`${m.id}@${m.version}`} value={`${m.id}@${m.version}`}>
+                  {m.name} ({m.id}@{m.version})
+                </option>
+              ))}
+            </Select>
+          </div>
         </div>
-        <div style={{ display: "flex", gap: 8 }}>
-          <button className="btn" onClick={handleValidate}>
-            <Check size={14} /> 静态校验
-          </button>
-          <button className="btn btn-primary" onClick={handlePublish}>
-            <Upload size={14} /> 打包发布至市场
-          </button>
+
+        <div className="zf-view-actions">
+          <Button variant="secondary" size="sm" onClick={() => void handleValidate()}>
+            <Check size={14} /> 校验
+          </Button>
+          <Button variant="primary" size="sm" onClick={() => void handlePublish()}>
+            <Upload size={14} /> 发布
+          </Button>
         </div>
       </div>
 
       {validation && (
-        <div
-          className="card"
-          style={{
-            padding: "6px 12px",
-            fontSize: 12,
-            borderColor: validation.valid ? "var(--ok)" : "var(--err)",
-          }}
+        <ToastBanner
+          tone={validation.valid ? "ok" : "err"}
+          onClose={() => setValidation(null)}
         >
           {validation.valid
             ? `校验通过：${validation.id}@${validation.version}（共 ${validation.node_count} 个顶层节点）`
             : `校验错误：${validation.error}`}
-        </div>
+        </ToastBanner>
       )}
       {statusMsg && (
-        <div className="card" style={{ padding: "6px 12px", fontSize: 12, borderColor: "var(--accent)" }}>
+        <ToastBanner tone="info" onClose={() => setStatusMsg(null)}>
           {statusMsg}
-        </div>
+        </ToastBanner>
       )}
 
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 420px", gap: 12, flex: 1, minHeight: 0 }}>
-        <div className="panel-col">
-          <ReactFlow
-            nodes={nodes}
-            edges={edges}
-            onNodesChange={handleNodesChange}
-            onEdgesChange={onEdgesChange}
-            onConnect={onConnect}
-            onNodeClick={(_, n) => setSelectedNodeId(n.id)}
-            fitView
-          >
-            <Background />
-            <Controls />
-          </ReactFlow>
-        </div>
-
-        <div className="panel-col">
-          <div className="panel-header">
-            <span>{activeNode ? `节点属性: ${activeNode.id}` : "YAML 双向同步源码"}</span>
-            {activeNode && (
-              <button className="btn" style={{ padding: "3px 8px", fontSize: 11 }} onClick={() => setSelectedNodeId(null)}>
-                查看完整 YAML
-              </button>
-            )}
+      <div className="zf-studio-grid">
+        <Panel>
+          <div className="zf-studio-canvas">
+            <ReactFlow
+              colorMode={resolvedMode}
+              nodes={nodes}
+              edges={edges}
+              nodeTypes={NODE_TYPES}
+              onNodesChange={handleNodesChange}
+              onEdgesChange={onEdgesChange}
+              onConnect={onConnect}
+              onNodeClick={(_, n) => {
+                setSelectedNodeId(n.id);
+                setInspectorTab("props");
+              }}
+              onPaneClick={() => setSelectedNodeId(null)}
+              onInit={(instance) => {
+                window.requestAnimationFrame(() => {
+                  void instance.fitView({ padding: 0.22 });
+                });
+              }}
+              fitView
+              fitViewOptions={{ padding: 0.2 }}
+              minZoom={0.25}
+              maxZoom={1.6}
+            >
+              <Background
+                variant={BackgroundVariant.Dots}
+                gap={18}
+                size={1.2}
+                color="var(--zf-border-default)"
+              />
+              <Controls />
+            </ReactFlow>
           </div>
-          <div className="panel-body">
-            {activeNode ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <div>
-                  <div className="nav-section-title">节点名称</div>
-                  <input
-                    className="input"
-                    value={activeNode.name}
-                    onChange={(e) =>
-                      updateDoc((d) => {
-                        const target = d.nodes.find((n) => n.id === activeNode.id);
-                        if (target) target.name = e.target.value;
-                      })
-                    }
-                  />
-                </div>
-                <div>
-                  <div className="nav-section-title">绑定 Agent (`agent.md`)</div>
-                  <input
-                    className="input"
-                    value={activeNode.agent ?? ""}
-                    onChange={(e) =>
-                      updateDoc((d) => {
-                        const target = d.nodes.find((n) => n.id === activeNode.id);
-                        if (target) target.agent = e.target.value || undefined;
-                      })
-                    }
-                  />
-                </div>
-                <div>
-                  <div className="nav-section-title">Runtime 覆写</div>
-                  <select
-                    className="select"
-                    value={activeNode.runtime ?? ""}
-                    onChange={(e) =>
-                      updateDoc((d) => {
-                        const target = d.nodes.find((n) => n.id === activeNode.id);
-                        if (target) target.runtime = e.target.value || undefined;
-                      })
-                    }
-                  >
-                    <option value="">继承工作流默认</option>
-                    <option value="zero">zero (内置)</option>
-                    <option value="claude-code">claude-code</option>
-                    <option value="codex">codex</option>
-                    <option value="opencode">opencode</option>
-                    <option value="cursor">cursor</option>
-                  </select>
-                </div>
-                {activeNode.mode === "dynamic_dag" && (
-                  <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
-                    <input
-                      type="checkbox"
-                      checked={activeNode.constraints?.approve_plan_before_expand ?? false}
+        </Panel>
+
+        <Panel>
+          <PanelHeader>
+            <SegmentedControl<"props" | "yaml">
+              fullWidth
+              value={inspectorTab}
+              onChange={setInspectorTab}
+              options={[
+                {
+                  value: "props",
+                  label: activeNode ? `属性 · ${activeNode.id}` : "节点属性",
+                  icon: <SlidersHorizontal size={12} />,
+                },
+                {
+                  value: "yaml",
+                  label: "YAML 双向同步",
+                  icon: <Code2 size={12} />,
+                },
+              ]}
+            />
+          </PanelHeader>
+
+          <PanelBody>
+            {inspectorTab === "props" ? (
+              activeNode ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <Field label="节点名称">
+                    <Input
+                      value={activeNode.name}
                       onChange={(e) =>
                         updateDoc((d) => {
                           const target = d.nodes.find((n) => n.id === activeNode.id);
-                          if (target) {
-                            target.constraints = target.constraints ?? {};
-                            target.constraints.approve_plan_before_expand = e.target.checked;
-                          }
+                          if (target) target.name = e.target.value;
                         })
                       }
                     />
-                    动态展开前需人类在审批面板确认 Plan DAG
-                  </label>
-                )}
-                <button
-                  className="btn btn-danger"
-                  style={{ marginTop: 8 }}
-                  onClick={() => deleteNode(activeNode.id)}
-                >
-                  <Trash2 size={14} /> 删除此节点
-                </button>
-              </div>
+                  </Field>
+
+                  <Field label="绑定 Agent (agent.md)">
+                    <Input
+                      value={activeNode.agent ?? ""}
+                      onChange={(e) =>
+                        updateDoc((d) => {
+                          const target = d.nodes.find((n) => n.id === activeNode.id);
+                          if (target) target.agent = e.target.value || undefined;
+                        })
+                      }
+                    />
+                  </Field>
+
+                  <Field label="Runtime 覆写">
+                    <Select
+                      value={activeNode.runtime ?? ""}
+                      onChange={(e) =>
+                        updateDoc((d) => {
+                          const target = d.nodes.find((n) => n.id === activeNode.id);
+                          if (target) target.runtime = e.target.value || undefined;
+                        })
+                      }
+                    >
+                      <option value="">继承工作流默认</option>
+                      <option value="zero">zero (内置)</option>
+                      <option value="claude-code">claude-code</option>
+                      <option value="codex">codex</option>
+                      <option value="opencode">opencode</option>
+                      <option value="cursor">cursor</option>
+                    </Select>
+                  </Field>
+
+                  {activeNode.mode === "dynamic_dag" && (
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        fontSize: "var(--zf-text-xs)",
+                        color: "var(--zf-text-secondary)",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={activeNode.constraints?.approve_plan_before_expand ?? false}
+                        onChange={(e) =>
+                          updateDoc((d) => {
+                            const target = d.nodes.find((n) => n.id === activeNode.id);
+                            if (target) {
+                              target.constraints = target.constraints ?? {};
+                              target.constraints.approve_plan_before_expand = e.target.checked;
+                            }
+                          })
+                        }
+                      />
+                      动态展开前需人类在审批面板确认 Plan DAG
+                    </label>
+                  )}
+
+                  <div style={{ paddingTop: 6 }}>
+                    <Button variant="danger" size="sm" onClick={() => deleteNode(activeNode.id)}>
+                      <Trash2 size={14} /> 删除此节点
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <EmptyState icon={<SlidersHorizontal size={18} />} title="选择画布节点" />
+              )
             ) : (
-              <textarea
-                className="textarea"
-                style={{ flex: 1, fontFamily: "monospace", fontSize: 12, minHeight: "100%" }}
+              <Textarea
+                className="zf-mono"
+                style={{ flex: 1, minHeight: "100%", fontSize: 12 }}
                 value={yamlText}
                 onChange={(e) => {
                   setYamlText(e.target.value);
@@ -549,8 +606,8 @@ export function WorkflowStudioView({ marketEntries, onPublished }: Props) {
                 }}
               />
             )}
-          </div>
-        </div>
+          </PanelBody>
+        </Panel>
       </div>
     </div>
   );

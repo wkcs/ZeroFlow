@@ -1,0 +1,434 @@
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+} from "react";
+import {
+  ArrowUp,
+  Check,
+  ChevronDown,
+  Cpu,
+  FileText,
+  Paperclip,
+  Slash,
+  X,
+} from "lucide-react";
+import type { RuntimeInfo } from "../../types";
+import {
+  SLASH_COMMANDS,
+  type ChatAttachment,
+  type SlashCommandDef,
+} from "./chatTypes";
+
+interface Props {
+  runtimes: RuntimeInfo[];
+  selectedRuntimeId: string;
+  selectedModelId: string;
+  onSelectModel: (runtimeId: string, modelId: string) => void;
+  onSend: (payload: {
+    text: string;
+    attachments: ChatAttachment[];
+    slashCommand?: string;
+  }) => Promise<void> | void;
+  onExecuteSlash?: (cmd: SlashCommandDef, args: string) => Promise<boolean> | boolean;
+  disabled?: boolean;
+}
+
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
+
+function formatCtx(ctx: number): string {
+  return `${Math.round(ctx / 1000)}K`;
+}
+
+async function fileToAttachment(file: File): Promise<ChatAttachment> {
+  const id = `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const isImage = file.type.startsWith("image/");
+  let previewUrl: string | undefined;
+  let textPreview: string | undefined;
+
+  if (isImage) {
+    previewUrl = URL.createObjectURL(file);
+  } else if (file.size <= 24 * 1024) {
+    try {
+      textPreview = await file.text();
+    } catch {
+      textPreview = undefined;
+    }
+  }
+
+  return {
+    id,
+    name: file.name,
+    size: file.size,
+    mime: file.type || "application/octet-stream",
+    previewUrl,
+    textPreview,
+  };
+}
+
+export function ChatComposer({
+  runtimes,
+  selectedRuntimeId,
+  selectedModelId,
+  onSelectModel,
+  onSend,
+  onExecuteSlash,
+  disabled = false,
+}: Props) {
+  const [text, setText] = useState("");
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [dragging, setDragging] = useState(false);
+  const [modelOpen, setModelOpen] = useState(false);
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [forceSlashOpen, setForceSlashOpen] = useState(false);
+  const [sending, setSending] = useState(false);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerRef = useRef<HTMLDivElement | null>(null);
+
+  const slashQuery = useMemo(() => {
+    if (forceSlashOpen && !text.startsWith("/")) return "";
+    const match = /^\/([a-zA-Z0-9_-]*)$/.exec(text);
+    return match ? match[1].toLowerCase() : null;
+  }, [text, forceSlashOpen]);
+
+  const filteredCommands = useMemo(() => {
+    if (slashQuery === null) return [];
+    return SLASH_COMMANDS.filter((c) =>
+      c.command.slice(1).toLowerCase().startsWith(slashQuery)
+    );
+  }, [slashQuery]);
+
+  const slashOpen = slashQuery !== null && filteredCommands.length > 0;
+
+  useEffect(() => {
+    setSlashIndex(0);
+  }, [slashQuery]);
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (!composerRef.current?.contains(e.target as Node)) {
+        setModelOpen(false);
+        setForceSlashOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, []);
+
+  const addFiles = async (files: FileList | File[]) => {
+    const arr = Array.from(files);
+    if (arr.length === 0) return;
+    const mapped = await Promise.all(arr.map(fileToAttachment));
+    setAttachments((prev) => [...prev, ...mapped]);
+  };
+
+  const removeAttachment = (id: string) => {
+    setAttachments((prev) => {
+      const target = prev.find((a) => a.id === id);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((a) => a.id !== id);
+    });
+  };
+
+  const triggerSlashCommand = async (cmd: SlashCommandDef, args = "") => {
+    setForceSlashOpen(false);
+    if (cmd.command === "/clear") {
+      setText("");
+      setAttachments([]);
+      return;
+    }
+    if (onExecuteSlash) {
+      const handled = await onExecuteSlash(cmd, args);
+      if (handled) {
+        setText("");
+        return;
+      }
+    }
+    setText("");
+    setSending(true);
+    try {
+      await onSend({
+        text: args ? `${cmd.command} ${args}` : cmd.command,
+        attachments,
+        slashCommand: cmd.command,
+      });
+      setAttachments([]);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleSubmit = async () => {
+    const trimmed = text.trim();
+    if ((!trimmed && attachments.length === 0) || sending || disabled) return;
+
+    if (trimmed.startsWith("/")) {
+      const parts = trimmed.split(/\s+/);
+      const matched = SLASH_COMMANDS.find((c) => c.command === parts[0]);
+      if (matched) {
+        await triggerSlashCommand(matched, parts.slice(1).join(" "));
+        return;
+      }
+    }
+
+    setText("");
+    setForceSlashOpen(false);
+    const currentAtts = [...attachments];
+    setAttachments([]);
+    setSending(true);
+    try {
+      await onSend({ text: trimmed, attachments: currentAtts });
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (slashOpen) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSlashIndex((i) => (i + 1) % filteredCommands.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSlashIndex((i) => (i - 1 + filteredCommands.length) % filteredCommands.length);
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+        e.preventDefault();
+        const chosen = filteredCommands[slashIndex];
+        if (chosen) void triggerSlashCommand(chosen);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setForceSlashOpen(false);
+        return;
+      }
+    }
+
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      void handleSubmit();
+    }
+  };
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = e.clipboardData?.files;
+    if (files && files.length > 0) {
+      e.preventDefault();
+      void addFiles(files);
+    }
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragging(false);
+    if (e.dataTransfer?.files?.length) {
+      void addFiles(e.dataTransfer.files);
+    }
+  };
+
+  const activeRuntime = runtimes.find((r) => r.id === selectedRuntimeId);
+  const activeModelObj = activeRuntime?.models.find((m) => m.id === selectedModelId);
+  const displayModel = activeModelObj?.display_name ?? selectedModelId ?? selectedRuntimeId;
+
+  return (
+    <div
+      ref={composerRef}
+      className={`zf-codex-composer ${dragging ? "is-dragging" : ""}`.trim()}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragging(true);
+      }}
+      onDragLeave={() => setDragging(false)}
+      onDrop={handleDrop}
+    >
+      {/* Slash Command Floating Palette */}
+      {slashOpen && (
+        <div className="zf-composer-popover zf-slash-menu" role="listbox">
+          {filteredCommands.map((cmd, idx) => (
+            <button
+              key={cmd.command}
+              type="button"
+              role="option"
+              aria-selected={idx === slashIndex}
+              className={`zf-slash-item ${idx === slashIndex ? "is-active" : ""}`.trim()}
+              onMouseEnter={() => setSlashIndex(idx)}
+              onClick={() => void triggerSlashCommand(cmd)}
+            >
+              <span className="zf-slash-cmd zf-mono">{cmd.label}</span>
+              <span className="zf-slash-desc">{cmd.description}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Model & Runtime Popover */}
+      {modelOpen && (
+        <div className="zf-composer-popover zf-model-menu">
+          {runtimes.map((rt) => (
+            <div key={rt.id} className="zf-model-group">
+              <div className="zf-model-group-head">
+                <span>{rt.display_name}</span>
+                <span
+                  className="zf-dot"
+                  style={{
+                    background: rt.authenticated ? "var(--zf-ok)" : "var(--zf-warn)",
+                  }}
+                />
+              </div>
+              {rt.models.map((m) => {
+                const isSelected =
+                  selectedRuntimeId === rt.id && selectedModelId === m.id;
+                return (
+                  <button
+                    key={`${rt.id}/${m.id}`}
+                    type="button"
+                    className={`zf-model-item ${isSelected ? "is-selected" : ""}`.trim()}
+                    onClick={() => {
+                      onSelectModel(rt.id, m.id);
+                      setModelOpen(false);
+                    }}
+                  >
+                    <span className="zf-model-item-main">
+                      <span>{m.display_name}</span>
+                      <code className="zf-model-id">{m.id}</code>
+                    </span>
+                    <span className="zf-model-item-meta">
+                      <span className="zf-tabular">{formatCtx(m.context_window)}</span>
+                      {isSelected && <Check size={13} style={{ color: "var(--zf-accent)" }} />}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Attachment Chips */}
+      {attachments.length > 0 && (
+        <div className="zf-composer-attachments">
+          {attachments.map((att) => (
+            <div key={att.id} className="zf-att-chip">
+              {att.previewUrl ? (
+                <img src={att.previewUrl} alt={att.name} className="zf-att-thumb" />
+              ) : (
+                <FileText size={13} style={{ color: "var(--zf-text-muted)", flexShrink: 0 }} />
+              )}
+              <span className="zf-att-name" title={att.name}>
+                {att.name}
+              </span>
+              <span className="zf-att-size zf-tabular">{formatSize(att.size)}</span>
+              <button
+                type="button"
+                className="zf-att-remove"
+                aria-label={`移除 ${att.name}`}
+                onClick={() => removeAttachment(att.id)}
+              >
+                <X size={11} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <textarea
+        ref={textareaRef}
+        className="zf-composer-input"
+        rows={2}
+        disabled={disabled || sending}
+        placeholder="输入消息，输入 / 使用命令，或拖拽上传文件..."
+        value={text}
+        onChange={(e) => {
+          setText(e.target.value);
+          if (forceSlashOpen && !e.target.value.startsWith("/")) {
+            setForceSlashOpen(false);
+          }
+        }}
+        onKeyDown={handleKeyDown}
+        onPaste={handlePaste}
+      />
+
+      <div className="zf-composer-bar">
+        <div className="zf-composer-tools">
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            hidden
+            onChange={(e) => {
+              if (e.target.files) void addFiles(e.target.files);
+              e.target.value = "";
+            }}
+          />
+
+          <button
+            type="button"
+            className="zf-composer-pill"
+            title="上传文件"
+            aria-label="上传文件"
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <Paperclip size={13} />
+          </button>
+
+          <button
+            type="button"
+            className={`zf-composer-pill ${slashOpen ? "is-active" : ""}`.trim()}
+            title="斜杠命令 (/)"
+            aria-label="斜杠命令"
+            onClick={() => {
+              if (slashOpen) {
+                setForceSlashOpen(false);
+                if (text === "/") setText("");
+              } else {
+                if (!text.startsWith("/")) setText("/");
+                setForceSlashOpen(true);
+                textareaRef.current?.focus();
+              }
+            }}
+          >
+            <Slash size={12} />
+          </button>
+
+          <button
+            type="button"
+            className={`zf-composer-pill zf-model-trigger ${modelOpen ? "is-active" : ""}`.trim()}
+            title="切换 Runtime / 模型"
+            onClick={() => {
+              setModelOpen((prev) => !prev);
+              setForceSlashOpen(false);
+            }}
+          >
+            <Cpu size={12} />
+            <span>{displayModel}</span>
+            <ChevronDown size={12} />
+          </button>
+        </div>
+
+        <button
+          type="button"
+          className="zf-send-circle"
+          aria-label="发送"
+          disabled={sending || disabled || (!text.trim() && attachments.length === 0)}
+          onClick={() => void handleSubmit()}
+        >
+          <ArrowUp size={15} />
+        </button>
+      </div>
+    </div>
+  );
+}

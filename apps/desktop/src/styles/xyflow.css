@@ -1,0 +1,316 @@
+/* ==========================================================================
+   XYFlow (React Flow) Theme-Aware Overrides, Studio & Live Topology Graph
+   ========================================================================== */
+
+.zf-studio-canvas,
+.zf-topo-canvas {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: var(--zf-bg-inset);
+}
+
+.zf-studio-canvas .react-flow__background,
+.zf-topo-canvas .react-flow__background {
+  background: var(--zf-bg-inset);
+}
+
+.zf-studio-canvas .react-flow__edge-path {
+  stroke: var(--zf-border-strong);
+  stroke-width: 1.6;
+}
+
+.zf-studio-canvas .react-flow__edge.selected .react-flow__edge-path {
+  stroke: var(--zf-accent);
+  stroke-width: 2.2;
+}
+
+.zf-studio-canvas .react-flow__controls,
+.zf-topo-canvas .react-flow__controls {
+  border: 1px solid var(--zf-border-default);
+  border-radius: var(--zf-radius-md);
+  overflow: hidden;
+  box-shadow: var(--zf-shadow-md);
+  background: var(--zf-bg-surface);
+}
+
+.zf-studio-canvas .react-flow__controls-button,
+.zf-topo-canvas .react-flow__controls-button {
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-secondary);
+  border-bottom: 1px solid var(--zf-border-subtle);
+  fill: currentColor;
+}
+
+.zf-studio-canvas .react-flow__controls-button:hover,
+.zf-topo-canvas .react-flow__controls-button:hover {
+  background: var(--zf-bg-elevated);
+  color: var(--zf-text-primary);
+}
+
+.zf-studio-canvas .react-flow__controls-button svg,
+.zf-topo-canvas .react-flow__controls-button svg {
+  fill: currentColor;
+}
+
+.zf-studio-canvas .react-flow__attribution,
+.zf-topo-canvas .react-flow__attribution {
+  display: none;
+}
+
+.zf-studio-canvas .react-flow__handle {
+  width: 9px;
+  height: 9px;
+  background: var(--zf-bg-elevated);
+  border: 2px solid var(--zf-accent);
+}
+
+.zf-topo-canvas .react-flow__handle {
+  width: 7px;
+  height: 7px;
+  background: var(--zf-bg-surface);
+  border: 1.5px solid var(--zf-border-strong);
+  opacity: 0.9;
+}
+
+/* Flowing Animated Arrow Edges */
+@keyframes zf-edge-flow {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.zf-topo-canvas .react-flow__edge-path {
+  fill: none;
+  stroke-linecap: round;
+}
+
+.zf-topo-canvas .zf-edge-idle .react-flow__edge-path {
+  stroke: var(--zf-border-strong);
+  stroke-width: 1.6;
+  stroke-dasharray: 5 5;
+  animation: zf-edge-flow 1.8s linear infinite;
+}
+
+.zf-topo-canvas .zf-edge-done .react-flow__edge-path {
+  stroke: var(--zf-ok);
+  stroke-width: 1.8;
+  stroke-dasharray: 6 4;
+  animation: zf-edge-flow 1.4s linear infinite;
+}
+
+.zf-topo-canvas .zf-edge-active .react-flow__edge-path {
+  stroke: var(--zf-info);
+  stroke-width: 2.2;
+  stroke-dasharray: 7 5;
+  animation: zf-edge-flow 0.75s linear infinite;
+}
+
+.zf-topo-canvas .zf-edge-dynamic .react-flow__edge-path {
+  stroke: var(--zf-dynamic);
+  stroke-width: 2;
+  stroke-dasharray: 6 4;
+  animation: zf-edge-flow 0.95s linear infinite;
+}
+
+/* Live Topology Node */
+.zf-topo-node {
+  width: 228px;
+  padding: 9px 11px;
+  border-radius: var(--zf-radius-lg);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-primary);
+  box-shadow: var(--zf-shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: border-color var(--zf-duration-fast) var(--zf-ease),
+    box-shadow var(--zf-duration-fast) var(--zf-ease),
+    background-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-topo-node:hover {
+  background: var(--zf-bg-elevated);
+  border-color: var(--zf-border-strong);
+}
+
+.zf-topo-node.is-dynamic {
+  border-style: dashed;
+  border-color: var(--zf-dynamic-border);
+}
+
+.zf-topo-node.is-running {
+  border-color: var(--zf-info-border);
+  box-shadow: 0 0 0 1px var(--zf-info-soft), var(--zf-shadow-sm);
+}
+
+.zf-topo-node.is-completed {
+  border-color: var(--zf-ok-border);
+}
+
+.zf-topo-node.is-selected {
+  border-style: solid;
+  border-color: var(--zf-accent);
+  box-shadow: 0 0 0 2px var(--zf-accent-soft), var(--zf-shadow-md);
+}
+
+.zf-topo-node-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.zf-topo-node-title {
+  font-size: var(--zf-text-sm);
+  font-weight: 600;
+  color: var(--zf-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-topo-node-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+}
+
+.zf-topo-steps {
+  display: flex;
+  flex-direction: column;
+  padding-top: 4px;
+  border-top: 1px solid var(--zf-border-subtle);
+}
+
+.zf-topo-step-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.zf-topo-step-arrow {
+  width: 1px;
+  height: 6px;
+  margin-left: 12px;
+  background: var(--zf-border-strong);
+}
+
+.zf-topo-step {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 7px;
+  border-radius: var(--zf-radius-sm);
+  background: var(--zf-bg-inset);
+  border: 1px solid var(--zf-border-subtle);
+  font-size: var(--zf-text-2xs);
+}
+
+.zf-topo-step-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--zf-text-secondary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-topo-step-run {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-primary);
+  cursor: pointer;
+}
+
+.zf-topo-step-run:hover {
+  border-color: var(--zf-accent);
+  background: var(--zf-accent);
+  color: var(--zf-accent-fg);
+}
+
+.zf-topo-node-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+/* Custom Studio Node Card */
+.zf-flow-node {
+  min-width: 210px;
+  max-width: 260px;
+  padding: 10px 12px;
+  border-radius: var(--zf-radius-lg);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-primary);
+  box-shadow: var(--zf-shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: border-color var(--zf-duration-fast) var(--zf-ease),
+    box-shadow var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-flow-node.is-dynamic {
+  border-style: dashed;
+  border-color: var(--zf-dynamic-border);
+  background: var(--zf-bg-elevated);
+}
+
+.zf-flow-node.is-selected {
+  border-color: var(--zf-accent);
+  box-shadow: 0 0 0 2px var(--zf-accent-soft), var(--zf-shadow-md);
+}
+
+.zf-flow-node-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.zf-flow-node-order {
+  font-family: var(--zf-font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--zf-radius-xs);
+  background: var(--zf-bg-inset);
+  border: 1px solid var(--zf-border-subtle);
+  color: var(--zf-text-muted);
+}
+
+.zf-flow-node-title {
+  font-size: var(--zf-text-base);
+  font-weight: 600;
+  color: var(--zf-text-primary);
+  line-height: 1.3;
+}
+
+.zf-flow-node-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-family: var(--zf-font-mono);
+  font-size: 10.5px;
+  color: var(--zf-text-muted);
+}

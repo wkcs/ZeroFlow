@@ -1,0 +1,1322 @@
+import type {
+  ApprovalRecord,
+  ApprovalVerdict,
+  ArtifactVersionRecord,
+  FlowDetail,
+  FlowRecord,
+  InlineCommentThread,
+  MarketEntry,
+  NodeRecord,
+  RuntimeInfo,
+  StepRecord,
+  TranscriptItemRecord,
+  WorkflowValidationResult,
+  WorkspaceRecord,
+} from "../types";
+
+const SAMPLE_DIFF = `@@ -14,9 +14,15 @@ export async function dispatchStepExecution(
+   stepKey: string,
+   runtimeId: string
+ ) {
+-  const session = await runtime.spawn(stepKey);
++  const lease = await vault.acquireReadonlyToken(flowId, stepKey);
++  const session = await runtime.spawn(stepKey, {
++    env: { ZEROFLOW_TOKEN: lease.token },
++    disableNativeSubagents: true,
++  });
++  if (!session.ok) {
++    throw new Error(\`Runtime \${runtimeId} failed to spawn step \${stepKey}\`);
++  }
+   return session;
+ }`;
+
+const SAMPLE_YAML_FEATURE = `schema: zeroflow/v1
+id: feature-delivery
+name: 全栈特性端到端交付流
+version: 1.2.0
+description: 需求澄清 -> 方案设计 -> 动态拆分 -> 并行研发 -> 集成验收
+orchestrator:
+  agent: builtins/agents/orchestrator.md
+  runtime: zero
+  model: zero/deterministic-v1
+shared:
+  runtime: codex
+  skills: [zf-artifact-protocol, zf-approval-protocol]
+nodes:
+  - id: clarify
+    order: 1
+    name: 需求澄清
+    agent: builtins/agents/analyst.md
+    artifacts:
+      - name: prd
+        type: markdown
+        template: builtins/templates/prd.md
+        path: review/prd.md
+    review_gate:
+      artifacts: [prd]
+      required: true
+  - id: design
+    order: 2
+    name: 架构与方案设计
+    depends_on: [clarify]
+    agent: builtins/agents/architect.md
+  - id: task-split
+    order: 3
+    name: 开发任务拆分
+    depends_on: [design]
+    agent: builtins/agents/planner.md
+  - id: dev-tasks
+    order: 4
+    name: 并行研发子图
+    depends_on: [task-split]
+    mode: dynamic_dag
+    plan_source: task-split.task-plan
+    constraints:
+      max_nodes: 16
+      max_concurrency: 3
+      require_acyclic: true
+      approve_plan_before_expand: true
+    item_template:
+      worktree: isolated
+      steps:
+        - id: implement
+          order: 1
+          name: 编码实现
+          runtime: codex
+        - id: verify
+          order: 2
+          name: 单测与校验
+          depends_on: [implement]
+          runtime: zero
+`;
+
+const SAMPLE_YAML_BUGFIX = `schema: zeroflow/v1
+id: hotfix-triage
+name: 缺陷定位与回归修复流
+version: 1.0.4
+description: 复现定位 -> 最小补丁 -> 回归测试 -> 产物审批
+orchestrator:
+  agent: builtins/agents/orchestrator.md
+  runtime: zero
+nodes:
+  - id: repro
+    order: 1
+    name: 根因复现
+    agent: builtins/agents/analyst.md
+  - id: patch
+    order: 2
+    name: 最小化修复补丁
+    depends_on: [repro]
+    agent: builtins/agents/developer.md
+    runtime: claude-code
+  - id: regression
+    order: 3
+    name: 回归验证与评审
+    depends_on: [patch]
+    agent: builtins/agents/reviewer.md
+`;
+
+const SAMPLE_YAML_AUDIT = `schema: zeroflow/v1
+id: security-audit
+name: 沙箱安全渗透与合规审计
+version: 2.0.0
+description: 扫描 .zeroflow 只读防线、WIT 契约边界与依赖签名
+orchestrator:
+  agent: builtins/agents/orchestrator.md
+  runtime: zero
+nodes:
+  - id: static-scan
+    order: 1
+    name: 静态契约检查
+    agent: builtins/agents/reviewer.md
+  - id: sandbox-probe
+    order: 2
+    name: 只读沙箱渗透验证
+    depends_on: [static-scan]
+    agent: builtins/agents/tester.md
+`;
+
+const state: {
+  workspaces: WorkspaceRecord[];
+  flows: FlowRecord[];
+  nodesByFlow: Record<string, NodeRecord[]>;
+  stepsByFlow: Record<string, StepRecord[]>;
+  artifactsByFlow: Record<string, ArtifactVersionRecord[]>;
+  approvals: ApprovalRecord[];
+  threads: InlineCommentThread[];
+  transcripts: TranscriptItemRecord[];
+  market: MarketEntry[];
+  marketYamls: Record<string, string>;
+  runtimes: RuntimeInfo[];
+} = {
+  workspaces: [
+    {
+      id: "ws-zeroflow",
+      name: "ZeroFlow Core",
+      root_path: "E:\\projects\\Zero\\ZeroFlow",
+      default_runtime: "codex",
+      max_concurrency: 3,
+      created_at: "2026-12-04T09:12:00Z",
+    },
+    {
+      id: "ws-zpf",
+      name: "ZeroPluginFW",
+      root_path: "E:\\projects\\Zero\\ZeroPluginFW",
+      default_runtime: "claude-code",
+      max_concurrency: 2,
+      created_at: "2026-12-03T16:40:00Z",
+    },
+  ],
+  flows: [
+    {
+      flow_id: "20261205-001",
+      workspace_id: "ws-zeroflow",
+      workflow_id: "feature-delivery",
+      workflow_name: "全栈特性端到端交付流",
+      workflow_version: "1.2.0",
+      status: "running",
+      workflow_yaml: SAMPLE_YAML_FEATURE,
+      inputs_json: JSON.stringify({ requirement: "重构桌面端主题引擎与工作台 UI 组件库" }),
+      orchestrator_session_id: "orch-sess-001",
+      active_node_key: "dev-tasks/auth-token",
+      total_reworks: 1,
+      total_human_turns: 2,
+      created_at: "2026-12-05T10:15:00Z",
+      updated_at: "2026-12-05T15:40:00Z",
+    },
+    {
+      flow_id: "20261205-002",
+      workspace_id: "ws-zeroflow",
+      workflow_id: "hotfix-triage",
+      workflow_name: "缺陷定位与回归修复流",
+      workflow_version: "1.0.4",
+      status: "waiting_approval",
+      workflow_yaml: SAMPLE_YAML_BUGFIX,
+      inputs_json: JSON.stringify({ requirement: "修复 Windows 命名管道并发读写超时" }),
+      orchestrator_session_id: "orch-sess-002",
+      active_node_key: "patch",
+      total_reworks: 0,
+      total_human_turns: 1,
+      created_at: "2026-12-05T11:30:00Z",
+      updated_at: "2026-12-05T15:25:00Z",
+    },
+    {
+      flow_id: "20261205-003",
+      workspace_id: "ws-zeroflow",
+      workflow_id: "security-audit",
+      workflow_name: "沙箱安全渗透与合规审计",
+      workflow_version: "2.0.0",
+      status: "pending",
+      workflow_yaml: SAMPLE_YAML_AUDIT,
+      inputs_json: JSON.stringify({ requirement: "验证 M6 阶段跨平台只读沙箱策略" }),
+      orchestrator_session_id: null,
+      active_node_key: "static-scan",
+      total_reworks: 0,
+      total_human_turns: 0,
+      created_at: "2026-12-05T14:20:00Z",
+      updated_at: "2026-12-05T14:20:00Z",
+    },
+    {
+      flow_id: "20261204-008",
+      workspace_id: "ws-zeroflow",
+      workflow_id: "feature-delivery",
+      workflow_name: "Gerrit 行级评审台",
+      workflow_version: "1.2.0",
+      status: "reworking",
+      workflow_yaml: SAMPLE_YAML_FEATURE,
+      inputs_json: JSON.stringify({ requirement: "补齐 Split Diff 模式行号同步与批注高亮" }),
+      orchestrator_session_id: "orch-sess-008",
+      active_node_key: "dev-tasks",
+      total_reworks: 2,
+      total_human_turns: 3,
+      created_at: "2026-12-04T15:00:00Z",
+      updated_at: "2026-12-05T09:10:00Z",
+    },
+    {
+      flow_id: "20261203-012",
+      workspace_id: "ws-zeroflow",
+      workflow_id: "hotfix-triage",
+      workflow_name: "Delta Coalescer 120Hz 节流",
+      workflow_version: "1.0.4",
+      status: "completed",
+      workflow_yaml: SAMPLE_YAML_BUGFIX,
+      inputs_json: JSON.stringify({ requirement: "优化 Rust Core 到 WebView 的流式合并泵" }),
+      orchestrator_session_id: "orch-sess-012",
+      active_node_key: null,
+      total_reworks: 0,
+      total_human_turns: 1,
+      created_at: "2026-12-03T09:30:00Z",
+      updated_at: "2026-12-03T18:45:00Z",
+    },
+  ],
+  nodesByFlow: {
+    "20261205-001": [
+      {
+        flow_id: "20261205-001",
+        node_key: "clarify",
+        parent_node_key: null,
+        node_id: "clarify",
+        title: "01 · 需求澄清",
+        dir_rel_path: "01-clarify",
+        mode: "standard",
+        status: "completed",
+        depends_on: [],
+        agent_id: "builtins/agents/analyst.md",
+        runtime_id: "zero",
+        model_id: "zero/deterministic-v1",
+        attempts: 1,
+        rework_count: 0,
+        human_turns: 1,
+        started_at: "2026-12-05T10:15:10Z",
+        finished_at: "2026-12-05T10:21:00Z",
+      },
+      {
+        flow_id: "20261205-001",
+        node_key: "design",
+        parent_node_key: null,
+        node_id: "design",
+        title: "02 · 架构与方案设计",
+        dir_rel_path: "02-design",
+        mode: "standard",
+        status: "completed",
+        depends_on: ["clarify"],
+        agent_id: "builtins/agents/architect.md",
+        runtime_id: "claude-code",
+        model_id: "claude-sonnet-4",
+        attempts: 1,
+        rework_count: 0,
+        human_turns: 0,
+        started_at: "2026-12-05T10:22:00Z",
+        finished_at: "2026-12-05T10:39:00Z",
+      },
+      {
+        flow_id: "20261205-001",
+        node_key: "task-split",
+        parent_node_key: null,
+        node_id: "task-split",
+        title: "03 · 开发任务拆分",
+        dir_rel_path: "03-task-split",
+        mode: "standard",
+        status: "completed",
+        depends_on: ["design"],
+        agent_id: "builtins/agents/planner.md",
+        runtime_id: "codex",
+        model_id: "gpt-5-codex",
+        attempts: 1,
+        rework_count: 0,
+        human_turns: 1,
+        started_at: "2026-12-05T10:40:00Z",
+        finished_at: "2026-12-05T10:48:00Z",
+      },
+      {
+        flow_id: "20261205-001",
+        node_key: "dev-tasks",
+        parent_node_key: null,
+        node_id: "dev-tasks",
+        title: "04 · 并行研发子图 (dynamic_dag)",
+        dir_rel_path: "04-dev-tasks",
+        mode: "dynamic_dag",
+        status: "running",
+        depends_on: ["task-split"],
+        agent_id: null,
+        runtime_id: "codex",
+        model_id: "gpt-5-codex",
+        attempts: 1,
+        rework_count: 1,
+        human_turns: 0,
+        started_at: "2026-12-05T10:50:00Z",
+        finished_at: null,
+      },
+      {
+        flow_id: "20261205-001",
+        node_key: "dev-tasks/token-layer",
+        parent_node_key: "dev-tasks",
+        node_id: "token-layer",
+        title: "设计 Token 与亮暗切换引擎",
+        dir_rel_path: "04-dev-tasks/token-layer",
+        mode: "standard",
+        status: "completed",
+        depends_on: [],
+        agent_id: "builtins/agents/developer.md",
+        runtime_id: "codex",
+        model_id: "gpt-5-codex",
+        attempts: 1,
+        rework_count: 0,
+        human_turns: 0,
+        started_at: "2026-12-05T10:51:00Z",
+        finished_at: "2026-12-05T11:20:00Z",
+      },
+      {
+        flow_id: "20261205-001",
+        node_key: "dev-tasks/auth-token",
+        parent_node_key: "dev-tasks",
+        node_id: "auth-token",
+        title: "UI 原语组件库与工作台视图",
+        dir_rel_path: "04-dev-tasks/auth-token",
+        mode: "standard",
+        status: "running",
+        depends_on: ["dev-tasks/token-layer"],
+        agent_id: "builtins/agents/developer.md",
+        runtime_id: "codex",
+        model_id: "gpt-5-codex",
+        attempts: 2,
+        rework_count: 1,
+        human_turns: 0,
+        started_at: "2026-12-05T11:22:00Z",
+        finished_at: null,
+      },
+      {
+        flow_id: "20261205-001",
+        node_key: "dev-tasks/e2e-verify",
+        parent_node_key: "dev-tasks",
+        node_id: "e2e-verify",
+        title: "视觉回归与构建校验",
+        dir_rel_path: "04-dev-tasks/e2e-verify",
+        mode: "standard",
+        status: "ready",
+        depends_on: ["dev-tasks/auth-token"],
+        agent_id: "builtins/agents/tester.md",
+        runtime_id: "zero",
+        model_id: "zero/deterministic-v1",
+        attempts: 0,
+        rework_count: 0,
+        human_turns: 0,
+        started_at: null,
+        finished_at: null,
+      },
+      {
+        flow_id: "20261205-001",
+        node_key: "qa-suite",
+        parent_node_key: null,
+        node_id: "qa-suite",
+        title: "05 · 动态验收门禁",
+        dir_rel_path: "05-qa-suite",
+        mode: "dynamic_dag",
+        status: "ready",
+        depends_on: ["dev-tasks"],
+        agent_id: null,
+        runtime_id: "codex",
+        model_id: "gpt-5-codex",
+        attempts: 0,
+        rework_count: 0,
+        human_turns: 0,
+        started_at: null,
+        finished_at: null,
+      },
+    ],
+  },
+  stepsByFlow: {
+    "20261205-001": [
+      {
+        flow_id: "20261205-001",
+        node_key: "dev-tasks/auth-token",
+        step_key: "dev-tasks/auth-token/implement",
+        step_id: "implement",
+        title: "编写 UI Primitives 与主题样式",
+        dir_rel_path: "04-dev-tasks/auth-token/01-implement",
+        status: "completed",
+        depends_on: [],
+        agent_id: "builtins/agents/developer.md",
+        runtime_id: "codex",
+        model_id: "gpt-5-codex",
+        resume_session_id: "codex-sess-991",
+        attempts: 1,
+        rework_count: 0,
+        human_turns: 0,
+        started_at: "2026-12-05T11:22:00Z",
+        finished_at: "2026-12-05T11:45:00Z",
+      },
+      {
+        flow_id: "20261205-001",
+        node_key: "dev-tasks/auth-token",
+        step_key: "dev-tasks/auth-token/verify",
+        step_id: "verify",
+        title: "运行 TypeScript 与主题校验",
+        dir_rel_path: "04-dev-tasks/auth-token/02-verify",
+        status: "ready",
+        depends_on: ["dev-tasks/auth-token/implement"],
+        agent_id: "builtins/agents/tester.md",
+        runtime_id: "zero",
+        model_id: "zero/deterministic-v1",
+        resume_session_id: null,
+        attempts: 0,
+        rework_count: 0,
+        human_turns: 0,
+        started_at: null,
+        finished_at: null,
+      },
+    ],
+  },
+  artifactsByFlow: {
+    "20261205-001": [
+      {
+        flow_id: "20261205-001",
+        artifact_key: "clarify.prd",
+        version: 1,
+        node_key: "clarify",
+        step_key: null,
+        name: "prd",
+        artifact_type: "markdown",
+        relative_path: "review/prd.md",
+        blake3: "9f4c7a12e8b24d33c091a7f5d2218c9012f3a6e4",
+        size_bytes: 4280,
+        mime: "text/markdown",
+        git_checkpoint_ref: null,
+        changed_files: [],
+        registered_by: "analyst",
+        created_at: "2026-12-05T10:20:30Z",
+      },
+      {
+        flow_id: "20261205-001",
+        artifact_key: "dev-tasks/auth-token.patch",
+        version: 2,
+        node_key: "dev-tasks/auth-token",
+        step_key: "dev-tasks/auth-token/implement",
+        name: "patch",
+        artifact_type: "code",
+        relative_path: "patches/ui-redesign-v2.diff",
+        blake3: "4d118e3b9f12c7098ab3477c89e1f009a12d7833",
+        size_bytes: 18420,
+        mime: "text/x-diff",
+        git_checkpoint_ref: "refs/zeroflow/checkpoints/20261205-001/v2",
+        changed_files: [
+          "apps/desktop/src/styles/tokens.css",
+          "apps/desktop/src/theme/ThemeProvider.tsx",
+        ],
+        registered_by: "developer",
+        created_at: "2026-12-05T11:44:00Z",
+      },
+    ],
+  },
+  approvals: [
+    {
+      approval_id: "apr-review-104",
+      flow_id: "20261205-002",
+      node_key: "patch",
+      step_key: "patch/implement",
+      kind: "artifact_review",
+      status: "pending",
+      payload: {
+        kind: "artifact_review",
+        title: "审批代码交付件: dispatch-step-sandbox.diff (v2)",
+        artifact_key: "dev-tasks/auth-token.patch",
+        artifact_type: "code",
+        patchset_version: 2,
+        compare_from_version: 1,
+      },
+      verdict: null,
+      resume_session_id: "codex-sess-204",
+      created_at: "2026-12-05T15:20:00Z",
+      resolved_at: null,
+    },
+    {
+      approval_id: "apr-plan-103",
+      flow_id: "20261205-001",
+      node_key: "dev-tasks",
+      step_key: null,
+      kind: "plan_gate",
+      status: "pending",
+      payload: {
+        kind: "plan_gate",
+        title: "确认 dynamic_dag 动态任务拆分计划",
+        summary: "共拆分为 3 个独立子任务，采用 Git isolated worktree 并行交付并由 verify 门禁校验。",
+        tasks: [
+          { id: "token-layer", title: "建立 3 层 CSS Token 与亮暗/主题引擎", depends_on: [] },
+          { id: "ui-primitives", title: "构建 ZeroFlow UI 原语组件库", depends_on: ["token-layer"] },
+          { id: "e2e-verify", title: "TypeScript 与浏览器多主题视觉回归", depends_on: ["ui-primitives"] },
+        ],
+      },
+      verdict: null,
+      resume_session_id: null,
+      created_at: "2026-12-05T14:55:00Z",
+      resolved_at: null,
+    },
+    {
+      approval_id: "apr-perm-102",
+      flow_id: "20261205-001",
+      node_key: "dev-tasks/auth-token",
+      step_key: "dev-tasks/auth-token/verify",
+      kind: "permission",
+      status: "pending",
+      payload: {
+        kind: "permission",
+        title: "请求执行前端生产构建校验命令",
+        action: "shell.exec",
+        resource: "yarn --cwd apps/desktop build",
+        reason: "需要验证所有新 UI 组件与主题 CSS 在 TypeScript strict 模式下的编译输出。",
+      },
+      verdict: null,
+      resume_session_id: "zero-sess-102",
+      created_at: "2026-12-05T14:40:00Z",
+      resolved_at: null,
+    },
+    {
+      approval_id: "apr-ask-101",
+      flow_id: "20261205-001",
+      node_key: "clarify",
+      step_key: null,
+      kind: "question",
+      status: "resolved",
+      payload: {
+        kind: "question",
+        title: "确认默认外观与主题方向",
+        prompt: "请选择 ZeroFlow 桌面工作台的默认视觉参考风格与明暗默认设置：",
+        fields: [
+          {
+            key: "default_style",
+            label: "默认主风格预设",
+            field_type: "single_select",
+            required: true,
+            options: ["Codex 石墨 (Codex Graphite)", "T3 幻紫 (T3 Pulse)", "Zero 信号绿"],
+            default_value: "Codex 石墨 (Codex Graphite)",
+          },
+          {
+            key: "notes",
+            label: "补充设计要求",
+            field_type: "text",
+            required: false,
+            options: [],
+          },
+        ],
+      },
+      verdict: {
+        verdict: "answered",
+        answers: {
+          default_style: "Codex 石墨 (Codex Graphite)",
+          notes: "参考 Codex 与 T3 Code，支持亮暗切换与多主题预设",
+        },
+      },
+      resume_session_id: "zero-sess-101",
+      created_at: "2026-12-05T10:18:00Z",
+      resolved_at: "2026-12-05T10:19:40Z",
+    },
+  ],
+  threads: [
+    {
+      thread_id: "thr-001",
+      flow_id: "20261205-002",
+      artifact_key: "dev-tasks/auth-token.patch",
+      patchset_version: 2,
+      file_path: "apps/desktop/src/runtime.ts",
+      side: "new",
+      line_start: 17,
+      line_end: 17,
+      quoted_snippet: "+  const lease = await vault.acquireReadonlyToken(flowId, stepKey);",
+      severity: "suggestion",
+      status: "open",
+      comments: [
+        {
+          author: "reviewer",
+          created_at: "2026-12-05T15:22:00Z",
+          body: "建议在 spawn 失败分支确保释放 readonly token 租约。",
+        },
+      ],
+    },
+  ],
+  transcripts: [
+    {
+      id: 1,
+      flow_id: "20261205-001",
+      channel: "orchestrator",
+      node_key: null,
+      step_key: null,
+      attempt: 1,
+      role: "assistant",
+      runtime_id: "codex",
+      model_id: "gpt-5-codex",
+      content:
+        "工作流 `20261205-001` 前置阶段已完成，目前 `dev-tasks` 动态子图正在执行 `auth-token`。\n\n- **已完成**：`clarify`、`design`、`task-split`、`dev-tasks/token-layer`\n- **运行中**：`dev-tasks/auth-token`（Step `verify` 待触发）\n- **待展开**：`qa-suite`（`dynamic_dag`）",
+      metadata_json: JSON.stringify({
+        model_id: "gpt-5-codex",
+        thinking: {
+          duration_s: 1.6,
+          content:
+            "检查 SQLite DAG 状态快照：前置 3 个顶层节点已归档，dev-tasks 已展开 3 个子任务，其中 token-layer 完成，auth-token 进入第 2 次尝试。下游 qa-suite 处于 ready 状态，等待上游收敛或人工提前展开。",
+        },
+        tool_calls: [
+          {
+            id: "tc-101",
+            kind: "read",
+            title: "Read",
+            target: ".zeroflow/flows/20261205-001/README.md",
+            status: "done",
+            duration_ms: 42,
+            output: "flow_id: 20261205-001\nactive_node: dev-tasks/auth-token\nreworks: 1",
+          },
+          {
+            id: "tc-102",
+            kind: "dispatch",
+            title: "Dispatched",
+            target: "dev-tasks/auth-token (codex / gpt-5-codex)",
+            status: "done",
+            duration_ms: 310,
+            output: "session_id: codex-sess-991\nworktree: isolated",
+          },
+        ],
+      }),
+      created_at: "2026-12-05T10:50:12Z",
+    },
+    {
+      id: 2,
+      flow_id: "20261205-001",
+      channel: "orchestrator",
+      node_key: null,
+      step_key: null,
+      attempt: 1,
+      role: "human",
+      runtime_id: null,
+      model_id: null,
+      content: "把拓扑图改成带流动箭头的流程图，对话区域按照 Codex 的样式重构并加上文件上传和 / 命令。",
+      metadata_json: JSON.stringify({
+        attachments: [
+          {
+            id: "att-seed-1",
+            name: "codex-ui-spec.md",
+            size: 3840,
+            mime: "text/markdown",
+          },
+        ],
+      }),
+      created_at: "2026-12-05T11:25:00Z",
+    },
+    {
+      id: 3,
+      flow_id: "20261205-001",
+      channel: "orchestrator",
+      node_key: null,
+      step_key: null,
+      attempt: 1,
+      role: "assistant",
+      runtime_id: "codex",
+      model_id: "gpt-5-codex",
+      content:
+        "已将需求同步到当前执行上下文：\n\n1. **动态流程图**：采用 XYFlow 有向连接 + 流动虚线动画，`dynamic_dag` 展开后自动重算拓扑布局。\n2. **Codex 对话流**：分离可折叠 `Thinking` 块、紧凑单行工具调用轨与 Markdown 正文。\n3. **增强输入器**：支持文件拖拽/粘贴上传、`/` 斜杠命令面板与模型切换。\n\n```bash\nyarn --cwd apps/desktop typecheck && yarn --cwd apps/desktop build\n```",
+      metadata_json: JSON.stringify({
+        model_id: "gpt-5-codex",
+        thinking: {
+          duration_s: 2.3,
+          content:
+            "读取附件 codex-ui-spec.md 并对比 FlowDetailView 现有三栏布局。需要保留 Tauri chat_orchestrator(workspaceId, flowId, message) 签名不变，并在前端解析 metadata_json 的 thinking / tool_calls 字段。",
+        },
+        tool_calls: [
+          {
+            id: "tc-201",
+            kind: "read",
+            title: "Read",
+            target: "apps/desktop/src/views/FlowDetailView.tsx",
+            status: "done",
+            duration_ms: 28,
+            output: "Lines 1-420 loaded",
+          },
+          {
+            id: "tc-202",
+            kind: "edit",
+            title: "Edited",
+            target: "apps/desktop/src/components/flow/FlowTopologyGraph.tsx",
+            status: "done",
+            duration_ms: 190,
+            diff_stat: "+248 -0",
+            output: "Created dynamic topological layout & animated smoothstep edges",
+          },
+          {
+            id: "tc-203",
+            kind: "command",
+            title: "Ran",
+            target: "yarn --cwd apps/desktop typecheck",
+            status: "done",
+            duration_ms: 940,
+            output: "$ tsc --noEmit\nDone in 0.94s.",
+          },
+        ],
+      }),
+      created_at: "2026-12-05T11:25:04Z",
+    },
+    {
+      id: 4,
+      flow_id: "20261205-001",
+      channel: "subagent",
+      node_key: "dev-tasks/auth-token",
+      step_key: "dev-tasks/auth-token/implement",
+      attempt: 1,
+      role: "assistant",
+      runtime_id: "codex",
+      model_id: "gpt-5-codex",
+      content: "已完成 UI 原语组件库、5 套双模态主题与工作台重构。",
+      metadata_json: JSON.stringify({
+        model_id: "gpt-5-codex",
+        thinking: {
+          duration_s: 1.4,
+          content: "逐个核对 Button、Badge、Panel、SegmentedControl 在亮暗两种模式下的边框与字体对比度。",
+        },
+        tool_calls: [
+          {
+            id: "tc-sub-1",
+            kind: "edit",
+            title: "Edited",
+            target: "apps/desktop/src/styles/tokens.css",
+            status: "done",
+            duration_ms: 120,
+            diff_stat: "+310 -0",
+          },
+          {
+            id: "tc-sub-2",
+            kind: "edit",
+            title: "Edited",
+            target: "apps/desktop/src/components/ui/Button.tsx",
+            status: "done",
+            duration_ms: 85,
+            diff_stat: "+46 -0",
+          },
+        ],
+      }),
+      created_at: "2026-12-05T11:40:00Z",
+    },
+  ],
+  market: [
+    {
+      id: "feature-delivery",
+      name: "全栈特性端到端交付流",
+      version: "1.2.0",
+      publisher: "zeroflow.official",
+      description: "包含需求澄清、架构设计、dynamic_dag 自动任务拆分与 Gerrit 产物门禁的完整工程交付流。",
+      tags: ["engineering", "dynamic-dag", "gerrit"],
+      archive_rel_path: "builtins/workflows/feature-delivery.zfw",
+      blake3: "8b31e9f0c4128a7d6f552194a0bcde8177204f9a",
+    },
+    {
+      id: "hotfix-triage",
+      name: "缺陷定位与回归修复流",
+      version: "1.0.4",
+      publisher: "zeroflow.official",
+      description: "面向线上缺陷的快速三段式工作流：根因复现 -> 最小化补丁 -> 回归测试审批。",
+      tags: ["hotfix", "triage", "fast-track"],
+      archive_rel_path: "builtins/workflows/hotfix-triage.zfw",
+      blake3: "3e72a4b90118df62c5048a1e72d44f0829c5a117",
+    },
+    {
+      id: "security-audit",
+      name: "沙箱安全渗透与合规审计",
+      version: "2.0.0",
+      publisher: "zeroflow.security",
+      description: "自动化验证 .zeroflow 只读金库、ZPF WIT 契约边界及签名校验。",
+      tags: ["security", "audit", "zpf"],
+      archive_rel_path: "builtins/workflows/security-audit.zfw",
+      blake3: "c7910f2e84d3b661a904e552c871904b331fa20e",
+    },
+  ],
+  marketYamls: {
+    "feature-delivery": SAMPLE_YAML_FEATURE,
+    "hotfix-triage": SAMPLE_YAML_BUGFIX,
+    "security-audit": SAMPLE_YAML_AUDIT,
+  },
+  runtimes: [
+    {
+      id: "zero",
+      display_name: "ZeroFlow Built-in (ZPF)",
+      cli_version: "0.1.0-builtin",
+      authenticated: true,
+      status_message: "内置确定性 ZeroPluginFW Runtime 已就绪（零外部依赖）",
+      capabilities: {
+        supports_resume: true,
+        supports_tool_blacklist: true,
+        supports_hooks: true,
+        supports_mcp: true,
+      },
+      models: [
+        { id: "zero/deterministic-v1", display_name: "Zero Deterministic v1", context_window: 128000 },
+      ],
+    },
+    {
+      id: "codex",
+      display_name: "OpenAI Codex CLI",
+      cli_version: "0.28.0",
+      authenticated: true,
+      status_message: "已检测本机 Codex CLI 与凭据，支持隔离沙箱与断点 Resume",
+      capabilities: {
+        supports_resume: true,
+        supports_tool_blacklist: true,
+        supports_hooks: true,
+        supports_mcp: true,
+      },
+      models: [
+        { id: "gpt-5-codex", display_name: "GPT-5 Codex", context_window: 256000 },
+        { id: "o4-mini", display_name: "o4-mini", context_window: 200000 },
+      ],
+    },
+    {
+      id: "claude-code",
+      display_name: "Claude Code",
+      cli_version: "1.0.42",
+      authenticated: true,
+      status_message: "已连接 Claude Code CLI，PreToolUse Hook 与 Subagent 禁用策略生效",
+      capabilities: {
+        supports_resume: true,
+        supports_tool_blacklist: true,
+        supports_hooks: true,
+        supports_mcp: true,
+      },
+      models: [
+        { id: "claude-sonnet-4", display_name: "Claude Sonnet 4", context_window: 200000 },
+        { id: "claude-opus-4", display_name: "Claude Opus 4", context_window: 200000 },
+      ],
+    },
+    {
+      id: "opencode",
+      display_name: "OpenCode",
+      cli_version: "0.6.3",
+      authenticated: false,
+      status_message: "已检测到 CLI 二进制，但尚未配置 Provider API Key",
+      capabilities: {
+        supports_resume: true,
+        supports_tool_blacklist: false,
+        supports_hooks: true,
+        supports_mcp: true,
+      },
+      models: [{ id: "opencode/default", display_name: "OpenCode Default", context_window: 128000 }],
+    },
+    {
+      id: "cursor",
+      display_name: "Cursor Agent",
+      cli_version: null,
+      authenticated: false,
+      status_message: "未在 PATH 中检测到 cursor-agent CLI",
+      capabilities: {
+        supports_resume: false,
+        supports_tool_blacklist: true,
+        supports_hooks: false,
+        supports_mcp: true,
+      },
+      models: [{ id: "cursor-small", display_name: "Cursor Small", context_window: 128000 }],
+    },
+  ],
+};
+
+function ensureNodesForFlow(flowId: string): NodeRecord[] {
+  if (state.nodesByFlow[flowId]) return state.nodesByFlow[flowId];
+  const flow = state.flows.find((f) => f.flow_id === flowId);
+  return [
+    {
+      flow_id: flowId,
+      node_key: "stage-1",
+      parent_node_key: null,
+      node_id: "stage-1",
+      title: `01 · ${flow?.workflow_name ?? "初始化执行"}`,
+      dir_rel_path: "01-stage-1",
+      mode: "standard",
+      status: flow?.status === "completed" ? "completed" : "ready",
+      depends_on: [],
+      agent_id: "builtins/agents/developer.md",
+      runtime_id: "codex",
+      model_id: "gpt-5-codex",
+      attempts: 1,
+      rework_count: 0,
+      human_turns: 0,
+      started_at: flow?.created_at ?? new Date().toISOString(),
+      finished_at: null,
+    },
+  ];
+}
+
+export const mockBackend = {
+  listWorkspaces: async (): Promise<WorkspaceRecord[]> => [...state.workspaces],
+
+  registerWorkspace: async (name: string, rootPath: string): Promise<WorkspaceRecord> => {
+    const ws: WorkspaceRecord = {
+      id: `ws-${Date.now()}`,
+      name,
+      root_path: rootPath,
+      default_runtime: "codex",
+      max_concurrency: 3,
+      created_at: new Date().toISOString(),
+    };
+    state.workspaces = [ws, ...state.workspaces];
+    return ws;
+  },
+
+  listFlows: async (workspaceId: string): Promise<FlowRecord[]> =>
+    state.flows.filter((f) => f.workspace_id === workspaceId || workspaceId === "ws-zeroflow"),
+
+  startFlow: async (
+    workspaceId: string,
+    workflowYaml: string,
+    inputs: Record<string, unknown>,
+    flowId?: string
+  ): Promise<FlowRecord> => {
+    const newId = flowId || `20261205-${String(state.flows.length + 10).padStart(3, "0")}`;
+    const created: FlowRecord = {
+      flow_id: newId,
+      workspace_id: workspaceId,
+      workflow_id: "custom-flow",
+      workflow_name: "新建工作流实例",
+      workflow_version: "1.0.0",
+      status: "running",
+      workflow_yaml: workflowYaml,
+      inputs_json: JSON.stringify(inputs),
+      orchestrator_session_id: `orch-${newId}`,
+      active_node_key: "stage-1",
+      total_reworks: 0,
+      total_human_turns: 0,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    state.flows = [created, ...state.flows];
+    return created;
+  },
+
+  getFlowDetail: async (_workspaceId: string, flowId: string): Promise<FlowDetail> => {
+    const flow = state.flows.find((f) => f.flow_id === flowId) ?? state.flows[0];
+    return {
+      flow,
+      nodes: ensureNodesForFlow(flow.flow_id),
+      steps: state.stepsByFlow[flow.flow_id] ?? [],
+      artifacts: state.artifactsByFlow[flow.flow_id] ?? [],
+      approvals: state.approvals.filter((a) => a.flow_id === flow.flow_id),
+      readme_md: `# Flow ${flow.flow_id} (${flow.workflow_name})\n\n- 状态: \`${flow.status}\`\n- 活跃节点: \`${flow.active_node_key ?? "-"}\`\n- 累计返工: ${flow.total_reworks}\n- 人工介入: ${flow.total_human_turns}\n`,
+      resume_md: `# RESUME 断点恢复清单\n\n\`\`\`bash\nzf flow resume ${flow.flow_id}\n\`\`\`\n\n当前挂起/活跃节点: \`${flow.active_node_key ?? "none"}\``,
+    };
+  },
+
+  dispatchNode: async (_ws: string, flowId: string, nodeKey: string): Promise<NodeRecord> => {
+    const list = ensureNodesForFlow(flowId);
+    const target = list.find((n) => n.node_key === nodeKey) ?? list[0];
+    target.status = "running";
+    return { ...target };
+  },
+
+  dispatchStep: async (_ws: string, flowId: string, stepKey: string): Promise<StepRecord> => {
+    const list = state.stepsByFlow[flowId] ?? [];
+    const target = list.find((s) => s.step_key === stepKey);
+    if (!target) throw new Error(`Step not found: ${stepKey}`);
+    target.status = "running";
+    return { ...target };
+  },
+
+  expandDynamicNode: async (_ws: string, flowId: string, containerKey: string): Promise<NodeRecord> => {
+    const list = ensureNodesForFlow(flowId);
+    state.nodesByFlow[flowId] = list;
+    const target = list.find((n) => n.node_key === containerKey) ?? list[0];
+    target.status = "running";
+
+    const existingChildren = list.filter((n) => n.parent_node_key === containerKey);
+    if (existingChildren.length === 0) {
+      const now = new Date().toISOString();
+      const child1Key = `${containerKey}/unit`;
+      const child2Key = `${containerKey}/visual`;
+      const child3Key = `${containerKey}/report`;
+      list.push(
+        {
+          flow_id: flowId,
+          node_key: child1Key,
+          parent_node_key: containerKey,
+          node_id: "unit",
+          title: "单测与类型校验",
+          dir_rel_path: `${target.dir_rel_path}/unit`,
+          mode: "standard",
+          status: "running",
+          depends_on: [],
+          agent_id: "builtins/agents/tester.md",
+          runtime_id: "zero",
+          model_id: "zero/deterministic-v1",
+          attempts: 1,
+          rework_count: 0,
+          human_turns: 0,
+          started_at: now,
+          finished_at: null,
+        },
+        {
+          flow_id: flowId,
+          node_key: child2Key,
+          parent_node_key: containerKey,
+          node_id: "visual",
+          title: "多主题视觉回归",
+          dir_rel_path: `${target.dir_rel_path}/visual`,
+          mode: "standard",
+          status: "ready",
+          depends_on: [],
+          agent_id: "builtins/agents/tester.md",
+          runtime_id: "codex",
+          model_id: "gpt-5-codex",
+          attempts: 0,
+          rework_count: 0,
+          human_turns: 0,
+          started_at: null,
+          finished_at: null,
+        },
+        {
+          flow_id: flowId,
+          node_key: child3Key,
+          parent_node_key: containerKey,
+          node_id: "report",
+          title: "生成验收报告",
+          dir_rel_path: `${target.dir_rel_path}/report`,
+          mode: "standard",
+          status: "pending",
+          depends_on: [child1Key, child2Key],
+          agent_id: "builtins/agents/reviewer.md",
+          runtime_id: "claude-code",
+          model_id: "claude-sonnet-4",
+          attempts: 0,
+          rework_count: 0,
+          human_turns: 0,
+          started_at: null,
+          finished_at: null,
+        }
+      );
+      const steps = state.stepsByFlow[flowId] ?? [];
+      steps.push({
+        flow_id: flowId,
+        node_key: child1Key,
+        step_key: `${child1Key}/tsc`,
+        step_id: "tsc-check",
+        title: "tsc --noEmit",
+        dir_rel_path: `${target.dir_rel_path}/unit/01-tsc`,
+        status: "running",
+        depends_on: [],
+        agent_id: "builtins/agents/tester.md",
+        runtime_id: "zero",
+        model_id: "zero/deterministic-v1",
+        resume_session_id: null,
+        attempts: 1,
+        rework_count: 0,
+        human_turns: 0,
+        started_at: now,
+        finished_at: null,
+      });
+      state.stepsByFlow[flowId] = steps;
+    }
+
+    const flow = state.flows.find((f) => f.flow_id === flowId);
+    if (flow) flow.updated_at = new Date().toISOString();
+    return { ...target };
+  },
+
+  executeNodeWithRuntime: async (_ws: string, flowId: string, nodeKey: string) => {
+    const list = ensureNodesForFlow(flowId);
+    const target = list.find((n) => n.node_key === nodeKey);
+    if (target) {
+      target.status = "completed";
+      target.attempts += 1;
+    }
+    return { session_id: "preview-sess", final_summary: `节点 ${nodeKey} 预览执行完成` };
+  },
+
+  executeStepWithRuntime: async (_ws: string, flowId: string, stepKey: string) => {
+    const list = state.stepsByFlow[flowId] ?? [];
+    const target = list.find((s) => s.step_key === stepKey);
+    if (target) {
+      target.status = "completed";
+      target.attempts += 1;
+    }
+    return { session_id: "preview-sess", final_summary: `Step ${stepKey} 预览执行完成` };
+  },
+
+  triggerRework: async (_ws: string, flowId: string, targetNodeKey: string): Promise<NodeRecord> => {
+    const list = ensureNodesForFlow(flowId);
+    const target = list.find((n) => n.node_key === targetNodeKey) ?? list[0];
+    target.status = "reworking";
+    target.rework_count += 1;
+    return { ...target };
+  },
+
+  recoverFlow: async (_ws: string, flowId: string) => ({
+    flow_id: flowId,
+    interrupted_steps: [],
+    pending_approvals: state.approvals
+      .filter((a) => a.flow_id === flowId && a.status === "pending")
+      .map((a) => a.approval_id),
+  }),
+
+  chatOrchestrator: async (
+    _ws: string,
+    flowId: string,
+    message: string
+  ): Promise<TranscriptItemRecord> => {
+    const now = new Date().toISOString();
+    const flowNodes = ensureNodesForFlow(flowId);
+    const activeNodes = flowNodes.filter((n) => n.status === "running").map((n) => n.node_key);
+    const readyNodes = flowNodes.filter((n) => n.status === "ready").map((n) => n.node_key);
+
+    // Extract optional [model:...] and [files:...] tags passed by Composer
+    let cleanMsg = message;
+    let modelId = "gpt-5-codex";
+    let slashCommand: string | undefined;
+    const attachments: Array<{ id: string; name: string; size: number; mime: string }> = [];
+
+    const modelMatch = /\[model:([^\]]+)\]\s*/.exec(cleanMsg);
+    if (modelMatch) {
+      modelId = modelMatch[1];
+      cleanMsg = cleanMsg.replace(modelMatch[0], "");
+    }
+    const filesMatch = /\[files:([^\]]+)\]\s*/.exec(cleanMsg);
+    if (filesMatch) {
+      filesMatch[1].split(",").forEach((name, idx) => {
+        attachments.push({
+          id: `att-${Date.now()}-${idx}`,
+          name: name.trim(),
+          size: 1024,
+          mime: "text/plain",
+        });
+      });
+      cleanMsg = cleanMsg.replace(filesMatch[0], "");
+    }
+    if (cleanMsg.trim().startsWith("/")) {
+      slashCommand = cleanMsg.trim().split(/\s+/)[0];
+    }
+
+    const humanMsg: TranscriptItemRecord = {
+      id: state.transcripts.length + 1,
+      flow_id: flowId,
+      channel: "orchestrator",
+      node_key: null,
+      step_key: null,
+      attempt: 1,
+      role: "human",
+      runtime_id: null,
+      model_id: null,
+      content: cleanMsg.trim() || "(仅上传附件)",
+      metadata_json: JSON.stringify({ attachments, slash_command: slashCommand }),
+      created_at: now,
+    };
+
+    const replyMsg: TranscriptItemRecord = {
+      id: state.transcripts.length + 2,
+      flow_id: flowId,
+      channel: "orchestrator",
+      node_key: null,
+      step_key: null,
+      attempt: 1,
+      role: "assistant",
+      runtime_id: "codex",
+      model_id: modelId,
+      content:
+        slashCommand === "/status"
+          ? `**工作流状态快照 (${flowId})**\n\n- 总节点数：\`${flowNodes.length}\`\n- 运行中：${activeNodes.map((k) => `\`${k}\``).join("、") || "无"}\n- 就绪待派发：${readyNodes.map((k) => `\`${k}\``).join("、") || "无"}`
+          : `已使用 \`${modelId}\` 处理你的指令${attachments.length > 0 ? `（附带 ${attachments.map((a) => `\`${a.name}\``).join("、")}）` : ""}。\n\n当前活跃节点：${activeNodes.map((k) => `\`${k}\``).join("、") || "无"}。`,
+      metadata_json: JSON.stringify({
+        model_id: modelId,
+        thinking: {
+          duration_s: 0.9,
+          content: `解析指令上下文并读取 flow ${flowId} 最新状态投影，共 ${flowNodes.length} 个拓扑节点。`,
+        },
+        tool_calls: [
+          {
+            id: `tc-${Date.now()}`,
+            kind: "read",
+            title: "Read",
+            target: `.zeroflow/flows/${flowId}/state.json`,
+            status: "done",
+            duration_ms: 19,
+            output: `nodes=${flowNodes.length}, active=[${activeNodes.join(", ")}]`,
+          },
+        ],
+      }),
+      created_at: now,
+    };
+    state.transcripts.push(humanMsg, replyMsg);
+    return replyMsg;
+  },
+
+  listTranscripts: async (
+    flowId: string,
+    channel?: string,
+    nodeKey?: string
+  ): Promise<TranscriptItemRecord[]> =>
+    state.transcripts.filter(
+      (t) =>
+        t.flow_id === flowId &&
+        (!channel || t.channel === channel) &&
+        (!nodeKey || t.node_key === nodeKey)
+    ),
+
+  listArtifacts: async (flowId: string): Promise<ArtifactVersionRecord[]> =>
+    state.artifactsByFlow[flowId] ?? [],
+
+  getArtifactDiff: async (): Promise<string> => SAMPLE_DIFF,
+
+  getArtifactContent: async (): Promise<string> => SAMPLE_DIFF,
+
+  listApprovals: async (flowId?: string): Promise<ApprovalRecord[]> =>
+    flowId ? state.approvals.filter((a) => a.flow_id === flowId) : [...state.approvals],
+
+  submitApproval: async (
+    _ws: string,
+    approvalId: string,
+    verdict: ApprovalVerdict
+  ): Promise<ApprovalRecord> => {
+    const target = state.approvals.find((a) => a.approval_id === approvalId);
+    if (!target) throw new Error(`Approval not found: ${approvalId}`);
+    target.status = "resolved";
+    target.verdict = verdict;
+    target.resolved_at = new Date().toISOString();
+    return { ...target };
+  },
+
+  listReviewThreads: async (
+    flowId: string,
+    artifactKey?: string
+  ): Promise<InlineCommentThread[]> =>
+    state.threads.filter(
+      (t) => t.flow_id === flowId && (!artifactKey || t.artifact_key === artifactKey)
+    ),
+
+  resolveReviewThread: async (
+    _ws: string,
+    _flowId: string,
+    threadId: string
+  ): Promise<InlineCommentThread> => {
+    const target = state.threads.find((t) => t.thread_id === threadId);
+    if (!target) throw new Error(`Thread not found: ${threadId}`);
+    target.status = "resolved";
+    return { ...target };
+  },
+
+  validateWorkflowYaml: async (yamlStr: string): Promise<WorkflowValidationResult> => {
+    const hasNodes = yamlStr.includes("nodes:");
+    if (!hasNodes) {
+      return { valid: false, error: "缺少顶层 nodes 定义" };
+    }
+    return { valid: true, id: "custom-delivery", version: "1.0.0", node_count: 3 };
+  },
+
+  marketSearch: async (query: string): Promise<MarketEntry[]> => {
+    const q = query.trim().toLowerCase();
+    if (!q) return [...state.market];
+    return state.market.filter(
+      (m) =>
+        m.name.toLowerCase().includes(q) ||
+        m.id.toLowerCase().includes(q) ||
+        m.description.toLowerCase().includes(q) ||
+        m.tags.some((t) => t.toLowerCase().includes(q))
+    );
+  },
+
+  marketGetYaml: async (id: string): Promise<string> =>
+    state.marketYamls[id] ?? SAMPLE_YAML_FEATURE,
+
+  marketGetLayout: async (): Promise<string | null> => null,
+
+  marketPublishFromYaml: async (
+    id: string,
+    name: string,
+    version: string,
+    description: string,
+    tags: string[],
+    workflowYaml: string
+  ): Promise<MarketEntry> => {
+    const entry: MarketEntry = {
+      id,
+      name,
+      version,
+      publisher: "local.studio",
+      description: description || "通过图形编排器发布",
+      tags,
+      archive_rel_path: `local/${id}-${version}.zfw`,
+      blake3: "f1049c8e33a27b4d551098a3f7d224110b9e5601",
+    };
+    state.marketYamls[id] = workflowYaml;
+    state.market = [entry, ...state.market.filter((m) => !(m.id === id && m.version === version))];
+    return entry;
+  },
+
+  probeRuntimes: async (): Promise<RuntimeInfo[]> => [...state.runtimes],
+};

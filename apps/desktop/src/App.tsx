@@ -3,12 +3,31 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   CheckSquare,
   Cpu,
+  FolderGit2,
+  FolderOpen,
   FolderPlus,
   LayoutDashboard,
+  Moon,
+  Palette,
+  PanelLeftClose,
+  PanelLeftOpen,
   Store,
+  Sun,
   Workflow,
 } from "lucide-react";
 import { api, isTauriEnv, subscribeTauriEvent } from "./api";
+import {
+  Badge,
+  BrandMark,
+  Button,
+  Field,
+  Input,
+  Modal,
+  ThemePopover,
+  ToastBanner,
+} from "./components/ui";
+import { THEME_PRESETS } from "./theme/themeConfig";
+import { useTheme } from "./theme/ThemeProvider";
 import type {
   ApprovalRecord,
   FlowRecord,
@@ -25,8 +44,21 @@ import { WorkflowStudioView } from "./views/WorkflowStudioView";
 
 type Tab = "board" | "flow" | "approvals" | "studio" | "market" | "runtimes";
 
+const NAV_LABELS: Record<Tab, string> = {
+  board: "看板",
+  flow: "工作流",
+  approvals: "审批",
+  studio: "编排器",
+  market: "市场",
+  runtimes: "Runtimes",
+};
+
 export function App() {
+  const { resolvedMode, theme, toggleMode } = useTheme();
   const [tab, setTab] = useState<Tab>("board");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [themeOpen, setThemeOpen] = useState(false);
+
   const [workspaces, setWorkspaces] = useState<WorkspaceRecord[]>([]);
   const [activeWsId, setActiveWsId] = useState<string | null>(null);
   const [flows, setFlows] = useState<FlowRecord[]>([]);
@@ -37,13 +69,9 @@ export function App() {
   const [wsModalOpen, setWsModalOpen] = useState(false);
   const [newWsName, setNewWsName] = useState("");
   const [newWsPath, setNewWsPath] = useState("");
-  const [banner, setBanner] = useState<string | null>(null);
+  const [banner, setBanner] = useState<{ tone: "info" | "warn"; text: string } | null>(null);
 
   const loadBootstrap = async () => {
-    if (!isTauriEnv()) {
-      setBanner("当前处于浏览器静态预览态；启动 Tauri 桌面程序后将连接 Rust 核心引擎与 ZPF 插件底座。");
-      return;
-    }
     try {
       const [wsList, aprs, mkts, rts] = await Promise.all([
         api.listWorkspaces(),
@@ -59,12 +87,11 @@ export function App() {
         setActiveWsId(wsList[0].id);
       }
     } catch (e) {
-      setBanner(String(e));
+      setBanner({ tone: "warn", text: String(e) });
     }
   };
 
   const refreshWorkspaceFlows = async (wsId: string) => {
-    if (!isTauriEnv()) return;
     const [fl, aprs] = await Promise.all([api.listFlows(wsId), api.listApprovals()]);
     setFlows(fl);
     setApprovals(aprs);
@@ -80,7 +107,10 @@ export function App() {
       flow_id: string;
     }>("zeroflow://notification", (msg) => {
       if (!active) return;
-      setBanner(`[通知 · ${msg.flow_id}] ${msg.title} — ${msg.summary}`);
+      setBanner({
+        tone: "warn",
+        text: `${msg.flow_id} · ${msg.title} — ${msg.summary}`,
+      });
       void api.listApprovals().then((aprs) => {
         if (active) setApprovals(aprs);
       });
@@ -93,8 +123,17 @@ export function App() {
       });
     }).then((fn) => cleanups.push(fn));
 
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === ",") {
+        e.preventDefault();
+        setThemeOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+
     return () => {
       active = false;
+      window.removeEventListener("keydown", onKeyDown);
       for (const fn of cleanups) fn();
     };
   }, []);
@@ -130,139 +169,264 @@ export function App() {
   };
 
   const pendingCount = approvals.filter((a) => a.status === "pending").length;
+  const readyRuntimesCount = runtimes.filter((r) => r.authenticated).length;
   const activeWs = workspaces.find((w) => w.id === activeWsId) ?? null;
+  const currentPreset = THEME_PRESETS.find((p) => p.id === theme) ?? THEME_PRESETS[0];
+  const swatchColor = currentPreset.preview[resolvedMode].accent;
 
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <div className="brand">
-          <span>ZeroFlow</span>
-          <span className="badge">ZPF Core</span>
-        </div>
-
-        <div>
-          <div className="nav-section-title" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <span>工作空间</span>
-            <button
-              className="btn"
-              style={{ padding: "2px 6px", fontSize: 11 }}
-              onClick={() => setWsModalOpen(true)}
-            >
-              <FolderPlus size={12} /> 绑定
-            </button>
+    <div className={`zf-app-shell ${sidebarCollapsed ? "is-collapsed" : ""}`.trim()}>
+      <aside className="zf-sidebar">
+        <div className="zf-sidebar-brand">
+          <div className="zf-brand-lockup" title="ZeroFlow">
+            <BrandMark size={22} />
+            {!sidebarCollapsed && <span className="zf-brand-name">ZeroFlow</span>}
           </div>
-          {workspaces.length === 0 ? (
-            <div style={{ fontSize: 12, color: "var(--text-muted)" }}>暂未绑定目录</div>
-          ) : (
-            workspaces.map((ws) => (
-              <button
-                key={ws.id}
-                className={`nav-item ${activeWsId === ws.id ? "active" : ""}`}
-                onClick={() => {
-                  setActiveWsId(ws.id);
-                  if (tab === "flow") setTab("board");
-                }}
-              >
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {ws.name}
-                </span>
-              </button>
-            ))
+          {!sidebarCollapsed && (
+            <Button
+              variant="ghost"
+              size="icon"
+              title="收起侧边栏"
+              aria-label="收起侧边栏"
+              onClick={() => setSidebarCollapsed(true)}
+            >
+              <PanelLeftClose size={15} />
+            </Button>
           )}
         </div>
 
-        <div>
-          <div className="nav-section-title">工作台导航</div>
+        {sidebarCollapsed && (
+          <div style={{ display: "flex", justifyContent: "center" }}>
+            <Button
+              variant="ghost"
+              size="icon"
+              title="展开侧边栏"
+              aria-label="展开侧边栏"
+              onClick={() => setSidebarCollapsed(false)}
+            >
+              <PanelLeftOpen size={15} />
+            </Button>
+          </div>
+        )}
+
+        <div className="zf-sidebar-scroll">
+          <div className="zf-nav-group">
+            {!sidebarCollapsed ? (
+              <div className="zf-nav-group-header">
+                <span>工作空间</span>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  title="绑定目录"
+                  onClick={() => setWsModalOpen(true)}
+                >
+                  <FolderPlus size={12} /> 绑定
+                </Button>
+              </div>
+            ) : (
+              <div style={{ display: "flex", justifyContent: "center", marginBottom: 4 }}>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  title="绑定工作空间"
+                  onClick={() => setWsModalOpen(true)}
+                >
+                  <FolderPlus size={14} />
+                </Button>
+              </div>
+            )}
+
+            {workspaces.length === 0 ? (
+              !sidebarCollapsed && (
+                <div
+                  style={{
+                    padding: "6px 8px",
+                    fontSize: "var(--zf-text-xs)",
+                    color: "var(--zf-text-faint)",
+                  }}
+                >
+                  未绑定目录
+                </div>
+              )
+            ) : (
+              workspaces.map((ws) => {
+                const isActive = activeWsId === ws.id;
+                return (
+                  <button
+                    key={ws.id}
+                    type="button"
+                    title={`${ws.name}\n${ws.root_path}`}
+                    className={`zf-nav-item ${isActive ? "is-active" : ""}`.trim()}
+                    onClick={() => {
+                      setActiveWsId(ws.id);
+                      if (tab === "flow") setTab("board");
+                    }}
+                  >
+                    <span className="zf-nav-item-main">
+                      <FolderGit2 size={15} style={{ flexShrink: 0 }} />
+                      {!sidebarCollapsed && <span className="zf-nav-label">{ws.name}</span>}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          <div className="zf-nav-group">
+            {!sidebarCollapsed && <div className="zf-nav-group-header">工作台</div>}
+
+            <button
+              type="button"
+              title="看板"
+              className={`zf-nav-item ${tab === "board" || tab === "flow" ? "is-active" : ""}`.trim()}
+              onClick={() => setTab("board")}
+            >
+              <span className="zf-nav-item-main">
+                <LayoutDashboard size={15} style={{ flexShrink: 0 }} />
+                {!sidebarCollapsed && <span className="zf-nav-label">看板</span>}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              title="审批"
+              className={`zf-nav-item ${tab === "approvals" ? "is-active" : ""}`.trim()}
+              onClick={() => setTab("approvals")}
+            >
+              <span className="zf-nav-item-main">
+                <CheckSquare size={15} style={{ flexShrink: 0 }} />
+                {!sidebarCollapsed && <span className="zf-nav-label">审批</span>}
+              </span>
+              {!sidebarCollapsed && pendingCount > 0 && (
+                <Badge variant="warn" className="zf-tabular">
+                  {pendingCount}
+                </Badge>
+              )}
+            </button>
+
+            <button
+              type="button"
+              title="编排器"
+              className={`zf-nav-item ${tab === "studio" ? "is-active" : ""}`.trim()}
+              onClick={() => setTab("studio")}
+            >
+              <span className="zf-nav-item-main">
+                <Workflow size={15} style={{ flexShrink: 0 }} />
+                {!sidebarCollapsed && <span className="zf-nav-label">编排器</span>}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              title="市场"
+              className={`zf-nav-item ${tab === "market" ? "is-active" : ""}`.trim()}
+              onClick={() => setTab("market")}
+            >
+              <span className="zf-nav-item-main">
+                <Store size={15} style={{ flexShrink: 0 }} />
+                {!sidebarCollapsed && <span className="zf-nav-label">市场</span>}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              title="Runtimes"
+              className={`zf-nav-item ${tab === "runtimes" ? "is-active" : ""}`.trim()}
+              onClick={() => setTab("runtimes")}
+            >
+              <span className="zf-nav-item-main">
+                <Cpu size={15} style={{ flexShrink: 0 }} />
+                {!sidebarCollapsed && <span className="zf-nav-label">Runtimes</span>}
+              </span>
+              {!sidebarCollapsed && runtimes.length > 0 && (
+                <Badge variant="neutral" mono className="zf-tabular">
+                  {readyRuntimesCount}/{runtimes.length}
+                </Badge>
+              )}
+            </button>
+          </div>
+        </div>
+
+        <div className="zf-sidebar-footer">
           <button
-            className={`nav-item ${tab === "board" || tab === "flow" ? "active" : ""}`}
-            onClick={() => setTab("board")}
+            type="button"
+            className="zf-theme-trigger"
+            title="主题设置 (Ctrl + ,)"
+            onClick={() => setThemeOpen(true)}
           >
-            <span>
-              <LayoutDashboard size={14} style={{ verticalAlign: "middle", marginRight: 6 }} />
-              工作空间看板
-            </span>
+            <span className="zf-theme-swatch-dot" style={{ background: swatchColor }} />
+            {!sidebarCollapsed ? (
+              <>
+                <span className="zf-nav-label" style={{ flex: 1, textAlign: "left" }}>
+                  {currentPreset.name}
+                </span>
+                <Palette size={13} style={{ color: "var(--zf-text-muted)", flexShrink: 0 }} />
+              </>
+            ) : null}
           </button>
-          <button
-            className={`nav-item ${tab === "approvals" ? "active" : ""}`}
-            onClick={() => setTab("approvals")}
-          >
-            <span>
-              <CheckSquare size={14} style={{ verticalAlign: "middle", marginRight: 6 }} />
-              审批中心
-            </span>
-            {pendingCount > 0 && <span className="badge badge-warn">{pendingCount}</span>}
-          </button>
-          <button
-            className={`nav-item ${tab === "studio" ? "active" : ""}`}
-            onClick={() => setTab("studio")}
-          >
-            <span>
-              <Workflow size={14} style={{ verticalAlign: "middle", marginRight: 6 }} />
-              图形编排器
-            </span>
-          </button>
-          <button
-            className={`nav-item ${tab === "market" ? "active" : ""}`}
-            onClick={() => setTab("market")}
-          >
-            <span>
-              <Store size={14} style={{ verticalAlign: "middle", marginRight: 6 }} />
-              工作流市场
-            </span>
-          </button>
-          <button
-            className={`nav-item ${tab === "runtimes" ? "active" : ""}`}
-            onClick={() => setTab("runtimes")}
-          >
-            <span>
-              <Cpu size={14} style={{ verticalAlign: "middle", marginRight: 6 }} />
-              Runtime 与插件
-            </span>
-          </button>
+
+          {!sidebarCollapsed && (
+            <Button
+              variant="outline"
+              size="icon"
+              title={resolvedMode === "dark" ? "亮色模式" : "暗色模式"}
+              aria-label="切换亮暗模式"
+              onClick={toggleMode}
+            >
+              {resolvedMode === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+            </Button>
+          )}
         </div>
       </aside>
 
-      <main className="main-area">
-        <header className="topbar">
-          <div style={{ fontSize: 13 }}>
+      <main className="zf-main-shell">
+        <header className="zf-topbar">
+          <div className="zf-topbar-left">
+            <span style={{ fontSize: "var(--zf-text-sm)", fontWeight: 600, color: "var(--zf-text-primary)" }}>
+              {NAV_LABELS[tab]}
+            </span>
             {activeWs ? (
               <>
-                <strong>{activeWs.name}</strong>{" "}
-                <span style={{ color: "var(--text-muted)", marginLeft: 8 }}>{activeWs.root_path}</span>
+                <span style={{ color: "var(--zf-text-faint)" }}>/</span>
+                <span className="zf-topbar-ws-name">{activeWs.name}</span>
+                <span className="zf-topbar-ws-path" title={activeWs.root_path}>
+                  {activeWs.root_path}
+                </span>
               </>
             ) : (
-              <span style={{ color: "var(--text-muted)" }}>未选择工作空间</span>
+              <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
+                未选择工作空间
+              </span>
             )}
           </div>
-          <div style={{ display: "flex", gap: 8, fontSize: 12 }}>
-            <span className="badge badge-ok">零网络端口 IPC</span>
-            <span className="badge">Runtimes: {runtimes.filter((r) => r.authenticated).length}/{runtimes.length}</span>
+
+          <div className="zf-topbar-right">
+            <Button
+              variant="ghost"
+              size="icon"
+              title="主题设置 (Ctrl + ,)"
+              aria-label="主题设置"
+              onClick={() => setThemeOpen(true)}
+            >
+              <Palette size={15} />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              title={resolvedMode === "dark" ? "亮色模式" : "暗色模式"}
+              aria-label="切换亮暗模式"
+              onClick={toggleMode}
+            >
+              {resolvedMode === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+            </Button>
           </div>
         </header>
 
-        <div className="content-scroll">
+        <div className="zf-content-viewport">
           {banner && (
-            <div
-              className="card"
-              style={{
-                marginBottom: 12,
-                borderColor: "var(--warn)",
-                fontSize: 12.5,
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: 12,
-              }}
-            >
-              <span>{banner}</span>
-              <button
-                className="btn"
-                style={{ padding: "2px 8px", fontSize: 11 }}
-                onClick={() => setBanner(null)}
-              >
-                关闭
-              </button>
-            </div>
+            <ToastBanner tone={banner.tone} onClose={() => setBanner(null)}>
+              {banner.text}
+            </ToastBanner>
           )}
 
           {tab === "board" && (
@@ -285,6 +449,7 @@ export function App() {
             <FlowDetailView
               workspaceId={activeWsId}
               flowId={activeFlowId}
+              runtimes={runtimes}
               onBack={() => {
                 setTab("board");
                 void refreshWorkspaceFlows(activeWsId);
@@ -339,50 +504,54 @@ export function App() {
         </div>
       </main>
 
-      {wsModalOpen && (
-        <div className="modal-backdrop">
-          <div className="modal">
-            <h3 style={{ margin: 0 }}>绑定本地工作空间目录</h3>
-            <div>
-              <div className="nav-section-title">工作空间名称</div>
-              <input
-                className="input"
-                placeholder="例如: ZeroFlow 主仓库"
-                value={newWsName}
-                onChange={(e) => setNewWsName(e.target.value)}
-              />
-            </div>
-            <div>
-              <div className="nav-section-title">本地项目根目录</div>
-              <div style={{ display: "flex", gap: 8 }}>
-                <input
-                  className="input"
-                  placeholder="E:\projects\demo"
-                  value={newWsPath}
-                  onChange={(e) => setNewWsPath(e.target.value)}
-                />
-                <button
-                  className="btn"
-                  onClick={async () => {
-                    const picked = await open({ directory: true, multiple: false });
-                    if (typeof picked === "string") setNewWsPath(picked);
-                  }}
-                >
-                  浏览...
-                </button>
-              </div>
-            </div>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button className="btn" onClick={() => setWsModalOpen(false)}>
-                取消
-              </button>
-              <button className="btn btn-primary" onClick={() => void handleBindWorkspace()}>
-                确认绑定
-              </button>
-            </div>
+      <Modal
+        open={wsModalOpen}
+        onClose={() => setWsModalOpen(false)}
+        title="绑定工作空间"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setWsModalOpen(false)}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              disabled={!newWsName.trim() || !newWsPath.trim()}
+              onClick={() => void handleBindWorkspace()}
+            >
+              绑定
+            </Button>
+          </>
+        }
+      >
+        <Field label="名称">
+          <Input
+            placeholder="ZeroFlow"
+            value={newWsName}
+            onChange={(e) => setNewWsName(e.target.value)}
+          />
+        </Field>
+        <Field label="本地路径">
+          <div style={{ display: "flex", gap: 8 }}>
+            <Input
+              placeholder="E:\\projects\\demo"
+              value={newWsPath}
+              onChange={(e) => setNewWsPath(e.target.value)}
+            />
+            <Button
+              variant="secondary"
+              onClick={async () => {
+                if (!isTauriEnv()) return;
+                const picked = await open({ directory: true, multiple: false });
+                if (typeof picked === "string") setNewWsPath(picked);
+              }}
+            >
+              <FolderOpen size={14} /> 浏览
+            </Button>
           </div>
-        </div>
-      )}
+        </Field>
+      </Modal>
+
+      <ThemePopover open={themeOpen} onClose={() => setThemeOpen(false)} />
     </div>
   );
 }
