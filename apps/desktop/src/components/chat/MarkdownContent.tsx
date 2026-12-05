@@ -1,131 +1,562 @@
 import { Fragment, type ReactNode } from "react";
 import { CodeBlock } from "../ui";
 
-function renderInline(text: string): ReactNode[] {
-  const parts: ReactNode[] = [];
-  const regex = /(`[^`]+`|\*\*[^*]+\*\*)/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  let key = 0;
+type Align = "left" | "center" | "right" | undefined;
 
-  while ((match = regex.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push(text.slice(lastIndex, match.index));
-    }
-    const token = match[0];
-    if (token.startsWith("`") && token.endsWith("`")) {
-      parts.push(
-        <code key={`c-${key++}`} className="zf-inline-code">
-          {token.slice(1, -1)}
-        </code>
-      );
-    } else if (token.startsWith("**") && token.endsWith("**")) {
-      parts.push(<strong key={`b-${key++}`}>{token.slice(2, -2)}</strong>);
-    }
-    lastIndex = regex.lastIndex;
-  }
-
-  if (lastIndex < text.length) {
-    parts.push(text.slice(lastIndex));
-  }
-  return parts;
+function isWordChar(ch: string | undefined): boolean {
+  if (!ch) return false;
+  return /[a-zA-Z0-9_]/.test(ch);
 }
 
-function renderTextBlock(block: string, blockKey: number): ReactNode {
-  const lines = block.split("\n");
-  const nodes: ReactNode[] = [];
-  let listItems: Array<{ ordered: boolean; text: string }> = [];
-  let listOrdered = false;
+function findMatchingDelimiter(
+  text: string,
+  from: number,
+  delim: string,
+  wordBoundaryOnly = false
+): number {
+  let i = from;
+  while (i < text.length) {
+    if (text[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (text[i] === "`") {
+      const closeTick = text.indexOf("`", i + 1);
+      i = closeTick >= 0 ? closeTick + 1 : i + 1;
+      continue;
+    }
+    if (text.startsWith(delim, i)) {
+      if (i > from && text[i - 1] !== " ") {
+        if (!wordBoundaryOnly || !isWordChar(text[i + delim.length])) {
+          return i;
+        }
+      }
+    }
+    i += 1;
+  }
+  return -1;
+}
 
-  const flushList = (keySuffix: number) => {
-    if (listItems.length === 0) return;
-    const Tag = listOrdered ? "ol" : "ul";
-    nodes.push(
-      <Tag key={`list-${blockKey}-${keySuffix}`} className="zf-md-list">
-        {listItems.map((item, idx) => (
-          <li key={idx}>{renderInline(item.text)}</li>
-        ))}
-      </Tag>
-    );
-    listItems = [];
+function renderInline(text: string, keyPrefix = "in"): ReactNode[] {
+  const out: ReactNode[] = [];
+  let buf = "";
+  let idx = 0;
+  let k = 0;
+
+  const flushText = () => {
+    if (buf) {
+      out.push(buf);
+      buf = "";
+    }
   };
 
-  lines.forEach((line, idx) => {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      flushList(idx);
-      return;
+  while (idx < text.length) {
+    const ch = text[idx];
+
+    // 1. Backslash escapes
+    if (ch === "\\" && idx + 1 < text.length && /[\\`*_{}[\]()#+\-.!~|]/.test(text[idx + 1])) {
+      buf += text[idx + 1];
+      idx += 2;
+      continue;
     }
 
-    const headingMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed);
-    if (headingMatch) {
-      flushList(idx);
-      const level = headingMatch[1].length;
-      nodes.push(
-        <div key={`h-${blockKey}-${idx}`} className={`zf-md-heading is-h${level}`}>
-          {renderInline(headingMatch[2])}
-        </div>
-      );
-      return;
+    // 2. Inline code spans (``...`` or `...`)
+    if (ch === "`") {
+      let tickLen = 1;
+      while (text[idx + tickLen] === "`") tickLen += 1;
+      const ticks = "`".repeat(tickLen);
+      const end = text.indexOf(ticks, idx + tickLen);
+      if (end > idx) {
+        flushText();
+        const codeText = text.slice(idx + tickLen, end).replace(/^\s+|\s+$/g, (m) =>
+          m.length > 1 ? " " : m
+        );
+        out.push(
+          <code key={`${keyPrefix}-c-${k++}`} className="zf-inline-code">
+            {codeText}
+          </code>
+        );
+        idx = end + tickLen;
+        continue;
+      }
     }
 
-    const ulMatch = /^[-*]\s+(.+)$/.exec(trimmed);
-    if (ulMatch) {
-      if (listItems.length > 0 && listOrdered) flushList(idx);
-      listOrdered = false;
-      listItems.push({ ordered: false, text: ulMatch[1] });
-      return;
+    // 3. Markdown links [label](href)
+    if (ch === "[") {
+      const closeBracket = text.indexOf("]", idx + 1);
+      if (closeBracket > idx && text[closeBracket + 1] === "(") {
+        const closeParen = text.indexOf(")", closeBracket + 2);
+        if (closeParen > closeBracket + 1) {
+          const label = text.slice(idx + 1, closeBracket);
+          const href = text.slice(closeBracket + 2, closeParen).trim();
+          const safe =
+            href &&
+            !/^\s*javascript:/i.test(href) &&
+            !/^\s*data:/i.test(href);
+          if (safe) {
+            flushText();
+            out.push(
+              <a
+                key={`${keyPrefix}-a-${k++}`}
+                className="zf-md-link"
+                href={href}
+                target="_blank"
+                rel="noreferrer"
+              >
+                {renderInline(label, `${keyPrefix}-al-${k}`)}
+              </a>
+            );
+            idx = closeParen + 1;
+            continue;
+          }
+        }
+      }
     }
 
-    const olMatch = /^\d+\.\s+(.+)$/.exec(trimmed);
-    if (olMatch) {
-      if (listItems.length > 0 && !listOrdered) flushList(idx);
-      listOrdered = true;
-      listItems.push({ ordered: true, text: olMatch[1] });
-      return;
+    // 4. Bare HTTP(S) URLs
+    if ((text.startsWith("https://", idx) || text.startsWith("http://", idx)) && (idx === 0 || /[\s(]/.test(text[idx - 1]))) {
+      const urlMatch = /^(https?:\/\/[^\s<>()]+)/.exec(text.slice(idx));
+      if (urlMatch) {
+        const cleanUrl = urlMatch[1].replace(/[.,;:!?]+$/, "");
+        flushText();
+        out.push(
+          <a
+            key={`${keyPrefix}-u-${k++}`}
+            className="zf-md-link"
+            href={cleanUrl}
+            target="_blank"
+            rel="noreferrer"
+          >
+            {cleanUrl}
+          </a>
+        );
+        idx += cleanUrl.length;
+        continue;
+      }
     }
 
-    flushList(idx);
-    nodes.push(
-      <p key={`p-${blockKey}-${idx}`} className="zf-md-p">
-        {renderInline(line)}
-      </p>
-    );
-  });
+    // 5. Bold + Italic ***...***
+    if (text.startsWith("***", idx) && text[idx + 3] && text[idx + 3] !== " ") {
+      const end = findMatchingDelimiter(text, idx + 3, "***");
+      if (end > idx + 3) {
+        flushText();
+        const inner = text.slice(idx + 3, end);
+        out.push(
+          <strong key={`${keyPrefix}-bi-${k++}`}>
+            <em>{renderInline(inner, `${keyPrefix}-bii-${k}`)}</em>
+          </strong>
+        );
+        idx = end + 3;
+        continue;
+      }
+    }
 
-  flushList(lines.length);
-  return <Fragment key={blockKey}>{nodes}</Fragment>;
+    // 6. Bold **...**
+    if (text.startsWith("**", idx) && text[idx + 2] && text[idx + 2] !== " ") {
+      const end = findMatchingDelimiter(text, idx + 2, "**");
+      if (end > idx + 2) {
+        flushText();
+        const inner = text.slice(idx + 2, end);
+        out.push(
+          <strong key={`${keyPrefix}-b-${k++}`}>
+            {renderInline(inner, `${keyPrefix}-bi-${k}`)}
+          </strong>
+        );
+        idx = end + 2;
+        continue;
+      }
+    }
+
+    // 7. Strikethrough ~~...~~
+    if (text.startsWith("~~", idx) && text[idx + 2] && text[idx + 2] !== " ") {
+      const end = findMatchingDelimiter(text, idx + 2, "~~");
+      if (end > idx + 2) {
+        flushText();
+        const inner = text.slice(idx + 2, end);
+        out.push(
+          <del key={`${keyPrefix}-s-${k++}`}>
+            {renderInline(inner, `${keyPrefix}-si-${k}`)}
+          </del>
+        );
+        idx = end + 2;
+        continue;
+      }
+    }
+
+    // 8. Italic *...*
+    if (ch === "*" && text[idx + 1] !== "*" && text[idx + 1] && text[idx + 1] !== " ") {
+      const end = findMatchingDelimiter(text, idx + 1, "*");
+      if (end > idx + 1) {
+        flushText();
+        const inner = text.slice(idx + 1, end);
+        out.push(
+          <em key={`${keyPrefix}-e-${k++}`}>
+            {renderInline(inner, `${keyPrefix}-ei-${k}`)}
+          </em>
+        );
+        idx = end + 1;
+        continue;
+      }
+    }
+
+    // 9. Word-boundary _..._ (never touches mcp__zeroflow-core__zf_flow_status)
+    if (
+      ch === "_" &&
+      text[idx + 1] !== "_" &&
+      !isWordChar(text[idx - 1]) &&
+      text[idx + 1] &&
+      text[idx + 1] !== " "
+    ) {
+      const end = findMatchingDelimiter(text, idx + 1, "_", true);
+      if (end > idx + 1) {
+        flushText();
+        const inner = text.slice(idx + 1, end);
+        out.push(
+          <em key={`${keyPrefix}-eu-${k++}`}>
+            {renderInline(inner, `${keyPrefix}-eui-${k}`)}
+          </em>
+        );
+        idx = end + 1;
+        continue;
+      }
+    }
+
+    buf += ch;
+    idx += 1;
+  }
+
+  flushText();
+  return out;
 }
 
-export function MarkdownContent({ content }: { content: string }) {
-  if (!content.trim()) return null;
+const FENCE_OPEN_RE = /^\s{0,3}(`{3,}|~{3,})\s*([^\s]*)\s*$/;
+const HEADING_RE = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*$/;
+const HR_RE = /^\s{0,3}(?:---+|\*\*\*+|___+)\s*$/;
+const QUOTE_RE = /^\s{0,3}>\s?(.*)$/;
+const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/;
+const LIST_ITEM_RE = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
 
-  const segments: Array<{ type: "text" | "code"; lang?: string; body: string }> = [];
-  const fenceRegex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = fenceRegex.exec(content)) !== null) {
-    if (match.index > lastIndex) {
-      segments.push({ type: "text", body: content.slice(lastIndex, match.index) });
+function splitTableRow(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) {
+    trimmed = trimmed.slice(0, -1);
+  }
+  const cells: string[] = [];
+  let cur = "";
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed[i] === "\\" && trimmed[i + 1] === "|") {
+      cur += "|";
+      i += 1;
+    } else if (trimmed[i] === "|") {
+      cells.push(cur.trim());
+      cur = "";
+    } else {
+      cur += trimmed[i];
     }
-    segments.push({ type: "code", lang: match[1] || "text", body: match[2].replace(/\n$/, "") });
-    lastIndex = fenceRegex.lastIndex;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function parseTableAligns(sepLine: string): Align[] {
+  return splitTableRow(sepLine).map((cell) => {
+    const left = cell.startsWith(":");
+    const right = cell.endsWith(":");
+    if (left && right) return "center";
+    if (right) return "right";
+    if (left) return "left";
+    return undefined;
+  });
+}
+
+function isBlockStart(lines: string[], idx: number): boolean {
+  const line = lines[idx];
+  if (!line.trim()) return true;
+  if (FENCE_OPEN_RE.test(line)) return true;
+  if (HEADING_RE.test(line)) return true;
+  if (HR_RE.test(line)) return true;
+  if (QUOTE_RE.test(line)) return true;
+  if (LIST_ITEM_RE.test(line)) return true;
+  if (line.includes("|") && idx + 1 < lines.length && TABLE_SEP_RE.test(lines[idx + 1])) {
+    return true;
+  }
+  return false;
+}
+
+function parseList(
+  lines: string[],
+  startIdx: number,
+  baseIndent: number,
+  keyPrefix: string
+): { node: ReactNode; nextIdx: number } {
+  const firstMatch = LIST_ITEM_RE.exec(lines[startIdx])!;
+  const ordered = /^\d+/.test(firstMatch[2]);
+  const Tag = ordered ? "ol" : "ul";
+
+  interface ParsedItem {
+    text: string;
+    taskChecked: boolean | null;
+    children: ReactNode[];
+  }
+  const items: ParsedItem[] = [];
+  let i = startIdx;
+
+  while (i < lines.length) {
+    if (!lines[i].trim()) {
+      // Check whether the next non-blank line continues this list at baseIndent
+      let peek = i + 1;
+      while (peek < lines.length && !lines[peek].trim()) peek += 1;
+      const nextMatch = peek < lines.length ? LIST_ITEM_RE.exec(lines[peek]) : null;
+      if (nextMatch && nextMatch[1].length >= baseIndent) {
+        i = peek;
+        continue;
+      }
+      break;
+    }
+
+    const m = LIST_ITEM_RE.exec(lines[i]);
+    if (!m) break;
+    const indent = m[1].length;
+    const itemOrdered = /^\d+/.test(m[2]);
+
+    if (indent < baseIndent || (indent === baseIndent && itemOrdered !== ordered)) {
+      break;
+    }
+
+    if (indent > baseIndent) {
+      if (items.length > 0) {
+        const sub = parseList(lines, i, indent, `${keyPrefix}-sub-${i}`);
+        items[items.length - 1].children.push(sub.node);
+        i = sub.nextIdx;
+        continue;
+      }
+    }
+
+    let rawText = m[3];
+    let taskChecked: boolean | null = null;
+    const taskMatch = /^\[([ xX])\]\s+(.*)$/.exec(rawText);
+    if (taskMatch) {
+      taskChecked = taskMatch[1].toLowerCase() === "x";
+      rawText = taskMatch[2];
+    }
+
+    // Collect continuation indented lines belonging to the same list item
+    i += 1;
+    while (
+      i < lines.length &&
+      lines[i].trim() !== "" &&
+      !isBlockStart(lines, i)
+    ) {
+      rawText += `\n${lines[i].trim()}`;
+      i += 1;
+    }
+
+    items.push({ text: rawText, taskChecked, children: [] });
   }
 
-  if (lastIndex < content.length) {
-    segments.push({ type: "text", body: content.slice(lastIndex) });
+  const node = (
+    <Tag key={`${keyPrefix}-l-${startIdx}`}>
+      {items.map((item, idx) => (
+        <li key={idx}>
+          {item.taskChecked !== null && (
+            <input type="checkbox" readOnly checked={item.taskChecked} />
+          )}
+          {item.text.split("\n").map((seg, si) => (
+            <Fragment key={si}>
+              {si > 0 && <br />}
+              {renderInline(seg, `${keyPrefix}-li-${idx}-${si}`)}
+            </Fragment>
+          ))}
+          {item.children}
+        </li>
+      ))}
+    </Tag>
+  );
+
+  return { node, nextIdx: i };
+}
+
+function parseBlocks(
+  lines: string[],
+  compact: boolean,
+  keyPrefix = "b"
+): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+
+    // 1. Fenced code block (also gracefully renders unclosed streaming fence)
+    const fenceOpen = FENCE_OPEN_RE.exec(line);
+    if (fenceOpen) {
+      const fenceChar = fenceOpen[1][0];
+      const fenceLen = fenceOpen[1].length;
+      const lang = fenceOpen[2] || "text";
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length) {
+        const trimmed = lines[i].trim();
+        if (
+          trimmed.startsWith(fenceChar.repeat(fenceLen)) &&
+          trimmed.split("").every((c) => c === fenceChar)
+        ) {
+          i += 1;
+          break;
+        }
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      nodes.push(
+        <CodeBlock
+          key={`${keyPrefix}-code-${i}`}
+          language={lang}
+          code={codeLines.join("\n")}
+          maxHeight={compact ? 180 : 320}
+        />
+      );
+      continue;
+    }
+
+    // 2. ATX Heading (H1-H6)
+    const heading = HEADING_RE.exec(line);
+    if (heading) {
+      const level = heading[1].length;
+      const HeadingTag = `h${level}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
+      nodes.push(
+        <HeadingTag key={`${keyPrefix}-h-${i}`}>
+          {renderInline(heading[2], `${keyPrefix}-hi-${i}`)}
+        </HeadingTag>
+      );
+      i += 1;
+      continue;
+    }
+
+    // 3. Horizontal rule
+    if (HR_RE.test(line)) {
+      nodes.push(<hr key={`${keyPrefix}-hr-${i}`} className="zf-md-hr" />);
+      i += 1;
+      continue;
+    }
+
+    // 4. GFM Table
+    if (
+      line.includes("|") &&
+      i + 1 < lines.length &&
+      TABLE_SEP_RE.test(lines[i + 1])
+    ) {
+      const headers = splitTableRow(line);
+      const aligns = parseTableAligns(lines[i + 1]);
+      const rows: string[][] = [];
+      let r = i + 2;
+      while (r < lines.length && lines[r].trim() && lines[r].includes("|")) {
+        rows.push(splitTableRow(lines[r]));
+        r += 1;
+      }
+      nodes.push(
+        <div key={`${keyPrefix}-tbl-${i}`} className="zf-md-table-wrap">
+          <table className="zf-md-table">
+            <thead>
+              <tr>
+                {headers.map((h, ci) => (
+                  <th key={ci} style={aligns[ci] ? { textAlign: aligns[ci] } : undefined}>
+                    {renderInline(h, `${keyPrefix}-th-${i}-${ci}`)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            {rows.length > 0 && (
+              <tbody>
+                {rows.map((row, ri) => (
+                  <tr key={ri}>
+                    {headers.map((_, ci) => (
+                      <td
+                        key={ci}
+                        style={aligns[ci] ? { textAlign: aligns[ci] } : undefined}
+                      >
+                        {renderInline(row[ci] ?? "", `${keyPrefix}-td-${i}-${ri}-${ci}`)}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            )}
+          </table>
+        </div>
+      );
+      i = r;
+      continue;
+    }
+
+    // 5. Blockquote
+    if (QUOTE_RE.test(line)) {
+      const innerLines: string[] = [];
+      while (i < lines.length) {
+        const qm = QUOTE_RE.exec(lines[i]);
+        if (!qm) break;
+        innerLines.push(qm[1]);
+        i += 1;
+      }
+      nodes.push(
+        <blockquote key={`${keyPrefix}-q-${i}`} className="zf-md-quote">
+          {parseBlocks(innerLines, compact, `${keyPrefix}-qi-${i}`)}
+        </blockquote>
+      );
+      continue;
+    }
+
+    // 6. List (ordered, unordered, nested, task)
+    const lm = LIST_ITEM_RE.exec(line);
+    if (lm) {
+      const parsed = parseList(lines, i, lm[1].length, `${keyPrefix}-lst-${i}`);
+      nodes.push(parsed.node);
+      i = parsed.nextIdx;
+      continue;
+    }
+
+    // 7. Paragraph
+    const paraLines: string[] = [];
+    while (i < lines.length && lines[i].trim() !== "" && !isBlockStart(lines, i)) {
+      paraLines.push(lines[i]);
+      i += 1;
+    }
+    if (paraLines.length > 0) {
+      nodes.push(
+        <p key={`${keyPrefix}-p-${i}`}>
+          {paraLines.map((pl, pi) => (
+            <Fragment key={pi}>
+              {pi > 0 && <br />}
+              {renderInline(pl, `${keyPrefix}-pi-${i}-${pi}`)}
+            </Fragment>
+          ))}
+        </p>
+      );
+    } else {
+      i += 1;
+    }
   }
 
+  return nodes;
+}
+
+export function MarkdownContent({
+  content,
+  compact = false,
+}: {
+  content: string;
+  compact?: boolean;
+}) {
+  if (!content.trim()) return null;
+  const lines = content.replace(/\r\n/g, "\n").split("\n");
   return (
-    <div className="zf-md">
-      {segments.map((seg, i) =>
-        seg.type === "code" ? (
-          <CodeBlock key={i} language={seg.lang} code={seg.body} maxHeight={260} />
-        ) : (
-          renderTextBlock(seg.body, i)
-        )
-      )}
+    <div className={compact ? "zf-md is-compact" : "zf-md"}>
+      {parseBlocks(lines, compact)}
     </div>
   );
 }

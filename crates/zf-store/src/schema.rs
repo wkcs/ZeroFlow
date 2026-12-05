@@ -10,8 +10,80 @@ CREATE TABLE IF NOT EXISTS workspaces (
     name TEXT NOT NULL,
     root_path TEXT NOT NULL UNIQUE,
     default_runtime TEXT NOT NULL DEFAULT 'claude-code',
+    default_model TEXT,
+    default_reasoning_effort TEXT,
     max_concurrency INTEGER NOT NULL DEFAULT 3,
+    skills_json TEXT NOT NULL DEFAULT '[]',
+    mcps_json TEXT NOT NULL DEFAULT '["zeroflow-core"]',
+    hooks_json TEXT NOT NULL DEFAULT '[]',
+    cli_tools_json TEXT NOT NULL DEFAULT '["zf"]',
+    env_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS runtime_configs (
+    runtime_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    adapter_id TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    binary_path TEXT,
+    default_model TEXT,
+    default_reasoning_effort TEXT,
+    env_json TEXT NOT NULL DEFAULT '{}',
+    extra_args_json TEXT NOT NULL DEFAULT '[]',
+    last_scanned_at TEXT,
+    cached_scan_json TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agents (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    role_kind TEXT NOT NULL DEFAULT 'executor',
+    source TEXT NOT NULL DEFAULT 'custom',
+    runtime_id TEXT,
+    model_id TEXT,
+    reasoning_effort TEXT,
+    skills_json TEXT NOT NULL DEFAULT '[]',
+    mcps_json TEXT NOT NULL DEFAULT '[]',
+    hooks_json TEXT NOT NULL DEFAULT '[]',
+    cli_tools_json TEXT NOT NULL DEFAULT '[]',
+    tools_policy_json TEXT NOT NULL DEFAULT '{}',
+    env_json TEXT NOT NULL DEFAULT '{}',
+    system_prompt TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS shared_skills (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'custom',
+    source_path TEXT,
+    content_md TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS shared_mcps (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    transport TEXT NOT NULL DEFAULT 'stdio',
+    command TEXT,
+    args_json TEXT NOT NULL DEFAULT '[]',
+    url TEXT,
+    headers_json TEXT NOT NULL DEFAULT '{}',
+    env_json TEXT NOT NULL DEFAULT '{}',
+    source TEXT NOT NULL DEFAULT 'custom',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS flows (

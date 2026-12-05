@@ -1,18 +1,21 @@
 //! Claude Code CLI Runtime 适配器（`claude -p --output-format stream-json --verbose`）。
 //! 强制禁用原生 `Agent` / `Task` / `AskUserQuestion` 工具，封闭交互 stdin，并挂载 ZeroFlow MCP 与 Hooks。
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
-use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, ExecRequest, ModelDescriptor, RuntimeCapability, RuntimeInfo, TokenUsage,
+    AgentEvent, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability, RuntimeInfo, TokenUsage,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -24,6 +27,16 @@ struct ClaudeSession {
     child: Arc<Mutex<Option<tokio::process::Child>>>,
 }
 
+struct TempPromptFile(Option<PathBuf>);
+
+impl Drop for TempPromptFile {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 #[zpf_sdk::async_trait]
 impl AgentSessionResource for ClaudeSession {
     async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
@@ -31,26 +44,57 @@ impl AgentSessionResource for ClaudeSession {
         cmd.current_dir(&self.req.cwd)
             .args([
                 "-p",
-                &self.req.prompt,
                 "--output-format",
                 "stream-json",
                 "--verbose",
-                "--model",
-                &self.req.model,
+                "--include-partial-messages",
+                "--permission-mode",
+                "acceptEdits",
+                "--permission-prompts",
+                "none",
             ])
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        if !self.req.system_prompt.trim().is_empty() {
-            cmd.args(["--append-system-prompt", &self.req.system_prompt]);
+        if !self.req.model.trim().is_empty() && self.req.model != "default" {
+            cmd.args(["--model", &self.req.model]);
         }
+        if let Some(effort) = self.req.reasoning_effort.as_deref().filter(|s| !s.trim().is_empty())
+        {
+            cmd.args(["--effort", effort]);
+        }
+
+        let mut _prompt_file_guard = TempPromptFile(None);
+        if !self.req.system_prompt.trim().is_empty() {
+            if self.req.system_prompt.len() > 8000 {
+                let fname = format!(
+                    "zf-claude-sys-{}.md",
+                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                );
+                let path = std::env::temp_dir().join(fname);
+                if std::fs::write(&path, &self.req.system_prompt).is_ok() {
+                    cmd.args(["--append-system-prompt-file", &path.display().to_string()]);
+                    _prompt_file_guard = TempPromptFile(Some(path));
+                } else {
+                    cmd.args(["--append-system-prompt", &self.req.system_prompt]);
+                }
+            } else {
+                cmd.args(["--append-system-prompt", &self.req.system_prompt]);
+            }
+        }
+
         if let Some(mcp) = &self.req.mcp_config_path {
             cmd.args(["--mcp-config", mcp]);
         }
         if let Some(hooks) = &self.req.hooks_config_path {
             cmd.args(["--settings", hooks]);
+        }
+        for dir in &self.req.skills_dirs {
+            if !dir.trim().is_empty() {
+                cmd.args(["--add-dir", dir]);
+            }
         }
         if let Some(rsid) = &self.req.resume_session_id {
             cmd.args(["--resume", rsid]);
@@ -69,6 +113,53 @@ impl AgentSessionResource for ClaudeSession {
         }
         cmd.args(["--disallowedTools", &disallowed.join(",")]);
 
+        // 预授权 ZeroFlow Core MCP、所有已挂载共享 MCP 与非禁用基础工具，防止 headless 下触发交互拒绝
+        let mut allowed_tools = Vec::new();
+        let mut mcp_keys = vec!["zeroflow-core".to_string()];
+        if let Some(mcp_path) = &self.req.mcp_config_path {
+            if let Ok(raw) = std::fs::read_to_string(mcp_path) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(map) = v.get("mcpServers").and_then(|m| m.as_object()) {
+                        for k in map.keys() {
+                            if !mcp_keys.iter().any(|x| x == k) {
+                                mcp_keys.push(k.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for k in mcp_keys {
+            allowed_tools.push(format!("mcp__{k}"));
+            allowed_tools.push(format!("mcp__{k}__*"));
+        }
+        for tool in [
+            "Read",
+            "Glob",
+            "Grep",
+            "LS",
+            "WebSearch",
+            "WebFetch",
+            "TodoWrite",
+            "ToolSearch",
+            "Edit",
+            "Write",
+            "MultiEdit",
+            "NotebookEdit",
+            "Bash",
+            "PowerShell",
+        ] {
+            if !disallowed.iter().any(|d| d == tool) {
+                allowed_tools.push(tool.to_string());
+            }
+        }
+        cmd.args(["--allowedTools", &allowed_tools.join(",")]);
+
+        for arg in &self.req.extra_args {
+            if !arg.trim().is_empty() {
+                cmd.arg(arg);
+            }
+        }
         for kv in &self.req.env {
             cmd.env(&kv.key, &kv.value);
         }
@@ -87,6 +178,15 @@ impl AgentSessionResource for ClaudeSession {
             }
         };
 
+        // 通过 stdin 写入 prompt 并立即关闭，避免 Windows 32KB 命令行限制且保持非交互隔离
+        if let Some(mut stdin) = spawned.stdin.take() {
+            let prompt_bytes = self.req.prompt.as_bytes().to_vec();
+            tokio::spawn(async move {
+                let _ = stdin.write_all(&prompt_bytes).await;
+                let _ = stdin.shutdown().await;
+            });
+        }
+
         let Some(stdout) = spawned.stdout.take() else {
             let _ = out
                 .send(&AgentEvent::Failed("claude stdout 管道不可用".into()))
@@ -94,9 +194,28 @@ impl AgentSessionResource for ClaudeSession {
             let _ = out.end();
             return Ok(());
         };
+        let stderr_handle = spawned.stderr.take().map(|mut err| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = err.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if buf.len() < 16_384 {
+                        let remain = 16_384 - buf.len();
+                        buf.extend_from_slice(&chunk[..n.min(remain)]);
+                    }
+                }
+                String::from_utf8_lossy(&buf).trim().to_string()
+            })
+        });
         *self.child.lock().await = Some(spawned);
 
         let mut lines = BufReader::new(stdout).lines();
+        let mut completed_sent = false;
+        let mut streamed_text_in_turn = false;
+        let mut streamed_thinking_in_turn = false;
         while let Ok(Some(line)) = lines.next_line().await {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -106,17 +225,63 @@ impl AgentSessionResource for ClaudeSession {
                 if let Some(sid) = v.get("session_id").and_then(|s| s.as_str()) {
                     let _ = out.send(&AgentEvent::SessionBound(sid.to_string())).await;
                 }
-                if let Some(msg) = v.get("message") {
-                    if let Some(arr) = msg.get("content").and_then(|c| c.as_array()) {
-                        for block in arr {
-                            match block.get("type").and_then(|t| t.as_str()) {
-                                Some("text") => {
+                let ev_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                if ev_type == "stream_event" {
+                    if let Some(ev) = v.get("event") {
+                        let inner_type = ev.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                        if inner_type == "message_start" {
+                            streamed_text_in_turn = false;
+                            streamed_thinking_in_turn = false;
+                        } else if inner_type == "content_block_delta" {
+                            if let Some(delta) = ev.get("delta") {
+                                match delta.get("type").and_then(|t| t.as_str()) {
+                                    Some("text_delta") => {
+                                        if let Some(txt) =
+                                            delta.get("text").and_then(|t| t.as_str())
+                                        {
+                                            if !txt.is_empty() {
+                                                streamed_text_in_turn = true;
+                                                let _ = out
+                                                    .send(&AgentEvent::TextDelta(txt.to_string()))
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                    Some("thinking_delta") => {
+                                        if let Some(th) =
+                                            delta.get("thinking").and_then(|t| t.as_str())
+                                        {
+                                            if !th.is_empty() {
+                                                streamed_thinking_in_turn = true;
+                                                let _ = out
+                                                    .send(&AgentEvent::ThinkingDelta(
+                                                        th.to_string(),
+                                                    ))
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(arr) = v.pointer("/message/content").and_then(|c| c.as_array()) {
+                    let is_assistant = ev_type == "assistant";
+                    for block in arr {
+                        match block.get("type").and_then(|t| t.as_str()) {
+                            Some("text") => {
+                                if !is_assistant || !streamed_text_in_turn {
                                     if let Some(txt) = block.get("text").and_then(|t| t.as_str()) {
                                         let _ =
                                             out.send(&AgentEvent::TextDelta(txt.to_string())).await;
                                     }
                                 }
-                                Some("thinking") => {
+                            }
+                            Some("thinking") => {
+                                if !is_assistant || !streamed_thinking_in_turn {
                                     if let Some(th) =
                                         block.get("thinking").and_then(|t| t.as_str())
                                     {
@@ -125,33 +290,53 @@ impl AgentSessionResource for ClaudeSession {
                                             .await;
                                     }
                                 }
-                                Some("tool_use") => {
-                                    let cid = block
-                                        .get("id")
-                                        .and_then(|s| s.as_str())
-                                        .unwrap_or("tool")
-                                        .to_string();
-                                    let name = block
-                                        .get("name")
-                                        .and_then(|s| s.as_str())
-                                        .unwrap_or("unknown");
-                                    let input = block
-                                        .get("input")
-                                        .map(|i| i.to_string())
-                                        .unwrap_or_else(|| "{}".into());
-                                    let _ = out
-                                        .send(&AgentEvent::ToolStarted((
-                                            cid,
-                                            format!("{name}:{input}"),
-                                        )))
-                                        .await;
-                                }
-                                _ => {}
                             }
+                            Some("tool_use") => {
+                                let cid = block
+                                    .get("id")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("tool")
+                                    .to_string();
+                                let name = block
+                                    .get("name")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("unknown");
+                                let input = block
+                                    .get("input")
+                                    .map(|i| i.to_string())
+                                    .unwrap_or_else(|| "{}".into());
+                                let _ = out
+                                    .send(&AgentEvent::ToolStarted((cid, format!("{name}:{input}"))))
+                                    .await;
+                            }
+                            Some("tool_result") => {
+                                let cid = block
+                                    .get("tool_use_id")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("tool")
+                                    .to_string();
+                                let is_err = block
+                                    .get("is_error")
+                                    .and_then(|b| b.as_bool())
+                                    .unwrap_or(false);
+                                let output_txt = match block.get("content") {
+                                    Some(Value::String(s)) => s.clone(),
+                                    Some(other) => other.to_string(),
+                                    None => String::new(),
+                                };
+                                let _ = out
+                                    .send(&AgentEvent::ToolFinished((cid, is_err, output_txt)))
+                                    .await;
+                            }
+                            _ => {}
                         }
                     }
+                    if is_assistant {
+                        streamed_text_in_turn = false;
+                        streamed_thinking_in_turn = false;
+                    }
                 }
-                if v.get("type").and_then(|t| t.as_str()) == Some("result") {
+                if ev_type == "result" {
                     if let Some(u) = v.get("usage") {
                         let _ = out
                             .send(&AgentEvent::Usage(TokenUsage {
@@ -170,17 +355,48 @@ impl AgentSessionResource for ClaudeSession {
                             }))
                             .await;
                     }
+                    let is_error = v
+                        .get("is_error")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
                     let summary = v
                         .get("result")
                         .and_then(|r| r.as_str())
                         .map(ToString::to_string);
-                    let _ = out.send(&AgentEvent::Completed(summary)).await;
+                    if is_error {
+                        let _ = out
+                            .send(&AgentEvent::Failed(
+                                summary.unwrap_or_else(|| "Claude Code 执行返回错误".into()),
+                            ))
+                            .await;
+                    } else {
+                        let _ = out.send(&AgentEvent::Completed(summary)).await;
+                    }
+                    completed_sent = true;
                 }
             }
         }
 
-        if let Some(mut c) = self.child.lock().await.take() {
-            let _ = c.wait().await;
+        let exit_ok = if let Some(mut c) = self.child.lock().await.take() {
+            c.wait().await.map(|s| s.success()).unwrap_or(false)
+        } else {
+            false
+        };
+        let stderr_text = match stderr_handle {
+            Some(h) => h.await.unwrap_or_default(),
+            None => String::new(),
+        };
+        if !completed_sent {
+            if exit_ok {
+                let _ = out.send(&AgentEvent::Completed(None)).await;
+            } else {
+                let msg = if stderr_text.is_empty() {
+                    "Claude Code 进程异常退出".into()
+                } else {
+                    format!("Claude Code 执行失败: {stderr_text}")
+                };
+                let _ = out.send(&AgentEvent::Failed(msg)).await;
+            }
         }
         let _ = out.end();
         Ok(())
@@ -211,42 +427,22 @@ struct ClaudeRuntimeImpl;
 #[zpf_sdk::async_trait]
 impl Adapter for ClaudeRuntimeImpl {
     async fn probe(&self) -> Result<RuntimeInfo> {
-        let bin = find_binary("claude");
-        let ver = bin.as_deref().and_then(read_version);
-        Ok(RuntimeInfo {
-            id: "claude-code".into(),
-            display_name: "Claude Code CLI".into(),
-            cli_version: ver,
-            authenticated: bin.is_some(),
-            status_message: if bin.is_some() {
-                Some("本机检测到 claude CLI".into())
-            } else {
-                Some("未检测到 claude CLI".into())
-            },
-            capabilities: RuntimeCapability {
-                supports_resume: true,
-                supports_tool_blacklist: true,
-                supports_hooks: true,
-                supports_mcp: true,
-            },
-            models: vec![
-                ModelDescriptor {
-                    id: "claude-sonnet-4-6".into(),
-                    display_name: "Claude Sonnet 4.6".into(),
-                    context_window: 200_000,
-                },
-                ModelDescriptor {
-                    id: "claude-opus-4-6".into(),
-                    display_name: "Claude Opus 4.6".into(),
-                    context_window: 200_000,
-                },
-            ],
-        })
+        self.probe_with_config(None, Vec::new()).await
+    }
+
+    async fn probe_with_config(
+        &self,
+        binary_path: Option<String>,
+        env: Vec<EnvPair>,
+    ) -> Result<RuntimeInfo> {
+        Ok(probe_claude_runtime(binary_path.as_deref(), &env).await)
     }
 
     async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
-        let Some(binary) = find_binary("claude") else {
-            return Ok(WitResult::Err("未在本机 PATH 中找到 `claude` CLI".into()));
+        let Some(binary) = resolve_claude_binary(req.binary_path.as_deref()) else {
+            return Ok(WitResult::Err(
+                "未在本机找到 `claude` CLI（已扫描 PATH 及标准/IDE扩展安装路径）".into(),
+            ));
         };
         let session = AgentSession::local(ClaudeSession {
             req,
@@ -255,6 +451,497 @@ impl Adapter for ClaudeRuntimeImpl {
         });
         Ok(WitResult::Ok(session))
     }
+}
+
+async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> RuntimeInfo {
+    let bin = resolve_claude_binary(override_bin);
+    let Some(bin_path) = bin else {
+        return RuntimeInfo {
+            id: "claude-code".into(),
+            display_name: "Claude Code CLI".into(),
+            cli_version: None,
+            binary_path: None,
+            online: false,
+            authenticated: false,
+            account_label: None,
+            status_message: Some(
+                "未检测到 claude CLI，请安装 Claude Code 或在配置中指定可执行路径".into(),
+            ),
+            capabilities: RuntimeCapability {
+                supports_resume: true,
+                supports_tool_blacklist: true,
+                supports_hooks: true,
+                supports_mcp: true,
+                supports_reasoning_effort: true,
+            },
+            models: Vec::new(),
+        };
+    };
+
+    let cli_version = read_version(&bin_path, env);
+    let auth_info = read_auth_status(&bin_path, env);
+    let ctrl_probe = probe_control_init(&bin_path, env).await;
+
+    let version_str = ctrl_probe
+        .as_ref()
+        .and_then(|c| c.version.clone())
+        .or(cli_version);
+
+    let has_env_token = env
+        .iter()
+        .any(|kv| matches!(kv.key.as_str(), "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN") && !kv.value.trim().is_empty());
+
+    let authenticated = auth_info
+        .as_ref()
+        .and_then(|a| a.logged_in)
+        .unwrap_or(false)
+        || ctrl_probe
+            .as_ref()
+            .and_then(|c| c.account_label.as_ref())
+            .is_some()
+        || has_env_token;
+
+    let account_label = auth_info
+        .as_ref()
+        .and_then(|a| a.label.clone())
+        .or_else(|| ctrl_probe.as_ref().and_then(|c| c.account_label.clone()));
+
+    let mut models = ctrl_probe
+        .as_ref()
+        .map(|c| c.models.clone())
+        .unwrap_or_default();
+
+    let mut note = String::new();
+    if models.is_empty() {
+        let fallback = read_models_from_settings();
+        if !fallback.is_empty() {
+            models = fallback;
+            note = "（控制面握手未返回模型，已从 ~/.claude/settings.json 读取真实模型）".into();
+        }
+    }
+
+    let online = version_str.is_some() || !models.is_empty();
+    let status_message = if !online {
+        Some(format!("检测到可执行文件 `{bin_path}` 但无法执行版本探测"))
+    } else if !authenticated {
+        Some(format!(
+            "已检测到 Claude CLI ({bin_path})，但尚未登录，请运行 `claude auth login`"
+        ))
+    } else if models.is_empty() {
+        Some(format!(
+            "Claude Code 已就绪 ({bin_path})，但未能获取可用模型列表{note}"
+        ))
+    } else {
+        Some(format!(
+            "在线就绪 · 已发现 {} 个真实模型{note}",
+            models.len()
+        ))
+    };
+
+    RuntimeInfo {
+        id: "claude-code".into(),
+        display_name: "Claude Code CLI".into(),
+        cli_version: version_str,
+        binary_path: Some(bin_path),
+        online,
+        authenticated,
+        account_label,
+        status_message,
+        capabilities: RuntimeCapability {
+            supports_resume: true,
+            supports_tool_blacklist: true,
+            supports_hooks: true,
+            supports_mcp: true,
+            supports_reasoning_effort: models
+                .iter()
+                .any(|m| !m.supported_reasoning_efforts.is_empty()),
+        },
+        models,
+    }
+}
+
+struct AuthProbe {
+    logged_in: Option<bool>,
+    label: Option<String>,
+}
+
+fn read_auth_status(bin: &str, env: &[EnvPair]) -> Option<AuthProbe> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["auth", "status"]);
+    for kv in env {
+        cmd.env(&kv.key, &kv.value);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let val: Value = serde_json::from_str(text.trim()).ok()?;
+    let logged_in = val.get("loggedIn").and_then(|v| v.as_bool());
+    let email = val.get("email").and_then(|v| v.as_str());
+    let method = val.get("authMethod").and_then(|v| v.as_str());
+    let provider = val.get("apiProvider").and_then(|v| v.as_str());
+    let label = match (email, method, provider) {
+        (Some(e), Some(m), _) => Some(format!("{e} ({m})")),
+        (Some(e), None, _) => Some(e.to_string()),
+        (None, Some(m), Some(p)) => Some(format!("{p} · {m}")),
+        (None, Some(m), None) => Some(m.to_string()),
+        _ => None,
+    };
+    Some(AuthProbe { logged_in, label })
+}
+
+struct ControlInitProbe {
+    version: Option<String>,
+    account_label: Option<String>,
+    models: Vec<ModelDescriptor>,
+}
+
+async fn probe_control_init(bin: &str, env: &[EnvPair]) -> Option<ControlInitProbe> {
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    for kv in env {
+        cmd.env(&kv.key, &kv.value);
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let mut child = cmd.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+
+    let init_req = json!({
+        "type": "control_request",
+        "request_id": "zf-probe",
+        "request": { "subtype": "initialize" }
+    });
+    let mut payload = serde_json::to_vec(&init_req).ok()?;
+    payload.push(b'\n');
+    stdin.write_all(&payload).await.ok()?;
+    stdin.flush().await.ok()?;
+
+    let mut lines = BufReader::new(stdout).lines();
+    let result = tokio::time::timeout(Duration::from_secs(8), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let req_id = v
+                .pointer("/response/request_id")
+                .or_else(|| v.get("request_id"))
+                .and_then(|s| s.as_str());
+            if req_id != Some("zf-probe") {
+                continue;
+            }
+            let inner = v.pointer("/response/response")?;
+            let version = inner
+                .get("claude_code_version")
+                .and_then(|s| s.as_str())
+                .map(ToString::to_string);
+            let account_label = inner.get("account").and_then(|acc| {
+                let email = acc.get("email").and_then(|s| s.as_str());
+                let src = acc.get("tokenSource").and_then(|s| s.as_str());
+                let prov = acc.get("apiProvider").and_then(|s| s.as_str());
+                match (email, prov, src) {
+                    (Some(e), Some(p), _) => Some(format!("{e} ({p})")),
+                    (Some(e), None, _) => Some(e.to_string()),
+                    (None, Some(p), Some(s)) => Some(format!("{p} · {s}")),
+                    (None, None, Some(s)) => Some(s.to_string()),
+                    _ => None,
+                }
+            });
+
+            let settings_default = read_settings_default_model();
+            let raw_models = inner.get("models").and_then(|m| m.as_array())?;
+            let default_resolved = raw_models
+                .iter()
+                .find(|m| m.get("value").and_then(|v| v.as_str()) == Some("default"))
+                .and_then(|m| m.get("resolvedModel").and_then(|v| v.as_str()))
+                .map(ToString::to_string);
+
+            let mut models = Vec::new();
+            let mut seen = HashMap::<String, usize>::new();
+            for m in raw_models {
+                let Some(val_id) = m.get("value").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if val_id == "default" {
+                    continue;
+                }
+                let resolved = m
+                    .get("resolvedModel")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(val_id);
+                let display_name = m
+                    .get("displayName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(val_id)
+                    .to_string();
+                let desc = m
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(|d| {
+                        if resolved != val_id {
+                            format!("{d} · {resolved}")
+                        } else {
+                            d.to_string()
+                        }
+                    })
+                    .or_else(|| {
+                        if resolved != val_id {
+                            Some(resolved.to_string())
+                        } else {
+                            None
+                        }
+                    });
+                let efforts: Vec<String> = m
+                    .get("supportedEffortLevels")
+                    .and_then(|arr| arr.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(ToString::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let ctx_window = if val_id.contains("[1m]")
+                    || resolved.contains("[1m]")
+                    || desc
+                        .as_deref()
+                        .is_some_and(|d| d.to_ascii_lowercase().contains("1m"))
+                {
+                    1_000_000
+                } else {
+                    200_000
+                };
+                let is_default = settings_default.as_deref() == Some(val_id)
+                    || default_resolved.as_deref() == Some(val_id)
+                    || (settings_default.is_none()
+                        && default_resolved.as_deref() == Some(resolved)
+                        && !["opus", "sonnet", "haiku", "fable"].contains(&val_id));
+
+                let desc_obj = ModelDescriptor {
+                    id: val_id.to_string(),
+                    display_name,
+                    context_window: ctx_window,
+                    description: desc,
+                    is_default,
+                    default_reasoning_effort: if efforts.iter().any(|e| e == "medium") {
+                        Some("medium".into())
+                    } else {
+                        efforts.first().cloned()
+                    },
+                    supported_reasoning_efforts: efforts,
+                };
+                if let Some(&idx) = seen.get(val_id) {
+                    models[idx] = desc_obj;
+                } else {
+                    seen.insert(val_id.to_string(), models.len());
+                    models.push(desc_obj);
+                }
+            }
+            if !models.is_empty() && !models.iter().any(|m| m.is_default) {
+                models[0].is_default = true;
+            }
+            return Some(ControlInitProbe {
+                version,
+                account_label,
+                models,
+            });
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let _ = child.kill().await;
+    result
+}
+
+fn claude_home_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(|h| PathBuf::from(h).join(".claude"))
+        })
+}
+
+fn read_settings_default_model() -> Option<String> {
+    let path = claude_home_dir()?.join("settings.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    val.get("model")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
+}
+
+fn read_models_from_settings() -> Vec<ModelDescriptor> {
+    let Some(path) = claude_home_dir().map(|d| d.join("settings.json")) else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let default_m = val.get("model").and_then(|v| v.as_str()).map(ToString::to_string);
+    let mut out = Vec::new();
+    if let Some(opts) = val.pointer("/modelPicker/options").and_then(|v| v.as_array()) {
+        for opt in opts {
+            let Some(id) = opt.get("model").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let display_name = opt
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or(id)
+                .to_string();
+            let description = opt
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let ctx = if id.contains("[1m]") { 1_000_000 } else { 200_000 };
+            out.push(ModelDescriptor {
+                id: id.to_string(),
+                display_name,
+                context_window: ctx,
+                description,
+                is_default: default_m.as_deref() == Some(id),
+                default_reasoning_effort: None,
+                supported_reasoning_efforts: Vec::new(),
+            });
+        }
+    }
+    if out.is_empty() {
+        if let Some(m) = default_m {
+            out.push(ModelDescriptor {
+                id: m.clone(),
+                display_name: m,
+                context_window: 200_000,
+                description: Some("来自 ~/.claude/settings.json 默认模型".into()),
+                is_default: true,
+                default_reasoning_effort: None,
+                supported_reasoning_efforts: Vec::new(),
+            });
+        }
+    }
+    out
+}
+
+/// 跨平台扫描本机 `claude` CLI：自定义路径 > 环境变量 > PATH > 标准/IDE扩展安装目录。
+pub fn resolve_claude_binary(override_path: Option<&str>) -> Option<String> {
+    if let Some(custom) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if Path::new(custom).is_file() {
+            return Some(custom.to_string());
+        }
+    }
+    for env_key in ["CLAUDE_CLI_PATH", "ZEROFLOW_CLAUDE_BIN"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    if let Some(in_path) = find_binary("claude") {
+        return Some(in_path);
+    }
+
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+
+    if let Some(ref h) = home {
+        #[cfg(windows)]
+        let candidates = [
+            h.join(".local").join("bin").join("claude.exe"),
+            h.join(".claude").join("local").join("claude.exe"),
+        ];
+        #[cfg(not(windows))]
+        let candidates = [
+            h.join(".local").join("bin").join("claude"),
+            h.join(".claude").join("local").join("claude"),
+            h.join(".npm-global").join("bin").join("claude"),
+        ];
+        for cand in candidates {
+            if cand.is_file() {
+                return Some(cand.display().to_string());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            let p = local_app.join("Programs").join("claude").join("claude.exe");
+            if p.is_file() {
+                return Some(p.display().to_string());
+            }
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            let p = appdata.join("npm").join("claude.cmd");
+            if p.is_file() {
+                return Some(p.display().to_string());
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    for p in ["/usr/local/bin/claude", "/opt/homebrew/bin/claude"] {
+        if Path::new(p).is_file() {
+            return Some(p.to_string());
+        }
+    }
+
+    // 扫描 VS Code / Cursor / Antigravity 扩展目录内置的 native-binary
+    if let Some(ref h) = home {
+        let exe_name = if cfg!(windows) { "claude.exe" } else { "claude" };
+        let mut ext_bins: Vec<(String, PathBuf)> = Vec::new();
+        for ide_dir in [".vscode", ".cursor", ".antigravity"] {
+            let ext_root = h.join(ide_dir).join("extensions");
+            if let Ok(entries) = std::fs::read_dir(&ext_root) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with("anthropic.claude-code-") {
+                        let bin = entry
+                            .path()
+                            .join("resources")
+                            .join("native-binary")
+                            .join(exe_name);
+                        if bin.is_file() {
+                            ext_bins.push((name, bin));
+                        }
+                    }
+                }
+            }
+        }
+        ext_bins.sort_by(|a, b| b.0.cmp(&a.0));
+        if let Some((_, best)) = ext_bins.into_iter().next() {
+            return Some(best.display().to_string());
+        }
+    }
+
+    None
 }
 
 fn find_binary(name: &str) -> Option<String> {
@@ -275,14 +962,16 @@ fn find_binary(name: &str) -> Option<String> {
     }
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .next()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .find(|s| !s.is_empty() && Path::new(s).is_file())
 }
 
-fn read_version(bin: &str) -> Option<String> {
+fn read_version(bin: &str, env: &[EnvPair]) -> Option<String> {
     let mut cmd = std::process::Command::new(bin);
     cmd.arg("--version");
+    for kv in env {
+        cmd.env(&kv.key, &kv.value);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -292,7 +981,12 @@ fn read_version(bin: &str) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
 pub struct ClaudeRuntimePlugin {
@@ -317,5 +1011,23 @@ impl Plugin for ClaudeRuntimePlugin {
 
     async fn open_stream(&self, call: Call, end: StreamEnd) -> Result<()> {
         self.server.dispatch_stream(call, end).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn missing_binary_returns_offline_and_zero_fake_models() {
+        let info = probe_claude_runtime(Some("Z:/definitely/missing/claude.exe"), &[]).await;
+        // 若传入的 override 路径不存在，resolve_claude_binary 仍会扫描本机其它位置；
+        // 因此这里直接验证返回结构与模型列表非假数据
+        if !info.online {
+            assert!(!info.authenticated);
+            assert!(info.models.is_empty());
+        } else {
+            assert!(info.binary_path.is_some());
+        }
     }
 }

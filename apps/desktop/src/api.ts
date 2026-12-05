@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { mockBackend } from "./preview/mockBackend";
 import type {
+  AgentProfile,
+  AgentProfileInput,
   ApprovalRecord,
   ApprovalVerdict,
   ArtifactVersionRecord,
@@ -9,11 +11,20 @@ import type {
   FlowRecord,
   InlineCommentThread,
   MarketEntry,
+  MergedConfigPreview,
   NodeRecord,
+  PluginDescriptor,
+  RuntimeConfigInput,
   RuntimeInfo,
+  RuntimeView,
+  SharedMcpInput,
+  SharedMcpServer,
+  SharedSkill,
+  SharedSkillInput,
   StepRecord,
   TranscriptItemRecord,
   WorkflowValidationResult,
+  WorkspaceConfigInput,
   WorkspaceRecord,
 } from "./types";
 
@@ -80,12 +91,22 @@ export const api = {
     flowId: string,
     nodeKey: string,
     brief: string,
-    runtimeOverride?: string
+    runtimeOverride?: string,
+    modelOverride?: string,
+    reasoningEffort?: string
   ) =>
     isTauriEnv()
       ? call<{ session_id: string | null; final_summary: string | null }>(
           "execute_node_with_runtime",
-          { workspaceId, flowId, nodeKey, brief, runtimeOverride }
+          {
+            workspaceId,
+            flowId,
+            nodeKey,
+            brief,
+            runtimeOverride,
+            modelOverride,
+            reasoningEffort,
+          }
         )
       : mockBackend.executeNodeWithRuntime(workspaceId, flowId, nodeKey),
   executeStepWithRuntime: (
@@ -93,12 +114,22 @@ export const api = {
     flowId: string,
     stepKey: string,
     brief: string,
-    runtimeOverride?: string
+    runtimeOverride?: string,
+    modelOverride?: string,
+    reasoningEffort?: string
   ) =>
     isTauriEnv()
       ? call<{ session_id: string | null; final_summary: string | null }>(
           "execute_step_with_runtime",
-          { workspaceId, flowId, stepKey, brief, runtimeOverride }
+          {
+            workspaceId,
+            flowId,
+            stepKey,
+            brief,
+            runtimeOverride,
+            modelOverride,
+            reasoningEffort,
+          }
         )
       : mockBackend.executeStepWithRuntime(workspaceId, flowId, stepKey),
   triggerRework: (workspaceId: string, flowId: string, targetNodeKey: string, reason: string) =>
@@ -112,10 +143,36 @@ export const api = {
           { workspaceId, flowId }
         )
       : mockBackend.recoverFlow(workspaceId, flowId),
-
-  chatOrchestrator: (workspaceId: string, flowId: string, message: string) =>
+  archiveFlow: (workspaceId: string, flowId: string) =>
     isTauriEnv()
-      ? call<TranscriptItemRecord>("chat_orchestrator", { workspaceId, flowId, message })
+      ? call<FlowRecord>("archive_flow", { workspaceId, flowId })
+      : mockBackend.archiveFlow(workspaceId, flowId),
+  unarchiveFlow: (workspaceId: string, flowId: string) =>
+    isTauriEnv()
+      ? call<FlowRecord>("unarchive_flow", { workspaceId, flowId })
+      : mockBackend.unarchiveFlow(workspaceId, flowId),
+  deleteFlow: (workspaceId: string, flowId: string) =>
+    isTauriEnv()
+      ? call<void>("delete_flow", { workspaceId, flowId })
+      : mockBackend.deleteFlow(workspaceId, flowId),
+
+  chatOrchestrator: (
+    workspaceId: string,
+    flowId: string,
+    message: string,
+    runtimeOverride?: string,
+    modelOverride?: string,
+    reasoningEffort?: string
+  ) =>
+    isTauriEnv()
+      ? call<TranscriptItemRecord>("chat_orchestrator", {
+          workspaceId,
+          flowId,
+          message,
+          runtimeOverride,
+          modelOverride,
+          reasoningEffort,
+        })
       : mockBackend.chatOrchestrator(workspaceId, flowId, message),
   listTranscripts: (
     flowId: string,
@@ -207,7 +264,69 @@ export const api = {
           layoutJson,
         })
       : mockBackend.marketPublishFromYaml(id, name, version, description, tags, workflowYaml),
+  marketDeleteWorkflow: (id: string, version: string) =>
+    isTauriEnv()
+      ? call<void>("market_delete_workflow", { id, version })
+      : mockBackend.marketDeleteWorkflow(id, version),
 
   probeRuntimes: () =>
     isTauriEnv() ? call<RuntimeInfo[]>("probe_runtimes") : mockBackend.probeRuntimes(),
+
+  listPlugins: () =>
+    isTauriEnv() ? call<PluginDescriptor[]>("list_plugins") : mockBackend.listPlugins(),
+
+  listRuntimeConfigs: () =>
+    isTauriEnv() ? call<RuntimeView[]>("list_runtime_configs") : mockBackend.listRuntimeConfigs(),
+  scanRuntime: (runtimeId: string) =>
+    isTauriEnv()
+      ? call<RuntimeView>("scan_runtime", { runtimeId })
+      : mockBackend.scanRuntime(runtimeId),
+  scanLocalRuntimes: () =>
+    isTauriEnv() ? call<RuntimeView[]>("scan_local_runtimes") : mockBackend.scanLocalRuntimes(),
+  saveRuntimeConfig: (input: RuntimeConfigInput) =>
+    isTauriEnv()
+      ? call<RuntimeView>("save_runtime_config", { input })
+      : mockBackend.saveRuntimeConfig(input),
+
+  updateWorkspaceConfig: (input: WorkspaceConfigInput) =>
+    isTauriEnv()
+      ? call<WorkspaceRecord>("update_workspace_config", { input })
+      : mockBackend.updateWorkspaceConfig(input),
+
+  listAgents: () =>
+    isTauriEnv() ? call<AgentProfile[]>("list_agents") : mockBackend.listAgents(),
+  saveAgent: (input: AgentProfileInput) =>
+    isTauriEnv() ? call<AgentProfile>("save_agent", { input }) : mockBackend.saveAgent(input),
+  deleteAgent: (id: string) =>
+    isTauriEnv() ? call<void>("delete_agent", { id }) : mockBackend.deleteAgent(id),
+  resetBuiltinAgent: (id: string) =>
+    isTauriEnv()
+      ? call<AgentProfile>("reset_builtin_agent", { id })
+      : mockBackend.resetBuiltinAgent(id),
+  previewMergedAgentConfig: (workspaceId: string, agentId: string) =>
+    isTauriEnv()
+      ? call<MergedConfigPreview>("preview_merged_agent_config", { workspaceId, agentId })
+      : mockBackend.previewMergedAgentConfig(workspaceId, agentId),
+
+  listSharedSkills: () =>
+    isTauriEnv() ? call<SharedSkill[]>("list_shared_skills") : mockBackend.listSharedSkills(),
+  saveSharedSkill: (input: SharedSkillInput) =>
+    isTauriEnv()
+      ? call<SharedSkill>("save_shared_skill", { input })
+      : mockBackend.saveSharedSkill(input),
+  deleteSharedSkill: (id: string) =>
+    isTauriEnv() ? call<void>("delete_shared_skill", { id }) : mockBackend.deleteSharedSkill(id),
+  scanLocalSkills: () =>
+    isTauriEnv() ? call<SharedSkill[]>("scan_local_skills") : mockBackend.scanLocalSkills(),
+
+  listSharedMcps: () =>
+    isTauriEnv() ? call<SharedMcpServer[]>("list_shared_mcps") : mockBackend.listSharedMcps(),
+  saveSharedMcp: (input: SharedMcpInput) =>
+    isTauriEnv()
+      ? call<SharedMcpServer>("save_shared_mcp", { input })
+      : mockBackend.saveSharedMcp(input),
+  deleteSharedMcp: (id: string) =>
+    isTauriEnv() ? call<void>("delete_shared_mcp", { id }) : mockBackend.deleteSharedMcp(id),
+  scanLocalMcps: () =>
+    isTauriEnv() ? call<SharedMcpServer[]>("scan_local_mcps") : mockBackend.scanLocalMcps(),
 };

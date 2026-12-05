@@ -1,5 +1,6 @@
 //! Cursor Agent CLI Runtime 适配器。
 
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -10,7 +11,7 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, ExecRequest, ModelDescriptor, RuntimeCapability, RuntimeInfo,
+    AgentEvent, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability, RuntimeInfo,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -109,31 +110,67 @@ struct CursorRuntimeImpl;
 #[zpf_sdk::async_trait]
 impl Adapter for CursorRuntimeImpl {
     async fn probe(&self) -> Result<RuntimeInfo> {
-        let bin = find_binary("cursor-agent").or_else(|| find_binary("cursor"));
-        let ver = bin.as_deref().and_then(read_version);
+        self.probe_with_config(None, Vec::new()).await
+    }
+
+    async fn probe_with_config(
+        &self,
+        binary_path: Option<String>,
+        env: Vec<EnvPair>,
+    ) -> Result<RuntimeInfo> {
+        let custom = binary_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && Path::new(s).is_file())
+            .map(ToString::to_string);
+        let bin = custom
+            .or_else(|| find_binary("cursor-agent"))
+            .or_else(|| find_binary("agent"));
+        let ver = bin.as_deref().and_then(|b| read_version(b, &env));
+        let online = bin.is_some() && ver.is_some();
+        let models = if online {
+            read_cursor_models(bin.as_deref().unwrap(), &env)
+        } else {
+            Vec::new()
+        };
         Ok(RuntimeInfo {
             id: "cursor".into(),
             display_name: "Cursor Agent CLI".into(),
             cli_version: ver,
-            authenticated: bin.is_some(),
-            status_message: Some(if bin.is_some() { "就绪" } else { "未检测到 cursor-agent CLI" }.into()),
+            binary_path: bin,
+            online,
+            authenticated: online,
+            account_label: None,
+            status_message: Some(if online {
+                format!("在线就绪 · 已发现 {} 个模型", models.len())
+            } else {
+                "未检测到 cursor-agent CLI（可执行 `cursor-agent`）".into()
+            }),
             capabilities: RuntimeCapability {
                 supports_resume: true,
                 supports_tool_blacklist: false,
                 supports_hooks: false,
                 supports_mcp: true,
+                supports_reasoning_effort: false,
             },
-            models: vec![ModelDescriptor {
-                id: "cursor/auto".into(),
-                display_name: "Cursor Auto".into(),
-                context_window: 128_000,
-            }],
+            models,
         })
     }
 
     async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
-        let Some(binary) = find_binary("cursor-agent").or_else(|| find_binary("cursor")) else {
-            return Ok(WitResult::Err("未在本机 PATH 中找到 `cursor-agent` 或 `cursor`".into()));
+        let custom = req
+            .binary_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && Path::new(s).is_file())
+            .map(ToString::to_string);
+        let Some(binary) = custom
+            .or_else(|| find_binary("cursor-agent"))
+            .or_else(|| find_binary("agent"))
+        else {
+            return Ok(WitResult::Err(
+                "未在本机 PATH 中找到 `cursor-agent`".into(),
+            ));
         };
         Ok(WitResult::Ok(AgentSession::local(CursorSession {
             req,
@@ -141,6 +178,51 @@ impl Adapter for CursorRuntimeImpl {
             child: Arc::new(Mutex::new(None)),
         })))
     }
+}
+
+fn read_cursor_models(bin: &str, env: &[EnvPair]) -> Vec<ModelDescriptor> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["models", "--json"]);
+    for kv in env {
+        cmd.env(&kv.key, &kv.value);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array().or_else(|| val.get("models").and_then(|m| m.as_array())) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|m| {
+            let id = m.get("id").or_else(|| m.get("name")).and_then(|v| v.as_str())?;
+            let display_name = m
+                .get("displayName")
+                .or_else(|| m.get("label"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(id)
+                .to_string();
+            Some(ModelDescriptor {
+                id: id.to_string(),
+                display_name,
+                context_window: 0,
+                description: None,
+                is_default: false,
+                default_reasoning_effort: None,
+                supported_reasoning_efforts: Vec::new(),
+            })
+        })
+        .collect()
 }
 
 fn find_binary(name: &str) -> Option<String> {
@@ -165,9 +247,12 @@ fn find_binary(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn read_version(bin: &str) -> Option<String> {
+fn read_version(bin: &str, env: &[EnvPair]) -> Option<String> {
     let mut cmd = std::process::Command::new(bin);
     cmd.arg("--version");
+    for kv in env {
+        cmd.env(&kv.key, &kv.value);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -177,7 +262,8 @@ fn read_version(bin: &str) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
 }
 
 pub struct CursorRuntimePlugin {

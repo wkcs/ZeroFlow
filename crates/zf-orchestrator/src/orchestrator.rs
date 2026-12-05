@@ -1,16 +1,19 @@
 //! 双核编排协同服务：`OrchestratorService`
 //! 整合确定性引擎（`WorkflowEngine`）、ZeroPluginFW 多 Runtime 调度、Hook 守卫、Checker 合规核查、Notifier 通知、看门狗与实时流式协同。
 
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use zf_contracts::agent::parse_agent_markdown;
+use zf_contracts::agent::{normalize_agent_id, parse_agent_markdown, AgentHookConfig, AgentHookKind};
 use zf_contracts::dsl::{
-    parse_workflow_yaml, resolve_effective_step_config, ArtifactSpec, EffectiveStepConfig,
-    NodeSpec, StepSpec, WorkflowSpec,
+    parse_workflow_yaml, resolve_merged_execution_config, AgentConfigLayer, ArtifactSpec,
+    EffectiveStepConfig, NodeSpec, RuntimeDefaultsLayer, StepSpec, WorkspaceMergeLayer,
+    WorkflowSpec,
 };
 use zf_contracts::model::{ArtifactType, RunRole, RunTokenClaims, ThreadStatus};
 use zf_contracts::zeroflow_checker::checker::{ArtifactKind, CheckRequest, Severity};
@@ -19,11 +22,13 @@ use zf_contracts::zeroflow_notifier::notifier::{Notification, NotifyKind};
 use zf_contracts::zeroflow_runtime::types::AgentEvent;
 use zf_engine::{render_review_feedback, EngineError, WorkflowEngine};
 use zf_host::{RunTokenSigner, ZeroFlowZpfHost};
-use zf_store::{NewTranscriptItem, StoreError, TranscriptItemRecord};
+use zf_store::{NewTranscriptItem, Store, StoreError, TranscriptItemRecord};
 use zpf_codec::WitResult;
 use zpf_sdk::InvokeOpts;
 
-use crate::execenv::{prepare_exec_env, ExecEnvError, ExecEnvSpec};
+use crate::execenv::{
+    prepare_exec_env, ExecEnvError, ExecEnvSpec, ResolvedMcpServer, ResolvedSkillContent,
+};
 use crate::watchdog::{drain_events_with_watchdog, WatchdogError};
 
 #[derive(Debug, Error)]
@@ -44,21 +49,43 @@ pub enum OrchestratorError {
     GuardBlocked(String),
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordedToolCall {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RunOutcome {
     pub session_id: Option<String>,
     pub final_summary: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub thinking: Option<String>,
+    pub thinking_duration_s: Option<f64>,
+    pub tool_calls: Vec<RecordedToolCall>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentStreamDelta {
     pub flow_id: String,
+    pub channel: String,
     pub node_key: String,
     pub step_key: Option<String>,
     pub role: String,
     pub runtime_id: String,
+    pub model_id: Option<String>,
+    pub call_id: Option<String>,
+    pub tool_name: Option<String>,
+    pub is_error: Option<bool>,
     pub content: String,
 }
 
@@ -66,6 +93,8 @@ pub type AgentDeltaCallback = Arc<dyn Fn(AgentStreamDelta) + Send + Sync>;
 
 struct ExecutionTarget<'a> {
     flow_id: &'a str,
+    channel: &'a str,
+    role: RunRole,
     node_key: &'a str,
     step_key: Option<&'a str>,
     attempt: u32,
@@ -108,21 +137,45 @@ impl OrchestratorService {
         &self.engine
     }
 
-    /// 人类与总编排 Agent 对话主通道：支持状态汇总与直接指令（推进/派发、返工、恢复）。
+    /// 人类与总编排 Agent 对话主通道：支持状态汇总与直接指令（推进/派发、返工、恢复），
+    /// 并支持在配置真实在线 Runtime 时执行多轮编排对话。
     pub async fn chat_with_orchestrator(
         &self,
         flow_id: &str,
         user_message: &str,
     ) -> Result<TranscriptItemRecord, OrchestratorError> {
+        self.chat_with_orchestrator_opts(flow_id, user_message, None, None, None, None)
+            .await
+    }
+
+    pub async fn chat_with_orchestrator_opts(
+        &self,
+        flow_id: &str,
+        user_message: &str,
+        runtime_override: Option<&str>,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
+        on_delta: Option<AgentDeltaCallback>,
+    ) -> Result<TranscriptItemRecord, OrchestratorError> {
         let store = self.engine.store();
         let flow = store.get_flow(flow_id)?;
         let wf = parse_workflow_yaml(&flow.workflow_yaml)?;
-        let orch_rt = wf
-            .orchestrator
-            .runtime
-            .clone()
-            .unwrap_or_else(|| "claude-code".into());
-        let orch_model = wf.orchestrator.model.clone();
+        let orch_eff = self.resolve_orchestrator_effective_config(
+            &wf,
+            runtime_override,
+            model_override,
+            effort_override,
+        )?;
+        let orch_rt = orch_eff.runtime.clone();
+        let orch_model = orch_eff.model.clone();
+
+        let recent_history: Vec<TranscriptItemRecord> = if orch_rt != "zero" {
+            let items = store.list_transcript_items(flow_id, Some("orchestrator"), None, None)?;
+            let skip = items.len().saturating_sub(6);
+            items.into_iter().skip(skip).collect()
+        } else {
+            Vec::new()
+        };
 
         store.append_transcript_item(&NewTranscriptItem {
             flow_id,
@@ -137,7 +190,9 @@ impl OrchestratorService {
             metadata: serde_json::json!({}),
         })?;
 
-        let msg_lower = user_message.to_ascii_lowercase();
+        let trimmed_msg = user_message.trim();
+        let msg_lower = trimmed_msg.to_ascii_lowercase();
+        let first_token = msg_lower.split_whitespace().next().unwrap_or("");
         let nodes = store.list_nodes(flow_id)?;
         let ready_nodes: Vec<_> = nodes
             .iter()
@@ -150,7 +205,36 @@ impl OrchestratorService {
             .map(|a| a.approval_id)
             .collect();
 
-        let reply_text = if user_message.contains("恢复") || msg_lower.contains("recover") {
+        let mut metadata_out = serde_json::json!({
+            "ready_nodes": ready_nodes.iter().map(|n| &n.node_key).collect::<Vec<_>>(),
+        });
+
+        let is_recover_cmd = if orch_rt == "zero" {
+            user_message.contains("恢复") || msg_lower.contains("recover")
+        } else {
+            first_token == "/recover"
+        };
+        let is_rework_cmd = if orch_rt == "zero" {
+            user_message.contains("返工") || msg_lower.contains("rework")
+        } else {
+            first_token == "/rework"
+        };
+        let is_dispatch_cmd = if orch_rt == "zero" {
+            user_message.contains("推进")
+                || user_message.contains("派发")
+                || user_message.contains("执行")
+                || msg_lower.contains("dispatch")
+                || msg_lower.contains("run")
+        } else {
+            first_token == "/dispatch"
+        };
+        let is_status_cmd = if orch_rt == "zero" {
+            user_message.contains("状态") || msg_lower.contains("status")
+        } else {
+            first_token == "/status"
+        };
+
+        let reply_text = if is_recover_cmd {
             let plan = self.engine.recover_flow(flow_id)?;
             format!(
                 "已执行断点恢复扫描（`{}`）：\n- 中断 Step：{:?}\n- 待审批项：{:?}\n- 恢复文档：`{}`",
@@ -159,7 +243,7 @@ impl OrchestratorService {
                 plan.pending_approvals,
                 plan.resume_markdown_path.display()
             )
-        } else if user_message.contains("返工") || msg_lower.contains("rework") {
+        } else if is_rework_cmd {
             let target = nodes
                 .iter()
                 .find(|n| user_message.contains(&n.node_key) || user_message.contains(&n.node_id))
@@ -167,7 +251,7 @@ impl OrchestratorService {
             if let Some(tkey) = target {
                 match self
                     .engine
-                    .trigger_rework(flow_id, &tkey, user_message.trim(), 5)
+                    .trigger_rework(flow_id, &tkey, trimmed_msg, 5)
                 {
                     Ok(updated) => format!(
                         "已触发节点 `{}` 定向返工（第 {} 次），状态重置为 `{}`。",
@@ -178,12 +262,7 @@ impl OrchestratorService {
             } else {
                 "请在返工指令中指定目标节点 Key（例如：`让 clarify 返工：补充非功能指标`）。".into()
             }
-        } else if user_message.contains("推进")
-            || user_message.contains("派发")
-            || user_message.contains("执行")
-            || msg_lower.contains("dispatch")
-            || msg_lower.contains("run")
-        {
+        } else if is_dispatch_cmd {
             if let Some(dyn_node) = ready_nodes.iter().find(|n| n.mode == "dynamic_dag") {
                 match self.engine.expand_dynamic_node(flow_id, &dyn_node.node_key) {
                     Ok(exp) => format!(
@@ -194,12 +273,15 @@ impl OrchestratorService {
                 }
             } else if let Some(target_node) = ready_nodes.first() {
                 match self
-                    .execute_node_with_runtime(
+                    .execute_node_with_options_streaming(
                         flow_id,
                         &target_node.node_key,
                         user_message,
-                        None,
+                        runtime_override,
+                        model_override,
+                        effort_override,
                         Duration::from_secs(300),
+                        on_delta,
                     )
                     .await
                 {
@@ -210,7 +292,7 @@ impl OrchestratorService {
                         out.final_summary.unwrap_or_default()
                     ),
                     Err(e) => format!(
-                        "派发节点 `{}` 执行未完成：{e}。\n提示：若本机未登录对应外部 CLI，可在工作台工具栏切换 Runtime 为内置 `zero` 进行仿真。",
+                        "派发节点 `{}` 执行未完成：{e}。\n提示：若本机未登录对应外部 CLI，可在「运行时」页面扫描或切换为可用 Runtime。",
                         target_node.node_key
                     ),
                 }
@@ -223,13 +305,97 @@ impl OrchestratorService {
             } else {
                 format!("当前没有就绪待执行节点（工作流状态：`{}`）。", flow.status)
             }
-        } else if user_message.contains("状态") || msg_lower.contains("status") {
+        } else if is_status_cmd {
             let ready_keys: Vec<&str> = ready_nodes.iter().map(|n| n.node_key.as_str()).collect();
             let rework_total: u32 = nodes.iter().map(|n| n.rework_count).sum();
             format!(
                 "工作流 `{}` ({}) 当前状态：`{}`；就绪/返工待派发节点：{:?}；待人类审批：{:?}；累计返工次数：{}。",
                 flow.workflow_name, flow_id, flow.status, ready_keys, pending_aprs, rework_total
             )
+        } else if orch_rt != "zero" {
+            if let Some(cb) = &on_delta {
+                cb(AgentStreamDelta {
+                    flow_id: flow_id.to_string(),
+                    channel: "orchestrator".into(),
+                    node_key: "_orchestrator".into(),
+                    step_key: None,
+                    role: "status".into(),
+                    runtime_id: orch_rt.clone(),
+                    model_id: orch_model.clone(),
+                    call_id: None,
+                    tool_name: None,
+                    is_error: None,
+                    content: format!("正在连接 {orch_rt}..."),
+                });
+            }
+            let ready_keys: Vec<&str> = ready_nodes.iter().map(|n| n.node_key.as_str()).collect();
+            let mut history_block = String::new();
+            if !recent_history.is_empty() {
+                history_block.push_str("\n\n近期对话上下文：\n");
+                for h in &recent_history {
+                    let snippet: String = h.content.chars().take(600).collect();
+                    history_block.push_str(&format!("[{}] {}\n", h.role, snippet));
+                }
+            }
+            let orch_prompt = format!(
+                "当前工作流 `{}` ({}) 状态：`{}`；就绪节点：{:?}；待审批项：{:?}。{}\n\n用户消息：\n{}",
+                flow.workflow_name, flow_id, flow.status, ready_keys, pending_aprs, history_block, trimmed_msg
+            );
+            match self
+                .run_runtime_target(
+                    ExecutionTarget {
+                        flow_id,
+                        channel: "orchestrator",
+                        role: RunRole::Orchestrator,
+                        node_key: "_orchestrator",
+                        step_key: None,
+                        attempt: 1,
+                        rework_count: 0,
+                        eff: orch_eff,
+                        prompt: orch_prompt,
+                        depends_on: Vec::new(),
+                        required_artifacts: Vec::new(),
+                        resume_session_id: None,
+                        semantic_inactivity_timeout: Duration::from_secs(180),
+                    },
+                    on_delta,
+                )
+                .await
+            {
+                Ok(out) => {
+                    let mut meta_map = serde_json::Map::new();
+                    meta_map.insert(
+                        "ready_nodes".into(),
+                        serde_json::json!(ready_nodes.iter().map(|n| &n.node_key).collect::<Vec<_>>()),
+                    );
+                    meta_map.insert("session_id".into(), serde_json::json!(out.session_id));
+                    meta_map.insert("model_id".into(), serde_json::json!(orch_model));
+                    if let Some(thinking_txt) = &out.thinking {
+                        if !thinking_txt.trim().is_empty() {
+                            meta_map.insert(
+                                "thinking".into(),
+                                serde_json::json!({
+                                    "content": thinking_txt,
+                                    "duration_s": out.thinking_duration_s,
+                                }),
+                            );
+                        }
+                    }
+                    if !out.tool_calls.is_empty() {
+                        meta_map.insert("tool_calls".into(), serde_json::json!(out.tool_calls));
+                    }
+                    metadata_out = serde_json::Value::Object(meta_map);
+                    out.final_summary
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "已完成编排会话响应。".into())
+                }
+                Err(e) => {
+                    format!(
+                        "编排器调用 Runtime `{orch_rt}` 未成功：{e}\n\n当前工作流状态：`{}`，就绪节点：{:?}。",
+                        flow.status, ready_keys
+                    )
+                }
+            }
         } else if !pending_aprs.is_empty() {
             format!(
                 "当前工作流存在 {} 个待审批项（{:?}），请先在审批面板处理后我再继续推进下游节点。",
@@ -261,9 +427,7 @@ impl OrchestratorService {
             runtime_id: Some(&orch_rt),
             model_id: orch_model.as_deref(),
             content: &reply_text,
-            metadata: serde_json::json!({
-                "ready_nodes": ready_nodes.iter().map(|n| &n.node_key).collect::<Vec<_>>(),
-            }),
+            metadata: metadata_out,
         })?;
         Ok(assistant_rec)
     }
@@ -287,13 +451,38 @@ impl OrchestratorService {
         .await
     }
 
-    /// 自主派发节点并支持实时增量事件回调（供 Tauri UI 推送 120Hz 流）。
     pub async fn execute_node_with_runtime_streaming(
         &self,
         flow_id: &str,
         node_key: &str,
         brief: &str,
         runtime_override: Option<&str>,
+        semantic_inactivity_timeout: Duration,
+        on_delta: Option<AgentDeltaCallback>,
+    ) -> Result<RunOutcome, OrchestratorError> {
+        self.execute_node_with_options_streaming(
+            flow_id,
+            node_key,
+            brief,
+            runtime_override,
+            None,
+            None,
+            semantic_inactivity_timeout,
+            on_delta,
+        )
+        .await
+    }
+
+    /// 自主派发节点并支持 Runtime/Model/思考等级覆写与实时增量事件回调。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_node_with_options_streaming(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        brief: &str,
+        runtime_override: Option<&str>,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
         semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<RunOutcome, OrchestratorError> {
@@ -318,34 +507,29 @@ impl OrchestratorService {
                 final_summary: Some(format!("dynamic_dag 状态已更新为 `{}`", expanded.status)),
                 input_tokens: 0,
                 output_tokens: 0,
+                thinking: None,
+                thinking_duration_s: None,
+                tool_calls: Vec::new(),
             });
         }
 
         let nspec = resolve_node_spec(&wf, &node_before)?;
         let node_rec = self.engine.dispatch_node(flow_id, node_key)?;
-        let agent_path = node_rec
+        let agent_ref = node_rec
             .agent_id
             .as_deref()
             .or(nspec.agent.as_deref());
-        let agent_def = agent_path.and_then(|rel| {
-            let p = self.engine.template_root().join(rel);
-            std::fs::read_to_string(p)
-                .ok()
-                .and_then(|raw| parse_agent_markdown(&raw).ok())
-        });
-        let mut eff =
-            resolve_effective_step_config(&wf, nspec, None, agent_def.as_ref().map(|a| &a.manifest));
+        let mut eff = self.resolve_execution_config(
+            &wf,
+            nspec,
+            None,
+            agent_ref,
+            runtime_override,
+            model_override,
+            effort_override,
+        )?;
         if let Some(a) = &node_rec.agent_id {
             eff.agent = Some(a.clone());
-        }
-        if let Some(rt) = &node_rec.runtime_id {
-            eff.runtime = rt.clone();
-        }
-        if let Some(m) = &node_rec.model_id {
-            eff.model = Some(m.clone());
-        }
-        if let Some(rt) = runtime_override {
-            eff.runtime = rt.to_string();
         }
 
         let required_artifacts = if node_before.mode == "dynamic_subtask" {
@@ -362,6 +546,8 @@ impl OrchestratorService {
             .run_runtime_target(
                 ExecutionTarget {
                     flow_id,
+                    channel: "subagent",
+                    role: RunRole::Executor,
                     node_key,
                     step_key: None,
                     attempt: node_rec.attempts,
@@ -423,13 +609,38 @@ impl OrchestratorService {
         .await
     }
 
-    /// 自主派发单个最小编排单元 Step（支持标准节点子 Step 与动态子任务内 Step）。
     pub async fn execute_step_with_runtime_streaming(
         &self,
         flow_id: &str,
         step_key: &str,
         brief: &str,
         runtime_override: Option<&str>,
+        semantic_inactivity_timeout: Duration,
+        on_delta: Option<AgentDeltaCallback>,
+    ) -> Result<RunOutcome, OrchestratorError> {
+        self.execute_step_with_options_streaming(
+            flow_id,
+            step_key,
+            brief,
+            runtime_override,
+            None,
+            None,
+            semantic_inactivity_timeout,
+            on_delta,
+        )
+        .await
+    }
+
+    /// 自主派发单个最小编排单元 Step（支持标准节点子 Step 与动态子任务内 Step + 全层配置合并）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_step_with_options_streaming(
+        &self,
+        flow_id: &str,
+        step_key: &str,
+        brief: &str,
+        runtime_override: Option<&str>,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
         semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<RunOutcome, OrchestratorError> {
@@ -441,40 +652,30 @@ impl OrchestratorService {
         let step_spec = resolve_step_spec(nspec, &step_before.step_id, node_rec.mode == "dynamic_subtask")?;
 
         let step_rec = self.engine.dispatch_step(flow_id, step_key)?;
-        let agent_path = step_rec
+        let agent_ref = step_rec
             .agent_id
             .as_deref()
             .or(step_spec.agent.as_deref())
             .or(nspec.agent.as_deref());
-        let agent_def = agent_path.and_then(|rel| {
-            let p = self.engine.template_root().join(rel);
-            std::fs::read_to_string(p)
-                .ok()
-                .and_then(|raw| parse_agent_markdown(&raw).ok())
-        });
-        let mut eff = resolve_effective_step_config(
+        let mut eff = self.resolve_execution_config(
             &wf,
             nspec,
             Some(step_spec),
-            agent_def.as_ref().map(|a| &a.manifest),
-        );
+            agent_ref,
+            runtime_override,
+            model_override,
+            effort_override,
+        )?;
         if let Some(a) = &step_rec.agent_id {
             eff.agent = Some(a.clone());
-        }
-        if let Some(rt) = &step_rec.runtime_id {
-            eff.runtime = rt.clone();
-        }
-        if let Some(m) = &step_rec.model_id {
-            eff.model = Some(m.clone());
-        }
-        if let Some(rt) = runtime_override {
-            eff.runtime = rt.to_string();
         }
 
         let outcome = self
             .run_runtime_target(
                 ExecutionTarget {
                     flow_id,
+                    channel: "subagent",
+                    role: RunRole::Executor,
                     node_key: &step_rec.node_key,
                     step_key: Some(step_key),
                     attempt: step_rec.attempts,
@@ -517,6 +718,143 @@ impl OrchestratorService {
         Ok(outcome)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_execution_config(
+        &self,
+        wf: &WorkflowSpec,
+        nspec: &NodeSpec,
+        step_spec: Option<&StepSpec>,
+        agent_ref: Option<&str>,
+        runtime_override: Option<&str>,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
+    ) -> Result<EffectiveStepConfig, OrchestratorError> {
+        let store = self.engine.store();
+        let ws_layer = store
+            .get_workspace(&self.workspace_id)?
+            .map(workspace_to_merge_layer);
+        let agent_layer = load_agent_layer(store, self.engine.template_root(), agent_ref);
+
+        let prelim_rt = runtime_override
+            .map(ToString::to_string)
+            .or_else(|| step_spec.and_then(|s| s.runtime.clone()))
+            .or_else(|| nspec.runtime.clone())
+            .or_else(|| agent_layer.as_ref().and_then(|a| a.runtime_id.clone()))
+            .or_else(|| wf.shared.runtime.clone())
+            .or_else(|| ws_layer.as_ref().and_then(|w| w.default_runtime.clone()))
+            .unwrap_or_else(|| "zero".to_string());
+
+        let rt_defaults = load_runtime_defaults_layer(store, &prelim_rt)?;
+        let mut eff = resolve_merged_execution_config(
+            ws_layer.as_ref(),
+            rt_defaults.as_ref(),
+            wf,
+            nspec,
+            step_spec,
+            agent_layer.as_ref(),
+        );
+        if let Some(rt) = runtime_override.filter(|s| !s.trim().is_empty()) {
+            eff.runtime = rt.to_string();
+            if let Some(rt_def) = load_runtime_defaults_layer(store, rt)? {
+                eff.binary_path = rt_def.binary_path;
+                eff.extra_args = rt_def.extra_args;
+                for (k, v) in rt_def.env {
+                    eff.env.entry(k).or_insert(v);
+                }
+                if model_override.is_none() && rt != prelim_rt {
+                    eff.model = rt_def.default_model;
+                    eff.reasoning_effort = rt_def.default_reasoning_effort;
+                }
+            }
+        }
+        if let Some(m) = model_override.filter(|s| !s.trim().is_empty()) {
+            eff.model = Some(m.to_string());
+        }
+        if let Some(e) = effort_override.filter(|s| !s.trim().is_empty()) {
+            eff.reasoning_effort = Some(e.to_string());
+        }
+        Ok(eff)
+    }
+
+    fn resolve_orchestrator_effective_config(
+        &self,
+        wf: &WorkflowSpec,
+        runtime_override: Option<&str>,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
+    ) -> Result<EffectiveStepConfig, OrchestratorError> {
+        let store = self.engine.store();
+        let ws_layer = store
+            .get_workspace(&self.workspace_id)?
+            .map(workspace_to_merge_layer);
+        let agent_layer = load_agent_layer(
+            store,
+            self.engine.template_root(),
+            Some(&wf.orchestrator.agent),
+        );
+        let synth_node = NodeSpec {
+            id: "_orchestrator".into(),
+            order: 0,
+            name: "Orchestrator".into(),
+            mode: zf_contracts::dsl::NodeMode::Standard,
+            depends_on: Vec::new(),
+            when: None,
+            agent: Some(wf.orchestrator.agent.clone()),
+            runtime: wf.orchestrator.runtime.clone(),
+            model: wf.orchestrator.model.clone(),
+            reasoning_effort: wf.orchestrator.reasoning_effort.clone(),
+            skills: vec!["zf-resume-recovery".into()],
+            hooks: Vec::new(),
+            mcp: Vec::new(),
+            cli: Vec::new(),
+            env: Default::default(),
+            worktree: zf_contracts::dsl::WorktreeMode::Inherit,
+            steps: Vec::new(),
+            artifacts: Vec::new(),
+            review_gate: None,
+            transitions: Vec::new(),
+            on_failure: None,
+            plan_source: None,
+            constraints: None,
+            join_policy: zf_contracts::dsl::JoinPolicy::AllSuccess,
+            item_template: None,
+        };
+        let prelim_rt = runtime_override
+            .map(ToString::to_string)
+            .or_else(|| wf.orchestrator.runtime.clone())
+            .or_else(|| agent_layer.as_ref().and_then(|a| a.runtime_id.clone()))
+            .or_else(|| wf.shared.runtime.clone())
+            .or_else(|| ws_layer.as_ref().and_then(|w| w.default_runtime.clone()))
+            .unwrap_or_else(|| "zero".to_string());
+        let rt_defaults = load_runtime_defaults_layer(store, &prelim_rt)?;
+        let mut eff = resolve_merged_execution_config(
+            ws_layer.as_ref(),
+            rt_defaults.as_ref(),
+            wf,
+            &synth_node,
+            None,
+            agent_layer.as_ref(),
+        );
+        if let Some(rt) = runtime_override.filter(|s| !s.trim().is_empty()) {
+            eff.runtime = rt.to_string();
+            if let Some(rt_def) = load_runtime_defaults_layer(store, rt)? {
+                eff.binary_path = rt_def.binary_path;
+                eff.extra_args = rt_def.extra_args;
+                if model_override.is_none() && rt != prelim_rt {
+                    eff.model = rt_def.default_model;
+                    eff.reasoning_effort = rt_def.default_reasoning_effort;
+                }
+            }
+        }
+        if let Some(m) = model_override.filter(|s| !s.trim().is_empty()) {
+            eff.model = Some(m.to_string());
+        }
+        if let Some(e) = effort_override.filter(|s| !s.trim().is_empty()) {
+            eff.reasoning_effort = Some(e.to_string());
+        }
+        Ok(eff)
+    }
+
     async fn run_runtime_target(
         &self,
         target: ExecutionTarget<'_>,
@@ -532,7 +870,7 @@ impl OrchestratorService {
             .signer
             .sign(&RunTokenClaims {
                 token_id: format!("tok-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
-                role: RunRole::Executor,
+                role: target.role,
                 workspace_id: self.workspace_id.clone(),
                 flow_id: target.flow_id.to_string(),
                 node_key: Some(target.node_key.to_string()),
@@ -557,6 +895,8 @@ impl OrchestratorService {
             target.rework_count,
         )?;
 
+        let (resolved_skills, resolved_mcps) = resolve_shared_assets(store, &target.eff)?;
+
         let prepared = prepare_exec_env(ExecEnvSpec {
             workspace_root: self.engine.workspace_root(),
             templates_and_builtins_root: self.engine.template_root(),
@@ -566,6 +906,8 @@ impl OrchestratorService {
             node_key: target.node_key,
             step_key: target.step_key,
             eff: &target.eff,
+            resolved_skills: &resolved_skills,
+            resolved_mcps: &resolved_mcps,
             prompt: target.prompt,
             upstream_recall_hints: &upstream_hints,
             rework_context: rework_ctx.as_deref(),
@@ -602,23 +944,42 @@ impl OrchestratorService {
             final_summary: None,
             input_tokens: 0,
             output_tokens: 0,
+            thinking: None,
+            thinking_duration_s: None,
+            tool_calls: Vec::new(),
         };
         let mut recorded_events: Vec<(String, String)> = Vec::new();
         let mut tool_calls_to_audit: Vec<(String, String)> = Vec::new();
+        let mut thinking_buf = String::new();
+        let mut thinking_started_at: Option<Instant> = None;
+        let mut thinking_ended_at: Option<Instant> = None;
+        let mut recorded_tools: Vec<RecordedToolCall> = Vec::new();
+        let mut tool_start_times: HashMap<String, Instant> = HashMap::new();
 
         let flow_id_owned = target.flow_id.to_string();
+        let channel_owned = target.channel.to_string();
         let node_key_owned = target.node_key.to_string();
         let step_key_owned = target.step_key.map(ToString::to_string);
         let runtime_id_owned = target.eff.runtime.clone();
+        let model_id_owned = target.eff.model.clone();
 
-        let emit_delta = |role: &str, content: String| {
+        let emit_delta = |role: &str,
+                          call_id: Option<String>,
+                          tool_name: Option<String>,
+                          is_error: Option<bool>,
+                          content: String| {
             if let Some(cb) = &on_delta {
                 cb(AgentStreamDelta {
                     flow_id: flow_id_owned.clone(),
+                    channel: channel_owned.clone(),
                     node_key: node_key_owned.clone(),
                     step_key: step_key_owned.clone(),
                     role: role.to_string(),
                     runtime_id: runtime_id_owned.clone(),
+                    model_id: model_id_owned.clone(),
+                    call_id,
+                    tool_name,
+                    is_error,
                     content,
                 });
             }
@@ -632,22 +993,64 @@ impl OrchestratorService {
             |ev| match ev {
                 AgentEvent::SessionBound(sid) => outcome.session_id = Some(sid.clone()),
                 AgentEvent::ThinkingDelta(t) => {
-                    emit_delta("thinking", t.clone());
+                    if thinking_started_at.is_none() {
+                        thinking_started_at = Some(Instant::now());
+                    }
+                    thinking_buf.push_str(&t);
+                    emit_delta("thinking", None, None, None, t.clone());
                     recorded_events.push(("thinking".into(), t.clone()));
                 }
                 AgentEvent::TextDelta(t) => {
-                    emit_delta("assistant", t.clone());
+                    if thinking_started_at.is_some() && thinking_ended_at.is_none() {
+                        thinking_ended_at = Some(Instant::now());
+                    }
+                    emit_delta("assistant", None, None, None, t.clone());
                     recorded_events.push(("assistant".into(), t.clone()));
                 }
                 AgentEvent::ToolStarted((cid, spec)) => {
+                    let (kind, title, target_str) = parse_tool_spec(&spec);
+                    tool_start_times.insert(cid.clone(), Instant::now());
+                    recorded_tools.push(RecordedToolCall {
+                        id: cid.clone(),
+                        kind,
+                        title: title.clone(),
+                        target: target_str.clone(),
+                        status: "running".into(),
+                        duration_ms: None,
+                        output: None,
+                    });
+                    let display_target = target_str.unwrap_or_else(|| spec.clone());
+                    emit_delta(
+                        "tool_call",
+                        Some(cid.clone()),
+                        Some(title),
+                        None,
+                        display_target,
+                    );
                     let msg = format!("{cid}: {spec}");
-                    emit_delta("tool_call", msg.clone());
                     recorded_events.push(("tool_call".into(), msg));
                     tool_calls_to_audit.push((cid.clone(), spec.clone()));
                 }
                 AgentEvent::ToolFinished((cid, is_err, out)) => {
+                    let dur_ms = tool_start_times
+                        .remove(cid.as_str())
+                        .map(|t| t.elapsed().as_millis() as u64);
+                    let truncated_out: String = out.chars().take(4000).collect();
+                    if let Some(tc) = recorded_tools.iter_mut().rev().find(|t| t.id == *cid) {
+                        tc.status = if *is_err { "error" } else { "done" }.into();
+                        tc.duration_ms = dur_ms;
+                        if !truncated_out.trim().is_empty() {
+                            tc.output = Some(truncated_out.clone());
+                        }
+                    }
+                    emit_delta(
+                        "tool_result",
+                        Some(cid.clone()),
+                        None,
+                        Some(*is_err),
+                        truncated_out,
+                    );
                     let msg = format!("{cid} (err={is_err}): {out}");
-                    emit_delta("tool_result", msg.clone());
                     recorded_events.push(("tool_result".into(), msg));
                 }
                 AgentEvent::Usage(u) => {
@@ -656,7 +1059,7 @@ impl OrchestratorService {
                 }
                 AgentEvent::Warning(w) => {
                     let msg = format!("[WARN] {w}");
-                    emit_delta("system", msg.clone());
+                    emit_delta("system", None, None, Some(false), msg.clone());
                     recorded_events.push(("system".into(), msg));
                 }
                 AgentEvent::Completed(sum) => {
@@ -664,13 +1067,22 @@ impl OrchestratorService {
                 }
                 AgentEvent::Failed(f) => {
                     let msg = format!("[FAILED] {f}");
-                    emit_delta("system", msg.clone());
+                    emit_delta("system", None, None, Some(true), msg.clone());
                     recorded_events.push(("system".into(), msg));
                 }
                 _ => {}
             },
         )
         .await?;
+
+        if !thinking_buf.trim().is_empty() {
+            outcome.thinking = Some(thinking_buf);
+            if let Some(start) = thinking_started_at {
+                let end = thinking_ended_at.unwrap_or_else(Instant::now);
+                outcome.thinking_duration_s = Some(end.saturating_duration_since(start).as_secs_f64());
+            }
+        }
+        outcome.tool_calls = recorded_tools;
 
         let hctx = HookContext {
             flow_id: target.flow_id.to_string(),
@@ -700,20 +1112,29 @@ impl OrchestratorService {
             }
         }
 
-        // 持久化全部 subagent 只读对话与工具事件供桌面 UI 观测
+        // 持久化全部 subagent 只读对话与工具事件供桌面 UI 观测（编排实时对话只返回最终文本）
+        let mut text_collected = String::new();
         for (role, content) in recorded_events {
-            store.append_transcript_item(&NewTranscriptItem {
-                flow_id: target.flow_id,
-                channel: "subagent",
-                node_key: Some(target.node_key),
-                step_key: target.step_key,
-                attempt: target.attempt,
-                role: &role,
-                runtime_id: Some(&target.eff.runtime),
-                model_id: target.eff.model.as_deref(),
-                content: &content,
-                metadata: serde_json::json!({ "session_id": outcome.session_id }),
-            })?;
+            if role == "assistant" {
+                text_collected.push_str(&content);
+            }
+            if target.channel == "subagent" {
+                store.append_transcript_item(&NewTranscriptItem {
+                    flow_id: target.flow_id,
+                    channel: "subagent",
+                    node_key: Some(target.node_key),
+                    step_key: target.step_key,
+                    attempt: target.attempt,
+                    role: &role,
+                    runtime_id: Some(&target.eff.runtime),
+                    model_id: target.eff.model.as_deref(),
+                    content: &content,
+                    metadata: serde_json::json!({ "session_id": outcome.session_id }),
+                })?;
+            }
+        }
+        if outcome.final_summary.is_none() && !text_collected.is_empty() {
+            outcome.final_summary = Some(text_collected);
         }
 
         // 退出前守卫 (`before_stop`)：核查是否仍缺失必填交付件且无挂起审批单
@@ -953,4 +1374,256 @@ fn build_rework_context(
         ));
     }
     Ok(Some(sections.join("\n\n")))
+}
+
+fn workspace_to_merge_layer(ws: zf_store::WorkspaceRecord) -> WorkspaceMergeLayer {
+    WorkspaceMergeLayer {
+        default_runtime: Some(ws.default_runtime),
+        default_model: ws.default_model,
+        default_reasoning_effort: ws.default_reasoning_effort,
+        skills: ws.skills,
+        mcps: ws.mcps,
+        hooks: ws.hooks,
+        cli: ws.cli_tools,
+        env: ws.env,
+    }
+}
+
+fn load_runtime_defaults_layer(
+    store: &Store,
+    runtime_id: &str,
+) -> Result<Option<RuntimeDefaultsLayer>, OrchestratorError> {
+    let Some(cfg) = store.get_runtime_config(runtime_id)? else {
+        return Ok(None);
+    };
+    Ok(Some(RuntimeDefaultsLayer {
+        runtime_id: cfg.runtime_id,
+        binary_path: cfg.binary_path,
+        default_model: cfg.default_model,
+        default_reasoning_effort: cfg.default_reasoning_effort,
+        env: cfg.env,
+        extra_args: cfg.extra_args,
+    }))
+}
+
+fn load_agent_layer(
+    store: &Store,
+    template_root: &Path,
+    agent_ref: Option<&str>,
+) -> Option<AgentConfigLayer> {
+    let raw_ref = agent_ref?;
+    if let Ok(Some(rec)) = store.get_agent(raw_ref) {
+        let mut builtin_hooks = Vec::new();
+        let mut custom_hooks = Vec::new();
+        for h in rec.hooks {
+            if !h.enabled {
+                continue;
+            }
+            match h.kind {
+                AgentHookKind::Builtin => builtin_hooks.push(h.id),
+                AgentHookKind::Command => custom_hooks.push(h),
+            }
+        }
+        return Some(AgentConfigLayer {
+            id: rec.id,
+            runtime_id: rec.runtime_id,
+            model_id: rec.model_id,
+            reasoning_effort: rec.reasoning_effort,
+            skills: rec.skills,
+            mcps: rec.mcps,
+            hooks: builtin_hooks,
+            custom_hooks,
+            cli: rec.cli_tools,
+            env: rec.env,
+            tools_policy: rec.tools_policy,
+            system_prompt: Some(rec.system_prompt),
+        });
+    }
+
+    let direct = template_root.join(raw_ref);
+    let fallback = template_root
+        .join("builtins")
+        .join("agents")
+        .join(format!("{}.md", normalize_agent_id(raw_ref)));
+    let path = if direct.is_file() { direct } else { fallback };
+    let content = std::fs::read_to_string(path).ok()?;
+    let def = parse_agent_markdown(&content).ok()?;
+    let mut layer = AgentConfigLayer::from(&def.manifest);
+    layer.system_prompt = Some(def.system_prompt);
+    Some(layer)
+}
+
+fn resolve_shared_assets(
+    store: &Store,
+    eff: &EffectiveStepConfig,
+) -> Result<(Vec<ResolvedSkillContent>, Vec<ResolvedMcpServer>), OrchestratorError> {
+    let all_skills = store.list_shared_skills()?;
+    let all_mcps = store.list_shared_mcps()?;
+
+    let mut skills = Vec::new();
+    for sk_id in &eff.skills {
+        if let Some(rec) = all_skills.iter().find(|s| s.id == *sk_id && s.enabled) {
+            skills.push(ResolvedSkillContent {
+                id: rec.id.clone(),
+                content_md: rec.content_md.clone(),
+            });
+        }
+    }
+
+    let mut mcps = Vec::new();
+    for mcp_id in &eff.mcp {
+        if let Some(rec) = all_mcps.iter().find(|m| m.id == *mcp_id && m.enabled) {
+            mcps.push(ResolvedMcpServer {
+                id: rec.id.clone(),
+                transport: rec.transport.clone(),
+                command: rec.command.clone(),
+                args: rec.args.clone(),
+                url: rec.url.clone(),
+                headers: rec.headers.clone(),
+                env: rec.env.clone(),
+            });
+        }
+    }
+    Ok((skills, mcps))
+}
+
+/// 预览指定工作空间下某个 Agent 与默认工作流上下文合并后的有效执行配置。
+pub fn preview_merged_agent_config(
+    store: &Store,
+    template_root: &Path,
+    workspace_id: &str,
+    agent_id: &str,
+) -> Result<EffectiveStepConfig, OrchestratorError> {
+    let ws_layer = store
+        .get_workspace(workspace_id)?
+        .map(workspace_to_merge_layer);
+    let agent_layer = load_agent_layer(store, template_root, Some(agent_id));
+    let target_rt = agent_layer
+        .as_ref()
+        .and_then(|a| a.runtime_id.clone())
+        .or_else(|| ws_layer.as_ref().and_then(|w| w.default_runtime.clone()))
+        .unwrap_or_else(|| "zero".to_string());
+    let rt_defaults = load_runtime_defaults_layer(store, &target_rt)?;
+
+    let empty_wf = WorkflowSpec {
+        schema: "zeroflow/v1".into(),
+        id: "workspace-preview".into(),
+        name: "Preview".into(),
+        version: "1.0.0".into(),
+        description: None,
+        inputs: Default::default(),
+        orchestrator: zf_contracts::dsl::OrchestratorSpec {
+            agent: agent_id.to_string(),
+            runtime: None,
+            model: None,
+            reasoning_effort: None,
+            extra_prompt: None,
+        },
+        shared: Default::default(),
+        security_floor: Default::default(),
+        nodes: Vec::new(),
+    };
+    let synth_node = NodeSpec {
+        id: "preview-node".into(),
+        order: 1,
+        name: "Preview".into(),
+        mode: zf_contracts::dsl::NodeMode::Standard,
+        depends_on: Vec::new(),
+        when: None,
+        agent: Some(agent_id.to_string()),
+        runtime: None,
+        model: None,
+        reasoning_effort: None,
+        skills: Vec::new(),
+        hooks: Vec::new(),
+        mcp: Vec::new(),
+        cli: Vec::new(),
+        env: Default::default(),
+        worktree: zf_contracts::dsl::WorktreeMode::Inherit,
+        steps: Vec::new(),
+        artifacts: Vec::new(),
+        review_gate: None,
+        transitions: Vec::new(),
+        on_failure: None,
+        plan_source: None,
+        constraints: None,
+        join_policy: zf_contracts::dsl::JoinPolicy::AllSuccess,
+        item_template: None,
+    };
+
+    Ok(resolve_merged_execution_config(
+        ws_layer.as_ref(),
+        rt_defaults.as_ref(),
+        &empty_wf,
+        &synth_node,
+        None,
+        agent_layer.as_ref(),
+    ))
+}
+
+/// 将 `AgentHookConfig` 构造辅助函数重导出，便于外部构造安全钩子列表。
+pub fn default_mandatory_agent_hooks() -> Vec<AgentHookConfig> {
+    zf_contracts::dsl::MANDATORY_SECURITY_HOOKS
+        .iter()
+        .map(|id| AgentHookConfig {
+            id: (*id).to_string(),
+            kind: AgentHookKind::Builtin,
+            event: "PreToolUse".into(),
+            matcher: "*".into(),
+            command: String::new(),
+            timeout_ms: None,
+            enabled: true,
+        })
+        .collect()
+}
+
+fn parse_tool_spec(spec: &str) -> (String, String, Option<String>) {
+    let (raw_title, raw_rest) = match spec.split_once(':') {
+        Some((t, r)) => (t.trim(), Some(r.trim())),
+        None => (spec.trim(), None),
+    };
+    let lower = raw_title.to_ascii_lowercase();
+    let kind = if lower.contains("read") || lower.contains("view") || lower.contains("cat") {
+        "read"
+    } else if lower.contains("edit") || lower.contains("write") || lower.contains("patch") {
+        "edit"
+    } else if lower.contains("grep")
+        || lower.contains("glob")
+        || lower.contains("search")
+        || lower.contains("find")
+    {
+        "search"
+    } else if lower.contains("dispatch") || lower.contains("expand") {
+        "dispatch"
+    } else {
+        "command"
+    };
+
+    let target = raw_rest.and_then(|rest| {
+        if rest.is_empty() || rest == "{}" {
+            return None;
+        }
+        if rest.starts_with('{') {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(rest) {
+                for key in [
+                    "file_path",
+                    "path",
+                    "command",
+                    "pattern",
+                    "query",
+                    "url",
+                    "artifact_name",
+                ] {
+                    if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+                        let clipped: String = s.chars().take(120).collect();
+                        return Some(clipped);
+                    }
+                }
+            }
+        }
+        let clipped: String = rest.chars().take(120).collect();
+        Some(clipped)
+    });
+
+    (kind.to_string(), raw_title.to_string(), target)
 }

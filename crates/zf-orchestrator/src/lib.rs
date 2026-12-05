@@ -4,8 +4,12 @@ pub mod execenv;
 pub mod orchestrator;
 pub mod watchdog;
 
-pub use execenv::{prepare_exec_env, ExecEnvError, ExecEnvSpec, PreparedExecEnv};
+pub use execenv::{
+    prepare_exec_env, ExecEnvError, ExecEnvSpec, PreparedExecEnv, ResolvedMcpServer,
+    ResolvedSkillContent,
+};
 pub use orchestrator::{
-    AgentDeltaCallback, AgentStreamDelta, OrchestratorError, OrchestratorService, RunOutcome,
+    default_mandatory_agent_hooks, preview_merged_agent_config, AgentDeltaCallback,
+    AgentStreamDelta, OrchestratorError, OrchestratorService, RecordedToolCall, RunOutcome,
 };
 pub use watchdog::{drain_events_with_watchdog, WatchdogError};

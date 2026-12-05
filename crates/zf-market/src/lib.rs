@@ -576,6 +576,23 @@ impl LocalMarketCatalog {
         let _ = fs::remove_dir_all(&tmp);
         Ok(found_layout)
     }
+
+    pub fn delete_package(&self, id: &str, version: &str) -> Result<(), MarketError> {
+        let mut cat = self.load_catalog()?;
+        let pos = cat
+            .packages
+            .iter()
+            .position(|p| p.id == id && (version.is_empty() || version == "latest" || p.version == version))
+            .ok_or_else(|| MarketError::NotFound(format!("{id}@{version}")))?;
+        let removed = cat.packages.remove(pos);
+        let zfw_path = self.root.join(&removed.archive_rel_path);
+        if zfw_path.is_file() {
+            let _ = fs::remove_file(&zfw_path);
+        }
+        let s = toml::to_string_pretty(&cat).map_err(|e| MarketError::Toml(e.to_string()))?;
+        fs::write(self.root.join("catalog.toml"), s)?;
+        Ok(())
+    }
 }
 
 fn collect_files_sorted(

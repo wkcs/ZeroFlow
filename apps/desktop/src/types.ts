@@ -3,8 +3,29 @@ export interface WorkspaceRecord {
   name: string;
   root_path: string;
   default_runtime: string;
+  default_model?: string | null;
+  default_reasoning_effort?: string | null;
   max_concurrency: number;
+  skills: string[];
+  mcps: string[];
+  hooks: string[];
+  cli_tools: string[];
+  env: Record<string, string>;
   created_at: string;
+}
+
+export interface WorkspaceConfigInput {
+  workspace_id: string;
+  name: string;
+  default_runtime: string;
+  default_model?: string | null;
+  default_reasoning_effort?: string | null;
+  max_concurrency: number;
+  skills: string[];
+  mcps: string[];
+  hooks: string[];
+  cli_tools: string[];
+  env: Record<string, string>;
 }
 
 export interface FlowRecord {
@@ -208,23 +229,194 @@ export interface FlowDetail {
   resume_md: string;
 }
 
+export interface ModelDescriptor {
+  id: string;
+  display_name: string;
+  context_window: number;
+  description?: string | null;
+  is_default: boolean;
+  default_reasoning_effort?: string | null;
+  supported_reasoning_efforts: string[];
+}
+
 export interface RuntimeInfo {
   id: string;
   display_name: string;
   cli_version: string | null;
+  binary_path: string | null;
+  online: boolean;
   authenticated: boolean;
+  account_label: string | null;
   status_message: string | null;
   capabilities: {
     supports_resume: boolean;
     supports_tool_blacklist: boolean;
     supports_hooks: boolean;
     supports_mcp: boolean;
+    supports_reasoning_effort: boolean;
   };
-  models: Array<{
-    id: string;
-    display_name: string;
-    context_window: number;
-  }>;
+  models: ModelDescriptor[];
+}
+
+export type RuntimeStatus = "ready" | "need_login" | "offline" | "disabled";
+
+export interface RuntimeView {
+  runtime_id: string;
+  display_name: string;
+  adapter_id: string;
+  enabled: boolean;
+  status: RuntimeStatus;
+  binary_path: string | null;
+  default_model: string | null;
+  default_reasoning_effort: string | null;
+  env: Record<string, string>;
+  extra_args: string[];
+  last_scanned_at: string | null;
+  scan: RuntimeInfo | null;
+}
+
+export interface RuntimeConfigInput {
+  runtime_id: string;
+  display_name?: string;
+  enabled: boolean;
+  binary_path?: string | null;
+  default_model?: string | null;
+  default_reasoning_effort?: string | null;
+  env: Record<string, string>;
+  extra_args: string[];
+  rescan?: boolean;
+}
+
+export interface PluginDescriptor {
+  name: string;
+  version: string;
+  state: string;
+  category: string;
+  description: string;
+  interfaces: string[];
+  attributes: Record<string, string>;
+}
+
+export interface AgentHookConfig {
+  id: string;
+  kind: "builtin" | "command";
+  event: string;
+  matcher: string;
+  command: string;
+  timeout_ms?: number | null;
+  enabled: boolean;
+}
+
+export interface ToolsPolicy {
+  allow_shell: boolean;
+  allow_file_write: boolean;
+  worktree_isolation?: string | null;
+  disallowed_tools: string[];
+}
+
+export interface AgentProfile {
+  id: string;
+  name: string;
+  description: string;
+  role_kind: "orchestrator" | "executor" | string;
+  source: "builtin" | "custom" | string;
+  runtime_id: string | null;
+  model_id: string | null;
+  reasoning_effort: string | null;
+  skills: string[];
+  mcps: string[];
+  hooks: AgentHookConfig[];
+  cli_tools: string[];
+  tools_policy: ToolsPolicy;
+  env: Record<string, string>;
+  system_prompt: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentProfileInput {
+  id: string;
+  name: string;
+  description: string;
+  role_kind: string;
+  runtime_id: string | null;
+  model_id: string | null;
+  reasoning_effort: string | null;
+  skills: string[];
+  mcps: string[];
+  hooks: AgentHookConfig[];
+  cli_tools: string[];
+  tools_policy: ToolsPolicy;
+  env: Record<string, string>;
+  system_prompt: string;
+}
+
+export interface SharedSkill {
+  id: string;
+  name: string;
+  description: string;
+  source: string;
+  source_path: string | null;
+  content_md: string;
+  tags: string[];
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SharedSkillInput {
+  id: string;
+  name: string;
+  description: string;
+  content_md: string;
+  tags: string[];
+  enabled: boolean;
+}
+
+export interface SharedMcpServer {
+  id: string;
+  name: string;
+  description: string;
+  transport: "stdio" | "http" | "sse" | string;
+  command: string | null;
+  args: string[];
+  url: string | null;
+  headers: Record<string, string>;
+  env: Record<string, string>;
+  source: string;
+  enabled: boolean;
+  tags: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SharedMcpInput {
+  id: string;
+  name: string;
+  description: string;
+  transport: string;
+  command: string | null;
+  args: string[];
+  url: string | null;
+  headers: Record<string, string>;
+  env: Record<string, string>;
+  enabled: boolean;
+  tags: string[];
+}
+
+export interface MergedConfigPreview {
+  runtime: string;
+  model: string | null;
+  reasoning_effort: string | null;
+  agent: string | null;
+  skills: string[];
+  hooks: string[];
+  custom_hooks: AgentHookConfig[];
+  mcp: string[];
+  cli: string[];
+  env: Record<string, string>;
+  disallowed_tools: string[];
+  tools_policy: ToolsPolicy;
 }
 
 export interface MarketEntry {

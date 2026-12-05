@@ -1,23 +1,32 @@
 //! Tauri v2 前端 IPC Commands 与可直接用于集成测试的服务方法。
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, State};
+use zf_contracts::agent::{AgentHookConfig, ToolsPolicy};
 use zf_contracts::dsl::parse_workflow_yaml;
 use zf_contracts::model::{ApprovalVerdict, InlineCommentThread};
-use zf_contracts::zeroflow_runtime::types::{ModelDescriptor, RuntimeCapability};
-use zf_host::ZF_PUBLISHER;
+use zf_contracts::zeroflow_runtime::types::{EnvPair, ModelDescriptor, RuntimeCapability, RuntimeInfo};
+use zf_host::{PluginDescriptor, ZF_PUBLISHER};
 use zf_market::{pack_workflow_dir, CatalogEntry};
-use zf_orchestrator::AgentDeltaCallback;
-use zf_store::{
-    ApprovalRecord, ArtifactVersionRecord, FlowRecord, NodeRecord, StepRecord,
-    TranscriptItemRecord, WorkspaceRecord,
+use zf_orchestrator::{
+    default_mandatory_agent_hooks, preview_merged_agent_config as compute_merged_agent_config,
+    AgentDeltaCallback,
 };
+use zf_store::{
+    AgentProfileRecord, ApprovalRecord, ArtifactVersionRecord, FlowRecord, NodeRecord,
+    RuntimeConfigRecord, SharedMcpRecord, SharedSkillRecord, StepRecord, TranscriptItemRecord,
+    WorkspaceRecord,
+};
+use zf_vault::{ArtifactVault, WorkspaceToml};
 
-use crate::state::DesktopAppState;
+use crate::state::{parse_skill_title_and_desc, reset_builtin_agent_from_md, DesktopAppState};
 
 #[derive(Debug, Clone)]
 pub struct MarketPublishParams<'a> {
@@ -55,10 +64,30 @@ pub struct RuntimeInfoDto {
     pub id: String,
     pub display_name: String,
     pub cli_version: Option<String>,
+    pub binary_path: Option<String>,
+    pub online: bool,
     pub authenticated: bool,
+    pub account_label: Option<String>,
     pub status_message: Option<String>,
     pub capabilities: RuntimeCapabilityDto,
     pub models: Vec<ModelDescriptorDto>,
+}
+
+impl From<RuntimeInfo> for RuntimeInfoDto {
+    fn from(r: RuntimeInfo) -> Self {
+        Self {
+            id: r.id,
+            display_name: r.display_name,
+            cli_version: r.cli_version,
+            binary_path: r.binary_path,
+            online: r.online,
+            authenticated: r.authenticated,
+            account_label: r.account_label,
+            status_message: r.status_message,
+            capabilities: r.capabilities.into(),
+            models: r.models.into_iter().map(Into::into).collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +96,7 @@ pub struct RuntimeCapabilityDto {
     pub supports_tool_blacklist: bool,
     pub supports_hooks: bool,
     pub supports_mcp: bool,
+    pub supports_reasoning_effort: bool,
 }
 
 impl From<RuntimeCapability> for RuntimeCapabilityDto {
@@ -76,6 +106,7 @@ impl From<RuntimeCapability> for RuntimeCapabilityDto {
             supports_tool_blacklist: c.supports_tool_blacklist,
             supports_hooks: c.supports_hooks,
             supports_mcp: c.supports_mcp,
+            supports_reasoning_effort: c.supports_reasoning_effort,
         }
     }
 }
@@ -85,6 +116,10 @@ pub struct ModelDescriptorDto {
     pub id: String,
     pub display_name: String,
     pub context_window: u32,
+    pub description: Option<String>,
+    pub is_default: bool,
+    pub default_reasoning_effort: Option<String>,
+    pub supported_reasoning_efforts: Vec<String>,
 }
 
 impl From<ModelDescriptor> for ModelDescriptorDto {
@@ -93,8 +128,116 @@ impl From<ModelDescriptor> for ModelDescriptorDto {
             id: m.id,
             display_name: m.display_name,
             context_window: m.context_window,
+            description: m.description,
+            is_default: m.is_default,
+            default_reasoning_effort: m.default_reasoning_effort,
+            supported_reasoning_efforts: m.supported_reasoning_efforts,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeViewDto {
+    pub runtime_id: String,
+    pub display_name: String,
+    pub adapter_id: String,
+    pub enabled: bool,
+    pub status: String,
+    pub binary_path: Option<String>,
+    pub default_model: Option<String>,
+    pub default_reasoning_effort: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub extra_args: Vec<String>,
+    pub last_scanned_at: Option<String>,
+    pub scan: Option<RuntimeInfoDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeConfigInput {
+    pub runtime_id: String,
+    pub display_name: Option<String>,
+    pub enabled: bool,
+    pub binary_path: Option<String>,
+    pub default_model: Option<String>,
+    pub default_reasoning_effort: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub extra_args: Vec<String>,
+    #[serde(default)]
+    pub rescan: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceConfigInput {
+    pub workspace_id: String,
+    pub name: String,
+    pub default_runtime: String,
+    pub default_model: Option<String>,
+    pub default_reasoning_effort: Option<String>,
+    pub max_concurrency: u32,
+    pub skills: Vec<String>,
+    pub mcps: Vec<String>,
+    pub hooks: Vec<String>,
+    pub cli_tools: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentProfileInput {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub role_kind: String,
+    pub runtime_id: Option<String>,
+    pub model_id: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub skills: Vec<String>,
+    pub mcps: Vec<String>,
+    pub hooks: Vec<AgentHookConfig>,
+    pub cli_tools: Vec<String>,
+    pub tools_policy: ToolsPolicy,
+    pub env: BTreeMap<String, String>,
+    pub system_prompt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedSkillInput {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub content_md: String,
+    pub tags: Vec<String>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedMcpInput {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub transport: String,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub url: Option<String>,
+    pub headers: BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
+    pub enabled: bool,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergedConfigPreviewDto {
+    pub runtime: String,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub agent: Option<String>,
+    pub skills: Vec<String>,
+    pub hooks: Vec<String>,
+    pub custom_hooks: Vec<AgentHookConfig>,
+    pub mcp: Vec<String>,
+    pub cli: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub disallowed_tools: Vec<String>,
+    pub tools_policy: ToolsPolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -251,17 +394,42 @@ impl DesktopAppState {
         brief: &str,
         runtime_override: Option<&str>,
     ) -> Result<ExecuteOutcomeDto, String> {
+        self.svc_execute_node_with_options(
+            workspace_id,
+            flow_id,
+            node_key,
+            brief,
+            runtime_override,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn svc_execute_node_with_options(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        node_key: &str,
+        brief: &str,
+        runtime_override: Option<&str>,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
+    ) -> Result<ExecuteOutcomeDto, String> {
         let (_, orch) = self
             .get_workspace_services(workspace_id)
             .await
             .map_err(|e| e.to_string())?;
         let cb = self.make_delta_callback();
         let res = orch
-            .execute_node_with_runtime_streaming(
+            .execute_node_with_options_streaming(
                 flow_id,
                 node_key,
                 brief,
                 runtime_override,
+                model_override,
+                effort_override,
                 Duration::from_secs(300),
                 Some(cb),
             )
@@ -283,17 +451,42 @@ impl DesktopAppState {
         brief: &str,
         runtime_override: Option<&str>,
     ) -> Result<ExecuteOutcomeDto, String> {
+        self.svc_execute_step_with_options(
+            workspace_id,
+            flow_id,
+            step_key,
+            brief,
+            runtime_override,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn svc_execute_step_with_options(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        step_key: &str,
+        brief: &str,
+        runtime_override: Option<&str>,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
+    ) -> Result<ExecuteOutcomeDto, String> {
         let (_, orch) = self
             .get_workspace_services(workspace_id)
             .await
             .map_err(|e| e.to_string())?;
         let cb = self.make_delta_callback();
         let res = orch
-            .execute_step_with_runtime_streaming(
+            .execute_step_with_options_streaming(
                 flow_id,
                 step_key,
                 brief,
                 runtime_override,
+                model_override,
+                effort_override,
                 Duration::from_secs(300),
                 Some(cb),
             )
@@ -342,18 +535,78 @@ impl DesktopAppState {
         })
     }
 
+    pub async fn svc_archive_flow(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+    ) -> Result<FlowRecord, String> {
+        let (engine, _) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let flow = engine.archive_flow(flow_id).map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        Ok(flow)
+    }
+
+    pub async fn svc_unarchive_flow(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+    ) -> Result<FlowRecord, String> {
+        let (engine, _) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let flow = engine.unarchive_flow(flow_id).map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        Ok(flow)
+    }
+
+    pub async fn svc_delete_flow(&self, workspace_id: &str, flow_id: &str) -> Result<(), String> {
+        let (engine, _) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        engine.delete_flow(flow_id).map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        self.emit_event("zeroflow://approval-updated", flow_id.to_string());
+        Ok(())
+    }
+
     pub async fn svc_chat_orchestrator(
         &self,
         workspace_id: &str,
         flow_id: &str,
         message: &str,
     ) -> Result<TranscriptItemRecord, String> {
+        self.svc_chat_orchestrator_opts(workspace_id, flow_id, message, None, None, None)
+            .await
+    }
+
+    pub async fn svc_chat_orchestrator_opts(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        message: &str,
+        runtime_override: Option<&str>,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
+    ) -> Result<TranscriptItemRecord, String> {
         let (_, orch) = self
             .get_workspace_services(workspace_id)
             .await
             .map_err(|e| e.to_string())?;
+        let cb = self.make_delta_callback();
         let rec = orch
-            .chat_with_orchestrator(flow_id, message)
+            .chat_with_orchestrator_opts(
+                flow_id,
+                message,
+                runtime_override,
+                model_override,
+                effort_override,
+                Some(cb),
+            )
             .await
             .map_err(|e| e.to_string())?;
         self.emit_event("zeroflow://flow-updated", flow_id.to_string());
@@ -573,25 +826,622 @@ impl DesktopAppState {
         Ok(entry)
     }
 
+    pub fn svc_market_delete_workflow(&self, id: &str, version: &str) -> Result<(), String> {
+        let matches = self.market.search(id).map_err(|e| e.to_string())?;
+        if let Some(entry) = matches
+            .iter()
+            .find(|e| e.id == id && (version.is_empty() || version == "latest" || e.version == version))
+        {
+            if entry.tags.iter().any(|t| t == "builtin") || entry.id == "feature-delivery" {
+                return Err(format!("内置工作流 `{id}` 不可删除"));
+            }
+        }
+        self.market
+            .delete_package(id, version)
+            .map_err(|e| e.to_string())
+    }
+
     pub async fn svc_probe_runtimes(&self) -> Result<Vec<RuntimeInfoDto>, String> {
         let rts = self
             .zpf_host
             .probe_all_runtimes()
             .await
             .map_err(|e| e.to_string())?;
-        Ok(rts
-            .into_iter()
-            .map(|r| RuntimeInfoDto {
-                id: r.id,
-                display_name: r.display_name,
-                cli_version: r.cli_version,
-                authenticated: r.authenticated,
-                status_message: r.status_message,
-                capabilities: r.capabilities.into(),
-                models: r.models.into_iter().map(Into::into).collect(),
-            })
-            .collect())
+        Ok(rts.into_iter().map(Into::into).collect())
     }
+
+    pub fn svc_list_plugins(&self) -> Vec<PluginDescriptor> {
+        self.zpf_host.list_plugins()
+    }
+
+    pub fn svc_list_runtime_configs(&self) -> Result<Vec<RuntimeViewDto>, String> {
+        let configs = self.store.list_runtime_configs().map_err(|e| e.to_string())?;
+        Ok(configs.into_iter().map(runtime_record_to_view).collect())
+    }
+
+    pub async fn svc_scan_runtime(&self, runtime_id: &str) -> Result<RuntimeViewDto, String> {
+        let mut cfg = self
+            .store
+            .get_runtime_config(runtime_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到运行时配置 `{runtime_id}`"))?;
+        self.scan_single_runtime_cfg(&mut cfg).await?;
+        Ok(runtime_record_to_view(cfg))
+    }
+
+    pub async fn svc_scan_local_runtimes(&self) -> Result<Vec<RuntimeViewDto>, String> {
+        let mut configs = self.store.list_runtime_configs().map_err(|e| e.to_string())?;
+        for cfg in &mut configs {
+            if cfg.enabled {
+                let _ = self.scan_single_runtime_cfg(cfg).await;
+            }
+        }
+        Ok(configs.into_iter().map(runtime_record_to_view).collect())
+    }
+
+    async fn scan_single_runtime_cfg(&self, cfg: &mut RuntimeConfigRecord) -> Result<(), String> {
+        let env_pairs: Vec<EnvPair> = cfg
+            .env
+            .iter()
+            .map(|(k, v)| EnvPair {
+                key: k.clone(),
+                value: v.clone(),
+            })
+            .collect();
+        let info = self
+            .zpf_host
+            .probe_runtime_with_config(&cfg.adapter_id, cfg.binary_path.clone(), env_pairs)
+            .await
+            .map_err(|e| e.to_string())?;
+        let dto: RuntimeInfoDto = info.into();
+        let now = Utc::now().to_rfc3339();
+        cfg.last_scanned_at = Some(now.clone());
+        cfg.updated_at = now;
+        if cfg.default_model.is_none() && !dto.models.is_empty() {
+            if let Some(m) = dto.models.iter().find(|m| m.is_default).or(dto.models.first()) {
+                cfg.default_model = Some(m.id.clone());
+                if cfg.default_reasoning_effort.is_none() {
+                    cfg.default_reasoning_effort = m.default_reasoning_effort.clone();
+                }
+            }
+        }
+        cfg.cached_scan_json = serde_json::to_string(&dto).ok();
+        self.store
+            .upsert_runtime_config(cfg)
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn svc_save_runtime_config(
+        &self,
+        input: RuntimeConfigInput,
+    ) -> Result<RuntimeViewDto, String> {
+        let mut cfg = self
+            .store
+            .get_runtime_config(&input.runtime_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到运行时配置 `{}`", input.runtime_id))?;
+        if let Some(dn) = input.display_name {
+            if !dn.trim().is_empty() {
+                cfg.display_name = dn.trim().to_string();
+            }
+        }
+        cfg.enabled = input.enabled;
+        cfg.binary_path = input.binary_path.filter(|s| !s.trim().is_empty());
+        cfg.default_model = input.default_model.filter(|s| !s.trim().is_empty());
+        cfg.default_reasoning_effort = input
+            .default_reasoning_effort
+            .filter(|s| !s.trim().is_empty());
+        cfg.env = input.env;
+        cfg.extra_args = input
+            .extra_args
+            .into_iter()
+            .filter(|a| !a.trim().is_empty())
+            .collect();
+        cfg.updated_at = Utc::now().to_rfc3339();
+        self.store
+            .upsert_runtime_config(&cfg)
+            .map_err(|e| e.to_string())?;
+        if input.rescan && cfg.enabled {
+            self.scan_single_runtime_cfg(&mut cfg).await?;
+        }
+        Ok(runtime_record_to_view(cfg))
+    }
+
+    pub fn svc_update_workspace_config(
+        &self,
+        input: WorkspaceConfigInput,
+    ) -> Result<WorkspaceRecord, String> {
+        let mut ws = self
+            .store
+            .get_workspace(&input.workspace_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("工作空间 `{}` 不存在", input.workspace_id))?;
+        if !input.name.trim().is_empty() {
+            ws.name = input.name.trim().to_string();
+        }
+        ws.default_runtime = input.default_runtime;
+        ws.default_model = input.default_model.filter(|s| !s.trim().is_empty());
+        ws.default_reasoning_effort = input
+            .default_reasoning_effort
+            .filter(|s| !s.trim().is_empty());
+        ws.max_concurrency = input.max_concurrency.max(1);
+        ws.skills = dedup_vec(input.skills);
+        let mut mcps = vec!["zeroflow-core".to_string()];
+        for m in input.mcps {
+            if !mcps.contains(&m) {
+                mcps.push(m);
+            }
+        }
+        ws.mcps = mcps;
+        ws.hooks = dedup_vec(input.hooks);
+        let mut cli = vec!["zf".to_string()];
+        for c in input.cli_tools {
+            if !cli.contains(&c) {
+                cli.push(c);
+            }
+        }
+        ws.cli_tools = cli;
+        ws.env = input.env;
+        self.store
+            .upsert_workspace(&ws)
+            .map_err(|e| e.to_string())?;
+
+        let vault = ArtifactVault::new(&ws.root_path, self.store.clone());
+        let _ = vault.init_workspace(&WorkspaceToml {
+            schema: 1,
+            workspace_id: ws.id.clone(),
+            name: ws.name.clone(),
+            default_runtime: ws.default_runtime.clone(),
+            default_model: ws.default_model.clone(),
+            default_reasoning_effort: ws.default_reasoning_effort.clone(),
+            max_concurrency: ws.max_concurrency,
+            skills: ws.skills.clone(),
+            mcps: ws.mcps.clone(),
+            hooks: ws.hooks.clone(),
+            cli_tools: ws.cli_tools.clone(),
+        });
+        Ok(ws)
+    }
+
+    pub fn svc_list_agents(&self) -> Result<Vec<AgentProfileRecord>, String> {
+        self.store.list_agents().map_err(|e| e.to_string())
+    }
+
+    pub fn svc_save_agent(&self, input: AgentProfileInput) -> Result<AgentProfileRecord, String> {
+        let id = input.id.trim().to_string();
+        if id.is_empty() {
+            return Err("Agent ID 不能为空".into());
+        }
+        let existing = self.store.get_agent(&id).map_err(|e| e.to_string())?;
+        let now = Utc::now().to_rfc3339();
+        let source = existing
+            .as_ref()
+            .map(|a| a.source.clone())
+            .unwrap_or_else(|| "custom".into());
+        let created_at = existing
+            .as_ref()
+            .map(|a| a.created_at.clone())
+            .unwrap_or_else(|| now.clone());
+
+        // 强制保留 3 个安全红线 Hooks 不可去除
+        let mut hooks = default_mandatory_agent_hooks();
+        for h in input.hooks {
+            if zf_contracts::dsl::MANDATORY_SECURITY_HOOKS.contains(&h.id.as_str()) {
+                continue;
+            }
+            hooks.push(h);
+        }
+        let mut mcps = vec!["zeroflow-core".to_string()];
+        for m in input.mcps {
+            if !mcps.contains(&m) {
+                mcps.push(m);
+            }
+        }
+        let mut cli_tools = vec!["zf".to_string()];
+        for c in input.cli_tools {
+            if !cli_tools.contains(&c) {
+                cli_tools.push(c);
+            }
+        }
+
+        let rec = AgentProfileRecord {
+            id,
+            name: input.name.trim().to_string(),
+            description: input.description,
+            role_kind: if input.role_kind == "orchestrator" {
+                "orchestrator".into()
+            } else {
+                "executor".into()
+            },
+            source,
+            runtime_id: input.runtime_id.filter(|s| !s.trim().is_empty()),
+            model_id: input.model_id.filter(|s| !s.trim().is_empty()),
+            reasoning_effort: input.reasoning_effort.filter(|s| !s.trim().is_empty()),
+            skills: dedup_vec(input.skills),
+            mcps,
+            hooks,
+            cli_tools,
+            tools_policy: input.tools_policy,
+            env: input.env,
+            system_prompt: input.system_prompt,
+            created_at,
+            updated_at: now,
+        };
+        self.store.upsert_agent(&rec).map_err(|e| e.to_string())?;
+        Ok(rec)
+    }
+
+    pub fn svc_delete_agent(&self, id: &str) -> Result<(), String> {
+        if let Some(existing) = self.store.get_agent(id).map_err(|e| e.to_string())? {
+            if existing.source == "builtin" {
+                return Err("内置 Agent 不可删除，请使用「恢复默认」".into());
+            }
+        }
+        self.store.delete_agent(id).map_err(|e| e.to_string())
+    }
+
+    pub fn svc_reset_builtin_agent(&self, id: &str) -> Result<AgentProfileRecord, String> {
+        reset_builtin_agent_from_md(&self.builtins_root, &self.store, id).map_err(|e| e.to_string())
+    }
+
+    pub fn svc_preview_merged_agent_config(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+    ) -> Result<MergedConfigPreviewDto, String> {
+        let eff = compute_merged_agent_config(&self.store, &self.builtins_root, workspace_id, agent_id)
+            .map_err(|e| e.to_string())?;
+        Ok(MergedConfigPreviewDto {
+            runtime: eff.runtime,
+            model: eff.model,
+            reasoning_effort: eff.reasoning_effort,
+            agent: eff.agent,
+            skills: eff.skills,
+            hooks: eff.hooks,
+            custom_hooks: eff.custom_hooks,
+            mcp: eff.mcp,
+            cli: eff.cli,
+            env: eff.env,
+            disallowed_tools: eff.disallowed_tools,
+            tools_policy: eff.tools_policy,
+        })
+    }
+
+    pub fn svc_list_shared_skills(&self) -> Result<Vec<SharedSkillRecord>, String> {
+        self.store.list_shared_skills().map_err(|e| e.to_string())
+    }
+
+    pub fn svc_save_shared_skill(
+        &self,
+        input: SharedSkillInput,
+    ) -> Result<SharedSkillRecord, String> {
+        let id = input.id.trim().to_string();
+        if id.is_empty() {
+            return Err("Skill ID 不能为空".into());
+        }
+        let existing = self
+            .store
+            .get_shared_skill(&id)
+            .map_err(|e| e.to_string())?;
+        let now = Utc::now().to_rfc3339();
+        let rec = SharedSkillRecord {
+            id,
+            name: if input.name.trim().is_empty() {
+                input.id.trim().to_string()
+            } else {
+                input.name.trim().to_string()
+            },
+            description: input.description,
+            source: existing
+                .as_ref()
+                .map(|s| s.source.clone())
+                .unwrap_or_else(|| "custom".into()),
+            source_path: existing.and_then(|s| s.source_path),
+            content_md: input.content_md,
+            tags: dedup_vec(input.tags),
+            enabled: input.enabled,
+            created_at: self
+                .store
+                .get_shared_skill(input.id.trim())
+                .ok()
+                .flatten()
+                .map(|s| s.created_at)
+                .unwrap_or_else(|| now.clone()),
+            updated_at: now,
+        };
+        self.store
+            .upsert_shared_skill(&rec)
+            .map_err(|e| e.to_string())?;
+        Ok(rec)
+    }
+
+    pub fn svc_delete_shared_skill(&self, id: &str) -> Result<(), String> {
+        if let Some(existing) = self
+            .store
+            .get_shared_skill(id)
+            .map_err(|e| e.to_string())?
+        {
+            if existing.source == "builtin" {
+                return Err("内置协议 Skill 不可删除，可编辑或禁用".into());
+            }
+        }
+        self.store
+            .delete_shared_skill(id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn svc_scan_local_skills(&self) -> Result<Vec<SharedSkillRecord>, String> {
+        let Some(home) = user_home_dir() else {
+            return self.svc_list_shared_skills();
+        };
+        let now = Utc::now().to_rfc3339();
+        let dirs = [
+            (home.join(".claude").join("skills"), "imported_claude"),
+            (home.join(".codex").join("skills"), "imported_codex"),
+        ];
+        for (root, src_tag) in dirs {
+            if !root.is_dir() {
+                continue;
+            }
+            if let Ok(entries) = fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    if !entry.path().is_dir() {
+                        continue;
+                    }
+                    let id = entry.file_name().to_string_lossy().to_string();
+                    if id.starts_with('.') {
+                        continue;
+                    }
+                    let skill_md = entry.path().join("SKILL.md");
+                    if !skill_md.is_file() {
+                        continue;
+                    }
+                    if let Ok(Some(existing)) = self.store.get_shared_skill(&id) {
+                        if existing.source == "builtin" {
+                            continue;
+                        }
+                    }
+                    if let Ok(content) = fs::read_to_string(&skill_md) {
+                        let (name, description) = parse_skill_title_and_desc(&id, &content);
+                        let _ = self.store.upsert_shared_skill(&SharedSkillRecord {
+                            id: id.clone(),
+                            name,
+                            description,
+                            source: src_tag.into(),
+                            source_path: Some(skill_md.display().to_string()),
+                            content_md: content,
+                            tags: vec![src_tag.into()],
+                            enabled: true,
+                            created_at: now.clone(),
+                            updated_at: now.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        self.svc_list_shared_skills()
+    }
+
+    pub fn svc_list_shared_mcps(&self) -> Result<Vec<SharedMcpRecord>, String> {
+        self.store.list_shared_mcps().map_err(|e| e.to_string())
+    }
+
+    pub fn svc_save_shared_mcp(&self, input: SharedMcpInput) -> Result<SharedMcpRecord, String> {
+        let id = input.id.trim().to_string();
+        if id.is_empty() {
+            return Err("MCP ID 不能为空".into());
+        }
+        let existing = self.store.get_shared_mcp(&id).map_err(|e| e.to_string())?;
+        let now = Utc::now().to_rfc3339();
+        let is_builtin = existing
+            .as_ref()
+            .is_some_and(|m| m.id == "zeroflow-core" || m.source == "builtin");
+        let rec = SharedMcpRecord {
+            id: id.clone(),
+            name: if input.name.trim().is_empty() {
+                id
+            } else {
+                input.name.trim().to_string()
+            },
+            description: input.description,
+            transport: input.transport,
+            command: input.command.filter(|s| !s.trim().is_empty()),
+            args: input.args,
+            url: input.url.filter(|s| !s.trim().is_empty()),
+            headers: input.headers,
+            env: input.env,
+            source: existing
+                .as_ref()
+                .map(|m| m.source.clone())
+                .unwrap_or_else(|| "custom".into()),
+            enabled: if is_builtin { true } else { input.enabled },
+            tags: dedup_vec(input.tags),
+            created_at: existing
+                .map(|m| m.created_at)
+                .unwrap_or_else(|| now.clone()),
+            updated_at: now,
+        };
+        self.store
+            .upsert_shared_mcp(&rec)
+            .map_err(|e| e.to_string())?;
+        Ok(rec)
+    }
+
+    pub fn svc_delete_shared_mcp(&self, id: &str) -> Result<(), String> {
+        if id == "zeroflow-core" {
+            return Err("`zeroflow-core` 为核心内置 MCP，不可删除".into());
+        }
+        self.store.delete_shared_mcp(id).map_err(|e| e.to_string())
+    }
+
+    pub fn svc_scan_local_mcps(&self) -> Result<Vec<SharedMcpRecord>, String> {
+        let Some(home) = user_home_dir() else {
+            return self.svc_list_shared_mcps();
+        };
+        let now = Utc::now().to_rfc3339();
+
+        // 1. 扫描 ~/.claude.json 与 ~/.claude/settings.json 中的 mcpServers
+        for path in [
+            home.join(".claude.json"),
+            home.join(".claude").join("settings.json"),
+        ] {
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(map) = val.get("mcpServers").and_then(|v| v.as_object()) {
+                        for (id, spec) in map {
+                            if id == "zeroflow-core" {
+                                continue;
+                            }
+                            if let Some(rec) = mcp_from_json_spec(id, spec, "imported_claude", &now) {
+                                let _ = self.store.upsert_shared_mcp(&rec);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. 扫描 ~/.codex/config.toml 中的 [mcp_servers.*]
+        let codex_cfg = home.join(".codex").join("config.toml");
+        if let Ok(raw) = fs::read_to_string(&codex_cfg) {
+            if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
+                if let Some(map) = val.get("mcp_servers").and_then(|v| v.as_table()) {
+                    for (id, spec) in map {
+                        if id == "zeroflow-core" {
+                            continue;
+                        }
+                        if let Ok(json_spec) = serde_json::to_value(spec) {
+                            if let Some(rec) = mcp_from_json_spec(id, &json_spec, "imported_codex", &now) {
+                                let _ = self.store.upsert_shared_mcp(&rec);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.svc_list_shared_mcps()
+    }
+}
+
+fn runtime_record_to_view(cfg: RuntimeConfigRecord) -> RuntimeViewDto {
+    let scan: Option<RuntimeInfoDto> = cfg
+        .cached_scan_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok());
+    let status = if !cfg.enabled {
+        "disabled"
+    } else if let Some(ref s) = scan {
+        if !s.online {
+            "offline"
+        } else if !s.authenticated {
+            "need_login"
+        } else {
+            "ready"
+        }
+    } else {
+        "offline"
+    }
+    .to_string();
+
+    RuntimeViewDto {
+        runtime_id: cfg.runtime_id,
+        display_name: cfg.display_name,
+        adapter_id: cfg.adapter_id,
+        enabled: cfg.enabled,
+        status,
+        binary_path: cfg.binary_path,
+        default_model: cfg.default_model,
+        default_reasoning_effort: cfg.default_reasoning_effort,
+        env: cfg.env,
+        extra_args: cfg.extra_args,
+        last_scanned_at: cfg.last_scanned_at,
+        scan,
+    }
+}
+
+fn dedup_vec(items: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        let trimmed = item.trim().to_string();
+        if !trimmed.is_empty() && !out.contains(&trimmed) {
+            out.push(trimmed);
+        }
+    }
+    out
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+fn mcp_from_json_spec(
+    id: &str,
+    spec: &serde_json::Value,
+    source: &str,
+    now: &str,
+) -> Option<SharedMcpRecord> {
+    let obj = spec.as_object()?;
+    let command = obj
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let url = obj.get("url").and_then(|v| v.as_str()).map(ToString::to_string);
+    if command.is_none() && url.is_none() {
+        return None;
+    }
+    let transport = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| if url.is_some() { "http".into() } else { "stdio".into() });
+    let args = obj
+        .get("args")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let env = obj
+        .get("env")
+        .and_then(|v| v.as_object())
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let headers = obj
+        .get("headers")
+        .or_else(|| obj.get("http_headers"))
+        .and_then(|v| v.as_object())
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(SharedMcpRecord {
+        id: id.to_string(),
+        name: id.to_string(),
+        description: format!("从本机 ({source}) 扫描导入"),
+        transport,
+        command,
+        args,
+        url,
+        headers,
+        env,
+        source: source.to_string(),
+        enabled: true,
+        tags: vec![source.to_string()],
+        created_at: now.to_string(),
+        updated_at: now.to_string(),
+    })
 }
 
 fn toml_string_from_fields(val: &impl Serialize) -> String {
@@ -698,6 +1548,7 @@ pub async fn expand_dynamic_node(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_node_with_runtime(
     state: State<'_, DesktopAppState>,
     workspace_id: String,
@@ -705,19 +1556,24 @@ pub async fn execute_node_with_runtime(
     node_key: String,
     brief: String,
     runtime_override: Option<String>,
+    model_override: Option<String>,
+    reasoning_effort: Option<String>,
 ) -> Result<ExecuteOutcomeDto, String> {
     state
-        .svc_execute_node_with_runtime(
+        .svc_execute_node_with_options(
             &workspace_id,
             &flow_id,
             &node_key,
             &brief,
             runtime_override.as_deref(),
+            model_override.as_deref(),
+            reasoning_effort.as_deref(),
         )
         .await
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_step_with_runtime(
     state: State<'_, DesktopAppState>,
     workspace_id: String,
@@ -725,14 +1581,18 @@ pub async fn execute_step_with_runtime(
     step_key: String,
     brief: String,
     runtime_override: Option<String>,
+    model_override: Option<String>,
+    reasoning_effort: Option<String>,
 ) -> Result<ExecuteOutcomeDto, String> {
     state
-        .svc_execute_step_with_runtime(
+        .svc_execute_step_with_options(
             &workspace_id,
             &flow_id,
             &step_key,
             &brief,
             runtime_override.as_deref(),
+            model_override.as_deref(),
+            reasoning_effort.as_deref(),
         )
         .await
 }
@@ -760,14 +1620,51 @@ pub async fn recover_flow(
 }
 
 #[tauri::command]
+pub async fn archive_flow(
+    state: State<'_, DesktopAppState>,
+    workspace_id: String,
+    flow_id: String,
+) -> Result<FlowRecord, String> {
+    state.svc_archive_flow(&workspace_id, &flow_id).await
+}
+
+#[tauri::command]
+pub async fn unarchive_flow(
+    state: State<'_, DesktopAppState>,
+    workspace_id: String,
+    flow_id: String,
+) -> Result<FlowRecord, String> {
+    state.svc_unarchive_flow(&workspace_id, &flow_id).await
+}
+
+#[tauri::command]
+pub async fn delete_flow(
+    state: State<'_, DesktopAppState>,
+    workspace_id: String,
+    flow_id: String,
+) -> Result<(), String> {
+    state.svc_delete_flow(&workspace_id, &flow_id).await
+}
+
+#[tauri::command]
 pub async fn chat_orchestrator(
     state: State<'_, DesktopAppState>,
     workspace_id: String,
     flow_id: String,
     message: String,
+    runtime_override: Option<String>,
+    model_override: Option<String>,
+    reasoning_effort: Option<String>,
 ) -> Result<TranscriptItemRecord, String> {
     state
-        .svc_chat_orchestrator(&workspace_id, &flow_id, &message)
+        .svc_chat_orchestrator_opts(
+            &workspace_id,
+            &flow_id,
+            &message,
+            runtime_override.as_deref(),
+            model_override.as_deref(),
+            reasoning_effort.as_deref(),
+        )
         .await
 }
 
@@ -921,8 +1818,149 @@ pub fn market_publish_from_yaml(
 }
 
 #[tauri::command]
+pub fn market_delete_workflow(
+    state: State<'_, DesktopAppState>,
+    id: String,
+    version: String,
+) -> Result<(), String> {
+    state.svc_market_delete_workflow(&id, &version)
+}
+
+#[tauri::command]
 pub async fn probe_runtimes(
     state: State<'_, DesktopAppState>,
 ) -> Result<Vec<RuntimeInfoDto>, String> {
     state.svc_probe_runtimes().await
+}
+
+#[tauri::command]
+pub fn list_plugins(state: State<'_, DesktopAppState>) -> Vec<PluginDescriptor> {
+    state.svc_list_plugins()
+}
+
+#[tauri::command]
+pub fn list_runtime_configs(
+    state: State<'_, DesktopAppState>,
+) -> Result<Vec<RuntimeViewDto>, String> {
+    state.svc_list_runtime_configs()
+}
+
+#[tauri::command]
+pub async fn scan_runtime(
+    state: State<'_, DesktopAppState>,
+    runtime_id: String,
+) -> Result<RuntimeViewDto, String> {
+    state.svc_scan_runtime(&runtime_id).await
+}
+
+#[tauri::command]
+pub async fn scan_local_runtimes(
+    state: State<'_, DesktopAppState>,
+) -> Result<Vec<RuntimeViewDto>, String> {
+    state.svc_scan_local_runtimes().await
+}
+
+#[tauri::command]
+pub async fn save_runtime_config(
+    state: State<'_, DesktopAppState>,
+    input: RuntimeConfigInput,
+) -> Result<RuntimeViewDto, String> {
+    state.svc_save_runtime_config(input).await
+}
+
+#[tauri::command]
+pub fn update_workspace_config(
+    state: State<'_, DesktopAppState>,
+    input: WorkspaceConfigInput,
+) -> Result<WorkspaceRecord, String> {
+    state.svc_update_workspace_config(input)
+}
+
+#[tauri::command]
+pub fn list_agents(state: State<'_, DesktopAppState>) -> Result<Vec<AgentProfileRecord>, String> {
+    state.svc_list_agents()
+}
+
+#[tauri::command]
+pub fn save_agent(
+    state: State<'_, DesktopAppState>,
+    input: AgentProfileInput,
+) -> Result<AgentProfileRecord, String> {
+    state.svc_save_agent(input)
+}
+
+#[tauri::command]
+pub fn delete_agent(state: State<'_, DesktopAppState>, id: String) -> Result<(), String> {
+    state.svc_delete_agent(&id)
+}
+
+#[tauri::command]
+pub fn reset_builtin_agent(
+    state: State<'_, DesktopAppState>,
+    id: String,
+) -> Result<AgentProfileRecord, String> {
+    state.svc_reset_builtin_agent(&id)
+}
+
+#[tauri::command]
+pub fn preview_merged_agent_config(
+    state: State<'_, DesktopAppState>,
+    workspace_id: String,
+    agent_id: String,
+) -> Result<MergedConfigPreviewDto, String> {
+    state.svc_preview_merged_agent_config(&workspace_id, &agent_id)
+}
+
+#[tauri::command]
+pub fn list_shared_skills(
+    state: State<'_, DesktopAppState>,
+) -> Result<Vec<SharedSkillRecord>, String> {
+    state.svc_list_shared_skills()
+}
+
+#[tauri::command]
+pub fn save_shared_skill(
+    state: State<'_, DesktopAppState>,
+    input: SharedSkillInput,
+) -> Result<SharedSkillRecord, String> {
+    state.svc_save_shared_skill(input)
+}
+
+#[tauri::command]
+pub fn delete_shared_skill(state: State<'_, DesktopAppState>, id: String) -> Result<(), String> {
+    state.svc_delete_shared_skill(&id)
+}
+
+#[tauri::command]
+pub fn scan_local_skills(
+    state: State<'_, DesktopAppState>,
+) -> Result<Vec<SharedSkillRecord>, String> {
+    state.svc_scan_local_skills()
+}
+
+#[tauri::command]
+pub fn list_shared_mcps(
+    state: State<'_, DesktopAppState>,
+) -> Result<Vec<SharedMcpRecord>, String> {
+    state.svc_list_shared_mcps()
+}
+
+#[tauri::command]
+pub fn save_shared_mcp(
+    state: State<'_, DesktopAppState>,
+    input: SharedMcpInput,
+) -> Result<SharedMcpRecord, String> {
+    state.svc_save_shared_mcp(input)
+}
+
+#[tauri::command]
+pub fn delete_shared_mcp(state: State<'_, DesktopAppState>, id: String) -> Result<(), String> {
+    state.svc_delete_shared_mcp(&id)
+}
+
+#[tauri::command]
+pub fn scan_local_mcps(
+    state: State<'_, DesktopAppState>,
+) -> Result<Vec<SharedMcpRecord>, String> {
+    state.svc_scan_local_mcps()
 }

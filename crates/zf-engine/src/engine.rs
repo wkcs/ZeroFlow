@@ -103,22 +103,44 @@ impl WorkflowEngine {
         let workspace_root = workspace_root.into();
         let template_root = template_root.into();
 
-        store.upsert_workspace(&WorkspaceRecord {
-            id: workspace_id.clone(),
-            name: workspace_name.clone(),
-            root_path: workspace_root.display().to_string(),
-            default_runtime: "claude-code".into(),
-            max_concurrency: 3,
-            created_at: Utc::now().to_rfc3339(),
-        })?;
+        let existing_ws = store.get_workspace(&workspace_id)?;
+        let ws = match existing_ws {
+            Some(mut cur) => {
+                cur.name = workspace_name.clone();
+                cur.root_path = workspace_root.display().to_string();
+                cur
+            }
+            None => WorkspaceRecord {
+                id: workspace_id.clone(),
+                name: workspace_name.clone(),
+                root_path: workspace_root.display().to_string(),
+                default_runtime: "claude-code".into(),
+                default_model: None,
+                default_reasoning_effort: None,
+                max_concurrency: 3,
+                skills: Vec::new(),
+                mcps: vec!["zeroflow-core".into()],
+                hooks: Vec::new(),
+                cli_tools: vec!["zf".into()],
+                env: BTreeMap::new(),
+                created_at: Utc::now().to_rfc3339(),
+            },
+        };
+        store.upsert_workspace(&ws)?;
 
         let vault = ArtifactVault::new(&workspace_root, store.clone());
         vault.init_workspace(&WorkspaceToml {
             schema: 1,
-            workspace_id: workspace_id.clone(),
-            name: workspace_name,
-            default_runtime: "claude-code".into(),
-            max_concurrency: 3,
+            workspace_id: ws.id.clone(),
+            name: ws.name.clone(),
+            default_runtime: ws.default_runtime.clone(),
+            default_model: ws.default_model.clone(),
+            default_reasoning_effort: ws.default_reasoning_effort.clone(),
+            max_concurrency: ws.max_concurrency,
+            skills: ws.skills.clone(),
+            mcps: ws.mcps.clone(),
+            hooks: ws.hooks.clone(),
+            cli_tools: ws.cli_tools.clone(),
         })?;
 
         let approvals = ApprovalHub::new(store.clone());
@@ -1354,6 +1376,67 @@ impl WorkflowEngine {
             format!("{}.{}", node.node_key, gate.artifacts[0]),
             gate.title.clone(),
         )))
+    }
+
+    pub fn archive_flow(&self, flow_id: &str) -> Result<FlowRecord, EngineError> {
+        let flow = self.store.get_flow(flow_id)?;
+        let cur = parse_flow_status(&flow.status);
+        ensure_flow_transition(cur, FlowStatus::Archived)?;
+        self.store
+            .update_flow_status(flow_id, "archived", flow.active_node_key.as_deref())?;
+        self.store.append_event(
+            flow_id,
+            "FlowArchived",
+            "human",
+            None,
+            None,
+            &serde_json::json!({ "previous_status": flow.status }),
+        )?;
+        Ok(self.store.get_flow(flow_id)?)
+    }
+
+    pub fn unarchive_flow(&self, flow_id: &str) -> Result<FlowRecord, EngineError> {
+        let flow = self.store.get_flow(flow_id)?;
+        if flow.status != "archived" {
+            return Err(EngineError::Rejected(format!(
+                "工作流 `{flow_id}` 当前状态为 `{}`，仅已归档工作流可恢复",
+                flow.status
+            )));
+        }
+        let events = self.store.list_events(flow_id)?;
+        let prev = events
+            .iter()
+            .rev()
+            .find(|e| e.event_type == "FlowArchived")
+            .and_then(|e| e.payload.get("previous_status"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("completed");
+        let target_status = match prev {
+            "running" | "waiting_approval" => "paused",
+            "pending" | "paused" | "completed" | "failed" | "cancelled" => prev,
+            _ => "completed",
+        };
+        ensure_flow_transition(FlowStatus::Archived, parse_flow_status(target_status))?;
+        self.store
+            .update_flow_status(flow_id, target_status, flow.active_node_key.as_deref())?;
+        self.store.append_event(
+            flow_id,
+            "FlowUnarchived",
+            "human",
+            None,
+            None,
+            &serde_json::json!({ "restored_status": target_status }),
+        )?;
+        Ok(self.store.get_flow(flow_id)?)
+    }
+
+    pub fn delete_flow(&self, flow_id: &str) -> Result<(), EngineError> {
+        self.store.delete_flow(flow_id)?;
+        let dir = self.vault.flow_dir(flow_id);
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        Ok(())
     }
 
     pub fn workspace_root(&self) -> &PathBuf {

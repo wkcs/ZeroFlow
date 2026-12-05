@@ -1,7 +1,12 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use zf_contracts::agent::{AgentHookConfig, AgentHookKind, ToolsPolicy};
 use zf_contracts::model::ApprovalVerdict;
-use zeroflow_desktop::commands::MarketPublishParams;
+use zeroflow_desktop::commands::{
+    AgentProfileInput, MarketPublishParams, RuntimeConfigInput, SharedMcpInput, SharedSkillInput,
+    WorkspaceConfigInput,
+};
 use zeroflow_desktop::state::DesktopAppState;
 
 fn repo_root() -> PathBuf {
@@ -131,6 +136,212 @@ nodes:
 
     let final_detail = state.svc_get_flow_detail(&ws.id, "flow-ui-001").await.unwrap();
     assert_eq!(final_detail.flow.status, "completed");
+
+    // 7b. 归档、恢复与删除工作流 + 市场工作流删除
+    let archived = state.svc_archive_flow(&ws.id, "flow-ui-001").await.unwrap();
+    assert_eq!(archived.status, "archived");
+    let unarchived = state.svc_unarchive_flow(&ws.id, "flow-ui-001").await.unwrap();
+    assert_eq!(unarchived.status, "completed");
+
+    let flow_to_del = state
+        .svc_start_flow(
+            &ws.id,
+            custom_yaml,
+            serde_json::json!({ "requirement": "待删除测试流" }),
+            Some("flow-ui-del".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(flow_to_del.flow_id, "flow-ui-del");
+    state.svc_delete_flow(&ws.id, "flow-ui-del").await.unwrap();
+    let flows_after_del = state.svc_list_flows(&ws.id).unwrap();
+    assert!(!flows_after_del.iter().any(|f| f.flow_id == "flow-ui-del"));
+
+    state.svc_market_delete_workflow("quick-check", "1.0.0").unwrap();
+    let catalog_after_del = state.svc_market_search("quick-check").unwrap();
+    assert!(catalog_after_del.is_empty());
+
+    // 8. 插件列表与运行时扫描分离
+    let plugins = state.svc_list_plugins();
+    assert!(plugins.iter().any(|p| p.name == "zf.runtime.claude"));
+    assert!(plugins.iter().any(|p| p.name == "zf.runtime.codex"));
+    assert!(plugins.iter().any(|p| p.name == "zf.hook.builtin"));
+
+    let scanned = state.svc_scan_local_runtimes().await.unwrap();
+    assert_eq!(scanned.len(), 5);
+    let zero_rt = scanned.iter().find(|r| r.runtime_id == "zero").unwrap();
+    assert_eq!(zero_rt.status, "ready");
+    assert!(zero_rt.scan.as_ref().unwrap().models.iter().any(|m| m.id == "zero/deterministic-v1"));
+
+    // 9. 公共 Skills & MCP 管理 + 工作空间配置 + Agent 富配置 + 多层合并预览
+    state
+        .svc_save_shared_skill(SharedSkillInput {
+            id: "rust-strict".into(),
+            name: "Rust Strict".into(),
+            description: "严格 Rust 规范".into(),
+            content_md: "# Rust Strict\nNo unwrap in prod.".into(),
+            tags: vec!["rust".into()],
+            enabled: true,
+        })
+        .unwrap();
+    state
+        .svc_save_shared_mcp(SharedMcpInput {
+            id: "docs-mcp".into(),
+            name: "Docs MCP".into(),
+            description: "文档查询".into(),
+            transport: "stdio".into(),
+            command: Some("npx".into()),
+            args: vec!["-y".into(), "docs-mcp".into()],
+            url: None,
+            headers: BTreeMap::new(),
+            env: BTreeMap::new(),
+            enabled: true,
+            tags: vec!["docs".into()],
+        })
+        .unwrap();
+
+    let updated_ws = state
+        .svc_update_workspace_config(WorkspaceConfigInput {
+            workspace_id: ws.id.clone(),
+            name: "测试工程".into(),
+            default_runtime: "codex".into(),
+            default_model: Some("gpt-6.2-sol".into()),
+            default_reasoning_effort: Some("medium".into()),
+            max_concurrency: 4,
+            skills: vec!["rust-strict".into()],
+            mcps: vec!["docs-mcp".into()],
+            hooks: vec!["ws-lint".into()],
+            cli_tools: vec!["cargo".into()],
+            env: BTreeMap::from([("WS_FLAG".into(), "1".into())]),
+        })
+        .unwrap();
+    assert_eq!(updated_ws.default_runtime, "codex");
+
+    state
+        .svc_save_runtime_config(RuntimeConfigInput {
+            runtime_id: "codex".into(),
+            display_name: None,
+            enabled: true,
+            binary_path: None,
+            default_model: Some("gpt-6.2-sol".into()),
+            default_reasoning_effort: Some("high".into()),
+            env: BTreeMap::from([("RT_FLAG".into(), "on".into())]),
+            extra_args: vec![],
+            rescan: false,
+        })
+        .await
+        .unwrap();
+
+    let saved_agent = state
+        .svc_save_agent(AgentProfileInput {
+            id: "custom-dev".into(),
+            name: "Rust 专家".into(),
+            description: "负责核心 Rust 模块".into(),
+            role_kind: "executor".into(),
+            runtime_id: Some("codex".into()),
+            model_id: None,
+            reasoning_effort: Some("xhigh".into()),
+            skills: vec!["zf-artifact-protocol".into()],
+            mcps: vec![],
+            hooks: vec![AgentHookConfig {
+                id: "cargo-fmt".into(),
+                kind: AgentHookKind::Command,
+                event: "PostToolUse".into(),
+                matcher: "Edit|Write".into(),
+                command: "cargo fmt --check".into(),
+                timeout_ms: Some(15_000),
+                enabled: true,
+            }],
+            cli_tools: vec!["rustc".into()],
+            tools_policy: ToolsPolicy::default(),
+            env: BTreeMap::from([("AGENT_FLAG".into(), "yes".into())]),
+            system_prompt: "严格遵循 Rust 规范。".into(),
+        })
+        .unwrap();
+    assert!(saved_agent.mcps.contains(&"zeroflow-core".to_string()));
+
+    let merged = state
+        .svc_preview_merged_agent_config(&ws.id, "custom-dev")
+        .unwrap();
+    assert_eq!(merged.runtime, "codex");
+    assert_eq!(merged.model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(merged.reasoning_effort.as_deref(), Some("xhigh"));
+    assert!(merged.skills.contains(&"rust-strict".to_string()));
+    assert!(merged.skills.contains(&"zf-artifact-protocol".to_string()));
+    assert!(merged.mcp.contains(&"docs-mcp".to_string()));
+    assert!(merged.mcp.contains(&"zeroflow-core".to_string()));
+    assert!(merged.hooks.contains(&"protect-zeroflow-dir".to_string()));
+    assert_eq!(merged.custom_hooks.len(), 1);
+    assert!(merged.cli.contains(&"cargo".to_string()));
+    assert!(merged.cli.contains(&"rustc".to_string()));
+    assert_eq!(merged.env.get("WS_FLAG").map(String::as_str), Some("1"));
+    assert_eq!(merged.env.get("RT_FLAG").map(String::as_str), Some("on"));
+    assert_eq!(merged.env.get("AGENT_FLAG").map(String::as_str), Some("yes"));
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "Requires live local claude and codex CLIs on the host machine"]
+async fn live_local_runtimes_real_scan_smoke() {
+    let dir = tempfile::tempdir().unwrap();
+    let app_dir = dir.path().join("app-data");
+    let state = DesktopAppState::boot(app_dir, repo_root())
+        .await
+        .expect("DesktopAppState::boot");
+
+    let scanned = state.svc_scan_local_runtimes().await.expect("scan local runtimes");
+    assert_eq!(scanned.len(), 5);
+
+    for rt in &scanned {
+        let scan = rt.scan.as_ref();
+        println!(
+            "runtime={} status={} online={} auth={} override_bin={:?} scanned_bin={:?} ver={:?} account={:?} models={}",
+            rt.runtime_id,
+            rt.status,
+            scan.map(|s| s.online).unwrap_or(false),
+            scan.map(|s| s.authenticated).unwrap_or(false),
+            rt.binary_path,
+            scan.and_then(|s| s.binary_path.clone()),
+            scan.and_then(|s| s.cli_version.clone()),
+            scan.and_then(|s| s.account_label.clone()),
+            scan.map(|s| s.models.len()).unwrap_or(0),
+        );
+        if let Some(m) = scan.and_then(|s| s.models.first()) {
+            println!(
+                "  sample_model={} display={} ctx={} default={} def_effort={:?} efforts={:?}",
+                m.id,
+                m.display_name,
+                m.context_window,
+                m.is_default,
+                m.default_reasoning_effort,
+                m.supported_reasoning_efforts,
+            );
+        }
+
+        if rt.status == "ready" {
+            let s = scan.expect("ready runtime must have scan info");
+            assert!(
+                !s.models.is_empty(),
+                "ready runtime {} must have live discovered models",
+                rt.runtime_id
+            );
+            if rt.runtime_id != "zero" {
+                assert!(
+                    s.binary_path.is_some(),
+                    "ready runtime {} must record discovered scan.binary_path",
+                    rt.runtime_id
+                );
+            }
+        }
+        if matches!(rt.runtime_id.as_str(), "cursor" | "opencode") && rt.status == "offline" {
+            assert!(
+                scan.map(|s| s.models.is_empty()).unwrap_or(true),
+                "offline runtime {} must not fabricate models",
+                rt.runtime_id
+            );
+        }
+    }
 
     state.shutdown().await;
 }

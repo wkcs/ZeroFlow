@@ -49,7 +49,19 @@ pub struct WorkspaceToml {
     pub workspace_id: String,
     pub name: String,
     pub default_runtime: String,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_reasoning_effort: Option<String>,
     pub max_concurrency: u32,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub mcps: Vec<String>,
+    #[serde(default)]
+    pub hooks: Vec<String>,
+    #[serde(default)]
+    pub cli_tools: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -601,7 +613,14 @@ mod tests {
                 name: "test".into(),
                 root_path: dir.display().to_string(),
                 default_runtime: "claude-code".into(),
+                default_model: None,
+                default_reasoning_effort: None,
                 max_concurrency: 2,
+                skills: Vec::new(),
+                mcps: vec!["zeroflow-core".into()],
+                hooks: Vec::new(),
+                cli_tools: vec!["zf".into()],
+                env: BTreeMap::new(),
                 created_at: Utc::now().to_rfc3339(),
             })
             .unwrap();
@@ -687,7 +706,13 @@ nodes:
                 workspace_id: ws_id.into(),
                 name: "test".into(),
                 default_runtime: "claude-code".into(),
+                default_model: None,
+                default_reasoning_effort: None,
                 max_concurrency: 2,
+                skills: Vec::new(),
+                mcps: vec!["zeroflow-core".into()],
+                hooks: Vec::new(),
+                cli_tools: vec!["zf".into()],
             })
             .unwrap();
         vault

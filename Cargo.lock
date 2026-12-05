@@ -4977,6 +4977,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tempfile",
  "tokio",
+ "toml 0.8.23",
  "uuid",
  "zf-contracts",
  "zf-engine",
@@ -4985,6 +4986,7 @@ dependencies = [
  "zf-notifier-desktop",
  "zf-orchestrator",
  "zf-store",
+ "zf-vault",
 ]
 
 [[package]]
@@ -5231,6 +5233,7 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "tokio",
+ "uuid",
  "zf-contracts",
  "zpf-codec",
  "zpf-sdk",
@@ -5241,7 +5244,9 @@ name = "zf-runtime-codex"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tempfile",
  "tokio",
+ "toml 0.8.23",
  "zf-contracts",
  "zpf-codec",
  "zpf-sdk",

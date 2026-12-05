@@ -1,6 +1,6 @@
 //! 桌面应用后端状态管理器：持有 SQLite WAL Store、ZeroPluginFW 宿主、本地工作流市场与引擎映射。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -10,6 +10,7 @@ use chrono::Utc;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
+use zf_contracts::agent::{parse_agent_markdown, AgentHookConfig, AgentHookKind};
 use zf_contracts::dsl::parse_workflow_yaml;
 use zf_engine::{EngineIpcHandler, WorkflowEngine};
 use zf_host::{
@@ -17,8 +18,11 @@ use zf_host::{
     ZF_PUBLISHER,
 };
 use zf_market::{pack_workflow_dir, LocalMarketCatalog};
-use zf_orchestrator::OrchestratorService;
-use zf_store::{Store, WorkspaceRecord};
+use zf_orchestrator::{default_mandatory_agent_hooks, OrchestratorService};
+use zf_store::{
+    AgentProfileRecord, RuntimeConfigRecord, SharedMcpRecord, SharedSkillRecord, Store,
+    WorkspaceRecord,
+};
 
 pub struct DesktopAppState {
     pub data_dir: PathBuf,
@@ -47,6 +51,10 @@ impl DesktopAppState {
 
         // 自动将仓库 builtins/workflows/ 中的示例工作流打包发布进本地市场，开箱即用
         seed_builtin_market(&builtins_root, &market)?;
+        // 幂等灌入内置公共 Skills/MCP、7 类内置 Agents 与默认 Runtime 配置槽位
+        seed_builtin_shared_assets(&builtins_root, &store)?;
+        seed_builtin_agents(&builtins_root, &store)?;
+        seed_default_runtime_configs(&store)?;
 
         let zpf_rt = data_dir.join("zpf_runtime");
         fs::create_dir_all(&zpf_rt)?;
@@ -99,7 +107,14 @@ impl DesktopAppState {
             name: name.to_string(),
             root_path: root_str,
             default_runtime: "claude-code".into(),
+            default_model: None,
+            default_reasoning_effort: None,
             max_concurrency: 3,
+            skills: Vec::new(),
+            mcps: vec!["zeroflow-core".into()],
+            hooks: Vec::new(),
+            cli_tools: vec!["zf".into()],
+            env: BTreeMap::new(),
             created_at: Utc::now().to_rfc3339(),
         };
         self.store.upsert_workspace(&ws)?;
@@ -209,5 +224,245 @@ fn seed_builtin_market(builtins_root: &Path, market: &LocalMarketCatalog) -> Res
     market.publish_archive(&zfw_path)?;
     let _ = fs::remove_dir_all(&stage);
     let _ = fs::remove_file(&zfw_path);
+    Ok(())
+}
+
+pub fn seed_builtin_shared_assets(builtins_root: &Path, store: &Store) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    if store.get_shared_mcp("zeroflow-core")?.is_none() {
+        store.upsert_shared_mcp(&SharedMcpRecord {
+            id: "zeroflow-core".into(),
+            name: "ZeroFlow Core MCP".into(),
+            description: "ZeroFlow 内置核心协议 MCP（交付件登记/召回、审批提问与工作流状态）".into(),
+            transport: "stdio".into(),
+            command: Some("zf".into()),
+            args: vec!["mcp".into()],
+            url: None,
+            headers: BTreeMap::new(),
+            env: BTreeMap::new(),
+            source: "builtin".into(),
+            enabled: true,
+            tags: vec!["builtin".into(), "protocol".into()],
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })?;
+    }
+
+    let skills_dir = builtins_root.join("builtins").join("skills");
+    if skills_dir.is_dir() {
+        for entry in fs::read_dir(&skills_dir)? {
+            let entry = entry?;
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().to_string();
+            let skill_md = entry.path().join("SKILL.md");
+            if !skill_md.is_file() || store.get_shared_skill(&id)?.is_some() {
+                continue;
+            }
+            let content = fs::read_to_string(&skill_md)?;
+            let (name, description) = parse_skill_title_and_desc(&id, &content);
+            store.upsert_shared_skill(&SharedSkillRecord {
+                id: id.clone(),
+                name,
+                description,
+                source: "builtin".into(),
+                source_path: Some(skill_md.display().to_string()),
+                content_md: content,
+                tags: vec!["builtin".into(), "protocol".into()],
+                enabled: true,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })?;
+        }
+    }
+    Ok(())
+}
+
+pub fn parse_skill_title_and_desc(id: &str, content: &str) -> (String, String) {
+    let mut name = id.to_string();
+    let mut desc = String::new();
+    let trimmed = content.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("---\n").or_else(|| trimmed.strip_prefix("---\r\n")) {
+        if let Some((fm, body)) = rest.split_once("\n---").or_else(|| rest.split_once("\r\n---")) {
+            for line in fm.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim();
+                    let val = v.trim().trim_matches('"').trim_matches('\'');
+                    if key == "name" && !val.is_empty() {
+                        name = val.to_string();
+                    } else if key == "description" && !val.is_empty() {
+                        desc = val.to_string();
+                    }
+                }
+            }
+            if desc.is_empty() {
+                desc = body
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("---"))
+                    .unwrap_or("")
+                    .to_string();
+            }
+            return (name, desc);
+        }
+    }
+    for line in content.lines() {
+        let l = line.trim();
+        if let Some(h) = l.strip_prefix("# ") {
+            name = h.trim().to_string();
+        } else if desc.is_empty() && !l.is_empty() && !l.starts_with('#') {
+            desc = l.to_string();
+        }
+    }
+    (name, desc)
+}
+
+pub fn seed_builtin_agents(builtins_root: &Path, store: &Store) -> Result<()> {
+    let agents_dir = builtins_root.join("builtins").join("agents");
+    if !agents_dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&agents_dir)? {
+        let entry = entry?;
+        if entry.path().extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let raw = fs::read_to_string(entry.path())?;
+        let Ok(def) = parse_agent_markdown(&raw) else {
+            continue;
+        };
+        if store.get_agent(&def.manifest.id)?.is_some() {
+            continue;
+        }
+        store.upsert_agent(&agent_profile_from_builtin_def(&def))?;
+    }
+    Ok(())
+}
+
+pub fn reset_builtin_agent_from_md(
+    builtins_root: &Path,
+    store: &Store,
+    agent_id: &str,
+) -> Result<AgentProfileRecord> {
+    let norm = zf_contracts::agent::normalize_agent_id(agent_id);
+    let path = builtins_root
+        .join("builtins")
+        .join("agents")
+        .join(format!("{norm}.md"));
+    let raw = fs::read_to_string(&path)?;
+    let def = parse_agent_markdown(&raw)?;
+    let rec = agent_profile_from_builtin_def(&def);
+    store.upsert_agent(&rec)?;
+    Ok(rec)
+}
+
+fn agent_profile_from_builtin_def(def: &zf_contracts::agent::AgentDefinition) -> AgentProfileRecord {
+    let now = Utc::now().to_rfc3339();
+    let role_kind = match def.manifest.role_kind {
+        zf_contracts::model::RunRole::Orchestrator => "orchestrator",
+        _ => "executor",
+    }
+    .to_string();
+
+    let mut mcps = vec!["zeroflow-core".to_string()];
+    for m in &def.manifest.mcp {
+        if !mcps.contains(m) {
+            mcps.push(m.clone());
+        }
+    }
+
+    let mut hooks = default_mandatory_agent_hooks();
+    for hid in &def.manifest.hooks {
+        if !hooks.iter().any(|h| h.id == *hid) {
+            hooks.push(AgentHookConfig {
+                id: hid.clone(),
+                kind: AgentHookKind::Builtin,
+                event: "PreToolUse".into(),
+                matcher: "*".into(),
+                command: String::new(),
+                timeout_ms: None,
+                enabled: true,
+            });
+        }
+    }
+    for ch in &def.manifest.custom_hooks {
+        hooks.push(ch.clone());
+    }
+
+    let mut cli_tools = vec!["zf".to_string()];
+    for c in &def.manifest.cli {
+        if !cli_tools.contains(c) {
+            cli_tools.push(c.clone());
+        }
+    }
+
+    let desc = def
+        .manifest
+        .description
+        .clone()
+        .unwrap_or_else(|| {
+            def.system_prompt
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("")
+                .to_string()
+        });
+
+    AgentProfileRecord {
+        id: def.manifest.id.clone(),
+        name: def.manifest.name.clone(),
+        description: desc,
+        role_kind,
+        source: "builtin".into(),
+        runtime_id: def.manifest.default_runtime.clone(),
+        // 内置 Agent 默认继承目标运行时真实选择的模型，避免硬编码假模型
+        model_id: None,
+        reasoning_effort: def.manifest.default_reasoning_effort.clone(),
+        skills: def.manifest.skills.clone(),
+        mcps,
+        hooks,
+        cli_tools,
+        tools_policy: def.manifest.tools_policy.clone(),
+        env: def.manifest.env.clone(),
+        system_prompt: def.system_prompt.clone(),
+        created_at: now.clone(),
+        updated_at: now,
+    }
+}
+
+pub fn seed_default_runtime_configs(store: &Store) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    let defaults = [
+        ("claude-code", "Claude Code CLI", "claude-code", None),
+        ("codex", "OpenAI Codex CLI", "codex", None),
+        ("opencode", "OpenCode CLI", "opencode", None),
+        ("cursor", "Cursor Agent CLI", "cursor", None),
+        (
+            "zero",
+            "ZeroAgent Builtin Runtime",
+            "zero",
+            Some("zero/deterministic-v1"),
+        ),
+    ];
+    for (id, display, adapter, def_model) in defaults {
+        if store.get_runtime_config(id)?.is_none() {
+            store.upsert_runtime_config(&RuntimeConfigRecord {
+                runtime_id: id.into(),
+                display_name: display.into(),
+                adapter_id: adapter.into(),
+                enabled: true,
+                binary_path: None,
+                default_model: def_model.map(ToString::to_string),
+                default_reasoning_effort: None,
+                env: BTreeMap::new(),
+                extra_args: Vec::new(),
+                last_scanned_at: None,
+                cached_scan_json: None,
+                updated_at: now.clone(),
+            })?;
+        }
+    }
     Ok(())
 }

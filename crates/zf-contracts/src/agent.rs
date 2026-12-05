@@ -1,5 +1,7 @@
 //! `agent.md`（YAML Frontmatter + Markdown System Prompt）解析与校验。
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -18,7 +20,32 @@ pub enum AgentParseError {
     MissingField(&'static str),
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentHookKind {
+    #[default]
+    Builtin,
+    Command,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentHookConfig {
+    pub id: String,
+    #[serde(default)]
+    pub kind: AgentHookKind,
+    #[serde(default)]
+    pub event: String,
+    #[serde(default)]
+    pub matcher: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolsPolicy {
     #[serde(default = "default_true")]
     pub allow_shell: bool,
@@ -26,6 +53,19 @@ pub struct ToolsPolicy {
     pub allow_file_write: bool,
     #[serde(default)]
     pub worktree_isolation: Option<String>,
+    #[serde(default)]
+    pub disallowed_tools: Vec<String>,
+}
+
+impl Default for ToolsPolicy {
+    fn default() -> Self {
+        Self {
+            allow_shell: true,
+            allow_file_write: true,
+            worktree_isolation: None,
+            disallowed_tools: Vec::new(),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -37,6 +77,8 @@ pub struct AgentManifest {
     pub schema: String,
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
     #[serde(default = "default_role")]
     pub role_kind: RunRole,
     #[serde(default)]
@@ -44,11 +86,29 @@ pub struct AgentManifest {
     #[serde(default)]
     pub default_model: Option<String>,
     #[serde(default)]
+    pub default_reasoning_effort: Option<String>,
+    #[serde(default)]
     pub skills: Vec<String>,
+    #[serde(default)]
+    pub mcp: Vec<String>,
     #[serde(default)]
     pub hooks: Vec<String>,
     #[serde(default)]
+    pub custom_hooks: Vec<AgentHookConfig>,
+    #[serde(default)]
+    pub cli: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
     pub tools_policy: ToolsPolicy,
+}
+
+/// 将诸如 `builtins/agents/developer.md`、`zf.builtin/developer`、`developer` 规范化为 Agent ID。
+pub fn normalize_agent_id(raw: &str) -> String {
+    let trimmed = raw.trim().replace('\\', "/");
+    let no_prefix = trimmed.strip_prefix("zf.builtin/").unwrap_or(&trimmed);
+    let last_seg = no_prefix.rsplit('/').next().unwrap_or(no_prefix);
+    last_seg.strip_suffix(".md").unwrap_or(last_seg).to_string()
 }
 
 fn default_role() -> RunRole {

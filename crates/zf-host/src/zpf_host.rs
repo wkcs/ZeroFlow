@@ -1,16 +1,18 @@
 //! ZeroPluginFW 微内核嵌入宿主：加载安全 Hook、VCS、5 大 Runtime 及工作流市场插件。
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use zf_contracts::contracts_dir;
 use zf_contracts::zeroflow_checker::checker::{self, CheckerClient};
 use zf_contracts::zeroflow_hook::interceptor::InterceptorClient;
 use zf_contracts::zeroflow_market::registry_source::{self, RegistrySourceClient};
 use zf_contracts::zeroflow_notifier::notifier::{self, NotifierClient};
 use zf_contracts::zeroflow_runtime::adapter::{self, AdapterClient};
-use zf_contracts::zeroflow_runtime::types::RuntimeInfo;
+use zf_contracts::zeroflow_runtime::types::{EnvPair, RuntimeInfo};
 use zf_contracts::zeroflow_vcs::vcs::VcsClient;
 use zpf_contract_kernel::DirContractRegistry;
 use zpf_kernel::boot::Boot;
@@ -126,6 +128,17 @@ when = "lazy"
         manifest,
         Arc::new(StaticFactoryAdapter(NativeFactory::new(entry, None))),
     )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginDescriptor {
+    pub name: String,
+    pub version: String,
+    pub state: String,
+    pub category: String,
+    pub description: String,
+    pub interfaces: Vec<String>,
+    pub attributes: BTreeMap<String, String>,
 }
 
 pub struct ZeroFlowZpfHost {
@@ -256,6 +269,19 @@ catalogs = ["dir:./plugins"]
             .map_err(|e| anyhow::anyhow!("查找 Runtime `{runtime_id}` 失败: {e}"))
     }
 
+    pub async fn probe_runtime_with_config(
+        &self,
+        runtime_id: &str,
+        binary_path: Option<String>,
+        env: Vec<EnvPair>,
+    ) -> Result<RuntimeInfo> {
+        let client = self.runtime_adapter(runtime_id)?;
+        client
+            .probe_with_config(binary_path, env, InvokeOpts::default())
+            .await
+            .map_err(|e| anyhow::anyhow!("探测 Runtime `{runtime_id}` 失败: {e}"))
+    }
+
     pub async fn probe_all_runtimes(&self) -> Result<Vec<RuntimeInfo>> {
         let svcs = self
             .ctx
@@ -270,6 +296,51 @@ catalogs = ["dir:./plugins"]
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(out)
+    }
+
+    /// 从 ZPF 微内核真实枚举所有已加载插件及其暴露契约，与“运行时在线状态”解耦。
+    pub fn list_plugins(&self) -> Vec<PluginDescriptor> {
+        let entries = self.kernel.registry().list();
+        let statuses = self.kernel.status();
+        let mut out = Vec::new();
+        for st in statuses {
+            if st.name == "zf.host.driver" || st.name.starts_with("zeroflow.") {
+                continue;
+            }
+            let matching: Vec<_> = entries
+                .iter()
+                .filter(|e| e.plugin.name == st.name)
+                .collect();
+            let version = matching
+                .first()
+                .map(|e| e.plugin.version.to_string())
+                .unwrap_or_else(|| "0.1.0".into());
+            let mut interfaces = Vec::new();
+            let mut attributes = BTreeMap::new();
+            for e in &matching {
+                let iface = e.interface.to_string();
+                if !interfaces.contains(&iface) {
+                    interfaces.push(iface);
+                }
+                for (k, v) in &e.attrs {
+                    if !k.starts_with("zpf.") {
+                        attributes.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            let (category, description) = classify_plugin(&st.name);
+            out.push(PluginDescriptor {
+                name: st.name,
+                version,
+                state: format!("{:?}", st.state),
+                category: category.to_string(),
+                description: description.to_string(),
+                interfaces,
+                attributes,
+            });
+        }
+        out.sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.name.cmp(&b.name)));
+        out
     }
 
     pub fn market_clients(&self) -> Result<Vec<RegistrySourceClient>> {
@@ -307,6 +378,56 @@ catalogs = ["dir:./plugins"]
 
     pub async fn shutdown(self) {
         let _ = self.kernel.shutdown().await;
+    }
+}
+
+fn classify_plugin(name: &str) -> (&'static str, &'static str) {
+    match name {
+        "zf.runtime.claude" => (
+            "runtime_adapter",
+            "提供 Claude Code CLI 协议适配能力（需在「运行时」页面扫描并配置本机 CLI）",
+        ),
+        "zf.runtime.codex" => (
+            "runtime_adapter",
+            "提供 OpenAI Codex App-Server JSON-RPC 适配能力（需在「运行时」页面扫描就绪）",
+        ),
+        "zf.runtime.opencode" => (
+            "runtime_adapter",
+            "提供 OpenCode CLI 隔离适配能力（需本机安装 opencode CLI）",
+        ),
+        "zf.runtime.cursor" => (
+            "runtime_adapter",
+            "提供 Cursor Agent CLI 适配能力（需本机安装 cursor-agent）",
+        ),
+        "zf.runtime.zero" => (
+            "runtime_adapter",
+            "内置确定性仿真与协议测试运行时插件（零外部 CLI 依赖）",
+        ),
+        "zf.hook.builtin" => (
+            "hook",
+            "强制保护 .zeroflow 只读金库、禁用原生 Subagent/Ask 与交付守卫",
+        ),
+        "zf.vcs.git" => (
+            "vcs",
+            "Git Worktree 隔离租约与隐藏 Checkpoint Ref 版本管理",
+        ),
+        "zf.checker.builtin" => (
+            "checker",
+            "Markdown 结构校验、秘钥脱敏扫描与 PatchSet 合规核查",
+        ),
+        "zf.market.local" => (
+            "market",
+            "本地签名 .zfw 工作流包索引解析与校验安装",
+        ),
+        "zf.market.git" => (
+            "market",
+            "Git 远程签名 .zfw 工作流市场源同步与缓存",
+        ),
+        "zf.notifier.desktop" => (
+            "notifier",
+            "桌面通知事件总线与审批提醒推送",
+        ),
+        _ => ("extension", "ZeroPluginFW 扩展插件"),
     }
 }
 

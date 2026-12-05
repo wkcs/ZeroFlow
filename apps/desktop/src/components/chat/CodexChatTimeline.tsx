@@ -9,14 +9,18 @@ import {
   FilePenLine,
   FileText,
   GitBranch,
-  Loader2,
   Search,
   Terminal,
 } from "lucide-react";
 import type { TranscriptItemRecord } from "../../types";
 import { Badge, EmptyState } from "../ui";
 import { MarkdownContent } from "./MarkdownContent";
-import { parseTranscriptItem, type ToolCallItem, type ToolKind } from "./chatTypes";
+import {
+  parseTranscriptItem,
+  type LiveStreamingTurn,
+  type ToolCallItem,
+  type ToolKind,
+} from "./chatTypes";
 
 function ToolIcon({ kind }: { kind: ToolKind }) {
   switch (kind) {
@@ -49,7 +53,7 @@ export function ToolCallRow({ tool }: { tool: ToolCallItem }) {
         <span className="zf-tool-row-left">
           <span className="zf-tool-status-icon">
             {tool.status === "running" ? (
-              <Loader2 size={12} className="zf-spin" />
+              <span className="zf-spinner" aria-hidden="true" />
             ) : tool.status === "error" ? (
               <AlertCircle size={12} style={{ color: "var(--zf-err)" }} />
             ) : (
@@ -91,11 +95,17 @@ export function ToolCallRow({ tool }: { tool: ToolCallItem }) {
 function ThinkingRow({
   duration_s,
   content,
+  streaming = false,
 }: {
   duration_s?: number;
   content: string;
+  streaming?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(streaming);
+
+  useEffect(() => {
+    if (streaming) setOpen(true);
+  }, [streaming]);
 
   return (
     <div className="zf-thinking-block">
@@ -104,11 +114,25 @@ function ThinkingRow({
         className="zf-thinking-toggle"
         onClick={() => setOpen((prev) => !prev)}
       >
-        <Brain size={13} />
-        <span>{duration_s ? `已思考 ${duration_s.toFixed(1)}s` : "思考过程"}</span>
+        {streaming ? (
+          <span className="zf-spinner" aria-hidden="true" />
+        ) : (
+          <Brain size={13} />
+        )}
+        <span>
+          {streaming
+            ? "思考中..."
+            : duration_s
+              ? `已思考 ${duration_s.toFixed(1)}s`
+              : "思考过程"}
+        </span>
         <ChevronRight size={13} className={`zf-chevron ${open ? "is-open" : ""}`} />
       </button>
-      {open && <div className="zf-thinking-body">{content}</div>}
+      {open && (
+        <div className="zf-thinking-body">
+          <MarkdownContent content={content} compact />
+        </div>
+      )}
     </div>
   );
 }
@@ -138,18 +162,34 @@ function CopyTurnButton({ text }: { text: string }) {
 
 export function CodexChatTimeline({
   items,
+  liveTurn = null,
   emptyTitle = "输入指令或 / 命令开始对话",
 }: {
   items: TranscriptItemRecord[];
+  liveTurn?: LiveStreamingTurn | null;
   emptyTitle?: string;
 }) {
+  const streamRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [items.length]);
+    const el = streamRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distance < 120 || liveTurn) {
+      bottomRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+    }
+  }, [
+    items.length,
+    liveTurn?.startedAt,
+    liveTurn?.content.length,
+    liveTurn?.thinking.length,
+    liveTurn?.tool_calls.length,
+    liveTurn?.statusText,
+    liveTurn?.warnings.length,
+  ]);
 
-  if (items.length === 0) {
+  if (items.length === 0 && !liveTurn) {
     return (
       <div className="zf-codex-stream" style={{ justifyContent: "center" }}>
         <EmptyState title={emptyTitle} />
@@ -157,8 +197,21 @@ export function CodexChatTimeline({
     );
   }
 
+  const thinkingDuration =
+    liveTurn?.thinkingStartedAt != null
+      ? Math.max(
+          0.1,
+          ((liveTurn.thinkingDoneAt ?? Date.now()) - liveTurn.thinkingStartedAt) / 1000
+        )
+      : undefined;
+
+  const hasLiveBody = Boolean(
+    liveTurn &&
+      (liveTurn.thinking || liveTurn.tool_calls.length > 0 || liveTurn.content)
+  );
+
   return (
-    <div className="zf-codex-stream">
+    <div ref={streamRef} className="zf-codex-stream">
       {items.map((raw) => {
         const turn = parseTranscriptItem(raw);
 
@@ -206,15 +259,77 @@ export function CodexChatTimeline({
 
             {turn.content && <MarkdownContent content={turn.content} />}
 
-            <div className="zf-turn-footer">
-              <span className="zf-mono" style={{ color: "var(--zf-text-faint)" }}>
-                {turn.model_id ?? turn.runtime_id ?? "orchestrator"}
-              </span>
-              {turn.content && <CopyTurnButton text={turn.content} />}
-            </div>
+            {turn.content && (
+              <div className="zf-turn-footer" style={{ justifyContent: "flex-end" }}>
+                <CopyTurnButton text={turn.content} />
+              </div>
+            )}
           </div>
         );
       })}
+
+      {liveTurn && (
+        <div className="zf-turn-assistant">
+          {liveTurn.thinking && (
+            <ThinkingRow
+              streaming={!liveTurn.thinkingDoneAt && !liveTurn.content}
+              duration_s={thinkingDuration}
+              content={liveTurn.thinking}
+            />
+          )}
+
+          {liveTurn.tool_calls.length > 0 && (
+            <div className="zf-tool-rail">
+              {liveTurn.tool_calls.map((tc) => (
+                <ToolCallRow key={tc.id} tool={tc} />
+              ))}
+            </div>
+          )}
+
+          {liveTurn.content && <MarkdownContent content={liveTurn.content} />}
+
+          {!hasLiveBody ? (
+            <div
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 8,
+                fontSize: "var(--zf-text-xs)",
+                color: "var(--zf-text-muted)",
+              }}
+            >
+              <span className="zf-spinner" aria-hidden="true" />
+              <span>{liveTurn.statusText || "思考中..."}</span>
+            </div>
+          ) : (
+            <>
+              {liveTurn.warnings.length > 0 && (
+                <div
+                  style={{
+                    fontSize: "var(--zf-text-2xs)",
+                    color: "var(--zf-warn)",
+                  }}
+                >
+                  {liveTurn.warnings[liveTurn.warnings.length - 1]}
+                </div>
+              )}
+              <div
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  fontSize: "var(--zf-text-2xs)",
+                  color: "var(--zf-text-faint)",
+                }}
+              >
+                <span className="zf-spinner" aria-hidden="true" />
+                <span>生成中...</span>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
       <div ref={bottomRef} />
     </div>
   );
