@@ -15,8 +15,11 @@ thiserror.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 zf-contracts.workspace = true
+zf-checker-builtin.workspace = true
 zf-hook-builtin.workspace = true
+zf-market-git.workspace = true
 zf-market-local.workspace = true
+zf-notifier-desktop.workspace = true
 zf-runtime-claude.workspace = true
 zf-runtime-codex.workspace = true
 zf-runtime-cursor.workspace = true
@@ -31,3 +34,4 @@ zpf-sdk.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+zpf-codec.workspace = true

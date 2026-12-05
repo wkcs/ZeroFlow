@@ -2,7 +2,7 @@
 
 **ZeroFlow** 是一款面向 AI 工程化协作的**动态工作流工作台（Dynamic Workflow Workbench）**，底层基于 **Rust** 与 [**ZeroPluginFW (`zpf`)**](../ZeroPluginFW/README.md) 微内核插件框架构建，桌面端采用 **Tauri v2 + React/TypeScript**，提供图形化工作流编排器、多工作空间看板、多 Agent Runtime 自主派发、只读受控交付件金库（`.zeroflow`），以及集「AI 提问/权限审批」与「Gerrit 风格版本对比/行级批注评审」于一体的审批中心。
 
-> 当前仓库处于**架构设计与规范定稿阶段**，完整设计规范见 [`docs/design/`](docs/design/README.md)，核心架构决策见 [`docs/adr/`](docs/adr/README.md)。
+> **当前实现状态**：已完成 **M0 ~ M6 全阶段核心与桌面端实现**（8 个核心引擎与 CLI Crate、11 个 ZeroPluginFW 插件全覆盖 6 组 WIT 契约、Tauri v2 + React/XYFlow 桌面工作台与端到端安全渗透验证套件）。完整设计规范见 [`docs/design/`](docs/design/README.md)，核心架构决策见 [`docs/adr/`](docs/adr/README.md)。
 
 ---
 
@@ -96,16 +96,52 @@ flowchart TB
 
 ---
 
-## 规划中的工程结构与里程碑概览
+## 工程目录结构与组件清单
 
 ```text
 ZeroFlow/
-├── contracts/       # WIT 契约集 (zeroflow:runtime / hook / checker / vcs / market / notifier)
-├── crates/          # zf-contracts, zf-store, zf-vault, zf-engine, zf-orchestrator, zf-host, zf-cli
-├── plugins/         # zf.runtime.{claude,codex,opencode,cursor,zero}, zf.vcs.git, zf.hook.builtin, ...
-├── builtins/        # 内置基础 agent.md, skills, templates 与示例工作流
-├── apps/desktop/    # Tauri v2 + React/TypeScript 工作台桌面应用
+├── contracts/       # 6 组 WIT 契约集 (zeroflow:runtime / hook / checker / vcs / market / notifier)
+├── crates/          # zf-contracts, zf-store, zf-vault, zf-market, zf-host, zf-engine, zf-orchestrator, zf-cli
+├── plugins/         # 11 个 ZPF 插件:
+│                    #   Runtime: zf-runtime-{zero,claude,codex,opencode,cursor}
+│                    #   扩展点:  zf-hook-builtin, zf-checker-builtin, zf-vcs-git,
+│                    #            zf-market-local, zf-market-git, zf-notifier-desktop
+├── builtins/        # 内置 7 类 agent.md, 4 套 SKILL.md, 5 个 Markdown 模板与示例工作流
+├── apps/desktop/    # Tauri v2 + React 19 + TypeScript + XYFlow 桌面工作台
 └── docs/            # design/ (00~09) 与 adr/ (ADR-001~008)
 ```
 
-开发将分为 **M0（契约与存储基座）→ M1（`.zeroflow` 金库与 CLI/MCP）→ M2（确定性 DAG 引擎与 `dynamic_dag`）→ M3（ZPF 运行时接入与双核编排）→ M4（审批中心与 Gerrit 评审）→ M5（Tauri 桌面看板与图形编排器）→ M6（工作流市场签名分发与加固）** 七个阶段推进，详情见 [第 09 章](docs/design/09-安全模型与工程路线图.md)。
+---
+
+## 快速启动与验证
+
+### 1. 启动 Tauri 桌面工作台
+
+- **直接使用已构建前端启动（零开放端口，无需 Vite）**：
+
+```powershell
+yarn --cwd apps/desktop build
+cargo run -p zeroflow-desktop --features custom-protocol
+```
+
+- **前端热重载开发模式**：
+
+```powershell
+yarn --cwd apps/desktop tauri dev
+```
+
+### 2. 运行 `zf` CLI 与工作流市场包签名
+
+```powershell
+cargo run -p zf-cli -- --help
+cargo run -p zf-cli -- flow validate builtins/workflows/feature-delivery.zf.yaml
+cargo run -p zf-cli -- market keygen --out publisher.pkcs8
+```
+
+### 3. 全工作区静态检查与测试套件
+
+```powershell
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p zeroflow-desktop --features custom-protocol --all-targets -- -D warnings
+cargo test --workspace
+```

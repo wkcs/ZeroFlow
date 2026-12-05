@@ -1,0 +1,15 @@
+schema = 1
+
+[plugin]
+name = "zf.notifier.desktop"
+version = "0.1.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"zeroflow.notifier" = "^1.0"
+
+[[provides]]
+interface = "zeroflow.notifier/notifier@1.0.0"

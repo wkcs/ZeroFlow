@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   ApprovalRecord,
   ApprovalVerdict,
@@ -17,6 +18,16 @@ import type {
 
 export function isTauriEnv(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export async function subscribeTauriEvent<T>(
+  event: string,
+  handler: (payload: T) => void
+): Promise<UnlistenFn> {
+  if (!isTauriEnv()) {
+    return () => {};
+  }
+  return listen<T>(event, (ev) => handler(ev.payload));
 }
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -56,6 +67,17 @@ export const api = {
     call<{ session_id: string | null; final_summary: string | null }>(
       "execute_node_with_runtime",
       { workspaceId, flowId, nodeKey, brief, runtimeOverride }
+    ),
+  executeStepWithRuntime: (
+    workspaceId: string,
+    flowId: string,
+    stepKey: string,
+    brief: string,
+    runtimeOverride?: string
+  ) =>
+    call<{ session_id: string | null; final_summary: string | null }>(
+      "execute_step_with_runtime",
+      { workspaceId, flowId, stepKey, brief, runtimeOverride }
     ),
   triggerRework: (workspaceId: string, flowId: string, targetNodeKey: string, reason: string) =>
     call<NodeRecord>("trigger_rework", { workspaceId, flowId, targetNodeKey, reason }),
@@ -108,6 +130,8 @@ export const api = {
   marketSearch: (query: string) => call<MarketEntry[]>("market_search", { query }),
   marketGetYaml: (id: string, version?: string) =>
     call<string>("market_get_yaml", { id, version }),
+  marketGetLayout: (id: string, version?: string) =>
+    call<string | null>("market_get_layout", { id, version }),
   marketPublishFromYaml: (
     id: string,
     name: string,

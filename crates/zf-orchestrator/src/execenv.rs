@@ -208,3 +208,50 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         request,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zf_contracts::dsl::EffectiveStepConfig;
+
+    #[test]
+    fn execenv_injects_blacklist_and_zeroflow_core_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let eff = EffectiveStepConfig {
+            agent: None,
+            runtime: "claude-code".into(),
+            model: Some("claude-sonnet-4-6".into()),
+            skills: vec![],
+            hooks: vec![],
+            mcp: vec![],
+            cli: vec![],
+        };
+        let prep = prepare_exec_env(ExecEnvSpec {
+            workspace_root: dir.path(),
+            templates_and_builtins_root: dir.path(),
+            socket_endpoint: "pipe://test",
+            run_token: "tok-123",
+            flow_id: "f1",
+            node_key: "clarify",
+            step_key: None,
+            eff: &eff,
+            prompt: "task".into(),
+            upstream_recall_hints: &[],
+            rework_context: None,
+            resume_session_id: None,
+            timeout_ms: 60_000,
+            semantic_inactivity_ms: 10_000,
+        })
+        .unwrap();
+
+        for banned in ["Agent", "Task", "AskUserQuestion", "spawn_agent"] {
+            assert!(prep.request.disallowed_tools.iter().any(|t| t == banned));
+        }
+        let mcp_raw = fs::read_to_string(&prep.mcp_config_path).unwrap();
+        assert!(mcp_raw.contains("zeroflow-core"));
+        assert!(mcp_raw.contains("ZF_RUN_TOKEN"));
+        let hooks_raw = fs::read_to_string(&prep.hooks_config_path).unwrap();
+        assert!(hooks_raw.contains("disallow_native_subagent"));
+        assert!(hooks_raw.contains("readonly_zeroflow"));
+    }
+}

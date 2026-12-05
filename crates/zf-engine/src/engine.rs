@@ -336,6 +336,19 @@ impl WorkflowEngine {
             (art_spec, node_rec.dir_rel_path)
         };
 
+        let artifact_key = match params.step_key {
+            Some(sk) => format!("{sk}.{}", spec.name),
+            None => format!("{}.{}", params.node_key, spec.name),
+        };
+        let prev_text_opt =
+            if spec.artifact_type != zf_contracts::model::ArtifactType::Binary {
+            self.store
+                .latest_artifact_version(params.flow_id, &artifact_key)?
+                .and_then(|prev| self.vault.read_version_payload(params.flow_id, &prev).ok())
+        } else {
+            None
+        };
+
         let rec = self.vault.register_artifact(RegisterInput {
             flow_id: params.flow_id.to_string(),
             node_key: params.node_key.to_string(),
@@ -348,6 +361,20 @@ impl WorkflowEngine {
             template_root: self.template_root.clone(),
             metadata: BTreeMap::new(),
         })?;
+
+        if rec.version >= 2 && rec.artifact_type != zf_contracts::model::ArtifactType::Binary {
+            if let Some(old_text) = prev_text_opt {
+                if let Ok(new_text) = self.vault.read_version_payload(params.flow_id, &rec) {
+                    let _ = self.approvals.relocate_open_threads(
+                        params.flow_id,
+                        &rec.artifact_key,
+                        rec.version,
+                        &old_text,
+                        &new_text,
+                    );
+                }
+            }
+        }
         Ok(rec)
     }
 

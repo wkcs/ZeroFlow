@@ -1,0 +1,18 @@
+schema = 1
+
+[plugin]
+name = "zf.checker.builtin"
+version = "0.1.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"zeroflow.checker" = "^1.0"
+
+[[provides]]
+interface = "zeroflow.checker/checker@1.0.0"
+
+[permissions]
+"fs.read" = ["$WORKSPACE", "$WORKSPACE/.zeroflow"]

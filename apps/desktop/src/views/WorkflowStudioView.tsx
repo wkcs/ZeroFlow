@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Background,
   Controls,
@@ -10,12 +10,13 @@ import {
   type Connection,
   type Edge,
   type Node,
+  type NodeChange,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import yaml from "js-yaml";
-import { Check, Plus, Upload } from "lucide-react";
+import { Check, LayoutGrid, Plus, Trash2, Upload } from "lucide-react";
 import { api } from "../api";
-import type { WorkflowValidationResult } from "../types";
+import type { MarketEntry, WorkflowValidationResult } from "../types";
 
 interface StudioArtifact {
   name: string;
@@ -129,16 +130,19 @@ nodes:
 `;
 
 interface Props {
+  marketEntries: MarketEntry[];
   onPublished: () => Promise<void>;
 }
 
-export function WorkflowStudioView({ onPublished }: Props) {
+export function WorkflowStudioView({ marketEntries, onPublished }: Props) {
   const [yamlText, setYamlText] = useState(DEFAULT_STUDIO_YAML);
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [loadEntryKey, setLoadEntryKey] = useState<string>("");
   const [validation, setValidation] = useState<WorkflowValidationResult | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const positionsRef = useRef<Record<string, { x: number; y: number }>>({});
 
   const parseDoc = (): StudioWorkflowDoc | null => {
     try {
@@ -148,46 +152,138 @@ export function WorkflowStudioView({ onPublished }: Props) {
     }
   };
 
-  const syncGraphFromYaml = useCallback((sourceYaml: string) => {
-    try {
-      const doc = yaml.load(sourceYaml) as StudioWorkflowDoc;
-      if (!doc || !Array.isArray(doc.nodes)) return;
-      const rfNodes: Node[] = doc.nodes.map((n, idx) => ({
-        id: n.id,
-        position: { x: 60 + idx * 240, y: 120 + (idx % 2) * 40 },
-        data: {
-          label: `${String(n.order).padStart(2, "0")}-${n.name}${
-            n.mode === "dynamic_dag" ? " [动态DAG]" : ""
-          }`,
-        },
-        style: {
-          background: n.mode === "dynamic_dag" ? "#1e1b4b" : "#161c2c",
-          color: "#e6edf7",
-          border:
-            n.mode === "dynamic_dag" ? "2px dashed #a855f7" : "1px solid #4f8cff",
-          borderRadius: 8,
-          padding: 10,
-          minWidth: 165,
-          fontSize: 12.5,
-        },
-      }));
-      const rfEdges: Edge[] = [];
-      for (const n of doc.nodes) {
-        for (const dep of n.depends_on ?? []) {
-          rfEdges.push({
-            id: `${dep}->${n.id}`,
-            source: dep,
-            target: n.id,
-            markerEnd: { type: MarkerType.ArrowClosed },
-          });
+  const handleNodesChange = useCallback(
+    (changes: NodeChange<Node>[]) => {
+      for (const ch of changes) {
+        if (ch.type === "position" && ch.position) {
+          positionsRef.current[ch.id] = { x: ch.position.x, y: ch.position.y };
         }
       }
-      setNodes(rfNodes);
-      setEdges(rfEdges);
-    } catch {
-      // 用户编辑中间态语法错误时不覆盖画布
+      onNodesChange(changes);
+    },
+    [onNodesChange]
+  );
+
+  const syncGraphFromYaml = useCallback(
+    (sourceYaml: string, explicitPositions?: Record<string, { x: number; y: number }>) => {
+      try {
+        const doc = yaml.load(sourceYaml) as StudioWorkflowDoc;
+        if (!doc || !Array.isArray(doc.nodes)) return;
+        const rfNodes: Node[] = doc.nodes.map((n, idx) => {
+          const saved = explicitPositions?.[n.id] ?? positionsRef.current[n.id];
+          const pos = saved ?? { x: 60 + idx * 240, y: 120 + (idx % 2) * 40 };
+          positionsRef.current[n.id] = pos;
+          return {
+            id: n.id,
+            position: pos,
+            data: {
+              label: `${String(n.order).padStart(2, "0")}-${n.name}${
+                n.mode === "dynamic_dag" ? " [动态DAG]" : ""
+              }`,
+            },
+            style: {
+              background: n.mode === "dynamic_dag" ? "#1e1b4b" : "#161c2c",
+              color: "#e6edf7",
+              border:
+                n.mode === "dynamic_dag" ? "2px dashed #a855f7" : "1px solid #4f8cff",
+              borderRadius: 8,
+              padding: 10,
+              minWidth: 165,
+              fontSize: 12.5,
+            },
+          };
+        });
+        const rfEdges: Edge[] = [];
+        for (const n of doc.nodes) {
+          for (const dep of n.depends_on ?? []) {
+            rfEdges.push({
+              id: `${dep}->${n.id}`,
+              source: dep,
+              target: n.id,
+              markerEnd: { type: MarkerType.ArrowClosed },
+            });
+          }
+        }
+        setNodes(rfNodes);
+        setEdges(rfEdges);
+      } catch {
+        // 用户编辑中间态语法错误时不覆盖画布
+      }
+    },
+    [setNodes, setEdges]
+  );
+
+  const autoTopologicalLayout = () => {
+    const doc = parseDoc();
+    if (!doc || !Array.isArray(doc.nodes)) return;
+    const depth = new Map<string, number>();
+    const byId = new Map(doc.nodes.map((n) => [n.id, n]));
+    const calcDepth = (id: string, visiting = new Set<string>()): number => {
+      if (depth.has(id)) return depth.get(id)!;
+      if (visiting.has(id)) return 0;
+      visiting.add(id);
+      const spec = byId.get(id);
+      const deps = spec?.depends_on ?? [];
+      const d = deps.length === 0 ? 0 : Math.max(...deps.map((p) => calcDepth(p, visiting) + 1));
+      visiting.delete(id);
+      depth.set(id, d);
+      return d;
+    };
+    const rowCounters = new Map<number, number>();
+    const nextPositions: Record<string, { x: number; y: number }> = {};
+    for (const n of doc.nodes) {
+      const col = calcDepth(n.id);
+      const row = rowCounters.get(col) ?? 0;
+      rowCounters.set(col, row + 1);
+      nextPositions[n.id] = { x: 60 + col * 250, y: 80 + row * 120 };
     }
-  }, [setNodes, setEdges]);
+    positionsRef.current = nextPositions;
+    syncGraphFromYaml(yamlText, nextPositions);
+  };
+
+  const handleLoadFromMarket = async (entryVal: string) => {
+    setLoadEntryKey(entryVal);
+    if (!entryVal) return;
+    const [id, version] = entryVal.split("@");
+    const [loadedYaml, layoutJson] = await Promise.all([
+      api.marketGetYaml(id, version),
+      api.marketGetLayout(id, version).catch(() => null),
+    ]);
+    let parsedPos: Record<string, { x: number; y: number }> | undefined;
+    if (layoutJson) {
+      try {
+        const parsed = JSON.parse(layoutJson) as {
+          nodes?: Record<string, { x: number; y: number }>;
+        };
+        if (parsed.nodes) {
+          parsedPos = parsed.nodes;
+          positionsRef.current = parsed.nodes;
+        }
+      } catch {
+        // ignore invalid layout json
+      }
+    } else {
+      positionsRef.current = {};
+    }
+    setSelectedNodeId(null);
+    setYamlText(loadedYaml);
+    syncGraphFromYaml(loadedYaml, parsedPos);
+    setStatusMsg(`已从市场载入 ${id}@${version}（含保存的节点布局）`);
+  };
+
+  const deleteNode = (nodeId: string) => {
+    updateDoc((doc) => {
+      doc.nodes = doc.nodes
+        .filter((n) => n.id !== nodeId)
+        .map((n, idx) => ({
+          ...n,
+          order: idx + 1,
+          depends_on: n.depends_on?.filter((d) => d !== nodeId),
+        }));
+      delete positionsRef.current[nodeId];
+    });
+    setSelectedNodeId(null);
+  };
 
   useEffect(() => {
     syncGraphFromYaml(yamlText);
@@ -287,14 +383,30 @@ export function WorkflowStudioView({ onPublished }: Props) {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10, height: "100%" }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <div style={{ display: "flex", gap: 8 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           <button className="btn" onClick={() => addNode("standard")}>
             <Plus size={14} /> 添加标准节点
           </button>
           <button className="btn" onClick={() => addNode("dynamic_dag")}>
             <Plus size={14} /> 添加 dynamic_dag 容器
           </button>
+          <button className="btn" onClick={autoTopologicalLayout}>
+            <LayoutGrid size={14} /> 自动拓扑布局
+          </button>
+          <select
+            className="select"
+            style={{ width: 200 }}
+            value={loadEntryKey}
+            onChange={(e) => void handleLoadFromMarket(e.target.value)}
+          >
+            <option value="">从市场载入模板...</option>
+            {marketEntries.map((m) => (
+              <option key={`${m.id}@${m.version}`} value={`${m.id}@${m.version}`}>
+                {m.name} ({m.id}@{m.version})
+              </option>
+            ))}
+          </select>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
           <button className="btn" onClick={handleValidate}>
@@ -331,7 +443,7 @@ export function WorkflowStudioView({ onPublished }: Props) {
           <ReactFlow
             nodes={nodes}
             edges={edges}
-            onNodesChange={onNodesChange}
+            onNodesChange={handleNodesChange}
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
             onNodeClick={(_, n) => setSelectedNodeId(n.id)}
@@ -418,6 +530,13 @@ export function WorkflowStudioView({ onPublished }: Props) {
                     动态展开前需人类在审批面板确认 Plan DAG
                   </label>
                 )}
+                <button
+                  className="btn btn-danger"
+                  style={{ marginTop: 8 }}
+                  onClick={() => deleteNode(activeNode.id)}
+                >
+                  <Trash2 size={14} /> 删除此节点
+                </button>
               </div>
             ) : (
               <textarea

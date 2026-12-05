@@ -5,7 +5,8 @@ pub mod state;
 
 use std::path::PathBuf;
 
-use tauri::Manager;
+use serde::Serialize;
+use tauri::{Emitter, Manager};
 
 fn resolve_builtins_root() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -50,6 +51,35 @@ pub fn run() {
                 data_dir,
                 builtins_root,
             ))?;
+            state.attach_app_handle(app.handle().clone());
+
+            #[derive(Clone, Serialize)]
+            struct NotifyDto {
+                kind: String,
+                flow_id: String,
+                workspace_name: String,
+                title: String,
+                summary: String,
+                action_id: Option<String>,
+            }
+            let notify_handle = app.handle().clone();
+            let mut rx_notify = zf_notifier_desktop::subscribe_notifications();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(msg) = rx_notify.recv().await {
+                    let _ = notify_handle.emit(
+                        "zeroflow://notification",
+                        NotifyDto {
+                            kind: format!("{:?}", msg.kind),
+                            flow_id: msg.flow_id,
+                            workspace_name: msg.workspace_name,
+                            title: msg.title,
+                            summary: msg.summary,
+                            action_id: msg.action_id,
+                        },
+                    );
+                }
+            });
+
             app.manage(state);
             Ok(())
         })
@@ -63,6 +93,7 @@ pub fn run() {
             commands::dispatch_step,
             commands::expand_dynamic_node,
             commands::execute_node_with_runtime,
+            commands::execute_step_with_runtime,
             commands::trigger_rework,
             commands::recover_flow,
             commands::chat_orchestrator,
@@ -77,6 +108,7 @@ pub fn run() {
             commands::validate_workflow_yaml,
             commands::market_search,
             commands::market_get_yaml,
+            commands::market_get_layout,
             commands::market_publish_from_yaml,
             commands::probe_runtimes,
         ])

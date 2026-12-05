@@ -24,6 +24,7 @@ zf-contracts.workspace = true
 zf-engine.workspace = true
 zf-host.workspace = true
 zf-market.workspace = true
+zf-notifier-desktop.workspace = true
 zf-orchestrator.workspace = true
 zf-store.workspace = true
 

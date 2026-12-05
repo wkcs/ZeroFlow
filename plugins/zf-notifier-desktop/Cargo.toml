@@ -1,0 +1,17 @@
+[package]
+name = "zf-notifier-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+zpf_export = []
+
+[dependencies]
+tokio.workspace = true
+zf-contracts.workspace = true
+zpf-codec.workspace = true
+zpf-sdk.workspace = true
