@@ -6,6 +6,7 @@ members = [
     "crates/zf-vault",
     "crates/zf-host",
     "crates/zf-cli",
+    "crates/zf-engine",
     "plugins/zf-hook-builtin",
     "plugins/zf-vcs-git",
 ]

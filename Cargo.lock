@@ -1244,6 +1244,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "zf-engine"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+ "zf-contracts",
+ "zf-host",
+ "zf-store",
+ "zf-vault",
+]
+
+[[package]]
 name = "zf-hook-builtin"
 version = "0.1.0"
 dependencies = [
