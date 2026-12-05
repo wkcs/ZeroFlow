@@ -4969,6 +4969,7 @@ name = "zeroflow-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "serde",
  "serde_json",

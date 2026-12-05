@@ -15,7 +15,7 @@ export function Modal({
   onClose: () => void;
   title: ReactNode;
   subtitle?: ReactNode;
-  size?: "md" | "lg";
+  size?: "md" | "lg" | "xl";
   footer?: ReactNode;
   children: ReactNode;
 }) {
@@ -39,7 +39,11 @@ export function Modal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className={`zf-modal ${size === "lg" ? "zf-modal-lg" : ""}`.trim()}>
+      <div
+        className={`zf-modal ${
+          size === "xl" ? "zf-modal-xl" : size === "lg" ? "zf-modal-lg" : ""
+        }`.trim()}
+      >
         <div className="zf-modal-header">
           <div>
             <h3 className="zf-modal-title">{title}</h3>

@@ -2,11 +2,11 @@ import { Badge, type BadgeVariant } from "./Badge";
 
 const STATUS_MAP: Record<
   string,
-  { label: string; variant: BadgeVariant; dot?: boolean; pulse?: boolean }
+  { label: string; variant: BadgeVariant; dot?: boolean; pulse?: boolean; spin?: boolean }
 > = {
   pending: { label: "待启动", variant: "neutral", dot: true },
   ready: { label: "就绪", variant: "info", dot: true },
-  running: { label: "运行中", variant: "info", dot: true, pulse: true },
+  running: { label: "运行中", variant: "info", spin: true },
   waiting_approval: { label: "待审批", variant: "warn", dot: true, pulse: true },
   reworking: { label: "返工中", variant: "warn", dot: true },
   paused: { label: "已暂停", variant: "neutral", dot: true },
@@ -27,7 +27,7 @@ export function StatusBadge({
 }) {
   const entry = STATUS_MAP[status] ?? { label: status, variant: "neutral" as BadgeVariant };
   return (
-    <Badge variant={entry.variant} dot={entry.dot} pulse={entry.pulse}>
+    <Badge variant={entry.variant} dot={entry.dot} pulse={entry.pulse} spin={entry.spin}>
       {rawLabel ? status : entry.label}
     </Badge>
   );

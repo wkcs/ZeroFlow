@@ -478,6 +478,11 @@
   width: 680px;
 }
 
+.zf-modal-xl {
+  width: 820px;
+  max-width: 94vw;
+}
+
 .zf-modal-header {
   padding: 14px 18px;
   border-bottom: 1px solid var(--zf-border-subtle);

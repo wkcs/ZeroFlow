@@ -11,7 +11,7 @@ import {
 } from "@xyflow/react";
 import { useTheme } from "../../theme/ThemeProvider";
 import type { NodeRecord, StepRecord } from "../../types";
-import { FlowTopologyNode, type FlowTopologyNodeData } from "./FlowTopologyNode";
+import { FlowTopologyNode, type FlowTopologyNodeData, type LiveOutputTarget } from "./FlowTopologyNode";
 
 const NODE_TYPES = {
   flowNode: FlowTopologyNode,
@@ -26,6 +26,7 @@ interface Props {
   onRunStep: (stepKey: string) => void;
   onExpandDynamic: (nodeKey: string) => void;
   onRework: (nodeKey: string) => void;
+  onOpenLiveOutput: (target: LiveOutputTarget) => void;
 }
 
 const NODE_W = 228;
@@ -34,7 +35,8 @@ const V_GAP = 54;
 
 function estimateNodeHeight(node: NodeRecord, stepCount: number): number {
   let h = 68;
-  if (stepCount > 0) h += stepCount * 30 + 10;
+  if (stepCount > 0) h += stepCount * 36 + 12;
+  if (node.status === "running") h += 20;
   if (
     (node.mode === "dynamic_dag" && node.status === "ready") ||
     (node.mode !== "dynamic_dag" && (node.status === "ready" || node.status === "reworking")) ||
@@ -77,6 +79,7 @@ function buildGraph(
     onRunStep: (stepKey: string) => void;
     onExpandDynamic: (nodeKey: string) => void;
     onRework: (nodeKey: string) => void;
+    onOpenLiveOutput: (target: LiveOutputTarget) => void;
   }
 ): { rfNodes: Node<FlowTopologyNodeData>[]; rfEdges: Edge[] } {
   const stepsByNode = new Map<string, StepRecord[]>();
@@ -202,6 +205,7 @@ function buildGraph(
       onRunStep: callbacks.onRunStep,
       onExpandDynamic: callbacks.onExpandDynamic,
       onRework: callbacks.onRework,
+      onOpenLiveOutput: callbacks.onOpenLiveOutput,
     },
   }));
 
@@ -279,6 +283,7 @@ export function FlowTopologyGraph({
   onRunStep,
   onExpandDynamic,
   onRework,
+  onOpenLiveOutput,
 }: Props) {
   const { resolvedMode } = useTheme();
   const instanceRef = useRef<ReactFlowInstance<Node<FlowTopologyNodeData>, Edge> | null>(null);
@@ -290,8 +295,9 @@ export function FlowTopologyGraph({
         onRunStep,
         onExpandDynamic,
         onRework,
+        onOpenLiveOutput,
       }),
-    [nodes, steps, selectedNodeKey, onRunNode, onRunStep, onExpandDynamic, onRework]
+    [nodes, steps, selectedNodeKey, onRunNode, onRunStep, onExpandDynamic, onRework, onOpenLiveOutput]
   );
 
   // Re-fit smoothly whenever topology structure changes (e.g. dynamic_dag expansion)
@@ -319,7 +325,16 @@ export function FlowTopologyGraph({
         nodesDraggable={false}
         nodesConnectable={false}
         elementsSelectable
-        onNodeClick={(_, n) => onSelectNode(n.id)}
+        onNodeClick={(_, n) => {
+          onSelectNode(n.id);
+          if (n.data.node.status === "running") {
+            onOpenLiveOutput({
+              kind: "node",
+              nodeKey: n.data.node.node_key,
+              title: n.data.node.title,
+            });
+          }
+        }}
         onInit={(inst) => {
           instanceRef.current = inst;
           window.requestAnimationFrame(() => {

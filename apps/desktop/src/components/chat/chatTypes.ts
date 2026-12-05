@@ -187,3 +187,150 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
     slash_command: meta.slash_command,
   };
 }
+
+function parseRawToolCall(item: TranscriptItemRecord): ToolCallItem {
+  const raw = item.content ?? "";
+  const colonIdx = raw.indexOf(":");
+  let callId = `tc-${item.id}`;
+  let spec = raw.trim();
+  if (colonIdx > 0) {
+    callId = raw.slice(0, colonIdx).trim() || callId;
+    spec = raw.slice(colonIdx + 1).trim();
+  }
+  const specColonIdx = spec.indexOf(":");
+  const specSpaceIdx = spec.indexOf(" ");
+  let title = spec || "tool";
+  let target: string | undefined;
+  if (specColonIdx > 0) {
+    title = spec.slice(0, specColonIdx).trim();
+    target = spec.slice(specColonIdx + 1).trim() || undefined;
+  } else if (specSpaceIdx > 0) {
+    title = spec.slice(0, specSpaceIdx).trim();
+    target = spec.slice(specSpaceIdx + 1).trim() || undefined;
+  }
+  return {
+    id: callId,
+    kind: inferToolKind(title),
+    title,
+    target,
+    status: "done",
+  };
+}
+
+function applyRawToolResult(toolCalls: ToolCallItem[], item: TranscriptItemRecord): void {
+  const raw = item.content ?? "";
+  const match = raw.match(/^([^\s]+)\s+\(err=(true|false)\):\s*([\s\S]*)$/);
+  if (!match) return;
+  const [, cid, errStr, output] = match;
+  const isError = errStr === "true";
+  const target = [...toolCalls].reverse().find((tc) => tc.id === cid) ?? toolCalls[toolCalls.length - 1];
+  if (!target) return;
+  target.status = isError ? "error" : "done";
+  if (output.trim()) {
+    target.output = output.trim();
+  }
+}
+
+function hasStructuredTurnMetadata(item: TranscriptItemRecord): boolean {
+  if (!item.metadata_json || item.metadata_json === "{}") return false;
+  try {
+    const meta = JSON.parse(item.metadata_json) as RawMetadata;
+    return Boolean(
+      meta.thinking ||
+        (Array.isArray(meta.tool_calls) && meta.tool_calls.length > 0) ||
+        (Array.isArray(meta.attachments) && meta.attachments.length > 0) ||
+        meta.slash_command
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function groupTranscriptItems(items: TranscriptItemRecord[]): ParsedTurn[] {
+  const turns: ParsedTurn[] = [];
+  let activeGroupKey: string | null = null;
+  let activeTurn: ParsedTurn | null = null;
+
+  const flushActive = () => {
+    if (activeTurn) {
+      activeTurn.content = activeTurn.content.trim();
+      turns.push(activeTurn);
+      activeTurn = null;
+      activeGroupKey = null;
+    }
+  };
+
+  for (const item of items) {
+    if (item.role === "human" || hasStructuredTurnMetadata(item)) {
+      flushActive();
+      turns.push(parseTranscriptItem(item));
+      continue;
+    }
+
+    const groupKey = `${item.channel}|${item.node_key ?? ""}|${item.step_key ?? ""}|${item.attempt}`;
+    if (!activeTurn || activeGroupKey !== groupKey) {
+      flushActive();
+      activeGroupKey = groupKey;
+      activeTurn = {
+        id: item.id,
+        role: "assistant",
+        content: "",
+        created_at: item.created_at,
+        model_id: item.model_id,
+        runtime_id: item.runtime_id,
+        tool_calls: [],
+        attachments: [],
+      };
+    }
+
+    switch (item.role) {
+      case "thinking": {
+        const chunk = item.content ?? "";
+        if (chunk) {
+          activeTurn.thinking = {
+            content: `${activeTurn.thinking?.content ?? ""}${chunk}`,
+          };
+        }
+        break;
+      }
+      case "tool_call": {
+        activeTurn.tool_calls.push(parseRawToolCall(item));
+        break;
+      }
+      case "tool_result": {
+        applyRawToolResult(activeTurn.tool_calls, item);
+        break;
+      }
+      case "system": {
+        const msg = (item.content ?? "").trim();
+        if (msg) {
+          activeTurn.content = activeTurn.content
+            ? `${activeTurn.content}\n\n${msg}`
+            : msg;
+        }
+        break;
+      }
+      case "assistant":
+      default: {
+        const parsed = parseTranscriptItem(item);
+        if (parsed.thinking?.content) {
+          activeTurn.thinking = {
+            content: `${activeTurn.thinking?.content ?? ""}${parsed.thinking.content}`,
+          };
+        }
+        if (parsed.tool_calls.length > 0) {
+          activeTurn.tool_calls.push(...parsed.tool_calls);
+        }
+        if (parsed.content) {
+          activeTurn.content = activeTurn.content
+            ? `${activeTurn.content}${parsed.content}`
+            : parsed.content;
+        }
+        break;
+      }
+    }
+  }
+
+  flushActive();
+  return turns;
+}

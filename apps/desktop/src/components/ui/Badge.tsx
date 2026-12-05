@@ -13,6 +13,7 @@ export interface BadgeProps extends HTMLAttributes<HTMLSpanElement> {
   variant?: BadgeVariant;
   dot?: boolean;
   pulse?: boolean;
+  spin?: boolean;
   mono?: boolean;
   children: ReactNode;
 }
@@ -21,6 +22,7 @@ export function Badge({
   variant = "neutral",
   dot = false,
   pulse = false,
+  spin = false,
   mono = false,
   className = "",
   children,
@@ -37,7 +39,11 @@ export function Badge({
 
   return (
     <span className={classes} {...rest}>
-      {dot && <span className={`zf-dot ${pulse ? "zf-dot-pulse" : ""}`} />}
+      {spin ? (
+        <span className="zf-spinner zf-spinner-sm" aria-hidden="true" />
+      ) : (
+        dot && <span className={`zf-dot ${pulse ? "zf-dot-pulse" : ""}`} />
+      )}
       {children}
     </span>
   );

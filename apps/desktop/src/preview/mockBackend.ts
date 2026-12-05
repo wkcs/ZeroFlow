@@ -1459,13 +1459,15 @@ export const mockBackend = {
   listTranscripts: async (
     flowId: string,
     channel?: string,
-    nodeKey?: string
+    nodeKey?: string,
+    stepKey?: string
   ): Promise<TranscriptItemRecord[]> =>
     state.transcripts.filter(
       (t) =>
         t.flow_id === flowId &&
         (!channel || t.channel === channel) &&
-        (!nodeKey || t.node_key === nodeKey)
+        (!nodeKey || t.node_key === nodeKey) &&
+        (!stepKey || t.step_key === stepKey)
     ),
 
   listArtifacts: async (flowId: string): Promise<ArtifactVersionRecord[]> =>

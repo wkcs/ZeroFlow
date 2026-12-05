@@ -22,7 +22,7 @@ use zf_contracts::zeroflow_notifier::notifier::{Notification, NotifyKind};
 use zf_contracts::zeroflow_runtime::types::AgentEvent;
 use zf_engine::{render_review_feedback, EngineError, WorkflowEngine};
 use zf_host::{RunTokenSigner, ZeroFlowZpfHost};
-use zf_store::{NewTranscriptItem, Store, StoreError, TranscriptItemRecord};
+use zf_store::{NewTranscriptItem, NodeRecord, StepRecord, Store, StoreError, TranscriptItemRecord};
 use zpf_codec::WitResult;
 use zpf_sdk::InvokeOpts;
 
@@ -90,6 +90,7 @@ pub struct AgentStreamDelta {
 }
 
 pub type AgentDeltaCallback = Arc<dyn Fn(AgentStreamDelta) + Send + Sync>;
+pub type FlowUpdatedCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 struct ExecutionTarget<'a> {
     flow_id: &'a str,
@@ -114,6 +115,7 @@ pub struct OrchestratorService {
     signer: RunTokenSigner,
     socket_endpoint: String,
     workspace_id: String,
+    flow_updated_cb: Option<FlowUpdatedCallback>,
 }
 
 impl OrchestratorService {
@@ -130,6 +132,18 @@ impl OrchestratorService {
             signer,
             socket_endpoint: socket_endpoint.into(),
             workspace_id: workspace_id.into(),
+            flow_updated_cb: None,
+        }
+    }
+
+    pub fn with_flow_updated_callback(mut self, cb: FlowUpdatedCallback) -> Self {
+        self.flow_updated_cb = Some(cb);
+        self
+    }
+
+    fn notify_flow_updated(&self, flow_id: &str) {
+        if let Some(cb) = &self.flow_updated_cb {
+            cb(flow_id.to_string());
         }
     }
 
@@ -486,12 +500,11 @@ impl OrchestratorService {
         semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<RunOutcome, OrchestratorError> {
-        let flow = self.engine.store().get_flow(flow_id)?;
-        let wf = parse_workflow_yaml(&flow.workflow_yaml)?;
         let node_before = self.engine.store().get_node(flow_id, node_key)?;
 
         if node_before.mode == "dynamic_dag" {
             let expanded = self.engine.expand_dynamic_node(flow_id, node_key)?;
+            self.notify_flow_updated(flow_id);
             if expanded.status == "waiting_plan_approval" {
                 self.broadcast_notification(
                     NotifyKind::ApprovalRequested,
@@ -513,8 +526,40 @@ impl OrchestratorService {
             });
         }
 
-        let nspec = resolve_node_spec(&wf, &node_before)?;
         let node_rec = self.engine.dispatch_node(flow_id, node_key)?;
+        self.notify_flow_updated(flow_id);
+        self.run_dispatched_node_streaming(
+            flow_id,
+            node_rec,
+            brief,
+            runtime_override,
+            model_override,
+            effort_override,
+            semantic_inactivity_timeout,
+            on_delta,
+        )
+        .await
+    }
+
+    /// 运行已由确定性引擎处于 `running` 状态的节点（供 GUI 与 IPC `DispatchRun` 共用）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_dispatched_node_streaming(
+        &self,
+        flow_id: &str,
+        node_rec: NodeRecord,
+        brief: &str,
+        runtime_override: Option<&str>,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
+        semantic_inactivity_timeout: Duration,
+        on_delta: Option<AgentDeltaCallback>,
+    ) -> Result<RunOutcome, OrchestratorError> {
+        let store = self.engine.store();
+        let flow = store.get_flow(flow_id)?;
+        let wf = parse_workflow_yaml(&flow.workflow_yaml)?;
+        let node_key = node_rec.node_key.clone();
+        let nspec = resolve_node_spec(&wf, &node_rec)?;
+
         let agent_ref = node_rec
             .agent_id
             .as_deref()
@@ -532,7 +577,7 @@ impl OrchestratorService {
             eff.agent = Some(a.clone());
         }
 
-        let required_artifacts = if node_before.mode == "dynamic_subtask" {
+        let required_artifacts = if node_rec.mode == "dynamic_subtask" {
             nspec
                 .item_template
                 .as_ref()
@@ -542,13 +587,31 @@ impl OrchestratorService {
             nspec.artifacts.clone()
         };
 
-        let outcome = self
+        if let Some(cb) = &on_delta {
+            cb(AgentStreamDelta {
+                flow_id: flow_id.to_string(),
+                channel: "subagent".into(),
+                node_key: node_key.clone(),
+                step_key: None,
+                role: "status".into(),
+                runtime_id: eff.runtime.clone(),
+                model_id: eff.model.clone(),
+                call_id: None,
+                tool_name: None,
+                is_error: None,
+                content: format!("正在启动 {}...", eff.runtime),
+            });
+        }
+
+        let rt_name = eff.runtime.clone();
+        let model_name = eff.model.clone();
+        let outcome = match self
             .run_runtime_target(
                 ExecutionTarget {
                     flow_id,
                     channel: "subagent",
                     role: RunRole::Executor,
-                    node_key,
+                    node_key: &node_key,
                     step_key: None,
                     attempt: node_rec.attempts,
                     rework_count: node_rec.rework_count,
@@ -559,21 +622,54 @@ impl OrchestratorService {
                     resume_session_id: None,
                     semantic_inactivity_timeout,
                 },
-                on_delta,
+                on_delta.clone(),
             )
+            .await
+        {
+            Ok(out) => out,
+            Err(e) => {
+                let err_msg = format!("执行失败：{e}");
+                if let Some(cb) = &on_delta {
+                    cb(AgentStreamDelta {
+                        flow_id: flow_id.to_string(),
+                        channel: "subagent".into(),
+                        node_key: node_key.clone(),
+                        step_key: None,
+                        role: "system".into(),
+                        runtime_id: rt_name.clone(),
+                        model_id: model_name.clone(),
+                        call_id: None,
+                        tool_name: None,
+                        is_error: Some(true),
+                        content: err_msg.clone(),
+                    });
+                }
+                let _ = store.append_transcript_item(&NewTranscriptItem {
+                    flow_id,
+                    channel: "subagent",
+                    node_key: Some(&node_key),
+                    step_key: None,
+                    attempt: node_rec.attempts,
+                    role: "system",
+                    runtime_id: Some(&rt_name),
+                    model_id: model_name.as_deref(),
+                    content: &err_msg,
+                    metadata: serde_json::json!({ "is_error": true }),
+                });
+                self.notify_flow_updated(flow_id);
+                return Err(e);
+            }
+        };
+
+        self.run_checkers_for_target(flow_id, &node_key, None, &required_artifacts)
             .await?;
 
-        self.run_checkers_for_target(flow_id, node_key, None, &required_artifacts)
-            .await?;
-
-        let has_open_apr = self
-            .engine
-            .store()
+        let has_open_apr = store
             .list_approvals(flow_id)?
             .iter()
             .any(|a| a.node_key == node_key && format!("{:?}", a.status) == "Pending");
         if !has_open_apr {
-            let updated_node = self.engine.complete_node(flow_id, node_key)?;
+            let updated_node = self.engine.complete_node(flow_id, &node_key)?;
             self.notify_after_node_transition(flow_id, &updated_node.status, &updated_node.node_key)
                 .await;
         } else {
@@ -586,6 +682,7 @@ impl OrchestratorService {
             )
             .await;
         }
+        self.notify_flow_updated(flow_id);
 
         Ok(outcome)
     }
@@ -644,14 +741,43 @@ impl OrchestratorService {
         semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<RunOutcome, OrchestratorError> {
-        let flow = self.engine.store().get_flow(flow_id)?;
-        let wf = parse_workflow_yaml(&flow.workflow_yaml)?;
-        let step_before = self.engine.store().get_step(flow_id, step_key)?;
-        let node_rec = self.engine.store().get_node(flow_id, &step_before.node_key)?;
-        let nspec = resolve_node_spec(&wf, &node_rec)?;
-        let step_spec = resolve_step_spec(nspec, &step_before.step_id, node_rec.mode == "dynamic_subtask")?;
-
         let step_rec = self.engine.dispatch_step(flow_id, step_key)?;
+        self.notify_flow_updated(flow_id);
+        self.run_dispatched_step_streaming(
+            flow_id,
+            step_rec,
+            brief,
+            runtime_override,
+            model_override,
+            effort_override,
+            semantic_inactivity_timeout,
+            on_delta,
+        )
+        .await
+    }
+
+    /// 运行已由确定性引擎处于 `running` 状态的 Step（供 GUI 与 IPC `DispatchRun` 共用）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_dispatched_step_streaming(
+        &self,
+        flow_id: &str,
+        step_rec: StepRecord,
+        brief: &str,
+        runtime_override: Option<&str>,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
+        semantic_inactivity_timeout: Duration,
+        on_delta: Option<AgentDeltaCallback>,
+    ) -> Result<RunOutcome, OrchestratorError> {
+        let store = self.engine.store();
+        let flow = store.get_flow(flow_id)?;
+        let wf = parse_workflow_yaml(&flow.workflow_yaml)?;
+        let step_key = step_rec.step_key.clone();
+        let node_rec = store.get_node(flow_id, &step_rec.node_key)?;
+        let nspec = resolve_node_spec(&wf, &node_rec)?;
+        let step_spec =
+            resolve_step_spec(nspec, &step_rec.step_id, node_rec.mode == "dynamic_subtask")?;
+
         let agent_ref = step_rec
             .agent_id
             .as_deref()
@@ -670,14 +796,32 @@ impl OrchestratorService {
             eff.agent = Some(a.clone());
         }
 
-        let outcome = self
+        if let Some(cb) = &on_delta {
+            cb(AgentStreamDelta {
+                flow_id: flow_id.to_string(),
+                channel: "subagent".into(),
+                node_key: step_rec.node_key.clone(),
+                step_key: Some(step_key.clone()),
+                role: "status".into(),
+                runtime_id: eff.runtime.clone(),
+                model_id: eff.model.clone(),
+                call_id: None,
+                tool_name: None,
+                is_error: None,
+                content: format!("正在启动 {}...", eff.runtime),
+            });
+        }
+
+        let rt_name = eff.runtime.clone();
+        let model_name = eff.model.clone();
+        let outcome = match self
             .run_runtime_target(
                 ExecutionTarget {
                     flow_id,
                     channel: "subagent",
                     role: RunRole::Executor,
                     node_key: &step_rec.node_key,
-                    step_key: Some(step_key),
+                    step_key: Some(&step_key),
                     attempt: step_rec.attempts,
                     rework_count: step_rec.rework_count,
                     eff,
@@ -687,33 +831,64 @@ impl OrchestratorService {
                     resume_session_id: step_rec.resume_session_id.clone(),
                     semantic_inactivity_timeout,
                 },
-                on_delta,
+                on_delta.clone(),
             )
-            .await?;
+            .await
+        {
+            Ok(out) => out,
+            Err(e) => {
+                let err_msg = format!("执行失败：{e}");
+                if let Some(cb) = &on_delta {
+                    cb(AgentStreamDelta {
+                        flow_id: flow_id.to_string(),
+                        channel: "subagent".into(),
+                        node_key: step_rec.node_key.clone(),
+                        step_key: Some(step_key.clone()),
+                        role: "system".into(),
+                        runtime_id: rt_name.clone(),
+                        model_id: model_name.clone(),
+                        call_id: None,
+                        tool_name: None,
+                        is_error: Some(true),
+                        content: err_msg.clone(),
+                    });
+                }
+                let _ = store.append_transcript_item(&NewTranscriptItem {
+                    flow_id,
+                    channel: "subagent",
+                    node_key: Some(&step_rec.node_key),
+                    step_key: Some(&step_key),
+                    attempt: step_rec.attempts,
+                    role: "system",
+                    runtime_id: Some(&rt_name),
+                    model_id: model_name.as_deref(),
+                    content: &err_msg,
+                    metadata: serde_json::json!({ "is_error": true }),
+                });
+                self.notify_flow_updated(flow_id);
+                return Err(e);
+            }
+        };
 
         self.run_checkers_for_target(
             flow_id,
             &step_rec.node_key,
-            Some(step_key),
+            Some(&step_key),
             &step_spec.artifacts,
         )
         .await?;
 
-        let has_open_apr = self
-            .engine
-            .store()
-            .list_approvals(flow_id)?
-            .iter()
-            .any(|a| {
-                (a.step_key.as_deref() == Some(step_key) || a.node_key == step_rec.node_key)
-                    && format!("{:?}", a.status) == "Pending"
-            });
+        let has_open_apr = store.list_approvals(flow_id)?.iter().any(|a| {
+            (a.step_key.as_deref() == Some(step_key.as_str()) || a.node_key == step_rec.node_key)
+                && format!("{:?}", a.status) == "Pending"
+        });
         if !has_open_apr {
-            self.engine.complete_step(flow_id, step_key)?;
-            let updated_node = self.engine.store().get_node(flow_id, &step_rec.node_key)?;
+            self.engine.complete_step(flow_id, &step_key)?;
+            let updated_node = store.get_node(flow_id, &step_rec.node_key)?;
             self.notify_after_node_transition(flow_id, &updated_node.status, &updated_node.node_key)
                 .await;
         }
+        self.notify_flow_updated(flow_id);
 
         Ok(outcome)
     }
@@ -1112,12 +1287,25 @@ impl OrchestratorService {
             }
         }
 
-        // 持久化全部 subagent 只读对话与工具事件供桌面 UI 观测（编排实时对话只返回最终文本）
+        // 合并相邻思考/文本分片后持久化 subagent 只读对话与工具事件供桌面 UI 观测
+        let mut coalesced: Vec<(String, String)> = Vec::with_capacity(recorded_events.len());
         let mut text_collected = String::new();
         for (role, content) in recorded_events {
             if role == "assistant" {
                 text_collected.push_str(&content);
             }
+            if matches!(role.as_str(), "thinking" | "assistant") {
+                if let Some((last_role, last_buf)) = coalesced.last_mut() {
+                    if last_role == &role {
+                        last_buf.push_str(&content);
+                        continue;
+                    }
+                }
+            }
+            coalesced.push((role, content));
+        }
+
+        for (role, content) in coalesced {
             if target.channel == "subagent" {
                 store.append_transcript_item(&NewTranscriptItem {
                     flow_id: target.flow_id,

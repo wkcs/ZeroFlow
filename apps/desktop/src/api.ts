@@ -182,7 +182,7 @@ export const api = {
   ) =>
     isTauriEnv()
       ? call<TranscriptItemRecord[]>("list_transcripts", { flowId, channel, nodeKey, stepKey })
-      : mockBackend.listTranscripts(flowId, channel, nodeKey),
+      : mockBackend.listTranscripts(flowId, channel, nodeKey, stepKey),
 
   listArtifacts: (flowId: string) =>
     isTauriEnv()
