@@ -1,0 +1,27 @@
+[package]
+name = "zeroflow-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tokio.workspace = true
+uuid.workspace = true
+zf-contracts.workspace = true
+zf-engine.workspace = true
+zf-host.workspace = true
+zf-market.workspace = true
+zf-orchestrator.workspace = true
+zf-store.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

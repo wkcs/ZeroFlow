@@ -598,6 +598,11 @@ impl WorkflowEngine {
                 ApprovalVerdict::Approve { .. } => {
                     let mut node = self.store.get_node(flow_id, node_key)?;
                     if parse_node_status(&node.status) == NodeStatus::WaitingReview {
+                        self.store.update_flow_status(
+                            flow_id,
+                            flow_status_str(FlowStatus::Running),
+                            Some(node_key),
+                        )?;
                         self.finalize_node_completed(flow_id, &mut node)?;
                     }
                 }
