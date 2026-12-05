@@ -1,0 +1,161 @@
+//! SQLite WAL 模式持久化表结构定义。
+
+pub const INIT_SQL: &str = r#"
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL UNIQUE,
+    default_runtime TEXT NOT NULL DEFAULT 'claude-code',
+    max_concurrency INTEGER NOT NULL DEFAULT 3,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS flows (
+    flow_id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    workflow_id TEXT NOT NULL,
+    workflow_name TEXT NOT NULL,
+    workflow_version TEXT NOT NULL,
+    status TEXT NOT NULL,
+    workflow_yaml TEXT NOT NULL,
+    inputs_json TEXT NOT NULL,
+    orchestrator_session_id TEXT,
+    active_node_key TEXT,
+    total_reworks INTEGER NOT NULL DEFAULT 0,
+    total_human_turns INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS flow_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    flow_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    node_key TEXT,
+    step_key TEXT,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_flow_events_flow ON flow_events(flow_id, seq);
+
+CREATE TABLE IF NOT EXISTS node_instances (
+    flow_id TEXT NOT NULL,
+    node_key TEXT NOT NULL,
+    parent_node_key TEXT,
+    node_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    dir_rel_path TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    status TEXT NOT NULL,
+    depends_on_json TEXT NOT NULL,
+    agent_id TEXT,
+    runtime_id TEXT,
+    model_id TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    rework_count INTEGER NOT NULL DEFAULT 0,
+    human_turns INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT,
+    finished_at TEXT,
+    PRIMARY KEY(flow_id, node_key),
+    FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS step_runs (
+    flow_id TEXT NOT NULL,
+    node_key TEXT NOT NULL,
+    step_key TEXT NOT NULL,
+    step_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    dir_rel_path TEXT NOT NULL,
+    status TEXT NOT NULL,
+    depends_on_json TEXT NOT NULL,
+    agent_id TEXT,
+    runtime_id TEXT,
+    model_id TEXT,
+    resume_session_id TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    rework_count INTEGER NOT NULL DEFAULT 0,
+    human_turns INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT,
+    finished_at TEXT,
+    PRIMARY KEY(flow_id, step_key),
+    FOREIGN KEY(flow_id, node_key) REFERENCES node_instances(flow_id, node_key) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS artifact_versions (
+    flow_id TEXT NOT NULL,
+    artifact_key TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    node_key TEXT NOT NULL,
+    step_key TEXT,
+    name TEXT NOT NULL,
+    artifact_type TEXT NOT NULL,
+    relative_path TEXT NOT NULL,
+    blake3 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    mime TEXT NOT NULL,
+    git_checkpoint_ref TEXT,
+    changed_files_json TEXT NOT NULL,
+    registered_by TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(flow_id, artifact_key, version),
+    FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS file_baselines (
+    flow_id TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    blake3 TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(flow_id, rel_path),
+    FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    approval_id TEXT PRIMARY KEY,
+    flow_id TEXT NOT NULL,
+    node_key TEXT NOT NULL,
+    step_key TEXT,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    verdict_json TEXT,
+    resume_session_id TEXT,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS review_threads (
+    thread_id TEXT PRIMARY KEY,
+    flow_id TEXT NOT NULL,
+    artifact_key TEXT NOT NULL,
+    patchset_version INTEGER NOT NULL,
+    file_path TEXT NOT NULL,
+    side TEXT NOT NULL,
+    line_start INTEGER NOT NULL,
+    line_end INTEGER NOT NULL,
+    quoted_snippet TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    status TEXT NOT NULL,
+    comments_json TEXT NOT NULL,
+    FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS orchestrator_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    flow_id TEXT NOT NULL,
+    note TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
+);
+"#;
