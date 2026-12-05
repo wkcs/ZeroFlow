@@ -1,0 +1,16 @@
+schema = 1
+
+[plugin]
+name = "zf.runtime.codex"
+version = "0.1.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"zeroflow.runtime" = "^1.0"
+
+[[provides]]
+interface = "zeroflow.runtime/adapter@1.0.0"
+attributes = { runtime = "codex" }

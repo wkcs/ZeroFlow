@@ -7,8 +7,16 @@ members = [
     "crates/zf-host",
     "crates/zf-cli",
     "crates/zf-engine",
+    "crates/zf-market",
+    "crates/zf-orchestrator",
     "plugins/zf-hook-builtin",
     "plugins/zf-vcs-git",
+    "plugins/zf-market-local",
+    "plugins/zf-runtime-zero",
+    "plugins/zf-runtime-claude",
+    "plugins/zf-runtime-codex",
+    "plugins/zf-runtime-opencode",
+    "plugins/zf-runtime-cursor",
 ]
 
 [workspace.package]
@@ -26,12 +34,14 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 similar = { version = "2.7", features = ["inline"] }
+tar = "0.4"
 tempfile = "3"
 thiserror = "1"
 tokio = { version = "1", features = ["full"] }
 toml = "0.8"
 uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
 yaml-rust = "0.4"
+zstd = "0.13"
 
 # ZeroPluginFW 公开 crate（相对路径引用同级项目）
 zpf-bindgen = { path = "../ZeroPluginFW/crates/zpf-bindgen" }
@@ -45,5 +55,13 @@ zf-contracts = { path = "crates/zf-contracts" }
 zf-store = { path = "crates/zf-store" }
 zf-vault = { path = "crates/zf-vault" }
 zf-host = { path = "crates/zf-host" }
+zf-engine = { path = "crates/zf-engine" }
+zf-market = { path = "crates/zf-market" }
 zf-hook-builtin = { path = "plugins/zf-hook-builtin" }
 zf-vcs-git = { path = "plugins/zf-vcs-git" }
+zf-market-local = { path = "plugins/zf-market-local" }
+zf-runtime-zero = { path = "plugins/zf-runtime-zero" }
+zf-runtime-claude = { path = "plugins/zf-runtime-claude" }
+zf-runtime-codex = { path = "plugins/zf-runtime-codex" }
+zf-runtime-opencode = { path = "plugins/zf-runtime-opencode" }
+zf-runtime-cursor = { path = "plugins/zf-runtime-cursor" }

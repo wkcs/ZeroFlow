@@ -150,6 +150,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53b4e5299ae8fd0d9e848f3efafd5b4feed729b8c731df9d62375cb1efdc3f4e"
 dependencies = [
  "find-msvc-tools",
+ "jobserver",
+ "libc",
  "shlex",
 ]
 
@@ -309,6 +311,16 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -478,6 +490,16 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "jobserver"
+version = "0.1.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+dependencies = [
+ "getrandom",
+ "libc",
+]
 
 [[package]]
 name = "js-sys"
@@ -845,6 +867,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
+ "xattr",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1184,6 +1217,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "xattr"
+version = "1.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "963d6fab92d5504b971dc8bd90ca743c2575e590bc8071ea5bc571598667ae08"
+dependencies = [
+ "libc",
+ "rustix",
+]
+
+[[package]]
 name = "yaml-rust"
 version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1225,6 +1268,7 @@ dependencies = [
  "tokio",
  "zf-contracts",
  "zf-host",
+ "zf-market",
  "zf-store",
  "zf-vault",
 ]
@@ -1286,11 +1330,120 @@ dependencies = [
  "uuid",
  "zf-contracts",
  "zf-hook-builtin",
+ "zf-market-local",
+ "zf-runtime-claude",
+ "zf-runtime-codex",
+ "zf-runtime-cursor",
+ "zf-runtime-opencode",
+ "zf-runtime-zero",
  "zf-store",
  "zf-vault",
  "zf-vcs-git",
  "zpf-contract-kernel",
  "zpf-kernel",
+ "zpf-sdk",
+]
+
+[[package]]
+name = "zf-market"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "zf-contracts",
+ "zstd",
+]
+
+[[package]]
+name = "zf-market-local"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
+ "zf-contracts",
+ "zf-market",
+ "zpf-codec",
+ "zpf-sdk",
+]
+
+[[package]]
+name = "zf-orchestrator"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+ "zf-contracts",
+ "zf-engine",
+ "zf-host",
+ "zf-store",
+ "zf-vault",
+ "zpf-codec",
+ "zpf-sdk",
+]
+
+[[package]]
+name = "zf-runtime-claude"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "zf-contracts",
+ "zpf-codec",
+ "zpf-sdk",
+]
+
+[[package]]
+name = "zf-runtime-codex"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "zf-contracts",
+ "zpf-codec",
+ "zpf-sdk",
+]
+
+[[package]]
+name = "zf-runtime-cursor"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "zf-contracts",
+ "zpf-codec",
+ "zpf-sdk",
+]
+
+[[package]]
+name = "zf-runtime-opencode"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "zf-contracts",
+ "zpf-codec",
+ "zpf-sdk",
+]
+
+[[package]]
+name = "zf-runtime-zero"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "uuid",
+ "zf-contracts",
+ "zpf-codec",
  "zpf-sdk",
 ]
 
@@ -1425,4 +1578,32 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "zstd"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "7.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+dependencies = [
+ "cc",
+ "pkg-config",
 ]
