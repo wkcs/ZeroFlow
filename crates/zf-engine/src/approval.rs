@@ -211,9 +211,26 @@ impl ApprovalHub {
                     verdict,
                     threads,
                 }),
-                Err(_) => Ok(WaitOutcome::Suspended {
-                    approval_id: approval_id.to_string(),
-                }),
+                Err(_) => {
+                    // 等待通道断开时二次核查 SQLite：若已被裁决直接返回 Resolved，若已取消则返回错误而非伪造 Suspended
+                    if let Ok(latest) = self.store.get_approval(approval_id) {
+                        if latest.status == ApprovalStatus::Resolved {
+                            if let Some(verdict) = latest.verdict {
+                                let threads =
+                                    self.store.list_review_threads(&latest.flow_id, None)?;
+                                return Ok(WaitOutcome::Resolved {
+                                    approval_id: latest.approval_id,
+                                    verdict,
+                                    threads,
+                                });
+                            }
+                        }
+                        if latest.status == ApprovalStatus::Cancelled {
+                            return Err(ApprovalError::NotPending(approval_id.to_string()));
+                        }
+                    }
+                    Err(ApprovalError::NotPending(approval_id.to_string()))
+                }
             },
             Some(dur) => match tokio::time::timeout(dur, rx).await {
                 Ok(Ok((verdict, threads))) => Ok(WaitOutcome::Resolved {

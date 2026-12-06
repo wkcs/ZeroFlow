@@ -851,3 +851,203 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
         host.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn manual_node_interrupt_does_not_wake_orchestrator_or_retry() {
+    use zf_contracts::ipc::{IpcCommand, IpcEnvelope, IpcResponse};
+    use zf_contracts::model::{
+        ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict, QuestionField,
+        QuestionFieldType, RunRole, RunTokenClaims,
+    };
+    use zf_host::send_ipc_request;
+    use zf_orchestrator::OrchestratorIpcHandler;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("host.db")).unwrap();
+    let engine =
+        WorkflowEngine::new("ws-stop", "StopGuard", dir.path(), &root, store.clone()).unwrap();
+
+    let wf_yaml = r#"
+schema: zeroflow/v1
+id: stop-guard-demo
+name: 人工停止不唤醒编排测试
+version: 1.0.0
+orchestrator:
+  agent: builtins/agents/orchestrator.md
+  runtime: zero
+  model: zero/deterministic-v1
+shared:
+  runtime: zero
+  model: zero/deterministic-v1
+nodes:
+  - id: clarify
+    order: 1
+    name: 需求澄清
+    agent: builtins/agents/analyst.md
+    artifacts:
+      - name: prd
+        type: markdown
+        template: builtins/templates/prd.md
+        path: review/prd.md
+"#;
+    let flow_id = "flow-stop-guard-1";
+    engine
+        .start_flow(flow_id, wf_yaml, serde_json::json!({}))
+        .unwrap();
+
+    let zpf_dir = dir.path().join("zpf_rt");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = Arc::new(ZeroFlowZpfHost::boot(&zpf_dir, &root).await.unwrap());
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("stop-guard-e2e");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-stop",
+    );
+    let mut ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer.clone(),
+        Arc::new(OrchestratorIpcHandler::new(orch.clone())),
+    )
+    .await
+    .unwrap();
+
+    let orch_sess = orch
+        .ensure_root_orchestrator_session(flow_id, "zero", Some("zero/deterministic-v1"), None)
+        .unwrap();
+
+    // 1. 测试：即使 IPC 调用方传入极短 hot_wait_ms（如 20ms），审批中心仍始终阻塞且绝不返回 Suspended
+    let node_tok = signer
+        .sign(&RunTokenClaims {
+            token_id: "tok-clarify-ask".into(),
+            role: RunRole::Executor,
+            workspace_id: "ws-stop".into(),
+            flow_id: flow_id.into(),
+            node_key: Some("clarify".into()),
+            agent_run_id: None,
+            parent_run_id: Some(orch_sess.run_id.clone()),
+            allowed_artifacts: vec!["prd".into()],
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        })
+        .unwrap();
+    let ep_c = endpoint.clone();
+    let ask_task = tokio::spawn(async move {
+        send_ipc_request(
+            &ep_c,
+            &IpcEnvelope {
+                token: node_tok,
+                command: IpcCommand::Ask {
+                    payload: ApprovalPayload::Question {
+                        title: "确认方案".into(),
+                        prompt: "请选择实现路径".into(),
+                        fields: vec![QuestionField {
+                            key: "plan".into(),
+                            label: "方案".into(),
+                            field_type: QuestionFieldType::SingleSelect,
+                            required: true,
+                            options: vec!["方案 A".into(), "方案 B".into()],
+                            default_value: Some("方案 A".into()),
+                        }],
+                    },
+                    hot_wait_ms: Some(20),
+                    resume_session_id: None,
+                },
+            },
+        )
+        .await
+        .unwrap()
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if store
+            .list_approvals(flow_id)
+            .unwrap_or_default()
+            .iter()
+            .any(|a| a.kind == ApprovalKind::Question && a.status == ApprovalStatus::Pending)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // 超过 20ms 许多倍（120ms），仍必须处于阻塞状态而未返回 Suspended
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !ask_task.is_finished(),
+        "审批工具绝不能因 hot_wait_ms 超时返回 Suspended"
+    );
+    let apr = store
+        .list_approvals(flow_id)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.kind == ApprovalKind::Question && a.status == ApprovalStatus::Pending)
+        .unwrap();
+    engine
+        .submit_approval(
+            &apr.approval_id,
+            ApprovalVerdict::Answered {
+                answers: serde_json::json!({ "plan": "方案 A" }),
+            },
+        )
+        .unwrap();
+    let ask_resp = ask_task.await.unwrap();
+    assert!(
+        matches!(ask_resp, IpcResponse::Approved { .. }),
+        "人类提交回答后必须返回 Approved，实际得到: {ask_resp:?}"
+    );
+
+    // 2. 测试：异步派发一个长运行节点，随后人工主动停止该节点，验证绝不发送 auto_completion 也不唤醒编排 Agent
+    let receipt = orch
+        .dispatch_node_async(
+            flow_id,
+            "clarify",
+            "[SIM:STALL]",
+            Some(&orch_sess.run_id),
+            "_orchestrator",
+            Duration::from_secs(30),
+            None,
+        )
+        .unwrap();
+
+    // 等待节点真正进入 active_runs（运行中）
+    let wait_run_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < wait_run_deadline {
+        if orch.active_node_keys(flow_id).iter().any(|k| k == "clarify") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(orch.active_node_keys(flow_id).iter().any(|k| k == "clarify"));
+
+    // 人工主动停止该节点
+    let stopped_node = orch.interrupt_node(flow_id, "clarify").await.unwrap();
+    assert_eq!(stopped_node.status, "interrupted");
+
+    // 留出充足时间让后台任务收尾，验证状态保持 interrupted 且编排 Agent 未被唤醒
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(store.get_node(flow_id, "clarify").unwrap().status, "interrupted");
+    assert_eq!(
+        store.get_agent_session(&receipt.run_id).unwrap().status,
+        "interrupted"
+    );
+    let msgs = store.list_agent_messages(flow_id, None).unwrap();
+    assert!(
+        msgs.is_empty(),
+        "人工停止节点后绝不应向编排 Agent 发送任何自动完成通知，实际消息: {msgs:?}"
+    );
+    let orch_transcripts = store
+        .list_transcript_items(flow_id, Some("orchestrator"), None)
+        .unwrap();
+    assert!(
+        orch_transcripts.is_empty(),
+        "人工停止节点后绝不应唤醒编排 Agent，实际对话记录: {orch_transcripts:?}"
+    );
+
+    ipc_srv.shutdown();
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}

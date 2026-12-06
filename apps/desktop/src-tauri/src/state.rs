@@ -302,10 +302,27 @@ pub fn seed_builtin_shared_assets(builtins_root: &Path, store: &Store) -> Result
             }
             let id = entry.file_name().to_string_lossy().to_string();
             let skill_md = entry.path().join("SKILL.md");
-            if !skill_md.is_file() || store.get_shared_skill(&id)?.is_some() {
+            if !skill_md.is_file() {
                 continue;
             }
             let content = fs::read_to_string(&skill_md)?;
+            if let Some(existing) = store.get_shared_skill(&id)? {
+                // 若内置 Skill 未被用户手动修改过（updated_at == created_at）且磁盘内容已更新，则同步刷新
+                if existing.source == "builtin"
+                    && existing.updated_at == existing.created_at
+                    && existing.content_md != content
+                {
+                    let (name, description) = parse_skill_title_and_desc(&id, &content);
+                    store.upsert_shared_skill(&SharedSkillRecord {
+                        name,
+                        description,
+                        source_path: Some(skill_md.display().to_string()),
+                        content_md: content,
+                        ..existing
+                    })?;
+                }
+                continue;
+            }
             let (name, description) = parse_skill_title_and_desc(&id, &content);
             let tags = if id.starts_with("sp-") {
                 vec!["builtin".into(), "superpowers".into()]

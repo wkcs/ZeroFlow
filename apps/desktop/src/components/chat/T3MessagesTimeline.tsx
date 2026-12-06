@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Bell,
   Bot,
   Brain,
   Check,
@@ -22,7 +23,6 @@ import { EmptyState } from "../ui";
 import { MarkdownContent } from "./MarkdownContent";
 import {
   buildT3TimelineTurns,
-  deriveDefaultWorkOpen,
   extractThinkingPreview,
   formatT3ActionRow,
   formatWorkDurationZh,
@@ -64,12 +64,20 @@ function ActionIcon({ kind, status }: { kind: T3ActionIconKind; status?: string 
 
 function ThinkingTimelineRow({
   content,
-  defaultExpanded = false,
+  isActiveStreaming = false,
 }: {
   content: string;
-  defaultExpanded?: boolean;
+  isActiveStreaming?: boolean;
 }) {
-  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [expanded, setExpanded] = useState(isActiveStreaming);
+  const userToggledRef = useRef(false);
+
+  useEffect(() => {
+    if (!userToggledRef.current) {
+      setExpanded(isActiveStreaming);
+    }
+  }, [isActiveStreaming]);
+
   const preview = useMemo(() => extractThinkingPreview(content), [content]);
   const normalizedMd = useMemo(() => normalizeThinkingMarkdown(content), [content]);
 
@@ -78,13 +86,24 @@ function ThinkingTimelineRow({
       <button
         type="button"
         className="zf-t3-entry-row"
-        onClick={() => setExpanded((prev) => !prev)}
+        onClick={() => {
+          userToggledRef.current = true;
+          setExpanded((prev) => !prev);
+        }}
       >
         <span className="zf-t3-entry-icon">
-          <Brain size={13} />
+          {isActiveStreaming ? (
+            <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
+          ) : (
+            <Brain size={13} />
+          )}
         </span>
         <span className="zf-t3-entry-text">
-          {expanded ? "已思考" : preview || "已思考"}
+          {isActiveStreaming
+            ? "思考中..."
+            : expanded
+            ? "已思考"
+            : preview || "已思考"}
         </span>
         <span className="zf-t3-entry-chevron">
           {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
@@ -226,26 +245,77 @@ function HumanMessageCard({
   );
 }
 
+function SystemTimelineRow({
+  content,
+  isError = false,
+}: {
+  content: string;
+  isError?: boolean;
+}) {
+  return (
+    <div className={`zf-t3-system-entry ${isError ? "is-error" : ""}`.trim()}>
+      <span className="zf-t3-system-icon">
+        {isError ? <AlertTriangle size={13} /> : <Bell size={13} />}
+      </span>
+      <div className="zf-t3-system-body">
+        <MarkdownContent content={content} compact />
+      </div>
+    </div>
+  );
+}
+
+type TimelineSegment =
+  | {
+      kind: "steps";
+      key: string;
+      items: Array<{
+        entry: Extract<WorkEntryItem, { kind: "thinking" | "tool" | "child_node" }>;
+        index: number;
+      }>;
+    }
+  | {
+      kind: "text";
+      key: string;
+      entry: Extract<WorkEntryItem, { kind: "text" }>;
+    }
+  | {
+      kind: "system";
+      key: string;
+      entry: Extract<WorkEntryItem, { kind: "system" }>;
+    };
+
+function buildChronologicalSegments(entries: WorkEntryItem[]): TimelineSegment[] {
+  const segments: TimelineSegment[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.kind === "text") {
+      segments.push({ kind: "text", key: entry.id, entry });
+    } else if (entry.kind === "system") {
+      segments.push({ kind: "system", key: entry.id, entry });
+    } else {
+      const last = segments[segments.length - 1];
+      if (last && last.kind === "steps") {
+        last.items.push({ entry, index: i });
+      } else {
+        segments.push({
+          kind: "steps",
+          key: `steps-${entry.id}`,
+          items: [{ entry, index: i }],
+        });
+      }
+    }
+  }
+  return segments;
+}
+
 function AssistantMessageCard({
   turn,
-  isLatestAssistant,
 }: {
   turn: T3TimelineTurn;
-  isLatestAssistant: boolean;
 }) {
-  const defaultOpen = deriveDefaultWorkOpen(turn, isLatestAssistant);
-  const [workOpen, setWorkOpen] = useState<boolean>(defaultOpen);
+  const [showProcess, setShowProcess] = useState<boolean>(true);
   const [copied, setCopied] = useState(false);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
-  const prevStreamingRef = useRef<boolean>(turn.streaming);
-  const workListRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (prevStreamingRef.current && !turn.streaming) {
-      setWorkOpen(turn.interrupted && isLatestAssistant);
-    }
-    prevStreamingRef.current = turn.streaming;
-  }, [turn.streaming, turn.interrupted, isLatestAssistant]);
 
   useEffect(() => {
     if (!turn.streaming) return;
@@ -253,25 +323,22 @@ function AssistantMessageCard({
     return () => window.clearInterval(timer);
   }, [turn.streaming]);
 
-  // Keep latest streaming tool/thinking visible inside internal work scroll pane
-  useEffect(() => {
-    if (turn.streaming && workOpen && workListRef.current) {
-      workListRef.current.scrollTop = workListRef.current.scrollHeight;
-    }
-  }, [turn.streaming, workOpen, turn.work.entries.length]);
-
   const elapsedMs =
     turn.streaming && turn.startedAt ? Math.max(0, nowTick - turn.startedAt) : turn.duration_ms;
   const durLabel = formatWorkDurationZh(elapsedMs);
+  const summaryText = useMemo(() => formatWorkSummaryZh(turn.work.entries), [turn.work.entries]);
+  const segments = useMemo(
+    () => buildChronologicalSegments(turn.work.entries),
+    [turn.work.entries]
+  );
+
   const headerLabel = turn.streaming
     ? `正在工作${durLabel ? ` ${durLabel}` : ""}`
     : turn.interrupted
     ? `已打断${durLabel ? ` · 工作了 ${durLabel}` : ""}`
     : durLabel
     ? `工作了 ${durLabel}`
-    : "已思考过程";
-
-  const summaryText = useMemo(() => formatWorkSummaryZh(turn.work.entries), [turn.work.entries]);
+    : "执行过程";
 
   const handleCopy = () => {
     if (typeof navigator !== "undefined" && navigator.clipboard && turn.content) {
@@ -282,92 +349,116 @@ function AssistantMessageCard({
     }
   };
 
+  const showMetaHeader =
+    !turn.work.isSystemOnly && (turn.work.hasProcessSteps || turn.streaming);
+  const lastEntryIdx = turn.work.entries.length - 1;
+
   return (
     <div className="zf-t3-assistant-turn">
-      {(turn.work.hasWork || turn.streaming) && (
-        <div className="zf-t3-work-section">
-          <button
-            type="button"
-            className="zf-t3-work-toggle"
-            onClick={() => setWorkOpen((prev) => !prev)}
-          >
-            {turn.streaming && (
+      {showMetaHeader && (
+        <div className="zf-t3-turn-meta">
+          <div className="zf-t3-turn-meta-left">
+            {turn.streaming ? (
               <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
+            ) : (
+              <Hammer size={12} />
             )}
-            <span>{headerLabel}</span>
-            {workOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-          </button>
-
-          {workOpen && (
-            <>
-              <div className="zf-t3-work-divider" />
-              <div ref={workListRef} className="zf-t3-work-stream">
-                {turn.streaming && !turn.work.hasWork ? (
-                  <div className="zf-t3-entry-row">
-                    <span className="zf-t3-entry-icon">
-                      <Hammer size={13} />
-                    </span>
-                    <span className="zf-t3-entry-text">
-                      {turn.statusText || "正在准备执行上下文..."}
-                    </span>
-                  </div>
-                ) : (
-                  <div className="zf-t3-entry-summary">
-                    <span className="zf-t3-entry-icon">
-                      <Hammer size={13} />
-                    </span>
-                    <span>{summaryText}</span>
-                  </div>
-                )}
-
-                {turn.work.entries.map((entry, idx) => {
-                  if (entry.kind === "thinking") {
-                    const isLastThinkingInLive =
-                      turn.streaming && idx === turn.work.entries.length - 1;
-                    return (
-                      <ThinkingTimelineRow
-                        key={entry.id}
-                        content={entry.content}
-                        defaultExpanded={isLastThinkingInLive}
-                      />
-                    );
-                  }
-                  if (entry.kind === "child_node") {
-                    return <ChildNodeTimelineRow key={entry.id} entry={entry} />;
-                  }
-                  return (
-                    <ToolActionRow
-                      key={entry.id}
-                      tool={entry.tool}
-                      childStatus={entry.childStatus}
-                    />
-                  );
-                })}
-
-                {turn.work.warnings.length > 0 && (
-                  <div className="zf-t3-warnings">
-                    {turn.work.warnings.map((w, i) => (
-                      <div key={i} className="zf-t3-warning-item">
-                        {w}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-              {turn.content.trim().length > 0 && <div className="zf-t3-work-divider" />}
-            </>
+            <span className="zf-t3-turn-meta-label">{headerLabel}</span>
+            {turn.work.hasProcessSteps && (
+              <span className="zf-t3-turn-meta-summary">· {summaryText}</span>
+            )}
+          </div>
+          {turn.work.hasProcessSteps && (
+            <button
+              type="button"
+              className="zf-t3-turn-meta-toggle"
+              onClick={() => setShowProcess((prev) => !prev)}
+            >
+              <span>{showProcess ? "隐藏过程" : "显示过程"}</span>
+              {showProcess ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            </button>
           )}
         </div>
       )}
 
-      {turn.content.trim().length > 0 && (
-        <div className="zf-t3-prose-wrap">
-          <div className="zf-assistant-body zf-t3-prose">
-            <MarkdownContent content={turn.content} />
+      <div className="zf-t3-timeline-flow">
+        {turn.streaming && segments.length === 0 && (
+          <div className="zf-t3-step-group">
+            <div className="zf-t3-entry-row">
+              <span className="zf-t3-entry-icon">
+                <Hammer size={13} />
+              </span>
+              <span className="zf-t3-entry-text">
+                {turn.statusText || "正在准备执行上下文..."}
+              </span>
+            </div>
           </div>
-          {!turn.streaming && (
-            <div className="zf-t3-prose-actions">
-              {turn.interrupted && <span className="zf-t3-interrupted-pill">已打断</span>}
+        )}
+
+        {segments.map((seg) => {
+          if (seg.kind === "text") {
+            return (
+              <div key={seg.key} className="zf-assistant-body zf-t3-prose zf-t3-inline-prose">
+                <MarkdownContent content={seg.entry.content} />
+              </div>
+            );
+          }
+          if (seg.kind === "system") {
+            return (
+              <SystemTimelineRow
+                key={seg.key}
+                content={seg.entry.content}
+                isError={seg.entry.isError}
+              />
+            );
+          }
+          if (!showProcess) {
+            return null;
+          }
+          return (
+            <div key={seg.key} className="zf-t3-step-group">
+              {seg.items.map(({ entry, index }) => {
+                if (entry.kind === "thinking") {
+                  const isActiveStreaming = turn.streaming && index === lastEntryIdx;
+                  return (
+                    <ThinkingTimelineRow
+                      key={entry.id}
+                      content={entry.content}
+                      isActiveStreaming={isActiveStreaming}
+                    />
+                  );
+                }
+                if (entry.kind === "child_node") {
+                  return <ChildNodeTimelineRow key={entry.id} entry={entry} />;
+                }
+                return (
+                  <ToolActionRow
+                    key={entry.id}
+                    tool={entry.tool}
+                    childStatus={entry.childStatus}
+                  />
+                );
+              })}
+            </div>
+          );
+        })}
+
+        {turn.work.warnings.length > 0 && (
+          <div className="zf-t3-warnings">
+            {turn.work.warnings.map((w, i) => (
+              <div key={i} className="zf-t3-warning-item">
+                {w}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {!turn.streaming && (turn.content.trim().length > 0 || turn.interrupted) && (
+        <div className="zf-t3-prose-wrap">
+          <div className="zf-t3-prose-actions">
+            {turn.interrupted && <span className="zf-t3-interrupted-pill">已打断</span>}
+            {turn.content.trim().length > 0 && (
               <button
                 type="button"
                 className="zf-t3-hover-btn"
@@ -376,8 +467,8 @@ function AssistantMessageCard({
               >
                 {copied ? <Check size={12} /> : <Copy size={12} />}
               </button>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       )}
     </div>
@@ -397,24 +488,20 @@ export function T3MessagesTimeline({
 
   const turns = useMemo(() => buildT3TimelineTurns(items, liveTurn), [items, liveTurn]);
 
-  const lastAssistantIdx = useMemo(() => {
-    for (let i = turns.length - 1; i >= 0; i--) {
-      if (turns[i].role === "assistant") return i;
-    }
-    return -1;
-  }, [turns]);
+  const liveTailSig = useMemo(() => {
+    if (!liveTurn) return "";
+    const last = liveTurn.work_entries[liveTurn.work_entries.length - 1];
+    const tailLen =
+      last && "content" in last ? last.content.length : liveTurn.content.length;
+    return `${liveTurn.work_entries.length}:${tailLen}:${liveTurn.thinking.length}:${liveTurn.content.length}`;
+  }, [liveTurn]);
 
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || !stickBottomRef.current) return;
     el.scrollTop = el.scrollHeight;
     setShowScrollBottom(false);
-  }, [
-    turns.length,
-    liveTurn?.content,
-    liveTurn?.thinking,
-    liveTurn?.work_entries.length,
-  ]);
+  }, [turns.length, liveTailSig]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -447,7 +534,7 @@ export function T3MessagesTimeline({
     <div className="zf-t3-viewport-shell">
       <div ref={scrollRef} className="zf-t3-viewport" onScroll={handleScroll}>
         <div className="zf-t3-column">
-          {turns.map((t, idx) =>
+          {turns.map((t) =>
             t.role === "human" ? (
               <HumanMessageCard
                 key={t.key}
@@ -456,11 +543,7 @@ export function T3MessagesTimeline({
                 onRevert={onRevertTurn}
               />
             ) : (
-              <AssistantMessageCard
-                key={t.key}
-                turn={t}
-                isLatestAssistant={idx === lastAssistantIdx}
-              />
+              <AssistantMessageCard key={t.key} turn={t} />
             )
           )}
         </div>

@@ -9,7 +9,8 @@ description: 当遇到需求歧义需要向人类提问、需要申请越权敏�
 
 1. **禁止在普通输出文本中停下来向用户提问**：节点 Agent 运行在受控非交互通道中，口头提问无法路由到审批中心。
 2. **禁止调用 Runtime 原生 `AskUserQuestion` / `ask_user` 工具**：该类工具会被 ZeroFlow 安全钩子拦截。
-3. **一切人类确认必须经由 `zf ask` / `zf permission request` 提交审批中心**。
+3. **一切人类确认必须经由 `zf_ask` / `zf_permission_request` / `zf_review_submit`（优先使用 MCP 工具，亦可用对应 `zf` CLI）提交审批中心**。
+4. **审批与评审均为阻塞式调用，严禁因等待审批而走 `error` 出口退出**：调用后工具会一直阻塞直至人类在对话页选择框或审批中心完成裁决并直接返回答案/批准结果，拿到结果后在当前会话继续完成任务即可。
 
 ---
 
@@ -65,7 +66,7 @@ zf permission request --json '{
 
 ## 3. 提交评审与查询审批状态
 
-- 显式推送交付件至 Gerrit 评审台：`zf review submit --target <node.artifact> [--version <n>] [--title "<标题>"]`
+- 显式推送交付件至 Gerrit 评审台：`zf_review_submit` / `zf review submit --target <node.artifact> [--version <n>] [--title "<标题>"]`（默认阻塞等待人类完成评审并返回裁决与行级批注）
 - 查询单条审批单状态：`zf approval status --id <approval_id>` / `zf_approval_status`
 - 列出当前工作流待处理审批：`zf approval list --pending-only` / `zf_approval_list`
-- 若审批超出热等待窗口返回 `Suspended`，说明会话句柄已保存，等待人类裁决后编排 Agent 会唤醒你继续执行。
+- 若人类在评审中选择 `RequestChanges`，根据返回的行级批注修复交付件、重新登记新版本后再继续流程，切勿直接放弃节点。

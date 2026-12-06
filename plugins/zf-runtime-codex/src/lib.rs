@@ -285,7 +285,7 @@ impl AgentSessionResource for CodexSession {
                         .pointer("/item/type")
                         .and_then(|v| v.as_str())
                         .unwrap_or("tool");
-                    if kind != "agentMessage" && kind != "reasoning" {
+                    if kind != "agentMessage" && kind != "reasoning" && kind != "userMessage" {
                         let item = params.get("item");
                         let detail_part = item
                             .and_then(|i| {
@@ -320,7 +320,7 @@ impl AgentSessionResource for CodexSession {
                         .pointer("/item/type")
                         .and_then(|v| v.as_str())
                         .unwrap_or("tool");
-                    if kind != "agentMessage" && kind != "reasoning" {
+                    if kind != "agentMessage" && kind != "reasoning" && kind != "userMessage" {
                         let status_s = params
                             .pointer("/item/status")
                             .and_then(|v| v.as_str())
@@ -878,6 +878,17 @@ pub fn build_codex_mcp_overrides(mcp_json_path: &Path) -> Vec<(String, String)> 
                     ));
                 }
             }
+        }
+        if let Some(timeout_sec) = obj.get("tool_timeout_sec").and_then(|v| v.as_u64()) {
+            out.push((
+                format!("{prefix}.tool_timeout_sec"),
+                toml::Value::Integer(timeout_sec as i64).to_string(),
+            ));
+        } else if name == "zeroflow-core" {
+            out.push((
+                format!("{prefix}.tool_timeout_sec"),
+                toml::Value::Integer(3600).to_string(),
+            ));
         }
     }
     out

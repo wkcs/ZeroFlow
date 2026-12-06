@@ -515,7 +515,7 @@ fn build_ipc_command_from_tool(name: &str, args: Value) -> Result<IpcCommand, St
                 .map_err(|e| format!("QuestionPayload 解析失败: {e}"))?;
             Ok(IpcCommand::Ask {
                 payload,
-                hot_wait_ms: args.get("hot_wait_ms").and_then(|v| v.as_u64()),
+                hot_wait_ms: None,
                 resume_session_id: args
                     .get("resume_session_id")
                     .and_then(|v| v.as_str())
@@ -527,7 +527,7 @@ fn build_ipc_command_from_tool(name: &str, args: Value) -> Result<IpcCommand, St
                 .map_err(|e| format!("PermissionPayload 解析失败: {e}"))?;
             Ok(IpcCommand::PermissionRequest {
                 payload,
-                hot_wait_ms: args.get("hot_wait_ms").and_then(|v| v.as_u64()),
+                hot_wait_ms: None,
                 resume_session_id: args
                     .get("resume_session_id")
                     .and_then(|v| v.as_str())
@@ -551,7 +551,7 @@ fn build_ipc_command_from_tool(name: &str, args: Value) -> Result<IpcCommand, St
                     .get("title")
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string),
-                hot_wait_ms: args.get("hot_wait_ms").and_then(|v| v.as_u64()),
+                hot_wait_ms: None,
                 wait: args.get("wait").and_then(|v| v.as_bool()).unwrap_or(true),
             })
         }
@@ -940,7 +940,7 @@ fn mcp_tools_catalog() -> Value {
         },
         {
             "name": "zf_ask",
-            "description": "向 ZeroFlow 发起结构化人类提问（在对话页面即时弹出选择框并同步审批中心），阻塞等待人类回答完成后返回裁决结果",
+            "description": "向 ZeroFlow 发起结构化人类提问（在对话页面即时弹出选择框并同步审批中心），始终阻塞等待直至人类提交回答后直接返回结果",
             "inputSchema": {
                 "type": "object",
                 "required": ["kind", "title", "prompt", "fields"],
@@ -948,14 +948,13 @@ fn mcp_tools_catalog() -> Value {
                     "kind": { "type": "string", "enum": ["question"] },
                     "title": { "type": "string" },
                     "prompt": { "type": "string" },
-                    "fields": { "type": "array" },
-                    "hot_wait_ms": { "type": "integer", "description": "可选超时毫秒数；缺省一直阻塞直至人类提交回答" }
+                    "fields": { "type": "array" }
                 }
             }
         },
         {
             "name": "zf_permission_request",
-            "description": "向 ZeroFlow 发起敏感操作权限申请（即时弹出审批选择框），阻塞等待人类批准或拒绝后返回",
+            "description": "向 ZeroFlow 发起敏感操作权限申请（即时弹出审批选择框），始终阻塞等待直至人类批准或拒绝后直接返回结果",
             "inputSchema": {
                 "type": "object",
                 "required": ["kind", "title", "action", "resource", "reason"],
@@ -964,14 +963,13 @@ fn mcp_tools_catalog() -> Value {
                     "title": { "type": "string" },
                     "action": { "type": "string" },
                     "resource": { "type": "string" },
-                    "reason": { "type": "string" },
-                    "hot_wait_ms": { "type": "integer", "description": "可选超时毫秒数；缺省一直阻塞直至人类审批" }
+                    "reason": { "type": "string" }
                 }
             }
         },
         {
             "name": "zf_review_submit",
-            "description": "发起交付件评审（在对话页面与审批中心同步弹出），默认阻塞等待人类完成评审后返回裁决与行级批注",
+            "description": "发起交付件评审（在对话页面与审批中心同步弹出），默认始终阻塞等待直至人类完成评审后直接返回裁决与行级批注",
             "inputSchema": {
                 "type": "object",
                 "required": ["target"],
@@ -979,8 +977,7 @@ fn mcp_tools_catalog() -> Value {
                     "target": { "type": "string" },
                     "version": { "type": "integer" },
                     "title": { "type": "string" },
-                    "wait": { "type": "boolean", "default": true, "description": "默认 true（阻塞等待评审完成）" },
-                    "hot_wait_ms": { "type": "integer" }
+                    "wait": { "type": "boolean", "default": true, "description": "默认 true（始终阻塞等待人类评审完成）" }
                 }
             }
         },

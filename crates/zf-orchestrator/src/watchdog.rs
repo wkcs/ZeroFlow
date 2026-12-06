@@ -108,6 +108,10 @@ where
                 }
             }
             recv = tokio::time::timeout(wait_limit, rx.recv()) => {
+                if *cancel_rx.borrow() {
+                    let _ = session.interrupt(InvokeOpts::default()).await;
+                    return Err(WatchdogError::Cancelled);
+                }
                 match recv {
                     Err(_) => {
                         if is_paused() {
@@ -123,8 +127,18 @@ where
                             semantic_inactivity_timeout,
                         ));
                     }
-                    Ok(None) => return Ok(()),
-                    Ok(Some(Err(e))) => return Err(WatchdogError::Stream(e.to_string())),
+                    Ok(None) => {
+                        if *cancel_rx.borrow() {
+                            return Err(WatchdogError::Cancelled);
+                        }
+                        return Ok(());
+                    }
+                    Ok(Some(Err(e))) => {
+                        if *cancel_rx.borrow() {
+                            return Err(WatchdogError::Cancelled);
+                        }
+                        return Err(WatchdogError::Stream(e.to_string()));
+                    }
                     Ok(Some(Ok(ev))) => {
                         if !is_paused() {
                             active_elapsed += tick_start.elapsed();
@@ -132,6 +146,9 @@ where
                         let is_terminal = matches!(ev, AgentEvent::Completed(_) | AgentEvent::Failed(_));
                         on_event(&ev);
                         if is_terminal {
+                            if *cancel_rx.borrow() {
+                                return Err(WatchdogError::Cancelled);
+                            }
                             return Ok(());
                         }
                     }

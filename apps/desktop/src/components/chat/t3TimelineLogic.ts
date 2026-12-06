@@ -13,6 +13,8 @@ export interface T3WorkSummary {
   warnings: string[];
   totalEntries: number;
   hasWork: boolean;
+  hasProcessSteps: boolean;
+  isSystemOnly: boolean;
 }
 
 export interface T3TimelineTurn {
@@ -239,7 +241,7 @@ export function formatWorkSummaryZh(entries: WorkEntryItem[]): string {
   let others = 0;
 
   for (const e of entries) {
-    if (e.kind === "thinking") continue;
+    if (e.kind === "thinking" || e.kind === "text" || e.kind === "system") continue;
     if (e.kind === "child_node") {
       dispatches += 1;
       continue;
@@ -282,19 +284,42 @@ export function formatWorkSummaryZh(entries: WorkEntryItem[]): string {
 }
 
 function summarizeWork(entries: WorkEntryItem[], warnings: string[]): T3WorkSummary {
-  const meaningful = entries.filter(
-    (e) => e.kind !== "thinking" || e.content.trim().length > 0
+  const meaningful = entries.filter((e) => {
+    if (e.kind === "thinking" || e.kind === "text" || e.kind === "system") {
+      return e.content.trim().length > 0;
+    }
+    return true;
+  });
+  const hasProcessSteps = meaningful.some(
+    (e) => e.kind === "thinking" || e.kind === "tool" || e.kind === "child_node"
   );
+  const isSystemOnly =
+    meaningful.length > 0 && meaningful.every((e) => e.kind === "system");
   const totalEntries = meaningful.length + warnings.length;
   return {
     entries: meaningful,
     warnings,
     totalEntries,
     hasWork: totalEntries > 0,
+    hasProcessSteps,
+    isSystemOnly,
   };
 }
 
 function parsedToT3Turn(turn: ParsedTurn): T3TimelineTurn {
+  const entries = [...turn.work_entries];
+  if (
+    turn.role !== "human" &&
+    turn.content.trim() &&
+    !entries.some((e) => e.kind === "text" && e.content.trim().length > 0) &&
+    !entries.some((e) => e.kind === "system" && e.content.trim().length > 0)
+  ) {
+    entries.push({
+      kind: "text",
+      id: `txt-turn-${turn.id}`,
+      content: turn.content,
+    });
+  }
   return {
     key: `msg-${turn.id}`,
     id: turn.id,
@@ -306,7 +331,7 @@ function parsedToT3Turn(turn: ParsedTurn): T3TimelineTurn {
     steered: Boolean(turn.steered),
     duration_ms: turn.duration_ms,
     attachments: turn.attachments,
-    work: summarizeWork(turn.work_entries, []),
+    work: summarizeWork(entries, []),
   };
 }
 
@@ -320,7 +345,7 @@ export function buildT3TimelineTurns(
   if (liveTurn) {
     const entries: WorkEntryItem[] =
       liveTurn.work_entries.length > 0
-        ? liveTurn.work_entries
+        ? [...liveTurn.work_entries]
         : [
             ...(liveTurn.thinking.trim()
               ? [
@@ -332,12 +357,36 @@ export function buildT3TimelineTurns(
                 ]
               : []),
             ...liveTurn.tool_calls.map((t) => ({ kind: "tool" as const, id: t.id, tool: t })),
+            ...(liveTurn.content.trim()
+              ? [
+                  {
+                    kind: "text" as const,
+                    id: "live-text",
+                    content: liveTurn.content,
+                  },
+                ]
+              : []),
           ];
+    if (
+      liveTurn.content.trim() &&
+      !entries.some((e) => e.kind === "text" && e.content.trim().length > 0)
+    ) {
+      entries.push({
+        kind: "text",
+        id: "live-text-tail",
+        content: liveTurn.content,
+      });
+    }
+    const textJoined = entries
+      .filter((e): e is Extract<WorkEntryItem, { kind: "text" }> => e.kind === "text")
+      .map((e) => e.content.trim())
+      .filter(Boolean)
+      .join("\n\n");
     turns.push({
       key: `live-${liveTurn.startedAt}`,
       id: -1,
       role: "assistant",
-      content: liveTurn.content,
+      content: textJoined || liveTurn.content,
       created_at: new Date(liveTurn.startedAt).toISOString(),
       streaming: true,
       interrupted: false,
@@ -345,7 +394,8 @@ export function buildT3TimelineTurns(
       startedAt: liveTurn.startedAt,
       statusText: liveTurn.statusText,
       attachments: [],
-      work: summarizeWork(entries, liveTurn.warnings),
+      // warnings 已按时间顺序写入 liveTurn.work_entries（kind: "system"），避免重复渲染
+      work: summarizeWork(entries, []),
     });
   }
 
