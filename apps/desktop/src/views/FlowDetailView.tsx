@@ -15,16 +15,16 @@ import {
 } from "lucide-react";
 import { api, subscribeTauriEvent } from "../api";
 import { ChatComposer } from "../components/chat/ChatComposer";
-import { CodexChatTimeline } from "../components/chat/CodexChatTimeline";
+import { T3MessagesTimeline } from "../components/chat/T3MessagesTimeline";
 import {
   inferToolKind,
   type AgentStreamDeltaPayload,
   type ChatAttachment,
   type LiveStreamingTurn,
+  type QueuedFollowupItem,
   type SlashCommandDef,
 } from "../components/chat/chatTypes";
 import { FlowTopologyGraph } from "../components/flow/FlowTopologyGraph";
-import type { LiveOutputTarget } from "../components/flow/FlowTopologyNode";
 import {
   Badge,
   Button,
@@ -70,6 +70,10 @@ function applyDeltaBatchToLiveTurn(
     ? {
         ...prev,
         tool_calls: prev.tool_calls.map((t) => ({ ...t })),
+        child_nodes: prev.child_nodes.map((c) => ({ ...c })),
+        work_entries: prev.work_entries.map((w) =>
+          w.kind === "tool" ? { ...w, tool: { ...w.tool } } : { ...w }
+        ),
         warnings: [...prev.warnings],
       }
     : {
@@ -80,6 +84,8 @@ function applyDeltaBatchToLiveTurn(
         thinkingStartedAt: null,
         thinkingDoneAt: null,
         tool_calls: [],
+        child_nodes: [],
+        work_entries: [],
         content: "",
         statusText: null,
         warnings: [],
@@ -93,6 +99,17 @@ function applyDeltaBatchToLiveTurn(
           next.thinkingStartedAt = Date.now();
         }
         next.thinking += d.content;
+        const lastEntry = next.work_entries[next.work_entries.length - 1];
+        if (lastEntry && lastEntry.kind === "thinking") {
+          lastEntry.content += d.content;
+        } else {
+          next.work_entries.push({
+            kind: "thinking",
+            id: `live-th-${Date.now()}-${next.work_entries.length}`,
+            content: d.content,
+            startedAt: Date.now(),
+          });
+        }
         next.statusText = null;
         break;
       }
@@ -108,6 +125,13 @@ function applyDeltaBatchToLiveTurn(
         const cid = d.call_id ?? `tc-${Date.now()}-${next.tool_calls.length}`;
         const title = d.tool_name ?? "tool";
         const idx = next.tool_calls.findIndex((t) => t.id === cid);
+        const tcObj = {
+          id: cid,
+          kind: inferToolKind(title),
+          title,
+          target: d.content || undefined,
+          status: "running" as const,
+        };
         if (idx >= 0) {
           next.tool_calls[idx] = {
             ...next.tool_calls[idx],
@@ -116,13 +140,16 @@ function applyDeltaBatchToLiveTurn(
             status: "running",
           };
         } else {
-          next.tool_calls.push({
-            id: cid,
-            kind: inferToolKind(title),
-            title,
-            target: d.content || undefined,
-            status: "running",
-          });
+          next.tool_calls.push(tcObj);
+        }
+        const wIdx = next.work_entries.findIndex((w) => w.kind === "tool" && w.id === cid);
+        if (wIdx >= 0) {
+          const existing = next.work_entries[wIdx];
+          if (existing.kind === "tool") {
+            existing.tool = { ...existing.tool, ...tcObj };
+          }
+        } else {
+          next.work_entries.push({ kind: "tool", id: cid, tool: { ...tcObj } });
         }
         next.statusText = null;
         break;
@@ -133,17 +160,80 @@ function applyDeltaBatchToLiveTurn(
           ? next.tool_calls.findIndex((t) => t.id === cid)
           : next.tool_calls.length - 1;
         if (idx >= 0) {
-          next.tool_calls[idx] = {
+          const updatedTool = {
             ...next.tool_calls[idx],
-            status: d.is_error ? "error" : "done",
+            status: d.is_error ? ("error" as const) : ("done" as const),
             output: d.content || next.tool_calls[idx].output,
           };
+          next.tool_calls[idx] = updatedTool;
+          const wEntry = [...next.work_entries]
+            .reverse()
+            .find((w) => w.kind === "tool" && (!cid || w.id === cid));
+          if (wEntry && wEntry.kind === "tool") {
+            wEntry.tool = { ...updatedTool };
+          }
+        }
+        next.statusText = null;
+        break;
+      }
+      case "child_node": {
+        const nodeKey = d.tool_name || d.call_id?.replace(/^node:/, "") || "node";
+        const status =
+          d.is_error === true ? "error" : d.is_error === false ? "done" : "running";
+        const idx = next.child_nodes.findIndex((c) => c.node_key === nodeKey);
+        if (idx >= 0) {
+          next.child_nodes[idx] = {
+            ...next.child_nodes[idx],
+            message: d.content,
+            status,
+            updatedAt: Date.now(),
+          };
+        } else {
+          next.child_nodes.push({
+            id: d.call_id ?? `node:${nodeKey}`,
+            node_key: nodeKey,
+            message: d.content,
+            status,
+            updatedAt: Date.now(),
+          });
+        }
+        // Attach status onto matching running dispatch/resume/send tool entry so we don't duplicate rows
+        const matchingTool = [...next.work_entries].reverse().find(
+          (w) =>
+            w.kind === "tool" &&
+            w.tool.title.toLowerCase().includes("zf_") &&
+            (w.tool.target?.includes(nodeKey) || w.tool.status === "running")
+        );
+        if (matchingTool && matchingTool.kind === "tool") {
+          matchingTool.childStatus =
+            status === "running" ? "等待子节点返回..." : status === "error" ? "执行失败" : "已返回";
+        } else {
+          const existingChild = next.work_entries.find(
+            (w) => w.kind === "child_node" && w.node_key === nodeKey
+          );
+          if (existingChild && existingChild.kind === "child_node") {
+            existingChild.message = d.content;
+            existingChild.status = status;
+          } else {
+            next.work_entries.push({
+              kind: "child_node",
+              id: d.call_id ?? `cn:${nodeKey}`,
+              node_key: nodeKey,
+              message: d.content,
+              status,
+            });
+          }
         }
         next.statusText = null;
         break;
       }
       case "status": {
-        if (!next.thinking && next.tool_calls.length === 0 && !next.content) {
+        if (
+          !next.thinking &&
+          next.tool_calls.length === 0 &&
+          next.child_nodes.length === 0 &&
+          !next.content
+        ) {
           next.statusText = d.content.trim() || null;
         }
         break;
@@ -176,8 +266,7 @@ export function FlowDetailView({
   const [liveTurn, setLiveTurn] = useState<LiveStreamingTurn | null>(null);
   const [subMessages, setSubMessages] = useState<TranscriptItemRecord[]>([]);
   const [liveSubTurns, setLiveSubTurns] = useState<Record<string, LiveStreamingTurn>>({});
-  const [inspectTarget, setInspectTarget] = useState<LiveOutputTarget | null>(null);
-  const [inspectMessages, setInspectMessages] = useState<TranscriptItemRecord[]>([]);
+  const [queuedMessages, setQueuedMessages] = useState<QueuedFollowupItem[]>([]);
   const [runtimeChoice, setRuntimeChoice] = useState<string>("");
   const [modelChoice, setModelChoice] = useState<string>("");
   const [effortChoice, setEffortChoice] = useState<string>("");
@@ -191,6 +280,9 @@ export function FlowDetailView({
 
   const pendingDeltasRef = useRef<AgentStreamDeltaPayload[]>([]);
   const rafScheduledRef = useRef(false);
+  const interruptedByUserRef = useRef(false);
+  const prevBusyRef = useRef(false);
+  const optimisticAnchorIdRef = useRef<number>(0);
 
   useEffect(() => {
     if (runtimeChoice || runtimeConfigs.length === 0) return;
@@ -242,7 +334,7 @@ export function FlowDetailView({
   const loadAll = useCallback(async () => {
     const d = await api.getFlowDetail(workspaceId, flowId);
     setDetail(d);
-    setSelectedNode((prev) => prev ?? d.nodes[0]?.node_key ?? null);
+    setSelectedNode((prev) => prev ?? d.nodes.find((n) => n.kind === "task")?.node_key ?? d.nodes[0]?.node_key ?? null);
     const orch = await api.listTranscripts(flowId, "orchestrator");
     setOrchMessages(orch);
   }, [workspaceId, flowId]);
@@ -284,10 +376,6 @@ export function FlowDetailView({
               for (const d of subBatch) {
                 const nKey = `node:${d.node_key}`;
                 next[nKey] = applyDeltaBatchToLiveTurn(next[nKey] ?? null, [d]);
-                if (d.step_key) {
-                  const sKey = `step:${d.step_key}`;
-                  next[sKey] = applyDeltaBatchToLiveTurn(next[sKey] ?? null, [d]);
-                }
               }
               return next;
             });
@@ -308,29 +396,15 @@ export function FlowDetailView({
   }, [flowId, selectedNode, detail?.flow.updated_at]);
 
   useEffect(() => {
-    if (!inspectTarget) {
-      setInspectMessages([]);
-      return;
-    }
-    void api
-      .listTranscripts(flowId, "subagent", inspectTarget.nodeKey, inspectTarget.stepKey)
-      .then(setInspectMessages);
-  }, [flowId, inspectTarget?.nodeKey, inspectTarget?.stepKey, detail?.flow.updated_at]);
-
-  useEffect(() => {
     if (!detail) return;
     const runningNodes = new Set(
       detail.nodes.filter((n) => n.status === "running").map((n) => `node:${n.node_key}`)
-    );
-    const runningSteps = new Set(
-      detail.steps.filter((s) => s.status === "running").map((s) => `step:${s.step_key}`)
     );
     setLiveSubTurns((prev) => {
       let changed = false;
       const next: Record<string, LiveStreamingTurn> = {};
       for (const [k, v] of Object.entries(prev)) {
-        const alive = runningNodes.has(k) || runningSteps.has(k);
-        if (alive) {
+        if (runningNodes.has(k)) {
           next[k] = v;
         } else {
           changed = true;
@@ -340,205 +414,176 @@ export function FlowDetailView({
     });
   }, [detail]);
 
-  const handleSendChat = async ({
-    text,
-    attachments,
-    slashCommand,
-  }: {
-    text: string;
-    attachments: ChatAttachment[];
-    slashCommand?: string;
-  }) => {
+  const buildChatPrompt = (text: string, attachments: ChatAttachment[], slashCommand?: string) => {
     const parts: string[] = [];
     if (attachments.length > 0) {
       parts.push(`[files:${attachments.map((a) => a.name).join(",")}]`);
     }
     const baseText = text || (slashCommand ?? "");
     parts.push(baseText);
-
     const textAttachments = attachments.filter((a) => a.textPreview);
     if (textAttachments.length > 0) {
-      const snippets = textAttachments
-        .map((a) => `\n\n--- ${a.name} ---\n${a.textPreview!.slice(0, 4000)}`)
-        .join("");
-      parts.push(snippets);
-    }
-
-    const displayPrompt = baseText || "(附件)";
-    setOptimisticHuman({
-      id: -Date.now(),
-      flow_id: flowId,
-      channel: "orchestrator",
-      node_key: null,
-      step_key: null,
-      attempt: 1,
-      role: "human",
-      runtime_id: runtimeChoice || null,
-      model_id: modelChoice || null,
-      content: displayPrompt,
-      metadata_json: JSON.stringify({
-        attachments: attachments.map((a) => ({ id: a.id, name: a.name, size: a.size, mime: a.mime })),
-        slash_command: slashCommand,
-      }),
-      created_at: new Date().toISOString(),
-    });
-    setLiveTurn({
-      runtime_id: runtimeChoice || "runtime",
-      model_id: modelChoice || null,
-      startedAt: Date.now(),
-      thinking: "",
-      thinkingStartedAt: null,
-      thinkingDoneAt: null,
-      tool_calls: [],
-      content: "",
-      statusText: null,
-      warnings: [],
-    });
-
-    try {
-      await api.chatOrchestrator(
-        workspaceId,
-        flowId,
-        parts.join(" "),
-        runtimeChoice || undefined,
-        modelChoice || undefined,
-        effortChoice || undefined
+      parts.push(
+        textAttachments
+          .map((a) => `\n\n--- ${a.name} ---\n${a.textPreview!.slice(0, 4000)}`)
+          .join("")
       );
-      await loadAll();
-    } catch (e) {
-      setBusyMsg(String(e));
-      await loadAll().catch(() => {});
-    } finally {
-      setOptimisticHuman(null);
-      setLiveTurn(null);
     }
+    return { baseText, fullPrompt: parts.join(" ") };
   };
 
-  const handleRunNode = useCallback(
-    async (nodeKey: string) => {
-      const rtOverride = runtimeChoice || undefined;
-      const seedKey = `node:${nodeKey}`;
-      setLiveSubTurns((prev) => ({
-        ...prev,
-        [seedKey]: {
-          runtime_id: rtOverride || "runtime",
-          model_id: modelChoice || null,
-          startedAt: Date.now(),
-          thinking: "",
-          thinkingStartedAt: null,
-          thinkingDoneAt: null,
-          tool_calls: [],
-          content: "",
-          statusText: "正在启动 Agent...",
-          warnings: [],
-        },
-      }));
-      setBusyMsg(`${nodeKey} → ${rtOverride ?? "default"}`);
-      try {
-        await api.executeNodeWithRuntime(
-          workspaceId,
-          flowId,
-          nodeKey,
-          `执行节点 ${nodeKey}`,
-          rtOverride,
-          modelChoice || undefined,
-          effortChoice || undefined
-        );
-        await loadAll();
-        setBusyMsg(null);
-      } catch (e) {
-        setBusyMsg(String(e));
-        await loadAll().catch(() => {});
-      } finally {
-        setLiveSubTurns((prev) => {
-          const next = { ...prev };
-          delete next[seedKey];
-          return next;
-        });
-      }
-    },
-    [workspaceId, flowId, runtimeChoice, modelChoice, effortChoice, loadAll]
-  );
+  const handleSendChat = useCallback(
+    async ({
+      text,
+      attachments,
+      slashCommand,
+    }: {
+      text: string;
+      attachments: ChatAttachment[];
+      slashCommand?: string;
+    }) => {
+      interruptedByUserRef.current = false;
+      const { baseText, fullPrompt } = buildChatPrompt(text, attachments, slashCommand);
+      const displayPrompt = baseText || "(附件)";
+      optimisticAnchorIdRef.current = orchMessages.reduce(
+        (maxId, m) => (m.id > maxId ? m.id : maxId),
+        0
+      );
 
-  const handleRunStep = useCallback(
-    async (stepKey: string) => {
-      const rtOverride = runtimeChoice || undefined;
-      const stepRec = detail?.steps.find((s) => s.step_key === stepKey);
-      const seedStepKey = `step:${stepKey}`;
-      const seedNodeKey = stepRec ? `node:${stepRec.node_key}` : null;
-      const initialTurn: LiveStreamingTurn = {
-        runtime_id: rtOverride || "runtime",
+      setOptimisticHuman({
+        id: -Date.now(),
+        flow_id: flowId,
+        channel: "orchestrator",
+        node_key: null,
+        attempt: 1,
+        role: "human",
+        runtime_id: runtimeChoice || null,
+        model_id: modelChoice || null,
+        content: displayPrompt,
+        metadata_json: JSON.stringify({
+          attachments: attachments.map((a) => ({ id: a.id, name: a.name, size: a.size, mime: a.mime })),
+          slash_command: slashCommand,
+        }),
+        created_at: new Date().toISOString(),
+      });
+      setLiveTurn({
+        runtime_id: runtimeChoice || "runtime",
         model_id: modelChoice || null,
         startedAt: Date.now(),
         thinking: "",
         thinkingStartedAt: null,
         thinkingDoneAt: null,
         tool_calls: [],
+        child_nodes: [],
+        work_entries: [],
         content: "",
-        statusText: "正在启动 Agent...",
+        statusText: null,
         warnings: [],
-      };
-      setLiveSubTurns((prev) => ({
-        ...prev,
-        [seedStepKey]: initialTurn,
-        ...(seedNodeKey ? { [seedNodeKey]: initialTurn } : {}),
-      }));
-      setBusyMsg(`${stepKey} → ${rtOverride ?? "default"}`);
+      });
+
       try {
-        await api.executeStepWithRuntime(
+        await api.chatOrchestrator(
           workspaceId,
           flowId,
-          stepKey,
-          `执行 Step ${stepKey}`,
-          rtOverride,
+          fullPrompt,
+          runtimeChoice || undefined,
           modelChoice || undefined,
           effortChoice || undefined
         );
         await loadAll();
-        setBusyMsg(null);
       } catch (e) {
         setBusyMsg(String(e));
         await loadAll().catch(() => {});
       } finally {
-        setLiveSubTurns((prev) => {
-          const next = { ...prev };
-          delete next[seedStepKey];
-          if (seedNodeKey) delete next[seedNodeKey];
-          return next;
-        });
+        setOptimisticHuman(null);
+        setLiveTurn(null);
       }
     },
-    [workspaceId, flowId, detail, runtimeChoice, modelChoice, effortChoice, loadAll]
+    [workspaceId, flowId, runtimeChoice, modelChoice, effortChoice, loadAll]
   );
 
-  const handleExpandDynamic = useCallback(
-    async (containerKey: string) => {
-      setBusyMsg(`正在展开 ${containerKey}...`);
-      try {
-        await api.expandDynamicNode(workspaceId, flowId, containerKey);
-        await loadAll();
-        setBusyMsg(null);
-      } catch (e) {
-        setBusyMsg(String(e));
-      }
-    },
-    [workspaceId, flowId, loadAll]
-  );
+  const isOrchestratorBusy =
+    Boolean(liveTurn) ||
+    Boolean(detail?.orchestrator_busy) ||
+    (detail?.active_nodes?.length ?? 0) > 0;
 
-  const handleRework = useCallback(
-    async (nodeKey: string) => {
-      await api.triggerRework(workspaceId, flowId, nodeKey, "手动触发局部返工");
+  // Auto-drain queued follow-up messages when turn completes cleanly (NOT when manually interrupted)
+  useEffect(() => {
+    const wasBusy = prevBusyRef.current;
+    prevBusyRef.current = isOrchestratorBusy;
+    if (wasBusy && !isOrchestratorBusy && queuedMessages.length > 0 && !interruptedByUserRef.current) {
+      const [nextItem, ...rest] = queuedMessages;
+      setQueuedMessages(rest);
+      void handleSendChat({ text: nextItem.text, attachments: nextItem.attachments });
+    }
+  }, [isOrchestratorBusy, queuedMessages, handleSendChat]);
+
+  const handleInterrupt = async () => {
+    interruptedByUserRef.current = true;
+    try {
+      const interruptedNodes = await api.interruptOrchestrator(workspaceId, flowId);
+      setBusyMsg(
+        interruptedNodes.length > 0
+          ? `已停止编排及子节点：${interruptedNodes.join(", ")}`
+          : "已停止当前编排会话"
+      );
       await loadAll();
-    },
-    [workspaceId, flowId, loadAll]
-  );
+    } catch (e) {
+      setBusyMsg(String(e));
+    }
+  };
+
+  const handleRevertTurn = async (transcriptItemId: number) => {
+    interruptedByUserRef.current = true;
+    try {
+      const deleted = await api.revertOrchestratorTurn(workspaceId, flowId, transcriptItemId);
+      setQueuedMessages([]);
+      setBusyMsg(`已退回该轮次（移除 ${deleted} 条对话记录，并重置恢复会话）`);
+      await loadAll();
+    } catch (e) {
+      setBusyMsg(String(e));
+    }
+  };
+
+  const handleQueueMessage = (payload: { text: string; attachments: ChatAttachment[] }) => {
+    setQueuedMessages((prev) => [
+      ...prev,
+      {
+        id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        text: payload.text,
+        attachments: payload.attachments,
+        createdAt: Date.now(),
+      },
+    ]);
+  };
+
+  const handleSteerMessage = async (payload: { text: string; attachments: ChatAttachment[] }) => {
+    const { fullPrompt } = buildChatPrompt(payload.text, payload.attachments);
+    try {
+      const delivered = await api.sendOrchestratorFollowup(workspaceId, flowId, fullPrompt);
+      if (delivered) {
+        await loadAll();
+        return;
+      }
+      handleQueueMessage(payload);
+      setBusyMsg("当前 Runtime 暂不支持运行中实时插入，已放入待发送队列");
+    } catch (e) {
+      handleQueueMessage(payload);
+      setBusyMsg(`实时插入失败（已入队）：${String(e)}`);
+    }
+  };
+
+  const handlePromoteQueuedToSteer = (item: QueuedFollowupItem) => {
+    setQueuedMessages((prev) => prev.filter((q) => q.id !== item.id));
+    void handleSteerMessage({ text: item.text, attachments: item.attachments });
+  };
 
   const handleRecover = async () => {
     const rec = await api.recoverFlow(workspaceId, flowId);
     setBusyMsg(
-      rec.interrupted_steps.length > 0
-        ? `中断步: ${rec.interrupted_steps.join(", ")}`
-        : "恢复扫描完成，无中断步"
+      rec.interrupted_nodes.length > 0
+        ? `中断节点: ${rec.interrupted_nodes.join(", ")}`
+        : "恢复扫描完成，无中断节点"
     );
     await loadAll();
   };
@@ -571,36 +616,6 @@ export function FlowDetailView({
   const handleExecuteSlash = async (cmd: SlashCommandDef): Promise<boolean> => {
     if (!detail) return false;
     switch (cmd.command) {
-      case "/expand": {
-        const readyDyn = detail.nodes.find(
-          (n) => n.mode === "dynamic_dag" && n.status === "ready"
-        );
-        if (readyDyn) {
-          await handleExpandDynamic(readyDyn.node_key);
-        } else {
-          setBusyMsg("当前没有处于就绪状态的 dynamic_dag 节点");
-        }
-        return true;
-      }
-      case "/dispatch": {
-        const readyNode = detail.nodes.find(
-          (n) => n.mode !== "dynamic_dag" && (n.status === "ready" || n.status === "reworking")
-        );
-        if (readyNode) {
-          await handleRunNode(readyNode.node_key);
-        } else {
-          setBusyMsg("当前没有可派发的就绪节点");
-        }
-        return true;
-      }
-      case "/rework": {
-        if (selectedNode) {
-          await handleRework(selectedNode);
-        } else {
-          setBusyMsg("请先在左侧流程图选中节点");
-        }
-        return true;
-      }
       case "/diff": {
         setRightOpen(true);
         setRightTab("artifacts");
@@ -624,47 +639,17 @@ export function FlowDetailView({
   }
 
   const pendingApprovals = detail.approvals.filter((a) => a.status === "pending").length;
-  const headerBadgeText = `${runtimeChoice || "default"}${modelChoice ? ` · ${modelChoice}` : ""}${
-    effortChoice ? ` · ${effortChoice}` : ""
-  }`;
   const isArchived = detail.flow.status === "archived";
-  const displayedOrchMessages = optimisticHuman
-    ? [...orchMessages, optimisticHuman]
-    : orchMessages;
-
-  const inspectNodeRec = inspectTarget
-    ? detail.nodes.find((n) => n.node_key === inspectTarget.nodeKey) ?? null
-    : null;
-  const inspectStepRec =
-    inspectTarget?.kind === "step" && inspectTarget.stepKey
-      ? detail.steps.find((s) => s.step_key === inspectTarget.stepKey) ?? null
-      : null;
-  const inspectStatus = inspectStepRec?.status ?? inspectNodeRec?.status ?? "pending";
-  const inspectRuntimeId =
-    inspectStepRec?.runtime_id ?? inspectNodeRec?.runtime_id ?? runtimeChoice ?? "runtime";
-  const inspectModelId = inspectStepRec?.model_id ?? inspectNodeRec?.model_id ?? null;
-  const inspectLiveKey = inspectTarget
-    ? inspectTarget.kind === "step" && inspectTarget.stepKey
-      ? `step:${inspectTarget.stepKey}`
-      : `node:${inspectTarget.nodeKey}`
-    : null;
-  const activeInspectLiveTurn: LiveStreamingTurn | null = inspectLiveKey
-    ? liveSubTurns[inspectLiveKey] ??
-      (inspectStatus === "running"
-        ? {
-            runtime_id: inspectRuntimeId,
-            model_id: inspectModelId,
-            startedAt: Date.now(),
-            thinking: "",
-            thinkingStartedAt: null,
-            thinkingDoneAt: null,
-            tool_calls: [],
-            content: "",
-            statusText: "Agent 运行中，等待输出...",
-            warnings: [],
-          }
-        : null)
-    : null;
+  const persistedHumanArrived = Boolean(
+    optimisticHuman &&
+      orchMessages.some(
+        (m) => m.role === "human" && m.id > optimisticAnchorIdRef.current
+      )
+  );
+  const displayedOrchMessages =
+    optimisticHuman && !persistedHumanArrived
+      ? [...orchMessages, optimisticHuman]
+      : orchMessages;
   const activeRightSubTurn = selectedNode ? liveSubTurns[`node:${selectedNode}`] ?? null : null;
 
   return (
@@ -716,7 +701,7 @@ export function FlowDetailView({
       )}
 
       <div className={`zf-flow-detail-grid ${rightOpen ? "" : "is-right-collapsed"}`.trim()}>
-        {/* 左栏：动态带箭头拓扑流程图 */}
+        {/* 左栏：动态展开折叠的节点与嵌套子工作流拓扑 */}
         <Panel>
           <PanelHeader
             title="节点拓扑"
@@ -730,34 +715,22 @@ export function FlowDetailView({
           <div style={{ flex: 1, minHeight: 0, position: "relative" }}>
             <FlowTopologyGraph
               nodes={detail.nodes}
-              steps={detail.steps}
+              edges={detail.edges}
               selectedNodeKey={selectedNode}
               onSelectNode={setSelectedNode}
-              onRunNode={(nk) => void handleRunNode(nk)}
-              onRunStep={(sk) => void handleRunStep(sk)}
-              onExpandDynamic={(nk) => void handleExpandDynamic(nk)}
-              onRework={(nk) => void handleRework(nk)}
-              onOpenLiveOutput={(target) => {
-                setSelectedNode(target.nodeKey);
-                setInspectTarget(target);
-              }}
             />
           </div>
         </Panel>
 
-        {/* 中栏：实时流式对话区 */}
+        {/* 中栏：T3 Code 1:1 编排会话区 */}
         <Panel>
-          <PanelHeader
-            title="编排会话"
-            icon={<Bot size={14} />}
-            actions={
-              <Badge variant="neutral" mono>
-                {headerBadgeText}
-              </Badge>
-            }
-          />
+          <PanelHeader title="编排会话" icon={<Bot size={14} />} />
 
-          <CodexChatTimeline items={displayedOrchMessages} liveTurn={liveTurn} />
+          <T3MessagesTimeline
+            items={displayedOrchMessages}
+            liveTurn={liveTurn}
+            onRevertTurn={(id) => void handleRevertTurn(id)}
+          />
 
           <ChatComposer
             runtimeConfigs={runtimeConfigs}
@@ -772,7 +745,16 @@ export function FlowDetailView({
             onSelectEffort={setEffortChoice}
             onSend={handleSendChat}
             onExecuteSlash={handleExecuteSlash}
-            disabled={Boolean(liveTurn)}
+            isBusy={isOrchestratorBusy}
+            activeNodes={detail.active_nodes}
+            queuedMessages={queuedMessages}
+            onInterrupt={() => void handleInterrupt()}
+            onQueueMessage={handleQueueMessage}
+            onSteerMessage={handleSteerMessage}
+            onRemoveQueued={(id) =>
+              setQueuedMessages((prev) => prev.filter((q) => q.id !== id))
+            }
+            onPromoteQueuedToSteer={handlePromoteQueuedToSteer}
           />
         </Panel>
 
@@ -808,10 +790,11 @@ export function FlowDetailView({
                     <Badge variant="neutral">Read-Only</Badge>
                   </div>
 
-                  <CodexChatTimeline
+                  <T3MessagesTimeline
                     items={subMessages}
                     liveTurn={activeRightSubTurn}
                     emptyTitle="暂无轨迹"
+                    readOnly
                   />
                 </>
               )}
@@ -910,44 +893,6 @@ export function FlowDetailView({
       </div>
 
       <Modal
-        open={Boolean(inspectTarget)}
-        onClose={() => setInspectTarget(null)}
-        size="xl"
-        title={
-          inspectTarget ? (
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-              <span>{inspectTarget.title}</span>
-              <StatusBadge status={inspectStatus} />
-            </span>
-          ) : (
-            ""
-          )
-        }
-        subtitle={
-          inspectTarget ? (
-            <span className="zf-mono">
-              {inspectTarget.stepKey ?? inspectTarget.nodeKey}
-              {inspectRuntimeId ? ` · ${inspectRuntimeId}` : ""}
-              {inspectModelId ? ` · ${inspectModelId}` : ""}
-            </span>
-          ) : undefined
-        }
-        footer={
-          <Button variant="secondary" size="sm" onClick={() => setInspectTarget(null)}>
-            关闭
-          </Button>
-        }
-      >
-        <div className="zf-live-modal-stream">
-          <CodexChatTimeline
-            items={inspectMessages}
-            liveTurn={activeInspectLiveTurn}
-            emptyTitle="暂无输出"
-          />
-        </div>
-      </Modal>
-
-      <Modal
         open={deleteModalOpen}
         onClose={() => setDeleteModalOpen(false)}
         title="删除工作流"
@@ -962,9 +907,9 @@ export function FlowDetailView({
           </>
         }
       >
-        <div style={{ fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
-          确定永久删除 <strong className="zf-mono">{detail.flow.flow_id}</strong>（{detail.flow.workflow_name}）？此操作不可撤销。
-        </div>
+        <p style={{ margin: 0, fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
+          确认删除工作流 <code className="zf-inline-code">{detail.flow.flow_id}</code>？此操作不可恢复。
+        </p>
       </Modal>
     </div>
   );

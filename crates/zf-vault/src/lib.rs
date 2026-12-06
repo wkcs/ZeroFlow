@@ -4,4 +4,7 @@ pub mod git_checkpoint;
 pub mod template;
 pub mod vault;
 
-pub use vault::{ArtifactVault, RecallOutput, RegisterInput, VaultError, WorkspaceToml};
+pub use vault::{
+    ArtifactVault, DeliverableCompleteness, FlowArchiveBundle, RecallOutput, RegisterInput,
+    VaultError, WorkspaceToml,
+};

@@ -1,6 +1,7 @@
 //! ZeroFlow 双核编排协同层、执行环境装配与语义失活看门狗。
 
 pub mod execenv;
+pub mod ipc_handler;
 pub mod orchestrator;
 pub mod watchdog;
 
@@ -8,8 +9,10 @@ pub use execenv::{
     prepare_exec_env, ExecEnvError, ExecEnvSpec, PreparedExecEnv, ResolvedMcpServer,
     ResolvedSkillContent,
 };
+pub use ipc_handler::{ApprovalUpdatedCallback, OrchestratorIpcHandler};
 pub use orchestrator::{
     default_mandatory_agent_hooks, preview_merged_agent_config, AgentDeltaCallback,
-    AgentStreamDelta, OrchestratorError, OrchestratorService, RecordedToolCall, RunOutcome,
+    AgentStreamDelta, DispatchCompletionMode, NodeMessageOutcome, OrchestratorError,
+    OrchestratorService, RecordedToolCall, RecordedWorkEntry, RunOutcome, SupervisedRunOutcome,
 };
 pub use watchdog::{drain_events_with_watchdog, WatchdogError};

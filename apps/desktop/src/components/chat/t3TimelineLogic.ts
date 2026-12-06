@@ -1,0 +1,315 @@
+import {
+  groupTranscriptItems,
+  type ChatAttachment,
+  type LiveStreamingTurn,
+  type ParsedTurn,
+  type ToolCallItem,
+  type WorkEntryItem,
+} from "./chatTypes";
+import type { TranscriptItemRecord } from "../../types";
+
+export interface T3WorkSummary {
+  entries: WorkEntryItem[];
+  warnings: string[];
+  totalEntries: number;
+  hasWork: boolean;
+}
+
+export interface T3TimelineTurn {
+  key: string;
+  id: number;
+  role: "human" | "assistant";
+  content: string;
+  created_at: string;
+  streaming: boolean;
+  interrupted: boolean;
+  steered: boolean;
+  duration_ms?: number;
+  startedAt?: number;
+  statusText?: string | null;
+  attachments: ChatAttachment[];
+  work: T3WorkSummary;
+}
+
+export type T3ActionIconKind = "search" | "read" | "command" | "edit" | "dispatch" | "tool";
+
+export interface T3FormattedAction {
+  iconKind: T3ActionIconKind;
+  label: string;
+  detail?: string;
+}
+
+export function formatWorkDurationZh(ms?: number): string {
+  if (ms === undefined || ms === null || Number.isNaN(ms)) return "";
+  if (ms < 1000) return `${Math.max(1, Math.round(ms))} 毫秒`;
+  const totalSec = Math.floor(ms / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins === 0) return `${totalSec} 秒`;
+  if (secs === 0) return `${mins} 分`;
+  return `${mins} 分 ${secs} 秒`;
+}
+
+function shortenPath(raw?: string): string {
+  if (!raw) return "";
+  const clean = raw.replace(/^["']|["']$/g, "").trim();
+  const normalized = clean.replace(/\\/g, "/");
+  const parts = normalized.split("/").filter(Boolean);
+  if (parts.length <= 3) return parts.join("/");
+  return parts.slice(-3).join("/");
+}
+
+function parseJsonObject(raw?: string): Record<string, unknown> | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{")) return null;
+  try {
+    return JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeThinkingMarkdown(raw: string): string {
+  // Fix occasional boundary glues like "Reading files directly我正准备..." or "**Title**正文"
+  return raw
+    .replace(/([A-Za-z0-9.,:;!?])([\u4e00-\u9fff])/g, "$1\n\n$2")
+    .trim();
+}
+
+export function extractThinkingPreview(raw: string): string {
+  const cleaned = normalizeThinkingMarkdown(raw)
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length <= 96) return cleaned;
+  return `${cleaned.slice(0, 96)}...`;
+}
+
+export function formatT3ActionRow(tool: ToolCallItem, childStatus?: string): T3FormattedAction {
+  const title = (tool.title || "").trim();
+  const lower = title.toLowerCase();
+  const rawTarget = (tool.target || "").trim();
+  const jsonArgs = parseJsonObject(rawTarget);
+
+  if (lower.startsWith("mcp__zeroflow-core__")) {
+    const fn = lower.replace("mcp__zeroflow-core__", "");
+    const targetNode =
+      (typeof jsonArgs?.target === "string" && jsonArgs.target) ||
+      (typeof jsonArgs?.target_node === "string" && jsonArgs.target_node) ||
+      "";
+    switch (fn) {
+      case "zf_flow_status":
+        return { iconKind: "search", label: "已查询工作流状态", detail: rawTarget };
+      case "zf_dispatch_run": {
+        const running = tool.status === "running";
+        const suffix = childStatus ? `（${childStatus}）` : running ? "（等待子节点返回...）" : "";
+        return {
+          iconKind: "dispatch",
+          label: `${running ? "正在执行节点" : "已调度节点"} ${targetNode || "task"}${suffix}`,
+          detail: typeof jsonArgs?.brief === "string" ? jsonArgs.brief : rawTarget,
+        };
+      }
+      case "zf_node_resume":
+        return {
+          iconKind: "dispatch",
+          label: `${tool.status === "running" ? "正在恢复节点" : "已恢复节点"} ${targetNode}`,
+          detail: rawTarget,
+        };
+      case "zf_node_send":
+        return {
+          iconKind: "dispatch",
+          label: `已向节点 ${targetNode} 发送消息`,
+          detail: typeof jsonArgs?.message === "string" ? jsonArgs.message : rawTarget,
+        };
+      case "zf_dynamic_split":
+        return { iconKind: "dispatch", label: `已动态拆分节点 ${targetNode}`, detail: rawTarget };
+      case "zf_node_complete":
+        return { iconKind: "dispatch", label: `已完成节点 ${targetNode}`, detail: rawTarget };
+      case "zf_dispatch_cancel":
+        return { iconKind: "dispatch", label: `已停止节点 ${targetNode}`, detail: rawTarget };
+      case "zf_artifact_register":
+        return {
+          iconKind: "edit",
+          label: `已登记交付件 ${typeof jsonArgs?.name === "string" ? jsonArgs.name : ""}`.trim(),
+          detail: rawTarget,
+        };
+      case "zf_artifact_recall":
+        return { iconKind: "read", label: `已召回交付件 ${targetNode}`, detail: rawTarget };
+      case "zf_artifact_verify":
+        return { iconKind: "search", label: "已核查交付件完整性", detail: rawTarget };
+      case "zf_ask":
+        return {
+          iconKind: "tool",
+          label: `已发起人工确认${typeof jsonArgs?.title === "string" ? ` · ${jsonArgs.title}` : ""}`,
+          detail: rawTarget,
+        };
+      default:
+        return { iconKind: "tool", label: fn, detail: rawTarget };
+    }
+  }
+
+  if (lower === "toolsearch") {
+    return {
+      iconKind: "search",
+      label: `已发现工具 ${rawTarget ? rawTarget.replace(/^select:/, "") : ""}`.trim(),
+      detail: rawTarget,
+    };
+  }
+  if (lower === "read" || tool.kind === "read") {
+    const p = (typeof jsonArgs?.file_path === "string" && jsonArgs.file_path) || rawTarget;
+    return { iconKind: "read", label: `已读取 ${shortenPath(p) || "文件"}`, detail: rawTarget };
+  }
+  if (lower === "grep" || lower === "glob" || tool.kind === "search") {
+    const q =
+      (typeof jsonArgs?.pattern === "string" && jsonArgs.pattern) ||
+      (typeof jsonArgs?.path === "string" && shortenPath(jsonArgs.path)) ||
+      shortenPath(rawTarget);
+    return { iconKind: "search", label: `已搜索 ${q || "*"}`, detail: rawTarget };
+  }
+  if (lower === "edit" || lower === "write" || tool.kind === "edit") {
+    const p = (typeof jsonArgs?.file_path === "string" && jsonArgs.file_path) || rawTarget;
+    return { iconKind: "edit", label: `已编辑 ${shortenPath(p) || "文件"}`, detail: rawTarget };
+  }
+  if (lower === "bash" || lower === "ran" || tool.kind === "command") {
+    const cmd = (typeof jsonArgs?.command === "string" && jsonArgs.command) || rawTarget || title;
+    return { iconKind: "command", label: cmd, detail: rawTarget };
+  }
+  if (tool.kind === "dispatch") {
+    return { iconKind: "dispatch", label: `已调度 ${rawTarget || title}`, detail: rawTarget };
+  }
+  return { iconKind: "tool", label: rawTarget ? `${title} ${shortenPath(rawTarget)}` : title, detail: rawTarget };
+}
+
+export function formatWorkSummaryZh(entries: WorkEntryItem[]): string {
+  let searches = 0;
+  let reads = 0;
+  let commands = 0;
+  let edits = 0;
+  let dispatches = 0;
+  let others = 0;
+
+  for (const e of entries) {
+    if (e.kind === "thinking") continue;
+    if (e.kind === "child_node") {
+      dispatches += 1;
+      continue;
+    }
+    const fmt = formatT3ActionRow(e.tool, e.childStatus);
+    switch (fmt.iconKind) {
+      case "search":
+        searches += 1;
+        break;
+      case "read":
+        reads += 1;
+        break;
+      case "command":
+        commands += 1;
+        break;
+      case "edit":
+        edits += 1;
+        break;
+      case "dispatch":
+        dispatches += 1;
+        break;
+      default:
+        others += 1;
+        break;
+    }
+  }
+
+  const parts: string[] = [];
+  if (searches > 0) parts.push(`已搜索 ${searches} 次`);
+  if (reads > 0) parts.push(`已读取 ${reads} 个文件`);
+  if (edits > 0) parts.push(`已编辑 ${edits} 处文件`);
+  if (commands > 0) parts.push(`已运行 ${commands} 条命令`);
+  if (dispatches > 0) parts.push(`已调度 ${dispatches} 个节点`);
+  if (others > 0) parts.push(`已执行 ${others} 项其他操作`);
+  if (parts.length === 0) {
+    return entries.some((e) => e.kind === "thinking") ? "已完成阶段推演" : "工作记录";
+  }
+  if (parts.length === 1) return parts[0];
+  return `${parts.slice(0, -1).join("、")} 和 ${parts[parts.length - 1]}`;
+}
+
+function summarizeWork(entries: WorkEntryItem[], warnings: string[]): T3WorkSummary {
+  const meaningful = entries.filter(
+    (e) => e.kind !== "thinking" || e.content.trim().length > 0
+  );
+  const totalEntries = meaningful.length + warnings.length;
+  return {
+    entries: meaningful,
+    warnings,
+    totalEntries,
+    hasWork: totalEntries > 0,
+  };
+}
+
+function parsedToT3Turn(turn: ParsedTurn): T3TimelineTurn {
+  return {
+    key: `msg-${turn.id}`,
+    id: turn.id,
+    role: turn.role,
+    content: turn.content,
+    created_at: turn.created_at,
+    streaming: false,
+    interrupted: Boolean(turn.interrupted),
+    steered: Boolean(turn.steered),
+    duration_ms: turn.duration_ms,
+    attachments: turn.attachments,
+    work: summarizeWork(turn.work_entries, []),
+  };
+}
+
+export function buildT3TimelineTurns(
+  items: TranscriptItemRecord[],
+  liveTurn: LiveStreamingTurn | null
+): T3TimelineTurn[] {
+  const grouped = groupTranscriptItems(items);
+  const turns: T3TimelineTurn[] = grouped.map(parsedToT3Turn);
+
+  if (liveTurn) {
+    const entries: WorkEntryItem[] =
+      liveTurn.work_entries.length > 0
+        ? liveTurn.work_entries
+        : [
+            ...(liveTurn.thinking.trim()
+              ? [
+                  {
+                    kind: "thinking" as const,
+                    id: "live-thinking",
+                    content: liveTurn.thinking,
+                  },
+                ]
+              : []),
+            ...liveTurn.tool_calls.map((t) => ({ kind: "tool" as const, id: t.id, tool: t })),
+          ];
+    turns.push({
+      key: `live-${liveTurn.startedAt}`,
+      id: -1,
+      role: "assistant",
+      content: liveTurn.content,
+      created_at: new Date(liveTurn.startedAt).toISOString(),
+      streaming: true,
+      interrupted: false,
+      steered: false,
+      startedAt: liveTurn.startedAt,
+      statusText: liveTurn.statusText,
+      attachments: [],
+      work: summarizeWork(entries, liveTurn.warnings),
+    });
+  }
+
+  return turns;
+}
+
+export function deriveDefaultWorkOpen(
+  turn: T3TimelineTurn,
+  isLatestAssistantTurn: boolean
+): boolean {
+  if (turn.streaming) return true;
+  if (isLatestAssistantTurn && turn.interrupted) return true;
+  return false;
+}

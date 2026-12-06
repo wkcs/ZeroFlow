@@ -5,7 +5,7 @@ pub mod schema;
 pub mod store;
 
 pub use store::{
-    AgentProfileRecord, ApprovalRecord, ArtifactVersionRecord, FlowRecord, NewTranscriptItem,
-    NodeRecord, OrchestratorNoteRecord, RuntimeConfigRecord, SharedMcpRecord, SharedSkillRecord,
-    StepRecord, Store, StoreError, TranscriptItemRecord, WorkspaceRecord,
+    AgentProfileRecord, ApprovalRecord, ArtifactVersionRecord, EdgeRecord, FlowRecord,
+    NewTranscriptItem, NodeRecord, NodeReportRecord, OrchestratorNoteRecord, RuntimeConfigRecord,
+    SharedMcpRecord, SharedSkillRecord, Store, StoreError, TranscriptItemRecord, WorkspaceRecord,
 };

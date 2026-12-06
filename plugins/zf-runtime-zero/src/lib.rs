@@ -49,67 +49,127 @@ impl AgentSessionResource for ZeroSession {
             ))
             .await;
 
-        // 解析 `[SIM:REGISTER:<artifact_name>:<source_path>]` 指令并真实调用本地 IPC 登记
+        // 解析仿真指令并通过真实本地 IPC 网关执行（支持 REGISTER / REPORT / FLOW_INIT / ARCHIVE / IPC）
+        let socket = self
+            .req
+            .env
+            .iter()
+            .find(|e| e.key == "ZF_SOCKET")
+            .map(|e| e.value.clone());
+        let token = self
+            .req
+            .env
+            .iter()
+            .find(|e| e.key == "ZF_RUN_TOKEN")
+            .map(|e| e.value.clone());
+
         for line in self.req.prompt.lines() {
             let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("[SIM:REGISTER:") {
-                if let Some(inner) = rest.strip_suffix(']') {
-                    if let Some((art_name, src_path)) = inner.split_once(':') {
-                        let call_id = format!("call-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+            let parsed_cmd: Option<(&str, String, IpcCommand)> =
+                if let Some(rest) = trimmed.strip_prefix("[SIM:REGISTER:") {
+                    rest.strip_suffix(']').and_then(|inner| {
+                        let (art_name, src_path) = inner.split_once(':')?;
                         let args_json = serde_json::json!({
                             "name": art_name,
                             "from_path": src_path
                         })
                         .to_string();
-                        let _ = out
-                            .send(&AgentEvent::ToolStarted((
-                                call_id.clone(),
-                                format!("zf_artifact_register:{args_json}"),
-                            )))
-                            .await;
+                        Some((
+                            "zf_artifact_register",
+                            args_json,
+                            IpcCommand::ArtifactRegister {
+                                name: art_name.to_string(),
+                                target_node: None,
+                                artifact_type: None,
+                                from_path: Some(src_path.to_string()),
+                                from_git: false,
+                                metadata: serde_json::json!({}),
+                            },
+                        ))
+                    })
+                } else if let Some(rest) = trimmed.strip_prefix("[SIM:REPORT:") {
+                    rest.strip_suffix(']').and_then(|inner| {
+                        let (output, summary) = inner.split_once(':')?;
+                        let args_json = serde_json::json!({
+                            "output": output,
+                            "summary": summary
+                        })
+                        .to_string();
+                        Some((
+                            "zf_node_report",
+                            args_json,
+                            IpcCommand::NodeReport {
+                                output: output.to_string(),
+                                summary: summary.to_string(),
+                                artifacts: Vec::new(),
+                                metadata: serde_json::json!({}),
+                            },
+                        ))
+                    })
+                } else if let Some(rest) = trimmed.strip_prefix("[SIM:FLOW_INIT:") {
+                    rest.strip_suffix(']').map(|req_txt| {
+                        let args_json = serde_json::json!({ "request": req_txt }).to_string();
+                        (
+                            "zf_flow_init",
+                            args_json,
+                            IpcCommand::FlowInit {
+                                request: req_txt.to_string(),
+                                inputs_json: None,
+                                summary: None,
+                            },
+                        )
+                    })
+                } else if let Some(rest) = trimmed.strip_prefix("[SIM:ARCHIVE:") {
+                    rest.strip_suffix(']').map(|sum_txt| {
+                        let args_json = serde_json::json!({ "summary": sum_txt }).to_string();
+                        (
+                            "zf_flow_archive",
+                            args_json,
+                            IpcCommand::FlowArchive {
+                                summary: Some(sum_txt.to_string()),
+                                out_path: None,
+                            },
+                        )
+                    })
+                } else if let Some(rest) = trimmed.strip_prefix("[SIM:IPC:") {
+                    rest.strip_suffix(']').and_then(|raw_json| {
+                        let cmd: IpcCommand = serde_json::from_str(raw_json).ok()?;
+                        Some(("zf_ipc", raw_json.to_string(), cmd))
+                    })
+                } else {
+                    None
+                };
 
-                        let socket = self
-                            .req
-                            .env
-                            .iter()
-                            .find(|e| e.key == "ZF_SOCKET")
-                            .map(|e| e.value.clone());
-                        let token = self
-                            .req
-                            .env
-                            .iter()
-                            .find(|e| e.key == "ZF_RUN_TOKEN")
-                            .map(|e| e.value.clone());
+            if let Some((tool_name, args_json, cmd)) = parsed_cmd {
+                let call_id = format!("call-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+                let _ = out
+                    .send(&AgentEvent::ToolStarted((
+                        call_id.clone(),
+                        format!("{tool_name}:{args_json}"),
+                    )))
+                    .await;
 
-                        let (is_err, output_text) = match (socket, token) {
-                            (Some(sock), Some(tok)) => {
-                                let env = IpcEnvelope {
-                                    token: tok,
-                                    command: IpcCommand::ArtifactRegister {
-                                        name: art_name.to_string(),
-                                        artifact_type: None,
-                                        from_path: Some(src_path.to_string()),
-                                        from_git: false,
-                                        metadata: serde_json::json!({}),
-                                    },
-                                };
-                                match send_ipc_request(&sock, &env).await {
-                                    Ok(IpcResponse::Err { code, message }) => {
-                                        (true, format!("[{code}] {message}"))
-                                    }
-                                    Ok(other) => {
-                                        (false, serde_json::to_string(&other).unwrap_or_default())
-                                    }
-                                    Err(e) => (true, e.to_string()),
-                                }
-                            }
-                            _ => (true, "缺少 ZF_SOCKET 或 ZF_RUN_TOKEN".into()),
+                let (is_err, output_text) = match (&socket, &token) {
+                    (Some(sock), Some(tok)) => {
+                        let env = IpcEnvelope {
+                            token: tok.clone(),
+                            command: cmd,
                         };
-                        let _ = out
-                            .send(&AgentEvent::ToolFinished((call_id, is_err, output_text)))
-                            .await;
+                        match send_ipc_request(sock, &env).await {
+                            Ok(IpcResponse::Err { code, message }) => {
+                                (true, format!("[{code}] {message}"))
+                            }
+                            Ok(other) => {
+                                (false, serde_json::to_string(&other).unwrap_or_default())
+                            }
+                            Err(e) => (true, e.to_string()),
+                        }
                     }
-                }
+                    _ => (true, "缺少 ZF_SOCKET 或 ZF_RUN_TOKEN".into()),
+                };
+                let _ = out
+                    .send(&AgentEvent::ToolFinished((call_id, is_err, output_text)))
+                    .await;
             }
         }
 

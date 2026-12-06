@@ -10,18 +10,20 @@ import {
 import {
   ArrowUp,
   Check,
-  ChevronDown,
+  Clock,
   Cpu,
   FileText,
   Paperclip,
+  Send,
   Slash,
-  Sparkles,
+  Square,
   X,
 } from "lucide-react";
 import type { RuntimeStatus, RuntimeView } from "../../types";
 import {
   SLASH_COMMANDS,
   type ChatAttachment,
+  type QueuedFollowupItem,
   type SlashCommandDef,
 } from "./chatTypes";
 
@@ -38,6 +40,14 @@ interface Props {
     slashCommand?: string;
   }) => Promise<void> | void;
   onExecuteSlash?: (cmd: SlashCommandDef, args: string) => Promise<boolean> | boolean;
+  isBusy?: boolean;
+  activeNodes?: string[];
+  queuedMessages?: QueuedFollowupItem[];
+  onInterrupt?: () => void;
+  onQueueMessage?: (payload: { text: string; attachments: ChatAttachment[] }) => void;
+  onSteerMessage?: (payload: { text: string; attachments: ChatAttachment[] }) => Promise<void> | void;
+  onRemoveQueued?: (id: string) => void;
+  onPromoteQueuedToSteer?: (item: QueuedFollowupItem) => void;
   disabled?: boolean;
 }
 
@@ -100,6 +110,14 @@ export function ChatComposer({
   onSelectEffort,
   onSend,
   onExecuteSlash,
+  isBusy = false,
+  activeNodes = [],
+  queuedMessages = [],
+  onInterrupt,
+  onQueueMessage,
+  onSteerMessage,
+  onRemoveQueued,
+  onPromoteQueuedToSteer,
   disabled = false,
 }: Props) {
   const [text, setText] = useState("");
@@ -175,11 +193,18 @@ export function ChatComposer({
         return;
       }
     }
+    const finalText = args ? `${cmd.command} ${args}` : cmd.command;
+    if (isBusy && onQueueMessage) {
+      onQueueMessage({ text: finalText, attachments });
+      setText("");
+      setAttachments([]);
+      return;
+    }
     setText("");
     setSending(true);
     try {
       await onSend({
-        text: args ? `${cmd.command} ${args}` : cmd.command,
+        text: finalText,
         attachments,
         slashCommand: cmd.command,
       });
@@ -189,9 +214,28 @@ export function ChatComposer({
     }
   };
 
+  const handleQueueCurrent = () => {
+    const trimmed = text.trim();
+    if ((!trimmed && attachments.length === 0) || !onQueueMessage) return;
+    onQueueMessage({ text: trimmed, attachments: [...attachments] });
+    setText("");
+    setAttachments([]);
+    setForceSlashOpen(false);
+  };
+
+  const handleSteerCurrent = async () => {
+    const trimmed = text.trim();
+    if ((!trimmed && attachments.length === 0) || !onSteerMessage) return;
+    const curAtts = [...attachments];
+    setText("");
+    setAttachments([]);
+    setForceSlashOpen(false);
+    await onSteerMessage({ text: trimmed, attachments: curAtts });
+  };
+
   const handleSubmit = async () => {
     const trimmed = text.trim();
-    if ((!trimmed && attachments.length === 0) || sending || disabled) return;
+    if ((!trimmed && attachments.length === 0) || disabled) return;
 
     if (trimmed.startsWith("/")) {
       const parts = trimmed.split(/\s+/);
@@ -200,6 +244,11 @@ export function ChatComposer({
         await triggerSlashCommand(matched, parts.slice(1).join(" "));
         return;
       }
+    }
+
+    if (isBusy || sending) {
+      handleQueueCurrent();
+      return;
     }
 
     setText("");
@@ -239,6 +288,12 @@ export function ChatComposer({
       }
     }
 
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && isBusy && onSteerMessage) {
+      e.preventDefault();
+      void handleSteerCurrent();
+      return;
+    }
+
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       void handleSubmit();
@@ -265,273 +320,355 @@ export function ChatComposer({
   const activeModels = activeRuntime?.scan?.models ?? [];
   const activeModelObj = activeModels.find((m) => m.id === selectedModelId);
   const supportedEfforts = activeModelObj?.supported_reasoning_efforts ?? [];
-  const displayModel =
-    activeModelObj?.display_name ??
-    (selectedModelId || activeRuntime?.display_name || selectedRuntimeId || "选择运行时");
+  const hasDraft = Boolean(text.trim() || attachments.length > 0);
+  const runtimeTooltip = `${activeRuntime?.display_name ?? (selectedRuntimeId || "Runtime")}${
+    activeModelObj ? ` · ${activeModelObj.display_name}` : selectedModelId ? ` · ${selectedModelId}` : ""
+  }`;
 
   return (
-    <div
-      ref={composerRef}
-      className={`zf-codex-composer ${dragging ? "is-dragging" : ""}`.trim()}
-      onDragOver={(e) => {
-        e.preventDefault();
-        setDragging(true);
-      }}
-      onDragLeave={() => setDragging(false)}
-      onDrop={handleDrop}
-    >
-      {/* Slash Command Floating Palette */}
-      {slashOpen && (
-        <div className="zf-composer-popover zf-slash-menu" role="listbox">
-          {filteredCommands.map((cmd, idx) => (
-            <button
-              key={cmd.command}
-              type="button"
-              role="option"
-              aria-selected={idx === slashIndex}
-              className={`zf-slash-item ${idx === slashIndex ? "is-active" : ""}`.trim()}
-              onMouseEnter={() => setSlashIndex(idx)}
-              onClick={() => void triggerSlashCommand(cmd)}
-            >
-              <span className="zf-slash-cmd zf-mono">{cmd.label}</span>
-              <span className="zf-slash-desc">{cmd.description}</span>
-            </button>
-          ))}
+    <div ref={composerRef} className="zf-t3-composer-shell">
+      {isBusy && activeNodes.length > 0 && (
+        <div className="zf-t3-active-nodes-pill">
+          <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
+          <span>等待子节点返回：{activeNodes.join(", ")}</span>
         </div>
       )}
 
-      {/* Model & Runtime Popover */}
-      {modelOpen && (
-        <div className="zf-composer-popover zf-model-menu">
-          {runtimeConfigs.map((rt) => {
-            const models = rt.scan?.models ?? [];
-            return (
-              <div key={rt.runtime_id} className="zf-model-group">
-                <div className="zf-model-group-head">
-                  <span>
-                    {rt.display_name} · {STATUS_TEXT[rt.status]}
-                  </span>
-                  <span
-                    className="zf-dot"
-                    style={{
-                      background: STATUS_DOT_COLOR[rt.status],
-                    }}
-                  />
+      {queuedMessages.length > 0 && (
+        <div className="zf-t3-queue-tray">
+          <div className="zf-t3-queue-head">
+            <Clock size={12} />
+            <span>待发送队列 ({queuedMessages.length})</span>
+          </div>
+          <div className="zf-t3-queue-list">
+            {queuedMessages.map((q) => (
+              <div key={q.id} className="zf-t3-queue-item">
+                <span className="zf-t3-queue-text" title={q.text}>
+                  {q.text || "(附件)"}
+                  {q.attachments.length > 0 ? ` · ${q.attachments.length} 附件` : ""}
+                </span>
+                <div className="zf-t3-queue-actions">
+                  {isBusy && onPromoteQueuedToSteer && (
+                    <button
+                      type="button"
+                      className="zf-t3-queue-btn"
+                      title="立即插入当前运行中的编排会话"
+                      onClick={() => onPromoteQueuedToSteer(q)}
+                    >
+                      <Send size={10} /> 插入
+                    </button>
+                  )}
+                  {onRemoveQueued && (
+                    <button
+                      type="button"
+                      className="zf-t3-queue-remove"
+                      title="移出队列"
+                      onClick={() => onRemoveQueued(q.id)}
+                    >
+                      <X size={11} />
+                    </button>
+                  )}
                 </div>
-                {models.length === 0 ? (
-                  <div
-                    style={{
-                      padding: "5px 8px",
-                      fontSize: "var(--zf-text-2xs)",
-                      color: "var(--zf-text-faint)",
-                    }}
-                  >
-                    未发现可用模型（请在「运行时」页扫描）
-                  </div>
-                ) : (
-                  models.map((m) => {
-                    const isSelected =
-                      selectedRuntimeId === rt.runtime_id && selectedModelId === m.id;
-                    return (
-                      <button
-                        key={`${rt.runtime_id}/${m.id}`}
-                        type="button"
-                        disabled={!rt.enabled}
-                        className={`zf-model-item ${isSelected ? "is-selected" : ""}`.trim()}
-                        onClick={() => {
-                          onSelectModel(
-                            rt.runtime_id,
-                            m.id,
-                            m.default_reasoning_effort ?? rt.default_reasoning_effort ?? ""
-                          );
-                          setModelOpen(false);
-                        }}
-                      >
-                        <span className="zf-model-item-main">
-                          <span>{m.display_name}</span>
-                          <code className="zf-model-id">{m.id}</code>
-                        </span>
-                        <span className="zf-model-item-meta">
-                          {m.context_window > 0 && (
-                            <span className="zf-tabular">{formatCtx(m.context_window)}</span>
-                          )}
-                          {isSelected && <Check size={13} style={{ color: "var(--zf-accent)" }} />}
-                        </span>
-                      </button>
-                    );
-                  })
-                )}
               </div>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Reasoning Effort Popover */}
-      {effortOpen && supportedEfforts.length > 0 && (
-        <div className="zf-composer-popover zf-model-menu">
-          <div className="zf-model-group">
-            <div className="zf-model-group-head">
-              <span>思考等级 · {activeModelObj?.display_name}</span>
-            </div>
-            {supportedEfforts.map((eff) => {
-              const isSelected = selectedEffort === eff;
-              return (
-                <button
-                  key={eff}
-                  type="button"
-                  className={`zf-model-item ${isSelected ? "is-selected" : ""}`.trim()}
-                  onClick={() => {
-                    onSelectEffort(eff);
-                    setEffortOpen(false);
-                  }}
-                >
-                  <span className="zf-model-item-main">
-                    <span>
-                      {eff}
-                      {activeModelObj?.default_reasoning_effort === eff ? " (默认)" : ""}
-                    </span>
-                  </span>
-                  <span className="zf-model-item-meta">
-                    {isSelected && <Check size={13} style={{ color: "var(--zf-accent)" }} />}
-                  </span>
-                </button>
-              );
-            })}
+            ))}
           </div>
         </div>
       )}
 
-      {/* Attachment Chips */}
-      {attachments.length > 0 && (
-        <div className="zf-composer-attachments">
-          {attachments.map((att) => (
-            <div key={att.id} className="zf-att-chip">
-              {att.previewUrl ? (
-                <img src={att.previewUrl} alt={att.name} className="zf-att-thumb" />
-              ) : (
-                <FileText size={13} style={{ color: "var(--zf-text-muted)", flexShrink: 0 }} />
-              )}
-              <span className="zf-att-name" title={att.name}>
-                {att.name}
-              </span>
-              <span className="zf-att-size zf-tabular">{formatSize(att.size)}</span>
-              <button
-                type="button"
-                className="zf-att-remove"
-                aria-label={`移除 ${att.name}`}
-                onClick={() => removeAttachment(att.id)}
-              >
-                <X size={11} />
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
-
-      <textarea
-        ref={textareaRef}
-        className="zf-composer-input"
-        rows={2}
-        disabled={disabled || sending}
-        placeholder="输入消息，输入 / 使用命令，或拖拽上传文件..."
-        value={text}
-        onChange={(e) => {
-          setText(e.target.value);
-          if (forceSlashOpen && !e.target.value.startsWith("/")) {
-            setForceSlashOpen(false);
-          }
+      <div
+        className={`zf-t3-composer-card ${dragging ? "is-dragging" : ""}`.trim()}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragging(true);
         }}
-        onKeyDown={handleKeyDown}
-        onPaste={handlePaste}
-      />
+        onDragLeave={() => setDragging(false)}
+        onDrop={handleDrop}
+      >
+        {slashOpen && (
+          <div className="zf-composer-popover zf-slash-menu" role="listbox">
+            {filteredCommands.map((cmd, idx) => (
+              <button
+                key={cmd.command}
+                type="button"
+                role="option"
+                aria-selected={idx === slashIndex}
+                className={`zf-slash-item ${idx === slashIndex ? "is-active" : ""}`.trim()}
+                onMouseEnter={() => setSlashIndex(idx)}
+                onClick={() => void triggerSlashCommand(cmd)}
+              >
+                <span className="zf-slash-cmd zf-mono">{cmd.label}</span>
+                <span className="zf-slash-desc">{cmd.description}</span>
+              </button>
+            ))}
+          </div>
+        )}
 
-      <div className="zf-composer-bar">
-        <div className="zf-composer-tools">
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            hidden
-            onChange={(e) => {
-              if (e.target.files) void addFiles(e.target.files);
-              e.target.value = "";
-            }}
-          />
+        {modelOpen && (
+          <div className="zf-composer-popover zf-model-menu">
+            {runtimeConfigs.map((rt) => {
+              const models = rt.scan?.models ?? [];
+              return (
+                <div key={rt.runtime_id} className="zf-model-group">
+                  <div className="zf-model-group-head">
+                    <span>
+                      {rt.display_name} · {STATUS_TEXT[rt.status]}
+                    </span>
+                    <span
+                      className="zf-dot"
+                      style={{ background: STATUS_DOT_COLOR[rt.status] }}
+                    />
+                  </div>
+                  {models.length === 0 ? (
+                    <div
+                      style={{
+                        padding: "5px 8px",
+                        fontSize: "var(--zf-text-2xs)",
+                        color: "var(--zf-text-faint)",
+                      }}
+                    >
+                      未发现可用模型（请在「运行时」页扫描）
+                    </div>
+                  ) : (
+                    models.map((m) => {
+                      const isSelected =
+                        selectedRuntimeId === rt.runtime_id && selectedModelId === m.id;
+                      return (
+                        <button
+                          key={`${rt.runtime_id}/${m.id}`}
+                          type="button"
+                          disabled={!rt.enabled}
+                          className={`zf-model-item ${isSelected ? "is-selected" : ""}`.trim()}
+                          onClick={() => {
+                            onSelectModel(
+                              rt.runtime_id,
+                              m.id,
+                              m.default_reasoning_effort ?? rt.default_reasoning_effort ?? ""
+                            );
+                            setModelOpen(false);
+                          }}
+                        >
+                          <span className="zf-model-item-main">
+                            <span>{m.display_name}</span>
+                            <code className="zf-model-id">{m.id}</code>
+                          </span>
+                          <span className="zf-model-item-meta">
+                            {m.context_window > 0 && (
+                              <span className="zf-tabular">{formatCtx(m.context_window)}</span>
+                            )}
+                            {isSelected && <Check size={13} style={{ color: "var(--zf-accent)" }} />}
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
 
-          <button
-            type="button"
-            className="zf-composer-pill"
-            title="上传文件"
-            aria-label="上传文件"
-            onClick={() => fileInputRef.current?.click()}
-          >
-            <Paperclip size={13} />
-          </button>
+        {effortOpen && supportedEfforts.length > 0 && (
+          <div className="zf-composer-popover zf-model-menu">
+            <div className="zf-model-group">
+              <div className="zf-model-group-head">
+                <span>思考等级 · {activeModelObj?.display_name}</span>
+              </div>
+              {supportedEfforts.map((eff) => {
+                const isSelected = selectedEffort === eff;
+                return (
+                  <button
+                    key={eff}
+                    type="button"
+                    className={`zf-model-item ${isSelected ? "is-selected" : ""}`.trim()}
+                    onClick={() => {
+                      onSelectEffort(eff);
+                      setEffortOpen(false);
+                    }}
+                  >
+                    <span className="zf-model-item-main">
+                      <span>
+                        {eff}
+                        {activeModelObj?.default_reasoning_effort === eff ? " (默认)" : ""}
+                      </span>
+                    </span>
+                    <span className="zf-model-item-meta">
+                      {isSelected && <Check size={13} style={{ color: "var(--zf-accent)" }} />}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
-          <button
-            type="button"
-            className={`zf-composer-pill ${slashOpen ? "is-active" : ""}`.trim()}
-            title="斜杠命令 (/)"
-            aria-label="斜杠命令"
-            onClick={() => {
-              if (slashOpen) {
-                setForceSlashOpen(false);
-                if (text === "/") setText("");
-              } else {
-                if (!text.startsWith("/")) setText("/");
-                setForceSlashOpen(true);
-                setModelOpen(false);
-                setEffortOpen(false);
-                textareaRef.current?.focus();
-              }
-            }}
-          >
-            <Slash size={12} />
-          </button>
+        {attachments.length > 0 && (
+          <div className="zf-composer-attachments">
+            {attachments.map((att) => (
+              <div key={att.id} className="zf-att-chip">
+                {att.previewUrl ? (
+                  <img src={att.previewUrl} alt={att.name} className="zf-att-thumb" />
+                ) : (
+                  <FileText size={13} style={{ color: "var(--zf-text-muted)", flexShrink: 0 }} />
+                )}
+                <span className="zf-att-name" title={att.name}>
+                  {att.name}
+                </span>
+                <span className="zf-att-size zf-tabular">{formatSize(att.size)}</span>
+                <button
+                  type="button"
+                  className="zf-att-remove"
+                  aria-label={`移除 ${att.name}`}
+                  onClick={() => removeAttachment(att.id)}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
 
-          <button
-            type="button"
-            className={`zf-composer-pill zf-model-trigger ${modelOpen ? "is-active" : ""}`.trim()}
-            title="切换 Runtime / 模型"
-            onClick={() => {
-              setModelOpen((prev) => !prev);
-              setEffortOpen(false);
+        <textarea
+          ref={textareaRef}
+          className="zf-t3-composer-input"
+          rows={2}
+          disabled={disabled}
+          placeholder={
+            isBusy
+              ? "输入追加指令（Enter 排队，Ctrl+Enter 立即插入）..."
+              : "想问什么都可以。输入 / 使用命令，拖拽上传文件"
+          }
+          value={text}
+          onChange={(e) => {
+            setText(e.target.value);
+            if (forceSlashOpen && !e.target.value.startsWith("/")) {
               setForceSlashOpen(false);
-            }}
-          >
-            <Cpu size={12} />
-            <span>{displayModel}</span>
-            <ChevronDown size={12} />
-          </button>
+            }
+          }}
+          onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
+        />
 
-          {supportedEfforts.length > 0 && (
+        <div className="zf-composer-bar">
+          <div className="zf-composer-tools">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              hidden
+              onChange={(e) => {
+                if (e.target.files) void addFiles(e.target.files);
+                e.target.value = "";
+              }}
+            />
+
             <button
               type="button"
-              className={`zf-composer-pill ${effortOpen ? "is-active" : ""}`.trim()}
-              title="切换思考等级 (Reasoning Effort)"
+              className="zf-t3-ghost-icon"
+              title="上传文件"
+              aria-label="上传文件"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Paperclip size={15} />
+            </button>
+
+            <button
+              type="button"
+              className={`zf-t3-ghost-icon ${slashOpen ? "is-active" : ""}`.trim()}
+              title="斜杠命令 (/)"
+              aria-label="斜杠命令"
               onClick={() => {
-                setEffortOpen((prev) => !prev);
-                setModelOpen(false);
+                if (slashOpen) {
+                  setForceSlashOpen(false);
+                  if (text === "/") setText("");
+                } else {
+                  if (!text.startsWith("/")) setText("/");
+                  setForceSlashOpen(true);
+                  setModelOpen(false);
+                  setEffortOpen(false);
+                  textareaRef.current?.focus();
+                }
+              }}
+            >
+              <Slash size={14} />
+            </button>
+          </div>
+
+          <div className="zf-composer-submit-group">
+            <button
+              type="button"
+              className={`zf-t3-ghost-icon ${modelOpen ? "is-active" : ""}`.trim()}
+              title={`切换运行时 / 模型 (${runtimeTooltip})`}
+              aria-label="切换运行时与模型"
+              onClick={() => {
+                setModelOpen((prev) => !prev);
+                setEffortOpen(false);
                 setForceSlashOpen(false);
               }}
             >
-              <Sparkles size={12} />
-              <span>{selectedEffort || activeModelObj?.default_reasoning_effort || "effort"}</span>
-              <ChevronDown size={12} />
+              <Cpu size={14} />
             </button>
-          )}
-        </div>
 
-        <button
-          type="button"
-          className="zf-send-circle"
-          aria-label="发送"
-          disabled={sending || disabled || (!text.trim() && attachments.length === 0)}
-          onClick={() => void handleSubmit()}
-        >
-          <ArrowUp size={15} />
-        </button>
+            {supportedEfforts.length > 0 && (
+              <button
+                type="button"
+                className={`zf-t3-ghost-text ${effortOpen ? "is-active" : ""}`.trim()}
+                title="思考等级"
+                onClick={() => {
+                  setEffortOpen((prev) => !prev);
+                  setModelOpen(false);
+                  setForceSlashOpen(false);
+                }}
+              >
+                {selectedEffort || activeModelObj?.default_reasoning_effort || "Default"}
+              </button>
+            )}
+
+            {isBusy && hasDraft && (
+              <>
+                <button
+                  type="button"
+                  className="zf-t3-ghost-text"
+                  title="加入发送队列 (Enter)"
+                  onClick={handleQueueCurrent}
+                >
+                  排队
+                </button>
+                {onSteerMessage && (
+                  <button
+                    type="button"
+                    className="zf-t3-ghost-text is-accent"
+                    title="立即插入当前轮次 (Ctrl+Enter)"
+                    onClick={() => void handleSteerCurrent()}
+                  >
+                    插入
+                  </button>
+                )}
+              </>
+            )}
+
+            {isBusy && onInterrupt ? (
+              <button
+                type="button"
+                className="zf-t3-stop-circle"
+                title="停止编排与所有运行中的子节点 Agent"
+                aria-label="停止"
+                onClick={onInterrupt}
+              >
+                <Square size={10} fill="currentColor" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="zf-t3-send-circle"
+                aria-label="发送"
+                disabled={sending || disabled || !hasDraft}
+                onClick={() => void handleSubmit()}
+              >
+                <ArrowUp size={15} />
+              </button>
+            )}
+          </div>
+        </div>
       </div>
     </div>
   );

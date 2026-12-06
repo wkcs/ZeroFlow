@@ -19,11 +19,25 @@ export interface ThinkingBlockData {
   content: string;
 }
 
+export interface ChildNodeActivity {
+  id: string;
+  node_key: string;
+  message: string;
+  status: "running" | "done" | "error";
+  updatedAt: number;
+}
+
+export interface QueuedFollowupItem {
+  id: string;
+  text: string;
+  attachments: ChatAttachment[];
+  createdAt: number;
+}
+
 export interface AgentStreamDeltaPayload {
   flow_id: string;
   channel?: string;
   node_key: string;
-  step_key: string | null;
   role: string;
   runtime_id: string;
   model_id?: string | null;
@@ -33,6 +47,29 @@ export interface AgentStreamDeltaPayload {
   content: string;
 }
 
+export type WorkEntryItem =
+  | {
+      kind: "thinking";
+      id: string;
+      content: string;
+      duration_s?: number;
+      startedAt?: number;
+      doneAt?: number;
+    }
+  | {
+      kind: "tool";
+      id: string;
+      tool: ToolCallItem;
+      childStatus?: string;
+    }
+  | {
+      kind: "child_node";
+      id: string;
+      node_key: string;
+      message: string;
+      status: "running" | "done" | "error";
+    };
+
 export interface LiveStreamingTurn {
   runtime_id: string;
   model_id: string | null;
@@ -41,6 +78,8 @@ export interface LiveStreamingTurn {
   thinkingStartedAt: number | null;
   thinkingDoneAt: number | null;
   tool_calls: ToolCallItem[];
+  child_nodes: ChildNodeActivity[];
+  work_entries: WorkEntryItem[];
   content: string;
   statusText: string | null;
   warnings: string[];
@@ -91,28 +130,39 @@ export interface ParsedTurn {
   created_at: string;
   model_id: string | null;
   runtime_id: string | null;
+  duration_ms?: number;
+  interrupted?: boolean;
+  steered?: boolean;
   thinking?: ThinkingBlockData;
   tool_calls: ToolCallItem[];
+  child_nodes: ChildNodeActivity[];
+  work_entries: WorkEntryItem[];
   attachments: ChatAttachment[];
   slash_command?: string;
 }
 
 export const SLASH_COMMANDS: SlashCommandDef[] = [
   { command: "/status", label: "/status", description: "汇报当前工作流节点与阻塞状态" },
-  { command: "/expand", label: "/expand", description: "展开当前就绪的 dynamic_dag 节点" },
-  { command: "/dispatch", label: "/dispatch", description: "派发下一个就绪节点执行" },
-  { command: "/rework", label: "/rework", description: "对当前选中节点触发局部返工" },
   { command: "/diff", label: "/diff", description: "切换至交付件面板查看变更 Diff" },
-  { command: "/recover", label: "/recover", description: "扫描中断步骤与挂起审批" },
+  { command: "/recover", label: "/recover", description: "扫描中断节点与挂起审批" },
   { command: "/clear", label: "/clear", description: "清空输入框与已选附件" },
 ];
+
+type RawWorkEntry =
+  | { entry_kind: "thinking"; id?: string; content: string; duration_s?: number }
+  | { entry_kind: "tool"; tool: ToolCallItem };
 
 interface RawMetadata {
   thinking?: ThinkingBlockData;
   tool_calls?: ToolCallItem[];
+  child_nodes?: ChildNodeActivity[];
+  work_entries?: RawWorkEntry[];
   attachments?: ChatAttachment[];
   slash_command?: string;
   model_id?: string;
+  duration_ms?: number;
+  interrupted?: boolean;
+  steered?: boolean;
 }
 
 export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
@@ -174,6 +224,55 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
     body = keptLines.join("\n").trim();
   }
 
+  const childNodes = Array.isArray(meta.child_nodes) ? meta.child_nodes : [];
+  let workEntries: WorkEntryItem[] = [];
+  if (Array.isArray(meta.work_entries) && meta.work_entries.length > 0) {
+    workEntries = meta.work_entries.map((entry, idx) =>
+      entry.entry_kind === "thinking"
+        ? {
+            kind: "thinking" as const,
+            id: entry.id ?? `th-${item.id}-${idx}`,
+            content: entry.content ?? "",
+            duration_s: entry.duration_s,
+          }
+        : {
+            kind: "tool" as const,
+            id: entry.tool.id ?? `tc-${item.id}-${idx}`,
+            tool: {
+              id: entry.tool.id ?? `tc-${item.id}-${idx}`,
+              kind: inferToolKind(entry.tool.title ?? entry.tool.kind ?? ""),
+              title: entry.tool.title ?? "tool",
+              target: entry.tool.target,
+              status: entry.tool.status ?? "done",
+              duration_ms: entry.tool.duration_ms,
+              diff_stat: entry.tool.diff_stat,
+              output: entry.tool.output,
+            },
+          }
+    );
+  } else {
+    if (thinking && thinking.content.trim()) {
+      workEntries.push({
+        kind: "thinking",
+        id: `th-${item.id}-0`,
+        content: thinking.content,
+        duration_s: thinking.duration_s,
+      });
+    }
+    for (const tc of toolCalls) {
+      workEntries.push({ kind: "tool", id: tc.id, tool: tc });
+    }
+    for (const cn of childNodes) {
+      workEntries.push({
+        kind: "child_node",
+        id: cn.id,
+        node_key: cn.node_key,
+        message: cn.message,
+        status: cn.status,
+      });
+    }
+  }
+
   return {
     id: item.id,
     role: item.role === "human" ? "human" : "assistant",
@@ -181,8 +280,13 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
     created_at: item.created_at,
     model_id: meta.model_id ?? item.model_id,
     runtime_id: item.runtime_id,
+    duration_ms: meta.duration_ms,
+    interrupted: meta.interrupted,
+    steered: meta.steered,
     thinking,
     tool_calls: toolCalls,
+    child_nodes: childNodes,
+    work_entries: workEntries,
     attachments: Array.isArray(meta.attachments) ? meta.attachments : [],
     slash_command: meta.slash_command,
   };
@@ -267,7 +371,7 @@ export function groupTranscriptItems(items: TranscriptItemRecord[]): ParsedTurn[
       continue;
     }
 
-    const groupKey = `${item.channel}|${item.node_key ?? ""}|${item.step_key ?? ""}|${item.attempt}`;
+    const groupKey = `${item.channel}|${item.node_key ?? ""}|${item.attempt}`;
     if (!activeTurn || activeGroupKey !== groupKey) {
       flushActive();
       activeGroupKey = groupKey;
@@ -279,6 +383,8 @@ export function groupTranscriptItems(items: TranscriptItemRecord[]): ParsedTurn[
         model_id: item.model_id,
         runtime_id: item.runtime_id,
         tool_calls: [],
+        child_nodes: [],
+        work_entries: [],
         attachments: [],
       };
     }
@@ -290,11 +396,23 @@ export function groupTranscriptItems(items: TranscriptItemRecord[]): ParsedTurn[
           activeTurn.thinking = {
             content: `${activeTurn.thinking?.content ?? ""}${chunk}`,
           };
+          const lastEntry = activeTurn.work_entries[activeTurn.work_entries.length - 1];
+          if (lastEntry && lastEntry.kind === "thinking") {
+            lastEntry.content += chunk;
+          } else {
+            activeTurn.work_entries.push({
+              kind: "thinking",
+              id: `th-${item.id}`,
+              content: chunk,
+            });
+          }
         }
         break;
       }
       case "tool_call": {
-        activeTurn.tool_calls.push(parseRawToolCall(item));
+        const tc = parseRawToolCall(item);
+        activeTurn.tool_calls.push(tc);
+        activeTurn.work_entries.push({ kind: "tool", id: tc.id, tool: tc });
         break;
       }
       case "tool_result": {

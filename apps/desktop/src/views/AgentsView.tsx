@@ -55,10 +55,10 @@ const MANDATORY_HOOK_DEFS: Array<{
     command: "builtin://protect-zeroflow-dir",
   },
   {
-    id: "block-native-subagent-and-ask",
+    id: "block-native-ask",
     event: "PreToolUse",
-    matcher: "Agent|Task|AskUserQuestion",
-    command: "builtin://block-native-subagent-and-ask",
+    matcher: "AskUserQuestion|ask_user",
+    command: "builtin://block-native-ask",
   },
   {
     id: "stop-deliverable-guard",

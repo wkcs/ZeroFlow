@@ -83,18 +83,14 @@ nodes:
     order: 3
     name: 动态执行
     depends_on: [plan]
-    mode: dynamic_dag
+    kind: task
+    dynamic: true
     plan_source: plan.tasks
     constraints:
       max_nodes: 2
       max_concurrency: 2
       require_acyclic: true
-    item_template:
-      worktree: isolated
-      steps:
-        - id: code
-          order: 1
-          name: 编码
+    worktree: isolated
 "#;
     let flow_id = "flow-sec-1";
     engine
@@ -160,15 +156,8 @@ nodes:
         .unwrap();
     assert!(matches!(d_read, HookDecision::Allow));
 
-    // Threat 2: 禁用全部原生 Subagent 与 Ask 工具
-    for banned in [
-        "Agent",
-        "Task",
-        "AskUserQuestion",
-        "spawn_agent",
-        "create_subagent",
-        "ask_user",
-    ] {
+    // Threat 2: 禁用原生交互 Ask 工具，同时允许节点内部使用原生 Subagent 工具
+    for banned in ["AskUserQuestion", "ask_user"] {
         let dec = hook
             .before_tool(
                 hctx.clone(),
@@ -182,6 +171,24 @@ nodes:
             .await
             .unwrap();
         assert!(matches!(dec, HookDecision::Deny(_)), "{banned} 必须被禁止");
+    }
+    for allowed_subagent in ["Agent", "Task", "spawn_agent", "create_subagent"] {
+        let dec = hook
+            .before_tool(
+                hctx.clone(),
+                ToolInvocation {
+                    call_id: format!("allow-{allowed_subagent}"),
+                    tool_name: allowed_subagent.into(),
+                    arguments_json: "{}".into(),
+                },
+                InvokeOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(dec, HookDecision::Allow),
+            "{allowed_subagent} 已取消子代理限制，应放行"
+        );
     }
 
     // Threat 6: Checker 抓包硬编码秘钥；干净文档通过
@@ -253,7 +260,6 @@ nodes:
             workspace_id: "ws-sec".into(),
             flow_id: flow_id.into(),
             node_key: Some("clarify".into()),
-            step_key: None,
             allowed_artifacts: vec!["prd".into()],
             expires_at: Utc::now() + chrono::Duration::hours(1),
         })
@@ -267,6 +273,16 @@ nodes:
         IpcCommand::FlowRework {
             target: "clarify".into(),
             reason: "hijack".into(),
+            max_reworks: None,
+        },
+        IpcCommand::FlowInit {
+            request: "hijack".into(),
+            inputs_json: None,
+            summary: None,
+        },
+        IpcCommand::FlowArchive {
+            summary: None,
+            out_path: None,
         },
     ] {
         let resp = send_ipc_request(
@@ -281,12 +297,50 @@ nodes:
         assert!(matches!(resp, IpcResponse::Err { ref code, .. } if code == "FORBIDDEN"));
     }
 
+    // Threat 3b: 子工作流编排 Agent 作用域隔离（禁止跨作用域派发或调用顶层归档）
+    let sub_orch_tok = signer
+        .sign(&RunTokenClaims {
+            token_id: "tok-sub-orch".into(),
+            role: RunRole::Orchestrator,
+            workspace_id: "ws-sec".into(),
+            flow_id: flow_id.into(),
+            node_key: Some("exec".into()),
+            allowed_artifacts: vec![],
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        })
+        .unwrap();
+    for forbidden_sub_cmd in [
+        IpcCommand::DispatchRun {
+            target: "clarify".into(),
+            brief: "escape scope".into(),
+        },
+        IpcCommand::FlowArchive {
+            summary: Some("illegal archive".into()),
+            out_path: None,
+        },
+    ] {
+        let resp = send_ipc_request(
+            &endpoint,
+            &IpcEnvelope {
+                token: sub_orch_tok.clone(),
+                command: forbidden_sub_cmd,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(resp, IpcResponse::Err { ref code, .. } if code == "FORBIDDEN"));
+    }
+
     // 伪造/无效令牌拒绝
     let bad_tok_resp = send_ipc_request(
         &endpoint,
         &IpcEnvelope {
             token: "forged-token".into(),
-            command: IpcCommand::FlowStatus,
+            command: IpcCommand::FlowStatus {
+                scope: None,
+                include_events: false,
+                events_limit: None,
+            },
         },
     )
     .await
@@ -307,7 +361,6 @@ nodes:
         .register_artifact(RegisterArtifactParams {
             flow_id,
             node_key: "clarify",
-            step_key: None,
             artifact_name: "prd",
             from_path: Some(v1_path),
             from_git: false,
@@ -348,7 +401,6 @@ nodes:
         .register_artifact(RegisterArtifactParams {
             flow_id,
             node_key: "clarify",
-            step_key: None,
             artifact_name: "prd",
             from_path: Some(v2_path),
             from_git: false,
@@ -394,7 +446,6 @@ nodes:
         .register_artifact(RegisterArtifactParams {
             flow_id,
             node_key: "clarify",
-            step_key: None,
             artifact_name: "prd",
             from_path: Some(v3_path),
             from_git: false,
@@ -435,7 +486,6 @@ nodes:
         .register_artifact(RegisterArtifactParams {
             flow_id,
             node_key: "plan",
-            step_key: None,
             artifact_name: "tasks",
             from_path: Some(overflow_plan),
             from_git: false,

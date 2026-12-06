@@ -8,7 +8,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use similar::TextDiff;
 use thiserror::Error;
-use zf_contracts::dsl::{ArtifactSpec, WorkflowSpec};
+use zf_contracts::dsl::{find_node_spec, ArtifactSpec, WorkflowSpec};
 use zf_contracts::ipc::RecallLevel;
 use zf_contracts::model::ArtifactType;
 use zf_contracts::plan::extract_plan_from_markdown;
@@ -68,7 +68,6 @@ pub struct WorkspaceToml {
 pub struct RegisterInput {
     pub flow_id: String,
     pub node_key: String,
-    pub step_key: Option<String>,
     pub spec: ArtifactSpec,
     pub dir_rel_path: String,
     pub from_path: Option<PathBuf>,
@@ -76,6 +75,30 @@ pub struct RegisterInput {
     pub registered_by: String,
     pub template_root: PathBuf,
     pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeliverableCompleteness {
+    pub passed: bool,
+    pub complete: bool,
+    pub integrity_ok: bool,
+    pub target_node: Option<String>,
+    pub required: Vec<String>,
+    pub registered: Vec<String>,
+    pub missing: Vec<String>,
+    pub optional_registered: Vec<String>,
+    pub tampered_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlowArchiveBundle {
+    pub flow_id: String,
+    pub archive_path: String,
+    pub manifest_path: String,
+    pub blake3: String,
+    pub size_bytes: u64,
+    pub file_count: usize,
+    pub archived_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +139,10 @@ impl ArtifactVault {
         self.zeroflow_dir().join("flows").join(flow_id)
     }
 
+    pub fn archives_dir(&self) -> PathBuf {
+        self.zeroflow_dir().join("archives")
+    }
+
     pub fn init_workspace(&self, cfg: &WorkspaceToml) -> Result<PathBuf, VaultError> {
         let zf_dir = self.zeroflow_dir();
         fs::create_dir_all(zf_dir.join("flows"))?;
@@ -154,10 +181,7 @@ impl ArtifactVault {
 
     /// 登记交付件：校验类型/模板、落盘 `.versions/`、更新工作副本并记录私有 BLAKE3 基线。
     pub fn register_artifact(&self, input: RegisterInput) -> Result<ArtifactVersionRecord, VaultError> {
-        let artifact_key = match &input.step_key {
-            Some(sk) => format!("{sk}.{}", input.spec.name),
-            None => format!("{}.{}", input.node_key, input.spec.name),
-        };
+        let artifact_key = format!("{}.{}", input.node_key, input.spec.name);
         let prev = self
             .store
             .latest_artifact_version(&input.flow_id, &artifact_key)?;
@@ -247,7 +271,6 @@ impl ArtifactVault {
             artifact_key: artifact_key.clone(),
             version: next_version,
             node_key: input.node_key.clone(),
-            step_key: input.step_key.clone(),
             name: input.spec.name.clone(),
             artifact_type: input.spec.artifact_type,
             relative_path: target_rel,
@@ -272,7 +295,6 @@ impl ArtifactVault {
             "artifact_registered",
             &input.registered_by,
             Some(&input.node_key),
-            input.step_key.as_deref(),
             &serde_json::json!({
                 "artifact_key": artifact_key,
                 "version": next_version,
@@ -308,31 +330,55 @@ impl ArtifactVault {
             }
         }
 
-        // 2. 校验必填交付件是否已登记
+        // 2. 校验必填交付件是否已登记（支持嵌套子工作流与动态裂化节点）
         let all_versions = self.store.list_artifact_versions(flow_id)?;
         let mut verified = Vec::new();
-        for node in &wf.nodes {
-            if let Some(target) = target_node {
-                if node.id != target {
-                    continue;
-                }
-            }
-            let mut missing = Vec::new();
-            for art in &node.artifacts {
-                if art.required {
-                    let key = format!("{}.{}", node.id, art.name);
-                    if !all_versions.iter().any(|v| v.artifact_key == key) {
-                        missing.push(key);
-                    } else {
-                        verified.push(format!("{}.{}", node.id, art.name));
+        if let Some(target) = target_node {
+            if let Some(nspec) = find_node_spec(wf, target) {
+                let mut missing = Vec::new();
+                for art in &nspec.artifacts {
+                    if art.required {
+                        let key = format!("{target}.{}", art.name);
+                        if !all_versions.iter().any(|v| v.artifact_key == key) {
+                            missing.push(key);
+                        } else {
+                            verified.push(key);
+                        }
                     }
                 }
+                if !missing.is_empty() {
+                    return Err(VaultError::MissingRequiredArtifacts {
+                        node: target.to_string(),
+                        missing,
+                    });
+                }
             }
-            if !missing.is_empty() {
-                return Err(VaultError::MissingRequiredArtifacts {
-                    node: node.id.clone(),
-                    missing,
-                });
+        } else {
+            let nodes = self.store.list_nodes(flow_id)?;
+            for node in nodes {
+                if node.kind == "start" || node.kind == "end" || node.is_dynamic {
+                    continue;
+                }
+                let Some(nspec) = find_node_spec(wf, &node.node_key) else {
+                    continue;
+                };
+                let mut missing = Vec::new();
+                for art in &nspec.artifacts {
+                    if art.required {
+                        let key = format!("{}.{}", node.node_key, art.name);
+                        if !all_versions.iter().any(|v| v.artifact_key == key) {
+                            missing.push(key);
+                        } else {
+                            verified.push(key);
+                        }
+                    }
+                }
+                if !missing.is_empty() {
+                    return Err(VaultError::MissingRequiredArtifacts {
+                        node: node.node_key,
+                        missing,
+                    });
+                }
             }
         }
         Ok(verified)
@@ -490,12 +536,11 @@ impl ArtifactVault {
         event_type: &str,
         actor: &str,
         node_key: Option<&str>,
-        step_key: Option<&str>,
         payload: &serde_json::Value,
     ) -> Result<(), VaultError> {
         let ev = self
             .store
-            .append_event(flow_id, event_type, actor, node_key, step_key, payload)?;
+            .append_event(flow_id, event_type, actor, node_key, payload)?;
         let line = serde_json::to_string(&ev).map_err(|e| VaultError::Validation(e.to_string()))?;
         let events_path = self.flow_dir(flow_id).join("events.jsonl");
         let mut existing = if events_path.exists() {
@@ -517,6 +562,168 @@ impl ArtifactVault {
         Ok(())
     }
 
+    /// 仅核查必填交付件是否齐全（不评审内容）以及可选 `.zeroflow` 文件完整性基线。
+    /// 供编排 Agent 在节点完成返回后做确定性交付物完备性检查；缺失时返回结构化列表便于打回同一节点 Agent 补齐。
+    pub fn check_deliverable_completeness(
+        &self,
+        flow_id: &str,
+        wf: &WorkflowSpec,
+        target_node: Option<&str>,
+        check_integrity: bool,
+    ) -> Result<DeliverableCompleteness, VaultError> {
+        let mut tampered_files = Vec::new();
+        if check_integrity {
+            for (rel, expected_hash) in self.store.list_file_baselines(flow_id)? {
+                let full = self.flow_dir(flow_id).join(&rel);
+                match fs::read(&full) {
+                    Ok(actual_bytes) => {
+                        let actual_hash = blake3::hash(&actual_bytes).to_hex().to_string();
+                        if actual_hash != expected_hash {
+                            tampered_files.push(rel);
+                        }
+                    }
+                    Err(_) => tampered_files.push(rel),
+                }
+            }
+        }
+
+        let all_versions = self.store.list_artifact_versions(flow_id)?;
+        let mut required = Vec::new();
+        let mut registered = Vec::new();
+        let mut missing = Vec::new();
+        let mut optional_registered = Vec::new();
+
+        let mut inspect_one = |node_key: &str| {
+            let Some(nspec) = find_node_spec(wf, node_key) else {
+                return;
+            };
+            for art in &nspec.artifacts {
+                let key = format!("{node_key}.{}", art.name);
+                let has_ver = all_versions.iter().any(|v| v.artifact_key == key);
+                if art.required {
+                    required.push(key.clone());
+                    if has_ver {
+                        registered.push(key);
+                    } else {
+                        missing.push(key);
+                    }
+                } else if has_ver {
+                    optional_registered.push(key);
+                }
+            }
+        };
+
+        if let Some(target) = target_node {
+            inspect_one(target);
+        } else {
+            for node in self.store.list_nodes(flow_id)? {
+                if node.kind == "start" || node.kind == "end" || node.is_dynamic {
+                    continue;
+                }
+                inspect_one(&node.node_key);
+            }
+        }
+
+        let complete = missing.is_empty();
+        let integrity_ok = tampered_files.is_empty();
+        Ok(DeliverableCompleteness {
+            passed: complete && integrity_ok,
+            complete,
+            integrity_ok,
+            target_node: target_node.map(ToString::to_string),
+            required,
+            registered,
+            missing,
+            optional_registered,
+            tampered_files,
+        })
+    }
+
+    /// 打包并归档指定工作流目录（含 `flow.yaml`、`README.md`、`RESUME.md`、`events.jsonl` 与全部交付件/版本快照）
+    /// 为 `.zeroflow/archives/<flow-id>.tar.zst` 及 `<flow-id>.manifest.json`。
+    pub fn package_flow_archive(
+        &self,
+        flow_id: &str,
+        summary: Option<&str>,
+        out_path_opt: Option<&Path>,
+    ) -> Result<FlowArchiveBundle, VaultError> {
+        self.refresh_flow_docs(flow_id)?;
+        let fdir = self.flow_dir(flow_id);
+        if !fdir.is_dir() {
+            return Err(VaultError::Validation(format!(
+                "工作流目录 `{}` 不存在，无法打包归档",
+                fdir.display()
+            )));
+        }
+
+        let archive_path = match out_path_opt {
+            Some(p) => p.to_path_buf(),
+            None => self.archives_dir().join(format!("{flow_id}.tar.zst")),
+        };
+        if let Some(parent) = archive_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let mut rel_files = Vec::new();
+        collect_files_recursive(&fdir, &fdir, &mut rel_files)?;
+        rel_files.sort();
+
+        // 在内存/临时文件构建 tar.zst 后以只读权限落盘
+        let mut compressed_buf = Vec::new();
+        {
+            let encoder = zstd::stream::Encoder::new(&mut compressed_buf, 3)?;
+            let mut tar_builder = tar::Builder::new(encoder);
+            for rel in &rel_files {
+                let full = fdir.join(rel);
+                let archive_rel = format!("{flow_id}/{}", rel.replace('\\', "/"));
+                tar_builder.append_path_with_name(&full, &archive_rel)?;
+            }
+            let encoder = tar_builder.into_inner()?;
+            encoder.finish()?;
+        }
+
+        write_readonly_file(&archive_path, &compressed_buf)?;
+        let digest = blake3::hash(&compressed_buf).to_hex().to_string();
+        let size_bytes = compressed_buf.len() as u64;
+        let archived_at = Utc::now().to_rfc3339();
+
+        let flow = self.store.get_flow(flow_id)?;
+        let artifacts = self.store.list_artifact_versions(flow_id)?;
+        let manifest_path = archive_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!("{flow_id}.manifest.json"));
+        let manifest_json = serde_json::json!({
+            "schema": "zeroflow-archive/v1",
+            "flow_id": flow.flow_id,
+            "workspace_id": flow.workspace_id,
+            "workflow_id": flow.workflow_id,
+            "workflow_name": flow.workflow_name,
+            "workflow_version": flow.workflow_version,
+            "status": flow.status,
+            "summary": summary,
+            "archive_path": archive_path.display().to_string(),
+            "blake3": digest,
+            "size_bytes": size_bytes,
+            "file_count": rel_files.len(),
+            "archived_at": archived_at,
+            "artifact_versions_count": artifacts.len(),
+        });
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest_json)
+            .map_err(|e| VaultError::Validation(e.to_string()))?;
+        write_readonly_file(&manifest_path, &manifest_bytes)?;
+
+        Ok(FlowArchiveBundle {
+            flow_id: flow_id.to_string(),
+            archive_path: archive_path.display().to_string(),
+            manifest_path: manifest_path.display().to_string(),
+            blake3: digest,
+            size_bytes,
+            file_count: rel_files.len(),
+            archived_at,
+        })
+    }
+
     pub fn write_managed_file(
         &self,
         flow_id: &str,
@@ -531,6 +738,29 @@ impl ArtifactVault {
             .upsert_file_baseline(flow_id, &norm_rel, &hash)?;
         Ok(())
     }
+}
+
+fn collect_files_recursive(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<String>,
+) -> Result<(), std::io::Error> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_files_recursive(root, &path, out)?;
+        } else if meta.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn resolve_template_path(root: &Path, rel: &str) -> PathBuf {
@@ -677,12 +907,18 @@ nodes:
                 node_id: "clarify".into(),
                 title: "需求澄清".into(),
                 dir_rel_path: "01-clarify".into(),
-                mode: "standard".into(),
+                kind: "task".into(),
+                is_dynamic: false,
+                mode: "task".into(),
                 status: "running".into(),
                 depends_on: vec![],
+                outputs: vec![],
+                active_output: None,
                 agent_id: Some("analyst".into()),
                 runtime_id: Some("claude-code".into()),
                 model_id: None,
+                resume_session_id: None,
+                last_summary: None,
                 attempts: 1,
                 rework_count: 0,
                 human_turns: 0,
@@ -732,12 +968,12 @@ nodes:
         // 缺章校验应失败
         let bad_file = stage.join("bad.md");
         fs::write(&bad_file, "---\ntitle: 测试\n---\n缺少章节").unwrap();
+        let clarify_spec = find_node_spec(&wf, "clarify").unwrap();
         let err = vault
             .register_artifact(RegisterInput {
                 flow_id: "flow-001".into(),
                 node_key: "clarify".into(),
-                step_key: None,
-                spec: wf.nodes[0].artifacts[0].clone(),
+                spec: clarify_spec.artifacts[0].clone(),
                 dir_rel_path: "01-clarify".into(),
                 from_path: Some(bad_file),
                 from_git: false,
@@ -755,8 +991,7 @@ nodes:
             .register_artifact(RegisterInput {
                 flow_id: "flow-001".into(),
                 node_key: "clarify".into(),
-                step_key: None,
-                spec: wf.nodes[0].artifacts[0].clone(),
+                spec: clarify_spec.artifacts[0].clone(),
                 dir_rel_path: "01-clarify".into(),
                 from_path: Some(v1_file),
                 from_git: false,
@@ -774,8 +1009,7 @@ nodes:
             .register_artifact(RegisterInput {
                 flow_id: "flow-001".into(),
                 node_key: "clarify".into(),
-                step_key: None,
-                spec: wf.nodes[0].artifacts[0].clone(),
+                spec: clarify_spec.artifacts[0].clone(),
                 dir_rel_path: "01-clarify".into(),
                 from_path: Some(v2_file),
                 from_git: false,
@@ -827,12 +1061,12 @@ nodes:
         fs::write(dir.path().join("src.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
         fs::write(dir.path().join("extra.rs"), "pub fn x() -> i32 { 1 }\n").unwrap();
 
+        let impl_spec = find_node_spec(&wf, "impl").unwrap();
         let rec = vault
             .register_artifact(RegisterInput {
                 flow_id: "flow-001".into(),
                 node_key: "impl".into(),
-                step_key: None,
-                spec: wf.nodes[1].artifacts[0].clone(),
+                spec: impl_spec.artifacts[0].clone(),
                 dir_rel_path: "02-impl".into(),
                 from_path: None,
                 from_git: true,

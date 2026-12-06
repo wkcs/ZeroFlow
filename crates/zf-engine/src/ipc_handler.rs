@@ -1,12 +1,13 @@
-//! 将本地 IPC 网关命令桥接到完整 `WorkflowEngine` 的处理器。
+//! 将本地 IPC 网关命令桥接到完整 `WorkflowEngine` 的处理器（支持工作流初始化、节点上报、交付件核查与归档）。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use zf_contracts::dsl::{parse_workflow_yaml, NodeSpec};
+use zf_contracts::dsl::{find_node_spec, parse_workflow_yaml, NodeSpec};
 use zf_contracts::ipc::{IpcCommand, IpcResponse};
-use zf_contracts::model::{ApprovalKind, RunTokenClaims};
+use zf_contracts::model::{ApprovalKind, ApprovalStatus, RunTokenClaims};
 use zf_host::IpcCommandHandler;
 
 use crate::approval::WaitOutcome;
@@ -21,23 +22,164 @@ impl IpcCommandHandler for EngineIpcHandler {
     async fn handle(&self, claims: &RunTokenClaims, cmd: IpcCommand) -> IpcResponse {
         let flow_id = &claims.flow_id;
         match cmd {
+            IpcCommand::FlowInit {
+                request,
+                inputs_json,
+                summary,
+            } => {
+                let scope = claims.orchestrator_scope();
+                match self.engine.init_flow_by_orchestrator(
+                    flow_id,
+                    scope,
+                    &request,
+                    inputs_json,
+                    summary.as_deref(),
+                ) {
+                    Ok(out) => IpcResponse::Ok {
+                        data: serde_json::to_value(out).unwrap_or_default(),
+                    },
+                    Err(e) => IpcResponse::Err {
+                        code: "FLOW_INIT_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcCommand::FlowStatus {
+                scope,
+                include_events,
+                events_limit,
+            } => self.handle_flow_status(claims, scope.as_deref(), include_events, events_limit),
+            IpcCommand::FlowUpdate {
+                status,
+                active_node_key,
+                summary,
+            } => {
+                let actor = format!("{:?}", claims.role).to_lowercase();
+                match self.engine.update_flow_state(
+                    flow_id,
+                    &status,
+                    active_node_key.as_deref(),
+                    summary.as_deref(),
+                    &actor,
+                ) {
+                    Ok(flow) => IpcResponse::Ok {
+                        data: serde_json::json!({
+                            "flow": flow,
+                            "readme_path": self.engine.vault().flow_dir(flow_id).join("README.md").display().to_string(),
+                        }),
+                    },
+                    Err(e) => IpcResponse::Err {
+                        code: "FLOW_UPDATE_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcCommand::FlowNote { append } => {
+                let note_text = match claims.orchestrator_scope() {
+                    Some(sc) => format!("[{sc}] {append}"),
+                    None => append,
+                };
+                if let Err(e) = self
+                    .engine
+                    .store()
+                    .append_orchestrator_note(flow_id, &note_text)
+                    .map_err(|e| e.to_string())
+                    .and_then(|_| {
+                        self.engine
+                            .vault()
+                            .refresh_flow_docs(flow_id)
+                            .map_err(|e| e.to_string())
+                    })
+                {
+                    return IpcResponse::Err {
+                        code: "NOTE_FAILED".into(),
+                        message: e,
+                    };
+                }
+                IpcResponse::Ok {
+                    data: serde_json::json!({
+                        "appended": true,
+                        "readme_path": self.engine.vault().flow_dir(flow_id).join("README.md").display().to_string(),
+                    }),
+                }
+            }
+            IpcCommand::FlowRework {
+                target,
+                reason,
+                max_reworks,
+            } => match self
+                .engine
+                .trigger_rework(flow_id, &target, &reason, max_reworks.unwrap_or(5))
+            {
+                Ok(node) => IpcResponse::Ok {
+                    data: serde_json::to_value(node).unwrap_or_default(),
+                },
+                Err(e) => IpcResponse::Err {
+                    code: "REWORK_FAILED".into(),
+                    message: e.to_string(),
+                },
+            },
+            IpcCommand::FlowEvents { node_key, limit } => {
+                match self.engine.store().list_events(flow_id) {
+                    Ok(events) => {
+                        let filtered: Vec<_> = events
+                            .into_iter()
+                            .filter(|ev| {
+                                node_key
+                                    .as_ref()
+                                    .is_none_or(|k| ev.node_key.as_deref() == Some(k.as_str()))
+                            })
+                            .collect();
+                        let take_n = limit.unwrap_or(50);
+                        let start = filtered.len().saturating_sub(take_n);
+                        IpcResponse::Ok {
+                            data: serde_json::json!({
+                                "total": filtered.len(),
+                                "events": &filtered[start..],
+                            }),
+                        }
+                    }
+                    Err(e) => IpcResponse::Err {
+                        code: "EVENTS_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcCommand::FlowArchive { summary, out_path } => {
+                let actor = format!("{:?}", claims.role).to_lowercase();
+                match self.engine.archive_and_package_flow(
+                    flow_id,
+                    summary.as_deref(),
+                    out_path.map(PathBuf::from),
+                    &actor,
+                ) {
+                    Ok(out) => IpcResponse::Ok {
+                        data: serde_json::to_value(out).unwrap_or_default(),
+                    },
+                    Err(e) => IpcResponse::Err {
+                        code: "ARCHIVE_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
             IpcCommand::ArtifactRegister {
                 name,
+                target_node,
                 from_path,
                 from_git,
                 ..
             } => {
-                let Some(node_key) = claims.node_key.as_deref() else {
+                let node_key_owned = target_node.or_else(|| claims.node_key.clone());
+                let Some(node_key) = node_key_owned.as_deref() else {
                     return IpcResponse::Err {
                         code: "BAD_TOKEN".into(),
-                        message: "令牌未绑定 node_key".into(),
+                        message: "令牌未绑定 node_key 且未指定 --target-node".into(),
                     };
                 };
                 let registered_by = format!("{:?}", claims.role).to_lowercase();
                 match self.engine.register_artifact(RegisterArtifactParams {
                     flow_id,
                     node_key,
-                    step_key: claims.step_key.as_deref(),
                     artifact_name: &name,
                     from_path: from_path.map(PathBuf::from),
                     from_git,
@@ -52,36 +194,33 @@ impl IpcCommandHandler for EngineIpcHandler {
                     },
                 }
             }
-            IpcCommand::ArtifactVerify { target_node } => {
-                let flow = match self.engine.store().get_flow(flow_id) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        return IpcResponse::Err {
-                            code: "NOT_FOUND".into(),
-                            message: e.to_string(),
-                        }
-                    }
-                };
-                let Ok(wf) = parse_workflow_yaml(&flow.workflow_yaml) else {
-                    return IpcResponse::Err {
-                        code: "INVALID_WORKFLOW".into(),
-                        message: "解析 flow.yaml 失败".into(),
-                    };
-                };
-                match self
-                    .engine
-                    .vault()
-                    .verify_artifacts(flow_id, &wf, target_node.as_deref())
-                {
-                    Ok(verified) => IpcResponse::Ok {
-                        data: serde_json::json!({ "verified": verified }),
-                    },
-                    Err(e) => IpcResponse::Err {
-                        code: "VERIFY_FAILED".into(),
-                        message: e.to_string(),
-                    },
-                }
-            }
+            IpcCommand::ArtifactVerify {
+                target_node,
+                completeness_only,
+            } => match self.engine.check_node_deliverables(
+                flow_id,
+                target_node.as_deref(),
+                !completeness_only,
+            ) {
+                Ok(check) => IpcResponse::Ok {
+                    data: serde_json::json!({
+                        "passed": check.passed,
+                        "complete": check.complete,
+                        "integrity_ok": check.integrity_ok,
+                        "target_node": check.target_node,
+                        "verified": check.registered,
+                        "required": check.required,
+                        "registered": check.registered,
+                        "missing": check.missing,
+                        "optional_registered": check.optional_registered,
+                        "tampered_files": check.tampered_files,
+                    }),
+                },
+                Err(e) => IpcResponse::Err {
+                    code: "VERIFY_FAILED".into(),
+                    message: e.to_string(),
+                },
+            },
             IpcCommand::ArtifactRecall {
                 target,
                 level,
@@ -121,19 +260,81 @@ impl IpcCommandHandler for EngineIpcHandler {
                     message: e.to_string(),
                 },
             },
-            IpcCommand::ArtifactList { node_key } => {
-                match self.engine.store().list_artifact_versions(flow_id) {
-                    Ok(list) => {
-                        let filtered: Vec<_> = list
-                            .into_iter()
-                            .filter(|a| node_key.as_ref().is_none_or(|k| &a.node_key == k))
-                            .collect();
+            IpcCommand::ArtifactList {
+                node_key,
+                latest_only,
+            } => match self.engine.store().list_artifact_versions(flow_id) {
+                Ok(list) => {
+                    let filtered: Vec<_> = list
+                        .into_iter()
+                        .filter(|a| node_key.as_ref().is_none_or(|k| &a.node_key == k))
+                        .collect();
+                    if latest_only {
+                        let mut best: HashMap<String, _> = HashMap::new();
+                        for a in filtered {
+                            best.entry(a.artifact_key.clone())
+                                .and_modify(|cur: &mut zf_store::ArtifactVersionRecord| {
+                                    if a.version > cur.version {
+                                        *cur = a.clone();
+                                    }
+                                })
+                                .or_insert(a);
+                        }
+                        let mut out: Vec<_> = best.into_values().collect();
+                        out.sort_by(|a, b| a.artifact_key.cmp(&b.artifact_key));
+                        IpcResponse::Ok {
+                            data: serde_json::to_value(out).unwrap_or_default(),
+                        }
+                    } else {
                         IpcResponse::Ok {
                             data: serde_json::to_value(filtered).unwrap_or_default(),
                         }
                     }
+                }
+                Err(e) => IpcResponse::Err {
+                    code: "STORE_ERROR".into(),
+                    message: e.to_string(),
+                },
+            },
+            IpcCommand::ArtifactInspect { target, version } => {
+                self.handle_artifact_inspect(flow_id, &target, version)
+            }
+            IpcCommand::NodeInfo { target } => self.handle_node_info(claims, target.as_deref()),
+            IpcCommand::NodeReport {
+                output,
+                summary,
+                artifacts,
+                metadata,
+            } => {
+                let Some(node_key) = claims.node_key.as_deref() else {
+                    return IpcResponse::Err {
+                        code: "BAD_TOKEN".into(),
+                        message: "令牌未绑定 node_key，无法上报节点完成状态".into(),
+                    };
+                };
+                if node_key == "_orchestrator" {
+                    return IpcResponse::Err {
+                        code: "BAD_TOKEN".into(),
+                        message: "顶层总编排 Agent 无需调用 node.report，请直接管理顶层节点并在结束时调用 `zf flow archive`".into(),
+                    };
+                }
+                match self.engine.report_node_completion(
+                    flow_id, node_key, &output, &summary, artifacts, metadata,
+                ) {
+                    Ok(out) => IpcResponse::Ok {
+                        data: serde_json::json!({
+                            "reported": true,
+                            "node_key": out.report.node_key,
+                            "parent_orchestrator": out.report.parent_orchestrator,
+                            "output": out.report.output,
+                            "summary": out.report.summary,
+                            "artifacts": out.report.artifacts,
+                            "reported_at": out.report.reported_at,
+                            "deliverable_check": out.deliverable_check,
+                        }),
+                    },
                     Err(e) => IpcResponse::Err {
-                        code: "STORE_ERROR".into(),
+                        code: "NODE_REPORT_FAILED".into(),
                         message: e.to_string(),
                     },
                 }
@@ -175,7 +376,6 @@ impl IpcCommandHandler for EngineIpcHandler {
                 match self.engine.approvals().create_artifact_review(
                     flow_id,
                     node_key,
-                    claims.step_key.as_deref(),
                     &artifact_key,
                     patchset_version,
                     title.as_deref(),
@@ -200,66 +400,118 @@ impl IpcCommandHandler for EngineIpcHandler {
                     },
                 }
             }
-            IpcCommand::FlowStatus => match self.engine.store().get_flow(flow_id) {
-                Ok(flow) => {
-                    let nodes = self.engine.store().list_nodes(flow_id).unwrap_or_default();
-                    let steps = self.engine.store().list_steps(flow_id).unwrap_or_default();
-                    IpcResponse::Ok {
-                        data: serde_json::json!({ "flow": flow, "nodes": nodes, "steps": steps }),
+            IpcCommand::ApprovalList { pending_only } => {
+                match self.engine.store().list_approvals(flow_id) {
+                    Ok(list) => {
+                        let filtered: Vec<_> = list
+                            .into_iter()
+                            .filter(|a| !pending_only || a.status == ApprovalStatus::Pending)
+                            .collect();
+                        IpcResponse::Ok {
+                            data: serde_json::to_value(filtered).unwrap_or_default(),
+                        }
                     }
-                }
-                Err(e) => IpcResponse::Err {
-                    code: "NOT_FOUND".into(),
-                    message: e.to_string(),
-                },
-            },
-            IpcCommand::FlowNote { append } => {
-                if let Err(e) = self
-                    .engine
-                    .store()
-                    .append_orchestrator_note(flow_id, &append)
-                    .map_err(|e| e.to_string())
-                    .and_then(|_| {
-                        self.engine
-                            .vault()
-                            .refresh_flow_docs(flow_id)
-                            .map_err(|e| e.to_string())
-                    })
-                {
-                    return IpcResponse::Err {
-                        code: "NOTE_FAILED".into(),
-                        message: e,
-                    };
-                }
-                IpcResponse::Ok {
-                    data: serde_json::json!({ "appended": true }),
-                }
-            }
-            IpcCommand::FlowRework { target, reason } => {
-                match self.engine.trigger_rework(flow_id, &target, &reason, 5) {
-                    Ok(node) => IpcResponse::Ok {
-                        data: serde_json::to_value(node).unwrap_or_default(),
-                    },
                     Err(e) => IpcResponse::Err {
-                        code: "REWORK_FAILED".into(),
+                        code: "STORE_ERROR".into(),
                         message: e.to_string(),
                     },
                 }
             }
             IpcCommand::DispatchRun { target, .. } => {
-                let res = if target.contains('.') {
-                    self.engine
-                        .dispatch_step(flow_id, &target)
-                        .map(|s| serde_json::to_value(s).unwrap_or_default())
-                } else {
-                    self.engine
-                        .dispatch_node(flow_id, &target)
-                        .map(|n| serde_json::to_value(n).unwrap_or_default())
-                };
-                match res {
-                    Ok(data) => IpcResponse::Ok { data },
+                match self.engine.dispatch_node(flow_id, &target) {
+                    Ok(n) => IpcResponse::Ok {
+                        data: serde_json::to_value(n).unwrap_or_default(),
+                    },
                     Err(e) => IpcResponse::Err {
                         code: "DISPATCH_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcCommand::DynamicSplit {
+                target,
+                items,
+                edges,
+            } => match self.engine.dynamic_split_node(flow_id, &target, items, edges) {
+                Ok(created) => IpcResponse::Ok {
+                    data: serde_json::json!({
+                        "target": target,
+                        "nodes": created,
+                    }),
+                },
+                Err(e) => IpcResponse::Err {
+                    code: "DYNAMIC_SPLIT_FAILED".into(),
+                    message: e.to_string(),
+                },
+            },
+            IpcCommand::DynamicExpand { target } => {
+                match self.engine.expand_dynamic_node(flow_id, &target) {
+                    Ok(container) => IpcResponse::Ok {
+                        data: serde_json::to_value(container).unwrap_or_default(),
+                    },
+                    Err(e) => IpcResponse::Err {
+                        code: "DYNAMIC_EXPAND_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcCommand::NodeComplete {
+                target,
+                output,
+                summary,
+            } => match self.engine.complete_node_with_output(
+                flow_id,
+                &target,
+                Some(output.as_str()),
+                summary.as_deref(),
+            ) {
+                Ok(node) => {
+                    let all_nodes = self.engine.store().list_nodes(flow_id).unwrap_or_default();
+                    let ready: Vec<String> = all_nodes
+                        .iter()
+                        .filter(|n| {
+                            n.parent_node_key == node.parent_node_key
+                                && (n.status == "ready" || n.status == "reworking")
+                        })
+                        .map(|n| n.node_key.clone())
+                        .collect();
+                    let routed_targets: Vec<String> = self
+                        .engine
+                        .store()
+                        .list_edges(flow_id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|e| {
+                            e.scope_node_key == node.parent_node_key
+                                && e.source_key == node.node_key
+                                && e.source_output == output
+                        })
+                        .map(|e| e.target_key)
+                        .collect();
+                    let waiting_review = node.status == "waiting_review";
+                    IpcResponse::Ok {
+                        data: serde_json::json!({
+                            "node": node,
+                            "chosen_output": output,
+                            "routed_targets": routed_targets,
+                            "ready_nodes": ready,
+                            "waiting_review": waiting_review,
+                            "readme_path": self.engine.vault().flow_dir(flow_id).join("README.md").display().to_string(),
+                        }),
+                    }
+                }
+                Err(e) => IpcResponse::Err {
+                    code: "COMPLETE_FAILED".into(),
+                    message: e.to_string(),
+                },
+            },
+            IpcCommand::DispatchCancel { target } => {
+                match self.engine.interrupt_node(flow_id, &target) {
+                    Ok(node) => IpcResponse::Ok {
+                        data: serde_json::to_value(node).unwrap_or_default(),
+                    },
+                    Err(e) => IpcResponse::Err {
+                        code: "CANCEL_FAILED".into(),
                         message: e.to_string(),
                     },
                 }
@@ -290,6 +542,289 @@ impl IpcCommandHandler for EngineIpcHandler {
 }
 
 impl EngineIpcHandler {
+    fn handle_flow_status(
+        &self,
+        claims: &RunTokenClaims,
+        scope_arg: Option<&str>,
+        include_events: bool,
+        events_limit: Option<usize>,
+    ) -> IpcResponse {
+        let flow_id = &claims.flow_id;
+        let flow = match self.engine.store().get_flow(flow_id) {
+            Ok(f) => f,
+            Err(e) => {
+                return IpcResponse::Err {
+                    code: "NOT_FOUND".into(),
+                    message: e.to_string(),
+                }
+            }
+        };
+        let wf = parse_workflow_yaml(&flow.workflow_yaml).ok();
+        let all_nodes = self.engine.store().list_nodes(flow_id).unwrap_or_default();
+        let all_edges = self.engine.store().list_edges(flow_id).unwrap_or_default();
+        let all_artifacts = self
+            .engine
+            .store()
+            .list_artifact_versions(flow_id)
+            .unwrap_or_default();
+        let all_approvals = self
+            .engine
+            .store()
+            .list_approvals(flow_id)
+            .unwrap_or_default();
+        let reports = self
+            .engine
+            .store()
+            .list_node_reports(flow_id)
+            .unwrap_or_default();
+
+        let effective_scope = scope_arg.or_else(|| claims.orchestrator_scope());
+        let scoped_nodes: Vec<_> = match effective_scope {
+            Some(sc) => all_nodes
+                .iter()
+                .filter(|n| n.node_key == sc || n.node_key.starts_with(&format!("{sc}/")))
+                .cloned()
+                .collect(),
+            None => all_nodes.clone(),
+        };
+        let scoped_edges: Vec<_> = match effective_scope {
+            Some(sc) => all_edges
+                .iter()
+                .filter(|e| {
+                    e.scope_node_key.as_deref() == Some(sc)
+                        || e.scope_node_key
+                            .as_deref()
+                            .is_some_and(|sk| sk.starts_with(&format!("{sc}/")))
+                })
+                .cloned()
+                .collect(),
+            None => all_edges.clone(),
+        };
+        let ready_nodes: Vec<String> = all_nodes
+            .iter()
+            .filter(|n| {
+                n.parent_node_key.as_deref() == effective_scope
+                    && (n.status == "ready" || n.status == "reworking")
+            })
+            .map(|n| n.node_key.clone())
+            .collect();
+
+        // 去重最新交付件摘要
+        let mut latest_art_map: HashMap<String, zf_store::ArtifactVersionRecord> = HashMap::new();
+        for a in all_artifacts {
+            latest_art_map
+                .entry(a.artifact_key.clone())
+                .and_modify(|cur| {
+                    if a.version > cur.version {
+                        *cur = a.clone();
+                    }
+                })
+                .or_insert(a);
+        }
+        let mut latest_artifacts: Vec<_> = latest_art_map.into_values().collect();
+        latest_artifacts.sort_by(|a, b| a.artifact_key.cmp(&b.artifact_key));
+
+        let pending_approvals: Vec<_> = all_approvals
+            .into_iter()
+            .filter(|a| a.status == ApprovalStatus::Pending)
+            .collect();
+
+        let inputs: serde_json::Value =
+            serde_json::from_str(&flow.inputs_json).unwrap_or_else(|_| serde_json::json!({}));
+        let user_request = inputs
+            .get("user_request")
+            .or_else(|| inputs.get("requirement"))
+            .or_else(|| inputs.get("bug_report"))
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+
+        let current_node_detail = claims
+            .node_key
+            .as_deref()
+            .filter(|k| !k.is_empty() && *k != "_orchestrator")
+            .and_then(|k| {
+                let rec = all_nodes.iter().find(|n| n.node_key == k)?;
+                let check = wf.as_ref().and_then(|w| {
+                    self.engine
+                        .vault()
+                        .check_deliverable_completeness(flow_id, w, Some(k), false)
+                        .ok()
+                });
+                let declared_artifacts = wf
+                    .as_ref()
+                    .and_then(|w| find_node_spec(w, k))
+                    .map(|ns| ns.artifacts.clone())
+                    .unwrap_or_default();
+                let last_report = reports.iter().find(|r| r.node_key == k).cloned();
+                Some(serde_json::json!({
+                    "node": rec,
+                    "parent_orchestrator": rec.parent_node_key.as_deref().unwrap_or("_orchestrator"),
+                    "declared_artifacts": declared_artifacts,
+                    "deliverable_check": check,
+                    "last_report": last_report,
+                }))
+            });
+
+        let recent_events = if include_events {
+            let evs = self.engine.store().list_events(flow_id).unwrap_or_default();
+            let lim = events_limit.unwrap_or(20);
+            let start = evs.len().saturating_sub(lim);
+            Some(evs[start..].to_vec())
+        } else {
+            None
+        };
+
+        let flow_dir = self.engine.vault().flow_dir(flow_id);
+        IpcResponse::Ok {
+            data: serde_json::json!({
+                "flow": flow,
+                "inputs": inputs,
+                "user_request": user_request,
+                "caller": {
+                    "role": format!("{:?}", claims.role).to_lowercase(),
+                    "node_key": claims.node_key,
+                    "scope": claims.orchestrator_scope(),
+                    "is_root_orchestrator": claims.is_root_orchestrator(),
+                },
+                "current_node": current_node_detail,
+                "ready_nodes": ready_nodes,
+                "nodes": scoped_nodes,
+                "edges": scoped_edges,
+                "artifacts": latest_artifacts,
+                "pending_approvals": pending_approvals,
+                "node_reports": reports,
+                "recent_events": recent_events,
+                "readme_path": flow_dir.join("README.md").display().to_string(),
+                "resume_path": flow_dir.join("RESUME.md").display().to_string(),
+            }),
+        }
+    }
+
+    fn handle_node_info(&self, claims: &RunTokenClaims, target: Option<&str>) -> IpcResponse {
+        let flow_id = &claims.flow_id;
+        let node_key = match target.or(claims.node_key.as_deref()) {
+            Some(k) if !k.is_empty() && k != "_orchestrator" => k,
+            _ => {
+                return IpcResponse::Err {
+                    code: "MISSING_TARGET".into(),
+                    message: "请通过 `--target <node_key>` 指定要查询的节点".into(),
+                }
+            }
+        };
+        let flow = match self.engine.store().get_flow(flow_id) {
+            Ok(f) => f,
+            Err(e) => {
+                return IpcResponse::Err {
+                    code: "NOT_FOUND".into(),
+                    message: e.to_string(),
+                }
+            }
+        };
+        let node = match self.engine.store().get_node(flow_id, node_key) {
+            Ok(n) => n,
+            Err(e) => {
+                return IpcResponse::Err {
+                    code: "NOT_FOUND".into(),
+                    message: e.to_string(),
+                }
+            }
+        };
+        let wf = parse_workflow_yaml(&flow.workflow_yaml).ok();
+        let nspec = wf.as_ref().and_then(|w| find_node_spec(w, node_key));
+        let declared_artifacts = nspec.map(|s| s.artifacts.clone()).unwrap_or_default();
+        let deliverable_check = wf.as_ref().and_then(|w| {
+            self.engine
+                .vault()
+                .check_deliverable_completeness(flow_id, w, Some(node_key), false)
+                .ok()
+        });
+        let outgoing_edges: Vec<_> = self
+            .engine
+            .store()
+            .list_edges(flow_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.source_key == node_key)
+            .collect();
+        let last_report = self
+            .engine
+            .store()
+            .get_node_report(flow_id, node_key)
+            .ok()
+            .flatten();
+        let child_nodes: Vec<_> = self
+            .engine
+            .store()
+            .list_nodes(flow_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| n.parent_node_key.as_deref() == Some(node_key))
+            .collect();
+
+        IpcResponse::Ok {
+            data: serde_json::json!({
+                "node": node,
+                "parent_orchestrator": node.parent_node_key.as_deref().unwrap_or("_orchestrator"),
+                "prompt_brief": nspec.and_then(|s| s.prompt_brief.clone()),
+                "plan_source": nspec.and_then(|s| s.plan_source.clone()),
+                "declared_artifacts": declared_artifacts,
+                "deliverable_check": deliverable_check,
+                "outgoing_edges": outgoing_edges,
+                "child_nodes": child_nodes,
+                "last_report": last_report,
+            }),
+        }
+    }
+
+    fn handle_artifact_inspect(
+        &self,
+        flow_id: &str,
+        target: &str,
+        version: Option<u32>,
+    ) -> IpcResponse {
+        let versions: Vec<_> = match self.engine.store().list_artifact_versions(flow_id) {
+            Ok(list) => list
+                .into_iter()
+                .filter(|a| a.artifact_key == target)
+                .collect(),
+            Err(e) => {
+                return IpcResponse::Err {
+                    code: "STORE_ERROR".into(),
+                    message: e.to_string(),
+                }
+            }
+        };
+        if versions.is_empty() {
+            return IpcResponse::Err {
+                code: "NOT_FOUND".into(),
+                message: format!("未找到交付件 `{target}`"),
+            };
+        }
+        let selected = match version {
+            Some(v) => versions.iter().find(|a| a.version == v).cloned(),
+            None => versions.last().cloned(),
+        };
+        let Some(selected) = selected else {
+            return IpcResponse::Err {
+                code: "NOT_FOUND".into(),
+                message: format!("交付件 `{target}` 不存在指定版本"),
+            };
+        };
+        let threads = self
+            .engine
+            .store()
+            .list_review_threads(flow_id, Some(target))
+            .unwrap_or_default();
+        IpcResponse::Ok {
+            data: serde_json::json!({
+                "artifact": selected,
+                "versions_count": versions.len(),
+                "versions": versions,
+                "review_threads": threads,
+            }),
+        }
+    }
+
     async fn handle_wait_approval(
         &self,
         claims: &RunTokenClaims,
@@ -305,7 +840,6 @@ impl EngineIpcHandler {
             .request_approval_with_hot_wait(HotWaitApprovalParams {
                 flow_id: &claims.flow_id,
                 node_key,
-                step_key: claims.step_key.as_deref(),
                 kind,
                 payload,
                 resume_session_id: resume_session_id.as_deref(),

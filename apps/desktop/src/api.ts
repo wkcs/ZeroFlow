@@ -21,7 +21,6 @@ import type {
   SharedMcpServer,
   SharedSkill,
   SharedSkillInput,
-  StepRecord,
   TranscriptItemRecord,
   WorkflowValidationResult,
   WorkspaceConfigInput,
@@ -78,10 +77,6 @@ export const api = {
     isTauriEnv()
       ? call<NodeRecord>("dispatch_node", { workspaceId, flowId, nodeKey })
       : mockBackend.dispatchNode(workspaceId, flowId, nodeKey),
-  dispatchStep: (workspaceId: string, flowId: string, stepKey: string) =>
-    isTauriEnv()
-      ? call<StepRecord>("dispatch_step", { workspaceId, flowId, stepKey })
-      : mockBackend.dispatchStep(workspaceId, flowId, stepKey),
   expandDynamicNode: (workspaceId: string, flowId: string, containerKey: string) =>
     isTauriEnv()
       ? call<NodeRecord>("expand_dynamic_node", { workspaceId, flowId, containerKey })
@@ -109,36 +104,13 @@ export const api = {
           }
         )
       : mockBackend.executeNodeWithRuntime(workspaceId, flowId, nodeKey),
-  executeStepWithRuntime: (
-    workspaceId: string,
-    flowId: string,
-    stepKey: string,
-    brief: string,
-    runtimeOverride?: string,
-    modelOverride?: string,
-    reasoningEffort?: string
-  ) =>
-    isTauriEnv()
-      ? call<{ session_id: string | null; final_summary: string | null }>(
-          "execute_step_with_runtime",
-          {
-            workspaceId,
-            flowId,
-            stepKey,
-            brief,
-            runtimeOverride,
-            modelOverride,
-            reasoningEffort,
-          }
-        )
-      : mockBackend.executeStepWithRuntime(workspaceId, flowId, stepKey),
   triggerRework: (workspaceId: string, flowId: string, targetNodeKey: string, reason: string) =>
     isTauriEnv()
       ? call<NodeRecord>("trigger_rework", { workspaceId, flowId, targetNodeKey, reason })
       : mockBackend.triggerRework(workspaceId, flowId, targetNodeKey),
   recoverFlow: (workspaceId: string, flowId: string) =>
     isTauriEnv()
-      ? call<{ flow_id: string; interrupted_steps: string[]; pending_approvals: string[] }>(
+      ? call<{ flow_id: string; interrupted_nodes: string[]; pending_approvals: string[] }>(
           "recover_flow",
           { workspaceId, flowId }
         )
@@ -174,15 +146,26 @@ export const api = {
           reasoningEffort,
         })
       : mockBackend.chatOrchestrator(workspaceId, flowId, message),
+  interruptOrchestrator: (workspaceId: string, flowId: string) =>
+    isTauriEnv()
+      ? call<string[]>("interrupt_orchestrator", { workspaceId, flowId })
+      : mockBackend.interruptOrchestrator(workspaceId, flowId),
+  revertOrchestratorTurn: (workspaceId: string, flowId: string, transcriptItemId: number) =>
+    isTauriEnv()
+      ? call<number>("revert_orchestrator_turn", { workspaceId, flowId, transcriptItemId })
+      : mockBackend.revertOrchestratorTurn(workspaceId, flowId, transcriptItemId),
+  sendOrchestratorFollowup: (workspaceId: string, flowId: string, message: string) =>
+    isTauriEnv()
+      ? call<boolean>("send_orchestrator_followup", { workspaceId, flowId, message })
+      : mockBackend.sendOrchestratorFollowup(workspaceId, flowId, message),
   listTranscripts: (
     flowId: string,
     channel?: string,
-    nodeKey?: string,
-    stepKey?: string
+    nodeKey?: string
   ) =>
     isTauriEnv()
-      ? call<TranscriptItemRecord[]>("list_transcripts", { flowId, channel, nodeKey, stepKey })
-      : mockBackend.listTranscripts(flowId, channel, nodeKey, stepKey),
+      ? call<TranscriptItemRecord[]>("list_transcripts", { flowId, channel, nodeKey })
+      : mockBackend.listTranscripts(flowId, channel, nodeKey),
 
   listArtifacts: (flowId: string) =>
     isTauriEnv()

@@ -1,4 +1,4 @@
-//! 确定性 `README.md` 与 `RESUME.md` 物化渲染器。
+//! 确定性 `README.md` 与 `RESUME.md` 物化渲染器（工作流 / 节点层级视图，已移除 Step）。
 
 use std::collections::HashMap;
 
@@ -6,7 +6,6 @@ use zf_contracts::model::{ApprovalPayload, ApprovalStatus, ApprovalVerdict};
 
 use crate::store::{
     ApprovalRecord, ArtifactVersionRecord, FlowRecord, NodeRecord, OrchestratorNoteRecord,
-    StepRecord,
 };
 
 pub const NOTES_START_MARKER: &str = "<!-- ZEROFLOW:ORCHESTRATOR-NOTES:START -->";
@@ -15,13 +14,11 @@ pub const NOTES_END_MARKER: &str = "<!-- ZEROFLOW:ORCHESTRATOR-NOTES:END -->";
 pub fn render_readme(
     flow: &FlowRecord,
     nodes: &[NodeRecord],
-    steps: &[StepRecord],
     artifacts: &[ArtifactVersionRecord],
     approvals: &[ApprovalRecord],
     notes: &[OrchestratorNoteRecord],
 ) -> String {
     let mut latest_by_node: HashMap<String, Vec<String>> = HashMap::new();
-    let mut latest_by_step: HashMap<String, Vec<String>> = HashMap::new();
     let mut best_ver: HashMap<String, &ArtifactVersionRecord> = HashMap::new();
     for a in artifacts {
         best_ver
@@ -33,23 +30,18 @@ pub fn render_readme(
             })
             .or_insert(a);
     }
-    for a in best_ver.into_values() {
+    let mut latest_artifacts: Vec<&ArtifactVersionRecord> = best_ver.values().copied().collect();
+    latest_artifacts.sort_by(|a, b| a.artifact_key.cmp(&b.artifact_key));
+    for a in &latest_artifacts {
         let label = format!("`{}` (v{})", a.relative_path, a.version);
-        if let Some(sk) = &a.step_key {
-            latest_by_step.entry(sk.clone()).or_default().push(label);
-        } else {
-            latest_by_node
-                .entry(a.node_key.clone())
-                .or_default()
-                .push(label);
-        }
+        latest_by_node
+            .entry(a.node_key.clone())
+            .or_default()
+            .push(label);
     }
 
     let total_runs: u32 = nodes.iter().map(|n| n.attempts).sum();
-    let active_display = flow
-        .active_node_key
-        .as_deref()
-        .unwrap_or("无");
+    let active_display = flow.active_node_key.as_deref().unwrap_or("无");
 
     let mut out = String::new();
     out.push_str("<!-- ZEROFLOW:AUTO-GENERATED:HEADER -->\n");
@@ -57,6 +49,7 @@ pub fn render_readme(
         "# 工作流运行报告：{} (`{}`)\n\n",
         flow.workflow_name, flow.flow_id
     ));
+    out.push_str("> 本文件由 ZeroFlow Core (`zf` CLI) 自动维护并受只读基线保护，禁止任何 Agent 直接编辑。\n\n");
     out.push_str(&format!(
         "- **模板**：`{}@{}`\n",
         flow.workflow_id, flow.workflow_version
@@ -74,13 +67,28 @@ pub fn render_readme(
         total_runs, flow.total_reworks, flow.total_human_turns
     ));
 
-    out.push_str("## 1. 节点与 Step 执行总览\n\n");
+    // 1. 原始任务需求（由总编排 Agent 在 start 节点通过 `zf flow init` 登记落盘）
+    out.push_str("## 1. 原始任务需求\n\n");
+    render_inputs_section(&mut out, &flow.inputs_json);
+
+    out.push_str("## 2. 节点执行总览\n\n");
     out.push_str(
-        "| 标识 | 名称 | 状态 | Agent / Runtime | 起止时间 | 运行次数 | 返工次数 | 人工次数 | 交付件 |\n",
+        "| 节点 | 类型 | 状态 | Agent / Runtime | 输出端口 | 起止时间 | 运行 | 返工 | 交付件 |\n",
     );
     out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
 
     for n in nodes {
+        let depth = n.node_key.matches('/').count();
+        let indent = if depth > 0 {
+            format!("{}↳ ", "  ".repeat(depth))
+        } else {
+            String::new()
+        };
+        let kind_label = if n.is_dynamic {
+            format!("{} (dynamic)", n.kind)
+        } else {
+            n.kind.clone()
+        };
         let agent_rt = format!(
             "{} / {}",
             n.agent_id.as_deref().unwrap_or("-"),
@@ -92,51 +100,49 @@ pub fn render_readme(
             .map(|v| v.join(", "))
             .unwrap_or_else(|| "-".into());
         out.push_str(&format!(
-            "| `{}` | {} | `{}` | {} | {} | {} | {} | {} | {} |\n",
+            "| {}`{}` ({}) | `{}` | `{}` | {} | `{}` | {} | {} | {} | {} |\n",
+            indent,
             n.node_key,
             n.title,
+            kind_label,
             n.status,
             agent_rt,
+            n.active_output.as_deref().unwrap_or("-"),
             span,
             n.attempts,
             n.rework_count,
-            n.human_turns,
             arts
         ));
-        for s in steps.iter().filter(|s| s.node_key == n.node_key) {
-            let s_agent_rt = format!(
-                "{} / {}",
-                s.agent_id.as_deref().unwrap_or("-"),
-                s.runtime_id.as_deref().unwrap_or("-")
-            );
-            let s_span = format_span(s.started_at.as_deref(), s.finished_at.as_deref());
-            let s_arts = latest_by_step
-                .get(&s.step_key)
-                .map(|v| v.join(", "))
-                .unwrap_or_else(|| "-".into());
+    }
+
+    out.push_str("\n## 3. 交付件清单\n\n");
+    if latest_artifacts.is_empty() {
+        out.push_str("暂无已登记交付件。\n");
+    } else {
+        out.push_str("| 交付件 Key | 最新版本 | 类型 | 相对路径 | 大小 (Bytes) | BLAKE3 | 登记者 |\n");
+        out.push_str("| --- | --- | --- | --- | --- | --- | --- |\n");
+        for a in &latest_artifacts {
+            let hash_short = &a.blake3[..12.min(a.blake3.len())];
             out.push_str(&format!(
-                "| ↳ `{}` | {} | `{}` | {} | {} | {} | {} | {} | {} |\n",
-                s.step_key,
-                s.title,
-                s.status,
-                s_agent_rt,
-                s_span,
-                s.attempts,
-                s.rework_count,
-                s.human_turns,
-                s_arts
+                "| `{}` | `v{}` | `{:?}` | `{}` | {} | `{}` | `{}` |\n",
+                a.artifact_key,
+                a.version,
+                a.artifact_type,
+                a.relative_path,
+                a.size_bytes,
+                hash_short,
+                a.registered_by
             ));
         }
     }
 
-    out.push_str("\n## 2. 人工参与与审批记录\n\n");
+    out.push_str("\n## 4. 人工参与与审批记录\n\n");
     if approvals.is_empty() {
         out.push_str("暂无人工参与记录。\n");
     } else {
-        out.push_str("| 时间 | 节点 / Step | 类型 | 摘要 | 裁决结果 |\n");
+        out.push_str("| 时间 | 节点 | 类型 | 摘要 | 裁决结果 |\n");
         out.push_str("| --- | --- | --- | --- | --- |\n");
         for a in approvals {
-            let target = a.step_key.as_deref().unwrap_or(&a.node_key);
             let summary = summarize_payload(&a.payload);
             let verdict_str = match (&a.status, &a.verdict) {
                 (ApprovalStatus::Pending, _) => "待审批 (Pending)".to_string(),
@@ -146,14 +152,14 @@ pub fn render_readme(
             };
             out.push_str(&format!(
                 "| `{}` | `{}` | `{:?}` (`{}`) | {} | {} |\n",
-                a.created_at, target, a.kind, a.approval_id, summary, verdict_str
+                a.created_at, a.node_key, a.kind, a.approval_id, summary, verdict_str
             ));
         }
     }
     out.push_str("<!-- /ZEROFLOW:AUTO-GENERATED:HEADER -->\n\n");
 
     out.push_str(NOTES_START_MARKER);
-    out.push_str("\n## 3. 编排决策备注（由编排 Agent 维护）\n");
+    out.push_str("\n## 5. 编排决策备注（由编排 Agent 通过 `zf flow note` 维护）\n");
     if notes.is_empty() {
         out.push_str("- 暂无备注。\n");
     } else {
@@ -169,7 +175,6 @@ pub fn render_readme(
 pub fn render_resume(
     flow: &FlowRecord,
     nodes: &[NodeRecord],
-    steps: &[StepRecord],
     artifacts: &[ArtifactVersionRecord],
     approvals: &[ApprovalRecord],
 ) -> String {
@@ -205,18 +210,18 @@ pub fn render_resume(
         }
     }
 
-    let resumable_steps: Vec<&StepRecord> = steps
+    let resumable_nodes: Vec<&NodeRecord> = nodes
         .iter()
-        .filter(|s| s.resume_session_id.is_some())
+        .filter(|n| n.resume_session_id.is_some())
         .collect();
-    if !resumable_steps.is_empty() {
-        out.push_str("- **可复用外部 Step 会话句柄**：\n");
-        for s in resumable_steps {
+    if !resumable_nodes.is_empty() {
+        out.push_str("- **可复用外部节点会话句柄**：\n");
+        for n in resumable_nodes {
             out.push_str(&format!(
                 "  - `{}` (`{}`): `{}`\n",
-                s.step_key,
-                s.status,
-                s.resume_session_id.as_deref().unwrap_or("")
+                n.node_key,
+                n.status,
+                n.resume_session_id.as_deref().unwrap_or("")
             ));
         }
     }
@@ -250,27 +255,86 @@ pub fn render_resume(
 
     let completed_nodes: Vec<&str> = nodes
         .iter()
-        .filter(|n| n.status == "completed")
+        .filter(|n| n.status == "completed" && n.kind != "start" && n.kind != "end")
         .map(|n| n.node_key.as_str())
         .collect();
 
     out.push_str("\n## 3. 新会话恢复引导指令\n");
-    out.push_str(&format!(
-        "1. 执行 `zf flow status --flow {}` 核对当前事件游标与实时节点状态；\n",
-        flow.flow_id
-    ));
+    out.push_str(
+        "1. 执行 `zf flow status --include-events` 核对当前事件游标与实时节点状态；\n",
+    );
     if !completed_nodes.is_empty() {
         out.push_str(&format!(
             "2. 切勿重跑已处于 `completed` 状态的节点：`{}`；\n",
             completed_nodes.join("`, `")
         ));
     } else {
-        out.push_str("2. 按 DAG 就绪队列继续派发未完成节点；\n");
+        out.push_str("2. 按节点拓扑就绪队列继续派发未完成节点；\n");
     }
     out.push_str(
-        "3. 若存在挂起或中断的 Step，在审批解决后调用 `zf dispatch resume --target <step_key>` 唤醒续跑。\n",
+        "3. 若存在挂起或中断的节点，可调用 `zf dispatch resume --target <node_key>` 唤醒续跑或 `zf dispatch send` 发送后续消息。\n",
     );
     out
+}
+
+fn render_inputs_section(out: &mut String, inputs_json: &str) {
+    let parsed: serde_json::Value =
+        serde_json::from_str(inputs_json).unwrap_or_else(|_| serde_json::json!({}));
+    let Some(obj) = parsed.as_object() else {
+        let trimmed = inputs_json.trim();
+        if trimmed.is_empty() || trimmed == "{}" {
+            out.push_str("待编排 Agent 在 `start` 节点通过 `zf flow init` 登记用户原始需求。\n\n");
+        } else {
+            out.push_str(trimmed);
+            out.push_str("\n\n");
+        }
+        return;
+    };
+    if obj.is_empty() {
+        out.push_str("待编排 Agent 在 `start` 节点通过 `zf flow init` 登记用户原始需求。\n\n");
+        return;
+    }
+
+    let primary_keys = ["user_request", "requirement", "bug_report"];
+    let primary_text = primary_keys
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(|v| v.as_str()).map(str::trim))
+        .filter(|s| !s.is_empty());
+
+    if let Some(req) = primary_text {
+        for line in req.lines() {
+            out.push_str("> ");
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+
+    let mut extras: Vec<(&String, &serde_json::Value)> = obj
+        .iter()
+        .filter(|(k, v)| {
+            if primary_keys.contains(&k.as_str()) {
+                // 避免 user_request 与 requirement 内容相同时重复打印
+                if let (Some(p), Some(s)) = (primary_text, v.as_str()) {
+                    return s.trim() != p;
+                }
+                return false;
+            }
+            true
+        })
+        .collect();
+    extras.sort_by(|a, b| a.0.cmp(b.0));
+    if !extras.is_empty() {
+        out.push_str("**附加输入参数**：\n");
+        for (k, v) in extras {
+            let val_s = match v {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            out.push_str(&format!("- `{k}`: {val_s}\n"));
+        }
+        out.push('\n');
+    }
 }
 
 fn format_span(start: Option<&str>, end: Option<&str>) -> String {
@@ -306,7 +370,7 @@ fn summarize_verdict(v: &ApprovalVerdict) -> String {
         ApprovalVerdict::Answered { .. } => "已回答 (Answered)".into(),
         ApprovalVerdict::Dismissed { .. } => "已忽略 (Dismissed)".into(),
         ApprovalVerdict::AllowOnce => "允许本次 (AllowOnce)".into(),
-        ApprovalVerdict::AllowForStep => "允许本 Step (AllowForStep)".into(),
+        ApprovalVerdict::AllowForNode => "允许本节点 (AllowForNode)".into(),
         ApprovalVerdict::AllowForFlow => "允许本 Flow (AllowForFlow)".into(),
         ApprovalVerdict::Deny { reason } => format!("拒绝: {reason}"),
         ApprovalVerdict::Approve { .. } => "通过 (Approved)".into(),

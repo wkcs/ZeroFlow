@@ -26,24 +26,10 @@ pub enum NodeStatus {
     Expanding,
     WaitingPlanApproval,
     Running,
-    Verifying,
-    WaitingReview,
-    Reworking,
-    Completed,
-    Skipped,
-    Failed,
-    Cancelled,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StepStatus {
-    Pending,
-    Ready,
-    Running,
     WaitingForApproval,
     Interrupted,
     Verifying,
+    WaitingReview,
     Reworking,
     Completed,
     Skipped,
@@ -161,7 +147,8 @@ pub enum ApprovalVerdict {
         reason: Option<String>,
     },
     AllowOnce,
-    AllowForStep,
+    #[serde(alias = "allow_for_step")]
+    AllowForNode,
     AllowForFlow,
     Deny {
         reason: String,
@@ -248,7 +235,6 @@ pub struct ApprovalRequest {
     pub approval_id: String,
     pub flow_id: String,
     pub node_key: String,
-    pub step_key: Option<String>,
     pub kind: ApprovalKind,
     pub status: ApprovalStatus,
     pub payload: ApprovalPayload,
@@ -273,10 +259,28 @@ pub struct RunTokenClaims {
     pub workspace_id: String,
     pub flow_id: String,
     pub node_key: Option<String>,
-    pub step_key: Option<String>,
     #[serde(default)]
     pub allowed_artifacts: Vec<String>,
     pub expires_at: DateTime<Utc>,
+}
+
+impl RunTokenClaims {
+    /// 返回编排 Agent 的作用域：`None` 表示顶层总编排 Agent，`Some(node_key)` 表示某个工作流节点的子编排 Agent。
+    pub fn orchestrator_scope(&self) -> Option<&str> {
+        if self.role != RunRole::Orchestrator {
+            return None;
+        }
+        match self.node_key.as_deref() {
+            None | Some("") | Some("_orchestrator") => None,
+            Some(scope) => Some(scope),
+        }
+    }
+
+    /// 判断当前令牌是否为顶层总编排 Agent（或人类）。
+    pub fn is_root_orchestrator(&self) -> bool {
+        matches!(self.role, RunRole::Human)
+            || (self.role == RunRole::Orchestrator && self.orchestrator_scope().is_none())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,7 +290,6 @@ pub struct FlowEvent {
     pub event_type: String,
     pub actor: String,
     pub node_key: Option<String>,
-    pub step_key: Option<String>,
     pub payload: serde_json::Value,
     pub created_at: DateTime<Utc>,
 }
