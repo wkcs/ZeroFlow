@@ -1,3 +1,4 @@
+import yaml from "js-yaml";
 import type {
   AgentProfile,
   AgentProfileInput,
@@ -380,6 +381,7 @@ const state: {
   transcripts: TranscriptItemRecord[];
   market: MarketEntry[];
   marketYamls: Record<string, string>;
+  marketLayouts: Record<string, string>;
   runtimes: RuntimeInfo[];
   runtimeConfigs: RuntimeView[];
   plugins: PluginDescriptor[];
@@ -1273,6 +1275,7 @@ const state: {
     "hotfix-triage": SAMPLE_YAML_BUGFIX,
     "security-audit": SAMPLE_YAML_AUDIT,
   },
+  marketLayouts: {},
   runtimes: [
     {
       id: "zero",
@@ -2246,11 +2249,34 @@ export const mockBackend = {
   },
 
   validateWorkflowYaml: async (yamlStr: string): Promise<WorkflowValidationResult> => {
-    const hasNodes = yamlStr.includes("nodes:");
-    if (!hasNodes) {
-      return { valid: false, error: "缺少顶层 nodes 定义" };
+    try {
+      const doc = yaml.load(yamlStr) as {
+        schema?: string;
+        id?: string;
+        version?: string;
+        nodes?: Array<{ id?: string }>;
+      } | null;
+      if (!doc || typeof doc !== "object") {
+        return { valid: false, error: "YAML 根节点必须为对象" };
+      }
+      if (doc.schema !== "zeroflow/v1") {
+        return { valid: false, error: `不支持的 schema: ${doc.schema ?? "空"}` };
+      }
+      if (!doc.id || !/^[a-z][a-z0-9_-]{0,63}$/.test(doc.id)) {
+        return { valid: false, error: `工作流 ID 非法: ${doc.id ?? "空"}` };
+      }
+      if (!Array.isArray(doc.nodes) || doc.nodes.length === 0) {
+        return { valid: false, error: "缺少顶层 nodes 定义" };
+      }
+      return {
+        valid: true,
+        id: doc.id,
+        version: doc.version || "1.0.0",
+        node_count: doc.nodes.length,
+      };
+    } catch (e) {
+      return { valid: false, error: `YAML 解析失败: ${String(e)}` };
     }
-    return { valid: true, id: "custom-delivery", version: "1.0.0", node_count: 3 };
   },
 
   marketSearch: async (query: string): Promise<MarketEntry[]> => {
@@ -2265,10 +2291,15 @@ export const mockBackend = {
     );
   },
 
-  marketGetYaml: async (id: string): Promise<string> =>
-    state.marketYamls[id] ?? SAMPLE_YAML_FEATURE,
+  marketGetYaml: async (id: string, version?: string): Promise<string> =>
+    (version ? state.marketYamls[`${id}@${version}`] : undefined) ??
+    state.marketYamls[id] ??
+    SAMPLE_YAML_FEATURE,
 
-  marketGetLayout: async (): Promise<string | null> => null,
+  marketGetLayout: async (id: string, version?: string): Promise<string | null> =>
+    (version ? state.marketLayouts[`${id}@${version}`] : undefined) ??
+    state.marketLayouts[id] ??
+    null,
 
   marketPublishFromYaml: async (
     id: string,
@@ -2276,7 +2307,8 @@ export const mockBackend = {
     version: string,
     description: string,
     tags: string[],
-    workflowYaml: string
+    workflowYaml: string,
+    layoutJson?: string
   ): Promise<MarketEntry> => {
     const entry: MarketEntry = {
       id,
@@ -2288,7 +2320,12 @@ export const mockBackend = {
       archive_rel_path: `local/${id}-${version}.zfw`,
       blake3: "f1049c8e33a27b4d551098a3f7d224110b9e5601",
     };
+    state.marketYamls[`${id}@${version}`] = workflowYaml;
     state.marketYamls[id] = workflowYaml;
+    if (layoutJson) {
+      state.marketLayouts[`${id}@${version}`] = layoutJson;
+      state.marketLayouts[id] = layoutJson;
+    }
     state.market = [entry, ...state.market.filter((m) => !(m.id === id && m.version === version))];
     return entry;
   },

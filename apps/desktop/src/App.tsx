@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   Archive,
@@ -49,7 +50,10 @@ import { ApprovalCenterView } from "./views/ApprovalCenterView";
 import { FlowDetailView } from "./views/FlowDetailView";
 import { MarketView } from "./views/MarketView";
 import { SettingsView } from "./views/SettingsView";
-import { WorkflowStudioView } from "./views/WorkflowStudioView";
+import {
+  WorkflowStudioView,
+  type WorkflowStudioHandle,
+} from "./views/WorkflowStudioView";
 
 type Tab = "flow" | "approvals" | "studio" | "market" | "settings";
 
@@ -134,8 +138,24 @@ function statusDotClass(status: string): string | null {
 
 export function App() {
   const [tab, setTab] = useState<Tab>("flow");
+  const [studioDirty, setStudioDirty] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [windowMaximized, setWindowMaximized] = useState(false);
+
+  const studioRef = useRef<WorkflowStudioHandle | null>(null);
+  const tabRef = useRef<Tab>(tab);
+  const studioDirtyRef = useRef(false);
+  const bypassCloseGuardRef = useRef(false);
+  tabRef.current = tab;
+  studioDirtyRef.current = studioDirty;
+
+  const runWithStudioGuard = useCallback((action: () => void) => {
+    if (tabRef.current === "studio" && studioDirtyRef.current && studioRef.current) {
+      studioRef.current.requestLeave(action, "navigate");
+      return;
+    }
+    action();
+  }, []);
 
   const [workspaces, setWorkspaces] = useState<WorkspaceRecord[]>([]);
   const [activeWsId, setActiveWsId] = useState<string | null>(null);
@@ -315,17 +335,38 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === ",") {
         e.preventDefault();
-        setTab((prev) => (prev === "settings" ? "flow" : "settings"));
+        runWithStudioGuard(() => {
+          setTab((prev) => (prev === "settings" ? "flow" : "settings"));
+        });
       }
     };
     window.addEventListener("keydown", onKeyDown);
+
+    if (isTauriEnv()) {
+      void getCurrentWindow()
+        .onCloseRequested((event) => {
+          if (bypassCloseGuardRef.current) return;
+          if (tabRef.current === "studio" && studioDirtyRef.current && studioRef.current) {
+            event.preventDefault();
+            studioRef.current.requestLeave(() => {
+              bypassCloseGuardRef.current = true;
+              void getCurrentWindow().close().catch(() => {});
+            }, "close");
+          }
+        })
+        .then((unlisten) => {
+          if (active) cleanups.push(unlisten);
+          else unlisten();
+        })
+        .catch(() => {});
+    }
 
     return () => {
       active = false;
       window.removeEventListener("keydown", onKeyDown);
       for (const fn of cleanups) fn();
     };
-  }, [loadBootstrap, refreshAllProjectFlows]);
+  }, [loadBootstrap, refreshAllProjectFlows, runWithStudioGuard]);
 
   const handleBindProject = async () => {
     if (!newWsName.trim() || !newWsPath.trim()) return;
@@ -360,13 +401,15 @@ export function App() {
   };
 
   const openNewSessionModal = (wsId: string) => {
-    if (
-      sortedMarketEntries.length > 0 &&
-      !sortedMarketEntries.some((m) => marketOptionKey(m) === selectedMarketKey)
-    ) {
-      setSelectedMarketKey(marketOptionKey(sortedMarketEntries[0]));
-    }
-    setNewSessionWsId(wsId);
+    runWithStudioGuard(() => {
+      if (
+        sortedMarketEntries.length > 0 &&
+        !sortedMarketEntries.some((m) => marketOptionKey(m) === selectedMarketKey)
+      ) {
+        setSelectedMarketKey(marketOptionKey(sortedMarketEntries[0]));
+      }
+      setNewSessionWsId(wsId);
+    });
   };
 
   const handleCreateSession = async () => {
@@ -446,7 +489,10 @@ export function App() {
       case "approvals":
         return { sub: activeWs?.name ?? null, title: "审批" };
       case "studio":
-        return { sub: null, title: "编排器" };
+        return {
+          sub: null,
+          title: studioDirty ? "编排器 · 有未发布修改" : "编排器",
+        };
       case "market":
         return { sub: null, title: "市场" };
       case "settings":
@@ -481,7 +527,7 @@ export function App() {
               type="button"
               title="审批"
               className={`zf-nav-item ${tab === "approvals" ? "is-active" : ""}`.trim()}
-              onClick={() => setTab("approvals")}
+              onClick={() => runWithStudioGuard(() => setTab("approvals"))}
             >
               <span className="zf-nav-item-main">
                 <CheckSquare size={15} style={{ flexShrink: 0 }} />
@@ -496,7 +542,7 @@ export function App() {
 
             <button
               type="button"
-              title="编排器"
+              title={studioDirty ? "编排器（有未发布修改）" : "编排器"}
               className={`zf-nav-item ${tab === "studio" ? "is-active" : ""}`.trim()}
               onClick={() => setTab("studio")}
             >
@@ -504,13 +550,20 @@ export function App() {
                 <Workflow size={15} style={{ flexShrink: 0 }} />
                 {!sidebarCollapsed && <span className="zf-nav-label">编排器</span>}
               </span>
+              {studioDirty && (
+                <span
+                  className="zf-studio-nav-dirty-dot"
+                  title="有未发布修改"
+                  aria-label="编排器有未发布修改"
+                />
+              )}
             </button>
 
             <button
               type="button"
               title="市场"
               className={`zf-nav-item ${tab === "market" ? "is-active" : ""}`.trim()}
-              onClick={() => setTab("market")}
+              onClick={() => runWithStudioGuard(() => setTab("market"))}
             >
               <span className="zf-nav-item-main">
                 <Store size={15} style={{ flexShrink: 0 }} />
@@ -620,13 +673,15 @@ export function App() {
                         title={`${ws.name}\n${ws.root_path}`}
                         className={`zf-nav-item ${isProjectActive ? "is-active" : ""}`.trim()}
                         onClick={() => {
-                          setActiveWsId(ws.id);
-                          const firstFlow =
-                            allFlows.find((f) => f.status !== "archived") ?? allFlows[0] ?? null;
-                          if (firstFlow) {
-                            setActiveFlowId(firstFlow.flow_id);
-                            setTab("flow");
-                          }
+                          runWithStudioGuard(() => {
+                            setActiveWsId(ws.id);
+                            const firstFlow =
+                              allFlows.find((f) => f.status !== "archived") ?? allFlows[0] ?? null;
+                            if (firstFlow) {
+                              setActiveFlowId(firstFlow.flow_id);
+                              setTab("flow");
+                            }
+                          });
                         }}
                       >
                         <span className="zf-nav-item-main">
@@ -725,9 +780,11 @@ export function App() {
                                       className="zf-session-row-main"
                                       title={`${title}\n${flow.workflow_name} (${flow.flow_id}) · ${flow.status}`}
                                       onClick={() => {
-                                        setActiveWsId(ws.id);
-                                        setActiveFlowId(flow.flow_id);
-                                        setTab("flow");
+                                        runWithStudioGuard(() => {
+                                          setActiveWsId(ws.id);
+                                          setActiveFlowId(flow.flow_id);
+                                          setTab("flow");
+                                        });
                                       }}
                                     >
                                       {dotCls && (
@@ -824,7 +881,7 @@ export function App() {
             type="button"
             title="设置 (Ctrl + ,)"
             className={`zf-nav-item zf-sidebar-settings-btn ${tab === "settings" ? "is-active" : ""}`.trim()}
-            onClick={() => setTab("settings")}
+            onClick={() => runWithStudioGuard(() => setTab("settings"))}
           >
             <span className="zf-nav-item-main">
               <Settings size={15} style={{ flexShrink: 0 }} />
@@ -906,11 +963,11 @@ export function App() {
 
           {tab === "studio" && (
             <WorkflowStudioView
+              ref={studioRef}
               marketEntries={marketEntries}
               runtimeConfigs={runtimeConfigs}
               agents={agents}
-              sharedSkills={sharedSkills}
-              sharedMcps={sharedMcps}
+              onDirtyChange={setStudioDirty}
               onPublished={async () => {
                 const mkts = await api.marketSearch("");
                 setMarketEntries(mkts);

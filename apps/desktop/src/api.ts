@@ -239,11 +239,11 @@ export const api = {
   marketGetYaml: (id: string, version?: string) =>
     isTauriEnv()
       ? call<string>("market_get_yaml", { id, version })
-      : mockBackend.marketGetYaml(id),
+      : mockBackend.marketGetYaml(id, version),
   marketGetLayout: (id: string, version?: string) =>
     isTauriEnv()
       ? call<string | null>("market_get_layout", { id, version })
-      : mockBackend.marketGetLayout(),
+      : mockBackend.marketGetLayout(id, version),
   marketPublishFromYaml: (
     id: string,
     name: string,
@@ -263,7 +263,15 @@ export const api = {
           workflowYaml,
           layoutJson,
         })
-      : mockBackend.marketPublishFromYaml(id, name, version, description, tags, workflowYaml),
+      : mockBackend.marketPublishFromYaml(
+          id,
+          name,
+          version,
+          description,
+          tags,
+          workflowYaml,
+          layoutJson
+        ),
   marketDeleteWorkflow: (id: string, version: string) =>
     isTauriEnv()
       ? call<void>("market_delete_workflow", { id, version })

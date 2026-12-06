@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { FileCode2, Play, Search, Store, Trash2 } from "lucide-react";
 import { api } from "../api";
+import { isBuiltinWorkflowEntry } from "../components/studio/studioModel";
 import {
   Badge,
   Button,
@@ -81,10 +82,7 @@ export function MarketView({
             <EmptyState icon={<Store size={18} />} title="无匹配工作流" />
           ) : (
             entries.map((m) => {
-              const isBuiltin =
-                m.tags.includes("builtin") ||
-                m.id === "feature-delivery" ||
-                m.publisher.startsWith("zeroflow.");
+              const isBuiltin = isBuiltinWorkflowEntry(m);
               return (
                 <Card
                   key={`${m.id}@${m.version}`}
