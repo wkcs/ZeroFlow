@@ -35,16 +35,16 @@ orchestrator:
 shared:
   runtime: zero
   model: zero/deterministic-v1
-  skills: [zf-artifact-protocol, zf-approval-protocol]
+  skills: [zf-core]
 nodes:
   - id: clarify
     order: 1
     name: 需求澄清
-    agent: builtins/agents/analyst.md
+    agent: zf.core/worker
     artifacts:
       - name: prd
         type: markdown
-        template: builtins/templates/prd.md
+        template: official-plugins/feature-delivery/templates/prd.md
         path: review/prd.md
 "#;
     let flow_id = "flow-orch-1";
@@ -216,26 +216,19 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
     let store = Store::open(&dir.path().join("host.db")).unwrap();
     let engine = WorkflowEngine::new("ws-hier", "Hier", dir.path(), &root, store.clone()).unwrap();
 
-    let raw_hotfix = fs::read_to_string(root.join("builtins/workflows/hotfix-triage.zf.yaml"))
-        .expect("read hotfix-triage.zf.yaml");
-    let hotfix_zero_yaml = raw_hotfix
-        .replace("runtime: claude-code", "runtime: zero")
-        .replace("runtime: codex", "runtime: zero")
-        .replace("model: claude-sonnet-4-6", "model: zero/deterministic-v1")
-        .replace("model: gpt-5.3-codex", "model: zero/deterministic-v1")
-        .replace(
-            "agent: builtins/agents/debugger.md",
-            "agent: builtins/agents/debugger.md\n    runtime: zero\n    model: zero/deterministic-v1",
-        )
-        .replace(
-            "agent: builtins/agents/tester.md",
-            "agent: builtins/agents/tester.md\n    runtime: zero\n    model: zero/deterministic-v1",
-        );
+    let hotfix_pkg_dir = root.join("official-plugins/hotfix-triage");
+    let raw_hotfix = fs::read_to_string(hotfix_pkg_dir.join("workflow.zf.yaml"))
+        .expect("read hotfix-triage workflow.zf.yaml");
+    let hotfix_zero_yaml = raw_hotfix.replace(
+        "orchestrator:\n  agent: zf.core/orchestrator",
+        "orchestrator:\n  agent: zf.core/orchestrator\n  runtime: zero\n  model: zero/deterministic-v1\nshared:\n  runtime: zero\n  model: zero/deterministic-v1",
+    );
 
     let flow_id = "flow-hotfix-async";
     engine
         .start_flow(flow_id, &hotfix_zero_yaml, serde_json::json!({}))
         .unwrap();
+    engine.attach_flow_package(flow_id, &hotfix_pkg_dir).unwrap();
 
     let zpf_dir = dir.path().join("zpf_hier");
     fs::create_dir_all(&zpf_dir).unwrap();
@@ -657,6 +650,21 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
         .await,
         IpcResponse::Ok { .. }
     ));
+    // 子流 end 收敛后不越权完成父工作流节点，由顶层总编排显式调用 NodeComplete("fix-cycle") 后再解锁 regression
+    assert_eq!(store.get_node(flow_id, "fix-cycle").unwrap().status, "running");
+    assert!(matches!(
+        call_with(
+            root_orch_token.clone(),
+            IpcCommand::NodeComplete {
+                target: "fix-cycle".into(),
+                output: "next".into(),
+                summary: Some("顶层编排验收子流产物并推进".into()),
+                wait_for_review: true,
+            },
+        )
+        .await,
+        IpcResponse::Ok { .. }
+    ));
     assert_eq!(store.get_node(flow_id, "regression").unwrap().status, "ready");
 
     // 验证 zf agent list 完整返回三层派发谱系
@@ -896,7 +904,7 @@ id: stop-guard-demo
 name: 人工停止不唤醒编排测试
 version: 1.0.0
 orchestrator:
-  agent: builtins/agents/orchestrator.md
+  agent: zf.core/orchestrator
   runtime: zero
   model: zero/deterministic-v1
 shared:
@@ -906,11 +914,11 @@ nodes:
   - id: clarify
     order: 1
     name: 需求澄清
-    agent: builtins/agents/analyst.md
+    agent: zf.core/worker
     artifacts:
       - name: prd
         type: markdown
-        template: builtins/templates/prd.md
+        template: official-plugins/feature-delivery/templates/prd.md
         path: review/prd.md
 "#;
     let flow_id = "flow-stop-guard-1";
@@ -957,9 +965,51 @@ nodes:
         })
         .unwrap();
     let ep_c = endpoint.clone();
+    // 1a. ADR-006：显式传入短热等待窗口 hot_wait_ms=20 时，超时后优雅挂起返回 Suspended 并保留 Pending 审批单
+    let suspend_resp = send_ipc_request(
+        &ep_c,
+        &IpcEnvelope {
+            token: node_tok.clone(),
+            command: IpcCommand::Ask {
+                payload: ApprovalPayload::Question {
+                    title: "短窗挂起验证".into(),
+                    prompt: "超窗后应优雅挂起".into(),
+                    fields: vec![QuestionField {
+                        key: "plan".into(),
+                        label: "方案".into(),
+                        field_type: QuestionFieldType::SingleSelect,
+                        required: true,
+                        options: vec!["方案 A".into(), "方案 B".into()],
+                        default_value: Some("方案 A".into()),
+                    }],
+                },
+                hot_wait_ms: Some(20),
+                resume_session_id: Some("sess-suspend-1".into()),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    match suspend_resp {
+        IpcResponse::Suspended { approval_id, message } => {
+            assert!(message.contains("suspended_waiting_human"));
+            engine
+                .submit_approval(
+                    &approval_id,
+                    ApprovalVerdict::Answered {
+                        answers: serde_json::json!({ "plan": "方案 B" }),
+                    },
+                )
+                .unwrap();
+        }
+        other => panic!("hot_wait_ms=20 超窗后应返回 Suspended，实际得到: {other:?}"),
+    }
+
+    // 1b. 不限热等待（hot_wait_ms=None）时持续阻塞至人类提交回答后直接返回 Approved
+    let ep_c2 = ep_c.clone();
     let ask_task = tokio::spawn(async move {
         send_ipc_request(
-            &ep_c,
+            &ep_c2,
             &IpcEnvelope {
                 token: node_tok,
                 command: IpcCommand::Ask {
@@ -975,7 +1025,7 @@ nodes:
                             default_value: Some("方案 A".into()),
                         }],
                     },
-                    hot_wait_ms: Some(20),
+                    hot_wait_ms: None,
                     resume_session_id: None,
                 },
             },
@@ -995,11 +1045,10 @@ nodes:
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // 超过 20ms 许多倍（120ms），仍必须处于阻塞状态而未返回 Suspended
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(
         !ask_task.is_finished(),
-        "审批工具绝不能因 hot_wait_ms 超时返回 Suspended"
+        "hot_wait_ms=None 时应持续阻塞至人类回复"
     );
     let apr = store
         .list_approvals(flow_id)
@@ -1114,7 +1163,7 @@ nodes:
     order: 1
     name: 环境巡检（无交付产物）
     kind: task
-    agent: builtins/agents/analyst.md
+    agent: zf.core/worker
     runtime: zero
     model: zero/deterministic-v1
   - id: end
@@ -1286,17 +1335,18 @@ async fn workflow_node_auto_inherits_child_deliverables_without_copy_and_auto_ve
         WorkflowEngine::new("ws-inh", "InheritCheck", dir.path(), &root, store.clone()).unwrap();
 
     // A) 静态工作流节点继承验证（hotfix-triage -> fix-cycle 继承 patch.fix-patch + self-review.verify-report）
-    let raw_hotfix = fs::read_to_string(root.join("builtins/workflows/hotfix-triage.zf.yaml"))
-        .expect("read hotfix-triage.zf.yaml");
-    let hotfix_zero = raw_hotfix
-        .replace("runtime: claude-code", "runtime: zero")
-        .replace("runtime: codex", "runtime: zero")
-        .replace("model: claude-sonnet-4-6", "model: zero/deterministic-v1")
-        .replace("model: gpt-5.3-codex", "model: zero/deterministic-v1");
+    let hotfix_pkg_dir = root.join("official-plugins/hotfix-triage");
+    let raw_hotfix = fs::read_to_string(hotfix_pkg_dir.join("workflow.zf.yaml"))
+        .expect("read hotfix-triage workflow.zf.yaml");
+    let hotfix_zero = raw_hotfix.replace(
+        "orchestrator:\n  agent: zf.core/orchestrator",
+        "orchestrator:\n  agent: zf.core/orchestrator\n  runtime: zero\n  model: zero/deterministic-v1\nshared:\n  runtime: zero\n  model: zero/deterministic-v1",
+    );
     let flow_id = "flow-inherit-static";
     engine
         .start_flow(flow_id, &hotfix_zero, serde_json::json!({}))
         .unwrap();
+    engine.attach_flow_package(flow_id, &hotfix_pkg_dir).unwrap();
 
     // 尚未登记任何子产物时，检查 fix-cycle 必须自动继承两个子节点的必填产物
     let chk_before = engine
@@ -1480,12 +1530,14 @@ async fn workflow_node_auto_inherits_child_deliverables_without_copy_and_auto_ve
         .all(|i| i.inherited && i.status == "delivered"));
 
     // B) 动态工作流节点继承验证（feature-delivery -> dev-tasks 裂化前不可通过，裂化后继承全部动态子工作流的子产物）
-    let raw_fd = fs::read_to_string(root.join("builtins/workflows/feature-delivery.zf.yaml"))
-        .expect("read feature-delivery.zf.yaml");
+    let fd_pkg_dir = root.join("official-plugins/feature-delivery");
+    let raw_fd = fs::read_to_string(fd_pkg_dir.join("workflow.zf.yaml"))
+        .expect("read feature-delivery workflow.zf.yaml");
     let fd_flow = "flow-inherit-dynamic";
     engine
         .start_flow(fd_flow, &raw_fd, serde_json::json!({}))
         .unwrap();
+    engine.attach_flow_package(fd_flow, &fd_pkg_dir).unwrap();
 
     // 裂化前检查 dev-tasks：模板含必填子产物，不得误报 complete=true
     let dyn_before = engine
@@ -1550,6 +1602,121 @@ async fn workflow_node_auto_inherits_child_deliverables_without_copy_and_auto_ve
             "dev-tasks/mod-a/self-verify.verify-report".to_string(),
         ]
     );
+
+    ipc_srv.shutdown();
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn isolated_git_worktree_captures_and_merges_without_crosstalk() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    Command::new("git").args(["init", "-b", "main"]).arg(&repo).output().unwrap();
+    Command::new("git").arg("-C").arg(&repo).args(["config", "user.email", "test@zeroflow.dev"]).output().unwrap();
+    Command::new("git").arg("-C").arg(&repo).args(["config", "user.name", "ZeroFlow Test"]).output().unwrap();
+    fs::write(repo.join("README.md"), "# base\n").unwrap();
+    Command::new("git").arg("-C").arg(&repo).args(["add", "."]).output().unwrap();
+    Command::new("git").arg("-C").arg(&repo).args(["commit", "--no-gpg-sign", "-m", "init"]).output().unwrap();
+
+    let root = repo_root();
+    let truth_root = dir.path().join("truth");
+    let store = Store::open(&dir.path().join("wt.db")).unwrap();
+    let engine = WorkflowEngine::new_with_truth_root(
+        "ws-wt",
+        "WT",
+        &repo,
+        &root,
+        Some(truth_root),
+        store.clone(),
+    )
+    .unwrap();
+
+    let wf_yaml = r#"
+schema: zeroflow/v1
+id: wt-demo
+name: 真实 Worktree 隔离测试流
+version: 1.0.0
+orchestrator:
+  agent: zf.core/orchestrator
+  runtime: zero
+shared:
+  runtime: zero
+nodes:
+  - id: task-a
+    order: 1
+    name: 隔离任务 A
+    worktree: isolated
+    artifacts:
+      - name: patch
+        type: code
+        path: impl/a.patch
+"#;
+    let flow_id = "flow-wt-1";
+    engine
+        .start_flow(flow_id, wf_yaml, serde_json::json!({}))
+        .unwrap();
+
+    let zpf_dir = dir.path().join("zpf_wt");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = Arc::new(ZeroFlowZpfHost::boot(&zpf_dir, &repo).await.unwrap());
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("wt-e2e");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-wt",
+    );
+    let mut ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer,
+        Arc::new(zf_orchestrator::OrchestratorIpcHandler::new(orch.clone())),
+    )
+    .await
+    .unwrap();
+
+    let _ = orch
+        .execute_node_with_runtime(
+            flow_id,
+            "task-a",
+            "准备在隔离 worktree 写代码",
+            Some("zero"),
+            Duration::from_secs(5),
+        )
+        .await;
+
+    let wt_dir = engine
+        .get_node_worktree_dir(flow_id, "task-a")
+        .expect("isolated node must acquire real git worktree");
+    assert!(wt_dir.is_dir());
+    assert_ne!(wt_dir, repo);
+
+    fs::write(wt_dir.join("feature_a.rs"), "pub fn a() -> i32 { 42 }\n").unwrap();
+    assert!(!repo.join("feature_a.rs").exists());
+
+    let rec = engine
+        .register_artifact(zf_engine::RegisterArtifactParams {
+            flow_id,
+            node_key: "task-a",
+            artifact_name: "patch",
+            from_path: None,
+            from_git: true,
+            registered_by: "worker",
+        })
+        .unwrap();
+    assert!(rec.changed_files.contains(&"feature_a.rs".to_string()));
+    assert!(!repo.join("feature_a.rs").exists());
+
+    let merged = orch.finalize_node_worktree(flow_id, "task-a").await.unwrap();
+    assert_eq!(merged, Some(true));
+    assert!(repo.join("feature_a.rs").is_file());
+    assert!(engine.get_node_worktree_dir(flow_id, "task-a").is_none());
 
     ipc_srv.shutdown();
     if let Ok(host) = Arc::try_unwrap(zpf_host) {

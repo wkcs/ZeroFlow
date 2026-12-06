@@ -90,12 +90,12 @@ name: 全栈特性端到端交付流
 version: 2.0.0
 description: start -> 需求澄清 -> 方案设计 -> 任务拆分 -> 并行研发子工作流(dynamic) -> 动态验收(dynamic) -> end
 orchestrator:
-  agent: builtins/agents/orchestrator.md
+  agent: zf.core/orchestrator
   runtime: zero
   model: zero/deterministic-v1
 shared:
   runtime: codex
-  skills: [zf-artifact-protocol, zf-approval-protocol]
+  skills: [zf-core]
 nodes:
   - id: start
     order: 0
@@ -109,7 +109,7 @@ nodes:
     order: 1
     name: 需求澄清
     kind: task
-    agent: builtins/agents/analyst.md
+    agent: agents/analyst.md
     outputs:
       - id: next
         kind: next
@@ -120,7 +120,7 @@ nodes:
     artifacts:
       - name: prd
         type: markdown
-        template: builtins/templates/prd.md
+        template: templates/prd.md
         path: review/prd.md
     review_gate:
       artifacts: [prd]
@@ -129,12 +129,12 @@ nodes:
     order: 2
     name: 架构与方案设计
     kind: task
-    agent: builtins/agents/architect.md
+    agent: agents/architect.md
   - id: task-split
     order: 3
     name: 开发任务拆分
     kind: task
-    agent: builtins/agents/planner.md
+    agent: agents/planner.md
   - id: dev-tasks
     order: 4
     name: 并行研发子工作流
@@ -149,7 +149,7 @@ nodes:
         label: 失败回退
     workflow:
       orchestrator:
-        agent: builtins/agents/sub-orchestrator.md
+        agent: zf.core/orchestrator
         runtime: zero
       nodes:
         - id: start
@@ -160,7 +160,7 @@ nodes:
           order: 1
           name: 编码实现
           kind: task
-          agent: builtins/agents/developer.md
+          agent: agents/developer.md
           runtime: codex
         - id: verify
           order: 2
@@ -251,7 +251,7 @@ nodes:
     order: 1
     name: 根因复现与诊断
     kind: task
-    agent: builtins/agents/debugger.md
+    agent: agents/debugger.md
   - id: fix-cycle
     order: 2
     name: 最小化修复与自查子工作流
@@ -259,7 +259,7 @@ nodes:
     dynamic: false
     workflow:
       orchestrator:
-        agent: builtins/agents/sub-orchestrator.md
+        agent: zf.core/orchestrator
         runtime: zero
       nodes:
         - id: start
@@ -270,13 +270,13 @@ nodes:
           order: 1
           name: TDD 最小化修复补丁
           kind: task
-          agent: builtins/agents/developer.md
+          agent: agents/developer.md
           runtime: codex
         - id: self-review
           order: 2
           name: 两阶段代码审查与验证
           kind: task
-          agent: builtins/agents/reviewer.md
+          agent: agents/reviewer.md
           runtime: claude-code
         - id: end
           order: 3
@@ -396,7 +396,7 @@ const state: {
       default_model: "gpt-6.2-sol",
       default_reasoning_effort: "medium",
       max_concurrency: 3,
-      skills: ["zf-artifact-protocol", "zf-approval-protocol"],
+      skills: ["zf-core"],
       mcps: ["zeroflow-core"],
       hooks: [],
       cli_tools: ["zf", "cargo"],
@@ -411,7 +411,7 @@ const state: {
       default_model: "sonnet",
       default_reasoning_effort: "medium",
       max_concurrency: 2,
-      skills: ["zf-artifact-protocol"],
+      skills: ["zf-core"],
       mcps: ["zeroflow-core"],
       hooks: [],
       cli_tools: ["zf"],
@@ -1145,7 +1145,7 @@ const state: {
       runtime_id: "codex",
       model_id: "gpt-5-codex",
       content:
-        "tc-sub-1: mcp__zeroflow-core__zf_dispatch_run:{\"target\":\"dev-tasks/token-layer\",\"brief\":\"实现三层设计 Token 与亮暗切换引擎\"}",
+        "tc-sub-1: mcp__zeroflow-core__zf_dispatch:{\"action\":\"run\",\"target\":\"dev-tasks/token-layer\",\"brief\":\"实现三层设计 Token 与亮暗切换引擎\"}",
       metadata_json: JSON.stringify({ session_id: "suborch-sess-400" }),
       created_at: "2026-12-05T10:50:06Z",
     },
@@ -1204,7 +1204,7 @@ const state: {
       runtime_id: "codex",
       model_id: "gpt-5-codex",
       content:
-        "tc-sub-2: mcp__zeroflow-core__zf_dispatch_run:{\"target\":\"dev-tasks/auth-token\",\"brief\":\"构建 UI 原语组件库与工作台视图\"}",
+        "tc-sub-2: mcp__zeroflow-core__zf_dispatch:{\"action\":\"run\",\"target\":\"dev-tasks/auth-token\",\"brief\":\"构建 UI 原语组件库与工作台视图\"}",
       metadata_json: JSON.stringify({ session_id: "suborch-sess-400" }),
       created_at: "2026-12-05T11:21:00Z",
     },
@@ -1454,23 +1454,72 @@ const state: {
   ],
   agents: [
     {
-      id: "developer",
-      name: "工程实现 Agent",
-      description: "高质量代码实现与单元测试交付",
-      role_kind: "executor",
+      id: "orchestrator",
+      name: "ZeroFlow 通用编排 Agent",
+      description: "ZeroFlow Core 内置唯一通用编排 Agent（支持顶层与子工作流作用域编排）",
+      role_kind: "orchestrator",
       source: "builtin",
-      runtime_id: "codex",
+      runtime_id: null,
       model_id: null,
-      reasoning_effort: "medium",
-      skills: ["zf-artifact-protocol", "zf-approval-protocol"],
+      reasoning_effort: null,
+      skills: ["zf-core", "zf-orchestrator"],
       mcps: ["zeroflow-core"],
       hooks: [
         {
-          id: "protect-zeroflow-dir",
+          id: "zf-hook-pre-tool",
           kind: "builtin",
           event: "PreToolUse",
           matcher: "*",
-          command: "",
+          command: "zf hook pre-tool",
+          enabled: true,
+        },
+        {
+          id: "zf-hook-session-start",
+          kind: "builtin",
+          event: "SessionStart",
+          matcher: "startup|resume|compact",
+          command: "zf hook session-start",
+          enabled: true,
+        },
+        {
+          id: "zf-hook-stop",
+          kind: "builtin",
+          event: "Stop",
+          matcher: "*",
+          command: "zf hook stop",
+          enabled: true,
+        },
+      ],
+      cli_tools: ["zf"],
+      tools_policy: {
+        allow_shell: false,
+        allow_file_write: false,
+        worktree_isolation: null,
+        disallowed_tools: [],
+      },
+      env: {},
+      system_prompt: "你是 ZeroFlow Core 内置编排 Agent，严格按 zf-orchestrator 规范监督派发与验收。",
+      created_at: "2026-12-05T00:00:00Z",
+      updated_at: "2026-12-05T00:00:00Z",
+    },
+    {
+      id: "worker",
+      name: "ZeroFlow 通用执行 Agent",
+      description: "ZeroFlow Core 内置通用任务执行 Agent，遵循 zf-core 协议交付",
+      role_kind: "executor",
+      source: "builtin",
+      runtime_id: null,
+      model_id: null,
+      reasoning_effort: null,
+      skills: ["zf-core"],
+      mcps: ["zeroflow-core"],
+      hooks: [
+        {
+          id: "zf-hook-pre-tool",
+          kind: "builtin",
+          event: "PreToolUse",
+          matcher: "*",
+          command: "zf hook pre-tool",
           enabled: true,
         },
       ],
@@ -1482,32 +1531,32 @@ const state: {
         disallowed_tools: [],
       },
       env: {},
-      system_prompt: "你是负责高质量代码实现的 Developer Agent。",
+      system_prompt: "你是 ZeroFlow Core 内置通用执行 Agent。",
       created_at: "2026-12-05T00:00:00Z",
       updated_at: "2026-12-05T00:00:00Z",
     },
   ],
   sharedSkills: [
     {
-      id: "zf-artifact-protocol",
-      name: "ZeroFlow 交付件登记协议",
-      description: "指导 Agent 写草稿至 $ZF_STAGE_DIR 并调用 zf artifact register",
+      id: "zf-core",
+      name: "ZeroFlow Core 核心执行协议",
+      description: "Use on every ZeroFlow agent session to enforce context lookup, artifact registration, human approval escalation, and node reporting",
       source: "builtin",
       source_path: null,
-      content_md: "# Artifact Protocol\nUse `zf artifact register`.",
-      tags: ["builtin"],
+      content_md: "# ZeroFlow Core\nUse `zf_context`, `zf_artifact_register`, `zf_ask`, `zf_node_report`.",
+      tags: ["builtin", "core"],
       enabled: true,
       created_at: "2026-12-05T00:00:00Z",
       updated_at: "2026-12-05T00:00:00Z",
     },
     {
-      id: "zf-approval-protocol",
-      name: "ZeroFlow 审批与提问协议",
-      description: "指导 Agent 通过 zf ask / zf permission request 上报审批中心",
+      id: "zf-orchestrator",
+      name: "ZeroFlow 编排监督协议",
+      description: "Use on every ZeroFlow orchestrator session to manage DAG dispatch, exit_status gating, deliverable verification, and scope boundaries",
       source: "builtin",
       source_path: null,
-      content_md: "# Approval Protocol\nUse `zf ask`.",
-      tags: ["builtin"],
+      content_md: "# ZeroFlow Orchestrator\nUse `zf_flow_status`, `zf_dispatch`, `zf_node_complete`, `zf_flow_archive`.",
+      tags: ["builtin", "core"],
       enabled: true,
       created_at: "2026-12-05T00:00:00Z",
       updated_at: "2026-12-05T00:00:00Z",
@@ -2370,7 +2419,15 @@ export const mockBackend = {
       reasoning_effort: agent?.reasoning_effort ?? ws?.default_reasoning_effort ?? null,
       agent: agentId,
       skills: Array.from(new Set([...(ws?.skills ?? []), ...(agent?.skills ?? [])])),
-      hooks: Array.from(new Set(["protect-zeroflow-dir", ...(ws?.hooks ?? [])])),
+      hooks: Array.from(
+        new Set([
+          "zf-hook-pre-tool",
+          "zf-hook-session-start",
+          "zf-hook-stop",
+          "zf-hook-post-tool",
+          ...(ws?.hooks ?? []),
+        ])
+      ),
       custom_hooks: agent?.hooks.filter((h) => h.kind === "command") ?? [],
       mcp: Array.from(new Set(["zeroflow-core", ...(ws?.mcps ?? []), ...(agent?.mcps ?? [])])),
       cli: Array.from(new Set(["zf", ...(ws?.cli_tools ?? []), ...(agent?.cli_tools ?? [])])),

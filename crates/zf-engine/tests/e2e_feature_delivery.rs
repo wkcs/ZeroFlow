@@ -34,8 +34,8 @@ async fn e2e_five_stage_nested_workflow_dynamic_split_and_rework() {
     )
     .unwrap();
 
-    let wf_yaml =
-        fs::read_to_string(root.join("builtins/workflows/feature-delivery.zf.yaml")).unwrap();
+    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let wf_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
     let flow_id = "20261205-001";
     let flow = engine
         .start_flow(
@@ -44,6 +44,7 @@ async fn e2e_five_stage_nested_workflow_dynamic_split_and_rework() {
             serde_json::json!({ "requirement": "JWT + 账单" }),
         )
         .unwrap();
+    engine.attach_flow_package(flow_id, &pkg_dir).unwrap();
     assert_eq!(flow.status, "running");
     assert_eq!(store.get_node(flow_id, "start").unwrap().status, "running");
     assert_eq!(store.get_node(flow_id, "clarify").unwrap().status, "ready");
@@ -326,10 +327,13 @@ tasks:
             .unwrap();
         engine.complete_node(flow_id, &ver_key).unwrap();
 
-        // 编排 Agent 管控子工作流结束节点，退出后自动完成子工作流节点并解锁下游
+        // 子工作流 `end` 仅收敛子流，不越权自动完成父工作流节点；需由上级编排显式验收并完成父节点
         let sub_end_key = format!("{wf_key}/end");
         assert_eq!(store.get_node(flow_id, &sub_end_key).unwrap().status, "ready");
         engine.complete_node(flow_id, &sub_end_key).unwrap();
+        assert_eq!(store.get_node(flow_id, &sub_end_key).unwrap().status, "completed");
+        assert_eq!(store.get_node(flow_id, &wf_key).unwrap().status, "running");
+        engine.complete_node(flow_id, &wf_key).unwrap();
         assert_eq!(store.get_node(flow_id, &wf_key).unwrap().status, "completed");
     };
 
@@ -343,12 +347,17 @@ tasks:
     );
     complete_subworkflow("billing-api");
 
-    // 编排 Agent 关闭 dev-tasks 动态容器结束节点 -> 容器 dev-tasks 完成并解锁 05-integration-test
+    // 子编排关闭 dev-tasks/end 后仅收敛子流，顶层编排显式验收并完成 dev-tasks 后解锁 05-integration-test
     assert_eq!(
         store.get_node(flow_id, "dev-tasks/end").unwrap().status,
         "ready"
     );
     engine.complete_node(flow_id, "dev-tasks/end").unwrap();
+    assert_eq!(
+        store.get_node(flow_id, "dev-tasks").unwrap().status,
+        "running"
+    );
+    engine.complete_node(flow_id, "dev-tasks").unwrap();
     assert_eq!(
         store.get_node(flow_id, "dev-tasks").unwrap().status,
         "completed"
@@ -417,6 +426,7 @@ tasks:
         .unwrap();
     complete_subworkflow("billing-api");
     engine.complete_node(flow_id, "dev-tasks/end").unwrap();
+    engine.complete_node(flow_id, "dev-tasks").unwrap();
     assert_eq!(
         store.get_node(flow_id, "integration-test").unwrap().status,
         "ready"

@@ -11,16 +11,16 @@ ZeroFlow 需要一套既适合人类手写评审与 Git 版本追踪、又能与
 
 ## 选项
 - **选项 A：声明式 YAML（`.zf.yaml`）+ JSON Schema 校验 + 旁路 `.zf.layout.json`**
-  - 优点：结构清晰、原生支持多行提示词（`prompt_brief`）与紧凑嵌套（`Workflow -> Node -> Step`），符合主流工作流引擎心智；将画布坐标隔离到 `.zf.layout.json` 可彻底避免拖拽节点污染逻辑 Diff。
+  - 优点：结构清晰、原生支持多行提示词（`prompt_brief`）与紧凑嵌套（递归 `Workflow / Node` 嵌套结构），符合主流工作流引擎心智；将画布坐标隔离到 `.zf.layout.json` 可彻底避免拖拽节点污染逻辑 Diff。
 - **选项 B：TOML（与 `zpf.toml` 统一）**
   - 优点：与 Rust/`zpf` 清单风格一致。
-  - 缺点：表达深层嵌套数组对象（`nodes[].steps[].artifacts[]`）时会出现大量 `[[nodes.steps.artifacts]]` 冗余表头，可读性显著下降。
+  - 缺点：表达深层嵌套数组对象（`nodes[].workflow.nodes[].artifacts[]`）时会出现大量冗长表头，可读性显著下降。
 - **选项 C：自定义文本 DSL 或编程脚本（Python/Lua/TS）**
   - 优点：表达灵活。
   - 缺点：工具链成本高，图灵完备脚本极难与图形编排画布实现双向无损同步。
 
 ## 判定标准
-对深层三层结构可读性好、支持严谨 Schema 校验、可被图形画布无损往返编辑。
+对递归嵌套结构可读性好、支持严谨 Schema 校验、可被图形画布无损往返编辑。
 
 ## 决策
 选择 **选项 A**：采用 **YAML（`.zf.yaml`，`schema: zeroflow/v1`）** 作为工作流逻辑真源，配合旁路 `.zf.layout.json` 保存图形布局。

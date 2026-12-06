@@ -181,11 +181,15 @@ impl AgentSessionResource for CodexSession {
                     let req_id = self.alloc_id();
                     thread_req_id = Some(req_id);
                     let mut thread_params = if let Some(rsid) = &self.req.resume_session_id {
-                        json!({
+                        let mut p = json!({
                             "threadId": rsid,
                             "cwd": self.req.cwd,
                             "approvalPolicy": "never"
-                        })
+                        });
+                        if !self.req.system_prompt.trim().is_empty() {
+                            p["developerInstructions"] = json!(self.req.system_prompt);
+                        }
+                        p
                     } else {
                         json!({
                             "cwd": self.req.cwd,
@@ -361,13 +365,18 @@ impl AgentSessionResource for CodexSession {
                         }))
                         .await;
                 }
-                // 截获 Codex 原生 requestApproval：桥接告警并拒绝绕过 ZeroFlow 审批中心的直接交互
+                // 截获 Codex 原生 requestApproval：透出具体动作并拒绝绕过 ZeroFlow 审批中心的直接交互
                 m if m.ends_with("requestApproval") => {
+                    let detail = params
+                        .get("command")
+                        .or_else(|| params.get("reason"))
+                        .or_else(|| params.get("action"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(m);
                     let _ = out
-                        .send(&AgentEvent::Warning(
-                            "拦截 Codex 原生审批请求，请改用 `zf permission request` 或 `zf ask` 上报审批中心"
-                                .into(),
-                        ))
+                        .send(&AgentEvent::Warning(format!(
+                            "拦截 Codex 原生审批请求（{detail}）；请通过 `zf_permission_request` 或 `zf_ask` 上报审批中心"
+                        )))
                         .await;
                     if let Some(req_id) = msg.get("id").cloned() {
                         let _ = self
@@ -540,8 +549,8 @@ async fn probe_codex_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Run
             ),
             capabilities: RuntimeCapability {
                 supports_resume: true,
-                supports_tool_blacklist: true,
-                supports_hooks: true,
+                supports_tool_blacklist: false,
+                supports_hooks: false,
                 supports_mcp: true,
                 supports_reasoning_effort: true,
             },
@@ -599,8 +608,8 @@ async fn probe_codex_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Run
         status_message,
         capabilities: RuntimeCapability {
             supports_resume: true,
-            supports_tool_blacklist: true,
-            supports_hooks: true,
+            supports_tool_blacklist: false,
+            supports_hooks: false,
             supports_mcp: true,
             supports_reasoning_effort: models
                 .iter()

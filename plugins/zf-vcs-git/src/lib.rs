@@ -39,17 +39,37 @@ impl WorktreeLeaseResource for GitWorktreeLease {
     }
 
     async fn merge_into(&self, target_branch: String) -> Result<WitResult<bool, String>> {
-        // 检查工作分支是否有提交并尝试合并到目标分支
-        let _ = Command::new("git")
+        // 仅在存在工作区变更时创建任务提交，避免无改动或无全局 git user 配置导致失败
+        let status_out = Command::new("git")
             .arg("-C")
             .arg(&self.worktree_dir)
-            .args(["add", "-A", "--", ".", ":!.zeroflow"])
-            .output();
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(&self.worktree_dir)
-            .args(["commit", "-m", "zeroflow worktree task snapshot"])
-            .output();
+            .args(["status", "--porcelain"])
+            .output()
+            .map_err(|e| Error::internal(e.to_string()))?;
+        let has_changes = String::from_utf8_lossy(&status_out.stdout)
+            .lines()
+            .any(|l| !l.trim().is_empty() && !l.contains(".zeroflow"));
+        if has_changes {
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&self.worktree_dir)
+                .args(["add", "-A", "--", ".", ":!.zeroflow"])
+                .output();
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&self.worktree_dir)
+                .args([
+                    "-c",
+                    "user.name=ZeroFlow",
+                    "-c",
+                    "user.email=zeroflow@local",
+                    "commit",
+                    "--no-gpg-sign",
+                    "-m",
+                    "zeroflow worktree task snapshot",
+                ])
+                .output();
+        }
 
         let checkout = Command::new("git")
             .arg("-C")
@@ -66,7 +86,18 @@ impl WorktreeLeaseResource for GitWorktreeLease {
         let merge = Command::new("git")
             .arg("-C")
             .arg(&self.repo_root)
-            .args(["merge", "--no-ff", &self.branch_name])
+            .args([
+                "-c",
+                "user.name=ZeroFlow",
+                "-c",
+                "user.email=zeroflow@local",
+                "merge",
+                "--no-ff",
+                "--no-gpg-sign",
+                "-m",
+                &format!("Merge zeroflow task branch {}", self.branch_name),
+                &self.branch_name,
+            ])
             .output()
             .map_err(|e| Error::internal(e.to_string()))?;
         if !merge.status.success() {

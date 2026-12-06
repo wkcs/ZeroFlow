@@ -32,26 +32,46 @@ async fn desktop_backend_full_workbench_lifecycle() {
     assert!(catalog.iter().any(|c| c.id == "feature-delivery"));
     assert!(catalog.iter().any(|c| c.id == "hotfix-triage"));
 
-    // 校验 9 个内置 Agents（含 sub-orchestrator / debugger）与 13 个内置 Skills 均已灌入
+    // 校验 Core 仅内置 2 个基础 Agents（orchestrator / worker）与 2 个极简核心 Skills（zf-core / zf-orchestrator），
+    // 且官方插件包持久化安装在 workflows/<id>/<version>/（含配套 agents/skills/templates）
     let seeded_agents = state.svc_list_agents().unwrap();
-    assert!(seeded_agents.iter().any(|a| a.id == "sub-orchestrator"));
-    assert!(seeded_agents.iter().any(|a| a.id == "debugger"));
+    let builtin_agent_ids: Vec<String> = seeded_agents
+        .iter()
+        .filter(|a| a.source == "builtin")
+        .map(|a| a.id.clone())
+        .collect();
+    assert_eq!(builtin_agent_ids.len(), 2);
+    assert!(builtin_agent_ids.iter().any(|id| id == "orchestrator"));
+    assert!(builtin_agent_ids.iter().any(|id| id == "worker"));
+
     let seeded_skills = state.svc_list_shared_skills().unwrap();
-    assert!(seeded_skills.iter().any(|s| s.id == "zf-orchestration-protocol"));
-    assert!(seeded_skills.iter().any(|s| s.id == "zf-node-execution-protocol"));
-    assert!(seeded_skills.iter().any(|s| s.id == "sp-brainstorming"));
-    assert!(seeded_skills.iter().any(|s| s.id == "sp-systematic-debugging"));
-    assert!(seeded_skills.iter().any(|s| s.id == "sp-test-driven-development"));
+    let builtin_skill_ids: Vec<String> = seeded_skills
+        .iter()
+        .filter(|s| s.source == "builtin")
+        .map(|s| s.id.clone())
+        .collect();
+    assert_eq!(builtin_skill_ids.len(), 2);
+    assert!(builtin_skill_ids.iter().any(|id| id == "zf-core"));
+    assert!(builtin_skill_ids.iter().any(|id| id == "zf-orchestrator"));
+
+    // 官方工作流插件持久化安装目录保留完整领域资产（不删除）
+    let fd_installed = state.workflows_dir().join("feature-delivery").join("3.0.0");
+    assert!(fd_installed.join("agents/developer.md").is_file());
+    assert!(fd_installed.join("skills/sp-brainstorming/SKILL.md").is_file());
+    assert!(fd_installed.join("templates/prd.md").is_file());
 
     // 2. 探测运行时：ZeroAgent (zero) 已被移除，仅保留 4 个真实运行时适配器
     let rts = state.svc_probe_runtimes().await.unwrap();
     assert_eq!(rts.len(), 4);
     assert!(!rts.iter().any(|r| r.id == "zero"));
 
-    // 校验统一配置目录下 skills / agents / mcp / hooks / desktop.db 均已落盘
+    // 校验统一配置目录下 skills / agents / mcp / hooks / desktop.db 均已落盘（且 agent.md 为标准 YAML Frontmatter）
     assert!(state.data_dir.join("desktop.db").is_file());
-    assert!(state.skills_dir().join("zf-orchestration-protocol/SKILL.md").is_file());
-    assert!(state.agents_dir().join("orchestrator.md").is_file());
+    assert!(state.skills_dir().join("zf-core/SKILL.md").is_file());
+    assert!(state.skills_dir().join("zf-orchestrator/SKILL.md").is_file());
+    let orch_md = std::fs::read_to_string(state.agents_dir().join("orchestrator.md")).unwrap();
+    assert!(orch_md.contains("schema: zeroflow-agent/v1"));
+    assert!(!orch_md.contains("\"schema\":"));
     assert!(state.mcp_dir().join("servers.json").is_file());
     assert!(state.hooks_dir().join("hooks.json").is_file());
 
@@ -329,7 +349,7 @@ nodes:
             runtime_id: Some("codex".into()),
             model_id: None,
             reasoning_effort: Some("xhigh".into()),
-            skills: vec!["zf-artifact-protocol".into()],
+            skills: vec!["zf-core".into()],
             mcps: vec![],
             hooks: vec![AgentHookConfig {
                 id: "cargo-fmt".into(),
@@ -355,7 +375,7 @@ nodes:
     assert_eq!(merged.model.as_deref(), Some("gpt-6.2-sol"));
     assert_eq!(merged.reasoning_effort.as_deref(), Some("xhigh"));
     assert!(merged.skills.contains(&"rust-strict".to_string()));
-    assert!(merged.skills.contains(&"zf-artifact-protocol".to_string()));
+    assert!(merged.skills.contains(&"zf-core".to_string()));
     assert!(merged.mcp.contains(&"docs-mcp".to_string()));
     assert!(merged.mcp.contains(&"zeroflow-core".to_string()));
     assert!(merged.hooks.contains(&"protect-zeroflow-dir".to_string()));

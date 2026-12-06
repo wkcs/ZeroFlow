@@ -1,24 +1,25 @@
 # 07 ZeroPluginFW 插件扩展与契约集
 
-ZeroFlow 直接以上级目录的 [**ZeroPluginFW (`zpf`)**](../../../ZeroPluginFW/README.md) 作为微内核与插件体系基座。所有生态扩展均严格遵循 `zpf` 的 WIT 契约体系、能力句柄所有权（`own<T>`）、`Metadata.origin` 防混淆代理调用链与 `.zpk` 签名包规范。
+ZeroFlow 采用**双层插件扩展体系**：
+1. **底层能力插件（基于 [ZeroPluginFW (`zpf`)](../../../ZeroPluginFW/README.md)）**：提供 Runtime 适配器、扩展 Hook 拦截器、自定义交付件 Checker、Git VCS、市场源与桌面通知能力，全部遵循 WIT 强类型契约、`own<T>` 租约句柄与 `.zpk` 签名规范；
+2. **上层领域工作流插件包（`.zfw` 归档，见 [第 08 章](08-工作台UI与工作流市场设计.md)）**：提供具体业务工作流（`.zf.yaml`）及其配套的领域 Agent、工程方法论 Skill、Markdown 模板、扩展 MCP 与自定义 Command Hook，彻底与 ZeroFlow Core 解耦（[ADR-009](../adr/ADR-009-极简内置核心与工作流插件资产边界.md)）。
 
 ---
 
-## 1. 混合加载架构：静态嵌入式核心 + 动态 `.zpk` 生态
+## 1. ZPF 混合加载架构：静态嵌入式核心 + 动态 `.zpk` 生态
 
-参考 `ZeroPluginFW` 第 09 章与 `examples/zero-agent` 的双模装配经验，ZeroFlow 宿主（`zf-host`）同时采用两种插件装载方式：
-1. **官方内置核心插件（Static Boot）**：通过 `Boot::new().static_plugin(&...)` 编译期静态链接进 ZeroFlow 桌面二进制与 CLI，确保零外部依赖开箱即用：
-   - `zf.runtime.claude`、`zf.runtime.codex`、`zf.runtime.opencode`、`zf.runtime.cursor`、`zf.runtime.zero`
-   - `zf.hook.builtin`
-   - `zf.vcs.git`
-   - `zf.market.local` / `zf.market.git`
-2. **第三方 / 用户自定义扩展插件（Dynamic `.zpk`）**：存放在 `$ZF_HOME/plugins/`，通过 `zpf-pack` 验签（Ed25519 + `TrustStore` + `CHECKSUMS.blake3`）与 `zpf-plan`（PubGrub 求解 + `zpf.lock`）动态加载，支持 Wasm（`wasm32-wasip2`）、JS/TS（Deno/Node）、进程外隔离原生插件（`proc` + OS 沙箱）及通用可执行桥接（`exec`），支持运行期热插拔与蓝绿升级。
+ZeroFlow 宿主（`zf-host`）同时采用两种 ZPF 插件装载方式：
+1. **官方静态内置基础插件（Static Boot）**：编译期静态链接进桌面二进制，零外部依赖开箱即用：
+   - Runtime 适配器：`zf.runtime.claude`、`zf.runtime.codex`、`zf.runtime.opencode`、`zf.runtime.cursor`（测试/CI 特性下额外编译 `zf.runtime.zero` 确定性仿真器，生产二进制不含仿真运行时）；
+   - 拦截器：`zf.hook.builtin`（作为 `zf hook pre-tool / post-tool / stop` 的核心校验规则库与 ZPF Hook 链首节点）；
+   - 交付检查器：`zf.checker.builtin`（Markdown 模板、秘钥脱敏与 PatchSet 合规扫描）；
+   - 版本控制：`zf.vcs.git`（真实 Git Worktree 租约与隐藏 Checkpoint Ref）；
+   - 市场源与通知：`zf.market.local`、`zf.market.git`、`zf.notifier.desktop`。
+2. **第三方 / 用户自定义扩展插件（Dynamic `.zpk`）**：存放在 `$ZF_HOME/plugins/`，通过 `zpf-pack` Ed25519 验签与 `zpf-plan` 动态加载，支持 Wasm（`wasm32-wasip2`）、JS/TS、进程外隔离原生插件（`proc`）与通用桥接（`exec`）。
 
 ---
 
-## 2. ZeroFlow 核心 WIT 契约集（`contracts/`）
-
-以下 6 组契约遵循 `ZeroPluginFW` 的 WIT 语法与扩展注解（`/// @open`、`/// @timeout(...)`、`/// @idempotent`、`resource`）。
+## 2. ZeroFlow 核心 WIT 契约集（对齐 `contracts/zeroflow.wit`）
 
 ### 2.1 `zeroflow:runtime@1.0.0`（Agent 运行时适配器契约）
 
@@ -31,19 +32,27 @@ interface types {
     supports-tool-blacklist: bool,
     supports-hooks: bool,
     supports-mcp: bool,
+    supports-reasoning-effort: bool,
   }
 
   record model-descriptor {
     id: string,
     display-name: string,
     context-window: u32,
+    description: option<string>,
+    is-default: bool,
+    default-reasoning-effort: option<string>,
+    supported-reasoning-efforts: list<string>,
   }
 
   record runtime-info {
     id: string,
     display-name: string,
     cli-version: option<string>,
+    binary-path: option<string>,
+    online: bool,
     authenticated: bool,
+    account-label: option<string>,
     status-message: option<string>,
     capabilities: runtime-capability,
     models: list<model-descriptor>,
@@ -57,6 +66,9 @@ interface types {
   record exec-request {
     cwd: string,
     model: string,
+    reasoning-effort: option<string>,
+    binary-path: option<string>,
+    extra-args: list<string>,
     system-prompt: string,
     prompt: string,
     env: list<env-pair>,
@@ -75,43 +87,46 @@ interface types {
     cache-read-tokens: u64,
   }
 
-  /// 开放变体（ZPF ADR-015）：未来新增遥测事件类型仅升 minor，旧消费者可平滑忽略未知分支
   /// @open
   variant agent-event {
     session-bound(string),
     thinking-delta(string),
     text-delta(string),
-    tool-started(tuple<string, string>),     // (call_id, tool_name_and_args_json)
-    tool-finished(tuple<string, bool, string>), // (call_id, is_error, output)
+    tool-started(tuple<string, string>),
+    tool-finished(tuple<string, bool, string>),
     usage(token-usage),
     warning(string),
-    completed(option<string>),               // 可选最终 summary
+    completed(option<string>),
     failed(string),
   }
 }
 
 interface adapter {
-  use types.{runtime-info, exec-request, agent-event};
+  use types.{runtime-info, exec-request, agent-event, env-pair};
 
-  /// 探测本机运行时可用性、版本与已登录状态
   /// @idempotent
   /// @timeout(10s)
   probe: func() -> runtime-info;
 
-  /// 受控执行会话能力对象：丢弃 own<agent-session> 自动触发 $release 清理子进程
+  /// @idempotent
+  /// @timeout(15s)
+  probe-with-config: func(binary-path: option<string>, env: list<env-pair>) -> runtime-info;
+
   resource agent-session {
     events: func() -> stream<agent-event>;
     send-followup: func(message: string) -> result<_, string>;
     interrupt: func() -> result<_, string>;
   }
 
-  /// 启动或恢复一次执行会话
   /// @timeout(none)
   execute: func(req: exec-request) -> result<own<agent-session>, string>;
 }
 ```
 
-### 2.2 `zeroflow:hook@1.0.0`（生命周期安全与审计拦截器）
+### 2.2 `zeroflow:hook@1.0.0`（实时同步拦截扩展契约）
+
+> **v3 调用路径纠正**：`zeroflow:hook` 插件**严禁在外部子进程退出后再做“事后审计”**！正确实时调用链为：
+> `Runtime 原生 PreToolUse/PostToolUse/Stop 钩子` → `zf hook <event>` → **本地 IPC 同步请求 ZeroFlow Core** → **顺序执行内置精准规则 + 所有已启用 `zeroflow:hook` ZPF 插件** → 返回封闭决策 `hook-decision` 当场放行或阻断！
 
 ```wit
 package zeroflow:hook@1.0.0;
@@ -136,8 +151,8 @@ interface types {
   variant hook-decision {
     allow,
     deny(string),
-    rewrite(string),                         // 重写后的 arguments-json
-    require-approval(string),                // 原因说明，转入 Approval Hub
+    rewrite(string),
+    require-approval(string),
   }
 }
 
@@ -149,7 +164,6 @@ interface interceptor {
 
   after-tool: func(ctx: hook-context, call: tool-invocation, is-error: bool, output: string);
 
-  /// Step/Node 结束退出前守卫，返回 deny 可阻断 AI 过早退出
   before-stop: func(ctx: hook-context, pending-artifacts: list<string>, has-open-approval: bool) -> hook-decision;
 }
 ```
@@ -160,17 +174,8 @@ interface interceptor {
 package zeroflow:checker@1.0.0;
 
 interface checker {
-  enum artifact-kind {
-    markdown,
-    code,
-    binary,
-  }
-
-  enum severity {
-    info,
-    warning,
-    error,
-  }
+  enum artifact-kind { markdown, code, binary }
+  enum severity { info, warning, error }
 
   record check-finding {
     severity: severity,
@@ -220,15 +225,13 @@ interface vcs {
     changed-files: list<string>,
   }
 
-  /// 能力对象租约：任务结束丢弃 own<worktree-lease> 时可触发清理检查
   resource worktree-lease {
     path: func() -> string;
     capture-checkpoint: func(ref-path: string, base-ref: option<string>) -> result<checkpoint-result, string>;
-    merge-into: func(target-branch: string) -> result<bool, string>; // false 表示存在冲突
+    merge-into: func(target-branch: string) -> result<bool, string>;
   }
 
   acquire-worktree: func(spec: worktree-spec) -> result<own<worktree-lease>, string>;
-
   capture-direct: func(repo-root: string, ref-path: string, base-ref: option<string>) -> result<checkpoint-result, string>;
 }
 ```
@@ -250,9 +253,7 @@ interface registry-source {
 
   /// @idempotent
   search: func(query: string) -> result<list<workflow-summary>, string>;
-
   fetch-package: func(id: string, version: string, dest-dir: string) -> result<string, string>;
-
   publish-package: func(zfw-archive-path: string) -> result<string, string>;
 }
 
@@ -282,66 +283,8 @@ interface notifier {
 
 ---
 
-## 3. ZeroFlow 插件清单与宿主应用配置示例
+## 3. 利用 ZPF 安全原语加固 ZeroFlow
 
-### 3.1 示例第三方 Wasm Checker 插件清单（`zpf.toml`）
-
-严格遵循 `ZeroPluginFW` 真实清单字段规范：
-
-```toml
-schema = 1
-
-[plugin]
-name = "community.checker.openapi"
-version = "0.2.0"
-publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
-description = "校验技术方案中的 OpenAPI 区块合法性"
-license = "MIT"
-
-[runtime]
-loader = "wasm"
-
-[runtime.wasm]
-module = "artifacts/wasm/openapi_checker.wasm"
-
-[contracts]
-"zeroflow.contracts" = { version = "^1.0", publisher = "zeroflow" }
-
-[[provides]]
-interface = "zeroflow.checker/checker@1.0.0"
-attributes = { kind = "openapi" }
-
-[permissions]
-# 纯静态语法校验，零网络零磁盘写入权限
-```
-
-### 3.2 ZeroFlow 宿主应用装配示例（`zpf.app.toml`）
-
-```toml
-schema = 1
-
-[app]
-name = "zeroflow-desktop"
-version = "0.1.0"
-
-[plugins."zf.runtime.claude"]
-enabled = true
-
-[plugins."zf.runtime.codex"]
-enabled = true
-
-[plugins."zf.hook.builtin"]
-enabled = true
-
-[plugins."community.checker.openapi"]
-source = "zpk:community.checker.openapi-0.2.0.zpk"
-trust = "sandboxed"
-```
-
----
-
-## 4. 利用 ZPF 安全原语加固 ZeroFlow
-
-1. **能力对象防泄漏**：Runtime 子进程会话（`own<agent-session>`）与 Git Worktree（`own<worktree-lease>`）全部封装为 ZPF 资源句柄。无论编排器 panic、用户强关流还是看门狗超时，只要 Rust 端 `Drop` 掉句柄，ZPF 内核自动触发 `$release` 回收资源。
-2. **防混淆代理（`Metadata.origin`）**：当第三方 `zeroflow:hook` 或 `zeroflow:checker` 插件被调用时，内核自动注入不可伪造的调用链 `origin`，防止低权限插件诱导高权限 `zeroflow:vcs` 插件越权操作。
-3. **运行期最小授权动态收紧**：通过 ZPF `zpf.kernel/lifecycle` 的 `update-grants` 能力，在运行特定敏感节点前可动态收紧插件声明的目录/网络权限上限并输出统一 `audit` 审计流。
+1. **能力对象防泄漏**：Runtime 子进程会话（`own<agent-session>`）与 Git Worktree（`own<worktree-lease>`）全部封装为 ZPF 资源句柄，Rust 端 `Drop` 即触发 `$release` 自动回收进程树与临时 Worktree。
+2. **防混淆代理（`Metadata.origin`）**：第三方 `zeroflow:hook` 或 `zeroflow:checker` 插件调用时，内核自动注入不可伪造调用链 `origin`，防止低权限插件诱导高权限 `zeroflow:vcs` 越权。
+3. **第三方插件分级信任**：动态 `.zpk` 扩展遵循 ZPF `TrustStore`（`full` / `isolated` / `sandboxed`）与 Ed25519 验签，与宿主静态核心明确隔离。

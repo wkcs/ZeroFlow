@@ -26,17 +26,25 @@ struct CursorSession {
 #[zpf_sdk::async_trait]
 impl AgentSessionResource for CursorSession {
     async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
+        let effective_prompt = if self.req.resume_session_id.is_none()
+            && !self.req.system_prompt.trim().is_empty()
+        {
+            format!(
+                "[System Instructions]\n{}\n\n[User Task]\n{}",
+                self.req.system_prompt.trim(),
+                self.req.prompt
+            )
+        } else {
+            self.req.prompt.clone()
+        };
+
         let mut cmd = Command::new(&self.binary);
         cmd.current_dir(&self.req.cwd)
-            .args([
-                "-p",
-                &self.req.prompt,
-                "--output-format",
-                "stream-json",
-                "--model",
-                &self.req.model,
-            ])
-            .stdin(Stdio::null())
+            .args(["-p", &effective_prompt, "--output-format", "stream-json"]);
+        if !self.req.model.trim().is_empty() {
+            cmd.args(["--model", &self.req.model]);
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -220,7 +228,7 @@ impl Adapter for CursorRuntimeImpl {
                 supports_resume: true,
                 supports_tool_blacklist: false,
                 supports_hooks: false,
-                supports_mcp: true,
+                supports_mcp: false,
                 supports_reasoning_effort: false,
             },
             models,

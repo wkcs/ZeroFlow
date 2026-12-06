@@ -66,7 +66,7 @@ nodes:
     artifacts:
       - name: prd
         type: markdown
-        template: builtins/templates/prd.md
+        template: official-plugins/feature-delivery/templates/prd.md
         path: review/prd.md
     review_gate:
       artifacts: [prd]

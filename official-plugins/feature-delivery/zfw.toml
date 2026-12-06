@@ -1,0 +1,13 @@
+schema = 1
+id = "feature-delivery"
+name = "标准特性研发交付流"
+version = "3.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+description = "遵循 Superpowers 工程方法论：需求头脑风暴澄清 -> 架构方案设计 -> 可执行任务拆分 -> 动态并发研发子工作流（TDD 实现 + 两阶段审查）-> 端到端集成验收并归档"
+tags = ["official", "sdlc", "superpowers", "feature-delivery"]
+entry = "workflow.zf.yaml"
+
+[assets]
+agents_dir = "agents"
+skills_dir = "skills"
+templates_dir = "templates"

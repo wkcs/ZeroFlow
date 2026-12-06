@@ -2,7 +2,7 @@
 //! 整合确定性引擎（`WorkflowEngine`）、ZeroPluginFW 多 Runtime 调度、Hook 守卫、Checker 合规核查、Notifier 通知、看门狗与实时流式协同。
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -18,10 +18,11 @@ use zf_contracts::dsl::{
 };
 use zf_contracts::model::{ArtifactType, RunRole, RunTokenClaims, ThreadStatus};
 use zf_contracts::zeroflow_checker::checker::{ArtifactKind, CheckRequest, Severity};
-use zf_contracts::zeroflow_hook::types::{HookContext, HookDecision, ToolInvocation};
+use zf_contracts::zeroflow_hook::types::{HookContext, HookDecision};
 use zf_contracts::zeroflow_notifier::notifier::{Notification, NotifyKind};
 use zf_contracts::zeroflow_runtime::adapter::AgentSession;
 use zf_contracts::zeroflow_runtime::types::AgentEvent;
+use zf_contracts::zeroflow_vcs::vcs::{WorktreeLease, WorktreeSpec};
 use zf_engine::{render_review_feedback, EngineError, WorkflowEngine};
 use zf_host::{RunTokenSigner, ZeroFlowZpfHost};
 use zf_store::{
@@ -33,7 +34,8 @@ use zpf_codec::WitResult;
 use zpf_sdk::InvokeOpts;
 
 use crate::execenv::{
-    prepare_exec_env, ExecEnvError, ExecEnvSpec, ResolvedMcpServer, ResolvedSkillContent,
+    prepare_exec_env, AvailableSkillHint, ExecEnvError, ExecEnvSpec, ResolvedMcpServer,
+    ResolvedSkillContent,
 };
 use crate::watchdog::{drain_events_with_watchdog_pausable, WatchdogError};
 
@@ -458,6 +460,12 @@ impl Drop for ActiveRunGuard {
     }
 }
 
+struct ActiveWorktreeLease {
+    lease: Arc<WorktreeLease>,
+    path: PathBuf,
+    target_branch: String,
+}
+
 #[derive(Clone)]
 pub struct OrchestratorService {
     engine: WorkflowEngine,
@@ -468,6 +476,7 @@ pub struct OrchestratorService {
     flow_updated_cb: Option<FlowUpdatedCallback>,
     active_runs: ActiveFlowRuns,
     session_locks: Arc<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    worktree_leases: Arc<StdMutex<HashMap<(String, String), ActiveWorktreeLease>>>,
 }
 
 impl OrchestratorService {
@@ -487,6 +496,180 @@ impl OrchestratorService {
             flow_updated_cb: None,
             active_runs: ActiveFlowRuns::default(),
             session_locks: Arc::new(StdMutex::new(HashMap::new())),
+            worktree_leases: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    /// 针对声明 `worktree: isolated`（或从父工作流/Agent 策略继承）的节点，按作用域获取或复用真实 Git Worktree 租约。
+    async fn ensure_node_worktree(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        eff: &EffectiveNodeConfig,
+    ) -> Result<Option<PathBuf>, OrchestratorError> {
+        let store = self.engine.store();
+        let Ok(flow) = store.get_flow(flow_id) else {
+            return Ok(None);
+        };
+        let Ok(wf) = parse_workflow_yaml(&flow.workflow_yaml) else {
+            return Ok(None);
+        };
+        let Ok(node_rec) = store.get_node(flow_id, node_key) else {
+            return Ok(None);
+        };
+        let Some(scope_key) = resolve_worktree_scope_key(&wf, &node_rec, eff) else {
+            return Ok(None);
+        };
+
+        let repo_root = self.engine.workspace_root();
+        if !zf_vault::git_checkpoint::is_git_repo(repo_root) || !git_has_head(repo_root) {
+            return Ok(None);
+        }
+
+        // 若该作用域已持有活跃租约（如同一子任务内的 implement -> self-verify 或返工重试），直接复用
+        if let Some(existing_path) = {
+            let guard = self.worktree_leases.lock().unwrap();
+            guard
+                .get(&(flow_id.to_string(), scope_key.clone()))
+                .filter(|w| w.path.is_dir())
+                .map(|w| w.path.clone())
+        } {
+            self.engine
+                .set_node_worktree_dir(flow_id, &scope_key, existing_path.clone());
+            self.engine
+                .set_node_worktree_dir(flow_id, node_key, existing_path.clone());
+            return Ok(Some(existing_path));
+        }
+
+        let Ok(vcs) = self.zpf_host.vcs_client() else {
+            return Ok(None);
+        };
+        let target_branch = git_current_branch(repo_root).unwrap_or_else(|| "main".to_string());
+        let sanitized_scope = scope_key
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect::<String>();
+        let wt_base = self
+            .engine
+            .vault()
+            .truth_root()
+            .map(|tr| tr.join("worktrees"))
+            .unwrap_or_else(|| std::env::temp_dir().join("zf-worktrees").join(&self.workspace_id));
+        let wt_target_dir = wt_base.join(flow_id).join(&sanitized_scope);
+        if wt_target_dir.exists() {
+            let _ = std::fs::remove_dir_all(&wt_target_dir);
+        }
+
+        let spec = WorktreeSpec {
+            repo_root: repo_root.display().to_string(),
+            flow_id: flow_id.to_string(),
+            task_key: sanitized_scope,
+            base_ref: "HEAD".to_string(),
+            target_dir: wt_target_dir.display().to_string(),
+        };
+        match vcs
+            .acquire_worktree(spec, InvokeOpts::default())
+            .await
+            .map_err(|e| OrchestratorError::Runtime(format!("申请 Git Worktree 失败: {e}")))?
+        {
+            WitResult::Ok(lease) => {
+                let path_str = lease
+                    .path(InvokeOpts::default())
+                    .await
+                    .map_err(|e| OrchestratorError::Runtime(e.to_string()))?;
+                let wt_path = PathBuf::from(path_str);
+                self.worktree_leases.lock().unwrap().insert(
+                    (flow_id.to_string(), scope_key.clone()),
+                    ActiveWorktreeLease {
+                        lease: Arc::new(lease),
+                        path: wt_path.clone(),
+                        target_branch,
+                    },
+                );
+                self.engine
+                    .set_node_worktree_dir(flow_id, &scope_key, wt_path.clone());
+                self.engine
+                    .set_node_worktree_dir(flow_id, node_key, wt_path.clone());
+                Ok(Some(wt_path))
+            }
+            WitResult::Err(err) => Err(OrchestratorError::Runtime(format!(
+                "创建隔离 Git Worktree 失败（node={node_key}）: {err}"
+            ))),
+        }
+    }
+
+    /// 节点（或子工作流实例）完成时自动将对应隔离 Worktree 分支合并回目标分支并释放租约；
+    /// 若发生合并冲突则保留现场并记录 `worktree_merge_conflict` 事件，返回 `Ok(Some(false))`。
+    pub async fn finalize_node_worktree(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+    ) -> Result<Option<bool>, OrchestratorError> {
+        let active_opt = {
+            let guard = self.worktree_leases.lock().unwrap();
+            guard
+                .get(&(flow_id.to_string(), node_key.to_string()))
+                .map(|w| (Arc::clone(&w.lease), w.target_branch.clone(), w.path.clone()))
+        };
+        let Some((lease, target_branch, wt_path)) = active_opt else {
+            return Ok(None);
+        };
+        let merged = match lease
+            .merge_into(target_branch.clone(), InvokeOpts::default())
+            .await
+            .map_err(|e| OrchestratorError::Runtime(format!("合并 Worktree 分支失败: {e}")))?
+        {
+            WitResult::Ok(ok) => ok,
+            WitResult::Err(err) => {
+                return Err(OrchestratorError::Runtime(format!(
+                    "合并 Worktree 分支到 `{target_branch}` 失败: {err}"
+                )));
+            }
+        };
+
+        if merged {
+            self.worktree_leases
+                .lock()
+                .unwrap()
+                .remove(&(flow_id.to_string(), node_key.to_string()));
+            self.engine.clear_node_worktree_dir(flow_id, node_key);
+            let _ = self.engine.vault().append_event_and_refresh(
+                flow_id,
+                "worktree_merged",
+                "engine",
+                Some(node_key),
+                &serde_json::json!({
+                    "target_branch": target_branch,
+                    "worktree_path": wt_path.display().to_string(),
+                }),
+            );
+            Ok(Some(true))
+        } else {
+            let _ = self.engine.vault().append_event_and_refresh(
+                flow_id,
+                "worktree_merge_conflict",
+                "engine",
+                Some(node_key),
+                &serde_json::json!({
+                    "target_branch": target_branch,
+                    "worktree_path": wt_path.display().to_string(),
+                }),
+            );
+            Ok(Some(false))
+        }
+    }
+
+    /// 释放指定工作流关联的全部剩余 Worktree 租约（归档/删除/强停时调用）。
+    pub fn release_flow_worktrees(&self, flow_id: &str) {
+        let mut guard = self.worktree_leases.lock().unwrap();
+        let keys: Vec<(String, String)> = guard
+            .keys()
+            .filter(|(fid, _)| fid == flow_id)
+            .cloned()
+            .collect();
+        for k in keys {
+            self.engine.clear_node_worktree_dir(&k.0, &k.1);
+            guard.remove(&k);
         }
     }
 
@@ -567,6 +750,10 @@ impl OrchestratorService {
 
     pub fn engine(&self) -> &WorkflowEngine {
         &self.engine
+    }
+
+    pub fn zpf_host(&self) -> &Arc<ZeroFlowZpfHost> {
+        &self.zpf_host
     }
 
     pub fn is_flow_busy(&self, flow_id: &str) -> bool {
@@ -739,6 +926,7 @@ impl OrchestratorService {
         let flow = store.get_flow(flow_id)?;
         let wf = parse_workflow_yaml(&flow.workflow_yaml)?;
         let orch_eff = self.resolve_orchestrator_effective_config(
+            flow_id,
             &wf,
             runtime_override,
             model_override,
@@ -768,6 +956,24 @@ impl OrchestratorService {
         })?;
 
         let trimmed_msg = user_message.trim();
+        // v3.0：引擎自动将首条人类真实需求写入 inputs_json 并刷新 README.md，无需 LLM 手动调用已废弃的 zf_flow_init
+        if !trimmed_msg.is_empty()
+            && !trimmed_msg.starts_with('/')
+            && !trimmed_msg.contains("[SIM:")
+            && extract_user_request(&flow.inputs_json).is_none()
+        {
+            let mut inputs_val: serde_json::Value =
+                serde_json::from_str(&flow.inputs_json).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(obj) = inputs_val.as_object_mut() {
+                obj.insert("user_request".into(), serde_json::json!(trimmed_msg));
+            } else {
+                inputs_val = serde_json::json!({ "user_request": trimmed_msg });
+            }
+            if let Ok(serialized) = serde_json::to_string(&inputs_val) {
+                let _ = store.update_flow_inputs(flow_id, &serialized);
+                let _ = self.engine.vault().refresh_flow_docs(flow_id);
+            }
+        }
         let msg_lower = trimmed_msg.to_ascii_lowercase();
         let first_token = msg_lower.split_whitespace().next().unwrap_or("");
         let nodes = store.list_nodes(flow_id)?;
@@ -918,10 +1124,6 @@ impl OrchestratorService {
                 });
             }
             let ready_keys: Vec<&str> = ready_nodes.iter().map(|n| n.node_key.as_str()).collect();
-            let start_done = nodes
-                .iter()
-                .find(|n| n.node_key == "start")
-                .is_some_and(|n| n.status == "completed");
             let mut history_block = String::new();
             if !recent_history.is_empty() && flow.orchestrator_session_id.is_none() {
                 history_block.push_str("\n\n近期对话上下文：\n");
@@ -930,11 +1132,6 @@ impl OrchestratorService {
                     history_block.push_str(&format!("[{}] {}\n", h.role, snippet));
                 }
             }
-            let start_hint = if !start_done {
-                "\n- 当前处于开始节点，请先调用 `zf_flow_init`（或 `zf flow init --request \"...\"`）初始化工作流状态并将用户的原始请求写入 README.md（禁止直接编辑 README.md），再派发下一个就绪节点；"
-            } else {
-                ""
-            };
             let orch_prompt = if trimmed_msg.contains("[SIM:") {
                 format!(
                     "{trimmed_msg}\n\n---\n[ZeroFlow 编排上下文] flow={flow_id}, run_id={}, ready={ready_keys:?}",
@@ -942,13 +1139,8 @@ impl OrchestratorService {
                 )
             } else {
                 format!(
-                    "当前工作流 `{}` ({}) 状态：`{}`；本编排会话 ID：`{}`；就绪节点：{:?}；待审批项：{:?}。{}\n\n\
-                     [编排执行清单]{}\n\
-                     - 派发节点使用 `zf_dispatch_run`（异步非阻塞，立即返回 `run_id` 与派发记录），随后本轮即可结束等待节点通知唤醒你；若目标为工作流节点，其内部节点由该工作流节点的专属编排 Agent 负责，且工作流节点会自动继承其下所有子节点的必填交付产物；\n\
-                     - 收到节点返回通知后，**第一步必须先核对节点的结束状态 (`exit_status`)**：仅当 `exit_status == completed`（正常结束）才进入验收推进；若为 `failed`（如模型不可用、CLI 报错、超时等错误中止）或 `interrupted`（人工暂停），**严禁**误判为任务完成（即使该节点无必填交付产物也禁止调用 `zf_node_complete`），应先排查错误、必要时通过 `zf_ask` 向人类汇报并等待指示，或修复后恢复重试；\n\
-                     - 正常结束时，ZeroFlow 工具已自动验收交付产物并随通知汇报（普通节点与工作流节点继承的子产物均自动验收，也可调用 `zf_artifact_verify` 复核）；若不齐全，使用 `zf_agent_send`（指定节点会话 `run_id`）或 `zf_node_resume` 唤醒同一节点 Agent 打回补齐；\n\
-                     - 确认正常结束且交付件验收通过后，使用 `zf_node_complete` 按节点选择的出口提交状态（同步更新 README.md；若命中 `review_gate` 将阻塞等待人类评审完成）并路由至下一节点；\n\
-                     - 推进到 `end` 节点并检查完上一节点产物后，使用 `zf_node_complete` 闭环 `end` 并调用 `zf_flow_archive` 打包归档工作流。\n\n\
+                    "工作流 `{}` ({}) 状态：`{}`；本编排会话：`{}`；就绪节点：{:?}；待审批：{:?}。{}\n\
+                     请先调用 `zf_flow_status` 核对状态，按 `zf-orchestrator` 规范使用 `zf_dispatch` / `zf_node_complete` / `zf_flow_archive` 推进。\n\n\
                      用户消息：\n{}",
                     flow.workflow_name,
                     flow_id,
@@ -957,7 +1149,6 @@ impl OrchestratorService {
                     ready_keys,
                     pending_aprs,
                     history_block,
-                    start_hint,
                     trimmed_msg
                 )
             };
@@ -1376,6 +1567,7 @@ impl OrchestratorService {
         let is_workflow_node = node_rec.kind == "workflow";
         let (role, eff, prompt) = if is_workflow_node {
             let eff = match self.resolve_sub_orchestrator_effective_config(
+                flow_id,
                 &wf,
                 nspec,
                 &node_rec,
@@ -1424,6 +1616,7 @@ impl OrchestratorService {
         } else {
             let agent_ref = node_rec.agent_id.as_deref().or(nspec.agent.as_deref());
             let mut eff = match self.resolve_execution_config(
+                flow_id,
                 &wf,
                 nspec,
                 agent_ref,
@@ -2825,6 +3018,7 @@ impl OrchestratorService {
             return false;
         };
         let Ok(orch_eff) = self.resolve_orchestrator_effective_config(
+            flow_id,
             &wf,
             Some(&orch_sess.runtime_id),
             orch_sess.model_id.as_deref(),
@@ -3055,6 +3249,7 @@ impl OrchestratorService {
     #[allow(clippy::too_many_arguments)]
     fn resolve_execution_config(
         &self,
+        flow_id: &str,
         wf: &WorkflowSpec,
         nspec: &NodeSpec,
         agent_ref: Option<&str>,
@@ -3063,10 +3258,23 @@ impl OrchestratorService {
         effort_override: Option<&str>,
     ) -> Result<EffectiveNodeConfig, OrchestratorError> {
         let store = self.engine.store();
+        let pkg_root = self.engine.flow_package_root(flow_id);
         let ws_layer = store
             .get_workspace(&self.workspace_id)?
             .map(workspace_to_merge_layer);
-        let agent_layer = load_agent_layer(store, self.engine.template_root(), agent_ref);
+        let effective_agent_ref = agent_ref.or_else(|| {
+            if nspec.kind == NodeKind::Task {
+                Some("zf.core/worker")
+            } else {
+                None
+            }
+        });
+        let agent_layer = load_agent_layer(
+            store,
+            self.engine.template_root(),
+            pkg_root.as_deref(),
+            effective_agent_ref,
+        );
 
         let prelim_rt = runtime_override
             .map(ToString::to_string)
@@ -3109,18 +3317,21 @@ impl OrchestratorService {
 
     fn resolve_orchestrator_effective_config(
         &self,
+        flow_id: &str,
         wf: &WorkflowSpec,
         runtime_override: Option<&str>,
         model_override: Option<&str>,
         effort_override: Option<&str>,
     ) -> Result<EffectiveNodeConfig, OrchestratorError> {
         let store = self.engine.store();
+        let pkg_root = self.engine.flow_package_root(flow_id);
         let ws_layer = store
             .get_workspace(&self.workspace_id)?
             .map(workspace_to_merge_layer);
         let agent_layer = load_agent_layer(
             store,
             self.engine.template_root(),
+            pkg_root.as_deref(),
             Some(&wf.orchestrator.agent),
         );
         let synth_node = NodeSpec {
@@ -3137,10 +3348,7 @@ impl OrchestratorService {
             runtime: wf.orchestrator.runtime.clone(),
             model: wf.orchestrator.model.clone(),
             reasoning_effort: wf.orchestrator.reasoning_effort.clone(),
-            skills: vec![
-                "zf-orchestration-protocol".into(),
-                "zf-resume-recovery".into(),
-            ],
+            skills: Vec::new(),
             hooks: Vec::new(),
             mcp: Vec::new(),
             cli: Vec::new(),
@@ -3192,6 +3400,7 @@ impl OrchestratorService {
     #[allow(clippy::too_many_arguments)]
     fn resolve_sub_orchestrator_effective_config(
         &self,
+        flow_id: &str,
         wf: &WorkflowSpec,
         nspec: &NodeSpec,
         node_rec: &NodeRecord,
@@ -3200,6 +3409,7 @@ impl OrchestratorService {
         effort_override: Option<&str>,
     ) -> Result<EffectiveNodeConfig, OrchestratorError> {
         let store = self.engine.store();
+        let pkg_root = self.engine.flow_package_root(flow_id);
         let ws_layer = store
             .get_workspace(&self.workspace_id)?
             .map(workspace_to_merge_layer);
@@ -3209,21 +3419,15 @@ impl OrchestratorService {
             .as_deref()
             .or_else(|| sub_orch.map(|o| o.agent.as_str()))
             .or(nspec.agent.as_deref())
-            .unwrap_or("builtins/agents/sub-orchestrator.md");
-        let agent_layer = load_agent_layer(store, self.engine.template_root(), Some(agent_ref));
+            .unwrap_or("zf.core/orchestrator");
+        let agent_layer = load_agent_layer(
+            store,
+            self.engine.template_root(),
+            pkg_root.as_deref(),
+            Some(agent_ref),
+        );
 
-        let mut skills = vec![
-            "zf-orchestration-protocol".to_string(),
-            "zf-resume-recovery".to_string(),
-        ];
-        if nspec.dynamic {
-            skills.push("zf-dynamic-planning".to_string());
-        }
-        for s in &nspec.skills {
-            if !skills.contains(s) {
-                skills.push(s.clone());
-            }
-        }
+        let skills = nspec.skills.clone();
 
         let synth_node = NodeSpec {
             id: nspec.id.clone(),
@@ -3312,10 +3516,11 @@ impl OrchestratorService {
             .iter()
             .map(|a| a.name.clone())
             .collect();
+        let token_id = format!("tok-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let token = self
             .signer
             .sign(&RunTokenClaims {
-                token_id: format!("tok-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                token_id: token_id.clone(),
                 role: target.role,
                 workspace_id: self.workspace_id.clone(),
                 flow_id: target.flow_id.to_string(),
@@ -3323,9 +3528,14 @@ impl OrchestratorService {
                 agent_run_id: target.agent_run_id.map(ToString::to_string),
                 parent_run_id: target.parent_run_id.map(ToString::to_string),
                 allowed_artifacts: allowed_arts,
-                expires_at: Utc::now() + chrono::Duration::hours(2),
+                // 会话级生命周期：放宽至 24h 并由 TokenRevokeGuard 在会话退出时立即吊销，避免长任务硬过期断连
+                expires_at: Utc::now() + chrono::Duration::hours(24),
             })
             .map_err(|e| OrchestratorError::Runtime(e.to_string()))?;
+        let _token_guard = TokenRevokeGuard {
+            signer: self.signer.clone(),
+            token_id,
+        };
 
         let upstream_hints: Vec<String> = store
             .list_artifact_versions(target.flow_id)?
@@ -3341,11 +3551,29 @@ impl OrchestratorService {
             target.rework_count,
         )?;
 
-        let (resolved_skills, resolved_mcps) = resolve_shared_assets(store, &target.eff)?;
+        let flow_pkg_root = self.engine.flow_package_root(target.flow_id);
+        let shared_assets =
+            resolve_shared_assets(store, flow_pkg_root.as_deref(), &target.eff)?;
+        let security_floor = store
+            .get_flow(target.flow_id)
+            .ok()
+            .and_then(|f| parse_workflow_yaml(&f.workflow_yaml).ok())
+            .map(|wf| wf.security_floor)
+            .unwrap_or_default();
+
+        // 若当前执行节点声明或继承 `worktree: isolated` 且工作空间为 Git 仓库，自动申请/复用真实隔离 Worktree
+        let effective_ws_dir = if target.role == RunRole::Executor && target.channel != "orchestrator" {
+            self.ensure_node_worktree(target.flow_id, target.node_key, &target.eff)
+                .await?
+                .unwrap_or_else(|| self.engine.workspace_root().to_path_buf())
+        } else {
+            self.engine.workspace_root().to_path_buf()
+        };
 
         let prepared = prepare_exec_env(ExecEnvSpec {
-            workspace_root: self.engine.workspace_root(),
+            workspace_root: &effective_ws_dir,
             templates_and_builtins_root: self.engine.template_root(),
+            package_root: flow_pkg_root.as_deref(),
             socket_endpoint: &self.socket_endpoint,
             run_token: &token,
             flow_id: target.flow_id,
@@ -3353,8 +3581,10 @@ impl OrchestratorService {
             agent_run_id: target.agent_run_id,
             parent_run_id: target.parent_run_id,
             eff: &target.eff,
-            resolved_skills: &resolved_skills,
-            resolved_mcps: &resolved_mcps,
+            security_floor: &security_floor,
+            resolved_skills: &shared_assets.skills,
+            available_extra_skills: &shared_assets.available_extra_skills,
+            resolved_mcps: &shared_assets.mcps,
             prompt: target.prompt,
             upstream_recall_hints: &upstream_hints,
             rework_context: rework_ctx.as_deref(),
@@ -3444,7 +3674,6 @@ impl OrchestratorService {
         let mut saw_completed = false;
         let mut runtime_failure: Option<String> = None;
         let mut recorded_events: Vec<(String, String)> = Vec::new();
-        let mut tool_calls_to_audit: Vec<(String, String)> = Vec::new();
         let mut thinking_buf = String::new();
         let mut thinking_started_at: Option<Instant> = None;
         let mut thinking_ended_at: Option<Instant> = None;
@@ -3481,6 +3710,8 @@ impl OrchestratorService {
         };
 
         let approval_hub = self.engine.approvals().clone();
+        let wd_flow_id = flow_id_owned.clone();
+        let wd_node_key = node_key_owned.clone();
         let run_id_for_bind = target.agent_run_id.map(ToString::to_string);
         let cancel_rx_check = cancel_rx.clone();
         let drain_res = drain_events_with_watchdog_pausable(
@@ -3489,7 +3720,7 @@ impl OrchestratorService {
             target.semantic_inactivity_timeout,
             Duration::from_secs(1800),
             cancel_rx,
-            move || approval_hub.has_active_waiters(),
+            move || approval_hub.has_active_waiters_for(&wd_flow_id, &wd_node_key),
             |ev| match ev {
                 AgentEvent::SessionBound(sid) => {
                     outcome.session_id = Some(sid.clone());
@@ -3585,7 +3816,6 @@ impl OrchestratorService {
                     );
                     let msg = format!("{cid}: {spec}");
                     recorded_events.push(("tool_call".into(), msg));
-                    tool_calls_to_audit.push((cid.clone(), spec.clone()));
                 }
                 AgentEvent::ToolFinished((cid, is_err, out)) => {
                     let dur_ms = tool_start_times
@@ -3796,26 +4026,8 @@ impl OrchestratorService {
 
         outcome.exit_status = AgentExitStatus::Completed;
 
-        for (cid, spec) in tool_calls_to_audit {
-            let (tname, args) = spec.split_once(':').unwrap_or((&spec, "{}"));
-            let decision = hook
-                .before_tool(
-                    hctx.clone(),
-                    ToolInvocation {
-                        call_id: cid,
-                        tool_name: tname.to_string(),
-                        arguments_json: args.to_string(),
-                    },
-                    InvokeOpts::default(),
-                )
-                .await
-                .map_err(|e| OrchestratorError::Runtime(e.to_string()))?;
-            if let HookDecision::Deny(reason) = decision {
-                return Err(OrchestratorError::GuardBlocked(reason));
-            }
-        }
-
-        // 退出前守卫 (`before_stop`)：在非编排监督直跑模式下，核查是否仍缺失必填交付件且无挂起审批单；
+        // 退出前守卫 (`before_stop`)：在非编排监督直跑模式（及未启用原生 Stop Hook 的 Tier 2 Runtime）下，
+        // 核查是否仍缺失必填交付件且无挂起审批单；工具执行前的实时安全拦截已由原生 `zf hook pre-tool` 在调用前同步完成。
         // 在编排监督模式下交由上一级编排 Agent 核查齐全性并决定是否打回同一节点 Agent 继续补齐。
         if !target.skip_stop_deliverable_guard {
             let registered: Vec<_> = store
@@ -3859,7 +4071,7 @@ impl OrchestratorService {
             return Ok(());
         }
         let store = self.engine.store();
-        let flow_dir = self.engine.vault().flow_dir(flow_id);
+        let flow_dir = self.engine.vault().truth_flow_dir(flow_id);
 
         for spec in artifact_specs {
             let key = format!("{node_key}.{}", spec.name);
@@ -4061,7 +4273,8 @@ fn format_incoming_agent_message(msg: &AgentMessageRecord) -> String {
     }
     if let Some(from_rid) = &msg.from_run_id {
         out.push_str(&format!(
-            "- **回复/追问方式**：可使用 `zf agent send --to {from_rid} --message \"...\"`（或 MCP `zf_agent_send`）向该会话发送后续指令。\n"
+            "- **回复/追问方式**：如需唤醒该节点原会话补齐或追问，请调用 `zf_dispatch(action=\"resume\", target=\"{}\", session_id=\"{from_rid}\", message=\"...\")`。\n",
+            msg.from_node_key
         ));
     }
     out
@@ -4127,14 +4340,9 @@ fn build_task_node_prompt(
             .collect();
         out.push_str(&format!("- **可选完成出口**：{}\n", ports.join(" / ")));
     }
-    let parent_target_hint = parent_run_id.unwrap_or("<parent_run_id>");
-    out.push_str(&format!(
-        "- **标准收口与消息回报**：\n\
-           1. 启动后先调用 `zf flow status` 与 `zf node info` 确认上下文；\n\
-           2. 完成任务后通过 `zf artifact register` 登记全部必填交付件；\n\
-           3. 随后主动调用 `zf agent send --to {parent_target_hint} --output <出口> --message \"<交付摘要与结论>\"`（或 `zf node report --output <出口> --summary \"<摘要>\"`）将完成消息、交付内容及选择的出口发回派发你的上级编排 Agent；\n\
-           4. 若你已主动向上级发送消息，ZeroFlow 不会重复发送；若未主动发送，你退出后 ZeroFlow 会自动将完成结果回传给上级编排 Agent。\n"
-    ));
+    out.push_str(
+        "- **执行与收口提示**：启动后先调 `zf_context` 核对目标与模板；全部必填交付件通过 `zf_artifact_register` 登记后，调用 `zf_node_report` 向上级汇报所选出口。\n",
+    );
     out
 }
 
@@ -4213,13 +4421,8 @@ fn build_sub_workflow_prompt(
             ));
         }
     }
-    let parent_target_hint = parent_run_id.unwrap_or("<parent_run_id>");
     out.push_str(&format!(
-        "- **子工作流编排铁律**：\n\
-           1. 你仅负责编排 `{}` 内部子节点，严禁越权操作外部节点或调用 `zf flow archive`；\n\
-           2. 先调用 `zf flow init --request \"...\"` 初始化内部开始节点（若为 dynamic 节点，先召回上游计划并调用 `zf dispatch split` / `zf dispatch expand`）；\n\
-           3. 使用 `zf dispatch run` 异步派发内部就绪节点（立即返回 `run_id`），待子节点通知唤醒你后，**先核对结束状态 (`exit_status`)**：仅 `completed`（正常结束）才进入验收推进，若为 `failed`（如模型不可用、CLI 报错、超时等）或 `interrupted`（人工暂停），严禁调用 `zf dispatch complete`；正常结束且工具自动验收交付件通过后调用 `zf dispatch complete` 推进，缺失则用 `zf agent send --to <child_run_id>` 或 `zf dispatch resume` 唤醒同一节点补齐；\n\
-           4. 本工作流节点自动继承所有内部子节点的交付产物（不要再拷贝一份），当内部 `{}/end` 完成后，调用 `zf agent send --to {parent_target_hint} --output <出口> --message \"<子工作流交付摘要>\"`（或 `zf node report`）向直接上级 `{}` 回报，工具将自动验收全部继承交付产物并随通知汇报。\n",
+        "- **子工作流作用域与收口提示**：仅编排 `{}` 内部子节点（使用 `zf_flow_status` / `zf_dynamic_expand` / `zf_dispatch` / `zf_node_complete`）；内部 `{}/end` 完成后请调用 `zf_node_report` 向直接上级 `{}` 回报（切勿调用 `zf_flow_archive`）。\n",
         node_rec.node_key, node_rec.node_key, parent_orchestrator
     ));
     out
@@ -4309,10 +4512,40 @@ fn load_runtime_defaults_layer(
 fn load_agent_layer(
     store: &Store,
     template_root: &Path,
+    package_root: Option<&Path>,
     agent_ref: Option<&str>,
 ) -> Option<AgentConfigLayer> {
     let raw_ref = agent_ref?;
-    if let Ok(Some(rec)) = store.get_agent(raw_ref) {
+    let norm_id = normalize_agent_id(raw_ref);
+
+    // 1. 优先 Flow 实例绑定的 `.zfw` 插件包内显式路径（如 `agents/developer.md`）
+    if let Some(pkg) = package_root {
+        let pkg_direct = pkg.join(raw_ref);
+        if pkg_direct.is_file() {
+            if let Ok(content) = std::fs::read_to_string(&pkg_direct) {
+                if let Ok(def) = parse_agent_markdown(&content) {
+                    let mut layer = AgentConfigLayer::from(&def.manifest);
+                    layer.system_prompt = Some(def.system_prompt);
+                    return Some(layer);
+                }
+            }
+        }
+    }
+
+    // 2. 其次 SQLite 全局用户覆写（按规范化 ID 匹配，彻底解决路径引用不命中覆写的 Bug）
+    let rec_opt = store
+        .get_agent(raw_ref)
+        .ok()
+        .flatten()
+        .or_else(|| store.get_agent(&norm_id).ok().flatten())
+        .or_else(|| {
+            if norm_id == "sub-orchestrator" {
+                store.get_agent("orchestrator").ok().flatten()
+            } else {
+                None
+            }
+        });
+    if let Some(rec) = rec_opt {
         let mut builtin_hooks = Vec::new();
         let mut custom_hooks = Vec::new();
         for h in rec.hooks {
@@ -4340,12 +4573,29 @@ fn load_agent_layer(
         });
     }
 
+    // 3. 其次仓库显式路径或 ZeroFlow Core 内置 2 基础 Agent（orchestrator / worker）
     let direct = template_root.join(raw_ref);
     let fallback = template_root
         .join("builtins")
         .join("agents")
-        .join(format!("{}.md", normalize_agent_id(raw_ref)));
-    let path = if direct.is_file() { direct } else { fallback };
+        .join(format!("{norm_id}.md"));
+    let unified_orch_fallback = if norm_id == "sub-orchestrator" {
+        Some(
+            template_root
+                .join("builtins")
+                .join("agents")
+                .join("orchestrator.md"),
+        )
+    } else {
+        None
+    };
+    let path = if direct.is_file() {
+        direct
+    } else if fallback.is_file() {
+        fallback
+    } else {
+        unified_orch_fallback.filter(|p| p.is_file())?
+    };
     let content = std::fs::read_to_string(path).ok()?;
     let def = parse_agent_markdown(&content).ok()?;
     let mut layer = AgentConfigLayer::from(&def.manifest);
@@ -4353,15 +4603,69 @@ fn load_agent_layer(
     Some(layer)
 }
 
+struct TokenRevokeGuard {
+    signer: RunTokenSigner,
+    token_id: String,
+}
+
+impl Drop for TokenRevokeGuard {
+    fn drop(&mut self) {
+        self.signer.revoke_token_id(&self.token_id);
+    }
+}
+
+fn extract_skill_frontmatter_description(md: &str) -> String {
+    let trimmed = md.trim_start();
+    let Some(rest) = trimmed.strip_prefix("---") else {
+        return String::new();
+    };
+    let Some((yaml_block, _)) = rest.split_once("\n---") else {
+        return String::new();
+    };
+    for line in yaml_block.lines() {
+        let l = line.trim();
+        if let Some(val) = l.strip_prefix("description:") {
+            return val.trim().trim_matches('"').trim_matches('\'').to_string();
+        }
+    }
+    String::new()
+}
+
+struct ResolvedSharedAssets {
+    skills: Vec<ResolvedSkillContent>,
+    available_extra_skills: Vec<AvailableSkillHint>,
+    mcps: Vec<ResolvedMcpServer>,
+}
+
 fn resolve_shared_assets(
     store: &Store,
+    package_root: Option<&Path>,
     eff: &EffectiveNodeConfig,
-) -> Result<(Vec<ResolvedSkillContent>, Vec<ResolvedMcpServer>), OrchestratorError> {
+) -> Result<ResolvedSharedAssets, OrchestratorError> {
     let all_skills = store.list_shared_skills()?;
     let all_mcps = store.list_shared_mcps()?;
 
     let mut skills = Vec::new();
+    let mut loaded_ids: std::collections::HashSet<String> = eff.skills.iter().cloned().collect();
+    loaded_ids.insert("zf-core".into());
+    loaded_ids.insert("zf-orchestrator".into());
+
     for sk_id in &eff.skills {
+        // 优先从当前 Flow 绑定的 `.zfw` 插件包 `skills/<id>/SKILL.md` 加载
+        if let Some(pkg) = package_root {
+            let pkg_dir = pkg.join("skills").join(sk_id);
+            let pkg_md = pkg_dir.join("SKILL.md");
+            if pkg_md.is_file() {
+                if let Ok(content) = std::fs::read_to_string(&pkg_md) {
+                    skills.push(ResolvedSkillContent {
+                        id: sk_id.clone(),
+                        content_md: content,
+                        source_dir: Some(pkg_dir),
+                    });
+                    continue;
+                }
+            }
+        }
         if let Some(rec) = all_skills.iter().find(|s| s.id == *sk_id && s.enabled) {
             let source_dir = rec
                 .source_path
@@ -4383,6 +4687,54 @@ fn resolve_shared_assets(
         }
     }
 
+    // Superpowers L1 渐进披露：收集插件包与共享池中未直接绑定到当前节点的扩展技能索引（仅 id + CSO description + 路径）
+    let mut extra_hints = Vec::new();
+    if let Some(pkg) = package_root {
+        let pkg_skills_dir = pkg.join("skills");
+        if let Ok(entries) = std::fs::read_dir(&pkg_skills_dir) {
+            let mut dirs: Vec<_> = entries.flatten().collect();
+            dirs.sort_by_key(|e| e.file_name());
+            for entry in dirs {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let md_path = p.join("SKILL.md");
+                if !md_path.is_file() {
+                    continue;
+                }
+                let id = entry.file_name().to_string_lossy().to_string();
+                if !loaded_ids.insert(id.clone()) {
+                    continue;
+                }
+                let desc = std::fs::read_to_string(&md_path)
+                    .ok()
+                    .map(|raw| extract_skill_frontmatter_description(&raw))
+                    .unwrap_or_default();
+                extra_hints.push(AvailableSkillHint {
+                    id,
+                    description: desc,
+                    path: Some(md_path.display().to_string()),
+                });
+            }
+        }
+    }
+    for rec in &all_skills {
+        if !rec.enabled || !loaded_ids.insert(rec.id.clone()) {
+            continue;
+        }
+        let desc = if !rec.description.trim().is_empty() {
+            rec.description.clone()
+        } else {
+            extract_skill_frontmatter_description(&rec.content_md)
+        };
+        extra_hints.push(AvailableSkillHint {
+            id: rec.id.clone(),
+            description: desc,
+            path: rec.source_path.clone(),
+        });
+    }
+
     let mut mcps = Vec::new();
     for mcp_id in &eff.mcp {
         if let Some(rec) = all_mcps.iter().find(|m| m.id == *mcp_id && m.enabled) {
@@ -4397,7 +4749,11 @@ fn resolve_shared_assets(
             });
         }
     }
-    Ok((skills, mcps))
+    Ok(ResolvedSharedAssets {
+        skills,
+        available_extra_skills: extra_hints,
+        mcps,
+    })
 }
 
 /// 预览指定工作空间下某个 Agent 与默认工作流上下文合并后的有效执行配置。
@@ -4410,7 +4766,7 @@ pub fn preview_merged_agent_config(
     let ws_layer = store
         .get_workspace(workspace_id)?
         .map(workspace_to_merge_layer);
-    let agent_layer = load_agent_layer(store, template_root, Some(agent_id));
+    let agent_layer = load_agent_layer(store, template_root, None, Some(agent_id));
     let target_rt = agent_layer
         .as_ref()
         .and_then(|a| a.runtime_id.clone())
@@ -4540,4 +4896,83 @@ fn parse_tool_spec(spec: &str) -> (String, String, Option<String>) {
     });
 
     (kind.to_string(), raw_title.to_string(), target)
+}
+
+fn resolve_worktree_scope_key(
+    wf: &WorkflowSpec,
+    node_rec: &NodeRecord,
+    eff: &EffectiveNodeConfig,
+) -> Option<String> {
+    use zf_contracts::dsl::WorktreeMode;
+
+    // 1. 从节点自身向上遍历祖先节点解析最终有效的 WorktreeMode
+    let mut mode = find_node_spec(wf, &node_rec.node_key)
+        .map(|n| n.worktree)
+        .unwrap_or(WorktreeMode::Inherit);
+    let mut isolated_owner_wf: Option<String> = None;
+
+    if mode == WorktreeMode::Inherit {
+        let mut cur = node_rec.node_key.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if let Some(pspec) = find_node_spec(wf, parent) {
+                if pspec.worktree != WorktreeMode::Inherit {
+                    mode = pspec.worktree;
+                    if mode == WorktreeMode::Isolated {
+                        // 动态裂化容器下的每个子工作流实例（如 `dev-tasks/auth`）独立一个 Worktree，
+                        // 其内部 `implement` / `self-verify` 共享同一子任务 Worktree 便于直接审查与单测；
+                        // 静态子工作流（如 `fix-cycle`）共享自身子工作流 Worktree。
+                        isolated_owner_wf = node_rec.parent_node_key.clone();
+                    }
+                    break;
+                }
+            }
+            cur = parent;
+        }
+    }
+
+    if mode == WorktreeMode::None {
+        return None;
+    }
+    if mode == WorktreeMode::Inherit
+        && eff.tools_policy.worktree_isolation.as_deref() != Some("isolated")
+    {
+        return None;
+    }
+
+    Some(isolated_owner_wf.unwrap_or_else(|| node_rec.node_key.clone()))
+}
+
+fn git_has_head(repo_root: &Path) -> bool {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--verify", "HEAD"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.output().is_ok_and(|o| o.status.success())
+}
+
+fn git_current_branch(repo_root: &Path) -> Option<String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if name.is_empty() || name == "HEAD" {
+        None
+    } else {
+        Some(name)
+    }
 }

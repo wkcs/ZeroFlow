@@ -26,24 +26,42 @@ struct OpenCodeSession {
 #[zpf_sdk::async_trait]
 impl AgentSessionResource for OpenCodeSession {
     async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
-        let isolated_xdg = std::env::temp_dir().join(format!("zf-opencode-{}", std::process::id()));
+        let uid = &uuid::Uuid::new_v4().simple().to_string()[..12];
+        let isolated_xdg = std::env::temp_dir().join(format!("zf-opencode-{uid}"));
         let cfg_dir = isolated_xdg.join("opencode");
         let _ = std::fs::create_dir_all(&cfg_dir);
-        let cfg_json = serde_json::json!({
+
+        let mcp_map = self
+            .req
+            .mcp_config_path
+            .as_deref()
+            .map(|p| build_opencode_mcp_map(Path::new(p)))
+            .unwrap_or_else(|| serde_json::json!({}));
+
+        let mut instructions = Vec::new();
+        if !self.req.system_prompt.trim().is_empty() {
+            let sys_file = cfg_dir.join("zeroflow-system.md");
+            if std::fs::write(&sys_file, &self.req.system_prompt).is_ok() {
+                instructions.push(sys_file.display().to_string());
+            }
+        }
+
+        let mut cfg_obj = serde_json::json!({
             "$schema": "https://opencode.ai/config.json",
-            "mcp": if let Some(mcp_path) = &self.req.mcp_config_path {
-                serde_json::json!({ "zeroflow-core": { "type": "local", "command": ["zf", "mcp"], "config": mcp_path } })
-            } else {
-                serde_json::json!({})
-            },
+            "mcp": mcp_map,
             "permission": { "question": "deny" }
         });
-        let _ = std::fs::write(cfg_dir.join("opencode.json"), cfg_json.to_string());
+        if !instructions.is_empty() {
+            cfg_obj["instructions"] = serde_json::json!(instructions);
+        }
+        let _ = std::fs::write(cfg_dir.join("opencode.json"), cfg_obj.to_string());
 
         let mut cmd = Command::new(&self.binary);
-        cmd.current_dir(&self.req.cwd)
-            .args(["run", "--format", "json", "--model", &self.req.model])
-            .arg(&self.req.prompt)
+        cmd.current_dir(&self.req.cwd).args(["run", "--format", "json"]);
+        if !self.req.model.trim().is_empty() {
+            cmd.args(["--model", &self.req.model]);
+        }
+        cmd.arg(&self.req.prompt)
             .env("XDG_CONFIG_HOME", &isolated_xdg)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -238,6 +256,51 @@ impl Adapter for OpenCodeRuntimeImpl {
             child: Arc::new(Mutex::new(None)),
         })))
     }
+}
+
+fn build_opencode_mcp_map(mcp_config_path: &Path) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    let Ok(raw) = std::fs::read_to_string(mcp_config_path) else {
+        return serde_json::Value::Object(out);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return serde_json::Value::Object(out);
+    };
+    let Some(servers) = val.get("mcpServers").and_then(|v| v.as_object()) else {
+        return serde_json::Value::Object(out);
+    };
+    for (name, cfg) in servers {
+        if let Some(cmd) = cfg.get("command").and_then(|v| v.as_str()) {
+            let mut cmd_vec = vec![serde_json::Value::String(cmd.to_string())];
+            if let Some(args) = cfg.get("args").and_then(|v| v.as_array()) {
+                for a in args {
+                    if let Some(s) = a.as_str() {
+                        cmd_vec.push(serde_json::Value::String(s.to_string()));
+                    }
+                }
+            }
+            let mut entry = serde_json::json!({
+                "type": "local",
+                "command": cmd_vec,
+                "enabled": true,
+            });
+            if let Some(env) = cfg.get("env").and_then(|v| v.as_object()) {
+                entry["environment"] = serde_json::Value::Object(env.clone());
+            }
+            out.insert(name.clone(), entry);
+        } else if let Some(url) = cfg.get("url").and_then(|v| v.as_str()) {
+            let mut entry = serde_json::json!({
+                "type": "remote",
+                "url": url,
+                "enabled": true,
+            });
+            if let Some(headers) = cfg.get("headers").and_then(|v| v.as_object()) {
+                entry["headers"] = serde_json::Value::Object(headers.clone());
+            }
+            out.insert(name.clone(), entry);
+        }
+    }
+    serde_json::Value::Object(out)
 }
 
 fn read_opencode_models(bin: &str, env: &[EnvPair]) -> Vec<ModelDescriptor> {

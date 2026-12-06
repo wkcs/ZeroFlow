@@ -65,10 +65,7 @@ pub async fn start_ipc_server(
 
     #[cfg(windows)]
     {
-        use tokio::net::windows::named_pipe::ServerOptions;
-        let first_pipe = ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(&endpoint)?;
+        let first_pipe = win_pipe_security::create_secured_pipe(&endpoint, true)?;
 
         tokio::spawn(async move {
             let mut server = first_pipe;
@@ -85,7 +82,7 @@ pub async fn start_ipc_server(
                         tokio::spawn(async move {
                             handle_stream(conn, &signer_c, &*handler_c).await;
                         });
-                        match ServerOptions::new().create(&ep_clone) {
+                        match win_pipe_security::create_secured_pipe(&ep_clone, false) {
                             Ok(next) => server = next,
                             Err(_) => break,
                         }
@@ -97,12 +94,15 @@ pub async fn start_ipc_server(
 
     #[cfg(not(windows))]
     {
+        use std::os::unix::fs::PermissionsExt;
         use tokio::net::UnixListener;
         let _ = std::fs::remove_file(&endpoint);
         if let Some(parent) = std::path::Path::new(&endpoint).parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let listener = UnixListener::bind(&endpoint)?;
+        // 严格限定 Unix Domain Socket 仅当前用户可读写（0600）
+        let _ = std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600));
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -230,6 +230,7 @@ impl IpcCommandHandler for VaultIpcHandler {
                 name,
                 target_node,
                 from_path,
+                content,
                 from_git,
                 metadata,
                 ..
@@ -258,7 +259,9 @@ impl IpcCommandHandler for VaultIpcHandler {
                     spec: art_spec.clone(),
                     dir_rel_path: dir_rel,
                     from_path: from_path.map(PathBuf::from),
+                    content,
                     from_git,
+                    git_cwd: None,
                     registered_by: format!("{:?}", claims.role).to_lowercase(),
                     template_root: self.template_root.clone(),
                     metadata: meta_map,
@@ -270,6 +273,88 @@ impl IpcCommandHandler for VaultIpcHandler {
                         code: "REGISTER_FAILED".into(),
                         message: e.to_string(),
                     },
+                }
+            }
+            IpcCommand::ArtifactRead {
+                mode,
+                target,
+                node_key,
+                section,
+                offset,
+                limit,
+                from_version,
+                to_version,
+                latest_only,
+            } => match mode.as_str() {
+                "list" => {
+                    self.handle(
+                        claims,
+                        IpcCommand::ArtifactList {
+                            node_key,
+                            latest_only,
+                        },
+                    )
+                    .await
+                }
+                "diff" => {
+                    let Some(tgt) = target else {
+                        return IpcResponse::Err {
+                            code: "INVALID_PARAMS".into(),
+                            message: "mode=diff 时必须传入 target".into(),
+                        };
+                    };
+                    self.handle(
+                        claims,
+                        IpcCommand::ArtifactDiff {
+                            target: tgt,
+                            from_version,
+                            to_version,
+                        },
+                    )
+                    .await
+                }
+                other => {
+                    let Some(tgt) = target else {
+                        return IpcResponse::Err {
+                            code: "INVALID_PARAMS".into(),
+                            message: format!("mode={other} 时必须传入 target"),
+                        };
+                    };
+                    let level = match other {
+                        "section" => zf_contracts::ipc::RecallLevel::Section,
+                        "full" => zf_contracts::ipc::RecallLevel::Full,
+                        _ => zf_contracts::ipc::RecallLevel::Summary,
+                    };
+                    self.handle(
+                        claims,
+                        IpcCommand::ArtifactRecall {
+                            target: tgt,
+                            level,
+                            section,
+                            offset,
+                            limit,
+                        },
+                    )
+                    .await
+                }
+            },
+            IpcCommand::Context { target } => {
+                let node_key = target
+                    .or_else(|| claims.node_key.clone())
+                    .unwrap_or_else(|| "_orchestrator".into());
+                let artifacts = self
+                    .store
+                    .list_artifact_versions(&claims.flow_id)
+                    .unwrap_or_default();
+                IpcResponse::Ok {
+                    data: serde_json::json!({
+                        "flow_id": claims.flow_id,
+                        "node_key": node_key,
+                        "role": format!("{:?}", claims.role).to_lowercase(),
+                        "scope": claims.orchestrator_scope(),
+                        "allow_orchestrator_patch": self.workflow.security_floor.allow_orchestrator_patch,
+                        "artifacts": artifacts,
+                    }),
                 }
             }
             IpcCommand::ArtifactRecall {
@@ -441,5 +526,154 @@ impl IpcCommandHandler for VaultIpcHandler {
                 message: format!("当前轻量金库模式未挂载完整引擎处理器: {other:?}"),
             },
         }
+    }
+}
+
+/// Windows Named Pipe 安全描述符模块：通过当前进程 Token SID 构造仅允许当前用户与 SYSTEM 访问的 DACL，
+/// 并开启 `reject_remote_clients(true)`，消除同机其他本地用户越权连接风险。
+#[cfg(windows)]
+mod win_pipe_security {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const SDDL_REVISION_1: u32 = 1;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+    }
+
+    struct LocalMemGuard(*mut c_void);
+    impl Drop for LocalMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    fn current_user_sid_string() -> Option<String> {
+        unsafe {
+            let mut token: *mut c_void = ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
+            let mut needed: u32 = 0;
+            GetTokenInformation(token, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
+            if needed == 0 {
+                CloseHandle(token);
+                return None;
+            }
+            let mut buf = vec![0u8; needed as usize];
+            let ok = GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                buf.as_mut_ptr() as *mut c_void,
+                needed,
+                &mut needed,
+            );
+            CloseHandle(token);
+            if ok == 0 {
+                return None;
+            }
+            let user = &*(buf.as_ptr() as *const SidAndAttributes);
+            if user.sid.is_null() {
+                return None;
+            }
+            let mut raw_str: *mut u16 = ptr::null_mut();
+            if ConvertSidToStringSidW(user.sid, &mut raw_str) == 0 || raw_str.is_null() {
+                return None;
+            }
+            let _guard = LocalMemGuard(raw_str as *mut c_void);
+            let mut len = 0usize;
+            while *raw_str.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(raw_str, len);
+            String::from_utf16(slice).ok()
+        }
+    }
+
+    pub fn create_secured_pipe(endpoint: &str, first_instance: bool) -> std::io::Result<NamedPipeServer> {
+        let mut opts = ServerOptions::new();
+        opts.reject_remote_clients(true);
+        if first_instance {
+            opts.first_pipe_instance(true);
+        }
+
+        if let Some(user_sid) = current_user_sid_string() {
+            let sddl = format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)");
+            let mut wide: Vec<u16> = sddl.encode_utf16().collect();
+            wide.push(0);
+            let mut sd: *mut c_void = ptr::null_mut();
+            let converted = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    ptr::null_mut(),
+                )
+            };
+            if converted != 0 && !sd.is_null() {
+                let _sd_guard = LocalMemGuard(sd);
+                let mut sa = SecurityAttributes {
+                    n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+                    lp_security_descriptor: sd,
+                    b_inherit_handle: 0,
+                };
+                return unsafe {
+                    opts.create_with_security_attributes_raw(
+                        endpoint,
+                        &mut sa as *mut SecurityAttributes as *mut c_void,
+                    )
+                };
+            }
+        }
+
+        opts.create(endpoint)
     }
 }

@@ -3,7 +3,8 @@
 //! 单输入多输出端口路由以及 `start`/`end` 编排管控。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -118,6 +119,7 @@ pub struct WorkflowEngine {
     store: Store,
     vault: ArtifactVault,
     approvals: ApprovalHub,
+    node_worktree_dirs: Arc<StdMutex<HashMap<(String, String), PathBuf>>>,
 }
 
 impl WorkflowEngine {
@@ -126,6 +128,24 @@ impl WorkflowEngine {
         workspace_name: impl Into<String>,
         workspace_root: impl Into<PathBuf>,
         template_root: impl Into<PathBuf>,
+        store: Store,
+    ) -> Result<Self, EngineError> {
+        Self::new_with_truth_root(
+            workspace_id,
+            workspace_name,
+            workspace_root,
+            template_root,
+            None,
+            store,
+        )
+    }
+
+    pub fn new_with_truth_root(
+        workspace_id: impl Into<String>,
+        workspace_name: impl Into<String>,
+        workspace_root: impl Into<PathBuf>,
+        template_root: impl Into<PathBuf>,
+        truth_root: Option<PathBuf>,
         store: Store,
     ) -> Result<Self, EngineError> {
         let workspace_id = workspace_id.into();
@@ -158,7 +178,10 @@ impl WorkflowEngine {
         };
         store.upsert_workspace(&ws)?;
 
-        let vault = ArtifactVault::new(&workspace_root, store.clone());
+        let vault = match truth_root {
+            Some(tr) => ArtifactVault::with_truth_root(&workspace_root, tr, store.clone()),
+            None => ArtifactVault::new(&workspace_root, store.clone()),
+        };
         vault.init_workspace(&WorkspaceToml {
             schema: 1,
             workspace_id: ws.id.clone(),
@@ -181,7 +204,78 @@ impl WorkflowEngine {
             store,
             vault,
             approvals,
+            node_worktree_dirs: Arc::new(StdMutex::new(HashMap::new())),
         })
+    }
+
+    /// 将持久化安装的 `.zfw` 工作流插件包目录快照绑定到指定 Flow 实例，确保后续升级/卸载插件不影响运行中实例。
+    pub fn attach_flow_package(
+        &self,
+        flow_id: &str,
+        src_pkg_dir: &Path,
+    ) -> Result<PathBuf, EngineError> {
+        let dest = self.vault.flow_package_dir(flow_id);
+        copy_package_dir_recursive(src_pkg_dir, &dest)
+            .map_err(|e| EngineError::Vault(VaultError::Io(e)))?;
+        Ok(dest)
+    }
+
+    /// 返回当前 Flow 实例绑定的 `.zfw` 插件包快照根目录（若存在）。
+    pub fn flow_package_root(&self, flow_id: &str) -> Option<PathBuf> {
+        let dir = self.vault.flow_package_dir(flow_id);
+        if dir.is_dir() {
+            Some(dir)
+        } else {
+            None
+        }
+    }
+
+    /// 解析当前 Flow 中某个模板文件的真实路径（优先 Flow 绑定插件包快照，其次仓库/全局 template_root）。
+    pub fn resolve_template_path_for_flow(&self, flow_id: &str, tpl_rel: &str) -> PathBuf {
+        if let Some(pkg) = self.flow_package_root(flow_id) {
+            let p = pkg.join(tpl_rel);
+            if p.is_file() {
+                return p;
+            }
+        }
+        let direct = self.template_root.join(tpl_rel);
+        if direct.is_file() {
+            return direct;
+        }
+        self.template_root
+            .join("builtins")
+            .join("templates")
+            .join(tpl_rel)
+    }
+
+    pub fn set_node_worktree_dir(&self, flow_id: &str, node_key: &str, path: PathBuf) {
+        self.node_worktree_dirs
+            .lock()
+            .unwrap()
+            .insert((flow_id.to_string(), node_key.to_string()), path);
+    }
+
+    pub fn get_node_worktree_dir(&self, flow_id: &str, node_key: &str) -> Option<PathBuf> {
+        let guard = self.node_worktree_dirs.lock().unwrap();
+        if let Some(p) = guard.get(&(flow_id.to_string(), node_key.to_string())) {
+            return Some(p.clone());
+        }
+        // 支持子工作流内子节点继承所属子工作流实例的隔离 Worktree 目录
+        let mut cur = node_key;
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if let Some(p) = guard.get(&(flow_id.to_string(), parent.to_string())) {
+                return Some(p.clone());
+            }
+            cur = parent;
+        }
+        None
+    }
+
+    pub fn clear_node_worktree_dir(&self, flow_id: &str, node_key: &str) {
+        self.node_worktree_dirs
+            .lock()
+            .unwrap()
+            .remove(&(flow_id.to_string(), node_key.to_string()));
     }
 
     pub fn store(&self) -> &Store {
@@ -334,7 +428,7 @@ impl WorkflowEngine {
                     let agent = sub_orch
                         .map(|o| o.agent.clone())
                         .or_else(|| node.agent.clone())
-                        .unwrap_or_else(|| "builtins/agents/sub-orchestrator.md".to_string());
+                        .unwrap_or_else(|| "zf.core/orchestrator".to_string());
                     let rt = sub_orch
                         .and_then(|o| o.runtime.clone())
                         .or_else(|| node.runtime.clone())
@@ -650,6 +744,15 @@ impl WorkflowEngine {
         &self,
         params: RegisterArtifactParams<'_>,
     ) -> Result<ArtifactVersionRecord, EngineError> {
+        self.register_artifact_with_content(params, None)
+    }
+
+    /// 登记节点交付件（支持内联 `content` 文本直接登记，免写临时文件）。
+    pub fn register_artifact_with_content(
+        &self,
+        params: RegisterArtifactParams<'_>,
+        content: Option<String>,
+    ) -> Result<ArtifactVersionRecord, EngineError> {
         let flow = self.store.get_flow(params.flow_id)?;
         let wf = parse_workflow_yaml(&flow.workflow_yaml)?;
         let node_rec = self.store.get_node(params.flow_id, params.node_key)?;
@@ -664,15 +767,28 @@ impl WorkflowEngine {
             None
         };
 
+        let eff_template_root = self
+            .flow_package_root(params.flow_id)
+            .filter(|pkg| {
+                art_spec
+                    .template
+                    .as_deref()
+                    .is_none_or(|t| pkg.join(t).is_file())
+            })
+            .unwrap_or_else(|| self.template_root.clone());
+        let git_cwd = self.get_node_worktree_dir(params.flow_id, params.node_key);
+
         let rec = self.vault.register_artifact(RegisterInput {
             flow_id: params.flow_id.to_string(),
             node_key: params.node_key.to_string(),
             spec: art_spec,
             dir_rel_path: node_rec.dir_rel_path,
             from_path: params.from_path,
+            content,
             from_git: params.from_git,
+            git_cwd,
             registered_by: params.registered_by.to_string(),
-            template_root: self.template_root.clone(),
+            template_root: eff_template_root,
             metadata: BTreeMap::new(),
         })?;
 
@@ -914,17 +1030,15 @@ impl WorkflowEngine {
                 | NodeStatus::WaitingPlanApproval
                 | NodeStatus::Reworking
         ) {
-            if cur != NodeStatus::Running {
-                ensure_node_transition(container_key, cur, NodeStatus::Running)?;
-                container.status = node_status_str(NodeStatus::Running).to_string();
-                if container.attempts == 0 {
-                    container.attempts = 1;
-                }
-                if container.started_at.is_none() {
-                    container.started_at = Some(Utc::now().to_rfc3339());
-                }
-                self.store.upsert_node(&container)?;
+            ensure_node_transition(container_key, cur, NodeStatus::Running)?;
+            container.status = node_status_str(NodeStatus::Running).to_string();
+            if container.attempts == 0 {
+                container.attempts = 1;
             }
+            if container.started_at.is_none() {
+                container.started_at = Some(Utc::now().to_rfc3339());
+            }
+            self.store.upsert_node(&container)?;
         }
         self.store.update_flow_status(
             flow_id,
@@ -1125,7 +1239,7 @@ impl WorkflowEngine {
                         sub_orch
                             .map(|o| o.agent.clone())
                             .or_else(|| container_spec.agent.clone())
-                            .or_else(|| Some("builtins/agents/sub-orchestrator.md".to_string()))
+                            .or_else(|| Some("zf.core/orchestrator".to_string()))
                     } else {
                         container_spec.agent.clone()
                     }
@@ -1719,13 +1833,23 @@ impl WorkflowEngine {
             &serde_json::json!({ "output": chosen_output }),
         )?;
 
-        // 若当前完成的节点是 `end`（无论输出端口为 next / error / branch），优先完成当前作用域并向父节点收敛
+        // 若当前完成的节点是 `end`：
+        // - 子工作流 `<scope>/end` 仅标记自身完成并广播 `subworkflow_converged`，严禁自动越权完成父工作流节点 `<scope>`，
+        //   必须由上一级编排 Agent 验收继承交付件后显式调用 `complete_node(<scope>)`（确保父节点 `review_gate` 不被绕过）；
+        // - 顶层 `end` 完成后标记整个工作流为 `completed`。
         if node.kind == "end" {
             if let Some(parent_key) = &node.parent_node_key {
-                let mut parent = self.store.get_node(flow_id, parent_key)?;
-                if parse_node_status(&parent.status) != NodeStatus::Completed {
-                    self.finalize_node_completed(flow_id, &mut parent, chosen_output)?;
-                }
+                self.vault.append_event_and_refresh(
+                    flow_id,
+                    "subworkflow_converged",
+                    "engine",
+                    Some(parent_key),
+                    &serde_json::json!({
+                        "parent_node_key": parent_key,
+                        "end_node_key": node.node_key,
+                        "output": chosen_output,
+                    }),
+                )?;
             } else {
                 let cur_flow = self.store.get_flow(flow_id)?;
                 let f_status = parse_flow_status(&cur_flow.status);
@@ -1940,6 +2064,31 @@ impl WorkflowEngine {
             format!("{}.{}", node.node_key, gate.artifacts[0]),
             gate.title.clone(),
         )))
+    }
+
+    /// 供 `zf hook post-tool` 旁路记录工具错误审计事件。
+    pub fn record_hook_tool_event(
+        &self,
+        flow_id: &str,
+        node_key: Option<&str>,
+        tool_name: &str,
+        is_error: bool,
+        preview: &str,
+    ) -> Result<(), EngineError> {
+        let ev_kind = if is_error {
+            "hook_tool_error"
+        } else {
+            "hook_tool_call"
+        };
+        let payload = serde_json::json!({
+            "tool_name": tool_name,
+            "is_error": is_error,
+            "preview": preview,
+        });
+        let _ = self
+            .store
+            .append_event(flow_id, ev_kind, "hook", node_key, &payload);
+        Ok(())
     }
 
     /// 编排 Agent 进入 `start` 节点时调用：初始化工作流（或子工作流）状态，
@@ -2313,12 +2462,36 @@ impl WorkflowEngine {
         if dir.exists() {
             let _ = std::fs::remove_dir_all(&dir);
         }
+        let truth_dir = self.vault.truth_flow_dir(flow_id);
+        if truth_dir != dir && truth_dir.exists() {
+            let _ = std::fs::remove_dir_all(&truth_dir);
+        }
         Ok(())
     }
 
     pub fn workspace_root(&self) -> &PathBuf {
         &self.workspace_root
     }
+}
+
+fn copy_package_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".git" || name_str == "node_modules" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if from.is_dir() {
+            copy_package_dir_recursive(&from, &to)?;
+        } else if from.is_file() {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
 }
 
 fn node_kind_str(kind: NodeKind) -> &'static str {

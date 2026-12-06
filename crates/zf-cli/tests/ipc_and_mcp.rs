@@ -1,19 +1,30 @@
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
-use tokio::io::BufReader;
+use tokio::io::{AsyncWriteExt, BufReader};
 use zf_cli::mcp::run_mcp_loop;
 use zf_contracts::dsl::{default_outputs_for_kind, parse_workflow_yaml, NodeKind};
 use zf_contracts::ipc::{IpcCommand, IpcEnvelope, IpcResponse};
-use zf_contracts::model::{RunRole, RunTokenClaims};
+use zf_contracts::model::{ApprovalKind, ApprovalStatus, ApprovalVerdict, RunRole, RunTokenClaims};
+use zf_engine::{EngineIpcHandler, WorkflowEngine};
 use zf_host::{
     default_socket_endpoint, send_ipc_request, start_ipc_server, RunTokenSigner, VaultIpcHandler,
 };
 use zf_store::{FlowRecord, NodeRecord, Store, WorkspaceRecord};
 use zf_vault::{ArtifactVault, WorkspaceToml};
 
+fn extract_tool_names(rpc_line: &str) -> Vec<String> {
+    let val: serde_json::Value = serde_json::from_str(rpc_line).unwrap();
+    val["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(ToString::to_string))
+        .collect()
+}
+
 #[tokio::test]
-async fn ipc_rbac_and_mcp_stdio_roundtrip() {
+async fn ipc_rbac_role_filtered_mcp_and_inline_register() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("private.db")).unwrap();
     store
@@ -40,7 +51,7 @@ id: ipc-demo
 name: IPC测试流
 version: 1.0.0
 orchestrator:
-  agent: builtins/agents/orchestrator.md
+  agent: zf.core/orchestrator
 nodes:
   - id: clarify
     order: 1
@@ -60,7 +71,7 @@ nodes:
             workflow_version: wf.version.clone(),
             status: "running".into(),
             workflow_yaml: wf_yaml.into(),
-            inputs_json: "{}".into(),
+            inputs_json: r#"{"user_request":"构建 RBAC 权限测试流"}"#.into(),
             orchestrator_session_id: None,
             active_node_key: Some("clarify".into()),
             total_reworks: 0,
@@ -84,7 +95,7 @@ nodes:
             active_output: None,
             status: "running".into(),
             depends_on: vec![],
-            agent_id: Some("analyst".into()),
+            agent_id: Some("zf.core/worker".into()),
             runtime_id: Some("claude-code".into()),
             model_id: None,
             resume_session_id: None,
@@ -143,14 +154,17 @@ nodes:
         .await
         .unwrap();
 
-    // 1. executor 越权调用 dispatch.run 必须被拒绝
+    // 1. executor 越权调用 Dispatch 必须被 IPC RBAC 拒绝
     let forbid_resp = send_ipc_request(
         &endpoint,
         &IpcEnvelope {
             token: executor_token.clone(),
-            command: IpcCommand::DispatchRun {
+            command: IpcCommand::Dispatch {
+                action: "run".into(),
                 target: "clarify".into(),
-                brief: "x".into(),
+                brief: Some("x".into()),
+                message: None,
+                session_id: None,
             },
         },
     )
@@ -158,13 +172,10 @@ nodes:
     .unwrap();
     assert!(matches!(forbid_resp, IpcResponse::Err { code, .. } if code == "FORBIDDEN"));
 
-    // 2. 通过 MCP stdio 协议登记并召回交付件
-    let stage_md = dir.path().join("prd_draft.md");
-    std::fs::write(&stage_md, "# 需求文档\n## 1. 目标\n通过 MCP 登记\n").unwrap();
-
+    // 2. MCP stdio：协议版本协商 + Executor 严格 6 工具裁剪 + 直接 content 内联登记 + zf_artifact_read + 废弃工具拦截
     let mcp_input = format!(
-        "{}\n{}\n{}\n{}\n",
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        "{}\n{}\n{}\n{}\n{}\n",
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
         serde_json::json!({
             "jsonrpc": "2.0",
@@ -174,7 +185,7 @@ nodes:
                 "name": "zf_artifact_register",
                 "arguments": {
                     "name": "prd",
-                    "from_path": stage_md.display().to_string()
+                    "content": "# 需求文档\n## 1. 目标\n通过 MCP content 直接登记，无需临时文件\n"
                 }
             }
         }),
@@ -183,11 +194,20 @@ nodes:
             "id": 4,
             "method": "tools/call",
             "params": {
-                "name": "zf_artifact_recall",
+                "name": "zf_artifact_read",
                 "arguments": {
-                    "target": "clarify.prd",
-                    "level": "full"
+                    "mode": "full",
+                    "target": "clarify.prd"
                 }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "zf_flow_init",
+                "arguments": { "request": "should be rejected" }
             }
         }),
     );
@@ -204,51 +224,49 @@ nodes:
 
     let out_str = String::from_utf8(out_buf).unwrap();
     let lines: Vec<&str> = out_str.lines().collect();
-    assert_eq!(lines.len(), 4);
+    assert_eq!(lines.len(), 5);
     assert!(lines[0].contains("zeroflow-core"));
-    assert!(lines[1].contains("zf_artifact_register"));
-    assert!(lines[1].contains("zf_artifact_list"));
-    assert!(lines[1].contains("zf_artifact_inspect"));
-    assert!(lines[1].contains("zf_artifact_diff"));
-    assert!(lines[1].contains("zf_flow_init"));
-    assert!(lines[1].contains("zf_flow_update"));
-    assert!(lines[1].contains("zf_flow_archive"));
-    assert!(lines[1].contains("zf_node_info"));
-    assert!(lines[1].contains("zf_node_report"));
-    assert!(lines[1].contains("zf_dynamic_split"));
-    assert!(lines[1].contains("zf_dynamic_expand"));
-    assert!(lines[1].contains("zf_node_resume"));
-    assert!(lines[1].contains("zf_node_send"));
-    assert!(lines[1].contains("zf_agent_list"));
-    assert!(lines[1].contains("zf_agent_inspect"));
-    assert!(lines[1].contains("zf_agent_send"));
-    assert!(lines[1].contains("zf_node_complete"));
-    assert!(lines[2].contains(r#""isError":false"#));
-    assert!(lines[3].contains("通过 MCP 登记"));
+    assert!(lines[0].contains("2025-06-18"));
+
+    let exec_tools = extract_tool_names(lines[1]);
+    assert_eq!(
+        exec_tools,
+        vec![
+            "zf_context",
+            "zf_artifact_register",
+            "zf_artifact_read",
+            "zf_ask",
+            "zf_permission_request",
+            "zf_node_report",
+        ]
+    );
+    assert!(lines[2].contains(r#""isError":false"#), "register failed: {}", lines[2]);
+    assert!(lines[3].contains("通过 MCP content 直接登记"));
+    assert!(lines[4].contains(r#""isError":true"#));
+    assert!(lines[4].contains("REMOVED_TOOL"));
 
     server.shutdown();
 }
 
 #[tokio::test]
-async fn mcp_full_lifecycle_flow_artifact_and_node_tools() {
-    use zf_engine::{EngineIpcHandler, WorkflowEngine};
-
+async fn mcp_role_matrix_and_full_v3_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("ZeroFlow root")
-        .to_path_buf();
+    let tpl_dir = dir.path().join("templates");
+    std::fs::create_dir_all(&tpl_dir).unwrap();
+    std::fs::write(tpl_dir.join("prd_tpl.md"), "# PRD 模板\n## 背景\n").unwrap();
+
     let store = Store::open(&dir.path().join("mcp_life.db")).unwrap();
-    let engine = WorkflowEngine::new("ws-mcp", "MCP", dir.path(), &root, store).unwrap();
+    let engine = WorkflowEngine::new("ws-mcp", "MCP", dir.path(), dir.path(), store).unwrap();
 
     let wf_yaml = r#"
 schema: zeroflow/v1
 id: mcp-life-demo
-name: MCP 全生命周期验证流
+name: MCP v3 全生命周期验证流
 version: 1.0.0
+security_floor:
+  allow_orchestrator_patch: true
 orchestrator:
-  agent: builtins/agents/orchestrator.md
+  agent: zf.core/orchestrator
   runtime: zero
 shared:
   runtime: zero
@@ -261,11 +279,12 @@ nodes:
     order: 1
     name: 需求澄清
     kind: task
-    agent: builtins/agents/analyst.md
+    agent: zf.core/worker
     artifacts:
       - name: prd
         type: markdown
         path: review/prd.md
+        template: templates/prd_tpl.md
   - id: end
     order: 2
     name: 结束
@@ -282,17 +301,34 @@ edges:
 "#;
     let flow_id = "flow-mcp-life";
     engine
-        .start_flow(flow_id, wf_yaml, serde_json::json!({}))
+        .start_flow(
+            flow_id,
+            wf_yaml,
+            serde_json::json!({ "user_request": "实现支持多租户配额管理的 API 网关" }),
+        )
         .unwrap();
 
     let signer = RunTokenSigner::random();
-    let orch_token = signer
+    let root_orch_token = signer
         .sign(&RunTokenClaims {
             token_id: "t-orch".into(),
             role: RunRole::Orchestrator,
             workspace_id: "ws-mcp".into(),
             flow_id: flow_id.into(),
             node_key: Some("_orchestrator".into()),
+            agent_run_id: None,
+            parent_run_id: None,
+            allowed_artifacts: Vec::new(),
+            expires_at: Utc::now() + Duration::hours(1),
+        })
+        .unwrap();
+    let sub_orch_token = signer
+        .sign(&RunTokenClaims {
+            token_id: "t-sub".into(),
+            role: RunRole::Orchestrator,
+            workspace_id: "ws-mcp".into(),
+            flow_id: flow_id.into(),
+            node_key: Some("dev-tasks".into()),
             agent_run_id: None,
             parent_run_id: None,
             allowed_artifacts: Vec::new(),
@@ -324,81 +360,58 @@ edges:
     .await
     .unwrap();
 
-    // 1. 编排端 MCP：zf_flow_init -> zf_flow_status -> zf_node_info
-    let orch_calls = format!(
-        "{}\n{}\n{}\n",
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "zf_flow_init",
-                "arguments": {
-                    "request": "实现支持多租户配额管理的 API 网关"
-                }
-            }
-        }),
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "zf_flow_status",
-                "arguments": { "include_events": true }
-            }
-        }),
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "zf_node_info",
-                "arguments": { "target": "clarify" }
-            }
-        }),
-    );
-    let mut orch_out = Vec::new();
+    // 1. 校验 Sub-Orchestrator 恰好暴露 12 工具，Root-Orchestrator (allow_orchestrator_patch=true) 恰好暴露 13 工具且无 zf_node_report
+    let list_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n";
+    let mut sub_out = Vec::new();
     run_mcp_loop(
-        BufReader::new(orch_calls.as_bytes()),
-        &mut orch_out,
+        BufReader::new(list_req.as_bytes()),
+        &mut sub_out,
         endpoint.clone(),
-        orch_token.clone(),
+        sub_orch_token,
     )
     .await
     .unwrap();
-    let orch_lines: Vec<String> = String::from_utf8(orch_out)
-        .unwrap()
-        .lines()
-        .map(ToString::to_string)
-        .collect();
-    assert_eq!(orch_lines.len(), 3);
-    assert!(orch_lines[0].contains(r#""isError":false"#));
-    assert!(orch_lines[1].contains("clarify"));
-    assert!(orch_lines[2].contains("review/prd.md"));
+    let sub_tools = extract_tool_names(String::from_utf8(sub_out).unwrap().trim());
+    assert_eq!(sub_tools.len(), 12);
+    assert!(sub_tools.contains(&"zf_node_report".to_string()));
+    assert!(!sub_tools.contains(&"zf_flow_archive".to_string()));
+    assert!(!sub_tools.contains(&"zf_graph_patch".to_string()));
 
-    // 引擎派发 clarify 进入 running，随后执行端 MCP 完成登记、查询与上报
+    let mut root_out = Vec::new();
+    run_mcp_loop(
+        BufReader::new(list_req.as_bytes()),
+        &mut root_out,
+        endpoint.clone(),
+        root_orch_token.clone(),
+    )
+    .await
+    .unwrap();
+    let root_tools = extract_tool_names(String::from_utf8(root_out).unwrap().trim());
+    assert_eq!(root_tools.len(), 13);
+    assert!(root_tools.contains(&"zf_flow_archive".to_string()));
+    assert!(root_tools.contains(&"zf_graph_patch".to_string()));
+    assert!(!root_tools.contains(&"zf_node_report".to_string()));
+
+    // 2. 引擎派发 clarify 进入 running，执行端调用 zf_context -> zf_artifact_register (content) -> zf_artifact_read (list+summary) -> zf_node_report
     engine.dispatch_node(flow_id, "clarify").unwrap();
-    let draft = dir.path().join("mcp_prd.md");
-    std::fs::write(&draft, "# 多租户配额网关 PRD\n## 1. 目标\n通过 MCP 全流程验证\n").unwrap();
-
     let exec_calls = format!(
-        "{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n{}\n{}\n",
         serde_json::json!({
             "jsonrpc": "2.0",
             "id": 10,
             "method": "tools/call",
-            "params": {
-                "name": "zf_artifact_register",
-                "arguments": { "name": "prd", "from_path": draft.display().to_string() }
-            }
+            "params": { "name": "zf_context", "arguments": {} }
         }),
         serde_json::json!({
             "jsonrpc": "2.0",
             "id": 11,
             "method": "tools/call",
             "params": {
-                "name": "zf_artifact_list",
-                "arguments": { "node_key": "clarify", "latest_only": true }
+                "name": "zf_artifact_register",
+                "arguments": {
+                    "name": "prd",
+                    "content": "# 多租户配额网关 PRD\n## 1. 目标\n通过 v3 MCP 全流程验证\n"
+                }
             }
         }),
         serde_json::json!({
@@ -406,13 +419,22 @@ edges:
             "id": 12,
             "method": "tools/call",
             "params": {
-                "name": "zf_artifact_inspect",
-                "arguments": { "target": "clarify.prd" }
+                "name": "zf_artifact_read",
+                "arguments": { "mode": "list", "node_key": "clarify", "latest_only": true }
             }
         }),
         serde_json::json!({
             "jsonrpc": "2.0",
             "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "zf_artifact_read",
+                "arguments": { "mode": "summary", "target": "clarify.prd" }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 14,
             "method": "tools/call",
             "params": {
                 "name": "zf_node_report",
@@ -437,24 +459,25 @@ edges:
         .lines()
         .map(ToString::to_string)
         .collect();
-    assert_eq!(exec_lines.len(), 4);
+    assert_eq!(exec_lines.len(), 5);
     for line in &exec_lines {
         assert!(line.contains(r#""isError":false"#), "exec call error: {line}");
     }
-    assert!(exec_lines[1].contains("clarify.prd"));
-    assert!(exec_lines[2].contains("blake3"));
-    assert!(exec_lines[3].contains("_orchestrator"));
+    assert!(exec_lines[0].contains("PRD 模板"));
+    assert!(exec_lines[2].contains("clarify.prd"));
+    assert!(exec_lines[3].contains("多租户配额网关"));
+    assert!(exec_lines[4].contains("_orchestrator"));
 
-    // 2. 编排端 MCP：zf_artifact_verify -> zf_node_complete -> zf_flow_events -> zf_flow_archive
+    // 3. 顶层编排端完成节点并归档
     let finish_calls = format!(
-        "{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n",
         serde_json::json!({
             "jsonrpc": "2.0",
             "id": 20,
             "method": "tools/call",
             "params": {
-                "name": "zf_artifact_verify",
-                "arguments": { "target": "clarify", "completeness_only": true }
+                "name": "zf_flow_status",
+                "arguments": { "include_events": true }
             }
         }),
         serde_json::json!({
@@ -471,17 +494,8 @@ edges:
             "id": 22,
             "method": "tools/call",
             "params": {
-                "name": "zf_flow_events",
-                "arguments": { "limit": 20 }
-            }
-        }),
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 23,
-            "method": "tools/call",
-            "params": {
                 "name": "zf_flow_archive",
-                "arguments": { "summary": "MCP 全链路归档完成" }
+                "arguments": { "summary": "MCP v3 全链路归档完成" }
             }
         }),
     );
@@ -490,7 +504,7 @@ edges:
         BufReader::new(finish_calls.as_bytes()),
         &mut finish_out,
         endpoint,
-        orch_token,
+        root_orch_token,
     )
     .await
     .unwrap();
@@ -499,86 +513,63 @@ edges:
         .lines()
         .map(ToString::to_string)
         .collect();
-    assert_eq!(finish_lines.len(), 4);
+    assert_eq!(finish_lines.len(), 3);
     for line in &finish_lines {
         assert!(line.contains(r#""isError":false"#), "finish call error: {line}");
     }
-    let verify_rpc: serde_json::Value = serde_json::from_str(&finish_lines[0]).unwrap();
-    let verify_text = verify_rpc["result"]["content"][0]["text"].as_str().unwrap();
-    let verify_payload: serde_json::Value = serde_json::from_str(verify_text).unwrap();
-    assert_eq!(verify_payload["data"]["complete"], true);
-    assert!(finish_lines[2].contains("node_reported"));
-    assert!(finish_lines[3].contains(".tar.zst"));
+    assert!(finish_lines[0].contains("node_reported"));
+    assert!(finish_lines[2].contains(".tar.zst"));
 
     server.shutdown();
 }
 
 #[tokio::test]
-async fn mcp_review_submit_blocks_until_human_approves() {
-    use zf_contracts::model::{ApprovalKind, ApprovalStatus, ApprovalVerdict};
-    use zf_engine::{EngineIpcHandler, RegisterArtifactParams, WorkflowEngine};
-
+async fn mcp_ask_strict_schema_hot_wait_suspend_and_cancel() {
     let dir = tempfile::tempdir().unwrap();
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
         .expect("ZeroFlow root")
         .to_path_buf();
-    let store = Store::open(&dir.path().join("mcp_rev.db")).unwrap();
-    let engine = WorkflowEngine::new("ws-rev", "Rev", dir.path(), &root, store.clone()).unwrap();
+    let store = Store::open(&dir.path().join("mcp_ask.db")).unwrap();
+    let engine = WorkflowEngine::new("ws-ask", "Ask", dir.path(), &root, store.clone()).unwrap();
 
     let wf_yaml = r#"
 schema: zeroflow/v1
-id: mcp-rev-demo
-name: MCP 阻塞评审验证
+id: mcp-ask-demo
+name: MCP Ask 严格 Schema 与挂起/取消验证
 version: 1.0.0
 orchestrator:
-  agent: builtins/agents/orchestrator.md
+  agent: zf.core/orchestrator
   runtime: zero
 nodes:
   - id: clarify
     order: 1
     name: 需求澄清
     kind: task
-    artifacts:
-      - name: prd
-        type: markdown
-        path: review/prd.md
 "#;
-    let flow_id = "flow-mcp-rev";
+    let flow_id = "flow-mcp-ask";
     engine
         .start_flow(flow_id, wf_yaml, serde_json::json!({}))
         .unwrap();
     engine.dispatch_node(flow_id, "clarify").unwrap();
-    let draft = dir.path().join("prd.md");
-    std::fs::write(&draft, "# PRD\n内容\n").unwrap();
-    engine
-        .register_artifact(RegisterArtifactParams {
-            flow_id,
-            node_key: "clarify",
-            artifact_name: "prd",
-            from_path: Some(draft),
-            from_git: false,
-            registered_by: "executor",
-        })
-        .unwrap();
 
     let signer = RunTokenSigner::random();
     let exec_token = signer
         .sign(&RunTokenClaims {
-            token_id: "t-rev-exec".into(),
+            token_id: "t-ask-exec".into(),
             role: RunRole::Executor,
-            workspace_id: "ws-rev".into(),
+            workspace_id: "ws-ask".into(),
             flow_id: flow_id.into(),
             node_key: Some("clarify".into()),
             agent_run_id: None,
             parent_run_id: None,
-            allowed_artifacts: vec!["prd".into()],
+            allowed_artifacts: vec![],
             expires_at: Utc::now() + Duration::hours(1),
         })
         .unwrap();
 
-    let endpoint = default_socket_endpoint("mcp-rev-test");
+    let endpoint = default_socket_endpoint("mcp-ask-test");
     let mut server = start_ipc_server(
         endpoint.clone(),
         signer,
@@ -589,23 +580,61 @@ nodes:
     .await
     .unwrap();
 
-    // 后台模拟人类在 80ms 后通过审批
+    // 1. 测试无 `kind` 字段的 v3.0 `questions[]` Schema + 热等待超时优雅挂起（hot_wait_ms=60）
+    let suspend_req = format!(
+        "{}\n",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "zf_ask",
+                "arguments": {
+                    "title": "鉴权方案确认",
+                    "prompt": "请选择接口鉴权方式",
+                    "questions": [{
+                        "key": "auth_mode",
+                        "label": "鉴权方式",
+                        "type": "single_select",
+                        "options": ["JWT (推荐)", "Session Cookie"]
+                    }],
+                    "hot_wait_ms": 60
+                }
+            }
+        })
+    );
+    let mut suspend_out = Vec::new();
+    run_mcp_loop(
+        BufReader::new(suspend_req.as_bytes()),
+        &mut suspend_out,
+        endpoint.clone(),
+        exec_token.clone(),
+    )
+    .await
+    .unwrap();
+    let suspend_str = String::from_utf8(suspend_out).unwrap();
+    assert!(suspend_str.contains(r#""isError":false"#), "{suspend_str}");
+    assert!(suspend_str.contains("suspended_waiting_human"), "{suspend_str}");
+
+    // 2. 测试人类在热等待窗口内提交回答，阻塞调用立即拿到答案返回
     let eng_bg = engine.clone();
     let store_bg = store.clone();
     tokio::spawn(async move {
         loop {
-            if let Some(apr) = store_bg
+            let pending: Vec<_> = store_bg
                 .list_approvals(flow_id)
                 .unwrap_or_default()
                 .into_iter()
-                .find(|a| a.kind == ApprovalKind::ArtifactReview && a.status == ApprovalStatus::Pending)
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                .filter(|a| a.kind == ApprovalKind::Question && a.status == ApprovalStatus::Pending)
+                .collect();
+            if pending.len() >= 2 {
+                let latest = pending.last().unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
                 eng_bg
                     .submit_approval(
-                        &apr.approval_id,
-                        ApprovalVerdict::Approve {
-                            summary: Some("MCP 阻塞评审通过".into()),
+                        &latest.approval_id,
+                        ApprovalVerdict::Answered {
+                            answers: serde_json::json!({ "auth_mode": "JWT (推荐)" }),
                         },
                     )
                     .unwrap();
@@ -615,37 +644,88 @@ nodes:
         }
     });
 
-    let req_line = format!(
+    let resolve_req = format!(
         "{}\n",
         serde_json::json!({
             "jsonrpc": "2.0",
-            "id": 99,
+            "id": 102,
             "method": "tools/call",
             "params": {
-                "name": "zf_review_submit",
-                "arguments": { "target": "clarify.prd", "title": "请评审 PRD" }
+                "name": "zf_ask",
+                "arguments": {
+                    "title": "二次确认",
+                    "prompt": "请确认最终选型",
+                    "questions": [{
+                        "key": "auth_mode",
+                        "label": "鉴权方式",
+                        "type": "single_select",
+                        "options": ["JWT (推荐)", "Session Cookie"]
+                    }],
+                    "hot_wait_ms": 5000
+                }
             }
         })
     );
-    let t0 = std::time::Instant::now();
-    let mut out_buf = Vec::new();
+    let mut resolve_out = Vec::new();
     run_mcp_loop(
-        BufReader::new(req_line.as_bytes()),
-        &mut out_buf,
-        endpoint,
-        exec_token,
+        BufReader::new(resolve_req.as_bytes()),
+        &mut resolve_out,
+        endpoint.clone(),
+        exec_token.clone(),
     )
     .await
     .unwrap();
-    let elapsed = t0.elapsed();
-    assert!(
-        elapsed >= std::time::Duration::from_millis(60),
-        "zf_review_submit 应阻塞至人类完成评审后返回，实际耗时 {elapsed:?}"
+    let resolve_str = String::from_utf8(resolve_out).unwrap();
+    assert!(resolve_str.contains(r#""isError":false"#), "{resolve_str}");
+    assert!(resolve_str.contains("JWT (推荐)"), "{resolve_str}");
+
+    // 3. 测试 notifications/cancelled 立即中止正在阻塞等待的 zf_ask 并安全退出循环（绝不卡死）
+    let (mut client_w, server_r) = tokio::io::duplex(4096);
+    let (server_w, _client_r) = tokio::io::duplex(4096);
+    let loop_task = tokio::spawn(run_mcp_loop(
+        BufReader::new(server_r),
+        server_w,
+        endpoint,
+        exec_token,
+    ));
+
+    let blocking_req = format!(
+        "{}\n",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/call",
+            "params": {
+                "name": "zf_ask",
+                "arguments": {
+                    "title": "将被取消的提问",
+                    "prompt": "等待客户端发出 cancelled",
+                    "questions": [{
+                        "key": "confirm",
+                        "label": "继续吗",
+                        "type": "confirm"
+                    }],
+                    "hot_wait_ms": 60000
+                }
+            }
+        })
     );
-    let out_str = String::from_utf8(out_buf).unwrap();
-    assert!(out_str.contains(r#""isError":false"#));
-    assert!(out_str.contains("approved"));
-    assert!(out_str.contains("MCP 阻塞评审通过"));
+    client_w.write_all(blocking_req.as_bytes()).await.unwrap();
+    client_w.flush().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let cancel_notif =
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":103}}\n";
+    client_w.write_all(cancel_notif.as_bytes()).await.unwrap();
+    client_w.flush().await.unwrap();
+    drop(client_w);
+
+    let cancel_res = tokio::time::timeout(std::time::Duration::from_secs(2), loop_task).await;
+    assert!(
+        cancel_res.is_ok(),
+        "notifications/cancelled 应立即回收阻塞任务而不超时挂死"
+    );
+    cancel_res.unwrap().unwrap().unwrap();
 
     server.shutdown();
 }

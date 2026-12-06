@@ -11,8 +11,8 @@ use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use tar::{Archive, Builder, EntryType, Header};
 use thiserror::Error;
-use zf_contracts::agent::parse_agent_markdown;
-use zf_contracts::dsl::parse_workflow_yaml;
+use zf_contracts::agent::{normalize_agent_id, parse_agent_markdown};
+use zf_contracts::dsl::{parse_workflow_yaml, NodeSpec, WorkflowSpec};
 
 #[derive(Debug, Error)]
 pub enum MarketError {
@@ -42,6 +42,20 @@ pub enum MarketError {
     NotFound(String),
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkflowPackageAssets {
+    #[serde(default)]
+    pub agents_dir: Option<String>,
+    #[serde(default)]
+    pub skills_dir: Option<String>,
+    #[serde(default)]
+    pub templates_dir: Option<String>,
+    #[serde(default)]
+    pub mcp_file: Option<String>,
+    #[serde(default)]
+    pub hooks_file: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowPackageManifest {
     pub schema: u32,
@@ -57,6 +71,8 @@ pub struct WorkflowPackageManifest {
     pub entry: String,
     #[serde(default)]
     pub requires_plugins: Vec<String>,
+    #[serde(default)]
+    pub assets: WorkflowPackageAssets,
 }
 
 fn default_entry() -> String {
@@ -194,12 +210,13 @@ pub fn pack_workflow_dir(
     pack_signed_workflow_dir(src_dir, out_zfw_path, None)
 }
 
-/// 将源工作流目录打包为确定性 `.zfw` 归档；若传入 `signer`，校验 publisher 一致并写入 `SIGNATURE.toml`。
-pub fn pack_signed_workflow_dir(
+/// 静态校验一个工作流插件包目录的完整性：
+/// - `zfw.toml` 清单与入口 `workflow.zf.yaml` DSL/DAG 合法；
+/// - 包内 `agents/` 与 `skills/` 格式合法；
+/// - 工作流引用的所有 `agent`（除 Core 内置）、`template` 均在包内真实存在。
+pub fn validate_workflow_package_dir(
     src_dir: &Path,
-    out_zfw_path: &Path,
-    signer: Option<&SigningKeyPair>,
-) -> Result<WorkflowPackageManifest, MarketError> {
+) -> Result<(WorkflowPackageManifest, WorkflowSpec), MarketError> {
     let manifest_raw = fs::read_to_string(src_dir.join("zfw.toml"))?;
     let manifest: WorkflowPackageManifest =
         toml::from_str(&manifest_raw).map_err(|e| MarketError::Toml(e.to_string()))?;
@@ -209,26 +226,16 @@ pub fn pack_signed_workflow_dir(
             manifest.schema
         )));
     }
-    if let Some(kp) = signer {
-        let expected_pub = kp.publisher_id();
-        if manifest.publisher != expected_pub {
-            return Err(MarketError::Validation(format!(
-                "zfw.toml publisher `{}` 与签名私钥公钥 `{}` 不一致",
-                manifest.publisher, expected_pub
-            )));
-        }
-    }
 
-    // 校验入口工作流 YAML
     let entry_path = src_dir.join(&manifest.entry);
     let wf_raw = fs::read_to_string(&entry_path).map_err(|e| {
         MarketError::Validation(format!("读取入口工作流 `{}` 失败: {e}", manifest.entry))
     })?;
-    parse_workflow_yaml(&wf_raw)
+    let wf = parse_workflow_yaml(&wf_raw)
         .map_err(|e| MarketError::Validation(format!("工作流 DSL 校验失败: {e}")))?;
 
-    // 若存在配套 agents/*.md，逐一校验
-    let agents_dir = src_dir.join("agents");
+    let agents_rel = manifest.assets.agents_dir.as_deref().unwrap_or("agents");
+    let agents_dir = src_dir.join(agents_rel);
     if agents_dir.is_dir() {
         for entry in fs::read_dir(&agents_dir)? {
             let entry = entry?;
@@ -238,6 +245,90 @@ pub fn pack_signed_workflow_dir(
                     MarketError::Validation(format!("配套 {:?} 校验失败: {e}", entry.file_name()))
                 })?;
             }
+        }
+    }
+
+    let skills_rel = manifest.assets.skills_dir.as_deref().unwrap_or("skills");
+    let skills_dir = src_dir.join(skills_rel);
+    if skills_dir.is_dir() {
+        for entry in fs::read_dir(&skills_dir)? {
+            let entry = entry?;
+            if entry.path().is_dir() && !entry.path().join("SKILL.md").is_file() {
+                return Err(MarketError::Validation(format!(
+                    "配套 Skill 目录 `{}` 缺少 SKILL.md",
+                    entry.file_name().to_string_lossy()
+                )));
+            }
+        }
+    }
+
+    let mut ref_agents = vec![wf.orchestrator.agent.clone()];
+    let mut ref_templates = Vec::new();
+    collect_wf_asset_refs(&wf.nodes, &mut ref_agents, &mut ref_templates);
+    for a in ref_agents {
+        if is_core_builtin_agent_ref(&a) || src_dir.join(&a).is_file() {
+            continue;
+        }
+        let by_id = agents_dir.join(format!("{}.md", normalize_agent_id(&a)));
+        if !by_id.is_file() {
+            return Err(MarketError::Validation(format!(
+                "工作流引用的 Agent `{a}` 在插件包中不存在"
+            )));
+        }
+    }
+    for tpl in ref_templates {
+        if !src_dir.join(&tpl).is_file() {
+            return Err(MarketError::Validation(format!(
+                "工作流引用的模板 `{tpl}` 在插件包中不存在"
+            )));
+        }
+    }
+
+    Ok((manifest, wf))
+}
+
+fn collect_wf_asset_refs(
+    nodes: &[NodeSpec],
+    agents: &mut Vec<String>,
+    templates: &mut Vec<String>,
+) {
+    for n in nodes {
+        if let Some(a) = &n.agent {
+            agents.push(a.clone());
+        }
+        for art in &n.artifacts {
+            if let Some(t) = &art.template {
+                templates.push(t.clone());
+            }
+        }
+        if let Some(sub) = &n.workflow {
+            if let Some(o) = &sub.orchestrator {
+                agents.push(o.agent.clone());
+            }
+            collect_wf_asset_refs(&sub.nodes, agents, templates);
+        }
+    }
+}
+
+fn is_core_builtin_agent_ref(raw: &str) -> bool {
+    let norm = normalize_agent_id(raw);
+    matches!(norm.as_str(), "orchestrator" | "sub-orchestrator" | "worker")
+}
+
+/// 将源工作流目录打包为确定性 `.zfw` 归档；若传入 `signer`，校验 publisher 一致并写入 `SIGNATURE.toml`。
+pub fn pack_signed_workflow_dir(
+    src_dir: &Path,
+    out_zfw_path: &Path,
+    signer: Option<&SigningKeyPair>,
+) -> Result<WorkflowPackageManifest, MarketError> {
+    let (manifest, _wf) = validate_workflow_package_dir(src_dir)?;
+    if let Some(kp) = signer {
+        let expected_pub = kp.publisher_id();
+        if manifest.publisher != expected_pub {
+            return Err(MarketError::Validation(format!(
+                "zfw.toml publisher `{}` 与签名私钥公钥 `{}` 不一致",
+                manifest.publisher, expected_pub
+            )));
         }
     }
 
@@ -553,6 +644,50 @@ impl LocalMarketCatalog {
         Ok(manifest)
     }
 
+    /// 将工作流插件包持久化安装至 `<workflows_root>/<id>/<version>/`，保留全部配套 agents/skills/templates 资产。
+    pub fn install_persistent(
+        &self,
+        id: &str,
+        version: &str,
+        workflows_root: &Path,
+    ) -> Result<(WorkflowPackageManifest, PathBuf), MarketError> {
+        let cat = self.load_catalog()?;
+        let found = cat
+            .packages
+            .into_iter()
+            .filter(|p| p.id == id && (version.is_empty() || version == "latest" || p.version == version))
+            .max_by(|a, b| a.version.cmp(&b.version))
+            .ok_or_else(|| MarketError::NotFound(format!("{id}@{version}")))?;
+        let dest_dir = workflows_root.join(&found.id).join(&found.version);
+        if dest_dir.exists() {
+            let _ = fs::remove_dir_all(&dest_dir);
+        }
+        let manifest = self.install(&found.id, &found.version, &dest_dir)?;
+        Ok((manifest, dest_dir))
+    }
+
+    /// 查找已持久化安装的工作流插件目录（若未安装则自动从本地市场安装落地）。
+    pub fn ensure_installed_persistent(
+        &self,
+        id: &str,
+        version: Option<&str>,
+        workflows_root: &Path,
+    ) -> Result<(WorkflowPackageManifest, PathBuf), MarketError> {
+        let ver_req = version.unwrap_or("latest");
+        if ver_req != "latest" && !ver_req.is_empty() {
+            let existing = workflows_root.join(id).join(ver_req);
+            let zfw_toml = existing.join("zfw.toml");
+            if zfw_toml.is_file() {
+                if let Ok(raw) = fs::read_to_string(&zfw_toml) {
+                    if let Ok(man) = toml::from_str::<WorkflowPackageManifest>(&raw) {
+                        return Ok((man, existing));
+                    }
+                }
+            }
+        }
+        self.install_persistent(id, ver_req, workflows_root)
+    }
+
     /// 读取已发布包中的画布布局文件（若归档中包含 `.zf.layout.json` 或 `layout.zf.layout.json`）。
     pub fn read_layout_json(
         &self,
@@ -811,5 +946,37 @@ nodes:
             verify_and_extract_zfw(&bad_tar, &tmp.path().join("trav_out")),
             Err(MarketError::UnsafePath(_))
         ));
+    }
+
+    #[test]
+    fn official_plugins_validate_pack_and_install_persistently() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("ZeroFlow root")
+            .to_path_buf();
+        let tmp = tempfile::tempdir().unwrap();
+        let market = LocalMarketCatalog::open(tmp.path().join("market")).unwrap();
+        let workflows_dir = tmp.path().join("workflows");
+
+        for id in ["feature-delivery", "hotfix-triage"] {
+            let pkg_src = root.join("official-plugins").join(id);
+            let (man, wf) = validate_workflow_package_dir(&pkg_src).unwrap();
+            assert_eq!(man.id, id);
+            assert_eq!(wf.id, id);
+
+            let out_zfw = tmp.path().join(format!("{id}.zfw"));
+            pack_workflow_dir(&pkg_src, &out_zfw).unwrap();
+            market.publish_archive(&out_zfw).unwrap();
+
+            let (inst_man, inst_dir) = market
+                .ensure_installed_persistent(id, Some(&man.version), &workflows_dir)
+                .unwrap();
+            assert_eq!(inst_man.id, id);
+            assert!(inst_dir.join("workflow.zf.yaml").is_file());
+            assert!(inst_dir.join("agents").is_dir());
+            assert!(inst_dir.join("skills").is_dir());
+            assert!(inst_dir.join("templates").is_dir());
+        }
     }
 }
