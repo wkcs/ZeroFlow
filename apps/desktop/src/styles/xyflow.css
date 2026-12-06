@@ -18,6 +18,54 @@
   border-right: none;
   border-top: none;
   flex-shrink: 0;
+  justify-content: space-between;
+}
+
+.zf-topo-breadcrumb-trail {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.zf-topo-scope-orch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--zf-radius-pill);
+  border: 1px solid var(--zf-info-border);
+  background: var(--zf-info-soft);
+  color: var(--zf-info-fg);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-topo-scope-orch-btn:hover {
+  border-color: var(--zf-info);
+  background: var(--zf-info);
+  color: #ffffff;
+}
+
+.zf-topo-scope-orch-btn.is-active {
+  border-color: var(--zf-accent);
+  background: var(--zf-accent);
+  color: var(--zf-accent-fg);
+}
+
+.zf-topo-orch-btn.is-active {
+  border-color: var(--zf-accent);
+  background: var(--zf-accent);
+  color: var(--zf-accent-fg);
 }
 
 .zf-topo-canvas-host {

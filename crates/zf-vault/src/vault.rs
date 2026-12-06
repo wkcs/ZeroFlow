@@ -527,7 +527,36 @@ impl ArtifactVault {
             .join(&rec.artifact_key)
             .join(format!("v{}", rec.version))
             .join(fname);
-        Ok(fs::read_to_string(p)?)
+        if p.exists() {
+            Ok(fs::read_to_string(p)?)
+        } else {
+            Ok(fs::read_to_string(
+                self.flow_dir(flow_id).join(&rec.relative_path),
+            )?)
+        }
+    }
+
+    pub fn read_version_bytes(
+        &self,
+        flow_id: &str,
+        rec: &ArtifactVersionRecord,
+    ) -> Result<Vec<u8>, VaultError> {
+        let fname = match rec.artifact_type {
+            ArtifactType::Markdown => "payload.md",
+            ArtifactType::Code => "payload.patch",
+            ArtifactType::Binary => "payload.bin",
+        };
+        let p = self
+            .flow_dir(flow_id)
+            .join(".versions")
+            .join(&rec.artifact_key)
+            .join(format!("v{}", rec.version))
+            .join(fname);
+        if p.exists() {
+            Ok(fs::read(p)?)
+        } else {
+            Ok(fs::read(self.flow_dir(flow_id).join(&rec.relative_path))?)
+        }
     }
 
     pub fn append_event_and_refresh(
@@ -817,11 +846,27 @@ fn extract_markdown_section(markdown: &str, needle: &str) -> String {
 }
 
 fn guess_binary_mime(path: &Path) -> String {
-    match path.extension().and_then(|e| e.to_str()) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
         Some("zip") => "application/zip",
         Some("png") => "image/png",
         Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("bmp") => "image/bmp",
+        Some("ico") => "image/x-icon",
         Some("pdf") => "application/pdf",
+        Some("json") => "application/json",
+        Some("html") | Some("htm") => "text/html",
+        Some("xml") => "application/xml",
+        Some("csv") => "text/csv",
+        Some("txt") | Some("log") => "text/plain",
+        Some("yaml") | Some("yml") => "application/yaml",
+        Some("toml") => "application/toml",
         _ => "application/octet-stream",
     }
     .to_string()

@@ -532,10 +532,32 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
     })
     .await;
 
-    // 断言子编排两次越权调用均被 RBAC FORBIDDEN 拒绝
+    // 断言子编排轨迹完整落盘（派发指令 + 越权拦截工具结果 + 子节点回传通知作为 system + 助手回复）
     let sub_orch_logs = store
         .list_transcript_items(flow_id, Some("subagent"), Some("fix-cycle"))
         .unwrap();
+    assert!(
+        sub_orch_logs
+            .iter()
+            .any(|l| l.role == "system" && l.metadata_json.contains("\"is_dispatch_brief\":true")),
+        "工作流节点子编排应记录初始派发指令"
+    );
+    assert!(
+        sub_orch_logs.iter().any(|l| l.role == "system"
+            && l.metadata_json.contains("\"from_node_key\":\"fix-cycle/patch\"")
+            && l.content.contains("补丁与回归单测已完成")),
+        "子节点回传给子编排的消息应以 system 角色落盘"
+    );
+    assert!(
+        !sub_orch_logs
+            .iter()
+            .any(|l| l.role == "human" && l.content.contains("补丁与回归单测已完成")),
+        "子节点回传消息不应被误记为 human 角色"
+    );
+    assert!(
+        sub_orch_logs.iter().any(|l| l.role == "assistant"),
+        "工作流节点子编排应持久化助手响应轨迹"
+    );
     let forbidden_count = sub_orch_logs
         .iter()
         .filter(|l| l.role == "tool_result" && l.content.contains("[FORBIDDEN]"))

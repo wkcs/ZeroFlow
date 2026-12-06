@@ -180,6 +180,8 @@ interface RawMetadata {
   session_id?: string | null;
   woken_by_message?: string;
   agent_message_id?: string;
+  is_dispatch_brief?: boolean;
+  dispatch_run_id?: string;
 }
 
 export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
@@ -419,7 +421,9 @@ function hasStructuredTurnMetadata(item: TranscriptItemRecord): boolean {
         (Array.isArray(meta.tool_calls) && meta.tool_calls.length > 0) ||
         (Array.isArray(meta.attachments) && meta.attachments.length > 0) ||
         meta.slash_command ||
-        meta.duration_ms != null
+        meta.duration_ms != null ||
+        meta.is_dispatch_brief ||
+        Boolean(meta.agent_message_id)
     );
   } catch {
     return false;

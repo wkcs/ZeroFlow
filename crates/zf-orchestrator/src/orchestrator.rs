@@ -1298,19 +1298,57 @@ impl OrchestratorService {
         let store = self.engine.store();
         let flow = store.get_flow(flow_id)?;
         let wf = parse_workflow_yaml(&flow.workflow_yaml)?;
-        let nspec = resolve_node_spec(&wf, &node_rec)?;
+        let nspec = match resolve_node_spec(&wf, &node_rec) {
+            Ok(s) => s,
+            Err(e) => {
+                let err_msg = format!("解析节点规格失败：{e}");
+                let _ = store.append_transcript_item(&NewTranscriptItem {
+                    flow_id,
+                    channel: "subagent",
+                    node_key: Some(&node_key),
+                    attempt: node_rec.attempts.max(1),
+                    role: "system",
+                    runtime_id: node_rec.runtime_id.as_deref(),
+                    model_id: node_rec.model_id.as_deref(),
+                    content: &err_msg,
+                    metadata: serde_json::json!({ "is_error": true }),
+                });
+                let _ = self.engine.mark_node_failed(flow_id, &node_key, &err_msg);
+                self.notify_flow_updated(flow_id);
+                return Err(e);
+            }
+        };
         let user_request = extract_user_request(&flow.inputs_json);
 
         let is_workflow_node = node_rec.kind == "workflow";
         let (role, eff, prompt) = if is_workflow_node {
-            let eff = self.resolve_sub_orchestrator_effective_config(
+            let eff = match self.resolve_sub_orchestrator_effective_config(
                 &wf,
                 nspec,
                 &node_rec,
                 runtime_override,
                 model_override,
                 effort_override,
-            )?;
+            ) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    let err_msg = format!("解析子工作流编排配置失败：{e}");
+                    let _ = store.append_transcript_item(&NewTranscriptItem {
+                        flow_id,
+                        channel: "subagent",
+                        node_key: Some(&node_key),
+                        attempt: node_rec.attempts.max(1),
+                        role: "system",
+                        runtime_id: node_rec.runtime_id.as_deref(),
+                        model_id: node_rec.model_id.as_deref(),
+                        content: &err_msg,
+                        metadata: serde_json::json!({ "is_error": true }),
+                    });
+                    let _ = self.engine.mark_node_failed(flow_id, &node_key, &err_msg);
+                    self.notify_flow_updated(flow_id);
+                    return Err(e);
+                }
+            };
             let all_nodes = store.list_nodes(flow_id)?;
             let all_edges = store.list_edges(flow_id)?;
             let sub_prompt = build_sub_workflow_prompt(
@@ -1327,14 +1365,33 @@ impl OrchestratorService {
             (RunRole::Orchestrator, eff, sub_prompt)
         } else {
             let agent_ref = node_rec.agent_id.as_deref().or(nspec.agent.as_deref());
-            let mut eff = self.resolve_execution_config(
+            let mut eff = match self.resolve_execution_config(
                 &wf,
                 nspec,
                 agent_ref,
                 runtime_override,
                 model_override,
                 effort_override,
-            )?;
+            ) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    let err_msg = format!("解析节点执行配置失败：{e}");
+                    let _ = store.append_transcript_item(&NewTranscriptItem {
+                        flow_id,
+                        channel: "subagent",
+                        node_key: Some(&node_key),
+                        attempt: node_rec.attempts.max(1),
+                        role: "system",
+                        runtime_id: node_rec.runtime_id.as_deref(),
+                        model_id: node_rec.model_id.as_deref(),
+                        content: &err_msg,
+                        metadata: serde_json::json!({ "is_error": true }),
+                    });
+                    let _ = self.engine.mark_node_failed(flow_id, &node_key, &err_msg);
+                    self.notify_flow_updated(flow_id);
+                    return Err(e);
+                }
+            };
             if let Some(a) = &node_rec.agent_id {
                 eff.agent = Some(a.clone());
             }
@@ -1731,6 +1788,33 @@ impl OrchestratorService {
             finished_at: None,
         };
         store.upsert_agent_session(&session_rec)?;
+        let dispatcher_label = if dispatcher_node_key == "_orchestrator" {
+            "总编排 Agent"
+        } else {
+            dispatcher_node_key
+        };
+        let dispatch_header = if node_rec.kind == "workflow" {
+            format!("子工作流编排派发（来自 `{dispatcher_label}` · 会话 `{run_id}`）")
+        } else {
+            format!("节点任务派发（来自 `{dispatcher_label}` · 会话 `{run_id}`）")
+        };
+        let _ = store.append_transcript_item(&NewTranscriptItem {
+            flow_id,
+            channel: "subagent",
+            node_key: Some(&node_rec.node_key),
+            attempt: node_rec.attempts.max(1),
+            role: "system",
+            runtime_id: Some(&session_rec.runtime_id),
+            model_id: session_rec.model_id.as_deref(),
+            content: &format!("**{dispatch_header}**\n\n{exec_brief}"),
+            metadata: serde_json::json!({
+                "is_dispatch_brief": true,
+                "dispatch_run_id": run_id,
+                "role": role_str,
+                "dispatched_by_run_id": dispatched_by_run_id,
+                "dispatched_by_node_key": dispatcher_node_key,
+            }),
+        });
         let _ = self.engine.vault().append_event_and_refresh(
             flow_id,
             "agent_dispatched",
@@ -1873,6 +1957,39 @@ impl OrchestratorService {
             store.upsert_agent_session(&sess)?;
             sess
         };
+
+        let dispatcher_label = if dispatcher_node_key == "_orchestrator" {
+            "总编排 Agent"
+        } else {
+            dispatcher_node_key
+        };
+        let resume_header = if node_rec.kind == "workflow" {
+            format!(
+                "唤醒子工作流编排（来自 `{dispatcher_label}` · 会话 `{}`）",
+                session_rec.run_id
+            )
+        } else {
+            format!(
+                "唤醒节点续跑（来自 `{dispatcher_label}` · 会话 `{}`）",
+                session_rec.run_id
+            )
+        };
+        let _ = store.append_transcript_item(&NewTranscriptItem {
+            flow_id,
+            channel: "subagent",
+            node_key: Some(&node_rec.node_key),
+            attempt: session_rec.attempt,
+            role: "system",
+            runtime_id: Some(&session_rec.runtime_id),
+            model_id: session_rec.model_id.as_deref(),
+            content: &format!("**{resume_header}**\n\n{brief}"),
+            metadata: serde_json::json!({
+                "is_dispatch_brief": true,
+                "dispatch_run_id": session_rec.run_id,
+                "role": session_rec.role,
+                "dispatched_by_node_key": dispatcher_node_key,
+            }),
+        });
 
         self.notify_flow_updated(flow_id);
         self.spawn_agent_session_turn(
@@ -2441,12 +2558,17 @@ impl OrchestratorService {
                     .engine
                     .store()
                     .mark_agent_session_parent_notified(&latest_target.run_id, false);
+                let incoming_role = if msg.from_node_key == "human" {
+                    "human"
+                } else {
+                    "system"
+                };
                 let _ = orch.engine.store().append_transcript_item(&NewTranscriptItem {
                     flow_id: &flow_id,
                     channel: "subagent",
                     node_key: Some(&latest_target.node_key),
                     attempt: latest_target.attempt,
-                    role: "human",
+                    role: incoming_role,
                     runtime_id: Some(&latest_target.runtime_id),
                     model_id: latest_target.model_id.as_deref(),
                     content: &msg.content,
@@ -2457,6 +2579,23 @@ impl OrchestratorService {
                         "kind": msg.kind,
                     }),
                 });
+                if let Some(cb) = &on_delta {
+                    cb(AgentStreamDelta {
+                        flow_id: flow_id.clone(),
+                        channel: "subagent".into(),
+                        node_key: latest_target.node_key.clone(),
+                        role: "status".into(),
+                        runtime_id: latest_target.runtime_id.clone(),
+                        model_id: latest_target.model_id.clone(),
+                        call_id: None,
+                        tool_name: None,
+                        is_error: None,
+                        content: format!(
+                            "收到来自 `{}` 的消息，正在唤醒继续执行...",
+                            msg.from_node_key
+                        ),
+                    });
+                }
                 let now = Utc::now().to_rfc3339();
                 let _ = orch.engine.store().update_agent_message_delivery(
                     &msg.message_id,
@@ -3405,6 +3544,17 @@ impl OrchestratorService {
             coalesced.push((role, content));
         }
 
+        if text_collected.trim().is_empty() {
+            if let Some(final_txt) = outcome
+                .final_summary
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                coalesced.push(("assistant".into(), final_txt.to_string()));
+                text_collected.push_str(final_txt);
+            }
+        }
+
         for (role, content) in coalesced {
             if target.channel == "subagent" {
                 store.append_transcript_item(&NewTranscriptItem {
@@ -3705,7 +3855,7 @@ fn build_sub_workflow_prompt(
         agent_run_id.unwrap_or("-"),
         parent_orchestrator,
         parent_run_id.unwrap_or("-"),
-        nspec.dynamic,
+        node_rec.is_dynamic,
         nspec
             .plan_source
             .as_deref()

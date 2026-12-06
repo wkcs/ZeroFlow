@@ -7,6 +7,7 @@ import {
   type NodeProps,
 } from "@xyflow/react";
 import {
+  Bot,
   FolderTree,
   Layers,
   Maximize2,
@@ -25,7 +26,9 @@ export interface FlowTopologyNodeData extends Record<string, unknown> {
   childCount: number;
   doneChildCount: number;
   hasRunningDescendant: boolean;
+  isLiveActive?: boolean;
   onEnterSubworkflow?: (nodeKey: string) => void;
+  onViewOrchestratorTrace?: (nodeKey: string) => void;
   onInterruptNode?: (nodeKey: string) => void;
 }
 
@@ -60,7 +63,9 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
     childCount,
     doneChildCount,
     hasRunningDescendant,
+    isLiveActive,
     onEnterSubworkflow,
+    onViewOrchestratorTrace,
     onInterruptNode,
   } = data;
 
@@ -184,12 +189,32 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
                 <Square size={9} fill="currentColor" />
               </button>
             )}
+            {isWorkflow && onViewOrchestratorTrace && (
+              <button
+                type="button"
+                className={`zf-studio-subflow-icon-btn zf-topo-orch-btn nodrag nopan ${
+                  selected ? "is-active" : ""
+                }`.trim()}
+                title="查看该工作流节点的编排 Agent 会话轨迹"
+                aria-label={`查看 ${node.title} 编排轨迹`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onViewOrchestratorTrace(node.node_key);
+                }}
+              >
+                {isLiveActive ? (
+                  <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
+                ) : (
+                  <Bot size={11} />
+                )}
+              </button>
+            )}
             {isContainer && childCount > 0 && onEnterSubworkflow && (
               <button
                 type="button"
                 className="zf-studio-subflow-icon-btn nodrag nopan"
-                title="进入内部编排"
-                aria-label="进入内部编排"
+                title="进入内部拓扑"
+                aria-label="进入内部拓扑"
                 onClick={(e) => {
                   e.stopPropagation();
                   onEnterSubworkflow(node.node_key);
@@ -211,7 +236,11 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
             {node.attempts > 0 ? ` · #${node.attempts}` : ""}
           </span>
           <span className="zf-flow-node-meta-right">
-            {isContainer && childCount > 0
+            {isWorkflow
+              ? childCount > 0
+                ? `编排 · ${doneChildCount}/${childCount} 节点`
+                : `编排 · ${agentShort}`
+              : isContainer && childCount > 0
               ? `${doneChildCount}/${childCount} 节点`
               : agentShort}
           </span>

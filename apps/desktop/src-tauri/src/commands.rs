@@ -256,6 +256,98 @@ pub struct RecoveryDto {
     pub pending_approvals: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactPreviewDto {
+    pub artifact_key: String,
+    pub version: u32,
+    pub artifact_type: String,
+    pub relative_path: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    pub encoding: String,
+    pub content: String,
+    pub truncated: bool,
+}
+
+const MAX_TEXT_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BINARY_PREVIEW_BYTES: usize = 10 * 1024 * 1024;
+const MAX_UTF8_SNIFF_BYTES: usize = 512 * 1024;
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        let b1 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+        let b2 = if i + 2 < bytes.len() { bytes[i + 2] } else { 0 };
+        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if i + 1 < bytes.len() {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < bytes.len() {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+fn infer_mime_from_path(rel_path: &str, stored_mime: &str) -> String {
+    if !stored_mime.is_empty() && stored_mime != "application/octet-stream" {
+        return stored_mime.to_string();
+    }
+    let ext = std::path::Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("bmp") => "image/bmp",
+        Some("ico") => "image/x-icon",
+        Some("pdf") => "application/pdf",
+        Some("json") => "application/json",
+        Some("md") | Some("markdown") => "text/markdown",
+        Some("html") | Some("htm") => "text/html",
+        Some("xml") => "application/xml",
+        Some("csv") => "text/csv",
+        Some("txt") | Some("log") => "text/plain",
+        Some("yaml") | Some("yml") => "application/yaml",
+        Some("toml") => "application/toml",
+        Some("diff") | Some("patch") => "text/x-diff",
+        _ => {
+            if stored_mime.is_empty() {
+                "application/octet-stream"
+            } else {
+                stored_mime
+            }
+        }
+    }
+    .to_string()
+}
+
+fn is_text_like_mime(mime: &str) -> bool {
+    mime.starts_with("text/")
+        || matches!(
+            mime,
+            "application/json"
+                | "application/xml"
+                | "application/javascript"
+                | "application/yaml"
+                | "application/toml"
+        )
+}
+
 impl DesktopAppState {
     pub fn svc_list_workspaces(&self) -> Result<Vec<WorkspaceRecord>, String> {
         self.store.list_workspaces().map_err(|e| e.to_string())
@@ -729,6 +821,102 @@ impl DesktopAppState {
             .vault()
             .read_version_payload(flow_id, &rec)
             .map_err(|e| e.to_string())
+    }
+
+    pub async fn svc_get_artifact_preview(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        artifact_key: &str,
+        version: Option<u32>,
+    ) -> Result<ArtifactPreviewDto, String> {
+        let (engine, _) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let versions: Vec<_> = self
+            .store
+            .list_artifact_versions(flow_id)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|a| a.artifact_key == artifact_key)
+            .collect();
+        let rec = match version {
+            Some(v) => versions.into_iter().find(|a| a.version == v),
+            None => versions.into_iter().max_by_key(|a| a.version),
+        }
+        .ok_or_else(|| format!("交付件 `{artifact_key}` 不存在"))?;
+
+        let bytes = engine
+            .vault()
+            .read_version_bytes(flow_id, &rec)
+            .map_err(|e| e.to_string())?;
+        let mime = infer_mime_from_path(&rec.relative_path, &rec.mime);
+        let artifact_type = match rec.artifact_type {
+            zf_contracts::model::ArtifactType::Markdown => "markdown",
+            zf_contracts::model::ArtifactType::Code => "code",
+            zf_contracts::model::ArtifactType::Binary => "binary",
+        }
+        .to_string();
+
+        let (encoding, content, truncated) = match rec.artifact_type {
+            zf_contracts::model::ArtifactType::Markdown
+            | zf_contracts::model::ArtifactType::Code => {
+                let trunc = bytes.len() > MAX_TEXT_PREVIEW_BYTES;
+                let slice = if trunc {
+                    &bytes[..MAX_TEXT_PREVIEW_BYTES]
+                } else {
+                    &bytes[..]
+                };
+                (
+                    "utf8".to_string(),
+                    String::from_utf8_lossy(slice).into_owned(),
+                    trunc,
+                )
+            }
+            zf_contracts::model::ArtifactType::Binary => {
+                if (mime.starts_with("image/") || mime == "application/pdf")
+                    && bytes.len() <= MAX_BINARY_PREVIEW_BYTES
+                {
+                    ("base64".to_string(), encode_base64(&bytes), false)
+                } else if is_text_like_mime(&mime) {
+                    let trunc = bytes.len() > MAX_TEXT_PREVIEW_BYTES;
+                    let slice = if trunc {
+                        &bytes[..MAX_TEXT_PREVIEW_BYTES]
+                    } else {
+                        &bytes[..]
+                    };
+                    (
+                        "utf8".to_string(),
+                        String::from_utf8_lossy(slice).into_owned(),
+                        trunc,
+                    )
+                } else if bytes.len() <= MAX_UTF8_SNIFF_BYTES
+                    && !bytes.contains(&0)
+                    && std::str::from_utf8(&bytes).is_ok()
+                {
+                    (
+                        "utf8".to_string(),
+                        String::from_utf8_lossy(&bytes).into_owned(),
+                        false,
+                    )
+                } else {
+                    ("unsupported".to_string(), String::new(), false)
+                }
+            }
+        };
+
+        Ok(ArtifactPreviewDto {
+            artifact_key: rec.artifact_key,
+            version: rec.version,
+            artifact_type,
+            relative_path: rec.relative_path,
+            mime,
+            size_bytes: rec.size_bytes,
+            encoding,
+            content,
+            truncated,
+        })
     }
 
     pub fn svc_list_approvals(&self, flow_id: Option<&str>) -> Result<Vec<ApprovalRecord>, String> {
@@ -1796,6 +1984,19 @@ pub async fn get_artifact_content(
 ) -> Result<String, String> {
     state
         .svc_get_artifact_content(&workspace_id, &flow_id, &artifact_key, version)
+        .await
+}
+
+#[tauri::command]
+pub async fn get_artifact_preview(
+    state: State<'_, DesktopAppState>,
+    workspace_id: String,
+    flow_id: String,
+    artifact_key: String,
+    version: Option<u32>,
+) -> Result<ArtifactPreviewDto, String> {
+    state
+        .svc_get_artifact_preview(&workspace_id, &flow_id, &artifact_key, version)
         .await
 }
 

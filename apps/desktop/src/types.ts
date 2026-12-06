@@ -110,6 +110,18 @@ export interface ArtifactVersionRecord {
   created_at: string;
 }
 
+export interface ArtifactPreview {
+  artifact_key: string;
+  version: number;
+  artifact_type: "markdown" | "code" | "binary" | string;
+  relative_path: string;
+  mime: string;
+  size_bytes: number;
+  encoding: "utf8" | "base64" | "unsupported";
+  content: string;
+  truncated: boolean;
+}
+
 export type ApprovalKind = "question" | "permission" | "plan_gate" | "artifact_review";
 export type ApprovalStatus = "pending" | "resolved" | "cancelled";
 

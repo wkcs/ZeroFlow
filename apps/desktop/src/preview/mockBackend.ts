@@ -4,6 +4,7 @@ import type {
   AgentSessionRecord,
   ApprovalRecord,
   ApprovalVerdict,
+  ArtifactPreview,
   ArtifactVersionRecord,
   EdgeRecord,
   FlowDetail,
@@ -26,7 +27,10 @@ import type {
   WorkspaceRecord,
 } from "../types";
 
-const SAMPLE_DIFF = `@@ -14,9 +14,15 @@ export async function dispatchStepExecution(
+const SAMPLE_DIFF = `diff --git a/apps/desktop/src/runtime.ts b/apps/desktop/src/runtime.ts
+--- a/apps/desktop/src/runtime.ts
++++ b/apps/desktop/src/runtime.ts
+@@ -14,9 +14,15 @@ export async function dispatchStepExecution(
    stepKey: string,
    runtimeId: string
  ) {
@@ -41,6 +45,45 @@ const SAMPLE_DIFF = `@@ -14,9 +14,15 @@ export async function dispatchStepExecut
 +  }
    return session;
  }`;
+
+const SAMPLE_PRD_MD = `---
+title: ZeroFlow 桌面工作台交互增强 PRD
+status: approved
+owner: analyst
+---
+
+# ZeroFlow 桌面工作台交互增强 PRD
+
+> 本规格文档由需求澄清节点 \`clarify\` 登记至 \`.zeroflow\` 只读交付金库。
+
+## 1. 背景与目标
+
+为提升多智能体长流程编排的可观测性与审阅效率，需要增强工作流详情页的三大核心交互：
+
+1. **三栏自由拖拽调宽**：支持实时调整节点拓扑、编排会话与右侧面板宽度，并持久化偏好。
+2. **交付件即时预览**：支持 Markdown 渲染预览、代码 Diff 着色与二进制图片/PDF 预览，支持弹窗放大。
+3. **文档 Markdown 渲染**：\`README.md\` 与 \`RESUME.md\` 默认以排版良好的 Markdown 渲染展示，并保留源码切换。
+
+## 2. 需求范围
+
+| 模块 | 能力要求 | 验收优先级 |
+| --- | --- | :---: |
+| 布局引擎 | 拖拽分隔条 + 双击重置 + 窄屏自适应 | P0 |
+| 交付件预览 | Markdown / Code Diff / Binary 预览 + 放大弹窗 | P0 |
+| 文档面板 | GFM 表格、代码块、Frontmatter、注释隐藏 | P0 |
+
+## 3. 验收标准
+
+- [x] 拖拽左/右分隔条过程流畅，不出现文本误选或画布裁剪
+- [x] 点击交付件「预览」可直接渲染正文，支持切换源码与版本 Diff
+- [ ] 在亮色与暗色 5 套主题下对比度清晰
+
+\`\`\`yaml
+schema: zeroflow/v1
+id: feature-delivery
+verify_gate: required
+\`\`\`
+`;
 
 const SAMPLE_YAML_FEATURE = `schema: zeroflow/v1
 id: feature-delivery
@@ -1064,6 +1107,126 @@ const state: {
       id: 4,
       flow_id: "20261205-001",
       channel: "subagent",
+      node_key: "dev-tasks",
+      attempt: 1,
+      role: "system",
+      runtime_id: "codex",
+      model_id: "gpt-5-codex",
+      content:
+        "**子工作流编排派发（来自 `总编排 Agent` · 会话 `zfa-001-4`）**\n\n请负责 `dev-tasks` 并行研发子工作流内部节点编排，依次完成设计 Token 引擎、UI 原语组件库与视觉回归校验，并向总编排汇报。",
+      metadata_json: JSON.stringify({
+        is_dispatch_brief: true,
+        dispatch_run_id: "zfa-001-4",
+        role: "sub_orchestrator",
+        dispatched_by_node_key: "_orchestrator",
+      }),
+      created_at: "2026-12-05T10:50:02Z",
+    },
+    {
+      id: 5,
+      flow_id: "20261205-001",
+      channel: "subagent",
+      node_key: "dev-tasks",
+      attempt: 1,
+      role: "thinking",
+      runtime_id: "codex",
+      model_id: "gpt-5-codex",
+      content:
+        "检查 `dev-tasks` 子工作流拓扑与上游任务拆分计划：`token-layer` 无前置依赖，先初始化 `dev-tasks/start` 并异步派发 `dev-tasks/token-layer`。",
+      metadata_json: JSON.stringify({ session_id: "suborch-sess-400" }),
+      created_at: "2026-12-05T10:50:04Z",
+    },
+    {
+      id: 6,
+      flow_id: "20261205-001",
+      channel: "subagent",
+      node_key: "dev-tasks",
+      attempt: 1,
+      role: "tool_call",
+      runtime_id: "codex",
+      model_id: "gpt-5-codex",
+      content:
+        "tc-sub-1: mcp__zeroflow-core__zf_dispatch_run:{\"target\":\"dev-tasks/token-layer\",\"brief\":\"实现三层设计 Token 与亮暗切换引擎\"}",
+      metadata_json: JSON.stringify({ session_id: "suborch-sess-400" }),
+      created_at: "2026-12-05T10:50:06Z",
+    },
+    {
+      id: 7,
+      flow_id: "20261205-001",
+      channel: "subagent",
+      node_key: "dev-tasks",
+      attempt: 1,
+      role: "tool_result",
+      runtime_id: "codex",
+      model_id: "gpt-5-codex",
+      content: "tc-sub-1 (err=false): {\"async\":true,\"run_id\":\"zfa-001-5\",\"node_key\":\"dev-tasks/token-layer\"}",
+      metadata_json: JSON.stringify({ session_id: "suborch-sess-400" }),
+      created_at: "2026-12-05T10:50:07Z",
+    },
+    {
+      id: 8,
+      flow_id: "20261205-001",
+      channel: "subagent",
+      node_key: "dev-tasks",
+      attempt: 1,
+      role: "assistant",
+      runtime_id: "codex",
+      model_id: "gpt-5-codex",
+      content:
+        "已初始化 `dev-tasks` 子工作流并异步派发 `dev-tasks/token-layer`，等待子节点完成回报后继续路由至 `dev-tasks/auth-token`。",
+      metadata_json: JSON.stringify({ session_id: "suborch-sess-400" }),
+      created_at: "2026-12-05T10:50:09Z",
+    },
+    {
+      id: 9,
+      flow_id: "20261205-001",
+      channel: "subagent",
+      node_key: "dev-tasks",
+      attempt: 1,
+      role: "system",
+      runtime_id: "codex",
+      model_id: "gpt-5-codex",
+      content:
+        "节点 `dev-tasks/token-layer` 已主动上报完成（出口：`next`）：完成 Theme Token 引擎与 5 套双模态主题。\n- 交付件齐全性：`complete=true`",
+      metadata_json: JSON.stringify({
+        agent_message_id: "msg-sub-401",
+        from_node_key: "dev-tasks/token-layer",
+        kind: "agent_message",
+      }),
+      created_at: "2026-12-05T11:20:05Z",
+    },
+    {
+      id: 10,
+      flow_id: "20261205-001",
+      channel: "subagent",
+      node_key: "dev-tasks",
+      attempt: 1,
+      role: "tool_call",
+      runtime_id: "codex",
+      model_id: "gpt-5-codex",
+      content:
+        "tc-sub-2: mcp__zeroflow-core__zf_dispatch_run:{\"target\":\"dev-tasks/auth-token\",\"brief\":\"构建 UI 原语组件库与工作台视图\"}",
+      metadata_json: JSON.stringify({ session_id: "suborch-sess-400" }),
+      created_at: "2026-12-05T11:21:00Z",
+    },
+    {
+      id: 11,
+      flow_id: "20261205-001",
+      channel: "subagent",
+      node_key: "dev-tasks",
+      attempt: 1,
+      role: "assistant",
+      runtime_id: "codex",
+      model_id: "gpt-5-codex",
+      content:
+        "已核查 `dev-tasks/token-layer` 交付件齐全并提交完成，现已派发下游节点 `dev-tasks/auth-token` 继续执行。",
+      metadata_json: JSON.stringify({ session_id: "suborch-sess-400" }),
+      created_at: "2026-12-05T11:21:05Z",
+    },
+    {
+      id: 12,
+      flow_id: "20261205-001",
+      channel: "subagent",
       node_key: "dev-tasks/auth-token",
       attempt: 1,
       role: "assistant",
@@ -1567,8 +1730,11 @@ export const mockBackend = {
       artifacts: state.artifactsByFlow[flow.flow_id] ?? [],
       approvals: state.approvals.filter((a) => a.flow_id === flow.flow_id),
       agent_sessions: agentSessions,
-      readme_md: `# Flow ${flow.flow_id} (${flow.workflow_name})\n\n- 状态: \`${flow.status}\`\n- 活跃节点: \`${flow.active_node_key ?? "-"}\`\n- 累计返工: ${flow.total_reworks}\n- 人工介入: ${flow.total_human_turns}\n`,
-      resume_md: `# RESUME 断点恢复清单\n\n\`\`\`bash\nzf flow resume ${flow.flow_id}\n\`\`\`\n\n当前挂起/活跃节点: \`${flow.active_node_key ?? "none"}\``,
+      readme_md: `<!-- ZEROFLOW:AUTO-GENERATED:HEADER -->\n# 工作流运行报告：${flow.workflow_name} (\`${flow.flow_id}\`)\n\n> 本文件由 ZeroFlow Core (\`zf\` CLI) 自动维护并受只读基线保护，禁止任何 Agent 直接编辑。\n\n- **模板**：\`${flow.workflow_id}@${flow.workflow_version}\`\n- **当前状态**：\`${flow.status}\`（当前活跃：\`${flow.active_node_key ?? "无"}\`）\n- **累计指标**：返工次数 \`${flow.total_reworks}\` | 人工参与次数 \`${flow.total_human_turns}\`\n\n## 1. 节点执行总览\n\n| 节点 | 类型 | 状态 | Runtime |\n| --- | --- | --- | --- |\n${nodes
+        .slice(0, 6)
+        .map((n) => `| \`${n.node_key}\` (${n.title}) | \`${n.kind}\` | \`${n.status}\` | ${n.runtime_id ?? "-"} |`)
+        .join("\n")}\n<!-- /ZEROFLOW:AUTO-GENERATED:HEADER -->\n\n<!-- ZEROFLOW:ORCHESTRATOR-NOTES:START -->\n## 2. 编排决策备注\n- 已展开并行研发子工作流 \`dev-tasks\`。\n<!-- ZEROFLOW:ORCHESTRATOR-NOTES:END -->\n`,
+      resume_md: `# ZeroFlow 会话恢复指南 (\`${flow.flow_id}\`)\n\n> 新会话接管本工作流时，请优先读取本文件与 \`README.md\`。\n\n## 1. 当前执行快照\n- **Flow 状态**：\`${flow.status}\`\n- **恢复指针**：\`${flow.active_node_key ?? "无活跃节点"}\`\n\n## 2. 快速恢复命令\n\n\`\`\`bash\nzf flow resume ${flow.flow_id}\n\`\`\`\n`,
       orchestrator_busy: false,
       active_nodes: activeNodes,
     };
@@ -1956,7 +2122,45 @@ export const mockBackend = {
 
   getArtifactDiff: async (): Promise<string> => SAMPLE_DIFF,
 
-  getArtifactContent: async (): Promise<string> => SAMPLE_DIFF,
+  getArtifactContent: async (
+    _ws?: string,
+    flowId?: string,
+    artifactKey?: string,
+    _version?: number
+  ): Promise<string> => {
+    const list = flowId ? state.artifactsByFlow[flowId] ?? [] : [];
+    const found = artifactKey ? list.find((a) => a.artifact_key === artifactKey) : undefined;
+    if (found?.artifact_type === "markdown" || artifactKey?.includes("prd")) {
+      return SAMPLE_PRD_MD;
+    }
+    return SAMPLE_DIFF;
+  },
+
+  getArtifactPreview: async (
+    _ws: string,
+    flowId: string,
+    artifactKey: string,
+    version?: number
+  ): Promise<ArtifactPreview> => {
+    const list = state.artifactsByFlow[flowId] ?? [];
+    const matching = list.filter((a) => a.artifact_key === artifactKey);
+    const rec =
+      (version !== undefined ? matching.find((a) => a.version === version) : matching[matching.length - 1]) ??
+      matching[0];
+    const isMd = rec?.artifact_type === "markdown" || artifactKey.includes("prd");
+    const content = isMd ? SAMPLE_PRD_MD : SAMPLE_DIFF;
+    return {
+      artifact_key: rec?.artifact_key ?? artifactKey,
+      version: rec?.version ?? version ?? 1,
+      artifact_type: rec?.artifact_type ?? (isMd ? "markdown" : "code"),
+      relative_path: rec?.relative_path ?? (isMd ? "review/prd.md" : "patches/changes.diff"),
+      mime: rec?.mime ?? (isMd ? "text/markdown" : "text/x-diff"),
+      size_bytes: rec?.size_bytes ?? content.length,
+      encoding: "utf8",
+      content,
+      truncated: false,
+    };
+  },
 
   listApprovals: async (flowId?: string): Promise<ApprovalRecord[]> =>
     flowId ? state.approvals.filter((a) => a.flow_id === flowId) : [...state.approvals],
