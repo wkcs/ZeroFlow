@@ -23,8 +23,6 @@ body,
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  transition: background-color var(--zf-duration-base) var(--zf-ease),
-    color var(--zf-duration-base) var(--zf-ease);
 }
 
 button,

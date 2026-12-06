@@ -457,13 +457,11 @@
   position: fixed;
   inset: 0;
   background: var(--zf-backdrop);
-  backdrop-filter: blur(4px);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 20px;
   z-index: var(--zf-z-modal);
-  animation: zf-fade-in 120ms var(--zf-ease);
 }
 
 .zf-modal {
@@ -477,7 +475,6 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  animation: zf-modal-in 160ms var(--zf-ease);
 }
 
 .zf-modal-lg {
@@ -580,7 +577,6 @@
   border: 1px solid var(--zf-border-default);
   background: var(--zf-bg-surface);
   font-size: var(--zf-text-sm);
-  animation: zf-fade-in 140ms var(--zf-ease);
 }
 
 .zf-banner-info {

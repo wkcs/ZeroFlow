@@ -11,7 +11,7 @@ import {
   type Node,
   type ReactFlowInstance,
 } from "@xyflow/react";
-import { Bot, ChevronRight, FolderTree } from "lucide-react";
+import { CornerUpLeft } from "lucide-react";
 import { useTheme } from "../../theme/ThemeProvider";
 import type { EdgeRecord, NodeKind, NodeRecord, OutputPortSpec } from "../../types";
 import {
@@ -23,7 +23,13 @@ import {
   type LayoutEdgeInput,
   type LayoutNodeInput,
 } from "../studio/studioLayout";
-import { FlowTopologyNode, type FlowTopologyNodeData } from "./FlowTopologyNode";
+import {
+  FlowTopologyNode,
+  TOPO_CONTROL_SIZE,
+  TOPO_NODE_BASE_WIDTH,
+  TOPO_NODE_HEIGHT,
+  type FlowTopologyNodeData,
+} from "./FlowTopologyNode";
 
 const NODE_TYPES = {
   flowNode: FlowTopologyNode,
@@ -41,8 +47,10 @@ interface Props {
   selectedNodeKey: string | null;
   activeNodeKeys?: string[];
   scopeKey?: string | null;
+  visible?: boolean;
   onScopeChange?: (scopeKey: string | null) => void;
   onSelectNode: (nodeKey: string) => void;
+  onHighlightNode?: (nodeKey: string) => void;
   onViewOrchestratorTrace?: (nodeKey: string) => void;
   onInterruptNode?: (nodeKey: string) => void;
 }
@@ -198,8 +206,10 @@ export function FlowTopologyGraph({
   selectedNodeKey,
   activeNodeKeys = [],
   scopeKey: controlledScopeKey,
+  visible = true,
   onScopeChange,
   onSelectNode,
+  onHighlightNode,
   onViewOrchestratorTrace,
   onInterruptNode,
 }: Props) {
@@ -225,32 +235,51 @@ export function FlowTopologyGraph({
   // 缓存每个作用域的布局坐标，避免实时对话刷新节点状态时抖动或丢失位置
   const layoutCacheRef = useRef<Map<string, Record<string, { x: number; y: number }>>>(new Map());
   const lastFitSigRef = useRef<string>("");
-  const fitTimerRef = useRef<number | null>(null);
+  const pendingFitRef = useRef<boolean>(false);
+  const fitRafRef = useRef<number | null>(null);
+  const prevFlowIdRef = useRef<string>(flowId);
+  const visibleRef = useRef<boolean>(visible);
+  visibleRef.current = visible;
 
-  const scheduleFitView = useCallback((duration = 180) => {
-    if (fitTimerRef.current != null) {
-      window.clearTimeout(fitTimerRef.current);
-      fitTimerRef.current = null;
+  const scheduleFitView = useCallback((duration = 0) => {
+    if (!visibleRef.current) {
+      pendingFitRef.current = true;
+      return;
     }
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        fitTimerRef.current = window.setTimeout(() => {
-          void rfRef.current?.fitView({ padding: 0.18, duration });
-        }, 20);
-      });
+    if (fitRafRef.current != null) {
+      window.cancelAnimationFrame(fitRafRef.current);
+      fitRafRef.current = null;
+    }
+    fitRafRef.current = window.requestAnimationFrame(() => {
+      fitRafRef.current = null;
+      if (!visibleRef.current) {
+        pendingFitRef.current = true;
+        return;
+      }
+      pendingFitRef.current = false;
+      void rfRef.current?.fitView({ padding: 0.16, duration });
     });
   }, []);
 
   useEffect(() => {
     return () => {
-      if (fitTimerRef.current != null) {
-        window.clearTimeout(fitTimerRef.current);
+      if (fitRafRef.current != null) {
+        window.cancelAnimationFrame(fitRafRef.current);
       }
     };
   }, []);
 
-  // 切换工作流时回到顶层作用域并清空旧布局缓存
+  // 从隐藏切回可见时，若期间发生过作用域/结构变更，立即无动画贴合视口
   useEffect(() => {
+    if (visible && pendingFitRef.current) {
+      scheduleFitView(0);
+    }
+  }, [visible, scheduleFitView]);
+
+  // 切换工作流时回到顶层作用域并清空旧布局缓存（仅在 flowId 实际变化时触发，避免切换右侧标签重挂载时丢失钻取层级）
+  useEffect(() => {
+    if (prevFlowIdRef.current === flowId) return;
+    prevFlowIdRef.current = flowId;
     setScopeKey(null);
     layoutCacheRef.current.clear();
     lastFitSigRef.current = "";
@@ -283,23 +312,10 @@ export function FlowTopologyGraph({
       const kids = childrenByParent.get(nodeKey) ?? [];
       if (kids.length === 0) return;
       setScopeKey(nodeKey);
-      onSelectNode(nodeKey);
+      onHighlightNode?.(nodeKey);
     },
-    [childrenByParent, setScopeKey, onSelectNode]
+    [childrenByParent, setScopeKey, onHighlightNode]
   );
-
-  // 计算面包屑路径（主流程 > 子工作流 > ...）
-  const breadcrumbs = useMemo(() => {
-    const trail: NodeRecord[] = [];
-    let cur = scopeKey ? byKey.get(scopeKey) ?? null : null;
-    const seen = new Set<string>();
-    while (cur && !seen.has(cur.node_key)) {
-      seen.add(cur.node_key);
-      trail.unshift(cur);
-      cur = cur.parent_node_key ? byKey.get(cur.parent_node_key) ?? null : null;
-    }
-    return trail;
-  }, [scopeKey, byKey]);
 
   // 统计每个容器节点的后代运行态（用于在顶层卡片直观感知内部执行进度）
   const runningContainerSet = useMemo(() => {
@@ -371,10 +387,13 @@ export function FlowTopologyGraph({
         target: e.target_key,
       }));
       positions = computeStudioLayout(layoutNodes, layoutEdges, {
-        centerX: 240,
+        centerX: 260,
         topY: 28,
-        hGap: 56,
-        vGap: 58,
+        hGap: 48,
+        vGap: 56,
+        cardWidth: TOPO_NODE_BASE_WIDTH,
+        cardHeight: TOPO_NODE_HEIGHT,
+        controlSize: { ...TOPO_CONTROL_SIZE },
       });
       layoutCacheRef.current.set(structureSig, positions);
     }
@@ -464,9 +483,8 @@ export function FlowTopologyGraph({
     setRfEdges(nextEdges);
 
     if (lastFitSigRef.current !== structureSig && scopeNodes.length > 0) {
-      const isInitial = lastFitSigRef.current === "";
       lastFitSigRef.current = structureSig;
-      scheduleFitView(isInitial ? 0 : 200);
+      scheduleFitView(0);
     }
   }, [
     structureSig,
@@ -489,70 +507,25 @@ export function FlowTopologyGraph({
   ]);
 
   const currentScopeNode = scopeKey ? byKey.get(scopeKey) ?? null : null;
-  const currentScopeLive = Boolean(scopeKey && activeKeySet.has(scopeKey));
+  const parentScopeKey = currentScopeNode?.parent_node_key ?? null;
+  const parentScopeLabel = parentScopeKey
+    ? byKey.get(parentScopeKey)?.title ?? parentScopeKey
+    : "主流程";
 
   return (
     <div className="zf-topo-shell">
-      {breadcrumbs.length > 0 && (
-        <div className="zf-studio-breadcrumb zf-topo-breadcrumb">
-          <div className="zf-topo-breadcrumb-trail">
-            <button
-              type="button"
-              className="zf-studio-breadcrumb-btn"
-              onClick={() => setScopeKey(null)}
-            >
-              主流程
-            </button>
-            {breadcrumbs.map((bc, idx) => {
-              const isLast = idx === breadcrumbs.length - 1;
-              return (
-                <span
-                  key={bc.node_key}
-                  style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0 }}
-                >
-                  <ChevronRight size={12} style={{ color: "var(--zf-text-faint)", flexShrink: 0 }} />
-                  <button
-                    type="button"
-                    className={`zf-studio-breadcrumb-btn ${isLast ? "is-current" : ""}`.trim()}
-                    title={`切换到「${bc.title}」并查看其编排 Agent 轨迹`}
-                    onClick={() => {
-                      setScopeKey(bc.node_key);
-                      onSelectNode(bc.node_key);
-                    }}
-                  >
-                    <FolderTree size={11} />
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {bc.title}
-                    </span>
-                  </button>
-                </span>
-              );
-            })}
-          </div>
-
-          {currentScopeNode && (
-            <button
-              type="button"
-              className={`zf-topo-scope-orch-btn ${
-                selectedNodeKey === currentScopeNode.node_key ? "is-active" : ""
-              }`.trim()}
-              title={`查看工作流节点「${currentScopeNode.title}」的编排 Agent 会话轨迹`}
-              onClick={() => {
-                (onViewOrchestratorTrace ?? onSelectNode)(currentScopeNode.node_key);
-              }}
-            >
-              {currentScopeLive ? (
-                <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
-              ) : (
-                <Bot size={11} />
-              )}
-              <span>编排轨迹</span>
-            </button>
-          )}
-        </div>
-      )}
-
       <div className="zf-topo-canvas-host">
+        {scopeKey !== null && (
+          <button
+            type="button"
+            className="zf-topo-back-parent-btn"
+            title={`返回上一级（${parentScopeLabel}）`}
+            onClick={() => setScopeKey(parentScopeKey)}
+          >
+            <CornerUpLeft size={13} />
+            <span>返回上一级</span>
+          </button>
+        )}
         <div className="zf-topo-canvas">
           <ReactFlow
             colorMode={resolvedMode}
@@ -565,7 +538,19 @@ export function FlowTopologyGraph({
             nodesDraggable={false}
             nodesConnectable={false}
             elementsSelectable
-            onNodeClick={(_, n) => onSelectNode(n.id)}
+            onNodeClick={(_, n) => {
+              const isControl =
+                n.data.node.kind === "start" || n.data.node.kind === "end";
+              if (isControl || (n.data.isContainer && n.data.childCount > 0)) {
+                if (onHighlightNode) {
+                  onHighlightNode(n.id);
+                } else {
+                  onSelectNode(n.id);
+                }
+                return;
+              }
+              onSelectNode(n.id);
+            }}
             onNodeDoubleClick={(_, n) => {
               if (n.data.isContainer && n.data.childCount > 0) {
                 enterSubworkflow(n.id);

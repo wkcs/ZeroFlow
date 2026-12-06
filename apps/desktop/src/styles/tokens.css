@@ -33,6 +33,7 @@
   --zf-space-4: 16px;
   --zf-space-5: 20px;
   --zf-space-6: 24px;
+  --zf-titlebar-h: 38px;
   --zf-topbar-h: 48px;
   --zf-sidebar-w: 248px;
   --zf-sidebar-collapsed-w: 60px;
@@ -54,6 +55,7 @@
 }
 
 [data-density="compact"] {
+  --zf-titlebar-h: 34px;
   --zf-topbar-h: 42px;
   --zf-card-pad: 9px;
   --zf-panel-pad-x: 10px;

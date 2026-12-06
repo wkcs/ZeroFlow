@@ -557,6 +557,41 @@ impl WorkflowEngine {
         Ok(interrupted)
     }
 
+    /// 仅标记节点因运行时/环境故障（如模型不可用、CLI 异常退出、超时）失败暂停，
+    /// 不自动激活业务 `error` 路由边或触发上游节点返工，交由编排 Agent 或人类决定重试或处理。
+    pub fn mark_node_runtime_failed(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        reason: &str,
+    ) -> Result<NodeRecord, EngineError> {
+        let mut node = self.store.get_node(flow_id, node_key)?;
+        let cur = parse_node_status(&node.status);
+        if matches!(
+            cur,
+            NodeStatus::Running
+                | NodeStatus::Verifying
+                | NodeStatus::Ready
+                | NodeStatus::Reworking
+                | NodeStatus::WaitingForApproval
+        ) {
+            ensure_node_transition(node_key, cur, NodeStatus::Failed)?;
+            node.status = node_status_str(NodeStatus::Failed).to_string();
+            node.active_output = None;
+            node.last_summary = Some(reason.to_string());
+            node.finished_at = Some(Utc::now().to_rfc3339());
+            self.store.upsert_node(&node)?;
+            self.vault.append_event_and_refresh(
+                flow_id,
+                "node_failed",
+                "runtime",
+                Some(node_key),
+                &serde_json::json!({ "reason": reason, "exit_status": "failed" }),
+            )?;
+        }
+        Ok(node)
+    }
+
     pub fn mark_node_failed(
         &self,
         flow_id: &str,
@@ -700,6 +735,21 @@ impl WorkflowEngine {
         }
 
         let cur = parse_node_status(&node.status);
+        if matches!(cur, NodeStatus::Failed | NodeStatus::Interrupted | NodeStatus::Cancelled) {
+            let reason = match cur {
+                NodeStatus::Failed => format!(
+                    "节点 `{node_key}` 当前处于 `failed` 状态（因错误中止，非正常结束），禁止直接标记完成。请先排查错误原因（{}）并恢复重试",
+                    node.last_summary.as_deref().unwrap_or("未知错误")
+                ),
+                NodeStatus::Interrupted => format!(
+                    "节点 `{node_key}` 当前处于 `interrupted` 状态（已被人工暂停，非正常结束），禁止直接标记完成。请等待人工指示或恢复执行"
+                ),
+                _ => format!(
+                    "节点 `{node_key}` 当前处于 `cancelled` 状态（已被中止），禁止直接标记完成"
+                ),
+            };
+            return Err(EngineError::Rejected(reason));
+        }
         if node.kind == "workflow"
             && cur == NodeStatus::Completed
             && node.active_output.as_deref().unwrap_or("next") == chosen_output
@@ -743,6 +793,9 @@ impl WorkflowEngine {
                     return Ok(node);
                 }
             }
+        } else if node.kind == "workflow" && chosen_output != "error" {
+            // 工作流节点自动继承其下全部子节点需交付的产物（零拷贝校验）
+            self.verify_node_required_artifacts(&wf, &node)?;
         }
 
         self.finalize_node_completed(flow_id, &mut node, &chosen_output)?;
@@ -2063,7 +2116,7 @@ impl WorkflowEngine {
             .unwrap_or_else(|| "_orchestrator".to_string());
         let deliverable_check =
             self.vault
-                .check_deliverable_completeness(flow_id, &wf, Some(node_key), false)?;
+                .check_deliverable_completeness(flow_id, &wf, Some(node_key), true)?;
 
         let reported_artifacts = if artifacts.is_empty() {
             let mut list = deliverable_check.registered.clone();

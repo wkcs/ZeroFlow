@@ -31,6 +31,23 @@ impl AgentSessionResource for ZeroSession {
             .send(&AgentEvent::SessionBound(self.session_id.clone()))
             .await;
 
+        // 供故障测试使用：遇到 [SIM:FAIL:<reason>] 立即模拟运行时异常退出（如模型不可用）
+        for line in self.req.prompt.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("[SIM:FAIL:") {
+                if let Some(reason) = rest.strip_suffix(']') {
+                    let msg = if reason.trim().is_empty() {
+                        "模拟运行时错误（模型不可用）".to_string()
+                    } else {
+                        reason.trim().to_string()
+                    };
+                    let _ = out.send(&AgentEvent::Failed(msg)).await;
+                    let _ = out.end();
+                    return Ok(());
+                }
+            }
+        }
+
         // 供语义看门狗测试使用：遇到 [SIM:STALL] 指令后保持静默直到被中断/释放
         if self.req.prompt.contains("[SIM:STALL]") {
             while !self.interrupted.load(Ordering::SeqCst) {

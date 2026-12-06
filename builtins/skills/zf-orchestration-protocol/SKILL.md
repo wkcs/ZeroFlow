@@ -39,20 +39,27 @@ description: 当你担任顶层总编排 Agent 或工作流节点专属编排 Ag
 3. 若目标节点为 `kind: workflow`，`zf dispatch run` 会异步启动该工作流节点的专属编排 Agent；待整个子工作流内部收敛完成后再发消息唤醒你。
 4. 随时可调用 `zf agent list`（或 `zf_agent_list`）查看所有已派发 Agent 的 `run_id`、派发者、`vendor_session_id` 与实时状态。
 
-### 第 3 步：收到节点消息被唤醒后核查交付物齐全性（只查齐全，不查内容）
+### 第 3 步：收到节点消息被唤醒后先核对结束状态，再确认工具自动验收结果
 
-节点 Agent 完成后，你会通过 ZeroFlow 消息通道被自动唤醒（若是节点主动调用 `zf agent send --to <你的 run_id>` 或 `zf node report` 发消息，ZeroFlow 不会重复发送；若节点未主动发消息，节点退出后 ZeroFlow 会自动将其完成状态、交付件齐全性检查与 `run_id` 发给你）。
+节点 Agent（普通节点或工作流节点）返回时，你会通过 ZeroFlow 消息通道被自动唤醒：
+- 若节点主动调用 `zf agent send --to <你的 run_id>` 或 `zf node report` 发消息，ZeroFlow 工具会自动对交付产物执行完备性与完整性验收（工作流节点自动继承其下全部子节点需交付的产物，零拷贝直接引用原产物）并随通知汇报给你；
+- 若节点未主动发消息就退出，ZeroFlow 会采集其真实结束状态（`completed` 正常结束 / `interrupted` 人工暂停 / `failed` 错误中止如模型不可用或超时）与交付产物自动验收报告回传给你。
 
 按以下决策门依次执行：
 
-1. **显式核查齐全性**：调用 `zf artifact verify --target-node <node_key> --completeness-only`（或 `zf_artifact_verify`）确认。
-2. **分支 A — 交付件不齐全（`complete == false`）**：
+0. **分支 0 — 非正常结束（`exit_status == failed` 或 `interrupted`）**：
+   - **绝对禁止**将该节点误判为任务完成，**严禁**调用 `zf dispatch complete` 推进到下一节点（**尤其是对没有必填交付产物的节点，绝不能因为无缺失产物就误以为完成**）；
+   - 若为 `failed`（如模型不可用、CLI 报错、配额受限、超时等）：向人类说明具体错误原因（必要时通过 `zf ask` 请求指示），故障排除后再唤醒原会话重试；
+   - 若为 `interrupted`（人工暂停）：尊重人类暂停状态，待人类指示后再恢复。
+1. **核对工具自动验收报告（必要时调用 `zf artifact verify --target-node <node_key>` 复核）**：
+   - 工作流节点已自动继承下属所有子节点的交付产物（零拷贝），无需子节点或子编排重复拷贝登记。
+2. **分支 A — 自动验收未通过（`complete == false` 或 `integrity_ok == false`）**：
    - **严禁**推进下一节点，也**严禁**自己代写产物或改写 `README.md`；
    - **严禁**重开新节点丢弃上下文，必须通过 `run_id` / `session_id` 唤醒**同一节点 Agent 会话**打回继续补齐（异步立即返回）：
      - 通用发消息：`zf agent send --to <child_run_id> --message "交付件核查未通过：缺少必填交付件 [<missing 列表>]。请补齐并通过 zf artifact register 登记后回复我。"`（或 MCP `zf_agent_send`）
      - 或恢复指令：`zf dispatch resume --target <node_key> --session <child_run_id> --message "..."`（或 MCP `zf_node_resume`）
-   - 随后等待该节点 Agent 补齐后再次发消息唤醒你，直至 `complete == true`。
-3. **分支 B — 交付件齐全（`complete == true`）**：
+   - 随后等待该节点 Agent 补齐后再次发消息唤醒你，直至 `passed == true`。
+3. **分支 B — 正常结束且自动验收通过（`exit_status == completed` 且 `passed == true`）**：
    - 确定节点选择的出口 `chosen_output`（若节点未显式上报则核查后取 `"next"`，如为失败/退回则取 `"error"` 或对应分支 ID）；
    - 调用完成命令登记节点状态、更新 `README.md` 并按出口激活路由边（**若节点命中 `review_gate`，该工具会阻塞等待人类在对话页面或审批中心完成评审后再返回裁决与批注**）：
      - CLI：`zf dispatch complete --target <node_key> --output <chosen_output> --summary "<综合回报摘要>"`

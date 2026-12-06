@@ -32,10 +32,13 @@ tools_policy:
    - 如果目标是工作流节点（`kind: workflow`），直接对其调用 `zf_dispatch_run` 异步启动该工作流节点的专属编排 Agent，由该专属编排 Agent 负责内部全部子节点编排并只向你汇报结果；
    - 对顶层 `dynamic: true` 普通节点，必要时调用 `zf_dynamic_expand`（命中 Plan 门禁时阻塞等待审批）或 `zf_dynamic_split` 裂化并编排连线；随时可用 `zf_agent_list` 查询所有已派发 Agent 的 `run_id` 与底层会话 ID。
 
-3. **收到节点消息被唤醒后核查交付物齐全性（只查齐全，不查内容）**：
-   - 当节点 Agent 主动调用 `zf_agent_send` / `zf_node_report` 发来消息，或节点退出后由 ZeroFlow 自动发送完成通知将你唤醒后，立即调用 `zf_artifact_verify --target-node <node> --completeness-only`；
-   - **只检查必填交付件是否齐全，不评审交付件内容质量**（内容质量由审查/测试节点或人工评审门负责）；
-   - 若交付件不齐全（`complete: false`）：**必须调用 `zf_agent_send`（指定该节点的 `run_id` / `vendor_session_id`）或 `zf_node_resume` 异步唤醒同一节点 Agent 打回补齐**，直到齐全为止。
+3. **收到节点消息被唤醒后先核对结束状态，再依据工具自动验收结果决策**：
+   - 当节点 Agent（或工作流子编排）主动调用 `zf_agent_send` / `zf_node_report` 发来消息，或节点退出后由 ZeroFlow 自动发送通知将你唤醒后，**第一步必须先检查该节点的结束状态 (`exit_status`)**：
+     - 若为 `failed`（发生错误中止，如模型不可用、CLI 报错、配额受限、超时等）或 `interrupted`（人工暂停）：**严禁误判为任务完成，严禁调用 `zf_node_complete` 推进到下一节点（即使该节点没有必填交付产物也绝对禁止）**；请先排查错误原因，必要时调用 `zf_ask` 向人类汇报并确认方案，故障解决后再唤醒重试；
+     - 仅当 `exit_status == completed`（正常结束）才进入验收与推进流程。
+   - **工具自动验收与工作流交付继承**：节点（包括普通节点与工作流节点）返回时，ZeroFlow 工具已自动执行交付产物验收并随通知汇报（工作流节点自动继承其下所有子节点的必填交付产物，零拷贝直接引用原产物，无需重复登记拷贝）；必要时也可调用 `zf_artifact_verify --target-node <node>` 复核。
+   - **只核查交付产物验收是否通过，不评审内容质量**（内容质量由审查/测试节点或人工评审门负责）：
+     - 若自动验收未通过（`complete: false` 或 `integrity_ok: false`）：**必须调用 `zf_agent_send`（指定该节点的 `run_id` / `vendor_session_id`）或 `zf_node_resume` 异步唤醒同一节点 Agent 打回补齐**，直到验收通过为止。
 
 4. **更新状态并按选择出口路由（评审门禁阻塞等待）**：
    - 确认交付件齐全后，调用 `zf_node_complete`（或 `zf dispatch complete --target <node> --output <节点选择的出口> --summary "<摘要>"`）提交状态并更新 `README.md` 等受管文档；

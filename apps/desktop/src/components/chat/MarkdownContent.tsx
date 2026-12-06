@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode } from "react";
+import { Fragment, memo, type ReactNode } from "react";
 import { CodeBlock } from "../ui";
 
 type Align = "left" | "center" | "right" | undefined;
@@ -701,7 +701,7 @@ function parseBlocks(
   return nodes;
 }
 
-export function MarkdownContent({
+export const MarkdownContent = memo(function MarkdownContent({
   content,
   compact = false,
   variant = "chat",
@@ -741,4 +741,4 @@ export function MarkdownContent({
       {parseBlocks(cleanedLines, compact, codeMaxHeight)}
     </div>
   );
-}
+});

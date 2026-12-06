@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bell,
@@ -426,7 +426,7 @@ function StepGroupBlock({
   );
 }
 
-function AssistantMessageCard({
+const AssistantMessageCard = memo(function AssistantMessageCard({
   turn,
 }: {
   turn: T3TimelineTurn;
@@ -545,9 +545,9 @@ function AssistantMessageCard({
       )}
     </div>
   );
-}
+});
 
-export function T3MessagesTimeline({
+export const T3MessagesTimeline = memo(function T3MessagesTimeline({
   items,
   liveTurn = null,
   emptyTitle = "开始工作流编排对话",
@@ -589,7 +589,7 @@ export function T3MessagesTimeline({
     if (!el) return;
     stickBottomRef.current = true;
     setShowScrollBottom(false);
-    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    el.scrollTop = el.scrollHeight;
   };
 
   if (turns.length === 0) {
@@ -633,4 +633,4 @@ export function T3MessagesTimeline({
       )}
     </div>
   );
-}
+});

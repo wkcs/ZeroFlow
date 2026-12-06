@@ -5,6 +5,6 @@ pub mod template;
 pub mod vault;
 
 pub use vault::{
-    ArtifactVault, DeliverableCompleteness, FlowArchiveBundle, RecallOutput, RegisterInput,
-    VaultError, WorkspaceToml,
+    ArtifactVault, DeliverableAcceptanceItem, DeliverableCompleteness, FlowArchiveBundle,
+    RecallOutput, RegisterInput, VaultError, WorkspaceToml,
 };

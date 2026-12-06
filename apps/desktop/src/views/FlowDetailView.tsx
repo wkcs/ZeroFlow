@@ -8,8 +8,6 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
-  Archive,
-  ArchiveRestore,
   ArrowLeft,
   Bot,
   Check,
@@ -18,15 +16,12 @@ import {
   FileCode2,
   FileText,
   FolderTree,
-  GitBranch,
   GitCompare,
   Maximize2,
   PanelRightClose,
   PanelRightOpen,
   RotateCcw,
-  ShieldAlert,
   Square,
-  Trash2,
 } from "lucide-react";
 import { api, subscribeTauriEvent } from "../api";
 import {
@@ -74,7 +69,7 @@ interface Props {
   flowId: string;
   runtimeConfigs: RuntimeView[];
   activeWorkspace: WorkspaceRecord | null;
-  onBack: () => void;
+  isVisible?: boolean;
   onOpenApprovals: () => void;
 }
 
@@ -88,12 +83,10 @@ const LIVE_SUBAGENT_STATUSES = new Set([
   "waiting_plan_approval",
 ]);
 
-const PANE_WIDTHS_STORAGE_KEY = "zeroflow.flowDetail.paneWidths.v1";
-const DEFAULT_LEFT_PANE_WIDTH = 320;
-const DEFAULT_RIGHT_PANE_WIDTH = 360;
-const MIN_LEFT_PANE_WIDTH = 220;
-const MIN_CENTER_PANE_WIDTH = 300;
-const MIN_RIGHT_PANE_WIDTH = 240;
+const RIGHT_PANE_WIDTH_STORAGE_KEY = "zeroflow.flowDetail.rightPaneWidth.v2";
+const DEFAULT_RIGHT_PANE_WIDTH = 420;
+const MIN_CENTER_PANE_WIDTH = 340;
+const MIN_RIGHT_PANE_WIDTH = 280;
 const RESIZER_SIZE = 10;
 
 function clamp(val: number, min: number, max: number): number {
@@ -101,66 +94,27 @@ function clamp(val: number, min: number, max: number): number {
   return Math.min(Math.max(val, min), max);
 }
 
-function loadStoredPaneWidths(): { left: number; right: number } {
+function loadStoredRightPaneWidth(): number {
   try {
-    const raw = window.localStorage.getItem(PANE_WIDTHS_STORAGE_KEY);
-    if (!raw) return { left: DEFAULT_LEFT_PANE_WIDTH, right: DEFAULT_RIGHT_PANE_WIDTH };
-    const parsed = JSON.parse(raw) as { left?: unknown; right?: unknown };
-    const left =
-      typeof parsed.left === "number" && Number.isFinite(parsed.left)
-        ? Math.max(MIN_LEFT_PANE_WIDTH, Math.round(parsed.left))
-        : DEFAULT_LEFT_PANE_WIDTH;
-    const right =
-      typeof parsed.right === "number" && Number.isFinite(parsed.right)
-        ? Math.max(MIN_RIGHT_PANE_WIDTH, Math.round(parsed.right))
-        : DEFAULT_RIGHT_PANE_WIDTH;
-    return { left, right };
+    const raw = window.localStorage.getItem(RIGHT_PANE_WIDTH_STORAGE_KEY);
+    if (!raw) return DEFAULT_RIGHT_PANE_WIDTH;
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isFinite(parsed)
+      ? Math.max(MIN_RIGHT_PANE_WIDTH, parsed)
+      : DEFAULT_RIGHT_PANE_WIDTH;
   } catch {
-    return { left: DEFAULT_LEFT_PANE_WIDTH, right: DEFAULT_RIGHT_PANE_WIDTH };
+    return DEFAULT_RIGHT_PANE_WIDTH;
   }
 }
 
-function computeEffectivePaneWidths(
-  prefLeft: number,
+function computeEffectiveRightPaneWidth(
   prefRight: number,
-  containerWidth: number,
-  rightOpen: boolean
-): { left: number; right: number } {
-  if (containerWidth <= 0) {
-    return { left: prefLeft, right: prefRight };
-  }
-  const resizerTotal = rightOpen ? RESIZER_SIZE * 2 : RESIZER_SIZE;
-  const avail = Math.max(0, containerWidth - resizerTotal);
-  if (!rightOpen) {
-    const maxLeft = Math.max(MIN_LEFT_PANE_WIDTH, avail - MIN_CENTER_PANE_WIDTH);
-    return {
-      left: Math.round(clamp(prefLeft, MIN_LEFT_PANE_WIDTH, maxLeft)),
-      right: prefRight,
-    };
-  }
-  const maxSides = Math.max(0, avail - MIN_CENTER_PANE_WIDTH);
-  let left = Math.max(MIN_LEFT_PANE_WIDTH, prefLeft);
-  let right = Math.max(MIN_RIGHT_PANE_WIDTH, prefRight);
-  if (left + right > maxSides) {
-    const minTotal = MIN_LEFT_PANE_WIDTH + MIN_RIGHT_PANE_WIDTH;
-    if (maxSides <= minTotal) {
-      const ratio = MIN_LEFT_PANE_WIDTH / minTotal;
-      left = Math.round(maxSides * ratio);
-      right = Math.max(0, Math.round(maxSides - left));
-    } else {
-      const excess = left + right - maxSides;
-      const leftSlack = left - MIN_LEFT_PANE_WIDTH;
-      const rightSlack = right - MIN_RIGHT_PANE_WIDTH;
-      const totalSlack = leftSlack + rightSlack;
-      if (totalSlack > 0) {
-        const leftCut = excess * (leftSlack / totalSlack);
-        const rightCut = excess - leftCut;
-        left = Math.round(left - leftCut);
-        right = Math.round(right - rightCut);
-      }
-    }
-  }
-  return { left, right };
+  containerWidth: number
+): number {
+  if (containerWidth <= 0) return prefRight;
+  const avail = Math.max(0, containerWidth - RESIZER_SIZE);
+  const maxRight = Math.max(MIN_RIGHT_PANE_WIDTH, avail - MIN_CENTER_PANE_WIDTH);
+  return Math.round(clamp(prefRight, MIN_RIGHT_PANE_WIDTH, maxRight));
 }
 
 function formatBytes(bytes: number): string {
@@ -390,7 +344,7 @@ export function FlowDetailView({
   flowId,
   runtimeConfigs,
   activeWorkspace,
-  onBack,
+  isVisible = true,
   onOpenApprovals,
 }: Props) {
   const [detail, setDetail] = useState<FlowDetail | null>(null);
@@ -408,7 +362,9 @@ export function FlowDetailView({
   const [modelChoice, setModelChoice] = useState<string>("");
   const [effortChoice, setEffortChoice] = useState<string>("");
   const [rightOpen, setRightOpen] = useState(true);
-  const [rightTab, setRightTab] = useState<"subagent" | "artifacts" | "docs">("subagent");
+  const [rightTab, setRightTab] = useState<"topology" | "subagent" | "artifacts" | "docs">(
+    "topology"
+  );
   const [docTab, setDocTab] = useState<"readme" | "resume">("readme");
   const [docViewMode, setDocViewMode] = useState<"rendered" | "source">("rendered");
   const [docCopied, setDocCopied] = useState(false);
@@ -419,12 +375,10 @@ export function FlowDetailView({
     mode: ArtifactPreviewMode;
   } | null>(null);
   const [artifactModalOpen, setArtifactModalOpen] = useState(false);
-  const [leftPaneWidth, setLeftPaneWidth] = useState<number>(() => loadStoredPaneWidths().left);
-  const [rightPaneWidth, setRightPaneWidth] = useState<number>(() => loadStoredPaneWidths().right);
+  const [rightPaneWidth, setRightPaneWidth] = useState<number>(() => loadStoredRightPaneWidth());
   const [splitContainerWidth, setSplitContainerWidth] = useState<number>(0);
-  const [resizingSide, setResizingSide] = useState<"left" | "right" | null>(null);
+  const [isResizingRight, setIsResizingRight] = useState<boolean>(false);
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
-  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
 
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
@@ -435,19 +389,16 @@ export function FlowDetailView({
   const optimisticAnchorIdRef = useRef<number>(0);
   const sendingChatRef = useRef(false);
 
-  // Persist user-adjusted pane widths
+  // Persist user-adjusted right pane width
   useEffect(() => {
     try {
-      window.localStorage.setItem(
-        PANE_WIDTHS_STORAGE_KEY,
-        JSON.stringify({ left: leftPaneWidth, right: rightPaneWidth })
-      );
+      window.localStorage.setItem(RIGHT_PANE_WIDTH_STORAGE_KEY, String(rightPaneWidth));
     } catch {
       // ignore storage quota errors
     }
-  }, [leftPaneWidth, rightPaneWidth]);
+  }, [rightPaneWidth]);
 
-  // Track 3-pane split container width for responsive clamping
+  // Track 2-pane split container width for responsive clamping
   useEffect(() => {
     const el = splitContainerRef.current;
     if (!el) return;
@@ -799,17 +750,27 @@ export function FlowDetailView({
     }
   };
 
-  const handleRevertTurn = async (transcriptItemId: number) => {
-    interruptedByUserRef.current = true;
-    try {
-      const deleted = await api.revertOrchestratorTurn(workspaceId, flowId, transcriptItemId);
-      setQueuedMessages([]);
-      setBusyMsg(`已退回该轮次（移除 ${deleted} 条对话记录，并重置恢复会话）`);
-      await loadAll();
-    } catch (e) {
-      setBusyMsg(String(e));
-    }
-  };
+  const handleRevertTurn = useCallback(
+    async (transcriptItemId: number) => {
+      interruptedByUserRef.current = true;
+      try {
+        const deleted = await api.revertOrchestratorTurn(workspaceId, flowId, transcriptItemId);
+        setQueuedMessages([]);
+        setBusyMsg(`已退回该轮次（移除 ${deleted} 条对话记录，并重置恢复会话）`);
+        await loadAll();
+      } catch (e) {
+        setBusyMsg(String(e));
+      }
+    },
+    [workspaceId, flowId, loadAll]
+  );
+
+  const onRevertTurnClick = useCallback(
+    (id: number) => {
+      void handleRevertTurn(id);
+    },
+    [handleRevertTurn]
+  );
 
   const handleQueueMessage = (payload: { text: string; attachments: ChatAttachment[] }) => {
     setQueuedMessages((prev) => [
@@ -868,31 +829,6 @@ export function FlowDetailView({
     [workspaceId, flowId, loadAll]
   );
 
-  const handleToggleArchive = async () => {
-    if (!detail) return;
-    try {
-      if (detail.flow.status === "archived") {
-        await api.unarchiveFlow(workspaceId, flowId);
-      } else {
-        await api.archiveFlow(workspaceId, flowId);
-      }
-      await loadAll();
-    } catch (e) {
-      setBusyMsg(String(e));
-    }
-  };
-
-  const handleConfirmDelete = async () => {
-    try {
-      await api.deleteFlow(workspaceId, flowId);
-      setDeleteModalOpen(false);
-      onBack();
-    } catch (e) {
-      setBusyMsg(String(e));
-      setDeleteModalOpen(false);
-    }
-  };
-
   const handleExecuteSlash = async (cmd: SlashCommandDef): Promise<boolean> => {
     if (!detail) return false;
     switch (cmd.command) {
@@ -941,19 +877,13 @@ export function FlowDetailView({
     );
   }, [activePreviewGroup, previewTarget]);
 
-  const effectivePaneWidths = useMemo(
-    () =>
-      computeEffectivePaneWidths(
-        leftPaneWidth,
-        rightPaneWidth,
-        splitContainerWidth,
-        rightOpen
-      ),
-    [leftPaneWidth, rightPaneWidth, splitContainerWidth, rightOpen]
+  const effectiveRightPaneWidth = useMemo(
+    () => computeEffectiveRightPaneWidth(rightPaneWidth, splitContainerWidth),
+    [rightPaneWidth, splitContainerWidth]
   );
 
-  const handleStartPaneResize = useCallback(
-    (side: "left" | "right", e: ReactPointerEvent<HTMLDivElement>) => {
+  const handleStartRightResize = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
       if (e.button !== 0 || e.detail >= 2) return;
       e.preventDefault();
       dragCleanupRef.current?.();
@@ -964,12 +894,10 @@ export function FlowDetailView({
       if (measuredWidth <= 0) return;
 
       const startX = e.clientX;
-      const startLeft = effectivePaneWidths.left;
-      const startRight = effectivePaneWidths.right;
-      const resizerTotal = rightOpen ? RESIZER_SIZE * 2 : RESIZER_SIZE;
-      const avail = Math.max(0, measuredWidth - resizerTotal);
+      const startRight = effectiveRightPaneWidth;
+      const avail = Math.max(0, measuredWidth - RESIZER_SIZE);
 
-      setResizingSide(side);
+      setIsResizingRight(true);
       const prevCursor = document.body.style.cursor;
       const prevUserSelect = document.body.style.userSelect;
       document.body.style.cursor = "col-resize";
@@ -977,37 +905,9 @@ export function FlowDetailView({
 
       const onPointerMove = (ev: PointerEvent) => {
         const dx = ev.clientX - startX;
-        if (side === "left") {
-          const maxLeft = Math.max(
-            MIN_LEFT_PANE_WIDTH,
-            avail - MIN_CENTER_PANE_WIDTH - (rightOpen ? MIN_RIGHT_PANE_WIDTH : 0)
-          );
-          const nextLeft = Math.round(clamp(startLeft + dx, MIN_LEFT_PANE_WIDTH, maxLeft));
-          setLeftPaneWidth(nextLeft);
-          if (rightOpen) {
-            const maxRightAllowed = avail - nextLeft - MIN_CENTER_PANE_WIDTH;
-            if (startRight > maxRightAllowed) {
-              setRightPaneWidth(
-                Math.round(Math.max(MIN_RIGHT_PANE_WIDTH, maxRightAllowed))
-              );
-            } else {
-              setRightPaneWidth(Math.round(startRight));
-            }
-          }
-        } else {
-          const maxRight = Math.max(
-            MIN_RIGHT_PANE_WIDTH,
-            avail - MIN_CENTER_PANE_WIDTH - MIN_LEFT_PANE_WIDTH
-          );
-          const nextRight = Math.round(clamp(startRight - dx, MIN_RIGHT_PANE_WIDTH, maxRight));
-          setRightPaneWidth(nextRight);
-          const maxLeftAllowed = avail - nextRight - MIN_CENTER_PANE_WIDTH;
-          if (startLeft > maxLeftAllowed) {
-            setLeftPaneWidth(Math.round(Math.max(MIN_LEFT_PANE_WIDTH, maxLeftAllowed)));
-          } else {
-            setLeftPaneWidth(Math.round(startLeft));
-          }
-        }
+        const maxRight = Math.max(MIN_RIGHT_PANE_WIDTH, avail - MIN_CENTER_PANE_WIDTH);
+        const nextRight = Math.round(clamp(startRight - dx, MIN_RIGHT_PANE_WIDTH, maxRight));
+        setRightPaneWidth(nextRight);
       };
 
       const finish = () => {
@@ -1016,7 +916,7 @@ export function FlowDetailView({
         window.removeEventListener("pointercancel", finish);
         document.body.style.cursor = prevCursor;
         document.body.style.userSelect = prevUserSelect;
-        setResizingSide(null);
+        setIsResizingRight(false);
         dragCleanupRef.current = null;
       };
 
@@ -1025,15 +925,14 @@ export function FlowDetailView({
       window.addEventListener("pointerup", finish);
       window.addEventListener("pointercancel", finish);
     },
-    [effectivePaneWidths.left, effectivePaneWidths.right, rightOpen, splitContainerWidth]
+    [effectiveRightPaneWidth, splitContainerWidth]
   );
 
-  const handleResizerKeyDown = useCallback(
-    (side: "left" | "right", e: ReactKeyboardEvent<HTMLDivElement>) => {
+  const handleRightResizerKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLDivElement>) => {
       if (e.key === "Enter") {
         e.preventDefault();
-        if (side === "left") setLeftPaneWidth(DEFAULT_LEFT_PANE_WIDTH);
-        else setRightPaneWidth(DEFAULT_RIGHT_PANE_WIDTH);
+        setRightPaneWidth(DEFAULT_RIGHT_PANE_WIDTH);
         return;
       }
       if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
@@ -1043,32 +942,16 @@ export function FlowDetailView({
       const containerEl = splitContainerRef.current;
       const measuredWidth =
         containerEl?.getBoundingClientRect().width || splitContainerWidth;
-      const resizerTotal = rightOpen ? RESIZER_SIZE * 2 : RESIZER_SIZE;
-      const avail = Math.max(0, measuredWidth - resizerTotal);
-
-      if (side === "left") {
-        const maxLeft =
-          avail > 0
-            ? Math.max(
-                MIN_LEFT_PANE_WIDTH,
-                avail - MIN_CENTER_PANE_WIDTH - (rightOpen ? MIN_RIGHT_PANE_WIDTH : 0)
-              )
-            : 800;
-        setLeftPaneWidth((prev) => Math.round(clamp(prev + delta, MIN_LEFT_PANE_WIDTH, maxLeft)));
-      } else {
-        const maxRight =
-          avail > 0
-            ? Math.max(
-                MIN_RIGHT_PANE_WIDTH,
-                avail - MIN_CENTER_PANE_WIDTH - MIN_LEFT_PANE_WIDTH
-              )
-            : 800;
-        setRightPaneWidth((prev) =>
-          Math.round(clamp(prev - delta, MIN_RIGHT_PANE_WIDTH, maxRight))
-        );
-      }
+      const avail = Math.max(0, measuredWidth - RESIZER_SIZE);
+      const maxRight =
+        avail > 0
+          ? Math.max(MIN_RIGHT_PANE_WIDTH, avail - MIN_CENTER_PANE_WIDTH)
+          : 900;
+      setRightPaneWidth((prev) =>
+        Math.round(clamp(prev - delta, MIN_RIGHT_PANE_WIDTH, maxRight))
+      );
     },
-    [rightOpen, splitContainerWidth]
+    [splitContainerWidth]
   );
 
   const openArtifactPreview = useCallback(
@@ -1101,6 +984,18 @@ export function FlowDetailView({
     setRightTab("subagent");
   }, []);
 
+  const displayedOrchMessages = useMemo(() => {
+    const persistedHumanArrived = Boolean(
+      optimisticHuman &&
+        orchMessages.some(
+          (m) => m.role === "human" && m.id > optimisticAnchorIdRef.current
+        )
+    );
+    return optimisticHuman && !persistedHumanArrived
+      ? [...orchMessages, optimisticHuman]
+      : orchMessages;
+  }, [orchMessages, optimisticHuman]);
+
   if (!detail) {
     return (
       <Card padding="lg" style={{ margin: "32px auto", maxWidth: 360 }}>
@@ -1122,18 +1017,6 @@ export function FlowDetailView({
     }
   };
 
-  const pendingApprovals = detail.approvals.filter((a) => a.status === "pending").length;
-  const isArchived = detail.flow.status === "archived";
-  const persistedHumanArrived = Boolean(
-    optimisticHuman &&
-      orchMessages.some(
-        (m) => m.role === "human" && m.id > optimisticAnchorIdRef.current
-      )
-  );
-  const displayedOrchMessages =
-    optimisticHuman && !persistedHumanArrived
-      ? [...orchMessages, optimisticHuman]
-      : orchMessages;
   const workflowNodes = detail.nodes.filter((n) => n.kind === "workflow");
   const taskNodes = detail.nodes.filter((n) => n.kind === "task");
   const activeRightSubTurn = selectedNode ? liveSubTurns[`node:${selectedNode}`] ?? null : null;
@@ -1181,46 +1064,6 @@ export function FlowDetailView({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
-      <div className="zf-view-header">
-        <div className="zf-view-title-group">
-          <Button variant="secondary" size="sm" onClick={onBack}>
-            <ArrowLeft size={14} /> 返回
-          </Button>
-          <h2 className="zf-view-title">{detail.flow.workflow_name}</h2>
-          <Badge variant="neutral" mono>
-            {detail.flow.flow_id}
-          </Badge>
-          <StatusBadge status={detail.flow.status} />
-        </div>
-
-        <div className="zf-view-actions">
-          {pendingApprovals > 0 && (
-            <Button variant="primary" size="sm" onClick={onOpenApprovals}>
-              <ShieldAlert size={14} /> 待审批 ({pendingApprovals})
-            </Button>
-          )}
-          <Button variant="secondary" size="sm" onClick={() => void handleRecover()}>
-            <RotateCcw size={14} /> 恢复扫描
-          </Button>
-          <Button variant="secondary" size="sm" onClick={() => void handleToggleArchive()}>
-            {isArchived ? <ArchiveRestore size={14} /> : <Archive size={14} />}
-            {isArchived ? "恢复" : "归档"}
-          </Button>
-          <Button variant="danger" size="sm" onClick={() => setDeleteModalOpen(true)}>
-            <Trash2 size={14} /> 删除
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            title={rightOpen ? "收起右侧面板" : "展开右侧面板"}
-            aria-label="切换右侧面板"
-            onClick={() => setRightOpen((prev) => !prev)}
-          >
-            {rightOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
-          </Button>
-        </div>
-      </div>
-
       {busyMsg && (
         <ToastBanner tone="info" onClose={() => setBusyMsg(null)}>
           {busyMsg}
@@ -1230,72 +1073,17 @@ export function FlowDetailView({
       <div
         ref={splitContainerRef}
         className={`zf-flow-detail-split ${rightOpen ? "" : "is-right-collapsed"} ${
-          resizingSide ? "is-resizing" : ""
+          isResizingRight ? "is-resizing" : ""
         }`.trim()}
       >
-        {/* 左栏：对齐编排器风格的实时节点拓扑（支持子工作流钻取与面包屑导航） */}
-        <Panel
-          className="zf-split-pane zf-split-pane-left"
-          style={{ flex: `0 0 ${effectivePaneWidths.left}px`, width: effectivePaneWidths.left }}
-        >
-          <PanelHeader
-            title="节点拓扑"
-            icon={<GitBranch size={14} />}
-            actions={
-              <Badge variant="neutral" className="zf-tabular">
-                {detail.nodes.length}
-              </Badge>
-            }
-          />
-          <div
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              flex: 1,
-              minHeight: 0,
-              position: "relative",
-            }}
-          >
-            <FlowTopologyGraph
-              flowId={detail.flow.flow_id}
-              flowStatus={detail.flow.status}
-              nodes={detail.nodes}
-              edges={detail.edges}
-              selectedNodeKey={selectedNode}
-              activeNodeKeys={detail.active_nodes}
-              scopeKey={topoScopeKey}
-              onScopeChange={setTopoScopeKey}
-              onSelectNode={handleSelectTraceNode}
-              onViewOrchestratorTrace={handleViewWorkflowOrchestrator}
-              onInterruptNode={handleInterruptNode}
-            />
-          </div>
-        </Panel>
-
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="调整拓扑节点与编排会话宽度"
-          aria-valuenow={effectivePaneWidths.left}
-          aria-valuemin={MIN_LEFT_PANE_WIDTH}
-          tabIndex={0}
-          title="拖拽调整宽度（双击重置）"
-          className={`zf-pane-resizer ${resizingSide === "left" ? "is-dragging" : ""}`.trim()}
-          onPointerDown={(e) => handleStartPaneResize("left", e)}
-          onDoubleClick={() => setLeftPaneWidth(DEFAULT_LEFT_PANE_WIDTH)}
-          onKeyDown={(e) => handleResizerKeyDown("left", e)}
-        >
-          <span className="zf-pane-resizer-line" />
-        </div>
-
-        {/* 中栏：T3 Code 1:1 编排会话区（支持在总编排与各工作流节点编排 Agent 轨迹间切换） */}
+        {/* 主栏：T3 Code 1:1 编排会话区（支持在总编排与各工作流节点编排 Agent 轨迹间切换） */}
         <Panel className="zf-split-pane zf-split-pane-center">
           <PanelHeader
             title={centerOrchNode ? `编排会话 · ${centerOrchNode.title}` : "编排会话"}
             icon={centerOrchNode ? <FolderTree size={14} /> : <Bot size={14} />}
             actions={
-              workflowNodes.length > 0 ? (
-                <div className="zf-orch-scope-switcher">
+              <div className="zf-orch-scope-switcher">
+                {workflowNodes.length > 0 && (
                   <select
                     className="zf-select zf-orch-scope-select"
                     aria-label="切换编排 Agent 会话"
@@ -1315,8 +1103,17 @@ export function FlowDetailView({
                       );
                     })}
                   </select>
-                </div>
-              ) : undefined
+                )}
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  title={rightOpen ? "收起右侧面板" : "展开右侧面板"}
+                  aria-label="切换右侧面板"
+                  onClick={() => setRightOpen((prev) => !prev)}
+                >
+                  {rightOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
+                </Button>
+              </div>
             }
           />
 
@@ -1337,11 +1134,20 @@ export function FlowDetailView({
                   <Badge variant="neutral">Read-Only</Badge>
                 </div>
                 <div className="zf-suborch-banner-actions">
-                  {centerOrchHasChildren && topoScopeKey !== centerOrchNode.node_key && (
+                  {centerOrchHasChildren &&
+                    !(
+                      rightOpen &&
+                      rightTab === "topology" &&
+                      topoScopeKey === centerOrchNode.node_key
+                    ) && (
                     <Button
                       variant="ghost"
                       size="xs"
-                      onClick={() => setTopoScopeKey(centerOrchNode.node_key)}
+                      onClick={() => {
+                        setTopoScopeKey(centerOrchNode.node_key);
+                        setRightOpen(true);
+                        setRightTab("topology");
+                      }}
                     >
                       <FolderTree size={11} /> 定位拓扑
                     </Button>
@@ -1384,7 +1190,7 @@ export function FlowDetailView({
               <T3MessagesTimeline
                 items={displayedOrchMessages}
                 liveTurn={liveTurn}
-                onRevertTurn={(id) => void handleRevertTurn(id)}
+                onRevertTurn={onRevertTurnClick}
               />
 
               <InlineApprovalDock
@@ -1421,21 +1227,21 @@ export function FlowDetailView({
           )}
         </Panel>
 
-        {/* 右栏：轨迹 / 交付件 / 文档 */}
+        {/* 右栏：拓扑 / 轨迹 / 交付件 / 文档 */}
         {rightOpen && (
           <>
             <div
               role="separator"
               aria-orientation="vertical"
               aria-label="调整编排会话与右侧面板宽度"
-              aria-valuenow={effectivePaneWidths.right}
+              aria-valuenow={effectiveRightPaneWidth}
               aria-valuemin={MIN_RIGHT_PANE_WIDTH}
               tabIndex={0}
               title="拖拽调整宽度（双击重置）"
-              className={`zf-pane-resizer ${resizingSide === "right" ? "is-dragging" : ""}`.trim()}
-              onPointerDown={(e) => handleStartPaneResize("right", e)}
+              className={`zf-pane-resizer ${isResizingRight ? "is-dragging" : ""}`.trim()}
+              onPointerDown={handleStartRightResize}
               onDoubleClick={() => setRightPaneWidth(DEFAULT_RIGHT_PANE_WIDTH)}
-              onKeyDown={(e) => handleResizerKeyDown("right", e)}
+              onKeyDown={handleRightResizerKeyDown}
             >
               <span className="zf-pane-resizer-line" />
             </div>
@@ -1443,16 +1249,17 @@ export function FlowDetailView({
             <Panel
               className="zf-split-pane zf-split-pane-right"
               style={{
-                flex: `0 0 ${effectivePaneWidths.right}px`,
-                width: effectivePaneWidths.right,
+                flex: `0 0 ${effectiveRightPaneWidth}px`,
+                width: effectiveRightPaneWidth,
               }}
             >
               <PanelHeader>
-                <SegmentedControl<"subagent" | "artifacts" | "docs">
+                <SegmentedControl<"topology" | "subagent" | "artifacts" | "docs">
                   fullWidth
                   value={rightTab}
                   onChange={setRightTab}
                   options={[
+                    { value: "topology", label: "拓扑", count: detail.nodes.length },
                     { value: "subagent", label: "轨迹" },
                     { value: "artifacts", label: "交付件", count: groupedArtifacts.length },
                     { value: "docs", label: "文档" },
@@ -1462,13 +1269,41 @@ export function FlowDetailView({
 
               <PanelBody
                 style={
-                  rightTab === "subagent" ||
-                  rightTab === "docs" ||
-                  (rightTab === "artifacts" && activePreviewRecord)
+                  rightTab === "topology"
+                    ? { padding: 0, overflow: "hidden" }
+                    : rightTab === "subagent" ||
+                      rightTab === "docs" ||
+                      (rightTab === "artifacts" && activePreviewRecord)
                     ? { overflow: "hidden" }
                     : undefined
                 }
               >
+                <div
+                  style={{
+                    display: rightTab === "topology" ? "flex" : "none",
+                    flexDirection: "column",
+                    flex: 1,
+                    minHeight: 0,
+                    position: "relative",
+                  }}
+                >
+                  <FlowTopologyGraph
+                    flowId={detail.flow.flow_id}
+                    flowStatus={detail.flow.status}
+                    nodes={detail.nodes}
+                    edges={detail.edges}
+                    selectedNodeKey={selectedNode}
+                    activeNodeKeys={detail.active_nodes}
+                    scopeKey={topoScopeKey}
+                    visible={isVisible && rightOpen && rightTab === "topology"}
+                    onScopeChange={setTopoScopeKey}
+                    onHighlightNode={setSelectedNode}
+                    onSelectNode={handleSelectTraceNode}
+                    onViewOrchestratorTrace={handleViewWorkflowOrchestrator}
+                    onInterruptNode={handleInterruptNode}
+                  />
+                </div>
+
                 {rightTab === "subagent" && (
                   <div className="zf-trace-pane">
                     <div className="zf-trace-toolbar">
@@ -1555,24 +1390,25 @@ export function FlowDetailView({
                             <Button
                               variant="ghost"
                               size="xs"
-                              title="在中栏展开查看该工作流编排 Agent 会话轨迹"
+                              title="在主栏展开查看该工作流编排 Agent 会话轨迹"
                               onClick={() => setCenterOrchKey(selectedNodeRec.node_key)}
                             >
-                              <Maximize2 size={11} /> 中栏查看
+                              <Maximize2 size={11} /> 主栏查看
                             </Button>
                           )}
-                          {selectedNodeRec?.kind === "workflow" &&
-                            selectedHasChildren &&
-                            topoScopeKey !== selectedNodeRec.node_key && (
-                              <Button
-                                variant="ghost"
-                                size="xs"
-                                title="在左侧拓扑进入该工作流节点内部"
-                                onClick={() => setTopoScopeKey(selectedNodeRec.node_key)}
-                              >
-                                <FolderTree size={11} /> 内部拓扑
-                              </Button>
-                            )}
+                          {selectedNodeRec?.kind === "workflow" && selectedHasChildren && (
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              title="切换到拓扑标签查看该工作流节点内部"
+                              onClick={() => {
+                                setTopoScopeKey(selectedNodeRec.node_key);
+                                setRightTab("topology");
+                              }}
+                            >
+                              <FolderTree size={11} /> 内部拓扑
+                            </Button>
+                          )}
                           {canStopSelectedNode && selectedNode && (
                             <Button
                               variant="danger"
@@ -1874,26 +1710,6 @@ export function FlowDetailView({
             )}
           </div>
         </div>
-      </Modal>
-
-      <Modal
-        open={deleteModalOpen}
-        onClose={() => setDeleteModalOpen(false)}
-        title="删除工作流"
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => setDeleteModalOpen(false)}>
-              取消
-            </Button>
-            <Button variant="danger" onClick={() => void handleConfirmDelete()}>
-              删除
-            </Button>
-          </>
-        }
-      >
-        <p style={{ margin: 0, fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
-          确认删除工作流 <code className="zf-inline-code">{detail.flow.flow_id}</code>？此操作不可恢复。
-        </p>
       </Modal>
     </div>
   );

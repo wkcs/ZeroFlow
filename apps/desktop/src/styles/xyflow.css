@@ -76,10 +76,40 @@
 }
 
 .zf-studio-canvas {
+  position: relative;
   width: 100%;
   height: 100%;
   min-height: 0;
   background: var(--zf-bg-inset);
+}
+
+.zf-topo-back-parent-btn {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-primary);
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  box-shadow: var(--zf-shadow-sm);
+  cursor: pointer;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    box-shadow var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-topo-back-parent-btn:hover {
+  background: var(--zf-bg-elevated);
+  border-color: var(--zf-border-strong);
+  box-shadow: var(--zf-shadow-md);
 }
 
 .zf-topo-canvas {
@@ -89,6 +119,7 @@
   height: 100%;
   min-height: 0;
   background: var(--zf-bg-inset);
+  contain: layout paint;
 }
 
 .zf-studio-canvas .react-flow__background,
@@ -293,7 +324,6 @@
   stroke-width: 2.3;
   stroke-dasharray: 8 4;
   animation: zf-edge-flow 0.65s linear infinite;
-  filter: drop-shadow(0 0 3px var(--zf-info-soft));
 }
 
 .zf-topo-canvas .zf-edge-dynamic .react-flow__edge-path {
@@ -626,6 +656,26 @@
 /* Topology Live Status Overrides on Editor-Style Node Cards */
 .zf-flow-node.zf-topo-studio-node {
   cursor: pointer;
+  min-width: 0;
+  max-width: none;
+  box-sizing: border-box;
+}
+
+.zf-flow-node.zf-topo-studio-node .zf-flow-node-top {
+  flex-wrap: nowrap;
+  min-height: 22px;
+  gap: 6px;
+}
+
+.zf-flow-node.zf-topo-studio-node .zf-flow-node-top-left {
+  flex-wrap: nowrap;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.zf-flow-node.zf-topo-studio-node .zf-flow-node-meta {
+  white-space: nowrap;
+  min-height: 16px;
 }
 
 .zf-flow-node.zf-topo-studio-node:hover {
@@ -714,8 +764,9 @@
 }
 
 .zf-topo-control-node {
-  min-width: 148px;
-  padding: 7px 12px;
+  width: 152px;
+  height: 36px;
+  padding: 0 12px;
   border-radius: 999px;
   border: 1.5px solid var(--zf-border-strong);
   background: var(--zf-bg-surface);
@@ -724,6 +775,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
+  box-sizing: border-box;
 }
 
 .zf-studio-control-node.is-selected,

@@ -14,7 +14,8 @@ use zf_engine::EngineIpcHandler;
 use zf_host::IpcCommandHandler;
 
 use crate::orchestrator::{
-    AgentDeltaCallback, AgentStreamDelta, FlowUpdatedCallback, OrchestratorService,
+    format_deliverable_acceptance_section, AgentDeltaCallback, AgentStreamDelta,
+    FlowUpdatedCallback, OrchestratorService,
 };
 
 pub type ApprovalUpdatedCallback = Arc<dyn Fn(String) + Send + Sync>;
@@ -376,14 +377,32 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
 
                         let mut message_id = None;
                         if let Some(target_run_id) = &parent_target_id {
+                            let acceptance_sec =
+                                format_deliverable_acceptance_section(&rep_out.deliverable_check);
+                            let guidance = if !rep_out.deliverable_check.integrity_ok {
+                                format!(
+                                    "- **自动验收建议**：检测到受管交付件完整性异常（tampered={:?}），禁止推进，请先核查。\n",
+                                    rep_out.deliverable_check.tampered_files
+                                )
+                            } else if !rep_out.deliverable_check.complete {
+                                let child_rid = claims.agent_run_id.as_deref().unwrap_or("<child_run_id>");
+                                format!(
+                                    "- **自动验收建议**：仍有缺失必填交付产物 `{:?}`，请勿标记节点完成，使用 `zf agent send --to {child_rid}` 或 `zf dispatch resume --target {node_key} --session {child_rid}` 唤醒该节点补齐。\n",
+                                    rep_out.deliverable_check.missing
+                                )
+                            } else {
+                                format!(
+                                    "- **自动验收建议**：节点已正常上报且交付产物自动验收通过，请调用 `zf dispatch complete --target {node_key} --output {}` 更新状态与 README.md 并路由至下一节点。\n",
+                                    rep_out.report.output
+                                )
+                            };
                             let body = format!(
-                                "节点 `{}` 已主动上报完成（出口：`{}`）：{}\n- 交付件齐全性：`complete={}`，已登记 `{:?}`，缺失 `{:?}`",
+                                "节点 `{}` 已主动上报完成（结束状态：`completed` 正常结束 · 出口：`{}`）：{}\n\n{}{}",
                                 node_key,
                                 rep_out.report.output,
                                 rep_out.report.summary,
-                                rep_out.deliverable_check.complete,
-                                rep_out.deliverable_check.registered,
-                                rep_out.deliverable_check.missing,
+                                acceptance_sec,
+                                guidance,
                             );
                             if let Ok(sent) = self
                                 .orchestrator
@@ -397,9 +416,13 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                                     Vec::new(),
                                     serde_json::json!({
                                         "source": "node_report",
+                                        "exit_status": "completed",
+                                        "exit_status_label": "正常结束",
                                         "output": rep_out.report.output,
                                         "deliverables_complete": rep_out.deliverable_check.complete,
+                                        "deliverables_passed": rep_out.deliverable_check.passed,
                                         "missing_artifacts": rep_out.deliverable_check.missing,
+                                        "deliverable_check": rep_out.deliverable_check,
                                     }),
                                     self.node_inactivity_timeout,
                                     self.on_delta.clone(),

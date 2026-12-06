@@ -26,19 +26,33 @@ export interface LayoutOptions {
   topY?: number;
   hGap?: number;
   vGap?: number;
+  cardWidth?: number;
+  cardHeight?: number;
+  controlSize?: NodeDimensions;
 }
 
 const DEFAULT_CONTROL_SIZE: NodeDimensions = { width: 88, height: 34 };
 const DEFAULT_CARD_WIDTH = 228;
 const DEFAULT_CARD_HEIGHT = 122;
 
-export function estimateStudioNodeSize(node: LayoutNodeInput): NodeDimensions {
+export function computeNodeCardWidth(
+  portCount: number,
+  baseWidth = DEFAULT_CARD_WIDTH
+): number {
+  return Math.max(baseWidth, Math.max(1, portCount) * 92 + 20);
+}
+
+export function estimateStudioNodeSize(
+  node: LayoutNodeInput,
+  options?: Pick<LayoutOptions, "cardWidth" | "cardHeight" | "controlSize">
+): NodeDimensions {
   if (node.kind === "start" || node.kind === "end") {
-    return DEFAULT_CONTROL_SIZE;
+    return options?.controlSize ?? DEFAULT_CONTROL_SIZE;
   }
-  const portCount = Math.max(1, node.outputs.length);
-  const width = Math.max(DEFAULT_CARD_WIDTH, portCount * 88 + 20);
-  return { width, height: DEFAULT_CARD_HEIGHT };
+  const baseWidth = options?.cardWidth ?? DEFAULT_CARD_WIDTH;
+  const cardHeight = options?.cardHeight ?? DEFAULT_CARD_HEIGHT;
+  const width = computeNodeCardWidth(node.outputs.length, baseWidth);
+  return { width, height: cardHeight };
 }
 
 function isErrorEdge(
@@ -93,6 +107,10 @@ export function computeStudioLayout(
   const hGap = options.hGap ?? 64;
   const vGap = options.vGap ?? 64;
 
+  const cardWidth = options.cardWidth ?? DEFAULT_CARD_WIDTH;
+  const cardHeight = options.cardHeight ?? DEFAULT_CARD_HEIGHT;
+  const controlSize = options.controlSize ?? DEFAULT_CONTROL_SIZE;
+
   const nodeMap = new Map(nodes.map((n) => [n.id, n]));
   const sizeOf = (id: string): NodeDimensions => {
     const measured = options.measuredSizes?.[id];
@@ -100,7 +118,9 @@ export function computeStudioLayout(
       return measured;
     }
     const n = nodeMap.get(id);
-    return n ? estimateStudioNodeSize(n) : { width: DEFAULT_CARD_WIDTH, height: DEFAULT_CARD_HEIGHT };
+    return n
+      ? estimateStudioNodeSize(n, { cardWidth, cardHeight, controlSize })
+      : { width: cardWidth, height: cardHeight };
   };
 
   const validEdges = edges.filter(
@@ -345,8 +365,8 @@ export function computeStudioLayout(
   // Place main component centered around centerX
   const mainResult = layoutSubgraph(mainNodes, startNode?.id, endNode?.id);
   let curY = topY;
-  let mainMaxRight = centerX + DEFAULT_CARD_WIDTH / 2;
-  let secondLayerY = topY + DEFAULT_CONTROL_SIZE.height + vGap;
+  let mainMaxRight = centerX + cardWidth / 2;
+  let secondLayerY = topY + controlSize.height + vGap;
 
   mainResult.layers.forEach((layer, layerIdx) => {
     if (layerIdx === 1) {
