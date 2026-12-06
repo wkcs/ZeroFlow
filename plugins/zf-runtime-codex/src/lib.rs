@@ -145,6 +145,7 @@ impl AgentSessionResource for CodexSession {
         let mut turn_req_id: Option<u64> = None;
         let mut turn_started = false;
         let mut terminal_sent = false;
+        let mut last_error: Option<String> = None;
 
         while let Ok(Some(line)) = lines.next_line().await {
             let trimmed = line.trim();
@@ -383,12 +384,15 @@ impl AgentSessionResource for CodexSession {
                         .pointer("/turn/status")
                         .and_then(|v| v.as_str())
                         .unwrap_or("completed");
-                    if status_s == "failed" || status_s == "interrupted" {
+                    if status_s != "completed" {
                         let err_txt = params
                             .pointer("/turn/error/message")
+                            .or_else(|| params.pointer("/turn/error/codexErrorInfo"))
                             .and_then(|v| v.as_str())
-                            .unwrap_or("Codex 回合未成功完成");
-                        let _ = out.send(&AgentEvent::Failed(err_txt.to_string())).await;
+                            .map(ToString::to_string)
+                            .or_else(|| last_error.clone())
+                            .unwrap_or_else(|| format!("Codex 回合未正常完成（status={status_s}）"));
+                        let _ = out.send(&AgentEvent::Failed(err_txt)).await;
                     } else {
                         let _ = out.send(&AgentEvent::Completed(None)).await;
                     }
@@ -397,9 +401,11 @@ impl AgentSessionResource for CodexSession {
                 }
                 "error" => {
                     let err_txt = params
-                        .get("message")
+                        .pointer("/error/message")
+                        .or_else(|| params.get("message"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("Codex 报告运行错误");
+                    last_error = Some(err_txt.to_string());
                     let _ = out.send(&AgentEvent::Warning(err_txt.to_string())).await;
                 }
                 _ => {}
@@ -415,8 +421,10 @@ impl AgentSessionResource for CodexSession {
             None => String::new(),
         };
         if !terminal_sent {
-            let msg = if stderr_text.is_empty() {
-                "Codex app-server 会话提前结束".into()
+            let msg = if let Some(err) = last_error {
+                format!("Codex app-server 失败: {err}")
+            } else if stderr_text.is_empty() {
+                "Codex app-server 会话提前结束（未收到 turn/completed）".into()
             } else {
                 format!("Codex app-server 失败: {stderr_text}")
             };

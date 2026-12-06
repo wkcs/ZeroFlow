@@ -16,7 +16,12 @@ import {
   StopCircle,
 } from "lucide-react";
 import type { NodeRecord, OutputPortSpec } from "../../types";
+import { computeNodeCardWidth } from "../studio/studioLayout";
 import { Badge, StatusBadge } from "../ui";
+
+export const TOPO_NODE_BASE_WIDTH = 276;
+export const TOPO_NODE_HEIGHT = 124;
+export const TOPO_CONTROL_SIZE = { width: 152, height: 36 } as const;
 
 export interface FlowTopologyNodeData extends Record<string, unknown> {
   node: NodeRecord;
@@ -137,9 +142,15 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
   const agentShort = node.agent_id
     ? node.agent_id.split("/").pop()?.replace(/\.md$/i, "") ?? node.agent_id
     : node.node_id;
+  const cardWidth = computeNodeCardWidth(outputs.length, TOPO_NODE_BASE_WIDTH);
+  const cardTooltip = node.last_summary
+    ? `${node.title}\n${node.last_summary}`
+    : node.title;
 
   return (
     <div
+      style={{ width: cardWidth }}
+      title={cardTooltip}
       className={[
         "zf-flow-node",
         "zf-topo-studio-node",
@@ -245,12 +256,6 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
               : agentShort}
           </span>
         </div>
-
-        {node.last_summary && (
-          <div className="zf-topo-summary" title={node.last_summary}>
-            {node.last_summary}
-          </div>
-        )}
       </div>
 
       <div className="zf-studio-ports-row">

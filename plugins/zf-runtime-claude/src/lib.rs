@@ -212,6 +212,7 @@ impl AgentSessionResource for ClaudeSession {
 
         let mut lines = BufReader::new(stdout).lines();
         let mut completed_sent = false;
+        let mut last_error: Option<String> = None;
         let mut streamed_text_in_turn = false;
         let mut streamed_thinking_in_turn = false;
         while let Ok(Some(line)) = lines.next_line().await {
@@ -224,6 +225,19 @@ impl AgentSessionResource for ClaudeSession {
                     let _ = out.send(&AgentEvent::SessionBound(sid.to_string())).await;
                 }
                 let ev_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                if ev_type == "error" {
+                    let err_msg = v
+                        .pointer("/error/message")
+                        .or_else(|| v.get("message"))
+                        .or_else(|| v.get("error"))
+                        .and_then(|s| s.as_str())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| trimmed.to_string());
+                    last_error = Some(err_msg.clone());
+                    let _ = out.send(&AgentEvent::Failed(err_msg)).await;
+                    completed_sent = true;
+                    continue;
+                }
                 if ev_type == "stream_event" {
                     if let Some(ev) = v.get("event") {
                         let inner_type = ev.get("type").and_then(|t| t.as_str()).unwrap_or("");
@@ -362,20 +376,40 @@ impl AgentSessionResource for ClaudeSession {
                             }))
                             .await;
                     }
+                    let subtype = v.get("subtype").and_then(|s| s.as_str()).unwrap_or("");
+                    let errors_joined: Option<String> = v
+                        .get("errors")
+                        .and_then(|e| e.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(ToString::to_string))
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        })
+                        .filter(|s| !s.trim().is_empty());
                     let is_error = v
                         .get("is_error")
                         .and_then(|b| b.as_bool())
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                        || subtype.starts_with("error")
+                        || errors_joined.is_some();
                     let summary = v
                         .get("result")
                         .and_then(|r| r.as_str())
                         .map(ToString::to_string);
                     if is_error {
-                        let _ = out
-                            .send(&AgentEvent::Failed(
-                                summary.unwrap_or_else(|| "Claude Code 执行返回错误".into()),
-                            ))
-                            .await;
+                        let fail_msg = summary
+                            .filter(|s| !s.trim().is_empty())
+                            .or(errors_joined)
+                            .unwrap_or_else(|| {
+                                if subtype.is_empty() {
+                                    "Claude Code 执行返回错误".into()
+                                } else {
+                                    format!("Claude Code 执行失败 ({subtype})")
+                                }
+                            });
+                        last_error = Some(fail_msg.clone());
+                        let _ = out.send(&AgentEvent::Failed(fail_msg)).await;
                     } else {
                         let _ = out.send(&AgentEvent::Completed(summary)).await;
                     }
@@ -384,23 +418,28 @@ impl AgentSessionResource for ClaudeSession {
             }
         }
 
-        let exit_ok = if let Some(mut c) = self.child.lock().await.take() {
-            c.wait().await.map(|s| s.success()).unwrap_or(false)
+        let exit_status = if let Some(mut c) = self.child.lock().await.take() {
+            c.wait().await.ok()
         } else {
-            false
+            None
         };
+        let exit_ok = exit_status.map(|s| s.success()).unwrap_or(false);
         let stderr_text = match stderr_handle {
             Some(h) => h.await.unwrap_or_default(),
             None => String::new(),
         };
         if !completed_sent {
-            if exit_ok {
+            if exit_ok && last_error.is_none() {
                 let _ = out.send(&AgentEvent::Completed(None)).await;
             } else {
-                let msg = if stderr_text.is_empty() {
-                    "Claude Code 进程异常退出".into()
-                } else {
+                let msg = if let Some(err) = last_error {
+                    err
+                } else if !stderr_text.is_empty() {
                     format!("Claude Code 执行失败: {stderr_text}")
+                } else if let Some(code) = exit_status.and_then(|s| s.code()) {
+                    format!("Claude Code 进程异常退出（exit code={code}）")
+                } else {
+                    "Claude Code 进程异常退出".into()
                 };
                 let _ = out.send(&AgentEvent::Failed(msg)).await;
             }

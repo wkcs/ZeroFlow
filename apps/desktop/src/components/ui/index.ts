@@ -9,5 +9,4 @@ export { Modal } from "./Modal";
 export { Panel, PanelBody, PanelFooter, PanelHeader } from "./Panel";
 export { SegmentedControl, type SegmentedOption } from "./SegmentedControl";
 export { StatusBadge } from "./StatusBadge";
-export { ThemePopover } from "./ThemePopover";
 export { ToastBanner, type BannerTone } from "./ToastBanner";

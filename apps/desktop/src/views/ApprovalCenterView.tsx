@@ -163,7 +163,7 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
   if (!workspaceId) {
     return (
       <Card padding="lg" style={{ maxWidth: 440, margin: "48px auto" }}>
-        <EmptyState icon={<ShieldCheck size={20} />} title="未选择工作空间" />
+        <EmptyState icon={<ShieldCheck size={20} />} title="未选择项目" />
       </Card>
     );
   }

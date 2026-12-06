@@ -225,6 +225,8 @@ impl EngineIpcHandler {
                         "missing": check.missing,
                         "optional_registered": check.optional_registered,
                         "tampered_files": check.tampered_files,
+                        "items": check.items,
+                        "inherited_from_nodes": check.inherited_from_nodes,
                     }),
                 },
                 Err(e) => IpcResponse::Err {
@@ -505,11 +507,23 @@ impl EngineIpcHandler {
                         })
                         .filter(|s| status.as_ref().is_none_or(|st| &s.status == st))
                         .collect();
+                    let sessions_with_exit: Vec<serde_json::Value> = filtered
+                        .into_iter()
+                        .map(|s| {
+                            let mut v = serde_json::to_value(&s).unwrap_or_default();
+                            if let Some(obj) = v.as_object_mut() {
+                                let (exit_status, exit_label) = classify_session_exit_status(&s.status);
+                                obj.insert("exit_status".into(), serde_json::json!(exit_status));
+                                obj.insert("exit_status_label".into(), serde_json::json!(exit_label));
+                            }
+                            v
+                        })
+                        .collect();
                     IpcResponse::Ok {
                         data: serde_json::json!({
                             "flow_id": flow_id,
-                            "count": filtered.len(),
-                            "sessions": filtered,
+                            "count": sessions_with_exit.len(),
+                            "sessions": sessions_with_exit,
                         }),
                     }
                 }
@@ -526,9 +540,12 @@ impl EngineIpcHandler {
                             .store()
                             .list_agent_messages(flow_id, Some(&rec.run_id))
                             .unwrap_or_default();
+                        let (exit_status, exit_label) = classify_session_exit_status(&rec.status);
                         IpcResponse::Ok {
                             data: serde_json::json!({
                                 "session": rec,
+                                "exit_status": exit_status,
+                                "exit_status_label": exit_label,
                                 "messages": messages,
                             }),
                         }
@@ -867,11 +884,22 @@ impl EngineIpcHandler {
         };
 
         let flow_dir = self.engine.vault().flow_dir(flow_id);
-        let agent_sessions = self
+        let agent_sessions: Vec<serde_json::Value> = self
             .engine
             .store()
             .list_agent_sessions(flow_id)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| {
+                let mut v = serde_json::to_value(&s).unwrap_or_default();
+                if let Some(obj) = v.as_object_mut() {
+                    let (exit_status, exit_label) = classify_session_exit_status(&s.status);
+                    obj.insert("exit_status".into(), serde_json::json!(exit_status));
+                    obj.insert("exit_status_label".into(), serde_json::json!(exit_label));
+                }
+                v
+            })
+            .collect();
         IpcResponse::Ok {
             data: serde_json::json!({
                 "flow": flow,
@@ -1073,5 +1101,18 @@ impl EngineIpcHandler {
                 message: e.to_string(),
             },
         }
+    }
+}
+
+fn classify_session_exit_status(status: &str) -> (&'static str, &'static str) {
+    match status {
+        "completed" => ("completed", "正常结束"),
+        "interrupted" => ("interrupted", "人工暂停"),
+        "cancelled" => ("cancelled", "已中止"),
+        "failed" => ("failed", "错误中止"),
+        "waiting_approval" => ("waiting_approval", "等待审批"),
+        "running" | "dispatched" => ("running", "运行中"),
+        "idle" => ("idle", "空闲"),
+        _ => ("unknown", "未知"),
     }
 }

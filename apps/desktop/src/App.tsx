@@ -1,39 +1,38 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
-  BookOpen,
-  Bot,
+  Archive,
+  ArchiveRestore,
   CheckSquare,
-  Cpu,
-  FolderGit2,
+  Folder,
   FolderOpen,
   FolderPlus,
-  LayoutDashboard,
-  Moon,
-  Palette,
-  PanelLeftClose,
-  PanelLeftOpen,
-  Plug,
-  Puzzle,
+  MessageSquarePlus,
+  Play,
+  Plus,
+  Search,
+  Settings,
   Settings2,
+  SlidersHorizontal,
   Store,
-  Sun,
+  Trash2,
   Workflow,
 } from "lucide-react";
 import { api, isTauriEnv, subscribeTauriEvent } from "./api";
+import { WindowTitleBar } from "./components/WindowTitleBar";
 import { WorkspaceConfigModal } from "./components/WorkspaceConfigModal";
 import {
   Badge,
-  BrandMark,
   Button,
+  Card,
+  EmptyState,
   Field,
   Input,
   Modal,
-  ThemePopover,
+  Select,
+  Textarea,
   ToastBanner,
 } from "./components/ui";
-import { THEME_PRESETS } from "./theme/themeConfig";
-import { useTheme } from "./theme/ThemeProvider";
 import type {
   AgentProfile,
   ApprovalRecord,
@@ -45,51 +44,101 @@ import type {
   SharedSkill,
   WorkspaceRecord,
 } from "./types";
-import { AgentsView } from "./views/AgentsView";
 import { ApprovalCenterView } from "./views/ApprovalCenterView";
 import { FlowDetailView } from "./views/FlowDetailView";
-import { KanbanBoardView } from "./views/KanbanBoardView";
 import { MarketView } from "./views/MarketView";
-import { McpView } from "./views/McpView";
-import { PluginsView } from "./views/PluginsView";
-import { RuntimesView } from "./views/RuntimesView";
-import { SkillsView } from "./views/SkillsView";
+import { SettingsView } from "./views/SettingsView";
 import { WorkflowStudioView } from "./views/WorkflowStudioView";
 
-type Tab =
-  | "board"
-  | "flow"
-  | "approvals"
-  | "studio"
-  | "market"
-  | "runtimes"
-  | "agents"
-  | "skills"
-  | "mcps"
-  | "plugins";
+type Tab = "flow" | "approvals" | "studio" | "market" | "settings";
 
-const NAV_LABELS: Record<Tab, string> = {
-  board: "看板",
-  flow: "工作流",
-  approvals: "审批",
-  studio: "编排器",
-  market: "市场",
-  runtimes: "运行时",
-  agents: "Agents",
-  skills: "Skills",
-  mcps: "MCP",
-  plugins: "插件",
-};
+const DEFAULT_VISIBLE_SESSIONS = 6;
+
+function compareSemverDesc(a: string, b: string): number {
+  const pa = a.split(".").map((x) => Number.parseInt(x, 10) || 0);
+  const pb = b.split(".").map((x) => Number.parseInt(x, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (pb[i] ?? 0) - (pa[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return b.localeCompare(a);
+}
+
+function marketOptionKey(entry: MarketEntry): string {
+  return `${entry.id}@${entry.version}`;
+}
+
+function getSessionDisplayTitle(flow: FlowRecord): string {
+  try {
+    const parsed = JSON.parse(flow.inputs_json) as Record<string, unknown>;
+    for (const key of ["user_request", "requirement", "bug_report"]) {
+      const val = parsed?.[key];
+      if (typeof val === "string") {
+        const firstLine = val
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find((l) => l.length > 0);
+        if (firstLine) return firstLine;
+      }
+    }
+  } catch {
+    // fallback to workflow_name
+  }
+  return flow.workflow_name || flow.flow_id;
+}
+
+function formatRelativeTime(iso: string): string {
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return "刚刚";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days}d`;
+  const months = Math.floor(days / 30);
+  if (months < 12) return `${months}mo`;
+  return `${Math.floor(days / 365)}y`;
+}
+
+function sortFlowsByUpdatedDesc(list: FlowRecord[]): FlowRecord[] {
+  return [...list].sort((a, b) => {
+    const ta = Date.parse(a.updated_at || a.created_at) || 0;
+    const tb = Date.parse(b.updated_at || b.created_at) || 0;
+    if (tb !== ta) return tb - ta;
+    return b.flow_id.localeCompare(a.flow_id);
+  });
+}
+
+function statusDotClass(status: string): string | null {
+  switch (status) {
+    case "running":
+      return "is-running";
+    case "waiting_approval":
+      return "is-warn";
+    case "failed":
+      return "is-err";
+    case "reworking":
+    case "paused":
+      return "is-dynamic";
+    case "archived":
+      return "is-archived";
+    default:
+      return null;
+  }
+}
 
 export function App() {
-  const { resolvedMode, theme, toggleMode } = useTheme();
-  const [tab, setTab] = useState<Tab>("board");
+  const [tab, setTab] = useState<Tab>("flow");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [themeOpen, setThemeOpen] = useState(false);
+  const [windowMaximized, setWindowMaximized] = useState(false);
 
   const [workspaces, setWorkspaces] = useState<WorkspaceRecord[]>([]);
   const [activeWsId, setActiveWsId] = useState<string | null>(null);
-  const [flows, setFlows] = useState<FlowRecord[]>([]);
+  const [flowsByWorkspace, setFlowsByWorkspace] = useState<Record<string, FlowRecord[]>>({});
   const [activeFlowId, setActiveFlowId] = useState<string | null>(null);
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
   const [marketEntries, setMarketEntries] = useState<MarketEntry[]>([]);
@@ -98,13 +147,85 @@ export function App() {
   const [agents, setAgents] = useState<AgentProfile[]>([]);
   const [sharedSkills, setSharedSkills] = useState<SharedSkill[]>([]);
   const [sharedMcps, setSharedMcps] = useState<SharedMcpServer[]>([]);
+
+  // Sidebar Projects & Sessions UI state
+  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+  const [expandedMoreProjects, setExpandedMoreProjects] = useState<Record<string, boolean>>({});
+  const [filterPanelOpen, setFilterPanelOpen] = useState(false);
+  const [sessionFilter, setSessionFilter] = useState("");
+  const [showArchived, setShowArchived] = useState(false);
+
+  // Project Modals
   const [wsModalOpen, setWsModalOpen] = useState(false);
-  const [wsConfigOpen, setWsConfigOpen] = useState(false);
+  const [configWsTarget, setConfigWsTarget] = useState<WorkspaceRecord | null>(null);
   const [newWsName, setNewWsName] = useState("");
   const [newWsPath, setNewWsPath] = useState("");
+
+  // New Session Modal
+  const [newSessionWsId, setNewSessionWsId] = useState<string | null>(null);
+  const [selectedMarketKey, setSelectedMarketKey] = useState("");
+  const [customFlowId, setCustomFlowId] = useState("");
+  const [requirement, setRequirement] = useState("");
+  const [creatingSession, setCreatingSession] = useState(false);
+  const [createSessionErr, setCreateSessionErr] = useState<string | null>(null);
+
+  // Delete Session Confirmation Modal
+  const [deleteFlowTarget, setDeleteFlowTarget] = useState<{
+    workspaceId: string;
+    flow: FlowRecord;
+  } | null>(null);
+
   const [banner, setBanner] = useState<{ tone: "info" | "warn"; text: string } | null>(null);
 
-  const loadBootstrap = async () => {
+  const sortedMarketEntries = useMemo(() => {
+    return [...marketEntries].sort((a, b) => {
+      const idCmp = a.id.localeCompare(b.id);
+      if (idCmp !== 0) return idCmp;
+      return compareSemverDesc(a.version, b.version);
+    });
+  }, [marketEntries]);
+
+  useEffect(() => {
+    if (sortedMarketEntries.length === 0) {
+      if (selectedMarketKey) setSelectedMarketKey("");
+      return;
+    }
+    const stillExists = sortedMarketEntries.some(
+      (m) => marketOptionKey(m) === selectedMarketKey
+    );
+    if (!stillExists) {
+      setSelectedMarketKey(marketOptionKey(sortedMarketEntries[0]));
+    }
+  }, [sortedMarketEntries, selectedMarketKey]);
+
+  const refreshAllProjectFlows = useCallback(async (wsList: WorkspaceRecord[]) => {
+    const entries = await Promise.all(
+      wsList.map(async (ws) => {
+        try {
+          const list = await api.listFlows(ws.id);
+          return [ws.id, sortFlowsByUpdatedDesc(list)] as const;
+        } catch {
+          return [ws.id, [] as FlowRecord[]] as const;
+        }
+      })
+    );
+    const map: Record<string, FlowRecord[]> = {};
+    for (const [wsId, list] of entries) {
+      map[wsId] = list;
+    }
+    setFlowsByWorkspace(map);
+    return map;
+  }, []);
+
+  const refreshProjectFlows = useCallback(async (wsId: string) => {
+    const [fl, aprs] = await Promise.all([api.listFlows(wsId), api.listApprovals()]);
+    const sorted = sortFlowsByUpdatedDesc(fl);
+    setFlowsByWorkspace((prev) => ({ ...prev, [wsId]: sorted }));
+    setApprovals(aprs);
+    return sorted;
+  }, []);
+
+  const loadBootstrap = useCallback(async () => {
     try {
       const [wsList, aprs, mkts, rtConfigs, plgs, ags, sks, mcps] = await Promise.all([
         api.listWorkspaces(),
@@ -124,9 +245,32 @@ export function App() {
       setAgents(ags);
       setSharedSkills(sks);
       setSharedMcps(mcps);
-      if (!activeWsId && wsList[0]) {
-        setActiveWsId(wsList[0].id);
-      }
+
+      const flowsMap = await refreshAllProjectFlows(wsList);
+
+      setActiveWsId((prevWs) => {
+        const chosenWs =
+          prevWs && wsList.some((w) => w.id === prevWs)
+            ? prevWs
+            : wsList[0]?.id ?? null;
+        if (chosenWs) {
+          setActiveFlowId((prevFlow) => {
+            if (prevFlow) {
+              const existsInAny = Object.values(flowsMap).some((list) =>
+                list.some((f) => f.flow_id === prevFlow)
+              );
+              if (existsInAny) return prevFlow;
+            }
+            const firstActive =
+              (flowsMap[chosenWs] ?? []).find((f) => f.status !== "archived") ??
+              (flowsMap[chosenWs] ?? [])[0] ??
+              null;
+            return firstActive?.flow_id ?? null;
+          });
+        }
+        return chosenWs;
+      });
+
       if (rtConfigs.length > 0 && rtConfigs.every((r) => !r.last_scanned_at)) {
         void api
           .scanLocalRuntimes()
@@ -136,18 +280,13 @@ export function App() {
     } catch (e) {
       setBanner({ tone: "warn", text: String(e) });
     }
-  };
-
-  const refreshWorkspaceFlows = async (wsId: string) => {
-    const [fl, aprs] = await Promise.all([api.listFlows(wsId), api.listApprovals()]);
-    setFlows(fl);
-    setApprovals(aprs);
-  };
+  }, [refreshAllProjectFlows]);
 
   useEffect(() => {
     void loadBootstrap();
     let active = true;
     const cleanups: Array<() => void> = [];
+
     void subscribeTauriEvent<{
       title: string;
       summary: string;
@@ -170,10 +309,18 @@ export function App() {
       });
     }).then((fn) => cleanups.push(fn));
 
+    void subscribeTauriEvent<string>("zeroflow://flow-updated", () => {
+      if (!active) return;
+      void api.listWorkspaces().then((wsList) => {
+        if (!active) return;
+        void refreshAllProjectFlows(wsList);
+      });
+    }).then((fn) => cleanups.push(fn));
+
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === ",") {
         e.preventDefault();
-        setThemeOpen((prev) => !prev);
+        setTab((prev) => (prev === "settings" ? "flow" : "settings"));
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -183,158 +330,153 @@ export function App() {
       window.removeEventListener("keydown", onKeyDown);
       for (const fn of cleanups) fn();
     };
-  }, []);
+  }, [loadBootstrap, refreshAllProjectFlows]);
 
-  useEffect(() => {
-    if (activeWsId) {
-      void refreshWorkspaceFlows(activeWsId);
-    }
-  }, [activeWsId]);
-
-  const handleBindWorkspace = async () => {
+  const handleBindProject = async () => {
     if (!newWsName.trim() || !newWsPath.trim()) return;
-    const ws = await api.registerWorkspace(newWsName.trim(), newWsPath.trim());
-    setWorkspaces((prev) => [ws, ...prev.filter((w) => w.id !== ws.id)]);
-    setActiveWsId(ws.id);
-    setWsModalOpen(false);
-    setNewWsName("");
-    setNewWsPath("");
+    try {
+      const ws = await api.registerWorkspace(newWsName.trim(), newWsPath.trim());
+      setWorkspaces((prev) => [ws, ...prev.filter((w) => w.id !== ws.id)]);
+      setActiveWsId(ws.id);
+      await refreshProjectFlows(ws.id);
+      setWsModalOpen(false);
+      setNewWsName("");
+      setNewWsPath("");
+    } catch (e) {
+      setBanner({ tone: "warn", text: String(e) });
+    }
   };
 
   const handleStartFromMarket = async (
+    targetWsId: string,
     marketId: string,
     version: string,
     inputs: Record<string, unknown>,
     flowId?: string
   ) => {
-    if (!activeWsId) return;
     const yamlStr = await api.marketGetYaml(marketId, version);
-    const created = await api.startFlow(activeWsId, yamlStr, inputs, flowId);
-    await refreshWorkspaceFlows(activeWsId);
+    const created = await api.startFlow(targetWsId, yamlStr, inputs, flowId);
+    await refreshProjectFlows(targetWsId);
+    setActiveWsId(targetWsId);
     setActiveFlowId(created.flow_id);
+    setCollapsedProjects((prev) => ({ ...prev, [targetWsId]: false }));
     setTab("flow");
   };
 
+  const openNewSessionModal = (wsId: string) => {
+    if (
+      sortedMarketEntries.length > 0 &&
+      !sortedMarketEntries.some((m) => marketOptionKey(m) === selectedMarketKey)
+    ) {
+      setSelectedMarketKey(marketOptionKey(sortedMarketEntries[0]));
+    }
+    setCreateSessionErr(null);
+    setNewSessionWsId(wsId);
+  };
+
+  const handleCreateSession = async () => {
+    if (!newSessionWsId) return;
+    const chosenEntry =
+      sortedMarketEntries.find((m) => marketOptionKey(m) === selectedMarketKey) ??
+      sortedMarketEntries[0];
+    if (!chosenEntry) return;
+    setCreatingSession(true);
+    setCreateSessionErr(null);
+    try {
+      await handleStartFromMarket(
+        newSessionWsId,
+        chosenEntry.id,
+        chosenEntry.version,
+        requirement.trim() ? { requirement: requirement.trim() } : {},
+        customFlowId.trim() || undefined
+      );
+      setNewSessionWsId(null);
+      setRequirement("");
+      setCustomFlowId("");
+    } catch (e) {
+      setCreateSessionErr(String(e));
+    } finally {
+      setCreatingSession(false);
+    }
+  };
+
+  const handleToggleArchiveSession = async (wsId: string, flow: FlowRecord) => {
+    try {
+      if (flow.status === "archived") {
+        await api.unarchiveFlow(wsId, flow.flow_id);
+      } else {
+        await api.archiveFlow(wsId, flow.flow_id);
+      }
+      await refreshProjectFlows(wsId);
+    } catch (e) {
+      setBanner({ tone: "warn", text: String(e) });
+    }
+  };
+
+  const handleConfirmDeleteSession = async () => {
+    if (!deleteFlowTarget) return;
+    const { workspaceId, flow } = deleteFlowTarget;
+    try {
+      await api.deleteFlow(workspaceId, flow.flow_id);
+      const updated = await refreshProjectFlows(workspaceId);
+      if (activeFlowId === flow.flow_id) {
+        const nextFlow = updated.find((f) => f.status !== "archived") ?? updated[0] ?? null;
+        setActiveFlowId(nextFlow?.flow_id ?? null);
+      }
+      setDeleteFlowTarget(null);
+    } catch (e) {
+      setBanner({ tone: "warn", text: String(e) });
+      setDeleteFlowTarget(null);
+    }
+  };
+
   const pendingCount = approvals.filter((a) => a.status === "pending").length;
-  const readyRuntimesCount = runtimeConfigs.filter((r) => r.status === "ready").length;
-  const enabledRuntimesCount = runtimeConfigs.filter((r) => r.enabled).length;
   const activeWs = workspaces.find((w) => w.id === activeWsId) ?? null;
-  const currentPreset = THEME_PRESETS.find((p) => p.id === theme) ?? THEME_PRESETS[0];
-  const swatchColor = currentPreset.preview[resolvedMode].accent;
+  const newSessionWs = workspaces.find((w) => w.id === newSessionWsId) ?? null;
+  const activeFlow =
+    activeWsId && activeFlowId
+      ? (flowsByWorkspace[activeWsId] ?? []).find((f) => f.flow_id === activeFlowId) ?? null
+      : null;
+
+  const titlebarContext = (() => {
+    switch (tab) {
+      case "flow":
+        return {
+          sub: activeWs?.name ?? null,
+          title: activeFlow ? getSessionDisplayTitle(activeFlow) : null,
+        };
+      case "approvals":
+        return { sub: activeWs?.name ?? null, title: "审批" };
+      case "studio":
+        return { sub: null, title: "编排器" };
+      case "market":
+        return { sub: null, title: "市场" };
+      case "settings":
+        return { sub: null, title: "设置" };
+    }
+  })();
+
+  const filterNeedle = sessionFilter.trim().toLowerCase();
 
   return (
-    <div className={`zf-app-shell ${sidebarCollapsed ? "is-collapsed" : ""}`.trim()}>
-      <aside className="zf-sidebar">
-        <div className="zf-sidebar-brand">
-          <div className="zf-brand-lockup" title="ZeroFlow">
-            <BrandMark size={22} />
-            {!sidebarCollapsed && <span className="zf-brand-name">ZeroFlow</span>}
-          </div>
-          {!sidebarCollapsed && (
-            <Button
-              variant="ghost"
-              size="icon"
-              title="收起侧边栏"
-              aria-label="收起侧边栏"
-              onClick={() => setSidebarCollapsed(true)}
-            >
-              <PanelLeftClose size={15} />
-            </Button>
-          )}
-        </div>
+    <div
+      className={`zf-window-frame ${isTauriEnv() ? "is-tauri" : ""} ${
+        windowMaximized ? "is-maximized" : ""
+      }`.trim()}
+    >
+      <WindowTitleBar
+        sidebarCollapsed={sidebarCollapsed}
+        onToggleSidebar={() => setSidebarCollapsed((prev) => !prev)}
+        contextSub={titlebarContext.sub}
+        contextTitle={titlebarContext.title}
+        onMaximizedChange={setWindowMaximized}
+      />
 
-        {sidebarCollapsed && (
-          <div style={{ display: "flex", justifyContent: "center" }}>
-            <Button
-              variant="ghost"
-              size="icon"
-              title="展开侧边栏"
-              aria-label="展开侧边栏"
-              onClick={() => setSidebarCollapsed(false)}
-            >
-              <PanelLeftOpen size={15} />
-            </Button>
-          </div>
-        )}
-
-        <div className="zf-sidebar-scroll">
+      <div className={`zf-app-shell ${sidebarCollapsed ? "is-collapsed" : ""}`.trim()}>
+        <aside className="zf-sidebar">
+          <div className="zf-sidebar-scroll">
+          {/* 工作台工具入口（已删除看板，配置入口已全部移交设置） */}
           <div className="zf-nav-group">
-            {!sidebarCollapsed ? (
-              <div className="zf-nav-group-header">
-                <span>工作空间</span>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  title="绑定目录"
-                  onClick={() => setWsModalOpen(true)}
-                >
-                  <FolderPlus size={12} /> 绑定
-                </Button>
-              </div>
-            ) : (
-              <div style={{ display: "flex", justifyContent: "center", marginBottom: 4 }}>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  title="绑定工作空间"
-                  onClick={() => setWsModalOpen(true)}
-                >
-                  <FolderPlus size={14} />
-                </Button>
-              </div>
-            )}
-
-            {workspaces.length === 0 ? (
-              !sidebarCollapsed && (
-                <div
-                  style={{
-                    padding: "6px 8px",
-                    fontSize: "var(--zf-text-xs)",
-                    color: "var(--zf-text-faint)",
-                  }}
-                >
-                  未绑定目录
-                </div>
-              )
-            ) : (
-              workspaces.map((ws) => {
-                const isActive = activeWsId === ws.id;
-                return (
-                  <button
-                    key={ws.id}
-                    type="button"
-                    title={`${ws.name}\n${ws.root_path}`}
-                    className={`zf-nav-item ${isActive ? "is-active" : ""}`.trim()}
-                    onClick={() => {
-                      setActiveWsId(ws.id);
-                      if (tab === "flow") setTab("board");
-                    }}
-                  >
-                    <span className="zf-nav-item-main">
-                      <FolderGit2 size={15} style={{ flexShrink: 0 }} />
-                      {!sidebarCollapsed && <span className="zf-nav-label">{ws.name}</span>}
-                    </span>
-                  </button>
-                );
-              })
-            )}
-          </div>
-
-          <div className="zf-nav-group">
-            {!sidebarCollapsed && <div className="zf-nav-group-header">工作台</div>}
-
-            <button
-              type="button"
-              title="看板"
-              className={`zf-nav-item ${tab === "board" || tab === "flow" ? "is-active" : ""}`.trim()}
-              onClick={() => setTab("board")}
-            >
-              <span className="zf-nav-item-main">
-                <LayoutDashboard size={15} style={{ flexShrink: 0 }} />
-                {!sidebarCollapsed && <span className="zf-nav-label">看板</span>}
-              </span>
-            </button>
-
             <button
               type="button"
               title="审批"
@@ -377,179 +519,322 @@ export function App() {
             </button>
           </div>
 
-          <div className="zf-nav-group">
-            {!sidebarCollapsed && <div className="zf-nav-group-header">配置</div>}
+          {/* 项目与所属会话列表 */}
+          <div className="zf-nav-group zf-projects-group">
+            {!sidebarCollapsed ? (
+              <div className="zf-nav-group-header zf-projects-header">
+                <span>项目</span>
+                <div className="zf-projects-header-actions">
+                  <button
+                    type="button"
+                    className={`zf-sidebar-icon-btn ${filterPanelOpen || showArchived || sessionFilter ? "is-active" : ""}`.trim()}
+                    title="筛选会话 / 显示已归档"
+                    aria-label="筛选会话"
+                    onClick={() => setFilterPanelOpen((prev) => !prev)}
+                  >
+                    <SlidersHorizontal size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="zf-sidebar-icon-btn"
+                    title="添加项目"
+                    aria-label="添加项目"
+                    onClick={() => setWsModalOpen(true)}
+                  >
+                    <FolderPlus size={13} />
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div style={{ display: "flex", justifyContent: "center", marginBottom: 4 }}>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  title="添加项目"
+                  onClick={() => setWsModalOpen(true)}
+                >
+                  <FolderPlus size={14} />
+                </Button>
+              </div>
+            )}
 
-            <button
-              type="button"
-              title="运行时"
-              className={`zf-nav-item ${tab === "runtimes" ? "is-active" : ""}`.trim()}
-              onClick={() => setTab("runtimes")}
-            >
-              <span className="zf-nav-item-main">
-                <Cpu size={15} style={{ flexShrink: 0 }} />
-                {!sidebarCollapsed && <span className="zf-nav-label">运行时</span>}
-              </span>
-              {!sidebarCollapsed && runtimeConfigs.length > 0 && (
-                <Badge variant="neutral" mono className="zf-tabular">
-                  {readyRuntimesCount}/{enabledRuntimesCount}
-                </Badge>
-              )}
-            </button>
+            {!sidebarCollapsed && filterPanelOpen && (
+              <div className="zf-projects-filter-bar">
+                <Input
+                  leftIcon={<Search size={12} />}
+                  placeholder="搜索会话..."
+                  value={sessionFilter}
+                  onChange={(e) => setSessionFilter(e.target.value)}
+                />
+                <label className="zf-projects-archive-toggle">
+                  <input
+                    type="checkbox"
+                    checked={showArchived}
+                    onChange={(e) => setShowArchived(e.target.checked)}
+                  />
+                  <span>显示已归档会话</span>
+                </label>
+              </div>
+            )}
 
-            <button
-              type="button"
-              title="Agents"
-              className={`zf-nav-item ${tab === "agents" ? "is-active" : ""}`.trim()}
-              onClick={() => setTab("agents")}
-            >
-              <span className="zf-nav-item-main">
-                <Bot size={15} style={{ flexShrink: 0 }} />
-                {!sidebarCollapsed && <span className="zf-nav-label">Agents</span>}
-              </span>
-              {!sidebarCollapsed && agents.length > 0 && (
-                <Badge variant="neutral" mono className="zf-tabular">
-                  {agents.length}
-                </Badge>
-              )}
-            </button>
+            {workspaces.length === 0 ? (
+              !sidebarCollapsed && (
+                <div className="zf-projects-empty">
+                  <span>暂无项目</span>
+                  <Button variant="ghost" size="xs" onClick={() => setWsModalOpen(true)}>
+                    <FolderPlus size={12} /> 添加项目
+                  </Button>
+                </div>
+              )
+            ) : (
+              <div className="zf-projects-list">
+                {workspaces.map((ws) => {
+                  const isProjectActive = activeWsId === ws.id;
+                  const isCollapsed = Boolean(collapsedProjects[ws.id]);
+                  const allFlows = flowsByWorkspace[ws.id] ?? [];
+                  const visibleCandidates = allFlows.filter((f) => {
+                    if (!showArchived && f.status === "archived") return false;
+                    if (!filterNeedle) return true;
+                    const title = getSessionDisplayTitle(f).toLowerCase();
+                    return (
+                      title.includes(filterNeedle) ||
+                      f.workflow_name.toLowerCase().includes(filterNeedle) ||
+                      f.flow_id.toLowerCase().includes(filterNeedle)
+                    );
+                  });
 
-            <button
-              type="button"
-              title="Skills"
-              className={`zf-nav-item ${tab === "skills" ? "is-active" : ""}`.trim()}
-              onClick={() => setTab("skills")}
-            >
-              <span className="zf-nav-item-main">
-                <BookOpen size={15} style={{ flexShrink: 0 }} />
-                {!sidebarCollapsed && <span className="zf-nav-label">Skills</span>}
-              </span>
-              {!sidebarCollapsed && sharedSkills.length > 0 && (
-                <Badge variant="neutral" mono className="zf-tabular">
-                  {sharedSkills.length}
-                </Badge>
-              )}
-            </button>
+                  const showAll = Boolean(expandedMoreProjects[ws.id]) || Boolean(filterNeedle);
+                  const shownFlows = showAll
+                    ? visibleCandidates
+                    : visibleCandidates.slice(0, DEFAULT_VISIBLE_SESSIONS);
+                  const remainingCount = Math.max(
+                    0,
+                    visibleCandidates.length - shownFlows.length
+                  );
 
-            <button
-              type="button"
-              title="MCP"
-              className={`zf-nav-item ${tab === "mcps" ? "is-active" : ""}`.trim()}
-              onClick={() => setTab("mcps")}
-            >
-              <span className="zf-nav-item-main">
-                <Plug size={15} style={{ flexShrink: 0 }} />
-                {!sidebarCollapsed && <span className="zf-nav-label">MCP</span>}
-              </span>
-              {!sidebarCollapsed && sharedMcps.length > 0 && (
-                <Badge variant="neutral" mono className="zf-tabular">
-                  {sharedMcps.length}
-                </Badge>
-              )}
-            </button>
+                  if (sidebarCollapsed) {
+                    return (
+                      <button
+                        key={ws.id}
+                        type="button"
+                        title={`${ws.name}\n${ws.root_path}`}
+                        className={`zf-nav-item ${isProjectActive ? "is-active" : ""}`.trim()}
+                        onClick={() => {
+                          setActiveWsId(ws.id);
+                          const firstFlow =
+                            allFlows.find((f) => f.status !== "archived") ?? allFlows[0] ?? null;
+                          if (firstFlow) {
+                            setActiveFlowId(firstFlow.flow_id);
+                            setTab("flow");
+                          }
+                        }}
+                      >
+                        <span className="zf-nav-item-main">
+                          <Folder size={15} style={{ flexShrink: 0 }} />
+                        </span>
+                      </button>
+                    );
+                  }
 
-            <button
-              type="button"
-              title="插件"
-              className={`zf-nav-item ${tab === "plugins" ? "is-active" : ""}`.trim()}
-              onClick={() => setTab("plugins")}
-            >
-              <span className="zf-nav-item-main">
-                <Puzzle size={15} style={{ flexShrink: 0 }} />
-                {!sidebarCollapsed && <span className="zf-nav-label">插件</span>}
-              </span>
-              {!sidebarCollapsed && plugins.length > 0 && (
-                <Badge variant="neutral" mono className="zf-tabular">
-                  {plugins.length}
-                </Badge>
-              )}
-            </button>
+                  return (
+                    <div key={ws.id} className="zf-project-block">
+                      <div
+                        className={`zf-project-row ${isProjectActive ? "is-active" : ""}`.trim()}
+                      >
+                        <button
+                          type="button"
+                          className="zf-project-row-main"
+                          title={`${ws.name}\n${ws.root_path}`}
+                          onClick={() => {
+                            setActiveWsId(ws.id);
+                            setCollapsedProjects((prev) => ({
+                              ...prev,
+                              [ws.id]: !prev[ws.id],
+                            }));
+                          }}
+                        >
+                          {isCollapsed ? (
+                            <Folder size={14} className="zf-project-folder-icon" />
+                          ) : (
+                            <FolderOpen size={14} className="zf-project-folder-icon" />
+                          )}
+                          <span className="zf-project-name">{ws.name}</span>
+                        </button>
+
+                        <div className="zf-project-row-actions">
+                          <button
+                            type="button"
+                            className="zf-sidebar-icon-btn"
+                            title={`在「${ws.name}」中新建会话`}
+                            aria-label={`在 ${ws.name} 中新建会话`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setActiveWsId(ws.id);
+                              openNewSessionModal(ws.id);
+                            }}
+                          >
+                            <Plus size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="zf-sidebar-icon-btn"
+                            title={`配置项目「${ws.name}」`}
+                            aria-label={`配置项目 ${ws.name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setConfigWsTarget(ws);
+                            }}
+                          >
+                            <Settings2 size={12} />
+                          </button>
+                        </div>
+                      </div>
+
+                      {!isCollapsed && (
+                        <div className="zf-project-sessions">
+                          {shownFlows.length === 0 ? (
+                            <button
+                              type="button"
+                              className="zf-session-empty-action"
+                              onClick={() => {
+                                setActiveWsId(ws.id);
+                                openNewSessionModal(ws.id);
+                              }}
+                            >
+                              {filterNeedle ? "无匹配会话" : "新建会话"}
+                            </button>
+                          ) : (
+                            <>
+                              {shownFlows.map((flow) => {
+                                const isSelected =
+                                  tab === "flow" && activeFlowId === flow.flow_id;
+                                const title = getSessionDisplayTitle(flow);
+                                const dotCls = statusDotClass(flow.status);
+                                const relTime = formatRelativeTime(
+                                  flow.updated_at || flow.created_at
+                                );
+                                const isArchived = flow.status === "archived";
+
+                                return (
+                                  <div
+                                    key={flow.flow_id}
+                                    className={`zf-session-row ${isSelected ? "is-active" : ""} ${isArchived ? "is-archived" : ""}`.trim()}
+                                  >
+                                    <button
+                                      type="button"
+                                      className="zf-session-row-main"
+                                      title={`${title}\n${flow.workflow_name} (${flow.flow_id}) · ${flow.status}`}
+                                      onClick={() => {
+                                        setActiveWsId(ws.id);
+                                        setActiveFlowId(flow.flow_id);
+                                        setTab("flow");
+                                      }}
+                                    >
+                                      {dotCls && (
+                                        <span
+                                          className={`zf-session-dot ${dotCls}`}
+                                          aria-hidden="true"
+                                        />
+                                      )}
+                                      <span className="zf-session-title">{title}</span>
+                                    </button>
+
+                                    <span className="zf-session-time zf-tabular">{relTime}</span>
+
+                                    <div className="zf-session-row-actions">
+                                      <button
+                                        type="button"
+                                        className="zf-sidebar-icon-btn"
+                                        title={isArchived ? "取消归档" : "归档会话"}
+                                        aria-label={isArchived ? "取消归档" : "归档会话"}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void handleToggleArchiveSession(ws.id, flow);
+                                        }}
+                                      >
+                                        {isArchived ? (
+                                          <ArchiveRestore size={12} />
+                                        ) : (
+                                          <Archive size={12} />
+                                        )}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="zf-sidebar-icon-btn is-danger"
+                                        title="删除会话"
+                                        aria-label="删除会话"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setDeleteFlowTarget({ workspaceId: ws.id, flow });
+                                        }}
+                                      >
+                                        <Trash2 size={12} />
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+
+                              {remainingCount > 0 && (
+                                <button
+                                  type="button"
+                                  className="zf-session-more-btn"
+                                  onClick={() =>
+                                    setExpandedMoreProjects((prev) => ({
+                                      ...prev,
+                                      [ws.id]: true,
+                                    }))
+                                  }
+                                >
+                                  展开其余 {remainingCount} 个
+                                </button>
+                              )}
+
+                              {showAll &&
+                                !filterNeedle &&
+                                visibleCandidates.length > DEFAULT_VISIBLE_SESSIONS && (
+                                  <button
+                                    type="button"
+                                    className="zf-session-more-btn"
+                                    onClick={() =>
+                                      setExpandedMoreProjects((prev) => ({
+                                        ...prev,
+                                        [ws.id]: false,
+                                      }))
+                                    }
+                                  >
+                                    收起
+                                  </button>
+                                )}
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
 
+        {/* 左下角改为「设置」按钮（已取消原主题选择器，原配置与主题均移交设置页） */}
         <div className="zf-sidebar-footer">
           <button
             type="button"
-            className="zf-theme-trigger"
-            title="主题设置 (Ctrl + ,)"
-            onClick={() => setThemeOpen(true)}
+            title="设置 (Ctrl + ,)"
+            className={`zf-nav-item zf-sidebar-settings-btn ${tab === "settings" ? "is-active" : ""}`.trim()}
+            onClick={() => setTab("settings")}
           >
-            <span className="zf-theme-swatch-dot" style={{ background: swatchColor }} />
-            {!sidebarCollapsed ? (
-              <>
-                <span className="zf-nav-label" style={{ flex: 1, textAlign: "left" }}>
-                  {currentPreset.name}
-                </span>
-                <Palette size={13} style={{ color: "var(--zf-text-muted)", flexShrink: 0 }} />
-              </>
-            ) : null}
+            <span className="zf-nav-item-main">
+              <Settings size={15} style={{ flexShrink: 0 }} />
+              {!sidebarCollapsed && <span className="zf-nav-label">设置</span>}
+            </span>
           </button>
-
-          {!sidebarCollapsed && (
-            <Button
-              variant="outline"
-              size="icon"
-              title={resolvedMode === "dark" ? "亮色模式" : "暗色模式"}
-              aria-label="切换亮暗模式"
-              onClick={toggleMode}
-            >
-              {resolvedMode === "dark" ? <Sun size={14} /> : <Moon size={14} />}
-            </Button>
-          )}
         </div>
       </aside>
 
       <main className="zf-main-shell">
-        <header className="zf-topbar">
-          <div className="zf-topbar-left">
-            <span style={{ fontSize: "var(--zf-text-sm)", fontWeight: 600, color: "var(--zf-text-primary)" }}>
-              {NAV_LABELS[tab]}
-            </span>
-            {activeWs ? (
-              <>
-                <span style={{ color: "var(--zf-text-faint)" }}>/</span>
-                <span className="zf-topbar-ws-name">{activeWs.name}</span>
-                <span className="zf-topbar-ws-path" title={activeWs.root_path}>
-                  {activeWs.root_path}
-                </span>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  title="工作空间配置"
-                  onClick={() => setWsConfigOpen(true)}
-                >
-                  <Settings2 size={13} /> 配置
-                </Button>
-              </>
-            ) : (
-              <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                未选择工作空间
-              </span>
-            )}
-          </div>
-
-          <div className="zf-topbar-right">
-            <Button
-              variant="ghost"
-              size="icon"
-              title="主题设置 (Ctrl + ,)"
-              aria-label="主题设置"
-              onClick={() => setThemeOpen(true)}
-            >
-              <Palette size={15} />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon"
-              title={resolvedMode === "dark" ? "亮色模式" : "暗色模式"}
-              aria-label="切换亮暗模式"
-              onClick={toggleMode}
-            >
-              {resolvedMode === "dark" ? <Sun size={15} /> : <Moon size={15} />}
-            </Button>
-          </div>
-        </header>
-
         <div className="zf-content-viewport">
           {banner && (
             <ToastBanner tone={banner.tone} onClose={() => setBanner(null)}>
@@ -557,34 +842,60 @@ export function App() {
             </ToastBanner>
           )}
 
-          {tab === "board" && (
-            <KanbanBoardView
-              workspaceId={activeWsId}
-              flows={flows}
-              marketEntries={marketEntries}
-              onRefresh={() => {
-                if (activeWsId) void refreshWorkspaceFlows(activeWsId);
+          {activeWsId && activeFlowId && (
+            <div
+              style={{
+                display: tab === "flow" ? "flex" : "none",
+                flexDirection: "column",
+                flex: 1,
+                minHeight: 0,
               }}
-              onSelectFlow={(fid) => {
-                setActiveFlowId(fid);
-                setTab("flow");
-              }}
-              onStartFromMarket={handleStartFromMarket}
-            />
+            >
+              <FlowDetailView
+                workspaceId={activeWsId}
+                flowId={activeFlowId}
+                runtimeConfigs={runtimeConfigs}
+                activeWorkspace={activeWs}
+                isVisible={tab === "flow"}
+                onOpenApprovals={() => setTab("approvals")}
+              />
+            </div>
           )}
 
-          {tab === "flow" && activeWsId && activeFlowId && (
-            <FlowDetailView
-              workspaceId={activeWsId}
-              flowId={activeFlowId}
-              runtimeConfigs={runtimeConfigs}
-              activeWorkspace={activeWs}
-              onBack={() => {
-                setTab("board");
-                void refreshWorkspaceFlows(activeWsId);
-              }}
-              onOpenApprovals={() => setTab("approvals")}
-            />
+          {tab === "flow" && !(activeWsId && activeFlowId) && (
+            workspaces.length === 0 ? (
+              <Card style={{ maxWidth: 440, margin: "64px auto" }} padding="lg">
+                <EmptyState
+                  icon={<FolderPlus size={20} />}
+                  title="添加本地项目"
+                  description="将代码仓库目录添加为 ZeroFlow 项目后，即可在左侧项目下直接发起并管理多智能体工作流会话。"
+                  action={
+                    <Button variant="primary" size="sm" onClick={() => setWsModalOpen(true)}>
+                      <FolderPlus size={14} /> 添加项目
+                    </Button>
+                  }
+                />
+              </Card>
+            ) : (
+              <Card style={{ maxWidth: 440, margin: "64px auto" }} padding="lg">
+                <EmptyState
+                  icon={<MessageSquarePlus size={20} />}
+                  title={activeWs ? `在「${activeWs.name}」中开始新会话` : "选择或新建会话"}
+                  description="从左侧项目下方选择已有会话，或点击下方按钮选择工作流模板新建会话。"
+                  action={
+                    activeWs ? (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        onClick={() => openNewSessionModal(activeWs.id)}
+                      >
+                        <Plus size={14} /> 新建会话
+                      </Button>
+                    ) : undefined
+                  }
+                />
+              </Card>
+            )
           )}
 
           {tab === "approvals" && (
@@ -594,7 +905,7 @@ export function App() {
               onRefresh={async () => {
                 const list = await api.listApprovals();
                 setApprovals(list);
-                if (activeWsId) await refreshWorkspaceFlows(activeWsId);
+                if (activeWsId) await refreshProjectFlows(activeWsId);
               }}
             />
           )}
@@ -621,7 +932,10 @@ export function App() {
                 const mkts = await api.marketSearch(q);
                 setMarketEntries(mkts);
               }}
-              onInstantiate={(mid, ver) => handleStartFromMarket(mid, ver, {})}
+              onInstantiate={async (mid, ver) => {
+                if (!activeWsId) return;
+                await handleStartFromMarket(activeWsId, mid, ver, {});
+              }}
               onDeleted={async () => {
                 const mkts = await api.marketSearch("");
                 setMarketEntries(mkts);
@@ -629,36 +943,28 @@ export function App() {
             />
           )}
 
-          {tab === "runtimes" && (
-            <RuntimesView runtimeConfigs={runtimeConfigs} onUpdated={setRuntimeConfigs} />
-          )}
-
-          {tab === "agents" && (
-            <AgentsView
-              agents={agents}
+          {tab === "settings" && (
+            <SettingsView
               runtimeConfigs={runtimeConfigs}
+              onRuntimeConfigsUpdated={setRuntimeConfigs}
+              agents={agents}
+              onAgentsUpdated={setAgents}
               sharedSkills={sharedSkills}
+              onSharedSkillsUpdated={setSharedSkills}
               sharedMcps={sharedMcps}
-              onUpdated={setAgents}
+              onSharedMcpsUpdated={setSharedMcps}
+              plugins={plugins}
+              onPluginsUpdated={setPlugins}
             />
           )}
-
-          {tab === "skills" && (
-            <SkillsView skills={sharedSkills} onUpdated={setSharedSkills} />
-          )}
-
-          {tab === "mcps" && (
-            <McpView mcps={sharedMcps} onUpdated={setSharedMcps} />
-          )}
-
-          {tab === "plugins" && <PluginsView plugins={plugins} onUpdated={setPlugins} />}
         </div>
       </main>
 
+      {/* 添加项目 Modal */}
       <Modal
         open={wsModalOpen}
         onClose={() => setWsModalOpen(false)}
-        title="绑定工作空间"
+        title="添加项目"
         footer={
           <>
             <Button variant="ghost" onClick={() => setWsModalOpen(false)}>
@@ -667,14 +973,14 @@ export function App() {
             <Button
               variant="primary"
               disabled={!newWsName.trim() || !newWsPath.trim()}
-              onClick={() => void handleBindWorkspace()}
+              onClick={() => void handleBindProject()}
             >
-              绑定
+              添加
             </Button>
           </>
         }
       >
-        <Field label="名称">
+        <Field label="项目名称">
           <Input
             placeholder="ZeroFlow"
             value={newWsName}
@@ -693,7 +999,13 @@ export function App() {
               onClick={async () => {
                 if (!isTauriEnv()) return;
                 const picked = await open({ directory: true, multiple: false });
-                if (typeof picked === "string") setNewWsPath(picked);
+                if (typeof picked === "string") {
+                  setNewWsPath(picked);
+                  if (!newWsName.trim()) {
+                    const seg = picked.replace(/[\\/]+$/, "").split(/[\\/]/).pop();
+                    if (seg) setNewWsName(seg);
+                  }
+                }
               }}
             >
               <FolderOpen size={14} /> 浏览
@@ -702,20 +1014,100 @@ export function App() {
         </Field>
       </Modal>
 
+      {/* 新建会话 Modal */}
+      <Modal
+        open={newSessionWsId !== null}
+        onClose={() => setNewSessionWsId(null)}
+        title={newSessionWs ? `新建会话 · ${newSessionWs.name}` : "新建会话"}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setNewSessionWsId(null)}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              disabled={creatingSession || sortedMarketEntries.length === 0}
+              onClick={() => void handleCreateSession()}
+            >
+              <Play size={13} /> {creatingSession ? "创建中..." : "创建并进入"}
+            </Button>
+          </>
+        }
+      >
+        {createSessionErr && (
+          <ToastBanner tone="err" onClose={() => setCreateSessionErr(null)}>
+            {createSessionErr}
+          </ToastBanner>
+        )}
+        <Field label="工作流模板">
+          <Select
+            value={selectedMarketKey}
+            onChange={(e) => setSelectedMarketKey(e.target.value)}
+          >
+            {sortedMarketEntries.map((m) => (
+              <option key={marketOptionKey(m)} value={marketOptionKey(m)}>
+                {m.name} ({m.id}@{m.version})
+              </option>
+            ))}
+          </Select>
+        </Field>
+        <Field label="会话 ID（可选）" hint="留空将自动生成">
+          <Input
+            placeholder="例如：feat-login-001"
+            value={customFlowId}
+            onChange={(e) => setCustomFlowId(e.target.value)}
+          />
+        </Field>
+        <Field label="任务说明（可选）">
+          <Textarea
+            rows={4}
+            placeholder="输入本次会话的原始需求或任务目标（也可进入会话后再发送）"
+            value={requirement}
+            onChange={(e) => setRequirement(e.target.value)}
+          />
+        </Field>
+      </Modal>
+
+      {/* 删除会话确认 Modal */}
+      <Modal
+        open={deleteFlowTarget !== null}
+        onClose={() => setDeleteFlowTarget(null)}
+        title="删除会话"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setDeleteFlowTarget(null)}>
+              取消
+            </Button>
+            <Button variant="danger" onClick={() => void handleConfirmDeleteSession()}>
+              确认删除
+            </Button>
+          </>
+        }
+      >
+        <div style={{ fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
+          确定要永久删除会话{" "}
+          <strong>
+            {deleteFlowTarget ? getSessionDisplayTitle(deleteFlowTarget.flow) : ""}
+          </strong>{" "}
+          （<code className="zf-inline-code">{deleteFlowTarget?.flow.flow_id}</code>）及其关联的{" "}
+          <code className="zf-inline-code">.zeroflow</code> 交付产物记录？此操作不可撤销。
+        </div>
+      </Modal>
+
+      {/* 项目配置 Modal */}
       <WorkspaceConfigModal
-        open={wsConfigOpen}
-        workspace={activeWs}
+        open={configWsTarget !== null}
+        workspace={configWsTarget}
         runtimeConfigs={runtimeConfigs}
         sharedSkills={sharedSkills}
         sharedMcps={sharedMcps}
-        onClose={() => setWsConfigOpen(false)}
+        onClose={() => setConfigWsTarget(null)}
         onSaved={(updated) => {
           setWorkspaces((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
-          setBanner({ tone: "info", text: `已保存 ${updated.name}` });
+          setBanner({ tone: "info", text: `已保存项目「${updated.name}」配置` });
         }}
       />
-
-      <ThemePopover open={themeOpen} onClose={() => setThemeOpen(false)} />
+      </div>
     </div>
   );
 }

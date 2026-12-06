@@ -1,6 +1,6 @@
 //! `.zeroflow` 只读交付金库管理器：代理写入、版本快照、完整性审计、渐进式召回与 Diff。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,7 +8,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use similar::TextDiff;
 use thiserror::Error;
-use zf_contracts::dsl::{find_node_spec, ArtifactSpec, WorkflowSpec};
+use zf_contracts::dsl::{find_node_spec, ArtifactSpec, NodeKind, NodeSpec, WorkflowSpec};
 use zf_contracts::ipc::RecallLevel;
 use zf_contracts::model::ArtifactType;
 use zf_contracts::plan::extract_plan_from_markdown;
@@ -78,6 +78,21 @@ pub struct RegisterInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeliverableAcceptanceItem {
+    pub artifact_key: String,
+    pub source_node_key: String,
+    pub name: String,
+    pub artifact_type: ArtifactType,
+    pub required: bool,
+    pub inherited: bool,
+    pub status: String,
+    pub version: Option<u32>,
+    pub relative_path: Option<String>,
+    pub blake3: Option<String>,
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeliverableCompleteness {
     pub passed: bool,
     pub complete: bool,
@@ -88,6 +103,10 @@ pub struct DeliverableCompleteness {
     pub missing: Vec<String>,
     pub optional_registered: Vec<String>,
     pub tampered_files: Vec<String>,
+    #[serde(default)]
+    pub items: Vec<DeliverableAcceptanceItem>,
+    #[serde(default)]
+    pub inherited_from_nodes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -330,58 +349,15 @@ impl ArtifactVault {
             }
         }
 
-        // 2. 校验必填交付件是否已登记（支持嵌套子工作流与动态裂化节点）
-        let all_versions = self.store.list_artifact_versions(flow_id)?;
-        let mut verified = Vec::new();
-        if let Some(target) = target_node {
-            if let Some(nspec) = find_node_spec(wf, target) {
-                let mut missing = Vec::new();
-                for art in &nspec.artifacts {
-                    if art.required {
-                        let key = format!("{target}.{}", art.name);
-                        if !all_versions.iter().any(|v| v.artifact_key == key) {
-                            missing.push(key);
-                        } else {
-                            verified.push(key);
-                        }
-                    }
-                }
-                if !missing.is_empty() {
-                    return Err(VaultError::MissingRequiredArtifacts {
-                        node: target.to_string(),
-                        missing,
-                    });
-                }
-            }
-        } else {
-            let nodes = self.store.list_nodes(flow_id)?;
-            for node in nodes {
-                if node.kind == "start" || node.kind == "end" || node.is_dynamic {
-                    continue;
-                }
-                let Some(nspec) = find_node_spec(wf, &node.node_key) else {
-                    continue;
-                };
-                let mut missing = Vec::new();
-                for art in &nspec.artifacts {
-                    if art.required {
-                        let key = format!("{}.{}", node.node_key, art.name);
-                        if !all_versions.iter().any(|v| v.artifact_key == key) {
-                            missing.push(key);
-                        } else {
-                            verified.push(key);
-                        }
-                    }
-                }
-                if !missing.is_empty() {
-                    return Err(VaultError::MissingRequiredArtifacts {
-                        node: node.node_key,
-                        missing,
-                    });
-                }
-            }
+        // 2. 校验必填交付件是否已登记（自动递归继承工作流节点及动态裂化节点下的全部子交付产物，零拷贝引用原产物）
+        let check = self.check_deliverable_completeness(flow_id, wf, target_node, false)?;
+        if !check.missing.is_empty() {
+            return Err(VaultError::MissingRequiredArtifacts {
+                node: target_node.unwrap_or("flow").to_string(),
+                missing: check.missing,
+            });
         }
-        Ok(verified)
+        Ok(check.registered)
     }
 
     pub fn recall_artifact(
@@ -591,8 +567,8 @@ impl ArtifactVault {
         Ok(())
     }
 
-    /// 仅核查必填交付件是否齐全（不评审内容）以及可选 `.zeroflow` 文件完整性基线。
-    /// 供编排 Agent 在节点完成返回后做确定性交付物完备性检查；缺失时返回结构化列表便于打回同一节点 Agent 补齐。
+    /// 核查工作流或特定节点的交付产物完备性与完整性（工作流节点自动继承其下全部子节点需交付的产物，不拷贝副本）。
+    /// 供工具在节点返回时自动验收并向编排 Agent 汇报交付产物的逐项交付情况。
     pub fn check_deliverable_completeness(
         &self,
         flow_id: &str,
@@ -615,43 +591,79 @@ impl ArtifactVault {
                 }
             }
         }
+        let tampered_set: HashSet<&str> = tampered_files.iter().map(String::as_str).collect();
 
         let all_versions = self.store.list_artifact_versions(flow_id)?;
+        let mut latest_by_key: HashMap<String, ArtifactVersionRecord> = HashMap::new();
+        for v in all_versions {
+            latest_by_key
+                .entry(v.artifact_key.clone())
+                .and_modify(|cur| {
+                    if v.version > cur.version {
+                        *cur = v.clone();
+                    }
+                })
+                .or_insert(v);
+        }
+
+        let all_nodes = self.store.list_nodes(flow_id)?;
+        let expected_list = if let Some(target) = target_node {
+            collect_expected_deliverables_for_target(wf, &all_nodes, target)
+        } else {
+            collect_expected_deliverables_for_flow(wf, &all_nodes)
+        };
+
         let mut required = Vec::new();
         let mut registered = Vec::new();
         let mut missing = Vec::new();
         let mut optional_registered = Vec::new();
+        let mut items = Vec::with_capacity(expected_list.len());
+        let mut inherited_nodes_set: HashSet<String> = HashSet::new();
 
-        let mut inspect_one = |node_key: &str| {
-            let Some(nspec) = find_node_spec(wf, node_key) else {
-                return;
+        for exp in expected_list {
+            if exp.inherited {
+                inherited_nodes_set.insert(exp.source_node_key.clone());
+            }
+            let latest = latest_by_key.get(&exp.artifact_key);
+            let is_tampered = latest.is_some_and(|rec| {
+                let norm = rec.relative_path.replace('\\', "/");
+                tampered_set.contains(norm.as_str())
+            });
+            let status = match (latest, is_tampered, exp.spec.required) {
+                (Some(_), true, _) => "tampered",
+                (Some(_), false, _) => "delivered",
+                (None, _, true) => "missing",
+                (None, _, false) => "optional_missing",
             };
-            for art in &nspec.artifacts {
-                let key = format!("{node_key}.{}", art.name);
-                let has_ver = all_versions.iter().any(|v| v.artifact_key == key);
-                if art.required {
-                    required.push(key.clone());
-                    if has_ver {
-                        registered.push(key);
-                    } else {
-                        missing.push(key);
-                    }
-                } else if has_ver {
-                    optional_registered.push(key);
-                }
-            }
-        };
 
-        if let Some(target) = target_node {
-            inspect_one(target);
-        } else {
-            for node in self.store.list_nodes(flow_id)? {
-                if node.kind == "start" || node.kind == "end" || node.is_dynamic {
-                    continue;
+            if exp.spec.required {
+                required.push(exp.artifact_key.clone());
+                if latest.is_some() {
+                    registered.push(exp.artifact_key.clone());
+                } else {
+                    missing.push(exp.artifact_key.clone());
                 }
-                inspect_one(&node.node_key);
+            } else if latest.is_some() {
+                optional_registered.push(exp.artifact_key.clone());
             }
+
+            items.push(DeliverableAcceptanceItem {
+                artifact_key: exp.artifact_key,
+                source_node_key: exp.source_node_key,
+                name: exp.spec.name,
+                artifact_type: exp.spec.artifact_type,
+                required: exp.spec.required,
+                inherited: exp.inherited,
+                status: status.to_string(),
+                version: latest.map(|r| r.version),
+                relative_path: latest.map(|r| r.relative_path.clone()),
+                blake3: latest.map(|r| r.blake3.clone()),
+                size_bytes: latest.map(|r| r.size_bytes),
+            });
         }
+
+        let mut inherited_from_nodes: Vec<String> = inherited_nodes_set.into_iter().collect();
+        inherited_from_nodes.sort();
 
         let complete = missing.is_empty();
         let integrity_ok = tampered_files.is_empty();
@@ -665,6 +677,8 @@ impl ArtifactVault {
             missing,
             optional_registered,
             tampered_files,
+            items,
+            inherited_from_nodes,
         })
     }
 
@@ -767,6 +781,267 @@ impl ArtifactVault {
             .upsert_file_baseline(flow_id, &norm_rel, &hash)?;
         Ok(())
     }
+}
+
+struct ExpectedDeliverable {
+    artifact_key: String,
+    source_node_key: String,
+    spec: ArtifactSpec,
+    inherited: bool,
+}
+
+fn push_expected_unique(
+    out: &mut Vec<ExpectedDeliverable>,
+    seen: &mut HashSet<String>,
+    source_node_key: &str,
+    spec: &ArtifactSpec,
+    inherited: bool,
+) {
+    let artifact_key = format!("{source_node_key}.{}", spec.name);
+    if seen.insert(artifact_key.clone()) {
+        out.push(ExpectedDeliverable {
+            artifact_key,
+            source_node_key: source_node_key.to_string(),
+            spec: spec.clone(),
+            inherited,
+        });
+    }
+}
+
+fn collect_template_deliverables(
+    prefix: &str,
+    nodes: &[NodeSpec],
+    out: &mut Vec<ExpectedDeliverable>,
+    seen: &mut HashSet<String>,
+) {
+    for n in nodes {
+        if matches!(n.kind, NodeKind::Start | NodeKind::End) {
+            continue;
+        }
+        let child_key = format!("{prefix}/{}", n.id);
+        match n.kind {
+            NodeKind::Workflow => {
+                for art in &n.artifacts {
+                    push_expected_unique(out, seen, &child_key, art, true);
+                }
+                if let Some(sub) = &n.workflow {
+                    let sub_prefix = if n.dynamic {
+                        format!("{child_key}/*")
+                    } else {
+                        child_key
+                    };
+                    collect_template_deliverables(&sub_prefix, &sub.nodes, out, seen);
+                }
+            }
+            NodeKind::Task => {
+                let effective_key = if n.dynamic {
+                    format!("{child_key}/*")
+                } else {
+                    child_key
+                };
+                for art in &n.artifacts {
+                    push_expected_unique(out, seen, &effective_key, art, true);
+                }
+            }
+            NodeKind::Start | NodeKind::End => {}
+        }
+    }
+}
+
+fn has_skipped_ancestor(
+    node_key: &str,
+    stop_at: Option<&str>,
+    skipped_keys: &HashSet<&str>,
+) -> bool {
+    let mut cur = node_key;
+    while let Some((parent, _)) = cur.rsplit_once('/') {
+        if stop_at == Some(parent) {
+            break;
+        }
+        if skipped_keys.contains(parent) {
+            return true;
+        }
+        cur = parent;
+    }
+    false
+}
+
+fn collect_expected_deliverables_for_target(
+    wf: &WorkflowSpec,
+    all_nodes: &[zf_store::NodeRecord],
+    target_key: &str,
+) -> Vec<ExpectedDeliverable> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    let skipped_keys: HashSet<&str> = all_nodes
+        .iter()
+        .filter(|n| n.status == "skipped")
+        .map(|n| n.node_key.as_str())
+        .collect();
+    if skipped_keys.contains(target_key) {
+        return out;
+    }
+
+    let target_rec = all_nodes.iter().find(|n| n.node_key == target_key);
+    let prefix = format!("{target_key}/");
+    let descendants: Vec<&zf_store::NodeRecord> = all_nodes
+        .iter()
+        .filter(|n| {
+            n.node_key.starts_with(&prefix)
+                && n.kind != "start"
+                && n.kind != "end"
+                && n.status != "skipped"
+                && !has_skipped_ancestor(&n.node_key, Some(target_key), &skipped_keys)
+        })
+        .collect();
+
+    if let Some(rec) = target_rec {
+        if rec.kind == "start" || rec.kind == "end" {
+            return out;
+        }
+        if rec.is_dynamic {
+            if descendants.is_empty() {
+                if let Some(nspec) = find_node_spec(wf, target_key) {
+                    if nspec.kind == NodeKind::Workflow {
+                        for art in &nspec.artifacts {
+                            push_expected_unique(&mut out, &mut seen, target_key, art, false);
+                        }
+                        if let Some(sub) = &nspec.workflow {
+                            collect_template_deliverables(
+                                &format!("{target_key}/*"),
+                                &sub.nodes,
+                                &mut out,
+                                &mut seen,
+                            );
+                        }
+                    } else {
+                        let wildcard = format!("{target_key}/*");
+                        for art in &nspec.artifacts {
+                            push_expected_unique(&mut out, &mut seen, &wildcard, art, true);
+                        }
+                    }
+                }
+            }
+        } else if rec.kind == "workflow" {
+            if let Some(nspec) = find_node_spec(wf, target_key) {
+                if rec.mode != "dynamic_item:workflow" {
+                    for art in &nspec.artifacts {
+                        push_expected_unique(&mut out, &mut seen, target_key, art, false);
+                    }
+                }
+                if descendants.is_empty() {
+                    if let Some(sub) = &nspec.workflow {
+                        collect_template_deliverables(target_key, &sub.nodes, &mut out, &mut seen);
+                    }
+                }
+            }
+        } else if let Some(nspec) = find_node_spec(wf, target_key) {
+            for art in &nspec.artifacts {
+                push_expected_unique(&mut out, &mut seen, target_key, art, false);
+            }
+        }
+    } else if let Some(nspec) = find_node_spec(wf, target_key) {
+        if nspec.kind == NodeKind::Workflow {
+            for art in &nspec.artifacts {
+                push_expected_unique(&mut out, &mut seen, target_key, art, false);
+            }
+            if descendants.is_empty() {
+                if let Some(sub) = &nspec.workflow {
+                    let sub_prefix = if nspec.dynamic {
+                        format!("{target_key}/*")
+                    } else {
+                        target_key.to_string()
+                    };
+                    collect_template_deliverables(&sub_prefix, &sub.nodes, &mut out, &mut seen);
+                }
+            }
+        } else {
+            for art in &nspec.artifacts {
+                push_expected_unique(&mut out, &mut seen, target_key, art, false);
+            }
+        }
+    }
+
+    // 工作流节点与动态裂化节点自动继承其下全部已实例化子孙节点的交付产物（零拷贝引用原 artifact_key）
+    for child in &descendants {
+        if child.is_dynamic {
+            let child_prefix = format!("{}/", child.node_key);
+            let has_own_desc = descendants
+                .iter()
+                .any(|d| d.node_key.starts_with(&child_prefix));
+            if !has_own_desc {
+                if let Some(cspec) = find_node_spec(wf, &child.node_key) {
+                    if cspec.kind == NodeKind::Workflow {
+                        if let Some(sub) = &cspec.workflow {
+                            collect_template_deliverables(
+                                &format!("{}/*", child.node_key),
+                                &sub.nodes,
+                                &mut out,
+                                &mut seen,
+                            );
+                        }
+                    } else {
+                        let wildcard = format!("{}/*", child.node_key);
+                        for art in &cspec.artifacts {
+                            push_expected_unique(&mut out, &mut seen, &wildcard, art, true);
+                        }
+                    }
+                }
+            }
+        } else if child.kind == "workflow" {
+            if child.mode != "dynamic_item:workflow" {
+                if let Some(cspec) = find_node_spec(wf, &child.node_key) {
+                    for art in &cspec.artifacts {
+                        push_expected_unique(&mut out, &mut seen, &child.node_key, art, true);
+                    }
+                }
+            }
+        } else if let Some(cspec) = find_node_spec(wf, &child.node_key) {
+            for art in &cspec.artifacts {
+                push_expected_unique(&mut out, &mut seen, &child.node_key, art, true);
+            }
+        }
+    }
+
+    out.sort_by(|a, b| a.artifact_key.cmp(&b.artifact_key));
+    out
+}
+
+fn collect_expected_deliverables_for_flow(
+    wf: &WorkflowSpec,
+    all_nodes: &[zf_store::NodeRecord],
+) -> Vec<ExpectedDeliverable> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let skipped_keys: HashSet<&str> = all_nodes
+        .iter()
+        .filter(|n| n.status == "skipped")
+        .map(|n| n.node_key.as_str())
+        .collect();
+
+    for node in all_nodes {
+        if node.kind == "start"
+            || node.kind == "end"
+            || node.is_dynamic
+            || node.status == "skipped"
+            || has_skipped_ancestor(&node.node_key, None, &skipped_keys)
+        {
+            continue;
+        }
+        if node.kind == "workflow" && node.mode == "dynamic_item:workflow" {
+            continue;
+        }
+        let Some(nspec) = find_node_spec(wf, &node.node_key) else {
+            continue;
+        };
+        for art in &nspec.artifacts {
+            push_expected_unique(&mut out, &mut seen, &node.node_key, art, false);
+        }
+    }
+
+    out.sort_by(|a, b| a.artifact_key.cmp(&b.artifact_key));
+    out
 }
 
 fn collect_files_recursive(

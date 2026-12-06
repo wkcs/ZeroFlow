@@ -18,8 +18,8 @@ import yaml from "js-yaml";
 import {
   ArrowRight,
   Check,
-  ChevronRight,
   Code2,
+  CornerUpLeft,
   FilePlus2,
   FolderTree,
   GitBranch,
@@ -529,11 +529,9 @@ export function WorkflowStudioView({
   selectedNodeIdRef.current = selectedNodeId;
   selectedEdgeIdRef.current = selectedEdgeId;
 
-  const scheduleFitView = useCallback((duration = 220) => {
+  const scheduleFitView = useCallback((duration = 0) => {
     window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(() => {
-        void rfInstanceRef.current?.fitView({ padding: 0.2, duration });
-      });
+      void rfInstanceRef.current?.fitView({ padding: 0.2, duration });
     });
   }, []);
 
@@ -1162,6 +1160,19 @@ export function WorkflowStudioView({
 
   const newWfIdValid = SLUG_REGEX.test(newWfId.trim());
 
+  const parentStudioScopeLabel =
+    scopePath.length <= 1
+      ? doc?.name || doc?.id || "主流程"
+      : scopeContainer?.breadcrumbs[scopeContainer.breadcrumbs.length - 2]?.name ??
+        scopePath[scopePath.length - 2];
+
+  const handleBackToParentScope = () => {
+    setScopePath((prev) => prev.slice(0, -1));
+    setSelectedNodeId(null);
+    setSelectedEdgeId(null);
+    scheduleFitView();
+  };
+
   return (
     <div
       style={{
@@ -1212,43 +1223,6 @@ export function WorkflowStudioView({
         </div>
       </div>
 
-      {scopePath.length > 0 && scopeContainer && (
-        <div className="zf-studio-breadcrumb">
-          <button
-            type="button"
-            className="zf-studio-breadcrumb-btn"
-            onClick={() => {
-              setScopePath([]);
-              setSelectedNodeId(null);
-              setSelectedEdgeId(null);
-              scheduleFitView();
-            }}
-          >
-            {doc?.name || doc?.id || "主流程"}
-          </button>
-          {scopeContainer.breadcrumbs.map((bc, idx) => {
-            const isLast = idx === scopeContainer.breadcrumbs.length - 1;
-            return (
-              <span key={bc.id} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                <ChevronRight size={13} style={{ color: "var(--zf-text-faint)" }} />
-                <button
-                  type="button"
-                  className={`zf-studio-breadcrumb-btn ${isLast ? "is-current" : ""}`.trim()}
-                  onClick={() => {
-                    setScopePath(scopePath.slice(0, idx + 1));
-                    setSelectedNodeId(null);
-                    setSelectedEdgeId(null);
-                    scheduleFitView();
-                  }}
-                >
-                  <FolderTree size={12} /> {bc.name}
-                </button>
-              </span>
-            );
-          })}
-        </div>
-      )}
-
       {validation && (
         <ToastBanner
           tone={validation.valid ? "ok" : "err"}
@@ -1268,6 +1242,17 @@ export function WorkflowStudioView({
       <div className="zf-studio-grid">
         <Panel>
           <div className="zf-studio-canvas">
+            {scopePath.length > 0 && (
+              <button
+                type="button"
+                className="zf-topo-back-parent-btn"
+                title={`返回上一级（${parentStudioScopeLabel}）`}
+                onClick={handleBackToParentScope}
+              >
+                <CornerUpLeft size={13} />
+                <span>返回上一级</span>
+              </button>
+            )}
             <ReactFlow
               colorMode={resolvedMode}
               nodes={nodes}
@@ -2148,7 +2133,7 @@ export function WorkflowStudioView({
                           })
                         }
                       >
-                        <option value="">跟随工作空间</option>
+                        <option value="">跟随项目</option>
                         {runtimeConfigs.map((rt) => (
                           <option key={rt.runtime_id} value={rt.runtime_id}>
                             {rt.display_name} ({rt.runtime_id})

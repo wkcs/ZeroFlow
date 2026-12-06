@@ -117,7 +117,7 @@ export function WorkspaceConfigModal({
     <Modal
       open={open}
       onClose={onClose}
-      title={`工作空间 · ${workspace.name}`}
+      title={`项目配置 · ${workspace.name}`}
       subtitle={workspace.root_path}
       size="lg"
       footer={

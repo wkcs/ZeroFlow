@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use zf_contracts::zeroflow_runtime::adapter::{
@@ -66,23 +66,93 @@ impl AgentSessionResource for CursorSession {
             let _ = out.end();
             return Ok(());
         };
+        let stderr_handle = child.stderr.take().map(|mut err| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = err.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if buf.len() < 16_384 {
+                        let remain = 16_384 - buf.len();
+                        buf.extend_from_slice(&chunk[..n.min(remain)]);
+                    }
+                }
+                String::from_utf8_lossy(&buf).trim().to_string()
+            })
+        });
         *self.child.lock().await = Some(child);
 
         let mut lines = BufReader::new(stdout).lines();
+        let mut completed_sent = false;
+        let mut last_error: Option<String> = None;
         while let Ok(Some(line)) = lines.next_line().await {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
                 if let Some(sid) = v.get("session_id").and_then(|s| s.as_str()) {
                     let _ = out.send(&AgentEvent::SessionBound(sid.to_string())).await;
+                }
+                let ev_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                let is_err = ev_type == "error"
+                    || v.get("is_error").and_then(|b| b.as_bool()).unwrap_or(false);
+                if is_err {
+                    let err_msg = v
+                        .pointer("/error/message")
+                        .or_else(|| v.get("error"))
+                        .or_else(|| v.get("message"))
+                        .or_else(|| v.get("result"))
+                        .and_then(|s| s.as_str())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "Cursor Agent 执行返回错误".into());
+                    last_error = Some(err_msg.clone());
+                    let _ = out.send(&AgentEvent::Failed(err_msg)).await;
+                    completed_sent = true;
+                    continue;
+                }
+                if ev_type == "result" {
+                    let summary = v
+                        .get("result")
+                        .and_then(|r| r.as_str())
+                        .map(ToString::to_string);
+                    let _ = out.send(&AgentEvent::Completed(summary)).await;
+                    completed_sent = true;
+                    continue;
                 }
                 if let Some(txt) = v.get("text").and_then(|s| s.as_str()) {
                     let _ = out.send(&AgentEvent::TextDelta(txt.to_string())).await;
                 }
             }
         }
-        if let Some(mut c) = self.child.lock().await.take() {
-            let _ = c.wait().await;
+        let exit_status = if let Some(mut c) = self.child.lock().await.take() {
+            c.wait().await.ok()
+        } else {
+            None
+        };
+        let exit_ok = exit_status.map(|s| s.success()).unwrap_or(false);
+        let stderr_text = match stderr_handle {
+            Some(h) => h.await.unwrap_or_default(),
+            None => String::new(),
+        };
+        if !completed_sent {
+            if exit_ok && last_error.is_none() {
+                let _ = out.send(&AgentEvent::Completed(None)).await;
+            } else {
+                let msg = if let Some(err) = last_error {
+                    err
+                } else if !stderr_text.is_empty() {
+                    format!("Cursor Agent 执行失败: {stderr_text}")
+                } else if let Some(code) = exit_status.and_then(|s| s.code()) {
+                    format!("Cursor Agent 进程异常退出（exit code={code}）")
+                } else {
+                    "Cursor Agent 进程异常退出".into()
+                };
+                let _ = out.send(&AgentEvent::Failed(msg)).await;
+            }
         }
-        let _ = out.send(&AgentEvent::Completed(None)).await;
         let _ = out.end();
         Ok(())
     }
