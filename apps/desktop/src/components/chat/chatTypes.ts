@@ -63,6 +63,17 @@ export type WorkEntryItem =
       childStatus?: string;
     }
   | {
+      kind: "text";
+      id: string;
+      content: string;
+    }
+  | {
+      kind: "system";
+      id: string;
+      content: string;
+      isError?: boolean;
+    }
+  | {
       kind: "child_node";
       id: string;
       node_key: string;
@@ -150,7 +161,9 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
 
 type RawWorkEntry =
   | { entry_kind: "thinking"; id?: string; content: string; duration_s?: number }
-  | { entry_kind: "tool"; tool: ToolCallItem };
+  | { entry_kind: "tool"; tool: ToolCallItem }
+  | { entry_kind: "text"; id?: string; content: string }
+  | { entry_kind: "system"; id?: string; content: string; is_error?: boolean };
 
 interface RawMetadata {
   thinking?: ThinkingBlockData;
@@ -163,6 +176,10 @@ interface RawMetadata {
   duration_ms?: number;
   interrupted?: boolean;
   steered?: boolean;
+  is_error?: boolean;
+  session_id?: string | null;
+  woken_by_message?: string;
+  agent_message_id?: string;
 }
 
 export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
@@ -227,29 +244,66 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
   const childNodes = Array.isArray(meta.child_nodes) ? meta.child_nodes : [];
   let workEntries: WorkEntryItem[] = [];
   if (Array.isArray(meta.work_entries) && meta.work_entries.length > 0) {
-    workEntries = meta.work_entries.map((entry, idx) =>
-      entry.entry_kind === "thinking"
-        ? {
-            kind: "thinking" as const,
-            id: entry.id ?? `th-${item.id}-${idx}`,
-            content: entry.content ?? "",
-            duration_s: entry.duration_s,
-          }
-        : {
-            kind: "tool" as const,
-            id: entry.tool.id ?? `tc-${item.id}-${idx}`,
-            tool: {
-              id: entry.tool.id ?? `tc-${item.id}-${idx}`,
-              kind: inferToolKind(entry.tool.title ?? entry.tool.kind ?? ""),
-              title: entry.tool.title ?? "tool",
-              target: entry.tool.target,
-              status: entry.tool.status ?? "done",
-              duration_ms: entry.tool.duration_ms,
-              diff_stat: entry.tool.diff_stat,
-              output: entry.tool.output,
-            },
-          }
-    );
+    workEntries = meta.work_entries.map((entry, idx): WorkEntryItem => {
+      if (entry.entry_kind === "thinking") {
+        return {
+          kind: "thinking",
+          id: entry.id ?? `th-${item.id}-${idx}`,
+          content: entry.content ?? "",
+          duration_s: entry.duration_s,
+        };
+      }
+      if (entry.entry_kind === "text") {
+        return {
+          kind: "text",
+          id: entry.id ?? `txt-${item.id}-${idx}`,
+          content: entry.content ?? "",
+        };
+      }
+      if (entry.entry_kind === "system") {
+        return {
+          kind: "system",
+          id: entry.id ?? `sys-${item.id}-${idx}`,
+          content: entry.content ?? "",
+          isError: Boolean(entry.is_error),
+        };
+      }
+      return {
+        kind: "tool",
+        id: entry.tool.id ?? `tc-${item.id}-${idx}`,
+        tool: {
+          id: entry.tool.id ?? `tc-${item.id}-${idx}`,
+          kind: inferToolKind(entry.tool.title ?? entry.tool.kind ?? ""),
+          title: entry.tool.title ?? "tool",
+          target: entry.tool.target,
+          status: entry.tool.status ?? "done",
+          duration_ms: entry.tool.duration_ms,
+          diff_stat: entry.tool.diff_stat,
+          output: entry.tool.output,
+        },
+      };
+    });
+    // 兼容旧版仅存 thinking/tool 而未将文本编入 work_entries 的历史记录
+    if (
+      item.role !== "human" &&
+      body.trim() &&
+      !workEntries.some((e) => e.kind === "text" && e.content.trim().length > 0)
+    ) {
+      workEntries.push({
+        kind: "text",
+        id: `txt-${item.id}-tail`,
+        content: body,
+      });
+    }
+  } else if (item.role === "system") {
+    if (body.trim()) {
+      workEntries.push({
+        kind: "system",
+        id: `sys-${item.id}`,
+        content: body.trim(),
+        isError: Boolean(meta.is_error),
+      });
+    }
   } else {
     if (thinking && thinking.content.trim()) {
       workEntries.push({
@@ -271,12 +325,30 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
         status: cn.status,
       });
     }
+    if (item.role !== "human" && body.trim()) {
+      workEntries.push({
+        kind: "text",
+        id: `txt-${item.id}`,
+        content: body,
+      });
+    }
   }
+
+  const textEntries = workEntries
+    .filter((e): e is Extract<WorkEntryItem, { kind: "text" }> => e.kind === "text")
+    .map((e) => e.content.trim())
+    .filter(Boolean);
+  const fullContent =
+    item.role === "human"
+      ? body
+      : textEntries.length > 0
+      ? textEntries.join("\n\n")
+      : body;
 
   return {
     id: item.id,
     role: item.role === "human" ? "human" : "assistant",
-    content: body,
+    content: fullContent,
     created_at: item.created_at,
     model_id: meta.model_id ?? item.model_id,
     runtime_id: item.runtime_id,
@@ -336,14 +408,18 @@ function applyRawToolResult(toolCalls: ToolCallItem[], item: TranscriptItemRecor
 }
 
 function hasStructuredTurnMetadata(item: TranscriptItemRecord): boolean {
+  // 编排主对话通道每条记录本身就是独立回合（human / system 通知 / assistant 完整回合），禁止跨回合合并
+  if (item.channel === "orchestrator") return true;
   if (!item.metadata_json || item.metadata_json === "{}") return false;
   try {
     const meta = JSON.parse(item.metadata_json) as RawMetadata;
     return Boolean(
       meta.thinking ||
+        (Array.isArray(meta.work_entries) && meta.work_entries.length > 0) ||
         (Array.isArray(meta.tool_calls) && meta.tool_calls.length > 0) ||
         (Array.isArray(meta.attachments) && meta.attachments.length > 0) ||
-        meta.slash_command
+        meta.slash_command ||
+        meta.duration_ms != null
     );
   } catch {
     return false;
@@ -422,9 +498,21 @@ export function groupTranscriptItems(items: TranscriptItemRecord[]): ParsedTurn[
       case "system": {
         const msg = (item.content ?? "").trim();
         if (msg) {
-          activeTurn.content = activeTurn.content
-            ? `${activeTurn.content}\n\n${msg}`
-            : msg;
+          let isErr = false;
+          if (item.metadata_json && item.metadata_json !== "{}") {
+            try {
+              const m = JSON.parse(item.metadata_json) as RawMetadata;
+              isErr = Boolean(m.is_error);
+            } catch {
+              isErr = false;
+            }
+          }
+          activeTurn.work_entries.push({
+            kind: "system",
+            id: `sys-${item.id}`,
+            content: msg,
+            isError: isErr,
+          });
         }
         break;
       }
@@ -435,13 +523,36 @@ export function groupTranscriptItems(items: TranscriptItemRecord[]): ParsedTurn[
           activeTurn.thinking = {
             content: `${activeTurn.thinking?.content ?? ""}${parsed.thinking.content}`,
           };
+          const lastEntry = activeTurn.work_entries[activeTurn.work_entries.length - 1];
+          if (lastEntry && lastEntry.kind === "thinking") {
+            lastEntry.content += parsed.thinking.content;
+          } else {
+            activeTurn.work_entries.push({
+              kind: "thinking",
+              id: `th-${item.id}`,
+              content: parsed.thinking.content,
+            });
+          }
         }
         if (parsed.tool_calls.length > 0) {
           activeTurn.tool_calls.push(...parsed.tool_calls);
+          for (const tc of parsed.tool_calls) {
+            activeTurn.work_entries.push({ kind: "tool", id: tc.id, tool: tc });
+          }
         }
         if (parsed.content) {
+          const lastEntry = activeTurn.work_entries[activeTurn.work_entries.length - 1];
+          if (lastEntry && lastEntry.kind === "text") {
+            lastEntry.content += parsed.content;
+          } else {
+            activeTurn.work_entries.push({
+              kind: "text",
+              id: `txt-${item.id}`,
+              content: parsed.content,
+            });
+          }
           activeTurn.content = activeTurn.content
-            ? `${activeTurn.content}${parsed.content}`
+            ? `${activeTurn.content}\n\n${parsed.content}`
             : parsed.content;
         }
         break;

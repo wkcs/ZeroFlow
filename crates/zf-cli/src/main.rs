@@ -55,11 +55,11 @@ enum TopCmd {
         #[command(subcommand)]
         sub: DispatchCmd,
     },
-    /// 向审批中心发起结构化人类提问
+    /// 向审批中心发起结构化人类提问（阻塞等待人类回答完成后返回）
     Ask {
         #[arg(long)]
         json: String,
-        #[arg(long)]
+        #[arg(long, hide = true)]
         hot_wait_ms: Option<u64>,
     },
     /// 权限申请命令
@@ -277,7 +277,7 @@ enum PermissionCmd {
     Request {
         #[arg(long)]
         json: String,
-        #[arg(long)]
+        #[arg(long, hide = true)]
         hot_wait_ms: Option<u64>,
     },
 }
@@ -292,7 +292,7 @@ enum ReviewCmd {
         version: Option<u32>,
         #[arg(long)]
         title: Option<String>,
-        #[arg(long)]
+        #[arg(long, hide = true)]
         hot_wait_ms: Option<u64>,
         /// 不阻塞等待审批结果，仅建单返回
         #[arg(long)]
@@ -722,21 +722,28 @@ async fn main() -> Result<()> {
                 }
             }
         },
-        TopCmd::Ask { json, hot_wait_ms } => {
+        TopCmd::Ask {
+            json,
+            hot_wait_ms: _,
+        } => {
             let payload: ApprovalPayload = serde_json::from_str(&json)?;
             IpcCommand::Ask {
                 payload,
-                hot_wait_ms,
+                hot_wait_ms: None,
                 resume_session_id: None,
             }
         }
         TopCmd::Permission {
-            sub: PermissionCmd::Request { json, hot_wait_ms },
+            sub:
+                PermissionCmd::Request {
+                    json,
+                    hot_wait_ms: _,
+                },
         } => {
             let payload: ApprovalPayload = serde_json::from_str(&json)?;
             IpcCommand::PermissionRequest {
                 payload,
-                hot_wait_ms,
+                hot_wait_ms: None,
                 resume_session_id: None,
             }
         }
@@ -746,14 +753,14 @@ async fn main() -> Result<()> {
                     target,
                     version,
                     title,
-                    hot_wait_ms,
+                    hot_wait_ms: _,
                     no_wait,
                 },
         } => IpcCommand::ReviewSubmit {
             artifact_key: target,
             patchset_version: version,
             title,
-            hot_wait_ms,
+            hot_wait_ms: None,
             wait: !no_wait,
         },
         TopCmd::Approval { sub } => match sub {

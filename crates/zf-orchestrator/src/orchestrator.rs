@@ -81,6 +81,16 @@ pub enum RecordedWorkEntry {
     Tool {
         tool: RecordedToolCall,
     },
+    Text {
+        id: String,
+        content: String,
+    },
+    System {
+        id: String,
+        content: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_error: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -544,6 +554,26 @@ impl OrchestratorService {
 
     /// 停止总编排 Agent，并级联中止该工作流当前所有运行中的子节点 Agent。
     pub async fn interrupt_flow(&self, flow_id: &str) -> Result<Vec<String>, OrchestratorError> {
+        // 先将运行中/已派发的子节点会话落盘标记为 interrupted 并抑制自动完成唤醒，消除并发竞态
+        let now = Utc::now().to_rfc3339();
+        if let Ok(agent_sessions) = self.engine.store().list_agent_sessions(flow_id) {
+            for s in agent_sessions {
+                if matches!(s.status.as_str(), "running" | "dispatched") {
+                    if s.node_key != "_orchestrator" {
+                        let _ = self
+                            .engine
+                            .store()
+                            .mark_agent_session_parent_notified(&s.run_id, true);
+                    }
+                    let _ = self.engine.store().update_agent_session_status(
+                        &s.run_id,
+                        "interrupted",
+                        Some("用户主动停止工作流"),
+                        Some(&now),
+                    );
+                }
+            }
+        }
         let sessions = self.active_runs.signal_cancel_all(flow_id);
         for session in sessions {
             let _ = session.interrupt(InvokeOpts::default()).await;
@@ -554,11 +584,29 @@ impl OrchestratorService {
     }
 
     /// 定向停止某个运行中节点 Agent，并保留其 `resume_session_id` 以供后续恢复。
+    /// 人工主动停止不会触发自动完成通知唤醒编排 Agent。
     pub async fn interrupt_node(
         &self,
         flow_id: &str,
         node_key: &str,
     ) -> Result<NodeRecord, OrchestratorError> {
+        let now = Utc::now().to_rfc3339();
+        if let Ok(agent_sessions) = self.engine.store().list_agent_sessions(flow_id) {
+            for s in agent_sessions {
+                if s.node_key == node_key && matches!(s.status.as_str(), "running" | "dispatched") {
+                    let _ = self
+                        .engine
+                        .store()
+                        .mark_agent_session_parent_notified(&s.run_id, true);
+                    let _ = self.engine.store().update_agent_session_status(
+                        &s.run_id,
+                        "interrupted",
+                        Some("用户主动停止节点"),
+                        Some(&now),
+                    );
+                }
+            }
+        }
         if let Some(session) = self.active_runs.signal_cancel_node(flow_id, node_key) {
             let _ = session.interrupt(InvokeOpts::default()).await;
         }
@@ -2031,22 +2079,46 @@ impl OrchestratorService {
             .await;
 
         let now = Utc::now().to_rfc3339();
+        let db_interrupted = store
+            .get_agent_session(&run_id)
+            .map(|s| matches!(s.status.as_str(), "interrupted" | "cancelled"))
+            .unwrap_or(false)
+            || store
+                .get_node(&flow_id, &node_key)
+                .map(|n| matches!(n.status.as_str(), "interrupted" | "cancelled"))
+                .unwrap_or(false);
+
         let (final_status, final_summary, sup_opt, err_opt) = match exec_res {
             Ok((_run_out, sup)) => {
-                let st = if sup.waiting_approval {
-                    "waiting_approval"
+                if db_interrupted {
+                    (
+                        "interrupted".to_string(),
+                        Some("节点已被用户主动停止".to_string()),
+                        None,
+                        None,
+                    )
                 } else {
-                    "completed"
-                };
-                (st.to_string(), sup.summary.clone(), Some(sup), None)
+                    let st = if sup.waiting_approval {
+                        "waiting_approval"
+                    } else {
+                        "completed"
+                    };
+                    (st.to_string(), sup.summary.clone(), Some(sup), None)
+                }
             }
             Err(e) => {
-                let st = if matches!(e, OrchestratorError::Watchdog(WatchdogError::Cancelled)) {
+                let is_cancelled = db_interrupted
+                    || matches!(e, OrchestratorError::Watchdog(WatchdogError::Cancelled));
+                let st = if is_cancelled {
                     "interrupted"
                 } else {
                     "failed"
                 };
-                let msg = e.to_string();
+                let msg = if is_cancelled {
+                    "节点已被用户主动停止".to_string()
+                } else {
+                    e.to_string()
+                };
                 (st.to_string(), Some(msg.clone()), None, Some(msg))
             }
         };
@@ -2062,6 +2134,14 @@ impl OrchestratorService {
             },
         );
         self.notify_flow_updated(&flow_id);
+
+        // 人工主动停止、已取消或仍在等待审批的节点不自动唤醒上级编排 Agent，避免编排 Agent 误判交付件缺失并重跑
+        if matches!(
+            final_status.as_str(),
+            "interrupted" | "cancelled" | "waiting_approval"
+        ) {
+            return;
+        }
 
         self.maybe_auto_notify_parent(
             &run_id,
@@ -2085,10 +2165,24 @@ impl OrchestratorService {
         semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) {
+        if matches!(
+            final_status,
+            "interrupted" | "cancelled" | "waiting_approval"
+        ) {
+            return;
+        }
         let store = self.engine.store();
         let Ok(sess) = store.get_agent_session(run_id) else {
             return;
         };
+        if matches!(sess.status.as_str(), "interrupted" | "cancelled") {
+            return;
+        }
+        if let Ok(node) = store.get_node(&sess.flow_id, &sess.node_key) {
+            if matches!(node.status.as_str(), "interrupted" | "cancelled") {
+                return;
+            }
+        }
         // 若节点 Agent 在执行期间已主动向派发它的上级编排发送消息，ZeroFlow 不再重复发送
         if sess.parent_notified {
             return;
@@ -2283,6 +2377,30 @@ impl OrchestratorService {
                 .store()
                 .get_agent_session(&target_sess.run_id)
                 .unwrap_or(target_sess);
+
+            // 若为自动完成通知，且发送方节点或目标编排会话在排队期间已被人工主动停止，则跳过唤醒
+            if msg.kind == "auto_completion" {
+                let sender_stopped = msg
+                    .from_run_id
+                    .as_deref()
+                    .and_then(|rid| orch.engine.store().get_agent_session(rid).ok())
+                    .is_some_and(|s| matches!(s.status.as_str(), "interrupted" | "cancelled"))
+                    || orch
+                        .engine
+                        .store()
+                        .get_node(&flow_id, &msg.from_node_key)
+                        .is_ok_and(|n| matches!(n.status.as_str(), "interrupted" | "cancelled"));
+                let target_stopped =
+                    matches!(latest_target.status.as_str(), "interrupted" | "cancelled");
+                if sender_stopped || target_stopped {
+                    let _ = orch.engine.store().update_agent_message_delivery(
+                        &msg.message_id,
+                        "skipped_interrupted",
+                        None,
+                    );
+                    return;
+                }
+            }
 
             if latest_target.node_key == "_orchestrator" {
                 let ok = orch
@@ -3001,6 +3119,7 @@ impl OrchestratorService {
 
         let approval_hub = self.engine.approvals().clone();
         let run_id_for_bind = target.agent_run_id.map(ToString::to_string);
+        let cancel_rx_check = cancel_rx.clone();
         let drain_res = drain_events_with_watchdog_pausable(
             &session,
             rx,
@@ -3029,11 +3148,11 @@ impl OrchestratorService {
                     if thinking_started_at.is_none() {
                         thinking_started_at = Some(Instant::now());
                     }
-                    thinking_buf.push_str(&t);
+                    thinking_buf.push_str(t);
                     if let Some(RecordedWorkEntry::Thinking { content, .. }) =
                         recorded_work.last_mut()
                     {
-                        content.push_str(&t);
+                        content.push_str(t);
                     } else {
                         active_work_thinking_started = Some(Instant::now());
                         recorded_work.push(RecordedWorkEntry::Thinking {
@@ -3058,6 +3177,15 @@ impl OrchestratorService {
                             }
                         }
                     }
+                    if let Some(RecordedWorkEntry::Text { content, .. }) = recorded_work.last_mut()
+                    {
+                        content.push_str(t);
+                    } else {
+                        recorded_work.push(RecordedWorkEntry::Text {
+                            id: format!("txt-{}", recorded_work.len() + 1),
+                            content: t.clone(),
+                        });
+                    }
                     emit_delta("assistant", None, None, None, t.clone());
                     recorded_events.push(("assistant".into(), t.clone()));
                 }
@@ -3071,7 +3199,7 @@ impl OrchestratorService {
                             }
                         }
                     }
-                    let (kind, title, target_str) = parse_tool_spec(&spec);
+                    let (kind, title, target_str) = parse_tool_spec(spec);
                     tool_start_times.insert(cid.clone(), Instant::now());
                     let tc = RecordedToolCall {
                         id: cid.clone(),
@@ -3136,6 +3264,11 @@ impl OrchestratorService {
                 }
                 AgentEvent::Warning(w) => {
                     let msg = format!("[WARN] {w}");
+                    recorded_work.push(RecordedWorkEntry::System {
+                        id: format!("sys-{}", recorded_work.len() + 1),
+                        content: msg.clone(),
+                        is_error: false,
+                    });
                     emit_delta("system", None, None, Some(false), msg.clone());
                     recorded_events.push(("system".into(), msg));
                 }
@@ -3144,6 +3277,11 @@ impl OrchestratorService {
                 }
                 AgentEvent::Failed(f) => {
                     let msg = format!("[FAILED] {f}");
+                    recorded_work.push(RecordedWorkEntry::System {
+                        id: format!("sys-{}", recorded_work.len() + 1),
+                        content: msg.clone(),
+                        is_error: true,
+                    });
                     emit_delta("system", None, None, Some(true), msg.clone());
                     recorded_events.push(("system".into(), msg));
                 }
@@ -3153,13 +3291,44 @@ impl OrchestratorService {
         .await;
 
         let cancelled = match drain_res {
-            Ok(()) => false,
+            Ok(()) => {
+                if *cancel_rx_check.borrow() {
+                    outcome.interrupted = true;
+                    true
+                } else {
+                    false
+                }
+            }
             Err(WatchdogError::Cancelled) => {
                 outcome.interrupted = true;
                 true
             }
-            Err(e) => return Err(OrchestratorError::Watchdog(e)),
+            Err(e) => {
+                if *cancel_rx_check.borrow() {
+                    outcome.interrupted = true;
+                    true
+                } else {
+                    return Err(OrchestratorError::Watchdog(e));
+                }
+            }
         };
+
+        // 若某些 Runtime 仅在 Completed 携带最终正文而未流式发送 TextDelta，则补入时间轴末尾
+        if let Some(final_txt) = outcome
+            .final_summary
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let has_text_entry = recorded_work.iter().any(|w| {
+                matches!(w, RecordedWorkEntry::Text { content, .. } if !content.trim().is_empty())
+            });
+            if !has_text_entry {
+                recorded_work.push(RecordedWorkEntry::Text {
+                    id: format!("txt-{}", recorded_work.len() + 1),
+                    content: final_txt.to_string(),
+                });
+            }
+        }
 
         outcome.duration_ms = t0.elapsed().as_millis() as u64;
         if !thinking_buf.trim().is_empty() {

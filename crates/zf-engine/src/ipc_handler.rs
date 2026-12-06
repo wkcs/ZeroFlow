@@ -384,11 +384,12 @@ impl EngineIpcHandler {
                 artifact_key,
                 patchset_version,
                 title,
-                hot_wait_ms,
+                hot_wait_ms: _,
                 wait,
             } => {
                 let node_key = claims.node_key.as_deref().unwrap_or("_orchestrator");
-                let timeout = hot_wait_ms.map(Duration::from_millis);
+                // 评审/审批统一采用阻塞等待直至人类完成裁决，不再因热等待超时返回 Suspended
+                let timeout: Option<Duration> = None;
                 let notify_cb = |apr: &zf_store::ApprovalRecord| {
                     if let Some(cb) = on_approval_created {
                         cb(&apr.flow_id);
@@ -1029,13 +1030,13 @@ impl EngineIpcHandler {
         claims: &RunTokenClaims,
         kind: ApprovalKind,
         payload: zf_contracts::model::ApprovalPayload,
-        hot_wait_ms: Option<u64>,
+        _hot_wait_ms: Option<u64>,
         resume_session_id: Option<String>,
         on_approval_created: Option<&(dyn Fn(&str) + Send + Sync)>,
     ) -> IpcResponse {
         let node_key = claims.node_key.as_deref().unwrap_or("_orchestrator");
-        // 未显式指定 hot_wait_ms 时一直阻塞直到人类提交审批；显式指定时按超时返回 Suspended
-        let timeout = hot_wait_ms.map(Duration::from_millis);
+        // 审批与提问统一阻塞等待直至人类提交裁决，避免超时返回 Suspended 误导 Agent 走 error 出口
+        let timeout: Option<Duration> = None;
         let notify_cb = |apr: &zf_store::ApprovalRecord| {
             if let Some(cb) = on_approval_created {
                 cb(&apr.flow_id);

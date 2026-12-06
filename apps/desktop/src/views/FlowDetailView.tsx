@@ -119,11 +119,30 @@ function applyDeltaBatchToLiveTurn(
         if (next.thinkingStartedAt != null && next.thinkingDoneAt == null) {
           next.thinkingDoneAt = Date.now();
         }
-        next.content += d.content;
+        const prevEntry = next.work_entries[next.work_entries.length - 1];
+        if (prevEntry && prevEntry.kind === "thinking" && prevEntry.doneAt == null) {
+          prevEntry.doneAt = Date.now();
+        }
+        if (d.content) {
+          if (prevEntry && prevEntry.kind === "text") {
+            prevEntry.content += d.content;
+          } else {
+            next.work_entries.push({
+              kind: "text",
+              id: `live-txt-${Date.now()}-${next.work_entries.length}`,
+              content: d.content,
+            });
+          }
+          next.content += d.content;
+        }
         next.statusText = null;
         break;
       }
       case "tool_call": {
+        const prevEntry = next.work_entries[next.work_entries.length - 1];
+        if (prevEntry && prevEntry.kind === "thinking" && prevEntry.doneAt == null) {
+          prevEntry.doneAt = Date.now();
+        }
         const cid = d.call_id ?? `tc-${Date.now()}-${next.tool_calls.length}`;
         const title = d.tool_name ?? "tool";
         const idx = next.tool_calls.findIndex((t) => t.id === cid);
@@ -241,8 +260,15 @@ function applyDeltaBatchToLiveTurn(
         break;
       }
       case "system": {
-        if (d.content.trim()) {
-          next.warnings.push(d.content.trim());
+        const msg = d.content.trim();
+        if (msg) {
+          next.warnings.push(msg);
+          next.work_entries.push({
+            kind: "system",
+            id: `live-sys-${Date.now()}-${next.work_entries.length}`,
+            content: msg,
+            isError: Boolean(d.is_error),
+          });
         }
         break;
       }

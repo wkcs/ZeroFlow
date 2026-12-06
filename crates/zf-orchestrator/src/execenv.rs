@@ -103,6 +103,7 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
             "command": zf_bin,
             "args": ["mcp"],
             "env": zf_mcp_env,
+            "tool_timeout_sec": 3600,
         }),
     );
     for srv in spec.resolved_mcps {
@@ -361,6 +362,13 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
             merged_env.insert("PATH".into(), joined.to_string_lossy().into_owned());
         }
     }
+    // 提高 MCP / Shell 长阻塞审批与评审调用的超时上限，防止人类审批期间客户端过早断开
+    merged_env
+        .entry("MCP_TOOL_TIMEOUT".into())
+        .or_insert_with(|| "3600000".into());
+    merged_env
+        .entry("BASH_MAX_TIMEOUT_MS".into())
+        .or_insert_with(|| "3600000".into());
     merged_env.insert("ZF_SOCKET".into(), spec.socket_endpoint.to_string());
     merged_env.insert("ZF_RUN_TOKEN".into(), spec.run_token.to_string());
     merged_env.insert("ZF_FLOW_ID".into(), spec.flow_id.to_string());
@@ -430,7 +438,12 @@ fn resolve_zf_binary(templates_root: &Path) -> String {
             }
         }
     }
-    for sub in ["target/release", "target/debug"] {
+    let search_dirs: [&str; 2] = if cfg!(debug_assertions) {
+        ["target/debug", "target/release"]
+    } else {
+        ["target/release", "target/debug"]
+    };
+    for sub in search_dirs {
         let candidate = templates_root.join(sub).join(bin_name);
         if candidate.is_file() {
             return candidate.display().to_string();

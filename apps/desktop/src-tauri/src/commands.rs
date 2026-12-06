@@ -632,15 +632,6 @@ impl DesktopAppState {
             .interrupt_node(flow_id, node_key)
             .await
             .map_err(|e| e.to_string())?;
-        if let Ok(Some(sess)) = self.store.latest_agent_session_for_node(flow_id, node_key) {
-            let now = Utc::now().to_rfc3339();
-            let _ = self.store.update_agent_session_status(
-                &sess.run_id,
-                "interrupted",
-                Some("用户从界面中止"),
-                Some(&now),
-            );
-        }
         self.emit_event("zeroflow://flow-updated", flow_id.to_string());
         Ok(updated)
     }
