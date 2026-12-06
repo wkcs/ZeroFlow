@@ -1751,6 +1751,8 @@
   right: 0;
   max-height: 260px;
   overflow-y: auto;
+  overflow-x: hidden;
+  box-sizing: border-box;
   padding: 6px;
   border-radius: var(--zf-radius-lg);
   border: 1px solid var(--zf-border-default);
@@ -1766,7 +1768,13 @@
 }
 
 .zf-slash-menu {
+  left: 0;
+  right: auto;
+  width: 480px;
+  max-width: 100%;
   max-height: 320px;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .zf-slash-empty {
@@ -1774,6 +1782,12 @@
   font-size: var(--zf-text-xs);
   color: var(--zf-text-muted);
   text-align: center;
+}
+
+.zf-slash-group {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .zf-slash-group + .zf-slash-group {
@@ -1786,6 +1800,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
   padding: 3px 9px 4px;
   font-size: 10.5px;
   font-weight: 600;
@@ -1793,7 +1809,15 @@
   letter-spacing: 0.02em;
 }
 
+.zf-slash-group-head > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .zf-slash-refresh-btn {
+  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1813,6 +1837,10 @@
 
 .zf-slash-item {
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1834,30 +1862,47 @@
   display: inline-flex;
   align-items: baseline;
   gap: 6px;
-  flex-shrink: 0;
+  min-width: 0;
+  max-width: 52%;
+  flex: 0 1 auto;
+  overflow: hidden;
 }
 
 .zf-slash-cmd {
   font-size: var(--zf-text-xs);
   font-weight: 600;
   color: var(--zf-text-primary);
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .zf-slash-arg-hint {
   font-size: 10.5px;
   color: var(--zf-text-faint);
+  min-width: 0;
+  flex-shrink: 2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .zf-slash-meta {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  justify-content: flex-end;
+  gap: 6px;
   min-width: 0;
+  flex: 1 1 0%;
+  overflow: hidden;
 }
 
 .zf-slash-desc {
   font-size: var(--zf-text-xs);
   color: var(--zf-text-muted);
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1865,6 +1910,10 @@
 
 .zf-slash-badge {
   flex-shrink: 0;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 10px;
   padding: 1px 6px;
   border-radius: 999px;
@@ -4278,17 +4327,89 @@
   color: var(--zf-text-primary);
 }
 
+.zf-t3-composer-input-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px 8px;
+  padding: 13px 16px 6px;
+  cursor: text;
+}
+
+.zf-composer-slash-token {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 3px 0 2px;
+  border-radius: 6px;
+  color: var(--zf-info-fg);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 22px;
+  max-width: 100%;
+  flex-shrink: 0;
+  user-select: none;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-composer-slash-token:hover {
+  background: var(--zf-info-soft);
+}
+
+.zf-composer-slash-token-icon {
+  flex-shrink: 0;
+}
+
+.zf-composer-slash-token-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 260px;
+}
+
+.zf-composer-slash-token-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  margin-left: 1px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: currentColor;
+  opacity: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity var(--zf-duration-fast) var(--zf-ease),
+    background-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-composer-slash-token:hover .zf-composer-slash-token-remove,
+.zf-composer-slash-token-remove:focus-visible {
+  opacity: 0.75;
+}
+
+.zf-composer-slash-token-remove:hover {
+  opacity: 1;
+  background: var(--zf-info-soft);
+}
+
 .zf-t3-composer-input {
+  flex: 1 1 160px;
+  min-width: 120px;
   width: 100%;
   border: none;
   background: transparent;
   resize: none;
   outline: none;
-  padding: 13px 16px 6px;
+  padding: 0;
   font-size: 14px;
-  line-height: 1.55;
-  min-height: 40px;
-  max-height: 168px;
+  line-height: 22px;
+  min-height: 22px;
+  max-height: 150px;
   color: var(--zf-text-primary);
 }
 
