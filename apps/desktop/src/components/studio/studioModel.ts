@@ -221,7 +221,11 @@ export function resolveAgentProfile(
   agents: AgentProfile[],
   rawAgent?: string | null
 ): AgentProfile | null {
-  const norm = normalizeAgentId(rawAgent);
+  const trimmed = rawAgent?.trim();
+  if (!trimmed) return null;
+  const exact = agents.find((a) => a.id === trimmed);
+  if (exact) return exact;
+  const norm = normalizeAgentId(trimmed);
   if (!norm) return null;
   return (
     agents.find((a) => a.id === norm) ??

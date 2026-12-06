@@ -1230,22 +1230,18 @@
   opacity: 0.92;
 }
 
-.zf-topo-scope-badge {
+.zf-topo-top-actions {
   position: absolute;
   top: 10px;
   right: 10px;
   z-index: 6;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  font-size: 11px;
-  font-weight: 500;
-  border-radius: var(--zf-radius-sm);
-  border: 1px solid var(--zf-dynamic-border, var(--zf-border-strong));
-  background: var(--zf-bg-surface);
-  color: var(--zf-text-secondary);
-  box-shadow: var(--zf-shadow-sm);
+  gap: 8px;
+}
+
+.zf-topo-top-actions .zf-topo-back-parent-btn {
+  position: static;
 }
 
 .zf-topo-empty-scope {
@@ -1297,4 +1293,129 @@
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+/* Topology Node Interactive Agent Chip */
+.zf-topo-agent-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 62%;
+  min-width: 0;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-inset);
+  color: var(--zf-text-secondary);
+  font-family: var(--zf-font-sans);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color var(--zf-duration-fast) var(--zf-ease),
+    background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-topo-agent-btn:hover {
+  border-color: var(--zf-accent-border, var(--zf-accent));
+  background: var(--zf-accent-soft);
+  color: var(--zf-text-primary);
+}
+
+.zf-topo-agent-btn.is-active {
+  border-color: var(--zf-accent);
+  background: var(--zf-accent-soft);
+  color: var(--zf-text-primary);
+}
+
+.zf-topo-agent-btn-icon,
+.zf-topo-agent-btn-caret {
+  flex-shrink: 0;
+  opacity: 0.78;
+}
+
+.zf-topo-agent-btn-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Docked Node Agent Configuration Drawer in Topology Pane */
+.zf-topo-agent-drawer {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  max-height: 48%;
+  border-top: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-surface);
+  box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.08);
+  z-index: 5;
+}
+
+.zf-topo-agent-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-elevated);
+}
+
+.zf-topo-agent-drawer-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-primary);
+}
+
+.zf-topo-agent-drawer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.zf-topo-agent-drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.zf-topo-agent-notice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--zf-radius-sm);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-inset);
+  color: var(--zf-text-secondary);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.zf-topo-agent-notice.is-warn {
+  border-color: var(--zf-warn-border);
+  background: var(--zf-warn-soft);
+  color: var(--zf-warn-fg);
+}
+
+.zf-topo-agent-notice.is-info {
+  border-color: var(--zf-info-border);
+  background: var(--zf-info-soft);
+  color: var(--zf-info-fg);
+}
+
+.zf-topo-agent-drawer-foot {
+  display: flex;
+  justify-content: flex-end;
 }

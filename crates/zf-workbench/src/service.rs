@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use zf_contracts::agent::{normalize_agent_id, AgentHookConfig, ToolsPolicy};
+use zf_contracts::agent::{
+    normalize_agent_id, parse_agent_markdown, AgentHookConfig, AgentHookKind, ToolsPolicy,
+};
 use zf_contracts::dsl::{parse_workflow_yaml, NodeSpec};
 use zf_contracts::model::{ApprovalVerdict, InlineCommentThread};
 use zf_contracts::zeroflow_runtime::types::{
@@ -83,6 +85,8 @@ pub struct FlowDetailDto {
     pub artifacts: Vec<ArtifactVersionRecord>,
     pub approvals: Vec<ApprovalRecord>,
     pub agent_sessions: Vec<AgentSessionRecord>,
+    #[serde(default)]
+    pub package_agents: Vec<AgentProfileRecord>,
     pub readme_md: String,
     pub resume_md: String,
     pub orchestrator_busy: bool,
@@ -653,6 +657,7 @@ impl WorkbenchBackend {
             .store()
             .list_agent_sessions(flow_id)
             .unwrap_or_default();
+        let package_agents = load_flow_package_agents(engine.flow_package_root(flow_id).as_deref());
         let orchestrator_busy = orch.is_orchestrator_running(flow_id);
         let active_nodes = orch.active_node_keys(flow_id);
         Ok(FlowDetailDto {
@@ -662,11 +667,47 @@ impl WorkbenchBackend {
             artifacts,
             approvals,
             agent_sessions,
+            package_agents,
             readme_md,
             resume_md,
             orchestrator_busy,
             active_nodes,
         })
+    }
+
+    pub async fn svc_update_node_agent(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        node_key: &str,
+        agent_id: Option<&str>,
+    ) -> Result<NodeRecord, String> {
+        let (engine, orch) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        if orch.active_node_keys(flow_id).iter().any(|k| k == node_key) {
+            return Err(format!(
+                "节点 `{node_key}` 正在执行中，请先停止该节点后再更改 Agent"
+            ));
+        }
+
+        let cleaned_agent = agent_id.map(str::trim).filter(|s| !s.is_empty());
+        let pkg_root = engine.flow_package_root(flow_id);
+        let (resolved_runtime, resolved_model) =
+            resolve_agent_runtime_model(&self.store, &self.builtins_root, pkg_root.as_deref(), cleaned_agent);
+
+        let updated = engine
+            .update_node_agent(
+                flow_id,
+                node_key,
+                cleaned_agent,
+                resolved_runtime.as_deref(),
+                resolved_model.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        Ok(updated)
     }
 
     pub async fn svc_dispatch_node(
@@ -881,7 +922,7 @@ impl WorkbenchBackend {
             .await
             .map_err(|e| e.to_string())?;
         let cb = self.make_delta_callback();
-        let rec = orch
+        let res = orch
             .chat_with_orchestrator_with_attachments(
                 flow_id,
                 message,
@@ -892,10 +933,10 @@ impl WorkbenchBackend {
                 Some(cb),
             )
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string());
         self.emit_event("zeroflow://flow-updated", flow_id.to_string());
         self.emit_event("zeroflow://approval-updated", flow_id.to_string());
-        Ok(rec)
+        res
     }
 
     pub async fn svc_interrupt_orchestrator(
@@ -1433,60 +1474,29 @@ impl WorkbenchBackend {
                 zf_contracts::model::ApprovalKind::Question
                     | zf_contracts::model::ApprovalKind::Permission
             ) && apr.resume_session_id.is_some()
-                && !engine
-                    .approvals()
-                    .has_active_waiters_for(&apr.flow_id, &apr.node_key)
+                && !engine.approvals().has_active_waiter(approval_id)
         });
-        let verdict_json =
-            serde_json::to_string_pretty(&verdict).unwrap_or_else(|_| "{}".to_string());
         let out = engine
-            .submit_approval(approval_id, verdict)
+            .submit_approval(approval_id, verdict.clone())
             .map_err(|e| e.to_string())?;
-        self.emit_event("zeroflow://flow-updated", out.record.flow_id.clone());
-        self.emit_event("zeroflow://approval-updated", out.record.flow_id.clone());
 
-        // ADR-006：若审批发起方已超过热等待窗口并优雅挂起，人类提交裁决后由宿主自动无缝唤醒原会话继续执行
+        // ADR-006：若审批发起方已超过热等待窗口并优雅挂起，人类提交裁决后以工具消息记录结果并由宿主自动唤醒原会话
         if was_suspended {
-            let flow_id = out.record.flow_id.clone();
-            let node_key = out.record.node_key.clone();
-            let resume_sid = out.record.resume_session_id.clone();
-            let wake_msg = format!(
-                "人类已完成审批单 `{approval_id}` 的回复，裁决结果如下：\n```json\n{verdict_json}\n```\n请基于以上人类答复继续完成当前任务。"
-            );
-            if node_key == "_orchestrator" {
-                let orch_bg = orch.clone();
-                let cb = self.make_delta_callback();
-                tokio::spawn(async move {
-                    if let Err(e) = orch_bg
-                        .chat_with_orchestrator_opts(
-                            &flow_id,
-                            &wake_msg,
-                            None,
-                            None,
-                            None,
-                            Some(cb),
-                        )
-                        .await
-                    {
-                        eprintln!("[zeroflow] 审批后自动唤醒顶层编排失败: {e}");
-                    }
-                });
+            let cb = self.make_delta_callback();
+            let timeout = if out.record.node_key == "_orchestrator" {
+                Duration::from_secs(1800)
             } else {
-                let cb = self.make_delta_callback();
-                if let Err(e) = orch.resume_node_async(
-                    &flow_id,
-                    &node_key,
-                    resume_sid.as_deref(),
-                    Some(&wake_msg),
-                    None,
-                    "_orchestrator",
-                    Duration::from_secs(600),
-                    Some(cb),
-                ) {
-                    eprintln!("[zeroflow] 审批后自动唤醒节点 `{node_key}` 失败: {e}");
-                }
+                Duration::from_secs(600)
+            };
+            if let Err(e) = orch.wake_after_approval(&out.record, &verdict, timeout, Some(cb)) {
+                eprintln!(
+                    "[zeroflow] 审批单 `{approval_id}` 自动唤醒 `{}` 失败: {e}",
+                    out.record.node_key
+                );
             }
         }
+        self.emit_event("zeroflow://flow-updated", out.record.flow_id.clone());
+        self.emit_event("zeroflow://approval-updated", out.record.flow_id.clone());
         Ok(out.record)
     }
 
@@ -1847,11 +1857,7 @@ impl WorkbenchBackend {
             .probe_all_runtimes()
             .await
             .map_err(|e| e.to_string())?;
-        Ok(rts
-            .into_iter()
-            .filter(|r| r.id != "zero")
-            .map(Into::into)
-            .collect())
+        Ok(rts.into_iter().map(Into::into).collect())
     }
 
     pub async fn svc_probe_runtime_commands(
@@ -1861,14 +1867,6 @@ impl WorkbenchBackend {
         force_refresh: bool,
     ) -> Result<RuntimeCommandsResultDto, String> {
         const CACHE_TTL: Duration = Duration::from_secs(60);
-        if runtime_id == "zero" {
-            return Ok(RuntimeCommandsResultDto {
-                runtime_id: runtime_id.to_string(),
-                supports_compact: false,
-                commands: Vec::new(),
-                scanned_at: Utc::now().to_rfc3339(),
-            });
-        }
         let cache_key = (workspace_id.to_string(), runtime_id.to_string());
         if !force_refresh {
             let guard = self.runtime_commands_cache.lock().await;
@@ -1958,27 +1956,20 @@ impl WorkbenchBackend {
     }
 
     pub fn svc_list_plugins(&self) -> Vec<PluginDescriptor> {
-        self.zpf_host
-            .list_plugins()
-            .into_iter()
-            .filter(|p| p.name != "zf.runtime.zero")
-            .collect()
+        self.zpf_host.list_plugins()
     }
 
     pub fn svc_list_runtime_configs(&self) -> Result<Vec<RuntimeViewDto>, String> {
         let configs = self.store.list_runtime_configs().map_err(|e| e.to_string())?;
         Ok(configs
             .into_iter()
-            .filter(|c| c.runtime_id != "zero")
+            .filter(|c| self.zpf_host.runtime_adapter(&c.adapter_id).is_ok())
             .map(runtime_record_to_view)
             .filter(is_runtime_supported_on_machine)
             .collect())
     }
 
     pub async fn svc_scan_runtime(&self, runtime_id: &str) -> Result<RuntimeViewDto, String> {
-        if runtime_id == "zero" {
-            return Err("ZeroAgent 运行时已移除".into());
-        }
         let mut cfg = self
             .store
             .get_runtime_config(runtime_id)
@@ -1989,9 +1980,13 @@ impl WorkbenchBackend {
     }
 
     pub async fn svc_scan_local_runtimes(&self) -> Result<Vec<RuntimeViewDto>, String> {
-        let _ = self.store.delete_runtime_config("zero");
-        let mut configs = self.store.list_runtime_configs().map_err(|e| e.to_string())?;
-        configs.retain(|c| c.runtime_id != "zero");
+        let mut configs: Vec<RuntimeConfigRecord> = self
+            .store
+            .list_runtime_configs()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|c| self.zpf_host.runtime_adapter(&c.adapter_id).is_ok())
+            .collect();
         for cfg in &mut configs {
             let _ = self.scan_single_runtime_cfg(cfg).await;
         }
@@ -2562,9 +2557,6 @@ fn strip_windows_verbatim_prefix(path: &Path) -> String {
 }
 
 fn is_runtime_supported_on_machine(view: &RuntimeViewDto) -> bool {
-    if view.runtime_id == "zero" {
-        return false;
-    }
     match &view.scan {
         Some(scan) => scan.online || scan.binary_path.is_some(),
         None => false,
@@ -2783,4 +2775,145 @@ fn collect_publish_asset_refs(
             collect_publish_asset_refs(&sub.nodes, agents, templates);
         }
     }
+}
+
+fn load_flow_package_agents(pkg_root: Option<&Path>) -> Vec<AgentProfileRecord> {
+    let Some(pkg) = pkg_root else {
+        return Vec::new();
+    };
+    let agents_dir = pkg.join("agents");
+    let Ok(entries) = fs::read_dir(&agents_dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md"))
+        .collect();
+    paths.sort();
+
+    let now = Utc::now().to_rfc3339();
+    let mut out = Vec::new();
+    for path in paths {
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(def) = parse_agent_markdown(&raw) else {
+            continue;
+        };
+        let role_kind = match def.manifest.role_kind {
+            zf_contracts::model::RunRole::Orchestrator => "orchestrator",
+            _ => "executor",
+        }
+        .to_string();
+
+        let mut mcps = vec!["zeroflow-core".to_string()];
+        for m in &def.manifest.mcp {
+            if !mcps.contains(m) {
+                mcps.push(m.clone());
+            }
+        }
+
+        let mut hooks = default_mandatory_agent_hooks();
+        for hid in &def.manifest.hooks {
+            if !hooks.iter().any(|h| h.id == *hid) {
+                hooks.push(AgentHookConfig {
+                    id: hid.clone(),
+                    kind: AgentHookKind::Builtin,
+                    event: "PreToolUse".into(),
+                    matcher: "*".into(),
+                    command: String::new(),
+                    timeout_ms: None,
+                    enabled: true,
+                });
+            }
+        }
+        for ch in &def.manifest.custom_hooks {
+            hooks.push(ch.clone());
+        }
+
+        let mut cli_tools = vec!["zf".to_string()];
+        for c in &def.manifest.cli {
+            if !cli_tools.contains(c) {
+                cli_tools.push(c.clone());
+            }
+        }
+
+        let desc = def.manifest.description.clone().unwrap_or_else(|| {
+            def.system_prompt
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("")
+                .to_string()
+        });
+
+        out.push(AgentProfileRecord {
+            id: format!("agents/{fname}"),
+            name: def.manifest.name,
+            description: desc,
+            role_kind,
+            source: "package".into(),
+            runtime_id: def.manifest.default_runtime,
+            model_id: def.manifest.default_model,
+            reasoning_effort: def.manifest.default_reasoning_effort,
+            skills: def.manifest.skills,
+            mcps,
+            hooks,
+            cli_tools,
+            tools_policy: def.manifest.tools_policy,
+            env: def.manifest.env,
+            system_prompt: def.system_prompt,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        });
+    }
+    out
+}
+
+fn resolve_agent_runtime_model(
+    store: &zf_store::Store,
+    builtins_root: &Path,
+    pkg_root: Option<&Path>,
+    agent_ref: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let Some(raw) = agent_ref.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
+    if let Some(pkg) = pkg_root {
+        if is_safe_rel_path(raw) {
+            let candidate = pkg.join(raw);
+            if candidate.is_file() {
+                if let Ok(content) = fs::read_to_string(&candidate) {
+                    if let Ok(def) = parse_agent_markdown(&content) {
+                        return (def.manifest.default_runtime, def.manifest.default_model);
+                    }
+                }
+            }
+        }
+    }
+    let norm = normalize_agent_id(raw);
+    if let Some(rec) = store
+        .get_agent(raw)
+        .ok()
+        .flatten()
+        .or_else(|| store.get_agent(&norm).ok().flatten())
+    {
+        return (rec.runtime_id, rec.model_id);
+    }
+    let builtin_path = builtins_root
+        .join("builtins")
+        .join("agents")
+        .join(format!("{norm}.md"));
+    if builtin_path.is_file() {
+        if let Ok(content) = fs::read_to_string(&builtin_path) {
+            if let Ok(def) = parse_agent_markdown(&content) {
+                return (def.manifest.default_runtime, def.manifest.default_model);
+            }
+        }
+    }
+    (None, None)
 }

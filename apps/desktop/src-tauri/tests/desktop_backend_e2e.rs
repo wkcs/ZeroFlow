@@ -9,6 +9,9 @@ use zeroflow_desktop::commands::{
 };
 use zeroflow_desktop::state::DesktopAppState;
 
+#[path = "../../../../crates/zf-orchestrator/tests/stub_runtime.rs"]
+mod stub_runtime;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -21,11 +24,36 @@ fn repo_root() -> PathBuf {
 #[tokio::test]
 async fn desktop_backend_full_workbench_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
+    let clean_data = dir.path().join("clean_app_data");
     let app_data = dir.path().join("app_data");
     let ws_dir = dir.path().join("my_project");
     std::fs::create_dir_all(&ws_dir).unwrap();
 
-    let state = DesktopAppState::boot(app_data, repo_root()).await.unwrap();
+    // 0. 生产引导仅加载 4 个真实 CLI Runtime（claude-code / codex / opencode / cursor）
+    let clean_state = DesktopAppState::boot(clean_data, repo_root()).await.unwrap();
+    let clean_rts = clean_state.svc_probe_runtimes().await.unwrap();
+    assert_eq!(clean_rts.len(), 4);
+    assert!(clean_rts.iter().any(|r| r.id == "claude-code"));
+    assert!(clean_rts.iter().any(|r| r.id == "codex"));
+    assert!(clean_rts.iter().any(|r| r.id == "opencode"));
+    assert!(clean_rts.iter().any(|r| r.id == "cursor"));
+    let clean_plugins = clean_state.svc_list_plugins();
+    assert_eq!(
+        clean_plugins
+            .iter()
+            .filter(|p| p.name.starts_with("zf.runtime."))
+            .count(),
+        4
+    );
+    clean_state.shutdown().await;
+
+    let state = DesktopAppState::boot_with_extra_plugins(
+        app_data,
+        repo_root(),
+        &[("zf.test.stub", &stub_runtime::PLUGIN)],
+    )
+    .await
+    .unwrap();
 
     // 1. 内置市场已自动发布两个预定义工作流：feature-delivery 与 hotfix-triage
     let catalog = state.svc_market_search("").unwrap();
@@ -60,10 +88,9 @@ async fn desktop_backend_full_workbench_lifecycle() {
     assert!(fd_installed.join("skills/sp-brainstorming/SKILL.md").is_file());
     assert!(fd_installed.join("templates/prd.md").is_file());
 
-    // 2. 探测运行时：ZeroAgent (zero) 已被移除，仅保留 4 个真实运行时适配器
+    // 2. 探测运行时：包含 4 个真实运行时适配器与测试桩运行时
     let rts = state.svc_probe_runtimes().await.unwrap();
-    assert_eq!(rts.len(), 4);
-    assert!(!rts.iter().any(|r| r.id == "zero"));
+    assert_eq!(rts.len(), 5);
 
     // 校验统一配置目录下 skills / agents / mcp / hooks / desktop.db 均已落盘（且 agent.md 为标准 YAML Frontmatter）
     assert!(state.data_dir.join("desktop.db").is_file());
@@ -84,11 +111,11 @@ name: 快速校验流
 version: 1.0.0
 orchestrator:
   agent: builtins/agents/orchestrator.md
-  runtime: zero
-  model: zero/deterministic-v1
+  runtime: stub
+  model: stub/v1
 shared:
-  runtime: zero
-  model: zero/deterministic-v1
+  runtime: stub
+  model: stub/v1
 nodes:
   - id: clarify
     order: 1
@@ -139,7 +166,7 @@ nodes:
 
     // 5. 编排对话（首次发消息后才激活工作流与开始节点）
     let chat = state
-        .svc_chat_orchestrator(&ws.id, "flow-ui-001", "请汇报当前状态")
+        .svc_chat_orchestrator(&ws.id, "flow-ui-001", "/status")
         .await
         .unwrap();
     assert!(chat.content.contains("clarify"));
@@ -152,12 +179,12 @@ nodes:
         "running"
     );
 
-    // 6. 使用 zero runtime 通过本地 IPC 登记 PRD 并自动触发 Gerrit Review 门禁
+    // 6. 使用 stub runtime 通过本地 IPC 登记 PRD 并自动触发 Gerrit Review 门禁
     let draft = dir.path().join("ui_prd.md");
     std::fs::write(&draft, "# PRD\n## 1. 背景\n通过桌面端触发执行\n").unwrap();
     let prompt = format!("[SIM:REGISTER:prd:{}]", draft.display());
     state
-        .svc_execute_node_with_runtime(&ws.id, "flow-ui-001", "clarify", &prompt, Some("zero"))
+        .svc_execute_node_with_runtime(&ws.id, "flow-ui-001", "clarify", &prompt, Some("stub"))
         .await
         .unwrap();
 
@@ -247,15 +274,13 @@ nodes:
     let catalog_after_del = state.svc_market_search("quick-check").unwrap();
     assert!(catalog_after_del.is_empty());
 
-    // 8. 插件列表与运行时扫描分离（不暴露 zf.runtime.zero 且过滤本机不支持的运行时）
+    // 8. 插件列表与运行时扫描分离（过滤本机不支持的运行时）
     let plugins = state.svc_list_plugins();
     assert!(plugins.iter().any(|p| p.name == "zf.runtime.claude"));
     assert!(plugins.iter().any(|p| p.name == "zf.runtime.codex"));
     assert!(plugins.iter().any(|p| p.name == "zf.hook.builtin"));
-    assert!(!plugins.iter().any(|p| p.name == "zf.runtime.zero"));
 
     let scanned = state.svc_scan_local_runtimes().await.unwrap();
-    assert!(!scanned.iter().any(|r| r.runtime_id == "zero"));
     assert!(scanned
         .iter()
         .all(|r| r.scan.as_ref().is_some_and(|s| s.online || s.binary_path.is_some())));
@@ -409,7 +434,6 @@ async fn live_local_runtimes_real_scan_smoke() {
         .expect("DesktopAppState::boot");
 
     let scanned = state.svc_scan_local_runtimes().await.expect("scan local runtimes");
-    assert!(!scanned.iter().any(|r| r.runtime_id == "zero"));
     assert!(scanned.len() <= 4);
 
     for rt in &scanned {
@@ -445,13 +469,11 @@ async fn live_local_runtimes_real_scan_smoke() {
                 "ready runtime {} must have live discovered models",
                 rt.runtime_id
             );
-            if rt.runtime_id != "zero" {
-                assert!(
-                    s.binary_path.is_some(),
-                    "ready runtime {} must record discovered scan.binary_path",
-                    rt.runtime_id
-                );
-            }
+            assert!(
+                s.binary_path.is_some(),
+                "ready runtime {} must record discovered scan.binary_path",
+                rt.runtime_id
+            );
         }
         if matches!(rt.runtime_id.as_str(), "cursor" | "opencode") && rt.status == "offline" {
             assert!(
@@ -548,7 +570,13 @@ async fn chat_attachments_and_images_persist_cleanly_and_pass_to_runtime() {
     let ws_dir = dir.path().join("att_ws");
     std::fs::create_dir_all(&ws_dir).unwrap();
 
-    let state = DesktopAppState::boot(app_data, repo_root()).await.unwrap();
+    let state = DesktopAppState::boot_with_extra_plugins(
+        app_data,
+        repo_root(),
+        &[("zf.test.stub", &stub_runtime::PLUGIN)],
+    )
+    .await
+    .unwrap();
     let ws = state
         .svc_register_workspace("附件测试仓", &ws_dir.display().to_string())
         .unwrap();
@@ -560,11 +588,11 @@ name: 附件与图片测试流
 version: 1.0.0
 orchestrator:
   agent: builtins/agents/orchestrator.md
-  runtime: zero
-  model: zero/deterministic-v1
+  runtime: stub
+  model: stub/v1
 shared:
-  runtime: zero
-  model: zero/deterministic-v1
+  runtime: stub
+  model: stub/v1
 nodes:
   - id: clarify
     order: 1
@@ -617,14 +645,14 @@ nodes:
                     thumbnail_data_url: Some(thumb_url.clone()),
                 },
             ],
-            Some("zero"),
+            Some("stub"),
             None,
             None,
         )
         .await
         .unwrap();
 
-    // 1. Runtime (zf-runtime-zero) 必须收到结构化文件与图片附件
+    // 1. Runtime (zf.test.stub) 必须收到结构化文件与图片附件
     assert!(
         reply.content.contains("file:.claude.json") && reply.content.contains("image:screenshot.png"),
         "runtime reply missing attachments: {}",
@@ -707,6 +735,104 @@ nodes:
         .await
         .unwrap();
     assert_eq!(forked_img.content, png_b64);
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn suspended_approval_records_tool_result_transcript_instead_of_human() {
+    let dir = tempfile::tempdir().unwrap();
+    let app_data = dir.path().join("app_data");
+    let ws_dir = dir.path().join("workspace");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .expect("ZeroFlow root")
+        .to_path_buf();
+
+    let state = DesktopAppState::boot_with_extra_plugins(
+        app_data,
+        repo_root,
+        &[("zf.test.stub", &stub_runtime::PLUGIN)],
+    )
+    .await
+    .unwrap();
+    let ws = state
+        .svc_register_workspace("审批工具消息测试", &ws_dir.display().to_string())
+        .unwrap();
+
+    let yaml = r#"
+schema: zeroflow/v1
+id: approval-tool-msg
+name: Approval Tool Message Test
+version: 0.1.0
+orchestrator:
+  runtime: stub
+nodes:
+  - id: dev-tasks
+    order: 1
+    name: Dev Tasks
+    agent: zf.core/worker
+    runtime: stub
+"#;
+    let flow = state
+        .svc_start_flow(
+            &ws.id,
+            yaml,
+            serde_json::json!({}),
+            Some("flow-apr-tool-01".into()),
+        )
+        .await
+        .unwrap();
+    let (engine, _) = state.get_workspace_services(&ws.id).await.unwrap();
+    let apr = engine
+        .approvals()
+        .create_approval(
+            &flow.flow_id,
+            "_orchestrator",
+            zf_contracts::model::ApprovalKind::Question,
+            zf_contracts::model::ApprovalPayload::Question {
+                title: "故障恢复决策".into(),
+                prompt: "请选择后续处理方式".into(),
+                fields: vec![],
+            },
+            Some("sess-orch-suspended"),
+        )
+        .unwrap();
+
+    let resolved = state
+        .svc_submit_approval(
+            &ws.id,
+            &apr.approval_id,
+            ApprovalVerdict::Answered {
+                answers: serde_json::json!({
+                    "recovery": "暂停工作流，等待运行时维护"
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved.approval_id, apr.approval_id);
+
+    let transcripts = state
+        .svc_list_transcripts(&flow.flow_id, Some("orchestrator"), None)
+        .unwrap();
+    assert!(
+        transcripts.iter().all(|t| t.role != "human"),
+        "超窗挂起后的审批结果不应生成 human 人类消息: {transcripts:?}"
+    );
+    let tool_msg = transcripts
+        .iter()
+        .find(|t| t.role == "tool_result")
+        .expect("应落盘一条 tool_result 工具消息");
+    let meta: serde_json::Value = serde_json::from_str(&tool_msg.metadata_json).unwrap();
+    assert_eq!(meta["approval_result"], true);
+    assert_eq!(meta["approval_id"], apr.approval_id);
+    assert_eq!(meta["tool_name"], "mcp__zeroflow-core__zf_ask");
+    assert_eq!(meta["work_entries"][0]["entry_kind"], "tool");
+    assert!(tool_msg.content.contains("暂停工作流，等待运行时维护"));
 
     state.shutdown().await;
 }

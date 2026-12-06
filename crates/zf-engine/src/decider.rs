@@ -153,10 +153,15 @@ pub fn ensure_node_transition(
                 | NodeStatus::Failed
         ) | (
             NodeStatus::WaitingPlanApproval,
-            NodeStatus::Running | NodeStatus::Reworking | NodeStatus::Failed | NodeStatus::Cancelled
+            NodeStatus::Running
+                | NodeStatus::Expanding
+                | NodeStatus::Reworking
+                | NodeStatus::Failed
+                | NodeStatus::Cancelled
         ) | (
             NodeStatus::Running,
-            NodeStatus::WaitingForApproval
+            NodeStatus::Expanding
+                | NodeStatus::WaitingForApproval
                 | NodeStatus::Interrupted
                 | NodeStatus::Verifying
                 | NodeStatus::Completed
@@ -171,7 +176,11 @@ pub fn ensure_node_transition(
                 | NodeStatus::Failed
         ) | (
             NodeStatus::Interrupted,
-            NodeStatus::Running | NodeStatus::Ready | NodeStatus::Reworking | NodeStatus::Cancelled
+            NodeStatus::Running
+                | NodeStatus::Ready
+                | NodeStatus::Expanding
+                | NodeStatus::Reworking
+                | NodeStatus::Cancelled
         ) | (
             NodeStatus::Verifying,
             NodeStatus::WaitingReview
@@ -185,11 +194,15 @@ pub fn ensure_node_transition(
         ) | (
             NodeStatus::Reworking,
             NodeStatus::Ready
+                | NodeStatus::Expanding
                 | NodeStatus::Running
                 | NodeStatus::Verifying
                 | NodeStatus::Completed
                 | NodeStatus::Failed
                 | NodeStatus::Cancelled
+        ) | (
+            NodeStatus::Failed,
+            NodeStatus::Expanding
         ) | (
             NodeStatus::Completed | NodeStatus::Failed | NodeStatus::Cancelled,
             NodeStatus::Reworking | NodeStatus::Running

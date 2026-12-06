@@ -12,10 +12,36 @@ import {
   type Node,
   type ReactFlowInstance,
 } from "@xyflow/react";
-import { CornerUpLeft, Layers, Sparkles } from "lucide-react";
+import {
+  Bot,
+  CornerUpLeft,
+  FolderTree,
+  Layers,
+  Lock,
+  Maximize2,
+  Settings,
+  Sparkles,
+  X,
+} from "lucide-react";
 import { useTheme } from "../../theme/ThemeProvider";
-import type { EdgeRecord, NodeKind, NodeRecord, OutputPortSpec } from "../../types";
-import { Badge, Button, StatusBadge } from "../ui";
+import type {
+  AgentProfile,
+  AgentSessionRecord,
+  EdgeRecord,
+  NodeKind,
+  NodeRecord,
+  OutputPortSpec,
+  RuntimeView,
+} from "../../types";
+import {
+  Badge,
+  Button,
+  Field,
+  Select,
+  StatusBadge,
+  resolveNodeDisplayStatus,
+} from "../ui";
+import { AgentInheritanceSummary } from "../studio/AgentInheritanceSummary";
 import {
   StudioFlowEdge,
   type StudioFlowEdgeData,
@@ -26,9 +52,13 @@ import {
   type LayoutNodeInput,
 } from "../studio/studioLayout";
 import {
+  DEFAULT_ORCHESTRATOR_AGENT,
+  DEFAULT_WORKER_AGENT,
   defaultOutputsForKind,
   ensureScopeControlNodes,
   inferNodeKind,
+  normalizeAgentId,
+  resolveAgentProfile,
   type StudioNodeData,
   type StudioWorkflowDoc,
 } from "../studio/studioModel";
@@ -56,6 +86,11 @@ interface Props {
   edges: EdgeRecord[];
   selectedNodeKey: string | null;
   activeNodeKeys?: string[];
+  agentSessions?: AgentSessionRecord[];
+  agents?: AgentProfile[];
+  packageAgents?: AgentProfile[];
+  runtimeConfigs?: RuntimeView[];
+  defaultRuntime?: string | null;
   scopeKey?: string | null;
   visible?: boolean;
   onScopeChange?: (scopeKey: string | null) => void;
@@ -64,6 +99,8 @@ interface Props {
   onViewOrchestratorTrace?: (nodeKey: string) => void;
   onInterruptNode?: (nodeKey: string) => void;
   onExpandDynamicNode?: (nodeKey: string) => Promise<void> | void;
+  onUpdateNodeAgent?: (nodeKey: string, agentId: string | null) => Promise<void> | void;
+  onOpenSettings?: () => void;
 }
 
 const TERMINAL_FLOW_STATUSES = new Set([
@@ -73,11 +110,20 @@ const TERMINAL_FLOW_STATUSES = new Set([
   "cancelled",
 ]);
 
-const ACTIVE_NODE_STATUSES = new Set([
+const LIVE_BUSY_NODE_STATUSES = new Set(["expanding", "verifying"]);
+
+const MANUAL_EXPANDABLE_STATUSES = new Set([
+  "ready",
+  "running",
+  "failed",
+  "interrupted",
+  "reworking",
+]);
+
+const LOCKED_AGENT_EDIT_STATUSES = new Set([
   "running",
   "expanding",
   "verifying",
-  "reworking",
   "waiting_approval",
   "waiting_for_approval",
   "waiting_review",
@@ -244,7 +290,9 @@ function resolveEdgePresentation(
   src: NodeRecord | undefined,
   tgt: NodeRecord | undefined,
   isFlowTerminal: boolean,
-  isFlowPending: boolean
+  isFlowPending: boolean,
+  activeKeySet: Set<string>,
+  runningContainerSet: Set<string>
 ): { cls: string; markerColor: string; tone: string } {
   const outPort = src?.outputs?.find((p) => p.id === (edge.source_output || "next"));
   const portKind =
@@ -294,11 +342,16 @@ function resolveEdgePresentation(
     return { cls: "zf-edge-idle", markerColor: "var(--zf-border-strong)", tone: "next" };
   }
 
-  // 3. 运行中的工作流：仅在当前活跃推进前沿展示流动动效，已走完的段保持静态绿色
-  const tgtInFlight = Boolean(
-    tgt && (ACTIVE_NODE_STATUSES.has(tgt.status) || tgt.status === "ready")
-  );
-  const srcRunning = Boolean(src && ACTIVE_NODE_STATUSES.has(src.status));
+  // 3. 运行中的工作流：仅在当前活跃推进前沿展示流动动效，已走完或已停止的段保持静态
+  const isNodeLive = (node: NodeRecord | undefined): boolean =>
+    Boolean(
+      node &&
+        (activeKeySet.has(node.node_key) ||
+          runningContainerSet.has(node.node_key) ||
+          LIVE_BUSY_NODE_STATUSES.has(node.status))
+    );
+  const tgtInFlight = isNodeLive(tgt);
+  const srcRunning = isNodeLive(src);
 
   if (portKind === "error") {
     const errorFlowing = edge.active && tgtInFlight;
@@ -314,7 +367,7 @@ function resolveEdgePresentation(
   }
 
   const normalFlowing =
-    (src?.kind === "start" && src.status === "running") ||
+    (src?.kind === "start" && src.status === "running" && tgtInFlight) ||
     (edge.active && tgtInFlight) ||
     (srcRunning && tgtInFlight);
 
@@ -349,6 +402,11 @@ export function FlowTopologyGraph({
   edges,
   selectedNodeKey,
   activeNodeKeys = [],
+  agentSessions = [],
+  agents = [],
+  packageAgents = [],
+  runtimeConfigs = [],
+  defaultRuntime = null,
   scopeKey: controlledScopeKey,
   visible = true,
   onScopeChange,
@@ -357,6 +415,8 @@ export function FlowTopologyGraph({
   onViewOrchestratorTrace,
   onInterruptNode,
   onExpandDynamicNode,
+  onUpdateNodeAgent,
+  onOpenSettings,
 }: Props) {
   const { resolvedMode } = useTheme();
   const rfRef = useRef<ReactFlowInstance<Node<FlowTopologyNodeData>, Edge<StudioFlowEdgeData>> | null>(
@@ -377,6 +437,8 @@ export function FlowTopologyGraph({
   const [rfNodes, setRfNodes, onNodesChange] = useNodesState<Node<FlowTopologyNodeData>>([]);
   const [rfEdges, setRfEdges, onEdgesChange] = useEdgesState<Edge<StudioFlowEdgeData>>([]);
   const [expandingKey, setExpandingKey] = useState<string | null>(null);
+  const [configNodeKey, setConfigNodeKey] = useState<string | null>(null);
+  const [savingAgent, setSavingAgent] = useState<boolean>(false);
 
   // 缓存每个作用域的布局坐标，避免实时对话刷新节点状态时抖动或丢失位置
   const layoutCacheRef = useRef<Map<string, Record<string, { x: number; y: number }>>>(new Map());
@@ -427,12 +489,34 @@ export function FlowTopologyGraph({
     if (prevFlowIdRef.current === flowId) return;
     prevFlowIdRef.current = flowId;
     setScopeKey(null);
+    setConfigNodeKey(null);
     layoutCacheRef.current.clear();
     lastFitSigRef.current = "";
   }, [flowId, setScopeKey]);
 
   const byKey = useMemo(() => new Map(nodes.map((n) => [n.node_key, n])), [nodes]);
   const activeKeySet = useMemo(() => new Set(activeNodeKeys), [activeNodeKeys]);
+  const latestSessionStatusByNode = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of agentSessions) {
+      map.set(s.node_key, s.status);
+    }
+    return map;
+  }, [agentSessions]);
+  const allAgents = useMemo(
+    () => [...packageAgents, ...agents],
+    [packageAgents, agents]
+  );
+
+  const handleOpenAgentConfig = useCallback(
+    (nodeKey: string) => {
+      setConfigNodeKey((prev) => (prev === nodeKey ? null : nodeKey));
+      if (byKey.has(nodeKey)) {
+        onHighlightNode?.(nodeKey);
+      }
+    },
+    [byKey, onHighlightNode]
+  );
 
   const parsedWorkflowDoc = useMemo<StudioWorkflowDoc | null>(() => {
     if (!workflowYaml?.trim()) return null;
@@ -496,13 +580,17 @@ export function FlowTopologyGraph({
     [childrenByParent, byKey, parsedWorkflowDoc, setScopeKey, onHighlightNode]
   );
 
-  // 统计每个容器节点的后代运行态（用于在顶层卡片直观感知内部执行进度）
+  // 统计每个容器节点的后代运行态（仅依据真实活跃执行中的后代，避免已停止节点仍被判定为运行中）
   const runningContainerSet = useMemo(() => {
     const running = new Set<string>();
     const hasRunning = (key: string): boolean => {
       const kids = childrenByParent.get(key) ?? [];
       for (const k of kids) {
-        if (ACTIVE_NODE_STATUSES.has(k.status) || activeKeySet.has(k.node_key) || hasRunning(k.node_key)) {
+        if (
+          activeKeySet.has(k.node_key) ||
+          LIVE_BUSY_NODE_STATUSES.has(k.status) ||
+          hasRunning(k.node_key)
+        ) {
           return true;
         }
       }
@@ -617,11 +705,34 @@ export function FlowTopologyGraph({
         const doneChildCount = kids.filter((c) => c.status === "completed").length;
         const pos = posMap[n.node_key] ?? { x: 160, y: 28 + idx * 140 };
         const existing = prevMap.get(n.node_key);
+        const isControlNode = n.kind === "start" || n.kind === "end";
+        const resolvedAgent = isControlNode
+          ? null
+          : resolveAgentProfile(
+              allAgents,
+              n.agent_id ||
+                (n.kind === "workflow" ? DEFAULT_ORCHESTRATOR_AGENT : DEFAULT_WORKER_AGENT)
+            );
+        const agentDisplayName = isControlNode
+          ? undefined
+          : resolvedAgent
+          ? resolvedAgent.name
+          : n.agent_id
+          ? normalizeAgentId(n.agent_id) || n.agent_id
+          : n.kind === "workflow"
+          ? "统一编排 Agent"
+          : "默认执行 Agent";
+        const runtimeDisplay = isControlNode
+          ? undefined
+          : resolvedAgent?.runtime_id ??
+            n.runtime_id ??
+            defaultRuntime ??
+            "default";
 
         const nextData: FlowTopologyNodeData = {
           node: n,
           order: inferOrder(n, idx),
-          selected: selectedNodeKey === n.node_key,
+          selected: selectedNodeKey === n.node_key || configNodeKey === n.node_key,
           isContainer,
           canEnter,
           isTemplatePreview: isTemplateScope,
@@ -630,12 +741,20 @@ export function FlowTopologyGraph({
           doneChildCount,
           hasRunningDescendant: isTemplateScope ? false : runningContainerSet.has(n.node_key),
           isLiveActive: isTemplateScope ? false : activeKeySet.has(n.node_key),
+          latestSessionStatus: isTemplateScope
+            ? null
+            : latestSessionStatusByNode.get(n.node_key) ?? null,
+          agentDisplayName,
+          runtimeDisplay,
+          isAgentConfigOpen: configNodeKey === n.node_key,
           onEnterSubworkflow: canEnter ? enterSubworkflow : undefined,
           onViewOrchestratorTrace:
             !isTemplateScope && n.kind === "workflow"
               ? onViewOrchestratorTrace ?? onSelectNode
               : undefined,
           onInterruptNode: isTemplateScope ? undefined : onInterruptNode,
+          onConfigureAgent:
+            !isControlNode && onUpdateNodeAgent ? handleOpenAgentConfig : undefined,
         };
 
         if (existing) {
@@ -665,7 +784,9 @@ export function FlowTopologyGraph({
         src,
         tgt,
         isFlowTerminal,
-        isFlowPending
+        isFlowPending,
+        activeKeySet,
+        runningContainerSet
       );
       const outPort = src?.outputs?.find((p) => p.id === (e.source_output || "next"));
       const edgeLabel =
@@ -709,6 +830,7 @@ export function FlowTopologyGraph({
     childrenByParent,
     runningContainerSet,
     activeKeySet,
+    latestSessionStatusByNode,
     selectedNodeKey,
     isFlowTerminal,
     isFlowPending,
@@ -721,7 +843,43 @@ export function FlowTopologyGraph({
     scheduleFitView,
     parsedWorkflowDoc,
     isTemplateScope,
+    allAgents,
+    defaultRuntime,
+    configNodeKey,
+    onUpdateNodeAgent,
+    handleOpenAgentConfig,
   ]);
+
+  const configNode = useMemo(() => {
+    if (!configNodeKey) return null;
+    return (
+      scopeNodes.find((n) => n.node_key === configNodeKey) ??
+      byKey.get(configNodeKey) ??
+      null
+    );
+  }, [configNodeKey, scopeNodes, byKey]);
+
+  useEffect(() => {
+    if (configNodeKey && !configNode) {
+      setConfigNodeKey(null);
+    }
+  }, [configNodeKey, configNode]);
+
+  const handleAgentSelectChange = useCallback(
+    async (nodeKey: string, nextValue: string) => {
+      if (!onUpdateNodeAgent) return;
+      const nextAgentId = nextValue.trim() ? nextValue.trim() : null;
+      setSavingAgent(true);
+      try {
+        await onUpdateNodeAgent(nodeKey, nextAgentId);
+      } catch {
+        // toast already emitted by caller
+      } finally {
+        setSavingAgent(false);
+      }
+    },
+    [onUpdateNodeAgent]
+  );
 
   const handleTriggerExpand = useCallback(
     async (nodeKey: string) => {
@@ -749,10 +907,19 @@ export function FlowTopologyGraph({
 
   const canManualExpandScope = Boolean(
     currentRealScopeNode?.is_dynamic &&
-      currentRealScopeNode.status === "ready" &&
+      realScopeNodes.length === 0 &&
+      MANUAL_EXPANDABLE_STATUSES.has(currentRealScopeNode.status) &&
       onExpandDynamicNode
   );
-  const scopeStatus = currentRealScopeNode?.status ?? "pending";
+  const scopeStatus = currentRealScopeNode
+    ? resolveNodeDisplayStatus(
+        currentRealScopeNode.status,
+        currentRealScopeNode.kind,
+        activeKeySet.has(currentRealScopeNode.node_key),
+        runningContainerSet.has(currentRealScopeNode.node_key),
+        latestSessionStatusByNode.get(currentRealScopeNode.node_key) ?? null
+      )
+    : "pending";
   const emptyScopeDesc =
     scopeStatus === "pending"
       ? "该动态节点尚未到达执行阶段，上游前置节点完成后将根据计划动态裂化生成子任务拓扑。"
@@ -760,27 +927,16 @@ export function FlowTopologyGraph({
       ? "该动态节点已就绪，等待编排 Agent 或手动触发动态裂化展开。"
       : scopeStatus === "expanding" || scopeStatus === "waiting_plan_approval"
       ? "正在解析动态计划并准备裂化子任务，或等待人工审批动态计划。"
+      : canManualExpandScope
+      ? "该动态节点尚未裂化出子任务实例，可由编排 Agent 或点击下方按钮根据已批准的任务计划重新触发动态展开。"
       : "该动态节点当前暂无已裂化的子任务实例。";
 
   return (
     <div className="zf-topo-shell">
       <div className="zf-topo-canvas-host">
         {scopeKey !== null && (
-          <button
-            type="button"
-            className="zf-topo-back-parent-btn"
-            title={`返回上一级（${parentScopeLabel}）`}
-            onClick={() => setScopeKey(parentScopeKey)}
-          >
-            <CornerUpLeft size={13} />
-            <span>返回上一级</span>
-          </button>
-        )}
-        {scopeKey !== null && isTemplateScope && (
-          <div className="zf-topo-scope-badge">
-            <Layers size={12} />
-            <span>动态模板预览 · 待裂化展开</span>
-            {canManualExpandScope && currentRealScopeNode && (
+          <div className="zf-topo-top-actions">
+            {isTemplateScope && canManualExpandScope && currentRealScopeNode && (
               <Button
                 variant="primary"
                 size="xs"
@@ -791,6 +947,15 @@ export function FlowTopologyGraph({
                 {expandingKey === currentRealScopeNode.node_key ? "展开中..." : "立即展开"}
               </Button>
             )}
+            <button
+              type="button"
+              className="zf-topo-back-parent-btn"
+              title={`返回上一级（${parentScopeLabel}）`}
+              onClick={() => setScopeKey(parentScopeKey)}
+            >
+              <CornerUpLeft size={13} />
+              <span>返回上一级</span>
+            </button>
           </div>
         )}
         {scopeKey !== null && scopeNodes.length === 0 && (
@@ -835,21 +1000,33 @@ export function FlowTopologyGraph({
                   )}
                 </div>
               )}
-              {canManualExpandScope && currentRealScopeNode && (
-                <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 2 }}>
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    disabled={expandingKey === currentRealScopeNode.node_key}
-                    onClick={() => void handleTriggerExpand(currentRealScopeNode.node_key)}
-                  >
-                    <Sparkles size={12} />
-                    {expandingKey === currentRealScopeNode.node_key
-                      ? "正在展开..."
-                      : "立即展开动态节点"}
-                  </Button>
-                </div>
-              )}
+              {(canManualExpandScope || (currentRealScopeNode && onUpdateNodeAgent)) &&
+                currentRealScopeNode && (
+                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 6, marginTop: 2 }}>
+                    {onUpdateNodeAgent && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setConfigNodeKey(currentRealScopeNode.node_key)}
+                      >
+                        <Bot size={12} /> 指定 Agent
+                      </Button>
+                    )}
+                    {canManualExpandScope && (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={expandingKey === currentRealScopeNode.node_key}
+                        onClick={() => void handleTriggerExpand(currentRealScopeNode.node_key)}
+                      >
+                        <Sparkles size={12} />
+                        {expandingKey === currentRealScopeNode.node_key
+                          ? "正在展开..."
+                          : "立即展开动态节点"}
+                      </Button>
+                    )}
+                  </div>
+                )}
             </div>
           </div>
         )}
@@ -866,11 +1043,19 @@ export function FlowTopologyGraph({
             nodesConnectable={false}
             elementsSelectable
             onNodeClick={(_, n) => {
-              if (n.data.isTemplatePreview) {
-                return;
-              }
               const isControl =
                 n.data.node.kind === "start" || n.data.node.kind === "end";
+              if (n.data.isTemplatePreview) {
+                if (!isControl && onUpdateNodeAgent) {
+                  setConfigNodeKey(n.id);
+                }
+                return;
+              }
+              if (configNodeKey !== null && !isControl && onUpdateNodeAgent) {
+                setConfigNodeKey(n.id);
+                onHighlightNode?.(n.id);
+                return;
+              }
               if (isControl || n.data.canEnter) {
                 if (onHighlightNode) {
                   onHighlightNode(n.id);
@@ -880,6 +1065,9 @@ export function FlowTopologyGraph({
                 return;
               }
               onSelectNode(n.id);
+            }}
+            onPaneClick={() => {
+              if (configNodeKey !== null) setConfigNodeKey(null);
             }}
             onNodeDoubleClick={(_, n) => {
               if (n.data.canEnter) {
@@ -905,6 +1093,254 @@ export function FlowTopologyGraph({
           </ReactFlow>
         </div>
       </div>
+
+      {configNode &&
+        configNode.kind !== "start" &&
+        configNode.kind !== "end" &&
+        (() => {
+          const isConfigWorkflow = configNode.kind === "workflow";
+          const isConfigTemplate = configNode.mode === "template_preview";
+          const isConfigFlowArchived = flowStatus === "archived";
+          const isConfigLiveActive =
+            !isConfigTemplate &&
+            (activeKeySet.has(configNode.node_key) ||
+              runningContainerSet.has(configNode.node_key) ||
+              LIVE_BUSY_NODE_STATUSES.has(configNode.status));
+          const isConfigDbLocked =
+            !isConfigTemplate && LOCKED_AGENT_EDIT_STATUSES.has(configNode.status);
+          const isLocked = isConfigFlowArchived || isConfigLiveActive || isConfigDbLocked;
+          const isSelectDisabled = savingAgent || isLocked || !onUpdateNodeAgent;
+          const configDisplayStatus = isConfigTemplate
+            ? configNode.status
+            : resolveNodeDisplayStatus(
+                configNode.status,
+                configNode.kind,
+                activeKeySet.has(configNode.node_key),
+                runningContainerSet.has(configNode.node_key),
+                latestSessionStatusByNode.get(configNode.node_key) ?? null
+              );
+
+          const preferRole = isConfigWorkflow ? "orchestrator" : "executor";
+          const sortByRole = (list: AgentProfile[]) =>
+            [...list].sort((a, b) => {
+              const pa = a.role_kind === preferRole ? 0 : 1;
+              const pb = b.role_kind === preferRole ? 0 : 1;
+              if (pa !== pb) return pa - pb;
+              return a.id.localeCompare(b.id);
+            });
+          const sortedPkgAgents = sortByRole(packageAgents);
+          const sortedGlobalAgents = sortByRole(agents);
+
+          const rawBound = configNode.agent_id?.trim() ?? "";
+          let selectVal = "";
+          if (!rawBound) {
+            if (isConfigWorkflow) {
+              selectVal =
+                agents.find((a) => a.id === DEFAULT_ORCHESTRATOR_AGENT)?.id ??
+                DEFAULT_ORCHESTRATOR_AGENT;
+            } else {
+              selectVal = "";
+            }
+          } else if (packageAgents.some((a) => a.id === rawBound)) {
+            selectVal = rawBound;
+          } else if (agents.some((a) => a.id === rawBound)) {
+            selectVal = rawBound;
+          } else {
+            const norm = normalizeAgentId(rawBound);
+            const normGlobal = agents.find((a) => a.id === norm);
+            selectVal = normGlobal ? normGlobal.id : rawBound;
+          }
+
+          const hasUnlistedOption =
+            Boolean(selectVal) &&
+            !packageAgents.some((a) => a.id === selectVal) &&
+            !agents.some((a) => a.id === selectVal);
+
+          const summaryAgentRef =
+            configNode.agent_id ||
+            (isConfigWorkflow ? DEFAULT_ORCHESTRATOR_AGENT : DEFAULT_WORKER_AGENT);
+          const resolvedConfigAgent = resolveAgentProfile(allAgents, summaryAgentRef);
+
+          const configKids = isConfigTemplate
+            ? []
+            : childrenByParent.get(configNode.node_key) ?? [];
+          const configSpec = findSpecNodeByKey(parsedWorkflowDoc, byKey, configNode.node_key);
+          const configCanEnter =
+            configKids.length > 0 ||
+            Boolean(configNode.is_dynamic) ||
+            (configNode.kind === "workflow" &&
+              Boolean(configSpec?.workflow?.nodes?.length));
+
+          return (
+            <div className="zf-topo-agent-drawer" aria-label="节点 Agent 指定面板">
+              <div className="zf-topo-agent-drawer-head">
+                <div className="zf-topo-agent-drawer-title">
+                  <Badge variant={isConfigWorkflow ? "info" : "neutral"}>
+                    {isConfigWorkflow ? (
+                      <>
+                        <FolderTree size={10} /> 子工作流
+                      </>
+                    ) : (
+                      "任务节点"
+                    )}
+                  </Badge>
+                  {configNode.is_dynamic && (
+                    <Badge variant="dynamic">
+                      <Layers size={10} /> 动态
+                    </Badge>
+                  )}
+                  {isConfigTemplate && <Badge variant="neutral">模板</Badge>}
+                  <strong className="zf-truncate" title={configNode.title}>
+                    {configNode.title}
+                  </strong>
+                  <StatusBadge status={configDisplayStatus} />
+                </div>
+
+                <div className="zf-topo-agent-drawer-actions">
+                  {!isConfigTemplate && (
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      title={isConfigWorkflow ? "查看编排 Agent 轨迹" : "查看节点执行轨迹"}
+                      onClick={() => {
+                        if (isConfigWorkflow && onViewOrchestratorTrace) {
+                          onViewOrchestratorTrace(configNode.node_key);
+                        } else {
+                          onSelectNode(configNode.node_key);
+                        }
+                      }}
+                    >
+                      <Bot size={11} /> 轨迹
+                    </Button>
+                  )}
+                  {configCanEnter && (
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      title="进入内部拓扑"
+                      onClick={() => enterSubworkflow(configNode.node_key)}
+                    >
+                      <Maximize2 size={11} /> 内部
+                    </Button>
+                  )}
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    title="关闭"
+                    aria-label="关闭节点 Agent 配置"
+                    style={{ width: 22, height: 22 }}
+                    onClick={() => setConfigNodeKey(null)}
+                  >
+                    <X size={13} />
+                  </Button>
+                </div>
+              </div>
+
+              <div className="zf-topo-agent-drawer-body">
+                {isLocked && (
+                  <div className="zf-topo-agent-notice is-warn">
+                    <Lock size={12} style={{ flexShrink: 0 }} />
+                    <span style={{ flex: 1 }}>
+                      {isConfigFlowArchived
+                        ? "当前会话已归档，不可修改节点 Agent。"
+                        : isConfigLiveActive
+                        ? "该节点正在运行中，请先停止该节点后再切换 Agent。"
+                        : "该节点当前无活跃 Agent 运行，但节点状态尚未重置；请先重置为已停止后再切换 Agent。"}
+                    </span>
+                    {!isConfigFlowArchived &&
+                      !isConfigLiveActive &&
+                      !isConfigTemplate &&
+                      onInterruptNode && (
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          onClick={() => onInterruptNode(configNode.node_key)}
+                        >
+                          重置为已停止
+                        </Button>
+                      )}
+                  </div>
+                )}
+
+                {!isLocked && isConfigTemplate && (
+                  <div className="zf-topo-agent-notice is-info">
+                    <span>
+                      当前为动态子工作流模板预览：修改后将写入本会话模板，动态展开生成的子任务将自动使用所选 Agent。
+                    </span>
+                  </div>
+                )}
+
+                {!isLocked && !isConfigTemplate && Boolean(configNode.resume_session_id) && (
+                  <div className="zf-topo-agent-notice">
+                    <span>切换 Agent 后，下次派发该节点将自动清理旧会话并以新 Agent 启动。</span>
+                  </div>
+                )}
+
+                <Field
+                  label={isConfigWorkflow ? "子工作流编排 Agent" : "节点执行 Agent"}
+                  hint={
+                    <code className="zf-mono" style={{ fontSize: 10.5 }}>
+                      {configNode.node_key}
+                    </code>
+                  }
+                >
+                  <Select
+                    aria-label={isConfigWorkflow ? "选择子工作流编排 Agent" : "选择节点执行 Agent"}
+                    value={selectVal}
+                    disabled={isSelectDisabled}
+                    onChange={(e) =>
+                      void handleAgentSelectChange(configNode.node_key, e.target.value)
+                    }
+                  >
+                    {!isConfigWorkflow && (
+                      <option value="">未指定（默认使用通用执行 Agent）</option>
+                    )}
+                    {hasUnlistedOption && (
+                      <option value={selectVal}>{selectVal}（当前绑定 · 未在本地定义）</option>
+                    )}
+                    {sortedPkgAgents.length > 0 && (
+                      <optgroup label="工作流内置 Agent">
+                        {sortedPkgAgents.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.name} ({a.id})
+                            {a.role_kind === "orchestrator" ? " · 编排" : ""}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    <optgroup label="全局配置 Agent">
+                      {sortedGlobalAgents.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.name} ({a.id})
+                          {a.role_kind === "orchestrator" ? " · 编排" : ""}
+                        </option>
+                      ))}
+                    </optgroup>
+                  </Select>
+                </Field>
+
+                <AgentInheritanceSummary
+                  agentRef={summaryAgentRef}
+                  agents={allAgents}
+                  runtimeConfigs={runtimeConfigs}
+                  roleHint={
+                    resolvedConfigAgent?.source === "package"
+                      ? "当前为该工作流插件包内置 Agent；可直接切换为任意全局配置 Agent。"
+                      : "以上 Runtime、模型、Skills、MCP、CLI、Hooks 与提示词将自动跟随所选 Agent。"
+                  }
+                />
+
+                {onOpenSettings && (
+                  <div className="zf-topo-agent-drawer-foot">
+                    <Button variant="ghost" size="xs" onClick={onOpenSettings}>
+                      <Settings size={11} /> 前往「设置 → Agents」管理配置
+                    </Button>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
     </div>
   );
 }

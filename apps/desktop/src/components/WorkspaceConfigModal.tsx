@@ -62,11 +62,7 @@ export function WorkspaceConfigModal({
     setName(workspace.name);
     const fallbackRt =
       runtimeConfigs.find((r) => r.enabled)?.runtime_id ?? "claude-code";
-    setDefaultRuntime(
-      workspace.default_runtime && workspace.default_runtime !== "zero"
-        ? workspace.default_runtime
-        : fallbackRt
-    );
+    setDefaultRuntime(workspace.default_runtime || fallbackRt);
     setDefaultModel(workspace.default_model ?? "");
     setDefaultEffort(workspace.default_reasoning_effort ?? "");
     setMaxConcurrency(Math.max(1, workspace.max_concurrency || 3));

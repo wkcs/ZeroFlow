@@ -24,5 +24,5 @@ zpf-sdk.workspace = true
 [dev-dependencies]
 tar.workspace = true
 tempfile.workspace = true
-zf-host = { workspace = true, features = ["test-zero-runtime"] }
+zf-host.workspace = true
 zstd.workspace = true

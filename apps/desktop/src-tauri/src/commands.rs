@@ -490,6 +490,37 @@ pub async fn get_flow_detail(
 }
 
 #[tauri::command]
+pub async fn update_node_agent(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    flow_id: String,
+    node_key: String,
+    agent_id: Option<String>,
+) -> Result<NodeRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_update_node_agent(&workspace_id, &flow_id, &node_key, agent_id.as_deref())
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "update_node_agent",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "flow_id": flow_id,
+                    "node_key": node_key,
+                    "agent_id": agent_id,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
 pub async fn dispatch_node(
     window: Window,
     router: State<'_, AppRouter>,

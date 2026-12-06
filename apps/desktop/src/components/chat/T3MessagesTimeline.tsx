@@ -455,6 +455,39 @@ function SystemTimelineRow({
   );
 }
 
+function ToolMessageCard({
+  turn,
+  highlighted,
+}: {
+  turn: T3TimelineTurn;
+  highlighted?: boolean;
+}) {
+  const toolEntries = turn.work.entries.filter(
+    (e): e is Extract<WorkEntryItem, { kind: "tool" }> => e.kind === "tool"
+  );
+  if (toolEntries.length === 0) return null;
+
+  return (
+    <div
+      id={turn.id > 0 ? `msg-${turn.id}` : undefined}
+      className={`zf-t3-assistant-turn zf-t3-tool-turn ${highlighted ? "is-highlighted" : ""}`.trim()}
+    >
+      <div className="zf-t3-step-block">
+        <div className="zf-t3-step-group">
+          {toolEntries.map((entry) => (
+            <ToolActionRow key={entry.id} tool={entry.tool} childStatus={entry.childStatus} />
+          ))}
+        </div>
+      </div>
+      {turn.created_at && (
+        <div className="zf-msg-footer is-assistant">
+          <MessageTimestamp iso={turn.created_at} align="left" />
+        </div>
+      )}
+    </div>
+  );
+}
+
 type TimelineSegment =
   | {
       kind: "steps";
@@ -940,6 +973,15 @@ export const T3MessagesTimeline = memo(function T3MessagesTimeline({
                   onEdit={onEditHumanTurn}
                   onCopyLink={handleCopyMessageLink}
                   onPreviewAttachment={setPreviewAtt}
+                />
+              );
+            }
+            if (t.role === "tool") {
+              return (
+                <ToolMessageCard
+                  key={t.key}
+                  turn={t}
+                  highlighted={highlightedId === t.id}
                 />
               );
             }

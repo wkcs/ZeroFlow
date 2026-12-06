@@ -10,7 +10,7 @@ ZeroFlow 采用**双层插件扩展体系**：
 
 ZeroFlow 宿主（`zf-host`）同时采用两种 ZPF 插件装载方式：
 1. **官方静态内置基础插件（Static Boot）**：编译期静态链接进桌面二进制，零外部依赖开箱即用：
-   - Runtime 适配器：`zf.runtime.claude`、`zf.runtime.codex`、`zf.runtime.opencode`、`zf.runtime.cursor`（测试/CI 特性下额外编译 `zf.runtime.zero` 确定性仿真器，生产二进制不含仿真运行时）；
+   - Runtime 适配器：`zf.runtime.claude`、`zf.runtime.codex`、`zf.runtime.opencode`、`zf.runtime.cursor`（生产与分发构建仅包含这 4 个真实 Runtime 适配器）；
    - 拦截器：`zf.hook.builtin`（作为 `zf hook pre-tool / post-tool / stop` 的核心校验规则库与 ZPF Hook 链首节点）；
    - 交付检查器：`zf.checker.builtin`（Markdown 模板、秘钥脱敏与 PatchSet 合规扫描）；
    - 版本控制：`zf.vcs.git`（真实 Git Worktree 租约与隐藏 Checkpoint Ref）；

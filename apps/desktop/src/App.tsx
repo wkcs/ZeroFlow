@@ -1063,6 +1063,7 @@ export function App() {
                 workspaceId={activeWsId}
                 flowId={activeFlowId}
                 runtimeConfigs={runtimeConfigs}
+                agents={agents}
                 activeWorkspace={activeWs}
                 isVisible={tab === "flow"}
                 onOpenApprovals={() => setTab("approvals")}

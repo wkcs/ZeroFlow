@@ -266,6 +266,7 @@ export interface FlowDetail {
   artifacts: ArtifactVersionRecord[];
   approvals: ApprovalRecord[];
   agent_sessions: AgentSessionRecord[];
+  package_agents?: AgentProfile[];
   readme_md: string;
   resume_md: string;
   orchestrator_busy: boolean;

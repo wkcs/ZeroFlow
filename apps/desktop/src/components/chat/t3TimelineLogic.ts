@@ -20,7 +20,7 @@ export interface T3WorkSummary {
 export interface T3TimelineTurn {
   key: string;
   id: number;
-  role: "human" | "assistant";
+  role: "human" | "assistant" | "tool";
   content: string;
   created_at: string;
   streaming: boolean;
@@ -73,6 +73,116 @@ function parseJsonObject(raw?: string): Record<string, unknown> | null {
   }
 }
 
+function parseApprovalOutputObject(output?: string): Record<string, unknown> | null {
+  if (!output) return null;
+  const trimmed = output.trim();
+  const direct = parseJsonObject(trimmed);
+  if (direct) return direct;
+  if (trimmed.startsWith("[")) {
+    try {
+      const arr = JSON.parse(trimmed);
+      if (Array.isArray(arr)) {
+        for (const item of arr) {
+          if (item && typeof item === "object" && typeof item.text === "string") {
+            const inner = parseJsonObject(item.text);
+            if (inner) return inner;
+          }
+        }
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function isSuspendedApprovalOutput(output?: string): boolean {
+  if (!output) return false;
+  if (output.includes("suspended_waiting_human")) return true;
+  const parsed = parseApprovalOutputObject(output);
+  return parsed?.status === "suspended";
+}
+
+function summarizeApprovalVerdict(output?: string): string {
+  const parsed = parseApprovalOutputObject(output);
+  if (!parsed) return "";
+  const verdictObj =
+    parsed.verdict && typeof parsed.verdict === "object" && !Array.isArray(parsed.verdict)
+      ? (parsed.verdict as Record<string, unknown>)
+      : typeof parsed.verdict === "string"
+        ? parsed
+        : null;
+  if (!verdictObj || typeof verdictObj.verdict !== "string") return "";
+
+  switch (verdictObj.verdict) {
+    case "answered": {
+      const answers = verdictObj.answers;
+      if (answers && typeof answers === "object" && !Array.isArray(answers)) {
+        const entries = Object.entries(answers as Record<string, unknown>)
+          .map(([key, val]) => {
+            const valStr = Array.isArray(val)
+              ? val.map(String).join("、")
+              : typeof val === "boolean"
+                ? val
+                  ? "是"
+                  : "否"
+                : val == null
+                  ? ""
+                  : String(val).trim();
+            return { key, val: valStr };
+          })
+          .filter((e) => e.val.length > 0);
+        if (entries.length === 1) return entries[0].val;
+        if (entries.length > 1) return entries.map((e) => `${e.key}: ${e.val}`).join("；");
+      }
+      return "已回答";
+    }
+    case "dismissed": {
+      const reason =
+        typeof verdictObj.reason === "string" && verdictObj.reason.trim()
+          ? verdictObj.reason.trim()
+          : "";
+      return reason && reason !== "用户跳过" ? `已跳过（${reason}）` : "已跳过";
+    }
+    case "allow_once":
+      return "允许本次";
+    case "allow_for_node":
+      return "本节点允许";
+    case "allow_for_flow":
+      return "本工作流允许";
+    case "deny": {
+      const reason =
+        typeof verdictObj.reason === "string" && verdictObj.reason.trim()
+          ? verdictObj.reason.trim()
+          : "";
+      return reason ? `已拒绝（${reason}）` : "已拒绝";
+    }
+    case "approve": {
+      const summary =
+        typeof verdictObj.summary === "string" && verdictObj.summary.trim()
+          ? verdictObj.summary.trim()
+          : "";
+      return summary ? `已通过（${summary}）` : "已通过";
+    }
+    case "request_changes": {
+      const summary =
+        typeof verdictObj.summary === "string" && verdictObj.summary.trim()
+          ? verdictObj.summary.trim()
+          : "";
+      return summary ? `打回修改（${summary}）` : "打回修改";
+    }
+    case "comment": {
+      const summary =
+        typeof verdictObj.summary === "string" && verdictObj.summary.trim()
+          ? verdictObj.summary.trim()
+          : "";
+      return summary ? `已批注（${summary}）` : "已批注";
+    }
+    default:
+      return "";
+  }
+}
+
 export function normalizeThinkingMarkdown(raw: string): string {
   // Fix occasional boundary glues like "Reading files directly我正准备..." or "**Title**正文"
   return raw
@@ -97,8 +207,14 @@ export function formatT3ActionRow(tool: ToolCallItem, childStatus?: string): T3F
   const rawTarget = (tool.target || "").trim();
   const jsonArgs = parseJsonObject(rawTarget);
 
-  if (lower.startsWith("mcp__zeroflow-core__")) {
-    const fn = lower.replace("mcp__zeroflow-core__", "");
+  const zfFn = lower.startsWith("mcp__zeroflow-core__")
+    ? lower.replace("mcp__zeroflow-core__", "")
+    : lower.startsWith("zf_")
+      ? lower
+      : null;
+
+  if (zfFn) {
+    const fn = zfFn;
     const targetNode =
       (typeof jsonArgs?.target === "string" && jsonArgs.target) ||
       (typeof jsonArgs?.target_node === "string" && jsonArgs.target_node) ||
@@ -184,18 +300,50 @@ export function formatT3ActionRow(tool: ToolCallItem, childStatus?: string): T3F
               : `已读取交付件(${mode}) ${targetNode}`.trim();
         return { iconKind: mode === "list" ? "search" : "read", label: modeLabel, detail: rawTarget };
       }
-      case "zf_ask":
+      case "zf_ask": {
+        const titlePart =
+          typeof jsonArgs?.title === "string" && jsonArgs.title.trim()
+            ? ` · ${jsonArgs.title.trim()}`
+            : "";
+        if (tool.status === "running") {
+          return { iconKind: "tool", label: `等待人工回答${titlePart}`, detail: rawTarget };
+        }
+        if (isSuspendedApprovalOutput(tool.output)) {
+          return {
+            iconKind: "tool",
+            label: `已挂起等待人工回答${titlePart}`,
+            detail: rawTarget,
+          };
+        }
+        const verdictSummary = summarizeApprovalVerdict(tool.output);
         return {
           iconKind: "tool",
-          label: `${tool.status === "running" ? "等待人工回答" : "已完成人工确认"}${typeof jsonArgs?.title === "string" ? ` · ${jsonArgs.title}` : ""}`,
+          label: `已完成人工确认${titlePart}${verdictSummary ? `：${verdictSummary}` : ""}`,
           detail: rawTarget,
         };
-      case "zf_permission_request":
+      }
+      case "zf_permission_request": {
+        const titlePart =
+          typeof jsonArgs?.title === "string" && jsonArgs.title.trim()
+            ? ` · ${jsonArgs.title.trim()}`
+            : "";
+        if (tool.status === "running") {
+          return { iconKind: "tool", label: `等待权限审批${titlePart}`, detail: rawTarget };
+        }
+        if (isSuspendedApprovalOutput(tool.output)) {
+          return {
+            iconKind: "tool",
+            label: `已挂起等待权限审批${titlePart}`,
+            detail: rawTarget,
+          };
+        }
+        const verdictSummary = summarizeApprovalVerdict(tool.output);
         return {
           iconKind: "tool",
-          label: `${tool.status === "running" ? "等待权限审批" : "已完成权限审批"}${typeof jsonArgs?.title === "string" ? ` · ${jsonArgs.title}` : ""}`,
+          label: `已完成权限审批${titlePart}${verdictSummary ? `：${verdictSummary}` : ""}`,
           detail: rawTarget,
         };
+      }
       // 历史会话兼容回显
       case "zf_flow_init":
         return { iconKind: "dispatch", label: "已初始化工作流状态与 README.md", detail: rawTarget };
@@ -245,12 +393,26 @@ export function formatT3ActionRow(tool: ToolCallItem, childStatus?: string): T3F
         return { iconKind: "read", label: `已召回交付件 ${targetNode}`, detail: rawTarget };
       case "zf_artifact_verify":
         return { iconKind: "search", label: "已核查交付件齐全性", detail: rawTarget };
-      case "zf_review_submit":
+      case "zf_review_submit": {
+        const titlePart =
+          typeof jsonArgs?.title === "string" && jsonArgs.title.trim()
+            ? ` · ${jsonArgs.title.trim()}`
+            : targetNode
+              ? ` ${targetNode}`
+              : "";
+        if (tool.status === "running") {
+          return { iconKind: "tool", label: `等待人工评审${titlePart}`, detail: rawTarget };
+        }
+        if (isSuspendedApprovalOutput(tool.output)) {
+          return { iconKind: "tool", label: `已挂起等待人工评审${titlePart}`, detail: rawTarget };
+        }
+        const verdictSummary = summarizeApprovalVerdict(tool.output);
         return {
           iconKind: "tool",
-          label: `${tool.status === "running" ? "等待人工评审" : "已完成人工评审"} ${targetNode}`,
+          label: `已完成人工评审${titlePart}${verdictSummary ? `：${verdictSummary}` : ""}`,
           detail: rawTarget,
         };
+      }
       default:
         return { iconKind: "tool", label: fn, detail: rawTarget };
     }
@@ -366,6 +528,7 @@ function parsedToT3Turn(turn: ParsedTurn): T3TimelineTurn {
   const entries = [...turn.work_entries];
   if (
     turn.role !== "human" &&
+    turn.role !== "tool" &&
     turn.content.trim() &&
     !entries.some((e) => e.kind === "text" && e.content.trim().length > 0) &&
     !entries.some((e) => e.kind === "system" && e.content.trim().length > 0)

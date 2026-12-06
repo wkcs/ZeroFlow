@@ -4990,6 +4990,8 @@ dependencies = [
  "zf-store",
  "zf-vault",
  "zf-workbench",
+ "zpf-codec",
+ "zpf-sdk",
 ]
 
 [[package]]
@@ -5149,7 +5151,6 @@ dependencies = [
  "zf-runtime-codex",
  "zf-runtime-cursor",
  "zf-runtime-opencode",
- "zf-runtime-zero",
  "zf-store",
  "zf-vault",
  "zf-vcs-git",
@@ -5273,18 +5274,6 @@ dependencies = [
 
 [[package]]
 name = "zf-runtime-opencode"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "tokio",
- "uuid",
- "zf-contracts",
- "zpf-codec",
- "zpf-sdk",
-]
-
-[[package]]
-name = "zf-runtime-zero"
 version = "0.1.0"
 dependencies = [
  "serde_json",

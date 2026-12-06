@@ -13,7 +13,7 @@ description: Use on every ZeroFlow orchestrator or sub-workflow orchestrator ses
    - 必填交付件缺失或完整性异常：必须调用 `zf_dispatch(action="resume")` 唤醒原会话补齐，禁止提前完成；
    - 交付件齐全：直接调用 `zf_node_complete` 按子节点上报的出口推进路由（命中 `review_gate` 时将自动阻塞/挂起等待人类评审，无需编排替人类审查内容）。
 4. **动态节点与 `scope` 隔离**：
-   - 遇 `dynamic: true` 节点时，调用 `zf_dynamic_expand` 展开子图（详细计划格式见同目录 `references/plan-schema.md`）；
+   - 遇 `dynamic: true` 节点时，调用 `zf_dynamic_expand` 展开子图（详细计划格式见同目录 `references/plan-schema.md`）；每个裂化子实例严格继承工作流中为该动态节点配置的 Agent，并原样保留动态节点内部子工作流结构不变；
    - 严禁越权操作自身 `scope` 外的节点；子工作流 `<scope>/end` 完成后**不调用 `zf_flow_archive`**，只调用 `zf_node_report` 向直接上级汇报；顶层总编排在顶层 `end` 完成后调用 `zf_flow_archive` 归档。
 
 ## 反借口表

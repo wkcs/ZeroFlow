@@ -14,7 +14,7 @@ description: Use when decomposing a technical specification into an acyclic, fil
    - 无 `depends_on` 依赖的并行子任务**严禁修改同一核心实现文件**；共享入口文件通过前置基础层任务或显式 `depends_on` 串行化；
    - 按“契约/基础层 → 并发业务切片层 → 集成汇聚层”分层建图；
    - 每个任务在 `inputs` 中显式给出 `scope`（精确文件列表）、`acceptance`（客观验收标准）、`verify_cmd`（可执行命令）。
-3. **嵌入合法 `zeroflow-plan/v1` 代码块**：按 `zf_context` 声明的模板编写文档，内嵌标准 ```` ```zeroflow-plan ```` YAML 块（`schema: zeroflow-plan/v1`，ID 唯一且仅含 `[a-z0-9-_]`，DAG 无环且数量不超容器上限）。
+3. **嵌入合法 `zeroflow-plan/v1` 代码块**：按 `zf_context` 声明的模板编写文档，内嵌标准 ```` ```zeroflow-plan ```` YAML 块（`schema: zeroflow-plan/v1`，ID 唯一且仅含 `[a-z0-9-_]`，DAG 无环且数量不超容器上限；不要在任务项中指定或自造 `agent`/`runtime`，动态裂化时将严格继承工作流配置）。
 4. **登记与汇报**：经 `zf_artifact_register` 登记（宿主将自动校验计划块语法）后调用 `zf_node_report`。
 
 ## 反借口表

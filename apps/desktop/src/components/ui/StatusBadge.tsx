@@ -9,6 +9,7 @@ const STATUS_MAP: Record<
   expanding: { label: "展开中", variant: "dynamic", spin: true },
   waiting_plan_approval: { label: "待审批计划", variant: "warn", dot: true, pulse: true },
   running: { label: "运行中", variant: "info", spin: true },
+  awaiting_advance: { label: "待推进", variant: "neutral", dot: true },
   verifying: { label: "校验中", variant: "info", spin: true },
   waiting_approval: { label: "待审批", variant: "warn", dot: true, pulse: true },
   waiting_for_approval: { label: "待审批", variant: "warn", dot: true, pulse: true },
@@ -24,6 +25,31 @@ const STATUS_MAP: Record<
   resolved: { label: "已处理", variant: "ok", dot: true },
   open: { label: "待解决", variant: "warn", dot: true },
 };
+
+export function resolveNodeDisplayStatus(
+  nodeStatus: string,
+  nodeKind: string,
+  isLiveActive: boolean,
+  hasRunningDescendant: boolean,
+  latestSessionStatus?: string | null
+): string {
+  if (nodeKind === "start" || nodeKind === "end") {
+    return nodeStatus;
+  }
+  if (nodeStatus !== "running") {
+    return nodeStatus;
+  }
+  if (isLiveActive || hasRunningDescendant) {
+    return "running";
+  }
+  if (latestSessionStatus === "interrupted" || latestSessionStatus === "cancelled") {
+    return "interrupted";
+  }
+  if (latestSessionStatus === "failed") {
+    return "failed";
+  }
+  return "awaiting_advance";
+}
 
 export function StatusBadge({
   status,

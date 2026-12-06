@@ -1256,7 +1256,7 @@ fn all_mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "zf_dynamic_expand",
-            "description": "（编排专用）展开 dynamic=true 节点：省略 items 时自动解析上游 plan_source 中的 zeroflow-plan 块；传入 items/edges 时直接裂化（命中 Plan 门禁时默认等待审批）",
+            "description": "（编排专用）展开 dynamic=true 节点：省略 items 时自动解析上游 plan_source 中的 zeroflow-plan 块；传入 items/edges 时直接裂化（命中 Plan 门禁时默认等待审批）。裂化子实例严格继承目标动态节点配置的 Agent/Runtime/Model，并原样保留动态节点内部子工作流结构。",
             "inputSchema": {
                 "type": "object",
                 "required": ["target"],
@@ -1273,9 +1273,6 @@ fn all_mcp_tools() -> Vec<Value> {
                                 "id": { "type": "string", "description": "子任务稳定 ID（kebab-case）" },
                                 "title": { "type": "string", "description": "子任务标题" },
                                 "brief": { "type": "string", "description": "子任务详细执行说明与验收标准" },
-                                "agent": { "type": "string", "description": "可选覆盖执行的 Agent ID" },
-                                "runtime": { "type": "string", "description": "可选覆盖 Runtime ID" },
-                                "model": { "type": "string", "description": "可选覆盖 Model ID" },
                                 "depends_on": {
                                     "type": "array",
                                     "items": { "type": "string" },

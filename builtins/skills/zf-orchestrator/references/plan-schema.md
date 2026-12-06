@@ -9,8 +9,6 @@ tasks:
   - id: auth-module            # 唯一合法 slug（仅允许 [a-z0-9-_]）
     title: 实现鉴权中间件
     depends_on: []             # 必须无环，且只引用本 tasks 列表中存在的 id
-    agent: agents/developer.md # 可选，覆盖默认执行 Agent
-    runtime: claude-code       # 可选，须满足 constraints.allowed_runtimes
     inputs:
       scope: "crates/auth/**"
       acceptance: "JWT 校验单元测试全部通过"
@@ -21,4 +19,5 @@ tasks:
 - 顶层 `schema` 必须为 `zeroflow-plan/v1`；
 - `tasks` 不能为空，且数量不超过目标容器 `constraints.max_nodes`；
 - `depends_on` 必须构成有向无环图（DAG），并行任务禁止写入同一核心文件；
+- 动态裂化子实例严格继承目标动态节点在工作流中配置的 Agent / Runtime / Model，并原样保留动态节点内部子工作流模板，切勿自造或覆写 Agent；
 - 动态展开时可直接调用 `zf_dynamic_expand(target="<node>")` 自动解析 `plan_source`，或显式传入 `items` 与 `edges` 直接裂化。
