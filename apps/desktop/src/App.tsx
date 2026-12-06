@@ -325,34 +325,55 @@ export function App() {
     let active = true;
     const cleanups: Array<() => void> = [];
 
-    void api
-      .getWindowContext()
-      .then((ctx) => {
+    void (async () => {
+      let bufferedStatus: RemoteConnectionStatus | null = null;
+      try {
+        const unlisten = await subscribeTauriEvent<RemoteConnectionStatus>(
+          "zeroflow://remote-status",
+          (nextStatus) => {
+            if (!active) return;
+            bufferedStatus = nextStatus;
+            setWindowContext((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    status: nextStatus,
+                    host_info: nextStatus.host_info ?? prev.host_info,
+                  }
+                : prev
+            );
+          }
+        );
+        if (active) {
+          cleanups.push(unlisten);
+        } else {
+          unlisten();
+          return;
+        }
+      } catch {
+        // ignore outside native window
+      }
+
+      bufferedStatus = null;
+      try {
+        const ctx = await api.getWindowContext();
         if (!active) return;
-        setWindowContext(ctx);
+        const mergedStatus = bufferedStatus ?? ctx.status;
+        setWindowContext({
+          ...ctx,
+          status: mergedStatus,
+          host_info: mergedStatus.host_info ?? ctx.host_info,
+        });
         if (ctx.mode === "remote" && ctx.target) {
           const prefix = ctx.target.kind === "wsl" ? "WSL" : "SSH";
           document.title = `ZeroFlow [${prefix}: ${ctx.target.label}]`;
         } else {
           document.title = "ZeroFlow";
         }
-      })
-      .catch((e) => {
+      } catch (e) {
         if (active) toast.err(`初始化窗口上下文失败: ${String(e)}`);
-      });
-
-    void subscribeTauriEvent<RemoteConnectionStatus>("zeroflow://remote-status", (nextStatus) => {
-      if (!active) return;
-      setWindowContext((prev) =>
-        prev
-          ? {
-              ...prev,
-              status: nextStatus,
-              host_info: nextStatus.host_info ?? prev.host_info,
-            }
-          : prev
-      );
-    }).then((fn) => cleanups.push(fn));
+      }
+    })();
 
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === ",") {
