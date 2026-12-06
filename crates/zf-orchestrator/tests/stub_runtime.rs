@@ -67,7 +67,7 @@ impl AgentSessionResource for StubSession {
             }
         }
 
-        if self.req.prompt.contains("[SIM:STALL]") {
+        if self.req.prompt.lines().any(|l| l.trim() == "[SIM:STALL]") {
             while !self.interrupted.load(Ordering::SeqCst) {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }

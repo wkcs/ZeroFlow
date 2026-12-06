@@ -5205,6 +5205,11 @@
   color: var(--zf-info, #3b82f6);
 }
 
+.zf-dispatched-pill-stat.is-waiting-children {
+  background: var(--zf-info-soft, rgba(59, 130, 246, 0.1));
+  color: var(--zf-info, #3b82f6);
+}
+
 .zf-dispatched-pill-stat.is-waiting {
   background: var(--zf-warn-soft, rgba(245, 158, 11, 0.14));
   color: var(--zf-warn, #d97706);
@@ -5242,8 +5247,13 @@
 }
 
 .zf-dispatched-chip.is-status-running,
-.zf-dispatched-chip.is-status-dispatched {
+.zf-dispatched-chip.is-status-dispatched,
+.zf-dispatched-chip.is-status-waiting_children {
   border-color: var(--zf-info-border, rgba(59, 130, 246, 0.35));
+}
+
+.zf-dispatched-chip.is-status-stalled {
+  border-color: var(--zf-warn-border, rgba(245, 158, 11, 0.45));
 }
 
 .zf-dispatched-chip-main {
@@ -5268,6 +5278,7 @@
 .zf-icon-ok { color: var(--zf-ok); }
 .zf-icon-err { color: var(--zf-err); }
 .zf-icon-warn { color: var(--zf-warn); }
+.zf-icon-info { color: var(--zf-info, #3b82f6); }
 .zf-icon-muted { color: var(--zf-text-faint); }
 
 .zf-dispatched-chip-name {

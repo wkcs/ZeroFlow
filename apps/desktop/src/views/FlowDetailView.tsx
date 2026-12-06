@@ -1466,7 +1466,9 @@ export function FlowDetailView({
         .find((s) => s.node_key === selectedNode) ?? null
     : null;
   const canStopSelectedNode = Boolean(
-    selectedNodeRec && hasActiveInSubtree(selectedNodeRec.node_key, detail, true)
+    selectedNodeRec &&
+      (hasActiveInSubtree(selectedNodeRec.node_key, detail, true) ||
+        selectedLatestSession?.status === "waiting_children")
   );
   const selectedNodeDisplayStatus = selectedNodeRec
     ? resolveNodeDisplayStatus(
@@ -1494,7 +1496,9 @@ export function FlowDetailView({
       detail.nodes.some((n) => n.parent_node_key === centerOrchNode.node_key)
   );
   const canStopCenterOrch = Boolean(
-    centerOrchNode && hasActiveInSubtree(centerOrchNode.node_key, detail, true)
+    centerOrchNode &&
+      (hasActiveInSubtree(centerOrchNode.node_key, detail, true) ||
+        centerOrchSession?.status === "waiting_children")
   );
   const centerOrchDisplayStatus = centerOrchNode
     ? resolveNodeDisplayStatus(

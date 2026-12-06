@@ -1683,6 +1683,8 @@ fn classify_session_exit_status(status: &str) -> (&'static str, &'static str) {
         "cancelled" => ("cancelled", "已中止"),
         "failed" => ("failed", "错误中止"),
         "waiting_approval" => ("waiting_approval", "等待审批"),
+        "waiting_children" => ("waiting_children", "等待子节点"),
+        "stalled" => ("stalled", "停滞待处理"),
         "running" | "dispatched" => ("running", "运行中"),
         "idle" => ("idle", "空闲"),
         _ => ("unknown", "未知"),

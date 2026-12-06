@@ -704,6 +704,16 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                         | IpcCommand::PermissionRequest { .. }
                         | IpcCommand::ReviewSubmit { .. }
                 );
+                let is_progress_mutation = matches!(
+                    &other,
+                    IpcCommand::FlowInit { .. }
+                        | IpcCommand::FlowRework { .. }
+                        | IpcCommand::DynamicSplit { .. }
+                        | IpcCommand::DynamicExpand { .. }
+                        | IpcCommand::NodeComplete { .. }
+                        | IpcCommand::Ask { .. }
+                        | IpcCommand::PermissionRequest { .. }
+                );
                 let is_node_complete_target = match &other {
                     IpcCommand::NodeComplete { target, .. } => Some(target.clone()),
                     _ => None,
@@ -743,6 +753,11 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                             | IpcResponse::Suspended { .. }
                     )
                 {
+                    if is_progress_mutation {
+                        if let Some(rid) = claims.agent_run_id.as_deref() {
+                            self.orchestrator.reset_sub_orch_stall_nudges(rid);
+                        }
+                    }
                     self.emit_updates(&claims.flow_id, is_approval_event);
                 }
                 resp

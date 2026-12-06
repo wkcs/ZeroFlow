@@ -1,5 +1,6 @@
 import { useState } from "react";
 import {
+  AlertTriangle,
   Bot,
   CheckCircle2,
   ChevronDown,
@@ -23,6 +24,36 @@ interface Props {
 
 function isRunningStatus(status: string): boolean {
   return status === "running" || status === "dispatched";
+}
+
+function isStoppableStatus(status: string): boolean {
+  return status === "running" || status === "dispatched" || status === "waiting_children";
+}
+
+function sessionStatusLabel(status: string): string {
+  switch (status) {
+    case "running":
+    case "dispatched":
+      return "运行中";
+    case "waiting_children":
+      return "等待子节点完成";
+    case "waiting_approval":
+      return "等待审批";
+    case "stalled":
+      return "停滞待处理";
+    case "completed":
+      return "已完成";
+    case "failed":
+      return "错误中止";
+    case "interrupted":
+      return "已停止";
+    case "cancelled":
+      return "已取消";
+    case "idle":
+      return "空闲";
+    default:
+      return status;
+  }
 }
 
 function shortId(id: string | null | undefined, max = 12): string {
@@ -53,7 +84,9 @@ export function DispatchedAgentsBar({
   if (dispatched.length === 0) return null;
 
   const runningCount = dispatched.filter((s) => isRunningStatus(s.status)).length;
+  const waitingChildrenCount = dispatched.filter((s) => s.status === "waiting_children").length;
   const waitingCount = dispatched.filter((s) => s.status === "waiting_approval").length;
+  const stalledCount = dispatched.filter((s) => s.status === "stalled").length;
 
   const handleSendQuick = async () => {
     const trimmed = replyText.trim();
@@ -85,10 +118,22 @@ export function DispatchedAgentsBar({
               运行中 {runningCount}
             </span>
           )}
+          {waitingChildrenCount > 0 && (
+            <span className="zf-dispatched-pill-stat is-waiting-children">
+              <GitBranch size={11} />
+              等子节点 {waitingChildrenCount}
+            </span>
+          )}
           {waitingCount > 0 && (
             <span className="zf-dispatched-pill-stat is-waiting">
               <Clock size={11} />
               待审批 {waitingCount}
+            </span>
+          )}
+          {stalledCount > 0 && (
+            <span className="zf-dispatched-pill-stat is-waiting">
+              <AlertTriangle size={11} />
+              停滞 {stalledCount}
             </span>
           )}
           <span className="zf-dispatched-chevron">
@@ -101,13 +146,14 @@ export function DispatchedAgentsBar({
         <div className="zf-dispatched-list">
           {dispatched.map((s) => {
             const running = isRunningStatus(s.status);
+            const stoppable = isStoppableStatus(s.status);
             const selected = selectedNodeKey === s.node_key;
             const tooltip = [
               `节点: ${s.node_key} (${s.title})`,
               `ZeroFlow Run ID: ${s.run_id}`,
               `Runtime 会话 ID: ${s.vendor_session_id ?? "绑定中"}`,
               `派发者: ${dispatcherLabel(s)}${s.dispatched_by_run_id ? ` (${s.dispatched_by_run_id})` : ""}`,
-              `状态: ${s.status}`,
+              `状态: ${sessionStatusLabel(s.status)} (${s.status})`,
             ].join("\n");
 
             return (
@@ -124,10 +170,14 @@ export function DispatchedAgentsBar({
                   <span className="zf-dispatched-chip-icon">
                     {running ? (
                       <span className="zf-spinner zf-spinner-sm" />
+                    ) : s.status === "waiting_children" ? (
+                      <Clock size={12} className="zf-icon-info" />
                     ) : s.status === "completed" ? (
                       <CheckCircle2 size={12} className="zf-icon-ok" />
                     ) : s.status === "failed" ? (
                       <XCircle size={12} className="zf-icon-err" />
+                    ) : s.status === "stalled" ? (
+                      <AlertTriangle size={12} className="zf-icon-warn" />
                     ) : s.status === "waiting_approval" ? (
                       <Clock size={12} className="zf-icon-warn" />
                     ) : (
@@ -163,7 +213,7 @@ export function DispatchedAgentsBar({
                       <Send size={11} />
                     </button>
                   )}
-                  {running && onInterruptNode && (
+                  {stoppable && onInterruptNode && (
                     <button
                       type="button"
                       className="zf-dispatched-chip-act is-danger"

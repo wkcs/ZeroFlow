@@ -541,6 +541,21 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
     })
     .await;
 
+    // 断言 fix-cycle 在派发并等待 fix-cycle/patch 期间不会误发 auto_completion 给顶层总编排
+    let premature_fc_auto = store
+        .list_agent_messages(flow_id, Some(&fix_cycle_run_id))
+        .unwrap_or_default()
+        .into_iter()
+        .any(|m| {
+            m.kind == "auto_completion"
+                && m.from_run_id.as_deref() == Some(fix_cycle_run_id.as_str())
+                && m.to_run_id == root_run_id
+        });
+    assert!(
+        !premature_fc_auto,
+        "子编排 fix-cycle 在等待子节点期间绝不应向顶层总编排发送 auto_completion"
+    );
+
     // 断言子编排轨迹完整落盘（派发指令 + 越权拦截工具结果 + 子节点回传通知作为 system + 助手回复）
     let sub_orch_logs = store
         .list_transcript_items(flow_id, Some("subagent"), Some("fix-cycle"))
@@ -2432,17 +2447,35 @@ async fn sub_orchestrator_expands_running_dev_tasks_and_recovers_legacy_zero_run
         .submit_approval(&gate.approval_id, ApprovalVerdict::Approve { summary: None })
         .unwrap();
 
-    // 等待子编排回合结束并验证动态子图已完整实例化
-    wait_until("dev-tasks sub-orchestrator completed after plan approval", || {
+    // 计划审批通过后子图已完整实例化；由于本仿真脚本未继续派发 dev-tasks/core-mod，
+    // 子编排不会误报为 completed，而是经 1 次自检提醒后落入 stalled 且绝不发 auto_completion
+    wait_until("dev-tasks sub-orchestrator expanded and settled in stalled", || {
         store
             .get_agent_session(&receipt.run_id)
-            .is_ok_and(|s| s.status == "completed")
+            .is_ok_and(|s| s.status == "stalled")
     })
     .await;
 
     assert!(store.get_node(flow_id, "dev-tasks/core-mod").is_ok());
     assert!(store.get_node(flow_id, "dev-tasks/core-mod/implement").is_ok());
     assert!(store.get_node(flow_id, "dev-tasks/core-mod/self-verify").is_ok());
+    let dev_tasks_msgs = store
+        .list_agent_messages(flow_id, Some(&receipt.run_id))
+        .unwrap();
+    assert!(
+        !dev_tasks_msgs.iter().any(|m| m.kind == "auto_completion"),
+        "子工作流尚未收敛时不得向父级发送 auto_completion"
+    );
+    assert!(
+        dev_tasks_msgs.iter().any(|m| m.kind == "auto_stall_nudge"),
+        "未收敛且无活跃子节点时应触发 1 次有界自检提醒"
+    );
+    assert!(
+        dev_tasks_msgs
+            .iter()
+            .any(|m| m.kind == "auto_stalled" && m.to_run_id == orch_sess.run_id),
+        "自检提醒后仍停滞时应向父级发送 auto_stalled 告警"
+    );
 
     ipc_srv.shutdown();
     if let Ok(host) = Arc::try_unwrap(zpf_host) {
@@ -2550,6 +2583,607 @@ async fn stopped_orchestrator_rejects_late_child_dispatch_and_flow_is_not_busy_a
         late_resume
     );
     assert!(orch.active_node_keys(flow_id).is_empty());
+
+    ipc_srv.shutdown();
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}
+
+/// 验证多级嵌套子编排（root -> dev-tasks -> dev-tasks/mod-a -> dev-tasks/mod-a/implement）：
+/// 1. 各级子编排派发子节点后结束自身回合时，进入 `waiting_children`（`finished_at == None`），绝不向父级发送任何消息；
+/// 2. 外层 `dev-tasks` 能穿透处于 `waiting_children` 的 `dev-tasks/mod-a` 识别在途孙节点，同样保持 `waiting_children`；
+/// 3. 对处于 `waiting_children` 的子编排执行 `interrupt_node`，可干净级联中止整棵子树且仍不唤醒顶层总编排。
+#[tokio::test]
+async fn sub_orchestrator_waits_for_children_without_notifying_parent_and_supports_multilevel_nesting() {
+    use zf_contracts::ipc::{DynamicSplitItem, IpcCommand};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("sub_orch_wait_nested.db")).unwrap();
+    let engine = WorkflowEngine::new("ws-wait-nest", "WaitNest", dir.path(), &root, store.clone())
+        .unwrap();
+
+    let fd_pkg_dir = root.join("official-plugins/feature-delivery");
+    let raw_fd = fs::read_to_string(fd_pkg_dir.join("workflow.zf.yaml")).unwrap();
+    let fd_stub = raw_fd.replace(
+        "orchestrator:\n  agent: zf.core/orchestrator",
+        "orchestrator:\n  agent: zf.core/orchestrator\n  runtime: stub\n  model: stub/v1\nshared:\n  runtime: stub\n  model: stub/v1",
+    );
+    let flow_id = "flow-sub-orch-nested-wait";
+    engine
+        .start_flow(flow_id, &fd_stub, serde_json::json!({}))
+        .unwrap();
+    engine.attach_flow_package(flow_id, &fd_pkg_dir).unwrap();
+
+    // 将 dev-tasks 置为 ready 并裂化出一个子工作流 dev-tasks/mod-a（含 implement / self-verify / end）
+    let mut dt = store.get_node(flow_id, "dev-tasks").unwrap();
+    dt.status = "ready".into();
+    store.upsert_node(&dt).unwrap();
+    engine
+        .dynamic_split_node(
+            flow_id,
+            "dev-tasks",
+            vec![DynamicSplitItem {
+                id: "mod-a".into(),
+                title: "模块 A".into(),
+                brief: None,
+                agent: None,
+                runtime: Some("stub".into()),
+                model: Some("stub/v1".into()),
+                depends_on: Vec::new(),
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+    // 准备顶层可派发 dev-tasks（重新设为 ready 让 dispatch_node_async 正常驱动）
+    let mut dt_ready = store.get_node(flow_id, "dev-tasks").unwrap();
+    dt_ready.status = "ready".into();
+    store.upsert_node(&dt_ready).unwrap();
+
+    let zpf_dir = dir.path().join("zpf_wait_nest");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = boot_test_host(&zpf_dir, dir.path()).await;
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("sub-orch-nested-wait-e2e");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-wait-nest",
+    );
+    let mut ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer,
+        Arc::new(zf_orchestrator::OrchestratorIpcHandler::new(orch.clone())),
+    )
+    .await
+    .unwrap();
+
+    let root_sess = orch
+        .ensure_root_orchestrator_session(flow_id, "stub", Some("stub/v1"), None)
+        .unwrap();
+
+    // 构造三层异步派发链路：
+    // dev-tasks 派发 dev-tasks/mod-a；dev-tasks/mod-a 派发长运行子节点 dev-tasks/mod-a/implement（[SIM:STALL]）
+    let dispatch_impl = serde_json::to_string(&IpcCommand::DispatchRun {
+        target: "dev-tasks/mod-a/implement".into(),
+        brief: "[SIM:STALL]".into(),
+    })
+    .unwrap();
+    let dispatch_mod_a = serde_json::to_string(&IpcCommand::DispatchRun {
+        target: "dev-tasks/mod-a".into(),
+        brief: format!("[SIM:IPC:{dispatch_impl}]"),
+    })
+    .unwrap();
+
+    let dev_tasks_r = orch
+        .dispatch_node_async(
+            flow_id,
+            "dev-tasks",
+            &format!("[SIM:IPC:{dispatch_mod_a}]"),
+            Some(&root_sess.run_id),
+            "_orchestrator",
+            Duration::from_secs(30),
+            None,
+        )
+        .unwrap();
+
+    // 等待两级子编排均结束自身回合进入 waiting_children，同时孙节点 implement 仍在 running
+    wait_until("both dev-tasks and dev-tasks/mod-a enter waiting_children", || {
+        let sessions = store.list_agent_sessions(flow_id).unwrap_or_default();
+        let dt_ok = sessions
+            .iter()
+            .any(|s| s.run_id == dev_tasks_r.run_id && s.status == "waiting_children");
+        let mod_a_ok = sessions
+            .iter()
+            .any(|s| s.node_key == "dev-tasks/mod-a" && s.status == "waiting_children");
+        let impl_ok = sessions
+            .iter()
+            .any(|s| s.node_key == "dev-tasks/mod-a/implement" && s.status == "running");
+        dt_ok && mod_a_ok && impl_ok
+    })
+    .await;
+
+    // 稍作等待，确认期间绝对不会触发任何自动完成/停滞消息给父级或总编排
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let dt_sess = store.get_agent_session(&dev_tasks_r.run_id).unwrap();
+    assert_eq!(dt_sess.status, "waiting_children");
+    assert!(dt_sess.finished_at.is_none());
+    assert!(!dt_sess.parent_notified);
+
+    let mod_a_sess = store
+        .latest_agent_session_for_node(flow_id, "dev-tasks/mod-a")
+        .unwrap()
+        .unwrap();
+    assert_eq!(mod_a_sess.status, "waiting_children");
+    assert!(mod_a_sess.finished_at.is_none());
+    assert!(!mod_a_sess.parent_notified);
+
+    let all_msgs = store.list_agent_messages(flow_id, None).unwrap();
+    assert!(
+        all_msgs.is_empty(),
+        "各级子编排等待子节点期间不应产生任何自动通知消息，实际: {:?}",
+        all_msgs.iter().map(|m| (&m.kind, &m.from_node_key, &m.to_node_key)).collect::<Vec<_>>()
+    );
+    assert!(
+        store
+            .list_transcript_items(flow_id, Some("orchestrator"), None)
+            .unwrap()
+            .is_empty(),
+        "顶层总编排不应被误唤醒"
+    );
+
+    // 停止处于 waiting_children 的外层子编排 dev-tasks，应级联中止整棵子树并仍不唤醒总编排
+    let stopped = orch.interrupt_node(flow_id, "dev-tasks").await.unwrap();
+    assert_eq!(stopped.status, "interrupted");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for nk in ["dev-tasks", "dev-tasks/mod-a", "dev-tasks/mod-a/implement"] {
+        assert_eq!(store.get_node(flow_id, nk).unwrap().status, "interrupted");
+        let s = store.latest_agent_session_for_node(flow_id, nk).unwrap().unwrap();
+        assert_eq!(s.status, "interrupted", "会话 {nk} 应被级联标记为 interrupted");
+    }
+    assert!(store.list_agent_messages(flow_id, None).unwrap().is_empty());
+
+    ipc_srv.shutdown();
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}
+
+/// 验证子节点处于等待人类审批（`waiting_approval` / Pending 审批单）时，
+/// 子编排结束回合后保持 `waiting_children` 且不向父级发送误报。
+#[tokio::test]
+async fn sub_orchestrator_waits_when_child_has_pending_approval() {
+    use zf_contracts::model::{ApprovalKind, ApprovalPayload};
+    use zf_store::AgentSessionRecord;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("sub_orch_child_apr.db")).unwrap();
+    let engine = WorkflowEngine::new("ws-child-apr", "ChildApr", dir.path(), &root, store.clone())
+        .unwrap();
+
+    let hotfix_pkg_dir = root.join("official-plugins/hotfix-triage");
+    let raw_hotfix = fs::read_to_string(hotfix_pkg_dir.join("workflow.zf.yaml")).unwrap();
+    let hotfix_stub = raw_hotfix.replace(
+        "orchestrator:\n  agent: zf.core/orchestrator",
+        "orchestrator:\n  agent: zf.core/orchestrator\n  runtime: stub\n  model: stub/v1\nshared:\n  runtime: stub\n  model: stub/v1",
+    );
+    let flow_id = "flow-sub-orch-child-apr";
+    engine
+        .start_flow(flow_id, &hotfix_stub, serde_json::json!({}))
+        .unwrap();
+    engine.attach_flow_package(flow_id, &hotfix_pkg_dir).unwrap();
+
+    let mut fc = store.get_node(flow_id, "fix-cycle").unwrap();
+    fc.status = "ready".into();
+    store.upsert_node(&fc).unwrap();
+
+    let zpf_dir = dir.path().join("zpf_child_apr");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = boot_test_host(&zpf_dir, dir.path()).await;
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("sub-orch-child-apr-e2e");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-child-apr",
+    );
+    let mut ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer,
+        Arc::new(zf_orchestrator::OrchestratorIpcHandler::new(orch.clone())),
+    )
+    .await
+    .unwrap();
+
+    let root_sess = orch
+        .ensure_root_orchestrator_session(flow_id, "stub", Some("stub/v1"), None)
+        .unwrap();
+
+    // 预置子节点 fix-cycle/patch 处于等待人类审批态（会话 waiting_approval + Pending 审批单）
+    let mut patch_node = store.get_node(flow_id, "fix-cycle/patch").unwrap();
+    patch_node.status = "waiting_for_approval".into();
+    store.upsert_node(&patch_node).unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    store
+        .upsert_agent_session(&AgentSessionRecord {
+            run_id: "zfa-patch-apr".into(),
+            flow_id: flow_id.into(),
+            node_key: "fix-cycle/patch".into(),
+            role: "executor".into(),
+            title: patch_node.title.clone(),
+            agent_id: patch_node.agent_id.clone(),
+            runtime_id: "stub".into(),
+            model_id: Some("stub/v1".into()),
+            dispatched_by_run_id: None,
+            dispatched_by_node_key: Some("fix-cycle".into()),
+            dispatched_by_session_id: None,
+            vendor_session_id: Some("stub-patch-apr".into()),
+            status: "waiting_approval".into(),
+            brief: "等待审批".into(),
+            last_summary: None,
+            parent_notified: false,
+            attempt: 1,
+            created_at: now.clone(),
+            updated_at: now,
+            finished_at: None,
+        })
+        .unwrap();
+    engine
+        .approvals()
+        .create_approval(
+            flow_id,
+            "fix-cycle/patch",
+            ApprovalKind::Question,
+            ApprovalPayload::Question {
+                title: "确认修复方案".into(),
+                prompt: "是否兼容旧版客户端？".into(),
+                fields: Vec::new(),
+            },
+            Some("stub-patch-apr"),
+        )
+        .unwrap();
+
+    // 派发 fix-cycle 子编排并让其直接结束本回合
+    let fc_r = orch
+        .dispatch_node_async(
+            flow_id,
+            "fix-cycle",
+            "检查子节点状态后等待审批完成",
+            Some(&root_sess.run_id),
+            "_orchestrator",
+            Duration::from_secs(15),
+            None,
+        )
+        .unwrap();
+
+    wait_until("fix-cycle enters waiting_children due to child pending approval", || {
+        store
+            .get_agent_session(&fc_r.run_id)
+            .is_ok_and(|s| s.status == "waiting_children")
+    })
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let fc_sess = store.get_agent_session(&fc_r.run_id).unwrap();
+    assert_eq!(fc_sess.status, "waiting_children");
+    assert!(!fc_sess.parent_notified);
+    assert!(
+        store.list_agent_messages(flow_id, None).unwrap().is_empty(),
+        "子节点待审批期间子编排不得向父级发完成或停滞消息"
+    );
+
+    ipc_srv.shutdown();
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}
+
+/// 验证子编排异常中止与已收敛兜底：
+/// 1. 子编排运行时报错（`Failed`）仍立即向父级发送 `auto_failure`；
+/// 2. 子工作流 `<scope>/end` 已完成且子交付件全齐，但子编排忘了调用 `zf_node_report` 时，
+///    系统兜底发送一次 `deliverables_passed=true` 的 `auto_completion`，避免静默卡死。
+#[tokio::test]
+async fn sub_orchestrator_runtime_failure_sends_auto_failure_and_converged_fallback_auto_completes() {
+    use zf_engine::RegisterArtifactParams;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("sub_orch_fail_conv.db")).unwrap();
+    let engine = WorkflowEngine::new("ws-fail-conv", "FailConv", dir.path(), &root, store.clone())
+        .unwrap();
+
+    let hotfix_pkg_dir = root.join("official-plugins/hotfix-triage");
+    let raw_hotfix = fs::read_to_string(hotfix_pkg_dir.join("workflow.zf.yaml")).unwrap();
+    let hotfix_stub = raw_hotfix.replace(
+        "orchestrator:\n  agent: zf.core/orchestrator",
+        "orchestrator:\n  agent: zf.core/orchestrator\n  runtime: stub\n  model: stub/v1\nshared:\n  runtime: stub\n  model: stub/v1",
+    );
+    let flow_id = "flow-sub-orch-fail-conv";
+    engine
+        .start_flow(flow_id, &hotfix_stub, serde_json::json!({}))
+        .unwrap();
+    engine.attach_flow_package(flow_id, &hotfix_pkg_dir).unwrap();
+
+    let mut fc = store.get_node(flow_id, "fix-cycle").unwrap();
+    fc.status = "ready".into();
+    store.upsert_node(&fc).unwrap();
+
+    let zpf_dir = dir.path().join("zpf_fail_conv");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = boot_test_host(&zpf_dir, dir.path()).await;
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("sub-orch-fail-conv-e2e");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-fail-conv",
+    );
+    let mut ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer,
+        Arc::new(zf_orchestrator::OrchestratorIpcHandler::new(orch.clone())),
+    )
+    .await
+    .unwrap();
+
+    let root_sess = orch
+        .ensure_root_orchestrator_session(flow_id, "stub", Some("stub/v1"), None)
+        .unwrap();
+
+    // 1. 运行时错误必须立即发 auto_failure 给父级
+    let fail_r = orch
+        .dispatch_node_async(
+            flow_id,
+            "fix-cycle",
+            "[SIM:FAIL:子编排模型配额耗尽]",
+            Some(&root_sess.run_id),
+            "_orchestrator",
+            Duration::from_secs(15),
+            None,
+        )
+        .unwrap();
+
+    wait_until("sub-orchestrator auto_failure delivered to root", || {
+        store
+            .list_agent_messages(flow_id, Some(&fail_r.run_id))
+            .unwrap_or_default()
+            .iter()
+            .any(|m| {
+                m.kind == "auto_failure"
+                    && m.to_run_id == root_sess.run_id
+                    && m.delivery_status == "delivered_resumed"
+            })
+    })
+    .await;
+    assert_eq!(store.get_agent_session(&fail_r.run_id).unwrap().status, "failed");
+
+    // 2. 补齐全部内部交付件并收敛 fix-cycle/end，再唤醒子编排但不调用 zf_node_report -> 兜底发 auto_completion
+    let patch_f = dir.path().join("fix.patch");
+    fs::write(&patch_f, "diff --git a/a.rs b/a.rs\n+fn fixed() {}\n").unwrap();
+    engine
+        .register_artifact(RegisterArtifactParams {
+            flow_id,
+            node_key: "fix-cycle/patch",
+            artifact_name: "fix-patch",
+            from_path: Some(patch_f),
+            from_git: false,
+            registered_by: "developer",
+        })
+        .unwrap();
+    let ver_f = dir.path().join("verify.md");
+    fs::write(
+        &ver_f,
+        "---\ntitle: Verify\npassed: true\n---\n# Verify\n## 1. 自查结论\nOK\n## 2. 测试执行记录\nPASS\n",
+    )
+    .unwrap();
+    engine
+        .register_artifact(RegisterArtifactParams {
+            flow_id,
+            node_key: "fix-cycle/self-review",
+            artifact_name: "verify-report",
+            from_path: Some(ver_f),
+            from_git: false,
+            registered_by: "reviewer",
+        })
+        .unwrap();
+    for nk in ["fix-cycle/patch", "fix-cycle/self-review", "fix-cycle/end"] {
+        let mut n = store.get_node(flow_id, nk).unwrap();
+        n.status = "completed".into();
+        n.active_output = Some("next".into());
+        store.upsert_node(&n).unwrap();
+    }
+    let mut fc_run = store.get_node(flow_id, "fix-cycle").unwrap();
+    fc_run.status = "running".into();
+    store.upsert_node(&fc_run).unwrap();
+
+    let resume_r = orch
+        .resume_node_async(
+            flow_id,
+            "fix-cycle",
+            Some(&fail_r.run_id),
+            Some("确认内部已收敛（测试漏调 zf_node_report 时的兜底通知）"),
+            Some(&root_sess.run_id),
+            "_orchestrator",
+            Duration::from_secs(15),
+            None,
+        )
+        .unwrap();
+
+    wait_until("converged sub-orchestrator sends fallback auto_completion", || {
+        store
+            .list_agent_messages(flow_id, Some(&resume_r.run_id))
+            .unwrap_or_default()
+            .iter()
+            .any(|m| {
+                m.kind == "auto_completion"
+                    && m.to_run_id == root_sess.run_id
+                    && m.delivery_status == "delivered_resumed"
+                    && m.metadata["deliverables_passed"] == true
+            })
+    })
+    .await;
+    assert_eq!(
+        store.get_agent_session(&resume_r.run_id).unwrap().status,
+        "completed"
+    );
+
+    ipc_srv.shutdown();
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}
+
+/// 验证子编排静止停滞时的有界自唤醒与非完成态告警，以及子节点人工停止后的静默暂停：
+/// 1. 子编排未派发任何子节点且未收敛便退出 -> 触发恰好 1 次 `auto_stall_nudge` 自检提醒；
+/// 2. 自检后仍无进展 -> 置为 `stalled` 并向父级发送恰好 1 次 `auto_stalled`（绝非 `auto_completion`）；
+/// 3. 当子节点处于人工中断（`interrupted`）时，子编排退出后静默落入 `idle`，不自唤醒也不打扰父级。
+#[tokio::test]
+async fn sub_orchestrator_quiescent_stall_self_nudges_once_then_escalates_and_pauses_on_interrupted_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("sub_orch_stall.db")).unwrap();
+    let engine = WorkflowEngine::new("ws-stall", "Stall", dir.path(), &root, store.clone())
+        .unwrap();
+
+    let hotfix_pkg_dir = root.join("official-plugins/hotfix-triage");
+    let raw_hotfix = fs::read_to_string(hotfix_pkg_dir.join("workflow.zf.yaml")).unwrap();
+    let hotfix_stub = raw_hotfix.replace(
+        "orchestrator:\n  agent: zf.core/orchestrator",
+        "orchestrator:\n  agent: zf.core/orchestrator\n  runtime: stub\n  model: stub/v1\nshared:\n  runtime: stub\n  model: stub/v1",
+    );
+    let flow_id = "flow-sub-orch-stall";
+    engine
+        .start_flow(flow_id, &hotfix_stub, serde_json::json!({}))
+        .unwrap();
+    engine.attach_flow_package(flow_id, &hotfix_pkg_dir).unwrap();
+
+    let mut fc = store.get_node(flow_id, "fix-cycle").unwrap();
+    fc.status = "ready".into();
+    store.upsert_node(&fc).unwrap();
+
+    let zpf_dir = dir.path().join("zpf_stall");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = boot_test_host(&zpf_dir, dir.path()).await;
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("sub-orch-stall-e2e");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-stall",
+    );
+    let mut ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer,
+        Arc::new(zf_orchestrator::OrchestratorIpcHandler::new(orch.clone())),
+    )
+    .await
+    .unwrap();
+
+    let root_sess = orch
+        .ensure_root_orchestrator_session(flow_id, "stub", Some("stub/v1"), None)
+        .unwrap();
+
+    // 1. 子编排什么也不做就退出 -> 先自检提醒 1 次 -> 仍无进展则置 stalled 并发 1 次 auto_stalled
+    let fc_r = orch
+        .dispatch_node_async(
+            flow_id,
+            "fix-cycle",
+            "仅输出说明文字，不派发子节点也不调用工具",
+            Some(&root_sess.run_id),
+            "_orchestrator",
+            Duration::from_secs(15),
+            None,
+        )
+        .unwrap();
+
+    wait_until("sub-orchestrator settled in stalled and escalated auto_stalled", || {
+        let sess_stalled = store
+            .get_agent_session(&fc_r.run_id)
+            .is_ok_and(|s| s.status == "stalled" && s.parent_notified);
+        let escalated = store
+            .list_agent_messages(flow_id, Some(&fc_r.run_id))
+            .unwrap_or_default()
+            .iter()
+            .any(|m| {
+                m.kind == "auto_stalled"
+                    && m.to_run_id == root_sess.run_id
+                    && m.delivery_status == "delivered_resumed"
+            });
+        sess_stalled && escalated
+    })
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let msgs_phase1 = store
+        .list_agent_messages(flow_id, Some(&fc_r.run_id))
+        .unwrap();
+    let nudge_count = msgs_phase1
+        .iter()
+        .filter(|m| m.kind == "auto_stall_nudge")
+        .count();
+    let stalled_count = msgs_phase1
+        .iter()
+        .filter(|m| m.kind == "auto_stalled")
+        .count();
+    let auto_comp_count = msgs_phase1
+        .iter()
+        .filter(|m| m.kind == "auto_completion")
+        .count();
+    assert_eq!(nudge_count, 1, "应恰好执行 1 次有界自检提醒");
+    assert_eq!(stalled_count, 1, "应恰好发送 1 次 auto_stalled 告警");
+    assert_eq!(auto_comp_count, 0, "未收敛子编排绝不得发送 auto_completion");
+    assert!(
+        store
+            .get_agent_session(&fc_r.run_id)
+            .unwrap()
+            .finished_at
+            .is_none()
+    );
+
+    // 2. 子节点被人工停止（interrupted）时，再次唤醒子编排并退出 -> 静默落入 idle，不再自唤醒也不发消息给父级
+    let mut patch_node = store.get_node(flow_id, "fix-cycle/patch").unwrap();
+    patch_node.status = "interrupted".into();
+    store.upsert_node(&patch_node).unwrap();
+
+    let _ = orch
+        .resume_node_async(
+            flow_id,
+            "fix-cycle",
+            Some(&fc_r.run_id),
+            Some("检测到子节点已人工暂停，暂停等待人工恢复"),
+            Some(&root_sess.run_id),
+            "_orchestrator",
+            Duration::from_secs(15),
+            None,
+        )
+        .unwrap();
+
+    wait_until("sub-orchestrator pauses in idle when child is interrupted", || {
+        store
+            .get_agent_session(&fc_r.run_id)
+            .is_ok_and(|s| s.status == "idle")
+    })
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let msgs_phase2 = store
+        .list_agent_messages(flow_id, Some(&fc_r.run_id))
+        .unwrap();
+    assert_eq!(
+        msgs_phase2.len(),
+        msgs_phase1.len(),
+        "子节点人工暂停时子编排进入 idle，不得新增任何自检或父级消息"
+    );
 
     ipc_srv.shutdown();
     if let Ok(host) = Arc::try_unwrap(zpf_host) {
