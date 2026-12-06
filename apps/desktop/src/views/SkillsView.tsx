@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { api, isTauriEnv } from "../api";
 import { MarkdownContent } from "../components/chat/MarkdownContent";
+import { RemotePathPickerModal } from "../components/remote/RemotePathPickerModal";
 import {
   Badge,
   Button,
@@ -31,6 +32,8 @@ import type { SharedSkill } from "../types";
 interface Props {
   skills: SharedSkill[];
   onUpdated: (next: SharedSkill[]) => void;
+  isRemote?: boolean;
+  remoteLabel?: string | null;
 }
 
 function sourceBadgeMeta(source: string): {
@@ -49,28 +52,19 @@ function sourceBadgeMeta(source: string): {
   }
 }
 
-export function SkillsView({ skills, onUpdated }: Props) {
+export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }: Props) {
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string>(skills[0]?.id ?? "");
   const [viewMode, setViewMode] = useState<"rendered" | "source">("rendered");
   const [busy, setBusy] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<SharedSkill | null>(null);
+  const [remoteSkillPickerOpen, setRemoteSkillPickerOpen] = useState(false);
 
   const selected = skills.find((s) => s.id === selectedId) ?? skills[0] ?? null;
 
-  const handleImportSkillDir = async () => {
-    if (!isTauriEnv()) {
-      toast.warn("请在桌面端中选择本地 Skill 目录导入");
-      return;
-    }
+  const importSkillPath = async (picked: string) => {
+    setBusy(true);
     try {
-      const picked = await open({
-        directory: true,
-        multiple: false,
-        title: "选择包含 SKILL.md 的 Skill 目录",
-      });
-      if (typeof picked !== "string" || !picked.trim()) return;
-      setBusy(true);
       const imported = await api.importSkillFromPath(picked);
       const next = await api.listSharedSkills();
       onUpdated(next);
@@ -83,12 +77,34 @@ export function SkillsView({ skills, onUpdated }: Props) {
     }
   };
 
+  const handleImportSkillDir = async () => {
+    if (isRemote) {
+      setRemoteSkillPickerOpen(true);
+      return;
+    }
+    if (!isTauriEnv()) {
+      toast.warn("请在桌面端中选择本地 Skill 目录导入");
+      return;
+    }
+    try {
+      const picked = await open({
+        directory: true,
+        multiple: false,
+        title: "选择包含 SKILL.md 的 Skill 目录",
+      });
+      if (typeof picked !== "string" || !picked.trim()) return;
+      await importSkillPath(picked);
+    } catch (e) {
+      toast.err(String(e));
+    }
+  };
+
   const handleScanLocal = async () => {
     setBusy(true);
     try {
       const next = await api.scanLocalSkills();
       onUpdated(next);
-      toast.ok(`已同步本机 Skills，共 ${next.length} 个`);
+      toast.ok(`已同步${isRemote ? "远端" : "本机"} Skills，共 ${next.length} 个`);
     } catch (e) {
       toast.err(String(e));
     } finally {
@@ -163,7 +179,7 @@ export function SkillsView({ skills, onUpdated }: Props) {
             onClick={() => void handleScanLocal()}
           >
             {busy ? <RefreshCw size={14} className="zf-spin" /> : <Download size={14} />}
-            同步本机
+            {isRemote ? "同步远端" : "同步本机"}
           </Button>
           <Button
             variant="primary"
@@ -379,6 +395,17 @@ export function SkillsView({ skills, onUpdated }: Props) {
           )}
         </div>
       </Modal>
+
+      {isRemote && (
+        <RemotePathPickerModal
+          open={remoteSkillPickerOpen}
+          onClose={() => setRemoteSkillPickerOpen(false)}
+          mode="directory"
+          title="选择远端 Skill 目录（含 SKILL.md）"
+          hostLabel={remoteLabel ?? undefined}
+          onSelect={(picked) => void importSkillPath(picked)}
+        />
+      )}
     </div>
   );
 }

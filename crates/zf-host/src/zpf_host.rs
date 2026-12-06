@@ -227,7 +227,25 @@ catalogs = ["dir:./plugins"]
         );
         std::fs::write(&profile_path, profile_toml)?;
 
-        let contracts = Arc::new(DirContractRegistry::open(&contracts_dir()).with_builtin_kernel());
+        let resolved_contracts_dir = {
+            let candidate = contracts_dir();
+            if candidate.join("zeroflow.wit").is_file() {
+                candidate
+            } else {
+                let fallback = runtime_dir.join("contracts");
+                std::fs::create_dir_all(&fallback)?;
+                let wit_path = fallback.join("zeroflow.wit");
+                let needs_write = std::fs::read_to_string(&wit_path)
+                    .map(|cur| cur != zf_contracts::ZEROFLOW_WIT_SOURCE)
+                    .unwrap_or(true);
+                if needs_write {
+                    std::fs::write(&wit_path, zf_contracts::ZEROFLOW_WIT_SOURCE)?;
+                }
+                fallback
+            }
+        };
+        let contracts =
+            Arc::new(DirContractRegistry::open(&resolved_contracts_dir).with_builtin_kernel());
         let boot = Boot::new()
             .contracts(contracts)
             .static_plugin(&zf_hook_builtin::PLUGIN)

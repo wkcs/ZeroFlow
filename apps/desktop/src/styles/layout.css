@@ -154,6 +154,10 @@
   color: var(--zf-text-primary);
 }
 
+.zf-win-btn svg {
+  pointer-events: none;
+}
+
 .zf-win-btn:active {
   background: var(--zf-bg-active);
 }
@@ -4093,4 +4097,506 @@
   flex-wrap: wrap;
   gap: 5px;
   min-width: 0;
+}
+
+/* ==========================================================================
+   Remote Development (SSH / WSL) — Window Chrome, Modals, Overlay & Path Picker
+   ========================================================================== */
+
+.zf-window-frame.is-remote-ssh {
+  box-shadow: inset 0 2px 0 var(--zf-info);
+}
+
+.zf-window-frame.is-remote-wsl {
+  box-shadow: inset 0 2px 0 var(--zf-ok);
+}
+
+.zf-titlebar-remote-pill {
+  height: 24px;
+  margin-right: 8px;
+  padding: 0 9px;
+  border-radius: var(--zf-radius-pill);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+  max-width: 240px;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-titlebar-remote-pill:hover {
+  background: var(--zf-bg-hover);
+  border-color: var(--zf-border-strong);
+  color: var(--zf-text-primary);
+}
+
+.zf-titlebar-remote-pill.is-remote-ssh {
+  background: var(--zf-info-soft);
+  border-color: var(--zf-info-border);
+  color: var(--zf-info-fg);
+  font-weight: 600;
+}
+
+.zf-titlebar-remote-pill.is-remote-wsl {
+  background: var(--zf-ok-soft);
+  border-color: var(--zf-ok-border);
+  color: var(--zf-ok-fg);
+  font-weight: 600;
+}
+
+.zf-titlebar-remote-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-remote-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.zf-remote-status-dot.is-ok {
+  background: var(--zf-ok);
+}
+
+.zf-remote-status-dot.is-err {
+  background: var(--zf-err);
+}
+
+.zf-remote-status-dot.is-connecting {
+  background: var(--zf-warn);
+  animation: zf-remote-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes zf-remote-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.zf-sidebar-footer {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.zf-sidebar-remote-btn {
+  font-weight: 500;
+  color: var(--zf-text-secondary);
+}
+
+.zf-sidebar-remote-btn.is-remote-ssh {
+  background: var(--zf-info-soft);
+  border-color: var(--zf-info-border);
+  color: var(--zf-info-fg);
+  font-weight: 600;
+}
+
+.zf-sidebar-remote-btn.is-remote-wsl {
+  background: var(--zf-ok-soft);
+  border-color: var(--zf-ok-border);
+  color: var(--zf-ok-fg);
+  font-weight: 600;
+}
+
+/* Remote Connect Modal */
+.zf-remote-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.zf-remote-current-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.zf-remote-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.zf-remote-section-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--zf-text-xs);
+  font-weight: 600;
+  color: var(--zf-text-muted);
+}
+
+.zf-remote-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.zf-remote-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.zf-remote-row-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.zf-remote-row-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: var(--zf-text-sm);
+  font-weight: 600;
+  color: var(--zf-text-primary);
+}
+
+.zf-remote-row-sub {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-remote-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.zf-remote-icon-ssh {
+  color: var(--zf-info);
+  flex-shrink: 0;
+}
+
+.zf-remote-icon-wsl {
+  color: var(--zf-ok);
+  flex-shrink: 0;
+}
+
+.zf-remote-empty-hint {
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-muted);
+  padding: 6px 2px;
+}
+
+.zf-remote-probe-result.is-ok {
+  border-color: var(--zf-ok-border);
+  background: var(--zf-ok-soft);
+  color: var(--zf-ok-fg);
+}
+
+.zf-remote-probe-result.is-err {
+  border-color: var(--zf-err-border);
+  background: var(--zf-err-soft);
+  color: var(--zf-err-fg);
+}
+
+.zf-remote-footer-tip {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-faint);
+  padding-top: 6px;
+  border-top: 1px solid var(--zf-border-subtle);
+}
+
+.zf-remote-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.zf-remote-advanced-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  padding: 4px 0;
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-xs);
+  font-weight: 600;
+  cursor: pointer;
+  align-self: flex-start;
+}
+
+.zf-remote-advanced-toggle:hover {
+  color: var(--zf-text-primary);
+}
+
+/* Remote Window Connecting / Error Overlay */
+.zf-remote-overlay {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  overflow: auto;
+  background: var(--zf-bg-canvas);
+}
+
+.zf-remote-overlay-card {
+  width: 100%;
+  max-width: 680px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.zf-remote-overlay-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.zf-remote-overlay-title-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.zf-remote-icon-chip {
+  width: 38px;
+  height: 38px;
+  border-radius: var(--zf-radius-lg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.zf-remote-icon-chip.is-ssh {
+  background: var(--zf-info-soft);
+  border: 1px solid var(--zf-info-border);
+  color: var(--zf-info-fg);
+}
+
+.zf-remote-icon-chip.is-wsl {
+  background: var(--zf-ok-soft);
+  border: 1px solid var(--zf-ok-border);
+  color: var(--zf-ok-fg);
+}
+
+.zf-remote-overlay-title {
+  margin: 0;
+  font-size: var(--zf-text-lg);
+  font-weight: 600;
+  color: var(--zf-text-primary);
+}
+
+.zf-remote-overlay-sub {
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-muted);
+  margin-top: 2px;
+}
+
+.zf-remote-steps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.zf-remote-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-subtle);
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-muted);
+}
+
+.zf-remote-step.is-current {
+  border-color: var(--zf-info-border);
+  background: var(--zf-info-soft);
+  color: var(--zf-info-fg);
+  font-weight: 600;
+}
+
+.zf-remote-step.is-done {
+  border-color: var(--zf-ok-border);
+  background: var(--zf-ok-soft);
+  color: var(--zf-ok-fg);
+}
+
+.zf-remote-step-num {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--zf-bg-active);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+.zf-remote-status-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-subtle);
+  font-size: var(--zf-text-sm);
+  color: var(--zf-text-secondary);
+}
+
+.zf-remote-status-box.is-err {
+  border-color: var(--zf-err-border);
+  background: var(--zf-err-soft);
+  color: var(--zf-err-fg);
+}
+
+.zf-remote-fix-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.zf-remote-logs-wrap {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-inset);
+  overflow: hidden;
+}
+
+.zf-remote-logs-header {
+  padding: 6px 10px;
+  font-size: var(--zf-text-2xs);
+  font-weight: 600;
+  color: var(--zf-text-muted);
+  border-bottom: 1px solid var(--zf-border-subtle);
+}
+
+.zf-remote-logs-body {
+  margin: 0;
+  padding: 10px;
+  max-height: 180px;
+  overflow: auto;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--zf-text-secondary);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.zf-remote-overlay-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* Remote Filesystem Path Picker */
+.zf-path-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.zf-path-picker-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.zf-path-picker-toolbar > .zf-input-wrap {
+  flex: 1;
+}
+
+.zf-remote-inline-error {
+  padding: 8px 10px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-err-border);
+  background: var(--zf-err-soft);
+  color: var(--zf-err-fg);
+  font-size: var(--zf-text-xs);
+}
+
+.zf-path-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  height: 340px;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-inset);
+}
+
+.zf-path-picker-row {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--zf-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--zf-text-primary);
+  font-size: var(--zf-text-sm);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  text-align: left;
+  flex-shrink: 0;
+}
+
+.zf-path-picker-row:hover {
+  background: var(--zf-bg-hover);
+}
+
+.zf-path-picker-row.is-selected {
+  background: var(--zf-accent-soft);
+  border-color: var(--zf-accent-border);
+}
+
+.zf-path-picker-row-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.zf-path-picker-icon {
+  flex-shrink: 0;
+  color: var(--zf-text-muted);
+}
+
+.zf-path-picker-icon.is-dir {
+  color: var(--zf-info);
+}
+
+.zf-path-picker-meta {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-faint);
+  flex-shrink: 0;
 }

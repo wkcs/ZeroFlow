@@ -59,6 +59,8 @@ interface Props {
   onSharedMcpsUpdated: (next: SharedMcpServer[]) => void;
   plugins: PluginDescriptor[];
   onPluginsUpdated: (next: PluginDescriptor[]) => void;
+  isRemote?: boolean;
+  remoteLabel?: string | null;
 }
 
 export function SettingsView({
@@ -73,6 +75,8 @@ export function SettingsView({
   onSharedMcpsUpdated,
   plugins,
   onPluginsUpdated,
+  isRemote = false,
+  remoteLabel,
 }: Props) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const { mode, resolvedMode, theme, density, setMode, setTheme, setDensity } = useTheme();
@@ -320,6 +324,8 @@ export function SettingsView({
           <RuntimesView
             runtimeConfigs={runtimeConfigs}
             onUpdated={onRuntimeConfigsUpdated}
+            isRemote={isRemote}
+            remoteLabel={remoteLabel}
           />
         )}
 
@@ -334,11 +340,16 @@ export function SettingsView({
         )}
 
         {section === "skills" && (
-          <SkillsView skills={sharedSkills} onUpdated={onSharedSkillsUpdated} />
+          <SkillsView
+            skills={sharedSkills}
+            onUpdated={onSharedSkillsUpdated}
+            isRemote={isRemote}
+            remoteLabel={remoteLabel}
+          />
         )}
 
         {section === "mcps" && (
-          <McpView mcps={sharedMcps} onUpdated={onSharedMcpsUpdated} />
+          <McpView mcps={sharedMcps} onUpdated={onSharedMcpsUpdated} isRemote={isRemote} />
         )}
 
         {section === "plugins" && (

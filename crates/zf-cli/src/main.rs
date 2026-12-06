@@ -143,6 +143,21 @@ enum TopCmd {
         #[command(subcommand)]
         sub: HookCmd,
     },
+    /// 启动 ZeroFlow 远端无头工作台服务（供桌面端 SSH / WSL 远程窗口直连，零开放端口）
+    Serve {
+        /// 以标准输入输出多路复用 JSON-RPC + 事件流模式运行（默认模式）
+        #[arg(long, default_value_t = true)]
+        stdio: bool,
+        /// 覆盖远端 ZEROFLOW_HOME 数据目录（缺省 ~/.zeroflow）
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// 覆盖内置资产根目录（缺省自动解析或释放编译期内嵌资产）
+        #[arg(long)]
+        builtins_root: Option<PathBuf>,
+        /// 仅输出协议版本与主机平台信息 JSON 并立即退出（供远端探测使用）
+        #[arg(long)]
+        info: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -781,6 +796,21 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let TopCmd::Serve {
+        stdio: _,
+        data_dir,
+        builtins_root,
+        info,
+    } = &cli.cmd
+    {
+        if *info {
+            println!("{}", zf_workbench::server::server_info_json());
+            return Ok(());
+        }
+        return zf_workbench::server::run_stdio_server(data_dir.clone(), builtins_root.clone())
+            .await;
+    }
+
     if let TopCmd::Flow {
         sub: FlowCmd::Validate { path },
     } = &cli.cmd
@@ -1334,6 +1364,7 @@ async fn main() -> Result<()> {
         },
         TopCmd::Validate { .. }
         | TopCmd::Doctor
+        | TopCmd::Serve { .. }
         | TopCmd::Market { .. }
         | TopCmd::Mcp
         | TopCmd::Hook { .. } => unreachable!(),

@@ -19,6 +19,7 @@ zf-host.workspace = true
 zf-market.workspace = true
 zf-store.workspace = true
 zf-vault.workspace = true
+zf-workbench.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true

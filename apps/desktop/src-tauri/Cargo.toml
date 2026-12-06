@@ -17,6 +17,7 @@ async-trait.workspace = true
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tar.workspace = true
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tokio.workspace = true
@@ -30,6 +31,7 @@ zf-notifier-desktop.workspace = true
 zf-orchestrator.workspace = true
 zf-store.workspace = true
 zf-vault.workspace = true
+zf-workbench.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

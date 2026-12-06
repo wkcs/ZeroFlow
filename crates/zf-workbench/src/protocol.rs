@@ -1,0 +1,666 @@
+//! ZeroFlow 远端工作台多路复用 JSON-RPC + 事件流线协议。
+
+use serde::{Deserialize, Serialize};
+use zf_contracts::model::ApprovalVerdict;
+
+use crate::service::{
+    AgentProfileInput, HostInfoDto, MarketPublishParams, RuntimeConfigInput, SharedMcpInput,
+    WorkspaceConfigInput,
+};
+use crate::state::WorkbenchBackend;
+
+/// 协议版本号。
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// 线协议帧前缀：屏蔽远端登录 Shell / MOTD / `.bashrc` 或插件 stdout 杂音。
+pub const RPC_FRAME_PREFIX: &str = "@@ZF_RPC@@";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireMessage {
+    Ready {
+        protocol: u32,
+        host: HostInfoDto,
+    },
+    Request {
+        id: u64,
+        method: String,
+        #[serde(default)]
+        params: serde_json::Value,
+    },
+    Response {
+        id: u64,
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result: Option<serde_json::Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    Event {
+        event: String,
+        payload: serde_json::Value,
+    },
+    Ping {
+        id: u64,
+    },
+    Pong {
+        id: u64,
+    },
+}
+
+pub fn encode_wire_frame(msg: &WireMessage) -> Result<Vec<u8>, serde_json::Error> {
+    let json = serde_json::to_string(msg)?;
+    let mut bytes = Vec::with_capacity(RPC_FRAME_PREFIX.len() + json.len() + 1);
+    bytes.extend_from_slice(RPC_FRAME_PREFIX.as_bytes());
+    bytes.extend_from_slice(json.as_bytes());
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// 解析一行 stdout：若不以 `RPC_FRAME_PREFIX` 开头则返回 `None`（视为诊断日志输出）。
+pub fn decode_wire_frame(line: &str) -> Option<Result<WireMessage, serde_json::Error>> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let body = trimmed.strip_prefix(RPC_FRAME_PREFIX)?;
+    Some(serde_json::from_str::<WireMessage>(body))
+}
+
+fn parse_params<T: for<'de> Deserialize<'de>>(params: serde_json::Value) -> Result<T, String> {
+    serde_json::from_value(params).map_err(|e| format!("RPC 参数解析失败: {e}"))
+}
+
+fn to_json<T: Serialize>(val: T) -> Result<serde_json::Value, String> {
+    serde_json::to_value(val).map_err(|e| format!("RPC 结果序列化失败: {e}"))
+}
+
+pub async fn dispatch_rpc(
+    backend: &WorkbenchBackend,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    match method {
+        "host_info" => to_json(backend.svc_host_info()),
+        "fs_list_dir" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(default)]
+                path: Option<String>,
+                #[serde(default)]
+                include_files: bool,
+                #[serde(default)]
+                show_hidden: bool,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_fs_list_dir(p.path.as_deref(), p.include_files, p.show_hidden)?)
+        }
+        "list_workspaces" => to_json(backend.svc_list_workspaces()?),
+        "register_workspace" => {
+            #[derive(Deserialize)]
+            struct P {
+                name: String,
+                root_path: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_register_workspace(&p.name, &p.root_path)?)
+        }
+        "list_flows" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_list_flows(&p.workspace_id)?)
+        }
+        "start_flow" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                workflow_yaml: String,
+                #[serde(default)]
+                inputs: serde_json::Value,
+                #[serde(default)]
+                flow_id: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_start_flow(&p.workspace_id, &p.workflow_yaml, p.inputs, p.flow_id)
+                    .await?,
+            )
+        }
+        "get_flow_detail" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_get_flow_detail(&p.workspace_id, &p.flow_id).await?)
+        }
+        "dispatch_node" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                node_key: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_dispatch_node(&p.workspace_id, &p.flow_id, &p.node_key)
+                    .await?,
+            )
+        }
+        "expand_dynamic_node" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                container_key: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_expand_dynamic_node(&p.workspace_id, &p.flow_id, &p.container_key)
+                    .await?,
+            )
+        }
+        "execute_node_with_runtime" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                node_key: String,
+                brief: String,
+                #[serde(default)]
+                runtime_override: Option<String>,
+                #[serde(default)]
+                model_override: Option<String>,
+                #[serde(default)]
+                reasoning_effort: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_execute_node_with_options(
+                        &p.workspace_id,
+                        &p.flow_id,
+                        &p.node_key,
+                        &p.brief,
+                        p.runtime_override.as_deref(),
+                        p.model_override.as_deref(),
+                        p.reasoning_effort.as_deref(),
+                    )
+                    .await?,
+            )
+        }
+        "trigger_rework" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                target_node_key: String,
+                reason: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_trigger_rework(&p.workspace_id, &p.flow_id, &p.target_node_key, &p.reason)
+                    .await?,
+            )
+        }
+        "recover_flow" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_recover_flow(&p.workspace_id, &p.flow_id).await?)
+        }
+        "archive_flow" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_archive_flow(&p.workspace_id, &p.flow_id).await?)
+        }
+        "unarchive_flow" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_unarchive_flow(&p.workspace_id, &p.flow_id).await?)
+        }
+        "delete_flow" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+            }
+            let p: P = parse_params(params)?;
+            backend.svc_delete_flow(&p.workspace_id, &p.flow_id).await?;
+            Ok(serde_json::Value::Null)
+        }
+        "chat_orchestrator" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                message: String,
+                #[serde(default)]
+                runtime_override: Option<String>,
+                #[serde(default)]
+                model_override: Option<String>,
+                #[serde(default)]
+                reasoning_effort: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_chat_orchestrator_opts(
+                        &p.workspace_id,
+                        &p.flow_id,
+                        &p.message,
+                        p.runtime_override.as_deref(),
+                        p.model_override.as_deref(),
+                        p.reasoning_effort.as_deref(),
+                    )
+                    .await?,
+            )
+        }
+        "interrupt_orchestrator" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_interrupt_orchestrator(&p.workspace_id, &p.flow_id)
+                    .await?,
+            )
+        }
+        "revert_orchestrator_turn" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                transcript_item_id: i64,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_revert_orchestrator_turn(
+                        &p.workspace_id,
+                        &p.flow_id,
+                        p.transcript_item_id,
+                    )
+                    .await?,
+            )
+        }
+        "send_orchestrator_followup" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                message: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_send_orchestrator_followup(&p.workspace_id, &p.flow_id, &p.message)
+                    .await?,
+            )
+        }
+        "list_agent_sessions" => {
+            #[derive(Deserialize)]
+            struct P {
+                flow_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_list_agent_sessions(&p.flow_id)?)
+        }
+        "interrupt_node" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                node_key: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_interrupt_node(&p.workspace_id, &p.flow_id, &p.node_key)
+                    .await?,
+            )
+        }
+        "send_agent_message" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                to_session: String,
+                message: String,
+            }
+            let p: P = parse_params(params)?;
+            backend
+                .svc_send_agent_message(&p.workspace_id, &p.flow_id, &p.to_session, &p.message)
+                .await
+        }
+        "list_transcripts" => {
+            #[derive(Deserialize)]
+            struct P {
+                flow_id: String,
+                #[serde(default)]
+                channel: Option<String>,
+                #[serde(default)]
+                node_key: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_list_transcripts(
+                &p.flow_id,
+                p.channel.as_deref(),
+                p.node_key.as_deref(),
+            )?)
+        }
+        "list_artifacts" => {
+            #[derive(Deserialize)]
+            struct P {
+                flow_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_list_artifacts(&p.flow_id)?)
+        }
+        "get_artifact_diff" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                artifact_key: String,
+                #[serde(default)]
+                from_version: Option<u32>,
+                #[serde(default)]
+                to_version: Option<u32>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_get_artifact_diff(
+                        &p.workspace_id,
+                        &p.flow_id,
+                        &p.artifact_key,
+                        p.from_version,
+                        p.to_version,
+                    )
+                    .await?,
+            )
+        }
+        "get_artifact_content" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                artifact_key: String,
+                #[serde(default)]
+                version: Option<u32>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_get_artifact_content(
+                        &p.workspace_id,
+                        &p.flow_id,
+                        &p.artifact_key,
+                        p.version,
+                    )
+                    .await?,
+            )
+        }
+        "get_artifact_preview" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                artifact_key: String,
+                #[serde(default)]
+                version: Option<u32>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_get_artifact_preview(
+                        &p.workspace_id,
+                        &p.flow_id,
+                        &p.artifact_key,
+                        p.version,
+                    )
+                    .await?,
+            )
+        }
+        "list_approvals" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(default)]
+                flow_id: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_list_approvals(p.flow_id.as_deref())?)
+        }
+        "submit_approval" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                approval_id: String,
+                verdict: ApprovalVerdict,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_submit_approval(&p.workspace_id, &p.approval_id, p.verdict)
+                    .await?,
+            )
+        }
+        "list_review_threads" => {
+            #[derive(Deserialize)]
+            struct P {
+                flow_id: String,
+                #[serde(default)]
+                artifact_key: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_list_review_threads(&p.flow_id, p.artifact_key.as_deref())?)
+        }
+        "resolve_review_thread" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                thread_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_resolve_review_thread(&p.workspace_id, &p.flow_id, &p.thread_id)
+                    .await?,
+            )
+        }
+        "validate_workflow_yaml" => {
+            #[derive(Deserialize)]
+            struct P {
+                yaml: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_validate_workflow_yaml(&p.yaml))
+        }
+        "market_search" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(default)]
+                query: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_market_search(&p.query)?)
+        }
+        "market_get_yaml" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+                #[serde(default)]
+                version: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_market_get_yaml(&p.id, p.version.as_deref())?)
+        }
+        "market_get_layout" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+                #[serde(default)]
+                version: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_market_get_layout(&p.id, p.version.as_deref())?)
+        }
+        "market_publish_from_yaml" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+                name: String,
+                version: String,
+                description: String,
+                #[serde(default)]
+                tags: Vec<String>,
+                workflow_yaml: String,
+                #[serde(default)]
+                layout_json: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_market_publish_from_yaml(MarketPublishParams {
+                id: &p.id,
+                name: &p.name,
+                version: &p.version,
+                description: &p.description,
+                tags: p.tags,
+                workflow_yaml: &p.workflow_yaml,
+                layout_json: p.layout_json,
+            })?)
+        }
+        "market_delete_workflow" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+                version: String,
+            }
+            let p: P = parse_params(params)?;
+            backend.svc_market_delete_workflow(&p.id, &p.version)?;
+            Ok(serde_json::Value::Null)
+        }
+        "probe_runtimes" => to_json(backend.svc_probe_runtimes().await?),
+        "list_plugins" => to_json(backend.svc_list_plugins()),
+        "list_runtime_configs" => to_json(backend.svc_list_runtime_configs()?),
+        "scan_runtime" => {
+            #[derive(Deserialize)]
+            struct P {
+                runtime_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_scan_runtime(&p.runtime_id).await?)
+        }
+        "scan_local_runtimes" => to_json(backend.svc_scan_local_runtimes().await?),
+        "save_runtime_config" => {
+            #[derive(Deserialize)]
+            struct P {
+                input: RuntimeConfigInput,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_save_runtime_config(p.input).await?)
+        }
+        "update_workspace_config" => {
+            #[derive(Deserialize)]
+            struct P {
+                input: WorkspaceConfigInput,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_update_workspace_config(p.input)?)
+        }
+        "list_agents" => to_json(backend.svc_list_agents()?),
+        "save_agent" => {
+            #[derive(Deserialize)]
+            struct P {
+                input: AgentProfileInput,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_save_agent(p.input)?)
+        }
+        "delete_agent" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+            }
+            let p: P = parse_params(params)?;
+            backend.svc_delete_agent(&p.id)?;
+            Ok(serde_json::Value::Null)
+        }
+        "reset_builtin_agent" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_reset_builtin_agent(&p.id)?)
+        }
+        "preview_merged_agent_config" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                agent_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_preview_merged_agent_config(&p.workspace_id, &p.agent_id)?)
+        }
+        "list_shared_skills" => to_json(backend.svc_list_shared_skills()?),
+        "import_skill_from_path" => {
+            #[derive(Deserialize)]
+            struct P {
+                source_path: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_import_skill_from_path(&p.source_path)?)
+        }
+        "delete_shared_skill" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+            }
+            let p: P = parse_params(params)?;
+            backend.svc_delete_shared_skill(&p.id)?;
+            Ok(serde_json::Value::Null)
+        }
+        "scan_local_skills" => to_json(backend.svc_scan_local_skills()?),
+        "list_shared_mcps" => to_json(backend.svc_list_shared_mcps()?),
+        "save_shared_mcp" => {
+            #[derive(Deserialize)]
+            struct P {
+                input: SharedMcpInput,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_save_shared_mcp(p.input)?)
+        }
+        "delete_shared_mcp" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+            }
+            let p: P = parse_params(params)?;
+            backend.svc_delete_shared_mcp(&p.id)?;
+            Ok(serde_json::Value::Null)
+        }
+        "scan_local_mcps" => to_json(backend.svc_scan_local_mcps()?),
+        other => Err(format!("未知远端 RPC 方法: `{other}`")),
+    }
+}

@@ -10,18 +10,24 @@ import {
   FolderPlus,
   MessageSquarePlus,
   Play,
+  Plug,
   Plus,
   Search,
+  Server,
   Settings,
   Settings2,
   SlidersHorizontal,
   Store,
+  Terminal,
   Trash2,
   Workflow,
 } from "lucide-react";
 import { api, isTauriEnv, subscribeTauriEvent } from "./api";
 import { WindowTitleBar } from "./components/WindowTitleBar";
 import { WorkspaceConfigModal } from "./components/WorkspaceConfigModal";
+import { RemoteConnectModal } from "./components/remote/RemoteConnectModal";
+import { RemoteConnectionOverlay } from "./components/remote/RemoteConnectionOverlay";
+import { RemotePathPickerModal } from "./components/remote/RemotePathPickerModal";
 import {
   Badge,
   Button,
@@ -41,9 +47,11 @@ import type {
   FlowRecord,
   MarketEntry,
   PluginDescriptor,
+  RemoteConnectionStatus,
   RuntimeView,
   SharedMcpServer,
   SharedSkill,
+  WindowContext,
   WorkspaceRecord,
 } from "./types";
 import { ApprovalCenterView } from "./views/ApprovalCenterView";
@@ -137,6 +145,10 @@ function statusDotClass(status: string): string | null {
 }
 
 export function App() {
+  const [windowContext, setWindowContext] = useState<WindowContext | null>(null);
+  const [remoteModalOpen, setRemoteModalOpen] = useState(false);
+  const [remoteDirPickerOpen, setRemoteDirPickerOpen] = useState(false);
+
   const [tab, setTab] = useState<Tab>("flow");
   const [studioDirty, setStudioDirty] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -146,8 +158,16 @@ export function App() {
   const tabRef = useRef<Tab>(tab);
   const studioDirtyRef = useRef(false);
   const bypassCloseGuardRef = useRef(false);
+  const wasBackendReadyRef = useRef(false);
   tabRef.current = tab;
   studioDirtyRef.current = studioDirty;
+
+  const isRemote = windowContext?.mode === "remote";
+  const remoteKind = isRemote ? windowContext?.target?.kind ?? null : null;
+  const remoteLabel = isRemote ? windowContext?.target?.label ?? null : null;
+  const isBackendReady =
+    windowContext !== null &&
+    (windowContext.mode === "local" || windowContext.status.phase === "connected");
 
   const runWithStudioGuard = useCallback((action: () => void) => {
     if (tabRef.current === "studio" && studioDirtyRef.current && studioRef.current) {
@@ -300,8 +320,90 @@ export function App() {
     }
   }, [refreshAllProjectFlows]);
 
+  // 首帧获取当前窗口上下文（本地窗口 vs 独立 SSH/WSL 远端窗口），并订阅远端连接状态事件
   useEffect(() => {
-    void loadBootstrap();
+    let active = true;
+    const cleanups: Array<() => void> = [];
+
+    void api
+      .getWindowContext()
+      .then((ctx) => {
+        if (!active) return;
+        setWindowContext(ctx);
+        if (ctx.mode === "remote" && ctx.target) {
+          const prefix = ctx.target.kind === "wsl" ? "WSL" : "SSH";
+          document.title = `ZeroFlow [${prefix}: ${ctx.target.label}]`;
+        } else {
+          document.title = "ZeroFlow";
+        }
+      })
+      .catch((e) => {
+        if (active) toast.err(`初始化窗口上下文失败: ${String(e)}`);
+      });
+
+    void subscribeTauriEvent<RemoteConnectionStatus>("zeroflow://remote-status", (nextStatus) => {
+      if (!active) return;
+      setWindowContext((prev) =>
+        prev
+          ? {
+              ...prev,
+              status: nextStatus,
+              host_info: nextStatus.host_info ?? prev.host_info,
+            }
+          : prev
+      );
+    }).then((fn) => cleanups.push(fn));
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === ",") {
+        e.preventDefault();
+        runWithStudioGuard(() => {
+          setTab((prev) => (prev === "settings" ? "flow" : "settings"));
+        });
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "r") {
+        e.preventDefault();
+        setRemoteModalOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+
+    if (isTauriEnv()) {
+      void getCurrentWindow()
+        .onCloseRequested((event) => {
+          if (bypassCloseGuardRef.current) return;
+          if (tabRef.current === "studio" && studioDirtyRef.current && studioRef.current) {
+            event.preventDefault();
+            studioRef.current.requestLeave(() => {
+              bypassCloseGuardRef.current = true;
+              const win = getCurrentWindow();
+              void win.destroy().catch(() => win.close().catch(() => {}));
+            }, "close");
+          }
+        })
+        .then((unlisten) => {
+          if (active) cleanups.push(unlisten);
+          else unlisten();
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      active = false;
+      window.removeEventListener("keydown", onKeyDown);
+      for (const fn of cleanups) fn();
+    };
+  }, [runWithStudioGuard]);
+
+  // 仅当当前窗口绑定的后端（本地或对应远端机器）就绪后，才拉取工作台资源与订阅业务事件
+  useEffect(() => {
+    if (!isBackendReady) {
+      wasBackendReadyRef.current = false;
+      return;
+    }
+    if (!wasBackendReadyRef.current) {
+      wasBackendReadyRef.current = true;
+      void loadBootstrap();
+    }
     let active = true;
     const cleanups: Array<() => void> = [];
 
@@ -332,41 +434,11 @@ export function App() {
       });
     }).then((fn) => cleanups.push(fn));
 
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === ",") {
-        e.preventDefault();
-        runWithStudioGuard(() => {
-          setTab((prev) => (prev === "settings" ? "flow" : "settings"));
-        });
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-
-    if (isTauriEnv()) {
-      void getCurrentWindow()
-        .onCloseRequested((event) => {
-          if (bypassCloseGuardRef.current) return;
-          if (tabRef.current === "studio" && studioDirtyRef.current && studioRef.current) {
-            event.preventDefault();
-            studioRef.current.requestLeave(() => {
-              bypassCloseGuardRef.current = true;
-              void getCurrentWindow().close().catch(() => {});
-            }, "close");
-          }
-        })
-        .then((unlisten) => {
-          if (active) cleanups.push(unlisten);
-          else unlisten();
-        })
-        .catch(() => {});
-    }
-
     return () => {
       active = false;
-      window.removeEventListener("keydown", onKeyDown);
       for (const fn of cleanups) fn();
     };
-  }, [loadBootstrap, refreshAllProjectFlows, runWithStudioGuard]);
+  }, [isBackendReady, loadBootstrap, refreshAllProjectFlows]);
 
   const handleBindProject = async () => {
     if (!newWsName.trim() || !newWsPath.trim()) return;
@@ -506,6 +578,8 @@ export function App() {
     <div
       className={`zf-window-frame ${isTauriEnv() ? "is-tauri" : ""} ${
         windowMaximized ? "is-maximized" : ""
+      } ${remoteKind === "ssh" ? "is-remote-ssh" : ""} ${
+        remoteKind === "wsl" ? "is-remote-wsl" : ""
       }`.trim()}
     >
       <WindowTitleBar
@@ -514,10 +588,37 @@ export function App() {
         contextSub={titlebarContext.sub}
         contextTitle={titlebarContext.title}
         onMaximizedChange={setWindowMaximized}
+        windowContext={windowContext}
+        onOpenRemoteModal={() => setRemoteModalOpen(true)}
       />
 
       <ToastHost />
 
+      {isRemote && windowContext?.target && windowContext.status.phase !== "connected" ? (
+        <RemoteConnectionOverlay
+          target={windowContext.target}
+          status={windowContext.status}
+          onStatusUpdated={(nextStatus) =>
+            setWindowContext((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    status: nextStatus,
+                    host_info: nextStatus.host_info ?? prev.host_info,
+                  }
+                : prev
+            )
+          }
+          onCloseWindow={() => {
+            if (isTauriEnv()) {
+              const win = getCurrentWindow();
+              void win.close().catch(() => {
+                void win.destroy().catch(() => {});
+              });
+            }
+          }}
+        />
+      ) : (
       <div className={`zf-app-shell ${sidebarCollapsed ? "is-collapsed" : ""}`.trim()}>
         <aside className="zf-sidebar">
           <div className="zf-sidebar-scroll">
@@ -875,8 +976,42 @@ export function App() {
           </div>
         </div>
 
-        {/* 左下角改为「设置」按钮（已取消原主题选择器，原配置与主题均移交设置页） */}
+        {/* 左下角：VS Code 风格远程连接入口 + 设置 */}
         <div className="zf-sidebar-footer">
+          <button
+            type="button"
+            title={
+              isRemote && remoteLabel
+                ? `当前远端：${remoteKind === "wsl" ? "WSL" : "SSH"} · ${remoteLabel}（点击切换或打开其他远端窗口）`
+                : "远程连接 · SSH / WSL (Ctrl + Shift + R)"
+            }
+            className={`zf-nav-item zf-sidebar-remote-btn ${
+              remoteKind === "ssh"
+                ? "is-remote-ssh"
+                : remoteKind === "wsl"
+                  ? "is-remote-wsl"
+                  : ""
+            }`.trim()}
+            onClick={() => setRemoteModalOpen(true)}
+          >
+            <span className="zf-nav-item-main">
+              {remoteKind === "wsl" ? (
+                <Terminal size={15} style={{ flexShrink: 0 }} />
+              ) : remoteKind === "ssh" ? (
+                <Server size={15} style={{ flexShrink: 0 }} />
+              ) : (
+                <Plug size={15} style={{ flexShrink: 0 }} />
+              )}
+              {!sidebarCollapsed && (
+                <span className="zf-nav-label">
+                  {isRemote && remoteLabel
+                    ? `${remoteKind === "wsl" ? "WSL" : "SSH"}: ${remoteLabel}`
+                    : "远程 · SSH / WSL"}
+                </span>
+              )}
+            </span>
+          </button>
+
           <button
             type="button"
             title="设置 (Ctrl + ,)"
@@ -918,8 +1053,12 @@ export function App() {
               <Card style={{ maxWidth: 440, margin: "64px auto" }} padding="lg">
                 <EmptyState
                   icon={<FolderPlus size={20} />}
-                  title="添加本地项目"
-                  description="将代码仓库目录添加为 ZeroFlow 项目后，即可在左侧项目下直接发起并管理多智能体工作流会话。"
+                  title={isRemote ? `添加远端项目 (${remoteLabel ?? "Remote"})` : "添加本地项目"}
+                  description={
+                    isRemote
+                      ? "将远端主机上的代码仓库目录添加为 ZeroFlow 项目，所有运行时、金库与 Git Worktree 均仅在远端执行。"
+                      : "将代码仓库目录添加为 ZeroFlow 项目后，即可在左侧项目下直接发起并管理多智能体工作流会话。"
+                  }
                   action={
                     <Button variant="primary" size="sm" onClick={() => setWsModalOpen(true)}>
                       <FolderPlus size={14} /> 添加项目
@@ -1006,6 +1145,8 @@ export function App() {
               onSharedMcpsUpdated={setSharedMcps}
               plugins={plugins}
               onPluginsUpdated={setPlugins}
+              isRemote={isRemote}
+              remoteLabel={remoteLabel}
             />
           )}
         </div>
@@ -1038,16 +1179,21 @@ export function App() {
             onChange={(e) => setNewWsName(e.target.value)}
           />
         </Field>
-        <Field label="本地路径">
+        <Field label={isRemote ? `远端路径 (${remoteLabel ?? "Remote"})` : "本地路径"}>
           <div style={{ display: "flex", gap: 8 }}>
             <Input
-              placeholder="E:\\projects\\demo"
+              className="zf-mono"
+              placeholder={isRemote ? "/home/user/projects/demo" : "E:\\projects\\demo"}
               value={newWsPath}
               onChange={(e) => setNewWsPath(e.target.value)}
             />
             <Button
               variant="secondary"
               onClick={async () => {
+                if (isRemote) {
+                  setRemoteDirPickerOpen(true);
+                  return;
+                }
                 if (!isTauriEnv()) return;
                 const picked = await open({ directory: true, multiple: false });
                 if (typeof picked === "string") {
@@ -1153,7 +1299,34 @@ export function App() {
           toast.ok(`已保存项目「${updated.name}」配置`);
         }}
       />
+
+      {/* 远端目录选择器（仅远端窗口使用，只浏览远端主机文件系统） */}
+      {isRemote && (
+        <RemotePathPickerModal
+          open={remoteDirPickerOpen}
+          onClose={() => setRemoteDirPickerOpen(false)}
+          mode="directory"
+          title="选择远端项目目录"
+          hostLabel={remoteLabel ?? undefined}
+          initialPath={newWsPath || undefined}
+          onSelect={(picked) => {
+            setNewWsPath(picked);
+            if (!newWsName.trim()) {
+              const seg = picked.replace(/[\\/]+$/, "").split(/[\\/]/).pop();
+              if (seg) setNewWsName(seg);
+            }
+          }}
+        />
+      )}
       </div>
+      )}
+
+      {/* SSH / WSL 远程连接管理弹窗（本地窗口与远端窗口均可随时呼出） */}
+      <RemoteConnectModal
+        open={remoteModalOpen}
+        onClose={() => setRemoteModalOpen(false)}
+        windowContext={windowContext}
+      />
     </div>
   );
 }

@@ -10,11 +10,20 @@ import type {
   EdgeRecord,
   FlowDetail,
   FlowRecord,
+  FsDirListing,
+  HostInfo,
   InlineCommentThread,
   MarketEntry,
   MergedConfigPreview,
   NodeRecord,
+  OpenRemoteWindow,
   PluginDescriptor,
+  RemoteConnectionStatus,
+  RemoteInventory,
+  RemoteProbeResult,
+  RemoteProfile,
+  RemoteProfileInput,
+  RemoteTarget,
   RuntimeConfigInput,
   RuntimeInfo,
   RuntimeView,
@@ -22,6 +31,7 @@ import type {
   SharedMcpServer,
   SharedSkill,
   TranscriptItemRecord,
+  WindowContext,
   WorkflowValidationResult,
   WorkspaceConfigInput,
   WorkspaceRecord,
@@ -2526,4 +2536,170 @@ export const mockBackend = {
   },
 
   scanLocalMcps: async (): Promise<SharedMcpServer[]> => [...state.sharedMcps],
+
+  hostInfo: async (): Promise<HostInfo> => ({
+    hostname: "preview-host",
+    username: "developer",
+    os: "windows",
+    arch: "x86_64",
+    home_dir: "C:\\Users\\developer",
+    zeroflow_home: "C:\\Users\\developer\\.zeroflow",
+    zf_version: "0.1.0",
+    path_sep: "\\",
+  }),
+
+  getWindowContext: async (): Promise<WindowContext> => {
+    const host: HostInfo = {
+      hostname: "preview-host",
+      username: "developer",
+      os: "windows",
+      arch: "x86_64",
+      home_dir: "C:\\Users\\developer",
+      zeroflow_home: "C:\\Users\\developer\\.zeroflow",
+      zf_version: "0.1.0",
+      path_sep: "\\",
+    };
+    return {
+      mode: "local",
+      window_label: "main",
+      target: null,
+      status: {
+        phase: "connected",
+        message: "本地预览模式",
+        checked_paths: [],
+        host_info: host,
+        logs: [],
+      },
+      host_info: host,
+    };
+  },
+
+  fsListDir: async (
+    path?: string,
+    includeFiles = false,
+    _showHidden = false
+  ): Promise<FsDirListing> => {
+    const cur = path?.trim() || "/home/developer";
+    return {
+      path: cur,
+      parent: cur === "/" ? null : "/home",
+      home_dir: "/home/developer",
+      path_sep: "/",
+      entries: [
+        {
+          name: "projects",
+          path: `${cur.replace(/\/$/, "")}/projects`,
+          is_dir: true,
+          is_symlink: false,
+          size_bytes: 0,
+          is_git_repo: false,
+          has_skill_md: false,
+        },
+        {
+          name: "zeroflow",
+          path: `${cur.replace(/\/$/, "")}/zeroflow`,
+          is_dir: true,
+          is_symlink: false,
+          size_bytes: 0,
+          is_git_repo: true,
+          has_skill_md: false,
+        },
+        ...(includeFiles
+          ? [
+              {
+                name: "claude",
+                path: `${cur.replace(/\/$/, "")}/claude`,
+                is_dir: false,
+                is_symlink: false,
+                size_bytes: 2048,
+                is_git_repo: false,
+                has_skill_md: false,
+              },
+            ]
+          : []),
+      ],
+    };
+  },
+
+  remoteListTargets: async (): Promise<RemoteInventory> => ({
+    saved_profiles: [],
+    ssh_config_hosts: [
+      {
+        alias: "dev-linux",
+        hostname: "10.0.0.42",
+        user: "ubuntu",
+        port: 22,
+        identity_file: "~/.ssh/id_ed25519",
+        proxy_jump: null,
+        source_file: "~/.ssh/config",
+      },
+    ],
+    wsl_distros: [
+      { name: "Arch", state: "Running", version: 2, is_default: true },
+      { name: "Ubuntu-24.04", state: "Stopped", version: 2, is_default: false },
+    ],
+    wsl_supported: true,
+    open_windows: [],
+    local_remote_bins_dir: "~/.zeroflow/remote-bins",
+  }),
+
+  remoteSaveProfile: async (input: RemoteProfileInput): Promise<RemoteProfile> => {
+    const now = new Date().toISOString();
+    return {
+      ...input,
+      id: input.id || `${input.kind}:${input.name}`,
+      created_at: now,
+      updated_at: now,
+    };
+  },
+
+  remoteDeleteProfile: async (_id: string): Promise<void> => {},
+
+  remoteOpenWindow: async (
+    target: RemoteTarget,
+    _forceNewWindow = false
+  ): Promise<OpenRemoteWindow> => ({
+    window_label: `remote-${target.kind}-preview`,
+    target,
+    status: {
+      phase: "connected",
+      message: "预览模式模拟已连接",
+      checked_paths: [],
+      logs: [],
+    },
+    reused_existing: false,
+  }),
+
+  remoteFocusWindow: async (_windowLabel: string): Promise<void> => {},
+
+  remoteOpenLocalWindow: async (): Promise<string> => "main",
+
+  remoteReconnect: async (): Promise<RemoteConnectionStatus> => ({
+    phase: "connected",
+    message: "预览模式模拟已重连",
+    checked_paths: [],
+    logs: [],
+  }),
+
+  remoteGetStatus: async (): Promise<RemoteConnectionStatus> => ({
+    phase: "connected",
+    message: "预览模式",
+    checked_paths: [],
+    logs: [],
+  }),
+
+  remoteTestConnection: async (target: RemoteTarget): Promise<RemoteProbeResult> => ({
+    reachable: true,
+    os: "linux",
+    arch: "x86_64",
+    hostname: target.label,
+    username: target.ssh_user ?? target.wsl_user ?? "developer",
+    home_dir: "/home/developer",
+    zf_binary: "/home/developer/.zeroflow-server/bin/zf",
+    zf_version: "0.1.0",
+    zf_protocol: 1,
+    local_deploy_candidate: null,
+    message: `预览模式：模拟探测 ${target.label} 成功`,
+    logs: [],
+  }),
 };

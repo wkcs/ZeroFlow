@@ -471,3 +471,176 @@ export interface WorkflowValidationResult {
   node_count?: number;
   error?: string;
 }
+
+export interface HostInfo {
+  hostname: string;
+  username: string;
+  os: string;
+  arch: string;
+  home_dir: string;
+  zeroflow_home: string;
+  zf_version: string;
+  path_sep: string;
+}
+
+export interface FsEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  is_symlink: boolean;
+  size_bytes: number;
+  is_git_repo: boolean;
+  has_skill_md: boolean;
+}
+
+export interface FsDirListing {
+  path: string;
+  parent: string | null;
+  home_dir: string;
+  path_sep: string;
+  entries: FsEntry[];
+}
+
+export type RemoteKind = "ssh" | "wsl";
+
+export interface RemoteTarget {
+  id: string;
+  kind: RemoteKind;
+  label: string;
+  ssh_host?: string | null;
+  ssh_user?: string | null;
+  ssh_port?: number | null;
+  ssh_identity_file?: string | null;
+  ssh_proxy_jump?: string | null;
+  ssh_extra_args: string[];
+  wsl_distro?: string | null;
+  wsl_user?: string | null;
+  remote_binary_path?: string | null;
+  local_server_binary?: string | null;
+  remote_data_dir?: string | null;
+  default_workspace_path?: string | null;
+  bootstrap_command?: string | null;
+}
+
+export interface RemoteProfile {
+  id: string;
+  kind: RemoteKind;
+  name: string;
+  ssh_host?: string | null;
+  ssh_user?: string | null;
+  ssh_port?: number | null;
+  ssh_identity_file?: string | null;
+  ssh_proxy_jump?: string | null;
+  ssh_extra_args: string[];
+  wsl_distro?: string | null;
+  wsl_user?: string | null;
+  remote_binary_path?: string | null;
+  local_server_binary?: string | null;
+  remote_data_dir?: string | null;
+  default_workspace_path?: string | null;
+  bootstrap_command?: string | null;
+  last_connected_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RemoteProfileInput {
+  id?: string | null;
+  kind: RemoteKind;
+  name: string;
+  ssh_host?: string | null;
+  ssh_user?: string | null;
+  ssh_port?: number | null;
+  ssh_identity_file?: string | null;
+  ssh_proxy_jump?: string | null;
+  ssh_extra_args: string[];
+  wsl_distro?: string | null;
+  wsl_user?: string | null;
+  remote_binary_path?: string | null;
+  local_server_binary?: string | null;
+  remote_data_dir?: string | null;
+  default_workspace_path?: string | null;
+  bootstrap_command?: string | null;
+}
+
+export interface SshConfigHost {
+  alias: string;
+  hostname: string | null;
+  user: string | null;
+  port: number | null;
+  identity_file: string | null;
+  proxy_jump: string | null;
+  source_file: string;
+}
+
+export interface WslDistroInfo {
+  name: string;
+  state: string;
+  version: number;
+  is_default: boolean;
+}
+
+export type RemoteConnectionPhase =
+  | "connecting"
+  | "probing"
+  | "deploying"
+  | "starting"
+  | "connected"
+  | "reconnecting"
+  | "disconnected"
+  | "error";
+
+export interface RemoteConnectionStatus {
+  phase: RemoteConnectionPhase;
+  message: string;
+  error_code?: string | null;
+  detected_os?: string | null;
+  detected_arch?: string | null;
+  checked_paths: string[];
+  expected_local_binary_path?: string | null;
+  remote_binary_used?: string | null;
+  remote_has_cargo?: boolean;
+  remote_has_curl?: boolean;
+  can_auto_install_rust?: boolean;
+  host_info?: HostInfo | null;
+  logs: string[];
+}
+
+export interface WindowContext {
+  mode: "local" | "remote";
+  window_label: string;
+  target: RemoteTarget | null;
+  status: RemoteConnectionStatus;
+  host_info: HostInfo | null;
+}
+
+export interface OpenRemoteWindow {
+  window_label: string;
+  target: RemoteTarget;
+  status: RemoteConnectionStatus;
+  reused_existing: boolean;
+}
+
+export interface RemoteInventory {
+  saved_profiles: RemoteProfile[];
+  ssh_config_hosts: SshConfigHost[];
+  wsl_distros: WslDistroInfo[];
+  wsl_supported: boolean;
+  open_windows: OpenRemoteWindow[];
+  local_remote_bins_dir: string;
+}
+
+export interface RemoteProbeResult {
+  reachable: boolean;
+  os: string | null;
+  arch: string | null;
+  hostname: string | null;
+  username: string | null;
+  home_dir: string | null;
+  zf_binary: string | null;
+  zf_version: string | null;
+  zf_protocol: number | null;
+  local_deploy_candidate: string | null;
+  message: string;
+  logs: string[];
+}
