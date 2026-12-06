@@ -1,19 +1,30 @@
-import { useEffect, useState } from "react";
-import { BookOpen, Download, Plus, Save, Search, Trash2 } from "lucide-react";
-import { api } from "../api";
+import { useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import {
+  BookOpen,
+  Download,
+  FolderInput,
+  FolderOpen,
+  RefreshCw,
+  Search,
+  Trash2,
+} from "lucide-react";
+import { api, isTauriEnv } from "../api";
+import { MarkdownContent } from "../components/chat/MarkdownContent";
 import {
   Badge,
   Button,
   Card,
+  CodeBlock,
   EmptyState,
-  Field,
   Input,
+  Modal,
   Panel,
   PanelBody,
   PanelFooter,
   PanelHeader,
-  Textarea,
-  ToastBanner,
+  SegmentedControl,
+  toast,
 } from "../components/ui";
 import type { SharedSkill } from "../types";
 
@@ -22,83 +33,85 @@ interface Props {
   onUpdated: (next: SharedSkill[]) => void;
 }
 
+function sourceBadgeMeta(source: string): {
+  label: string;
+  variant: "info" | "ok" | "accent" | "neutral";
+} {
+  switch (source) {
+    case "builtin":
+      return { label: "内置", variant: "info" };
+    case "agents_home":
+      return { label: ".agents", variant: "accent" };
+    case "zeroflow":
+      return { label: ".zeroflow", variant: "ok" };
+    default:
+      return { label: source, variant: "neutral" };
+  }
+}
+
 export function SkillsView({ skills, onUpdated }: Props) {
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string>(skills[0]?.id ?? "");
-  const [isNew, setIsNew] = useState(false);
-  const [skId, setSkId] = useState("");
-  const [skName, setSkName] = useState("");
-  const [skDesc, setSkDesc] = useState("");
-  const [skTags, setSkTags] = useState("");
-  const [skContent, setSkContent] = useState("");
-  const [skEnabled, setSkEnabled] = useState(true);
-  const [notice, setNotice] = useState<{ tone: "ok" | "err" | "info"; text: string } | null>(null);
+  const [viewMode, setViewMode] = useState<"rendered" | "source">("rendered");
+  const [busy, setBusy] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<SharedSkill | null>(null);
 
   const selected = skills.find((s) => s.id === selectedId) ?? skills[0] ?? null;
 
-  useEffect(() => {
-    if (isNew || !selected) return;
-    setSkId(selected.id);
-    setSkName(selected.name);
-    setSkDesc(selected.description);
-    setSkTags(selected.tags.join(", "));
-    setSkContent(selected.content_md);
-    setSkEnabled(selected.enabled);
-  }, [selected?.id, selected?.updated_at, isNew]);
-
-  const handleNew = () => {
-    setIsNew(true);
-    setSkId("");
-    setSkName("");
-    setSkDesc("");
-    setSkTags("");
-    setSkContent("# Skill\n\n");
-    setSkEnabled(true);
-  };
-
-  const handleSave = async () => {
-    try {
-      const saved = await api.saveSharedSkill({
-        id: skId.trim(),
-        name: skName.trim() || skId.trim(),
-        description: skDesc.trim(),
-        content_md: skContent,
-        tags: skTags
-          .split(",")
-          .map((t) => t.trim())
-          .filter(Boolean),
-        enabled: skEnabled,
-      });
-      const next = await api.listSharedSkills();
-      onUpdated(next);
-      setIsNew(false);
-      setSelectedId(saved.id);
-      setNotice({ tone: "ok", text: `已保存 ${saved.id}` });
-    } catch (e) {
-      setNotice({ tone: "err", text: String(e) });
+  const handleImportSkillDir = async () => {
+    if (!isTauriEnv()) {
+      toast.warn("请在桌面端中选择本地 Skill 目录导入");
+      return;
     }
-  };
-
-  const handleDelete = async () => {
-    if (!selected) return;
     try {
-      await api.deleteSharedSkill(selected.id);
+      const picked = await open({
+        directory: true,
+        multiple: false,
+        title: "选择包含 SKILL.md 的 Skill 目录",
+      });
+      if (typeof picked !== "string" || !picked.trim()) return;
+      setBusy(true);
+      const imported = await api.importSkillFromPath(picked);
       const next = await api.listSharedSkills();
       onUpdated(next);
-      setSelectedId(next[0]?.id ?? "");
-      setNotice({ tone: "ok", text: `已删除 ${selected.id}` });
+      setSelectedId(imported.id);
+      toast.ok(`已导入 Skill：${imported.id}`);
     } catch (e) {
-      setNotice({ tone: "err", text: String(e) });
+      toast.err(String(e));
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleScanLocal = async () => {
+    setBusy(true);
     try {
       const next = await api.scanLocalSkills();
       onUpdated(next);
-      setNotice({ tone: "info", text: `共 ${next.length} 个 Skill` });
+      toast.ok(`已同步本机 Skills，共 ${next.length} 个`);
     } catch (e) {
-      setNotice({ tone: "err", text: String(e) });
+      toast.err(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setBusy(true);
+    try {
+      await api.deleteSharedSkill(deleteTarget.id);
+      const next = await api.listSharedSkills();
+      onUpdated(next);
+      if (selected?.id === deleteTarget.id) {
+        setSelectedId(next[0]?.id ?? "");
+      }
+      toast.ok(`已删除 Skill：${deleteTarget.id}`);
+      setDeleteTarget(null);
+    } catch (e) {
+      toast.err(String(e));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -108,12 +121,23 @@ export function SkillsView({ skills, onUpdated }: Props) {
     return (
       s.id.toLowerCase().includes(q) ||
       s.name.toLowerCase().includes(q) ||
-      s.description.toLowerCase().includes(q)
+      s.description.toLowerCase().includes(q) ||
+      (s.source_path ?? "").toLowerCase().includes(q)
     );
   });
 
+  const selectedSourceMeta = selected ? sourceBadgeMeta(selected.source) : null;
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: "var(--zf-gap)",
+        flex: 1,
+        minHeight: 0,
+      }}
+    >
       <div className="zf-view-header">
         <div className="zf-view-title-group">
           <BookOpen size={17} style={{ color: "var(--zf-text-secondary)" }} />
@@ -127,54 +151,96 @@ export function SkillsView({ skills, onUpdated }: Props) {
           <div style={{ width: 200 }}>
             <Input
               leftIcon={<Search size={13} />}
-              placeholder="搜索..."
+              placeholder="搜索 Skill..."
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
           </div>
-          <Button variant="secondary" size="sm" onClick={() => void handleScanLocal()}>
-            <Download size={14} /> 导入本机
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={busy}
+            onClick={() => void handleScanLocal()}
+          >
+            {busy ? <RefreshCw size={14} className="zf-spin" /> : <Download size={14} />}
+            同步本机
           </Button>
-          <Button variant="primary" size="sm" onClick={handleNew}>
-            <Plus size={14} /> 新建
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={busy}
+            onClick={() => void handleImportSkillDir()}
+          >
+            <FolderInput size={14} /> 导入 Skill
           </Button>
         </div>
       </div>
 
-      {notice && (
-        <ToastBanner tone={notice.tone} onClose={() => setNotice(null)}>
-          {notice.text}
-        </ToastBanner>
-      )}
-
       <div className="zf-config-split">
         <Panel>
-          <PanelHeader title="Skills" icon={<BookOpen size={14} />} />
+          <PanelHeader title="已安装 Skills" icon={<BookOpen size={14} />} />
           <PanelBody>
+            <div
+              className="zf-mono"
+              style={{
+                fontSize: "var(--zf-text-2xs)",
+                color: "var(--zf-text-muted)",
+                padding: "6px 8px",
+                borderRadius: "var(--zf-radius-md)",
+                background: "var(--zf-bg-subtle)",
+                border: "1px solid var(--zf-border-subtle)",
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+              }}
+              title="ZeroFlow 会自动加载这两个目录下的 Skills"
+            >
+              <FolderOpen size={12} style={{ flexShrink: 0 }} />
+              <span className="zf-truncate">~/.zeroflow/skills · ~/.agents/skills</span>
+            </div>
+
             {filtered.length === 0 ? (
-              <EmptyState title="暂无 Skill" />
+              <EmptyState
+                icon={<BookOpen size={18} />}
+                title="暂无 Skill"
+                description="可点击右上角「导入 Skill」将本地 Skill 目录导入 ~/.zeroflow/skills，或直接放入 ~/.agents/skills。"
+              />
             ) : (
               filtered.map((s) => {
-                const active = !isNew && selected?.id === s.id;
+                const active = selected?.id === s.id;
+                const meta = sourceBadgeMeta(s.source);
                 return (
                   <Card
                     key={s.id}
                     variant="interactive"
                     selected={active}
                     padding="sm"
-                    onClick={() => {
-                      setIsNew(false);
-                      setSelectedId(s.id);
-                    }}
+                    onClick={() => setSelectedId(s.id)}
                     style={{ display: "flex", flexDirection: "column", gap: 4 }}
                   >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 6,
+                      }}
+                    >
                       <strong style={{ fontSize: "var(--zf-text-sm)" }}>{s.name}</strong>
-                      <Badge variant={s.enabled ? "ok" : "neutral"}>{s.source}</Badge>
+                      <Badge variant={meta.variant}>{meta.label}</Badge>
                     </div>
                     <code className="zf-model-id">{s.id}</code>
                     {s.description && (
-                      <span style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
+                      <span
+                        style={{
+                          fontSize: "var(--zf-text-2xs)",
+                          color: "var(--zf-text-muted)",
+                          display: "-webkit-box",
+                          WebkitLineClamp: 2,
+                          WebkitBoxOrient: "vertical",
+                          overflow: "hidden",
+                        }}
+                      >
                         {s.description}
                       </span>
                     )}
@@ -186,85 +252,133 @@ export function SkillsView({ skills, onUpdated }: Props) {
         </Panel>
 
         <Panel>
-          {!isNew && !selected ? (
+          {!selected ? (
             <PanelBody>
-              <EmptyState icon={<BookOpen size={18} />} title="选择或新建 Skill" />
+              <EmptyState icon={<BookOpen size={18} />} title="选择 Skill 查看详情" />
             </PanelBody>
           ) : (
             <>
-              <PanelHeader title={isNew ? "新建 Skill" : selected?.name ?? skId} />
+              <PanelHeader
+                title={selected.name}
+                actions={
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    {selectedSourceMeta && (
+                      <Badge variant={selectedSourceMeta.variant}>
+                        {selectedSourceMeta.label}
+                      </Badge>
+                    )}
+                    <SegmentedControl<"rendered" | "source">
+                      value={viewMode}
+                      onChange={setViewMode}
+                      options={[
+                        { value: "rendered", label: "预览" },
+                        { value: "source", label: "源码" },
+                      ]}
+                    />
+                  </div>
+                }
+              />
+
               <PanelBody style={{ gap: 12 }}>
-                <div className="zf-form-grid-2">
-                  <Field label="ID">
-                    <Input
-                      className="zf-mono"
-                      disabled={!isNew && !!selected}
-                      placeholder="rust-testing"
-                      value={skId}
-                      onChange={(e) => setSkId(e.target.value)}
-                    />
-                  </Field>
-                  <Field label="名称">
-                    <Input
-                      placeholder="Rust 单测规范"
-                      value={skName}
-                      onChange={(e) => setSkName(e.target.value)}
-                    />
-                  </Field>
-                </div>
+                <Card
+                  variant="subtle"
+                  padding="sm"
+                  style={{ display: "flex", flexDirection: "column", gap: 5 }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <code className="zf-inline-code">{selected.id}</code>
+                    {selected.tags.map((tag) => (
+                      <Badge key={tag} variant="neutral">
+                        {tag}
+                      </Badge>
+                    ))}
+                  </div>
+                  {selected.description && (
+                    <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)" }}>
+                      {selected.description}
+                    </div>
+                  )}
+                  {selected.source_path && (
+                    <div
+                      className="zf-mono zf-truncate"
+                      style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
+                      title={selected.source_path}
+                    >
+                      路径：{selected.source_path}
+                    </div>
+                  )}
+                </Card>
 
-                <div className="zf-form-grid-2">
-                  <Field label="描述">
-                    <Input value={skDesc} onChange={(e) => setSkDesc(e.target.value)} />
-                  </Field>
-                  <Field label="标签">
-                    <Input
-                      placeholder="逗号分隔"
-                      value={skTags}
-                      onChange={(e) => setSkTags(e.target.value)}
+                <div style={{ flex: 1, minHeight: 0 }}>
+                  {viewMode === "rendered" ? (
+                    <div className="zf-doc-surface">
+                      <MarkdownContent content={selected.content_md} variant="document" />
+                    </div>
+                  ) : (
+                    <CodeBlock
+                      title="SKILL.md"
+                      language="markdown"
+                      code={selected.content_md || "(空)"}
                     />
-                  </Field>
-                </div>
-
-                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "var(--zf-text-xs)" }}>
-                  <input
-                    type="checkbox"
-                    checked={skEnabled}
-                    onChange={(e) => setSkEnabled(e.target.checked)}
-                  />
-                  启用
-                </label>
-
-                <Field label="SKILL.md">
-                  <Textarea
-                    className="zf-mono"
-                    style={{ minHeight: 300, fontSize: 12 }}
-                    value={skContent}
-                    onChange={(e) => setSkContent(e.target.value)}
-                  />
-                </Field>
-              </PanelBody>
-              <PanelFooter>
-                <div>
-                  {!isNew && selected && selected.source !== "builtin" && (
-                    <Button variant="danger" size="sm" onClick={() => void handleDelete()}>
-                      <Trash2 size={14} /> 删除
-                    </Button>
                   )}
                 </div>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={!skId.trim()}
-                  onClick={() => void handleSave()}
-                >
-                  <Save size={14} /> 保存
-                </Button>
+              </PanelBody>
+
+              <PanelFooter>
+                <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
+                  仅支持只读预览、导入与删除（请在外部编辑器中修改 Skill 文件）
+                </span>
+                {selected.source !== "builtin" && (
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => setDeleteTarget(selected)}
+                  >
+                    <Trash2 size={14} /> 删除
+                  </Button>
+                )}
               </PanelFooter>
             </>
           )}
         </Panel>
       </div>
+
+      <Modal
+        open={deleteTarget !== null}
+        onClose={() => setDeleteTarget(null)}
+        title="删除 Skill"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setDeleteTarget(null)}>
+              取消
+            </Button>
+            <Button variant="danger" disabled={busy} onClick={() => void handleConfirmDelete()}>
+              确认删除
+            </Button>
+          </>
+        }
+      >
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+            fontSize: "var(--zf-text-sm)",
+            color: "var(--zf-text-secondary)",
+          }}
+        >
+          <div>
+            确定要删除 Skill <strong>{deleteTarget?.name}</strong>（
+            <code className="zf-inline-code">{deleteTarget?.id}</code>）？
+          </div>
+          {deleteTarget?.source_path && (
+            <div className="zf-mono" style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
+              将移除本地目录：{deleteTarget.source_path}
+            </div>
+          )}
+        </div>
+      </Modal>
     </div>
   );
 }

@@ -31,7 +31,8 @@ import {
   Modal,
   Select,
   Textarea,
-  ToastBanner,
+  ToastHost,
+  toast,
 } from "./components/ui";
 import type {
   AgentProfile,
@@ -167,15 +168,12 @@ export function App() {
   const [customFlowId, setCustomFlowId] = useState("");
   const [requirement, setRequirement] = useState("");
   const [creatingSession, setCreatingSession] = useState(false);
-  const [createSessionErr, setCreateSessionErr] = useState<string | null>(null);
 
   // Delete Session Confirmation Modal
   const [deleteFlowTarget, setDeleteFlowTarget] = useState<{
     workspaceId: string;
     flow: FlowRecord;
   } | null>(null);
-
-  const [banner, setBanner] = useState<{ tone: "info" | "warn"; text: string } | null>(null);
 
   const sortedMarketEntries = useMemo(() => {
     return [...marketEntries].sort((a, b) => {
@@ -271,14 +269,14 @@ export function App() {
         return chosenWs;
       });
 
-      if (rtConfigs.length > 0 && rtConfigs.every((r) => !r.last_scanned_at)) {
+      if (rtConfigs.length === 0 || rtConfigs.every((r) => !r.last_scanned_at)) {
         void api
           .scanLocalRuntimes()
           .then(setRuntimeConfigs)
           .catch(() => {});
       }
     } catch (e) {
-      setBanner({ tone: "warn", text: String(e) });
+      toast.err(String(e));
     }
   }, [refreshAllProjectFlows]);
 
@@ -293,10 +291,7 @@ export function App() {
       flow_id: string;
     }>("zeroflow://notification", (msg) => {
       if (!active) return;
-      setBanner({
-        tone: "warn",
-        text: `${msg.flow_id} · ${msg.title} — ${msg.summary}`,
-      });
+      toast.warn(`${msg.flow_id} · ${msg.title} — ${msg.summary}`);
       void api.listApprovals().then((aprs) => {
         if (active) setApprovals(aprs);
       });
@@ -342,8 +337,9 @@ export function App() {
       setWsModalOpen(false);
       setNewWsName("");
       setNewWsPath("");
+      toast.ok(`已添加项目「${ws.name}」`);
     } catch (e) {
-      setBanner({ tone: "warn", text: String(e) });
+      toast.err(String(e));
     }
   };
 
@@ -370,7 +366,6 @@ export function App() {
     ) {
       setSelectedMarketKey(marketOptionKey(sortedMarketEntries[0]));
     }
-    setCreateSessionErr(null);
     setNewSessionWsId(wsId);
   };
 
@@ -381,7 +376,6 @@ export function App() {
       sortedMarketEntries[0];
     if (!chosenEntry) return;
     setCreatingSession(true);
-    setCreateSessionErr(null);
     try {
       await handleStartFromMarket(
         newSessionWsId,
@@ -393,8 +387,9 @@ export function App() {
       setNewSessionWsId(null);
       setRequirement("");
       setCustomFlowId("");
+      toast.ok("已创建新会话");
     } catch (e) {
-      setCreateSessionErr(String(e));
+      toast.err(String(e));
     } finally {
       setCreatingSession(false);
     }
@@ -404,12 +399,14 @@ export function App() {
     try {
       if (flow.status === "archived") {
         await api.unarchiveFlow(wsId, flow.flow_id);
+        toast.ok("已取消归档");
       } else {
         await api.archiveFlow(wsId, flow.flow_id);
+        toast.ok("已归档会话");
       }
       await refreshProjectFlows(wsId);
     } catch (e) {
-      setBanner({ tone: "warn", text: String(e) });
+      toast.err(String(e));
     }
   };
 
@@ -424,8 +421,9 @@ export function App() {
         setActiveFlowId(nextFlow?.flow_id ?? null);
       }
       setDeleteFlowTarget(null);
+      toast.ok("已删除会话");
     } catch (e) {
-      setBanner({ tone: "warn", text: String(e) });
+      toast.err(String(e));
       setDeleteFlowTarget(null);
     }
   };
@@ -471,6 +469,8 @@ export function App() {
         contextTitle={titlebarContext.title}
         onMaximizedChange={setWindowMaximized}
       />
+
+      <ToastHost />
 
       <div className={`zf-app-shell ${sidebarCollapsed ? "is-collapsed" : ""}`.trim()}>
         <aside className="zf-sidebar">
@@ -836,12 +836,6 @@ export function App() {
 
       <main className="zf-main-shell">
         <div className="zf-content-viewport">
-          {banner && (
-            <ToastBanner tone={banner.tone} onClose={() => setBanner(null)}>
-              {banner.text}
-            </ToastBanner>
-          )}
-
           {activeWsId && activeFlowId && (
             <div
               style={{
@@ -1034,11 +1028,6 @@ export function App() {
           </>
         }
       >
-        {createSessionErr && (
-          <ToastBanner tone="err" onClose={() => setCreateSessionErr(null)}>
-            {createSessionErr}
-          </ToastBanner>
-        )}
         <Field label="工作流模板">
           <Select
             value={selectedMarketKey}
@@ -1104,7 +1093,7 @@ export function App() {
         onClose={() => setConfigWsTarget(null)}
         onSaved={(updated) => {
           setWorkspaces((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
-          setBanner({ tone: "info", text: `已保存项目「${updated.name}」配置` });
+          toast.ok(`已保存项目「${updated.name}」配置`);
         }}
       />
       </div>

@@ -21,6 +21,7 @@ pub enum ExecEnvError {
 pub struct ResolvedSkillContent {
     pub id: String,
     pub content_md: String,
+    pub source_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -255,31 +256,39 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         serde_json::to_string_pretty(&guard_meta).unwrap_or_default(),
     );
 
-    // 3. 装配 Skills（优先公共库解析内容，回退 builtins/skills）
+    // 3. 装配 Skills（优先公共库解析内容，并回退 ~/.zeroflow/skills、~/.agents/skills、项目 .agents/skills 与 builtins/skills）
     let mut skills_dirs = Vec::new();
     let mut skill_prompts = String::new();
     for sk in &spec.eff.skills {
-        let content_opt = spec
-            .resolved_skills
-            .iter()
-            .find(|s| s.id == *sk)
+        let resolved_item = spec.resolved_skills.iter().find(|s| s.id == *sk);
+        let fallback_dir = find_skill_dir_on_disk(
+            sk,
+            spec.workspace_root,
+            spec.templates_and_builtins_root,
+        );
+        let source_dir = resolved_item
+            .and_then(|s| s.source_dir.as_ref())
+            .filter(|d| d.is_dir())
+            .cloned()
+            .or(fallback_dir);
+
+        let content_opt = resolved_item
             .map(|s| s.content_md.clone())
+            .filter(|c| !c.trim().is_empty())
             .or_else(|| {
-                let src_skill = spec
-                    .templates_and_builtins_root
-                    .join("builtins")
-                    .join("skills")
-                    .join(sk)
-                    .join("SKILL.md");
-                if src_skill.is_file() {
-                    fs::read_to_string(&src_skill).ok()
-                } else {
-                    None
-                }
+                source_dir
+                    .as_ref()
+                    .map(|d| d.join("SKILL.md"))
+                    .filter(|p| p.is_file())
+                    .and_then(|p| fs::read_to_string(&p).ok())
             });
+
         if let Some(content) = content_opt {
             let dest_dir = skills_root.join(sk);
             fs::create_dir_all(&dest_dir)?;
+            if let Some(src_dir) = source_dir.as_ref().filter(|d| d.is_dir()) {
+                let _ = copy_dir_recursive(src_dir, &dest_dir);
+            }
             fs::write(dest_dir.join("SKILL.md"), &content)?;
             skills_dirs.push(dest_dir.display().to_string());
             skill_prompts.push_str(&format!("\n### Skill: {sk}\n{content}\n"));
@@ -416,6 +425,52 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
     })
 }
 
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+fn find_skill_dir_on_disk(
+    skill_id: &str,
+    workspace_root: &Path,
+    builtins_root: &Path,
+) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(zf_home) = std::env::var_os("ZEROFLOW_HOME").map(PathBuf::from) {
+        candidates.push(zf_home.join("skills").join(skill_id));
+    }
+    if let Some(home) = user_home_dir() {
+        candidates.push(home.join(".zeroflow").join("skills").join(skill_id));
+        candidates.push(home.join(".agents").join("skills").join(skill_id));
+    }
+    candidates.push(workspace_root.join(".agents").join("skills").join(skill_id));
+    candidates.push(builtins_root.join("builtins").join("skills").join(skill_id));
+    candidates
+        .into_iter()
+        .find(|dir| dir.is_dir() && dir.join("SKILL.md").is_file())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        if name_str == ".git" || name_str == "node_modules" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&file_name);
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if from.is_file() {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
 fn resolve_zf_binary(templates_root: &Path) -> String {
     if let Ok(env_bin) = std::env::var("ZF_BIN") {
         let p = PathBuf::from(env_bin.trim());
@@ -504,6 +559,7 @@ mod tests {
             resolved_skills: &[ResolvedSkillContent {
                 id: "custom-skill".into(),
                 content_md: "# Custom Skill Guide".into(),
+                source_dir: None,
             }],
             resolved_mcps: &[ResolvedMcpServer {
                 id: "github".into(),

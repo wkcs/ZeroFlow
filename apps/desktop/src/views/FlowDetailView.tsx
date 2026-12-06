@@ -54,7 +54,7 @@ import {
   PanelHeader,
   SegmentedControl,
   StatusBadge,
-  ToastBanner,
+  toast,
 } from "../components/ui";
 import type {
   ArtifactVersionRecord,
@@ -378,7 +378,6 @@ export function FlowDetailView({
   const [rightPaneWidth, setRightPaneWidth] = useState<number>(() => loadStoredRightPaneWidth());
   const [splitContainerWidth, setSplitContainerWidth] = useState<number>(0);
   const [isResizingRight, setIsResizingRight] = useState<boolean>(false);
-  const [busyMsg, setBusyMsg] = useState<string | null>(null);
 
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
@@ -439,26 +438,35 @@ export function FlowDetailView({
   }, []);
 
   useEffect(() => {
-    if (runtimeChoice || runtimeConfigs.length === 0) return;
+    const enabledConfigs = runtimeConfigs.filter((r) => r.enabled);
+    const currentStillValid =
+      runtimeChoice && enabledConfigs.some((r) => r.runtime_id === runtimeChoice);
+    if (currentStillValid) return;
+
+    if (enabledConfigs.length === 0) {
+      if (runtimeChoice) {
+        setRuntimeChoice("");
+        setModelChoice("");
+        setEffortChoice("");
+      }
+      return;
+    }
 
     const wsRt = activeWorkspace?.default_runtime
-      ? runtimeConfigs.find((r) => r.runtime_id === activeWorkspace.default_runtime)
+      ? enabledConfigs.find((r) => r.runtime_id === activeWorkspace.default_runtime)
       : undefined;
 
     const chosenRt =
-      (wsRt && wsRt.enabled && (wsRt.scan?.models.length ?? 0) > 0 ? wsRt : undefined) ??
-      runtimeConfigs.find(
+      (wsRt && (wsRt.scan?.models.length ?? 0) > 0 ? wsRt : undefined) ??
+      enabledConfigs.find(
         (r) =>
-          r.enabled &&
           r.status === "ready" &&
           (r.runtime_id === "claude-code" || r.runtime_id === "codex") &&
           (r.scan?.models.length ?? 0) > 0
       ) ??
-      runtimeConfigs.find(
-        (r) => r.enabled && r.status === "ready" && (r.scan?.models.length ?? 0) > 0
-      ) ??
-      runtimeConfigs.find((r) => r.enabled && (r.scan?.models.length ?? 0) > 0) ??
-      runtimeConfigs[0];
+      enabledConfigs.find((r) => r.status === "ready" && (r.scan?.models.length ?? 0) > 0) ??
+      enabledConfigs.find((r) => (r.scan?.models.length ?? 0) > 0) ??
+      enabledConfigs[0];
 
     if (!chosenRt) return;
     const models = chosenRt.scan?.models ?? [];
@@ -710,7 +718,7 @@ export function FlowDetailView({
         );
         await loadAll();
       } catch (e) {
-        setBusyMsg(String(e));
+        toast.err(String(e));
         await loadAll().catch(() => {});
       } finally {
         sendingChatRef.current = false;
@@ -739,14 +747,14 @@ export function FlowDetailView({
     interruptedByUserRef.current = true;
     try {
       const interruptedNodes = await api.interruptOrchestrator(workspaceId, flowId);
-      setBusyMsg(
+      toast.info(
         interruptedNodes.length > 0
           ? `已停止编排及子节点：${interruptedNodes.join(", ")}`
           : "已停止当前编排会话"
       );
       await loadAll();
     } catch (e) {
-      setBusyMsg(String(e));
+      toast.err(String(e));
     }
   };
 
@@ -756,10 +764,10 @@ export function FlowDetailView({
       try {
         const deleted = await api.revertOrchestratorTurn(workspaceId, flowId, transcriptItemId);
         setQueuedMessages([]);
-        setBusyMsg(`已退回该轮次（移除 ${deleted} 条对话记录，并重置恢复会话）`);
+        toast.ok(`已退回该轮次（移除 ${deleted} 条对话记录，并重置恢复会话）`);
         await loadAll();
       } catch (e) {
-        setBusyMsg(String(e));
+        toast.err(String(e));
       }
     },
     [workspaceId, flowId, loadAll]
@@ -793,10 +801,10 @@ export function FlowDetailView({
         return;
       }
       handleQueueMessage(payload);
-      setBusyMsg("当前 Runtime 暂不支持运行中实时插入，已放入待发送队列");
+      toast.info("当前 Runtime 暂不支持运行中实时插入，已放入待发送队列");
     } catch (e) {
       handleQueueMessage(payload);
-      setBusyMsg(`实时插入失败（已入队）：${String(e)}`);
+      toast.warn(`实时插入失败（已入队）：${String(e)}`);
     }
   };
 
@@ -807,7 +815,7 @@ export function FlowDetailView({
 
   const handleRecover = async () => {
     const rec = await api.recoverFlow(workspaceId, flowId);
-    setBusyMsg(
+    toast.info(
       rec.interrupted_nodes.length > 0
         ? `中断节点: ${rec.interrupted_nodes.join(", ")}`
         : "恢复扫描完成，无中断节点"
@@ -822,7 +830,7 @@ export function FlowDetailView({
           await api.interruptNode(workspaceId, flowId, nodeKey);
           await loadAll();
         } catch (e) {
-          setBusyMsg(String(e));
+          toast.err(String(e));
         }
       })();
     },
@@ -1064,12 +1072,6 @@ export function FlowDetailView({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
-      {busyMsg && (
-        <ToastBanner tone="info" onClose={() => setBusyMsg(null)}>
-          {busyMsg}
-        </ToastBanner>
-      )}
-
       <div
         ref={splitContainerRef}
         className={`zf-flow-detail-split ${rightOpen ? "" : "is-right-collapsed"} ${

@@ -58,7 +58,7 @@ import {
   SegmentedControl,
   Select,
   Textarea,
-  ToastBanner,
+  toast,
 } from "../components/ui";
 import { useTheme } from "../theme/ThemeProvider";
 import type {
@@ -70,7 +70,6 @@ import type {
   RuntimeView,
   SharedMcpServer,
   SharedSkill,
-  WorkflowValidationResult,
 } from "../types";
 
 interface StudioArtifact {
@@ -509,8 +508,6 @@ export function WorkflowStudioView({
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<"props" | "shared" | "yaml">("props");
   const [loadEntryKey, setLoadEntryKey] = useState<string>("");
-  const [validation, setValidation] = useState<WorkflowValidationResult | null>(null);
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   // New Canvas Modal state
   const [newCanvasOpen, setNewCanvasOpen] = useState(false);
@@ -851,12 +848,11 @@ export function WorkflowStudioView({
     setSelectedNodeId(null);
     setSelectedEdgeId(null);
     setLoadEntryKey("");
-    setValidation(null);
     setYamlText(freshYaml);
     syncGraphFromYaml(freshYaml, []);
     setNewCanvasOpen(false);
-    setStatusMsg(`已新建「${cleanName}」`);
-    scheduleFitView(220);
+    toast.ok(`已新建「${cleanName}」`);
+    scheduleFitView(0);
   };
 
   const handleLoadFromMarket = async (entryVal: string) => {
@@ -888,8 +884,8 @@ export function WorkflowStudioView({
     setSelectedEdgeId(null);
     setYamlText(loadedYaml);
     syncGraphFromYaml(loadedYaml, [], parsedPos);
-    setStatusMsg(`已载入 ${id}@${version}`);
-    scheduleFitView(220);
+    toast.ok(`已载入 ${id}@${version}`);
+    scheduleFitView(0);
   };
 
   const deleteNode = (nodeId: string) => {
@@ -945,7 +941,7 @@ export function WorkflowStudioView({
     const tgtNode = scopeNodes.find((n) => n.id === conn.target);
     if (!srcNode || !tgtNode) return;
     if (inferNodeKind(srcNode) === "end" || inferNodeKind(tgtNode) === "start") {
-      setStatusMsg("不能从结束连出，或连向开始");
+      toast.warn("不能从结束连出，或连向开始");
       return;
     }
     const sourceOutput = conn.sourceHandle || "next";
@@ -1063,18 +1059,24 @@ export function WorkflowStudioView({
 
   const handleValidate = async () => {
     const res = await api.validateWorkflowYaml(yamlText);
-    setValidation(res);
+    if (res.valid) {
+      toast.ok(`校验通过 · ${res.id}@${res.version}（${res.node_count} 节点）`);
+    } else {
+      toast.err(`校验失败：${res.error}`);
+    }
   };
 
   const handlePublish = async () => {
     const doc = parseDoc();
     if (!doc) {
-      setStatusMsg("YAML 语法无效");
+      toast.err("YAML 语法无效");
       return;
     }
     const res = await api.validateWorkflowYaml(yamlText);
-    setValidation(res);
-    if (!res.valid) return;
+    if (!res.valid) {
+      toast.err(`校验失败：${res.error}`);
+      return;
+    }
 
     const layoutObj = {
       schema: "zeroflow-layout/v1",
@@ -1095,7 +1097,7 @@ export function WorkflowStudioView({
       JSON.stringify(layoutObj, null, 2)
     );
     await onPublished();
-    setStatusMsg(`已发布 ${entry.id}@${entry.version}`);
+    toast.ok(`已发布 ${entry.id}@${entry.version}`);
   };
 
   const doc = parseDoc();
@@ -1222,22 +1224,6 @@ export function WorkflowStudioView({
           </Button>
         </div>
       </div>
-
-      {validation && (
-        <ToastBanner
-          tone={validation.valid ? "ok" : "err"}
-          onClose={() => setValidation(null)}
-        >
-          {validation.valid
-            ? `校验通过 · ${validation.id}@${validation.version}（${validation.node_count} 节点）`
-            : `校验失败：${validation.error}`}
-        </ToastBanner>
-      )}
-      {statusMsg && (
-        <ToastBanner tone="info" onClose={() => setStatusMsg(null)}>
-          {statusMsg}
-        </ToastBanner>
-      )}
 
       <div className="zf-studio-grid">
         <Panel>
@@ -1533,11 +1519,22 @@ export function WorkflowStudioView({
                             }}
                           >
                             <option value="">跟随顶层编排默认</option>
-                            {runtimeConfigs.map((rt) => (
-                              <option key={rt.runtime_id} value={rt.runtime_id}>
-                                {rt.display_name} ({rt.runtime_id})
-                              </option>
-                            ))}
+                            {runtimeConfigs
+                              .filter(
+                                (rt) =>
+                                  rt.enabled ||
+                                  rt.runtime_id === (activeNode.workflow?.orchestrator?.runtime ?? "")
+                              )
+                              .map((rt) => (
+                                <option
+                                  key={rt.runtime_id}
+                                  value={rt.runtime_id}
+                                  disabled={!rt.enabled}
+                                >
+                                  {rt.display_name} ({rt.runtime_id})
+                                  {rt.enabled ? "" : " [已禁用]"}
+                                </option>
+                              ))}
                           </Select>
                         </Field>
                       </>
@@ -1581,11 +1578,18 @@ export function WorkflowStudioView({
                             }}
                           >
                             <option value="">跟随默认</option>
-                            {runtimeConfigs.map((rt) => (
-                              <option key={rt.runtime_id} value={rt.runtime_id}>
-                                {rt.display_name} ({rt.runtime_id})
-                              </option>
-                            ))}
+                            {runtimeConfigs
+                              .filter((rt) => rt.enabled || rt.runtime_id === (activeNode.runtime ?? ""))
+                              .map((rt) => (
+                                <option
+                                  key={rt.runtime_id}
+                                  value={rt.runtime_id}
+                                  disabled={!rt.enabled}
+                                >
+                                  {rt.display_name} ({rt.runtime_id})
+                                  {rt.enabled ? "" : " [已禁用]"}
+                                </option>
+                              ))}
                           </Select>
                         </Field>
 
@@ -2051,11 +2055,21 @@ export function WorkflowStudioView({
                         }
                       >
                         <option value="">跟随默认</option>
-                        {runtimeConfigs.map((rt) => (
-                          <option key={rt.runtime_id} value={rt.runtime_id}>
-                            {rt.display_name} ({rt.runtime_id})
-                          </option>
-                        ))}
+                        {runtimeConfigs
+                          .filter(
+                            (rt) =>
+                              rt.enabled || rt.runtime_id === (doc.orchestrator?.runtime ?? "")
+                          )
+                          .map((rt) => (
+                            <option
+                              key={rt.runtime_id}
+                              value={rt.runtime_id}
+                              disabled={!rt.enabled}
+                            >
+                              {rt.display_name} ({rt.runtime_id})
+                              {rt.enabled ? "" : " [已禁用]"}
+                            </option>
+                          ))}
                       </Select>
                     </Field>
 
@@ -2134,11 +2148,20 @@ export function WorkflowStudioView({
                         }
                       >
                         <option value="">跟随项目</option>
-                        {runtimeConfigs.map((rt) => (
-                          <option key={rt.runtime_id} value={rt.runtime_id}>
-                            {rt.display_name} ({rt.runtime_id})
-                          </option>
-                        ))}
+                        {runtimeConfigs
+                          .filter(
+                            (rt) => rt.enabled || rt.runtime_id === (doc.shared?.runtime ?? "")
+                          )
+                          .map((rt) => (
+                            <option
+                              key={rt.runtime_id}
+                              value={rt.runtime_id}
+                              disabled={!rt.enabled}
+                            >
+                              {rt.display_name} ({rt.runtime_id})
+                              {rt.enabled ? "" : " [已禁用]"}
+                            </option>
+                          ))}
                       </Select>
                     </Field>
 

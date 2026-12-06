@@ -20,7 +20,6 @@ import type {
   SharedMcpInput,
   SharedMcpServer,
   SharedSkill,
-  SharedSkillInput,
   TranscriptItemRecord,
   WorkflowValidationResult,
   WorkspaceConfigInput,
@@ -2249,29 +2248,35 @@ export const mockBackend = {
     state.market = state.market.filter((m) => !(m.id === id && m.version === version));
   },
 
-  probeRuntimes: async (): Promise<RuntimeInfo[]> => [...state.runtimes],
+  probeRuntimes: async (): Promise<RuntimeInfo[]> =>
+    state.runtimes.filter((r) => r.id !== "zero"),
 
-  listPlugins: async (): Promise<PluginDescriptor[]> => [...state.plugins],
+  listPlugins: async (): Promise<PluginDescriptor[]> =>
+    state.plugins.filter((p) => p.name !== "zf.runtime.zero"),
 
   listRuntimeConfigs: async (): Promise<RuntimeView[]> => {
     if (state.runtimeConfigs.length === 0) {
-      state.runtimeConfigs = state.runtimes.map((rt) => ({
-        runtime_id: rt.id,
-        display_name: rt.display_name,
-        adapter_id: rt.id,
-        enabled: true,
-        status: !rt.online ? "offline" : !rt.authenticated ? "need_login" : "ready",
-        binary_path: rt.binary_path,
-        default_model: rt.models.find((m) => m.is_default)?.id ?? rt.models[0]?.id ?? null,
-        default_reasoning_effort:
-          rt.models.find((m) => m.is_default)?.default_reasoning_effort ?? null,
-        env: {},
-        extra_args: [],
-        last_scanned_at: new Date().toISOString(),
-        scan: rt,
-      }));
+      state.runtimeConfigs = state.runtimes
+        .filter((rt) => rt.id !== "zero" && (rt.online || Boolean(rt.binary_path)))
+        .map((rt) => ({
+          runtime_id: rt.id,
+          display_name: rt.display_name,
+          adapter_id: rt.id,
+          enabled: true,
+          status: !rt.online ? "offline" : !rt.authenticated ? "need_login" : "ready",
+          binary_path: rt.binary_path,
+          default_model: rt.models.find((m) => m.is_default)?.id ?? rt.models[0]?.id ?? null,
+          default_reasoning_effort:
+            rt.models.find((m) => m.is_default)?.default_reasoning_effort ?? null,
+          env: {},
+          extra_args: [],
+          last_scanned_at: new Date().toISOString(),
+          scan: rt,
+        }));
     }
-    return [...state.runtimeConfigs];
+    return state.runtimeConfigs.filter(
+      (rt) => rt.runtime_id !== "zero" && (rt.scan?.online || Boolean(rt.scan?.binary_path))
+    );
   },
 
   scanRuntime: async (runtimeId: string): Promise<RuntimeView> => {
@@ -2360,7 +2365,7 @@ export const mockBackend = {
     const ws = state.workspaces.find((w) => w.id === workspaceId);
     const agent = state.agents.find((a) => a.id === agentId);
     return {
-      runtime: agent?.runtime_id ?? ws?.default_runtime ?? "zero",
+      runtime: agent?.runtime_id ?? ws?.default_runtime ?? "claude-code",
       model: agent?.model_id ?? ws?.default_model ?? null,
       reasoning_effort: agent?.reasoning_effort ?? ws?.default_reasoning_effort ?? null,
       agent: agentId,
@@ -2381,17 +2386,23 @@ export const mockBackend = {
 
   listSharedSkills: async (): Promise<SharedSkill[]> => [...state.sharedSkills],
 
-  saveSharedSkill: async (input: SharedSkillInput): Promise<SharedSkill> => {
+  importSkillFromPath: async (sourcePath: string): Promise<SharedSkill> => {
     const now = new Date().toISOString();
-    const existing = state.sharedSkills.find((s) => s.id === input.id);
+    const seg = sourcePath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "imported-skill";
+    const id = seg.replace(/\.md$/i, "");
     const rec: SharedSkill = {
-      ...input,
-      source: existing?.source ?? "custom",
-      source_path: existing?.source_path ?? null,
-      created_at: existing?.created_at ?? now,
+      id,
+      name: id,
+      description: `导入自 ${sourcePath}`,
+      source: "zeroflow",
+      source_path: `~/.zeroflow/skills/${id}/SKILL.md`,
+      content_md: `# ${id}\n\n导入自 ${sourcePath}`,
+      tags: ["zeroflow"],
+      enabled: true,
+      created_at: now,
       updated_at: now,
     };
-    state.sharedSkills = [rec, ...state.sharedSkills.filter((s) => s.id !== input.id)];
+    state.sharedSkills = [rec, ...state.sharedSkills.filter((s) => s.id !== id)];
     return rec;
   },
 

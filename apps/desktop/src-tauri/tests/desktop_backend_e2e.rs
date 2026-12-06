@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use zf_contracts::agent::{AgentHookConfig, AgentHookKind, ToolsPolicy};
 use zf_contracts::model::ApprovalVerdict;
 use zeroflow_desktop::commands::{
-    AgentProfileInput, MarketPublishParams, RuntimeConfigInput, SharedMcpInput, SharedSkillInput,
+    AgentProfileInput, MarketPublishParams, RuntimeConfigInput, SharedMcpInput,
     WorkspaceConfigInput,
 };
 use zeroflow_desktop::state::DesktopAppState;
@@ -43,10 +43,17 @@ async fn desktop_backend_full_workbench_lifecycle() {
     assert!(seeded_skills.iter().any(|s| s.id == "sp-systematic-debugging"));
     assert!(seeded_skills.iter().any(|s| s.id == "sp-test-driven-development"));
 
-    // 2. 探测 5 个 Runtime
+    // 2. 探测运行时：ZeroAgent (zero) 已被移除，仅保留 4 个真实运行时适配器
     let rts = state.svc_probe_runtimes().await.unwrap();
-    assert_eq!(rts.len(), 5);
-    assert!(rts.iter().find(|r| r.id == "zero").unwrap().authenticated);
+    assert_eq!(rts.len(), 4);
+    assert!(!rts.iter().any(|r| r.id == "zero"));
+
+    // 校验统一配置目录下 skills / agents / mcp / hooks / desktop.db 均已落盘
+    assert!(state.data_dir.join("desktop.db").is_file());
+    assert!(state.skills_dir().join("zf-orchestration-protocol/SKILL.md").is_file());
+    assert!(state.agents_dir().join("orchestrator.md").is_file());
+    assert!(state.mcp_dir().join("servers.json").is_file());
+    assert!(state.hooks_dir().join("hooks.json").is_file());
 
     // 3. 绑定工作空间并从图形编排器 YAML 发布一个新工作流到市场
     let ws = state.svc_register_workspace("测试工程", &ws_dir.display().to_string()).unwrap();
@@ -220,29 +227,51 @@ nodes:
     let catalog_after_del = state.svc_market_search("quick-check").unwrap();
     assert!(catalog_after_del.is_empty());
 
-    // 8. 插件列表与运行时扫描分离
+    // 8. 插件列表与运行时扫描分离（不暴露 zf.runtime.zero 且过滤本机不支持的运行时）
     let plugins = state.svc_list_plugins();
     assert!(plugins.iter().any(|p| p.name == "zf.runtime.claude"));
     assert!(plugins.iter().any(|p| p.name == "zf.runtime.codex"));
     assert!(plugins.iter().any(|p| p.name == "zf.hook.builtin"));
+    assert!(!plugins.iter().any(|p| p.name == "zf.runtime.zero"));
 
     let scanned = state.svc_scan_local_runtimes().await.unwrap();
-    assert_eq!(scanned.len(), 5);
-    let zero_rt = scanned.iter().find(|r| r.runtime_id == "zero").unwrap();
-    assert_eq!(zero_rt.status, "ready");
-    assert!(zero_rt.scan.as_ref().unwrap().models.iter().any(|m| m.id == "zero/deterministic-v1"));
+    assert!(!scanned.iter().any(|r| r.runtime_id == "zero"));
+    assert!(scanned
+        .iter()
+        .all(|r| r.scan.as_ref().is_some_and(|s| s.online || s.binary_path.is_some())));
 
-    // 9. 公共 Skills & MCP 管理 + 工作空间配置 + Agent 富配置 + 多层合并预览
-    state
-        .svc_save_shared_skill(SharedSkillInput {
-            id: "rust-strict".into(),
-            name: "Rust Strict".into(),
-            description: "严格 Rust 规范".into(),
-            content_md: "# Rust Strict\nNo unwrap in prod.".into(),
-            tags: vec!["rust".into()],
-            enabled: true,
+    // 8b. 禁用运行时功能验证：禁用后状态为 disabled，且不可被执行
+    let disabled_codex = state
+        .svc_save_runtime_config(RuntimeConfigInput {
+            runtime_id: "codex".into(),
+            display_name: None,
+            enabled: false,
+            binary_path: None,
+            default_model: None,
+            default_reasoning_effort: None,
+            env: BTreeMap::new(),
+            extra_args: vec![],
+            rescan: false,
         })
+        .await
         .unwrap();
+    assert!(!disabled_codex.enabled);
+    assert_eq!(disabled_codex.status, "disabled");
+
+    // 9. 公共 Skills 导入/删除管理（保存于 ~/.zeroflow/skills）+ MCP + 工作空间配置 + Agent 富配置
+    let ext_skill_dir = dir.path().join("external_skills").join("rust-strict");
+    std::fs::create_dir_all(&ext_skill_dir).unwrap();
+    std::fs::write(
+        ext_skill_dir.join("SKILL.md"),
+        "---\nname: Rust Strict\ndescription: 严格 Rust 规范\n---\n# Rust Strict\nNo unwrap in prod.\n",
+    )
+    .unwrap();
+    let imported_sk = state
+        .svc_import_skill_from_path(&ext_skill_dir.display().to_string())
+        .unwrap();
+    assert_eq!(imported_sk.id, "rust-strict");
+    assert_eq!(imported_sk.source, "zeroflow");
+    assert!(state.skills_dir().join("rust-strict/SKILL.md").is_file());
     state
         .svc_save_shared_mcp(SharedMcpInput {
             id: "docs-mcp".into(),
@@ -337,6 +366,16 @@ nodes:
     assert_eq!(merged.env.get("RT_FLAG").map(String::as_str), Some("on"));
     assert_eq!(merged.env.get("AGENT_FLAG").map(String::as_str), Some("yes"));
 
+    // 验证同步落盘：agents / mcp / hooks，以及删除导入的 Skill 会同步清理磁盘目录
+    assert!(state.agents_dir().join("custom-dev.md").is_file());
+    let mcp_json = std::fs::read_to_string(state.mcp_dir().join("servers.json")).unwrap();
+    assert!(mcp_json.contains("docs-mcp"));
+    let hooks_json = std::fs::read_to_string(state.hooks_dir().join("hooks.json")).unwrap();
+    assert!(hooks_json.contains("cargo-fmt"));
+
+    state.svc_delete_shared_skill("rust-strict").unwrap();
+    assert!(!state.skills_dir().join("rust-strict").exists());
+
     state.shutdown().await;
 }
 
@@ -350,7 +389,8 @@ async fn live_local_runtimes_real_scan_smoke() {
         .expect("DesktopAppState::boot");
 
     let scanned = state.svc_scan_local_runtimes().await.expect("scan local runtimes");
-    assert_eq!(scanned.len(), 5);
+    assert!(!scanned.iter().any(|r| r.runtime_id == "zero"));
+    assert!(scanned.len() <= 4);
 
     for rt in &scanned {
         let scan = rt.scan.as_ref();

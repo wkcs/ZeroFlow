@@ -22,7 +22,6 @@ import type {
   SharedMcpInput,
   SharedMcpServer,
   SharedSkill,
-  SharedSkillInput,
   TranscriptItemRecord,
   WorkflowValidationResult,
   WorkspaceConfigInput,
@@ -311,10 +310,10 @@ export const api = {
 
   listSharedSkills: () =>
     isTauriEnv() ? call<SharedSkill[]>("list_shared_skills") : mockBackend.listSharedSkills(),
-  saveSharedSkill: (input: SharedSkillInput) =>
+  importSkillFromPath: (sourcePath: string) =>
     isTauriEnv()
-      ? call<SharedSkill>("save_shared_skill", { input })
-      : mockBackend.saveSharedSkill(input),
+      ? call<SharedSkill>("import_skill_from_path", { sourcePath })
+      : mockBackend.importSkillFromPath(sourcePath),
   deleteSharedSkill: (id: string) =>
     isTauriEnv() ? call<void>("delete_shared_skill", { id }) : mockBackend.deleteSharedSkill(id),
   scanLocalSkills: () =>

@@ -5,6 +5,7 @@ import {
   Cpu,
   FolderOpen,
   Plus,
+  Power,
   RefreshCw,
   Save,
   Sparkles,
@@ -23,7 +24,7 @@ import {
   PanelFooter,
   PanelHeader,
   Select,
-  ToastBanner,
+  toast,
 } from "../components/ui";
 import type { RuntimeConfigInput, RuntimeStatus, RuntimeView } from "../types";
 
@@ -44,14 +45,12 @@ const STATUS_META: Record<
 
 export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
   const [selectedId, setSelectedId] = useState<string>(
-    runtimeConfigs[0]?.runtime_id ?? "codex"
+    runtimeConfigs[0]?.runtime_id ?? ""
   );
   const [scanningAll, setScanningAll] = useState(false);
   const [scanningOne, setScanningOne] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [notice, setNotice] = useState<{ tone: "info" | "ok" | "err"; text: string } | null>(
-    null
-  );
+  const [togglingId, setTogglingId] = useState<string | null>(null);
 
   const [enabled, setEnabled] = useState(true);
   const [binaryPath, setBinaryPath] = useState("");
@@ -65,6 +64,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
 
   useEffect(() => {
     if (!selected) return;
+    setSelectedId(selected.runtime_id);
     setEnabled(selected.enabled);
     setBinaryPath(selected.binary_path ?? "");
     setDefaultModel(selected.default_model ?? "");
@@ -80,7 +80,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
     selected?.enabled,
   ]);
 
-  const buildInput = (rescan: boolean): RuntimeConfigInput | null => {
+  const buildInput = (rescan: boolean, overrideEnabled?: boolean): RuntimeConfigInput | null => {
     if (!selected) return null;
     const env: Record<string, string> = {};
     for (const row of envPairs) {
@@ -94,7 +94,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
     return {
       runtime_id: selected.runtime_id,
       display_name: selected.display_name,
-      enabled,
+      enabled: overrideEnabled ?? enabled,
       binary_path: binaryPath.trim() || null,
       default_model: defaultModel.trim() || null,
       default_reasoning_effort: defaultEffort.trim() || null,
@@ -106,14 +106,13 @@ export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
 
   const handleScanAll = async () => {
     setScanningAll(true);
-    setNotice(null);
     try {
       const list = await api.scanLocalRuntimes();
       onUpdated(list);
       const ready = list.filter((r) => r.status === "ready").length;
-      setNotice({ tone: "ok", text: `${ready}/${list.length} 在线` });
+      toast.ok(`本机支持 ${list.length} 个运行时，${ready} 个就绪`);
     } catch (e) {
-      setNotice({ tone: "err", text: String(e) });
+      toast.err(String(e));
     } finally {
       setScanningAll(false);
     }
@@ -122,15 +121,53 @@ export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
   const handleScanOne = async () => {
     if (!selected) return;
     setScanningOne(true);
-    setNotice(null);
     try {
       const updated = await api.scanRuntime(selected.runtime_id);
-      onUpdated(runtimeConfigs.map((r) => (r.runtime_id === updated.runtime_id ? updated : r)));
-      setNotice({ tone: "ok", text: `${updated.display_name}: ${updated.status}` });
+      const supported = Boolean(updated.scan?.online || updated.scan?.binary_path);
+      if (supported) {
+        onUpdated(
+          runtimeConfigs.map((r) => (r.runtime_id === updated.runtime_id ? updated : r))
+        );
+        toast.ok(`${updated.display_name}: ${STATUS_META[updated.status]?.label ?? updated.status}`);
+      } else {
+        onUpdated(runtimeConfigs.filter((r) => r.runtime_id !== updated.runtime_id));
+        toast.warn(`${updated.display_name} 当前不可用，已从列表移除`);
+      }
     } catch (e) {
-      setNotice({ tone: "err", text: String(e) });
+      toast.err(String(e));
     } finally {
       setScanningOne(false);
+    }
+  };
+
+  const handleToggleRuntime = async (rt: RuntimeView) => {
+    const nextEnabled = !rt.enabled;
+    setTogglingId(rt.runtime_id);
+    try {
+      const updated = await api.saveRuntimeConfig({
+        runtime_id: rt.runtime_id,
+        display_name: rt.display_name,
+        enabled: nextEnabled,
+        binary_path: rt.binary_path ?? null,
+        default_model: rt.default_model ?? null,
+        default_reasoning_effort: rt.default_reasoning_effort ?? null,
+        env: rt.env,
+        extra_args: rt.extra_args,
+        rescan: false,
+      });
+      onUpdated(runtimeConfigs.map((r) => (r.runtime_id === updated.runtime_id ? updated : r)));
+      if (selected?.runtime_id === updated.runtime_id) {
+        setEnabled(updated.enabled);
+      }
+      toast.ok(
+        updated.enabled
+          ? `已启用运行时 ${updated.display_name}`
+          : `已禁用运行时 ${updated.display_name}`
+      );
+    } catch (e) {
+      toast.err(String(e));
+    } finally {
+      setTogglingId(null);
     }
   };
 
@@ -138,19 +175,19 @@ export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
     const input = buildInput(rescan);
     if (!input) return;
     setSaving(true);
-    setNotice(null);
     try {
       const updated = await api.saveRuntimeConfig(input);
       onUpdated(runtimeConfigs.map((r) => (r.runtime_id === updated.runtime_id ? updated : r)));
-      setNotice({ tone: "ok", text: `已保存 ${updated.display_name}` });
+      toast.ok(`已保存 ${updated.display_name}`);
     } catch (e) {
-      setNotice({ tone: "err", text: String(e) });
+      toast.err(String(e));
     } finally {
       setSaving(false);
     }
   };
 
   const readyCount = runtimeConfigs.filter((r) => r.status === "ready").length;
+  const enabledCount = runtimeConfigs.filter((r) => r.enabled).length;
   const realModels = selected?.scan?.models ?? [];
   const chosenModelObj = realModels.find((m) => m.id === defaultModel);
   const effortChoices = chosenModelObj?.supported_reasoning_efforts ?? [];
@@ -162,7 +199,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
           <Cpu size={17} style={{ color: "var(--zf-text-secondary)" }} />
           <h2 className="zf-view-title">运行时</h2>
           <Badge variant={readyCount > 0 ? "ok" : "warn"} dot className="zf-tabular">
-            {readyCount}/{runtimeConfigs.length}
+            {readyCount}/{enabledCount} 启用 · 共 {runtimeConfigs.length} 个本机支持
           </Badge>
         </div>
 
@@ -177,55 +214,100 @@ export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
         </Button>
       </div>
 
-      {notice && (
-        <ToastBanner tone={notice.tone} onClose={() => setNotice(null)}>
-          {notice.text}
-        </ToastBanner>
-      )}
-
       <div className="zf-config-split">
         <Panel>
-          <PanelHeader title="Runtimes" icon={<Cpu size={14} />} />
+          <PanelHeader title="本机可用运行时" icon={<Cpu size={14} />} />
           <PanelBody>
-            {runtimeConfigs.map((rt) => {
-              const meta = STATUS_META[rt.status] ?? STATUS_META.offline;
-              const isSelected = selected?.runtime_id === rt.runtime_id;
-              const modelCount = rt.scan?.models.length ?? 0;
-              return (
-                <Card
-                  key={rt.runtime_id}
-                  variant="interactive"
-                  selected={isSelected}
-                  padding="sm"
-                  onClick={() => setSelectedId(rt.runtime_id)}
-                  style={{ display: "flex", flexDirection: "column", gap: 6 }}
-                >
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                    <strong style={{ fontSize: "var(--zf-text-sm)" }}>{rt.display_name}</strong>
-                    <Badge variant={meta.variant} dot>
-                      {meta.label}
-                    </Badge>
-                  </div>
-
-                  <div className="zf-mono" style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
-                    {rt.runtime_id} · {rt.scan?.cli_version ?? "-"} · {modelCount} 模型
-                  </div>
-
-                  {rt.default_model && (
-                    <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
-                      <Badge variant="accent" mono>
-                        {rt.default_model}
-                      </Badge>
-                      {rt.default_reasoning_effort && (
-                        <Badge variant="neutral" mono>
-                          {rt.default_reasoning_effort}
+            {runtimeConfigs.length === 0 ? (
+              <EmptyState
+                icon={<Cpu size={18} />}
+                title="未检测到本机支持的运行时"
+                description="仅展示当前机器已安装的运行时 CLI（Claude Code / Codex / OpenCode / Cursor）。"
+                action={
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={scanningAll}
+                    onClick={() => void handleScanAll()}
+                  >
+                    <RefreshCw size={13} className={scanningAll ? "zf-spin" : ""} /> 扫描本机
+                  </Button>
+                }
+              />
+            ) : (
+              runtimeConfigs.map((rt) => {
+                const meta = STATUS_META[rt.status] ?? STATUS_META.offline;
+                const isSelected = selected?.runtime_id === rt.runtime_id;
+                const modelCount = rt.scan?.models.length ?? 0;
+                const isToggling = togglingId === rt.runtime_id;
+                return (
+                  <Card
+                    key={rt.runtime_id}
+                    variant="interactive"
+                    selected={isSelected}
+                    padding="sm"
+                    onClick={() => setSelectedId(rt.runtime_id)}
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 6,
+                      opacity: rt.enabled ? 1 : 0.65,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 6,
+                      }}
+                    >
+                      <strong style={{ fontSize: "var(--zf-text-sm)" }}>{rt.display_name}</strong>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <Badge variant={meta.variant} dot>
+                          {meta.label}
                         </Badge>
-                      )}
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={rt.enabled}
+                          disabled={isToggling}
+                          title={rt.enabled ? `禁用 ${rt.display_name}` : `启用 ${rt.display_name}`}
+                          aria-label={rt.enabled ? `禁用 ${rt.display_name}` : `启用 ${rt.display_name}`}
+                          className={`zf-switch ${rt.enabled ? "is-on" : ""}`.trim()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleToggleRuntime(rt);
+                          }}
+                        >
+                          <span className="zf-switch-thumb" />
+                        </button>
+                      </div>
                     </div>
-                  )}
-                </Card>
-              );
-            })}
+
+                    <div
+                      className="zf-mono"
+                      style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
+                    >
+                      {rt.runtime_id} · {rt.scan?.cli_version ?? "-"} · {modelCount} 模型
+                    </div>
+
+                    {rt.default_model && (
+                      <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                        <Badge variant="accent" mono>
+                          {rt.default_model}
+                        </Badge>
+                        {rt.default_reasoning_effort && (
+                          <Badge variant="neutral" mono>
+                            {rt.default_reasoning_effort}
+                          </Badge>
+                        )}
+                      </div>
+                    )}
+                  </Card>
+                );
+              })
+            )}
           </PanelBody>
         </Panel>
 
@@ -235,10 +317,19 @@ export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
               <PanelHeader
                 title={`${selected.display_name} (${selected.runtime_id})`}
                 actions={
-                  <div style={{ display: "flex", gap: 6 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                     <Badge variant={STATUS_META[selected.status].variant} dot>
                       {STATUS_META[selected.status].label}
                     </Badge>
+                    <Button
+                      variant={selected.enabled ? "outline" : "primary"}
+                      size="xs"
+                      disabled={togglingId === selected.runtime_id}
+                      onClick={() => void handleToggleRuntime(selected)}
+                    >
+                      <Power size={12} />
+                      {selected.enabled ? "禁用" : "启用"}
+                    </Button>
                     <Button
                       variant="secondary"
                       size="xs"
@@ -263,15 +354,6 @@ export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
                     </div>
                   )}
                 </Card>
-
-                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "var(--zf-text-sm)" }}>
-                  <input
-                    type="checkbox"
-                    checked={enabled}
-                    onChange={(e) => setEnabled(e.target.checked)}
-                  />
-                  启用
-                </label>
 
                 <Field label="可执行路径">
                   <div style={{ display: "flex", gap: 8 }}>
@@ -436,7 +518,14 @@ export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
                             padding="sm"
                             style={{ display: "flex", flexDirection: "column", gap: 4 }}
                           >
-                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                            <div
+                              style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                gap: 6,
+                              }}
+                            >
                               <strong style={{ fontSize: "var(--zf-text-xs)" }}>
                                 {m.display_name}
                               </strong>
@@ -448,28 +537,35 @@ export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
                                   if (m.supported_reasoning_efforts.length) {
                                     setDefaultEffort(
                                       m.default_reasoning_effort ??
-                                        m.supported_reasoning_efforts[0]
+                                        m.supported_reasoning_efforts[0] ??
+                                        ""
                                     );
                                   } else {
                                     setDefaultEffort("");
                                   }
                                 }}
                               >
-                                {isDef ? <Check size={11} /> : null}
-                                {isDef ? "默认" : "选用"}
+                                {isDef && <Check size={11} />}
+                                {isDef ? "默认" : "设为默认"}
                               </Button>
                             </div>
                             <code className="zf-model-id">{m.id}</code>
-                            <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 2 }}>
+                            <div
+                              style={{
+                                display: "flex",
+                                gap: 4,
+                                flexWrap: "wrap",
+                                fontSize: "var(--zf-text-2xs)",
+                                color: "var(--zf-text-muted)",
+                              }}
+                            >
                               {m.context_window > 0 && (
-                                <Badge variant="neutral" mono>
+                                <span className="zf-tabular">
                                   {Math.round(m.context_window / 1000)}K
-                                </Badge>
+                                </span>
                               )}
                               {m.supported_reasoning_efforts.length > 0 && (
-                                <Badge variant="info" mono>
-                                  {m.supported_reasoning_efforts.join("/")}
-                                </Badge>
+                                <span>· {m.supported_reasoning_efforts.join("/")}</span>
                               )}
                             </div>
                           </Card>
@@ -480,27 +576,32 @@ export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
                 </div>
               </PanelBody>
 
-              <PanelFooter style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={saving}
-                  onClick={() => void handleSave(false)}
-                >
-                  <Save size={14} /> 保存
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={saving}
-                  onClick={() => void handleSave(true)}
-                >
-                  <RefreshCw size={14} /> 保存并扫描
-                </Button>
+              <PanelFooter>
+                <div />
+                <div style={{ display: "flex", gap: 8 }}>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={saving}
+                    onClick={() => void handleSave(false)}
+                  >
+                    <Save size={14} /> 保存
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={saving}
+                    onClick={() => void handleSave(true)}
+                  >
+                    <RefreshCw size={14} className={saving ? "zf-spin" : ""} /> 保存并扫描
+                  </Button>
+                </div>
               </PanelFooter>
             </>
           ) : (
-            <EmptyState title="暂无运行时" />
+            <PanelBody>
+              <EmptyState icon={<Cpu size={18} />} title="选择运行时" />
+            </PanelBody>
           )}
         </Panel>
       </div>

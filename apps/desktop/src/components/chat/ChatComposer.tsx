@@ -316,7 +316,11 @@ export function ChatComposer({
     }
   };
 
-  const activeRuntime = runtimeConfigs.find((r) => r.runtime_id === selectedRuntimeId);
+  const enabledRuntimes = useMemo(
+    () => runtimeConfigs.filter((r) => r.enabled),
+    [runtimeConfigs]
+  );
+  const activeRuntime = enabledRuntimes.find((r) => r.runtime_id === selectedRuntimeId);
   const activeModels = activeRuntime?.scan?.models ?? [];
   const activeModelObj = activeModels.find((m) => m.id === selectedModelId);
   const supportedEfforts = activeModelObj?.supported_reasoning_efforts ?? [];
@@ -405,65 +409,76 @@ export function ChatComposer({
 
         {modelOpen && (
           <div className="zf-composer-popover zf-model-menu">
-            {runtimeConfigs.map((rt) => {
-              const models = rt.scan?.models ?? [];
-              return (
-                <div key={rt.runtime_id} className="zf-model-group">
-                  <div className="zf-model-group-head">
-                    <span>
-                      {rt.display_name} · {STATUS_TEXT[rt.status]}
-                    </span>
-                    <span
-                      className="zf-dot"
-                      style={{ background: STATUS_DOT_COLOR[rt.status] }}
-                    />
-                  </div>
-                  {models.length === 0 ? (
-                    <div
-                      style={{
-                        padding: "5px 8px",
-                        fontSize: "var(--zf-text-2xs)",
-                        color: "var(--zf-text-faint)",
-                      }}
-                    >
-                      未发现可用模型（请在「运行时」页扫描）
+            {enabledRuntimes.length === 0 ? (
+              <div
+                style={{
+                  padding: "8px 10px",
+                  fontSize: "var(--zf-text-xs)",
+                  color: "var(--zf-text-muted)",
+                }}
+              >
+                暂无已启用的可用运行时（请在「设置 → 运行时」中扫描或启用）
+              </div>
+            ) : (
+              enabledRuntimes.map((rt) => {
+                const models = rt.scan?.models ?? [];
+                return (
+                  <div key={rt.runtime_id} className="zf-model-group">
+                    <div className="zf-model-group-head">
+                      <span>
+                        {rt.display_name} · {STATUS_TEXT[rt.status]}
+                      </span>
+                      <span
+                        className="zf-dot"
+                        style={{ background: STATUS_DOT_COLOR[rt.status] }}
+                      />
                     </div>
-                  ) : (
-                    models.map((m) => {
-                      const isSelected =
-                        selectedRuntimeId === rt.runtime_id && selectedModelId === m.id;
-                      return (
-                        <button
-                          key={`${rt.runtime_id}/${m.id}`}
-                          type="button"
-                          disabled={!rt.enabled}
-                          className={`zf-model-item ${isSelected ? "is-selected" : ""}`.trim()}
-                          onClick={() => {
-                            onSelectModel(
-                              rt.runtime_id,
-                              m.id,
-                              m.default_reasoning_effort ?? rt.default_reasoning_effort ?? ""
-                            );
-                            setModelOpen(false);
-                          }}
-                        >
-                          <span className="zf-model-item-main">
-                            <span>{m.display_name}</span>
-                            <code className="zf-model-id">{m.id}</code>
-                          </span>
-                          <span className="zf-model-item-meta">
-                            {m.context_window > 0 && (
-                              <span className="zf-tabular">{formatCtx(m.context_window)}</span>
-                            )}
-                            {isSelected && <Check size={13} style={{ color: "var(--zf-accent)" }} />}
-                          </span>
-                        </button>
-                      );
-                    })
-                  )}
-                </div>
-              );
-            })}
+                    {models.length === 0 ? (
+                      <div
+                        style={{
+                          padding: "5px 8px",
+                          fontSize: "var(--zf-text-2xs)",
+                          color: "var(--zf-text-faint)",
+                        }}
+                      >
+                        未发现可用模型（请在「设置 → 运行时」页扫描）
+                      </div>
+                    ) : (
+                      models.map((m) => {
+                        const isSelected =
+                          selectedRuntimeId === rt.runtime_id && selectedModelId === m.id;
+                        return (
+                          <button
+                            key={`${rt.runtime_id}/${m.id}`}
+                            type="button"
+                            className={`zf-model-item ${isSelected ? "is-selected" : ""}`.trim()}
+                            onClick={() => {
+                              onSelectModel(
+                                rt.runtime_id,
+                                m.id,
+                                m.default_reasoning_effort ?? rt.default_reasoning_effort ?? ""
+                              );
+                              setModelOpen(false);
+                            }}
+                          >
+                            <span className="zf-model-item-main">
+                              <span>{m.display_name}</span>
+                              <code className="zf-model-id">{m.id}</code>
+                            </span>
+                            <span className="zf-model-item-meta">
+                              {m.context_window > 0 && (
+                                <span className="zf-tabular">{formatCtx(m.context_window)}</span>
+                              )}
+                              {isSelected && <Check size={13} style={{ color: "var(--zf-accent)" }} />}
+                            </span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                );
+              })
+            )}
           </div>
         )}
 

@@ -13,7 +13,7 @@ import {
   PanelFooter,
   PanelHeader,
   Select,
-  ToastBanner,
+  toast,
 } from "../components/ui";
 import type { SharedMcpServer } from "../types";
 
@@ -36,7 +36,6 @@ export function McpView({ mcps, onUpdated }: Props) {
   const [mcpEnvPairs, setMcpEnvPairs] = useState<Array<{ key: string; value: string }>>([]);
   const [mcpHeaderPairs, setMcpHeaderPairs] = useState<Array<{ key: string; value: string }>>([]);
   const [mcpEnabled, setMcpEnabled] = useState(true);
-  const [notice, setNotice] = useState<{ tone: "ok" | "err" | "info"; text: string } | null>(null);
 
   const selected = mcps.find((m) => m.id === selectedId) ?? mcps[0] ?? null;
 
@@ -101,9 +100,9 @@ export function McpView({ mcps, onUpdated }: Props) {
       onUpdated(next);
       setIsNew(false);
       setSelectedId(saved.id);
-      setNotice({ tone: "ok", text: `已保存 ${saved.id}` });
+      toast.ok(`已保存 ${saved.id}`);
     } catch (e) {
-      setNotice({ tone: "err", text: String(e) });
+      toast.err(String(e));
     }
   };
 
@@ -114,9 +113,9 @@ export function McpView({ mcps, onUpdated }: Props) {
       const next = await api.listSharedMcps();
       onUpdated(next);
       setSelectedId(next[0]?.id ?? "");
-      setNotice({ tone: "ok", text: `已删除 ${selected.id}` });
+      toast.ok(`已删除 ${selected.id}`);
     } catch (e) {
-      setNotice({ tone: "err", text: String(e) });
+      toast.err(String(e));
     }
   };
 
@@ -124,9 +123,9 @@ export function McpView({ mcps, onUpdated }: Props) {
     try {
       const next = await api.scanLocalMcps();
       onUpdated(next);
-      setNotice({ tone: "info", text: `共 ${next.length} 个 MCP` });
+      toast.info(`共 ${next.length} 个 MCP`);
     } catch (e) {
-      setNotice({ tone: "err", text: String(e) });
+      toast.err(String(e));
     }
   };
 
@@ -172,12 +171,6 @@ export function McpView({ mcps, onUpdated }: Props) {
           </Button>
         </div>
       </div>
-
-      {notice && (
-        <ToastBanner tone={notice.tone} onClose={() => setNotice(null)}>
-          {notice.text}
-        </ToastBanner>
-      )}
 
       <div className="zf-config-split">
         <Panel>

@@ -672,6 +672,15 @@ impl Store {
         Ok(out)
     }
 
+    pub fn delete_runtime_config(&self, runtime_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM runtime_configs WHERE runtime_id = ?1",
+            params![runtime_id],
+        )?;
+        Ok(())
+    }
+
     // ---- Agents CRUD ----
 
     pub fn upsert_agent(&self, agent: &AgentProfileRecord) -> Result<(), StoreError> {

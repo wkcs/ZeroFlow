@@ -3,7 +3,7 @@
 pub mod commands;
 pub mod state;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use tauri::{Emitter, Manager};
@@ -20,6 +20,34 @@ fn resolve_builtins_root() -> PathBuf {
         }
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn resolve_zeroflow_home_dir(legacy_app_data: Option<&Path>) -> PathBuf {
+    let target = std::env::var_os("ZEROFLOW_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| state::user_home_dir().map(|h| h.join(".zeroflow")))
+        .or_else(|| legacy_app_data.map(Path::to_path_buf))
+        .unwrap_or_else(|| std::env::temp_dir().join(".zeroflow"));
+
+    // 首次切换到 ~/.zeroflow 时，若旧 app_data_dir 存在数据库与市场数据则无损迁移过来
+    if let Some(legacy) = legacy_app_data {
+        if legacy != target && !target.join("desktop.db").exists() && legacy.join("desktop.db").is_file() {
+            let _ = std::fs::create_dir_all(&target);
+            for fname in ["desktop.db", "desktop.db-wal", "desktop.db-shm"] {
+                let src = legacy.join(fname);
+                if src.is_file() {
+                    let _ = std::fs::copy(&src, target.join(fname));
+                }
+            }
+            let legacy_market = legacy.join("market");
+            let target_market = target.join("market");
+            if legacy_market.is_dir() && !target_market.exists() {
+                let _ = state::copy_dir_recursive(&legacy_market, &target_market);
+            }
+        }
+    }
+    target
 }
 
 pub fn run() {
@@ -42,10 +70,8 @@ pub fn run() {
                     );
                 }
             }
-            let data_dir = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("zeroflow-desktop"));
+            let legacy_app_data = app.path().app_data_dir().ok();
+            let data_dir = resolve_zeroflow_home_dir(legacy_app_data.as_deref());
             let builtins_root = resolve_builtins_root();
             let state = tauri::async_runtime::block_on(state::DesktopAppState::boot(
                 data_dir,
@@ -132,7 +158,7 @@ pub fn run() {
             commands::reset_builtin_agent,
             commands::preview_merged_agent_config,
             commands::list_shared_skills,
-            commands::save_shared_skill,
+            commands::import_skill_from_path,
             commands::delete_shared_skill,
             commands::scan_local_skills,
             commands::list_shared_mcps,

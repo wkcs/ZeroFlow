@@ -407,15 +407,6 @@ export interface SharedSkill {
   updated_at: string;
 }
 
-export interface SharedSkillInput {
-  id: string;
-  name: string;
-  description: string;
-  content_md: string;
-  tags: string[];
-  enabled: boolean;
-}
-
 export interface SharedMcpServer {
   id: string;
   name: string;

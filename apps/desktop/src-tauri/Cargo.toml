@@ -33,3 +33,4 @@ zf-vault.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+zf-host = { workspace = true, features = ["test-zero-runtime"] }
