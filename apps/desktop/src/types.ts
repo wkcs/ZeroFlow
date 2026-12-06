@@ -224,12 +224,36 @@ export interface TranscriptItemRecord {
   created_at: string;
 }
 
+export interface AgentSessionRecord {
+  run_id: string;
+  flow_id: string;
+  node_key: string;
+  role: string;
+  title: string;
+  agent_id: string | null;
+  runtime_id: string;
+  model_id: string | null;
+  dispatched_by_run_id: string | null;
+  dispatched_by_node_key: string | null;
+  dispatched_by_session_id: string | null;
+  vendor_session_id: string | null;
+  status: string;
+  brief: string;
+  last_summary: string | null;
+  parent_notified: boolean;
+  attempt: number;
+  created_at: string;
+  updated_at: string;
+  finished_at: string | null;
+}
+
 export interface FlowDetail {
   flow: FlowRecord;
   nodes: NodeRecord[];
   edges: EdgeRecord[];
   artifacts: ArtifactVersionRecord[];
   approvals: ApprovalRecord[];
+  agent_sessions: AgentSessionRecord[];
   readme_md: string;
   resume_md: string;
   orchestrator_busy: boolean;

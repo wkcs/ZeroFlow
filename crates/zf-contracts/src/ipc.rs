@@ -10,6 +10,10 @@ fn default_next_output() -> String {
     "next".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DynamicSplitItem {
     pub id: String,
@@ -162,10 +166,15 @@ pub enum IpcCommand {
         hot_wait_ms: Option<u64>,
         resume_session_id: Option<String>,
     },
+    /// 发起产物评审（默认阻塞等待人类完成评审后返回裁决与批注）
     ReviewSubmit {
         artifact_key: String,
         patchset_version: Option<u32>,
         title: Option<String>,
+        #[serde(default)]
+        hot_wait_ms: Option<u64>,
+        #[serde(default = "default_true")]
+        wait: bool,
     },
     ApprovalStatus {
         approval_id: String,
@@ -174,18 +183,46 @@ pub enum IpcCommand {
         #[serde(default)]
         pending_only: bool,
     },
+    /// 异步派发目标节点（立即返回 run_id 与派发记录，节点结束后自动回传结果或由节点主动发消息）
     DispatchRun {
         target: String,
         brief: String,
     },
+    /// 异步唤醒指定节点/会话继续执行（支持显式指定 session_id / run_id）
     DispatchResume {
         target: String,
+        #[serde(default)]
+        session_id: Option<String>,
         #[serde(default)]
         message: Option<String>,
     },
     NodeSendMessage {
         target: String,
         message: String,
+    },
+    /// 通用 Agent 间点对点发消息与唤醒工具（必须指定目标会话 ID：run_id 或 vendor_session_id）
+    AgentSend {
+        to_session: String,
+        message: String,
+        #[serde(default)]
+        output: Option<String>,
+        #[serde(default)]
+        artifacts: Vec<String>,
+        #[serde(default)]
+        metadata: serde_json::Value,
+    },
+    /// 查询工作流内所有已派发 Agent 的详细会话记录（含派发者、run_id、vendor_session_id、状态）
+    AgentList {
+        #[serde(default)]
+        node_key: Option<String>,
+        #[serde(default)]
+        dispatched_by: Option<String>,
+        #[serde(default)]
+        status: Option<String>,
+    },
+    /// 查询单个 Agent 会话的详细信息与收发消息记录
+    AgentInspect {
+        session: String,
     },
     DynamicSplit {
         target: String,
@@ -195,6 +232,8 @@ pub enum IpcCommand {
     },
     DynamicExpand {
         target: String,
+        #[serde(default = "default_true")]
+        wait_for_approval: bool,
     },
     NodeComplete {
         target: String,
@@ -202,6 +241,8 @@ pub enum IpcCommand {
         output: String,
         #[serde(default)]
         summary: Option<String>,
+        #[serde(default = "default_true")]
+        wait_for_review: bool,
     },
     DispatchCancel {
         target: String,
@@ -276,7 +317,8 @@ pub fn check_rbac(claims: &RunTokenClaims, cmd: &IpcCommand) -> Result<(), Strin
                     }
                     Ok(())
                 }
-                IpcCommand::DynamicSplit { target, .. } | IpcCommand::DynamicExpand { target } => {
+                IpcCommand::DynamicSplit { target, .. }
+                | IpcCommand::DynamicExpand { target, .. } => {
                     if target != scope && !is_descendant_of(scope, target) {
                         return Err(format!(
                             "作用域拒绝: 子工作流编排 Agent (`{scope}`) 仅可裂化自身或内部子节点，无权操作 `{target}`"
@@ -366,6 +408,9 @@ pub fn cmd_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::DispatchRun { .. } => "dispatch.run",
         IpcCommand::DispatchResume { .. } => "dispatch.resume",
         IpcCommand::NodeSendMessage { .. } => "node.send",
+        IpcCommand::AgentSend { .. } => "agent.send",
+        IpcCommand::AgentList { .. } => "agent.list",
+        IpcCommand::AgentInspect { .. } => "agent.inspect",
         IpcCommand::DynamicSplit { .. } => "dynamic.split",
         IpcCommand::DynamicExpand { .. } => "dynamic.expand",
         IpcCommand::NodeComplete { .. } => "node.complete",

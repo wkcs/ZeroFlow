@@ -260,6 +260,8 @@ nodes:
             workspace_id: "ws-sec".into(),
             flow_id: flow_id.into(),
             node_key: Some("clarify".into()),
+            agent_run_id: None,
+            parent_run_id: None,
             allowed_artifacts: vec!["prd".into()],
             expires_at: Utc::now() + chrono::Duration::hours(1),
         })
@@ -305,6 +307,8 @@ nodes:
             workspace_id: "ws-sec".into(),
             flow_id: flow_id.into(),
             node_key: Some("exec".into()),
+            agent_run_id: None,
+            parent_run_id: None,
             allowed_artifacts: vec![],
             expires_at: Utc::now() + chrono::Duration::hours(1),
         })

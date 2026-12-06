@@ -25,7 +25,8 @@ use zf_contracts::zeroflow_runtime::types::AgentEvent;
 use zf_engine::{render_review_feedback, EngineError, WorkflowEngine};
 use zf_host::{RunTokenSigner, ZeroFlowZpfHost};
 use zf_store::{
-    NewTranscriptItem, NodeRecord, NodeReportRecord, Store, StoreError, TranscriptItemRecord,
+    AgentMessageRecord, AgentSessionRecord, NewTranscriptItem, NodeRecord, NodeReportRecord, Store,
+    StoreError, TranscriptItemRecord,
 };
 use zf_vault::DeliverableCompleteness;
 use zpf_codec::WitResult;
@@ -34,7 +35,7 @@ use zpf_sdk::InvokeOpts;
 use crate::execenv::{
     prepare_exec_env, ExecEnvError, ExecEnvSpec, ResolvedMcpServer, ResolvedSkillContent,
 };
-use crate::watchdog::{drain_events_with_watchdog_cancelable, WatchdogError};
+use crate::watchdog::{drain_events_with_watchdog_pausable, WatchdogError};
 
 #[derive(Debug, Error)]
 pub enum OrchestratorError {
@@ -147,11 +148,47 @@ pub struct AgentStreamDelta {
 pub type AgentDeltaCallback = Arc<dyn Fn(AgentStreamDelta) + Send + Sync>;
 pub type FlowUpdatedCallback = Arc<dyn Fn(String) + Send + Sync>;
 
+/// 异步派发/唤醒节点后立即返回给编排 Agent 的回执（携带完整会话谱系用于追踪与恢复）。
+#[derive(Debug, Clone, Serialize)]
+pub struct AsyncDispatchReceipt {
+    pub r#async: bool,
+    pub run_id: String,
+    pub flow_id: String,
+    pub node_key: String,
+    pub kind: String,
+    pub role: String,
+    pub title: String,
+    pub runtime_id: String,
+    pub model_id: Option<String>,
+    pub vendor_session_id: Option<String>,
+    pub status: String,
+    pub dispatched_by_run_id: Option<String>,
+    pub dispatched_by_node_key: Option<String>,
+    pub dispatched_by_session_id: Option<String>,
+    pub message: String,
+}
+
+/// 通用 Agent 间消息投递回执。
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentMessageSendOutcome {
+    pub message_id: String,
+    pub from_run_id: Option<String>,
+    pub from_node_key: String,
+    pub to_run_id: String,
+    pub to_node_key: String,
+    pub to_vendor_session_id: Option<String>,
+    pub output: Option<String>,
+    pub parent_notified: bool,
+    pub delivery_status: String,
+}
+
 struct ExecutionTarget<'a> {
     flow_id: &'a str,
     channel: &'a str,
     role: RunRole,
     node_key: &'a str,
+    agent_run_id: Option<&'a str>,
+    parent_run_id: Option<&'a str>,
     attempt: u32,
     rework_count: u32,
     eff: EffectiveNodeConfig,
@@ -173,6 +210,7 @@ struct ActiveRunHandle {
 struct FlowRunState {
     orchestrator: Option<ActiveRunHandle>,
     nodes: HashMap<String, ActiveRunHandle>,
+    by_run_id: HashMap<String, ActiveRunHandle>,
 }
 
 #[derive(Clone, Default)]
@@ -184,12 +222,23 @@ impl ActiveFlowRuns {
     fn register_orchestrator(
         &self,
         flow_id: &str,
+        run_id: Option<&str>,
         cancel_tx: watch::Sender<bool>,
         session: Arc<AgentSession>,
         runtime_id: String,
     ) {
         let mut guard = self.inner.lock().unwrap();
         let entry = guard.entry(flow_id.to_string()).or_default();
+        if let Some(rid) = run_id {
+            entry.by_run_id.insert(
+                rid.to_string(),
+                ActiveRunHandle {
+                    cancel_tx: cancel_tx.clone(),
+                    session: Arc::clone(&session),
+                    runtime_id: runtime_id.clone(),
+                },
+            );
+        }
         entry.orchestrator = Some(ActiveRunHandle {
             cancel_tx,
             session,
@@ -197,11 +246,14 @@ impl ActiveFlowRuns {
         });
     }
 
-    fn unregister_orchestrator(&self, flow_id: &str) {
+    fn unregister_orchestrator(&self, flow_id: &str, run_id: Option<&str>) {
         let mut guard = self.inner.lock().unwrap();
         if let Some(entry) = guard.get_mut(flow_id) {
             entry.orchestrator = None;
-            if entry.nodes.is_empty() {
+            if let Some(rid) = run_id {
+                entry.by_run_id.remove(rid);
+            }
+            if entry.nodes.is_empty() && entry.by_run_id.is_empty() {
                 guard.remove(flow_id);
             }
         }
@@ -211,12 +263,23 @@ impl ActiveFlowRuns {
         &self,
         flow_id: &str,
         node_key: &str,
+        run_id: Option<&str>,
         cancel_tx: watch::Sender<bool>,
         session: Arc<AgentSession>,
         runtime_id: String,
     ) {
         let mut guard = self.inner.lock().unwrap();
         let entry = guard.entry(flow_id.to_string()).or_default();
+        if let Some(rid) = run_id {
+            entry.by_run_id.insert(
+                rid.to_string(),
+                ActiveRunHandle {
+                    cancel_tx: cancel_tx.clone(),
+                    session: Arc::clone(&session),
+                    runtime_id: runtime_id.clone(),
+                },
+            );
+        }
         entry.nodes.insert(
             node_key.to_string(),
             ActiveRunHandle {
@@ -227,11 +290,15 @@ impl ActiveFlowRuns {
         );
     }
 
-    fn unregister_node(&self, flow_id: &str, node_key: &str) {
+    fn unregister_node(&self, flow_id: &str, node_key: &str, run_id: Option<&str>) {
         let mut guard = self.inner.lock().unwrap();
         if let Some(entry) = guard.get_mut(flow_id) {
             entry.nodes.remove(node_key);
-            if entry.orchestrator.is_none() && entry.nodes.is_empty() {
+            if let Some(rid) = run_id {
+                entry.by_run_id.remove(rid);
+            }
+            if entry.orchestrator.is_none() && entry.nodes.is_empty() && entry.by_run_id.is_empty()
+            {
                 guard.remove(flow_id);
             }
         }
@@ -241,7 +308,14 @@ impl ActiveFlowRuns {
         let guard = self.inner.lock().unwrap();
         guard
             .get(flow_id)
-            .is_some_and(|s| s.orchestrator.is_some() || !s.nodes.is_empty())
+            .is_some_and(|s| s.orchestrator.is_some() || !s.nodes.is_empty() || !s.by_run_id.is_empty())
+    }
+
+    fn is_orchestrator_running(&self, flow_id: &str) -> bool {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .get(flow_id)
+            .is_some_and(|s| s.orchestrator.is_some())
     }
 
     fn active_nodes(&self, flow_id: &str) -> Vec<String> {
@@ -278,6 +352,19 @@ impl ActiveFlowRuns {
         })
     }
 
+    fn active_session_by_run_id(
+        &self,
+        flow_id: &str,
+        run_id: &str,
+    ) -> Option<(Arc<AgentSession>, String)> {
+        let guard = self.inner.lock().unwrap();
+        guard.get(flow_id).and_then(|s| {
+            s.by_run_id
+                .get(run_id)
+                .map(|h| (Arc::clone(&h.session), h.runtime_id.clone()))
+        })
+    }
+
     fn signal_cancel_all(&self, flow_id: &str) -> Vec<Arc<AgentSession>> {
         let guard = self.inner.lock().unwrap();
         let mut sessions = Vec::new();
@@ -309,13 +396,18 @@ struct ActiveRunGuard {
     runs: ActiveFlowRuns,
     flow_id: String,
     node_key: Option<String>,
+    run_id: Option<String>,
 }
 
 impl Drop for ActiveRunGuard {
     fn drop(&mut self) {
         match &self.node_key {
-            Some(nk) => self.runs.unregister_node(&self.flow_id, nk),
-            None => self.runs.unregister_orchestrator(&self.flow_id),
+            Some(nk) => self
+                .runs
+                .unregister_node(&self.flow_id, nk, self.run_id.as_deref()),
+            None => self
+                .runs
+                .unregister_orchestrator(&self.flow_id, self.run_id.as_deref()),
         }
     }
 }
@@ -329,6 +421,7 @@ pub struct OrchestratorService {
     workspace_id: String,
     flow_updated_cb: Option<FlowUpdatedCallback>,
     active_runs: ActiveFlowRuns,
+    session_locks: Arc<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl OrchestratorService {
@@ -347,7 +440,72 @@ impl OrchestratorService {
             workspace_id: workspace_id.into(),
             flow_updated_cb: None,
             active_runs: ActiveFlowRuns::default(),
+            session_locks: Arc::new(StdMutex::new(HashMap::new())),
         }
+    }
+
+    fn session_turn_lock(&self, run_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.session_locks.lock().unwrap();
+        guard
+            .entry(run_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub fn is_orchestrator_running(&self, flow_id: &str) -> bool {
+        self.active_runs.is_orchestrator_running(flow_id)
+    }
+
+    /// 确保顶层总编排 Agent 在 `agent_sessions` 中存在唯一的跟踪会话记录。
+    pub fn ensure_root_orchestrator_session(
+        &self,
+        flow_id: &str,
+        runtime_id: &str,
+        model_id: Option<&str>,
+        agent_id: Option<&str>,
+    ) -> Result<AgentSessionRecord, OrchestratorError> {
+        let store = self.engine.store();
+        let flow = store.get_flow(flow_id)?;
+        let now = Utc::now().to_rfc3339();
+        if let Some(mut existing) = store.latest_agent_session_for_node(flow_id, "_orchestrator")? {
+            existing.runtime_id = runtime_id.to_string();
+            if let Some(m) = model_id {
+                existing.model_id = Some(m.to_string());
+            }
+            if existing.vendor_session_id.is_none() {
+                existing.vendor_session_id = flow.orchestrator_session_id.clone();
+            }
+            existing.updated_at = now;
+            store.upsert_agent_session(&existing)?;
+            return Ok(existing);
+        }
+        let rec = AgentSessionRecord {
+            run_id: format!(
+                "zfa-orch-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ),
+            flow_id: flow_id.to_string(),
+            node_key: "_orchestrator".to_string(),
+            role: "orchestrator".to_string(),
+            title: "总编排 Agent".to_string(),
+            agent_id: agent_id.map(ToString::to_string),
+            runtime_id: runtime_id.to_string(),
+            model_id: model_id.map(ToString::to_string),
+            dispatched_by_run_id: None,
+            dispatched_by_node_key: Some("human".to_string()),
+            dispatched_by_session_id: None,
+            vendor_session_id: flow.orchestrator_session_id.clone(),
+            status: "idle".to_string(),
+            brief: String::new(),
+            last_summary: None,
+            parent_notified: false,
+            attempt: 1,
+            created_at: now.clone(),
+            updated_at: now,
+            finished_at: None,
+        };
+        store.upsert_agent_session(&rec)?;
+        Ok(rec)
     }
 
     pub fn with_flow_updated_callback(mut self, cb: FlowUpdatedCallback) -> Self {
@@ -640,7 +798,17 @@ impl OrchestratorService {
                 "工作流 `{}` ({}) 当前状态：`{}`；就绪/返工待派发节点：{:?}；待人类审批：{:?}；累计返工次数：{}。",
                 flow.workflow_name, flow_id, flow.status, ready_keys, pending_aprs, rework_total
             )
-        } else if orch_rt != "zero" {
+        } else if orch_rt != "zero" || trimmed_msg.contains("[SIM:") {
+            let orch_sess = self.ensure_root_orchestrator_session(
+                flow_id,
+                &orch_rt,
+                orch_model.as_deref(),
+                Some(&wf.orchestrator.agent),
+            )?;
+            let turn_lock = self.session_turn_lock(&orch_sess.run_id);
+            let _turn_guard = turn_lock.lock_owned().await;
+            let _ = store.update_agent_session_status(&orch_sess.run_id, "running", None, None);
+
             if let Some(cb) = &on_delta {
                 cb(AgentStreamDelta {
                     flow_id: flow_id.to_string(),
@@ -673,36 +841,58 @@ impl OrchestratorService {
             } else {
                 ""
             };
-            let orch_prompt = format!(
-                "当前工作流 `{}` ({}) 状态：`{}`；就绪节点：{:?}；待审批项：{:?}。{}\n\n\
-                 [编排执行清单]{}\n\
-                 - 派发节点使用 `zf_dispatch_run`，传递用户原始要求与上下文；若目标为工作流节点，其内部节点由该工作流节点的专属编排 Agent 负责；\n\
-                 - 节点返回后先检查交付件是否齐全（`deliverable_check` / `zf_artifact_verify`，只检查是否齐全不评内容）；若不齐全，使用 `zf_node_resume` 重新唤醒同一节点 Agent 打回补齐；\n\
-                 - 交付件齐全后使用 `zf_node_complete` 按节点选择的出口提交状态（同步更新 README.md）并路由至下一节点；\n\
-                 - 推进到 `end` 节点并检查完上一节点产物后，使用 `zf_node_complete` 闭环 `end` 并调用 `zf_flow_archive` 打包归档工作流。\n\n\
-                 用户消息：\n{}",
-                flow.workflow_name, flow_id, flow.status, ready_keys, pending_aprs, history_block, start_hint, trimmed_msg
-            );
-            match self
+            let orch_prompt = if trimmed_msg.contains("[SIM:") {
+                format!(
+                    "{trimmed_msg}\n\n---\n[ZeroFlow 编排上下文] flow={flow_id}, run_id={}, ready={ready_keys:?}",
+                    orch_sess.run_id
+                )
+            } else {
+                format!(
+                    "当前工作流 `{}` ({}) 状态：`{}`；本编排会话 ID：`{}`；就绪节点：{:?}；待审批项：{:?}。{}\n\n\
+                     [编排执行清单]{}\n\
+                     - 派发节点使用 `zf_dispatch_run`（异步非阻塞，立即返回 `run_id` 与派发记录），随后本轮即可结束等待节点完成通知唤醒你；若目标为工作流节点，其内部节点由该工作流节点的专属编排 Agent 负责；\n\
+                     - 节点完成通知到达后先检查交付件是否齐全（`deliverable_check` / `zf_artifact_verify`，只检查是否齐全不评内容）；若不齐全，使用 `zf_agent_send`（指定节点会话 `run_id`）或 `zf_node_resume` 唤醒同一节点 Agent 打回补齐；\n\
+                     - 交付件齐全后使用 `zf_node_complete` 按节点选择的出口提交状态（同步更新 README.md；若命中 `review_gate` 将阻塞等待人类评审完成）并路由至下一节点；\n\
+                     - 推进到 `end` 节点并检查完上一节点产物后，使用 `zf_node_complete` 闭环 `end` 并调用 `zf_flow_archive` 打包归档工作流。\n\n\
+                     用户消息：\n{}",
+                    flow.workflow_name,
+                    flow_id,
+                    flow.status,
+                    orch_sess.run_id,
+                    ready_keys,
+                    pending_aprs,
+                    history_block,
+                    start_hint,
+                    trimmed_msg
+                )
+            };
+            let run_res = self
                 .run_runtime_target(
                     ExecutionTarget {
                         flow_id,
                         channel: "orchestrator",
                         role: RunRole::Orchestrator,
                         node_key: "_orchestrator",
+                        agent_run_id: Some(&orch_sess.run_id),
+                        parent_run_id: None,
                         attempt: 1,
                         rework_count: 0,
                         eff: orch_eff,
                         prompt: orch_prompt,
                         depends_on: Vec::new(),
                         required_artifacts: Vec::new(),
-                        resume_session_id: flow.orchestrator_session_id.clone(),
+                        resume_session_id: flow
+                            .orchestrator_session_id
+                            .clone()
+                            .or_else(|| orch_sess.vendor_session_id.clone()),
                         semantic_inactivity_timeout: Duration::from_secs(1800),
                         skip_stop_deliverable_guard: true,
                     },
                     on_delta,
                 )
-                .await
+                .await;
+            let _ = store.update_agent_session_status(&orch_sess.run_id, "idle", None, None);
+            match run_res
             {
                 Ok(out) => {
                     let mut meta_map = serde_json::Map::new();
@@ -963,6 +1153,37 @@ impl OrchestratorService {
         on_delta: Option<AgentDeltaCallback>,
         mode: DispatchCompletionMode,
     ) -> Result<(RunOutcome, SupervisedRunOutcome), OrchestratorError> {
+        self.run_dispatched_node_with_session(
+            flow_id,
+            node_rec,
+            brief,
+            runtime_override,
+            model_override,
+            effort_override,
+            semantic_inactivity_timeout,
+            on_delta,
+            mode,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_dispatched_node_with_session(
+        &self,
+        flow_id: &str,
+        node_rec: NodeRecord,
+        brief: &str,
+        runtime_override: Option<&str>,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
+        semantic_inactivity_timeout: Duration,
+        on_delta: Option<AgentDeltaCallback>,
+        mode: DispatchCompletionMode,
+        agent_run_id: Option<&str>,
+        parent_run_id: Option<&str>,
+    ) -> Result<(RunOutcome, SupervisedRunOutcome), OrchestratorError> {
         let node_key = node_rec.node_key.clone();
         let parent_orchestrator = node_rec
             .parent_node_key
@@ -1032,6 +1253,8 @@ impl OrchestratorService {
                 &node_rec,
                 nspec,
                 &parent_orchestrator,
+                agent_run_id,
+                parent_run_id,
                 brief,
                 user_request.as_deref(),
                 &all_nodes,
@@ -1062,6 +1285,8 @@ impl OrchestratorService {
                 &node_rec,
                 nspec,
                 &parent_orchestrator,
+                agent_run_id,
+                parent_run_id,
                 &raw_brief,
                 user_request.as_deref(),
             );
@@ -1099,6 +1324,8 @@ impl OrchestratorService {
                     channel: "subagent",
                     role,
                     node_key: &node_key,
+                    agent_run_id,
+                    parent_run_id,
                     attempt: node_rec.attempts,
                     rework_count: node_rec.rework_count,
                     eff,
@@ -1344,6 +1571,927 @@ impl OrchestratorService {
             on_delta,
         )
         .await
+    }
+
+    /// 异步派发目标节点（普通 `task` 节点或带专属子编排的 `workflow` 节点）：
+    /// 立即登记 `agent_sessions` 派发记录并在后台拉起 Agent，不阻塞调用方编排 Agent。
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_node_async(
+        &self,
+        flow_id: &str,
+        target_node_key: &str,
+        brief: &str,
+        dispatcher_run_id: Option<&str>,
+        dispatcher_node_key: &str,
+        semantic_inactivity_timeout: Duration,
+        on_delta: Option<AgentDeltaCallback>,
+    ) -> Result<AsyncDispatchReceipt, OrchestratorError> {
+        let store = self.engine.store();
+        let node_rec = self.engine.dispatch_node(flow_id, target_node_key)?;
+
+        // 解析派发者会话记录（含派发者 run_id 与 vendor_session_id），若顶层编排尚未登记则自动补建
+        let dispatcher_sess = if let Some(rid) = dispatcher_run_id {
+            store.get_agent_session(rid).ok()
+        } else {
+            store
+                .latest_agent_session_for_node(flow_id, dispatcher_node_key)
+                .ok()
+                .flatten()
+        }
+        .or_else(|| {
+            if dispatcher_node_key == "_orchestrator" {
+                let flow = store.get_flow(flow_id).ok()?;
+                let wf = parse_workflow_yaml(&flow.workflow_yaml).ok()?;
+                let rt = wf
+                    .orchestrator
+                    .runtime
+                    .as_deref()
+                    .or(wf.shared.runtime.as_deref())
+                    .unwrap_or("zero");
+                self.ensure_root_orchestrator_session(
+                    flow_id,
+                    rt,
+                    wf.orchestrator.model.as_deref(),
+                    Some(&wf.orchestrator.agent),
+                )
+                .ok()
+            } else {
+                None
+            }
+        });
+
+        let dispatched_by_run_id = dispatcher_sess
+            .as_ref()
+            .map(|s| s.run_id.clone())
+            .or_else(|| dispatcher_run_id.map(ToString::to_string));
+        let dispatched_by_session_id = dispatcher_sess
+            .as_ref()
+            .and_then(|s| s.vendor_session_id.clone());
+
+        let role_str = if node_rec.kind == "workflow" {
+            "sub_orchestrator"
+        } else {
+            "executor"
+        };
+        let run_id = format!("zfa-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let now = Utc::now().to_rfc3339();
+        let exec_brief = if brief.trim().is_empty() {
+            format!("执行节点 `{target_node_key}` ({})", node_rec.title)
+        } else {
+            brief.to_string()
+        };
+
+        let session_rec = AgentSessionRecord {
+            run_id: run_id.clone(),
+            flow_id: flow_id.to_string(),
+            node_key: node_rec.node_key.clone(),
+            role: role_str.to_string(),
+            title: node_rec.title.clone(),
+            agent_id: node_rec.agent_id.clone(),
+            runtime_id: node_rec
+                .runtime_id
+                .clone()
+                .unwrap_or_else(|| "zero".to_string()),
+            model_id: node_rec.model_id.clone(),
+            dispatched_by_run_id: dispatched_by_run_id.clone(),
+            dispatched_by_node_key: Some(dispatcher_node_key.to_string()),
+            dispatched_by_session_id: dispatched_by_session_id.clone(),
+            vendor_session_id: None,
+            status: "dispatched".to_string(),
+            brief: exec_brief.clone(),
+            last_summary: None,
+            parent_notified: false,
+            attempt: node_rec.attempts.max(1),
+            created_at: now.clone(),
+            updated_at: now,
+            finished_at: None,
+        };
+        store.upsert_agent_session(&session_rec)?;
+        let _ = self.engine.vault().append_event_and_refresh(
+            flow_id,
+            "agent_dispatched",
+            dispatcher_node_key,
+            Some(&node_rec.node_key),
+            &serde_json::json!({
+                "run_id": run_id,
+                "role": role_str,
+                "dispatched_by_run_id": dispatched_by_run_id,
+                "dispatched_by_node_key": dispatcher_node_key,
+                "dispatched_by_session_id": dispatched_by_session_id,
+            }),
+        );
+        self.notify_flow_updated(flow_id);
+
+        self.spawn_agent_session_turn(
+            session_rec.clone(),
+            exec_brief,
+            semantic_inactivity_timeout,
+            on_delta,
+        );
+
+        Ok(AsyncDispatchReceipt {
+            r#async: true,
+            run_id: session_rec.run_id,
+            flow_id: flow_id.to_string(),
+            node_key: node_rec.node_key.clone(),
+            kind: node_rec.kind.clone(),
+            role: role_str.to_string(),
+            title: node_rec.title,
+            runtime_id: session_rec.runtime_id,
+            model_id: session_rec.model_id,
+            vendor_session_id: session_rec.vendor_session_id,
+            status: "dispatched".to_string(),
+            dispatched_by_run_id,
+            dispatched_by_node_key: Some(dispatcher_node_key.to_string()),
+            dispatched_by_session_id,
+            message: format!(
+                "已异步派发节点 `{}`，任务完成后将由 ZeroFlow 自动回传结果（或由节点主动通过 `zf agent send` 发送消息）并唤醒你。",
+                node_rec.node_key
+            ),
+        })
+    }
+
+    /// 异步唤醒指定节点或精确指定 `session_id` / `run_id` 的历史会话继续执行，立即返回回执。
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_node_async(
+        &self,
+        flow_id: &str,
+        target_node_key: &str,
+        session_id: Option<&str>,
+        message: Option<&str>,
+        dispatcher_run_id: Option<&str>,
+        dispatcher_node_key: &str,
+        semantic_inactivity_timeout: Duration,
+        on_delta: Option<AgentDeltaCallback>,
+    ) -> Result<AsyncDispatchReceipt, OrchestratorError> {
+        let store = self.engine.store();
+        let cur_node = store.get_node(flow_id, target_node_key)?;
+        let node_rec = if cur_node.status != "running" {
+            self.engine.dispatch_node(flow_id, target_node_key)?
+        } else {
+            let mut updated = cur_node;
+            updated.attempts += 1;
+            store.upsert_node(&updated)?;
+            updated
+        };
+
+        let existing = if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+            store.find_agent_session(flow_id, sid)?
+        } else {
+            store.latest_agent_session_for_node(flow_id, target_node_key)?
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let brief = message
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or("请基于既有进度与上下文继续完成当前节点任务，补齐缺失交付件并回报结果。")
+            .to_string();
+
+        let session_rec = if let Some(mut sess) = existing {
+            sess.status = "running".to_string();
+            sess.parent_notified = false;
+            sess.attempt += 1;
+            sess.updated_at = now;
+            sess.finished_at = None;
+            if sess.vendor_session_id.is_none() {
+                sess.vendor_session_id = node_rec.resume_session_id.clone();
+            }
+            if sess.dispatched_by_run_id.is_none() {
+                sess.dispatched_by_run_id = dispatcher_run_id.map(ToString::to_string);
+            }
+            store.upsert_agent_session(&sess)?;
+            sess
+        } else {
+            let role_str = if node_rec.kind == "workflow" {
+                "sub_orchestrator"
+            } else {
+                "executor"
+            };
+            let run_id = format!("zfa-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+            let dispatcher_sess = dispatcher_run_id
+                .and_then(|rid| store.get_agent_session(rid).ok())
+                .or_else(|| {
+                    store
+                        .latest_agent_session_for_node(flow_id, dispatcher_node_key)
+                        .ok()
+                        .flatten()
+                });
+            let sess = AgentSessionRecord {
+                run_id,
+                flow_id: flow_id.to_string(),
+                node_key: node_rec.node_key.clone(),
+                role: role_str.to_string(),
+                title: node_rec.title.clone(),
+                agent_id: node_rec.agent_id.clone(),
+                runtime_id: node_rec
+                    .runtime_id
+                    .clone()
+                    .unwrap_or_else(|| "zero".to_string()),
+                model_id: node_rec.model_id.clone(),
+                dispatched_by_run_id: dispatcher_sess
+                    .as_ref()
+                    .map(|s| s.run_id.clone())
+                    .or_else(|| dispatcher_run_id.map(ToString::to_string)),
+                dispatched_by_node_key: Some(dispatcher_node_key.to_string()),
+                dispatched_by_session_id: dispatcher_sess
+                    .as_ref()
+                    .and_then(|s| s.vendor_session_id.clone()),
+                vendor_session_id: node_rec.resume_session_id.clone(),
+                status: "running".to_string(),
+                brief: brief.clone(),
+                last_summary: node_rec.last_summary.clone(),
+                parent_notified: false,
+                attempt: node_rec.attempts.max(1),
+                created_at: now.clone(),
+                updated_at: now,
+                finished_at: None,
+            };
+            store.upsert_agent_session(&sess)?;
+            sess
+        };
+
+        self.notify_flow_updated(flow_id);
+        self.spawn_agent_session_turn(
+            session_rec.clone(),
+            brief,
+            semantic_inactivity_timeout,
+            on_delta,
+        );
+
+        Ok(AsyncDispatchReceipt {
+            r#async: true,
+            run_id: session_rec.run_id,
+            flow_id: flow_id.to_string(),
+            node_key: node_rec.node_key.clone(),
+            kind: node_rec.kind,
+            role: session_rec.role,
+            title: node_rec.title,
+            runtime_id: session_rec.runtime_id,
+            model_id: session_rec.model_id,
+            vendor_session_id: session_rec.vendor_session_id,
+            status: "running".to_string(),
+            dispatched_by_run_id: session_rec.dispatched_by_run_id,
+            dispatched_by_node_key: session_rec.dispatched_by_node_key,
+            dispatched_by_session_id: session_rec.dispatched_by_session_id,
+            message: format!(
+                "已异步唤醒节点 `{}` 原会话继续执行。",
+                node_rec.node_key
+            ),
+        })
+    }
+
+    /// 通用 Agent 间点对点发消息与唤醒入口（按 `run_id` 或 `vendor_session_id` 精确定位目标会话）。
+    /// - 若子节点主动向其派发者发消息，将标记 `parent_notified = true`，节点结束时 ZeroFlow 不会重复发送自动通知；
+    /// - 消息投递在后台按目标会话串行邮箱异步完成，调用方立即获得回执。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_agent_message(
+        &self,
+        flow_id: &str,
+        from_run_id: Option<&str>,
+        from_node_key: &str,
+        to_session_ref: &str,
+        message: &str,
+        output: Option<&str>,
+        artifacts: Vec<String>,
+        metadata: serde_json::Value,
+        semantic_inactivity_timeout: Duration,
+        on_delta: Option<AgentDeltaCallback>,
+    ) -> Result<AgentMessageSendOutcome, OrchestratorError> {
+        let store = self.engine.store();
+        let target_sess = store
+            .find_agent_session(flow_id, to_session_ref)?
+            .ok_or_else(|| {
+                OrchestratorError::Runtime(format!(
+                    "未在工作流 `{flow_id}` 中找到目标会话 `{to_session_ref}`，请先调用 `zf agent list` 确认会话 ID"
+                ))
+            })?;
+
+        let sender_sess = if let Some(rid) = from_run_id {
+            store.get_agent_session(rid).ok()
+        } else if from_node_key != "human" {
+            store
+                .latest_agent_session_for_node(flow_id, from_node_key)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+
+        // 若携带出口端口且来自非顶层编排节点，同步落盘结构化节点回报
+        if let Some(port) = output.filter(|s| !s.trim().is_empty()) {
+            if from_node_key != "_orchestrator" && from_node_key != "human" {
+                self.engine.report_node_completion(
+                    flow_id,
+                    from_node_key,
+                    port,
+                    message,
+                    artifacts,
+                    metadata.clone(),
+                )?;
+            }
+        }
+
+        // 若发送者向其直接派发者发消息，标记 parent_notified = true，避免退出时 ZeroFlow 重复发送
+        let parent_notified = if let Some(s) = &sender_sess {
+            let is_parent = s.dispatched_by_run_id.as_deref() == Some(target_sess.run_id.as_str())
+                || (s.dispatched_by_run_id.is_none()
+                    && s.dispatched_by_node_key.as_deref() == Some(target_sess.node_key.as_str()));
+            if is_parent {
+                let _ = store.mark_agent_session_parent_notified(&s.run_id, true);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let msg = AgentMessageRecord {
+            message_id: format!("msg-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            flow_id: flow_id.to_string(),
+            from_run_id: sender_sess
+                .as_ref()
+                .map(|s| s.run_id.clone())
+                .or_else(|| from_run_id.map(ToString::to_string)),
+            from_node_key: from_node_key.to_string(),
+            to_run_id: target_sess.run_id.clone(),
+            to_node_key: target_sess.node_key.clone(),
+            to_vendor_session_id: target_sess.vendor_session_id.clone(),
+            kind: "agent_message".to_string(),
+            output: output.map(ToString::to_string),
+            content: message.to_string(),
+            metadata,
+            delivery_status: "queued".to_string(),
+            created_at: now,
+            delivered_at: None,
+        };
+        store.insert_agent_message(&msg)?;
+        let _ = self.engine.vault().append_event_and_refresh(
+            flow_id,
+            "agent_message_sent",
+            from_node_key,
+            Some(&target_sess.node_key),
+            &serde_json::json!({
+                "message_id": msg.message_id,
+                "from_run_id": msg.from_run_id,
+                "to_run_id": msg.to_run_id,
+                "output": msg.output,
+                "parent_notified": parent_notified,
+            }),
+        );
+        self.notify_flow_updated(flow_id);
+
+        self.spawn_deliver_agent_message(
+            msg.clone(),
+            target_sess.clone(),
+            semantic_inactivity_timeout,
+            on_delta,
+        );
+
+        Ok(AgentMessageSendOutcome {
+            message_id: msg.message_id,
+            from_run_id: msg.from_run_id,
+            from_node_key: msg.from_node_key,
+            to_run_id: target_sess.run_id,
+            to_node_key: target_sess.node_key,
+            to_vendor_session_id: target_sess.vendor_session_id,
+            output: msg.output,
+            parent_notified,
+            delivery_status: "queued".to_string(),
+        })
+    }
+
+    fn spawn_agent_session_turn(
+        &self,
+        session_rec: AgentSessionRecord,
+        brief: String,
+        semantic_inactivity_timeout: Duration,
+        on_delta: Option<AgentDeltaCallback>,
+    ) {
+        let orch = self.clone();
+        tokio::spawn(async move {
+            let turn_lock = orch.session_turn_lock(&session_rec.run_id);
+            let _guard = turn_lock.lock_owned().await;
+            orch.execute_agent_session_turn_locked(
+                session_rec,
+                &brief,
+                semantic_inactivity_timeout,
+                on_delta,
+            )
+            .await;
+        });
+    }
+
+    async fn execute_agent_session_turn_locked(
+        &self,
+        session_rec: AgentSessionRecord,
+        brief: &str,
+        semantic_inactivity_timeout: Duration,
+        on_delta: Option<AgentDeltaCallback>,
+    ) {
+        let store = self.engine.store();
+        let flow_id = session_rec.flow_id.clone();
+        let node_key = session_rec.node_key.clone();
+        let run_id = session_rec.run_id.clone();
+
+        let _ = store.update_agent_session_status(&run_id, "running", None, None);
+        self.notify_flow_updated(&flow_id);
+
+        let Ok(mut node_rec) = store.get_node(&flow_id, &node_key) else {
+            let now = Utc::now().to_rfc3339();
+            let _ = store.update_agent_session_status(
+                &run_id,
+                "failed",
+                Some("目标节点不存在"),
+                Some(&now),
+            );
+            return;
+        };
+        if let Ok(latest_sess) = store.get_agent_session(&run_id) {
+            if latest_sess.vendor_session_id.is_some() {
+                node_rec.resume_session_id = latest_sess.vendor_session_id;
+            }
+        }
+
+        let exec_res = self
+            .run_dispatched_node_with_session(
+                &flow_id,
+                node_rec,
+                brief,
+                None,
+                None,
+                None,
+                semantic_inactivity_timeout,
+                on_delta.clone(),
+                DispatchCompletionMode::OrchestratorSupervised,
+                Some(&run_id),
+                session_rec.dispatched_by_run_id.as_deref(),
+            )
+            .await;
+
+        let now = Utc::now().to_rfc3339();
+        let (final_status, final_summary, sup_opt, err_opt) = match exec_res {
+            Ok((_run_out, sup)) => {
+                let st = if sup.waiting_approval {
+                    "waiting_approval"
+                } else {
+                    "completed"
+                };
+                (st.to_string(), sup.summary.clone(), Some(sup), None)
+            }
+            Err(e) => {
+                let st = if matches!(e, OrchestratorError::Watchdog(WatchdogError::Cancelled)) {
+                    "interrupted"
+                } else {
+                    "failed"
+                };
+                let msg = e.to_string();
+                (st.to_string(), Some(msg.clone()), None, Some(msg))
+            }
+        };
+
+        let _ = store.update_agent_session_status(
+            &run_id,
+            &final_status,
+            final_summary.as_deref(),
+            if final_status == "waiting_approval" {
+                None
+            } else {
+                Some(&now)
+            },
+        );
+        self.notify_flow_updated(&flow_id);
+
+        self.maybe_auto_notify_parent(
+            &run_id,
+            &final_status,
+            final_summary.as_deref(),
+            sup_opt.as_ref(),
+            err_opt.as_deref(),
+            semantic_inactivity_timeout,
+            on_delta,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn maybe_auto_notify_parent(
+        &self,
+        run_id: &str,
+        final_status: &str,
+        final_summary: Option<&str>,
+        supervised: Option<&SupervisedRunOutcome>,
+        err_msg: Option<&str>,
+        semantic_inactivity_timeout: Duration,
+        on_delta: Option<AgentDeltaCallback>,
+    ) {
+        let store = self.engine.store();
+        let Ok(sess) = store.get_agent_session(run_id) else {
+            return;
+        };
+        // 若节点 Agent 在执行期间已主动向派发它的上级编排发送消息，ZeroFlow 不再重复发送
+        if sess.parent_notified {
+            return;
+        }
+        let Some(parent_run_id) = sess.dispatched_by_run_id.as_deref() else {
+            return;
+        };
+        let Ok(parent_sess) = store.get_agent_session(parent_run_id) else {
+            return;
+        };
+
+        let check = supervised
+            .map(|s| s.deliverable_check.clone())
+            .or_else(|| {
+                self.engine
+                    .check_node_deliverables(&sess.flow_id, Some(&sess.node_key), false)
+                    .ok()
+            });
+        let report = supervised
+            .and_then(|s| s.reported.clone())
+            .or_else(|| {
+                store
+                    .get_node_report(&sess.flow_id, &sess.node_key)
+                    .ok()
+                    .flatten()
+            });
+
+        let mut body = format!(
+            "[ZeroFlow 自动完成通知] 节点 `{}` ({}) 执行结束。\n\
+             - **会话 ID (`run_id`)**：`{}`\n\
+             - **Runtime 会话 ID**：`{}`\n\
+             - **执行状态**：`{}`\n",
+            sess.node_key,
+            sess.title,
+            sess.run_id,
+            sess.vendor_session_id.as_deref().unwrap_or("-"),
+            final_status
+        );
+        if let Some(err) = err_msg {
+            body.push_str(&format!("- **错误信息**：{err}\n"));
+        }
+        if let Some(sum) = final_summary.filter(|s| !s.trim().is_empty()) {
+            body.push_str(&format!("- **输出摘要**：{sum}\n"));
+        }
+        if let Some(rep) = &report {
+            body.push_str(&format!(
+                "- **节点选择出口**：`{}`（摘要：{}）\n",
+                rep.output, rep.summary
+            ));
+        }
+        if let Some(chk) = &check {
+            body.push_str(&format!(
+                "- **交付件齐全性检查**：`complete={}`，已登记 `{:?}`，缺失 `{:?}`\n",
+                chk.complete, chk.registered, chk.missing
+            ));
+            if !chk.complete {
+                body.push_str(&format!(
+                    "- **建议操作**：该节点缺少必填交付件，请使用 `zf agent send --to {} --message \"请补齐缺失交付件 {:?}\"` 或 `zf dispatch resume --target {} --session {}` 唤醒同一节点 Agent 继续补齐。\n",
+                    sess.run_id, chk.missing, sess.node_key, sess.run_id
+                ));
+            } else {
+                let out_port = report
+                    .as_ref()
+                    .map(|r| r.output.as_str())
+                    .unwrap_or("next");
+                body.push_str(&format!(
+                    "- **建议操作**：交付件已齐全，请调用 `zf dispatch complete --target {} --output {}` 更新状态与 README.md 并路由至下一节点。\n",
+                    sess.node_key, out_port
+                ));
+            }
+        }
+
+        let _ = store.mark_agent_session_parent_notified(run_id, true);
+        let now = Utc::now().to_rfc3339();
+        let msg = AgentMessageRecord {
+            message_id: format!("msg-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+            flow_id: sess.flow_id.clone(),
+            from_run_id: Some(sess.run_id.clone()),
+            from_node_key: sess.node_key.clone(),
+            to_run_id: parent_sess.run_id.clone(),
+            to_node_key: parent_sess.node_key.clone(),
+            to_vendor_session_id: parent_sess.vendor_session_id.clone(),
+            kind: "auto_completion".to_string(),
+            output: report.as_ref().map(|r| r.output.clone()),
+            content: body,
+            metadata: serde_json::json!({
+                "status": final_status,
+                "deliverables_complete": check.as_ref().map(|c| c.complete),
+                "missing_artifacts": check.as_ref().map(|c| &c.missing),
+            }),
+            delivery_status: "queued".to_string(),
+            created_at: now,
+            delivered_at: None,
+        };
+        let _ = store.insert_agent_message(&msg);
+        let _ = self.engine.vault().append_event_and_refresh(
+            &sess.flow_id,
+            "agent_auto_completion_sent",
+            "zeroflow",
+            Some(&parent_sess.node_key),
+            &serde_json::json!({
+                "message_id": msg.message_id,
+                "from_run_id": sess.run_id,
+                "to_run_id": parent_sess.run_id,
+                "status": final_status,
+            }),
+        );
+        self.spawn_deliver_agent_message(msg, parent_sess, semantic_inactivity_timeout, on_delta);
+    }
+
+    fn spawn_deliver_agent_message(
+        &self,
+        msg: AgentMessageRecord,
+        target_sess: AgentSessionRecord,
+        semantic_inactivity_timeout: Duration,
+        on_delta: Option<AgentDeltaCallback>,
+    ) {
+        let orch = self.clone();
+        tokio::spawn(async move {
+            let formatted = format_incoming_agent_message(&msg);
+            let flow_id = msg.flow_id.clone();
+
+            // 1. 优先尝试向运行中且支持在线 steer 的目标会话实时注入消息
+            if let Some((live_session, rt_id)) = orch
+                .active_runs
+                .active_session_by_run_id(&flow_id, &target_sess.run_id)
+            {
+                if let Ok(WitResult::Ok(())) = live_session
+                    .send_followup(formatted.clone(), InvokeOpts::default())
+                    .await
+                {
+                    let now = Utc::now().to_rfc3339();
+                    let _ = orch.engine.store().update_agent_message_delivery(
+                        &msg.message_id,
+                        "delivered_live",
+                        Some(&now),
+                    );
+                    let channel = if target_sess.node_key == "_orchestrator" {
+                        "orchestrator"
+                    } else {
+                        "subagent"
+                    };
+                    let _ = orch.engine.store().append_transcript_item(&NewTranscriptItem {
+                        flow_id: &flow_id,
+                        channel,
+                        node_key: if channel == "orchestrator" {
+                            None
+                        } else {
+                            Some(&target_sess.node_key)
+                        },
+                        attempt: target_sess.attempt,
+                        role: "system",
+                        runtime_id: Some(&rt_id),
+                        model_id: target_sess.model_id.as_deref(),
+                        content: &msg.content,
+                        metadata: serde_json::json!({
+                            "agent_message_id": msg.message_id,
+                            "from_run_id": msg.from_run_id,
+                            "from_node_key": msg.from_node_key,
+                            "kind": msg.kind,
+                            "delivered": "live",
+                        }),
+                    });
+                    orch.notify_flow_updated(&flow_id);
+                    return;
+                }
+            }
+
+            // 2. 否则按目标会话串行锁排队，待目标当前回合结束后用原 vendor_session_id 唤醒续跑
+            let turn_lock = orch.session_turn_lock(&target_sess.run_id);
+            let _turn_guard = turn_lock.lock_owned().await;
+
+            let Ok(flow) = orch.engine.store().get_flow(&flow_id) else {
+                let _ = orch.engine.store().update_agent_message_delivery(
+                    &msg.message_id,
+                    "skipped_flow_missing",
+                    None,
+                );
+                return;
+            };
+            if matches!(flow.status.as_str(), "archived" | "cancelled") {
+                let _ = orch.engine.store().update_agent_message_delivery(
+                    &msg.message_id,
+                    "skipped_flow_closed",
+                    None,
+                );
+                return;
+            }
+
+            let latest_target = orch
+                .engine
+                .store()
+                .get_agent_session(&target_sess.run_id)
+                .unwrap_or(target_sess);
+
+            if latest_target.node_key == "_orchestrator" {
+                let ok = orch
+                    .run_woken_orchestrator_turn_locked(
+                        &latest_target,
+                        &msg,
+                        &formatted,
+                        semantic_inactivity_timeout,
+                        on_delta,
+                    )
+                    .await;
+                let now = Utc::now().to_rfc3339();
+                let _ = orch.engine.store().update_agent_message_delivery(
+                    &msg.message_id,
+                    if ok { "delivered_resumed" } else { "failed" },
+                    Some(&now),
+                );
+                orch.notify_flow_updated(&flow_id);
+            } else {
+                // 目标为子节点或子工作流编排 Agent：重置 parent_notified 并以原会话续跑
+                let _ = orch
+                    .engine
+                    .store()
+                    .mark_agent_session_parent_notified(&latest_target.run_id, false);
+                let _ = orch.engine.store().append_transcript_item(&NewTranscriptItem {
+                    flow_id: &flow_id,
+                    channel: "subagent",
+                    node_key: Some(&latest_target.node_key),
+                    attempt: latest_target.attempt,
+                    role: "human",
+                    runtime_id: Some(&latest_target.runtime_id),
+                    model_id: latest_target.model_id.as_deref(),
+                    content: &msg.content,
+                    metadata: serde_json::json!({
+                        "agent_message_id": msg.message_id,
+                        "from_run_id": msg.from_run_id,
+                        "from_node_key": msg.from_node_key,
+                        "kind": msg.kind,
+                    }),
+                });
+                let now = Utc::now().to_rfc3339();
+                let _ = orch.engine.store().update_agent_message_delivery(
+                    &msg.message_id,
+                    "delivered_resumed",
+                    Some(&now),
+                );
+                orch.execute_agent_session_turn_locked(
+                    latest_target,
+                    &formatted,
+                    semantic_inactivity_timeout,
+                    on_delta,
+                )
+                .await;
+            }
+        });
+    }
+
+    async fn run_woken_orchestrator_turn_locked(
+        &self,
+        orch_sess: &AgentSessionRecord,
+        msg: &AgentMessageRecord,
+        formatted_prompt: &str,
+        semantic_inactivity_timeout: Duration,
+        on_delta: Option<AgentDeltaCallback>,
+    ) -> bool {
+        let store = self.engine.store();
+        let flow_id = &orch_sess.flow_id;
+        let Ok(flow) = store.get_flow(flow_id) else {
+            return false;
+        };
+        let Ok(wf) = parse_workflow_yaml(&flow.workflow_yaml) else {
+            return false;
+        };
+        let Ok(orch_eff) = self.resolve_orchestrator_effective_config(
+            &wf,
+            Some(&orch_sess.runtime_id),
+            orch_sess.model_id.as_deref(),
+            None,
+        ) else {
+            return false;
+        };
+
+        let _ = store.update_agent_session_status(&orch_sess.run_id, "running", None, None);
+        let _ = store.append_transcript_item(&NewTranscriptItem {
+            flow_id,
+            channel: "orchestrator",
+            node_key: None,
+            attempt: 1,
+            role: "system",
+            runtime_id: Some(&orch_eff.runtime),
+            model_id: orch_eff.model.as_deref(),
+            content: &msg.content,
+            metadata: serde_json::json!({
+                "agent_message_id": msg.message_id,
+                "from_run_id": msg.from_run_id,
+                "from_node_key": msg.from_node_key,
+                "kind": msg.kind,
+                "output": msg.output,
+            }),
+        });
+        if let Some(cb) = &on_delta {
+            cb(AgentStreamDelta {
+                flow_id: flow_id.to_string(),
+                channel: "orchestrator".into(),
+                node_key: "_orchestrator".into(),
+                role: "status".into(),
+                runtime_id: orch_eff.runtime.clone(),
+                model_id: orch_eff.model.clone(),
+                call_id: None,
+                tool_name: None,
+                is_error: None,
+                content: format!(
+                    "收到来自 `{}` 的消息，正在唤醒总编排 Agent...",
+                    msg.from_node_key
+                ),
+            });
+        }
+        self.notify_flow_updated(flow_id);
+
+        let resume_sid = orch_sess
+            .vendor_session_id
+            .clone()
+            .or_else(|| flow.orchestrator_session_id.clone());
+
+        let run_res = self
+            .run_runtime_target(
+                ExecutionTarget {
+                    flow_id,
+                    channel: "orchestrator",
+                    role: RunRole::Orchestrator,
+                    node_key: "_orchestrator",
+                    agent_run_id: Some(&orch_sess.run_id),
+                    parent_run_id: None,
+                    attempt: 1,
+                    rework_count: 0,
+                    eff: orch_eff.clone(),
+                    prompt: formatted_prompt.to_string(),
+                    depends_on: Vec::new(),
+                    required_artifacts: Vec::new(),
+                    resume_session_id: resume_sid,
+                    semantic_inactivity_timeout,
+                    skip_stop_deliverable_guard: true,
+                },
+                on_delta,
+            )
+            .await;
+
+        let _ = store.update_agent_session_status(&orch_sess.run_id, "idle", None, None);
+
+        match run_res {
+            Ok(out) => {
+                let mut meta_map = serde_json::Map::new();
+                meta_map.insert("session_id".into(), serde_json::json!(out.session_id));
+                meta_map.insert("model_id".into(), serde_json::json!(orch_eff.model));
+                meta_map.insert("duration_ms".into(), serde_json::json!(out.duration_ms));
+                meta_map.insert("woken_by_message".into(), serde_json::json!(msg.message_id));
+                meta_map.insert("woken_by_node".into(), serde_json::json!(msg.from_node_key));
+                if let Some(thinking_txt) = &out.thinking {
+                    if !thinking_txt.trim().is_empty() {
+                        meta_map.insert(
+                            "thinking".into(),
+                            serde_json::json!({
+                                "content": thinking_txt,
+                                "duration_s": out.thinking_duration_s,
+                            }),
+                        );
+                    }
+                }
+                if !out.tool_calls.is_empty() {
+                    meta_map.insert("tool_calls".into(), serde_json::json!(out.tool_calls));
+                }
+                if !out.work_entries.is_empty() {
+                    meta_map.insert("work_entries".into(), serde_json::json!(out.work_entries));
+                }
+                let reply_text = out
+                    .final_summary
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "已处理节点回报。".into());
+                let _ = store.append_transcript_item(&NewTranscriptItem {
+                    flow_id,
+                    channel: "orchestrator",
+                    node_key: None,
+                    attempt: 1,
+                    role: "assistant",
+                    runtime_id: Some(&orch_eff.runtime),
+                    model_id: orch_eff.model.as_deref(),
+                    content: &reply_text,
+                    metadata: serde_json::Value::Object(meta_map),
+                });
+                true
+            }
+            Err(e) => {
+                let _ = store.append_transcript_item(&NewTranscriptItem {
+                    flow_id,
+                    channel: "orchestrator",
+                    node_key: None,
+                    attempt: 1,
+                    role: "assistant",
+                    runtime_id: Some(&orch_eff.runtime),
+                    model_id: orch_eff.model.as_deref(),
+                    content: &format!("收到 `{}` 回报后唤醒总编排失败：{e}", msg.from_node_key),
+                    metadata: serde_json::json!({
+                        "woken_by_message": msg.message_id,
+                        "is_error": true,
+                    }),
+                });
+                false
+            }
+        }
     }
 
     /// 恢复指定节点 Agent 的历史会话（`--resume` / Codex thread resume）。
@@ -1704,6 +2852,8 @@ impl OrchestratorService {
                 workspace_id: self.workspace_id.clone(),
                 flow_id: target.flow_id.to_string(),
                 node_key: Some(target.node_key.to_string()),
+                agent_run_id: target.agent_run_id.map(ToString::to_string),
+                parent_run_id: target.parent_run_id.map(ToString::to_string),
                 allowed_artifacts: allowed_arts,
                 expires_at: Utc::now() + chrono::Duration::hours(2),
             })
@@ -1732,6 +2882,8 @@ impl OrchestratorService {
             run_token: &token,
             flow_id: target.flow_id,
             node_key: target.node_key,
+            agent_run_id: target.agent_run_id,
+            parent_run_id: target.parent_run_id,
             eff: &target.eff,
             resolved_skills: &resolved_skills,
             resolved_mcps: &resolved_mcps,
@@ -1770,6 +2922,7 @@ impl OrchestratorService {
         let _active_guard = if target.channel == "orchestrator" {
             self.active_runs.register_orchestrator(
                 target.flow_id,
+                target.agent_run_id,
                 cancel_tx,
                 Arc::clone(&session),
                 target.eff.runtime.clone(),
@@ -1778,11 +2931,13 @@ impl OrchestratorService {
                 runs: self.active_runs.clone(),
                 flow_id: target.flow_id.to_string(),
                 node_key: None,
+                run_id: target.agent_run_id.map(ToString::to_string),
             }
         } else {
             self.active_runs.register_node(
                 target.flow_id,
                 target.node_key,
+                target.agent_run_id,
                 cancel_tx,
                 Arc::clone(&session),
                 target.eff.runtime.clone(),
@@ -1791,6 +2946,7 @@ impl OrchestratorService {
                 runs: self.active_runs.clone(),
                 flow_id: target.flow_id.to_string(),
                 node_key: Some(target.node_key.to_string()),
+                run_id: target.agent_run_id.map(ToString::to_string),
             }
         };
 
@@ -1843,15 +2999,22 @@ impl OrchestratorService {
             }
         };
 
-        let drain_res = drain_events_with_watchdog_cancelable(
+        let approval_hub = self.engine.approvals().clone();
+        let run_id_for_bind = target.agent_run_id.map(ToString::to_string);
+        let drain_res = drain_events_with_watchdog_pausable(
             &session,
             rx,
             target.semantic_inactivity_timeout,
             Duration::from_secs(1800),
             cancel_rx,
+            move || approval_hub.has_active_waiters(),
             |ev| match ev {
                 AgentEvent::SessionBound(sid) => {
                     outcome.session_id = Some(sid.clone());
+                    if let Some(rid) = &run_id_for_bind {
+                        let _ = store.update_agent_session_vendor_id(rid, sid);
+                        self.notify_flow_updated(&flow_id_owned);
+                    }
                     if channel_owned == "orchestrator" {
                         let _ = store.update_flow_orchestrator_session(&flow_id_owned, Some(sid));
                     } else if channel_owned == "subagent" {
@@ -2241,6 +3404,29 @@ impl OrchestratorService {
     }
 }
 
+fn format_incoming_agent_message(msg: &AgentMessageRecord) -> String {
+    let mut out = String::new();
+    // 原始内容置顶（保持对 ZeroRuntime `[SIM:...]` 指令的直接兼容）
+    out.push_str(&msg.content);
+    out.push_str("\n\n---\n### ZeroFlow Agent 消息通知\n");
+    out.push_str(&format!(
+        "- **消息 ID**：`{}`（类型：`{}`）\n- **发送者节点**：`{}`（会话 ID：`{}`）\n",
+        msg.message_id,
+        msg.kind,
+        msg.from_node_key,
+        msg.from_run_id.as_deref().unwrap_or("-")
+    ));
+    if let Some(port) = &msg.output {
+        out.push_str(&format!("- **选择出口**：`{port}`\n"));
+    }
+    if let Some(from_rid) = &msg.from_run_id {
+        out.push_str(&format!(
+            "- **回复/追问方式**：可使用 `zf agent send --to {from_rid} --message \"...\"`（或 MCP `zf_agent_send`）向该会话发送后续指令。\n"
+        ));
+    }
+    out
+}
+
 fn extract_user_request(inputs_json: &str) -> Option<String> {
     let val: serde_json::Value = serde_json::from_str(inputs_json).ok()?;
     for key in ["user_request", "requirement", "bug_report"] {
@@ -2258,6 +3444,8 @@ fn build_task_node_prompt(
     node_rec: &NodeRecord,
     nspec: &NodeSpec,
     parent_orchestrator: &str,
+    agent_run_id: Option<&str>,
+    parent_run_id: Option<&str>,
     brief: &str,
     user_request: Option<&str>,
 ) -> String {
@@ -2266,8 +3454,12 @@ fn build_task_node_prompt(
     out.push_str(brief);
     out.push_str("\n\n---\n### ZeroFlow 节点执行上下文\n");
     out.push_str(&format!(
-        "- **当前节点**：`{}` ({})\n- **上一级编排 Agent（唯一回报对象）**：`{}`\n",
-        node_rec.node_key, node_rec.title, parent_orchestrator
+        "- **当前节点**：`{}` ({})\n- **本 Agent 会话 ID (`run_id`)**：`{}`\n- **派发者（上一级编排 Agent）**：`{}`（会话 ID：`{}`）\n",
+        node_rec.node_key,
+        node_rec.title,
+        agent_run_id.unwrap_or("-"),
+        parent_orchestrator,
+        parent_run_id.unwrap_or("-")
     ));
     if let Some(req) = user_request {
         out.push_str(&format!("- **用户原始任务要求**：\n  {}\n", req.replace('\n', "\n  ")));
@@ -2295,16 +3487,24 @@ fn build_task_node_prompt(
             .collect();
         out.push_str(&format!("- **可选完成出口**：{}\n", ports.join(" / ")));
     }
-    out.push_str(
-        "- **标准收口动作**：启动后请先调用 `zf flow status` 与 `zf node info` 确认上下文；完成工作后通过 `zf artifact register` 登记全部必填交付件，最后务必调用 `zf node report --output <出口> --summary \"<交付内容摘要>\"`（或 MCP `zf_node_report`）向直接派发你的编排 Agent 上报完成消息、交付内容及选择的出口。\n",
-    );
+    let parent_target_hint = parent_run_id.unwrap_or("<parent_run_id>");
+    out.push_str(&format!(
+        "- **标准收口与消息回报**：\n\
+           1. 启动后先调用 `zf flow status` 与 `zf node info` 确认上下文；\n\
+           2. 完成任务后通过 `zf artifact register` 登记全部必填交付件；\n\
+           3. 随后主动调用 `zf agent send --to {parent_target_hint} --output <出口> --message \"<交付摘要与结论>\"`（或 `zf node report --output <出口> --summary \"<摘要>\"`）将完成消息、交付内容及选择的出口发回派发你的上级编排 Agent；\n\
+           4. 若你已主动向上级发送消息，ZeroFlow 不会重复发送；若未主动发送，你退出后 ZeroFlow 会自动将完成结果回传给上级编排 Agent。\n"
+    ));
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_sub_workflow_prompt(
     node_rec: &NodeRecord,
     nspec: &NodeSpec,
     parent_orchestrator: &str,
+    agent_run_id: Option<&str>,
+    parent_run_id: Option<&str>,
     brief: &str,
     user_request: Option<&str>,
     all_nodes: &[NodeRecord],
@@ -2314,10 +3514,12 @@ fn build_sub_workflow_prompt(
     out.push_str(brief);
     out.push_str("\n\n---\n### ZeroFlow 子工作流编排上下文\n");
     out.push_str(&format!(
-        "- **负责工作流节点**：`{}` ({})\n- **上一级编排 Agent（唯一回报对象）**：`{}`\n- **动态拆分模式**：`{}`{}\n",
+        "- **负责工作流节点**：`{}` ({})\n- **本子编排会话 ID (`run_id`)**：`{}`\n- **上一级编排 Agent（唯一回报对象）**：`{}`（会话 ID：`{}`）\n- **动态拆分模式**：`{}`{}\n",
         node_rec.node_key,
         node_rec.title,
+        agent_run_id.unwrap_or("-"),
         parent_orchestrator,
+        parent_run_id.unwrap_or("-"),
         nspec.dynamic,
         nspec
             .plan_source
@@ -2362,12 +3564,13 @@ fn build_sub_workflow_prompt(
             .collect();
         out.push_str(&format!("- **本子工作流出口**：{}\n", ports.join(" / ")));
     }
+    let parent_target_hint = parent_run_id.unwrap_or("<parent_run_id>");
     out.push_str(&format!(
         "- **子工作流编排铁律**：\n\
            1. 你仅负责编排 `{}` 内部子节点，严禁越权操作外部节点或调用 `zf flow archive`；\n\
            2. 先调用 `zf flow init --request \"...\"` 初始化内部开始节点（若为 dynamic 节点，先召回上游计划并调用 `zf dispatch split` / `zf dispatch expand`）；\n\
-           3. 依次派发内部就绪节点，收到返回后只检查交付件是否齐全（`zf artifact verify`）；缺失则用 `zf dispatch resume` 唤醒同一子节点 Agent 补齐，齐全则用 `zf dispatch complete` 更新状态并按选择出口路由；\n\
-           4. 当内部 `{}/end` 完成后，调用 `zf node report --output <出口> --summary \"<子工作流交付摘要>\"` 仅向直接上级 `{}` 回报。\n",
+           3. 使用 `zf dispatch run` 异步派发内部就绪节点（立即返回 `run_id`），待子节点回传消息唤醒你后，只检查交付件是否齐全（`zf artifact verify`）；缺失则用 `zf agent send --to <child_run_id>` 或 `zf dispatch resume` 唤醒同一子节点 Agent 补齐，齐全则用 `zf dispatch complete` 更新状态并按选择出口路由；\n\
+           4. 当内部 `{}/end` 完成后，调用 `zf agent send --to {parent_target_hint} --output <出口> --message \"<子工作流交付摘要>\"`（或 `zf node report`）仅向直接上级 `{}` 回报。\n",
         node_rec.node_key, node_rec.node_key, parent_orchestrator
     ));
     out

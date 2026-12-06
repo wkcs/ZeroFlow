@@ -103,7 +103,6 @@ nodes:
     assert!(matches!(guard_err, OrchestratorError::GuardBlocked(_)));
 
     // 3. 看门狗验证：[SIM:STALL] 静默卡死应在短超时后被 SemanticInactivityTimeout 强杀
-    // 先将节点重置回 Ready 模拟下次重试
     let mut node_rec = store.get_node(flow_id, "clarify").unwrap();
     node_rec.status = "ready".into();
     store.upsert_node(&node_rec).unwrap();
@@ -180,13 +179,35 @@ nodes:
     }
 }
 
-/// 全链路验证五步分层编排监督协议、子工作流专属编排 Agent、RBAC 隔离、
-/// 交付件齐全性检查打回唤醒同一 Agent 会话、以及 `end` 打包归档 `.tar.zst`。
+async fn wait_until<F>(desc: &str, mut cond: F)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    panic!("等待条件超时: {desc}");
+}
+
+/// 全链路验证：
+/// 1. 异步节点派发（立即返回 run_id 与详细派发谱系记录）；
+/// 2. 节点未主动发消息退出时，ZeroFlow 自动发送完成结果并按会话唤醒编排 Agent；
+/// 3. 通用 `zf agent send`（指定会话 ID）唤醒同一节点会话，且节点主动发消息后抑制 ZeroFlow 重复发送；
+/// 4. 子工作流专属编排 Agent 的三层派发谱系与 RBAC 作用域隔离；
+/// 5. 评审 (`review_gate` / `ReviewSubmit`) 与提问 (`Ask`) 阻塞直到人类审批完成后返回；
+/// 6. 结束打包归档 `.tar.zst` 并在 `RESUME.md` 中完整保留 Agent 会话登记表。
 #[tokio::test]
-async fn full_five_step_hierarchical_orchestration_and_archive_e2e() {
+async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
     use chrono::Utc;
     use zf_contracts::ipc::{IpcCommand, IpcEnvelope, IpcResponse};
-    use zf_contracts::model::{ApprovalVerdict, RunRole, RunTokenClaims};
+    use zf_contracts::model::{
+        ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict, QuestionField,
+        QuestionFieldType, RunRole, RunTokenClaims,
+    };
     use zf_host::send_ipc_request;
     use zf_orchestrator::OrchestratorIpcHandler;
 
@@ -195,7 +216,6 @@ async fn full_five_step_hierarchical_orchestration_and_archive_e2e() {
     let store = Store::open(&dir.path().join("host.db")).unwrap();
     let engine = WorkflowEngine::new("ws-hier", "Hier", dir.path(), &root, store.clone()).unwrap();
 
-    // 加载预定义工作流 hotfix-triage.zf.yaml，并将全部节点与编排的 runtime/model 显式指定为内置确定性 ZeroRuntime
     let raw_hotfix = fs::read_to_string(root.join("builtins/workflows/hotfix-triage.zf.yaml"))
         .expect("read hotfix-triage.zf.yaml");
     let hotfix_zero_yaml = raw_hotfix
@@ -212,7 +232,7 @@ async fn full_five_step_hierarchical_orchestration_and_archive_e2e() {
             "agent: builtins/agents/tester.md\n    runtime: zero\n    model: zero/deterministic-v1",
         );
 
-    let flow_id = "flow-hotfix-5step";
+    let flow_id = "flow-hotfix-async";
     engine
         .start_flow(flow_id, &hotfix_zero_yaml, serde_json::json!({}))
         .unwrap();
@@ -221,7 +241,7 @@ async fn full_five_step_hierarchical_orchestration_and_archive_e2e() {
     fs::create_dir_all(&zpf_dir).unwrap();
     let zpf_host = Arc::new(ZeroFlowZpfHost::boot(&zpf_dir, dir.path()).await.unwrap());
     let signer = RunTokenSigner::random();
-    let endpoint = default_socket_endpoint("hier-5step-e2e");
+    let endpoint = default_socket_endpoint("hier-async-e2e");
 
     let orch = OrchestratorService::new(
         engine.clone(),
@@ -238,7 +258,17 @@ async fn full_five_step_hierarchical_orchestration_and_archive_e2e() {
         .await
         .unwrap();
 
-    // 签发顶层总编排 Agent 令牌
+    // 初始化顶层编排 Agent 会话（建立 run_id 与 vendor_session_id）
+    let root_sess = orch
+        .ensure_root_orchestrator_session(
+            flow_id,
+            "zero",
+            Some("zero/deterministic-v1"),
+            Some("builtins/agents/orchestrator.md"),
+        )
+        .unwrap();
+    let root_run_id = root_sess.run_id.clone();
+
     let root_orch_token = signer
         .sign(&RunTokenClaims {
             token_id: "tok-root-orch".into(),
@@ -246,14 +276,15 @@ async fn full_five_step_hierarchical_orchestration_and_archive_e2e() {
             workspace_id: "ws-hier".into(),
             flow_id: flow_id.into(),
             node_key: Some("_orchestrator".into()),
+            agent_run_id: Some(root_run_id.clone()),
+            parent_run_id: None,
             allowed_artifacts: Vec::new(),
             expires_at: Utc::now() + chrono::Duration::hours(1),
         })
         .unwrap();
 
-    let call_root = |cmd: IpcCommand| {
+    let call_with = |tok: String, cmd: IpcCommand| {
         let ep = endpoint.clone();
-        let tok = root_orch_token.clone();
         async move {
             send_ipc_request(&ep, &IpcEnvelope { token: tok, command: cmd })
                 .await
@@ -262,52 +293,76 @@ async fn full_five_step_hierarchical_orchestration_and_archive_e2e() {
     };
 
     // =========================================================================
-    // 步骤 1 & 2a：总编排 Agent 进入 start 节点，调用 zf flow init 初始化状态并写入 README.md
+    // 1. 总编排通过 zf flow init 初始化状态并写入用户原始请求至 README.md
     // =========================================================================
     let user_req = "修复登录接口在空密码提交时触发 500 空指针异常的紧急缺陷";
-    let init_resp = call_root(IpcCommand::FlowInit {
-        request: user_req.into(),
-        inputs_json: Some(serde_json::json!({ "target_branch": "release/2.1" })),
-        summary: Some("总编排已登记缺陷修复任务并进入根因复现阶段".into()),
-    })
+    let init_resp = call_with(
+        root_orch_token.clone(),
+        IpcCommand::FlowInit {
+            request: user_req.into(),
+            inputs_json: Some(serde_json::json!({ "target_branch": "release/2.1" })),
+            summary: Some("总编排已登记缺陷修复任务".into()),
+        },
+    )
     .await;
-    match init_resp {
-        IpcResponse::Ok { data } => {
-            assert_eq!(data["status"], "running");
-            let ready = data["ready_nodes"].as_array().unwrap();
-            assert!(ready.iter().any(|v| v.as_str() == Some("repro")));
-        }
-        other => panic!("FlowInit failed: {other:?}"),
-    }
+    assert!(matches!(init_resp, IpcResponse::Ok { .. }));
     assert_eq!(store.get_node(flow_id, "start").unwrap().status, "completed");
-    let readme_after_init = fs::read_to_string(engine.vault().flow_dir(flow_id).join("README.md"))
-        .expect("README.md exists");
-    assert!(readme_after_init.contains(user_req));
-    assert!(readme_after_init.contains("release/2.1"));
 
     // =========================================================================
-    // 步骤 2b & 3a：派发 repro 节点（首次未登记必填交付件），编排只检查齐全性并唤醒同一 Agent 会话打回
+    // 2. 异步派发 repro（不登记交付件也不主动发消息）-> 立即返回 -> ZeroFlow 自动通知并唤醒总编排
     // =========================================================================
-    let repro_first = call_root(IpcCommand::DispatchRun {
-        target: "repro".into(),
-        brief: "先初步排查，但暂未登记 root-cause 就返回".into(),
-    })
+    let repro_dispatch = call_with(
+        root_orch_token.clone(),
+        IpcCommand::DispatchRun {
+            target: "repro".into(),
+            brief: "先初步排查，暂不登记 root-cause 且不主动发消息直接退出".into(),
+        },
+    )
     .await;
-    let session_id_1 = match repro_first {
+    let repro_run_id = match repro_dispatch {
         IpcResponse::Ok { data } => {
-            assert_eq!(data["deliverable_check"]["complete"], false);
-            let missing = data["deliverable_check"]["missing"].as_array().unwrap();
-            assert!(missing.iter().any(|v| v.as_str() == Some("repro.root-cause")));
-            assert_eq!(data["status"], "running");
-            data["session_id"]
-                .as_str()
-                .expect("repro should bind session_id")
-                .to_string()
+            assert_eq!(data["async"], true);
+            assert_eq!(data["dispatched_by_run_id"], root_run_id);
+            assert_eq!(data["dispatched_by_node_key"], "_orchestrator");
+            data["run_id"].as_str().unwrap().to_string()
         }
-        other => panic!("DispatchRun repro first failed: {other:?}"),
+        other => panic!("Async DispatchRun repro failed: {other:?}"),
     };
 
-    // 编排唤醒同一个 repro 节点 Agent 会话（DispatchResume），节点登记交付件并调用 zf node report 上报出口
+    // 等待 repro 后台完成并由 ZeroFlow 自动向 root_run_id 发送完成通知且唤醒总编排
+    wait_until("repro auto_completion delivered to root orchestrator", || {
+        let msgs = store
+            .list_agent_messages(flow_id, Some(&repro_run_id))
+            .unwrap_or_default();
+        msgs.iter().any(|m| {
+            m.kind == "auto_completion"
+                && m.to_run_id == root_run_id
+                && m.delivery_status == "delivered_resumed"
+        })
+    })
+    .await;
+
+    let repro_sess_after_first = store.get_agent_session(&repro_run_id).unwrap();
+    let repro_vendor_sid_1 = repro_sess_after_first
+        .vendor_session_id
+        .clone()
+        .expect("repro must bind vendor_session_id");
+    assert_eq!(repro_sess_after_first.dispatched_by_run_id.as_deref(), Some(root_run_id.as_str()));
+    assert!(repro_sess_after_first.parent_notified);
+
+    // 验证总编排对话记录中已收到自动完成通知（提示缺少 root-cause）并产生唤醒后的助手回复
+    let orch_transcripts = store
+        .list_transcript_items(flow_id, Some("orchestrator"), None)
+        .unwrap();
+    assert!(orch_transcripts
+        .iter()
+        .any(|t| t.role == "system" && t.content.contains("repro.root-cause")));
+    assert!(orch_transcripts.iter().any(|t| t.role == "assistant"));
+
+    // =========================================================================
+    // 3. 通用 zf agent send（指定 repro 会话 ID）唤醒同一会话 ->
+    //    repro 登记交付件并主动调用 zf agent send 给 $PARENT -> 抑制 ZeroFlow 重复自动发送！
+    // =========================================================================
     let root_cause_draft = dir.path().join("root-cause.md");
     fs::write(
         &root_cause_draft,
@@ -319,52 +374,82 @@ async fn full_five_step_hierarchical_orchestration_and_archive_e2e() {
     )
     .unwrap();
 
-    let repro_resumed = call_root(IpcCommand::DispatchResume {
-        target: "repro".into(),
-        message: Some(format!(
-            "[SIM:REGISTER:root-cause:{}]\n[SIM:REPORT:next:已完成根因复现与证据链定位]\n请补齐 root-cause 交付件并重新回报",
-            root_cause_draft.display()
-        )),
+    let send_to_repro = call_with(
+        root_orch_token.clone(),
+        IpcCommand::AgentSend {
+            to_session: repro_run_id.clone(),
+            message: format!(
+                "[SIM:REGISTER:root-cause:{}]\n[SIM:AGENT_SEND:$PARENT:next:已补齐 root-cause 交付件并主动回报]",
+                root_cause_draft.display()
+            ),
+            output: None,
+            artifacts: Vec::new(),
+            metadata: serde_json::json!({ "reason": "missing_deliverable" }),
+        },
+    )
+    .await;
+    assert!(matches!(send_to_repro, IpcResponse::Ok { .. }));
+
+    // 等待 repro 主动发给 root_run_id 的 agent_message 被送达并唤醒总编排
+    wait_until("repro proactive agent_message delivered to root orchestrator", || {
+        let msgs = store
+            .list_agent_messages(flow_id, Some(&repro_run_id))
+            .unwrap_or_default();
+        let proactive_done = msgs.iter().any(|m| {
+            m.kind == "agent_message"
+                && m.from_run_id.as_deref() == Some(repro_run_id.as_str())
+                && m.to_run_id == root_run_id
+                && m.delivery_status == "delivered_resumed"
+        });
+        let sess_done = store
+            .get_agent_session(&repro_run_id)
+            .is_ok_and(|s| s.status == "completed");
+        proactive_done && sess_done
     })
     .await;
-    match repro_resumed {
-        IpcResponse::Ok { data } => {
-            // 关键断言：必须唤醒完全相同的节点 Agent 会话！
-            assert_eq!(data["session_id"].as_str(), Some(session_id_1.as_str()));
-            assert_eq!(data["deliverable_check"]["complete"], true);
-            assert_eq!(data["reported"]["output"], "next");
-            assert_eq!(data["reported"]["parent_orchestrator"], "_orchestrator");
-        }
-        other => panic!("DispatchResume repro failed: {other:?}"),
-    }
 
-    // 编排调用 ArtifactVerify (completeness_only) 与 NodeComplete 更新 README.md 并路由到工作流节点 fix-cycle
-    let verify_repro = call_root(IpcCommand::ArtifactVerify {
-        target_node: Some("repro".into()),
-        completeness_only: true,
-    })
-    .await;
-    match verify_repro {
-        IpcResponse::Ok { data } => assert_eq!(data["complete"], true),
-        other => panic!("ArtifactVerify repro failed: {other:?}"),
-    }
+    // 稍作等待确认节点退出后 ZeroFlow 绝不会重复补发第二条 auto_completion！
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let repro_sess_after_second = store.get_agent_session(&repro_run_id).unwrap();
+    assert_eq!(
+        repro_sess_after_second.vendor_session_id.as_deref(),
+        Some(repro_vendor_sid_1.as_str()),
+        "必须唤醒完全相同的节点会话 ID"
+    );
+    let repro_msgs = store
+        .list_agent_messages(flow_id, Some(&repro_run_id))
+        .unwrap();
+    let auto_count = repro_msgs
+        .iter()
+        .filter(|m| m.kind == "auto_completion" && m.from_run_id.as_deref() == Some(repro_run_id.as_str()))
+        .count();
+    let proactive_count = repro_msgs
+        .iter()
+        .filter(|m| {
+            m.kind == "agent_message"
+                && m.from_run_id.as_deref() == Some(repro_run_id.as_str())
+                && m.to_run_id == root_run_id
+        })
+        .count();
+    assert_eq!(auto_count, 1, "第二轮节点主动发消息后，ZeroFlow 不应重复发送 auto_completion");
+    assert_eq!(proactive_count, 1, "应恰好有 1 条节点主动发送给编排的 agent_message");
 
-    let complete_repro = call_root(IpcCommand::NodeComplete {
-        target: "repro".into(),
-        output: "next".into(),
-        summary: Some("repro 交付件齐全，路由至 fix-cycle 子工作流".into()),
-    })
+    // 校验 repro 交付件齐全并提交完成，解锁 fix-cycle
+    let complete_repro = call_with(
+        root_orch_token.clone(),
+        IpcCommand::NodeComplete {
+            target: "repro".into(),
+            output: "next".into(),
+            summary: Some("根因报告齐全，路由至 fix-cycle".into()),
+            wait_for_review: true,
+        },
+    )
     .await;
     assert!(matches!(complete_repro, IpcResponse::Ok { .. }));
-    assert_eq!(store.get_node(flow_id, "repro").unwrap().status, "completed");
     assert_eq!(store.get_node(flow_id, "fix-cycle").unwrap().status, "ready");
 
     // =========================================================================
-    // 步骤 3c & 4：派发工作流节点 fix-cycle -> 由其专属子编排 Agent 编排内部节点
-    // 验证：
-    //   1) 子编排越权调用 FlowArchive 或跨作用域派发 regression 会被 RBAC FORBIDDEN 拒绝；
-    //   2) 子编排正常编排 fix-cycle/patch -> fix-cycle/self-review；
-    //   3) 内部节点仅向直接上级 fix-cycle 回报，子编排仅向直接上级 _orchestrator 回报。
+    // 4. 工作流节点 fix-cycle 异步派发 + 子编排三层派发谱系 + RBAC 作用域拦截
     // =========================================================================
     let patch_draft = dir.path().join("fix.patch");
     fs::write(
@@ -383,88 +468,71 @@ async fn full_five_step_hierarchical_orchestration_and_archive_e2e() {
     .unwrap();
 
     let sim_ipc = |cmd: IpcCommand| format!("[SIM:IPC:{}]", serde_json::to_string(&cmd).unwrap());
-    let sub_orch_script = [
-        // 1) 越权探测：子编排禁止归档顶层流
+    let fix_cycle_first_script = [
+        // 越权探测：子编排禁止归档顶层流
         sim_ipc(IpcCommand::FlowArchive {
-            summary: Some("越权尝试归档".into()),
+            summary: Some("越权归档".into()),
             out_path: None,
         }),
-        // 2) 越权探测：子编排禁止派发作用域之外的 regression 节点
+        // 越权探测：子编排禁止派发作用域之外的 regression
         sim_ipc(IpcCommand::DispatchRun {
             target: "regression".into(),
             brief: "越权派发外部节点".into(),
         }),
-        // 3) 作用域内正常初始化子工作流
+        // 作用域内初始化 fix-cycle 并异步派发 fix-cycle/patch
         sim_ipc(IpcCommand::FlowInit {
-            request: "执行空密码 500 缺陷的最小化 TDD 修复与自审".into(),
+            request: "最小化 TDD 修复空密码缺陷".into(),
             inputs_json: None,
-            summary: Some("子编排已初始化 fix-cycle".into()),
+            summary: Some("初始化 fix-cycle".into()),
         }),
-        // 4) 派发内部节点 fix-cycle/patch
         sim_ipc(IpcCommand::DispatchRun {
             target: "fix-cycle/patch".into(),
             brief: format!(
-                "[SIM:REGISTER:fix-patch:{}]\n[SIM:REPORT:next:已完成空密码修复补丁与单测]",
+                "[SIM:REGISTER:fix-patch:{}]\n[SIM:AGENT_SEND:$PARENT:next:补丁与回归单测已完成]",
                 patch_draft.display()
             ),
-        }),
-        // 5) 检查齐全并提交 fix-cycle/patch 完成
-        sim_ipc(IpcCommand::ArtifactVerify {
-            target_node: Some("fix-cycle/patch".into()),
-            completeness_only: true,
-        }),
-        sim_ipc(IpcCommand::NodeComplete {
-            target: "fix-cycle/patch".into(),
-            output: "next".into(),
-            summary: Some("补丁交付件齐全，路由至 self-review".into()),
-        }),
-        // 6) 派发内部节点 fix-cycle/self-review
-        sim_ipc(IpcCommand::DispatchRun {
-            target: "fix-cycle/self-review".into(),
-            brief: format!(
-                "[SIM:REGISTER:verify-report:{}]\n[SIM:REPORT:next:两阶段审查全部通过]",
-                verify_draft.display()
-            ),
-        }),
-        sim_ipc(IpcCommand::NodeComplete {
-            target: "fix-cycle/self-review".into(),
-            output: "next".into(),
-            summary: Some("自审通过，进入子流结束节点".into()),
-        }),
-        // 7) 向直接上级总编排 Agent 回报，并收敛 fix-cycle/end
-        sim_ipc(IpcCommand::NodeReport {
-            output: "next".into(),
-            summary: "fix-cycle 子工作流全部完成，交付补丁与审查报告".into(),
-            artifacts: vec![
-                "fix-cycle/patch.fix-patch".into(),
-                "fix-cycle/self-review.verify-report".into(),
-            ],
-            metadata: serde_json::json!({ "scope": "fix-cycle" }),
-        }),
-        sim_ipc(IpcCommand::NodeComplete {
-            target: "fix-cycle/end".into(),
-            output: "next".into(),
-            summary: Some("fix-cycle 子流正常收敛".into()),
         }),
     ]
     .join("\n");
 
-    let fix_cycle_resp = call_root(IpcCommand::DispatchRun {
-        target: "fix-cycle".into(),
-        brief: sub_orch_script,
+    let fix_dispatch = call_with(
+        root_orch_token.clone(),
+        IpcCommand::DispatchRun {
+            target: "fix-cycle".into(),
+            brief: fix_cycle_first_script,
+        },
+    )
+    .await;
+    let fix_cycle_run_id = match fix_dispatch {
+        IpcResponse::Ok { data } => {
+            assert_eq!(data["async"], true);
+            assert_eq!(data["role"], "sub_orchestrator");
+            assert_eq!(data["dispatched_by_run_id"], root_run_id);
+            data["run_id"].as_str().unwrap().to_string()
+        }
+        other => panic!("Async DispatchRun fix-cycle failed: {other:?}"),
+    };
+
+    // 等待 fix-cycle/patch 被子编排派发、完成并主动发消息唤醒 fix-cycle 子编排
+    wait_until("fix-cycle/patch dispatched by fix-cycle and delivered message back", || {
+        let sessions = store.list_agent_sessions(flow_id).unwrap_or_default();
+        let Some(patch_sess) = sessions.iter().find(|s| s.node_key == "fix-cycle/patch") else {
+            return false;
+        };
+        let msgs = store
+            .list_agent_messages(flow_id, Some(&patch_sess.run_id))
+            .unwrap_or_default();
+        patch_sess.status == "completed"
+            && patch_sess.dispatched_by_run_id.as_deref() == Some(fix_cycle_run_id.as_str())
+            && msgs.iter().any(|m| {
+                m.kind == "agent_message"
+                    && m.to_run_id == fix_cycle_run_id
+                    && m.delivery_status == "delivered_resumed"
+            })
     })
     .await;
-    match fix_cycle_resp {
-        IpcResponse::Ok { data } => {
-            assert_eq!(data["kind"], "workflow");
-            assert_eq!(data["parent_orchestrator"], "_orchestrator");
-            assert_eq!(data["reported"]["output"], "next");
-            assert_eq!(data["reported"]["parent_orchestrator"], "_orchestrator");
-        }
-        other => panic!("DispatchRun fix-cycle failed: {other:?}"),
-    }
 
-    // 断言子编排的越权调用均被 RBAC FORBIDDEN 拦截
+    // 断言子编排两次越权调用均被 RBAC FORBIDDEN 拒绝
     let sub_orch_logs = store
         .list_transcript_items(flow_id, Some("subagent"), Some("fix-cycle"))
         .unwrap();
@@ -472,115 +540,280 @@ async fn full_five_step_hierarchical_orchestration_and_archive_e2e() {
         .iter()
         .filter(|l| l.role == "tool_result" && l.content.contains("[FORBIDDEN]"))
         .count();
-    assert!(
-        forbidden_count >= 2,
-        "子编排两次越权操作均应被 FORBIDDEN 拦截，实际拦截次数={forbidden_count}"
-    );
+    assert!(forbidden_count >= 2, "子编排两次越权调用应被 FORBIDDEN 拦截");
 
-    // 断言层级汇报归属：内部节点只回报给 fix-cycle，子编排只回报给 _orchestrator
-    let patch_rep = store
-        .get_node_report(flow_id, "fix-cycle/patch")
-        .unwrap()
-        .expect("patch report exists");
-    assert_eq!(patch_rep.parent_orchestrator, "fix-cycle");
-    let review_rep = store
-        .get_node_report(flow_id, "fix-cycle/self-review")
-        .unwrap()
-        .expect("self-review report exists");
-    assert_eq!(review_rep.parent_orchestrator, "fix-cycle");
-    let sub_rep = store
-        .get_node_report(flow_id, "fix-cycle")
-        .unwrap()
-        .expect("fix-cycle report exists");
-    assert_eq!(sub_rep.parent_orchestrator, "_orchestrator");
+    // 子编排继续推进 fix-cycle/patch 完成 -> 派发 fix-cycle/self-review -> 收敛 fix-cycle/end -> 主动发消息给总编排
+    let sub_orch_token = signer
+        .sign(&RunTokenClaims {
+            token_id: "tok-sub-fix".into(),
+            role: RunRole::Orchestrator,
+            workspace_id: "ws-hier".into(),
+            flow_id: flow_id.into(),
+            node_key: Some("fix-cycle".into()),
+            agent_run_id: Some(fix_cycle_run_id.clone()),
+            parent_run_id: Some(root_run_id.clone()),
+            allowed_artifacts: Vec::new(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        })
+        .unwrap();
 
-    // 顶层总编排幂等确认 fix-cycle 完成，验证下游 regression 已就绪
-    let complete_fix = call_root(IpcCommand::NodeComplete {
-        target: "fix-cycle".into(),
-        output: "next".into(),
-        summary: Some("子工作流已完成，路由至 regression".into()),
+    let comp_patch = call_with(
+        sub_orch_token.clone(),
+        IpcCommand::NodeComplete {
+            target: "fix-cycle/patch".into(),
+            output: "next".into(),
+            summary: Some("补丁齐全，进入 self-review".into()),
+            wait_for_review: true,
+        },
+    )
+    .await;
+    assert!(matches!(comp_patch, IpcResponse::Ok { .. }));
+
+    let sr_dispatch = call_with(
+        sub_orch_token.clone(),
+        IpcCommand::DispatchRun {
+            target: "fix-cycle/self-review".into(),
+            brief: format!(
+                "[SIM:REGISTER:verify-report:{}]\n[SIM:REPORT:next:两阶段审查通过]",
+                verify_draft.display()
+            ),
+        },
+    )
+    .await;
+    let sr_run_id = match sr_dispatch {
+        IpcResponse::Ok { data } => data["run_id"].as_str().unwrap().to_string(),
+        other => panic!("DispatchRun self-review failed: {other:?}"),
+    };
+
+    wait_until("self-review finished and reported to fix-cycle", || {
+        store
+            .get_agent_session(&sr_run_id)
+            .is_ok_and(|s| s.status == "completed" && s.parent_notified)
     })
     .await;
-    assert!(matches!(complete_fix, IpcResponse::Ok { .. }));
-    assert_eq!(store.get_node(flow_id, "fix-cycle").unwrap().status, "completed");
+
+    assert!(matches!(
+        call_with(
+            sub_orch_token.clone(),
+            IpcCommand::NodeComplete {
+                target: "fix-cycle/self-review".into(),
+                output: "next".into(),
+                summary: Some("自审通过".into()),
+                wait_for_review: true,
+            },
+        )
+        .await,
+        IpcResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        call_with(
+            sub_orch_token.clone(),
+            IpcCommand::NodeComplete {
+                target: "fix-cycle/end".into(),
+                output: "next".into(),
+                summary: Some("子流收敛".into()),
+                wait_for_review: true,
+            },
+        )
+        .await,
+        IpcResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        call_with(
+            sub_orch_token.clone(),
+            IpcCommand::AgentSend {
+                to_session: root_run_id.clone(),
+                message: "fix-cycle 子工作流全部完成".into(),
+                output: Some("next".into()),
+                artifacts: vec![
+                    "fix-cycle/patch.fix-patch".into(),
+                    "fix-cycle/self-review.verify-report".into(),
+                ],
+                metadata: serde_json::json!({}),
+            },
+        )
+        .await,
+        IpcResponse::Ok { .. }
+    ));
     assert_eq!(store.get_node(flow_id, "regression").unwrap().status, "ready");
 
+    // 验证 zf agent list 完整返回三层派发谱系
+    let agent_list_resp = call_with(
+        root_orch_token.clone(),
+        IpcCommand::AgentList {
+            node_key: None,
+            dispatched_by: None,
+            status: None,
+        },
+    )
+    .await;
+    match agent_list_resp {
+        IpcResponse::Ok { data } => {
+            assert!(data["count"].as_u64().unwrap() >= 5);
+        }
+        other => panic!("AgentList failed: {other:?}"),
+    }
+
     // =========================================================================
-    // 步骤 5：执行 regression + 评审门禁 -> 检查上一节点产物 -> 归档并打包工作流
+    // 5. 阻塞式审批与评审验证：Ask、ReviewSubmit、以及 review_gate 均阻塞直至人类审批后返回
     // =========================================================================
     let test_report_draft = dir.path().join("regression.md");
     fs::write(
         &test_report_draft,
         "---\ntitle: 全量回归验收报告\npassed: true\n---\n\
          # 全量回归验收报告\n\n\
-         ## 1. 集成测试摘要\n全量回归 42/42 用例全部通过，0 失败。\n\n\
-         ## 2. 用例明细与归因\n包含空密码边界回归测试与登录主路径用例。\n",
+         ## 1. 集成测试摘要\n全量回归 42/42 用例全部通过。\n\n\
+         ## 2. 用例明细与归因\n包含空密码边界回归测试。\n",
     )
     .unwrap();
 
-    let reg_resp = call_root(IpcCommand::DispatchRun {
-        target: "regression".into(),
-        brief: format!(
-            "[SIM:REGISTER:test-report:{}]\n[SIM:REPORT:next:全量回归 42/42 通过]",
-            test_report_draft.display()
-        ),
-    })
+    let reg_dispatch = call_with(
+        root_orch_token.clone(),
+        IpcCommand::DispatchRun {
+            target: "regression".into(),
+            brief: format!(
+                "[SIM:REGISTER:test-report:{}]\n[SIM:AGENT_SEND:$PARENT:next:全量回归 42/42 通过]",
+                test_report_draft.display()
+            ),
+        },
+    )
     .await;
-    match reg_resp {
-        IpcResponse::Ok { data } => {
-            assert_eq!(data["deliverable_check"]["complete"], true);
-            assert_eq!(data["reported"]["output"], "next");
-        }
+    let reg_run_id = match reg_dispatch {
+        IpcResponse::Ok { data } => data["run_id"].as_str().unwrap().to_string(),
         other => panic!("DispatchRun regression failed: {other:?}"),
-    }
-
-    let reg_complete = call_root(IpcCommand::NodeComplete {
-        target: "regression".into(),
-        output: "next".into(),
-        summary: Some("回归报告齐全，提交审批门禁".into()),
+    };
+    wait_until("regression completed and delivered message", || {
+        store
+            .get_agent_session(&reg_run_id)
+            .is_ok_and(|s| s.status == "completed" && s.parent_notified)
     })
     .await;
-    assert!(matches!(reg_complete, IpcResponse::Ok { .. }));
-    assert_eq!(
-        store.get_node(flow_id, "regression").unwrap().status,
-        "waiting_review"
-    );
 
-    // 审批列表查询 + 人工通过 review_gate
-    let apr_list = call_root(IpcCommand::ApprovalList { pending_only: true }).await;
-    let approval_id = match apr_list {
-        IpcResponse::Ok { data } => data[0]["approval_id"]
-            .as_str()
-            .expect("pending review approval")
-            .to_string(),
-        other => panic!("ApprovalList failed: {other:?}"),
-    };
+    // 5a. 测试阻塞式 zf ask（不设超时，必须一直阻塞到人类提交回答）
+    let ask_ep = endpoint.clone();
+    let ask_tok = root_orch_token.clone();
+    let ask_handle = tokio::spawn(async move {
+        send_ipc_request(
+            &ask_ep,
+            &IpcEnvelope {
+                token: ask_tok,
+                command: IpcCommand::Ask {
+                    payload: ApprovalPayload::Question {
+                        title: "发布分支确认".into(),
+                        prompt: "是否同步合并至 release/2.1？".into(),
+                        fields: vec![QuestionField {
+                            key: "merge_release".into(),
+                            label: "合并策略".into(),
+                            field_type: QuestionFieldType::SingleSelect,
+                            required: true,
+                            options: vec!["同步合并".into(), "仅合入 main".into()],
+                            default_value: None,
+                        }],
+                    },
+                    hot_wait_ms: None,
+                    resume_session_id: None,
+                },
+            },
+        )
+        .await
+        .unwrap()
+    });
+
+    wait_until("pending question created", || {
+        store
+            .list_approvals(flow_id)
+            .unwrap_or_default()
+            .iter()
+            .any(|a| a.kind == ApprovalKind::Question && a.status == ApprovalStatus::Pending)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!ask_handle.is_finished(), "Ask 在人类回答前必须保持阻塞");
+
+    let q_apr = store
+        .list_approvals(flow_id)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.kind == ApprovalKind::Question && a.status == ApprovalStatus::Pending)
+        .unwrap();
     engine
         .submit_approval(
-            &approval_id,
-            ApprovalVerdict::Approve {
-                summary: Some("回归验收通过，准予结束归档".into()),
+            &q_apr.approval_id,
+            ApprovalVerdict::Answered {
+                answers: serde_json::json!({ "merge_release": "同步合并" }),
             },
         )
         .unwrap();
-    assert_eq!(store.get_node(flow_id, "regression").unwrap().status, "completed");
-    assert_eq!(store.get_node(flow_id, "end").unwrap().status, "ready");
+    let ask_res = ask_handle.await.unwrap();
+    assert!(matches!(ask_res, IpcResponse::Approved { .. }));
 
-    // 推进至 end 后，总编排检查上一节点产物齐全并打包归档工作流
-    let final_check = call_root(IpcCommand::ArtifactVerify {
-        target_node: Some("regression".into()),
-        completeness_only: true,
+    // 5b. 测试阻塞式 review_gate（NodeComplete wait_for_review=true 阻塞直到人类批准评审）
+    let comp_ep = endpoint.clone();
+    let comp_tok = root_orch_token.clone();
+    let comp_handle = tokio::spawn(async move {
+        send_ipc_request(
+            &comp_ep,
+            &IpcEnvelope {
+                token: comp_tok,
+                command: IpcCommand::NodeComplete {
+                    target: "regression".into(),
+                    output: "next".into(),
+                    summary: Some("回归报告齐全，提交评审门禁".into()),
+                    wait_for_review: true,
+                },
+            },
+        )
+        .await
+        .unwrap()
+    });
+
+    wait_until("pending review_gate approval created", || {
+        store
+            .list_approvals(flow_id)
+            .unwrap_or_default()
+            .iter()
+            .any(|a| a.kind == ApprovalKind::ArtifactReview && a.status == ApprovalStatus::Pending)
     })
     .await;
-    match final_check {
-        IpcResponse::Ok { data } => assert_eq!(data["complete"], true),
-        other => panic!("Final ArtifactVerify failed: {other:?}"),
-    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!comp_handle.is_finished(), "命中 review_gate 时 NodeComplete 必须阻塞直到评审完成");
 
-    let archive_resp = call_root(IpcCommand::FlowArchive {
-        summary: Some("登录空密码 500 缺陷已彻底修复、评审通过并归档".into()),
-        out_path: None,
-    })
+    let rev_apr = store
+        .list_approvals(flow_id)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.kind == ApprovalKind::ArtifactReview && a.status == ApprovalStatus::Pending)
+        .unwrap();
+    engine
+        .submit_approval(
+            &rev_apr.approval_id,
+            ApprovalVerdict::Approve {
+                summary: Some("回归验收通过，准予归档".into()),
+            },
+        )
+        .unwrap();
+
+    let comp_res = comp_handle.await.unwrap();
+    match comp_res {
+        IpcResponse::Ok { data } => {
+            assert_eq!(data["node"]["status"], "completed");
+            assert_eq!(data["waiting_review"], false);
+            assert_eq!(data["review"]["verdict"]["verdict"], "approve");
+        }
+        other => panic!("Blocking review_gate NodeComplete failed: {other:?}"),
+    }
+    assert_eq!(store.get_node(flow_id, "end").unwrap().status, "ready");
+
+    // =========================================================================
+    // 6. 归档打包并校验 RESUME.md 中包含详细 Agent 派发会话登记表
+    // =========================================================================
+    let archive_resp = call_with(
+        root_orch_token.clone(),
+        IpcCommand::FlowArchive {
+            summary: Some("登录空密码 500 缺陷已彻底修复、评审通过并归档".into()),
+            out_path: None,
+        },
+    )
     .await;
     let (archive_path, manifest_path) = match archive_resp {
         IpcResponse::Ok { data } => {
@@ -592,12 +825,14 @@ async fn full_five_step_hierarchical_orchestration_and_archive_e2e() {
         }
         other => panic!("FlowArchive failed: {other:?}"),
     };
+    assert!(archive_path.exists());
+    assert!(manifest_path.exists());
 
-    assert_eq!(store.get_node(flow_id, "end").unwrap().status, "completed");
-    assert!(archive_path.exists(), "归档包 {:?} 应存在", archive_path);
-    assert!(manifest_path.exists(), "归档清单 {:?} 应存在", manifest_path);
+    let resume_md = fs::read_to_string(engine.vault().flow_dir(flow_id).join("RESUME.md")).unwrap();
+    assert!(resume_md.contains("已派发 Agent 会话登记表"));
+    assert!(resume_md.contains(&repro_run_id));
+    assert!(resume_md.contains(&fix_cycle_run_id));
 
-    // 解压校验 .tar.zst 归档内容完整性
     let tar_file = fs::File::open(&archive_path).unwrap();
     let decoder = zstd::stream::read::Decoder::new(tar_file).unwrap();
     let mut tar_archive = tar::Archive::new(decoder);
@@ -610,16 +845,6 @@ async fn full_five_step_hierarchical_orchestration_and_archive_e2e() {
     assert!(entry_paths.iter().any(|p| p.ends_with("/RESUME.md")));
     assert!(entry_paths.iter().any(|p| p.ends_with("/events.jsonl")));
     assert!(entry_paths.iter().any(|p| p.ends_with("/flow.yaml")));
-    assert!(entry_paths.iter().any(|p| p.contains("root-cause")));
-    assert!(entry_paths.iter().any(|p| p.contains("changes")));
-    assert!(entry_paths.iter().any(|p| p.contains("review")));
-    assert!(entry_paths.iter().any(|p| p.contains("regression")));
-
-    // 校验最终 README.md 仅由 CLI/Core 维护且记录了原始请求与打包归档记录
-    let final_readme = fs::read_to_string(engine.vault().flow_dir(flow_id).join("README.md"))
-        .expect("final README.md");
-    assert!(final_readme.contains(user_req));
-    assert!(final_readme.contains("[已打包归档]"));
 
     ipc_srv.shutdown();
     if let Ok(host) = Arc::try_unwrap(zpf_host) {

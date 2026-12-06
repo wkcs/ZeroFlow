@@ -20,8 +20,9 @@ use zf_orchestrator::{
     AgentDeltaCallback,
 };
 use zf_store::{
-    AgentProfileRecord, ApprovalRecord, ArtifactVersionRecord, EdgeRecord, FlowRecord, NodeRecord,
-    RuntimeConfigRecord, SharedMcpRecord, SharedSkillRecord, TranscriptItemRecord, WorkspaceRecord,
+    AgentProfileRecord, AgentSessionRecord, ApprovalRecord, ArtifactVersionRecord, EdgeRecord,
+    FlowRecord, NodeRecord, RuntimeConfigRecord, SharedMcpRecord, SharedSkillRecord,
+    TranscriptItemRecord, WorkspaceRecord,
 };
 use zf_vault::{ArtifactVault, WorkspaceToml};
 
@@ -45,6 +46,7 @@ pub struct FlowDetailDto {
     pub edges: Vec<EdgeRecord>,
     pub artifacts: Vec<ArtifactVersionRecord>,
     pub approvals: Vec<ApprovalRecord>,
+    pub agent_sessions: Vec<AgentSessionRecord>,
     pub readme_md: String,
     pub resume_md: String,
     pub orchestrator_busy: bool,
@@ -319,7 +321,11 @@ impl DesktopAppState {
             .store()
             .render_flow_docs(flow_id)
             .map_err(|e| e.to_string())?;
-        let orchestrator_busy = orch.is_flow_busy(flow_id);
+        let agent_sessions = engine
+            .store()
+            .list_agent_sessions(flow_id)
+            .unwrap_or_default();
+        let orchestrator_busy = orch.is_orchestrator_running(flow_id);
         let active_nodes = orch.active_node_keys(flow_id);
         Ok(FlowDetailDto {
             flow,
@@ -327,6 +333,7 @@ impl DesktopAppState {
             edges,
             artifacts,
             approvals,
+            agent_sessions,
             readme_md,
             resume_md,
             orchestrator_busy,
@@ -600,6 +607,73 @@ impl DesktopAppState {
             self.emit_event("zeroflow://flow-updated", flow_id.to_string());
         }
         Ok(delivered)
+    }
+
+    pub fn svc_list_agent_sessions(
+        &self,
+        flow_id: &str,
+    ) -> Result<Vec<AgentSessionRecord>, String> {
+        self.store
+            .list_agent_sessions(flow_id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn svc_interrupt_node(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        node_key: &str,
+    ) -> Result<NodeRecord, String> {
+        let (_, orch) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let updated = orch
+            .interrupt_node(flow_id, node_key)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Ok(Some(sess)) = self.store.latest_agent_session_for_node(flow_id, node_key) {
+            let now = Utc::now().to_rfc3339();
+            let _ = self.store.update_agent_session_status(
+                &sess.run_id,
+                "interrupted",
+                Some("用户从界面中止"),
+                Some(&now),
+            );
+        }
+        self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        Ok(updated)
+    }
+
+    pub async fn svc_send_agent_message(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        to_session: &str,
+        message: &str,
+    ) -> Result<serde_json::Value, String> {
+        let (_, orch) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let cb = self.make_delta_callback();
+        let out = orch
+            .send_agent_message(
+                flow_id,
+                None,
+                "human",
+                to_session,
+                message,
+                None,
+                Vec::new(),
+                serde_json::json!({ "from_ui": true }),
+                Duration::from_secs(600),
+                Some(cb),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        Ok(serde_json::to_value(out).unwrap_or_default())
     }
 
     pub fn svc_list_transcripts(
@@ -1664,6 +1738,39 @@ pub fn list_transcripts(
     node_key: Option<String>,
 ) -> Result<Vec<TranscriptItemRecord>, String> {
     state.svc_list_transcripts(&flow_id, channel.as_deref(), node_key.as_deref())
+}
+
+#[tauri::command]
+pub fn list_agent_sessions(
+    state: State<'_, DesktopAppState>,
+    flow_id: String,
+) -> Result<Vec<AgentSessionRecord>, String> {
+    state.svc_list_agent_sessions(&flow_id)
+}
+
+#[tauri::command]
+pub async fn interrupt_node(
+    state: State<'_, DesktopAppState>,
+    workspace_id: String,
+    flow_id: String,
+    node_key: String,
+) -> Result<NodeRecord, String> {
+    state
+        .svc_interrupt_node(&workspace_id, &flow_id, &node_key)
+        .await
+}
+
+#[tauri::command]
+pub async fn send_agent_message(
+    state: State<'_, DesktopAppState>,
+    workspace_id: String,
+    flow_id: String,
+    to_session: String,
+    message: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .svc_send_agent_message(&workspace_id, &flow_id, &to_session, &message)
+        .await
 }
 
 #[tauri::command]

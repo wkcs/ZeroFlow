@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use zf_contracts::model::{ApprovalPayload, ApprovalStatus, ApprovalVerdict};
 
 use crate::store::{
-    ApprovalRecord, ArtifactVersionRecord, FlowRecord, NodeRecord, OrchestratorNoteRecord,
+    AgentSessionRecord, ApprovalRecord, ArtifactVersionRecord, FlowRecord, NodeRecord,
+    OrchestratorNoteRecord,
 };
 
 pub const NOTES_START_MARKER: &str = "<!-- ZEROFLOW:ORCHESTRATOR-NOTES:START -->";
@@ -177,6 +178,7 @@ pub fn render_resume(
     nodes: &[NodeRecord],
     artifacts: &[ArtifactVersionRecord],
     approvals: &[ApprovalRecord],
+    agent_sessions: &[AgentSessionRecord],
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!("# ZeroFlow 会话恢复指南 (`{}`)\n\n", flow.flow_id));
@@ -226,7 +228,30 @@ pub fn render_resume(
         }
     }
 
-    out.push_str("\n## 2. 已登记交付件召回索引\n");
+    if !agent_sessions.is_empty() {
+        out.push_str("\n## 2. 已派发 Agent 会话登记表（用于精确恢复与点对点通信）\n\n");
+        out.push_str("| Run ID | 节点 | 角色 | 派发者 (Run ID / 节点) | Runtime 会话 ID | 状态 |\n");
+        out.push_str("| --- | --- | --- | --- | --- | --- |\n");
+        for s in agent_sessions {
+            let dispatcher = match (&s.dispatched_by_node_key, &s.dispatched_by_run_id) {
+                (Some(k), Some(r)) => format!("`{k}` (`{r}`)"),
+                (Some(k), None) => format!("`{k}`"),
+                (None, Some(r)) => format!("`{r}`"),
+                (None, None) => "-".into(),
+            };
+            out.push_str(&format!(
+                "| `{}` | `{}` | `{}` | {} | `{}` | `{}` |\n",
+                s.run_id,
+                s.node_key,
+                s.role,
+                dispatcher,
+                s.vendor_session_id.as_deref().unwrap_or("-"),
+                s.status
+            ));
+        }
+    }
+
+    out.push_str("\n## 3. 已登记交付件召回索引\n");
     let mut best: HashMap<String, &ArtifactVersionRecord> = HashMap::new();
     for a in artifacts {
         best.entry(a.artifact_key.clone())
@@ -259,9 +284,9 @@ pub fn render_resume(
         .map(|n| n.node_key.as_str())
         .collect();
 
-    out.push_str("\n## 3. 新会话恢复引导指令\n");
+    out.push_str("\n## 4. 新会话恢复引导指令\n");
     out.push_str(
-        "1. 执行 `zf flow status --include-events` 核对当前事件游标与实时节点状态；\n",
+        "1. 执行 `zf flow status --include-events` 与 `zf agent list` 核对实时节点状态与派发会话记录；\n",
     );
     if !completed_nodes.is_empty() {
         out.push_str(&format!(
@@ -272,7 +297,7 @@ pub fn render_resume(
         out.push_str("2. 按节点拓扑就绪队列继续派发未完成节点；\n");
     }
     out.push_str(
-        "3. 若存在挂起或中断的节点，可调用 `zf dispatch resume --target <node_key>` 唤醒续跑或 `zf dispatch send` 发送后续消息。\n",
+        "3. 若需唤醒既有会话或向指定 Agent 发消息，可使用 `zf agent send --to <run_id|vendor_session_id> --message \"...\"` 或 `zf dispatch resume --target <node_key> --session <run_id>`。\n",
     );
     out
 }

@@ -131,6 +131,45 @@ impl AgentSessionResource for ZeroSession {
                             },
                         )
                     })
+                } else if let Some(rest) = trimmed.strip_prefix("[SIM:AGENT_SEND:") {
+                    rest.strip_suffix(']').and_then(|inner| {
+                        let mut parts = inner.splitn(3, ':');
+                        let to_raw = parts.next()?.trim();
+                        let out_raw = parts.next()?.trim();
+                        let msg_raw = parts.next()?.trim();
+                        let to_session = if to_raw == "$PARENT" {
+                            self.req
+                                .env
+                                .iter()
+                                .find(|e| e.key == "ZF_PARENT_RUN_ID")
+                                .map(|e| e.value.clone())
+                                .unwrap_or_default()
+                        } else {
+                            to_raw.to_string()
+                        };
+                        let output = if out_raw.is_empty() || out_raw == "-" {
+                            None
+                        } else {
+                            Some(out_raw.to_string())
+                        };
+                        let args_json = serde_json::json!({
+                            "to_session": to_session,
+                            "output": output,
+                            "message": msg_raw,
+                        })
+                        .to_string();
+                        Some((
+                            "zf_agent_send",
+                            args_json,
+                            IpcCommand::AgentSend {
+                                to_session,
+                                message: msg_raw.to_string(),
+                                output,
+                                artifacts: Vec::new(),
+                                metadata: serde_json::json!({}),
+                            },
+                        ))
+                    })
                 } else if let Some(rest) = trimmed.strip_prefix("[SIM:IPC:") {
                     rest.strip_suffix(']').and_then(|raw_json| {
                         let cmd: IpcCommand = serde_json::from_str(raw_json).ok()?;

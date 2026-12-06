@@ -24,8 +24,8 @@ use zf_contracts::plan::{
     extract_plan_from_markdown, is_valid_slug, validate_plan, DynamicPlan, PlanError,
 };
 use zf_store::{
-    ArtifactVersionRecord, EdgeRecord, FlowRecord, NodeRecord, NodeReportRecord, Store, StoreError,
-    WorkspaceRecord,
+    ApprovalRecord, ArtifactVersionRecord, EdgeRecord, FlowRecord, NodeRecord, NodeReportRecord,
+    Store, StoreError, WorkspaceRecord,
 };
 use zf_vault::{
     ArtifactVault, DeliverableCompleteness, FlowArchiveBundle, RegisterInput, VaultError,
@@ -1138,55 +1138,144 @@ impl WorkflowEngine {
         Ok(created)
     }
 
+    /// 发起提问或权限请求并阻塞等待人类裁决（`timeout = None` 表示持续阻塞直到人类提交审批；
+    /// `Some(d)` 用于兼容有界热等待与挂起恢复）。在阻塞前先更新状态并回调 `on_created` 以便 UI 立即弹出交互选择框。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_approval_blocking(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        kind: ApprovalKind,
+        payload: ApprovalPayload,
+        resume_session_id: Option<&str>,
+        timeout: Option<Duration>,
+        on_created: Option<&(dyn Fn(&ApprovalRecord) + Send + Sync)>,
+    ) -> Result<WaitOutcome, EngineError> {
+        let apr = self.approvals.create_approval(
+            flow_id,
+            node_key,
+            kind,
+            payload,
+            resume_session_id,
+        )?;
+        if let Ok(mut node) = self.store.get_node(flow_id, node_key) {
+            let cur = parse_node_status(&node.status);
+            if matches!(cur, NodeStatus::Running) {
+                let _ = ensure_node_transition(node_key, cur, NodeStatus::WaitingForApproval);
+                node.status = node_status_str(NodeStatus::WaitingForApproval).to_string();
+                if let Some(rsid) = resume_session_id {
+                    node.resume_session_id = Some(rsid.to_string());
+                }
+                self.store.upsert_node(&node)?;
+            }
+        }
+        self.store.update_flow_status(
+            flow_id,
+            flow_status_str(FlowStatus::WaitingApproval),
+            Some(node_key),
+        )?;
+        self.vault.append_event_and_refresh(
+            flow_id,
+            "approval_requested",
+            "executor",
+            Some(node_key),
+            &serde_json::json!({ "approval_id": apr.approval_id, "kind": apr.kind }),
+        )?;
+        if let Some(cb) = on_created {
+            cb(&apr);
+        }
+
+        let outcome = self
+            .approvals
+            .wait_for_resolution(&apr.approval_id, timeout)
+            .await?;
+        if matches!(outcome, WaitOutcome::Suspended { .. }) {
+            self.vault.append_event_and_refresh(
+                flow_id,
+                "approval_suspended",
+                "engine",
+                Some(node_key),
+                &serde_json::json!({
+                    "approval_id": apr.approval_id,
+                    "resume_session_id": resume_session_id,
+                }),
+            )?;
+        }
+        Ok(outcome)
+    }
+
     /// 发起提问或权限请求，执行热等待；若超时则优雅挂起并持久化 `resume_session_id`。
     pub async fn request_approval_with_hot_wait(
         &self,
         params: HotWaitApprovalParams<'_>,
     ) -> Result<WaitOutcome, EngineError> {
-        let apr = self.approvals.create_approval(
+        self.request_approval_blocking(
             params.flow_id,
             params.node_key,
             params.kind,
             params.payload,
             params.resume_session_id,
-        )?;
-        self.vault.append_event_and_refresh(
-            params.flow_id,
-            "approval_requested",
-            "executor",
-            Some(params.node_key),
-            &serde_json::json!({ "approval_id": apr.approval_id, "kind": apr.kind }),
-        )?;
+            Some(params.hot_wait),
+            None,
+        )
+        .await
+    }
 
-        let outcome = self.approvals.wait_hot(&apr.approval_id, params.hot_wait).await?;
-        if matches!(outcome, WaitOutcome::Suspended { .. }) {
-            let mut node = self.store.get_node(params.flow_id, params.node_key)?;
+    /// 发起交付件评审（默认阻塞等待人类完成评审后返回裁决与行级批注）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_review_blocking(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        artifact_key: &str,
+        patchset_version: Option<u32>,
+        title: Option<&str>,
+        wait: bool,
+        timeout: Option<Duration>,
+        on_created: Option<&(dyn Fn(&ApprovalRecord) + Send + Sync)>,
+    ) -> Result<(ApprovalRecord, Option<WaitOutcome>), EngineError> {
+        let apr = self.approvals.create_artifact_review(
+            flow_id,
+            node_key,
+            artifact_key,
+            patchset_version,
+            title,
+        )?;
+        if let Ok(mut node) = self.store.get_node(flow_id, node_key) {
             let cur = parse_node_status(&node.status);
-            if matches!(cur, NodeStatus::Running) {
-                ensure_node_transition(params.node_key, cur, NodeStatus::WaitingForApproval)?;
-                node.status = node_status_str(NodeStatus::WaitingForApproval).to_string();
-                if let Some(rsid) = params.resume_session_id {
-                    node.resume_session_id = Some(rsid.to_string());
-                }
+            if matches!(cur, NodeStatus::Running | NodeStatus::Verifying) {
+                node.status = node_status_str(NodeStatus::WaitingReview).to_string();
                 self.store.upsert_node(&node)?;
             }
-            self.store.update_flow_status(
-                params.flow_id,
-                flow_status_str(FlowStatus::WaitingApproval),
-                Some(params.node_key),
-            )?;
-            self.vault.append_event_and_refresh(
-                params.flow_id,
-                "approval_suspended",
-                "engine",
-                Some(params.node_key),
-                &serde_json::json!({
-                    "approval_id": apr.approval_id,
-                    "resume_session_id": params.resume_session_id,
-                }),
-            )?;
         }
-        Ok(outcome)
+        self.store.update_flow_status(
+            flow_id,
+            flow_status_str(FlowStatus::WaitingApproval),
+            Some(node_key),
+        )?;
+        self.vault.append_event_and_refresh(
+            flow_id,
+            "review_requested",
+            "executor",
+            Some(node_key),
+            &serde_json::json!({
+                "approval_id": apr.approval_id,
+                "artifact_key": artifact_key,
+            }),
+        )?;
+        if let Some(cb) = on_created {
+            cb(&apr);
+        }
+
+        if !wait {
+            return Ok((apr, None));
+        }
+        let wait_out = self
+            .approvals
+            .wait_for_resolution(&apr.approval_id, timeout)
+            .await?;
+        let refreshed = self.store.get_approval(&apr.approval_id).unwrap_or(apr);
+        Ok((refreshed, Some(wait_out)))
     }
 
     /// 人类提交审批或 Gerrit 评审结论，并自动推进或触发返工。
@@ -1237,11 +1326,16 @@ impl WorkflowEngine {
                 _ => {}
             },
             ApprovalKind::Question | ApprovalKind::Permission => {
-                let mut node = self.store.get_node(flow_id, node_key)?;
-                if parse_node_status(&node.status) == NodeStatus::WaitingForApproval {
-                    ensure_node_transition(node_key, NodeStatus::WaitingForApproval, NodeStatus::Running)?;
-                    node.status = node_status_str(NodeStatus::Running).to_string();
-                    self.store.upsert_node(&node)?;
+                if let Ok(mut node) = self.store.get_node(flow_id, node_key) {
+                    if parse_node_status(&node.status) == NodeStatus::WaitingForApproval {
+                        let _ = ensure_node_transition(
+                            node_key,
+                            NodeStatus::WaitingForApproval,
+                            NodeStatus::Running,
+                        );
+                        node.status = node_status_str(NodeStatus::Running).to_string();
+                        self.store.upsert_node(&node)?;
+                    }
                 }
                 self.store
                     .update_flow_status(flow_id, flow_status_str(FlowStatus::Running), Some(node_key))?;

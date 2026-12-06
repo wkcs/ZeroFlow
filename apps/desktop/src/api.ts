@@ -4,6 +4,7 @@ import { mockBackend } from "./preview/mockBackend";
 import type {
   AgentProfile,
   AgentProfileInput,
+  AgentSessionRecord,
   ApprovalRecord,
   ApprovalVerdict,
   ArtifactVersionRecord,
@@ -158,6 +159,18 @@ export const api = {
     isTauriEnv()
       ? call<boolean>("send_orchestrator_followup", { workspaceId, flowId, message })
       : mockBackend.sendOrchestratorFollowup(workspaceId, flowId, message),
+  listAgentSessions: (flowId: string) =>
+    isTauriEnv()
+      ? call<AgentSessionRecord[]>("list_agent_sessions", { flowId })
+      : mockBackend.listAgentSessions(flowId),
+  interruptNode: (workspaceId: string, flowId: string, nodeKey: string) =>
+    isTauriEnv()
+      ? call<NodeRecord>("interrupt_node", { workspaceId, flowId, nodeKey })
+      : mockBackend.interruptNode(workspaceId, flowId, nodeKey),
+  sendAgentMessage: (workspaceId: string, flowId: string, toSession: string, message: string) =>
+    isTauriEnv()
+      ? call<unknown>("send_agent_message", { workspaceId, flowId, toSession, message })
+      : mockBackend.sendAgentMessage(workspaceId, flowId, toSession, message),
   listTranscripts: (
     flowId: string,
     channel?: string,

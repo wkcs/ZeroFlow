@@ -86,7 +86,7 @@ Skills 采用与标准 Agent Skill 一致的目录与 `SKILL.md` 格式，通过
 
 ZeroFlow 将底层操作封装为**双形态同源入口**：
 - **`zf` CLI**：供终端与允许 Shell 工具的 Agent（如 Claude Bash / Codex / OpenCode）直接调用；
-- **`zf mcp`（`zeroflow-core` MCP Server）**：通过标准 stdio MCP 暴露完全一致的工具集（28 个工具）与参数 Schema，供沙箱 Agent 或 IDE 型 Agent 直接调用。
+- **`zf mcp`（`zeroflow-core` MCP Server）**：通过标准 stdio MCP 暴露完全一致的工具集（31 个工具）与参数 Schema，供沙箱 Agent 或 IDE 型 Agent 直接调用。
 
 二者在内部均通过 `$ZF_SOCKET`（UDS / Windows Named Pipe）携带 `$ZF_RUN_TOKEN` 向 ZeroFlow Core 发起校验调用。
 
@@ -97,30 +97,33 @@ ZeroFlow 将底层操作封装为**双形态同源入口**：
 | 命令 / MCP 工具 | 说明 | `executor` | `sub-orchestrator` | `root-orchestrator` | `human` |
 | --- | --- | --- | --- | --- | --- |
 | `zf flow init --request "..." [--inputs-json '...']` (`zf_flow_init`) | 初始化工作流（或子工作流）状态，由 CLI 写入原始需求至 `README.md` 并推进 `start` | **拒绝** | 仅自身 `<scope>` | **允许** | 允许 |
-| `zf flow status [--scope <k>] [--include-events]` (`zf_flow_status`) | 查询工作流 DAG 状态、节点进度、交付物摘要、节点回报、活跃审批与近期事件 | 只读自身与上游 | 仅自身 `<scope>` | **全部允许** | 允许 |
+| `zf flow status [--scope <k>] [--include-events]` (`zf_flow_status`) | 查询工作流 DAG 状态、节点进度、交付物摘要、已派发 Agent 列表、节点回报与活跃审批 | 只读自身与上游 | 仅自身 `<scope>` | **全部允许** | 允许 |
 | `zf flow update --status <st> [--active-node <k>]` (`zf_flow_update`) | 更新工作流级状态并同步刷新 `README.md` / `RESUME.md` | **拒绝** | **拒绝** | **允许** | 允许 |
 | `zf flow note --append "..."` (`zf_flow_note`) | 向 `README.md` 编排决策备注区追加记录 | **拒绝** | 允许 | **允许** | 允许 |
 | `zf flow rework --target <node> --reason "..."` (`zf_flow_rework`) | 触发局部返工状态迁回 | **拒绝** | 仅 `<scope>/*` | **允许** | 允许 |
 | `zf flow events [--limit 50]` (`zf_flow_events`) | 查询工作流确定性审计事件流 | 允许 | 允许 | 允许 | 允许 |
 | `zf flow archive [--summary "..."] [--out <path>]` (`zf_flow_archive`) | 收敛 `end` 节点、刷新最终 `README.md` 并打包归档为 `.zeroflow/archives/<id>.tar.zst` + `.manifest.json` | **拒绝** | **拒绝** | **允许** | 允许 |
 | `zf node info [--target <node>]` (`zf_node_info`) | 获取当前或指定节点的元数据、所需交付件规格、可用出口及已有上报 | 仅自身 | 仅自身及 `<scope>/*` | **全部允许** | 允许 |
-| `zf node report --output <port> --summary "..."` (`zf_node_report`) | 节点 Agent 或子工作流编排向直接上级编排汇报完成消息、交付清单及所选出口 | 仅自身节点 | 仅自身工作流节点 | **拒绝** | - |
+| `zf node report --output <port> --summary "..."` (`zf_node_report`) | 节点 Agent 或子工作流编排向直接上级编排汇报完成消息、交付清单及所选出口（并抑制退出时的重复自动通知） | 仅自身节点 | 仅自身工作流节点 | **拒绝** | - |
+| `zf agent list [--node <k>] [--dispatched-by <id>] [--status <st>]` (`zf_agent_list`) | 查询工作流内所有已派发 Agent 的详细会话记录（`run_id`、派发者、`vendor_session_id`、状态） | 允许 | 允许 | **全部允许** | 允许 |
+| `zf agent inspect --session <id>` (`zf_agent_inspect`) | 查看单个 Agent 会话的派发谱系与历史收发消息记录 | 允许 | 允许 | **全部允许** | 允许 |
+| `zf agent send --to <run_id\|session_id> --message "..." [--output <port>]` (`zf_agent_send`) | **通用 Agent 间点对点发消息与唤醒工具**（按会话 ID 精确定位；子节点主动给上级发消息后，ZeroFlow 不再重复自动发送完成通知） | 允许（同 Flow） | 允许（同 Flow） | **允许** | 允许 |
 | `zf artifact register --name <n> [--from <p> \| --from-git]` (`zf_artifact_register`) | 校验并登记交付件至 `.zeroflow/`，自动递增版本并更新 `README.md` | 仅自身声明交付件 | 允许登记 `<scope>/*` | 允许补充登记 | 允许 |
 | `zf artifact list [--node <k>] [--latest]` (`zf_artifact_list`) | 列出工作流或指定节点的已登记交付件清单 | 允许 | 允许 | 允许 | 允许 |
 | `zf artifact inspect --target <node.name> [--version vN]` (`zf_artifact_inspect`) | 查看交付件元信息、BLAKE3 校验和、大小及版本历史 | 允许 | 允许 | 允许 | 允许 |
 | `zf artifact recall --target <node.name> [--level summary\|section\|full]` (`zf_artifact_recall`) | 渐进式召回上游交付件内容与摘要 | 允许 | 允许 | 允许 | 允许 |
 | `zf artifact verify [--target <node>] [--completeness-only]` (`zf_artifact_verify`) | 校验必选交付件是否齐全（编排端支持 `--completeness-only` 只检齐全不评内容） | 仅自身 | 仅 `<scope>/*` | **全部允许** | 允许 |
 | `zf artifact diff --target <node.name> [--from v1 --to v2]` (`zf_artifact_diff`) | 查询交付件跨版本 Diff | 允许 | 允许 | 允许 | 允许 |
-| `zf dispatch run --target <node> --brief "..."` (`zf_dispatch_run`) | 派发下一节点（若为 `kind: workflow` 则自动拉起子编排 Agent）并阻塞等待回报 | **拒绝** | 仅 `<scope>/*` | **允许** | 允许 |
-| `zf dispatch resume --target <node> [--message "..."]` (`zf_dispatch_resume`) | 唤醒**同一节点 Agent 会话**继续执行（典型用于交付件缺失打回补齐） | **拒绝** | 仅 `<scope>/*` | **允许** | 允许 |
-| `zf dispatch send --target <node> --message "..."` (`zf_node_send`) | 向已启动节点会话发送补充指令 | **拒绝** | 仅 `<scope>/*` | **允许** | 允许 |
+| `zf dispatch run --target <node> --brief "..."` (`zf_dispatch_run`) | **异步**派发下一节点（若为 `kind: workflow` 则拉起子编排 Agent）并立即返回 `run_id` 与派发记录；结束后自动回传并唤醒上级编排 | **拒绝** | 仅 `<scope>/*` | **允许** | 允许 |
+| `zf dispatch resume --target <node> [--session <id>] [--message "..."]` (`zf_node_resume`) | **异步**唤醒**同一节点 Agent 会话**继续执行（支持显式指定 `run_id` / `vendor_session_id`），立即返回回执 | **拒绝** | 仅 `<scope>/*` | **允许** | 允许 |
+| `zf dispatch send --target <node> --message "..."` (`zf_node_send`) | 向指定节点最新会话异步发送补充指令 | **拒绝** | 仅 `<scope>/*` | **允许** | 允许 |
 | `zf dispatch split --target <wf> --json '<SplitSpec>'` (`zf_dynamic_split`) | 动态向 `dynamic: true` 工作流节点注入子任务图 | **拒绝** | 仅自身 `<scope>` | **允许** | 允许 |
-| `zf dispatch expand --target <wf>` (`zf_dynamic_expand`) | 按上游 `zeroflow-plan` 计划块展开动态子节点 | **拒绝** | 仅自身 `<scope>` | **允许** | 允许 |
-| `zf dispatch complete --target <node> [--output <port>]` (`zf_node_complete`) | 交付件齐全校验通过后提交节点完成、更新 `README.md` 并按选定出口解锁下游 | **拒绝** | 仅 `<scope>/*` | **允许** | 允许 |
+| `zf dispatch expand --target <wf>` (`zf_dynamic_expand`) | 按上游 `zeroflow-plan` 计划块展开动态子节点（开启 Plan 门禁时**阻塞**等待审批完成） | **拒绝** | 仅自身 `<scope>` | **允许** | 允许 |
+| `zf dispatch complete --target <node> [--output <port>]` (`zf_node_complete`) | 交付件齐全校验通过后提交节点完成、更新 `README.md` 并按出口路由（命中 `review_gate` 时**阻塞**等待评审完成） | **拒绝** | 仅 `<scope>/*` | **允许** | 允许 |
 | `zf dispatch cancel --target <node>` (`zf_dispatch_cancel`) | 中止指定节点会话 | **拒绝** | 仅 `<scope>/*` | **允许** | 允许 |
-| `zf ask --json '<QuestionPayload>'` (`zf_ask`) | 向审批中心发起单选/多选/文本提问并阻塞等待人工回复 | 允许 | 允许 | 允许 | - |
-| `zf permission request --json '<PermPayload>'` (`zf_permission_request`) | 请求越权敏感操作许可（如执行迁移/网络命令） | 允许 | 允许 | 允许 | - |
-| `zf review submit --target <node.name>` (`zf_review_submit`) | 显式推送某版本交付件进入审批面板评审 | 仅自身 | 仅 `<scope>/*` | 全部允许 | 允许 |
+| `zf ask --json '<QuestionPayload>'` (`zf_ask`) | 发起单选/多选/文本提问（对话页弹出选择框并同步审批中心），**阻塞**直至人类回答后返回 | 允许 | 允许 | 允许 | - |
+| `zf permission request --json '<PermPayload>'` (`zf_permission_request`) | 请求敏感操作许可（对话页弹出审批框并同步审批中心），**阻塞**直至人类裁决后返回 | 允许 | 允许 | 允许 | - |
+| `zf review submit --target <node.name>` (`zf_review_submit`) | 推送交付件进入评审（对话页弹出快捷评审框并同步 Gerrit 审批中心），**阻塞**直至评审完成后返回 | 仅自身 | 仅 `<scope>/*` | 全部允许 | 允许 |
 | `zf approval status --id <id>` / `zf approval list` (`zf_approval_status` / `zf_approval_list`) | 查询单个审批单结果或列出待处理审批 | 允许 | 允许 | 允许 | 允许 |
 | `zf graph patch --json '<PatchSpec>'` (`zf_graph_patch`) | 受控工作流图补丁（需工作流开启允许位） | **拒绝** | **拒绝** | **允许** | 允许 |
 

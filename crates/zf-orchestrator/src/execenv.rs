@@ -41,6 +41,8 @@ pub struct ExecEnvSpec<'a> {
     pub run_token: &'a str,
     pub flow_id: &'a str,
     pub node_key: &'a str,
+    pub agent_run_id: Option<&'a str>,
+    pub parent_run_id: Option<&'a str>,
     pub eff: &'a EffectiveNodeConfig,
     pub resolved_skills: &'a [ResolvedSkillContent],
     pub resolved_mcps: &'a [ResolvedMcpServer],
@@ -79,19 +81,28 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
     // 1. 生成专属 mcp.json（注入 zeroflow-core + 所有已启用合并 MCP Servers）
     let mcp_config_path = root_dir.join("mcp.json");
     let mut mcp_servers = serde_json::Map::new();
+    let mut zf_mcp_env = serde_json::json!({
+        "ZF_SOCKET": spec.socket_endpoint,
+        "ZF_RUN_TOKEN": spec.run_token,
+        "ZF_FLOW_ID": spec.flow_id,
+        "ZF_NODE_ID": spec.node_key,
+        "ZF_STAGE_DIR": stage_dir.display().to_string(),
+        "ZF_WORKSPACE": spec.workspace_root.display().to_string(),
+    });
+    if let Some(obj) = zf_mcp_env.as_object_mut() {
+        if let Some(rid) = spec.agent_run_id {
+            obj.insert("ZF_AGENT_RUN_ID".into(), serde_json::json!(rid));
+        }
+        if let Some(pid) = spec.parent_run_id {
+            obj.insert("ZF_PARENT_RUN_ID".into(), serde_json::json!(pid));
+        }
+    }
     mcp_servers.insert(
         "zeroflow-core".to_string(),
         serde_json::json!({
             "command": zf_bin,
             "args": ["mcp"],
-            "env": {
-                "ZF_SOCKET": spec.socket_endpoint,
-                "ZF_RUN_TOKEN": spec.run_token,
-                "ZF_FLOW_ID": spec.flow_id,
-                "ZF_NODE_ID": spec.node_key,
-                "ZF_STAGE_DIR": stage_dir.display().to_string(),
-                "ZF_WORKSPACE": spec.workspace_root.display().to_string(),
-            }
+            "env": zf_mcp_env,
         }),
     );
     for srv in spec.resolved_mcps {
@@ -303,8 +314,9 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
     sys_prompt.push_str(
         "\n[ZeroFlow 系统约束]\n\
          - `.zeroflow/`（含 `README.md`、`RESUME.md`、`events.jsonl` 与全部交付目录）对所有 AI 严格只读，严禁直接修改；工作流状态与 `README.md` 必须通过 `zf` CLI / `zeroflow-core` MCP 更新，交付件须先写入 `$ZF_STAGE_DIR` 再调用 `zf artifact register`；\n\
-         - 禁止调用原生交互提问工具（`AskUserQuestion`），人工确认或权限申请必须通过 `zf ask` / `zf permission request` 提交审批中心；\n\
-         - 允许在当前节点内部按需使用 Runtime 原生子代理（如 Explore / Agent / Task）辅助代码库调研、并行实现或独立代码自审，但最终交付件登记与节点完成上报必须由当前节点 Agent 通过 `zf` CLI / MCP 统一收口，且只汇报给直接派发它的上一级编排 Agent。\n",
+         - 禁止调用原生交互提问工具（`AskUserQuestion`），人工确认、权限申请与评审必须通过 `zf ask` / `zf permission request` / `zf review submit` 提交（均会阻塞直至人类审批完成再返回）；\n\
+         - 节点派发（`zf dispatch run` / `zf dispatch resume`）为异步非阻塞调用，派发后立即返回 `run_id`；Agent 间通信与唤醒统一通过 `zf agent send --to <run_id|session_id> --message \"...\"`（或 MCP `zf_agent_send`）完成；若节点 Agent 未主动向上级发消息，结束时 ZeroFlow 会自动将完成结果发送给派发它的上级编排 Agent；\n\
+         - 允许在当前节点内部按需使用 Runtime 原生子代理（如 Explore / Agent / Task）辅助代码库调研、并行实现或独立代码自审，但最终交付件登记与节点完成回报必须由当前节点 Agent 通过 `zf` CLI / MCP 统一收口。\n",
     );
     if !spec.eff.cli.is_empty() {
         sys_prompt.push_str(&format!(
@@ -353,6 +365,12 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
     merged_env.insert("ZF_RUN_TOKEN".into(), spec.run_token.to_string());
     merged_env.insert("ZF_FLOW_ID".into(), spec.flow_id.to_string());
     merged_env.insert("ZF_NODE_ID".into(), spec.node_key.to_string());
+    if let Some(rid) = spec.agent_run_id {
+        merged_env.insert("ZF_AGENT_RUN_ID".into(), rid.to_string());
+    }
+    if let Some(pid) = spec.parent_run_id {
+        merged_env.insert("ZF_PARENT_RUN_ID".into(), pid.to_string());
+    }
     merged_env.insert("ZF_STAGE_DIR".into(), stage_dir.display().to_string());
     merged_env.insert(
         "ZF_WORKSPACE".into(),
@@ -467,6 +485,8 @@ mod tests {
             run_token: "tok-123",
             flow_id: "f1",
             node_key: "clarify",
+            agent_run_id: Some("zfa-run1"),
+            parent_run_id: Some("zfa-orch1"),
             eff: &eff,
             resolved_skills: &[ResolvedSkillContent {
                 id: "custom-skill".into(),

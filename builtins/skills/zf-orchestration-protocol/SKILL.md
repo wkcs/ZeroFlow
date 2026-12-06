@@ -30,39 +30,34 @@ description: 当你担任顶层总编排 Agent 或工作流节点专属编排 Ag
    - 使用 `zf artifact recall` 读取上游规划交付件（如 `task-split.task-plan`）；
    - 调用 `zf dispatch expand --target <scope>`（若上游包含标准 `zeroflow-plan` 块）或 `zf dispatch split --target <scope> --items-json '<items>' --edges-json '<edges>'` 裂化内部子工作流/子节点。
 
-### 第 2 步：派发下一节点并等待回报
+### 第 2 步：异步派发下一节点（立即返回）
 
-1. 从 `ready_nodes` 确定待派发节点（支持并行派发互不依赖的多个就绪节点）。
-2. 调用派发命令，将**用户原始要求、当前节点目标与必要上游交付件索引**完整传递给下一节点 Agent，随后等待其完成回报：
+1. 从 `ready_nodes` 确定待派发节点（支持并行异步派发互不依赖的多个就绪节点）。
+2. 调用派发命令，将**用户原始要求、当前节点目标与必要上游交付件索引**完整传递给下一节点 Agent，调用会**异步立即返回** `run_id` 与派发记录，随后你可结束本轮，等待节点完成消息唤醒你：
    - CLI：`zf dispatch run --target <node_key> --brief "<任务要求 + 用户原始需求摘要 + 关注要点>"`
    - MCP：`zf_dispatch_run({ "target": "<node_key>", "brief": "..." })`
-3. 若目标节点为 `kind: workflow`，`zf dispatch run` 会自动启动该工作流节点的专属编排 Agent，并等待整个子工作流内部收敛回报。
+3. 若目标节点为 `kind: workflow`，`zf dispatch run` 会异步启动该工作流节点的专属编排 Agent；待整个子工作流内部收敛完成后再发消息唤醒你。
+4. 随时可调用 `zf agent list`（或 `zf_agent_list`）查看所有已派发 Agent 的 `run_id`、派发者、`vendor_session_id` 与实时状态。
 
-### 第 3 步：被唤醒后核查交付物齐全性（只查齐全，不查内容）
+### 第 3 步：收到节点消息被唤醒后核查交付物齐全性（只查齐全，不查内容）
 
-节点 Agent 完成并通过 `zf node report` 上报后，你会收到结构化返回，包含：
-- `reported`: `{ output, summary, artifacts, reported_at }`（节点 Agent 上报的完成消息、交付内容及选择的出口）
-- `deliverable_check`: `{ complete, required, registered, missing, integrity_ok }`
-- `session_id`: 刚刚执行该节点的 Agent 会话句柄
-- `waiting_approval`: 是否存在尚未处理的人类审批单
+节点 Agent 完成后，你会通过 ZeroFlow 消息通道被自动唤醒（若是节点主动调用 `zf agent send --to <你的 run_id>` 或 `zf node report` 发消息，ZeroFlow 不会重复发送；若节点未主动发消息，节点退出后 ZeroFlow 会自动将其完成状态、交付件齐全性检查与 `run_id` 发给你）。
 
 按以下决策门依次执行：
 
-1. **显式核查齐全性**：可再次调用 `zf artifact verify --target-node <node_key> --completeness-only`（或 `zf_artifact_verify`）确认。
-2. **分支 A — 交付件不齐全（`deliverable_check.complete == false`）**：
+1. **显式核查齐全性**：调用 `zf artifact verify --target-node <node_key> --completeness-only`（或 `zf_artifact_verify`）确认。
+2. **分支 A — 交付件不齐全（`complete == false`）**：
    - **严禁**推进下一节点，也**严禁**自己代写产物或改写 `README.md`；
-   - **严禁**重开新节点丢弃上下文，必须重新唤醒**同一节点 Agent 会话**打回继续补齐：
-     - CLI：`zf dispatch resume --target <node_key> --message "交付件核查未通过：缺少必填交付件 [<missing 列表>]。请补齐并通过 zf artifact register 登记后，再次调用 zf node report 上报完成与出口。"`
-     - MCP：`zf_node_resume({ "target": "<node_key>", "message": "..." })`
-   - 收到再次返回后重新核查，直至 `deliverable_check.complete == true`。
-3. **分支 B — 存在待人工审批（`waiting_approval == true`）**：
-   - 通过 `zf approval list --pending-only` 确认审批单号，向人类透明同步阻塞原因与待审批内容，等待人类裁决后再继续推进。
-4. **分支 C — 交付件齐全（`deliverable_check.complete == true`）**：
-   - 确定节点选择的出口 `chosen_output = reported.output`（若节点未显式上报则核查后取 `"next"`，如为失败/退回则取 `"error"` 或对应分支 ID）；
-   - 调用完成命令登记节点状态、更新 `README.md` 并按出口激活路由边：
+   - **严禁**重开新节点丢弃上下文，必须通过 `run_id` / `session_id` 唤醒**同一节点 Agent 会话**打回继续补齐（异步立即返回）：
+     - 通用发消息：`zf agent send --to <child_run_id> --message "交付件核查未通过：缺少必填交付件 [<missing 列表>]。请补齐并通过 zf artifact register 登记后回复我。"`（或 MCP `zf_agent_send`）
+     - 或恢复指令：`zf dispatch resume --target <node_key> --session <child_run_id> --message "..."`（或 MCP `zf_node_resume`）
+   - 随后等待该节点 Agent 补齐后再次发消息唤醒你，直至 `complete == true`。
+3. **分支 B — 交付件齐全（`complete == true`）**：
+   - 确定节点选择的出口 `chosen_output`（若节点未显式上报则核查后取 `"next"`，如为失败/退回则取 `"error"` 或对应分支 ID）；
+   - 调用完成命令登记节点状态、更新 `README.md` 并按出口激活路由边（**若节点命中 `review_gate`，该工具会阻塞等待人类在对话页面或审批中心完成评审后再返回裁决与批注**）：
      - CLI：`zf dispatch complete --target <node_key> --output <chosen_output> --summary "<综合回报摘要>"`
      - MCP：`zf_node_complete({ "target": "<node_key>", "output": "<chosen_output>", "summary": "..." })`
-   - 若返回 `waiting_review: true`（触发 Gerrit 人工评审门），向人类汇报待评审交付件并暂停推进直至评审通过（若人类打回 RequestChanges，节点会进入 `reworking`，再按第 2 步唤醒/派发返工）。
+   - 若评审返回 `request_changes`（人类打回修改），节点会进入 `reworking`，立即通过 `zf agent send --to <child_run_id>` 或 `zf dispatch resume` 唤醒原节点 Agent 按批注返工；
    - 若已解锁新 `ready_nodes`，立即按出口路由进入下一轮第 2 步。
 
 ### 第 4 步：异常出口与定向返工路由

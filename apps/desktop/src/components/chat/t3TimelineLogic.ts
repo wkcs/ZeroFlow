@@ -101,21 +101,25 @@ export function formatT3ActionRow(tool: ToolCallItem, childStatus?: string): T3F
       (typeof jsonArgs?.target_node === "string" && jsonArgs.target_node) ||
       "";
     switch (fn) {
+      case "zf_flow_init":
+        return { iconKind: "dispatch", label: "已初始化工作流状态与 README.md", detail: rawTarget };
       case "zf_flow_status":
         return { iconKind: "search", label: "已查询工作流状态", detail: rawTarget };
+      case "zf_flow_archive":
+        return { iconKind: "dispatch", label: "已打包归档工作流", detail: rawTarget };
       case "zf_dispatch_run": {
         const running = tool.status === "running";
-        const suffix = childStatus ? `（${childStatus}）` : running ? "（等待子节点返回...）" : "";
+        const suffix = childStatus ? `（${childStatus}）` : "";
         return {
           iconKind: "dispatch",
-          label: `${running ? "正在执行节点" : "已调度节点"} ${targetNode || "task"}${suffix}`,
+          label: `${running ? "正在异步派发节点" : "已异步派发节点"} ${targetNode || "task"}${suffix}`,
           detail: typeof jsonArgs?.brief === "string" ? jsonArgs.brief : rawTarget,
         };
       }
       case "zf_node_resume":
         return {
           iconKind: "dispatch",
-          label: `${tool.status === "running" ? "正在恢复节点" : "已恢复节点"} ${targetNode}`,
+          label: `${tool.status === "running" ? "正在异步唤醒节点" : "已异步唤醒节点"} ${targetNode}`,
           detail: rawTarget,
         };
       case "zf_node_send":
@@ -124,10 +128,37 @@ export function formatT3ActionRow(tool: ToolCallItem, childStatus?: string): T3F
           label: `已向节点 ${targetNode} 发送消息`,
           detail: typeof jsonArgs?.message === "string" ? jsonArgs.message : rawTarget,
         };
+      case "zf_agent_send": {
+        const toSess =
+          (typeof jsonArgs?.to_session === "string" && jsonArgs.to_session) ||
+          (typeof jsonArgs?.to === "string" && jsonArgs.to) ||
+          "";
+        return {
+          iconKind: "dispatch",
+          label: `已向会话 ${toSess || "agent"} 发送消息`,
+          detail: typeof jsonArgs?.message === "string" ? jsonArgs.message : rawTarget,
+        };
+      }
+      case "zf_agent_list":
+        return { iconKind: "search", label: "已查询已派发 Agent 列表", detail: rawTarget };
+      case "zf_agent_inspect":
+        return { iconKind: "search", label: "已查询 Agent 会话详情", detail: rawTarget };
+      case "zf_node_report":
+        return {
+          iconKind: "dispatch",
+          label: `已上报节点完成（出口: ${typeof jsonArgs?.output === "string" ? jsonArgs.output : "next"}）`,
+          detail: typeof jsonArgs?.summary === "string" ? jsonArgs.summary : rawTarget,
+        };
       case "zf_dynamic_split":
         return { iconKind: "dispatch", label: `已动态拆分节点 ${targetNode}`, detail: rawTarget };
+      case "zf_dynamic_expand":
+        return { iconKind: "dispatch", label: `已展开动态节点 ${targetNode}`, detail: rawTarget };
       case "zf_node_complete":
-        return { iconKind: "dispatch", label: `已完成节点 ${targetNode}`, detail: rawTarget };
+        return {
+          iconKind: "dispatch",
+          label: `${tool.status === "running" ? "等待评审/提交节点" : "已完成节点"} ${targetNode}`,
+          detail: rawTarget,
+        };
       case "zf_dispatch_cancel":
         return { iconKind: "dispatch", label: `已停止节点 ${targetNode}`, detail: rawTarget };
       case "zf_artifact_register":
@@ -136,14 +167,30 @@ export function formatT3ActionRow(tool: ToolCallItem, childStatus?: string): T3F
           label: `已登记交付件 ${typeof jsonArgs?.name === "string" ? jsonArgs.name : ""}`.trim(),
           detail: rawTarget,
         };
+      case "zf_artifact_list":
+        return { iconKind: "search", label: "已列出交付件清单", detail: rawTarget };
+      case "zf_artifact_inspect":
+        return { iconKind: "search", label: `已查看交付件 ${targetNode}`, detail: rawTarget };
       case "zf_artifact_recall":
         return { iconKind: "read", label: `已召回交付件 ${targetNode}`, detail: rawTarget };
       case "zf_artifact_verify":
-        return { iconKind: "search", label: "已核查交付件完整性", detail: rawTarget };
+        return { iconKind: "search", label: "已核查交付件齐全性", detail: rawTarget };
+      case "zf_review_submit":
+        return {
+          iconKind: "tool",
+          label: `${tool.status === "running" ? "等待人工评审" : "已完成人工评审"} ${targetNode}`,
+          detail: rawTarget,
+        };
       case "zf_ask":
         return {
           iconKind: "tool",
-          label: `已发起人工确认${typeof jsonArgs?.title === "string" ? ` · ${jsonArgs.title}` : ""}`,
+          label: `${tool.status === "running" ? "等待人工回答" : "已完成人工确认"}${typeof jsonArgs?.title === "string" ? ` · ${jsonArgs.title}` : ""}`,
+          detail: rawTarget,
+        };
+      case "zf_permission_request":
+        return {
+          iconKind: "tool",
+          label: `${tool.status === "running" ? "等待权限审批" : "已完成权限审批"}${typeof jsonArgs?.title === "string" ? ` · ${jsonArgs.title}` : ""}`,
           detail: rawTarget,
         };
       default:

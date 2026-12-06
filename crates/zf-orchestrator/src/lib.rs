@@ -12,7 +12,8 @@ pub use execenv::{
 pub use ipc_handler::{ApprovalUpdatedCallback, OrchestratorIpcHandler};
 pub use orchestrator::{
     default_mandatory_agent_hooks, preview_merged_agent_config, AgentDeltaCallback,
-    AgentStreamDelta, DispatchCompletionMode, NodeMessageOutcome, OrchestratorError,
-    OrchestratorService, RecordedToolCall, RecordedWorkEntry, RunOutcome, SupervisedRunOutcome,
+    AgentMessageSendOutcome, AgentStreamDelta, AsyncDispatchReceipt, DispatchCompletionMode,
+    NodeMessageOutcome, OrchestratorError, OrchestratorService, RecordedToolCall,
+    RecordedWorkEntry, RunOutcome, SupervisedRunOutcome,
 };
 pub use watchdog::{drain_events_with_watchdog, WatchdogError};

@@ -103,6 +103,8 @@ mod tests {
             workspace_id: "ws-1".into(),
             flow_id: "flow-1".into(),
             node_key: Some("clarify".into()),
+            agent_run_id: Some("zfa-test-1".into()),
+            parent_run_id: Some("zfa-orch-1".into()),
             allowed_artifacts: vec!["prd".into()],
             expires_at: Utc::now() + Duration::hours(1),
         };

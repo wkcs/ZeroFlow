@@ -259,6 +259,12 @@ pub struct RunTokenClaims {
     pub workspace_id: String,
     pub flow_id: String,
     pub node_key: Option<String>,
+    /// 本次 Agent 会话的 ZeroFlow 唯一运行 ID（用于精确追踪派发关系、恢复会话与 Agent 间点对点发消息）
+    #[serde(default)]
+    pub agent_run_id: Option<String>,
+    /// 派发本 Agent 的上级编排 Agent 的运行 ID（顶层编排为 None）
+    #[serde(default)]
+    pub parent_run_id: Option<String>,
     #[serde(default)]
     pub allowed_artifacts: Vec<String>,
     pub expires_at: DateTime<Utc>,
