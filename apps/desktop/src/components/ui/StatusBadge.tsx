@@ -9,6 +9,8 @@ const STATUS_MAP: Record<
   expanding: { label: "展开中", variant: "dynamic", spin: true },
   waiting_plan_approval: { label: "待审批计划", variant: "warn", dot: true, pulse: true },
   running: { label: "运行中", variant: "info", spin: true },
+  waiting_children: { label: "等待子节点", variant: "info", dot: true, pulse: true },
+  stalled: { label: "停滞待处理", variant: "warn", dot: true },
   awaiting_advance: { label: "待推进", variant: "neutral", dot: true },
   verifying: { label: "校验中", variant: "info", spin: true },
   waiting_approval: { label: "待审批", variant: "warn", dot: true, pulse: true },
@@ -47,6 +49,12 @@ export function resolveNodeDisplayStatus(
   }
   if (latestSessionStatus === "failed") {
     return "failed";
+  }
+  if (latestSessionStatus === "waiting_children") {
+    return "waiting_children";
+  }
+  if (latestSessionStatus === "stalled") {
+    return "stalled";
   }
   return "awaiting_advance";
 }

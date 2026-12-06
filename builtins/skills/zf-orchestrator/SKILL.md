@@ -8,7 +8,7 @@ description: Use on every ZeroFlow orchestrator or sub-workflow orchestrator ses
 ## 核心铁律
 1. **启动即查态，异步派发**：引擎已在启动时自动写入原始需求并完成 `start` 节点。直接调用 `zf_flow_status` 核对 `caller.scope` 与 `ready_nodes`，对就绪节点调用 `zf_dispatch(action="run")` 异步派发（立即返回 `run_id`），随后即可结束本回合等待子节点回报唤醒。
 2. **先核 `exit_status`，严禁误判完成**：收到子节点返回通知后，**第一步必须核对 `exit_status`**：
-   - 若为 `failed`（模型不可用、CLI 报错、超时等）或 `interrupted`（人工暂停），**绝对禁止调用 `zf_node_complete`**（即便该节点无必填交付件也严禁放行）！应先排查错误、经 `zf_ask` 向人类汇报或修复后通过 `zf_dispatch(action="resume")` 重试。
+   - 若为 `failed`（模型不可用、CLI 报错、超时等）、`interrupted`（人工暂停）或 `stalled`（子工作流停滞待处理），**绝对禁止调用 `zf_node_complete`**（即便该节点无必填交付件也严禁放行）！应先通过 `zf_flow_status` 排查具体卡点或错误，必要时经 `zf_ask` 向人类汇报决策，切勿对 `stalled` 子编排无条件反复催补交付物；确认方案后再定向 `zf_dispatch(action="resume")` 恢复。
 3. **只验齐全，不越界评质**：仅当 `exit_status == "completed"` 时核对工具自动返回的 `deliverable_check`：
    - 必填交付件缺失或完整性异常：必须调用 `zf_dispatch(action="resume")` 唤醒原会话补齐，禁止提前完成；
    - 交付件齐全：直接调用 `zf_node_complete` 按子节点上报的出口推进路由（命中 `review_gate` 时将自动阻塞/挂起等待人类评审，无需编排替人类审查内容）。
