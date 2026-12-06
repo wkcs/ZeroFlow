@@ -92,7 +92,10 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
   const canStop =
     !isControl &&
     Boolean(onInterruptNode) &&
-    (node.status === "running" || node.status === "waiting_for_approval");
+    (node.status === "running" ||
+      node.status === "waiting_for_approval" ||
+      Boolean(isLiveActive) ||
+      hasRunningDescendant);
 
   const outputs: OutputPortSpec[] = isEnd
     ? []
@@ -197,7 +200,7 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
               <button
                 type="button"
                 className="zf-topo-stop-btn nodrag nopan"
-                title="停止该节点"
+                title={isWorkflow ? "停止该编排节点及其内部所有 Agent" : "停止该节点"}
                 aria-label={`停止节点 ${node.title}`}
                 onClick={(e) => {
                   e.stopPropagation();

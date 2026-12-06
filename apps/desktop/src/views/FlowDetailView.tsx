@@ -93,6 +93,38 @@ const LIVE_SUBAGENT_STATUSES = new Set([
   "waiting_plan_approval",
 ]);
 
+function hasActiveInSubtree(rootKey: string, d: FlowDetail): boolean {
+  const activeSet = new Set(d.active_nodes ?? []);
+  if (activeSet.has(rootKey)) return true;
+  const prefix = `${rootKey}/`;
+  for (const nk of activeSet) {
+    if (nk.startsWith(prefix)) return true;
+  }
+  const byKey = new Map(d.nodes.map((n) => [n.node_key, n]));
+  const childrenMap = new Map<string, typeof d.nodes>();
+  for (const n of d.nodes) {
+    if (n.parent_node_key) {
+      const list = childrenMap.get(n.parent_node_key) ?? [];
+      list.push(n);
+      childrenMap.set(n.parent_node_key, list);
+    }
+  }
+  const visited = new Set<string>();
+  const stack = [rootKey];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (visited.has(cur)) continue;
+    visited.add(cur);
+    if (activeSet.has(cur)) return true;
+    const node = byKey.get(cur);
+    if (node && LIVE_SUBAGENT_STATUSES.has(node.status)) return true;
+    for (const child of childrenMap.get(cur) ?? []) {
+      stack.push(child.node_key);
+    }
+  }
+  return false;
+}
+
 const RIGHT_PANE_WIDTH_STORAGE_KEY = "zeroflow.flowDetail.rightPaneWidth.v2";
 const DEFAULT_RIGHT_PANE_WIDTH = 420;
 const MIN_CENTER_PANE_WIDTH = 340;
@@ -407,6 +439,7 @@ export function FlowDetailView({
   const prevBusyRef = useRef(false);
   const optimisticAnchorIdRef = useRef<number>(0);
   const sendingChatRef = useRef(false);
+  const stoppingRef = useRef(false);
 
   // Persist user-adjusted right pane width
   useEffect(() => {
@@ -821,8 +854,21 @@ export function FlowDetailView({
     [workspaceId, flowId, runtimeChoice, modelChoice, effortChoice, loadAll, loadRuntimeCommands, orchMessages]
   );
 
-  const isOrchestratorBusy =
+  const runningChildNodes = useMemo(() => {
+    if (!detail) return [];
+    const out = new Set<string>();
+    for (const nk of detail.active_nodes ?? []) {
+      if (nk && nk !== "_orchestrator") {
+        out.add(nk);
+      }
+    }
+    return Array.from(out).sort();
+  }, [detail]);
+
+  const isOrchestratorTurnBusy =
     Boolean(liveTurn) || Boolean(detail?.orchestrator_busy);
+  const isOrchestratorBusy =
+    isOrchestratorTurnBusy || runningChildNodes.length > 0;
 
   // Auto-drain queued follow-up messages when turn completes cleanly (NOT when manually interrupted)
   useEffect(() => {
@@ -836,9 +882,13 @@ export function FlowDetailView({
   }, [isOrchestratorBusy, queuedMessages, handleSendChat]);
 
   const handleInterrupt = async () => {
+    if (stoppingRef.current) return;
+    stoppingRef.current = true;
     interruptedByUserRef.current = true;
     try {
       const interruptedNodes = await api.interruptOrchestrator(workspaceId, flowId);
+      setLiveTurn(null);
+      setLiveSubTurns({});
       toast.info(
         interruptedNodes.length > 0
           ? `已停止编排及子节点：${interruptedNodes.join(", ")}`
@@ -847,6 +897,8 @@ export function FlowDetailView({
       await loadAll();
     } catch (e) {
       toast.err(String(e));
+    } finally {
+      stoppingRef.current = false;
     }
   };
 
@@ -982,6 +1034,10 @@ export function FlowDetailView({
   };
 
   const handleSteerMessage = async (payload: { text: string; attachments: ChatAttachment[] }) => {
+    if (!isOrchestratorTurnBusy) {
+      await handleSendChat(payload);
+      return;
+    }
     const cleanText = payload.text.trim();
     const uploads = toAttachmentUploads(payload.attachments);
     try {
@@ -1250,9 +1306,7 @@ export function FlowDetailView({
         .find((s) => s.node_key === selectedNode) ?? null
     : null;
   const canStopSelectedNode = Boolean(
-    selectedNodeRec &&
-      (LIVE_SUBAGENT_STATUSES.has(selectedNodeRec.status) ||
-        detail.active_nodes.includes(selectedNodeRec.node_key))
+    selectedNodeRec && hasActiveInSubtree(selectedNodeRec.node_key, detail)
   );
 
   const centerOrchNode = centerOrchKey
@@ -1271,9 +1325,7 @@ export function FlowDetailView({
       detail.nodes.some((n) => n.parent_node_key === centerOrchNode.node_key)
   );
   const canStopCenterOrch = Boolean(
-    centerOrchNode &&
-      (LIVE_SUBAGENT_STATUSES.has(centerOrchNode.status) ||
-        detail.active_nodes.includes(centerOrchNode.node_key))
+    centerOrchNode && hasActiveInSubtree(centerOrchNode.node_key, detail)
   );
 
   return (
@@ -1300,9 +1352,7 @@ export function FlowDetailView({
                   >
                     <option value="">总编排 Agent（主流程）</option>
                     {workflowNodes.map((wf) => {
-                      const live =
-                        detail.active_nodes.includes(wf.node_key) ||
-                        LIVE_SUBAGENT_STATUSES.has(wf.status);
+                      const live = hasActiveInSubtree(wf.node_key, detail);
                       return (
                         <option key={wf.node_key} value={wf.node_key}>
                           {live ? "● " : ""}
@@ -1439,6 +1489,7 @@ export function FlowDetailView({
                 onOpenRuntimeSettings={onOpenSettings}
                 restoredDraft={restoredDraft}
                 isBusy={isOrchestratorBusy}
+                activeNodes={runningChildNodes}
                 queuedMessages={queuedMessages}
                 onInterrupt={() => void handleInterrupt()}
                 onQueueMessage={handleQueueMessage}
@@ -1546,9 +1597,7 @@ export function FlowDetailView({
                           {workflowNodes.length > 0 && (
                             <optgroup label="工作流编排 Agent">
                               {workflowNodes.map((n) => {
-                                const live =
-                                  detail.active_nodes.includes(n.node_key) ||
-                                  LIVE_SUBAGENT_STATUSES.has(n.status);
+                                const live = hasActiveInSubtree(n.node_key, detail);
                                 return (
                                   <option key={n.node_key} value={n.node_key}>
                                     {live ? "● " : ""}

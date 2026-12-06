@@ -502,7 +502,7 @@ export function FlowTopologyGraph({
     const hasRunning = (key: string): boolean => {
       const kids = childrenByParent.get(key) ?? [];
       for (const k of kids) {
-        if (ACTIVE_NODE_STATUSES.has(k.status) || hasRunning(k.node_key)) {
+        if (ACTIVE_NODE_STATUSES.has(k.status) || activeKeySet.has(k.node_key) || hasRunning(k.node_key)) {
           return true;
         }
       }
@@ -512,7 +512,7 @@ export function FlowTopologyGraph({
       if (hasRunning(key)) running.add(key);
     }
     return running;
-  }, [childrenByParent]);
+  }, [childrenByParent, activeKeySet]);
 
   const rootEndCompleted = useMemo(
     () => nodes.some((n) => !n.parent_node_key && n.kind === "end" && n.status === "completed"),

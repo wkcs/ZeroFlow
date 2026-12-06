@@ -613,7 +613,13 @@ impl WorkflowEngine {
     pub fn interrupt_node(&self, flow_id: &str, node_key: &str) -> Result<NodeRecord, EngineError> {
         let mut node = self.store.get_node(flow_id, node_key)?;
         let cur = parse_node_status(&node.status);
-        if matches!(cur, NodeStatus::Running | NodeStatus::WaitingForApproval) {
+        if matches!(
+            cur,
+            NodeStatus::Running
+                | NodeStatus::WaitingForApproval
+                | NodeStatus::Expanding
+                | NodeStatus::Verifying
+        ) {
             ensure_node_transition(node_key, cur, NodeStatus::Interrupted)?;
             node.status = node_status_str(NodeStatus::Interrupted).to_string();
             self.store.upsert_node(&node)?;
@@ -632,7 +638,13 @@ impl WorkflowEngine {
         let mut interrupted = Vec::new();
         for mut node in self.store.list_nodes(flow_id)? {
             let cur = parse_node_status(&node.status);
-            if matches!(cur, NodeStatus::Running | NodeStatus::WaitingForApproval) {
+            if matches!(
+                cur,
+                NodeStatus::Running
+                    | NodeStatus::WaitingForApproval
+                    | NodeStatus::Expanding
+                    | NodeStatus::Verifying
+            ) {
                 ensure_node_transition(&node.node_key, cur, NodeStatus::Interrupted)?;
                 node.status = node_status_str(NodeStatus::Interrupted).to_string();
                 self.store.upsert_node(&node)?;

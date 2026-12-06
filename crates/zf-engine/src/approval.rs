@@ -271,6 +271,25 @@ impl ApprovalHub {
         !self.waiters.lock().unwrap().is_empty()
     }
 
+    /// 释放指定工作流关联的所有挂起审批等待器（工作流被用户主动停止时调用，不修改持久化审批单状态）。
+    pub fn release_waiters_for_flow(&self, flow_id: &str) {
+        self.waiters
+            .lock()
+            .unwrap()
+            .retain(|_, entry| entry.flow_id != flow_id);
+    }
+
+    /// 释放指定工作流内某些节点关联的挂起审批等待器（节点/子工作流被停止时调用，不修改持久化审批单状态）。
+    pub fn release_waiters_for_nodes(&self, flow_id: &str, node_keys: &std::collections::HashSet<String>) {
+        if node_keys.is_empty() {
+            return;
+        }
+        self.waiters
+            .lock()
+            .unwrap()
+            .retain(|_, entry| !(entry.flow_id == flow_id && node_keys.contains(&entry.node_key)));
+    }
+
     /// 精确判断指定 `(flow_id, node_key)` 是否正在阻塞等待人工审批/评审（避免全局误暂停其他并发节点看门狗）。
     /// 注意：编排节点调用 `zf_node_complete` 等待子节点 `review_gate` 时，审批单的 `node_key` 为子节点；
     /// 若传入 `_orchestrator`，同时匹配同 flow 下等待评审的直接子节点；若传入子工作流 `<scope>`，匹配 `<scope>` 及 `<scope>/*`。

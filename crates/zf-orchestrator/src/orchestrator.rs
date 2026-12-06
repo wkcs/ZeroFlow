@@ -1,8 +1,9 @@
 //! 双核编排协同服务：`OrchestratorService`
 //! 整合确定性引擎（`WorkflowEngine`）、ZeroPluginFW 多 Runtime 调度、Hook 守卫、Checker 合规核查、Notifier 通知、看门狗与实时流式协同。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -282,12 +283,21 @@ struct ExecutionTarget<'a> {
     resume_session_id: Option<String>,
     semantic_inactivity_timeout: Duration,
     skip_stop_deliverable_guard: bool,
+    pre_registered: Option<(u64, watch::Receiver<bool>)>,
 }
 
+#[derive(Clone)]
 struct ActiveRunHandle {
+    token: u64,
     cancel_tx: watch::Sender<bool>,
-    session: Arc<AgentSession>,
+    session: Option<Arc<AgentSession>>,
     runtime_id: String,
+    token_id: Option<String>,
+}
+
+struct PendingWakeupHandle {
+    target_node_key: String,
+    cancel_tx: watch::Sender<bool>,
 }
 
 #[derive(Default)]
@@ -295,131 +305,319 @@ struct FlowRunState {
     orchestrator: Option<ActiveRunHandle>,
     nodes: HashMap<String, ActiveRunHandle>,
     by_run_id: HashMap<String, ActiveRunHandle>,
+    pending_wakeups: HashMap<u64, PendingWakeupHandle>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
+struct ActiveFlowRunsInner {
+    flows: HashMap<String, FlowRunState>,
+    interrupt_epochs: HashMap<String, u64>,
+}
+
+struct CancelResult {
+    sessions: Vec<Arc<AgentSession>>,
+    token_ids: Vec<String>,
+    cancelled_node_keys: Vec<String>,
+}
+
+#[derive(Clone)]
 struct ActiveFlowRuns {
-    inner: Arc<StdMutex<HashMap<String, FlowRunState>>>,
+    inner: Arc<StdMutex<ActiveFlowRunsInner>>,
+    next_token: Arc<AtomicU64>,
+}
+
+impl Default for ActiveFlowRuns {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(StdMutex::new(ActiveFlowRunsInner::default())),
+            next_token: Arc::new(AtomicU64::new(1)),
+        }
+    }
 }
 
 impl ActiveFlowRuns {
-    fn register_orchestrator(
+    fn alloc_token(&self) -> u64 {
+        self.next_token.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn interrupt_epoch(&self, flow_id: &str) -> u64 {
+        let guard = self.inner.lock().unwrap();
+        guard.interrupt_epochs.get(flow_id).copied().unwrap_or(0)
+    }
+
+    fn register_pending(
         &self,
         flow_id: &str,
+        node_key: Option<&str>,
         run_id: Option<&str>,
-        cancel_tx: watch::Sender<bool>,
-        session: Arc<AgentSession>,
         runtime_id: String,
-    ) {
-        let mut guard = self.inner.lock().unwrap();
-        let entry = guard.entry(flow_id.to_string()).or_default();
-        if let Some(rid) = run_id {
-            entry.by_run_id.insert(
-                rid.to_string(),
-                ActiveRunHandle {
-                    cancel_tx: cancel_tx.clone(),
-                    session: Arc::clone(&session),
-                    runtime_id: runtime_id.clone(),
-                },
-            );
-        }
-        entry.orchestrator = Some(ActiveRunHandle {
+    ) -> (ActiveRunGuard, watch::Receiver<bool>) {
+        let token = self.alloc_token();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let handle = ActiveRunHandle {
+            token,
             cancel_tx,
-            session,
+            session: None,
             runtime_id,
-        });
-    }
-
-    fn unregister_orchestrator(&self, flow_id: &str, run_id: Option<&str>) {
+            token_id: None,
+        };
         let mut guard = self.inner.lock().unwrap();
-        if let Some(entry) = guard.get_mut(flow_id) {
-            entry.orchestrator = None;
-            if let Some(rid) = run_id {
-                entry.by_run_id.remove(rid);
+        let entry = guard.flows.entry(flow_id.to_string()).or_default();
+        if let Some(rid) = run_id {
+            entry.by_run_id.insert(rid.to_string(), handle.clone());
+        }
+        match node_key {
+            Some(nk) => {
+                entry.nodes.insert(nk.to_string(), handle);
             }
-            if entry.nodes.is_empty() && entry.by_run_id.is_empty() {
-                guard.remove(flow_id);
+            None => {
+                entry.orchestrator = Some(handle);
             }
         }
+        (
+            ActiveRunGuard {
+                runs: self.clone(),
+                flow_id: flow_id.to_string(),
+                node_key: node_key.map(ToString::to_string),
+                run_id: run_id.map(ToString::to_string),
+                token,
+            },
+            cancel_rx,
+        )
     }
 
-    fn register_node(
+    fn attach_token_id(
         &self,
         flow_id: &str,
-        node_key: &str,
+        node_key: Option<&str>,
         run_id: Option<&str>,
-        cancel_tx: watch::Sender<bool>,
-        session: Arc<AgentSession>,
-        runtime_id: String,
-    ) {
+        token: u64,
+        token_id: String,
+    ) -> bool {
         let mut guard = self.inner.lock().unwrap();
-        let entry = guard.entry(flow_id.to_string()).or_default();
-        if let Some(rid) = run_id {
-            entry.by_run_id.insert(
-                rid.to_string(),
-                ActiveRunHandle {
-                    cancel_tx: cancel_tx.clone(),
-                    session: Arc::clone(&session),
-                    runtime_id: runtime_id.clone(),
-                },
-            );
+        let Some(entry) = guard.flows.get_mut(flow_id) else {
+            return true;
+        };
+        let mut matched = false;
+        let mut cancelled = false;
+
+        match node_key {
+            Some(nk) => {
+                if let Some(h) = entry.nodes.get_mut(nk) {
+                    if h.token == token {
+                        matched = true;
+                        cancelled |= *h.cancel_tx.borrow();
+                        if !cancelled {
+                            h.token_id = Some(token_id.clone());
+                        }
+                    }
+                }
+            }
+            None => {
+                if let Some(h) = entry.orchestrator.as_mut() {
+                    if h.token == token {
+                        matched = true;
+                        cancelled |= *h.cancel_tx.borrow();
+                        if !cancelled {
+                            h.token_id = Some(token_id.clone());
+                        }
+                    }
+                }
+            }
         }
-        entry.nodes.insert(
-            node_key.to_string(),
-            ActiveRunHandle {
+        if let Some(rid) = run_id {
+            if let Some(h) = entry.by_run_id.get_mut(rid) {
+                if h.token == token {
+                    matched = true;
+                    cancelled |= *h.cancel_tx.borrow();
+                    if !cancelled {
+                        h.token_id = Some(token_id);
+                    }
+                }
+            }
+        }
+        !matched || cancelled
+    }
+
+    fn attach_session(
+        &self,
+        flow_id: &str,
+        node_key: Option<&str>,
+        run_id: Option<&str>,
+        token: u64,
+        session: Arc<AgentSession>,
+    ) -> bool {
+        let mut guard = self.inner.lock().unwrap();
+        let Some(entry) = guard.flows.get_mut(flow_id) else {
+            return true;
+        };
+        let mut matched = false;
+        let mut cancelled = false;
+
+        match node_key {
+            Some(nk) => {
+                if let Some(h) = entry.nodes.get_mut(nk) {
+                    if h.token == token {
+                        matched = true;
+                        cancelled |= *h.cancel_tx.borrow();
+                        if !cancelled {
+                            h.session = Some(Arc::clone(&session));
+                        }
+                    }
+                }
+            }
+            None => {
+                if let Some(h) = entry.orchestrator.as_mut() {
+                    if h.token == token {
+                        matched = true;
+                        cancelled |= *h.cancel_tx.borrow();
+                        if !cancelled {
+                            h.session = Some(Arc::clone(&session));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(rid) = run_id {
+            if let Some(h) = entry.by_run_id.get_mut(rid) {
+                if h.token == token {
+                    matched = true;
+                    cancelled |= *h.cancel_tx.borrow();
+                    if !cancelled {
+                        h.session = Some(session);
+                    }
+                }
+            }
+        }
+        !matched || cancelled
+    }
+
+    fn unregister(&self, flow_id: &str, node_key: Option<&str>, run_id: Option<&str>, token: u64) {
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(entry) = guard.flows.get_mut(flow_id) {
+            match node_key {
+                Some(nk) => {
+                    if entry.nodes.get(nk).is_some_and(|h| h.token == token) {
+                        entry.nodes.remove(nk);
+                    }
+                }
+                None => {
+                    if entry.orchestrator.as_ref().is_some_and(|h| h.token == token) {
+                        entry.orchestrator = None;
+                    }
+                }
+            }
+            if let Some(rid) = run_id {
+                if entry.by_run_id.get(rid).is_some_and(|h| h.token == token) {
+                    entry.by_run_id.remove(rid);
+                }
+            }
+            if entry.orchestrator.is_none()
+                && entry.nodes.is_empty()
+                && entry.by_run_id.is_empty()
+                && entry.pending_wakeups.is_empty()
+            {
+                guard.flows.remove(flow_id);
+            }
+        }
+    }
+
+    fn register_pending_wakeup(
+        &self,
+        flow_id: &str,
+        target_node_key: &str,
+    ) -> (PendingWakeupGuard, watch::Receiver<bool>, u64) {
+        let id = self.alloc_token();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let mut guard = self.inner.lock().unwrap();
+        let epoch = guard.interrupt_epochs.get(flow_id).copied().unwrap_or(0);
+        let entry = guard.flows.entry(flow_id.to_string()).or_default();
+        entry.pending_wakeups.insert(
+            id,
+            PendingWakeupHandle {
+                target_node_key: target_node_key.to_string(),
                 cancel_tx,
-                session,
-                runtime_id,
             },
         );
+        (
+            PendingWakeupGuard {
+                runs: self.clone(),
+                flow_id: flow_id.to_string(),
+                id,
+            },
+            cancel_rx,
+            epoch,
+        )
     }
 
-    fn unregister_node(&self, flow_id: &str, node_key: &str, run_id: Option<&str>) {
+    fn unregister_pending_wakeup(&self, flow_id: &str, id: u64) {
         let mut guard = self.inner.lock().unwrap();
-        if let Some(entry) = guard.get_mut(flow_id) {
-            entry.nodes.remove(node_key);
-            if let Some(rid) = run_id {
-                entry.by_run_id.remove(rid);
-            }
-            if entry.orchestrator.is_none() && entry.nodes.is_empty() && entry.by_run_id.is_empty()
+        if let Some(entry) = guard.flows.get_mut(flow_id) {
+            entry.pending_wakeups.remove(&id);
+            if entry.orchestrator.is_none()
+                && entry.nodes.is_empty()
+                && entry.by_run_id.is_empty()
+                && entry.pending_wakeups.is_empty()
             {
-                guard.remove(flow_id);
+                guard.flows.remove(flow_id);
             }
         }
     }
 
     fn is_busy(&self, flow_id: &str) -> bool {
         let guard = self.inner.lock().unwrap();
-        guard
-            .get(flow_id)
-            .is_some_and(|s| s.orchestrator.is_some() || !s.nodes.is_empty() || !s.by_run_id.is_empty())
+        guard.flows.get(flow_id).is_some_and(|s| {
+            s.orchestrator
+                .as_ref()
+                .is_some_and(|h| !*h.cancel_tx.borrow())
+                || s.nodes.values().any(|h| !*h.cancel_tx.borrow())
+                || s.by_run_id.values().any(|h| !*h.cancel_tx.borrow())
+                || s.pending_wakeups.values().any(|w| !*w.cancel_tx.borrow())
+        })
     }
 
     fn is_orchestrator_running(&self, flow_id: &str) -> bool {
         let guard = self.inner.lock().unwrap();
-        guard
-            .get(flow_id)
-            .is_some_and(|s| s.orchestrator.is_some())
+        guard.flows.get(flow_id).is_some_and(|s| {
+            s.orchestrator
+                .as_ref()
+                .is_some_and(|h| !*h.cancel_tx.borrow())
+                || s.pending_wakeups
+                    .values()
+                    .any(|w| w.target_node_key == "_orchestrator" && !*w.cancel_tx.borrow())
+        })
     }
 
     fn active_nodes(&self, flow_id: &str) -> Vec<String> {
         let guard = self.inner.lock().unwrap();
-        guard
-            .get(flow_id)
-            .map(|s| {
-                let mut keys: Vec<String> = s.nodes.keys().cloned().collect();
-                keys.sort();
-                keys
-            })
-            .unwrap_or_default()
+        let Some(s) = guard.flows.get(flow_id) else {
+            return Vec::new();
+        };
+        let mut keys = BTreeSet::new();
+        for (nk, h) in &s.nodes {
+            if nk != "_orchestrator" && !*h.cancel_tx.borrow() {
+                keys.insert(nk.clone());
+            }
+        }
+        for w in s.pending_wakeups.values() {
+            if w.target_node_key != "_orchestrator" && !*w.cancel_tx.borrow() {
+                keys.insert(w.target_node_key.clone());
+            }
+        }
+        keys.into_iter().collect()
     }
 
     fn active_orchestrator_session(&self, flow_id: &str) -> Option<(Arc<AgentSession>, String)> {
         let guard = self.inner.lock().unwrap();
-        guard.get(flow_id).and_then(|s| {
+        guard.flows.get(flow_id).and_then(|s| {
             s.orchestrator
                 .as_ref()
-                .map(|h| (Arc::clone(&h.session), h.runtime_id.clone()))
+                .filter(|h| !*h.cancel_tx.borrow())
+                .and_then(|h| {
+                    h.session
+                        .as_ref()
+                        .map(|sess| (Arc::clone(sess), h.runtime_id.clone()))
+                })
         })
     }
 
@@ -429,10 +627,15 @@ impl ActiveFlowRuns {
         node_key: &str,
     ) -> Option<(Arc<AgentSession>, String)> {
         let guard = self.inner.lock().unwrap();
-        guard.get(flow_id).and_then(|s| {
+        guard.flows.get(flow_id).and_then(|s| {
             s.nodes
                 .get(node_key)
-                .map(|h| (Arc::clone(&h.session), h.runtime_id.clone()))
+                .filter(|h| !*h.cancel_tx.borrow())
+                .and_then(|h| {
+                    h.session
+                        .as_ref()
+                        .map(|sess| (Arc::clone(sess), h.runtime_id.clone()))
+                })
         })
     }
 
@@ -442,37 +645,130 @@ impl ActiveFlowRuns {
         run_id: &str,
     ) -> Option<(Arc<AgentSession>, String)> {
         let guard = self.inner.lock().unwrap();
-        guard.get(flow_id).and_then(|s| {
+        guard.flows.get(flow_id).and_then(|s| {
             s.by_run_id
                 .get(run_id)
-                .map(|h| (Arc::clone(&h.session), h.runtime_id.clone()))
+                .filter(|h| !*h.cancel_tx.borrow())
+                .and_then(|h| {
+                    h.session
+                        .as_ref()
+                        .map(|sess| (Arc::clone(sess), h.runtime_id.clone()))
+                })
         })
     }
 
-    fn signal_cancel_all(&self, flow_id: &str) -> Vec<Arc<AgentSession>> {
-        let guard = self.inner.lock().unwrap();
+    fn signal_cancel_all(&self, flow_id: &str) -> CancelResult {
+        let mut guard = self.inner.lock().unwrap();
+        let next_ep = guard
+            .interrupt_epochs
+            .get(flow_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        guard.interrupt_epochs.insert(flow_id.to_string(), next_ep);
+
         let mut sessions = Vec::new();
-        if let Some(state) = guard.get(flow_id) {
-            for handle in state.nodes.values() {
-                let _ = handle.cancel_tx.send(true);
-                sessions.push(Arc::clone(&handle.session));
-            }
+        let mut token_ids = Vec::new();
+        let mut cancelled_nodes = BTreeSet::new();
+        let mut seen_sessions = HashSet::new();
+        let mut seen_tokens = HashSet::new();
+
+        if let Some(state) = guard.flows.get(flow_id) {
+            let mut collect_handle = |h: &ActiveRunHandle| {
+                let _ = h.cancel_tx.send(true);
+                if let Some(s) = &h.session {
+                    let ptr = Arc::as_ptr(s) as usize;
+                    if seen_sessions.insert(ptr) {
+                        sessions.push(Arc::clone(s));
+                    }
+                }
+                if let Some(tid) = &h.token_id {
+                    if seen_tokens.insert(tid.clone()) {
+                        token_ids.push(tid.clone());
+                    }
+                }
+            };
             if let Some(orch) = &state.orchestrator {
-                let _ = orch.cancel_tx.send(true);
-                sessions.push(Arc::clone(&orch.session));
+                collect_handle(orch);
+            }
+            for (nk, h) in &state.nodes {
+                collect_handle(h);
+                if nk != "_orchestrator" {
+                    cancelled_nodes.insert(nk.clone());
+                }
+            }
+            for h in state.by_run_id.values() {
+                collect_handle(h);
+            }
+            for w in state.pending_wakeups.values() {
+                let _ = w.cancel_tx.send(true);
+                if w.target_node_key != "_orchestrator" {
+                    cancelled_nodes.insert(w.target_node_key.clone());
+                }
             }
         }
-        sessions
+        CancelResult {
+            sessions,
+            token_ids,
+            cancelled_node_keys: cancelled_nodes.into_iter().collect(),
+        }
     }
 
-    fn signal_cancel_node(&self, flow_id: &str, node_key: &str) -> Option<Arc<AgentSession>> {
+    fn signal_cancel_nodes(
+        &self,
+        flow_id: &str,
+        node_keys: &HashSet<String>,
+        run_ids: &HashSet<String>,
+    ) -> CancelResult {
         let guard = self.inner.lock().unwrap();
-        guard.get(flow_id).and_then(|state| {
-            state.nodes.get(node_key).map(|h| {
+        let mut sessions = Vec::new();
+        let mut token_ids = Vec::new();
+        let mut cancelled_nodes = BTreeSet::new();
+        let mut seen_sessions = HashSet::new();
+        let mut seen_tokens = HashSet::new();
+
+        if let Some(state) = guard.flows.get(flow_id) {
+            let mut collect_handle = |h: &ActiveRunHandle| {
                 let _ = h.cancel_tx.send(true);
-                Arc::clone(&h.session)
-            })
-        })
+                if let Some(s) = &h.session {
+                    let ptr = Arc::as_ptr(s) as usize;
+                    if seen_sessions.insert(ptr) {
+                        sessions.push(Arc::clone(s));
+                    }
+                }
+                if let Some(tid) = &h.token_id {
+                    if seen_tokens.insert(tid.clone()) {
+                        token_ids.push(tid.clone());
+                    }
+                }
+            };
+            for (nk, h) in &state.nodes {
+                if node_keys.contains(nk) {
+                    collect_handle(h);
+                    if nk != "_orchestrator" {
+                        cancelled_nodes.insert(nk.clone());
+                    }
+                }
+            }
+            for (rid, h) in &state.by_run_id {
+                if run_ids.contains(rid) {
+                    collect_handle(h);
+                }
+            }
+            for w in state.pending_wakeups.values() {
+                if node_keys.contains(&w.target_node_key) {
+                    let _ = w.cancel_tx.send(true);
+                    if w.target_node_key != "_orchestrator" {
+                        cancelled_nodes.insert(w.target_node_key.clone());
+                    }
+                }
+            }
+        }
+        CancelResult {
+            sessions,
+            token_ids,
+            cancelled_node_keys: cancelled_nodes.into_iter().collect(),
+        }
     }
 }
 
@@ -481,17 +777,69 @@ struct ActiveRunGuard {
     flow_id: String,
     node_key: Option<String>,
     run_id: Option<String>,
+    token: u64,
 }
 
 impl Drop for ActiveRunGuard {
     fn drop(&mut self) {
-        match &self.node_key {
-            Some(nk) => self
-                .runs
-                .unregister_node(&self.flow_id, nk, self.run_id.as_deref()),
-            None => self
-                .runs
-                .unregister_orchestrator(&self.flow_id, self.run_id.as_deref()),
+        self.runs.unregister(
+            &self.flow_id,
+            self.node_key.as_deref(),
+            self.run_id.as_deref(),
+            self.token,
+        );
+    }
+}
+
+struct PendingWakeupGuard {
+    runs: ActiveFlowRuns,
+    flow_id: String,
+    id: u64,
+}
+
+impl Drop for PendingWakeupGuard {
+    fn drop(&mut self) {
+        self.runs.unregister_pending_wakeup(&self.flow_id, self.id);
+    }
+}
+
+async fn interrupt_sessions_concurrently(sessions: Vec<Arc<AgentSession>>) {
+    if sessions.is_empty() {
+        return;
+    }
+    let mut join_set = tokio::task::JoinSet::new();
+    for session in sessions {
+        join_set.spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                session.interrupt(InvokeOpts::default()),
+            )
+            .await;
+        });
+    }
+    while join_set.join_next().await.is_some() {}
+}
+
+async fn lock_or_cancel(
+    turn_lock: Arc<tokio::sync::Mutex<()>>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    if *cancel_rx.borrow() {
+        return None;
+    }
+    let lock_fut = turn_lock.lock_owned();
+    tokio::pin!(lock_fut);
+    loop {
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                match changed {
+                    Ok(()) if *cancel_rx.borrow() => return None,
+                    Ok(()) => {}
+                    Err(_) => return Some(lock_fut.await),
+                }
+            }
+            guard = &mut lock_fut => return Some(guard),
         }
     }
 }
@@ -811,9 +1159,9 @@ impl OrchestratorService {
         self.active_runs.active_nodes(flow_id)
     }
 
-    /// 停止总编排 Agent，并级联中止该工作流当前所有运行中的子节点 Agent。
+    /// 停止总编排 Agent，并级联中止该工作流当前所有运行中/启动中/唤醒队列中的子节点与子编排 Agent。
     pub async fn interrupt_flow(&self, flow_id: &str) -> Result<Vec<String>, OrchestratorError> {
-        // 先将运行中/已派发的子节点会话落盘标记为 interrupted 并抑制自动完成唤醒，消除并发竞态
+        // 先将运行中/已派发的会话落盘标记为 interrupted 并抑制自动完成唤醒，消除并发竞态
         let now = Utc::now().to_rfc3339();
         if let Ok(agent_sessions) = self.engine.store().list_agent_sessions(flow_id) {
             for s in agent_sessions {
@@ -833,43 +1181,109 @@ impl OrchestratorService {
                 }
             }
         }
-        let sessions = self.active_runs.signal_cancel_all(flow_id);
-        for session in sessions {
-            let _ = session.interrupt(InvokeOpts::default()).await;
+        let cancel = self.active_runs.signal_cancel_all(flow_id);
+        for tid in &cancel.token_ids {
+            self.signer.revoke_token_id(tid);
         }
-        let interrupted = self.engine.interrupt_running_nodes(flow_id)?;
+        self.engine.approvals().release_waiters_for_flow(flow_id);
+        interrupt_sessions_concurrently(cancel.sessions).await;
+
+        let db_interrupted = self.engine.interrupt_running_nodes(flow_id)?;
+        let mut merged = BTreeSet::new();
+        merged.extend(db_interrupted);
+        merged.extend(cancel.cancelled_node_keys);
+        let interrupted: Vec<String> = merged.into_iter().collect();
         self.notify_flow_updated(flow_id);
         Ok(interrupted)
     }
 
-    /// 定向停止某个运行中节点 Agent，并保留其 `resume_session_id` 以供后续恢复。
+    /// 定向停止某个运行中节点（或子工作流编排节点及其内部所有子节点）Agent，并保留其 `resume_session_id` 以供后续恢复。
     /// 人工主动停止不会触发自动完成通知唤醒编排 Agent。
     pub async fn interrupt_node(
         &self,
         flow_id: &str,
         node_key: &str,
     ) -> Result<NodeRecord, OrchestratorError> {
-        let now = Utc::now().to_rfc3339();
-        if let Ok(agent_sessions) = self.engine.store().list_agent_sessions(flow_id) {
-            for s in agent_sessions {
-                if s.node_key == node_key && matches!(s.status.as_str(), "running" | "dispatched") {
-                    let _ = self
-                        .engine
-                        .store()
-                        .mark_agent_session_parent_notified(&s.run_id, true);
-                    let _ = self.engine.store().update_agent_session_status(
-                        &s.run_id,
-                        "interrupted",
-                        Some("用户主动停止节点"),
-                        Some(&now),
-                    );
-                }
+        let store = self.engine.store();
+        let all_nodes = store.list_nodes(flow_id).unwrap_or_default();
+        let all_sessions = store.list_agent_sessions(flow_id).unwrap_or_default();
+
+        let mut target_node_keys = HashSet::new();
+        target_node_keys.insert(node_key.to_string());
+        let key_prefix = format!("{node_key}/");
+        for n in &all_nodes {
+            if n.node_key.starts_with(&key_prefix) {
+                target_node_keys.insert(n.node_key.clone());
             }
         }
-        if let Some(session) = self.active_runs.signal_cancel_node(flow_id, node_key) {
-            let _ = session.interrupt(InvokeOpts::default()).await;
+
+        let mut target_run_ids = HashSet::new();
+        loop {
+            let mut changed = false;
+            for n in &all_nodes {
+                if n.parent_node_key
+                    .as_deref()
+                    .is_some_and(|p| target_node_keys.contains(p))
+                    && target_node_keys.insert(n.node_key.clone())
+                {
+                    changed = true;
+                }
+            }
+            for s in &all_sessions {
+                let matched = target_node_keys.contains(&s.node_key)
+                    || s.dispatched_by_run_id
+                        .as_deref()
+                        .is_some_and(|r| target_run_ids.contains(r))
+                    || s.dispatched_by_node_key
+                        .as_deref()
+                        .is_some_and(|k| target_node_keys.contains(k));
+                if matched {
+                    if target_run_ids.insert(s.run_id.clone()) {
+                        changed = true;
+                    }
+                    if s.node_key != "_orchestrator" && target_node_keys.insert(s.node_key.clone())
+                    {
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
         }
+
+        let now = Utc::now().to_rfc3339();
+        for s in &all_sessions {
+            if target_run_ids.contains(&s.run_id)
+                && matches!(s.status.as_str(), "running" | "dispatched")
+            {
+                let _ = store.mark_agent_session_parent_notified(&s.run_id, true);
+                let _ = store.update_agent_session_status(
+                    &s.run_id,
+                    "interrupted",
+                    Some("用户主动停止节点"),
+                    Some(&now),
+                );
+            }
+        }
+
+        let cancel =
+            self.active_runs
+                .signal_cancel_nodes(flow_id, &target_node_keys, &target_run_ids);
+        for tid in &cancel.token_ids {
+            self.signer.revoke_token_id(tid);
+        }
+        self.engine
+            .approvals()
+            .release_waiters_for_nodes(flow_id, &target_node_keys);
+        interrupt_sessions_concurrently(cancel.sessions).await;
+
         let updated = self.engine.interrupt_node(flow_id, node_key)?;
+        for nk in &target_node_keys {
+            if nk != node_key {
+                let _ = self.engine.interrupt_node(flow_id, nk);
+            }
+        }
         self.notify_flow_updated(flow_id);
         Ok(updated)
     }
@@ -961,9 +1375,9 @@ impl OrchestratorService {
         &self,
         flow_id: &str,
     ) -> Result<TranscriptItemRecord, OrchestratorError> {
-        if self.active_runs.is_orchestrator_running(flow_id) {
+        if self.active_runs.is_busy(flow_id) {
             return Err(OrchestratorError::Runtime(
-                "当前编排会话正在运行，请等待完成或先停止后再开启新会话".into(),
+                "当前编排流程仍有会话或子节点正在运行，请等待完成或先停止后再开启新会话".into(),
             ));
         }
         let store = self.engine.store();
@@ -1383,11 +1797,21 @@ impl OrchestratorService {
                             resume_session_id: existing_session_id,
                             semantic_inactivity_timeout: Duration::from_secs(1800),
                             skip_stop_deliverable_guard: true,
+                            pre_registered: None,
                         },
                         on_delta,
                     )
                     .await;
-                let _ = store.update_agent_session_status(&orch_sess.run_id, "idle", None, None);
+                let (next_orch_status, next_orch_finished) = match &run_res {
+                    Ok(out) if out.interrupted => ("interrupted", Some(Utc::now().to_rfc3339())),
+                    _ => ("idle", None),
+                };
+                let _ = store.update_agent_session_status(
+                    &orch_sess.run_id,
+                    next_orch_status,
+                    None,
+                    next_orch_finished.as_deref(),
+                );
                 match run_res {
                     Ok(out) => {
                         let mut meta_map = serde_json::Map::new();
@@ -1837,6 +2261,7 @@ impl OrchestratorService {
             mode,
             None,
             None,
+            None,
         )
         .await
     }
@@ -1855,6 +2280,7 @@ impl OrchestratorService {
         mode: DispatchCompletionMode,
         agent_run_id: Option<&str>,
         parent_run_id: Option<&str>,
+        pre_registered: Option<(u64, watch::Receiver<bool>)>,
     ) -> Result<(RunOutcome, SupervisedRunOutcome), OrchestratorError> {
         let node_key = node_rec.node_key.clone();
         let parent_orchestrator = node_rec
@@ -2076,6 +2502,7 @@ impl OrchestratorService {
                     resume_session_id: node_rec.resume_session_id.clone(),
                     semantic_inactivity_timeout,
                     skip_stop_deliverable_guard: skip_guard,
+                    pre_registered,
                 },
                 on_delta.clone(),
             )
@@ -2456,6 +2883,12 @@ impl OrchestratorService {
                 "dispatched_by_session_id": dispatched_by_session_id,
             }),
         );
+        let pre_registered = self.active_runs.register_pending(
+            flow_id,
+            Some(&session_rec.node_key),
+            Some(&session_rec.run_id),
+            session_rec.runtime_id.clone(),
+        );
         self.notify_flow_updated(flow_id);
 
         self.spawn_agent_session_turn(
@@ -2463,6 +2896,7 @@ impl OrchestratorService {
             exec_brief,
             semantic_inactivity_timeout,
             on_delta,
+            pre_registered,
         );
 
         Ok(AsyncDispatchReceipt {
@@ -2619,12 +3053,19 @@ impl OrchestratorService {
             }),
         });
 
+        let pre_registered = self.active_runs.register_pending(
+            flow_id,
+            Some(&session_rec.node_key),
+            Some(&session_rec.run_id),
+            session_rec.runtime_id.clone(),
+        );
         self.notify_flow_updated(flow_id);
         self.spawn_agent_session_turn(
             session_rec.clone(),
             brief,
             semantic_inactivity_timeout,
             on_delta,
+            pre_registered,
         );
 
         Ok(AsyncDispatchReceipt {
@@ -2828,18 +3269,29 @@ impl OrchestratorService {
         brief: String,
         semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
+        pre_registered: (ActiveRunGuard, watch::Receiver<bool>),
     ) {
         let orch = self.clone();
+        let (active_guard, mut cancel_rx) = pre_registered;
         tokio::spawn(async move {
+            let flow_id = session_rec.flow_id.clone();
             let turn_lock = orch.session_turn_lock(&session_rec.run_id);
-            let _guard = turn_lock.lock_owned().await;
+            let Some(_guard) = lock_or_cancel(turn_lock, &mut cancel_rx).await else {
+                drop(active_guard);
+                orch.notify_flow_updated(&flow_id);
+                return;
+            };
+            let token = active_guard.token;
             orch.execute_agent_session_turn_locked(
                 session_rec,
                 &brief,
                 semantic_inactivity_timeout,
                 on_delta,
+                Some((token, cancel_rx)),
             )
             .await;
+            drop(active_guard);
+            orch.notify_flow_updated(&flow_id);
         });
     }
 
@@ -2849,11 +3301,36 @@ impl OrchestratorService {
         brief: &str,
         semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
+        pre_registered: Option<(u64, watch::Receiver<bool>)>,
     ) {
         let store = self.engine.store();
         let flow_id = session_rec.flow_id.clone();
         let node_key = session_rec.node_key.clone();
         let run_id = session_rec.run_id.clone();
+
+        let (active_token, _local_guard, cancel_rx) = match pre_registered {
+            Some((tok, rx)) => (tok, None, rx),
+            None => {
+                let (guard, rx) = self.active_runs.register_pending(
+                    &flow_id,
+                    Some(&node_key),
+                    Some(&run_id),
+                    session_rec.runtime_id.clone(),
+                );
+                let tok = guard.token;
+                (tok, Some(guard), rx)
+            }
+        };
+
+        let db_already_stopped = store
+            .get_agent_session(&run_id)
+            .is_ok_and(|s| matches!(s.status.as_str(), "interrupted" | "cancelled"))
+            || store
+                .get_node(&flow_id, &node_key)
+                .is_ok_and(|n| matches!(n.status.as_str(), "interrupted" | "cancelled"));
+        if *cancel_rx.borrow() || db_already_stopped {
+            return;
+        }
 
         let _ = store.update_agent_session_status(&run_id, "running", None, None);
         self.notify_flow_updated(&flow_id);
@@ -2887,6 +3364,7 @@ impl OrchestratorService {
                 DispatchCompletionMode::OrchestratorSupervised,
                 Some(&run_id),
                 session_rec.dispatched_by_run_id.as_deref(),
+                Some((active_token, cancel_rx)),
             )
             .await;
 
@@ -3191,9 +3669,29 @@ impl OrchestratorService {
         on_delta: Option<AgentDeltaCallback>,
     ) {
         let orch = self.clone();
+        let (wakeup_guard, mut cancel_rx, epoch_at_enqueue) = self
+            .active_runs
+            .register_pending_wakeup(&msg.flow_id, &target_sess.node_key);
         tokio::spawn(async move {
             let formatted = format_incoming_agent_message(&msg);
             let flow_id = msg.flow_id.clone();
+
+            let is_aborted = |rx: &watch::Receiver<bool>| -> bool {
+                *rx.borrow()
+                    || (msg.from_node_key != "human"
+                        && orch.active_runs.interrupt_epoch(&flow_id) != epoch_at_enqueue)
+            };
+
+            if is_aborted(&cancel_rx) {
+                let _ = orch.engine.store().update_agent_message_delivery(
+                    &msg.message_id,
+                    "skipped_interrupted",
+                    None,
+                );
+                drop(wakeup_guard);
+                orch.notify_flow_updated(&flow_id);
+                return;
+            }
 
             // 1. 优先尝试向运行中且支持在线 steer 的目标会话实时注入消息
             if let Some((live_session, rt_id)) = orch
@@ -3236,6 +3734,7 @@ impl OrchestratorService {
                             "delivered": "live",
                         }),
                     });
+                    drop(wakeup_guard);
                     orch.notify_flow_updated(&flow_id);
                     return;
                 }
@@ -3243,7 +3742,27 @@ impl OrchestratorService {
 
             // 2. 否则按目标会话串行锁排队，待目标当前回合结束后用原 vendor_session_id 唤醒续跑
             let turn_lock = orch.session_turn_lock(&target_sess.run_id);
-            let _turn_guard = turn_lock.lock_owned().await;
+            let Some(_turn_guard) = lock_or_cancel(turn_lock, &mut cancel_rx).await else {
+                let _ = orch.engine.store().update_agent_message_delivery(
+                    &msg.message_id,
+                    "skipped_interrupted",
+                    None,
+                );
+                drop(wakeup_guard);
+                orch.notify_flow_updated(&flow_id);
+                return;
+            };
+
+            if is_aborted(&cancel_rx) {
+                let _ = orch.engine.store().update_agent_message_delivery(
+                    &msg.message_id,
+                    "skipped_interrupted",
+                    None,
+                );
+                drop(wakeup_guard);
+                orch.notify_flow_updated(&flow_id);
+                return;
+            }
 
             let Ok(flow) = orch.engine.store().get_flow(&flow_id) else {
                 let _ = orch.engine.store().update_agent_message_delivery(
@@ -3268,18 +3787,19 @@ impl OrchestratorService {
                 .get_agent_session(&target_sess.run_id)
                 .unwrap_or(target_sess);
 
-            // 若为自动通知（完成或异常中止），且发送方节点或目标编排会话在排队期间已被人工主动停止，则跳过唤醒
-            if matches!(msg.kind.as_str(), "auto_completion" | "auto_failure") {
+            // 若非人工发送的消息，且发送方节点或目标会话在排队期间已被人工主动停止，则跳过唤醒
+            if msg.from_node_key != "human" {
                 let sender_stopped = msg
                     .from_run_id
                     .as_deref()
                     .and_then(|rid| orch.engine.store().get_agent_session(rid).ok())
                     .is_some_and(|s| matches!(s.status.as_str(), "interrupted" | "cancelled"))
-                    || orch
-                        .engine
-                        .store()
-                        .get_node(&flow_id, &msg.from_node_key)
-                        .is_ok_and(|n| matches!(n.status.as_str(), "interrupted" | "cancelled"));
+                    || (msg.from_node_key != "_orchestrator"
+                        && orch
+                            .engine
+                            .store()
+                            .get_node(&flow_id, &msg.from_node_key)
+                            .is_ok_and(|n| matches!(n.status.as_str(), "interrupted" | "cancelled")));
                 let target_stopped =
                     matches!(latest_target.status.as_str(), "interrupted" | "cancelled");
                 if sender_stopped || target_stopped {
@@ -3288,6 +3808,8 @@ impl OrchestratorService {
                         "skipped_interrupted",
                         None,
                     );
+                    drop(wakeup_guard);
+                    orch.notify_flow_updated(&flow_id);
                     return;
                 }
             }
@@ -3308,6 +3830,7 @@ impl OrchestratorService {
                     if ok { "delivered_resumed" } else { "failed" },
                     Some(&now),
                 );
+                drop(wakeup_guard);
                 orch.notify_flow_updated(&flow_id);
             } else {
                 // 目标为子节点或子工作流编排 Agent：重置 parent_notified 并以原会话续跑
@@ -3364,8 +3887,11 @@ impl OrchestratorService {
                     &formatted,
                     semantic_inactivity_timeout,
                     on_delta,
+                    None,
                 )
                 .await;
+                drop(wakeup_guard);
+                orch.notify_flow_updated(&flow_id);
             }
         });
     }
@@ -3457,12 +3983,22 @@ impl OrchestratorService {
                     resume_session_id: resume_sid,
                     semantic_inactivity_timeout,
                     skip_stop_deliverable_guard: true,
+                    pre_registered: None,
                 },
                 on_delta,
             )
             .await;
 
-        let _ = store.update_agent_session_status(&orch_sess.run_id, "idle", None, None);
+        let (next_orch_status, next_orch_finished) = match &run_res {
+            Ok(out) if out.interrupted => ("interrupted", Some(Utc::now().to_rfc3339())),
+            _ => ("idle", None),
+        };
+        let _ = store.update_agent_session_status(
+            &orch_sess.run_id,
+            next_orch_status,
+            None,
+            next_orch_finished.as_deref(),
+        );
 
         match run_res {
             Ok(out) => {
@@ -3876,11 +4412,52 @@ impl OrchestratorService {
 
     async fn run_runtime_target(
         &self,
-        target: ExecutionTarget<'_>,
+        mut target: ExecutionTarget<'_>,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<RunOutcome, OrchestratorError> {
         let t0 = Instant::now();
         let store = self.engine.store();
+
+        let (active_token, _owned_guard, cancel_rx) = match target.pre_registered.take() {
+            Some((tok, rx)) => (tok, None, rx),
+            None => {
+                let node_opt = (target.channel != "orchestrator").then_some(target.node_key);
+                let (guard, rx) = self.active_runs.register_pending(
+                    target.flow_id,
+                    node_opt,
+                    target.agent_run_id,
+                    target.eff.runtime.clone(),
+                );
+                let tok = guard.token;
+                (tok, Some(guard), rx)
+            }
+        };
+
+        let early_cancelled_result = |elapsed_ms: u64, channel: &str| -> Result<RunOutcome, OrchestratorError> {
+            if channel != "orchestrator" {
+                Err(OrchestratorError::Watchdog(WatchdogError::Cancelled))
+            } else {
+                Ok(RunOutcome {
+                    session_id: None,
+                    final_summary: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    thinking: None,
+                    thinking_duration_s: None,
+                    duration_ms: elapsed_ms,
+                    interrupted: true,
+                    exit_status: AgentExitStatus::Interrupted,
+                    error_message: None,
+                    tool_calls: Vec::new(),
+                    work_entries: Vec::new(),
+                })
+            }
+        };
+
+        if *cancel_rx.borrow() {
+            return early_cancelled_result(t0.elapsed().as_millis() as u64, target.channel);
+        }
+
         let allowed_arts: Vec<String> = target
             .required_artifacts
             .iter()
@@ -3904,8 +4481,20 @@ impl OrchestratorService {
             .map_err(|e| OrchestratorError::Runtime(e.to_string()))?;
         let _token_guard = TokenRevokeGuard {
             signer: self.signer.clone(),
-            token_id,
+            token_id: token_id.clone(),
         };
+
+        let active_node_opt = (target.channel != "orchestrator").then_some(target.node_key);
+        if self.active_runs.attach_token_id(
+            target.flow_id,
+            active_node_opt,
+            target.agent_run_id,
+            active_token,
+            token_id,
+        ) || *cancel_rx.borrow()
+        {
+            return early_cancelled_result(t0.elapsed().as_millis() as u64, target.channel);
+        }
 
         let upstream_hints: Vec<String> = store
             .list_artifact_versions(target.flow_id)?
@@ -3939,6 +4528,10 @@ impl OrchestratorService {
         } else {
             self.engine.workspace_root().to_path_buf()
         };
+
+        if *cancel_rx.borrow() {
+            return early_cancelled_result(t0.elapsed().as_millis() as u64, target.channel);
+        }
 
         let prepared = prepare_exec_env(ExecEnvSpec {
             workspace_root: &effective_ws_dir,
@@ -3991,42 +4584,26 @@ impl OrchestratorService {
             WitResult::Err(err) => return Err(OrchestratorError::Runtime(err)),
         };
 
+        if self.active_runs.attach_session(
+            target.flow_id,
+            active_node_opt,
+            target.agent_run_id,
+            active_token,
+            Arc::clone(&session),
+        ) || *cancel_rx.borrow()
+        {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                session.interrupt(InvokeOpts::default()),
+            )
+            .await;
+            return early_cancelled_result(t0.elapsed().as_millis() as u64, target.channel);
+        }
+
         let rx = session
             .events(InvokeOpts::default())
             .await
             .map_err(|e| OrchestratorError::Runtime(e.to_string()))?;
-
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        let _active_guard = if target.channel == "orchestrator" {
-            self.active_runs.register_orchestrator(
-                target.flow_id,
-                target.agent_run_id,
-                cancel_tx,
-                Arc::clone(&session),
-                target.eff.runtime.clone(),
-            );
-            ActiveRunGuard {
-                runs: self.active_runs.clone(),
-                flow_id: target.flow_id.to_string(),
-                node_key: None,
-                run_id: target.agent_run_id.map(ToString::to_string),
-            }
-        } else {
-            self.active_runs.register_node(
-                target.flow_id,
-                target.node_key,
-                target.agent_run_id,
-                cancel_tx,
-                Arc::clone(&session),
-                target.eff.runtime.clone(),
-            );
-            ActiveRunGuard {
-                runs: self.active_runs.clone(),
-                flow_id: target.flow_id.to_string(),
-                node_key: Some(target.node_key.to_string()),
-                run_id: target.agent_run_id.map(ToString::to_string),
-            }
-        };
 
         let mut outcome = RunOutcome {
             session_id: None,

@@ -1906,6 +1906,31 @@ export const mockBackend = {
 
   interruptNode: async (_ws: string, flowId: string, nodeKey: string): Promise<NodeRecord> => {
     const list = ensureNodesForFlow(flowId);
+    const targetKeys = new Set<string>([nodeKey]);
+    const prefix = `${nodeKey}/`;
+    for (const n of list) {
+      if (n.node_key.startsWith(prefix)) {
+        targetKeys.add(n.node_key);
+      }
+    }
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const n of list) {
+        if (n.parent_node_key && targetKeys.has(n.parent_node_key) && !targetKeys.has(n.node_key)) {
+          targetKeys.add(n.node_key);
+          changed = true;
+        }
+      }
+    }
+    for (const n of list) {
+      if (
+        targetKeys.has(n.node_key) &&
+        (n.status === "running" || n.status === "waiting_for_approval")
+      ) {
+        n.status = "interrupted";
+      }
+    }
     const target = list.find((n) => n.node_key === nodeKey) ?? list[0];
     target.status = "interrupted";
     return { ...target };
@@ -2142,7 +2167,7 @@ export const mockBackend = {
     const nodes = ensureNodesForFlow(flowId);
     const interrupted: string[] = [];
     for (const n of nodes) {
-      if (n.status === "running") {
+      if (n.status === "running" || n.status === "waiting_for_approval") {
         n.status = "interrupted";
         interrupted.push(n.node_key);
       }
