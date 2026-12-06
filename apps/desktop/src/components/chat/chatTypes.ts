@@ -123,8 +123,139 @@ export interface ChatAttachment {
   name: string;
   size: number;
   mime: string;
+  kind?: "image" | "text" | "file";
+  relative_path?: string;
+  width?: number;
+  height?: number;
+  thumbnail_data_url?: string;
+  /** Client-only ephemeral preview/data for composer drafts, optimistic UI, and legacy fallback */
   previewUrl?: string;
+  dataBase64?: string;
   textPreview?: string;
+}
+
+export function isImageAttachment(att: Pick<ChatAttachment, "mime" | "name" | "kind">): boolean {
+  if (att.kind === "image") return true;
+  if (att.mime && att.mime.toLowerCase().startsWith("image/")) return true;
+  const ext = att.name.toLowerCase().split(".").pop() ?? "";
+  return ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif"].includes(ext);
+}
+
+export function formatAttachmentSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function getAttachmentExtLabel(att: Pick<ChatAttachment, "name" | "mime">): string {
+  const base = att.name.trim();
+  const dotIdx = base.lastIndexOf(".");
+  if (dotIdx > 0 && dotIdx < base.length - 1) {
+    return base.slice(dotIdx + 1).toUpperCase().slice(0, 6);
+  }
+  if (base.startsWith(".") && base.length > 1) {
+    const rest = base.slice(1);
+    const innerDot = rest.lastIndexOf(".");
+    if (innerDot > 0 && innerDot < rest.length - 1) {
+      return rest.slice(innerDot + 1).toUpperCase().slice(0, 6);
+    }
+    return rest.toUpperCase().slice(0, 6);
+  }
+  if (att.mime.includes("/")) {
+    return att.mime.split("/")[1].replace(/^x-/, "").toUpperCase().slice(0, 6);
+  }
+  return "FILE";
+}
+
+function inferMimeFromFilename(name: string): string {
+  const lower = name.toLowerCase();
+  const ext = lower.includes(".") ? lower.split(".").pop() ?? "" : "";
+  const map: Record<string, string> = {
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    gif: "image/gif",
+    webp: "image/webp",
+    svg: "image/svg+xml",
+    bmp: "image/bmp",
+    pdf: "application/pdf",
+    json: "application/json",
+    jsonc: "application/json",
+    md: "text/markdown",
+    markdown: "text/markdown",
+    txt: "text/plain",
+    log: "text/plain",
+    yaml: "application/yaml",
+    yml: "application/yaml",
+    toml: "application/toml",
+    xml: "application/xml",
+    csv: "text/csv",
+    html: "text/html",
+    css: "text/css",
+    js: "text/javascript",
+    ts: "text/typescript",
+    tsx: "text/typescript",
+    jsx: "text/javascript",
+    rs: "text/plain",
+    py: "text/plain",
+    go: "text/plain",
+  };
+  return map[ext] ?? "application/octet-stream";
+}
+
+function extractLegacyHumanAttachments(
+  itemId: number,
+  raw: string
+): { cleanText: string; attachments: ChatAttachment[] } | null {
+  const prefixMatch = /^\[files:([^\]]+)\]\s*/.exec(raw);
+  if (!prefixMatch) return null;
+
+  const names = prefixMatch[1]
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (names.length === 0) return null;
+
+  const afterPrefix = raw.slice(prefixMatch[0].length);
+  const blockRegex = /\r?\n\r?\n--- ([^\r\n]+?) ---\r?\n/g;
+  const markers: Array<{ name: string; start: number; contentStart: number }> = [];
+  let match: RegExpExecArray | null;
+  while ((match = blockRegex.exec(afterPrefix)) !== null) {
+    const markerName = match[1].trim();
+    if (names.includes(markerName)) {
+      markers.push({
+        name: markerName,
+        start: match.index,
+        contentStart: match.index + match[0].length,
+      });
+    }
+  }
+
+  const contentByName = new Map<string, string>();
+  for (let i = 0; i < markers.length; i++) {
+    const cur = markers[i];
+    const nextStart = i + 1 < markers.length ? markers[i + 1].start : afterPrefix.length;
+    contentByName.set(cur.name, afterPrefix.slice(cur.contentStart, nextStart));
+  }
+
+  const cleanText = (markers.length > 0 ? afterPrefix.slice(0, markers[0].start) : afterPrefix).trim();
+  const attachments: ChatAttachment[] = names.map((name, idx) => {
+    const textPreview = contentByName.get(name);
+    const mime = inferMimeFromFilename(name);
+    const isImg = mime.startsWith("image/");
+    const size = textPreview ? new TextEncoder().encode(textPreview).length : 0;
+    return {
+      id: `legacy-att-${itemId}-${idx}`,
+      name,
+      size,
+      mime,
+      kind: isImg ? "image" : textPreview !== undefined ? "text" : "file",
+      textPreview,
+    };
+  });
+
+  return { cleanText, attachments };
 }
 
 export interface SlashCommandDef {
@@ -195,11 +326,22 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
   }
 
   let body = item.content ?? "";
+  let parsedAttachments: ChatAttachment[] = Array.isArray(meta.attachments)
+    ? meta.attachments
+    : [];
+  if (item.role === "human" && parsedAttachments.length === 0 && body.startsWith("[files:")) {
+    const legacy = extractLegacyHumanAttachments(item.id, body);
+    if (legacy) {
+      body = legacy.cleanText;
+      parsedAttachments = legacy.attachments;
+    }
+  }
+
   let thinking = meta.thinking;
   const toolCalls: ToolCallItem[] = Array.isArray(meta.tool_calls) ? [...meta.tool_calls] : [];
 
   // Fallback parser when Rust backend emits [ToolCall] / [Thinking] / [Status] lines directly
-  if (!thinking && toolCalls.length === 0 && body.includes("[")) {
+  if (item.role !== "human" && !thinking && toolCalls.length === 0 && body.includes("[")) {
     const lines = body.split("\n");
     const keptLines: string[] = [];
     const thinkLines: string[] = [];
@@ -361,7 +503,7 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
     tool_calls: toolCalls,
     child_nodes: childNodes,
     work_entries: workEntries,
-    attachments: Array.isArray(meta.attachments) ? meta.attachments : [],
+    attachments: parsedAttachments,
     slash_command: meta.slash_command,
   };
 }

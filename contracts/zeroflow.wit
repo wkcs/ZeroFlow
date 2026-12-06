@@ -38,6 +38,14 @@ interface types {
     value: string,
   }
 
+  record attachment-item {
+    name: string,
+    mime: string,
+    path: string,
+    size-bytes: u64,
+    is-image: bool,
+  }
+
   record exec-request {
     cwd: string,
     model: string,
@@ -46,6 +54,7 @@ interface types {
     extra-args: list<string>,
     system-prompt: string,
     prompt: string,
+    attachments: list<attachment-item>,
     env: list<env-pair>,
     mcp-config-path: option<string>,
     hooks-config-path: option<string>,
@@ -78,7 +87,7 @@ interface types {
 }
 
 interface adapter {
-  use types.{runtime-info, exec-request, agent-event, env-pair};
+  use types.{runtime-info, exec-request, agent-event, env-pair, attachment-item};
 
   /// 探测本机运行时可用性、版本与已登录状态。
   /// @idempotent
@@ -93,7 +102,7 @@ interface adapter {
   /// 受控执行会话能力对象：丢弃 own<agent-session> 自动触发 $release 清理子进程。
   resource agent-session {
     events: func() -> stream<agent-event>;
-    send-followup: func(message: string) -> result<_, string>;
+    send-followup: func(message: string, attachments: list<attachment-item>) -> result<_, string>;
     interrupt: func() -> result<_, string>;
   }
 

@@ -8,24 +8,43 @@ import {
   type KeyboardEvent,
 } from "react";
 import {
-  ArrowUp,
+  ArrowRight,
   Check,
-  Clock,
-  Cpu,
-  FileText,
-  Paperclip,
-  Send,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Image as ImageIcon,
+  Pencil,
+  Plus,
+  Search,
+  Settings2,
   Slash,
+  Sparkles,
   Square,
+  Star,
+  Terminal,
+  Trash2,
+  Upload,
   X,
 } from "lucide-react";
-import type { RuntimeStatus, RuntimeView } from "../../types";
+import type { ModelDescriptor, RuntimeStatus, RuntimeView } from "../../types";
+import { AttachmentFileIcon, classifyAttachment } from "./ChatAttachmentChips";
+import { ChatAttachmentPreviewModal } from "./ChatAttachmentPreviewModal";
 import {
   SLASH_COMMANDS,
+  formatAttachmentSize,
+  getAttachmentExtLabel,
+  isImageAttachment,
   type ChatAttachment,
   type QueuedFollowupItem,
   type SlashCommandDef,
 } from "./chatTypes";
+
+interface RestoredDraftPayload {
+  id: number;
+  text: string;
+  attachments: ChatAttachment[];
+}
 
 interface Props {
   runtimeConfigs: RuntimeView[];
@@ -40,6 +59,9 @@ interface Props {
     slashCommand?: string;
   }) => Promise<void> | void;
   onExecuteSlash?: (cmd: SlashCommandDef, args: string) => Promise<boolean> | boolean;
+  onAttachmentError?: (message: string) => void;
+  onOpenRuntimeSettings?: () => void;
+  restoredDraft?: RestoredDraftPayload | null;
   isBusy?: boolean;
   activeNodes?: string[];
   queuedMessages?: QueuedFollowupItem[];
@@ -50,6 +72,10 @@ interface Props {
   onPromoteQueuedToSteer?: (item: QueuedFollowupItem) => void;
   disabled?: boolean;
 }
+
+const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024;
+const MAX_LOCAL_TEXT_PREVIEW_BYTES = 256 * 1024;
+const MAX_ATTACHMENTS_COUNT = 16;
 
 const STATUS_DOT_COLOR: Record<RuntimeStatus, string> = {
   ready: "var(--zf-ok)",
@@ -65,27 +91,216 @@ const STATUS_TEXT: Record<RuntimeStatus, string> = {
   disabled: "禁用",
 };
 
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes}B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+function formatEffortDisplay(effort: string): string {
+  const lower = effort.trim().toLowerCase();
+  switch (lower) {
+    case "":
+      return "Default";
+    case "minimal":
+    case "none":
+      return "Minimal";
+    case "low":
+      return "Low";
+    case "medium":
+    case "med":
+      return "Medium";
+    case "high":
+      return "High";
+    case "xhigh":
+    case "extra_high":
+    case "extra-high":
+      return "Extra High";
+    case "max":
+      return "Max";
+    case "ultra":
+      return "Ultra";
+    default:
+      return effort[0].toUpperCase() + effort.slice(1);
+  }
 }
 
-function formatCtx(ctx: number): string {
-  return `${Math.round(ctx / 1000)}K`;
+function RuntimeBrandIcon({ runtimeId, size = 16 }: { runtimeId: string; size?: number }) {
+  const lower = runtimeId.toLowerCase();
+  if (lower.includes("claude")) {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        className="zf-rt-brand-icon is-claude"
+        aria-hidden="true"
+      >
+        <path
+          d="M12 2.5v19M2.5 12h19M5.28 5.28l13.44 13.44M18.72 5.28L5.28 18.72M8.36 3.22l7.28 17.56M20.78 8.36L3.22 15.64"
+          stroke="currentColor"
+          strokeWidth="2.1"
+          strokeLinecap="round"
+        />
+      </svg>
+    );
+  }
+  if (lower.includes("codex") || lower.includes("openai")) {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        className="zf-rt-brand-icon is-codex"
+        aria-hidden="true"
+      >
+        <path
+          d="M12 3.2a4.4 4.4 0 0 1 3.84 2.26 4.4 4.4 0 0 1 4.1 6.08 4.4 4.4 0 0 1-2.18 6.96 4.4 4.4 0 0 1-5.76 2.3 4.4 4.4 0 0 1-5.76-2.3 4.4 4.4 0 0 1-2.18-6.96 4.4 4.4 0 0 1 4.1-6.08A4.4 4.4 0 0 1 12 3.2Z"
+          stroke="currentColor"
+          strokeWidth="1.65"
+          strokeLinejoin="round"
+        />
+        <path
+          d="M12 7.4v9.2M8 9.7l8 4.6M16 9.7l-8 4.6"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+        />
+      </svg>
+    );
+  }
+  if (lower.includes("cursor")) {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        className="zf-rt-brand-icon is-cursor"
+        aria-hidden="true"
+      >
+        <path
+          d="M12 3L4.5 20.5 12 16l7.5 4.5L12 3z"
+          stroke="currentColor"
+          strokeWidth="1.9"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
+  if (lower.includes("opencode")) {
+    return <Terminal size={size - 1} className="zf-rt-brand-icon is-opencode" aria-hidden="true" />;
+  }
+  return <Sparkles size={size - 1} className="zf-rt-brand-icon is-default" aria-hidden="true" />;
 }
 
-async function fileToAttachment(file: File): Promise<ChatAttachment> {
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = typeof reader.result === "string" ? reader.result : "";
+      const idx = res.indexOf(";base64,");
+      resolve(idx >= 0 ? res.slice(idx + 8) : res);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("读取文件失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function createImageThumbnail(
+  objectUrl: string,
+  mime: string
+): Promise<{ width?: number; height?: number; thumbnailDataUrl?: string }> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const width = img.naturalWidth || undefined;
+      const height = img.naturalHeight || undefined;
+      try {
+        const maxEdge = 360;
+        let targetW = img.naturalWidth || maxEdge;
+        let targetH = img.naturalHeight || maxEdge;
+        if (targetW > maxEdge || targetH > maxEdge) {
+          const ratio = Math.min(maxEdge / targetW, maxEdge / targetH);
+          targetW = Math.max(1, Math.round(targetW * ratio));
+          targetH = Math.max(1, Math.round(targetH * ratio));
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve({ width, height });
+          return;
+        }
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+        const outMime = mime === "image/png" || mime === "image/webp" ? "image/webp" : "image/jpeg";
+        let dataUrl = canvas.toDataURL(outMime, 0.82);
+        if (!dataUrl.startsWith("data:image/")) {
+          dataUrl = canvas.toDataURL("image/jpeg", 0.8);
+        }
+        if (dataUrl.length > 140_000) {
+          dataUrl = canvas.toDataURL("image/jpeg", 0.65);
+        }
+        resolve({ width, height, thumbnailDataUrl: dataUrl });
+      } catch {
+        resolve({ width, height });
+      }
+    };
+    img.onerror = () => resolve({});
+    img.src = objectUrl;
+  });
+}
+
+function normalizeAttachmentName(file: File, fromClipboard: boolean): string {
+  const raw = (file.name || "").trim();
+  const isGenericPasteName =
+    fromClipboard && (!raw || /^image\.(png|jpe?g|webp|gif|bmp)$/i.test(raw));
+  if (!isGenericPasteName && raw) return raw;
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(
+    now.getHours()
+  )}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  const ext =
+    file.type === "image/jpeg"
+      ? "jpg"
+      : file.type === "image/webp"
+      ? "webp"
+      : file.type === "image/gif"
+      ? "gif"
+      : file.type.startsWith("image/")
+      ? "png"
+      : "bin";
+  return file.type.startsWith("image/") ? `screenshot-${stamp}.${ext}` : `attachment-${stamp}.${ext}`;
+}
+
+async function fileToAttachment(file: File, fromClipboard = false): Promise<ChatAttachment> {
+  if (file.size > MAX_ATTACHMENT_BYTES) {
+    throw new Error(
+      `「${file.name || "附件"}」超过 15 MB 上限（当前 ${formatAttachmentSize(file.size)}）`
+    );
+  }
   const id = `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const isImage = file.type.startsWith("image/");
+  const name = normalizeAttachmentName(file, fromClipboard);
+  const mime = file.type || "application/octet-stream";
+  const isImage = isImageAttachment({ name, mime });
+
+  const dataBase64 = await readFileAsBase64(file);
   let previewUrl: string | undefined;
+  let thumbnailDataUrl: string | undefined;
+  let width: number | undefined;
+  let height: number | undefined;
   let textPreview: string | undefined;
 
   if (isImage) {
     previewUrl = URL.createObjectURL(file);
-  } else if (file.size <= 24 * 1024) {
+    const meta = await createImageThumbnail(previewUrl, mime);
+    width = meta.width;
+    height = meta.height;
+    thumbnailDataUrl = meta.thumbnailDataUrl;
+  } else if (file.size <= MAX_LOCAL_TEXT_PREVIEW_BYTES) {
     try {
-      textPreview = await file.text();
+      const txt = await file.text();
+      if (!txt.includes("\u0000")) {
+        textPreview = txt;
+      }
     } catch {
       textPreview = undefined;
     }
@@ -93,12 +308,23 @@ async function fileToAttachment(file: File): Promise<ChatAttachment> {
 
   return {
     id,
-    name: file.name,
+    name,
     size: file.size,
-    mime: file.type || "application/octet-stream",
+    mime,
+    kind: isImage ? "image" : textPreview !== undefined ? "text" : "file",
+    width,
+    height,
+    thumbnail_data_url: thumbnailDataUrl,
     previewUrl,
+    dataBase64,
     textPreview,
   };
+}
+
+interface FlatModelEntry {
+  key: string;
+  runtime: RuntimeView;
+  model: ModelDescriptor;
 }
 
 export function ChatComposer({
@@ -110,6 +336,9 @@ export function ChatComposer({
   onSelectEffort,
   onSend,
   onExecuteSlash,
+  onAttachmentError,
+  onOpenRuntimeSettings,
+  restoredDraft = null,
   isBusy = false,
   activeNodes = [],
   queuedMessages = [],
@@ -124,14 +353,81 @@ export function ChatComposer({
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [dragging, setDragging] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
-  const [effortOpen, setEffortOpen] = useState(false);
+  const [railRuntimeId, setRailRuntimeId] = useState<string>("all");
+  const [modelSearch, setModelSearch] = useState("");
+  const [hoveredModelKey, setHoveredModelKey] = useState<string | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
   const [forceSlashOpen, setForceSlashOpen] = useState(false);
   const [sending, setSending] = useState(false);
+  const [queueExpanded, setQueueExpanded] = useState(true);
+  const [previewAtt, setPreviewAtt] = useState<ChatAttachment | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composerRef = useRef<HTMLDivElement | null>(null);
+  const modelAnchorRef = useRef<HTMLDivElement | null>(null);
+  const modelSearchRef = useRef<HTMLInputElement | null>(null);
+  const slashMenuRef = useRef<HTMLDivElement | null>(null);
+  const slashBtnRef = useRef<HTMLButtonElement | null>(null);
+  const dragDepthRef = useRef(0);
+  const lastRestoredIdRef = useRef<number>(0);
+
+  const enabledRuntimes = useMemo(
+    () => runtimeConfigs.filter((r) => r.enabled),
+    [runtimeConfigs]
+  );
+
+  const activeRuntime = enabledRuntimes.find((r) => r.runtime_id === selectedRuntimeId);
+  const activeModels = activeRuntime?.scan?.models ?? [];
+  const activeModelObj = activeModels.find((m) => m.id === selectedModelId);
+  const activeSupportedEfforts = activeModelObj?.supported_reasoning_efforts ?? [];
+
+  const allModelEntries = useMemo<FlatModelEntry[]>(() => {
+    const out: FlatModelEntry[] = [];
+    for (const rt of enabledRuntimes) {
+      for (const m of rt.scan?.models ?? []) {
+        out.push({
+          key: `${rt.runtime_id}/${m.id}`,
+          runtime: rt,
+          model: m,
+        });
+      }
+    }
+    return out;
+  }, [enabledRuntimes]);
+
+  const visibleModelEntries = useMemo<FlatModelEntry[]>(() => {
+    const q = modelSearch.trim().toLowerCase();
+    return allModelEntries.filter((entry) => {
+      if (railRuntimeId !== "all" && entry.runtime.runtime_id !== railRuntimeId) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        entry.model.display_name.toLowerCase().includes(q) ||
+        entry.model.id.toLowerCase().includes(q) ||
+        entry.runtime.display_name.toLowerCase().includes(q) ||
+        entry.runtime.runtime_id.toLowerCase().includes(q)
+      );
+    });
+  }, [allModelEntries, railRuntimeId, modelSearch]);
+
+  const inspectedEntry = useMemo<FlatModelEntry | null>(() => {
+    if (hoveredModelKey) {
+      const hit = visibleModelEntries.find((e) => e.key === hoveredModelKey);
+      if (hit) return hit;
+    }
+    const selectedHit = visibleModelEntries.find(
+      (e) => e.runtime.runtime_id === selectedRuntimeId && e.model.id === selectedModelId
+    );
+    if (selectedHit) return selectedHit;
+    if (visibleModelEntries.length > 0) return visibleModelEntries[0];
+    return (
+      allModelEntries.find(
+        (e) => e.runtime.runtime_id === selectedRuntimeId && e.model.id === selectedModelId
+      ) ?? null
+    );
+  }, [hoveredModelKey, visibleModelEntries, allModelEntries, selectedRuntimeId, selectedModelId]);
 
   const slashQuery = useMemo(() => {
     if (forceSlashOpen && !text.startsWith("/")) return "";
@@ -152,23 +448,139 @@ export function ChatComposer({
     setSlashIndex(0);
   }, [slashQuery]);
 
+  // Restore draft when user clicks Undo (↩) on the latest assistant turn
   useEffect(() => {
-    const onDocClick = (e: MouseEvent) => {
-      if (!composerRef.current?.contains(e.target as Node)) {
-        setModelOpen(false);
-        setEffortOpen(false);
+    if (!restoredDraft || restoredDraft.id === lastRestoredIdRef.current) return;
+    lastRestoredIdRef.current = restoredDraft.id;
+    setText(restoredDraft.text);
+    setAttachments(restoredDraft.attachments);
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.selectionStart = el.value.length;
+        el.selectionEnd = el.value.length;
+      }
+    });
+  }, [restoredDraft]);
+
+  // Auto-grow textarea height smoothly with content
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const nextH = Math.min(Math.max(el.scrollHeight, 38), 168);
+    el.style.height = `${nextH}px`;
+  }, [text]);
+
+  const closeModelPicker = () => {
+    setModelOpen(false);
+    setHoveredModelKey(null);
+    setModelSearch("");
+  };
+
+  const openModelPicker = () => {
+    const hasSelectedRt = enabledRuntimes.some((r) => r.runtime_id === selectedRuntimeId);
+    setRailRuntimeId(hasSelectedRt ? selectedRuntimeId : "all");
+    setModelSearch("");
+    setHoveredModelKey(
+      selectedRuntimeId && selectedModelId ? `${selectedRuntimeId}/${selectedModelId}` : null
+    );
+    setModelOpen(true);
+    setForceSlashOpen(false);
+    window.requestAnimationFrame(() => {
+      modelSearchRef.current?.focus();
+    });
+  };
+
+  // Close popover immediately on click outside, Esc, or Ctrl+1..9 quick select
+  useEffect(() => {
+    if (!modelOpen && !forceSlashOpen) return;
+
+    const onPointerDown = (e: PointerEvent | MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (modelOpen && !modelAnchorRef.current?.contains(target)) {
+        closeModelPicker();
+      }
+      if (
+        forceSlashOpen &&
+        !slashMenuRef.current?.contains(target) &&
+        !slashBtnRef.current?.contains(target) &&
+        !textareaRef.current?.contains(target)
+      ) {
         setForceSlashOpen(false);
       }
     };
-    document.addEventListener("mousedown", onDocClick);
-    return () => document.removeEventListener("mousedown", onDocClick);
-  }, []);
 
-  const addFiles = async (files: FileList | File[]) => {
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        closeModelPicker();
+        setForceSlashOpen(false);
+        return;
+      }
+      if (modelOpen && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+        const digit = Number(e.key);
+        if (digit >= 1 && digit <= 9) {
+          const entry = visibleModelEntries[digit - 1];
+          if (entry) {
+            e.preventDefault();
+            const isSame =
+              entry.runtime.runtime_id === selectedRuntimeId &&
+              entry.model.id === selectedModelId;
+            const nextEffort = isSame
+              ? selectedEffort
+              : entry.model.default_reasoning_effort ??
+                entry.runtime.default_reasoning_effort ??
+                "";
+            onSelectModel(entry.runtime.runtime_id, entry.model.id, nextEffort);
+            closeModelPicker();
+          }
+        }
+      }
+    };
+
+    document.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [
+    modelOpen,
+    forceSlashOpen,
+    visibleModelEntries,
+    selectedRuntimeId,
+    selectedModelId,
+    selectedEffort,
+    onSelectModel,
+  ]);
+
+  const addFiles = async (files: FileList | File[], fromClipboard = false) => {
     const arr = Array.from(files);
     if (arr.length === 0) return;
-    const mapped = await Promise.all(arr.map(fileToAttachment));
-    setAttachments((prev) => [...prev, ...mapped]);
+
+    const remainingSlots = Math.max(0, MAX_ATTACHMENTS_COUNT - attachments.length);
+    if (remainingSlots === 0) {
+      onAttachmentError?.(`单条消息最多支持 ${MAX_ATTACHMENTS_COUNT} 个附件`);
+      return;
+    }
+    const slice = arr.slice(0, remainingSlots);
+    if (arr.length > remainingSlots) {
+      onAttachmentError?.(`单条消息最多支持 ${MAX_ATTACHMENTS_COUNT} 个附件，已截取前 ${remainingSlots} 个`);
+    }
+
+    const mapped: ChatAttachment[] = [];
+    for (const f of slice) {
+      try {
+        mapped.push(await fileToAttachment(f, fromClipboard));
+      } catch (err) {
+        onAttachmentError?.(err instanceof Error ? err.message : String(err));
+      }
+    }
+    if (mapped.length > 0) {
+      setAttachments((prev) => [...prev, ...mapped]);
+    }
   };
 
   const removeAttachment = (id: string) => {
@@ -179,11 +591,27 @@ export function ChatComposer({
     });
   };
 
+  const editQueuedItem = (item: QueuedFollowupItem) => {
+    onRemoveQueued?.(item.id);
+    setText((prev) => (prev.trim() ? `${item.text}\n${prev}` : item.text));
+    if (item.attachments.length > 0) {
+      setAttachments((prev) => [...item.attachments, ...prev]);
+    }
+    window.requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
+  };
+
   const triggerSlashCommand = async (cmd: SlashCommandDef, args = "") => {
     setForceSlashOpen(false);
     if (cmd.command === "/clear") {
       setText("");
-      setAttachments([]);
+      setAttachments((prev) => {
+        prev.forEach((a) => {
+          if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+        });
+        return [];
+      });
       return;
     }
     if (onExecuteSlash) {
@@ -195,20 +623,21 @@ export function ChatComposer({
     }
     const finalText = args ? `${cmd.command} ${args}` : cmd.command;
     if (isBusy && onQueueMessage) {
-      onQueueMessage({ text: finalText, attachments });
+      onQueueMessage({ text: finalText, attachments: [...attachments] });
       setText("");
       setAttachments([]);
       return;
     }
+    const curAtts = [...attachments];
     setText("");
+    setAttachments([]);
     setSending(true);
     try {
       await onSend({
         text: finalText,
-        attachments,
+        attachments: curAtts,
         slashCommand: cmd.command,
       });
-      setAttachments([]);
     } finally {
       setSending(false);
     }
@@ -301,33 +730,89 @@ export function ChatComposer({
   };
 
   const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = e.clipboardData?.files;
-    if (files && files.length > 0) {
+    const picked: File[] = [];
+    const items = e.clipboardData?.items;
+    if (items && items.length > 0) {
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (it.kind === "file") {
+          const f = it.getAsFile();
+          if (f) picked.push(f);
+        }
+      }
+    }
+    if (picked.length === 0 && e.clipboardData?.files?.length) {
+      picked.push(...Array.from(e.clipboardData.files));
+    }
+    if (picked.length > 0) {
       e.preventDefault();
-      void addFiles(files);
+      void addFiles(picked, true);
+    }
+  };
+
+  const handleDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setDragging(true);
+  };
+
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setDragging(false);
     }
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
+    dragDepthRef.current = 0;
     setDragging(false);
     if (e.dataTransfer?.files?.length) {
-      void addFiles(e.dataTransfer.files);
+      void addFiles(e.dataTransfer.files, false);
     }
   };
 
-  const enabledRuntimes = useMemo(
-    () => runtimeConfigs.filter((r) => r.enabled),
-    [runtimeConfigs]
+  const readyRuntimeCount = useMemo(
+    () => enabledRuntimes.filter((r) => r.status === "ready").length,
+    [enabledRuntimes]
   );
-  const activeRuntime = enabledRuntimes.find((r) => r.runtime_id === selectedRuntimeId);
-  const activeModels = activeRuntime?.scan?.models ?? [];
-  const activeModelObj = activeModels.find((m) => m.id === selectedModelId);
-  const supportedEfforts = activeModelObj?.supported_reasoning_efforts ?? [];
+  const railRuntime =
+    railRuntimeId === "all"
+      ? null
+      : enabledRuntimes.find((r) => r.runtime_id === railRuntimeId) ?? null;
+
   const hasDraft = Boolean(text.trim() || attachments.length > 0);
+  const activeEffortDisplay =
+    activeSupportedEfforts.length > 0
+      ? formatEffortDisplay(selectedEffort || "")
+      : "";
+  const modelButtonLabel =
+    activeModelObj?.display_name ||
+    selectedModelId ||
+    activeRuntime?.display_name ||
+    selectedRuntimeId ||
+    "选择模型";
   const runtimeTooltip = `${activeRuntime?.display_name ?? (selectedRuntimeId || "Runtime")}${
     activeModelObj ? ` · ${activeModelObj.display_name}` : selectedModelId ? ` · ${selectedModelId}` : ""
-  }`;
+  }${activeEffortDisplay ? ` · ${activeEffortDisplay}` : ""}`;
+
+  const inspectedEfforts = inspectedEntry?.model.supported_reasoning_efforts ?? [];
+  const isInspectedSelected = Boolean(
+    inspectedEntry &&
+      inspectedEntry.runtime.runtime_id === selectedRuntimeId &&
+      inspectedEntry.model.id === selectedModelId
+  );
+
+  const handlePickReasoning = (effortValue: string) => {
+    if (!inspectedEntry) return;
+    if (isInspectedSelected) {
+      onSelectEffort(effortValue);
+    } else {
+      onSelectModel(inspectedEntry.runtime.runtime_id, inspectedEntry.model.id, effortValue);
+    }
+    closeModelPicker();
+  };
 
   return (
     <div ref={composerRef} className="zf-t3-composer-shell">
@@ -340,56 +825,127 @@ export function ChatComposer({
 
       {queuedMessages.length > 0 && (
         <div className="zf-t3-queue-tray">
-          <div className="zf-t3-queue-head">
-            <Clock size={12} />
-            <span>待发送队列 ({queuedMessages.length})</span>
-          </div>
-          <div className="zf-t3-queue-list">
-            {queuedMessages.map((q) => (
-              <div key={q.id} className="zf-t3-queue-item">
-                <span className="zf-t3-queue-text" title={q.text}>
-                  {q.text || "(附件)"}
-                  {q.attachments.length > 0 ? ` · ${q.attachments.length} 附件` : ""}
-                </span>
-                <div className="zf-t3-queue-actions">
-                  {isBusy && onPromoteQueuedToSteer && (
-                    <button
-                      type="button"
-                      className="zf-t3-queue-btn"
-                      title="立即插入当前运行中的编排会话"
-                      onClick={() => onPromoteQueuedToSteer(q)}
-                    >
-                      <Send size={10} /> 插入
-                    </button>
-                  )}
-                  {onRemoveQueued && (
-                    <button
-                      type="button"
-                      className="zf-t3-queue-remove"
-                      title="移出队列"
-                      onClick={() => onRemoveQueued(q.id)}
-                    >
-                      <X size={11} />
-                    </button>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
+          <button
+            type="button"
+            className="zf-t3-queue-head"
+            onClick={() => setQueueExpanded((v) => !v)}
+            aria-expanded={queueExpanded}
+          >
+            <span className="zf-t3-queue-head-left">
+              <span className="zf-t3-queue-title">待发送队列</span>
+              <span className="zf-t3-queue-count zf-tabular">{queuedMessages.length}</span>
+              <span className="zf-t3-queue-hint">当前轮次完成后自动发送</span>
+            </span>
+            <span className="zf-t3-queue-chevron">
+              {queueExpanded ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+            </span>
+          </button>
+
+          {queueExpanded && (
+            <div className="zf-t3-queue-list">
+              {queuedMessages.map((q) => {
+                const qImages = q.attachments.filter((a) => isImageAttachment(a));
+                const qFiles = q.attachments.filter((a) => !isImageAttachment(a));
+                return (
+                  <div key={q.id} className="zf-t3-queue-item">
+                    <div className="zf-t3-queue-main">
+                      {qImages.length > 0 && (
+                        <div className="zf-t3-queue-thumbs">
+                          {qImages.slice(0, 2).map((img) => {
+                            const src = img.previewUrl || img.thumbnail_data_url;
+                            return (
+                              <button
+                                key={img.id}
+                                type="button"
+                                className="zf-t3-queue-thumb-btn"
+                                title={img.name}
+                                onClick={() => setPreviewAtt(img)}
+                              >
+                                {src ? (
+                                  <img src={src} alt={img.name} className="zf-t3-queue-thumb" />
+                                ) : (
+                                  <ImageIcon size={12} />
+                                )}
+                              </button>
+                            );
+                          })}
+                          {qImages.length > 2 && (
+                            <span className="zf-t3-queue-more">+{qImages.length - 2}</span>
+                          )}
+                        </div>
+                      )}
+                      {qFiles.length > 0 && (
+                        <span className="zf-t3-queue-file-pill" title={qFiles.map((f) => f.name).join(", ")}>
+                          <AttachmentFileIcon att={qFiles[0]} size={11} />
+                          <span>
+                            {qFiles.length === 1 ? qFiles[0].name : `${qFiles.length} 个文件`}
+                          </span>
+                        </span>
+                      )}
+                      <span className="zf-t3-queue-text" title={q.text}>
+                        {q.text || (q.attachments.length > 0 ? `附带 ${q.attachments.length} 个附件` : "")}
+                      </span>
+                    </div>
+
+                    <div className="zf-t3-queue-actions">
+                      {isBusy && onPromoteQueuedToSteer && (
+                        <button
+                          type="button"
+                          className="zf-t3-queue-icon-btn"
+                          title="立即插入当前运行中的编排会话"
+                          aria-label="立即插入"
+                          onClick={() => onPromoteQueuedToSteer(q)}
+                        >
+                          <ArrowRight size={13} />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="zf-t3-queue-icon-btn"
+                        title="放回输入框编辑"
+                        aria-label="编辑队列消息"
+                        onClick={() => editQueuedItem(q)}
+                      >
+                        <Pencil size={12} />
+                      </button>
+                      {onRemoveQueued && (
+                        <button
+                          type="button"
+                          className="zf-t3-queue-icon-btn is-danger"
+                          title="移出队列"
+                          aria-label="移出队列"
+                          onClick={() => onRemoveQueued(q.id)}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
       <div
-        className={`zf-t3-composer-card ${dragging ? "is-dragging" : ""}`.trim()}
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragging(true);
-        }}
-        onDragLeave={() => setDragging(false)}
+        className={`zf-t3-composer-card ${dragging ? "is-dragging" : ""} ${
+          isBusy ? "is-busy" : ""
+        }`.trim()}
+        onDragEnter={handleDragEnter}
+        onDragOver={(e) => e.preventDefault()}
+        onDragLeave={handleDragLeave}
         onDrop={handleDrop}
       >
+        {dragging && (
+          <div className="zf-composer-drop-overlay" aria-hidden="true">
+            <Upload size={18} />
+            <span>松开以添加图片或文件附件</span>
+          </div>
+        )}
+
         {slashOpen && (
-          <div className="zf-composer-popover zf-slash-menu" role="listbox">
+          <div ref={slashMenuRef} className="zf-composer-popover zf-slash-menu" role="listbox">
             {filteredCommands.map((cmd, idx) => (
               <button
                 key={cmd.command}
@@ -407,150 +963,82 @@ export function ChatComposer({
           </div>
         )}
 
-        {modelOpen && (
-          <div className="zf-composer-popover zf-model-menu">
-            {enabledRuntimes.length === 0 ? (
-              <div
-                style={{
-                  padding: "8px 10px",
-                  fontSize: "var(--zf-text-xs)",
-                  color: "var(--zf-text-muted)",
-                }}
-              >
-                暂无已启用的可用运行时（请在「设置 → 运行时」中扫描或启用）
-              </div>
-            ) : (
-              enabledRuntimes.map((rt) => {
-                const models = rt.scan?.models ?? [];
+        {attachments.length > 0 && (
+          <div className="zf-composer-att-strip">
+            {attachments.map((att) => {
+              const isImg = isImageAttachment(att);
+              const imgSrc = att.previewUrl || att.thumbnail_data_url;
+              if (isImg) {
                 return (
-                  <div key={rt.runtime_id} className="zf-model-group">
-                    <div className="zf-model-group-head">
-                      <span>
-                        {rt.display_name} · {STATUS_TEXT[rt.status]}
-                      </span>
-                      <span
-                        className="zf-dot"
-                        style={{ background: STATUS_DOT_COLOR[rt.status] }}
-                      />
-                    </div>
-                    {models.length === 0 ? (
-                      <div
-                        style={{
-                          padding: "5px 8px",
-                          fontSize: "var(--zf-text-2xs)",
-                          color: "var(--zf-text-faint)",
-                        }}
-                      >
-                        未发现可用模型（请在「设置 → 运行时」页扫描）
-                      </div>
-                    ) : (
-                      models.map((m) => {
-                        const isSelected =
-                          selectedRuntimeId === rt.runtime_id && selectedModelId === m.id;
-                        return (
-                          <button
-                            key={`${rt.runtime_id}/${m.id}`}
-                            type="button"
-                            className={`zf-model-item ${isSelected ? "is-selected" : ""}`.trim()}
-                            onClick={() => {
-                              onSelectModel(
-                                rt.runtime_id,
-                                m.id,
-                                m.default_reasoning_effort ?? rt.default_reasoning_effort ?? ""
-                              );
-                              setModelOpen(false);
-                            }}
-                          >
-                            <span className="zf-model-item-main">
-                              <span>{m.display_name}</span>
-                              <code className="zf-model-id">{m.id}</code>
-                            </span>
-                            <span className="zf-model-item-meta">
-                              {m.context_window > 0 && (
-                                <span className="zf-tabular">{formatCtx(m.context_window)}</span>
-                              )}
-                              {isSelected && <Check size={13} style={{ color: "var(--zf-accent)" }} />}
-                            </span>
-                          </button>
-                        );
-                      })
-                    )}
+                  <div key={att.id} className="zf-composer-img-item">
+                    <button
+                      type="button"
+                      className="zf-composer-img-card"
+                      title={`预览图片：${att.name}`}
+                      onClick={() => setPreviewAtt(att)}
+                    >
+                      {imgSrc ? (
+                        <img src={imgSrc} alt={att.name} className="zf-composer-img-thumb" />
+                      ) : (
+                        <ImageIcon size={18} />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className="zf-composer-att-x"
+                      aria-label={`移除 ${att.name}`}
+                      onClick={() => removeAttachment(att.id)}
+                    >
+                      <X size={10} />
+                    </button>
                   </div>
                 );
-              })
-            )}
-          </div>
-        )}
-
-        {effortOpen && supportedEfforts.length > 0 && (
-          <div className="zf-composer-popover zf-model-menu">
-            <div className="zf-model-group">
-              <div className="zf-model-group-head">
-                <span>思考等级 · {activeModelObj?.display_name}</span>
-              </div>
-              {supportedEfforts.map((eff) => {
-                const isSelected = selectedEffort === eff;
-                return (
+              }
+              const cat = classifyAttachment(att);
+              const ext = getAttachmentExtLabel(att);
+              const sz = formatAttachmentSize(att.size);
+              return (
+                <div key={att.id} className="zf-composer-file-item">
                   <button
-                    key={eff}
                     type="button"
-                    className={`zf-model-item ${isSelected ? "is-selected" : ""}`.trim()}
-                    onClick={() => {
-                      onSelectEffort(eff);
-                      setEffortOpen(false);
-                    }}
+                    className="zf-composer-file-card"
+                    title={`预览文件：${att.name}${sz ? ` (${sz})` : ""}`}
+                    onClick={() => setPreviewAtt(att)}
                   >
-                    <span className="zf-model-item-main">
-                      <span>
-                        {eff}
-                        {activeModelObj?.default_reasoning_effort === eff ? " (默认)" : ""}
+                    <span className={`zf-att-icon-badge is-${cat}`}>
+                      <AttachmentFileIcon att={att} size={15} />
+                    </span>
+                    <span className="zf-composer-file-info">
+                      <span className="zf-composer-file-name">{att.name}</span>
+                      <span className="zf-composer-file-meta">
+                        {ext}
+                        {sz ? ` · ${sz}` : ""}
                       </span>
                     </span>
-                    <span className="zf-model-item-meta">
-                      {isSelected && <Check size={13} style={{ color: "var(--zf-accent)" }} />}
-                    </span>
                   </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {attachments.length > 0 && (
-          <div className="zf-composer-attachments">
-            {attachments.map((att) => (
-              <div key={att.id} className="zf-att-chip">
-                {att.previewUrl ? (
-                  <img src={att.previewUrl} alt={att.name} className="zf-att-thumb" />
-                ) : (
-                  <FileText size={13} style={{ color: "var(--zf-text-muted)", flexShrink: 0 }} />
-                )}
-                <span className="zf-att-name" title={att.name}>
-                  {att.name}
-                </span>
-                <span className="zf-att-size zf-tabular">{formatSize(att.size)}</span>
-                <button
-                  type="button"
-                  className="zf-att-remove"
-                  aria-label={`移除 ${att.name}`}
-                  onClick={() => removeAttachment(att.id)}
-                >
-                  <X size={11} />
-                </button>
-              </div>
-            ))}
+                  <button
+                    type="button"
+                    className="zf-composer-att-x"
+                    aria-label={`移除 ${att.name}`}
+                    onClick={() => removeAttachment(att.id)}
+                  >
+                    <X size={10} />
+                  </button>
+                </div>
+              );
+            })}
           </div>
         )}
 
         <textarea
           ref={textareaRef}
           className="zf-t3-composer-input"
-          rows={2}
+          rows={1}
           disabled={disabled}
           placeholder={
             isBusy
-              ? "输入追加指令（Enter 排队，Ctrl+Enter 立即插入）..."
-              : "想问什么都可以。输入 / 使用命令，拖拽上传文件"
+              ? "输入追加指令（Enter 加入队列，Ctrl+Enter 立即插入）..."
+              : "想问什么都可以，输入 / 使用命令，拖拽或 Ctrl+V 粘贴图片/文件"
           }
           value={text}
           onChange={(e) => {
@@ -571,7 +1059,7 @@ export function ChatComposer({
               multiple
               hidden
               onChange={(e) => {
-                if (e.target.files) void addFiles(e.target.files);
+                if (e.target.files) void addFiles(e.target.files, false);
                 e.target.value = "";
               }}
             />
@@ -579,14 +1067,281 @@ export function ChatComposer({
             <button
               type="button"
               className="zf-t3-ghost-icon"
-              title="上传文件"
-              aria-label="上传文件"
+              title="添加文件或图片（支持拖拽 / Ctrl+V 粘贴截图）"
+              aria-label="添加文件或图片"
               onClick={() => fileInputRef.current?.click()}
             >
-              <Paperclip size={15} />
+              <Plus size={16} />
             </button>
 
+            {/* Unified 3-Column Anchored Model & Reasoning Picker */}
+            <div ref={modelAnchorRef} className="zf-popover-anchor">
+              <button
+                type="button"
+                className={`zf-composer-model-trigger ${modelOpen ? "is-active" : ""}`.trim()}
+                title={`切换运行时、模型与思考等级 (${runtimeTooltip})`}
+                aria-label="切换运行时与模型"
+                aria-expanded={modelOpen}
+                onClick={() => {
+                  if (modelOpen) {
+                    closeModelPicker();
+                  } else {
+                    openModelPicker();
+                  }
+                }}
+              >
+                <RuntimeBrandIcon runtimeId={selectedRuntimeId} size={14} />
+                <span className="zf-composer-model-label">{modelButtonLabel}</span>
+                {activeEffortDisplay && (
+                  <span className="zf-composer-model-effort">{activeEffortDisplay}</span>
+                )}
+                <ChevronDown size={12} className="zf-composer-model-caret" />
+              </button>
+
+              {modelOpen && (
+                <div className="zf-anchored-popover zf-mp3-card" role="dialog" aria-label="模型与思考等级选择">
+                  <div className="zf-mp3-body">
+                    {/* Left Column: Runtime Icon Rail */}
+                    <div className="zf-mp3-rail" role="tablist" aria-label="运行时筛选">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={railRuntimeId === "all"}
+                        className={`zf-mp3-rail-btn ${railRuntimeId === "all" ? "is-active" : ""}`.trim()}
+                        title="全部已启用运行时"
+                        aria-label="全部已启用运行时"
+                        onClick={() => {
+                          setRailRuntimeId("all");
+                          setHoveredModelKey(null);
+                        }}
+                      >
+                        <Star size={16} fill="currentColor" />
+                      </button>
+
+                      {enabledRuntimes.map((rt) => {
+                        const active = railRuntimeId === rt.runtime_id;
+                        return (
+                          <button
+                            key={rt.runtime_id}
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            className={`zf-mp3-rail-btn ${active ? "is-active" : ""}`.trim()}
+                            title={`${rt.display_name} · ${STATUS_TEXT[rt.status]}`}
+                            aria-label={`${rt.display_name} (${STATUS_TEXT[rt.status]})`}
+                            onClick={() => {
+                              setRailRuntimeId(rt.runtime_id);
+                              setHoveredModelKey(null);
+                            }}
+                          >
+                            <RuntimeBrandIcon runtimeId={rt.runtime_id} size={18} />
+                            <span
+                              className="zf-mp3-rail-status"
+                              style={{ background: STATUS_DOT_COLOR[rt.status] }}
+                              aria-hidden="true"
+                            />
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Middle Column: Search + Model List */}
+                    <div className="zf-mp3-models">
+                      <div className="zf-mp3-search-row">
+                        <Search size={14} className="zf-mp3-search-icon" />
+                        <input
+                          ref={modelSearchRef}
+                          type="text"
+                          className="zf-mp3-search-input"
+                          placeholder="搜索模型..."
+                          value={modelSearch}
+                          onChange={(e) => setModelSearch(e.target.value)}
+                        />
+                        {modelSearch && (
+                          <button
+                            type="button"
+                            className="zf-mp3-search-clear"
+                            aria-label="清空搜索"
+                            onClick={() => setModelSearch("")}
+                          >
+                            <X size={12} />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="zf-mp3-model-list" role="listbox" aria-label="模型列表">
+                        {enabledRuntimes.length === 0 ? (
+                          <div className="zf-mp3-empty">
+                            暂无已启用的运行时，请在设置中扫描或启用
+                          </div>
+                        ) : visibleModelEntries.length === 0 ? (
+                          <div className="zf-mp3-empty">
+                            {modelSearch.trim()
+                              ? `未找到匹配「${modelSearch.trim()}」的模型`
+                              : "当前运行时未发现可用模型，请在设置中扫描"}
+                          </div>
+                        ) : (
+                          visibleModelEntries.map((entry, idx) => {
+                            const isSelected =
+                              entry.runtime.runtime_id === selectedRuntimeId &&
+                              entry.model.id === selectedModelId;
+                            const isInspected = inspectedEntry?.key === entry.key;
+                            return (
+                              <button
+                                key={entry.key}
+                                type="button"
+                                role="option"
+                                aria-selected={isSelected}
+                                className={`zf-mp3-model-row ${isSelected ? "is-selected" : ""} ${
+                                  isInspected ? "is-inspected" : ""
+                                }`.trim()}
+                                onMouseEnter={() => setHoveredModelKey(entry.key)}
+                                onFocus={() => setHoveredModelKey(entry.key)}
+                                onClick={() => {
+                                  const nextEffort = isSelected
+                                    ? selectedEffort
+                                    : entry.model.default_reasoning_effort ??
+                                      entry.runtime.default_reasoning_effort ??
+                                      "";
+                                  onSelectModel(
+                                    entry.runtime.runtime_id,
+                                    entry.model.id,
+                                    nextEffort
+                                  );
+                                  closeModelPicker();
+                                }}
+                              >
+                                <span className="zf-mp3-model-left">
+                                  <span className="zf-mp3-model-icon">
+                                    <RuntimeBrandIcon
+                                      runtimeId={entry.runtime.runtime_id}
+                                      size={15}
+                                    />
+                                  </span>
+                                  <span
+                                    className="zf-mp3-model-name"
+                                    title={`${entry.model.display_name} (${entry.model.id})`}
+                                  >
+                                    {entry.model.display_name}
+                                  </span>
+                                  {isSelected && (
+                                    <Check size={13} className="zf-mp3-model-check" />
+                                  )}
+                                </span>
+                                {idx < 9 && (
+                                  <kbd className="zf-mp3-kbd">Ctrl+{idx + 1}</kbd>
+                                )}
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Right Column: Reasoning / Thinking Effort List */}
+                    <div className="zf-mp3-reasoning">
+                      <div className="zf-mp3-reasoning-head">
+                        <span className="zf-mp3-reasoning-label">Reasoning</span>
+                        {inspectedEntry && (
+                          <span
+                            className="zf-mp3-reasoning-model"
+                            title={inspectedEntry.model.display_name}
+                          >
+                            {inspectedEntry.model.display_name}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="zf-mp3-reasoning-list" role="listbox" aria-label="思考等级列表">
+                        {!inspectedEntry ? (
+                          <div className="zf-mp3-empty">请选择模型</div>
+                        ) : inspectedEfforts.length === 0 ? (
+                          <div className="zf-mp3-empty">当前模型不支持调节思考等级</div>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={isInspectedSelected && !selectedEffort}
+                              className={`zf-mp3-effort-row ${
+                                isInspectedSelected && !selectedEffort ? "is-selected" : ""
+                              }`.trim()}
+                              onClick={() => handlePickReasoning("")}
+                            >
+                              <span>Default</span>
+                              {isInspectedSelected && !selectedEffort && (
+                                <Check size={14} className="zf-mp3-effort-check" />
+                              )}
+                            </button>
+
+                            {inspectedEfforts.map((eff) => {
+                              const effSelected =
+                                isInspectedSelected && selectedEffort === eff;
+                              return (
+                                <button
+                                  key={eff}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={effSelected}
+                                  className={`zf-mp3-effort-row ${
+                                    effSelected ? "is-selected" : ""
+                                  }`.trim()}
+                                  onClick={() => handlePickReasoning(eff)}
+                                >
+                                  <span>{formatEffortDisplay(eff)}</span>
+                                  {effSelected && (
+                                    <Check size={14} className="zf-mp3-effort-check" />
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Bottom Footer Bar */}
+                  <div className="zf-mp3-footer">
+                    <span className="zf-mp3-footer-status">
+                      {railRuntime ? (
+                        <>
+                          <span
+                            className="zf-dot"
+                            style={{ background: STATUS_DOT_COLOR[railRuntime.status] }}
+                          />
+                          <span>
+                            {railRuntime.display_name} · {STATUS_TEXT[railRuntime.status]}
+                          </span>
+                        </>
+                      ) : (
+                        <span>
+                          已就绪 {readyRuntimeCount}/{enabledRuntimes.length} 运行时
+                        </span>
+                      )}
+                    </span>
+
+                    {onOpenRuntimeSettings && (
+                      <button
+                        type="button"
+                        className="zf-mp3-footer-btn"
+                        onClick={() => {
+                          closeModelPicker();
+                          onOpenRuntimeSettings();
+                        }}
+                      >
+                        <Settings2 size={13} />
+                        <span>管理运行时</span>
+                        <ChevronRight size={13} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
             <button
+              ref={slashBtnRef}
               type="button"
               className={`zf-t3-ghost-icon ${slashOpen ? "is-active" : ""}`.trim()}
               title="斜杠命令 (/)"
@@ -598,52 +1353,22 @@ export function ChatComposer({
                 } else {
                   if (!text.startsWith("/")) setText("/");
                   setForceSlashOpen(true);
-                  setModelOpen(false);
-                  setEffortOpen(false);
+                  closeModelPicker();
                   textareaRef.current?.focus();
                 }
               }}
             >
-              <Slash size={14} />
+              <Slash size={13} />
             </button>
           </div>
 
           <div className="zf-composer-submit-group">
-            <button
-              type="button"
-              className={`zf-t3-ghost-icon ${modelOpen ? "is-active" : ""}`.trim()}
-              title={`切换运行时 / 模型 (${runtimeTooltip})`}
-              aria-label="切换运行时与模型"
-              onClick={() => {
-                setModelOpen((prev) => !prev);
-                setEffortOpen(false);
-                setForceSlashOpen(false);
-              }}
-            >
-              <Cpu size={14} />
-            </button>
-
-            {supportedEfforts.length > 0 && (
-              <button
-                type="button"
-                className={`zf-t3-ghost-text ${effortOpen ? "is-active" : ""}`.trim()}
-                title="思考等级"
-                onClick={() => {
-                  setEffortOpen((prev) => !prev);
-                  setModelOpen(false);
-                  setForceSlashOpen(false);
-                }}
-              >
-                {selectedEffort || activeModelObj?.default_reasoning_effort || "Default"}
-              </button>
-            )}
-
             {isBusy && hasDraft && (
               <>
                 <button
                   type="button"
                   className="zf-t3-ghost-text"
-                  title="加入发送队列 (Enter)"
+                  title="加入待发送队列 (Enter)"
                   onClick={handleQueueCurrent}
                 >
                   排队
@@ -679,12 +1404,17 @@ export function ChatComposer({
                 disabled={sending || disabled || !hasDraft}
                 onClick={() => void handleSubmit()}
               >
-                <ArrowUp size={15} />
+                <ArrowRight size={15} />
               </button>
             )}
           </div>
         </div>
       </div>
+
+      <ChatAttachmentPreviewModal
+        attachment={previewAtt}
+        onClose={() => setPreviewAtt(null)}
+      />
     </div>
   );
 }

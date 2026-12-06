@@ -644,3 +644,24 @@ export interface RemoteProbeResult {
   message: string;
   logs: string[];
 }
+
+export interface ChatAttachmentUpload {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  data_base64: string;
+  width?: number;
+  height?: number;
+  thumbnail_data_url?: string;
+}
+
+export interface ChatAttachmentPreview {
+  name: string;
+  relative_path: string;
+  mime: string;
+  size_bytes: number;
+  encoding: "utf8" | "base64" | "unsupported";
+  content: string;
+  truncated: boolean;
+}

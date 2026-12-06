@@ -10,7 +10,8 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability, RuntimeInfo, TokenUsage,
+    AgentEvent, AttachmentItem, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability,
+    RuntimeInfo, TokenUsage,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -230,10 +231,28 @@ impl AgentSessionResource for ZeroSession {
             }
         }
 
+        let att_suffix = if self.req.attachments.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<String> = self
+                .req
+                .attachments
+                .iter()
+                .map(|a| {
+                    if a.is_image {
+                        format!("image:{}", a.name)
+                    } else {
+                        format!("file:{}", a.name)
+                    }
+                })
+                .collect();
+            format!(" [attachments={}]", names.join(","))
+        };
         let reply = format!(
-            "ZeroRuntime({}) 已完成处理：{}",
+            "ZeroRuntime({}) 已完成处理：{}{}",
             self.req.model,
-            self.req.prompt.lines().next().unwrap_or("")
+            self.req.prompt.lines().next().unwrap_or(""),
+            att_suffix
         );
         let _ = out.send(&AgentEvent::TextDelta(reply.clone())).await;
 
@@ -258,7 +277,11 @@ impl AgentSessionResource for ZeroSession {
         Ok(())
     }
 
-    async fn send_followup(&self, message: String) -> Result<WitResult<(), String>> {
+    async fn send_followup(
+        &self,
+        message: String,
+        _attachments: Vec<AttachmentItem>,
+    ) -> Result<WitResult<(), String>> {
         self.followup_tx
             .send(message)
             .map_err(|e| Error::internal(e.to_string()))?;

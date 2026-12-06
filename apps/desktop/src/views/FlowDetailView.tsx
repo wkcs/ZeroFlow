@@ -32,7 +32,10 @@ import {
 import { ChatComposer } from "../components/chat/ChatComposer";
 import { InlineApprovalDock } from "../components/chat/InlineApprovalDock";
 import { MarkdownContent } from "../components/chat/MarkdownContent";
-import { T3MessagesTimeline } from "../components/chat/T3MessagesTimeline";
+import {
+  T3MessagesTimeline,
+  type UndoAssistantPayload,
+} from "../components/chat/T3MessagesTimeline";
 import {
   inferToolKind,
   type AgentStreamDeltaPayload,
@@ -58,7 +61,9 @@ import {
 } from "../components/ui";
 import type {
   ArtifactVersionRecord,
+  ChatAttachmentUpload,
   FlowDetail,
+  FlowRecord,
   RuntimeView,
   TranscriptItemRecord,
   WorkspaceRecord,
@@ -71,6 +76,8 @@ interface Props {
   activeWorkspace: WorkspaceRecord | null;
   isVisible?: boolean;
   onOpenApprovals: () => void;
+  onOpenSettings?: () => void;
+  onFlowForked?: (flow: FlowRecord) => void;
 }
 
 const LIVE_SUBAGENT_STATUSES = new Set([
@@ -346,6 +353,8 @@ export function FlowDetailView({
   activeWorkspace,
   isVisible = true,
   onOpenApprovals,
+  onOpenSettings,
+  onFlowForked,
 }: Props) {
   const [detail, setDetail] = useState<FlowDetail | null>(null);
   const [topoScopeKey, setTopoScopeKey] = useState<string | null>(null);
@@ -358,6 +367,11 @@ export function FlowDetailView({
   const [subMessages, setSubMessages] = useState<TranscriptItemRecord[]>([]);
   const [liveSubTurns, setLiveSubTurns] = useState<Record<string, LiveStreamingTurn>>({});
   const [queuedMessages, setQueuedMessages] = useState<QueuedFollowupItem[]>([]);
+  const [restoredDraft, setRestoredDraft] = useState<{
+    id: number;
+    text: string;
+    attachments: ChatAttachment[];
+  } | null>(null);
   const [runtimeChoice, setRuntimeChoice] = useState<string>("");
   const [modelChoice, setModelChoice] = useState<string>("");
   const [effortChoice, setEffortChoice] = useState<string>("");
@@ -639,23 +653,19 @@ export function FlowDetailView({
     };
   }, [flowId, selectedNode, centerOrchKey, detail]);
 
-  const buildChatPrompt = (text: string, attachments: ChatAttachment[], slashCommand?: string) => {
-    const parts: string[] = [];
-    if (attachments.length > 0) {
-      parts.push(`[files:${attachments.map((a) => a.name).join(",")}]`);
-    }
-    const baseText = text || (slashCommand ?? "");
-    parts.push(baseText);
-    const textAttachments = attachments.filter((a) => a.textPreview);
-    if (textAttachments.length > 0) {
-      parts.push(
-        textAttachments
-          .map((a) => `\n\n--- ${a.name} ---\n${a.textPreview!.slice(0, 4000)}`)
-          .join("")
-      );
-    }
-    return { baseText, fullPrompt: parts.join(" ") };
-  };
+  const toAttachmentUploads = (attachments: ChatAttachment[]): ChatAttachmentUpload[] =>
+    attachments
+      .filter((a) => Boolean(a.dataBase64))
+      .map((a) => ({
+        id: a.id,
+        name: a.name,
+        mime: a.mime,
+        size: a.size,
+        data_base64: a.dataBase64!,
+        width: a.width,
+        height: a.height,
+        thumbnail_data_url: a.thumbnail_data_url,
+      }));
 
   const handleSendChat = useCallback(
     async ({
@@ -668,8 +678,8 @@ export function FlowDetailView({
       slashCommand?: string;
     }) => {
       interruptedByUserRef.current = false;
-      const { baseText, fullPrompt } = buildChatPrompt(text, attachments, slashCommand);
-      const displayPrompt = baseText || "(附件)";
+      const cleanMessage = (text || (slashCommand ?? "")).trim();
+      const uploads = toAttachmentUploads(attachments);
       optimisticAnchorIdRef.current = orchMessages.reduce(
         (maxId, m) => (m.id > maxId ? m.id : maxId),
         0
@@ -684,9 +694,20 @@ export function FlowDetailView({
         role: "human",
         runtime_id: runtimeChoice || null,
         model_id: modelChoice || null,
-        content: displayPrompt,
+        content: cleanMessage,
         metadata_json: JSON.stringify({
-          attachments: attachments.map((a) => ({ id: a.id, name: a.name, size: a.size, mime: a.mime })),
+          attachments: attachments.map((a) => ({
+            id: a.id,
+            name: a.name,
+            size: a.size,
+            mime: a.mime,
+            kind: a.kind,
+            width: a.width,
+            height: a.height,
+            thumbnail_data_url: a.thumbnail_data_url,
+            previewUrl: a.previewUrl,
+            textPreview: a.textPreview,
+          })),
           slash_command: slashCommand,
         }),
         created_at: new Date().toISOString(),
@@ -711,10 +732,11 @@ export function FlowDetailView({
         await api.chatOrchestrator(
           workspaceId,
           flowId,
-          fullPrompt,
+          cleanMessage,
           runtimeChoice || undefined,
           modelChoice || undefined,
-          effortChoice || undefined
+          effortChoice || undefined,
+          uploads
         );
         await loadAll();
       } catch (e) {
@@ -726,7 +748,7 @@ export function FlowDetailView({
         setLiveTurn(null);
       }
     },
-    [workspaceId, flowId, runtimeChoice, modelChoice, effortChoice, loadAll]
+    [workspaceId, flowId, runtimeChoice, modelChoice, effortChoice, loadAll, orchMessages]
   );
 
   const isOrchestratorBusy =
@@ -758,27 +780,124 @@ export function FlowDetailView({
     }
   };
 
-  const handleRevertTurn = useCallback(
-    async (transcriptItemId: number) => {
+  const hydrateAttachmentsForResend = useCallback(
+    async (atts: ChatAttachment[]): Promise<ChatAttachment[]> => {
+      if (atts.length === 0) return [];
+      const out: ChatAttachment[] = [];
+      for (const att of atts) {
+        if (att.dataBase64) {
+          out.push(att);
+          continue;
+        }
+        if (att.relative_path) {
+          try {
+            const loaded = await api.getChatAttachment(workspaceId, flowId, att.relative_path);
+            if (loaded.encoding === "base64") {
+              out.push({
+                ...att,
+                dataBase64: loaded.content,
+                thumbnail_data_url:
+                  att.thumbnail_data_url ??
+                  (loaded.mime.startsWith("image/")
+                    ? `data:${loaded.mime};base64,${loaded.content}`
+                    : undefined),
+              });
+              continue;
+            }
+            if (loaded.encoding === "utf8") {
+              const bytes = new TextEncoder().encode(loaded.content);
+              let bin = "";
+              for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+              out.push({
+                ...att,
+                dataBase64: btoa(bin),
+                textPreview: loaded.content,
+              });
+              continue;
+            }
+          } catch {
+            // fallback if original file missing
+          }
+        }
+        if (att.textPreview !== undefined) {
+          const bytes = new TextEncoder().encode(att.textPreview);
+          let bin = "";
+          for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+          out.push({ ...att, dataBase64: btoa(bin) });
+        }
+      }
+      return out;
+    },
+    [workspaceId, flowId]
+  );
+
+  const handleEditHumanTurn = useCallback(
+    async (transcriptItemId: number, newText: string, attachments: ChatAttachment[]) => {
       interruptedByUserRef.current = true;
       try {
-        const deleted = await api.revertOrchestratorTurn(workspaceId, flowId, transcriptItemId);
+        const hydrated = await hydrateAttachmentsForResend(attachments);
+        await api.revertOrchestratorTurn(workspaceId, flowId, transcriptItemId);
         setQueuedMessages([]);
-        toast.ok(`已退回该轮次（移除 ${deleted} 条对话记录，并重置恢复会话）`);
+        await loadAll();
+        await handleSendChat({ text: newText, attachments: hydrated });
+      } catch (e) {
+        toast.err(String(e));
+      }
+    },
+    [workspaceId, flowId, hydrateAttachmentsForResend, loadAll, handleSendChat]
+  );
+
+  const handleForkTurn = useCallback(
+    async (transcriptItemId: number) => {
+      try {
+        const forked = await api.forkOrchestratorTurn(workspaceId, flowId, transcriptItemId);
+        toast.ok("已从该回复创建独立对话分支");
+        onFlowForked?.(forked);
+      } catch (e) {
+        toast.err(String(e));
+      }
+    },
+    [workspaceId, flowId, onFlowForked]
+  );
+
+  const handleUndoAssistantTurn = useCallback(
+    async ({ assistantTurnId, nextTurnId, prevHumanTurn }: UndoAssistantPayload) => {
+      interruptedByUserRef.current = true;
+      try {
+        if (nextTurnId !== null) {
+          const deleted = await api.revertOrchestratorTurn(workspaceId, flowId, nextTurnId);
+          setQueuedMessages([]);
+          toast.ok(`已回退到此回复状态（移除后续 ${deleted} 条记录）`);
+          await loadAll();
+          return;
+        }
+        if (prevHumanTurn) {
+          const hydrated = await hydrateAttachmentsForResend(prevHumanTurn.attachments);
+          await api.revertOrchestratorTurn(workspaceId, flowId, prevHumanTurn.id);
+          setQueuedMessages([]);
+          setRestoredDraft({
+            id: Date.now(),
+            text: prevHumanTurn.content,
+            attachments: hydrated,
+          });
+          toast.ok("已撤回本轮对话，原消息已放回输入框");
+          await loadAll();
+          return;
+        }
+        await api.revertOrchestratorTurn(workspaceId, flowId, assistantTurnId);
+        setQueuedMessages([]);
+        toast.ok("已撤回该回复");
         await loadAll();
       } catch (e) {
         toast.err(String(e));
       }
     },
-    [workspaceId, flowId, loadAll]
+    [workspaceId, flowId, hydrateAttachmentsForResend, loadAll]
   );
 
-  const onRevertTurnClick = useCallback(
-    (id: number) => {
-      void handleRevertTurn(id);
-    },
-    [handleRevertTurn]
-  );
+  const handleMessageLinkCopied = useCallback(() => {
+    toast.ok("已复制消息链接");
+  }, []);
 
   const handleQueueMessage = (payload: { text: string; attachments: ChatAttachment[] }) => {
     setQueuedMessages((prev) => [
@@ -793,9 +912,15 @@ export function FlowDetailView({
   };
 
   const handleSteerMessage = async (payload: { text: string; attachments: ChatAttachment[] }) => {
-    const { fullPrompt } = buildChatPrompt(payload.text, payload.attachments);
+    const cleanText = payload.text.trim();
+    const uploads = toAttachmentUploads(payload.attachments);
     try {
-      const delivered = await api.sendOrchestratorFollowup(workspaceId, flowId, fullPrompt);
+      const delivered = await api.sendOrchestratorFollowup(
+        workspaceId,
+        flowId,
+        cleanText,
+        uploads
+      );
       if (delivered) {
         await loadAll();
         return;
@@ -1177,6 +1302,8 @@ export function FlowDetailView({
                 items={centerOrchMessages}
                 liveTurn={centerOrchLiveTurn}
                 emptyTitle="该工作流节点的编排 Agent 暂未产生会话轨迹"
+                workspaceId={workspaceId}
+                flowId={flowId}
                 readOnly
               />
 
@@ -1192,7 +1319,12 @@ export function FlowDetailView({
               <T3MessagesTimeline
                 items={displayedOrchMessages}
                 liveTurn={liveTurn}
-                onRevertTurn={onRevertTurnClick}
+                workspaceId={workspaceId}
+                flowId={flowId}
+                onEditHumanTurn={handleEditHumanTurn}
+                onForkTurn={handleForkTurn}
+                onUndoAssistantTurn={handleUndoAssistantTurn}
+                onMessageLinkCopied={handleMessageLinkCopied}
               />
 
               <InlineApprovalDock
@@ -1215,6 +1347,9 @@ export function FlowDetailView({
                 onSelectEffort={setEffortChoice}
                 onSend={handleSendChat}
                 onExecuteSlash={handleExecuteSlash}
+                onAttachmentError={(msg) => toast.warn(msg)}
+                onOpenRuntimeSettings={onOpenSettings}
+                restoredDraft={restoredDraft}
                 isBusy={isOrchestratorBusy}
                 queuedMessages={queuedMessages}
                 onInterrupt={() => void handleInterrupt()}
@@ -1433,6 +1568,8 @@ export function FlowDetailView({
                           ? "该工作流节点的编排 Agent 暂无轨迹"
                           : "暂无轨迹"
                       }
+                      workspaceId={workspaceId}
+                      flowId={flowId}
                       readOnly
                     />
                   </div>

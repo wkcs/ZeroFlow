@@ -11,7 +11,8 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability, RuntimeInfo,
+    AgentEvent, AttachmentItem, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability,
+    RuntimeInfo,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -60,6 +61,11 @@ impl AgentSessionResource for OpenCodeSession {
         cmd.current_dir(&self.req.cwd).args(["run", "--format", "json"]);
         if !self.req.model.trim().is_empty() {
             cmd.args(["--model", &self.req.model]);
+        }
+        for att in &self.req.attachments {
+            if Path::new(&att.path).is_file() {
+                cmd.args(["--file", &att.path]);
+            }
         }
         cmd.arg(&self.req.prompt)
             .env("XDG_CONFIG_HOME", &isolated_xdg)
@@ -172,7 +178,11 @@ impl AgentSessionResource for OpenCodeSession {
         Ok(())
     }
 
-    async fn send_followup(&self, _message: String) -> Result<WitResult<(), String>> {
+    async fn send_followup(
+        &self,
+        _message: String,
+        _attachments: Vec<AttachmentItem>,
+    ) -> Result<WitResult<(), String>> {
         Ok(WitResult::Err("OpenCode run 模式请通过 `--session` 恢复".into()))
     }
 

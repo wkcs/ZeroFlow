@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use zf_contracts::agent::{normalize_agent_id, parse_agent_markdown, AgentHookKind};
 use zf_contracts::dsl::{EffectiveNodeConfig, SecurityFloor};
-use zf_contracts::zeroflow_runtime::types::{EnvPair, ExecRequest};
+use zf_contracts::zeroflow_runtime::types::{AttachmentItem, EnvPair, ExecRequest};
 
 #[derive(Debug, Error)]
 pub enum ExecEnvError {
@@ -59,6 +59,7 @@ pub struct ExecEnvSpec<'a> {
     pub available_extra_skills: &'a [AvailableSkillHint],
     pub resolved_mcps: &'a [ResolvedMcpServer],
     pub prompt: String,
+    pub attachments: Vec<AttachmentItem>,
     pub upstream_recall_hints: &'a [String],
     pub rework_context: Option<&'a str>,
     pub resume_session_id: Option<String>,
@@ -489,6 +490,7 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         extra_args: spec.eff.extra_args.clone(),
         system_prompt: sys_prompt,
         prompt: spec.prompt,
+        attachments: spec.attachments,
         env,
         mcp_config_path: Some(mcp_config_path.display().to_string()),
         hooks_config_path: Some(hooks_config_path.display().to_string()),
@@ -682,6 +684,7 @@ mod tests {
                 env: BTreeMap::new(),
             }],
             prompt: "task".into(),
+            attachments: Vec::new(),
             upstream_recall_hints: &[],
             rework_context: None,
             resume_session_id: None,

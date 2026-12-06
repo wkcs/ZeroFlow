@@ -10,16 +10,21 @@ import {
   Copy,
   Eye,
   FilePenLine,
-  FileText,
   GitBranch,
+  GitFork,
   Hammer,
-  RotateCcw,
+  Link2,
+  Loader2,
+  Pencil,
   Search,
   Terminal,
+  Undo2,
   Wrench,
 } from "lucide-react";
 import type { TranscriptItemRecord } from "../../types";
 import { EmptyState } from "../ui";
+import { HumanMessageAttachments } from "./ChatAttachmentChips";
+import { ChatAttachmentPreviewModal } from "./ChatAttachmentPreviewModal";
 import { MarkdownContent } from "./MarkdownContent";
 import {
   buildT3TimelineTurns,
@@ -31,14 +36,81 @@ import {
   type T3ActionIconKind,
   type T3TimelineTurn,
 } from "./t3TimelineLogic";
-import type { LiveStreamingTurn, ToolCallItem, WorkEntryItem } from "./chatTypes";
+import type { ChatAttachment, LiveStreamingTurn, ToolCallItem, WorkEntryItem } from "./chatTypes";
+
+export interface UndoAssistantPayload {
+  assistantTurnId: number;
+  nextTurnId: number | null;
+  prevHumanTurn: {
+    id: number;
+    content: string;
+    attachments: ChatAttachment[];
+  } | null;
+}
 
 interface Props {
   items: TranscriptItemRecord[];
   liveTurn?: LiveStreamingTurn | null;
   emptyTitle?: string;
   readOnly?: boolean;
-  onRevertTurn?: (transcriptItemId: number) => void;
+  workspaceId?: string;
+  flowId?: string;
+  onEditHumanTurn?: (
+    transcriptItemId: number,
+    newText: string,
+    attachments: ChatAttachment[]
+  ) => Promise<void> | void;
+  onForkTurn?: (transcriptItemId: number) => Promise<void> | void;
+  onUndoAssistantTurn?: (payload: UndoAssistantPayload) => Promise<void> | void;
+  onMessageLinkCopied?: (link: string) => void;
+}
+
+function formatShortTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+function formatFullDateTimeZh(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${hh}:${mm}`;
+}
+
+function MessageTimestamp({
+  iso,
+  align = "left",
+}: {
+  iso: string;
+  align?: "left" | "right";
+}) {
+  const shortTime = formatShortTime(iso);
+  const fullTime = formatFullDateTimeZh(iso);
+  if (!shortTime) return null;
+  return (
+    <span className={`zf-msg-time-wrap is-${align}`} tabIndex={0}>
+      <span className="zf-msg-time zf-tabular">{shortTime}</span>
+      {fullTime && (
+        <span className="zf-msg-time-tooltip" role="tooltip">
+          {fullTime}
+        </span>
+      )}
+    </span>
+  );
+}
+
+function buildMessagePermalink(flowId: string | undefined, turnId: number): string {
+  if (typeof window !== "undefined" && window.location.protocol.startsWith("http")) {
+    const base = `${window.location.origin}${window.location.pathname}`;
+    return flowId
+      ? `${base}#flow=${encodeURIComponent(flowId)}&msg=${turnId}`
+      : `${base}#msg=${turnId}`;
+  }
+  return flowId ? `zeroflow://flow/${flowId}#msg-${turnId}` : `zeroflow://msg/${turnId}`;
 }
 
 function ActionIcon({ kind, status }: { kind: T3ActionIconKind; status?: string }) {
@@ -186,60 +258,179 @@ function ChildNodeTimelineRow({ entry }: { entry: Extract<WorkEntryItem, { kind:
 function HumanMessageCard({
   turn,
   readOnly,
-  onRevert,
+  workspaceId,
+  flowId,
+  highlighted,
+  onEdit,
+  onCopyLink,
+  onPreviewAttachment,
 }: {
   turn: T3TimelineTurn;
   readOnly: boolean;
-  onRevert?: (id: number) => void;
+  workspaceId?: string;
+  flowId?: string;
+  highlighted?: boolean;
+  onEdit?: (id: number, newText: string, attachments: ChatAttachment[]) => Promise<void> | void;
+  onCopyLink?: (turnId: number) => void;
+  onPreviewAttachment?: (att: ChatAttachment) => void;
 }) {
   const [copied, setCopied] = useState(false);
+  const [linkCopied, setLinkCopied] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [editDraft, setEditDraft] = useState(turn.content);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const editRef = useRef<HTMLTextAreaElement | null>(null);
+  const hasText = turn.content.trim().length > 0;
+
+  useEffect(() => {
+    if (!editing) return;
+    const el = editRef.current;
+    if (el) {
+      el.focus();
+      el.selectionStart = el.value.length;
+      el.selectionEnd = el.value.length;
+    }
+  }, [editing]);
 
   const handleCopy = () => {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(turn.content).then(() => {
+    const copyPayload = hasText
+      ? turn.content
+      : turn.attachments.map((a) => a.name).join(", ");
+    if (typeof navigator !== "undefined" && navigator.clipboard && copyPayload) {
+      void navigator.clipboard.writeText(copyPayload).then(() => {
         setCopied(true);
         setTimeout(() => setCopied(false), 1400);
       });
     }
   };
 
-  return (
-    <div className="zf-t3-user-row">
-      <div className="zf-t3-user-actions">
-        {!readOnly && turn.id > 0 && onRevert && (
-          <button
-            type="button"
-            className="zf-t3-hover-btn"
-            title="退回到此消息之前"
-            onClick={() => onRevert(turn.id)}
-          >
-            <RotateCcw size={12} />
-            <span>退回</span>
-          </button>
-        )}
-        <button
-          type="button"
-          className="zf-t3-hover-btn"
-          title="复制消息"
-          onClick={handleCopy}
-        >
-          {copied ? <Check size={12} /> : <Copy size={12} />}
-        </button>
-      </div>
+  const handleCopyLink = () => {
+    if (turn.id <= 0) return;
+    onCopyLink?.(turn.id);
+    setLinkCopied(true);
+    setTimeout(() => setLinkCopied(false), 1400);
+  };
 
-      <div className="zf-t3-user-bubble">
+  const handleStartEdit = () => {
+    setEditDraft(turn.content);
+    setEditing(true);
+  };
+
+  const handleConfirmEdit = async () => {
+    const trimmed = editDraft.trim();
+    if (!trimmed && turn.attachments.length === 0) return;
+    if (!onEdit) return;
+    setSavingEdit(true);
+    try {
+      await onEdit(turn.id, trimmed, turn.attachments);
+      setEditing(false);
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  return (
+    <div
+      id={turn.id > 0 ? `msg-${turn.id}` : undefined}
+      className={`zf-t3-user-row ${highlighted ? "is-highlighted" : ""}`.trim()}
+    >
+      <div className="zf-t3-user-stack">
         {turn.attachments.length > 0 && (
-          <div className="zf-human-atts">
-            {turn.attachments.map((att) => (
-              <span key={att.id} className="zf-human-att-chip">
-                <FileText size={11} />
-                <span>{att.name}</span>
-              </span>
-            ))}
+          <HumanMessageAttachments
+            attachments={turn.attachments}
+            workspaceId={workspaceId}
+            flowId={flowId}
+            onPreview={onPreviewAttachment}
+          />
+        )}
+
+        {editing ? (
+          <div className="zf-human-inline-editor">
+            <textarea
+              ref={editRef}
+              className="zf-human-inline-textarea"
+              rows={Math.min(Math.max(editDraft.split("\n").length, 2), 8)}
+              value={editDraft}
+              disabled={savingEdit}
+              placeholder="编辑消息内容..."
+              onChange={(e) => setEditDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setEditing(false);
+                } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                  e.preventDefault();
+                  void handleConfirmEdit();
+                }
+              }}
+            />
+            <div className="zf-human-inline-actions">
+              <span className="zf-human-inline-hint">Ctrl+Enter 保存并重发 · Esc 取消</span>
+              <div className="zf-human-inline-btns">
+                <button
+                  type="button"
+                  className="zf-human-inline-btn"
+                  disabled={savingEdit}
+                  onClick={() => setEditing(false)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="zf-human-inline-btn is-primary"
+                  disabled={savingEdit || (!editDraft.trim() && turn.attachments.length === 0)}
+                  onClick={() => void handleConfirmEdit()}
+                >
+                  {savingEdit ? "重新发送中..." : "保存并重发"}
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          (hasText || turn.steered) && (
+            <div className="zf-t3-user-bubble">
+              {hasText && <div className="zf-human-text">{turn.content}</div>}
+              {turn.steered && <span className="zf-t3-steered-tag">已插入当前轮次</span>}
+            </div>
+          )
+        )}
+
+        {!editing && (
+          <div className="zf-msg-footer is-human">
+            <MessageTimestamp iso={turn.created_at} align="right" />
+            {!readOnly && turn.id > 0 && onEdit && (
+              <button
+                type="button"
+                className="zf-msg-footer-btn"
+                title="编辑并重新发送"
+                aria-label="编辑并重新发送"
+                onClick={handleStartEdit}
+              >
+                <Pencil size={13} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="zf-msg-footer-btn"
+              title="复制消息"
+              aria-label="复制消息"
+              onClick={handleCopy}
+            >
+              {copied ? <Check size={13} /> : <Copy size={13} />}
+            </button>
+            {turn.id > 0 && (
+              <button
+                type="button"
+                className="zf-msg-footer-btn"
+                title="复制消息链接"
+                aria-label="复制消息链接"
+                onClick={handleCopyLink}
+              >
+                {linkCopied ? <Check size={13} /> : <Link2 size={13} />}
+              </button>
+            )}
           </div>
         )}
-        <div className="zf-human-text">{turn.content}</div>
-        {turn.steered && <span className="zf-t3-steered-tag">已插入当前轮次</span>}
       </div>
     </div>
   );
@@ -428,10 +619,24 @@ function StepGroupBlock({
 
 const AssistantMessageCard = memo(function AssistantMessageCard({
   turn,
+  readOnly,
+  highlighted,
+  nextTurnId,
+  prevHumanTurn,
+  onFork,
+  onUndo,
 }: {
   turn: T3TimelineTurn;
+  readOnly: boolean;
+  highlighted?: boolean;
+  nextTurnId: number | null;
+  prevHumanTurn: UndoAssistantPayload["prevHumanTurn"];
+  onFork?: (transcriptItemId: number) => Promise<void> | void;
+  onUndo?: (payload: UndoAssistantPayload) => Promise<void> | void;
 }) {
   const [copied, setCopied] = useState(false);
+  const [forking, setForking] = useState(false);
+  const [undoing, setUndoing] = useState(false);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
 
   useEffect(() => {
@@ -461,11 +666,38 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
     }
   };
 
+  const handleFork = async () => {
+    if (!onFork || turn.id <= 0 || forking) return;
+    setForking(true);
+    try {
+      await onFork(turn.id);
+    } finally {
+      setForking(false);
+    }
+  };
+
+  const handleUndo = async () => {
+    if (!onUndo || turn.id <= 0 || undoing) return;
+    setUndoing(true);
+    try {
+      await onUndo({
+        assistantTurnId: turn.id,
+        nextTurnId,
+        prevHumanTurn,
+      });
+    } finally {
+      setUndoing(false);
+    }
+  };
+
   const lastEntryIdx = turn.work.entries.length - 1;
   const lastSegIdx = segments.length - 1;
 
   return (
-    <div className="zf-t3-assistant-turn">
+    <div
+      id={turn.id > 0 ? `msg-${turn.id}` : undefined}
+      className={`zf-t3-assistant-turn ${highlighted ? "is-highlighted" : ""}`.trim()}
+    >
       <div className="zf-t3-timeline-flow">
         {turn.streaming && segments.length === 0 && (
           <div className="zf-t3-step-block">
@@ -526,21 +758,49 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
         )}
       </div>
 
-      {!turn.streaming && (turn.content.trim().length > 0 || turn.interrupted) && (
-        <div className="zf-t3-prose-wrap">
-          <div className="zf-t3-prose-actions">
-            {turn.interrupted && <span className="zf-t3-interrupted-pill">已打断</span>}
-            {turn.content.trim().length > 0 && (
-              <button
-                type="button"
-                className="zf-t3-hover-btn"
-                title="复制回复"
-                onClick={handleCopy}
-              >
-                {copied ? <Check size={12} /> : <Copy size={12} />}
-              </button>
-            )}
-          </div>
+      {!turn.streaming && (turn.content.trim().length > 0 || turn.interrupted || turn.work.hasWork) && (
+        <div className="zf-msg-footer is-assistant">
+          {turn.content.trim().length > 0 && (
+            <button
+              type="button"
+              className="zf-msg-footer-btn"
+              title="复制回复"
+              aria-label="复制回复"
+              onClick={handleCopy}
+            >
+              {copied ? <Check size={13} /> : <Copy size={13} />}
+            </button>
+          )}
+          {!readOnly && turn.id > 0 && onFork && (
+            <button
+              type="button"
+              className="zf-msg-footer-btn"
+              title="从此处创建新对话分支"
+              aria-label="创建对话分支"
+              disabled={forking}
+              onClick={() => void handleFork()}
+            >
+              {forking ? <Loader2 size={13} className="zf-spin-icon" /> : <GitFork size={13} />}
+            </button>
+          )}
+          {!readOnly && turn.id > 0 && onUndo && (
+            <button
+              type="button"
+              className="zf-msg-footer-btn"
+              title={
+                nextTurnId !== null
+                  ? "回退到此回复状态（移除后续对话）"
+                  : "撤回本轮对话并放回输入框"
+              }
+              aria-label="回退对话"
+              disabled={undoing}
+              onClick={() => void handleUndo()}
+            >
+              {undoing ? <Loader2 size={13} className="zf-spin-icon" /> : <Undo2 size={13} />}
+            </button>
+          )}
+          <MessageTimestamp iso={turn.created_at} align="left" />
+          {turn.interrupted && <span className="zf-t3-interrupted-pill">已打断</span>}
         </div>
       )}
     </div>
@@ -552,13 +812,67 @@ export const T3MessagesTimeline = memo(function T3MessagesTimeline({
   liveTurn = null,
   emptyTitle = "开始工作流编排对话",
   readOnly = false,
-  onRevertTurn,
+  workspaceId,
+  flowId,
+  onEditHumanTurn,
+  onForkTurn,
+  onUndoAssistantTurn,
+  onMessageLinkCopied,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickBottomRef = useRef(true);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [previewAtt, setPreviewAtt] = useState<ChatAttachment | null>(null);
+  const [highlightedId, setHighlightedId] = useState<number | null>(null);
 
   const turns = useMemo(() => buildT3TimelineTurns(items, liveTurn), [items, liveTurn]);
+
+  useEffect(() => {
+    const focusFromHash = () => {
+      if (typeof window === "undefined") return;
+      const hash = window.location.hash || "";
+      const match = /(?:^#|&)msg=(\d+)(?:&|$)/.exec(hash) || /^#msg-(\d+)$/.exec(hash);
+      if (!match) return;
+      const targetId = Number(match[1]);
+      if (!Number.isFinite(targetId)) return;
+      const flowMatch = /(?:^#|&)flow=([^&]+)/.exec(hash);
+      if (flowMatch && flowId && decodeURIComponent(flowMatch[1]) !== flowId) return;
+      const el = document.getElementById(`msg-${targetId}`);
+      if (el) {
+        stickBottomRef.current = false;
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        setHighlightedId(targetId);
+        window.setTimeout(() => {
+          setHighlightedId((cur) => (cur === targetId ? null : cur));
+        }, 2200);
+      }
+    };
+    focusFromHash();
+    window.addEventListener("hashchange", focusFromHash);
+    return () => window.removeEventListener("hashchange", focusFromHash);
+  }, [flowId, turns.length]);
+
+  const handleCopyMessageLink = (turnId: number) => {
+    const link = buildMessagePermalink(flowId, turnId);
+    if (typeof navigator !== "undefined" && navigator.clipboard) {
+      void navigator.clipboard.writeText(link);
+    }
+    if (typeof window !== "undefined" && window.location.protocol.startsWith("http")) {
+      const nextHash = flowId
+        ? `#flow=${encodeURIComponent(flowId)}&msg=${turnId}`
+        : `#msg=${turnId}`;
+      try {
+        window.history.replaceState(null, "", nextHash);
+      } catch {
+        // ignore history error in restricted contexts
+      }
+    }
+    setHighlightedId(turnId);
+    window.setTimeout(() => {
+      setHighlightedId((cur) => (cur === turnId ? null : cur));
+    }, 1800);
+    onMessageLinkCopied?.(link);
+  };
 
   const liveTailSig = useMemo(() => {
     if (!liveTurn) return "";
@@ -606,18 +920,47 @@ export const T3MessagesTimeline = memo(function T3MessagesTimeline({
     <div className="zf-t3-viewport-shell">
       <div ref={scrollRef} className="zf-t3-viewport" onScroll={handleScroll}>
         <div className="zf-t3-column">
-          {turns.map((t) =>
-            t.role === "human" ? (
-              <HumanMessageCard
+          {turns.map((t, idx) => {
+            if (t.role === "human") {
+              return (
+                <HumanMessageCard
+                  key={t.key}
+                  turn={t}
+                  readOnly={readOnly}
+                  workspaceId={workspaceId}
+                  flowId={flowId}
+                  highlighted={highlightedId === t.id}
+                  onEdit={onEditHumanTurn}
+                  onCopyLink={handleCopyMessageLink}
+                  onPreviewAttachment={setPreviewAtt}
+                />
+              );
+            }
+            const nextPersisted = turns.slice(idx + 1).find((x) => x.id > 0);
+            let prevHuman: UndoAssistantPayload["prevHumanTurn"] = null;
+            for (let j = idx - 1; j >= 0; j--) {
+              if (turns[j].role === "human" && turns[j].id > 0) {
+                prevHuman = {
+                  id: turns[j].id,
+                  content: turns[j].content,
+                  attachments: turns[j].attachments,
+                };
+                break;
+              }
+            }
+            return (
+              <AssistantMessageCard
                 key={t.key}
                 turn={t}
                 readOnly={readOnly}
-                onRevert={onRevertTurn}
+                highlighted={highlightedId === t.id}
+                nextTurnId={nextPersisted ? nextPersisted.id : null}
+                prevHumanTurn={prevHuman}
+                onFork={onForkTurn}
+                onUndo={onUndoAssistantTurn}
               />
-            ) : (
-              <AssistantMessageCard key={t.key} turn={t} />
-            )
-          )}
+            );
+          })}
         </div>
       </div>
 
@@ -631,6 +974,13 @@ export const T3MessagesTimeline = memo(function T3MessagesTimeline({
           <span>滚动到底部</span>
         </button>
       )}
+
+      <ChatAttachmentPreviewModal
+        attachment={previewAtt}
+        workspaceId={workspaceId}
+        flowId={flowId}
+        onClose={() => setPreviewAtt(null)}
+      />
     </div>
   );
 });

@@ -151,6 +151,7 @@ export function App() {
 
   const [tab, setTab] = useState<Tab>("flow");
   const [studioDirty, setStudioDirty] = useState(false);
+  const [studioTargetEntryKey, setStudioTargetEntryKey] = useState<string | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [windowMaximized, setWindowMaximized] = useState(false);
 
@@ -1065,6 +1066,19 @@ export function App() {
                 activeWorkspace={activeWs}
                 isVisible={tab === "flow"}
                 onOpenApprovals={() => setTab("approvals")}
+                onOpenSettings={() => runWithStudioGuard(() => setTab("settings"))}
+                onFlowForked={(forkedFlow) => {
+                  void (async () => {
+                    await refreshProjectFlows(forkedFlow.workspace_id);
+                    setActiveWsId(forkedFlow.workspace_id);
+                    setActiveFlowId(forkedFlow.flow_id);
+                    setCollapsedProjects((prev) => ({
+                      ...prev,
+                      [forkedFlow.workspace_id]: false,
+                    }));
+                    setTab("flow");
+                  })();
+                }}
               />
             </div>
           )}
@@ -1127,6 +1141,8 @@ export function App() {
               marketEntries={marketEntries}
               runtimeConfigs={runtimeConfigs}
               agents={agents}
+              initialEntryKey={studioTargetEntryKey}
+              onInitialEntryConsumed={() => setStudioTargetEntryKey(null)}
               onDirtyChange={setStudioDirty}
               onPublished={async () => {
                 const mkts = await api.marketSearch("");
@@ -1138,14 +1154,16 @@ export function App() {
           {tab === "market" && (
             <MarketView
               entries={marketEntries}
+              agents={agents}
               hasWorkspace={activeWsId !== null}
-              onSearch={async (q) => {
-                const mkts = await api.marketSearch(q);
-                setMarketEntries(mkts);
-              }}
+              onSearch={(q) => api.marketSearch(q)}
               onInstantiate={async (mid, ver) => {
                 if (!activeWsId) return;
                 await handleStartFromMarket(activeWsId, mid, ver, {});
+              }}
+              onOpenInStudio={(entry) => {
+                setStudioTargetEntryKey(`${entry.id}@${entry.version}`);
+                setTab("studio");
               }}
               onDeleted={async () => {
                 const mkts = await api.marketSearch("");

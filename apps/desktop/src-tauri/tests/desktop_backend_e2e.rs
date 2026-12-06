@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use zf_contracts::agent::{AgentHookConfig, AgentHookKind, ToolsPolicy};
 use zf_contracts::model::ApprovalVerdict;
 use zeroflow_desktop::commands::{
-    AgentProfileInput, MarketPublishParams, RuntimeConfigInput, SharedMcpInput,
-    WorkspaceConfigInput,
+    AgentProfileInput, ChatAttachmentInput, MarketPublishParams, RuntimeConfigInput,
+    SharedMcpInput, WorkspaceConfigInput,
 };
 use zeroflow_desktop::state::DesktopAppState;
 
@@ -461,6 +461,252 @@ async fn live_local_runtimes_real_scan_smoke() {
             );
         }
     }
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn builtin_workflow_cannot_be_overwritten_but_can_be_forked_and_renamed() {
+    let dir = tempfile::tempdir().unwrap();
+    let app_data = dir.path().join("app_data");
+    let state = DesktopAppState::boot(app_data, repo_root()).await.unwrap();
+
+    // 1. 尝试直接覆盖发布内置工作流 ID 必须被拒绝
+    let builtin_yaml = state.svc_market_get_yaml("feature-delivery", None).unwrap();
+    let err = state
+        .svc_market_publish_from_yaml(MarketPublishParams {
+            id: "feature-delivery",
+            name: "篡改后的内置流",
+            version: "3.0.0",
+            description: "不应允许覆盖",
+            tags: vec!["studio".into()],
+            workflow_yaml: &builtin_yaml,
+            layout_json: None,
+        })
+        .unwrap_err();
+    assert!(
+        err.contains("内置工作流") && err.contains("重命名"),
+        "unexpected error: {err}"
+    );
+
+    // 2. 重命名内置工作流并按编排器规范化 agent 标识后，可自动打包配套 agents 与 templates 发布为自定义工作流
+    let forked_yaml = builtin_yaml
+        .replace("id: feature-delivery", "id: feature-delivery-custom")
+        .replace("name: 标准特性研发交付流", "name: 标准特性研发交付流 (自定义)")
+        .replace("version: 3.0.0", "version: 1.0.0")
+        .replace("agent: agents/analyst.md", "agent: analyst")
+        .replace("agent: agents/architect.md", "agent: architect")
+        .replace("agent: agents/planner.md", "agent: planner")
+        .replace("agent: agents/developer.md", "agent: developer")
+        .replace("agent: agents/reviewer.md", "agent: reviewer")
+        .replace("agent: agents/tester.md", "agent: tester");
+
+    let published = state
+        .svc_market_publish_from_yaml(MarketPublishParams {
+            id: "feature-delivery-custom",
+            name: "标准特性研发交付流 (自定义)",
+            version: "1.0.0",
+            description: "基于内置模板派生",
+            tags: vec!["studio".into()],
+            workflow_yaml: &forked_yaml,
+            layout_json: None,
+        })
+        .unwrap();
+    assert_eq!(published.id, "feature-delivery-custom");
+    assert!(!published.tags.iter().any(|t| t == "builtin" || t == "official"));
+
+    let loaded_v1 = state
+        .svc_market_get_yaml("feature-delivery-custom", Some("1.0.0"))
+        .unwrap();
+    assert!(loaded_v1.contains("标准特性研发交付流 (自定义)"));
+
+    // 3. 同版本再次发布应立即刷新本地持久化缓存，不能返回旧 YAML
+    let updated_yaml = forked_yaml.replace("标准特性研发交付流 (自定义)", "标准特性研发交付流 v2");
+    state
+        .svc_market_publish_from_yaml(MarketPublishParams {
+            id: "feature-delivery-custom",
+            name: "标准特性研发交付流 v2",
+            version: "1.0.0",
+            description: "更新后的版本",
+            tags: vec!["studio".into()],
+            workflow_yaml: &updated_yaml,
+            layout_json: None,
+        })
+        .unwrap();
+    let loaded_v2 = state
+        .svc_market_get_yaml("feature-delivery-custom", Some("1.0.0"))
+        .unwrap();
+    assert!(loaded_v2.contains("标准特性研发交付流 v2"));
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn chat_attachments_and_images_persist_cleanly_and_pass_to_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let app_data = dir.path().join("app_data");
+    let ws_dir = dir.path().join("att_ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let state = DesktopAppState::boot(app_data, repo_root()).await.unwrap();
+    let ws = state
+        .svc_register_workspace("附件测试仓", &ws_dir.display().to_string())
+        .unwrap();
+
+    let wf_yaml = r#"
+schema: zeroflow/v1
+id: att-test-flow
+name: 附件与图片测试流
+version: 1.0.0
+orchestrator:
+  agent: builtins/agents/orchestrator.md
+  runtime: zero
+  model: zero/deterministic-v1
+shared:
+  runtime: zero
+  model: zero/deterministic-v1
+nodes:
+  - id: clarify
+    order: 1
+    name: 需求确认
+    artifacts:
+      - name: prd
+        type: markdown
+        path: review/prd.md
+"#;
+    let flow = state
+        .svc_start_flow(
+            &ws.id,
+            wf_yaml,
+            serde_json::json!({}),
+            Some("flow-att-001".into()),
+        )
+        .await
+        .unwrap();
+
+    // ".claude.json" -> "{\"ok\":true}\n" base64 = "eyJvayI6dHJ1ZX0K"
+    // 1x1 PNG bytes base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let json_b64 = "eyJvayI6dHJ1ZX0K";
+    let thumb_url = format!("data:image/png;base64,{png_b64}");
+
+    let reply = state
+        .svc_chat_orchestrator_with_attachments(
+            &ws.id,
+            &flow.flow_id,
+            "分析下这个文件和截图 [SIM:ECHO]",
+            &[
+                ChatAttachmentInput {
+                    id: "att-json-1".into(),
+                    name: ".claude.json".into(),
+                    mime: "application/json".into(),
+                    size: 12,
+                    data_base64: json_b64.into(),
+                    width: None,
+                    height: None,
+                    thumbnail_data_url: None,
+                },
+                ChatAttachmentInput {
+                    id: "att-img-1".into(),
+                    name: "screenshot.png".into(),
+                    mime: "image/png".into(),
+                    size: 68,
+                    data_base64: png_b64.into(),
+                    width: Some(1280),
+                    height: Some(720),
+                    thumbnail_data_url: Some(thumb_url.clone()),
+                },
+            ],
+            Some("zero"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1. Runtime (zf-runtime-zero) 必须收到结构化文件与图片附件
+    assert!(
+        reply.content.contains("file:.claude.json") && reply.content.contains("image:screenshot.png"),
+        "runtime reply missing attachments: {}",
+        reply.content
+    );
+
+    // 2. 人类消息记录中 content 必须纯净，不含 [files:...] 或 --- .claude.json --- 原始拼接
+    let transcripts = state
+        .svc_list_transcripts(&flow.flow_id, Some("orchestrator"), None)
+        .unwrap();
+    let human = transcripts.iter().find(|t| t.role == "human").unwrap();
+    assert_eq!(human.content, "分析下这个文件和截图 [SIM:ECHO]");
+    assert!(!human.content.contains("[files:"));
+    assert!(!human.content.contains("--- .claude.json ---"));
+
+    let meta: serde_json::Value = serde_json::from_str(&human.metadata_json).unwrap();
+    let atts = meta["attachments"].as_array().unwrap();
+    assert_eq!(atts.len(), 2);
+    assert_eq!(atts[0]["name"], ".claude.json");
+    assert_eq!(atts[0]["kind"], "text");
+    assert_eq!(atts[1]["name"], "screenshot.png");
+    assert_eq!(atts[1]["kind"], "image");
+    assert_eq!(atts[1]["width"], 1280);
+    assert_eq!(atts[1]["height"], 720);
+    assert_eq!(atts[1]["thumbnail_data_url"], thumb_url);
+
+    let json_rel = atts[0]["relative_path"].as_str().unwrap();
+    let img_rel = atts[1]["relative_path"].as_str().unwrap();
+    assert!(json_rel.starts_with("attachments/"));
+    assert!(img_rel.starts_with("attachments/"));
+
+    // 3. 文件必须真实物化在工作区镜像 `.zeroflow/flows/<flow_id>/attachments/...` 供所有外部 CLI Runtime 读取
+    assert!(ws_dir
+        .join(".zeroflow/flows")
+        .join(&flow.flow_id)
+        .join(json_rel)
+        .is_file());
+    assert!(ws_dir
+        .join(".zeroflow/flows")
+        .join(&flow.flow_id)
+        .join(img_rel)
+        .is_file());
+
+    // 4. 预览 RPC 能正确读回 UTF-8 文本与 Base64 原图，且严格拦截目录穿越
+    let json_preview = state
+        .svc_get_chat_attachment(&ws.id, &flow.flow_id, json_rel)
+        .await
+        .unwrap();
+    assert_eq!(json_preview.encoding, "utf8");
+    assert_eq!(json_preview.content, "{\"ok\":true}\n");
+
+    let img_preview = state
+        .svc_get_chat_attachment(&ws.id, &flow.flow_id, img_rel)
+        .await
+        .unwrap();
+    assert_eq!(img_preview.encoding, "base64");
+    assert_eq!(img_preview.mime, "image/png");
+    assert_eq!(img_preview.content, png_b64);
+
+    let traversal_err = state
+        .svc_get_chat_attachment(&ws.id, &flow.flow_id, "../flow.yaml")
+        .await
+        .unwrap_err();
+    assert!(traversal_err.contains("非法"));
+
+    // 5. 从 AI 回复节点真实分支出独立工作流：复制对话历史与附件文件，原流不受影响
+    let forked = state
+        .svc_fork_orchestrator_turn(&ws.id, &flow.flow_id, reply.id)
+        .await
+        .unwrap();
+    assert_ne!(forked.flow_id, flow.flow_id);
+    assert!(forked.inputs_json.contains("(分支)"));
+    let forked_msgs = state
+        .svc_list_transcripts(&forked.flow_id, Some("orchestrator"), None)
+        .unwrap();
+    assert_eq!(forked_msgs.len(), 2);
+    assert_eq!(forked_msgs[0].content, "分析下这个文件和截图 [SIM:ECHO]");
+    let forked_img = state
+        .svc_get_chat_attachment(&ws.id, &forked.flow_id, img_rel)
+        .await
+        .unwrap();
+    assert_eq!(forked_img.content, png_b64);
 
     state.shutdown().await;
 }

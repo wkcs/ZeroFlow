@@ -15,7 +15,8 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability, RuntimeInfo, TokenUsage,
+    AgentEvent, AttachmentItem, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability,
+    RuntimeInfo, TokenUsage,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -40,6 +41,9 @@ impl Drop for TempPromptFile {
 #[zpf_sdk::async_trait]
 impl AgentSessionResource for ClaudeSession {
     async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
+        let (use_stream_json_input, stdin_bytes) =
+            build_claude_stdin_payload(&self.req.prompt, &self.req.attachments);
+
         let mut cmd = Command::new(&self.binary);
         cmd.current_dir(&self.req.cwd)
             .args([
@@ -57,6 +61,9 @@ impl AgentSessionResource for ClaudeSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if use_stream_json_input {
+            cmd.args(["--input-format", "stream-json"]);
+        }
 
         if !self.req.model.trim().is_empty() && self.req.model != "default" {
             cmd.args(["--model", &self.req.model]);
@@ -94,6 +101,18 @@ impl AgentSessionResource for ClaudeSession {
         for dir in &self.req.skills_dirs {
             if !dir.trim().is_empty() {
                 cmd.args(["--add-dir", dir]);
+            }
+        }
+        let cwd_path = Path::new(&self.req.cwd);
+        let mut extra_att_dirs: Vec<PathBuf> = Vec::new();
+        for att in &self.req.attachments {
+            if let Some(parent) = Path::new(&att.path).parent() {
+                if !parent.starts_with(cwd_path)
+                    && !extra_att_dirs.iter().any(|d| d == parent)
+                {
+                    extra_att_dirs.push(parent.to_path_buf());
+                    cmd.args(["--add-dir", &parent.display().to_string()]);
+                }
             }
         }
         if let Some(rsid) = &self.req.resume_session_id {
@@ -176,11 +195,10 @@ impl AgentSessionResource for ClaudeSession {
             }
         };
 
-        // 通过 stdin 写入 prompt 并立即关闭，避免 Windows 32KB 命令行限制且保持非交互隔离
+        // 通过 stdin 写入 prompt（含图片时采用 stream-json 多模态协议）并立即关闭，避免 Windows 32KB 命令行限制且保持非交互隔离
         if let Some(mut stdin) = spawned.stdin.take() {
-            let prompt_bytes = self.req.prompt.as_bytes().to_vec();
             tokio::spawn(async move {
-                let _ = stdin.write_all(&prompt_bytes).await;
+                let _ = stdin.write_all(&stdin_bytes).await;
                 let _ = stdin.shutdown().await;
             });
         }
@@ -448,7 +466,11 @@ impl AgentSessionResource for ClaudeSession {
         Ok(())
     }
 
-    async fn send_followup(&self, _message: String) -> Result<WitResult<(), String>> {
+    async fn send_followup(
+        &self,
+        _message: String,
+        _attachments: Vec<AttachmentItem>,
+    ) -> Result<WitResult<(), String>> {
         Ok(WitResult::Err(
             "Claude Code 非交互单轮会话请通过 `--resume` 发起下一回合".into(),
         ))
@@ -1035,6 +1057,104 @@ fn read_version(bin: &str, env: &[EnvPair]) -> Option<String> {
     }
 }
 
+const MAX_CLAUDE_INLINE_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+fn normalize_claude_image_mime(att: &AttachmentItem) -> Option<&'static str> {
+    if !att.is_image {
+        return None;
+    }
+    let lower = att.mime.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "image/png" => return Some("image/png"),
+        "image/jpeg" | "image/jpg" => return Some("image/jpeg"),
+        "image/gif" => return Some("image/gif"),
+        "image/webp" => return Some("image/webp"),
+        _ => {}
+    }
+    let ext = Path::new(&att.path)
+        .extension()
+        .or_else(|| Path::new(&att.name).extension())
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => Some("image/png"),
+        Some("jpg") | Some("jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        let b1 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+        let b2 = if i + 2 < bytes.len() { bytes[i + 2] } else { 0 };
+        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if i + 1 < bytes.len() {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < bytes.len() {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+fn build_claude_stdin_payload(prompt: &str, attachments: &[AttachmentItem]) -> (bool, Vec<u8>) {
+    let mut blocks: Vec<Value> = Vec::new();
+    for att in attachments {
+        let Some(media_type) = normalize_claude_image_mime(att) else {
+            continue;
+        };
+        let path = Path::new(&att.path);
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CLAUDE_INLINE_IMAGE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        blocks.push(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": encode_base64(&bytes),
+            }
+        }));
+    }
+    if blocks.is_empty() {
+        return (false, prompt.as_bytes().to_vec());
+    }
+    blocks.push(json!({
+        "type": "text",
+        "text": prompt,
+    }));
+    let envelope = json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": blocks,
+        }
+    });
+    let mut bytes = serde_json::to_vec(&envelope).unwrap_or_else(|_| prompt.as_bytes().to_vec());
+    bytes.push(b'\n');
+    (true, bytes)
+}
+
 pub struct ClaudeRuntimePlugin {
     server: AdapterServer<ClaudeRuntimeImpl>,
 }
@@ -1075,5 +1195,47 @@ mod tests {
         } else {
             assert!(info.binary_path.is_some());
         }
+    }
+
+    #[test]
+    fn builds_stream_json_multimodal_payload_for_images() {
+        let dir = std::env::temp_dir().join(format!(
+            "zf-claude-img-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("shot.png");
+        let raw_png = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A];
+        std::fs::write(&img_path, raw_png).unwrap();
+
+        let (is_stream_json, bytes) = build_claude_stdin_payload(
+            "看看这张截图",
+            &[AttachmentItem {
+                name: "shot.png".into(),
+                mime: "image/png".into(),
+                path: img_path.display().to_string(),
+                size_bytes: raw_png.len() as u64,
+                is_image: true,
+            }],
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(is_stream_json);
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["type"], "user");
+        assert_eq!(parsed["message"]["role"], "user");
+        let content = parsed["message"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["source"]["media_type"], "image/png");
+        assert_eq!(content[0]["source"]["data"], encode_base64(&raw_png));
+        assert_eq!(content[1]["type"], "text");
+        assert_eq!(content[1]["text"], "看看这张截图");
+    }
+
+    #[test]
+    fn keeps_plain_text_stdin_without_images() {
+        let (is_stream_json, bytes) = build_claude_stdin_payload("普通文本提示", &[]);
+        assert!(!is_stream_json);
+        assert_eq!(bytes, "普通文本提示".as_bytes());
     }
 }

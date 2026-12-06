@@ -153,6 +153,52 @@ export function isBuiltinWorkflowEntry(entry: MarketEntry): boolean {
   );
 }
 
+export function isBuiltinWorkflowId(
+  id: string | undefined | null,
+  marketEntries: MarketEntry[]
+): boolean {
+  const clean = (id ?? "").trim();
+  if (!clean) return false;
+  if (clean === "feature-delivery" || clean === "hotfix-triage") return true;
+  return marketEntries.some((m) => m.id === clean && isBuiltinWorkflowEntry(m));
+}
+
+export function suggestForkWorkflowIdentity(
+  doc: { id?: string; name?: string } | null | undefined,
+  marketEntries: MarketEntry[]
+): { id: string; name: string; version: string } {
+  const existingIds = new Set(marketEntries.map((m) => m.id));
+  const rawBase = (doc?.id ?? "custom-workflow")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  const normalizedBase =
+    rawBase && /^[a-z]/.test(rawBase) ? rawBase.replace(/-custom(-\d+)?$/, "") : "custom-workflow";
+
+  let candidateId = `${normalizedBase}-custom`;
+  let suffix = 1;
+  while (existingIds.has(candidateId) || isBuiltinWorkflowId(candidateId, marketEntries)) {
+    suffix += 1;
+    candidateId = `${normalizedBase}-custom-${suffix}`;
+  }
+
+  const baseName = (doc?.name ?? "").trim().replace(/\s*\(自定义(?:\s*\d+)?\)$/, "");
+  const candidateName = baseName
+    ? suffix === 1
+      ? `${baseName} (自定义)`
+      : `${baseName} (自定义 ${suffix})`
+    : suffix === 1
+    ? "自定义工作流"
+    : `自定义工作流 ${suffix}`;
+
+  return {
+    id: candidateId,
+    name: candidateName,
+    version: "1.0.0",
+  };
+}
+
 /**
  * Mirrors Rust `zf_contracts::agent::normalize_agent_id`:
  * normalizes `builtins/agents/developer.md`, `zf.core/orchestrator`, `zf.builtin/developer`, `developer` -> `developer`.
