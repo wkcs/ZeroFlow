@@ -27,6 +27,7 @@ import type {
   RemoteProfileInput,
   RemoteTarget,
   RuntimeConfigInput,
+  RuntimeCommandsResult,
   RuntimeInfo,
   RuntimeView,
   SharedMcpInput,
@@ -1332,7 +1333,24 @@ const state: {
         supports_hooks: true,
         supports_mcp: true,
         supports_reasoning_effort: true,
+        supports_compact: true,
       },
+      slash_commands: [
+        {
+          name: "compact",
+          description: "压缩当前 Codex 会话上下文（thread/compact/start）",
+          argument_hint: null,
+          kind: "command",
+          source: "builtin",
+        },
+        {
+          name: "review",
+          description: "发起 Codex 原生代码审查（review/start）",
+          argument_hint: "[自定义审查要求，留空则审查未提交变更]",
+          kind: "command",
+          source: "builtin",
+        },
+      ],
       models: [
         {
           id: "gpt-6.2-sol",
@@ -1369,7 +1387,31 @@ const state: {
         supports_hooks: true,
         supports_mcp: true,
         supports_reasoning_effort: true,
+        supports_compact: true,
       },
+      slash_commands: [
+        {
+          name: "compact",
+          description: "压缩当前 Claude Code 会话上下文，释放 Token 空间",
+          argument_hint: "[可选压缩聚焦说明]",
+          kind: "command",
+          source: "builtin",
+        },
+        {
+          name: "context",
+          description: "查看当前会话上下文窗口占用详情",
+          argument_hint: null,
+          kind: "command",
+          source: "builtin",
+        },
+        {
+          name: "code-review",
+          description: "对当前改动执行 Claude Code 代码评审",
+          argument_hint: "[low|medium|high|xhigh|max]",
+          kind: "command",
+          source: "builtin",
+        },
+      ],
       models: [
         {
           id: "sonnet",
@@ -2300,6 +2342,45 @@ export const mockBackend = {
     };
     state.transcripts.push(humanMsg, replyMsg);
     return replyMsg;
+  },
+
+  clearOrchestratorSession: async (
+    _ws: string,
+    flowId: string
+  ): Promise<TranscriptItemRecord> => {
+    const now = new Date().toISOString();
+    const boundary: TranscriptItemRecord = {
+      id: state.transcripts.length + 1,
+      flow_id: flowId,
+      channel: "orchestrator",
+      node_key: null,
+      attempt: 1,
+      role: "system",
+      runtime_id: null,
+      model_id: null,
+      content: "新会话",
+      metadata_json: JSON.stringify({
+        session_boundary: true,
+        slash_command: "/clear",
+      }),
+      created_at: now,
+    };
+    state.transcripts.push(boundary);
+    return boundary;
+  },
+
+  probeRuntimeCommands: async (
+    _ws: string,
+    runtimeId: string,
+    _forceRefresh?: boolean
+  ): Promise<RuntimeCommandsResult> => {
+    const rt = state.runtimes.find((r) => r.id === runtimeId);
+    return {
+      runtime_id: runtimeId,
+      supports_compact: Boolean(rt?.capabilities.supports_compact),
+      commands: rt?.slash_commands ?? [],
+      scanned_at: new Date().toISOString(),
+    };
   },
 
   listTranscripts: async (

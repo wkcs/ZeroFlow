@@ -16,6 +16,7 @@ import {
   Image as ImageIcon,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   Settings2,
   Slash,
@@ -27,11 +28,25 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import type { ModelDescriptor, RuntimeStatus, RuntimeView } from "../../types";
+import type {
+  ModelDescriptor,
+  RuntimeStatus,
+  RuntimeView,
+  SharedSkill,
+  SlashCommandDescriptor,
+} from "../../types";
 import { AttachmentFileIcon, classifyAttachment } from "./ChatAttachmentChips";
 import { ChatAttachmentPreviewModal } from "./ChatAttachmentPreviewModal";
 import {
-  SLASH_COMMANDS,
+  buildSlashMenuItems,
+  detectSlashTrigger,
+  isSlashCommandText,
+  replaceTextRange,
+  searchSlashMenuItems,
+  type SlashMenuCategory,
+  type SlashMenuItem,
+} from "./composerSlashSearch";
+import {
   formatAttachmentSize,
   getAttachmentExtLabel,
   isImageAttachment,
@@ -51,6 +66,10 @@ interface Props {
   selectedRuntimeId: string;
   selectedModelId: string;
   selectedEffort: string;
+  providerCommands?: SlashCommandDescriptor[];
+  providerCommandsLoading?: boolean;
+  onRefreshProviderCommands?: () => void;
+  sharedSkills?: SharedSkill[];
   onSelectModel: (runtimeId: string, modelId: string, defaultEffort?: string) => void;
   onSelectEffort: (effort: string) => void;
   onSend: (payload: {
@@ -59,6 +78,7 @@ interface Props {
     slashCommand?: string;
   }) => Promise<void> | void;
   onExecuteSlash?: (cmd: SlashCommandDef, args: string) => Promise<boolean> | boolean;
+  onClearSession?: () => Promise<void> | void;
   onAttachmentError?: (message: string) => void;
   onOpenRuntimeSettings?: () => void;
   restoredDraft?: RestoredDraftPayload | null;
@@ -332,10 +352,15 @@ export function ChatComposer({
   selectedRuntimeId,
   selectedModelId,
   selectedEffort,
+  providerCommands = [],
+  providerCommandsLoading = false,
+  onRefreshProviderCommands,
+  sharedSkills = [],
   onSelectModel,
   onSelectEffort,
   onSend,
   onExecuteSlash,
+  onClearSession,
   onAttachmentError,
   onOpenRuntimeSettings,
   restoredDraft = null,
@@ -350,6 +375,7 @@ export function ChatComposer({
   disabled = false,
 }: Props) {
   const [text, setText] = useState("");
+  const [cursorPos, setCursorPos] = useState(0);
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [dragging, setDragging] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
@@ -429,24 +455,80 @@ export function ChatComposer({
     );
   }, [hoveredModelKey, visibleModelEntries, allModelEntries, selectedRuntimeId, selectedModelId]);
 
-  const slashQuery = useMemo(() => {
-    if (forceSlashOpen && !text.startsWith("/")) return "";
-    const match = /^\/([a-zA-Z0-9_-]*)$/.exec(text);
-    return match ? match[1].toLowerCase() : null;
-  }, [text, forceSlashOpen]);
+  const slashTrigger = useMemo(() => {
+    const detected = detectSlashTrigger(text, cursorPos);
+    if (detected) return detected;
+    if (forceSlashOpen) {
+      return { query: "", rangeStart: 0, rangeEnd: 0 };
+    }
+    return null;
+  }, [text, cursorPos, forceSlashOpen]);
 
-  const filteredCommands = useMemo(() => {
-    if (slashQuery === null) return [];
-    return SLASH_COMMANDS.filter((c) =>
-      c.command.slice(1).toLowerCase().startsWith(slashQuery)
-    );
-  }, [slashQuery]);
+  const effectiveProviderCommands = useMemo(() => {
+    if (providerCommands.length > 0) return providerCommands;
+    return activeRuntime?.scan?.slash_commands ?? [];
+  }, [providerCommands, activeRuntime]);
 
-  const slashOpen = slashQuery !== null && filteredCommands.length > 0;
+  const supportsCompact = useMemo(() => {
+    if (activeRuntime?.scan?.capabilities?.supports_compact !== undefined) {
+      return Boolean(activeRuntime.scan.capabilities.supports_compact);
+    }
+    return selectedRuntimeId === "claude-code" || selectedRuntimeId === "codex";
+  }, [activeRuntime, selectedRuntimeId]);
+
+  const filteredCommands = useMemo<SlashMenuItem[]>(() => {
+    if (!slashTrigger) return [];
+    const available = buildSlashMenuItems({
+      runtimeId: selectedRuntimeId,
+      runtimeDisplayName: activeRuntime?.display_name ?? (selectedRuntimeId || "Runtime"),
+      providerCommands: effectiveProviderCommands,
+      sharedSkills,
+      supportsCompact,
+      isAtPromptStart: slashTrigger.rangeStart === 0,
+    });
+    return searchSlashMenuItems(available, slashTrigger.query);
+  }, [
+    slashTrigger,
+    selectedRuntimeId,
+    activeRuntime?.display_name,
+    effectiveProviderCommands,
+    sharedSkills,
+    supportsCompact,
+  ]);
+
+  const slashGroups = useMemo(() => {
+    const order: SlashMenuCategory[] = ["builtin", "provider", "skill"];
+    const labels: Record<SlashMenuCategory, string> = {
+      builtin: "ZeroFlow 控制指令",
+      provider: `运行时原生指令 · ${activeRuntime?.display_name ?? (selectedRuntimeId || "Runtime")}`,
+      skill: "技能 (Skills)",
+    };
+    const grouped: Array<{
+      category: SlashMenuCategory;
+      title: string;
+      items: Array<{ item: SlashMenuItem; flatIndex: number }>;
+    }> = [];
+    const buckets = new Map<SlashMenuCategory, Array<{ item: SlashMenuItem; flatIndex: number }>>();
+    filteredCommands.forEach((item, flatIndex) => {
+      const list = buckets.get(item.category) ?? [];
+      list.push({ item, flatIndex });
+      buckets.set(item.category, list);
+    });
+    for (const cat of order) {
+      const list = buckets.get(cat);
+      if (list && list.length > 0) {
+        grouped.push({ category: cat, title: labels[cat], items: list });
+      }
+    }
+    return grouped;
+  }, [filteredCommands, activeRuntime?.display_name, selectedRuntimeId]);
+
+  const slashOpen =
+    slashTrigger !== null && (filteredCommands.length > 0 || providerCommandsLoading || forceSlashOpen);
 
   useEffect(() => {
     setSlashIndex(0);
-  }, [slashQuery]);
+  }, [slashTrigger?.query, slashTrigger?.rangeStart]);
 
   // Restore draft when user clicks Undo (↩) on the latest assistant turn
   useEffect(() => {
@@ -602,41 +684,94 @@ export function ChatComposer({
     });
   };
 
-  const triggerSlashCommand = async (cmd: SlashCommandDef, args = "") => {
+  const triggerSlashMenuItem = async (
+    item: SlashMenuItem,
+    mode: "execute" | "insert" = "execute"
+  ) => {
     setForceSlashOpen(false);
-    if (cmd.command === "/clear") {
+    const trigger = slashTrigger;
+
+    if (item.command === "/model") {
+      if (trigger && trigger.rangeEnd > trigger.rangeStart) {
+        const replaced = replaceTextRange(text, trigger.rangeStart, trigger.rangeEnd, "");
+        const cleaned = replaced.text.replace(/\s{2,}/g, " ").trimStart();
+        setText(cleaned);
+        setCursorPos(Math.min(replaced.cursor, cleaned.length));
+      } else if (text.trim() === "/model") {
+        setText("");
+        setCursorPos(0);
+      }
+      openModelPicker();
+      return;
+    }
+
+    if (mode === "insert" || item.insertOnly) {
+      const insertion = `${item.command} `;
+      const next = trigger
+        ? replaceTextRange(text, trigger.rangeStart, trigger.rangeEnd, insertion)
+        : { text: insertion, cursor: insertion.length };
+      setText(next.text);
+      setCursorPos(next.cursor);
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.selectionStart = next.cursor;
+          el.selectionEnd = next.cursor;
+        }
+      });
+      return;
+    }
+
+    if (item.command === "/clear") {
+      if (isBusy) {
+        onAttachmentError?.("请先等待当前回合完成或点击停止后再开启新会话");
+        return;
+      }
       setText("");
+      setCursorPos(0);
       setAttachments((prev) => {
         prev.forEach((a) => {
           if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
         });
         return [];
       });
+      await onClearSession?.();
       return;
     }
+
+    const cmdDef: SlashCommandDef = {
+      command: item.command,
+      label: item.label,
+      description: item.description,
+    };
     if (onExecuteSlash) {
-      const handled = await onExecuteSlash(cmd, args);
+      const handled = await onExecuteSlash(cmdDef, "");
       if (handled) {
         setText("");
+        setCursorPos(0);
         return;
       }
     }
-    const finalText = args ? `${cmd.command} ${args}` : cmd.command;
+
+    const finalText = item.command;
     if (isBusy && onQueueMessage) {
       onQueueMessage({ text: finalText, attachments: [...attachments] });
       setText("");
+      setCursorPos(0);
       setAttachments([]);
       return;
     }
     const curAtts = [...attachments];
     setText("");
+    setCursorPos(0);
     setAttachments([]);
     setSending(true);
     try {
       await onSend({
         text: finalText,
         attachments: curAtts,
-        slashCommand: cmd.command,
+        slashCommand: item.command,
       });
     } finally {
       setSending(false);
@@ -648,6 +783,7 @@ export function ChatComposer({
     if ((!trimmed && attachments.length === 0) || !onQueueMessage) return;
     onQueueMessage({ text: trimmed, attachments: [...attachments] });
     setText("");
+    setCursorPos(0);
     setAttachments([]);
     setForceSlashOpen(false);
   };
@@ -655,8 +791,17 @@ export function ChatComposer({
   const handleSteerCurrent = async () => {
     const trimmed = text.trim();
     if ((!trimmed && attachments.length === 0) || !onSteerMessage) return;
+    // Slash commands wait for the active turn to finish rather than steering mid-turn (t3code)
+    if (isSlashCommandText(trimmed, attachments.length)) {
+      if (onQueueMessage) {
+        handleQueueCurrent();
+        onAttachmentError?.("斜杠命令需等待当前回合完成后执行，已加入待发送队列");
+      }
+      return;
+    }
     const curAtts = [...attachments];
     setText("");
+    setCursorPos(0);
     setAttachments([]);
     setForceSlashOpen(false);
     await onSteerMessage({ text: trimmed, attachments: curAtts });
@@ -666,13 +811,68 @@ export function ChatComposer({
     const trimmed = text.trim();
     if ((!trimmed && attachments.length === 0) || disabled) return;
 
-    if (trimmed.startsWith("/")) {
-      const parts = trimmed.split(/\s+/);
-      const matched = SLASH_COMMANDS.find((c) => c.command === parts[0]);
-      if (matched) {
-        await triggerSlashCommand(matched, parts.slice(1).join(" "));
+    if (isSlashCommandText(trimmed, attachments.length)) {
+      const firstToken = trimmed.split(/\s+/, 1)[0] ?? "";
+      const lowerToken = firstToken.toLowerCase();
+      const args = trimmed.slice(firstToken.length).trim();
+
+      if (lowerToken === "/model" && !args) {
+        setText("");
+        setCursorPos(0);
+        setForceSlashOpen(false);
+        openModelPicker();
         return;
       }
+      if (lowerToken === "/clear" && !args) {
+        if (isBusy) {
+          onAttachmentError?.("请先等待当前回合完成或点击停止后再开启新会话");
+          return;
+        }
+        setText("");
+        setCursorPos(0);
+        setForceSlashOpen(false);
+        setAttachments((prev) => {
+          prev.forEach((a) => {
+            if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+          });
+          return [];
+        });
+        await onClearSession?.();
+        return;
+      }
+      if (onExecuteSlash) {
+        const handled = await onExecuteSlash(
+          { command: lowerToken, label: firstToken, description: "" },
+          args
+        );
+        if (handled) {
+          setText("");
+          setCursorPos(0);
+          setForceSlashOpen(false);
+          return;
+        }
+      }
+      if (isBusy && onQueueMessage) {
+        onQueueMessage({ text: trimmed, attachments: [] });
+        setText("");
+        setCursorPos(0);
+        setForceSlashOpen(false);
+        return;
+      }
+      setText("");
+      setCursorPos(0);
+      setForceSlashOpen(false);
+      setSending(true);
+      try {
+        await onSend({
+          text: trimmed,
+          attachments: [],
+          slashCommand: lowerToken,
+        });
+      } finally {
+        setSending(false);
+      }
+      return;
     }
 
     if (isBusy || sending) {
@@ -681,6 +881,7 @@ export function ChatComposer({
     }
 
     setText("");
+    setCursorPos(0);
     setForceSlashOpen(false);
     const currentAtts = [...attachments];
     setAttachments([]);
@@ -693,7 +894,7 @@ export function ChatComposer({
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (slashOpen) {
+    if (slashOpen && filteredCommands.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
         setSlashIndex((i) => (i + 1) % filteredCommands.length);
@@ -704,10 +905,16 @@ export function ChatComposer({
         setSlashIndex((i) => (i - 1 + filteredCommands.length) % filteredCommands.length);
         return;
       }
-      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+      if (e.key === "Tab") {
         e.preventDefault();
         const chosen = filteredCommands[slashIndex];
-        if (chosen) void triggerSlashCommand(chosen);
+        if (chosen) void triggerSlashMenuItem(chosen, "insert");
+        return;
+      }
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        const chosen = filteredCommands[slashIndex];
+        if (chosen) void triggerSlashMenuItem(chosen, "execute");
         return;
       }
       if (e.key === "Escape") {
@@ -946,20 +1153,65 @@ export function ChatComposer({
 
         {slashOpen && (
           <div ref={slashMenuRef} className="zf-composer-popover zf-slash-menu" role="listbox">
-            {filteredCommands.map((cmd, idx) => (
-              <button
-                key={cmd.command}
-                type="button"
-                role="option"
-                aria-selected={idx === slashIndex}
-                className={`zf-slash-item ${idx === slashIndex ? "is-active" : ""}`.trim()}
-                onMouseEnter={() => setSlashIndex(idx)}
-                onClick={() => void triggerSlashCommand(cmd)}
-              >
-                <span className="zf-slash-cmd zf-mono">{cmd.label}</span>
-                <span className="zf-slash-desc">{cmd.description}</span>
-              </button>
-            ))}
+            {slashGroups.length === 0 ? (
+              <div className="zf-slash-empty">
+                {providerCommandsLoading
+                  ? "正在探测当前运行时原生斜杠命令..."
+                  : "没有匹配的斜杠命令"}
+              </div>
+            ) : (
+              slashGroups.map((group) => (
+                <div key={group.category} className="zf-slash-group">
+                  <div className="zf-slash-group-head">
+                    <span>{group.title}</span>
+                    {group.category === "provider" && onRefreshProviderCommands && (
+                      <button
+                        type="button"
+                        className="zf-slash-refresh-btn"
+                        title="重新探测运行时命令与技能"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRefreshProviderCommands();
+                        }}
+                      >
+                        <RefreshCw
+                          size={11}
+                          className={providerCommandsLoading ? "zf-spin-icon" : ""}
+                        />
+                      </button>
+                    )}
+                  </div>
+                  {group.items.map(({ item, flatIndex }) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="option"
+                      aria-selected={flatIndex === slashIndex}
+                      className={`zf-slash-item ${
+                        flatIndex === slashIndex ? "is-active" : ""
+                      }`.trim()}
+                      onMouseEnter={() => setSlashIndex(flatIndex)}
+                      onClick={() => void triggerSlashMenuItem(item, "execute")}
+                    >
+                      <span className="zf-slash-cmd-wrap">
+                        <span className="zf-slash-cmd zf-mono">{item.label}</span>
+                        {item.argumentHint && (
+                          <span className="zf-slash-arg-hint zf-mono">{item.argumentHint}</span>
+                        )}
+                      </span>
+                      <span className="zf-slash-meta">
+                        <span className="zf-slash-desc" title={item.description}>
+                          {item.description}
+                        </span>
+                        {item.sourceLabel && (
+                          <span className="zf-slash-badge">{item.sourceLabel}</span>
+                        )}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ))
+            )}
           </div>
         )}
 
@@ -1043,9 +1295,19 @@ export function ChatComposer({
           value={text}
           onChange={(e) => {
             setText(e.target.value);
+            setCursorPos(e.target.selectionStart ?? e.target.value.length);
             if (forceSlashOpen && !e.target.value.startsWith("/")) {
               setForceSlashOpen(false);
             }
+          }}
+          onSelect={(e) => {
+            setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
+          }}
+          onClick={(e) => {
+            setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
+          }}
+          onKeyUp={(e) => {
+            setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
           }}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
@@ -1349,9 +1611,17 @@ export function ChatComposer({
               onClick={() => {
                 if (slashOpen) {
                   setForceSlashOpen(false);
-                  if (text === "/") setText("");
+                  if (text === "/") {
+                    setText("");
+                    setCursorPos(0);
+                  }
                 } else {
-                  if (!text.startsWith("/")) setText("/");
+                  if (!text.startsWith("/")) {
+                    setText("/");
+                    setCursorPos(1);
+                  } else {
+                    setCursorPos(text.length);
+                  }
                   setForceSlashOpen(true);
                   closeModelPicker();
                   textareaRef.current?.focus();

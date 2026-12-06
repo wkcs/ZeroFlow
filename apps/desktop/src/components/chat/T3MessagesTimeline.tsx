@@ -921,6 +921,13 @@ export const T3MessagesTimeline = memo(function T3MessagesTimeline({
       <div ref={scrollRef} className="zf-t3-viewport" onScroll={handleScroll}>
         <div className="zf-t3-column">
           {turns.map((t, idx) => {
+            if (t.session_boundary) {
+              return (
+                <div key={t.key} className="zf-t3-session-divider" role="separator">
+                  <span>{t.content || "新会话"}</span>
+                </div>
+              );
+            }
             if (t.role === "human") {
               return (
                 <HumanMessageCard

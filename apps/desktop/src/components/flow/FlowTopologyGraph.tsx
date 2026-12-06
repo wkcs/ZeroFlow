@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import yaml from "js-yaml";
 import {
   Background,
   BackgroundVariant,
@@ -11,9 +12,10 @@ import {
   type Node,
   type ReactFlowInstance,
 } from "@xyflow/react";
-import { CornerUpLeft } from "lucide-react";
+import { CornerUpLeft, Layers, Sparkles } from "lucide-react";
 import { useTheme } from "../../theme/ThemeProvider";
 import type { EdgeRecord, NodeKind, NodeRecord, OutputPortSpec } from "../../types";
+import { Badge, Button, StatusBadge } from "../ui";
 import {
   StudioFlowEdge,
   type StudioFlowEdgeData,
@@ -23,6 +25,13 @@ import {
   type LayoutEdgeInput,
   type LayoutNodeInput,
 } from "../studio/studioLayout";
+import {
+  defaultOutputsForKind,
+  ensureScopeControlNodes,
+  inferNodeKind,
+  type StudioNodeData,
+  type StudioWorkflowDoc,
+} from "../studio/studioModel";
 import {
   FlowTopologyNode,
   TOPO_CONTROL_SIZE,
@@ -42,6 +51,7 @@ const EDGE_TYPES = {
 interface Props {
   flowId: string;
   flowStatus: string;
+  workflowYaml?: string;
   nodes: NodeRecord[];
   edges: EdgeRecord[];
   selectedNodeKey: string | null;
@@ -53,6 +63,7 @@ interface Props {
   onHighlightNode?: (nodeKey: string) => void;
   onViewOrchestratorTrace?: (nodeKey: string) => void;
   onInterruptNode?: (nodeKey: string) => void;
+  onExpandDynamicNode?: (nodeKey: string) => Promise<void> | void;
 }
 
 const TERMINAL_FLOW_STATUSES = new Set([
@@ -94,6 +105,138 @@ function resolveOutputs(node: NodeRecord): OutputPortSpec[] {
   if (node.kind === "end") return [];
   if (node.outputs && node.outputs.length > 0) return node.outputs;
   return [{ id: "next", kind: "next", label: "下一步" }];
+}
+
+function collectNodeSegments(
+  nodesByKey: Map<string, NodeRecord>,
+  nodeKey: string
+): string[] {
+  const real = nodesByKey.get(nodeKey);
+  if (real) {
+    const segs: string[] = [];
+    let cur: NodeRecord | undefined = real;
+    const seen = new Set<string>();
+    while (cur && !seen.has(cur.node_key)) {
+      seen.add(cur.node_key);
+      segs.unshift(cur.node_id);
+      cur = cur.parent_node_key ? nodesByKey.get(cur.parent_node_key) : undefined;
+    }
+    if (segs.length > 0) return segs;
+  }
+  return nodeKey.split("/").filter(Boolean);
+}
+
+function findSpecNodeByKey(
+  doc: StudioWorkflowDoc | null,
+  nodesByKey: Map<string, NodeRecord>,
+  nodeKey: string
+): StudioNodeData | null {
+  if (!doc || !Array.isArray(doc.nodes)) return null;
+  const segments = collectNodeSegments(nodesByKey, nodeKey);
+  if (segments.length === 0) return null;
+
+  let curNodes: StudioNodeData[] = doc.nodes;
+  let matched: StudioNodeData | null = null;
+  let resolvedViaDynamicFallback = false;
+
+  for (const seg of segments) {
+    const direct = curNodes.find((n) => n.id === seg);
+    if (direct) {
+      matched = direct;
+      resolvedViaDynamicFallback = false;
+      curNodes = direct.workflow?.nodes ?? [];
+      continue;
+    }
+    if (matched && matched.dynamic && inferNodeKind(matched) === "workflow") {
+      // Dynamic workflow container expands into per-item child instances whose own sub-topology uses the container's workflow spec.
+      resolvedViaDynamicFallback = true;
+      curNodes = matched.workflow?.nodes ?? [];
+      continue;
+    }
+    return null;
+  }
+
+  if (resolvedViaDynamicFallback) {
+    const realNode = nodesByKey.get(nodeKey);
+    if (realNode && realNode.kind !== "workflow" && !realNode.is_dynamic) {
+      return null;
+    }
+  }
+
+  return matched;
+}
+
+function buildTemplateScope(
+  flowId: string,
+  scopeKey: string,
+  specNode: StudioNodeData
+): { nodes: NodeRecord[]; edges: EdgeRecord[] } {
+  if (
+    inferNodeKind(specNode) !== "workflow" ||
+    !specNode.workflow ||
+    (specNode.workflow.nodes ?? []).length === 0
+  ) {
+    return { nodes: [], edges: [] };
+  }
+
+  const { nodes: rawNodes, edges: rawEdges } = ensureScopeControlNodes(
+    specNode.workflow.nodes ?? [],
+    specNode.workflow.edges ?? []
+  );
+
+  const nodes: NodeRecord[] = rawNodes.map((sn, idx) => {
+    const kind = inferNodeKind(sn);
+    const outputs =
+      kind === "end"
+        ? []
+        : sn.outputs && sn.outputs.length > 0
+        ? sn.outputs
+        : defaultOutputsForKind(kind);
+    return {
+      flow_id: flowId,
+      node_key: `${scopeKey}/${sn.id}`,
+      parent_node_key: scopeKey,
+      node_id: sn.id,
+      title: sn.name || sn.id,
+      dir_rel_path: `${String(sn.order ?? idx).padStart(2, "0")}-${sn.id}`,
+      kind,
+      is_dynamic: Boolean(sn.dynamic),
+      mode: "template_preview",
+      status: "pending",
+      depends_on: (sn.depends_on ?? []).map((d) => `${scopeKey}/${d}`),
+      outputs,
+      active_output: null,
+      agent_id:
+        kind === "workflow"
+          ? sn.workflow?.orchestrator?.agent ?? null
+          : sn.agent ?? null,
+      runtime_id: sn.runtime ?? null,
+      model_id: sn.model ?? null,
+      resume_session_id: null,
+      last_summary: null,
+      attempts: 0,
+      rework_count: 0,
+      human_turns: 0,
+      started_at: null,
+      finished_at: null,
+    };
+  });
+
+  const nodeKeySet = new Set(nodes.map((n) => n.node_key));
+  const edges: EdgeRecord[] = rawEdges
+    .map((se) => ({
+      flow_id: flowId,
+      edge_id: `tpl::${scopeKey}::${se.id}`,
+      scope_node_key: scopeKey,
+      source_key: `${scopeKey}/${se.source}`,
+      source_output: se.source_output || "next",
+      target_key: `${scopeKey}/${se.target}`,
+      label: se.label ?? null,
+      active: false,
+    }))
+    .filter((e) => nodeKeySet.has(e.source_key) && nodeKeySet.has(e.target_key));
+
+  return { nodes, edges };
 }
 
 function resolveEdgePresentation(
@@ -201,6 +344,7 @@ function resolveEdgePresentation(
 export function FlowTopologyGraph({
   flowId,
   flowStatus,
+  workflowYaml,
   nodes,
   edges,
   selectedNodeKey,
@@ -212,6 +356,7 @@ export function FlowTopologyGraph({
   onHighlightNode,
   onViewOrchestratorTrace,
   onInterruptNode,
+  onExpandDynamicNode,
 }: Props) {
   const { resolvedMode } = useTheme();
   const rfRef = useRef<ReactFlowInstance<Node<FlowTopologyNodeData>, Edge<StudioFlowEdgeData>> | null>(
@@ -231,6 +376,7 @@ export function FlowTopologyGraph({
   );
   const [rfNodes, setRfNodes, onNodesChange] = useNodesState<Node<FlowTopologyNodeData>>([]);
   const [rfEdges, setRfEdges, onEdgesChange] = useEdgesState<Edge<StudioFlowEdgeData>>([]);
+  const [expandingKey, setExpandingKey] = useState<string | null>(null);
 
   // 缓存每个作用域的布局坐标，避免实时对话刷新节点状态时抖动或丢失位置
   const layoutCacheRef = useRef<Map<string, Record<string, { x: number; y: number }>>>(new Map());
@@ -288,6 +434,16 @@ export function FlowTopologyGraph({
   const byKey = useMemo(() => new Map(nodes.map((n) => [n.node_key, n])), [nodes]);
   const activeKeySet = useMemo(() => new Set(activeNodeKeys), [activeNodeKeys]);
 
+  const parsedWorkflowDoc = useMemo<StudioWorkflowDoc | null>(() => {
+    if (!workflowYaml?.trim()) return null;
+    try {
+      const doc = yaml.load(workflowYaml) as StudioWorkflowDoc | null;
+      return doc && typeof doc === "object" && Array.isArray(doc.nodes) ? doc : null;
+    } catch {
+      return null;
+    }
+  }, [workflowYaml]);
+
   const childrenByParent = useMemo(() => {
     const map = new Map<string, NodeRecord[]>();
     for (const n of nodes) {
@@ -300,21 +456,44 @@ export function FlowTopologyGraph({
     return map;
   }, [nodes]);
 
-  // 若当前钻取的子作用域节点已不存在，安全回退到顶层
+  const currentRealScopeNode = scopeKey ? byKey.get(scopeKey) ?? null : null;
+  const currentScopeSpec = useMemo(
+    () => (scopeKey ? findSpecNodeByKey(parsedWorkflowDoc, byKey, scopeKey) : null),
+    [parsedWorkflowDoc, byKey, scopeKey]
+  );
+
+  // 若当前钻取的子作用域节点已不存在（且不在模板声明中），安全回退到顶层
   useEffect(() => {
-    if (scopeKey && !byKey.has(scopeKey)) {
+    if (scopeKey && !byKey.has(scopeKey) && !currentScopeSpec) {
       setScopeKey(null);
     }
-  }, [scopeKey, byKey, setScopeKey]);
+  }, [scopeKey, byKey, currentScopeSpec, setScopeKey]);
 
   const enterSubworkflow = useCallback(
     (nodeKey: string) => {
       const kids = childrenByParent.get(nodeKey) ?? [];
-      if (kids.length === 0) return;
+      const realNode = byKey.get(nodeKey);
+      const spec = findSpecNodeByKey(parsedWorkflowDoc, byKey, nodeKey);
+      const isWf = realNode
+        ? realNode.kind === "workflow"
+        : Boolean(spec && inferNodeKind(spec) === "workflow");
+      const hasTemplate =
+        isWf &&
+        Boolean(spec) &&
+        inferNodeKind(spec!) === "workflow" &&
+        (spec!.workflow?.nodes?.length ?? 0) > 0;
+      const canEnterNode =
+        kids.length > 0 ||
+        Boolean(realNode?.is_dynamic) ||
+        (Boolean(spec?.dynamic) && !realNode) ||
+        hasTemplate;
+      if (!canEnterNode) return;
       setScopeKey(nodeKey);
-      onHighlightNode?.(nodeKey);
+      if (realNode) {
+        onHighlightNode?.(nodeKey);
+      }
     },
-    [childrenByParent, setScopeKey, onHighlightNode]
+    [childrenByParent, byKey, parsedWorkflowDoc, setScopeKey, onHighlightNode]
   );
 
   // 统计每个容器节点的后代运行态（用于在顶层卡片直观感知内部执行进度）
@@ -342,20 +521,41 @@ export function FlowTopologyGraph({
   const isFlowTerminal = TERMINAL_FLOW_STATUSES.has(flowStatus) || rootEndCompleted;
   const isFlowPending = flowStatus === "pending";
 
-  const scopeNodes = useMemo(
+  const realScopeNodes = useMemo(
     () => nodes.filter((n) => (n.parent_node_key ?? null) === scopeKey),
     [nodes, scopeKey]
   );
 
-  const scopeEdges = useMemo(() => {
-    const keySet = new Set(scopeNodes.map((n) => n.node_key));
-    return edges.filter(
+  const { scopeNodes, scopeEdges, isTemplateScope } = useMemo(() => {
+    if (scopeKey !== null && realScopeNodes.length === 0 && currentScopeSpec) {
+      const tpl = buildTemplateScope(flowId, scopeKey, currentScopeSpec);
+      if (tpl.nodes.length > 0) {
+        return {
+          scopeNodes: tpl.nodes,
+          scopeEdges: tpl.edges,
+          isTemplateScope: true,
+        };
+      }
+      return {
+        scopeNodes: [] as NodeRecord[],
+        scopeEdges: [] as EdgeRecord[],
+        isTemplateScope: false,
+      };
+    }
+
+    const keySet = new Set(realScopeNodes.map((n) => n.node_key));
+    const filteredEdges = edges.filter(
       (e) =>
         (e.scope_node_key ?? null) === scopeKey &&
         keySet.has(e.source_key) &&
         keySet.has(e.target_key)
     );
-  }, [edges, scopeNodes, scopeKey]);
+    return {
+      scopeNodes: realScopeNodes,
+      scopeEdges: filteredEdges,
+      isTemplateScope: false,
+    };
+  }, [flowId, scopeKey, realScopeNodes, currentScopeSpec, edges]);
 
   const structureSig = useMemo(() => {
     const nSig = scopeNodes
@@ -366,8 +566,8 @@ export function FlowTopologyGraph({
       .map((e) => `${e.source_key}:${e.source_output}->${e.target_key}`)
       .sort()
       .join("|");
-    return `${flowId}::${scopeKey ?? "root"}::${nSig}::${eSig}`;
-  }, [flowId, scopeKey, scopeNodes, scopeEdges]);
+    return `${flowId}::${scopeKey ?? "root"}::${isTemplateScope ? "tpl" : "live"}::${nSig}::${eSig}`;
+  }, [flowId, scopeKey, isTemplateScope, scopeNodes, scopeEdges]);
 
   // 同步当前作用域的 React Flow 节点与边（保留已测量的尺寸，避免刷新时消失或跳动）
   useEffect(() => {
@@ -402,8 +602,18 @@ export function FlowTopologyGraph({
     setRfNodes((prev) => {
       const prevMap = new Map(prev.map((n) => [n.id, n]));
       return scopeNodes.map((n, idx) => {
-        const kids = childrenByParent.get(n.node_key) ?? [];
-        const isContainer = n.kind === "workflow" || (n.is_dynamic && kids.length > 0);
+        const kids = isTemplateScope ? [] : childrenByParent.get(n.node_key) ?? [];
+        const spec = findSpecNodeByKey(parsedWorkflowDoc, byKey, n.node_key);
+        const tplCount =
+          n.kind === "workflow" &&
+          kids.length === 0 &&
+          spec &&
+          inferNodeKind(spec) === "workflow" &&
+          (spec.workflow?.nodes?.length ?? 0) > 0
+            ? ensureScopeControlNodes(spec.workflow!.nodes, spec.workflow!.edges ?? []).nodes.length
+            : 0;
+        const isContainer = n.kind === "workflow" || Boolean(n.is_dynamic);
+        const canEnter = kids.length > 0 || tplCount > 0 || Boolean(n.is_dynamic);
         const doneChildCount = kids.filter((c) => c.status === "completed").length;
         const pos = posMap[n.node_key] ?? { x: 160, y: 28 + idx * 140 };
         const existing = prevMap.get(n.node_key);
@@ -413,14 +623,19 @@ export function FlowTopologyGraph({
           order: inferOrder(n, idx),
           selected: selectedNodeKey === n.node_key,
           isContainer,
+          canEnter,
+          isTemplatePreview: isTemplateScope,
+          templateChildCount: tplCount,
           childCount: kids.length,
           doneChildCount,
-          hasRunningDescendant: runningContainerSet.has(n.node_key),
-          isLiveActive: activeKeySet.has(n.node_key),
-          onEnterSubworkflow: isContainer && kids.length > 0 ? enterSubworkflow : undefined,
+          hasRunningDescendant: isTemplateScope ? false : runningContainerSet.has(n.node_key),
+          isLiveActive: isTemplateScope ? false : activeKeySet.has(n.node_key),
+          onEnterSubworkflow: canEnter ? enterSubworkflow : undefined,
           onViewOrchestratorTrace:
-            n.kind === "workflow" ? onViewOrchestratorTrace ?? onSelectNode : undefined,
-          onInterruptNode,
+            !isTemplateScope && n.kind === "workflow"
+              ? onViewOrchestratorTrace ?? onSelectNode
+              : undefined,
+          onInterruptNode: isTemplateScope ? undefined : onInterruptNode,
         };
 
         if (existing) {
@@ -504,13 +719,48 @@ export function FlowTopologyGraph({
     setRfNodes,
     setRfEdges,
     scheduleFitView,
+    parsedWorkflowDoc,
+    isTemplateScope,
   ]);
 
-  const currentScopeNode = scopeKey ? byKey.get(scopeKey) ?? null : null;
-  const parentScopeKey = currentScopeNode?.parent_node_key ?? null;
+  const handleTriggerExpand = useCallback(
+    async (nodeKey: string) => {
+      if (!onExpandDynamicNode) return;
+      setExpandingKey(nodeKey);
+      try {
+        await onExpandDynamicNode(nodeKey);
+      } finally {
+        setExpandingKey(null);
+      }
+    },
+    [onExpandDynamicNode]
+  );
+
+  const parentScopeKey = currentRealScopeNode
+    ? currentRealScopeNode.parent_node_key ?? null
+    : scopeKey && scopeKey.includes("/")
+    ? scopeKey.slice(0, scopeKey.lastIndexOf("/"))
+    : null;
   const parentScopeLabel = parentScopeKey
-    ? byKey.get(parentScopeKey)?.title ?? parentScopeKey
+    ? byKey.get(parentScopeKey)?.title ??
+      findSpecNodeByKey(parsedWorkflowDoc, byKey, parentScopeKey)?.name ??
+      parentScopeKey
     : "主流程";
+
+  const canManualExpandScope = Boolean(
+    currentRealScopeNode?.is_dynamic &&
+      currentRealScopeNode.status === "ready" &&
+      onExpandDynamicNode
+  );
+  const scopeStatus = currentRealScopeNode?.status ?? "pending";
+  const emptyScopeDesc =
+    scopeStatus === "pending"
+      ? "该动态节点尚未到达执行阶段，上游前置节点完成后将根据计划动态裂化生成子任务拓扑。"
+      : scopeStatus === "ready"
+      ? "该动态节点已就绪，等待编排 Agent 或手动触发动态裂化展开。"
+      : scopeStatus === "expanding" || scopeStatus === "waiting_plan_approval"
+      ? "正在解析动态计划并准备裂化子任务，或等待人工审批动态计划。"
+      : "该动态节点当前暂无已裂化的子任务实例。";
 
   return (
     <div className="zf-topo-shell">
@@ -526,6 +776,83 @@ export function FlowTopologyGraph({
             <span>返回上一级</span>
           </button>
         )}
+        {scopeKey !== null && isTemplateScope && (
+          <div className="zf-topo-scope-badge">
+            <Layers size={12} />
+            <span>动态模板预览 · 待裂化展开</span>
+            {canManualExpandScope && currentRealScopeNode && (
+              <Button
+                variant="primary"
+                size="xs"
+                disabled={expandingKey === currentRealScopeNode.node_key}
+                onClick={() => void handleTriggerExpand(currentRealScopeNode.node_key)}
+              >
+                <Sparkles size={11} />
+                {expandingKey === currentRealScopeNode.node_key ? "展开中..." : "立即展开"}
+              </Button>
+            )}
+          </div>
+        )}
+        {scopeKey !== null && scopeNodes.length === 0 && (
+          <div className="zf-topo-empty-scope">
+            <div className="zf-topo-empty-scope-card">
+              <div className="zf-topo-empty-scope-head">
+                <Badge variant="dynamic">
+                  <Layers size={10} /> 动态节点
+                </Badge>
+                <StatusBadge status={scopeStatus} />
+              </div>
+              <div className="zf-topo-empty-scope-title">
+                {currentRealScopeNode?.title ?? currentScopeSpec?.name ?? scopeKey}
+              </div>
+              <div className="zf-topo-empty-scope-desc">{emptyScopeDesc}</div>
+              {currentScopeSpec && (
+                <div className="zf-topo-empty-scope-meta">
+                  {currentScopeSpec.plan_source && (
+                    <Badge variant="neutral" mono>
+                      plan: {currentScopeSpec.plan_source}
+                    </Badge>
+                  )}
+                  {typeof currentScopeSpec.constraints?.max_nodes === "number" && (
+                    <Badge variant="neutral">
+                      上限 {currentScopeSpec.constraints.max_nodes} 节点
+                    </Badge>
+                  )}
+                  {typeof currentScopeSpec.constraints?.max_concurrency === "number" && (
+                    <Badge variant="neutral">
+                      并发 {currentScopeSpec.constraints.max_concurrency}
+                    </Badge>
+                  )}
+                  {currentScopeSpec.join_policy && (
+                    <Badge variant="neutral" mono>
+                      join: {currentScopeSpec.join_policy}
+                    </Badge>
+                  )}
+                  {(currentScopeSpec.agent || currentRealScopeNode?.agent_id) && (
+                    <Badge variant="neutral" mono>
+                      {currentScopeSpec.agent ?? currentRealScopeNode?.agent_id}
+                    </Badge>
+                  )}
+                </div>
+              )}
+              {canManualExpandScope && currentRealScopeNode && (
+                <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 2 }}>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={expandingKey === currentRealScopeNode.node_key}
+                    onClick={() => void handleTriggerExpand(currentRealScopeNode.node_key)}
+                  >
+                    <Sparkles size={12} />
+                    {expandingKey === currentRealScopeNode.node_key
+                      ? "正在展开..."
+                      : "立即展开动态节点"}
+                  </Button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
         <div className="zf-topo-canvas">
           <ReactFlow
             colorMode={resolvedMode}
@@ -539,9 +866,12 @@ export function FlowTopologyGraph({
             nodesConnectable={false}
             elementsSelectable
             onNodeClick={(_, n) => {
+              if (n.data.isTemplatePreview) {
+                return;
+              }
               const isControl =
                 n.data.node.kind === "start" || n.data.node.kind === "end";
-              if (isControl || (n.data.isContainer && n.data.childCount > 0)) {
+              if (isControl || n.data.canEnter) {
                 if (onHighlightNode) {
                   onHighlightNode(n.id);
                 } else {
@@ -552,7 +882,7 @@ export function FlowTopologyGraph({
               onSelectNode(n.id);
             }}
             onNodeDoubleClick={(_, n) => {
-              if (n.data.isContainer && n.data.childCount > 0) {
+              if (n.data.canEnter) {
                 enterSubworkflow(n.id);
               }
             }}

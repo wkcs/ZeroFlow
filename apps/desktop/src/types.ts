@@ -282,6 +282,21 @@ export interface ModelDescriptor {
   supported_reasoning_efforts: string[];
 }
 
+export interface SlashCommandDescriptor {
+  name: string;
+  description?: string | null;
+  argument_hint?: string | null;
+  kind: "command" | "skill" | string;
+  source?: string | null;
+}
+
+export interface RuntimeCommandsResult {
+  runtime_id: string;
+  supports_compact: boolean;
+  commands: SlashCommandDescriptor[];
+  scanned_at: string;
+}
+
 export interface RuntimeInfo {
   id: string;
   display_name: string;
@@ -297,8 +312,10 @@ export interface RuntimeInfo {
     supports_hooks: boolean;
     supports_mcp: boolean;
     supports_reasoning_effort: boolean;
+    supports_compact?: boolean;
   };
   models: ModelDescriptor[];
+  slash_commands?: SlashCommandDescriptor[];
 }
 
 export type RuntimeStatus = "ready" | "need_login" | "offline" | "disabled";

@@ -1765,6 +1765,52 @@
   max-width: 100%;
 }
 
+.zf-slash-menu {
+  max-height: 320px;
+}
+
+.zf-slash-empty {
+  padding: 12px 10px;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-muted);
+  text-align: center;
+}
+
+.zf-slash-group + .zf-slash-group {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--zf-border-subtle);
+}
+
+.zf-slash-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 9px 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--zf-text-muted);
+  letter-spacing: 0.02em;
+}
+
+.zf-slash-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: var(--zf-radius-sm);
+  background: transparent;
+  color: var(--zf-text-muted);
+  cursor: pointer;
+}
+
+.zf-slash-refresh-btn:hover {
+  background: var(--zf-bg-active);
+  color: var(--zf-text-primary);
+}
+
 .zf-slash-item {
   width: 100%;
   display: flex;
@@ -1784,10 +1830,29 @@
   background: var(--zf-bg-active);
 }
 
+.zf-slash-cmd-wrap {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .zf-slash-cmd {
   font-size: var(--zf-text-xs);
   font-weight: 600;
   color: var(--zf-text-primary);
+}
+
+.zf-slash-arg-hint {
+  font-size: 10.5px;
+  color: var(--zf-text-faint);
+}
+
+.zf-slash-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .zf-slash-desc {
@@ -1796,6 +1861,41 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.zf-slash-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--zf-border-subtle);
+  color: var(--zf-text-faint);
+  background: var(--zf-bg-base);
+}
+
+.zf-t3-session-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0;
+  color: var(--zf-text-faint);
+  font-size: 11px;
+  user-select: none;
+}
+
+.zf-t3-session-divider::before,
+.zf-t3-session-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--zf-border-subtle);
+}
+
+.zf-t3-session-divider span {
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-elevated);
 }
 
 .zf-model-group {

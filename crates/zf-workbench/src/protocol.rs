@@ -306,6 +306,19 @@ pub async fn dispatch_rpc(
                     .await?,
             )
         }
+        "clear_orchestrator_session" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_clear_orchestrator_session(&p.workspace_id, &p.flow_id)
+                    .await?,
+            )
+        }
         "fork_orchestrator_turn" => {
             #[derive(Deserialize)]
             struct P {
@@ -603,6 +616,21 @@ pub async fn dispatch_rpc(
             Ok(serde_json::Value::Null)
         }
         "probe_runtimes" => to_json(backend.svc_probe_runtimes().await?),
+        "probe_runtime_commands" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                runtime_id: String,
+                #[serde(default)]
+                force_refresh: bool,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_probe_runtime_commands(&p.workspace_id, &p.runtime_id, p.force_refresh)
+                    .await?,
+            )
+        }
         "list_plugins" => to_json(backend.svc_list_plugins()),
         "list_runtime_configs" => to_json(backend.svc_list_runtime_configs()?),
         "scan_runtime" => {

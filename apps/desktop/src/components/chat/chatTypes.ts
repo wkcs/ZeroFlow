@@ -275,6 +275,7 @@ export interface ParsedTurn {
   duration_ms?: number;
   interrupted?: boolean;
   steered?: boolean;
+  session_boundary?: boolean;
   thinking?: ThinkingBlockData;
   tool_calls: ToolCallItem[];
   child_nodes: ChildNodeActivity[];
@@ -284,10 +285,12 @@ export interface ParsedTurn {
 }
 
 export const SLASH_COMMANDS: SlashCommandDef[] = [
+  { command: "/model", label: "/model", description: "打开模型选择器切换模型与思考等级" },
+  { command: "/clear", label: "/clear", description: "开启全新运行时会话" },
   { command: "/status", label: "/status", description: "汇报当前工作流节点与阻塞状态" },
+  { command: "/dispatch", label: "/dispatch", description: "立即推进并派发下一个就绪节点" },
   { command: "/diff", label: "/diff", description: "切换至交付件面板查看变更 Diff" },
   { command: "/recover", label: "/recover", description: "扫描中断节点与挂起审批" },
-  { command: "/clear", label: "/clear", description: "清空输入框与已选附件" },
 ];
 
 type RawWorkEntry =
@@ -303,6 +306,7 @@ interface RawMetadata {
   work_entries?: RawWorkEntry[];
   attachments?: ChatAttachment[];
   slash_command?: string;
+  session_boundary?: boolean;
   model_id?: string;
   duration_ms?: number;
   interrupted?: boolean;
@@ -499,6 +503,7 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
     duration_ms: meta.duration_ms,
     interrupted: meta.interrupted,
     steered: meta.steered,
+    session_boundary: Boolean(meta.session_boundary),
     thinking,
     tool_calls: toolCalls,
     child_nodes: childNodes,

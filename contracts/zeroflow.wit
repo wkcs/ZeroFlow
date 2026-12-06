@@ -8,6 +8,15 @@ interface types {
     supports-hooks: bool,
     supports-mcp: bool,
     supports-reasoning-effort: bool,
+    supports-compact: bool,
+  }
+
+  record slash-command-descriptor {
+    name: string,
+    description: option<string>,
+    argument-hint: option<string>,
+    kind: string,
+    source: option<string>,
   }
 
   record model-descriptor {
@@ -31,6 +40,7 @@ interface types {
     status-message: option<string>,
     capabilities: runtime-capability,
     models: list<model-descriptor>,
+    slash-commands: list<slash-command-descriptor>,
   }
 
   record env-pair {
@@ -87,7 +97,7 @@ interface types {
 }
 
 interface adapter {
-  use types.{runtime-info, exec-request, agent-event, env-pair, attachment-item};
+  use types.{runtime-info, exec-request, agent-event, env-pair, attachment-item, slash-command-descriptor};
 
   /// 探测本机运行时可用性、版本与已登录状态。
   /// @idempotent
@@ -98,6 +108,11 @@ interface adapter {
   /// @idempotent
   /// @timeout(15s)
   probe-with-config: func(binary-path: option<string>, env: list<env-pair>) -> runtime-info;
+
+  /// 在指定工作区目录上下文下动态探测运行时原生斜杠命令与技能。
+  /// @idempotent
+  /// @timeout(15s)
+  probe-commands: func(cwd: option<string>, binary-path: option<string>, env: list<env-pair>) -> list<slash-command-descriptor>;
 
   /// 受控执行会话能力对象：丢弃 own<agent-session> 自动触发 $release 清理子进程。
   resource agent-session {

@@ -1,6 +1,6 @@
 //! OpenCode CLI Runtime 适配器（通过隔离 `XDG_CONFIG_HOME` 注入受限 `opencode.json`）。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use zf_contracts::zeroflow_runtime::adapter::{
 };
 use zf_contracts::zeroflow_runtime::types::{
     AgentEvent, AttachmentItem, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability,
-    RuntimeInfo,
+    RuntimeInfo, SlashCommandDescriptor,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -226,6 +226,11 @@ impl Adapter for OpenCodeRuntimeImpl {
         } else {
             Vec::new()
         };
+        let slash_commands = if online {
+            scan_opencode_commands(None)
+        } else {
+            Vec::new()
+        };
         Ok(RuntimeInfo {
             id: "opencode".into(),
             display_name: "OpenCode CLI".into(),
@@ -245,9 +250,20 @@ impl Adapter for OpenCodeRuntimeImpl {
                 supports_hooks: false,
                 supports_mcp: true,
                 supports_reasoning_effort: false,
+                supports_compact: false,
             },
             models,
+            slash_commands,
         })
+    }
+
+    async fn probe_commands(
+        &self,
+        cwd: Option<String>,
+        _binary_path: Option<String>,
+        _env: Vec<EnvPair>,
+    ) -> Result<Vec<SlashCommandDescriptor>> {
+        Ok(scan_opencode_commands(cwd.as_deref()))
     }
 
     async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
@@ -385,6 +401,89 @@ fn read_version(bin: &str, env: &[EnvPair]) -> Option<String> {
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if s.is_empty() { None } else { Some(s) }
+}
+
+fn scan_opencode_commands(cwd: Option<&str>) -> Vec<SlashCommandDescriptor> {
+    let mut dirs: Vec<(PathBuf, &'static str)> = Vec::new();
+    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        dirs.push((Path::new(dir).join(".opencode").join("commands"), "project"));
+    }
+    if let Some(cfg_home) = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(|h| PathBuf::from(h).join(".config"))
+        })
+    {
+        dirs.push((cfg_home.join("opencode").join("commands"), "user"));
+    }
+    scan_markdown_command_dirs(&dirs)
+}
+
+fn scan_markdown_command_dirs(dirs: &[(PathBuf, &'static str)]) -> Vec<SlashCommandDescriptor> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (dir, source) in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::trim) else {
+                continue;
+            };
+            if stem.is_empty() || !seen.insert(stem.to_ascii_lowercase()) {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).unwrap_or_default();
+            let (desc, hint) = parse_command_frontmatter(&raw);
+            out.push(SlashCommandDescriptor {
+                name: stem.to_string(),
+                description: desc,
+                argument_hint: hint,
+                kind: "command".to_string(),
+                source: Some((*source).to_string()),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn parse_command_frontmatter(raw: &str) -> (Option<String>, Option<String>) {
+    let trimmed = raw.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("---") {
+        if let Some(end) = rest.find("\n---") {
+            let fm = &rest[..end];
+            let mut desc = None;
+            let mut hint = None;
+            for line in fm.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+                    if val.is_empty() {
+                        continue;
+                    }
+                    if key == "description" && desc.is_none() {
+                        desc = Some(val.to_string());
+                    } else if (key == "argument-hint" || key == "argument_hint") && hint.is_none() {
+                        hint = Some(val.to_string());
+                    }
+                }
+            }
+            return (desc, hint);
+        }
+    }
+    let first_non_empty = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|s| s.chars().take(120).collect());
+    (first_non_empty, None)
 }
 
 pub struct OpenCodeRuntimePlugin {

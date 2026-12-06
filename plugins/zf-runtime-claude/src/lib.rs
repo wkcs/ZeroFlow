@@ -16,7 +16,7 @@ use zf_contracts::zeroflow_runtime::adapter::{
 };
 use zf_contracts::zeroflow_runtime::types::{
     AgentEvent, AttachmentItem, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability,
-    RuntimeInfo, TokenUsage,
+    RuntimeInfo, SlashCommandDescriptor, TokenUsage,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -233,6 +233,7 @@ impl AgentSessionResource for ClaudeSession {
         let mut last_error: Option<String> = None;
         let mut streamed_text_in_turn = false;
         let mut streamed_thinking_in_turn = false;
+        let mut saw_local_or_compact_output = false;
         while let Ok(Some(line)) = lines.next_line().await {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -255,6 +256,91 @@ impl AgentSessionResource for ClaudeSession {
                     let _ = out.send(&AgentEvent::Failed(err_msg)).await;
                     completed_sent = true;
                     continue;
+                }
+                if ev_type == "system" {
+                    let subtype = v.get("subtype").and_then(|s| s.as_str()).unwrap_or("");
+                    match subtype {
+                        "status" => {
+                            if v.get("status").and_then(|s| s.as_str()) == Some("compacting") {
+                                let _ = out
+                                    .send(&AgentEvent::ThinkingDelta(
+                                        "正在压缩 Claude Code 会话上下文...\n".to_string(),
+                                    ))
+                                    .await;
+                            }
+                        }
+                        "compact_boundary" => {
+                            let trigger = v
+                                .pointer("/compact_metadata/trigger")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("manual");
+                            let pre_tokens = v
+                                .pointer("/compact_metadata/pre_tokens")
+                                .and_then(|n| n.as_u64());
+                            let msg = match pre_tokens {
+                                Some(tok) => format!(
+                                    "已完成会话上下文压缩（触发方式: {trigger}，压缩前约 {tok} tokens）。\n"
+                                ),
+                                None => format!(
+                                    "已完成会话上下文压缩（触发方式: {trigger}）。\n"
+                                ),
+                            };
+                            saw_local_or_compact_output = true;
+                            let _ = out.send(&AgentEvent::TextDelta(msg)).await;
+                        }
+                        "local_command_output" => {
+                            if let Some(raw_content) = v.get("content").and_then(|s| s.as_str()) {
+                                let cleaned = strip_ansi_codes(raw_content).trim().to_string();
+                                if !cleaned.is_empty() {
+                                    saw_local_or_compact_output = true;
+                                    let _ = out
+                                        .send(&AgentEvent::TextDelta(format!("{cleaned}\n")))
+                                        .await;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                if ev_type == "user" {
+                    let mut user_texts: Vec<String> = Vec::new();
+                    match v.pointer("/message/content") {
+                        Some(Value::String(s)) => user_texts.push(s.clone()),
+                        Some(Value::Array(arr)) => {
+                            for block in arr {
+                                if block.get("type").and_then(|t| t.as_str()) == Some("text") {
+                                    if let Some(t) = block.get("text").and_then(|s| s.as_str()) {
+                                        user_texts.push(t.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    let mut handled_local_xml = false;
+                    for txt in user_texts {
+                        for stdout_chunk in extract_xml_tag_contents(&txt, "local-command-stdout") {
+                            handled_local_xml = true;
+                            let cleaned = strip_ansi_codes(&stdout_chunk).trim().to_string();
+                            if !cleaned.is_empty() {
+                                saw_local_or_compact_output = true;
+                                let _ = out
+                                    .send(&AgentEvent::TextDelta(format!("{cleaned}\n")))
+                                    .await;
+                            }
+                        }
+                        for stderr_chunk in extract_xml_tag_contents(&txt, "local-command-stderr") {
+                            handled_local_xml = true;
+                            let cleaned = strip_ansi_codes(&stderr_chunk).trim().to_string();
+                            if !cleaned.is_empty() {
+                                let _ = out.send(&AgentEvent::Warning(cleaned)).await;
+                            }
+                        }
+                    }
+                    if handled_local_xml {
+                        continue;
+                    }
                 }
                 if ev_type == "stream_event" {
                     if let Some(ev) = v.get("event") {
@@ -428,6 +514,10 @@ impl AgentSessionResource for ClaudeSession {
                             });
                         last_error = Some(fail_msg.clone());
                         let _ = out.send(&AgentEvent::Failed(fail_msg)).await;
+                    } else if summary.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                        let _ = out.send(&AgentEvent::Completed(summary)).await;
+                    } else if saw_local_or_compact_output {
+                        let _ = out.send(&AgentEvent::Completed(None)).await;
                     } else {
                         let _ = out.send(&AgentEvent::Completed(summary)).await;
                     }
@@ -506,6 +596,22 @@ impl Adapter for ClaudeRuntimeImpl {
         Ok(probe_claude_runtime(binary_path.as_deref(), &env).await)
     }
 
+    async fn probe_commands(
+        &self,
+        cwd: Option<String>,
+        binary_path: Option<String>,
+        env: Vec<EnvPair>,
+    ) -> Result<Vec<SlashCommandDescriptor>> {
+        let Some(bin) = resolve_claude_binary(binary_path.as_deref()) else {
+            return Ok(Vec::new());
+        };
+        let cmds = probe_control_init(&bin, cwd.as_deref(), &env)
+            .await
+            .map(|c| c.slash_commands)
+            .unwrap_or_else(default_claude_slash_commands);
+        Ok(cmds)
+    }
+
     async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
         let Some(binary) = resolve_claude_binary(req.binary_path.as_deref()) else {
             return Ok(WitResult::Err(
@@ -541,14 +647,16 @@ async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Ru
                 supports_hooks: true,
                 supports_mcp: true,
                 supports_reasoning_effort: true,
+                supports_compact: true,
             },
             models: Vec::new(),
+            slash_commands: Vec::new(),
         };
     };
 
     let cli_version = read_version(&bin_path, env);
     let auth_info = read_auth_status(&bin_path, env);
-    let ctrl_probe = probe_control_init(&bin_path, env).await;
+    let ctrl_probe = probe_control_init(&bin_path, None, env).await;
 
     let version_str = ctrl_probe
         .as_ref()
@@ -588,6 +696,12 @@ async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Ru
         }
     }
 
+    let slash_commands = ctrl_probe
+        .as_ref()
+        .map(|c| c.slash_commands.clone())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(default_claude_slash_commands);
+
     let online = version_str.is_some() || !models.is_empty();
     let status_message = if !online {
         Some(format!("检测到可执行文件 `{bin_path}` 但无法执行版本探测"))
@@ -623,8 +737,10 @@ async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Ru
             supports_reasoning_effort: models
                 .iter()
                 .any(|m| !m.supported_reasoning_efforts.is_empty()),
+            supports_compact: true,
         },
         models,
+        slash_commands,
     }
 }
 
@@ -665,10 +781,18 @@ struct ControlInitProbe {
     version: Option<String>,
     account_label: Option<String>,
     models: Vec<ModelDescriptor>,
+    slash_commands: Vec<SlashCommandDescriptor>,
 }
 
-async fn probe_control_init(bin: &str, env: &[EnvPair]) -> Option<ControlInitProbe> {
+async fn probe_control_init(
+    bin: &str,
+    cwd: Option<&str>,
+    env: &[EnvPair],
+) -> Option<ControlInitProbe> {
     let mut cmd = Command::new(bin);
+    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty() && Path::new(s).is_dir()) {
+        cmd.current_dir(dir);
+    }
     cmd.args([
         "-p",
         "--input-format",
@@ -736,6 +860,9 @@ async fn probe_control_init(bin: &str, env: &[EnvPair]) -> Option<ControlInitPro
                 }
             });
 
+            let slash_commands = parse_claude_initialize_commands(
+                inner.get("commands").and_then(|c| c.as_array()).map(|v| v.as_slice()),
+            );
             let settings_default = read_settings_default_model();
             let raw_models = inner.get("models").and_then(|m| m.as_array())?;
             let default_resolved = raw_models
@@ -831,6 +958,7 @@ async fn probe_control_init(bin: &str, env: &[EnvPair]) -> Option<ControlInitPro
                 version,
                 account_label,
                 models,
+                slash_commands,
             });
         }
         None
@@ -1155,6 +1283,167 @@ fn build_claude_stdin_payload(prompt: &str, attachments: &[AttachmentItem]) -> (
     (true, bytes)
 }
 
+fn default_claude_slash_commands() -> Vec<SlashCommandDescriptor> {
+    vec![SlashCommandDescriptor {
+        name: "compact".into(),
+        description: Some("压缩当前 Claude Code 会话上下文，释放 Token 空间".into()),
+        argument_hint: Some("[可选压缩聚焦说明]".into()),
+        kind: "command".into(),
+        source: Some("builtin".into()),
+    }]
+}
+
+fn summarize_command_description(raw: &str) -> String {
+    let first_line = raw.lines().next().unwrap_or("").trim();
+    let base = if first_line.is_empty() { raw.trim() } else { first_line };
+    let chars: Vec<char> = base.chars().collect();
+    if chars.len() <= 160 {
+        base.to_string()
+    } else {
+        let mut s: String = chars.into_iter().take(157).collect();
+        s.push_str("...");
+        s
+    }
+}
+
+pub fn parse_claude_initialize_commands(
+    raw_commands: Option<&[Value]>,
+) -> Vec<SlashCommandDescriptor> {
+    let mut out: Vec<SlashCommandDescriptor> = Vec::new();
+    let mut index_by_key: HashMap<String, usize> = HashMap::new();
+
+    if let Some(items) = raw_commands {
+        for item in items {
+            let Some(raw_name) = item.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let name = raw_name.trim().trim_start_matches('/').trim().to_string();
+            if name.is_empty() || name.starts_with("__") {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            // `/clear` 与 `/model` 由 ZeroFlow 控制面统一接管，避免绕过工作流会话状态
+            if matches!(lower.as_str(), "clear" | "model") {
+                continue;
+            }
+
+            let raw_desc = item
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if raw_desc.starts_with("(removed)") {
+                continue;
+            }
+
+            let menu_desc = item
+                .get("menuDescription")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let description = menu_desc
+                .map(summarize_command_description)
+                .or_else(|| (!raw_desc.is_empty()).then(|| summarize_command_description(raw_desc)));
+
+            let argument_hint = item
+                .get("argumentHint")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            let is_builtin = item.get("builtin").and_then(|v| v.as_bool()).unwrap_or(false);
+            let source = Some(if is_builtin { "builtin" } else { "custom" }.to_string());
+
+            let desc = SlashCommandDescriptor {
+                name: name.clone(),
+                description,
+                argument_hint,
+                kind: "command".to_string(),
+                source,
+            };
+
+            if let Some(&idx) = index_by_key.get(&lower) {
+                if out[idx].description.is_none() && desc.description.is_some() {
+                    out[idx].description = desc.description;
+                }
+                if out[idx].argument_hint.is_none() && desc.argument_hint.is_some() {
+                    out[idx].argument_hint = desc.argument_hint;
+                }
+            } else {
+                index_by_key.insert(lower, out.len());
+                out.push(desc);
+            }
+        }
+    }
+
+    if !index_by_key.contains_key("compact") {
+        let mut merged = default_claude_slash_commands();
+        merged.extend(out);
+        return merged;
+    }
+
+    out
+}
+
+pub fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for nc in chars.by_ref() {
+                    if ('@'..='~').contains(&nc) {
+                        break;
+                    }
+                }
+            } else if matches!(chars.peek(), Some(']')) {
+                chars.next();
+                while let Some(nc) = chars.next() {
+                    if nc == '\x07' {
+                        break;
+                    }
+                    if nc == '\x1b' && matches!(chars.peek(), Some('\\')) {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn unescape_basic_xml(input: &str) -> String {
+    input
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+pub fn extract_xml_tag_contents(text: &str, tag: &str) -> Vec<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(&open) {
+        let after_open = &rest[start + open.len()..];
+        let Some(end) = after_open.find(&close) else {
+            break;
+        };
+        let inner = unescape_basic_xml(&after_open[..end]);
+        out.push(inner);
+        rest = &after_open[end + close.len()..];
+    }
+    out
+}
+
 pub struct ClaudeRuntimePlugin {
     server: AdapterServer<ClaudeRuntimeImpl>,
 }
@@ -1237,5 +1526,50 @@ mod tests {
         let (is_stream_json, bytes) = build_claude_stdin_payload("普通文本提示", &[]);
         assert!(!is_stream_json);
         assert_eq!(bytes, "普通文本提示".as_bytes());
+    }
+
+    #[test]
+    fn parses_claude_initialize_commands_and_filters_control_plane_items() {
+        let raw = vec![
+            json!({ "name": "clear", "description": "Clear session", "builtin": true }),
+            json!({ "name": "model", "description": "Switch model", "builtin": true }),
+            json!({ "name": "__remote-workflow", "description": "Internal", "builtin": true }),
+            json!({ "name": "agents", "description": "(removed) old", "builtin": true }),
+            json!({
+                "name": "/compact",
+                "description": "Long description\nline 2",
+                "menuDescription": "Compact conversation context",
+                "argumentHint": "[instructions]",
+                "builtin": true
+            }),
+            json!({
+                "name": "context",
+                "description": "Show context usage",
+                "builtin": true
+            }),
+            json!({
+                "name": "my-project-cmd",
+                "description": "Custom project command",
+                "builtin": false
+            }),
+        ];
+        let parsed = parse_claude_initialize_commands(Some(&raw));
+        let names: Vec<&str> = parsed.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["compact", "context", "my-project-cmd"]);
+        assert_eq!(
+            parsed[0].description.as_deref(),
+            Some("Compact conversation context")
+        );
+        assert_eq!(parsed[0].argument_hint.as_deref(), Some("[instructions]"));
+        assert_eq!(parsed[0].source.as_deref(), Some("builtin"));
+        assert_eq!(parsed[2].source.as_deref(), Some("custom"));
+    }
+
+    #[test]
+    fn extracts_local_command_stdout_and_strips_ansi() {
+        let raw = "<local-command-stdout>\x1b[32mContext &amp; Usage: 42%\x1b[0m</local-command-stdout>";
+        let extracted = extract_xml_tag_contents(raw, "local-command-stdout");
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(strip_ansi_codes(&extracted[0]), "Context & Usage: 42%");
     }
 }

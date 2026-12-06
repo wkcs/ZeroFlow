@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,7 @@ use zf_contracts::agent::{normalize_agent_id, AgentHookConfig, ToolsPolicy};
 use zf_contracts::dsl::{parse_workflow_yaml, NodeSpec};
 use zf_contracts::model::{ApprovalVerdict, InlineCommentThread};
 use zf_contracts::zeroflow_runtime::types::{
-    EnvPair, ModelDescriptor, RuntimeCapability, RuntimeInfo,
+    EnvPair, ModelDescriptor, RuntimeCapability, RuntimeInfo, SlashCommandDescriptor,
 };
 use zf_host::{PluginDescriptor, ZF_PUBLISHER};
 use zf_market::{pack_workflow_dir, CatalogEntry};
@@ -99,6 +99,43 @@ pub struct WorkflowValidationDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SlashCommandDescriptorDto {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub argument_hint: Option<String>,
+    #[serde(default = "default_slash_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+fn default_slash_kind() -> String {
+    "command".into()
+}
+
+impl From<SlashCommandDescriptor> for SlashCommandDescriptorDto {
+    fn from(s: SlashCommandDescriptor) -> Self {
+        Self {
+            name: s.name,
+            description: s.description,
+            argument_hint: s.argument_hint,
+            kind: s.kind,
+            source: s.source,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeCommandsResultDto {
+    pub runtime_id: String,
+    pub supports_compact: bool,
+    pub commands: Vec<SlashCommandDescriptorDto>,
+    pub scanned_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeInfoDto {
     pub id: String,
     pub display_name: String,
@@ -110,6 +147,8 @@ pub struct RuntimeInfoDto {
     pub status_message: Option<String>,
     pub capabilities: RuntimeCapabilityDto,
     pub models: Vec<ModelDescriptorDto>,
+    #[serde(default)]
+    pub slash_commands: Vec<SlashCommandDescriptorDto>,
 }
 
 impl From<RuntimeInfo> for RuntimeInfoDto {
@@ -125,6 +164,7 @@ impl From<RuntimeInfo> for RuntimeInfoDto {
             status_message: r.status_message,
             capabilities: r.capabilities.into(),
             models: r.models.into_iter().map(Into::into).collect(),
+            slash_commands: r.slash_commands.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -136,6 +176,8 @@ pub struct RuntimeCapabilityDto {
     pub supports_hooks: bool,
     pub supports_mcp: bool,
     pub supports_reasoning_effort: bool,
+    #[serde(default)]
+    pub supports_compact: bool,
 }
 
 impl From<RuntimeCapability> for RuntimeCapabilityDto {
@@ -146,6 +188,7 @@ impl From<RuntimeCapability> for RuntimeCapabilityDto {
             supports_hooks: c.supports_hooks,
             supports_mcp: c.supports_mcp,
             supports_reasoning_effort: c.supports_reasoning_effort,
+            supports_compact: c.supports_compact,
         }
     }
 }
@@ -888,6 +931,23 @@ impl WorkbenchBackend {
             .map_err(|e| e.to_string())?;
         self.emit_event("zeroflow://flow-updated", flow_id.to_string());
         Ok(deleted)
+    }
+
+    pub async fn svc_clear_orchestrator_session(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+    ) -> Result<TranscriptItemRecord, String> {
+        let (_, orch) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let rec = orch
+            .clear_orchestrator_session(flow_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        Ok(rec)
     }
 
     /// 从指定编排消息轮次创建独立分支会话：复制截至该消息的编排对话记录与关联附件文件，返回新工作流。
@@ -1792,6 +1852,109 @@ impl WorkbenchBackend {
             .filter(|r| r.id != "zero")
             .map(Into::into)
             .collect())
+    }
+
+    pub async fn svc_probe_runtime_commands(
+        &self,
+        workspace_id: &str,
+        runtime_id: &str,
+        force_refresh: bool,
+    ) -> Result<RuntimeCommandsResultDto, String> {
+        const CACHE_TTL: Duration = Duration::from_secs(60);
+        if runtime_id == "zero" {
+            return Ok(RuntimeCommandsResultDto {
+                runtime_id: runtime_id.to_string(),
+                supports_compact: false,
+                commands: Vec::new(),
+                scanned_at: Utc::now().to_rfc3339(),
+            });
+        }
+        let cache_key = (workspace_id.to_string(), runtime_id.to_string());
+        if !force_refresh {
+            let guard = self.runtime_commands_cache.lock().await;
+            if let Some(cached) = guard.get(&cache_key) {
+                if cached.fetched_at.elapsed() < CACHE_TTL {
+                    return Ok(RuntimeCommandsResultDto {
+                        runtime_id: runtime_id.to_string(),
+                        supports_compact: cached.supports_compact,
+                        commands: cached.commands.clone(),
+                        scanned_at: cached.scanned_at.clone(),
+                    });
+                }
+            }
+        }
+
+        let ws_root = self
+            .store
+            .get_workspace(workspace_id)
+            .map_err(|e| e.to_string())?
+            .map(|w| w.root_path);
+        let Some(cfg) = self
+            .store
+            .get_runtime_config(runtime_id)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(RuntimeCommandsResultDto {
+                runtime_id: runtime_id.to_string(),
+                supports_compact: false,
+                commands: Vec::new(),
+                scanned_at: Utc::now().to_rfc3339(),
+            });
+        };
+        if !cfg.enabled {
+            return Ok(RuntimeCommandsResultDto {
+                runtime_id: runtime_id.to_string(),
+                supports_compact: false,
+                commands: Vec::new(),
+                scanned_at: Utc::now().to_rfc3339(),
+            });
+        }
+
+        let env_pairs: Vec<EnvPair> = cfg
+            .env
+            .iter()
+            .map(|(k, v)| EnvPair {
+                key: k.clone(),
+                value: v.clone(),
+            })
+            .collect();
+        let raw_cmds = self
+            .zpf_host
+            .probe_runtime_commands(
+                &cfg.adapter_id,
+                ws_root,
+                cfg.binary_path.clone(),
+                env_pairs,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let commands: Vec<SlashCommandDescriptorDto> =
+            raw_cmds.into_iter().map(Into::into).collect();
+        let cached_supports_compact = cfg
+            .cached_scan_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<RuntimeInfoDto>(s).ok())
+            .map(|info| info.capabilities.supports_compact)
+            .unwrap_or_else(|| matches!(runtime_id, "claude-code" | "codex"));
+        let scanned_at = Utc::now().to_rfc3339();
+        {
+            let mut guard = self.runtime_commands_cache.lock().await;
+            guard.insert(
+                cache_key,
+                crate::state::CachedRuntimeCommands {
+                    fetched_at: Instant::now(),
+                    commands: commands.clone(),
+                    supports_compact: cached_supports_compact,
+                    scanned_at: scanned_at.clone(),
+                },
+            );
+        }
+        Ok(RuntimeCommandsResultDto {
+            runtime_id: runtime_id.to_string(),
+            supports_compact: cached_supports_compact,
+            commands,
+            scanned_at,
+        })
     }
 
     pub fn svc_list_plugins(&self) -> Vec<PluginDescriptor> {

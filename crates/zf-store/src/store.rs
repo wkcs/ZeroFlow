@@ -1819,6 +1819,16 @@ impl Store {
         Ok(())
     }
 
+    pub fn clear_agent_session_vendor_id(&self, run_id: &str) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE agent_sessions SET vendor_session_id = NULL, updated_at = ?2 WHERE run_id = ?1",
+            params![run_id, now],
+        )?;
+        Ok(())
+    }
+
     pub fn update_agent_session_status(
         &self,
         run_id: &str,
