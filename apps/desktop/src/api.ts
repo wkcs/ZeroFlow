@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { mockBackend } from "./preview/mockBackend";
 import type {
   AgentProfile,
@@ -11,11 +12,20 @@ import type {
   ArtifactVersionRecord,
   FlowDetail,
   FlowRecord,
+  FsDirListing,
+  HostInfo,
   InlineCommentThread,
   MarketEntry,
   MergedConfigPreview,
   NodeRecord,
+  OpenRemoteWindow,
   PluginDescriptor,
+  RemoteConnectionStatus,
+  RemoteInventory,
+  RemoteProbeResult,
+  RemoteProfile,
+  RemoteProfileInput,
+  RemoteTarget,
   RuntimeConfigInput,
   RuntimeInfo,
   RuntimeView,
@@ -23,6 +33,7 @@ import type {
   SharedMcpServer,
   SharedSkill,
   TranscriptItemRecord,
+  WindowContext,
   WorkflowValidationResult,
   WorkspaceConfigInput,
   WorkspaceRecord,
@@ -39,7 +50,8 @@ export async function subscribeTauriEvent<T>(
   if (!isTauriEnv()) {
     return () => {};
   }
-  return listen<T>(event, (ev) => handler(ev.payload));
+  // 使用窗口级监听，严格隔离本地窗口与各个 SSH/WSL 远端窗口事件流
+  return getCurrentWindow().listen<T>(event, (ev) => handler(ev.payload));
 }
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -50,6 +62,67 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 }
 
 export const api = {
+  getWindowContext: () =>
+    isTauriEnv() ? call<WindowContext>("get_window_context") : mockBackend.getWindowContext(),
+  hostInfo: () => (isTauriEnv() ? call<HostInfo>("host_info") : mockBackend.hostInfo()),
+  fsListDir: (path?: string, includeFiles = false, showHidden = false) =>
+    isTauriEnv()
+      ? call<FsDirListing>("fs_list_dir", { path, includeFiles, showHidden })
+      : mockBackend.fsListDir(path, includeFiles, showHidden),
+
+  remoteListTargets: () =>
+    isTauriEnv()
+      ? call<RemoteInventory>("remote_list_targets")
+      : mockBackend.remoteListTargets(),
+  remoteSaveProfile: (input: RemoteProfileInput) =>
+    isTauriEnv()
+      ? call<RemoteProfile>("remote_save_profile", { input })
+      : mockBackend.remoteSaveProfile(input),
+  remoteDeleteProfile: (id: string) =>
+    isTauriEnv()
+      ? call<void>("remote_delete_profile", { id })
+      : mockBackend.remoteDeleteProfile(id),
+  remoteOpenWindow: (target: RemoteTarget, forceNewWindow = false) =>
+    isTauriEnv()
+      ? call<OpenRemoteWindow>("remote_open_window", {
+          req: { target, force_new_window: forceNewWindow },
+        })
+      : mockBackend.remoteOpenWindow(target, forceNewWindow),
+  remoteFocusWindow: (windowLabel: string) =>
+    isTauriEnv()
+      ? call<void>("remote_focus_window", { windowLabel })
+      : mockBackend.remoteFocusWindow(windowLabel),
+  remoteOpenLocalWindow: () =>
+    isTauriEnv()
+      ? call<string>("remote_open_local_window")
+      : mockBackend.remoteOpenLocalWindow(),
+  remoteReconnect: () =>
+    isTauriEnv()
+      ? call<RemoteConnectionStatus>("remote_reconnect")
+      : mockBackend.remoteReconnect(),
+  remoteUpdateAndRetry: (opts: {
+    remoteBinaryPath?: string | null;
+    localServerBinary?: string | null;
+    bootstrapCommand?: string | null;
+    allowRustupInstall?: boolean | null;
+  }) =>
+    isTauriEnv()
+      ? call<RemoteConnectionStatus>("remote_update_and_retry", {
+          remoteBinaryPath: opts.remoteBinaryPath ?? null,
+          localServerBinary: opts.localServerBinary ?? null,
+          bootstrapCommand: opts.bootstrapCommand ?? null,
+          allowRustupInstall: opts.allowRustupInstall ?? null,
+        })
+      : mockBackend.remoteReconnect(),
+  remoteGetStatus: () =>
+    isTauriEnv()
+      ? call<RemoteConnectionStatus>("remote_get_status")
+      : mockBackend.remoteGetStatus(),
+  remoteTestConnection: (target: RemoteTarget) =>
+    isTauriEnv()
+      ? call<RemoteProbeResult>("remote_test_connection", { target })
+      : mockBackend.remoteTestConnection(target),
+
   listWorkspaces: () =>
     isTauriEnv() ? call<WorkspaceRecord[]>("list_workspaces") : mockBackend.listWorkspaces(),
   registerWorkspace: (name: string, rootPath: string) =>

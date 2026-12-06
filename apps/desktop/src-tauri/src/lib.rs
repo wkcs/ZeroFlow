@@ -1,59 +1,75 @@
-//! ZeroFlow Tauri v2 桌面工作台宿主库。
+//! ZeroFlow Tauri v2 桌面工作台宿主库（支持本地窗口 + 独立 SSH/WSL 远端开发窗口）。
 
 pub mod commands;
+pub mod remote;
 pub mod state;
 
-use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use serde::Serialize;
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Manager, WindowEvent};
+use zf_workbench::{
+    resolve_or_materialize_builtins_root, resolve_zeroflow_home_dir, WorkbenchBackend,
+};
 
-fn resolve_builtins_root() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(repo) = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-    {
-        if repo.join("builtins").is_dir() {
-            return repo.to_path_buf();
+use crate::remote::{RemoteKind, RemoteOpenRequest, RemoteTarget};
+use crate::state::{AppRouter, WindowBackend};
+
+fn parse_cli_remote_target() -> Option<RemoteTarget> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--remote-ssh" {
+            if let Some(host) = args.next().filter(|s| !s.trim().is_empty()) {
+                return Some(RemoteTarget {
+                    id: format!("ssh:{}", host.trim().to_lowercase()),
+                    kind: RemoteKind::Ssh,
+                    label: host.trim().to_string(),
+                    ssh_host: Some(host.trim().to_string()),
+                    ssh_user: None,
+                    ssh_port: None,
+                    ssh_identity_file: None,
+                    ssh_proxy_jump: None,
+                    ssh_extra_args: Vec::new(),
+                    wsl_distro: None,
+                    wsl_user: None,
+                    remote_binary_path: None,
+                    local_server_binary: None,
+                    remote_data_dir: None,
+                    default_workspace_path: None,
+                    bootstrap_command: None,
+                });
+            }
+        } else if arg == "--remote-wsl" {
+            if let Some(distro) = args.next().filter(|s| !s.trim().is_empty()) {
+                return Some(RemoteTarget {
+                    id: format!("wsl:{}", distro.trim()),
+                    kind: RemoteKind::Wsl,
+                    label: distro.trim().to_string(),
+                    ssh_host: None,
+                    ssh_user: None,
+                    ssh_port: None,
+                    ssh_identity_file: None,
+                    ssh_proxy_jump: None,
+                    ssh_extra_args: Vec::new(),
+                    wsl_distro: Some(distro.trim().to_string()),
+                    wsl_user: None,
+                    remote_binary_path: None,
+                    local_server_binary: None,
+                    remote_data_dir: None,
+                    default_workspace_path: None,
+                    bootstrap_command: None,
+                });
+            }
         }
     }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-}
-
-fn resolve_zeroflow_home_dir(legacy_app_data: Option<&Path>) -> PathBuf {
-    let target = std::env::var_os("ZEROFLOW_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| state::user_home_dir().map(|h| h.join(".zeroflow")))
-        .or_else(|| legacy_app_data.map(Path::to_path_buf))
-        .unwrap_or_else(|| std::env::temp_dir().join(".zeroflow"));
-
-    // 首次切换到 ~/.zeroflow 时，若旧 app_data_dir 存在数据库与市场数据则无损迁移过来
-    if let Some(legacy) = legacy_app_data {
-        if legacy != target && !target.join("desktop.db").exists() && legacy.join("desktop.db").is_file() {
-            let _ = std::fs::create_dir_all(&target);
-            for fname in ["desktop.db", "desktop.db-wal", "desktop.db-shm"] {
-                let src = legacy.join(fname);
-                if src.is_file() {
-                    let _ = std::fs::copy(&src, target.join(fname));
-                }
-            }
-            let legacy_market = legacy.join("market");
-            let target_market = target.join("market");
-            if legacy_market.is_dir() && !target_market.exists() {
-                let _ = state::copy_dir_recursive(&legacy_market, &target_market);
-            }
-        }
-    }
-    target
+    None
 }
 
 pub fn run() {
+    let cli_remote = parse_cli_remote_target();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             #[cfg(dev)]
             {
                 let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 1420));
@@ -65,51 +81,91 @@ pub fn run() {
                 {
                     eprintln!(
                         "[ZeroFlow] 提示：当前以 dev 模式启动，但未检测到 http://localhost:1420 开发服务器。\n\
-                         - 直接运行已构建前端（无需 Vite）：cargo run --manifest-path 'e:\\projects\\Zero\\ZeroFlow\\Cargo.toml' -p zeroflow-desktop --features custom-protocol\n\
-                         - 热重载开发模式：yarn --cwd 'e:\\projects\\Zero\\ZeroFlow\\apps\\desktop' tauri dev"
+                         - 直接运行已构建前端（无需 Vite）：cargo run -p zeroflow-desktop --features custom-protocol\n\
+                         - 热重载开发模式：yarn --cwd apps/desktop tauri dev"
                     );
                 }
             }
+
             let legacy_app_data = app.path().app_data_dir().ok();
             let data_dir = resolve_zeroflow_home_dir(legacy_app_data.as_deref());
-            let builtins_root = resolve_builtins_root();
-            let state = tauri::async_runtime::block_on(state::DesktopAppState::boot(
+            let builtins_root = resolve_or_materialize_builtins_root(&data_dir)?;
+            let local_backend = Arc::new(tauri::async_runtime::block_on(WorkbenchBackend::boot(
                 data_dir,
                 builtins_root,
-            ))?;
-            state.attach_app_handle(app.handle().clone());
+            ))?);
 
-            #[derive(Clone, Serialize)]
-            struct NotifyDto {
-                kind: String,
-                flow_id: String,
-                workspace_name: String,
-                title: String,
-                summary: String,
-                action_id: Option<String>,
-            }
-            let notify_handle = app.handle().clone();
-            let mut rx_notify = zf_notifier_desktop::subscribe_notifications();
+            let router = AppRouter::new(Arc::clone(&local_backend));
+
+            // 将本地后端事件严格仅定向转发给本地窗口，避免污染 SSH/WSL 远端窗口
+            let ev_handle = app.handle().clone();
+            let mut local_rx = local_backend.subscribe_events();
             tauri::async_runtime::spawn(async move {
-                while let Ok(msg) = rx_notify.recv().await {
-                    let _ = notify_handle.emit(
-                        "zeroflow://notification",
-                        NotifyDto {
-                            kind: format!("{:?}", msg.kind),
-                            flow_id: msg.flow_id,
-                            workspace_name: msg.workspace_name,
-                            title: msg.title,
-                            summary: msg.summary,
-                            action_id: msg.action_id,
-                        },
-                    );
+                loop {
+                    match local_rx.recv().await {
+                        Ok(ev) => {
+                            let local_labels = ev_handle.state::<AppRouter>().local_window_labels();
+                            for label in local_labels {
+                                let _ = ev_handle.emit_to(&label, &ev.event, &ev.payload);
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             });
 
-            app.manage(state);
+            app.manage(router);
+
+            // 若通过命令行 `--remote-ssh <host>` / `--remote-wsl <distro>` 启动，自动打开对应远端窗口并隐藏默认本地主窗
+            if let Some(target) = cli_remote {
+                let handle = app.handle().clone();
+                let router_state = app.state::<AppRouter>();
+                if commands::open_remote_window_internal(
+                    &handle,
+                    &router_state,
+                    RemoteOpenRequest {
+                        target,
+                        force_new_window: true,
+                    },
+                )
+                .is_ok()
+                {
+                    if let Some(main_win) = app.get_webview_window("main") {
+                        let _ = main_win.close();
+                    }
+                }
+            }
+
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let WindowEvent::Destroyed = event {
+                let label = window.label().to_string();
+                let app = window.app_handle().clone();
+                if let Some(router) = app.try_state::<AppRouter>() {
+                    if let Some(WindowBackend::Remote(session)) = router.remove_window(&label) {
+                        tauri::async_runtime::spawn(async move {
+                            session.disconnect().await;
+                        });
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
+            commands::get_window_context,
+            commands::host_info,
+            commands::fs_list_dir,
+            commands::remote_list_targets,
+            commands::remote_save_profile,
+            commands::remote_delete_profile,
+            commands::remote_open_window,
+            commands::remote_focus_window,
+            commands::remote_open_local_window,
+            commands::remote_reconnect,
+            commands::remote_update_and_retry,
+            commands::remote_get_status,
+            commands::remote_test_connection,
             commands::list_workspaces,
             commands::register_workspace,
             commands::list_flows,

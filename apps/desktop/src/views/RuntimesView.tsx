@@ -12,6 +12,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api, isTauriEnv } from "../api";
+import { RemotePathPickerModal } from "../components/remote/RemotePathPickerModal";
 import {
   Badge,
   Button,
@@ -31,6 +32,8 @@ import type { RuntimeConfigInput, RuntimeStatus, RuntimeView } from "../types";
 interface Props {
   runtimeConfigs: RuntimeView[];
   onUpdated: (next: RuntimeView[]) => void;
+  isRemote?: boolean;
+  remoteLabel?: string | null;
 }
 
 const STATUS_META: Record<
@@ -43,7 +46,7 @@ const STATUS_META: Record<
   disabled: { label: "已禁用", variant: "neutral" },
 };
 
-export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
+export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remoteLabel }: Props) {
   const [selectedId, setSelectedId] = useState<string>(
     runtimeConfigs[0]?.runtime_id ?? ""
   );
@@ -51,6 +54,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
   const [scanningOne, setScanningOne] = useState(false);
   const [saving, setSaving] = useState(false);
   const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [remoteBinPickerOpen, setRemoteBinPickerOpen] = useState(false);
 
   const [enabled, setEnabled] = useState(true);
   const [binaryPath, setBinaryPath] = useState("");
@@ -110,7 +114,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
       const list = await api.scanLocalRuntimes();
       onUpdated(list);
       const ready = list.filter((r) => r.status === "ready").length;
-      toast.ok(`本机支持 ${list.length} 个运行时，${ready} 个就绪`);
+      toast.ok(`${isRemote ? "远端" : "本机"}支持 ${list.length} 个运行时，${ready} 个就绪`);
     } catch (e) {
       toast.err(String(e));
     } finally {
@@ -199,7 +203,8 @@ export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
           <Cpu size={17} style={{ color: "var(--zf-text-secondary)" }} />
           <h2 className="zf-view-title">运行时</h2>
           <Badge variant={readyCount > 0 ? "ok" : "warn"} dot className="zf-tabular">
-            {readyCount}/{enabledCount} 启用 · 共 {runtimeConfigs.length} 个本机支持
+            {readyCount}/{enabledCount} 启用 · 共 {runtimeConfigs.length} 个
+            {isRemote ? "远端" : "本机"}支持
           </Badge>
         </div>
 
@@ -210,19 +215,22 @@ export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
           onClick={() => void handleScanAll()}
         >
           <RefreshCw size={14} className={scanningAll ? "zf-spin" : ""} />
-          {scanningAll ? "扫描中..." : "扫描本机"}
+          {scanningAll ? "扫描中..." : isRemote ? "扫描远端" : "扫描本机"}
         </Button>
       </div>
 
       <div className="zf-config-split">
         <Panel>
-          <PanelHeader title="本机可用运行时" icon={<Cpu size={14} />} />
+          <PanelHeader
+            title={isRemote ? "远端可用运行时" : "本机可用运行时"}
+            icon={<Cpu size={14} />}
+          />
           <PanelBody>
             {runtimeConfigs.length === 0 ? (
               <EmptyState
                 icon={<Cpu size={18} />}
-                title="未检测到本机支持的运行时"
-                description="仅展示当前机器已安装的运行时 CLI（Claude Code / Codex / OpenCode / Cursor）。"
+                title={isRemote ? "未检测到远端支持的运行时" : "未检测到本机支持的运行时"}
+                description={`仅展示${isRemote ? "远端主机" : "当前机器"}已安装的运行时 CLI（Claude Code / Codex / OpenCode / Cursor）。`}
                 action={
                   <Button
                     variant="primary"
@@ -230,7 +238,8 @@ export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
                     disabled={scanningAll}
                     onClick={() => void handleScanAll()}
                   >
-                    <RefreshCw size={13} className={scanningAll ? "zf-spin" : ""} /> 扫描本机
+                    <RefreshCw size={13} className={scanningAll ? "zf-spin" : ""} />{" "}
+                    {isRemote ? "扫描远端" : "扫描本机"}
                   </Button>
                 }
               />
@@ -366,6 +375,10 @@ export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
                     <Button
                       variant="secondary"
                       onClick={async () => {
+                        if (isRemote) {
+                          setRemoteBinPickerOpen(true);
+                          return;
+                        }
                         if (!isTauriEnv()) return;
                         const picked = await open({ directory: false, multiple: false });
                         if (typeof picked === "string") setBinaryPath(picked);
@@ -605,6 +618,17 @@ export function RuntimesView({ runtimeConfigs, onUpdated }: Props) {
           )}
         </Panel>
       </div>
+
+      {isRemote && (
+        <RemotePathPickerModal
+          open={remoteBinPickerOpen}
+          onClose={() => setRemoteBinPickerOpen(false)}
+          mode="file"
+          title="选择远端运行时可执行文件"
+          hostLabel={remoteLabel ?? undefined}
+          onSelect={(picked) => setBinaryPath(picked)}
+        />
+      )}
     </div>
   );
 }

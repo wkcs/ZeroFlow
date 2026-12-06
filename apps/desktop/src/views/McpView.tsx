@@ -20,9 +20,10 @@ import type { SharedMcpServer } from "../types";
 interface Props {
   mcps: SharedMcpServer[];
   onUpdated: (next: SharedMcpServer[]) => void;
+  isRemote?: boolean;
 }
 
-export function McpView({ mcps, onUpdated }: Props) {
+export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string>(mcps[0]?.id ?? "");
   const [isNew, setIsNew] = useState(false);
@@ -164,7 +165,7 @@ export function McpView({ mcps, onUpdated }: Props) {
             />
           </div>
           <Button variant="secondary" size="sm" onClick={() => void handleScanLocal()}>
-            <Download size={14} /> 导入本机
+            <Download size={14} /> {isRemote ? "导入远端" : "导入本机"}
           </Button>
           <Button variant="primary" size="sm" onClick={handleNew}>
             <Plus size={14} /> 新建

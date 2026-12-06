@@ -4973,6 +4973,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
@@ -4988,6 +4989,7 @@ dependencies = [
  "zf-orchestrator",
  "zf-store",
  "zf-vault",
+ "zf-workbench",
 ]
 
 [[package]]
@@ -5072,6 +5074,7 @@ dependencies = [
  "zf-market",
  "zf-store",
  "zf-vault",
+ "zf-workbench",
 ]
 
 [[package]]
@@ -5331,6 +5334,30 @@ dependencies = [
  "zf-vault",
  "zpf-codec",
  "zpf-sdk",
+]
+
+[[package]]
+name = "zf-workbench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "uuid",
+ "zf-contracts",
+ "zf-engine",
+ "zf-host",
+ "zf-market",
+ "zf-notifier-desktop",
+ "zf-orchestrator",
+ "zf-store",
+ "zf-vault",
 ]
 
 [[package]]

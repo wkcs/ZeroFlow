@@ -21,10 +21,17 @@ fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     std::fs::write(out_dir.join("bindings.rs"), src).expect("写入 OUT_DIR/bindings.rs 失败");
 
-    let kernel_wit = repo_root
-        .parent()
-        .expect("e:\\projects\\Zero")
-        .join("ZeroPluginFW")
+    println!("cargo:rerun-if-env-changed=ZPF_ROOT");
+    let zpf_root = std::env::var_os("ZPF_ROOT")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            repo_root
+                .parent()
+                .expect("ZeroFlow 上级目录")
+                .join("ZeroPluginFW")
+        });
+    let kernel_wit = zpf_root
         .join("crates")
         .join("zpf-contract-kernel")
         .join("contracts")

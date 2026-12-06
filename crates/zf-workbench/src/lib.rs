@@ -1,0 +1,20 @@
+//! ZeroFlow 无头工作台核心后端与远端 RPC 服务（供桌面本地宿主与 SSH/WSL 远端 `zf serve` 共用）。
+
+pub mod assets;
+pub mod protocol;
+pub mod server;
+pub mod service;
+pub mod state;
+
+pub use assets::{
+    embedded_assets_fingerprint, materialize_embedded_assets,
+    resolve_or_materialize_builtins_root, resolve_zeroflow_home_dir,
+};
+pub use protocol::{dispatch_rpc, WireMessage, PROTOCOL_VERSION, RPC_FRAME_PREFIX};
+pub use service::{
+    AgentProfileInput, ArtifactPreviewDto, ExecuteOutcomeDto, FlowDetailDto, FsDirListingDto,
+    FsEntryDto, HostInfoDto, MarketPublishParams, MergedConfigPreviewDto, ModelDescriptorDto,
+    RecoveryDto, RuntimeCapabilityDto, RuntimeConfigInput, RuntimeInfoDto, RuntimeViewDto,
+    SharedMcpInput, WorkflowValidationDto, WorkspaceConfigInput,
+};
+pub use state::{NotifyEventDto, WorkbenchBackend, WorkbenchEvent};

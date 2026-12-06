@@ -16,8 +16,17 @@ pub mod kernel_meta {
     include!(concat!(env!("OUT_DIR"), "/kernel_bindings.rs"));
 }
 
+/// 内嵌 `contracts/zeroflow.wit` 原文，确保独立部署（如远端 SSH/WSL `zf serve`）无需源码仓库即可加载契约。
+pub const ZEROFLOW_WIT_SOURCE: &str = include_str!("../../../contracts/zeroflow.wit");
+
 /// 返回 `contracts/` 契约目录路径，供宿主 `DirContractRegistry::open` 加载校验。
 pub fn contracts_dir() -> std::path::PathBuf {
+    if let Ok(override_dir) = std::env::var("ZEROFLOW_CONTRACTS_DIR") {
+        let p = std::path::PathBuf::from(override_dir.trim());
+        if p.join("zeroflow.wit").is_file() {
+            return p;
+        }
+    }
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())

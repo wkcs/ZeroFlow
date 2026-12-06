@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { PanelLeftClose, PanelLeftOpen, Plug, Server, Terminal } from "lucide-react";
 import { isTauriEnv } from "../api";
+import type { WindowContext } from "../types";
 import { BrandMark, Button } from "./ui";
 
 interface Props {
@@ -10,6 +11,8 @@ interface Props {
   contextTitle?: string | null;
   contextSub?: string | null;
   onMaximizedChange?: (maximized: boolean) => void;
+  windowContext?: WindowContext | null;
+  onOpenRemoteModal?: () => void;
 }
 
 export function WindowTitleBar({
@@ -18,6 +21,8 @@ export function WindowTitleBar({
   contextTitle,
   contextSub,
   onMaximizedChange,
+  windowContext,
+  onOpenRemoteModal,
 }: Props) {
   const inTauri = isTauriEnv();
   const [maximized, setMaximized] = useState(false);
@@ -89,7 +94,10 @@ export function WindowTitleBar({
 
   const handleClose = () => {
     if (!inTauri) return;
-    void getCurrentWindow().close().catch(() => {});
+    const win = getCurrentWindow();
+    void win.close().catch(() => {
+      void win.destroy().catch(() => {});
+    });
   };
 
   return (
@@ -119,7 +127,7 @@ export function WindowTitleBar({
       </div>
 
       {/* 主区沉浸式拖拽栏 + 当前上下文轻提示 + Windows 原生风格窗口控制按钮 */}
-      <div className="zf-titlebar-main" data-tauri-drag-region>
+      <div className="zf-titlebar-main">
         <div className="zf-titlebar-main-left" data-tauri-drag-region>
           {sidebarCollapsed && (
             <Button
@@ -145,6 +153,58 @@ export function WindowTitleBar({
         </div>
 
         <div className="zf-titlebar-drag-spacer" data-tauri-drag-region />
+
+        {onOpenRemoteModal && (
+          <button
+            type="button"
+            className={`zf-titlebar-remote-pill ${
+              windowContext?.mode === "remote"
+                ? windowContext.target?.kind === "wsl"
+                  ? "is-remote-wsl"
+                  : "is-remote-ssh"
+                : ""
+            }`.trim()}
+            title={
+              windowContext?.mode === "remote" && windowContext.target
+                ? `${windowContext.target.kind.toUpperCase()}: ${windowContext.target.label}${
+                    windowContext.host_info
+                      ? ` (${windowContext.host_info.username}@${windowContext.host_info.hostname} · ${windowContext.host_info.os}/${windowContext.host_info.arch})`
+                      : ""
+                  }\n点击管理远端连接或打开其他窗口`
+                : "连接 SSH / WSL 远端主机（新窗口打开） (Ctrl + Shift + R)"
+            }
+            onClick={onOpenRemoteModal}
+          >
+            {windowContext?.mode === "remote" && windowContext.target ? (
+              <>
+                <span
+                  className={`zf-remote-status-dot ${
+                    windowContext.status.phase === "connected"
+                      ? "is-ok"
+                      : windowContext.status.phase === "error" ||
+                          windowContext.status.phase === "disconnected"
+                        ? "is-err"
+                        : "is-connecting"
+                  }`.trim()}
+                />
+                {windowContext.target.kind === "wsl" ? (
+                  <Terminal size={12} />
+                ) : (
+                  <Server size={12} />
+                )}
+                <span className="zf-titlebar-remote-label">
+                  {windowContext.target.kind === "wsl" ? "WSL" : "SSH"}:{" "}
+                  {windowContext.target.label}
+                </span>
+              </>
+            ) : (
+              <>
+                <Plug size={12} />
+                <span className="zf-titlebar-remote-label">远程连接</span>
+              </>
+            )}
+          </button>
+        )}
 
         {inTauri && (
           <div className="zf-win-controls" role="group" aria-label="窗口控制">

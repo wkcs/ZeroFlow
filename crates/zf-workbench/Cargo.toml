@@ -1,0 +1,32 @@
+[package]
+name = "zf-workbench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+test-zero-runtime = ["zf-host/test-zero-runtime"]
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+uuid.workspace = true
+zf-contracts.workspace = true
+zf-engine.workspace = true
+zf-host.workspace = true
+zf-market.workspace = true
+zf-notifier-desktop.workspace = true
+zf-orchestrator.workspace = true
+zf-store.workspace = true
+zf-vault.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+zf-host = { workspace = true, features = ["test-zero-runtime"] }
