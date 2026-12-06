@@ -15,7 +15,8 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability, RuntimeInfo, TokenUsage,
+    AgentEvent, AttachmentItem, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability,
+    RuntimeInfo, TokenUsage,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -223,11 +224,13 @@ impl AgentSessionResource for CodexSession {
                         let _ = out.send(&AgentEvent::SessionBound(tid.to_string())).await;
                         let tid_req = self.alloc_id();
                         turn_req_id = Some(tid_req);
+                        let input_items =
+                            build_codex_user_inputs(&self.req.prompt, &self.req.attachments);
                         let mut turn_params = json!({
                             "threadId": tid,
                             "cwd": self.req.cwd,
                             "approvalPolicy": "never",
-                            "input": [{ "type": "text", "text": self.req.prompt }]
+                            "input": input_items
                         });
                         if !self.req.model.trim().is_empty() {
                             turn_params["model"] = json!(self.req.model);
@@ -443,13 +446,18 @@ impl AgentSessionResource for CodexSession {
         Ok(())
     }
 
-    async fn send_followup(&self, message: String) -> Result<WitResult<(), String>> {
+    async fn send_followup(
+        &self,
+        message: String,
+        attachments: Vec<AttachmentItem>,
+    ) -> Result<WitResult<(), String>> {
         let Some(tid) = self.thread_id.lock().await.clone() else {
             return Ok(WitResult::Err("Codex 尚未绑定 threadId".into()));
         };
+        let input_items = build_codex_user_inputs(&message, &attachments);
         let mut params = json!({
             "threadId": tid,
-            "input": [{ "type": "text", "text": message }]
+            "input": input_items
         });
         if let Some(turn_id) = self.turn_id.lock().await.clone() {
             params["expectedTurnId"] = json!(turn_id);
@@ -1068,6 +1076,19 @@ impl Plugin for CodexRuntimePlugin {
     }
 }
 
+fn build_codex_user_inputs(prompt: &str, attachments: &[AttachmentItem]) -> Vec<Value> {
+    let mut items = vec![json!({ "type": "text", "text": prompt })];
+    for att in attachments {
+        if att.is_image && Path::new(&att.path).is_file() {
+            items.push(json!({
+                "type": "localImage",
+                "path": att.path,
+            }));
+        }
+    }
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1103,5 +1124,38 @@ mod tests {
         assert!(overrides
             .iter()
             .any(|(k, _)| k == "mcp_servers.zeroflow-core.env.ZF_SOCKET"));
+    }
+
+    #[test]
+    fn builds_local_image_inputs_for_codex_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("ui.png");
+        let doc = dir.path().join("config.json");
+        std::fs::write(&img, [0x89u8, 0x50, 0x4E, 0x47]).unwrap();
+        std::fs::write(&doc, b"{}").unwrap();
+
+        let items = build_codex_user_inputs(
+            "分析界面和配置",
+            &[
+                AttachmentItem {
+                    name: "ui.png".into(),
+                    mime: "image/png".into(),
+                    path: img.display().to_string(),
+                    size_bytes: 4,
+                    is_image: true,
+                },
+                AttachmentItem {
+                    name: "config.json".into(),
+                    mime: "application/json".into(),
+                    path: doc.display().to_string(),
+                    size_bytes: 2,
+                    is_image: false,
+                },
+            ],
+        );
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["type"], "text");
+        assert_eq!(items[1]["type"], "localImage");
+        assert_eq!(items[1]["path"], img.display().to_string());
     }
 }

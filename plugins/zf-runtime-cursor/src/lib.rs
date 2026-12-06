@@ -11,7 +11,8 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability, RuntimeInfo,
+    AgentEvent, AttachmentItem, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability,
+    RuntimeInfo,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -165,7 +166,11 @@ impl AgentSessionResource for CursorSession {
         Ok(())
     }
 
-    async fn send_followup(&self, _message: String) -> Result<WitResult<(), String>> {
+    async fn send_followup(
+        &self,
+        _message: String,
+        _attachments: Vec<AttachmentItem>,
+    ) -> Result<WitResult<(), String>> {
         Ok(WitResult::Err("Cursor 非交互会话请通过 `--resume` 续话".into()))
     }
 

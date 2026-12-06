@@ -7,16 +7,18 @@ import {
   Copy,
   FileCode2,
   FilePenLine,
-  FileText,
   GitBranch,
   Search,
   Terminal,
 } from "lucide-react";
 import type { TranscriptItemRecord } from "../../types";
 import { Badge, EmptyState } from "../ui";
+import { HumanMessageAttachments } from "./ChatAttachmentChips";
+import { ChatAttachmentPreviewModal } from "./ChatAttachmentPreviewModal";
 import { MarkdownContent } from "./MarkdownContent";
 import {
   groupTranscriptItems,
+  type ChatAttachment,
   type LiveStreamingTurn,
   type ToolCallItem,
   type ToolKind,
@@ -164,13 +166,18 @@ export function CodexChatTimeline({
   items,
   liveTurn = null,
   emptyTitle = "输入指令或 / 命令开始对话",
+  workspaceId,
+  flowId,
 }: {
   items: TranscriptItemRecord[];
   liveTurn?: LiveStreamingTurn | null;
   emptyTitle?: string;
+  workspaceId?: string;
+  flowId?: string;
 }) {
   const streamRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const [previewAtt, setPreviewAtt] = useState<ChatAttachment | null>(null);
 
   useEffect(() => {
     const el = streamRef.current;
@@ -219,23 +226,29 @@ export function CodexChatTimeline({
         if (turn.role === "human") {
           return (
             <div key={turn.id} className="zf-turn-human">
-              <div className="zf-turn-human-bubble">
-                {(turn.slash_command || turn.attachments.length > 0) && (
-                  <div className="zf-turn-attachments">
+              <div className="zf-t3-user-stack">
+                {turn.attachments.length > 0 && (
+                  <HumanMessageAttachments
+                    attachments={turn.attachments}
+                    workspaceId={workspaceId}
+                    flowId={flowId}
+                    onPreview={setPreviewAtt}
+                  />
+                )}
+                {(turn.slash_command || turn.content.trim().length > 0) && (
+                  <div className="zf-turn-human-bubble">
                     {turn.slash_command && (
-                      <Badge variant="accent" mono>
-                        {turn.slash_command}
-                      </Badge>
+                      <div className="zf-turn-attachments">
+                        <Badge variant="accent" mono>
+                          {turn.slash_command}
+                        </Badge>
+                      </div>
                     )}
-                    {turn.attachments.map((att) => (
-                      <span key={att.id} className="zf-att-pill">
-                        <FileText size={11} />
-                        <span>{att.name}</span>
-                      </span>
-                    ))}
+                    {turn.content.trim().length > 0 && (
+                      <div className="zf-turn-human-text">{turn.content}</div>
+                    )}
                   </div>
                 )}
-                <div className="zf-turn-human-text">{turn.content}</div>
               </div>
             </div>
           );
@@ -332,6 +345,12 @@ export function CodexChatTimeline({
       )}
 
       <div ref={bottomRef} />
+      <ChatAttachmentPreviewModal
+        attachment={previewAtt}
+        workspaceId={workspaceId}
+        flowId={flowId}
+        onClose={() => setPreviewAtt(null)}
+      />
     </div>
   );
 }

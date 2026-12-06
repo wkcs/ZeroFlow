@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use zf_contracts::model::ApprovalVerdict;
 
 use crate::service::{
-    AgentProfileInput, HostInfoDto, MarketPublishParams, RuntimeConfigInput, SharedMcpInput,
-    WorkspaceConfigInput,
+    AgentProfileInput, ChatAttachmentInput, HostInfoDto, MarketPublishParams, RuntimeConfigInput,
+    SharedMcpInput, WorkspaceConfigInput,
 };
 use crate::state::WorkbenchBackend;
 
@@ -252,6 +252,8 @@ pub async fn dispatch_rpc(
                 flow_id: String,
                 message: String,
                 #[serde(default)]
+                attachments: Vec<ChatAttachmentInput>,
+                #[serde(default)]
                 runtime_override: Option<String>,
                 #[serde(default)]
                 model_override: Option<String>,
@@ -261,10 +263,11 @@ pub async fn dispatch_rpc(
             let p: P = parse_params(params)?;
             to_json(
                 backend
-                    .svc_chat_orchestrator_opts(
+                    .svc_chat_orchestrator_with_attachments(
                         &p.workspace_id,
                         &p.flow_id,
                         &p.message,
+                        &p.attachments,
                         p.runtime_override.as_deref(),
                         p.model_override.as_deref(),
                         p.reasoning_effort.as_deref(),
@@ -303,17 +306,56 @@ pub async fn dispatch_rpc(
                     .await?,
             )
         }
+        "fork_orchestrator_turn" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                transcript_item_id: i64,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_fork_orchestrator_turn(
+                        &p.workspace_id,
+                        &p.flow_id,
+                        p.transcript_item_id,
+                    )
+                    .await?,
+            )
+        }
         "send_orchestrator_followup" => {
             #[derive(Deserialize)]
             struct P {
                 workspace_id: String,
                 flow_id: String,
                 message: String,
+                #[serde(default)]
+                attachments: Vec<ChatAttachmentInput>,
             }
             let p: P = parse_params(params)?;
             to_json(
                 backend
-                    .svc_send_orchestrator_followup(&p.workspace_id, &p.flow_id, &p.message)
+                    .svc_send_orchestrator_followup_with_attachments(
+                        &p.workspace_id,
+                        &p.flow_id,
+                        &p.message,
+                        &p.attachments,
+                    )
+                    .await?,
+            )
+        }
+        "get_chat_attachment" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                relative_path: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_get_chat_attachment(&p.workspace_id, &p.flow_id, &p.relative_path)
                     .await?,
             )
         }

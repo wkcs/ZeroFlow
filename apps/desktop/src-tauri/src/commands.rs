@@ -12,10 +12,11 @@ use zf_store::{
 };
 
 pub use zf_workbench::service::{
-    AgentProfileInput, ArtifactPreviewDto, ExecuteOutcomeDto, FlowDetailDto, FsDirListingDto,
-    FsEntryDto, HostInfoDto, MarketPublishParams, MergedConfigPreviewDto, ModelDescriptorDto,
-    RecoveryDto, RuntimeCapabilityDto, RuntimeConfigInput, RuntimeInfoDto, RuntimeViewDto,
-    SharedMcpInput, WorkflowValidationDto, WorkspaceConfigInput,
+    AgentProfileInput, ArtifactPreviewDto, ChatAttachmentInput, ChatAttachmentPreviewDto,
+    ExecuteOutcomeDto, FlowDetailDto, FsDirListingDto, FsEntryDto, HostInfoDto,
+    MarketPublishParams, MergedConfigPreviewDto, ModelDescriptorDto, RecoveryDto,
+    RuntimeCapabilityDto, RuntimeConfigInput, RuntimeInfoDto, RuntimeViewDto, SharedMcpInput,
+    WorkflowValidationDto, WorkspaceConfigInput,
 };
 
 use crate::remote::session::{RemoteSession, WindowEventEmitter};
@@ -707,18 +708,21 @@ pub async fn chat_orchestrator(
     workspace_id: String,
     flow_id: String,
     message: String,
+    attachments: Option<Vec<ChatAttachmentInput>>,
     runtime_override: Option<String>,
     model_override: Option<String>,
     reasoning_effort: Option<String>,
 ) -> Result<TranscriptItemRecord, String> {
+    let atts = attachments.unwrap_or_default();
     match router.resolve_backend(window.label())? {
         WindowBackend::Local => {
             router
                 .local
-                .svc_chat_orchestrator_opts(
+                .svc_chat_orchestrator_with_attachments(
                     &workspace_id,
                     &flow_id,
                     &message,
+                    &atts,
                     runtime_override.as_deref(),
                     model_override.as_deref(),
                     reasoning_effort.as_deref(),
@@ -732,6 +736,7 @@ pub async fn chat_orchestrator(
                     "workspace_id": workspace_id,
                     "flow_id": flow_id,
                     "message": message,
+                    "attachments": atts,
                     "runtime_override": runtime_override,
                     "model_override": model_override,
                     "reasoning_effort": reasoning_effort,
@@ -796,18 +801,54 @@ pub async fn revert_orchestrator_turn(
 }
 
 #[tauri::command]
+pub async fn fork_orchestrator_turn(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    flow_id: String,
+    transcript_item_id: i64,
+) -> Result<FlowRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_fork_orchestrator_turn(&workspace_id, &flow_id, transcript_item_id)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "fork_orchestrator_turn",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "flow_id": flow_id,
+                    "transcript_item_id": transcript_item_id,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
 pub async fn send_orchestrator_followup(
     window: Window,
     router: State<'_, AppRouter>,
     workspace_id: String,
     flow_id: String,
     message: String,
+    attachments: Option<Vec<ChatAttachmentInput>>,
 ) -> Result<bool, String> {
+    let atts = attachments.unwrap_or_default();
     match router.resolve_backend(window.label())? {
         WindowBackend::Local => {
             router
                 .local
-                .svc_send_orchestrator_followup(&workspace_id, &flow_id, &message)
+                .svc_send_orchestrator_followup_with_attachments(
+                    &workspace_id,
+                    &flow_id,
+                    &message,
+                    &atts,
+                )
                 .await
         }
         WindowBackend::Remote(sess) => {
@@ -817,6 +858,36 @@ pub async fn send_orchestrator_followup(
                     "workspace_id": workspace_id,
                     "flow_id": flow_id,
                     "message": message,
+                    "attachments": atts,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn get_chat_attachment(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    flow_id: String,
+    relative_path: String,
+) -> Result<ChatAttachmentPreviewDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_get_chat_attachment(&workspace_id, &flow_id, &relative_path)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "get_chat_attachment",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "flow_id": flow_id,
+                    "relative_path": relative_path,
                 }),
             )
             .await

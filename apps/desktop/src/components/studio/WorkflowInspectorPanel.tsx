@@ -24,6 +24,7 @@ interface Props {
   doc: StudioWorkflowDoc;
   agents: AgentProfile[];
   runtimeConfigs: RuntimeView[];
+  isBuiltinWorkflow?: boolean;
   onUpdateDoc: (mutator: (doc: StudioWorkflowDoc) => void) => void;
 }
 
@@ -237,6 +238,7 @@ export function WorkflowInspectorPanel({
   doc,
   agents,
   runtimeConfigs,
+  isBuiltinWorkflow = false,
   onUpdateDoc,
 }: Props) {
   const idValid = isValidSlug(doc.id ?? "");
@@ -278,6 +280,15 @@ export function WorkflowInspectorPanel({
 
   return (
     <div className="zf-studio-inspector-stack">
+      {isBuiltinWorkflow && (
+        <div className="zf-studio-builtin-notice">
+          <Lock size={13} className="zf-studio-builtin-notice-icon" />
+          <span>
+            当前为市场内置工作流（<code className="zf-inline-code">{doc.id}</code>
+            ），不可直接覆盖修改；编排完成后点击「发布」将提示重命名并另存为自定义工作流。
+          </span>
+        </div>
+      )}
       <StudioSection title="基本信息" icon={<Info size={12} />} defaultOpen>
         <Field label="工作流名称 (name)">
           <Input

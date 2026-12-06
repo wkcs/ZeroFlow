@@ -1,27 +1,28 @@
 //! 无头工作台核心服务方法与 DTO（本地桌面宿主与远端 `zf serve` 共用同一份实现）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use zf_contracts::agent::{AgentHookConfig, ToolsPolicy};
-use zf_contracts::dsl::parse_workflow_yaml;
+use zf_contracts::agent::{normalize_agent_id, AgentHookConfig, ToolsPolicy};
+use zf_contracts::dsl::{parse_workflow_yaml, NodeSpec};
 use zf_contracts::model::{ApprovalVerdict, InlineCommentThread};
 use zf_contracts::zeroflow_runtime::types::{
     EnvPair, ModelDescriptor, RuntimeCapability, RuntimeInfo,
 };
 use zf_host::{PluginDescriptor, ZF_PUBLISHER};
 use zf_market::{pack_workflow_dir, CatalogEntry};
+pub use zf_orchestrator::ChatAttachmentInput;
 use zf_orchestrator::{
     default_mandatory_agent_hooks, preview_merged_agent_config as compute_merged_agent_config,
 };
 use zf_store::{
     AgentProfileRecord, AgentSessionRecord, ApprovalRecord, ArtifactVersionRecord, EdgeRecord,
-    FlowRecord, NodeRecord, RuntimeConfigRecord, SharedMcpRecord, SharedSkillRecord,
-    TranscriptItemRecord, WorkspaceRecord,
+    FlowRecord, NewTranscriptItem, NodeRecord, RuntimeConfigRecord, SharedMcpRecord,
+    SharedSkillRecord, TranscriptItemRecord, WorkspaceRecord,
 };
 use zf_vault::{ArtifactVault, WorkspaceToml};
 
@@ -286,6 +287,17 @@ pub struct ArtifactPreviewDto {
     pub artifact_key: String,
     pub version: u32,
     pub artifact_type: String,
+    pub relative_path: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    pub encoding: String,
+    pub content: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatAttachmentPreviewDto {
+    pub name: String,
     pub relative_path: String,
     pub mime: String,
     pub size_bytes: u64,
@@ -798,15 +810,39 @@ impl WorkbenchBackend {
         model_override: Option<&str>,
         effort_override: Option<&str>,
     ) -> Result<TranscriptItemRecord, String> {
+        self.svc_chat_orchestrator_with_attachments(
+            workspace_id,
+            flow_id,
+            message,
+            &[],
+            runtime_override,
+            model_override,
+            effort_override,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn svc_chat_orchestrator_with_attachments(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        message: &str,
+        attachments: &[ChatAttachmentInput],
+        runtime_override: Option<&str>,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
+    ) -> Result<TranscriptItemRecord, String> {
         let (_, orch) = self
             .get_workspace_services(workspace_id)
             .await
             .map_err(|e| e.to_string())?;
         let cb = self.make_delta_callback();
         let rec = orch
-            .chat_with_orchestrator_opts(
+            .chat_with_orchestrator_with_attachments(
                 flow_id,
                 message,
+                attachments,
                 runtime_override,
                 model_override,
                 effort_override,
@@ -854,24 +890,242 @@ impl WorkbenchBackend {
         Ok(deleted)
     }
 
+    /// 从指定编排消息轮次创建独立分支会话：复制截至该消息的编排对话记录与关联附件文件，返回新工作流。
+    pub async fn svc_fork_orchestrator_turn(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        transcript_item_id: i64,
+    ) -> Result<FlowRecord, String> {
+        let (engine, _) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let store = engine.store();
+        let source_flow = store.get_flow(flow_id).map_err(|e| e.to_string())?;
+        let target = store
+            .get_transcript_item(transcript_item_id)
+            .map_err(|e| e.to_string())?;
+        if target.flow_id != flow_id || target.channel != "orchestrator" {
+            return Err(format!(
+                "目标对话记录 `{transcript_item_id}` 不属于工作流 `{flow_id}` 的编排会话"
+            ));
+        }
+
+        let source_items: Vec<TranscriptItemRecord> = store
+            .list_transcript_items(flow_id, Some("orchestrator"), None)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|t| t.id <= transcript_item_id)
+            .collect();
+
+        let mut forked_inputs: serde_json::Value =
+            serde_json::from_str(&source_flow.inputs_json).unwrap_or_else(|_| serde_json::json!({}));
+        if !forked_inputs.is_object() {
+            forked_inputs = serde_json::json!({});
+        }
+        if let Some(obj) = forked_inputs.as_object_mut() {
+            obj.insert("forked_from_flow_id".into(), serde_json::json!(flow_id));
+            obj.insert(
+                "forked_from_turn_id".into(),
+                serde_json::json!(transcript_item_id),
+            );
+            let mut labeled = false;
+            for key in ["user_request", "requirement", "bug_report"] {
+                if let Some(existing) = obj.get(key).and_then(|v| v.as_str()).map(str::trim) {
+                    if !existing.is_empty() {
+                        let next_title = if existing.ends_with("(分支)") {
+                            existing.to_string()
+                        } else {
+                            format!("{existing} (分支)")
+                        };
+                        obj.insert(key.into(), serde_json::json!(next_title));
+                        labeled = true;
+                        break;
+                    }
+                }
+            }
+            if !labeled {
+                obj.insert(
+                    "user_request".into(),
+                    serde_json::json!(format!("{} (分支)", source_flow.workflow_name)),
+                );
+            }
+        }
+
+        let new_flow_id = format!(
+            "{}-br-{}",
+            Utc::now().format("%Y%m%d"),
+            &uuid::Uuid::new_v4().simple().to_string()[..4]
+        );
+        let created = engine
+            .create_flow(&new_flow_id, &source_flow.workflow_yaml, forked_inputs)
+            .map_err(|e| e.to_string())?;
+        if let Ok((_, pkg_dir)) = self.market.ensure_installed_persistent(
+            &created.workflow_id,
+            Some(&created.workflow_version),
+            &self.workflows_dir(),
+        ) {
+            let _ = engine.attach_flow_package(&created.flow_id, &pkg_dir);
+        }
+        if !source_items.is_empty() {
+            let _ = engine.begin_flow(&created.flow_id);
+        }
+
+        let vault = engine.vault();
+        for item in &source_items {
+            let meta_val: serde_json::Value = serde_json::from_str(&item.metadata_json)
+                .unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(atts) = meta_val.get("attachments").and_then(|v| v.as_array()) {
+                for att in atts {
+                    if let Some(rel) = att.get("relative_path").and_then(|v| v.as_str()) {
+                        let norm_rel = rel.trim().replace('\\', "/");
+                        if norm_rel.starts_with("attachments/")
+                            && !norm_rel.contains("..")
+                            && !norm_rel.starts_with('/')
+                        {
+                            let src_truth = vault.truth_flow_dir(flow_id).join(&norm_rel);
+                            let src_mirror = vault.flow_dir(flow_id).join(&norm_rel);
+                            let bytes = if src_truth.is_file() {
+                                fs::read(&src_truth).ok()
+                            } else if src_mirror.is_file() {
+                                fs::read(&src_mirror).ok()
+                            } else {
+                                None
+                            };
+                            if let Some(b) = bytes {
+                                let _ = vault.write_managed_file(&created.flow_id, &norm_rel, &b);
+                            }
+                        }
+                    }
+                }
+            }
+            store
+                .append_transcript_item(&NewTranscriptItem {
+                    flow_id: &created.flow_id,
+                    channel: &item.channel,
+                    node_key: item.node_key.as_deref(),
+                    attempt: item.attempt,
+                    role: &item.role,
+                    runtime_id: item.runtime_id.as_deref(),
+                    model_id: item.model_id.as_deref(),
+                    content: &item.content,
+                    metadata: meta_val,
+                })
+                .map_err(|e| e.to_string())?;
+        }
+
+        let _ = vault.refresh_flow_docs(&created.flow_id);
+        let refreshed = store
+            .get_flow(&created.flow_id)
+            .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", created.flow_id.clone());
+        Ok(refreshed)
+    }
+
     pub async fn svc_send_orchestrator_followup(
         &self,
         workspace_id: &str,
         flow_id: &str,
         message: &str,
     ) -> Result<bool, String> {
+        self.svc_send_orchestrator_followup_with_attachments(workspace_id, flow_id, message, &[])
+            .await
+    }
+
+    pub async fn svc_send_orchestrator_followup_with_attachments(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        message: &str,
+        attachments: &[ChatAttachmentInput],
+    ) -> Result<bool, String> {
         let (_, orch) = self
             .get_workspace_services(workspace_id)
             .await
             .map_err(|e| e.to_string())?;
         let delivered = orch
-            .send_orchestrator_followup(flow_id, message)
+            .send_orchestrator_followup_with_attachments(flow_id, message, attachments)
             .await
             .map_err(|e| e.to_string())?;
         if delivered {
             self.emit_event("zeroflow://flow-updated", flow_id.to_string());
         }
         Ok(delivered)
+    }
+
+    pub async fn svc_get_chat_attachment(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        relative_path: &str,
+    ) -> Result<ChatAttachmentPreviewDto, String> {
+        let norm_rel = relative_path.trim().replace('\\', "/");
+        if !norm_rel.starts_with("attachments/")
+            || norm_rel.contains("..")
+            || norm_rel.starts_with('/')
+            || norm_rel.contains(':')
+        {
+            return Err("非法附件相对路径".into());
+        }
+        let (engine, _) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let vault = engine.vault();
+        let truth_full = vault.truth_flow_dir(flow_id).join(&norm_rel);
+        let mirror_full = vault.flow_dir(flow_id).join(&norm_rel);
+        let bytes = if truth_full.is_file() {
+            fs::read(&truth_full).map_err(|e| format!("读取附件失败: {e}"))?
+        } else if mirror_full.is_file() {
+            fs::read(&mirror_full).map_err(|e| format!("读取附件失败: {e}"))?
+        } else {
+            return Err(format!("附件 `{norm_rel}` 不存在或已被清理"));
+        };
+
+        let mime = infer_mime_from_path(&norm_rel, "");
+        let size_bytes = bytes.len() as u64;
+        let file_name = Path::new(&norm_rel)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&norm_rel)
+            .to_string();
+
+        const MAX_CHAT_IMAGE_PREVIEW_BYTES: usize = 15 * 1024 * 1024;
+        let (encoding, content, truncated) =
+            if (mime.starts_with("image/") || mime == "application/pdf")
+                && bytes.len() <= MAX_CHAT_IMAGE_PREVIEW_BYTES
+            {
+                ("base64".to_string(), encode_base64(&bytes), false)
+            } else if is_text_like_mime(&mime)
+                || (bytes.len() <= MAX_TEXT_PREVIEW_BYTES
+                    && !bytes.contains(&0)
+                    && std::str::from_utf8(&bytes).is_ok())
+            {
+                let trunc = bytes.len() > MAX_TEXT_PREVIEW_BYTES;
+                let slice = if trunc {
+                    &bytes[..MAX_TEXT_PREVIEW_BYTES]
+                } else {
+                    &bytes[..]
+                };
+                (
+                    "utf8".to_string(),
+                    String::from_utf8_lossy(slice).into_owned(),
+                    trunc,
+                )
+            } else {
+                ("unsupported".to_string(), String::new(), false)
+            };
+
+        Ok(ChatAttachmentPreviewDto {
+            name: file_name,
+            relative_path: norm_rel,
+            mime,
+            size_bytes,
+            encoding,
+            content,
+            truncated,
+        })
     }
 
     pub fn svc_list_agent_sessions(
@@ -1243,68 +1497,288 @@ impl WorkbenchBackend {
             .map_err(|e| e.to_string())
     }
 
+    fn is_builtin_workflow_id(&self, id: &str) -> Result<bool, String> {
+        let clean = id.trim();
+        if clean.is_empty() {
+            return Ok(false);
+        }
+        if clean == "feature-delivery" || clean == "hotfix-triage" {
+            return Ok(true);
+        }
+        if self
+            .builtins_root
+            .join("official-plugins")
+            .join(clean)
+            .join("zfw.toml")
+            .is_file()
+        {
+            return Ok(true);
+        }
+        let matches = self.market.search(clean).map_err(|e| e.to_string())?;
+        Ok(matches
+            .iter()
+            .any(|e| e.id == clean && is_builtin_catalog_entry(e)))
+    }
+
+    fn resolve_agent_file_for_publish(&self, raw_ref: &str, norm_id: &str) -> Option<PathBuf> {
+        let fname = format!("{norm_id}.md");
+        let direct_candidates = [
+            self.agents_dir().join(&fname),
+            self.builtins_root.join("builtins").join("agents").join(&fname),
+        ];
+        for cand in direct_candidates {
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+
+        let official_root = self.builtins_root.join("official-plugins");
+        if official_root.is_dir() {
+            if let Ok(rd) = fs::read_dir(&official_root) {
+                let mut dirs: Vec<PathBuf> = rd
+                    .filter_map(|e| e.ok().map(|x| x.path()))
+                    .filter(|p| p.is_dir())
+                    .collect();
+                dirs.sort();
+                for dir in dirs {
+                    let by_id = dir.join("agents").join(&fname);
+                    if by_id.is_file() {
+                        return Some(by_id);
+                    }
+                    if is_safe_rel_path(raw_ref) {
+                        let by_rel = dir.join(raw_ref);
+                        if by_rel.is_file() {
+                            return Some(by_rel);
+                        }
+                    }
+                }
+            }
+        }
+
+        let workflows_root = self.workflows_dir();
+        if workflows_root.is_dir() {
+            if let Ok(rd) = fs::read_dir(&workflows_root) {
+                let mut id_dirs: Vec<PathBuf> = rd
+                    .filter_map(|e| e.ok().map(|x| x.path()))
+                    .filter(|p| p.is_dir())
+                    .collect();
+                id_dirs.sort();
+                for id_dir in id_dirs {
+                    if let Ok(vrd) = fs::read_dir(&id_dir) {
+                        let mut ver_dirs: Vec<PathBuf> = vrd
+                            .filter_map(|e| e.ok().map(|x| x.path()))
+                            .filter(|p| p.is_dir())
+                            .collect();
+                        ver_dirs.sort();
+                        for ver_dir in ver_dirs.into_iter().rev() {
+                            let by_id = ver_dir.join("agents").join(&fname);
+                            if by_id.is_file() {
+                                return Some(by_id);
+                            }
+                            if is_safe_rel_path(raw_ref) {
+                                let by_rel = ver_dir.join(raw_ref);
+                                if by_rel.is_file() {
+                                    return Some(by_rel);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_template_file_for_publish(&self, tpl_rel: &str) -> Option<PathBuf> {
+        if !is_safe_rel_path(tpl_rel) {
+            return None;
+        }
+        let direct = self.builtins_root.join(tpl_rel);
+        if direct.is_file() {
+            return Some(direct);
+        }
+
+        let official_root = self.builtins_root.join("official-plugins");
+        if official_root.is_dir() {
+            if let Ok(rd) = fs::read_dir(&official_root) {
+                let mut dirs: Vec<PathBuf> = rd
+                    .filter_map(|e| e.ok().map(|x| x.path()))
+                    .filter(|p| p.is_dir())
+                    .collect();
+                dirs.sort();
+                for dir in dirs {
+                    let cand = dir.join(tpl_rel);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+
+        let workflows_root = self.workflows_dir();
+        if workflows_root.is_dir() {
+            if let Ok(rd) = fs::read_dir(&workflows_root) {
+                let mut id_dirs: Vec<PathBuf> = rd
+                    .filter_map(|e| e.ok().map(|x| x.path()))
+                    .filter(|p| p.is_dir())
+                    .collect();
+                id_dirs.sort();
+                for id_dir in id_dirs {
+                    if let Ok(vrd) = fs::read_dir(&id_dir) {
+                        let mut ver_dirs: Vec<PathBuf> = vrd
+                            .filter_map(|e| e.ok().map(|x| x.path()))
+                            .filter(|p| p.is_dir())
+                            .collect();
+                        ver_dirs.sort();
+                        for ver_dir in ver_dirs.into_iter().rev() {
+                            let cand = ver_dir.join(tpl_rel);
+                            if cand.is_file() {
+                                return Some(cand);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn stage_publish_assets(&self, stage: &Path, workflow_yaml: &str) -> Result<(), String> {
+        let wf = parse_workflow_yaml(workflow_yaml).map_err(|e| e.to_string())?;
+        let mut agent_refs = BTreeSet::new();
+        let mut template_refs = BTreeSet::new();
+        agent_refs.insert(wf.orchestrator.agent.clone());
+        collect_publish_asset_refs(&wf.nodes, &mut agent_refs, &mut template_refs);
+
+        for raw_agent in agent_refs {
+            let norm = normalize_agent_id(&raw_agent);
+            if norm.is_empty()
+                || matches!(norm.as_str(), "orchestrator" | "sub-orchestrator" | "worker")
+            {
+                continue;
+            }
+            if let Some(src) = self.resolve_agent_file_for_publish(&raw_agent, &norm) {
+                let dst = stage.join("agents").join(format!("{norm}.md"));
+                if !dst.is_file() {
+                    if let Some(parent) = dst.parent() {
+                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
+        for tpl_rel in template_refs {
+            if let Some(src) = self.resolve_template_file_for_publish(&tpl_rel) {
+                let dst = stage.join(&tpl_rel);
+                if !dst.is_file() {
+                    if let Some(parent) = dst.parent() {
+                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     pub fn svc_market_publish_from_yaml(
         &self,
         params: MarketPublishParams<'_>,
     ) -> Result<CatalogEntry, String> {
+        if self.is_builtin_workflow_id(params.id)? {
+            return Err(format!(
+                "内置工作流 `{}` 不可直接修改，请重命名 ID 后再发布",
+                params.id
+            ));
+        }
+
+        let safe_tags: Vec<String> = params
+            .tags
+            .into_iter()
+            .filter(|t| t != "builtin" && t != "official")
+            .collect();
+
         let stage = std::env::temp_dir().join(format!(
             "zf-pub-stage-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..8]
         ));
         fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+        let zfw_out = std::env::temp_dir().join(format!(
+            "{}-{}-{}.zfw",
+            params.id,
+            params.version,
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
 
-        #[derive(serde::Serialize)]
-        struct ManifestOut<'a> {
-            schema: u32,
-            id: &'a str,
-            name: &'a str,
-            version: &'a str,
-            publisher: &'a str,
-            description: &'a str,
-            tags: &'a [String],
-        }
-        let manifest_toml = toml_string_from_fields(&ManifestOut {
-            schema: 1,
-            id: params.id,
-            name: params.name,
-            version: params.version,
-            publisher: ZF_PUBLISHER,
-            description: params.description,
-            tags: &params.tags,
-        });
-        fs::write(stage.join("zfw.toml"), manifest_toml).map_err(|e| e.to_string())?;
-        fs::write(stage.join("workflow.zf.yaml"), params.workflow_yaml)
-            .map_err(|e| e.to_string())?;
-        if let Some(layout) = params.layout_json {
-            fs::write(stage.join(".zf.layout.json"), layout).map_err(|e| e.to_string())?;
-        }
+        let result = (|| -> Result<CatalogEntry, String> {
+            #[derive(serde::Serialize)]
+            struct ManifestOut<'a> {
+                schema: u32,
+                id: &'a str,
+                name: &'a str,
+                version: &'a str,
+                publisher: &'a str,
+                description: &'a str,
+                tags: &'a [String],
+            }
+            let manifest_toml = toml_string_from_fields(&ManifestOut {
+                schema: 1,
+                id: params.id,
+                name: params.name,
+                version: params.version,
+                publisher: ZF_PUBLISHER,
+                description: params.description,
+                tags: &safe_tags,
+            });
+            fs::write(stage.join("zfw.toml"), manifest_toml).map_err(|e| e.to_string())?;
+            fs::write(stage.join("workflow.zf.yaml"), params.workflow_yaml)
+                .map_err(|e| e.to_string())?;
+            if let Some(layout) = params.layout_json {
+                fs::write(stage.join(".zf.layout.json"), layout).map_err(|e| e.to_string())?;
+            }
+            self.stage_publish_assets(&stage, params.workflow_yaml)?;
 
-        let zfw_out = std::env::temp_dir().join(format!("{}-{}.zfw", params.id, params.version));
-        pack_workflow_dir(&stage, &zfw_out).map_err(|e| e.to_string())?;
-        let entry = self
-            .market
-            .publish_archive(&zfw_out)
-            .map_err(|e| e.to_string())?;
+            pack_workflow_dir(&stage, &zfw_out).map_err(|e| e.to_string())?;
+            let entry = self
+                .market
+                .publish_archive(&zfw_out)
+                .map_err(|e| e.to_string())?;
+            // 同步刷新本地持久化安装目录，避免同版本重新发布后读到旧缓存 YAML
+            let _ = self
+                .market
+                .install_persistent(&entry.id, &entry.version, &self.workflows_dir());
+            Ok(entry)
+        })();
+
         let _ = fs::remove_dir_all(&stage);
         let _ = fs::remove_file(&zfw_out);
-        Ok(entry)
+        result
     }
 
     pub fn svc_market_delete_workflow(&self, id: &str, version: &str) -> Result<(), String> {
+        if self.is_builtin_workflow_id(id)? {
+            return Err(format!("内置工作流 `{id}` 不可删除"));
+        }
         let matches = self.market.search(id).map_err(|e| e.to_string())?;
         if let Some(entry) = matches.iter().find(|e| {
             e.id == id && (version.is_empty() || version == "latest" || e.version == version)
         }) {
-            if entry.tags.iter().any(|t| t == "builtin")
-                || entry.id == "feature-delivery"
-                || entry.id == "hotfix-triage"
-            {
+            if is_builtin_catalog_entry(entry) {
                 return Err(format!("内置工作流 `{id}` 不可删除"));
             }
         }
         self.market
             .delete_package(id, version)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if !version.is_empty() && version != "latest" {
+            let installed = self.workflows_dir().join(id).join(version);
+            if installed.is_dir() {
+                let _ = fs::remove_dir_all(&installed);
+            }
+        }
+        Ok(())
     }
 
     pub async fn svc_probe_runtimes(&self) -> Result<Vec<RuntimeInfoDto>, String> {
@@ -2098,4 +2572,52 @@ fn toml_string_from_fields(val: &impl Serialize) -> String {
     format!(
         "schema = 1\nid = {id:?}\nname = {name:?}\nversion = {version:?}\npublisher = {publisher:?}\ndescription = {description:?}\ntags = [{tags}]\n"
     )
+}
+
+fn is_builtin_catalog_entry(entry: &CatalogEntry) -> bool {
+    entry.tags.iter().any(|t| t == "builtin" || t == "official")
+        || entry.archive_rel_path.starts_with("builtins/")
+        || entry.id == "feature-delivery"
+        || entry.id == "hotfix-triage"
+}
+
+fn is_safe_rel_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains(':')
+    {
+        return false;
+    }
+    !trimmed.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn collect_publish_asset_refs(
+    nodes: &[NodeSpec],
+    agents: &mut BTreeSet<String>,
+    templates: &mut BTreeSet<String>,
+) {
+    for n in nodes {
+        if let Some(a) = &n.agent {
+            if !a.trim().is_empty() {
+                agents.insert(a.clone());
+            }
+        }
+        for art in &n.artifacts {
+            if let Some(t) = &art.template {
+                if !t.trim().is_empty() {
+                    templates.insert(t.clone());
+                }
+            }
+        }
+        if let Some(sub) = &n.workflow {
+            if let Some(o) = &sub.orchestrator {
+                if !o.agent.trim().is_empty() {
+                    agents.insert(o.agent.clone());
+                }
+            }
+            collect_publish_asset_refs(&sub.nodes, agents, templates);
+        }
+    }
 }

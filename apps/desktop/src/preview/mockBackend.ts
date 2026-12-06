@@ -7,6 +7,8 @@ import type {
   ApprovalVerdict,
   ArtifactPreview,
   ArtifactVersionRecord,
+  ChatAttachmentPreview,
+  ChatAttachmentUpload,
   EdgeRecord,
   FlowDetail,
   FlowRecord,
@@ -1703,6 +1705,60 @@ function ensureEdgesForFlow(flowId: string): EdgeRecord[] {
   ];
 }
 
+const mockChatAttachmentStore = new Map<string, ChatAttachmentPreview>();
+
+function decodeMockBase64Utf8(b64: string): string | null {
+  try {
+    const clean = b64.includes(";base64,") ? b64.slice(b64.indexOf(";base64,") + 8) : b64;
+    const bin = atob(clean);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+function storeMockChatAttachments(flowId: string, uploaded: ChatAttachmentUpload[]) {
+  return uploaded.map((att, idx) => {
+    const isImage = att.mime.startsWith("image/");
+    const safeName = (att.name || (isImage ? `image-${idx + 1}.png` : `file-${idx + 1}.bin`))
+      .replace(/[\\/:*?"<>|]/g, "_");
+    const relativePath = `attachments/mock-${Date.now()}-${idx}_${safeName}`;
+    const rawB64 = att.data_base64.includes(";base64,")
+      ? att.data_base64.slice(att.data_base64.indexOf(";base64,") + 8)
+      : att.data_base64;
+    const decodedText = !isImage ? decodeMockBase64Utf8(rawB64) : null;
+    const encoding: ChatAttachmentPreview["encoding"] = isImage
+      ? "base64"
+      : decodedText !== null
+      ? "utf8"
+      : "unsupported";
+    mockChatAttachmentStore.set(`${flowId}:${relativePath}`, {
+      name: att.name,
+      relative_path: relativePath,
+      mime: att.mime || "application/octet-stream",
+      size_bytes: att.size,
+      encoding,
+      content: isImage ? rawB64 : decodedText ?? "",
+      truncated: false,
+    });
+    return {
+      id: att.id || `att-${Date.now()}-${idx}`,
+      name: att.name,
+      size: att.size,
+      mime: att.mime || "application/octet-stream",
+      kind: isImage ? ("image" as const) : decodedText !== null ? ("text" as const) : ("file" as const),
+      relative_path: relativePath,
+      width: att.width,
+      height: att.height,
+      thumbnail_data_url: isImage ? att.thumbnail_data_url : undefined,
+    };
+  });
+}
+
 export const mockBackend = {
   listWorkspaces: async (): Promise<WorkspaceRecord[]> => [...state.workspaces],
 
@@ -2060,7 +2116,87 @@ export const mockBackend = {
     return before - state.transcripts.length;
   },
 
-  sendOrchestratorFollowup: async (_ws: string, flowId: string, message: string): Promise<boolean> => {
+  forkOrchestratorTurn: async (
+    ws: string,
+    flowId: string,
+    transcriptItemId: number
+  ): Promise<FlowRecord> => {
+    const src = state.flows.find((f) => f.flow_id === flowId);
+    if (!src) throw new Error(`工作流 ${flowId} 不存在`);
+    const now = new Date().toISOString();
+    const newFlowId = `${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-br-${Math.random()
+      .toString(36)
+      .slice(2, 6)}`;
+    let inputs: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(src.inputs_json);
+      if (parsed && typeof parsed === "object") inputs = { ...parsed };
+    } catch {
+      inputs = {};
+    }
+    inputs.forked_from_flow_id = flowId;
+    inputs.forked_from_turn_id = transcriptItemId;
+    let labeled = false;
+    for (const k of ["user_request", "requirement", "bug_report"]) {
+      const v = inputs[k];
+      if (typeof v === "string" && v.trim()) {
+        inputs[k] = v.trim().endsWith("(分支)") ? v.trim() : `${v.trim()} (分支)`;
+        labeled = true;
+        break;
+      }
+    }
+    if (!labeled) {
+      inputs.user_request = `${src.workflow_name} (分支)`;
+    }
+
+    const forked: FlowRecord = {
+      ...src,
+      flow_id: newFlowId,
+      workspace_id: ws || src.workspace_id,
+      status: "running",
+      inputs_json: JSON.stringify(inputs),
+      orchestrator_session_id: null,
+      created_at: now,
+      updated_at: now,
+    };
+    state.flows.unshift(forked);
+
+    const srcMsgs = state.transcripts.filter(
+      (t) => t.flow_id === flowId && t.channel === "orchestrator" && t.id <= transcriptItemId
+    );
+    let nextId = state.transcripts.reduce((m, t) => Math.max(m, t.id), 0) + 1;
+    for (const item of srcMsgs) {
+      try {
+        const meta = JSON.parse(item.metadata_json) as {
+          attachments?: Array<{ relative_path?: string }>;
+        };
+        for (const att of meta.attachments ?? []) {
+          if (att.relative_path) {
+            const orig = mockChatAttachmentStore.get(`${flowId}:${att.relative_path}`);
+            if (orig) {
+              mockChatAttachmentStore.set(`${newFlowId}:${att.relative_path}`, { ...orig });
+            }
+          }
+        }
+      } catch {
+        // ignore invalid metadata
+      }
+      state.transcripts.push({
+        ...item,
+        id: nextId++,
+        flow_id: newFlowId,
+      });
+    }
+    return { ...forked };
+  },
+
+  sendOrchestratorFollowup: async (
+    _ws: string,
+    flowId: string,
+    message: string,
+    attachments: ChatAttachmentUpload[] = []
+  ): Promise<boolean> => {
+    const storedAtts = storeMockChatAttachments(flowId, attachments);
     state.transcripts.push({
       id: Date.now(),
       flow_id: flowId,
@@ -2070,45 +2206,45 @@ export const mockBackend = {
       role: "human",
       runtime_id: null,
       model_id: null,
-      content: message,
-      metadata_json: JSON.stringify({ steered: true }),
+      content: message.trim(),
+      metadata_json: JSON.stringify({ steered: true, attachments: storedAtts }),
       created_at: new Date().toISOString(),
     });
     return true;
   },
 
+  getChatAttachment: async (
+    _ws: string,
+    flowId: string,
+    relativePath: string
+  ): Promise<ChatAttachmentPreview> => {
+    const hit = mockChatAttachmentStore.get(`${flowId}:${relativePath}`);
+    if (!hit) {
+      throw new Error(`附件 ${relativePath} 不存在`);
+    }
+    return hit;
+  },
+
   chatOrchestrator: async (
     _ws: string,
     flowId: string,
-    message: string
+    message: string,
+    uploadedAttachments: ChatAttachmentUpload[] = []
   ): Promise<TranscriptItemRecord> => {
     const now = new Date().toISOString();
     const flowNodes = ensureNodesForFlow(flowId);
     const activeNodes = flowNodes.filter((n) => n.status === "running").map((n) => n.node_key);
     const readyNodes = flowNodes.filter((n) => n.status === "ready").map((n) => n.node_key);
 
-    // Extract optional [model:...] and [files:...] tags passed by Composer
-    let cleanMsg = message;
+    let cleanMsg = message.trim();
     let modelId = "gpt-5-codex";
     let slashCommand: string | undefined;
-    const attachments: Array<{ id: string; name: string; size: number; mime: string }> = [];
+    const attachments = storeMockChatAttachments(flowId, uploadedAttachments);
 
     const modelMatch = /\[model:([^\]]+)\]\s*/.exec(cleanMsg);
     if (modelMatch) {
       modelId = modelMatch[1];
       cleanMsg = cleanMsg.replace(modelMatch[0], "");
-    }
-    const filesMatch = /\[files:([^\]]+)\]\s*/.exec(cleanMsg);
-    if (filesMatch) {
-      filesMatch[1].split(",").forEach((name, idx) => {
-        attachments.push({
-          id: `att-${Date.now()}-${idx}`,
-          name: name.trim(),
-          size: 1024,
-          mime: "text/plain",
-        });
-      });
-      cleanMsg = cleanMsg.replace(filesMatch[0], "");
     }
     if (cleanMsg.trim().startsWith("/")) {
       slashCommand = cleanMsg.trim().split(/\s+/)[0];
@@ -2123,7 +2259,7 @@ export const mockBackend = {
       role: "human",
       runtime_id: null,
       model_id: null,
-      content: cleanMsg.trim() || "(仅上传附件)",
+      content: cleanMsg.trim(),
       metadata_json: JSON.stringify({ attachments, slash_command: slashCommand }),
       created_at: now,
     };
@@ -2320,13 +2456,27 @@ export const mockBackend = {
     workflowYaml: string,
     layoutJson?: string
   ): Promise<MarketEntry> => {
+    const isBuiltin =
+      id === "feature-delivery" ||
+      id === "hotfix-triage" ||
+      state.market.some(
+        (m) =>
+          m.id === id &&
+          (m.tags.includes("builtin") ||
+            m.tags.includes("official") ||
+            m.archive_rel_path.startsWith("builtins/"))
+      );
+    if (isBuiltin) {
+      throw new Error(`内置工作流 \`${id}\` 不可直接修改，请重命名 ID 后再发布`);
+    }
+    const safeTags = tags.filter((t) => t !== "builtin" && t !== "official");
     const entry: MarketEntry = {
       id,
       name,
       version,
       publisher: "local.studio",
       description: description || "通过图形编排器发布",
-      tags,
+      tags: safeTags,
       archive_rel_path: `local/${id}-${version}.zfw`,
       blake3: "f1049c8e33a27b4d551098a3f7d224110b9e5601",
     };
@@ -2341,6 +2491,17 @@ export const mockBackend = {
   },
 
   marketDeleteWorkflow: async (id: string, version: string): Promise<void> => {
+    const target = state.market.find((m) => m.id === id && m.version === version);
+    if (
+      id === "feature-delivery" ||
+      id === "hotfix-triage" ||
+      (target &&
+        (target.tags.includes("builtin") ||
+          target.tags.includes("official") ||
+          target.archive_rel_path.startsWith("builtins/")))
+    ) {
+      throw new Error(`内置工作流 \`${id}\` 不可删除`);
+    }
     state.market = state.market.filter((m) => !(m.id === id && m.version === version));
   },
 

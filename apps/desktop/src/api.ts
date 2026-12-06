@@ -10,6 +10,8 @@ import type {
   ApprovalVerdict,
   ArtifactPreview,
   ArtifactVersionRecord,
+  ChatAttachmentPreview,
+  ChatAttachmentUpload,
   FlowDetail,
   FlowRecord,
   FsDirListing,
@@ -208,18 +210,20 @@ export const api = {
     message: string,
     runtimeOverride?: string,
     modelOverride?: string,
-    reasoningEffort?: string
+    reasoningEffort?: string,
+    attachments?: ChatAttachmentUpload[]
   ) =>
     isTauriEnv()
       ? call<TranscriptItemRecord>("chat_orchestrator", {
           workspaceId,
           flowId,
           message,
+          attachments: attachments ?? [],
           runtimeOverride,
           modelOverride,
           reasoningEffort,
         })
-      : mockBackend.chatOrchestrator(workspaceId, flowId, message),
+      : mockBackend.chatOrchestrator(workspaceId, flowId, message, attachments),
   interruptOrchestrator: (workspaceId: string, flowId: string) =>
     isTauriEnv()
       ? call<string[]>("interrupt_orchestrator", { workspaceId, flowId })
@@ -228,10 +232,32 @@ export const api = {
     isTauriEnv()
       ? call<number>("revert_orchestrator_turn", { workspaceId, flowId, transcriptItemId })
       : mockBackend.revertOrchestratorTurn(workspaceId, flowId, transcriptItemId),
-  sendOrchestratorFollowup: (workspaceId: string, flowId: string, message: string) =>
+  forkOrchestratorTurn: (workspaceId: string, flowId: string, transcriptItemId: number) =>
     isTauriEnv()
-      ? call<boolean>("send_orchestrator_followup", { workspaceId, flowId, message })
-      : mockBackend.sendOrchestratorFollowup(workspaceId, flowId, message),
+      ? call<FlowRecord>("fork_orchestrator_turn", { workspaceId, flowId, transcriptItemId })
+      : mockBackend.forkOrchestratorTurn(workspaceId, flowId, transcriptItemId),
+  sendOrchestratorFollowup: (
+    workspaceId: string,
+    flowId: string,
+    message: string,
+    attachments?: ChatAttachmentUpload[]
+  ) =>
+    isTauriEnv()
+      ? call<boolean>("send_orchestrator_followup", {
+          workspaceId,
+          flowId,
+          message,
+          attachments: attachments ?? [],
+        })
+      : mockBackend.sendOrchestratorFollowup(workspaceId, flowId, message, attachments),
+  getChatAttachment: (workspaceId: string, flowId: string, relativePath: string) =>
+    isTauriEnv()
+      ? call<ChatAttachmentPreview>("get_chat_attachment", {
+          workspaceId,
+          flowId,
+          relativePath,
+        })
+      : mockBackend.getChatAttachment(workspaceId, flowId, relativePath),
   listAgentSessions: (flowId: string) =>
     isTauriEnv()
       ? call<AgentSessionRecord[]>("list_agent_sessions", { flowId })

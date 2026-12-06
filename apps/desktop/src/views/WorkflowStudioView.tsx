@@ -34,6 +34,7 @@ import {
   GitBranch,
   Layers,
   LayoutGrid,
+  Lock,
   Plus,
   RotateCcw,
   SlidersHorizontal,
@@ -70,6 +71,7 @@ import {
   getScopeContainer,
   inferNodeKind,
   isBuiltinWorkflowEntry,
+  isBuiltinWorkflowId,
   isValidSlug,
   normalizeAgentId,
   posKey,
@@ -78,6 +80,7 @@ import {
   sanitizeWorkflowDoc,
   sanitizeWorkflowYaml,
   serializeLayoutSignature,
+  suggestForkWorkflowIdentity,
   type StudioEdgeData,
   type StudioNodeData,
   type StudioWorkflowDoc,
@@ -109,6 +112,8 @@ interface Props {
   marketEntries: MarketEntry[];
   runtimeConfigs: RuntimeView[];
   agents: AgentProfile[];
+  initialEntryKey?: string | null;
+  onInitialEntryConsumed?: () => void;
   onPublished: () => Promise<void>;
   onDirtyChange?: (dirty: boolean) => void;
 }
@@ -155,7 +160,15 @@ function toLayoutInputs(scopeNodes: StudioNodeData[]): LayoutNodeInput[] {
 
 export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
   function WorkflowStudioView(
-    { marketEntries, runtimeConfigs, agents, onPublished, onDirtyChange },
+    {
+      marketEntries,
+      runtimeConfigs,
+      agents,
+      initialEntryKey,
+      onInitialEntryConsumed,
+      onPublished,
+      onDirtyChange,
+    },
     ref
   ) {
     const { resolvedMode } = useTheme();
@@ -176,12 +189,20 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
     const [inspectorTab, setInspectorTab] = useState<"props" | "workflow" | "yaml">("workflow");
 
-    // New Canvas Modal state
+    // New Workflow Modal state
     const [newCanvasOpen, setNewCanvasOpen] = useState(false);
     const [newWfName, setNewWfName] = useState("新建工作流");
     const [newWfId, setNewWfId] = useState("new-workflow");
     const [newWfVersion, setNewWfVersion] = useState("1.0.0");
     const [newWfPreset, setNewWfPreset] = useState<"blank" | "single">("single");
+
+    // Built-in Rename-on-Publish Modal state
+    const [renamePublishOpen, setRenamePublishOpen] = useState(false);
+    const [renameWfName, setRenameWfName] = useState("");
+    const [renameWfId, setRenameWfId] = useState("");
+    const [renameWfVersion, setRenameWfVersion] = useState("1.0.0");
+    const [renameSourceLabel, setRenameSourceLabel] = useState("");
+    const renameAfterPublishRef = useRef<(() => void) | null>(null);
 
     // Unsaved Leave Guard Modal state
     const [pendingLeave, setPendingLeave] = useState<{
@@ -531,18 +552,25 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       [scheduleFitView, syncGraphFromYaml]
     );
 
-    // On initial mount, if user has published workflows, load the first one cleanly
+    // Support opening a specific workflow directly from Market
     useEffect(() => {
-      if (autoLoadedInitialRef.current) return;
+      if (!initialEntryKey) return;
+      autoLoadedInitialRef.current = true;
+      void doLoadEntry(initialEntryKey, true);
+      onInitialEntryConsumed?.();
+    }, [initialEntryKey, doLoadEntry, onInitialEntryConsumed]);
+
+    // On initial mount, load the first user-published workflow, or fall back to the first built-in workflow
+    useEffect(() => {
+      if (autoLoadedInitialRef.current || initialEntryKey) return;
+      if (marketEntries.length === 0) return;
+      autoLoadedInitialRef.current = true;
       const userEntries = marketEntries.filter((m) => !isBuiltinWorkflowEntry(m));
-      if (userEntries.length > 0) {
-        autoLoadedInitialRef.current = true;
-        const first = userEntries[0];
+      const first = userEntries[0] ?? marketEntries[0];
+      if (first) {
         void doLoadEntry(`${first.id}@${first.version}`, true);
-      } else if (marketEntries.length > 0) {
-        autoLoadedInitialRef.current = true;
       }
-    }, [marketEntries, doLoadEntry]);
+    }, [marketEntries, initialEntryKey, doLoadEntry]);
 
     const requestLeave = useCallback(
       (onProceed: () => void, kind: "navigate" | "close" = "navigate") => {
@@ -793,7 +821,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       const cleanId = newWfId.trim();
       const cleanName = newWfName.trim() || "新建工作流";
       const cleanVer = newWfVersion.trim() || "1.0.0";
-      if (!isValidSlug(cleanId)) return;
+      if (!isValidSlug(cleanId) || isBuiltinWorkflowId(cleanId, marketEntries)) return;
 
       const freshYaml = buildNewWorkflowYaml({
         id: cleanId,
@@ -1033,56 +1061,121 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       }
     };
 
-    const handlePublish = useCallback(async (): Promise<boolean> => {
-      const cleaned = sanitizeWorkflowYaml(yamlText);
-      if (!cleaned) {
-        toast.err("YAML 语法无效");
-        return false;
-      }
-      setPublishing(true);
-      try {
-        const res = await api.validateWorkflowYaml(cleaned.yaml);
-        if (!res.valid) {
-          toast.err(`校验失败：${res.error}`);
+    const publishSanitizedDoc = useCallback(
+      async (
+        cleanedDoc: StudioWorkflowDoc,
+        cleanedYaml: string,
+        successPrefix = "已发布"
+      ): Promise<boolean> => {
+        setPublishing(true);
+        try {
+          const res = await api.validateWorkflowYaml(cleanedYaml);
+          if (!res.valid) {
+            toast.err(`校验失败：${res.error}`);
+            return false;
+          }
+
+          const layoutObj = {
+            schema: "zeroflow-layout/v1",
+            nodes: Object.fromEntries(
+              Object.entries(positionsRef.current).map(([k, pos]) => [
+                k,
+                { x: Math.round(pos.x), y: Math.round(pos.y), collapsed: false },
+              ])
+            ),
+          };
+          const entry = await api.marketPublishFromYaml(
+            cleanedDoc.id,
+            cleanedDoc.name || cleanedDoc.id,
+            cleanedDoc.version || "1.0.0",
+            cleanedDoc.description ?? "",
+            ["studio"],
+            cleanedYaml,
+            JSON.stringify(layoutObj, null, 2)
+          );
+          const publishedKey = `${entry.id}@${entry.version}`;
+          const curSig = serializeLayoutSignature(positionsRef.current);
+          setYamlText(cleanedYaml);
+          setBaselineYaml(cleanedYaml);
+          setBaselineLayoutSig(curSig);
+          setLayoutSig(curSig);
+          setActiveEntryKey(publishedKey);
+          setIsNewDraft(false);
+          await onPublished();
+          toast.ok(`${successPrefix} ${entry.name} (${publishedKey})`);
+          return true;
+        } catch (e) {
+          toast.err(`发布失败：${String(e)}`);
+          return false;
+        } finally {
+          setPublishing(false);
+        }
+      },
+      [onPublished]
+    );
+
+    const openRenamePublishModal = useCallback(
+      (sourceDoc: StudioWorkflowDoc, afterSuccess?: () => void) => {
+        const suggestion = suggestForkWorkflowIdentity(sourceDoc, marketEntries);
+        setRenameWfName(suggestion.name);
+        setRenameWfId(suggestion.id);
+        setRenameWfVersion(suggestion.version);
+        setRenameSourceLabel(
+          `${sourceDoc.name || sourceDoc.id} (${sourceDoc.id}@${sourceDoc.version || "1.0.0"})`
+        );
+        renameAfterPublishRef.current = afterSuccess ?? null;
+        setRenamePublishOpen(true);
+      },
+      [marketEntries]
+    );
+
+    const handlePublish = useCallback(
+      async (afterSuccess?: () => void): Promise<boolean> => {
+        const cleaned = sanitizeWorkflowYaml(yamlText);
+        if (!cleaned) {
+          toast.err("YAML 语法无效");
           return false;
         }
+        if (isBuiltinWorkflowId(cleaned.doc.id, marketEntries)) {
+          openRenamePublishModal(cleaned.doc, afterSuccess);
+          return false;
+        }
+        const ok = await publishSanitizedDoc(cleaned.doc, cleaned.yaml);
+        if (ok) {
+          afterSuccess?.();
+        }
+        return ok;
+      },
+      [marketEntries, openRenamePublishModal, publishSanitizedDoc, yamlText]
+    );
 
-        const layoutObj = {
-          schema: "zeroflow-layout/v1",
-          nodes: Object.fromEntries(
-            Object.entries(positionsRef.current).map(([k, pos]) => [
-              k,
-              { x: Math.round(pos.x), y: Math.round(pos.y), collapsed: false },
-            ])
-          ),
-        };
-        const entry = await api.marketPublishFromYaml(
-          cleaned.doc.id,
-          cleaned.doc.name || cleaned.doc.id,
-          cleaned.doc.version || "1.0.0",
-          cleaned.doc.description ?? "",
-          ["studio"],
-          cleaned.yaml,
-          JSON.stringify(layoutObj, null, 2)
-        );
-        const publishedKey = `${entry.id}@${entry.version}`;
-        const curSig = serializeLayoutSignature(positionsRef.current);
-        setYamlText(cleaned.yaml);
-        setBaselineYaml(cleaned.yaml);
-        setBaselineLayoutSig(curSig);
-        setLayoutSig(curSig);
-        setActiveEntryKey(publishedKey);
-        setIsNewDraft(false);
-        await onPublished();
-        toast.ok(`已发布 ${entry.name} (${publishedKey})`);
-        return true;
-      } catch (e) {
-        toast.err(`发布失败：${String(e)}`);
-        return false;
-      } finally {
-        setPublishing(false);
+    const handleConfirmRenamePublish = async () => {
+      const cleanId = renameWfId.trim();
+      const cleanName = renameWfName.trim();
+      const cleanVer = renameWfVersion.trim() || "1.0.0";
+      if (!isValidSlug(cleanId) || isBuiltinWorkflowId(cleanId, marketEntries)) return;
+
+      const parsed = parseDoc();
+      if (!parsed) {
+        toast.err("YAML 语法无效，无法发布");
+        return;
       }
-    }, [onPublished, yamlText]);
+      const forked: StudioWorkflowDoc = {
+        ...parsed,
+        id: cleanId,
+        name: cleanName || cleanId,
+        version: cleanVer,
+      };
+      const { doc: sanitized } = sanitizeWorkflowDoc(forked);
+      const nextYaml = dumpWorkflowYaml(sanitized);
+      const ok = await publishSanitizedDoc(sanitized, nextYaml, "已重命名并发布");
+      if (ok) {
+        setRenamePublishOpen(false);
+        const after = renameAfterPublishRef.current;
+        renameAfterPublishRef.current = null;
+        after?.();
+      }
+    };
 
     // Ctrl+S / Cmd+S quick publish inside Studio
     useEffect(() => {
@@ -1105,7 +1198,23 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     const activeEdge = activeScope?.edges.find((e) => e.id === selectedEdgeId) ?? null;
     const allArtifactRefs = useMemo(() => collectAllArtifactRefs(doc), [doc]);
 
-    const newWfIdValid = isValidSlug(newWfId.trim());
+    const isCurrentBuiltin = isBuiltinWorkflowId(doc?.id, marketEntries);
+
+    const newWfIdTrimmed = newWfId.trim();
+    const newWfIdBuiltin = isBuiltinWorkflowId(newWfIdTrimmed, marketEntries);
+    const newWfIdValid = isValidSlug(newWfIdTrimmed) && !newWfIdBuiltin;
+
+    const renameWfIdTrimmed = renameWfId.trim();
+    const renameWfIdBuiltin = isBuiltinWorkflowId(renameWfIdTrimmed, marketEntries);
+    const renameWfIdValid = isValidSlug(renameWfIdTrimmed) && !renameWfIdBuiltin;
+    const renameWillOverwriteCustom =
+      renameWfIdValid &&
+      marketEntries.some(
+        (m) =>
+          !isBuiltinWorkflowEntry(m) &&
+          m.id === renameWfIdTrimmed &&
+          m.version === (renameWfVersion.trim() || "1.0.0")
+      );
 
     const parentStudioScopeLabel =
       scopePath.length <= 1
@@ -1122,9 +1231,14 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
 
     const handleConfirmPublishAndLeave = async () => {
       if (!pendingLeave) return;
+      const proceed = pendingLeave.onProceed;
+      if (isCurrentBuiltin) {
+        setPendingLeave(null);
+        await handlePublish(proceed);
+        return;
+      }
       const ok = await handlePublish();
       if (ok) {
-        const proceed = pendingLeave.onProceed;
         setPendingLeave(null);
         proceed();
       }
@@ -1153,12 +1267,33 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               currentWorkflowName={doc?.name ?? ""}
               currentWorkflowId={doc?.id ?? ""}
               currentWorkflowVersion={doc?.version ?? "1.0.0"}
+              isBuiltinCurrent={isCurrentBuiltin}
               isDirty={isDirty}
               onSelectEntry={handleSelectWorkflowFromSwitcher}
-              onCreateNew={handleRequestNewCanvas}
             />
 
-            {isDirty ? (
+            <Button variant="secondary" size="sm" onClick={handleRequestNewCanvas}>
+              <FilePlus2 size={14} /> 新建工作流
+            </Button>
+
+            {isCurrentBuiltin ? (
+              isDirty ? (
+                <span
+                  className="zf-studio-status-pill is-dirty"
+                  title="内置工作流不可直接覆盖，发布时将提示重命名另存为自定义工作流"
+                >
+                  <span className="zf-studio-status-dot" />
+                  基于内置已修改（发布需重命名）
+                </span>
+              ) : (
+                <span
+                  className="zf-studio-status-pill is-builtin"
+                  title="市场内置工作流不可直接修改，发布时可重命名另存为自定义工作流"
+                >
+                  <Lock size={11} /> 内置模板（不可覆盖）
+                </span>
+              )
+            ) : isDirty ? (
               <span
                 className="zf-studio-status-pill is-dirty"
                 title="当前工作流包含尚未发布的改动"
@@ -1174,14 +1309,11 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
 
             <span className="zf-studio-toolbar-sep" aria-hidden="true" />
 
-            <Button variant="secondary" size="sm" onClick={handleRequestNewCanvas}>
-              <FilePlus2 size={14} /> 新建画布
-            </Button>
             <Button variant="secondary" size="sm" onClick={() => addNode("task")}>
               <Plus size={14} /> 节点
             </Button>
             <Button variant="secondary" size="sm" onClick={() => addNode("workflow")}>
-              <FolderTree size={14} /> 工作流
+              <FolderTree size={14} /> 子工作流
             </Button>
             <Button variant="secondary" size="sm" onClick={autoTopologicalLayout}>
               <LayoutGrid size={14} /> 自动布局
@@ -1207,11 +1339,21 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               size="sm"
               disabled={publishing}
               className={isDirty ? "zf-studio-publish-dirty-btn" : undefined}
-              title="发布工作流 (Ctrl+S)"
+              title={
+                isCurrentBuiltin
+                  ? "内置工作流不可直接修改，发布时将提示重命名并另存为自定义工作流 (Ctrl+S)"
+                  : "发布工作流 (Ctrl+S)"
+              }
               onClick={() => void handlePublish()}
             >
               <Upload size={14} />
-              {publishing ? "发布中..." : isDirty ? "发布更改" : "发布"}
+              {publishing
+                ? "发布中..."
+                : isCurrentBuiltin
+                ? "重命名发布"
+                : isDirty
+                ? "发布更改"
+                : "发布"}
               {isDirty && !publishing && <span className="zf-studio-btn-dot" aria-hidden="true" />}
             </Button>
           </div>
@@ -1396,6 +1538,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                     doc={doc}
                     agents={agents}
                     runtimeConfigs={runtimeConfigs}
+                    isBuiltinWorkflow={isCurrentBuiltin}
                     onUpdateDoc={updateDoc}
                   />
                 ) : (
@@ -1428,11 +1571,11 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           </Panel>
         </div>
 
-        {/* 新建画布 Modal */}
+        {/* 新建工作流 Modal */}
         <Modal
           open={newCanvasOpen}
           onClose={() => setNewCanvasOpen(false)}
-          title="新建工作流画布"
+          title="新建工作流"
           footer={
             <>
               <Button variant="ghost" onClick={() => setNewCanvasOpen(false)}>
@@ -1462,7 +1605,13 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           <div className="zf-form-grid-2">
             <Field
               label="工作流 ID"
-              hint={!newWfIdValid ? "小写字母开头，仅含小写字母/数字/-/_" : undefined}
+              hint={
+                newWfIdBuiltin
+                  ? "该 ID 为市场内置工作流保留，请使用其他 ID"
+                  : !newWfIdValid
+                  ? "小写字母开头，仅含小写字母/数字/-/_"
+                  : undefined
+              }
             >
               <Input
                 className="zf-mono"
@@ -1499,6 +1648,102 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           </Field>
         </Modal>
 
+        {/* 内置工作流重命名并发布 Modal */}
+        <Modal
+          open={renamePublishOpen}
+          onClose={() => {
+            if (!publishing) {
+              setRenamePublishOpen(false);
+              renameAfterPublishRef.current = null;
+            }
+          }}
+          title="内置工作流不可修改 · 请重命名后发布"
+          footer={
+            <>
+              <Button
+                variant="ghost"
+                disabled={publishing}
+                onClick={() => {
+                  setRenamePublishOpen(false);
+                  renameAfterPublishRef.current = null;
+                }}
+              >
+                取消
+              </Button>
+              <Button
+                variant="primary"
+                disabled={publishing || !renameWfIdValid}
+                onClick={() => void handleConfirmRenamePublish()}
+              >
+                <Upload size={13} />
+                {publishing ? "发布中..." : "重命名并发布"}
+              </Button>
+            </>
+          }
+        >
+          <div className="zf-studio-builtin-notice">
+            <Lock size={15} className="zf-studio-builtin-notice-icon" />
+            <span>
+              市场内置工作流 <strong>{renameSourceLabel}</strong>{" "}
+              受保护不可直接覆盖修改。请填写新的名称与工作流 ID，将其另存为新的自定义工作流发布到市场。
+            </span>
+          </div>
+
+          <Field label="新工作流名称">
+            <Input
+              autoFocus
+              value={renameWfName}
+              placeholder="例如：标准特性研发交付流 (自定义)"
+              onChange={(e) => setRenameWfName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && renameWfIdValid && !publishing) {
+                  void handleConfirmRenamePublish();
+                }
+              }}
+            />
+          </Field>
+
+          <div className="zf-form-grid-2">
+            <Field
+              label="新工作流 ID"
+              hint={
+                renameWfIdBuiltin
+                  ? "不可使用市场内置工作流 ID，请重命名"
+                  : !renameWfIdValid
+                  ? "小写字母开头，仅含小写字母/数字/-/_"
+                  : renameWillOverwriteCustom
+                  ? "市场已存在同 ID 与版本的自定义工作流，发布将覆盖该自定义版本"
+                  : undefined
+              }
+            >
+              <Input
+                className="zf-mono"
+                value={renameWfId}
+                placeholder="my-custom-workflow"
+                onChange={(e) => setRenameWfId(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && renameWfIdValid && !publishing) {
+                    void handleConfirmRenamePublish();
+                  }
+                }}
+              />
+            </Field>
+            <Field label="版本">
+              <Input
+                className="zf-mono"
+                value={renameWfVersion}
+                placeholder="1.0.0"
+                onChange={(e) => setRenameWfVersion(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && renameWfIdValid && !publishing) {
+                    void handleConfirmRenamePublish();
+                  }
+                }}
+              />
+            </Field>
+          </div>
+        </Modal>
+
         {/* 未发布修改离开确认 Modal */}
         <Modal
           open={pendingLeave !== null}
@@ -1530,6 +1775,10 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 <Upload size={13} />
                 {publishing
                   ? "发布中..."
+                  : isCurrentBuiltin
+                  ? pendingLeave?.kind === "close"
+                    ? "重命名发布并关闭"
+                    : "重命名发布并离开"
                   : pendingLeave?.kind === "close"
                   ? "发布并关闭"
                   : "发布并离开"}

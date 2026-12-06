@@ -21,7 +21,7 @@ use zf_contracts::zeroflow_checker::checker::{ArtifactKind, CheckRequest, Severi
 use zf_contracts::zeroflow_hook::types::{HookContext, HookDecision};
 use zf_contracts::zeroflow_notifier::notifier::{Notification, NotifyKind};
 use zf_contracts::zeroflow_runtime::adapter::AgentSession;
-use zf_contracts::zeroflow_runtime::types::AgentEvent;
+use zf_contracts::zeroflow_runtime::types::{AgentEvent, AttachmentItem};
 use zf_contracts::zeroflow_vcs::vcs::{WorktreeLease, WorktreeSpec};
 use zf_engine::{render_review_feedback, EngineError, WorkflowEngine};
 use zf_host::{RunTokenSigner, ZeroFlowZpfHost};
@@ -230,6 +230,41 @@ pub struct AgentMessageSendOutcome {
     pub deliverable_check: Option<DeliverableCompleteness>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatAttachmentInput {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub mime: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub data_base64: String,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub thumbnail_data_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredChatAttachment {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub mime: String,
+    pub kind: String,
+    pub relative_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail_data_url: Option<String>,
+}
+
 struct ExecutionTarget<'a> {
     flow_id: &'a str,
     channel: &'a str,
@@ -241,6 +276,7 @@ struct ExecutionTarget<'a> {
     rework_count: u32,
     eff: EffectiveNodeConfig,
     prompt: String,
+    attachments: Vec<AttachmentItem>,
     depends_on: Vec<String>,
     required_artifacts: Vec<ArtifactSpec>,
     resume_session_id: Option<String>,
@@ -844,15 +880,40 @@ impl OrchestratorService {
         flow_id: &str,
         message: &str,
     ) -> Result<bool, OrchestratorError> {
+        self.send_orchestrator_followup_with_attachments(flow_id, message, &[])
+            .await
+    }
+
+    pub async fn send_orchestrator_followup_with_attachments(
+        &self,
+        flow_id: &str,
+        message: &str,
+        attachments: &[ChatAttachmentInput],
+    ) -> Result<bool, OrchestratorError> {
         let Some((session, runtime_id)) = self.active_runs.active_orchestrator_session(flow_id)
         else {
             return Ok(false);
         };
+        let (stored_atts, runtime_atts, att_prompt_block) =
+            self.persist_chat_attachments(flow_id, attachments)?;
+        let clean_msg = message.trim();
+        let effective_followup = if att_prompt_block.is_empty() {
+            clean_msg.to_string()
+        } else if clean_msg.is_empty() {
+            format!("请查看并处理用户追加上传的附件。\n\n{att_prompt_block}")
+        } else {
+            format!("{clean_msg}\n\n{att_prompt_block}")
+        };
         match session
-            .send_followup(message.to_string(), InvokeOpts::default())
+            .send_followup(effective_followup, runtime_atts, InvokeOpts::default())
             .await
         {
             Ok(WitResult::Ok(())) => {
+                let mut meta = serde_json::Map::new();
+                meta.insert("steered".into(), serde_json::json!(true));
+                if !stored_atts.is_empty() {
+                    meta.insert("attachments".into(), serde_json::json!(stored_atts));
+                }
                 self.engine.store().append_transcript_item(&NewTranscriptItem {
                     flow_id,
                     channel: "orchestrator",
@@ -861,8 +922,8 @@ impl OrchestratorService {
                     role: "human",
                     runtime_id: Some(&runtime_id),
                     model_id: None,
-                    content: message,
-                    metadata: serde_json::json!({ "steered": true }),
+                    content: clean_msg,
+                    metadata: serde_json::Value::Object(meta),
                 })?;
                 self.notify_flow_updated(flow_id);
                 Ok(true)
@@ -912,6 +973,29 @@ impl OrchestratorService {
         effort_override: Option<&str>,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<TranscriptItemRecord, OrchestratorError> {
+        self.chat_with_orchestrator_with_attachments(
+            flow_id,
+            user_message,
+            &[],
+            runtime_override,
+            model_override,
+            effort_override,
+            on_delta,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_with_orchestrator_with_attachments(
+        &self,
+        flow_id: &str,
+        user_message: &str,
+        attachments: &[ChatAttachmentInput],
+        runtime_override: Option<&str>,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
+        on_delta: Option<AgentDeltaCallback>,
+    ) -> Result<TranscriptItemRecord, OrchestratorError> {
         let store = self.engine.store();
         // 人类发送首条对话指令时正式激活处于 Pending 的工作流与开始节点
         if let Ok(cur_flow) = store.get_flow(flow_id) {
@@ -943,6 +1027,22 @@ impl OrchestratorService {
             Vec::new()
         };
 
+        let (stored_atts, runtime_atts, att_prompt_block) =
+            self.persist_chat_attachments(flow_id, attachments)?;
+
+        let trimmed_msg = user_message.trim();
+        let slash_cmd = trimmed_msg
+            .starts_with('/')
+            .then(|| trimmed_msg.split_whitespace().next().unwrap_or("").to_string())
+            .filter(|s| s.len() > 1);
+        let mut human_meta = serde_json::Map::new();
+        if !stored_atts.is_empty() {
+            human_meta.insert("attachments".into(), serde_json::json!(stored_atts));
+        }
+        if let Some(cmd) = slash_cmd {
+            human_meta.insert("slash_command".into(), serde_json::json!(cmd));
+        }
+
         store.append_transcript_item(&NewTranscriptItem {
             flow_id,
             channel: "orchestrator",
@@ -951,13 +1051,26 @@ impl OrchestratorService {
             role: "human",
             runtime_id: Some(&orch_rt),
             model_id: orch_model.as_deref(),
-            content: user_message,
-            metadata: serde_json::json!({}),
+            content: trimmed_msg,
+            metadata: serde_json::Value::Object(human_meta),
         })?;
 
-        let trimmed_msg = user_message.trim();
         // v3.0：引擎自动将首条人类真实需求写入 inputs_json 并刷新 README.md，无需 LLM 手动调用已废弃的 zf_flow_init
-        if !trimmed_msg.is_empty()
+        let request_summary = if !trimmed_msg.is_empty() {
+            trimmed_msg.to_string()
+        } else if !stored_atts.is_empty() {
+            format!(
+                "上传附件: {}",
+                stored_atts
+                    .iter()
+                    .map(|a| a.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            String::new()
+        };
+        if !request_summary.is_empty()
             && !trimmed_msg.starts_with('/')
             && !trimmed_msg.contains("[SIM:")
             && extract_user_request(&flow.inputs_json).is_none()
@@ -965,9 +1078,9 @@ impl OrchestratorService {
             let mut inputs_val: serde_json::Value =
                 serde_json::from_str(&flow.inputs_json).unwrap_or_else(|_| serde_json::json!({}));
             if let Some(obj) = inputs_val.as_object_mut() {
-                obj.insert("user_request".into(), serde_json::json!(trimmed_msg));
+                obj.insert("user_request".into(), serde_json::json!(request_summary));
             } else {
-                inputs_val = serde_json::json!({ "user_request": trimmed_msg });
+                inputs_val = serde_json::json!({ "user_request": request_summary });
             }
             if let Ok(serialized) = serde_json::to_string(&inputs_val) {
                 let _ = store.update_flow_inputs(flow_id, &serialized);
@@ -1129,12 +1242,25 @@ impl OrchestratorService {
                 history_block.push_str("\n\n近期对话上下文：\n");
                 for h in &recent_history {
                     let snippet: String = h.content.chars().take(600).collect();
-                    history_block.push_str(&format!("[{}] {}\n", h.role, snippet));
+                    let att_note = extract_history_attachment_note(&h.metadata_json);
+                    if att_note.is_empty() {
+                        history_block.push_str(&format!("[{}] {}\n", h.role, snippet));
+                    } else if snippet.trim().is_empty() {
+                        history_block.push_str(&format!("[{}] {}\n", h.role, att_note));
+                    } else {
+                        history_block.push_str(&format!("[{}] {} {}\n", h.role, snippet, att_note));
+                    }
                 }
             }
+            let user_section = match (trimmed_msg.is_empty(), att_prompt_block.is_empty()) {
+                (false, true) => trimmed_msg.to_string(),
+                (true, false) => format!("请查看并分析用户上传的附件。\n\n{att_prompt_block}"),
+                (false, false) => format!("{trimmed_msg}\n\n{att_prompt_block}"),
+                (true, true) => String::new(),
+            };
             let orch_prompt = if trimmed_msg.contains("[SIM:") {
                 format!(
-                    "{trimmed_msg}\n\n---\n[ZeroFlow 编排上下文] flow={flow_id}, run_id={}, ready={ready_keys:?}",
+                    "{user_section}\n\n---\n[ZeroFlow 编排上下文] flow={flow_id}, run_id={}, ready={ready_keys:?}",
                     orch_sess.run_id
                 )
             } else {
@@ -1149,7 +1275,7 @@ impl OrchestratorService {
                     ready_keys,
                     pending_aprs,
                     history_block,
-                    trimmed_msg
+                    user_section
                 )
             };
             let run_res = self
@@ -1165,6 +1291,7 @@ impl OrchestratorService {
                         rework_count: 0,
                         eff: orch_eff,
                         prompt: orch_prompt,
+                        attachments: runtime_atts,
                         depends_on: Vec::new(),
                         required_artifacts: Vec::new(),
                         resume_session_id: flow
@@ -1245,15 +1372,25 @@ impl OrchestratorService {
             )
         } else if !ready_nodes.is_empty() {
             let ready_keys: Vec<&str> = ready_nodes.iter().map(|n| n.node_key.as_str()).collect();
+            let display_req = if !trimmed_msg.is_empty() {
+                trimmed_msg.to_string()
+            } else {
+                request_summary.clone()
+            };
             format!(
                 "已收到指令「{}」。当前就绪节点为 `{}`，发送“推进”即可自动派发执行。",
-                user_message.trim(),
+                display_req,
                 ready_keys.join("`, `")
             )
         } else {
+            let display_req = if !trimmed_msg.is_empty() {
+                trimmed_msg.to_string()
+            } else {
+                request_summary.clone()
+            };
             format!(
                 "已记录指令「{}」，当前工作流状态为 `{}`。",
-                user_message.trim(),
+                display_req,
                 flow.status
             )
         };
@@ -1270,6 +1407,154 @@ impl OrchestratorService {
             metadata: metadata_out,
         })?;
         Ok(assistant_rec)
+    }
+
+    fn persist_chat_attachments(
+        &self,
+        flow_id: &str,
+        attachments: &[ChatAttachmentInput],
+    ) -> Result<(Vec<StoredChatAttachment>, Vec<AttachmentItem>, String), OrchestratorError> {
+        const MAX_ATTACHMENTS_PER_MSG: usize = 16;
+        const MAX_ATTACHMENT_BYTES: usize = 15 * 1024 * 1024;
+        const MAX_INLINE_FILE_BYTES: usize = 16 * 1024;
+        const MAX_TOTAL_INLINE_BYTES: usize = 32 * 1024;
+        const MAX_THUMBNAIL_URL_LEN: usize = 150_000;
+
+        if attachments.is_empty() {
+            return Ok((Vec::new(), Vec::new(), String::new()));
+        }
+        if attachments.len() > MAX_ATTACHMENTS_PER_MSG {
+            return Err(OrchestratorError::Runtime(format!(
+                "单条消息最多支持 {} 个附件（当前 {} 个）",
+                MAX_ATTACHMENTS_PER_MSG,
+                attachments.len()
+            )));
+        }
+
+        let vault = self.engine.vault();
+        let mut stored = Vec::with_capacity(attachments.len());
+        let mut runtime_items = Vec::with_capacity(attachments.len());
+        let mut index_lines = Vec::with_capacity(attachments.len());
+        let mut inline_blocks = Vec::new();
+        let mut total_inline_bytes = 0usize;
+
+        for (idx, att) in attachments.iter().enumerate() {
+            let raw_b64 = strip_data_url_prefix(att.data_base64.trim());
+            let bytes = decode_base64(raw_b64).map_err(|e| {
+                OrchestratorError::Runtime(format!("解码附件 `{}` 失败: {e}", att.name))
+            })?;
+            if bytes.len() > MAX_ATTACHMENT_BYTES {
+                return Err(OrchestratorError::Runtime(format!(
+                    "附件 `{}` 大小超过 15 MB 上限（实际 {}）",
+                    att.name,
+                    format_bytes_human(bytes.len() as u64)
+                )));
+            }
+
+            let mime = infer_attachment_mime(&att.name, &att.mime);
+            let is_image = mime.starts_with("image/");
+            let id = if att.id.trim().is_empty() {
+                format!(
+                    "att-{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..10]
+                )
+            } else {
+                att.id.trim().to_string()
+            };
+            let short_tok = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            let safe_name = sanitize_attachment_filename(&att.name, is_image, idx);
+            let rel_path = format!("attachments/{short_tok}_{safe_name}");
+            vault
+                .write_managed_file(flow_id, &rel_path, &bytes)
+                .map_err(|e| {
+                    OrchestratorError::Runtime(format!("保存附件 `{}` 至工作流金库失败: {e}", att.name))
+                })?;
+
+            let ws_rel_path = format!(".zeroflow/flows/{flow_id}/{rel_path}");
+            let abs_path = vault.flow_dir(flow_id).join(&rel_path);
+            let size_bytes = bytes.len() as u64;
+
+            let is_utf8_text = !is_image
+                && (is_text_like_mime(&mime)
+                    || (!bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok()));
+            let kind = if is_image {
+                "image".to_string()
+            } else if is_utf8_text {
+                "text".to_string()
+            } else {
+                "file".to_string()
+            };
+
+            let thumb = att
+                .thumbnail_data_url
+                .as_deref()
+                .filter(|u| is_image && u.starts_with("data:image/") && u.len() <= MAX_THUMBNAIL_URL_LEN)
+                .map(ToString::to_string);
+
+            stored.push(StoredChatAttachment {
+                id,
+                name: if att.name.trim().is_empty() {
+                    safe_name.clone()
+                } else {
+                    att.name.trim().to_string()
+                },
+                size: size_bytes,
+                mime: mime.clone(),
+                kind,
+                relative_path: rel_path,
+                width: att.width,
+                height: att.height,
+                thumbnail_data_url: thumb,
+            });
+
+            runtime_items.push(AttachmentItem {
+                name: stored.last().unwrap().name.clone(),
+                mime: mime.clone(),
+                path: abs_path.display().to_string(),
+                size_bytes,
+                is_image,
+            });
+
+            let dim_str = match (att.width, att.height) {
+                (Some(w), Some(h)) if is_image && w > 0 && h > 0 => format!(", {w}x{h}"),
+                _ => String::new(),
+            };
+            let display_name = &stored.last().unwrap().name;
+            let type_label = if is_image { "图片" } else { "文件" };
+            index_lines.push(format!(
+                "- {type_label} `{display_name}` ({mime}, {}{dim_str}): `{ws_rel_path}`",
+                format_bytes_human(size_bytes)
+            ));
+
+            if is_utf8_text
+                && bytes.len() <= MAX_INLINE_FILE_BYTES
+                && total_inline_bytes + bytes.len() <= MAX_TOTAL_INLINE_BYTES
+            {
+                if let Ok(text_str) = std::str::from_utf8(&bytes) {
+                    total_inline_bytes += bytes.len();
+                    inline_blocks.push(format!(
+                        "<attached_file name=\"{}\" path=\"{}\">\n{}\n</attached_file>",
+                        display_name.replace('"', "'"),
+                        ws_rel_path,
+                        text_str
+                    ));
+                }
+            }
+        }
+
+        let mut prompt_block = String::from(
+            "[用户本次消息附带了以下只读附件，已保存至工作区目录]\n",
+        );
+        prompt_block.push_str(&index_lines.join("\n"));
+        prompt_block.push_str(
+            "\n提示：大文件或未内联文件请直接使用文件读取工具（如 Read）查看上述路径；图片附件在支持多模态的运行时中已随消息注入画面，亦可按需检查路径。",
+        );
+        if !inline_blocks.is_empty() {
+            prompt_block.push_str("\n\n");
+            prompt_block.push_str(&inline_blocks.join("\n\n"));
+        }
+
+        Ok((stored, runtime_items, prompt_block))
     }
 
     pub async fn execute_node_with_runtime(
@@ -1702,6 +1987,7 @@ impl OrchestratorService {
                     rework_count: node_rec.rework_count,
                     eff,
                     prompt,
+                    attachments: Vec::new(),
                     depends_on: node_rec.depends_on.clone(),
                     required_artifacts: required_artifacts.clone(),
                     resume_session_id: node_rec.resume_session_id.clone(),
@@ -1898,7 +2184,7 @@ impl OrchestratorService {
         if let Some((session, runtime_id)) = self.active_runs.active_node_session(flow_id, node_key)
         {
             if let Ok(WitResult::Ok(())) = session
-                .send_followup(message.to_string(), InvokeOpts::default())
+                .send_followup(message.to_string(), Vec::new(), InvokeOpts::default())
                 .await
             {
                 self.engine.store().append_transcript_item(&NewTranscriptItem {
@@ -2832,7 +3118,7 @@ impl OrchestratorService {
                 .active_session_by_run_id(&flow_id, &target_sess.run_id)
             {
                 if let Ok(WitResult::Ok(())) = live_session
-                    .send_followup(formatted.clone(), InvokeOpts::default())
+                    .send_followup(formatted.clone(), Vec::new(), InvokeOpts::default())
                     .await
                 {
                     let now = Utc::now().to_rfc3339();
@@ -3082,6 +3368,7 @@ impl OrchestratorService {
                     rework_count: 0,
                     eff: orch_eff.clone(),
                     prompt: formatted_prompt.to_string(),
+                    attachments: Vec::new(),
                     depends_on: Vec::new(),
                     required_artifacts: Vec::new(),
                     resume_session_id: resume_sid,
@@ -3202,7 +3489,7 @@ impl OrchestratorService {
         if let Some((session, runtime_id)) = self.active_runs.active_node_session(flow_id, node_key)
         {
             if let Ok(WitResult::Ok(())) = session
-                .send_followup(message.to_string(), InvokeOpts::default())
+                .send_followup(message.to_string(), Vec::new(), InvokeOpts::default())
                 .await
             {
                 self.engine.store().append_transcript_item(&NewTranscriptItem {
@@ -3586,6 +3873,7 @@ impl OrchestratorService {
             available_extra_skills: &shared_assets.available_extra_skills,
             resolved_mcps: &shared_assets.mcps,
             prompt: target.prompt,
+            attachments: target.attachments,
             upstream_recall_hints: &upstream_hints,
             rework_context: rework_ctx.as_deref(),
             resume_session_id: target.resume_session_id,
@@ -4974,5 +5262,189 @@ fn git_current_branch(repo_root: &Path) -> Option<String> {
         None
     } else {
         Some(name)
+    }
+}
+
+fn strip_data_url_prefix(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix("data:") {
+        if let Some(pos) = rest.find(";base64,") {
+            return &rest[pos + ";base64,".len()..];
+        }
+    }
+    s
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    }
+
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    let mut i = 0;
+    while i < cleaned.len() {
+        let c0 = *cleaned.get(i).ok_or("无效 base64 长度")?;
+        let c1 = *cleaned.get(i + 1).ok_or("无效 base64 长度")?;
+        let c2 = cleaned.get(i + 2).copied().unwrap_or(b'=');
+        let c3 = cleaned.get(i + 3).copied().unwrap_or(b'=');
+
+        let v0 = val(c0).ok_or("非法 base64 字符")?;
+        let v1 = val(c1).ok_or("非法 base64 字符")?;
+        out.push((v0 << 2) | (v1 >> 4));
+
+        if c2 != b'=' {
+            let v2 = val(c2).ok_or("非法 base64 字符")?;
+            out.push((v1 << 4) | (v2 >> 2));
+            if c3 != b'=' {
+                let v3 = val(c3).ok_or("非法 base64 字符")?;
+                out.push((v2 << 6) | v3);
+            }
+        }
+        i += 4;
+    }
+    Ok(out)
+}
+
+fn sanitize_attachment_filename(raw: &str, is_image: bool, idx: usize) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw)
+        .trim();
+    let mut cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned = cleaned.trim_matches(|c| c == ' ' || c == '.').to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return if is_image {
+            format!("image_{}.png", idx + 1)
+        } else {
+            format!("attachment_{}.bin", idx + 1)
+        };
+    }
+    if cleaned.chars().count() > 96 {
+        let ext = Path::new(&cleaned)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| e.len() <= 12)
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let keep = 96usize.saturating_sub(ext.chars().count());
+        let stem: String = cleaned.chars().take(keep).collect();
+        return format!("{stem}{ext}");
+    }
+    cleaned
+}
+
+fn infer_attachment_mime(name: &str, supplied_mime: &str) -> String {
+    let trimmed = supplied_mime.trim();
+    if !trimmed.is_empty() && trimmed != "application/octet-stream" {
+        return trimmed.to_string();
+    }
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("bmp") => "image/bmp",
+        Some("ico") => "image/x-icon",
+        Some("pdf") => "application/pdf",
+        Some("json") | Some("jsonc") => "application/json",
+        Some("md") | Some("markdown") => "text/markdown",
+        Some("txt") | Some("log") => "text/plain",
+        Some("yaml") | Some("yml") => "application/yaml",
+        Some("toml") => "application/toml",
+        Some("xml") => "application/xml",
+        Some("csv") => "text/csv",
+        Some("html") | Some("htm") => "text/html",
+        Some("css") => "text/css",
+        Some("js") | Some("mjs") | Some("cjs") => "text/javascript",
+        Some("ts") | Some("tsx") | Some("jsx") => "text/typescript",
+        Some("rs") | Some("py") | Some("go") | Some("java") | Some("c") | Some("cpp")
+        | Some("h") | Some("sh") | Some("ps1") | Some("sql") => "text/plain",
+        _ => {
+            if trimmed.is_empty() {
+                "application/octet-stream"
+            } else {
+                trimmed
+            }
+        }
+    }
+    .to_string()
+}
+
+fn is_text_like_mime(mime: &str) -> bool {
+    mime.starts_with("text/")
+        || matches!(
+            mime,
+            "application/json"
+                | "application/xml"
+                | "application/javascript"
+                | "application/yaml"
+                | "application/toml"
+                | "application/x-yaml"
+                | "application/x-sh"
+        )
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn extract_history_attachment_note(metadata_json: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(metadata_json) else {
+        return String::new();
+    };
+    let Some(arr) = val.get("attachments").and_then(|v| v.as_array()) else {
+        return String::new();
+    };
+    let names: Vec<String> = arr
+        .iter()
+        .filter_map(|a| {
+            let name = a.get("name").and_then(|v| v.as_str())?;
+            let rel = a.get("relative_path").and_then(|v| v.as_str());
+            Some(match rel {
+                Some(r) => format!("{name} ({r})"),
+                None => name.to_string(),
+            })
+        })
+        .collect();
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!("[附件: {}]", names.join(", "))
     }
 }

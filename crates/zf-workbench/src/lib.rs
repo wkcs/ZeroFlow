@@ -12,9 +12,10 @@ pub use assets::{
 };
 pub use protocol::{dispatch_rpc, WireMessage, PROTOCOL_VERSION, RPC_FRAME_PREFIX};
 pub use service::{
-    AgentProfileInput, ArtifactPreviewDto, ExecuteOutcomeDto, FlowDetailDto, FsDirListingDto,
-    FsEntryDto, HostInfoDto, MarketPublishParams, MergedConfigPreviewDto, ModelDescriptorDto,
-    RecoveryDto, RuntimeCapabilityDto, RuntimeConfigInput, RuntimeInfoDto, RuntimeViewDto,
-    SharedMcpInput, WorkflowValidationDto, WorkspaceConfigInput,
+    AgentProfileInput, ArtifactPreviewDto, ChatAttachmentInput, ChatAttachmentPreviewDto,
+    ExecuteOutcomeDto, FlowDetailDto, FsDirListingDto, FsEntryDto, HostInfoDto,
+    MarketPublishParams, MergedConfigPreviewDto, ModelDescriptorDto, RecoveryDto,
+    RuntimeCapabilityDto, RuntimeConfigInput, RuntimeInfoDto, RuntimeViewDto, SharedMcpInput,
+    WorkflowValidationDto, WorkspaceConfigInput,
 };
 pub use state::{NotifyEventDto, WorkbenchBackend, WorkbenchEvent};

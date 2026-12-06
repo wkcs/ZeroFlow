@@ -7,11 +7,13 @@ export function CodeBlock({
   title,
   language,
   maxHeight,
+  fill = false,
 }: {
   code: string;
   title?: string;
   language?: string;
   maxHeight?: number | string;
+  fill?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
 
@@ -26,12 +28,24 @@ export function CodeBlock({
   };
 
   return (
-    <div className="zf-codeblock">
+    <div className={`zf-codeblock ${fill ? "is-fill" : ""}`.trim()}>
       {(title || language) && (
         <div className="zf-codeblock-header">
-          <span className="zf-mono" style={{ display: "inline-flex", gap: 8, alignItems: "center" }}>
-            {title && <strong style={{ color: "var(--zf-text-secondary)", fontWeight: 500 }}>{title}</strong>}
-            {language && <span>{language}</span>}
+          <span className="zf-mono" style={{ display: "inline-flex", gap: 8, alignItems: "center", minWidth: 0 }}>
+            {title && (
+              <strong
+                style={{
+                  color: "var(--zf-text-secondary)",
+                  fontWeight: 500,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {title}
+              </strong>
+            )}
+            {language && <span style={{ flexShrink: 0 }}>{language}</span>}
           </span>
           <Button variant="ghost" size="xs" onClick={() => void handleCopy()}>
             {copied ? <Check size={12} /> : <Copy size={12} />}
@@ -41,7 +55,7 @@ export function CodeBlock({
       )}
       <pre
         className="zf-codeblock-pre"
-        style={maxHeight ? { maxHeight, overflowY: "auto" } : undefined}
+        style={!fill && maxHeight ? { maxHeight, overflowY: "auto" } : undefined}
       >
         {code}
       </pre>
