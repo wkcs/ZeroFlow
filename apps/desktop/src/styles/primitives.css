@@ -392,6 +392,11 @@
   box-shadow: 0 0 0 2px var(--zf-accent-soft);
 }
 
+.zf-select option {
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-primary);
+}
+
 /* Segmented Control */
 .zf-segmented {
   display: inline-flex;

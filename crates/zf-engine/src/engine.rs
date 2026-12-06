@@ -200,8 +200,9 @@ impl WorkflowEngine {
         &self.template_root
     }
 
-    /// 创建并启动工作流实例，递归实例化节点与子工作流，标记根 `start` 运行并解锁入口节点。
-    pub fn start_flow(
+    /// 创建处于待启动（`Pending`）状态的工作流实例：递归实例化节点与子工作流，
+    /// 根 `start` 节点与所有边保持 `pending`/未激活，直至人类发送首条消息或显式启动。
+    pub fn create_flow(
         &self,
         flow_id: &str,
         workflow_yaml: &str,
@@ -215,11 +216,11 @@ impl WorkflowEngine {
             workflow_id: wf.id.clone(),
             workflow_name: wf.name.clone(),
             workflow_version: wf.version.clone(),
-            status: flow_status_str(FlowStatus::Running).to_string(),
+            status: flow_status_str(FlowStatus::Pending).to_string(),
             workflow_yaml: workflow_yaml.to_string(),
             inputs_json: serde_json::to_string(&inputs).unwrap_or_else(|_| "{}".into()),
             orchestrator_session_id: None,
-            active_node_key: Some("start".into()),
+            active_node_key: None,
             total_reworks: 0,
             total_human_turns: 0,
             created_at: now.clone(),
@@ -230,26 +231,69 @@ impl WorkflowEngine {
         let mut dirs = Vec::new();
         self.instantiate_scope(flow_id, &wf, None, "", &wf.nodes, &wf.edges, &mut dirs)?;
 
-        // 根 Start 节点进入 Running，点亮 start -> 入口节点边，并解锁入口节点
-        if let Ok(mut start_node) = self.store.get_node(flow_id, "start") {
-            start_node.status = node_status_str(NodeStatus::Running).to_string();
-            start_node.started_at = Some(Utc::now().to_rfc3339());
-            start_node.attempts = 1;
-            self.store.upsert_node(&start_node)?;
-            self.activate_edges_for_output(flow_id, None, "start", "next")?;
-        }
-
         self.vault.init_flow_space(flow_id, workflow_yaml, &dirs)?;
         self.vault.append_event_and_refresh(
             flow_id,
-            "flow_started",
+            "flow_created",
             "orchestrator",
             None,
             &serde_json::json!({ "workflow_id": wf.id }),
         )?;
 
-        self.unlock_ready_nodes_in_scope(flow_id, None)?;
         Ok(self.store.get_flow(flow_id)?)
+    }
+
+    /// 幂等激活待启动的工作流：将工作流置为 `Running`，根 `start` 进入 `Running`、点亮入口边并解锁入口节点。
+    pub fn begin_flow(&self, flow_id: &str) -> Result<FlowRecord, EngineError> {
+        let flow = self.store.get_flow(flow_id)?;
+        let mut activated = false;
+
+        if parse_flow_status(&flow.status) == FlowStatus::Pending {
+            self.store.update_flow_status(
+                flow_id,
+                flow_status_str(FlowStatus::Running),
+                Some("start"),
+            )?;
+            activated = true;
+        }
+
+        if let Ok(mut start_node) = self.store.get_node(flow_id, "start") {
+            if matches!(
+                parse_node_status(&start_node.status),
+                NodeStatus::Pending | NodeStatus::Ready
+            ) {
+                start_node.status = node_status_str(NodeStatus::Running).to_string();
+                start_node.started_at = Some(Utc::now().to_rfc3339());
+                start_node.attempts = start_node.attempts.max(1);
+                self.store.upsert_node(&start_node)?;
+                self.activate_edges_for_output(flow_id, None, "start", "next")?;
+                activated = true;
+            }
+        }
+
+        if activated {
+            self.vault.append_event_and_refresh(
+                flow_id,
+                "flow_started",
+                "orchestrator",
+                None,
+                &serde_json::json!({ "workflow_id": flow.workflow_id }),
+            )?;
+            self.unlock_ready_nodes_in_scope(flow_id, None)?;
+        }
+
+        Ok(self.store.get_flow(flow_id)?)
+    }
+
+    /// 创建并立即启动工作流实例（兼容引擎直接运行与自动化测试）：先创建再激活根 `start` 并解锁入口节点。
+    pub fn start_flow(
+        &self,
+        flow_id: &str,
+        workflow_yaml: &str,
+        inputs: serde_json::Value,
+    ) -> Result<FlowRecord, EngineError> {
+        self.create_flow(flow_id, workflow_yaml, inputs)?;
+        self.begin_flow(flow_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -378,6 +422,11 @@ impl WorkflowEngine {
     }
 
     pub fn dispatch_node(&self, flow_id: &str, node_key: &str) -> Result<NodeRecord, EngineError> {
+        if let Ok(flow) = self.store.get_flow(flow_id) {
+            if parse_flow_status(&flow.status) == FlowStatus::Pending {
+                let _ = self.begin_flow(flow_id);
+            }
+        }
         let mut node = self.store.get_node(flow_id, node_key)?;
         let cur = parse_node_status(&node.status);
         if matches!(cur, NodeStatus::Pending) {
@@ -1907,6 +1956,13 @@ impl WorkflowEngine {
         }
 
         let start_node_out = if let Ok(mut start_node) = self.store.get_node(flow_id, &start_key) {
+            if scope_key.is_none() && parse_flow_status(&flow.status) == FlowStatus::Pending {
+                let _ = self.store.update_flow_status(
+                    flow_id,
+                    flow_status_str(FlowStatus::Running),
+                    Some(&start_key),
+                );
+            }
             let st = parse_node_status(&start_node.status);
             if st != NodeStatus::Completed {
                 start_node.status = node_status_str(NodeStatus::Completed).to_string();

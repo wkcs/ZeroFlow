@@ -308,12 +308,129 @@ function buildChronologicalSegments(entries: WorkEntryItem[]): TimelineSegment[]
   return segments;
 }
 
+function computeSegmentDurationMs(
+  items: Array<{
+    entry: Extract<WorkEntryItem, { kind: "thinking" | "tool" | "child_node" }>;
+    index: number;
+  }>
+): number | undefined {
+  let total = 0;
+  let hasAny = false;
+  for (const { entry } of items) {
+    if (entry.kind === "tool" && typeof entry.tool.duration_ms === "number") {
+      total += entry.tool.duration_ms;
+      hasAny = true;
+    } else if (entry.kind === "thinking") {
+      if (typeof entry.duration_s === "number") {
+        total += Math.round(entry.duration_s * 1000);
+        hasAny = true;
+      } else if (typeof entry.startedAt === "number" && typeof entry.doneAt === "number") {
+        total += Math.max(0, entry.doneAt - entry.startedAt);
+        hasAny = true;
+      }
+    }
+  }
+  return hasAny && total > 0 ? total : undefined;
+}
+
+function StepGroupBlock({
+  items,
+  isStreamingSegment,
+  turnStreaming,
+  turnInterrupted,
+  fallbackDurationMs,
+  liveElapsedMs,
+  lastEntryIdx,
+}: {
+  items: Array<{
+    entry: Extract<WorkEntryItem, { kind: "thinking" | "tool" | "child_node" }>;
+    index: number;
+  }>;
+  isStreamingSegment: boolean;
+  turnStreaming: boolean;
+  turnInterrupted: boolean;
+  fallbackDurationMs?: number;
+  liveElapsedMs?: number;
+  lastEntryIdx: number;
+}) {
+  const [open, setOpen] = useState(true);
+  const segEntries = useMemo(() => items.map((x) => x.entry), [items]);
+  const summaryText = useMemo(() => formatWorkSummaryZh(segEntries), [segEntries]);
+  const segDurMs = useMemo(() => computeSegmentDurationMs(items), [items]);
+
+  const effectiveMs = isStreamingSegment
+    ? liveElapsedMs
+    : segDurMs ?? fallbackDurationMs;
+  const durLabel = formatWorkDurationZh(effectiveMs);
+
+  const primaryLabel = isStreamingSegment
+    ? `正在工作${durLabel ? ` ${durLabel}` : ""}`
+    : turnInterrupted && items.some((x) => x.index === lastEntryIdx)
+    ? `已打断${durLabel ? ` · 工作了 ${durLabel}` : ""}`
+    : durLabel
+    ? `工作了 ${durLabel}`
+    : "";
+
+  return (
+    <div className="zf-t3-step-block">
+      <button
+        type="button"
+        className="zf-t3-step-header"
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        <span className="zf-t3-step-header-left">
+          {isStreamingSegment ? (
+            <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
+          ) : (
+            <Hammer size={12} />
+          )}
+          {primaryLabel && <span className="zf-t3-turn-meta-label">{primaryLabel}</span>}
+          {primaryLabel && summaryText && (
+            <span className="zf-t3-turn-meta-summary">· {summaryText}</span>
+          )}
+          {!primaryLabel && <span className="zf-t3-turn-meta-summary">{summaryText}</span>}
+        </span>
+        <span className="zf-t3-step-header-toggle">
+          <span>{open ? "隐藏过程" : "显示过程"}</span>
+          {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+        </span>
+      </button>
+
+      {open && (
+        <div className="zf-t3-step-group">
+          {items.map(({ entry, index }) => {
+            if (entry.kind === "thinking") {
+              const isActiveStreaming = turnStreaming && index === lastEntryIdx;
+              return (
+                <ThinkingTimelineRow
+                  key={entry.id}
+                  content={entry.content}
+                  isActiveStreaming={isActiveStreaming}
+                />
+              );
+            }
+            if (entry.kind === "child_node") {
+              return <ChildNodeTimelineRow key={entry.id} entry={entry} />;
+            }
+            return (
+              <ToolActionRow
+                key={entry.id}
+                tool={entry.tool}
+                childStatus={entry.childStatus}
+              />
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function AssistantMessageCard({
   turn,
 }: {
   turn: T3TimelineTurn;
 }) {
-  const [showProcess, setShowProcess] = useState<boolean>(true);
   const [copied, setCopied] = useState(false);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
 
@@ -323,22 +440,17 @@ function AssistantMessageCard({
     return () => window.clearInterval(timer);
   }, [turn.streaming]);
 
-  const elapsedMs =
-    turn.streaming && turn.startedAt ? Math.max(0, nowTick - turn.startedAt) : turn.duration_ms;
-  const durLabel = formatWorkDurationZh(elapsedMs);
-  const summaryText = useMemo(() => formatWorkSummaryZh(turn.work.entries), [turn.work.entries]);
+  const liveElapsedMs =
+    turn.streaming && turn.startedAt ? Math.max(0, nowTick - turn.startedAt) : undefined;
+  const liveDurLabel = formatWorkDurationZh(liveElapsedMs);
   const segments = useMemo(
     () => buildChronologicalSegments(turn.work.entries),
     [turn.work.entries]
   );
-
-  const headerLabel = turn.streaming
-    ? `正在工作${durLabel ? ` ${durLabel}` : ""}`
-    : turn.interrupted
-    ? `已打断${durLabel ? ` · 工作了 ${durLabel}` : ""}`
-    : durLabel
-    ? `工作了 ${durLabel}`
-    : "执行过程";
+  const stepSegmentCount = useMemo(
+    () => segments.filter((s) => s.kind === "steps").length,
+    [segments]
+  );
 
   const handleCopy = () => {
     if (typeof navigator !== "undefined" && navigator.clipboard && turn.content) {
@@ -349,53 +461,29 @@ function AssistantMessageCard({
     }
   };
 
-  const showMetaHeader =
-    !turn.work.isSystemOnly && (turn.work.hasProcessSteps || turn.streaming);
   const lastEntryIdx = turn.work.entries.length - 1;
+  const lastSegIdx = segments.length - 1;
 
   return (
     <div className="zf-t3-assistant-turn">
-      {showMetaHeader && (
-        <div className="zf-t3-turn-meta">
-          <div className="zf-t3-turn-meta-left">
-            {turn.streaming ? (
-              <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
-            ) : (
-              <Hammer size={12} />
-            )}
-            <span className="zf-t3-turn-meta-label">{headerLabel}</span>
-            {turn.work.hasProcessSteps && (
-              <span className="zf-t3-turn-meta-summary">· {summaryText}</span>
-            )}
-          </div>
-          {turn.work.hasProcessSteps && (
-            <button
-              type="button"
-              className="zf-t3-turn-meta-toggle"
-              onClick={() => setShowProcess((prev) => !prev)}
-            >
-              <span>{showProcess ? "隐藏过程" : "显示过程"}</span>
-              {showProcess ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-            </button>
-          )}
-        </div>
-      )}
-
       <div className="zf-t3-timeline-flow">
         {turn.streaming && segments.length === 0 && (
-          <div className="zf-t3-step-group">
-            <div className="zf-t3-entry-row">
-              <span className="zf-t3-entry-icon">
-                <Hammer size={13} />
-              </span>
-              <span className="zf-t3-entry-text">
-                {turn.statusText || "正在准备执行上下文..."}
+          <div className="zf-t3-step-block">
+            <div className="zf-t3-step-header is-static">
+              <span className="zf-t3-step-header-left">
+                <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
+                <span className="zf-t3-turn-meta-label">
+                  正在工作{liveDurLabel ? ` ${liveDurLabel}` : ""}
+                </span>
+                <span className="zf-t3-turn-meta-summary">
+                  · {turn.statusText || "正在准备执行上下文..."}
+                </span>
               </span>
             </div>
           </div>
         )}
 
-        {segments.map((seg) => {
+        {segments.map((seg, segIdx) => {
           if (seg.kind === "text") {
             return (
               <div key={seg.key} className="zf-assistant-body zf-t3-prose zf-t3-inline-prose">
@@ -412,34 +500,18 @@ function AssistantMessageCard({
               />
             );
           }
-          if (!showProcess) {
-            return null;
-          }
+          const isStreamingSegment = turn.streaming && segIdx === lastSegIdx;
           return (
-            <div key={seg.key} className="zf-t3-step-group">
-              {seg.items.map(({ entry, index }) => {
-                if (entry.kind === "thinking") {
-                  const isActiveStreaming = turn.streaming && index === lastEntryIdx;
-                  return (
-                    <ThinkingTimelineRow
-                      key={entry.id}
-                      content={entry.content}
-                      isActiveStreaming={isActiveStreaming}
-                    />
-                  );
-                }
-                if (entry.kind === "child_node") {
-                  return <ChildNodeTimelineRow key={entry.id} entry={entry} />;
-                }
-                return (
-                  <ToolActionRow
-                    key={entry.id}
-                    tool={entry.tool}
-                    childStatus={entry.childStatus}
-                  />
-                );
-              })}
-            </div>
+            <StepGroupBlock
+              key={seg.key}
+              items={seg.items}
+              isStreamingSegment={isStreamingSegment}
+              turnStreaming={turn.streaming}
+              turnInterrupted={turn.interrupted}
+              fallbackDurationMs={stepSegmentCount === 1 ? turn.duration_ms : undefined}
+              liveElapsedMs={liveElapsedMs}
+              lastEntryIdx={lastEntryIdx}
+            />
           );
         })}
 

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
@@ -69,6 +69,21 @@ const COLUMNS: Array<{
   },
 ];
 
+function compareSemverDesc(a: string, b: string): number {
+  const pa = a.split(".").map((x) => Number.parseInt(x, 10) || 0);
+  const pb = b.split(".").map((x) => Number.parseInt(x, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (pb[i] ?? 0) - (pa[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return b.localeCompare(a);
+}
+
+function marketOptionKey(entry: MarketEntry): string {
+  return `${entry.id}@${entry.version}`;
+}
+
 export function KanbanBoardView({
   workspaceId,
   flows,
@@ -80,12 +95,36 @@ export function KanbanBoardView({
   const [viewMode, setViewMode] = useState<"active" | "archived">("active");
   const [search, setSearch] = useState("");
   const [modalOpen, setModalOpen] = useState(false);
-  const [selectedMarket, setSelectedMarket] = useState(marketEntries[0]?.id ?? "");
+
+  const sortedMarketEntries = useMemo(() => {
+    return [...marketEntries].sort((a, b) => {
+      const idCmp = a.id.localeCompare(b.id);
+      if (idCmp !== 0) return idCmp;
+      return compareSemverDesc(a.version, b.version);
+    });
+  }, [marketEntries]);
+
+  const [selectedMarketKey, setSelectedMarketKey] = useState(() =>
+    sortedMarketEntries[0] ? marketOptionKey(sortedMarketEntries[0]) : ""
+  );
   const [customFlowId, setCustomFlowId] = useState("");
   const [requirement, setRequirement] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<FlowRecord | null>(null);
+
+  useEffect(() => {
+    if (sortedMarketEntries.length === 0) {
+      if (selectedMarketKey) setSelectedMarketKey("");
+      return;
+    }
+    const stillExists = sortedMarketEntries.some(
+      (m) => marketOptionKey(m) === selectedMarketKey
+    );
+    if (!stillExists) {
+      setSelectedMarketKey(marketOptionKey(sortedMarketEntries[0]));
+    }
+  }, [sortedMarketEntries, selectedMarketKey]);
 
   const filteredFlows = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -109,14 +148,16 @@ export function KanbanBoardView({
   );
 
   const handleStart = async () => {
-    const chosenId = selectedMarket || marketEntries[0]?.id;
-    if (!chosenId) return;
+    const chosenEntry =
+      sortedMarketEntries.find((m) => marketOptionKey(m) === selectedMarketKey) ??
+      sortedMarketEntries[0];
+    if (!chosenEntry) return;
     setBusy(true);
     setError(null);
     try {
       await onStartFromMarket(
-        chosenId,
-        "latest",
+        chosenEntry.id,
+        chosenEntry.version,
         { requirement },
         customFlowId.trim() || undefined
       );
@@ -200,8 +241,11 @@ export function KanbanBoardView({
           <Button
             variant="primary"
             onClick={() => {
-              if (!selectedMarket && marketEntries[0]) {
-                setSelectedMarket(marketEntries[0].id);
+              if (
+                sortedMarketEntries.length > 0 &&
+                !sortedMarketEntries.some((m) => marketOptionKey(m) === selectedMarketKey)
+              ) {
+                setSelectedMarketKey(marketOptionKey(sortedMarketEntries[0]));
               }
               setModalOpen(true);
             }}
@@ -371,14 +415,17 @@ export function KanbanBoardView({
       >
         <Field label="工作流模板">
           <Select
-            value={selectedMarket}
-            onChange={(e) => setSelectedMarket(e.target.value)}
+            value={selectedMarketKey}
+            onChange={(e) => setSelectedMarketKey(e.target.value)}
           >
-            {marketEntries.map((m) => (
-              <option key={`${m.id}@${m.version}`} value={m.id}>
-                {m.name} ({m.id}@{m.version})
-              </option>
-            ))}
+            {sortedMarketEntries.map((m) => {
+              const key = marketOptionKey(m);
+              return (
+                <option key={key} value={key}>
+                  {m.name} ({m.id}@{m.version})
+                </option>
+              );
+            })}
           </Select>
         </Field>
 

@@ -5,422 +5,535 @@ import {
   Controls,
   MarkerType,
   ReactFlow,
+  useEdgesState,
+  useNodesState,
   type Edge,
   type Node,
   type ReactFlowInstance,
 } from "@xyflow/react";
+import { ChevronRight, FolderTree } from "lucide-react";
 import { useTheme } from "../../theme/ThemeProvider";
-import type { EdgeRecord, NodeRecord } from "../../types";
+import type { EdgeRecord, NodeKind, NodeRecord, OutputPortSpec } from "../../types";
+import {
+  StudioFlowEdge,
+  type StudioFlowEdgeData,
+} from "../studio/StudioFlowEdge";
+import {
+  computeStudioLayout,
+  type LayoutEdgeInput,
+  type LayoutNodeInput,
+} from "../studio/studioLayout";
 import { FlowTopologyNode, type FlowTopologyNodeData } from "./FlowTopologyNode";
 
 const NODE_TYPES = {
   flowNode: FlowTopologyNode,
 };
 
+const EDGE_TYPES = {
+  studioEdge: StudioFlowEdge,
+};
+
 interface Props {
+  flowId: string;
+  flowStatus: string;
   nodes: NodeRecord[];
   edges: EdgeRecord[];
   selectedNodeKey: string | null;
   onSelectNode: (nodeKey: string) => void;
+  onInterruptNode?: (nodeKey: string) => void;
 }
 
-const NODE_W = 228;
-const CONTROL_H = 44;
-const NODE_H = 104;
-const H_GAP = 42;
-const V_GAP = 46;
+const TERMINAL_FLOW_STATUSES = new Set([
+  "completed",
+  "archived",
+  "failed",
+  "cancelled",
+]);
 
-function isActiveStatus(status: string): boolean {
-  return status === "running" || status === "reworking" || status === "waiting_approval";
+const ACTIVE_NODE_STATUSES = new Set([
+  "running",
+  "expanding",
+  "verifying",
+  "reworking",
+  "waiting_approval",
+  "waiting_for_approval",
+  "waiting_review",
+  "waiting_plan_approval",
+]);
+
+function inferOrder(node: NodeRecord, fallbackIdx: number): number {
+  if (node.kind === "start") return 0;
+  if (node.kind === "end") return 999;
+  const seg = node.dir_rel_path.split("/").pop() ?? "";
+  const m = seg.match(/^(\d+)-/);
+  if (m) {
+    const parsed = Number.parseInt(m[1], 10);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  return fallbackIdx + 1;
 }
 
-function estimateSelfHeight(node: NodeRecord, isContainer: boolean): number {
-  if (node.kind === "start" || node.kind === "end") return CONTROL_H;
-  let h = NODE_H;
-  if (isContainer) h += 26;
-  if (node.last_summary && !isContainer) h += 24;
-  return h;
+function normalizeKind(kind: string): NodeKind {
+  if (kind === "start" || kind === "end" || kind === "workflow") return kind;
+  return "task";
 }
 
-function resolveEdgeClass(
+function resolveOutputs(node: NodeRecord): OutputPortSpec[] {
+  if (node.kind === "end") return [];
+  if (node.outputs && node.outputs.length > 0) return node.outputs;
+  return [{ id: "next", kind: "next", label: "下一步" }];
+}
+
+function resolveEdgePresentation(
   edge: EdgeRecord,
-  src?: NodeRecord,
-  tgt?: NodeRecord
-): { cls: string; markerColor: string } {
-  const active =
-    edge.active || src?.status === "running" || tgt?.status === "running";
-  if (edge.source_output === "error") {
+  src: NodeRecord | undefined,
+  tgt: NodeRecord | undefined,
+  isFlowTerminal: boolean,
+  isFlowPending: boolean
+): { cls: string; markerColor: string; tone: string } {
+  const outPort = src?.outputs?.find((p) => p.id === (edge.source_output || "next"));
+  const portKind =
+    outPort?.kind ??
+    (edge.source_output === "error"
+      ? "error"
+      : edge.source_output === "end"
+      ? "end"
+      : edge.source_output === "branch"
+      ? "branch"
+      : "next");
+
+  const traversed =
+    edge.active || (src?.status === "completed" && tgt?.status === "completed");
+
+  // 1. 已结束/已归档/失败/取消的工作流：严禁任何流动动画
+  if (isFlowTerminal) {
+    if (portKind === "error") {
+      return { cls: "zf-edge-error", markerColor: "var(--zf-err)", tone: "error" };
+    }
+    if (portKind === "end" || traversed) {
+      return { cls: "zf-edge-done", markerColor: "var(--zf-ok)", tone: portKind };
+    }
+    if (portKind === "branch") {
+      return { cls: "zf-edge-branch", markerColor: "var(--zf-warn)", tone: "branch" };
+    }
+    if (src?.is_dynamic || tgt?.is_dynamic) {
+      return { cls: "zf-edge-dynamic", markerColor: "var(--zf-dynamic)", tone: "next" };
+    }
+    return { cls: "zf-edge-idle", markerColor: "var(--zf-border-strong)", tone: "next" };
+  }
+
+  // 2. 尚未启动（Pending）的工作流：全部静态，无流动动画
+  if (isFlowPending) {
+    if (portKind === "error") {
+      return { cls: "zf-edge-error", markerColor: "var(--zf-err)", tone: "error" };
+    }
+    if (portKind === "end") {
+      return { cls: "zf-edge-end", markerColor: "var(--zf-ok)", tone: "end" };
+    }
+    if (portKind === "branch") {
+      return { cls: "zf-edge-branch", markerColor: "var(--zf-warn)", tone: "branch" };
+    }
+    if (src?.is_dynamic || tgt?.is_dynamic) {
+      return { cls: "zf-edge-dynamic", markerColor: "var(--zf-dynamic)", tone: "next" };
+    }
+    return { cls: "zf-edge-idle", markerColor: "var(--zf-border-strong)", tone: "next" };
+  }
+
+  // 3. 运行中的工作流：仅在当前活跃推进前沿展示流动动效，已走完的段保持静态绿色
+  const tgtInFlight = Boolean(
+    tgt && (ACTIVE_NODE_STATUSES.has(tgt.status) || tgt.status === "ready")
+  );
+  const srcRunning = Boolean(src && ACTIVE_NODE_STATUSES.has(src.status));
+
+  if (portKind === "error") {
+    const errorFlowing = edge.active && tgtInFlight;
     return {
-      cls: active ? "zf-edge-error is-active" : "zf-edge-error",
+      cls: errorFlowing ? "zf-edge-error is-active" : "zf-edge-error",
       markerColor: "var(--zf-err)",
+      tone: "error",
     };
   }
-  if (edge.source_output === "end") {
-    return {
-      cls: "zf-edge-end",
-      markerColor: "var(--zf-ok)",
-    };
+
+  if (src?.status === "completed" && tgt?.status === "completed") {
+    return { cls: "zf-edge-done", markerColor: "var(--zf-ok)", tone: portKind };
   }
-  if (edge.source_output === "branch") {
-    return {
-      cls: "zf-edge-branch",
-      markerColor: "var(--zf-warn)",
-    };
+
+  const normalFlowing =
+    (src?.kind === "start" && src.status === "running") ||
+    (edge.active && tgtInFlight) ||
+    (srcRunning && tgtInFlight);
+
+  if (normalFlowing) {
+    if (src?.is_dynamic || tgt?.is_dynamic) {
+      return {
+        cls: "zf-edge-dynamic is-active",
+        markerColor: "var(--zf-dynamic)",
+        tone: portKind,
+      };
+    }
+    return { cls: "zf-edge-active", markerColor: "var(--zf-info)", tone: portKind };
   }
-  if (active) {
-    return { cls: "zf-edge-active", markerColor: "var(--zf-info)" };
+
+  if (portKind === "end") {
+    return { cls: "zf-edge-end", markerColor: "var(--zf-ok)", tone: "end" };
+  }
+  if (portKind === "branch") {
+    return { cls: "zf-edge-branch", markerColor: "var(--zf-warn)", tone: "branch" };
   }
   if (src?.is_dynamic || tgt?.is_dynamic) {
-    return { cls: "zf-edge-dynamic", markerColor: "var(--zf-dynamic)" };
+    return { cls: "zf-edge-dynamic", markerColor: "var(--zf-dynamic)", tone: "next" };
   }
-  if (src?.status === "completed" && tgt?.status === "completed") {
-    return { cls: "zf-edge-done", markerColor: "var(--zf-ok)" };
-  }
-  return { cls: "zf-edge-idle", markerColor: "var(--zf-border-strong)" };
-}
-
-function buildGraph(
-  nodeRecords: NodeRecord[],
-  edgeRecords: EdgeRecord[],
-  selectedNodeKey: string | null,
-  expandedMap: Record<string, boolean>,
-  onToggleExpand: (nodeKey: string) => void
-): { rfNodes: Node<FlowTopologyNodeData>[]; rfEdges: Edge[] } {
-  const byKey = new Map(nodeRecords.map((n) => [n.node_key, n]));
-  const childrenByParent = new Map<string, NodeRecord[]>();
-  for (const n of nodeRecords) {
-    if (n.parent_node_key) {
-      const arr = childrenByParent.get(n.parent_node_key) ?? [];
-      arr.push(n);
-      childrenByParent.set(n.parent_node_key, arr);
-    }
-  }
-
-  interface ScopeBox {
-    width: number;
-    height: number;
-    layers: NodeRecord[][];
-    subBoxes: Map<string, ScopeBox>;
-  }
-
-  const measureScope = (scopeKey: string | null): ScopeBox => {
-    const scopeNodes = nodeRecords.filter(
-      (n) => (n.parent_node_key ?? null) === scopeKey
-    );
-    const scopeKeys = new Set(scopeNodes.map((n) => n.node_key));
-    const scopeEdges = edgeRecords.filter(
-      (e) =>
-        (e.scope_node_key ?? null) === scopeKey &&
-        scopeKeys.has(e.source_key) &&
-        scopeKeys.has(e.target_key)
-    );
-
-    const depth = new Map<string, number>();
-    const outgoing = new Map<string, string[]>();
-    for (const e of scopeEdges) {
-      const arr = outgoing.get(e.source_key) ?? [];
-      arr.push(e.target_key);
-      outgoing.set(e.source_key, arr);
-    }
-
-    const roots = scopeNodes.filter(
-      (n) =>
-        n.kind === "start" ||
-        (n.depends_on.filter((d) => scopeKeys.has(d)).length === 0 &&
-          !scopeEdges.some((e) => e.target_key === n.node_key))
-    );
-    for (const r of roots) {
-      const q: Array<{ key: string; d: number }> = [{ key: r.node_key, d: 0 }];
-      while (q.length > 0) {
-        const cur = q.shift()!;
-        if ((depth.get(cur.key) ?? -1) >= cur.d) continue;
-        if (cur.d > scopeNodes.length + 2) continue;
-        depth.set(cur.key, cur.d);
-        for (const nxt of outgoing.get(cur.key) ?? []) {
-          q.push({ key: nxt, d: cur.d + 1 });
-        }
-      }
-    }
-    // Fallback for depends_on without explicit EdgeRecord
-    for (const n of scopeNodes) {
-      if (!depth.has(n.node_key)) {
-        const d =
-          n.kind === "end"
-            ? scopeNodes.length
-            : Math.max(0, ...n.depends_on.map((dk) => (depth.get(dk) ?? 0) + 1));
-        depth.set(n.node_key, d);
-      }
-    }
-
-    const layerMap = new Map<number, NodeRecord[]>();
-    for (const n of scopeNodes) {
-      const d = depth.get(n.node_key) ?? 0;
-      const arr = layerMap.get(d) ?? [];
-      arr.push(n);
-      layerMap.set(d, arr);
-    }
-    const sortedDepths = Array.from(layerMap.keys()).sort((a, b) => a - b);
-    const layers = sortedDepths.map((d) => layerMap.get(d)!);
-
-    const subBoxes = new Map<string, ScopeBox>();
-    let totalHeight = 0;
-    let maxWidth = NODE_W;
-
-    layers.forEach((layer, lIdx) => {
-      let layerWidth = 0;
-      let layerHeight = 0;
-      layer.forEach((n, idx) => {
-        const kids = childrenByParent.get(n.node_key) ?? [];
-        const isContainer = n.kind === "workflow" || (n.is_dynamic && kids.length > 0);
-        const expanded = isContainer && Boolean(expandedMap[n.node_key]) && kids.length > 0;
-        let boxW = NODE_W;
-        let boxH = estimateSelfHeight(n, isContainer);
-        if (expanded) {
-          const sub = measureScope(n.node_key);
-          subBoxes.set(n.node_key, sub);
-          boxW = Math.max(NODE_W, sub.width + 24);
-          boxH = boxH + V_GAP + sub.height;
-        }
-        layerWidth += boxW + (idx > 0 ? H_GAP : 0);
-        layerHeight = Math.max(layerHeight, boxH);
-      });
-      maxWidth = Math.max(maxWidth, layerWidth);
-      totalHeight += layerHeight + (lIdx > 0 ? V_GAP : 0);
-    });
-
-    return { width: maxWidth, height: totalHeight, layers, subBoxes };
-  };
-
-  const rfNodes: Node<FlowTopologyNodeData>[] = [];
-  const rfEdges: Edge[] = [];
-  const visibleKeys = new Set<string>();
-
-  const placeScope = (_scopeKey: string | null, box: ScopeBox, originX: number, originY: number) => {
-    let curY = originY;
-    for (const layer of box.layers) {
-      const itemWidths = layer.map((n) => {
-        const sub = box.subBoxes.get(n.node_key);
-        return sub ? Math.max(NODE_W, sub.width + 24) : NODE_W;
-      });
-      const layerTotalW =
-        itemWidths.reduce((sum, w) => sum + w, 0) + Math.max(0, layer.length - 1) * H_GAP;
-      let curX = originX + (box.width - layerTotalW) / 2;
-      let layerMaxH = 0;
-
-      layer.forEach((n, idx) => {
-        const slotW = itemWidths[idx];
-        const kids = childrenByParent.get(n.node_key) ?? [];
-        const isContainer = n.kind === "workflow" || (n.is_dynamic && kids.length > 0);
-        const isExpanded = isContainer && Boolean(expandedMap[n.node_key]) && kids.length > 0;
-        const doneChildCount = kids.filter((c) => c.status === "completed").length;
-        const selfH = estimateSelfHeight(n, isContainer);
-
-        const nodeX = curX + (slotW - NODE_W) / 2;
-        visibleKeys.add(n.node_key);
-        rfNodes.push({
-          id: n.node_key,
-          type: "flowNode",
-          position: { x: nodeX, y: curY },
-          data: {
-            node: n,
-            selected: selectedNodeKey === n.node_key,
-            isContainer,
-            isExpanded,
-            childCount: kids.length,
-            doneChildCount,
-            onToggleExpand,
-          },
-        });
-
-        const sub = box.subBoxes.get(n.node_key);
-        let slotH = selfH;
-        if (sub) {
-          const subOriginX = curX + (slotW - sub.width) / 2;
-          const subOriginY = curY + selfH + V_GAP;
-          placeScope(n.node_key, sub, subOriginX, subOriginY);
-          slotH = selfH + V_GAP + sub.height;
-
-          const subStart = kids.find((k) => k.kind === "start") ?? kids[0];
-          if (subStart) {
-            rfEdges.push({
-              id: `enter:${n.node_key}->${subStart.node_key}`,
-              source: n.node_key,
-              sourceHandle: "next",
-              target: subStart.node_key,
-              targetHandle: "in",
-              type: "smoothstep",
-              className: isActiveStatus(n.status) ? "zf-edge-active" : "zf-edge-dynamic",
-              markerEnd: {
-                type: MarkerType.ArrowClosed,
-                color: isActiveStatus(n.status) ? "var(--zf-info)" : "var(--zf-dynamic)",
-                width: 16,
-                height: 16,
-              },
-            });
-          }
-        }
-
-        layerMaxH = Math.max(layerMaxH, slotH);
-        curX += slotW + H_GAP;
-      });
-
-      curY += layerMaxH + V_GAP;
-    }
-  };
-
-  const rootBox = measureScope(null);
-  placeScope(null, rootBox, 40, 24);
-
-  for (const e of edgeRecords) {
-    if (!visibleKeys.has(e.source_key) || !visibleKeys.has(e.target_key)) continue;
-    const src = byKey.get(e.source_key);
-    const tgt = byKey.get(e.target_key);
-    const { cls, markerColor } = resolveEdgeClass(e, src, tgt);
-    const outPort = src?.outputs?.find((p) => p.id === e.source_output);
-    const edgeLabel =
-      e.label ||
-      (e.source_output && e.source_output !== "next"
-        ? outPort?.label || e.source_output
-        : undefined);
-
-    rfEdges.push({
-      id: e.edge_id,
-      source: e.source_key,
-      sourceHandle: e.source_output || "next",
-      target: e.target_key,
-      targetHandle: "in",
-      type: "smoothstep",
-      className: cls,
-      label: edgeLabel,
-      markerEnd: {
-        type: MarkerType.ArrowClosed,
-        color: markerColor,
-        width: 17,
-        height: 17,
-      },
-    });
-  }
-
-  return { rfNodes, rfEdges };
+  return { cls: "zf-edge-idle", markerColor: "var(--zf-border-strong)", tone: "next" };
 }
 
 export function FlowTopologyGraph({
+  flowId,
+  flowStatus,
   nodes,
   edges,
   selectedNodeKey,
   onSelectNode,
+  onInterruptNode,
 }: Props) {
   const { resolvedMode } = useTheme();
-  const rfRef = useRef<ReactFlowInstance<Node<FlowTopologyNodeData>, Edge> | null>(null);
-  const [expandedMap, setExpandedMap] = useState<Record<string, boolean>>({});
-  const prevActiveRef = useRef<Record<string, boolean>>({});
+  const rfRef = useRef<ReactFlowInstance<Node<FlowTopologyNodeData>, Edge<StudioFlowEdgeData>> | null>(
+    null
+  );
+  const [scopeKey, setScopeKey] = useState<string | null>(null);
+  const [rfNodes, setRfNodes, onNodesChange] = useNodesState<Node<FlowTopologyNodeData>>([]);
+  const [rfEdges, setRfEdges, onEdgesChange] = useEdgesState<Edge<StudioFlowEdgeData>>([]);
 
-  // Auto-expand container workflow / dynamic nodes upon entering active state, and collapse upon exiting
+  // 缓存每个作用域的布局坐标，避免实时对话刷新节点状态时抖动或丢失位置
+  const layoutCacheRef = useRef<Map<string, Record<string, { x: number; y: number }>>>(new Map());
+  const lastFitSigRef = useRef<string>("");
+  const fitTimerRef = useRef<number | null>(null);
+
+  const scheduleFitView = useCallback((duration = 180) => {
+    if (fitTimerRef.current != null) {
+      window.clearTimeout(fitTimerRef.current);
+      fitTimerRef.current = null;
+    }
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        fitTimerRef.current = window.setTimeout(() => {
+          void rfRef.current?.fitView({ padding: 0.18, duration });
+        }, 20);
+      });
+    });
+  }, []);
+
   useEffect(() => {
-    const childrenByParent = new Map<string, NodeRecord[]>();
+    return () => {
+      if (fitTimerRef.current != null) {
+        window.clearTimeout(fitTimerRef.current);
+      }
+    };
+  }, []);
+
+  // 切换工作流时回到顶层作用域并清空旧布局缓存
+  useEffect(() => {
+    setScopeKey(null);
+    layoutCacheRef.current.clear();
+    lastFitSigRef.current = "";
+  }, [flowId]);
+
+  const byKey = useMemo(() => new Map(nodes.map((n) => [n.node_key, n])), [nodes]);
+
+  const childrenByParent = useMemo(() => {
+    const map = new Map<string, NodeRecord[]>();
     for (const n of nodes) {
       if (n.parent_node_key) {
-        const arr = childrenByParent.get(n.parent_node_key) ?? [];
+        const arr = map.get(n.parent_node_key) ?? [];
         arr.push(n);
-        childrenByParent.set(n.parent_node_key, arr);
+        map.set(n.parent_node_key, arr);
       }
     }
+    return map;
+  }, [nodes]);
 
-    const hasActiveDescendant = (key: string): boolean => {
+  // 若当前钻取的子作用域节点已不存在，安全回退到顶层
+  useEffect(() => {
+    if (scopeKey && !byKey.has(scopeKey)) {
+      setScopeKey(null);
+    }
+  }, [scopeKey, byKey]);
+
+  const enterSubworkflow = useCallback(
+    (nodeKey: string) => {
+      const kids = childrenByParent.get(nodeKey) ?? [];
+      if (kids.length === 0) return;
+      setScopeKey(nodeKey);
+    },
+    [childrenByParent]
+  );
+
+  // 计算面包屑路径（主流程 > 子工作流 > ...）
+  const breadcrumbs = useMemo(() => {
+    const trail: NodeRecord[] = [];
+    let cur = scopeKey ? byKey.get(scopeKey) ?? null : null;
+    const seen = new Set<string>();
+    while (cur && !seen.has(cur.node_key)) {
+      seen.add(cur.node_key);
+      trail.unshift(cur);
+      cur = cur.parent_node_key ? byKey.get(cur.parent_node_key) ?? null : null;
+    }
+    return trail;
+  }, [scopeKey, byKey]);
+
+  // 统计每个容器节点的后代运行态（用于在顶层卡片直观感知内部执行进度）
+  const runningContainerSet = useMemo(() => {
+    const running = new Set<string>();
+    const hasRunning = (key: string): boolean => {
       const kids = childrenByParent.get(key) ?? [];
       for (const k of kids) {
-        if (isActiveStatus(k.status) || hasActiveDescendant(k.node_key)) {
+        if (ACTIVE_NODE_STATUSES.has(k.status) || hasRunning(k.node_key)) {
           return true;
         }
       }
       return false;
     };
+    for (const key of childrenByParent.keys()) {
+      if (hasRunning(key)) running.add(key);
+    }
+    return running;
+  }, [childrenByParent]);
 
-    const containers = nodes.filter(
-      (n) =>
-        n.kind === "workflow" ||
-        (n.is_dynamic && (childrenByParent.get(n.node_key)?.length ?? 0) > 0)
-    );
-    if (containers.length === 0) return;
+  const rootEndCompleted = useMemo(
+    () => nodes.some((n) => !n.parent_node_key && n.kind === "end" && n.status === "completed"),
+    [nodes]
+  );
+  const isFlowTerminal = TERMINAL_FLOW_STATUSES.has(flowStatus) || rootEndCompleted;
+  const isFlowPending = flowStatus === "pending";
 
-    setExpandedMap((prev) => {
-      let changed = false;
-      const next = { ...prev };
-      for (const c of containers) {
-        const nowActive = isActiveStatus(c.status) || hasActiveDescendant(c.node_key);
-        const wasActive = prevActiveRef.current[c.node_key];
-        if (wasActive === undefined) {
-          if (nowActive && !next[c.node_key]) {
-            next[c.node_key] = true;
-            changed = true;
-          }
-        } else if (!wasActive && nowActive) {
-          if (!next[c.node_key]) {
-            next[c.node_key] = true;
-            changed = true;
-          }
-        } else if (wasActive && !nowActive) {
-          if (next[c.node_key]) {
-            next[c.node_key] = false;
-            changed = true;
-          }
-        }
-        prevActiveRef.current[c.node_key] = nowActive;
-      }
-      return changed ? next : prev;
-    });
-  }, [nodes]);
-
-  const handleToggleExpand = useCallback((nodeKey: string) => {
-    setExpandedMap((prev) => ({
-      ...prev,
-      [nodeKey]: !prev[nodeKey],
-    }));
-  }, []);
-
-  const { rfNodes, rfEdges } = useMemo(
-    () => buildGraph(nodes, edges, selectedNodeKey, expandedMap, handleToggleExpand),
-    [nodes, edges, selectedNodeKey, expandedMap, handleToggleExpand]
+  const scopeNodes = useMemo(
+    () => nodes.filter((n) => (n.parent_node_key ?? null) === scopeKey),
+    [nodes, scopeKey]
   );
 
+  const scopeEdges = useMemo(() => {
+    const keySet = new Set(scopeNodes.map((n) => n.node_key));
+    return edges.filter(
+      (e) =>
+        (e.scope_node_key ?? null) === scopeKey &&
+        keySet.has(e.source_key) &&
+        keySet.has(e.target_key)
+    );
+  }, [edges, scopeNodes, scopeKey]);
+
+  const structureSig = useMemo(() => {
+    const nSig = scopeNodes
+      .map((n) => `${n.node_key}:${n.kind}:${n.outputs.map((o) => o.id).join(",")}`)
+      .sort()
+      .join("|");
+    const eSig = scopeEdges
+      .map((e) => `${e.source_key}:${e.source_output}->${e.target_key}`)
+      .sort()
+      .join("|");
+    return `${flowId}::${scopeKey ?? "root"}::${nSig}::${eSig}`;
+  }, [flowId, scopeKey, scopeNodes, scopeEdges]);
+
+  // 同步当前作用域的 React Flow 节点与边（保留已测量的尺寸，避免刷新时消失或跳动）
   useEffect(() => {
-    if (!rfRef.current) return;
-    const t = window.setTimeout(() => {
-      void rfRef.current?.fitView({ padding: 0.16, duration: 240 });
-    }, 50);
-    return () => window.clearTimeout(t);
-  }, [rfNodes.length, rfEdges.length]);
+    let positions = layoutCacheRef.current.get(structureSig);
+    if (!positions) {
+      const layoutNodes: LayoutNodeInput[] = scopeNodes.map((n, idx) => ({
+        id: n.node_key,
+        order: inferOrder(n, idx),
+        kind: normalizeKind(n.kind),
+        outputs: resolveOutputs(n),
+        dynamic: n.is_dynamic,
+      }));
+      const layoutEdges: LayoutEdgeInput[] = scopeEdges.map((e) => ({
+        id: e.edge_id,
+        source: e.source_key,
+        source_output: e.source_output || "next",
+        target: e.target_key,
+      }));
+      positions = computeStudioLayout(layoutNodes, layoutEdges, {
+        centerX: 240,
+        topY: 28,
+        hGap: 56,
+        vGap: 58,
+      });
+      layoutCacheRef.current.set(structureSig, positions);
+    }
+
+    const posMap = positions;
+    setRfNodes((prev) => {
+      const prevMap = new Map(prev.map((n) => [n.id, n]));
+      return scopeNodes.map((n, idx) => {
+        const kids = childrenByParent.get(n.node_key) ?? [];
+        const isContainer = n.kind === "workflow" || (n.is_dynamic && kids.length > 0);
+        const doneChildCount = kids.filter((c) => c.status === "completed").length;
+        const pos = posMap[n.node_key] ?? { x: 160, y: 28 + idx * 140 };
+        const existing = prevMap.get(n.node_key);
+
+        const nextData: FlowTopologyNodeData = {
+          node: n,
+          order: inferOrder(n, idx),
+          selected: selectedNodeKey === n.node_key,
+          isContainer,
+          childCount: kids.length,
+          doneChildCount,
+          hasRunningDescendant: runningContainerSet.has(n.node_key),
+          onEnterSubworkflow: isContainer && kids.length > 0 ? enterSubworkflow : undefined,
+          onInterruptNode,
+        };
+
+        if (existing) {
+          return {
+            ...existing,
+            position: pos,
+            selected: selectedNodeKey === n.node_key,
+            data: nextData,
+          };
+        }
+
+        return {
+          id: n.node_key,
+          type: "flowNode",
+          position: pos,
+          selected: selectedNodeKey === n.node_key,
+          data: nextData,
+        };
+      });
+    });
+
+    const nextEdges: Edge<StudioFlowEdgeData>[] = scopeEdges.map((e) => {
+      const src = byKey.get(e.source_key);
+      const tgt = byKey.get(e.target_key);
+      const { cls, markerColor, tone } = resolveEdgePresentation(
+        e,
+        src,
+        tgt,
+        isFlowTerminal,
+        isFlowPending
+      );
+      const outPort = src?.outputs?.find((p) => p.id === (e.source_output || "next"));
+      const edgeLabel =
+        e.label?.trim() ||
+        (e.source_output && e.source_output !== "next"
+          ? outPort?.label || e.source_output
+          : undefined);
+
+      return {
+        id: e.edge_id,
+        type: "studioEdge",
+        source: e.source_key,
+        sourceHandle: e.source_output || "next",
+        target: e.target_key,
+        targetHandle: "in",
+        className: cls,
+        data: {
+          tone,
+          label: edgeLabel,
+        },
+        markerEnd: {
+          type: MarkerType.ArrowClosed,
+          color: markerColor,
+          width: 16,
+          height: 16,
+        },
+      };
+    });
+
+    setRfEdges(nextEdges);
+
+    if (lastFitSigRef.current !== structureSig && scopeNodes.length > 0) {
+      const isInitial = lastFitSigRef.current === "";
+      lastFitSigRef.current = structureSig;
+      scheduleFitView(isInitial ? 0 : 200);
+    }
+  }, [
+    structureSig,
+    scopeNodes,
+    scopeEdges,
+    byKey,
+    childrenByParent,
+    runningContainerSet,
+    selectedNodeKey,
+    isFlowTerminal,
+    isFlowPending,
+    enterSubworkflow,
+    onInterruptNode,
+    setRfNodes,
+    setRfEdges,
+    scheduleFitView,
+  ]);
 
   return (
-    <div className="zf-topo-canvas">
-      <ReactFlow
-        colorMode={resolvedMode}
-        nodes={rfNodes}
-        edges={rfEdges}
-        nodeTypes={NODE_TYPES}
-        nodesDraggable={false}
-        nodesConnectable={false}
-        elementsSelectable
-        onNodeClick={(_, n) => onSelectNode(n.id)}
-        onInit={(inst) => {
-          rfRef.current = inst;
-          window.requestAnimationFrame(() => {
-            void inst.fitView({ padding: 0.16 });
-          });
-        }}
-        fitView
-        fitViewOptions={{ padding: 0.16 }}
-        minZoom={0.22}
-        maxZoom={1.5}
-      >
-        <Background
-          variant={BackgroundVariant.Dots}
-          gap={18}
-          size={1.1}
-          color="var(--zf-border-default)"
-        />
-        <Controls showInteractive={false} />
-      </ReactFlow>
+    <div className="zf-topo-shell">
+      {breadcrumbs.length > 0 && (
+        <div className="zf-studio-breadcrumb zf-topo-breadcrumb">
+          <button
+            type="button"
+            className="zf-studio-breadcrumb-btn"
+            onClick={() => setScopeKey(null)}
+          >
+            主流程
+          </button>
+          {breadcrumbs.map((bc, idx) => {
+            const isLast = idx === breadcrumbs.length - 1;
+            return (
+              <span
+                key={bc.node_key}
+                style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0 }}
+              >
+                <ChevronRight size={12} style={{ color: "var(--zf-text-faint)", flexShrink: 0 }} />
+                <button
+                  type="button"
+                  className={`zf-studio-breadcrumb-btn ${isLast ? "is-current" : ""}`.trim()}
+                  onClick={() => setScopeKey(bc.node_key)}
+                >
+                  <FolderTree size={11} />
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {bc.title}
+                  </span>
+                </button>
+              </span>
+            );
+          })}
+        </div>
+      )}
+
+      <div className="zf-topo-canvas-host">
+        <div className="zf-topo-canvas">
+          <ReactFlow
+            colorMode={resolvedMode}
+            nodes={rfNodes}
+            edges={rfEdges}
+            nodeTypes={NODE_TYPES}
+            edgeTypes={EDGE_TYPES}
+            onNodesChange={onNodesChange}
+            onEdgesChange={onEdgesChange}
+            nodesDraggable={false}
+            nodesConnectable={false}
+            elementsSelectable
+            onNodeClick={(_, n) => onSelectNode(n.id)}
+            onNodeDoubleClick={(_, n) => {
+              if (n.data.isContainer && n.data.childCount > 0) {
+                enterSubworkflow(n.id);
+              }
+            }}
+            onInit={(inst) => {
+              rfRef.current = inst;
+              scheduleFitView(0);
+            }}
+            fitView
+            fitViewOptions={{ padding: 0.18 }}
+            minZoom={0.22}
+            maxZoom={1.5}
+          >
+            <Background
+              variant={BackgroundVariant.Dots}
+              gap={18}
+              size={1.1}
+              color="var(--zf-border-default)"
+            />
+            <Controls showInteractive={false} />
+          </ReactFlow>
+        </div>
+      </div>
     </div>
   );
 }

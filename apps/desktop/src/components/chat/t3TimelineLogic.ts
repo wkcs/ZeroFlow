@@ -101,12 +101,20 @@ export function formatT3ActionRow(tool: ToolCallItem, childStatus?: string): T3F
     const targetNode =
       (typeof jsonArgs?.target === "string" && jsonArgs.target) ||
       (typeof jsonArgs?.target_node === "string" && jsonArgs.target_node) ||
+      (typeof jsonArgs?.node === "string" && jsonArgs.node) ||
+      (typeof jsonArgs?.node_key === "string" && jsonArgs.node_key) ||
       "";
     switch (fn) {
       case "zf_flow_init":
         return { iconKind: "dispatch", label: "已初始化工作流状态与 README.md", detail: rawTarget };
       case "zf_flow_status":
         return { iconKind: "search", label: "已查询工作流状态", detail: rawTarget };
+      case "zf_node_info":
+        return {
+          iconKind: "search",
+          label: `已查询节点详情 ${targetNode}`.trim(),
+          detail: rawTarget,
+        };
       case "zf_flow_archive":
         return { iconKind: "dispatch", label: "已打包归档工作流", detail: rawTarget };
       case "zf_dispatch_run": {
