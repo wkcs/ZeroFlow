@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Check, Lock, Plus, Save, Trash2 } from "lucide-react";
 import { api } from "../api";
-import { Badge, Button, Field, Input, Modal, Select, ToastBanner } from "../components/ui";
+import { Badge, Button, Field, Input, Modal, Select, toast } from "../components/ui";
 import type {
   RuntimeView,
   SharedMcpServer,
@@ -42,7 +42,7 @@ export function WorkspaceConfigModal({
   onSaved,
 }: Props) {
   const [name, setName] = useState("");
-  const [defaultRuntime, setDefaultRuntime] = useState("zero");
+  const [defaultRuntime, setDefaultRuntime] = useState("claude-code");
   const [defaultModel, setDefaultModel] = useState("");
   const [defaultEffort, setDefaultEffort] = useState("");
   const [maxConcurrency, setMaxConcurrency] = useState(3);
@@ -52,12 +52,21 @@ export function WorkspaceConfigModal({
   const [cliText, setCliText] = useState("");
   const [envPairs, setEnvPairs] = useState<Array<{ key: string; value: string }>>([]);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+
+  const selectableRuntimes = runtimeConfigs.filter(
+    (r) => r.enabled || r.runtime_id === defaultRuntime
+  );
 
   useEffect(() => {
     if (!open || !workspace) return;
     setName(workspace.name);
-    setDefaultRuntime(workspace.default_runtime || "zero");
+    const fallbackRt =
+      runtimeConfigs.find((r) => r.enabled)?.runtime_id ?? "claude-code";
+    setDefaultRuntime(
+      workspace.default_runtime && workspace.default_runtime !== "zero"
+        ? workspace.default_runtime
+        : fallbackRt
+    );
     setDefaultModel(workspace.default_model ?? "");
     setDefaultEffort(workspace.default_reasoning_effort ?? "");
     setMaxConcurrency(Math.max(1, workspace.max_concurrency || 3));
@@ -66,8 +75,7 @@ export function WorkspaceConfigModal({
     setHooksText(workspace.hooks.join(", "));
     setCliText(workspace.cli_tools.filter((c) => c !== "zf").join(", "));
     setEnvPairs(Object.entries(workspace.env).map(([key, value]) => ({ key, value })));
-    setError(null);
-  }, [open, workspace]);
+  }, [open, workspace, runtimeConfigs]);
 
   if (!workspace) return null;
 
@@ -84,7 +92,6 @@ export function WorkspaceConfigModal({
 
   const handleSave = async () => {
     setSaving(true);
-    setError(null);
     try {
       const env: Record<string, string> = {};
       for (const row of envPairs) {
@@ -107,7 +114,7 @@ export function WorkspaceConfigModal({
       onSaved(updated);
       onClose();
     } catch (e) {
-      setError(String(e));
+      toast.err(String(e));
     } finally {
       setSaving(false);
     }
@@ -132,12 +139,6 @@ export function WorkspaceConfigModal({
       }
     >
       <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-        {error && (
-          <ToastBanner tone="err" onClose={() => setError(null)}>
-            {error}
-          </ToastBanner>
-        )}
-
         <div className="zf-form-grid-2">
           <Field label="名称">
             <Input value={name} onChange={(e) => setName(e.target.value)} />
@@ -163,9 +164,9 @@ export function WorkspaceConfigModal({
                 setDefaultEffort("");
               }}
             >
-              {runtimeConfigs.map((rt) => (
-                <option key={rt.runtime_id} value={rt.runtime_id}>
-                  {rt.display_name} ({rt.runtime_id})
+              {selectableRuntimes.map((rt) => (
+                <option key={rt.runtime_id} value={rt.runtime_id} disabled={!rt.enabled}>
+                  {rt.display_name} ({rt.runtime_id}){rt.enabled ? "" : " [已禁用]"}
                 </option>
               ))}
             </Select>

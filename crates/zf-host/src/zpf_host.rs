@@ -186,6 +186,11 @@ impl ZeroFlowZpfHost {
             .display()
             .to_string()
             .replace('\\', "/");
+        #[cfg(any(test, feature = "test-zero-runtime"))]
+        let zero_runtime_line = "\"zf.runtime.zero\"     = { version = \"^0.1\", publisher = \"zeroflow\" }\n";
+        #[cfg(not(any(test, feature = "test-zero-runtime")))]
+        let zero_runtime_line = "";
+
         let profile_path = runtime_dir.join("zpf.app.toml");
         let profile_toml = format!(
             r#"schema = 1
@@ -210,8 +215,7 @@ catalogs = ["dir:./plugins"]
 "zeroflow.notifier"   = {{ version = "^1.0", publisher = "zeroflow" }}
 "zf.hook.builtin"     = {{ version = "^0.1", publisher = "zeroflow" }}
 "zf.vcs.git"          = {{ version = "^0.1", publisher = "zeroflow" }}
-"zf.runtime.zero"     = {{ version = "^0.1", publisher = "zeroflow" }}
-"zf.runtime.claude"   = {{ version = "^0.1", publisher = "zeroflow" }}
+{zero_runtime_line}"zf.runtime.claude"   = {{ version = "^0.1", publisher = "zeroflow" }}
 "zf.runtime.codex"    = {{ version = "^0.1", publisher = "zeroflow" }}
 "zf.runtime.opencode" = {{ version = "^0.1", publisher = "zeroflow" }}
 "zf.runtime.cursor"   = {{ version = "^0.1", publisher = "zeroflow" }}
@@ -224,11 +228,13 @@ catalogs = ["dir:./plugins"]
         std::fs::write(&profile_path, profile_toml)?;
 
         let contracts = Arc::new(DirContractRegistry::open(&contracts_dir()).with_builtin_kernel());
-        let builder = Boot::new()
+        let boot = Boot::new()
             .contracts(contracts)
             .static_plugin(&zf_hook_builtin::PLUGIN)
-            .static_plugin(&zf_vcs_git::PLUGIN)
-            .static_plugin(&zf_runtime_zero::PLUGIN)
+            .static_plugin(&zf_vcs_git::PLUGIN);
+        #[cfg(any(test, feature = "test-zero-runtime"))]
+        let boot = boot.static_plugin(&zf_runtime_zero::PLUGIN);
+        let builder = boot
             .static_plugin(&zf_runtime_claude::PLUGIN)
             .static_plugin(&zf_runtime_codex::PLUGIN)
             .static_plugin(&zf_runtime_opencode::PLUGIN)

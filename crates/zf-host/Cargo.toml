@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+test-zero-runtime = ["dep:zf-runtime-zero"]
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
@@ -24,7 +28,7 @@ zf-runtime-claude.workspace = true
 zf-runtime-codex.workspace = true
 zf-runtime-cursor.workspace = true
 zf-runtime-opencode.workspace = true
-zf-runtime-zero.workspace = true
+zf-runtime-zero = { workspace = true, optional = true }
 zf-store.workspace = true
 zf-vault.workspace = true
 zf-vcs-git.workspace = true
@@ -34,4 +38,5 @@ zpf-sdk.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+zf-runtime-zero.workspace = true
 zpf-codec.workspace = true

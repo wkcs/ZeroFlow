@@ -10,3 +10,4 @@ export { Panel, PanelBody, PanelFooter, PanelHeader } from "./Panel";
 export { SegmentedControl, type SegmentedOption } from "./SegmentedControl";
 export { StatusBadge } from "./StatusBadge";
 export { ToastBanner, type BannerTone } from "./ToastBanner";
+export { ToastHost, dismissToast, showToast, toast, type ToastItem } from "./ToastHost";

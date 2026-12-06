@@ -26,7 +26,11 @@ use zf_store::{
 };
 use zf_vault::{ArtifactVault, WorkspaceToml};
 
-use crate::state::{parse_skill_title_and_desc, reset_builtin_agent_from_md, DesktopAppState};
+use crate::state::{
+    copy_dir_recursive, parse_skill_title_and_desc, remove_agent_from_disk,
+    reset_builtin_agent_from_md, sync_agent_to_disk, sync_disk_skills_into_store,
+    sync_hooks_to_disk, sync_mcps_to_disk, user_home_dir, DesktopAppState,
+};
 
 #[derive(Debug, Clone)]
 pub struct MarketPublishParams<'a> {
@@ -200,16 +204,6 @@ pub struct AgentProfileInput {
     pub tools_policy: ToolsPolicy,
     pub env: BTreeMap<String, String>,
     pub system_prompt: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SharedSkillInput {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub content_md: String,
-    pub tags: Vec<String>,
-    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1090,19 +1084,35 @@ impl DesktopAppState {
             .probe_all_runtimes()
             .await
             .map_err(|e| e.to_string())?;
-        Ok(rts.into_iter().map(Into::into).collect())
+        Ok(rts
+            .into_iter()
+            .filter(|r| r.id != "zero")
+            .map(Into::into)
+            .collect())
     }
 
     pub fn svc_list_plugins(&self) -> Vec<PluginDescriptor> {
-        self.zpf_host.list_plugins()
+        self.zpf_host
+            .list_plugins()
+            .into_iter()
+            .filter(|p| p.name != "zf.runtime.zero")
+            .collect()
     }
 
     pub fn svc_list_runtime_configs(&self) -> Result<Vec<RuntimeViewDto>, String> {
         let configs = self.store.list_runtime_configs().map_err(|e| e.to_string())?;
-        Ok(configs.into_iter().map(runtime_record_to_view).collect())
+        Ok(configs
+            .into_iter()
+            .filter(|c| c.runtime_id != "zero")
+            .map(runtime_record_to_view)
+            .filter(is_runtime_supported_on_machine)
+            .collect())
     }
 
     pub async fn svc_scan_runtime(&self, runtime_id: &str) -> Result<RuntimeViewDto, String> {
+        if runtime_id == "zero" {
+            return Err("ZeroAgent 运行时已移除".into());
+        }
         let mut cfg = self
             .store
             .get_runtime_config(runtime_id)
@@ -1113,13 +1123,17 @@ impl DesktopAppState {
     }
 
     pub async fn svc_scan_local_runtimes(&self) -> Result<Vec<RuntimeViewDto>, String> {
+        let _ = self.store.delete_runtime_config("zero");
         let mut configs = self.store.list_runtime_configs().map_err(|e| e.to_string())?;
+        configs.retain(|c| c.runtime_id != "zero");
         for cfg in &mut configs {
-            if cfg.enabled {
-                let _ = self.scan_single_runtime_cfg(cfg).await;
-            }
+            let _ = self.scan_single_runtime_cfg(cfg).await;
         }
-        Ok(configs.into_iter().map(runtime_record_to_view).collect())
+        Ok(configs
+            .into_iter()
+            .map(runtime_record_to_view)
+            .filter(is_runtime_supported_on_machine)
+            .collect())
     }
 
     async fn scan_single_runtime_cfg(&self, cfg: &mut RuntimeConfigRecord) -> Result<(), String> {
@@ -1311,6 +1325,8 @@ impl DesktopAppState {
             updated_at: now,
         };
         self.store.upsert_agent(&rec).map_err(|e| e.to_string())?;
+        let _ = sync_agent_to_disk(&self.agents_dir(), &rec);
+        let _ = sync_hooks_to_disk(&self.hooks_dir(), &self.store);
         Ok(rec)
     }
 
@@ -1320,11 +1336,18 @@ impl DesktopAppState {
                 return Err("内置 Agent 不可删除，请使用「恢复默认」".into());
             }
         }
-        self.store.delete_agent(id).map_err(|e| e.to_string())
+        self.store.delete_agent(id).map_err(|e| e.to_string())?;
+        remove_agent_from_disk(&self.agents_dir(), id);
+        let _ = sync_hooks_to_disk(&self.hooks_dir(), &self.store);
+        Ok(())
     }
 
     pub fn svc_reset_builtin_agent(&self, id: &str) -> Result<AgentProfileRecord, String> {
-        reset_builtin_agent_from_md(&self.builtins_root, &self.store, id).map_err(|e| e.to_string())
+        let rec = reset_builtin_agent_from_md(&self.builtins_root, &self.store, id)
+            .map_err(|e| e.to_string())?;
+        let _ = sync_agent_to_disk(&self.agents_dir(), &rec);
+        let _ = sync_hooks_to_disk(&self.hooks_dir(), &self.store);
+        Ok(rec)
     }
 
     pub fn svc_preview_merged_agent_config(
@@ -1351,45 +1374,102 @@ impl DesktopAppState {
     }
 
     pub fn svc_list_shared_skills(&self) -> Result<Vec<SharedSkillRecord>, String> {
+        let _ = sync_disk_skills_into_store(
+            &self.skills_dir(),
+            self.agents_home_skills_dir().as_deref(),
+            &self.store,
+        );
         self.store.list_shared_skills().map_err(|e| e.to_string())
     }
 
-    pub fn svc_save_shared_skill(
-        &self,
-        input: SharedSkillInput,
-    ) -> Result<SharedSkillRecord, String> {
-        let id = input.id.trim().to_string();
-        if id.is_empty() {
-            return Err("Skill ID 不能为空".into());
+    /// 从本地目录（含 `SKILL.md`）或单个 `.md` 文件导入 Skill 到 `~/.zeroflow/skills/<id>/`（仅导入管理，不支持编辑）。
+    pub fn svc_import_skill_from_path(&self, source_path: &str) -> Result<SharedSkillRecord, String> {
+        let src = PathBuf::from(source_path.trim());
+        if !src.exists() {
+            return Err(format!("路径不存在：{}", src.display()));
         }
-        let existing = self
+
+        let (skill_id, src_dir_opt, skill_md_path) = if src.is_dir() {
+            let md = src.join("SKILL.md");
+            if !md.is_file() {
+                return Err(format!("所选目录缺少 SKILL.md：{}", src.display()));
+            }
+            let dir_name = src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| "无法解析 Skill 目录名".to_string())?;
+            (sanitize_skill_id(dir_name)?, Some(src.clone()), md)
+        } else if src.is_file() {
+            let fname = src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            let raw_id = if fname.eq_ignore_ascii_case("SKILL.md") {
+                src.parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("imported-skill")
+            } else {
+                src.file_stem()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("imported-skill")
+            };
+            let parent_dir = if fname.eq_ignore_ascii_case("SKILL.md") {
+                src.parent().map(std::path::Path::to_path_buf)
+            } else {
+                None
+            };
+            (sanitize_skill_id(raw_id)?, parent_dir, src.clone())
+        } else {
+            return Err(format!("不支持的路径类型：{}", src.display()));
+        };
+
+        if let Some(existing) = self
             .store
-            .get_shared_skill(&id)
-            .map_err(|e| e.to_string())?;
+            .get_shared_skill(&skill_id)
+            .map_err(|e| e.to_string())?
+        {
+            if existing.source == "builtin" {
+                return Err(format!("`{skill_id}` 为内置协议 Skill，不可覆盖导入"));
+            }
+        }
+
+        let dest_dir = self.skills_dir().join(&skill_id);
+        let same_dir = src_dir_opt
+            .as_ref()
+            .and_then(|p| p.canonicalize().ok())
+            .zip(dest_dir.canonicalize().ok())
+            .is_some_and(|(a, b)| a == b);
+
+        if !same_dir {
+            if dest_dir.exists() {
+                let _ = fs::remove_dir_all(&dest_dir);
+            }
+            fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
+            if let Some(ref sdir) = src_dir_opt {
+                copy_dir_recursive(sdir, &dest_dir).map_err(|e| e.to_string())?;
+            } else {
+                let content = fs::read_to_string(&skill_md_path).map_err(|e| e.to_string())?;
+                fs::write(dest_dir.join("SKILL.md"), content).map_err(|e| e.to_string())?;
+            }
+        }
+
+        let dest_md = dest_dir.join("SKILL.md");
+        let content = fs::read_to_string(&dest_md).map_err(|e| e.to_string())?;
+        let (name, description) = parse_skill_title_and_desc(&skill_id, &content);
         let now = Utc::now().to_rfc3339();
         let rec = SharedSkillRecord {
-            id,
-            name: if input.name.trim().is_empty() {
-                input.id.trim().to_string()
-            } else {
-                input.name.trim().to_string()
-            },
-            description: input.description,
-            source: existing
-                .as_ref()
-                .map(|s| s.source.clone())
-                .unwrap_or_else(|| "custom".into()),
-            source_path: existing.and_then(|s| s.source_path),
-            content_md: input.content_md,
-            tags: dedup_vec(input.tags),
-            enabled: input.enabled,
-            created_at: self
-                .store
-                .get_shared_skill(input.id.trim())
-                .ok()
-                .flatten()
-                .map(|s| s.created_at)
-                .unwrap_or_else(|| now.clone()),
+            id: skill_id.clone(),
+            name,
+            description,
+            source: "zeroflow".into(),
+            source_path: Some(dest_md.display().to_string()),
+            content_md: content,
+            tags: vec!["zeroflow".into()],
+            enabled: true,
+            created_at: now.clone(),
             updated_at: now,
         };
         self.store
@@ -1399,13 +1479,42 @@ impl DesktopAppState {
     }
 
     pub fn svc_delete_shared_skill(&self, id: &str) -> Result<(), String> {
-        if let Some(existing) = self
+        let existing = self
             .store
             .get_shared_skill(id)
-            .map_err(|e| e.to_string())?
-        {
-            if existing.source == "builtin" {
-                return Err("内置协议 Skill 不可删除，可编辑或禁用".into());
+            .map_err(|e| e.to_string())?;
+        if let Some(ref rec) = existing {
+            if rec.source == "builtin" {
+                return Err("内置协议 Skill 不可删除".into());
+            }
+            // 安全移除 ~/.zeroflow/skills/<id> 或 ~/.agents/skills/<id> 对应磁盘目录
+            let mut allowed_roots = vec![self.skills_dir()];
+            if let Some(agents_dir) = self.agents_home_skills_dir() {
+                allowed_roots.push(agents_dir);
+            }
+            let candidate_dir = rec
+                .source_path
+                .as_deref()
+                .map(PathBuf::from)
+                .and_then(|p| {
+                    if p.is_dir() {
+                        Some(p)
+                    } else {
+                        p.parent().map(std::path::Path::to_path_buf)
+                    }
+                })
+                .unwrap_or_else(|| self.skills_dir().join(id));
+            if candidate_dir.is_dir() {
+                if let Ok(canon_dir) = candidate_dir.canonicalize() {
+                    let is_safe = allowed_roots.iter().any(|root| {
+                        root.canonicalize()
+                            .ok()
+                            .is_some_and(|r| canon_dir != r && canon_dir.starts_with(&r))
+                    });
+                    if is_safe {
+                        fs::remove_dir_all(&canon_dir).map_err(|e| e.to_string())?;
+                    }
+                }
             }
         }
         self.store
@@ -1414,55 +1523,52 @@ impl DesktopAppState {
     }
 
     pub fn svc_scan_local_skills(&self) -> Result<Vec<SharedSkillRecord>, String> {
-        let Some(home) = user_home_dir() else {
-            return self.svc_list_shared_skills();
-        };
-        let now = Utc::now().to_rfc3339();
-        let dirs = [
-            (home.join(".claude").join("skills"), "imported_claude"),
-            (home.join(".codex").join("skills"), "imported_codex"),
-        ];
-        for (root, src_tag) in dirs {
-            if !root.is_dir() {
-                continue;
-            }
-            if let Ok(entries) = fs::read_dir(&root) {
-                for entry in entries.flatten() {
-                    if !entry.path().is_dir() {
-                        continue;
-                    }
-                    let id = entry.file_name().to_string_lossy().to_string();
-                    if id.starts_with('.') {
-                        continue;
-                    }
-                    let skill_md = entry.path().join("SKILL.md");
-                    if !skill_md.is_file() {
-                        continue;
-                    }
-                    if let Ok(Some(existing)) = self.store.get_shared_skill(&id) {
-                        if existing.source == "builtin" {
+        // 1. 先同步 ~/.zeroflow/skills 与 ~/.agents/skills
+        let _ = sync_disk_skills_into_store(
+            &self.skills_dir(),
+            self.agents_home_skills_dir().as_deref(),
+            &self.store,
+        );
+
+        // 2. 从本机 ~/.claude/skills 与 ~/.codex/skills 导入尚未存在的 Skill 到 ~/.zeroflow/skills/
+        if let Some(home) = user_home_dir() {
+            let import_roots = [
+                home.join(".claude").join("skills"),
+                home.join(".codex").join("skills"),
+            ];
+            for root in import_roots {
+                if !root.is_dir() {
+                    continue;
+                }
+                if let Ok(entries) = fs::read_dir(&root) {
+                    for entry in entries.flatten() {
+                        let dir = entry.path();
+                        if !dir.is_dir() {
                             continue;
                         }
-                    }
-                    if let Ok(content) = fs::read_to_string(&skill_md) {
-                        let (name, description) = parse_skill_title_and_desc(&id, &content);
-                        let _ = self.store.upsert_shared_skill(&SharedSkillRecord {
-                            id: id.clone(),
-                            name,
-                            description,
-                            source: src_tag.into(),
-                            source_path: Some(skill_md.display().to_string()),
-                            content_md: content,
-                            tags: vec![src_tag.into()],
-                            enabled: true,
-                            created_at: now.clone(),
-                            updated_at: now.clone(),
-                        });
+                        let id = entry.file_name().to_string_lossy().to_string();
+                        if id.starts_with('.') || !dir.join("SKILL.md").is_file() {
+                            continue;
+                        }
+                        if self.store.get_shared_skill(&id).ok().flatten().is_some() {
+                            continue;
+                        }
+                        let dest_dir = self.skills_dir().join(&id);
+                        if !dest_dir.exists() {
+                            let _ = copy_dir_recursive(&dir, &dest_dir);
+                        }
                     }
                 }
             }
         }
-        self.svc_list_shared_skills()
+
+        // 3. 重新同步磁盘目录并返回最新列表
+        let _ = sync_disk_skills_into_store(
+            &self.skills_dir(),
+            self.agents_home_skills_dir().as_deref(),
+            &self.store,
+        );
+        self.store.list_shared_skills().map_err(|e| e.to_string())
     }
 
     pub fn svc_list_shared_mcps(&self) -> Result<Vec<SharedMcpRecord>, String> {
@@ -1507,6 +1613,7 @@ impl DesktopAppState {
         self.store
             .upsert_shared_mcp(&rec)
             .map_err(|e| e.to_string())?;
+        let _ = sync_mcps_to_disk(&self.mcp_dir(), &self.store);
         Ok(rec)
     }
 
@@ -1514,7 +1621,9 @@ impl DesktopAppState {
         if id == "zeroflow-core" {
             return Err("`zeroflow-core` 为核心内置 MCP，不可删除".into());
         }
-        self.store.delete_shared_mcp(id).map_err(|e| e.to_string())
+        self.store.delete_shared_mcp(id).map_err(|e| e.to_string())?;
+        let _ = sync_mcps_to_disk(&self.mcp_dir(), &self.store);
+        Ok(())
     }
 
     pub fn svc_scan_local_mcps(&self) -> Result<Vec<SharedMcpRecord>, String> {
@@ -1563,8 +1672,33 @@ impl DesktopAppState {
             }
         }
 
+        let _ = sync_mcps_to_disk(&self.mcp_dir(), &self.store);
         self.svc_list_shared_mcps()
     }
+}
+
+fn is_runtime_supported_on_machine(view: &RuntimeViewDto) -> bool {
+    if view.runtime_id == "zero" {
+        return false;
+    }
+    match &view.scan {
+        Some(scan) => scan.online || scan.binary_path.is_some(),
+        None => false,
+    }
+}
+
+fn sanitize_skill_id(raw: &str) -> Result<String, String> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty()
+        || cleaned == "."
+        || cleaned == ".."
+        || cleaned.contains('/')
+        || cleaned.contains('\\')
+        || cleaned.contains("..")
+    {
+        return Err(format!("非法的 Skill 目录/名称：`{raw}`"));
+    }
+    Ok(cleaned.to_string())
 }
 
 fn runtime_record_to_view(cfg: RuntimeConfigRecord) -> RuntimeViewDto {
@@ -1612,12 +1746,6 @@ fn dedup_vec(items: Vec<String>) -> Vec<String> {
         }
     }
     out
-}
-
-fn user_home_dir() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
 }
 
 fn mcp_from_json_spec(
@@ -2200,11 +2328,11 @@ pub fn list_shared_skills(
 }
 
 #[tauri::command]
-pub fn save_shared_skill(
+pub fn import_skill_from_path(
     state: State<'_, DesktopAppState>,
-    input: SharedSkillInput,
+    source_path: String,
 ) -> Result<SharedSkillRecord, String> {
-    state.svc_save_shared_skill(input)
+    state.svc_import_skill_from_path(&source_path)
 }
 
 #[tauri::command]

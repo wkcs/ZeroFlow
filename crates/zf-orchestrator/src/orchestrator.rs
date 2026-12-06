@@ -1794,7 +1794,7 @@ impl OrchestratorService {
                     .runtime
                     .as_deref()
                     .or(wf.shared.runtime.as_deref())
-                    .unwrap_or("zero");
+                    .unwrap_or("claude-code");
                 self.ensure_root_orchestrator_session(
                     flow_id,
                     rt,
@@ -1838,7 +1838,7 @@ impl OrchestratorService {
             runtime_id: node_rec
                 .runtime_id
                 .clone()
-                .unwrap_or_else(|| "zero".to_string()),
+                .unwrap_or_else(|| "claude-code".to_string()),
             model_id: node_rec.model_id.clone(),
             dispatched_by_run_id: dispatched_by_run_id.clone(),
             dispatched_by_node_key: Some(dispatcher_node_key.to_string()),
@@ -2000,7 +2000,7 @@ impl OrchestratorService {
                 runtime_id: node_rec
                     .runtime_id
                     .clone()
-                    .unwrap_or_else(|| "zero".to_string()),
+                    .unwrap_or_else(|| "claude-code".to_string()),
                 model_id: node_rec.model_id.clone(),
                 dispatched_by_run_id: dispatcher_sess
                     .as_ref()
@@ -3074,7 +3074,7 @@ impl OrchestratorService {
             .or_else(|| agent_layer.as_ref().and_then(|a| a.runtime_id.clone()))
             .or_else(|| wf.shared.runtime.clone())
             .or_else(|| ws_layer.as_ref().and_then(|w| w.default_runtime.clone()))
-            .unwrap_or_else(|| "zero".to_string());
+            .unwrap_or_else(|| "claude-code".to_string());
 
         let rt_defaults = load_runtime_defaults_layer(store, &prelim_rt)?;
         let mut eff = resolve_merged_execution_config(
@@ -3160,7 +3160,7 @@ impl OrchestratorService {
             .or_else(|| agent_layer.as_ref().and_then(|a| a.runtime_id.clone()))
             .or_else(|| wf.shared.runtime.clone())
             .or_else(|| ws_layer.as_ref().and_then(|w| w.default_runtime.clone()))
-            .unwrap_or_else(|| "zero".to_string());
+            .unwrap_or_else(|| "claude-code".to_string());
         let rt_defaults = load_runtime_defaults_layer(store, &prelim_rt)?;
         let mut eff = resolve_merged_execution_config(
             ws_layer.as_ref(),
@@ -3271,7 +3271,7 @@ impl OrchestratorService {
             .or_else(|| agent_layer.as_ref().and_then(|a| a.runtime_id.clone()))
             .or_else(|| wf.shared.runtime.clone())
             .or_else(|| ws_layer.as_ref().and_then(|w| w.default_runtime.clone()))
-            .unwrap_or_else(|| "zero".to_string());
+            .unwrap_or_else(|| "claude-code".to_string());
         let rt_defaults = load_runtime_defaults_layer(store, &prelim_rt)?;
         let mut eff = resolve_merged_execution_config(
             ws_layer.as_ref(),
@@ -3362,6 +3362,15 @@ impl OrchestratorService {
             timeout_ms: 1_800_000,
             semantic_inactivity_ms: target.semantic_inactivity_timeout.as_millis() as u64,
         })?;
+
+        if let Ok(Some(rt_cfg)) = store.get_runtime_config(&target.eff.runtime) {
+            if !rt_cfg.enabled {
+                return Err(OrchestratorError::Runtime(format!(
+                    "运行时 `{}` 已被禁用，请在「设置 -> 运行时」中重新启用或切换其他运行时",
+                    target.eff.runtime
+                )));
+            }
+        }
 
         let adapter = self
             .zpf_host
@@ -4354,9 +4363,22 @@ fn resolve_shared_assets(
     let mut skills = Vec::new();
     for sk_id in &eff.skills {
         if let Some(rec) = all_skills.iter().find(|s| s.id == *sk_id && s.enabled) {
+            let source_dir = rec
+                .source_path
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .and_then(|p| {
+                    if p.is_dir() {
+                        Some(p)
+                    } else {
+                        p.parent().map(Path::to_path_buf)
+                    }
+                })
+                .filter(|p| p.is_dir());
             skills.push(ResolvedSkillContent {
                 id: rec.id.clone(),
                 content_md: rec.content_md.clone(),
+                source_dir,
             });
         }
     }
@@ -4393,7 +4415,7 @@ pub fn preview_merged_agent_config(
         .as_ref()
         .and_then(|a| a.runtime_id.clone())
         .or_else(|| ws_layer.as_ref().and_then(|w| w.default_runtime.clone()))
-        .unwrap_or_else(|| "zero".to_string());
+        .unwrap_or_else(|| "claude-code".to_string());
     let rt_defaults = load_runtime_defaults_layer(store, &target_rt)?;
 
     let empty_wf = WorkflowSpec {

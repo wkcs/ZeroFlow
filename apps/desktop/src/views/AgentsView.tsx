@@ -15,7 +15,7 @@ import {
   SegmentedControl,
   Select,
   Textarea,
-  ToastBanner,
+  toast,
 } from "../components/ui";
 import type {
   AgentHookConfig,
@@ -119,7 +119,6 @@ export function AgentsView({
   const [query, setQuery] = useState("");
   const [tab, setTab] = useState<"basic" | "skills" | "mcps" | "cli" | "hooks" | "prompt">("basic");
   const [saving, setSaving] = useState(false);
-  const [notice, setNotice] = useState<{ tone: "ok" | "err" | "info"; text: string } | null>(null);
 
   const [id, setId] = useState("");
   const [name, setName] = useState("");
@@ -226,11 +225,10 @@ export function AgentsView({
   const handleSave = async () => {
     const cleanId = id.trim();
     if (!cleanId) {
-      setNotice({ tone: "err", text: "请填写 ID" });
+      toast.err("请填写 ID");
       return;
     }
     setSaving(true);
-    setNotice(null);
     try {
       const env: Record<string, string> = {};
       for (const row of envPairs) {
@@ -269,9 +267,9 @@ export function AgentsView({
       onUpdated(next);
       setIsNew(false);
       setSelectedId(saved.id);
-      setNotice({ tone: "ok", text: `已保存 ${saved.id}` });
+      toast.ok(`已保存 ${saved.id}`);
     } catch (e) {
-      setNotice({ tone: "err", text: String(e) });
+      toast.err(String(e));
     } finally {
       setSaving(false);
     }
@@ -280,15 +278,14 @@ export function AgentsView({
   const handleResetBuiltin = async () => {
     if (!selected || selected.source !== "builtin") return;
     setSaving(true);
-    setNotice(null);
     try {
       const restored = await api.resetBuiltinAgent(selected.id);
       const next = await api.listAgents();
       onUpdated(next);
       setSelectedId(restored.id);
-      setNotice({ tone: "ok", text: `已重置 ${restored.id}` });
+      toast.ok(`已重置 ${restored.id}`);
     } catch (e) {
-      setNotice({ tone: "err", text: String(e) });
+      toast.err(String(e));
     } finally {
       setSaving(false);
     }
@@ -297,15 +294,14 @@ export function AgentsView({
   const handleDelete = async () => {
     if (!selected || selected.source === "builtin") return;
     setSaving(true);
-    setNotice(null);
     try {
       await api.deleteAgent(selected.id);
       const next = await api.listAgents();
       onUpdated(next);
       setSelectedId(next[0]?.id ?? "");
-      setNotice({ tone: "ok", text: `已删除 ${selected.id}` });
+      toast.ok(`已删除 ${selected.id}`);
     } catch (e) {
-      setNotice({ tone: "err", text: String(e) });
+      toast.err(String(e));
     } finally {
       setSaving(false);
     }
@@ -326,12 +322,6 @@ export function AgentsView({
           <Plus size={14} /> 新建
         </Button>
       </div>
-
-      {notice && (
-        <ToastBanner tone={notice.tone} onClose={() => setNotice(null)}>
-          {notice.text}
-        </ToastBanner>
-      )}
 
       <div className="zf-config-split">
         <Panel>
@@ -477,11 +467,17 @@ export function AgentsView({
                           }}
                         >
                           <option value="">跟随默认</option>
-                          {runtimeConfigs.map((rt) => (
-                            <option key={rt.runtime_id} value={rt.runtime_id}>
-                              {rt.display_name} · {RUNTIME_STATUS_LABEL[rt.status]}
-                            </option>
-                          ))}
+                          {runtimeConfigs
+                            .filter((rt) => rt.enabled || rt.runtime_id === runtimeId)
+                            .map((rt) => (
+                              <option
+                                key={rt.runtime_id}
+                                value={rt.runtime_id}
+                                disabled={!rt.enabled}
+                              >
+                                {rt.display_name} · {RUNTIME_STATUS_LABEL[rt.status]}
+                              </option>
+                            ))}
                         </Select>
                       </Field>
 
