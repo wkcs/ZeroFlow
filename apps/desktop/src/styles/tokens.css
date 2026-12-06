@@ -175,6 +175,8 @@
   --zf-accent-soft: rgba(255, 255, 255, 0.1);
   --zf-accent-border: rgba(255, 255, 255, 0.24);
   --zf-focus-ring: rgba(148, 163, 184, 0.45);
+  --zf-user-bubble-bg: #252934;
+  --zf-user-bubble-border: rgba(255, 255, 255, 0.11);
 }
 
 [data-theme="codex"][data-mode="light"] {
@@ -202,6 +204,8 @@
   --zf-accent-soft: rgba(17, 19, 24, 0.075);
   --zf-accent-border: rgba(17, 19, 24, 0.22);
   --zf-focus-ring: rgba(17, 19, 24, 0.25);
+  --zf-user-bubble-bg: #f2f3f5;
+  --zf-user-bubble-border: #e5e7ec;
 }
 
 /* ==========================================================================
@@ -232,6 +236,8 @@
   --zf-accent-soft: rgba(139, 92, 246, 0.16);
   --zf-accent-border: rgba(139, 92, 246, 0.42);
   --zf-focus-ring: rgba(139, 92, 246, 0.45);
+  --zf-user-bubble-bg: #232538;
+  --zf-user-bubble-border: rgba(167, 139, 250, 0.2);
 }
 
 [data-theme="t3-violet"][data-mode="light"] {
@@ -259,6 +265,8 @@
   --zf-accent-soft: rgba(109, 40, 217, 0.1);
   --zf-accent-border: rgba(109, 40, 217, 0.3);
   --zf-focus-ring: rgba(109, 40, 217, 0.3);
+  --zf-user-bubble-bg: #f1eff8;
+  --zf-user-bubble-border: #e2ddf2;
 }
 
 /* ==========================================================================
@@ -289,6 +297,8 @@
   --zf-accent-soft: rgba(16, 185, 129, 0.15);
   --zf-accent-border: rgba(16, 185, 129, 0.4);
   --zf-focus-ring: rgba(16, 185, 129, 0.42);
+  --zf-user-bubble-bg: #1e2c27;
+  --zf-user-bubble-border: rgba(52, 211, 153, 0.18);
 }
 
 [data-theme="zero-emerald"][data-mode="light"] {
@@ -316,6 +326,8 @@
   --zf-accent-soft: rgba(5, 150, 105, 0.1);
   --zf-accent-border: rgba(5, 150, 105, 0.32);
   --zf-focus-ring: rgba(5, 150, 105, 0.3);
+  --zf-user-bubble-bg: #edf4f0;
+  --zf-user-bubble-border: #d9e6df;
 }
 
 /* ==========================================================================
@@ -346,6 +358,8 @@
   --zf-accent-soft: rgba(245, 158, 11, 0.15);
   --zf-accent-border: rgba(245, 158, 11, 0.4);
   --zf-focus-ring: rgba(245, 158, 11, 0.42);
+  --zf-user-bubble-bg: #2c2620;
+  --zf-user-bubble-border: rgba(245, 158, 11, 0.18);
 }
 
 [data-theme="amber-studio"][data-mode="light"] {
@@ -373,6 +387,8 @@
   --zf-accent-soft: rgba(180, 83, 9, 0.1);
   --zf-accent-border: rgba(180, 83, 9, 0.3);
   --zf-focus-ring: rgba(180, 83, 9, 0.3);
+  --zf-user-bubble-bg: #f3eee5;
+  --zf-user-bubble-border: #e5dccb;
 }
 
 /* ==========================================================================
@@ -403,6 +419,8 @@
   --zf-accent-soft: rgba(56, 189, 248, 0.15);
   --zf-accent-border: rgba(56, 189, 248, 0.4);
   --zf-focus-ring: rgba(56, 189, 248, 0.42);
+  --zf-user-bubble-bg: #1e2d40;
+  --zf-user-bubble-border: rgba(56, 189, 248, 0.18);
 }
 
 [data-theme="ocean-nord"][data-mode="light"] {
@@ -430,4 +448,6 @@
   --zf-accent-soft: rgba(2, 132, 199, 0.1);
   --zf-accent-border: rgba(2, 132, 199, 0.3);
   --zf-focus-ring: rgba(2, 132, 199, 0.3);
+  --zf-user-bubble-bg: #eaf2f8;
+  --zf-user-bubble-border: #d5e3ef;
 }

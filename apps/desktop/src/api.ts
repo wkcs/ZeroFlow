@@ -7,6 +7,7 @@ import type {
   AgentSessionRecord,
   ApprovalRecord,
   ApprovalVerdict,
+  ArtifactPreview,
   ArtifactVersionRecord,
   FlowDetail,
   FlowRecord,
@@ -203,7 +204,11 @@ export const api = {
   getArtifactContent: (workspaceId: string, flowId: string, artifactKey: string, version?: number) =>
     isTauriEnv()
       ? call<string>("get_artifact_content", { workspaceId, flowId, artifactKey, version })
-      : mockBackend.getArtifactContent(),
+      : mockBackend.getArtifactContent(workspaceId, flowId, artifactKey, version),
+  getArtifactPreview: (workspaceId: string, flowId: string, artifactKey: string, version?: number) =>
+    isTauriEnv()
+      ? call<ArtifactPreview>("get_artifact_preview", { workspaceId, flowId, artifactKey, version })
+      : mockBackend.getArtifactPreview(workspaceId, flowId, artifactKey, version),
 
   listApprovals: (flowId?: string) =>
     isTauriEnv()

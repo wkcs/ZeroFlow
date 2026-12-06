@@ -1,12 +1,26 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import {
   Archive,
   ArchiveRestore,
   ArrowLeft,
   Bot,
+  Check,
+  Copy,
+  Eye,
   FileCode2,
   FileText,
+  FolderTree,
   GitBranch,
+  GitCompare,
+  Maximize2,
   PanelRightClose,
   PanelRightOpen,
   RotateCcw,
@@ -15,8 +29,14 @@ import {
   Trash2,
 } from "lucide-react";
 import { api, subscribeTauriEvent } from "../api";
+import {
+  ArtifactPreview,
+  ArtifactTypeIcon,
+  type ArtifactPreviewMode,
+} from "../components/artifacts/ArtifactPreview";
 import { ChatComposer } from "../components/chat/ChatComposer";
 import { InlineApprovalDock } from "../components/chat/InlineApprovalDock";
+import { MarkdownContent } from "../components/chat/MarkdownContent";
 import { T3MessagesTimeline } from "../components/chat/T3MessagesTimeline";
 import {
   inferToolKind,
@@ -42,6 +62,7 @@ import {
   ToastBanner,
 } from "../components/ui";
 import type {
+  ArtifactVersionRecord,
   FlowDetail,
   RuntimeView,
   TranscriptItemRecord,
@@ -66,6 +87,81 @@ const LIVE_SUBAGENT_STATUSES = new Set([
   "waiting_review",
   "waiting_plan_approval",
 ]);
+
+const PANE_WIDTHS_STORAGE_KEY = "zeroflow.flowDetail.paneWidths.v1";
+const DEFAULT_LEFT_PANE_WIDTH = 320;
+const DEFAULT_RIGHT_PANE_WIDTH = 360;
+const MIN_LEFT_PANE_WIDTH = 220;
+const MIN_CENTER_PANE_WIDTH = 300;
+const MIN_RIGHT_PANE_WIDTH = 240;
+const RESIZER_SIZE = 10;
+
+function clamp(val: number, min: number, max: number): number {
+  if (max < min) return min;
+  return Math.min(Math.max(val, min), max);
+}
+
+function loadStoredPaneWidths(): { left: number; right: number } {
+  try {
+    const raw = window.localStorage.getItem(PANE_WIDTHS_STORAGE_KEY);
+    if (!raw) return { left: DEFAULT_LEFT_PANE_WIDTH, right: DEFAULT_RIGHT_PANE_WIDTH };
+    const parsed = JSON.parse(raw) as { left?: unknown; right?: unknown };
+    const left =
+      typeof parsed.left === "number" && Number.isFinite(parsed.left)
+        ? Math.max(MIN_LEFT_PANE_WIDTH, Math.round(parsed.left))
+        : DEFAULT_LEFT_PANE_WIDTH;
+    const right =
+      typeof parsed.right === "number" && Number.isFinite(parsed.right)
+        ? Math.max(MIN_RIGHT_PANE_WIDTH, Math.round(parsed.right))
+        : DEFAULT_RIGHT_PANE_WIDTH;
+    return { left, right };
+  } catch {
+    return { left: DEFAULT_LEFT_PANE_WIDTH, right: DEFAULT_RIGHT_PANE_WIDTH };
+  }
+}
+
+function computeEffectivePaneWidths(
+  prefLeft: number,
+  prefRight: number,
+  containerWidth: number,
+  rightOpen: boolean
+): { left: number; right: number } {
+  if (containerWidth <= 0) {
+    return { left: prefLeft, right: prefRight };
+  }
+  const resizerTotal = rightOpen ? RESIZER_SIZE * 2 : RESIZER_SIZE;
+  const avail = Math.max(0, containerWidth - resizerTotal);
+  if (!rightOpen) {
+    const maxLeft = Math.max(MIN_LEFT_PANE_WIDTH, avail - MIN_CENTER_PANE_WIDTH);
+    return {
+      left: Math.round(clamp(prefLeft, MIN_LEFT_PANE_WIDTH, maxLeft)),
+      right: prefRight,
+    };
+  }
+  const maxSides = Math.max(0, avail - MIN_CENTER_PANE_WIDTH);
+  let left = Math.max(MIN_LEFT_PANE_WIDTH, prefLeft);
+  let right = Math.max(MIN_RIGHT_PANE_WIDTH, prefRight);
+  if (left + right > maxSides) {
+    const minTotal = MIN_LEFT_PANE_WIDTH + MIN_RIGHT_PANE_WIDTH;
+    if (maxSides <= minTotal) {
+      const ratio = MIN_LEFT_PANE_WIDTH / minTotal;
+      left = Math.round(maxSides * ratio);
+      right = Math.max(0, Math.round(maxSides - left));
+    } else {
+      const excess = left + right - maxSides;
+      const leftSlack = left - MIN_LEFT_PANE_WIDTH;
+      const rightSlack = right - MIN_RIGHT_PANE_WIDTH;
+      const totalSlack = leftSlack + rightSlack;
+      if (totalSlack > 0) {
+        const leftCut = excess * (leftSlack / totalSlack);
+        const rightCut = excess - leftCut;
+        left = Math.round(left - leftCut);
+        right = Math.round(right - rightCut);
+      }
+    }
+  }
+  return { left, right };
+}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -298,8 +394,11 @@ export function FlowDetailView({
   onOpenApprovals,
 }: Props) {
   const [detail, setDetail] = useState<FlowDetail | null>(null);
+  const [topoScopeKey, setTopoScopeKey] = useState<string | null>(null);
   const [selectedNode, setSelectedNode] = useState<string | null>(null);
+  const [centerOrchKey, setCenterOrchKey] = useState<string | null>(null);
   const [orchMessages, setOrchMessages] = useState<TranscriptItemRecord[]>([]);
+  const [centerOrchMessages, setCenterOrchMessages] = useState<TranscriptItemRecord[]>([]);
   const [optimisticHuman, setOptimisticHuman] = useState<TranscriptItemRecord | null>(null);
   const [liveTurn, setLiveTurn] = useState<LiveStreamingTurn | null>(null);
   const [subMessages, setSubMessages] = useState<TranscriptItemRecord[]>([]);
@@ -311,17 +410,82 @@ export function FlowDetailView({
   const [rightOpen, setRightOpen] = useState(true);
   const [rightTab, setRightTab] = useState<"subagent" | "artifacts" | "docs">("subagent");
   const [docTab, setDocTab] = useState<"readme" | "resume">("readme");
-  const [diffText, setDiffText] = useState<string | null>(null);
-  const [diffArtifact, setDiffArtifact] = useState<string | null>(null);
+  const [docViewMode, setDocViewMode] = useState<"rendered" | "source">("rendered");
+  const [docCopied, setDocCopied] = useState(false);
+  const [docModalOpen, setDocModalOpen] = useState(false);
+  const [previewTarget, setPreviewTarget] = useState<{
+    artifactKey: string;
+    version: number;
+    mode: ArtifactPreviewMode;
+  } | null>(null);
+  const [artifactModalOpen, setArtifactModalOpen] = useState(false);
+  const [leftPaneWidth, setLeftPaneWidth] = useState<number>(() => loadStoredPaneWidths().left);
+  const [rightPaneWidth, setRightPaneWidth] = useState<number>(() => loadStoredPaneWidths().right);
+  const [splitContainerWidth, setSplitContainerWidth] = useState<number>(0);
+  const [resizingSide, setResizingSide] = useState<"left" | "right" | null>(null);
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
 
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
   const pendingDeltasRef = useRef<AgentStreamDeltaPayload[]>([]);
   const rafScheduledRef = useRef(false);
   const interruptedByUserRef = useRef(false);
   const prevBusyRef = useRef(false);
   const optimisticAnchorIdRef = useRef<number>(0);
   const sendingChatRef = useRef(false);
+
+  // Persist user-adjusted pane widths
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        PANE_WIDTHS_STORAGE_KEY,
+        JSON.stringify({ left: leftPaneWidth, right: rightPaneWidth })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [leftPaneWidth, rightPaneWidth]);
+
+  // Track 3-pane split container width for responsive clamping
+  useEffect(() => {
+    const el = splitContainerRef.current;
+    if (!el) return;
+    const updateWidth = () => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 0) setSplitContainerWidth(w);
+    };
+    updateWidth();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.contentRect.width > 0) {
+          setSplitContainerWidth(entry.contentRect.width);
+        }
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [detail?.flow.flow_id]);
+
+  // Reset per-flow UI state & preview modals when switching flows
+  useEffect(() => {
+    setTopoScopeKey(null);
+    setSelectedNode(null);
+    setCenterOrchKey(null);
+    setSubMessages([]);
+    setCenterOrchMessages([]);
+    setLiveSubTurns({});
+    setPreviewTarget(null);
+    setArtifactModalOpen(false);
+    setDocModalOpen(false);
+  }, [flowId]);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (runtimeChoice || runtimeConfigs.length === 0) return;
@@ -373,7 +537,18 @@ export function FlowDetailView({
   const loadAll = useCallback(async () => {
     const d = await api.getFlowDetail(workspaceId, flowId);
     setDetail(d);
-    setSelectedNode((prev) => prev ?? d.nodes.find((n) => n.kind === "task")?.node_key ?? d.nodes[0]?.node_key ?? null);
+    setSelectedNode((prev) => {
+      if (prev && d.nodes.some((n) => n.node_key === prev)) return prev;
+      return (
+        d.nodes.find((n) => n.kind === "workflow")?.node_key ??
+        d.nodes.find((n) => n.kind === "task")?.node_key ??
+        d.nodes[0]?.node_key ??
+        null
+      );
+    });
+    setCenterOrchKey((prev) =>
+      prev && d.nodes.some((n) => n.node_key === prev && n.kind === "workflow") ? prev : null
+    );
     const orch = await api.listTranscripts(flowId, "orchestrator");
     setOrchMessages(orch);
     if (!d.orchestrator_busy && !sendingChatRef.current) {
@@ -440,12 +615,16 @@ export function FlowDetailView({
 
   useEffect(() => {
     if (!detail) return;
-    const liveNodeKeys = new Set<string>(
+    const activeSet = new Set<string>(
       (detail.active_nodes ?? []).map((nk) => `node:${nk}`)
     );
-    for (const n of detail.nodes) {
-      if (LIVE_SUBAGENT_STATUSES.has(n.status)) {
-        liveNodeKeys.add(`node:${n.node_key}`);
+    const dispatchedSet = new Set<string>();
+    const runningSessionSet = new Set<string>();
+    for (const s of detail.agent_sessions ?? []) {
+      if (s.status === "dispatched") {
+        dispatchedSet.add(`node:${s.node_key}`);
+      } else if (s.status === "running") {
+        runningSessionSet.add(`node:${s.node_key}`);
       }
     }
 
@@ -460,13 +639,32 @@ export function FlowDetailView({
         } catch {
           // ignore transient fetch errors
         }
+      } else if (!cancelled) {
+        setSubMessages([]);
+      }
+      if (centerOrchKey) {
+        try {
+          const items = await api.listTranscripts(flowId, "subagent", centerOrchKey);
+          if (!cancelled) {
+            setCenterOrchMessages(items);
+          }
+        } catch {
+          // ignore transient fetch errors
+        }
+      } else if (!cancelled) {
+        setCenterOrchMessages([]);
       }
       if (cancelled) return;
+      const now = Date.now();
       setLiveSubTurns((prev) => {
         let changed = false;
         const next: Record<string, LiveStreamingTurn> = {};
         for (const [k, v] of Object.entries(prev)) {
-          if (liveNodeKeys.has(k)) {
+          const isBooting =
+            runningSessionSet.has(k) &&
+            v.work_entries.length === 0 &&
+            now - v.startedAt < 4000;
+          if (activeSet.has(k) || dispatchedSet.has(k) || isBooting) {
             next[k] = v;
           } else {
             changed = true;
@@ -480,7 +678,7 @@ export function FlowDetailView({
     return () => {
       cancelled = true;
     };
-  }, [flowId, selectedNode, detail]);
+  }, [flowId, selectedNode, centerOrchKey, detail]);
 
   const buildChatPrompt = (text: string, attachments: ChatAttachment[], slashCommand?: string) => {
     const parts: string[] = [];
@@ -712,6 +910,197 @@ export function FlowDetailView({
     }
   };
 
+  const groupedArtifacts = useMemo(() => {
+    const artifacts = detail?.artifacts ?? [];
+    const byKey = new Map<string, ArtifactVersionRecord[]>();
+    for (const a of artifacts) {
+      const list = byKey.get(a.artifact_key) ?? [];
+      list.push(a);
+      byKey.set(a.artifact_key, list);
+    }
+    return Array.from(byKey.entries()).map(([key, versions]) => {
+      const sorted = [...versions].sort((a, b) => b.version - a.version);
+      return {
+        key,
+        latest: sorted[0],
+        versions: sorted,
+      };
+    });
+  }, [detail?.artifacts]);
+
+  const activePreviewGroup = useMemo(() => {
+    if (!previewTarget) return null;
+    return groupedArtifacts.find((g) => g.key === previewTarget.artifactKey) ?? null;
+  }, [groupedArtifacts, previewTarget]);
+
+  const activePreviewRecord = useMemo(() => {
+    if (!previewTarget || !activePreviewGroup) return null;
+    return (
+      activePreviewGroup.versions.find((v) => v.version === previewTarget.version) ??
+      activePreviewGroup.latest
+    );
+  }, [activePreviewGroup, previewTarget]);
+
+  const effectivePaneWidths = useMemo(
+    () =>
+      computeEffectivePaneWidths(
+        leftPaneWidth,
+        rightPaneWidth,
+        splitContainerWidth,
+        rightOpen
+      ),
+    [leftPaneWidth, rightPaneWidth, splitContainerWidth, rightOpen]
+  );
+
+  const handleStartPaneResize = useCallback(
+    (side: "left" | "right", e: ReactPointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0 || e.detail >= 2) return;
+      e.preventDefault();
+      dragCleanupRef.current?.();
+
+      const containerEl = splitContainerRef.current;
+      const measuredWidth =
+        containerEl?.getBoundingClientRect().width || splitContainerWidth;
+      if (measuredWidth <= 0) return;
+
+      const startX = e.clientX;
+      const startLeft = effectivePaneWidths.left;
+      const startRight = effectivePaneWidths.right;
+      const resizerTotal = rightOpen ? RESIZER_SIZE * 2 : RESIZER_SIZE;
+      const avail = Math.max(0, measuredWidth - resizerTotal);
+
+      setResizingSide(side);
+      const prevCursor = document.body.style.cursor;
+      const prevUserSelect = document.body.style.userSelect;
+      document.body.style.cursor = "col-resize";
+      document.body.style.userSelect = "none";
+
+      const onPointerMove = (ev: PointerEvent) => {
+        const dx = ev.clientX - startX;
+        if (side === "left") {
+          const maxLeft = Math.max(
+            MIN_LEFT_PANE_WIDTH,
+            avail - MIN_CENTER_PANE_WIDTH - (rightOpen ? MIN_RIGHT_PANE_WIDTH : 0)
+          );
+          const nextLeft = Math.round(clamp(startLeft + dx, MIN_LEFT_PANE_WIDTH, maxLeft));
+          setLeftPaneWidth(nextLeft);
+          if (rightOpen) {
+            const maxRightAllowed = avail - nextLeft - MIN_CENTER_PANE_WIDTH;
+            if (startRight > maxRightAllowed) {
+              setRightPaneWidth(
+                Math.round(Math.max(MIN_RIGHT_PANE_WIDTH, maxRightAllowed))
+              );
+            } else {
+              setRightPaneWidth(Math.round(startRight));
+            }
+          }
+        } else {
+          const maxRight = Math.max(
+            MIN_RIGHT_PANE_WIDTH,
+            avail - MIN_CENTER_PANE_WIDTH - MIN_LEFT_PANE_WIDTH
+          );
+          const nextRight = Math.round(clamp(startRight - dx, MIN_RIGHT_PANE_WIDTH, maxRight));
+          setRightPaneWidth(nextRight);
+          const maxLeftAllowed = avail - nextRight - MIN_CENTER_PANE_WIDTH;
+          if (startLeft > maxLeftAllowed) {
+            setLeftPaneWidth(Math.round(Math.max(MIN_LEFT_PANE_WIDTH, maxLeftAllowed)));
+          } else {
+            setLeftPaneWidth(Math.round(startLeft));
+          }
+        }
+      };
+
+      const finish = () => {
+        window.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointerup", finish);
+        window.removeEventListener("pointercancel", finish);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevUserSelect;
+        setResizingSide(null);
+        dragCleanupRef.current = null;
+      };
+
+      dragCleanupRef.current = finish;
+      window.addEventListener("pointermove", onPointerMove);
+      window.addEventListener("pointerup", finish);
+      window.addEventListener("pointercancel", finish);
+    },
+    [effectivePaneWidths.left, effectivePaneWidths.right, rightOpen, splitContainerWidth]
+  );
+
+  const handleResizerKeyDown = useCallback(
+    (side: "left" | "right", e: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        if (side === "left") setLeftPaneWidth(DEFAULT_LEFT_PANE_WIDTH);
+        else setRightPaneWidth(DEFAULT_RIGHT_PANE_WIDTH);
+        return;
+      }
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      e.preventDefault();
+      const step = e.shiftKey ? 48 : 16;
+      const delta = e.key === "ArrowRight" ? step : -step;
+      const containerEl = splitContainerRef.current;
+      const measuredWidth =
+        containerEl?.getBoundingClientRect().width || splitContainerWidth;
+      const resizerTotal = rightOpen ? RESIZER_SIZE * 2 : RESIZER_SIZE;
+      const avail = Math.max(0, measuredWidth - resizerTotal);
+
+      if (side === "left") {
+        const maxLeft =
+          avail > 0
+            ? Math.max(
+                MIN_LEFT_PANE_WIDTH,
+                avail - MIN_CENTER_PANE_WIDTH - (rightOpen ? MIN_RIGHT_PANE_WIDTH : 0)
+              )
+            : 800;
+        setLeftPaneWidth((prev) => Math.round(clamp(prev + delta, MIN_LEFT_PANE_WIDTH, maxLeft)));
+      } else {
+        const maxRight =
+          avail > 0
+            ? Math.max(
+                MIN_RIGHT_PANE_WIDTH,
+                avail - MIN_CENTER_PANE_WIDTH - MIN_LEFT_PANE_WIDTH
+              )
+            : 800;
+        setRightPaneWidth((prev) =>
+          Math.round(clamp(prev - delta, MIN_RIGHT_PANE_WIDTH, maxRight))
+        );
+      }
+    },
+    [rightOpen, splitContainerWidth]
+  );
+
+  const openArtifactPreview = useCallback(
+    (
+      rec: ArtifactVersionRecord,
+      mode: ArtifactPreviewMode = "preview",
+      openModal = false
+    ) => {
+      setPreviewTarget({
+        artifactKey: rec.artifact_key,
+        version: rec.version,
+        mode,
+      });
+      if (openModal) {
+        setArtifactModalOpen(true);
+      }
+    },
+    []
+  );
+
+  const handleSelectTraceNode = useCallback((nodeKey: string) => {
+    setSelectedNode(nodeKey);
+    setRightOpen(true);
+    setRightTab("subagent");
+  }, []);
+
+  const handleViewWorkflowOrchestrator = useCallback((nodeKey: string) => {
+    setSelectedNode(nodeKey);
+    setRightOpen(true);
+    setRightTab("subagent");
+  }, []);
+
   if (!detail) {
     return (
       <Card padding="lg" style={{ margin: "32px auto", maxWidth: 360 }}>
@@ -719,6 +1108,19 @@ export function FlowDetailView({
       </Card>
     );
   }
+
+  const activeDocTitle = docTab === "readme" ? "README.md" : "RESUME.md";
+  const activeDocContent = docTab === "readme" ? detail.readme_md : detail.resume_md;
+
+  const handleCopyDoc = async () => {
+    try {
+      await navigator.clipboard.writeText(activeDocContent);
+      setDocCopied(true);
+      window.setTimeout(() => setDocCopied(false), 1500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   const pendingApprovals = detail.approvals.filter((a) => a.status === "pending").length;
   const isArchived = detail.flow.status === "archived";
@@ -732,14 +1134,49 @@ export function FlowDetailView({
     optimisticHuman && !persistedHumanArrived
       ? [...orchMessages, optimisticHuman]
       : orchMessages;
+  const workflowNodes = detail.nodes.filter((n) => n.kind === "workflow");
+  const taskNodes = detail.nodes.filter((n) => n.kind === "task");
   const activeRightSubTurn = selectedNode ? liveSubTurns[`node:${selectedNode}`] ?? null : null;
   const selectedNodeRec = selectedNode
     ? detail.nodes.find((n) => n.node_key === selectedNode) ?? null
+    : null;
+  const selectedParentWorkflow = selectedNodeRec?.parent_node_key
+    ? detail.nodes.find((n) => n.node_key === selectedNodeRec.parent_node_key) ?? null
+    : null;
+  const selectedHasChildren = Boolean(
+    selectedNodeRec &&
+      detail.nodes.some((n) => n.parent_node_key === selectedNodeRec.node_key)
+  );
+  const selectedLatestSession = selectedNode
+    ? [...(detail.agent_sessions ?? [])]
+        .reverse()
+        .find((s) => s.node_key === selectedNode) ?? null
     : null;
   const canStopSelectedNode = Boolean(
     selectedNodeRec &&
       (LIVE_SUBAGENT_STATUSES.has(selectedNodeRec.status) ||
         detail.active_nodes.includes(selectedNodeRec.node_key))
+  );
+
+  const centerOrchNode = centerOrchKey
+    ? detail.nodes.find((n) => n.node_key === centerOrchKey) ?? null
+    : null;
+  const centerOrchLiveTurn = centerOrchKey
+    ? liveSubTurns[`node:${centerOrchKey}`] ?? null
+    : null;
+  const centerOrchSession = centerOrchKey
+    ? [...(detail.agent_sessions ?? [])]
+        .reverse()
+        .find((s) => s.node_key === centerOrchKey) ?? null
+    : null;
+  const centerOrchHasChildren = Boolean(
+    centerOrchNode &&
+      detail.nodes.some((n) => n.parent_node_key === centerOrchNode.node_key)
+  );
+  const canStopCenterOrch = Boolean(
+    centerOrchNode &&
+      (LIVE_SUBAGENT_STATUSES.has(centerOrchNode.status) ||
+        detail.active_nodes.includes(centerOrchNode.node_key))
   );
 
   return (
@@ -790,9 +1227,17 @@ export function FlowDetailView({
         </ToastBanner>
       )}
 
-      <div className={`zf-flow-detail-grid ${rightOpen ? "" : "is-right-collapsed"}`.trim()}>
+      <div
+        ref={splitContainerRef}
+        className={`zf-flow-detail-split ${rightOpen ? "" : "is-right-collapsed"} ${
+          resizingSide ? "is-resizing" : ""
+        }`.trim()}
+      >
         {/* 左栏：对齐编排器风格的实时节点拓扑（支持子工作流钻取与面包屑导航） */}
-        <Panel>
+        <Panel
+          className="zf-split-pane zf-split-pane-left"
+          style={{ flex: `0 0 ${effectivePaneWidths.left}px`, width: effectivePaneWidths.left }}
+        >
           <PanelHeader
             title="节点拓扑"
             icon={<GitBranch size={14} />}
@@ -817,120 +1262,381 @@ export function FlowDetailView({
               nodes={detail.nodes}
               edges={detail.edges}
               selectedNodeKey={selectedNode}
-              onSelectNode={setSelectedNode}
+              activeNodeKeys={detail.active_nodes}
+              scopeKey={topoScopeKey}
+              onScopeChange={setTopoScopeKey}
+              onSelectNode={handleSelectTraceNode}
+              onViewOrchestratorTrace={handleViewWorkflowOrchestrator}
               onInterruptNode={handleInterruptNode}
             />
           </div>
         </Panel>
 
-        {/* 中栏：T3 Code 1:1 编排会话区 */}
-        <Panel>
-          <PanelHeader title="编排会话" icon={<Bot size={14} />} />
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整拓扑节点与编排会话宽度"
+          aria-valuenow={effectivePaneWidths.left}
+          aria-valuemin={MIN_LEFT_PANE_WIDTH}
+          tabIndex={0}
+          title="拖拽调整宽度（双击重置）"
+          className={`zf-pane-resizer ${resizingSide === "left" ? "is-dragging" : ""}`.trim()}
+          onPointerDown={(e) => handleStartPaneResize("left", e)}
+          onDoubleClick={() => setLeftPaneWidth(DEFAULT_LEFT_PANE_WIDTH)}
+          onKeyDown={(e) => handleResizerKeyDown("left", e)}
+        >
+          <span className="zf-pane-resizer-line" />
+        </div>
 
-          <T3MessagesTimeline
-            items={displayedOrchMessages}
-            liveTurn={liveTurn}
-            onRevertTurn={(id) => void handleRevertTurn(id)}
-          />
-
-          <InlineApprovalDock
-            workspaceId={workspaceId}
-            approvals={detail.approvals}
-            onResolved={loadAll}
-            onOpenApprovalCenter={onOpenApprovals}
-          />
-
-          <ChatComposer
-            runtimeConfigs={runtimeConfigs}
-            selectedRuntimeId={runtimeChoice}
-            selectedModelId={modelChoice}
-            selectedEffort={effortChoice}
-            onSelectModel={(rtId, mId, defEffort) => {
-              setRuntimeChoice(rtId);
-              setModelChoice(mId);
-              setEffortChoice(defEffort ?? "");
-            }}
-            onSelectEffort={setEffortChoice}
-            onSend={handleSendChat}
-            onExecuteSlash={handleExecuteSlash}
-            isBusy={isOrchestratorBusy}
-            queuedMessages={queuedMessages}
-            onInterrupt={() => void handleInterrupt()}
-            onQueueMessage={handleQueueMessage}
-            onSteerMessage={handleSteerMessage}
-            onRemoveQueued={(id) =>
-              setQueuedMessages((prev) => prev.filter((q) => q.id !== id))
+        {/* 中栏：T3 Code 1:1 编排会话区（支持在总编排与各工作流节点编排 Agent 轨迹间切换） */}
+        <Panel className="zf-split-pane zf-split-pane-center">
+          <PanelHeader
+            title={centerOrchNode ? `编排会话 · ${centerOrchNode.title}` : "编排会话"}
+            icon={centerOrchNode ? <FolderTree size={14} /> : <Bot size={14} />}
+            actions={
+              workflowNodes.length > 0 ? (
+                <div className="zf-orch-scope-switcher">
+                  <select
+                    className="zf-select zf-orch-scope-select"
+                    aria-label="切换编排 Agent 会话"
+                    value={centerOrchKey ?? ""}
+                    onChange={(e) => setCenterOrchKey(e.target.value || null)}
+                  >
+                    <option value="">总编排 Agent（主流程）</option>
+                    {workflowNodes.map((wf) => {
+                      const live =
+                        detail.active_nodes.includes(wf.node_key) ||
+                        LIVE_SUBAGENT_STATUSES.has(wf.status);
+                      return (
+                        <option key={wf.node_key} value={wf.node_key}>
+                          {live ? "● " : ""}
+                          工作流编排 · {wf.title} ({wf.node_key})
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              ) : undefined
             }
-            onPromoteQueuedToSteer={handlePromoteQueuedToSteer}
           />
+
+          {centerOrchNode ? (
+            <>
+              <div className="zf-suborch-banner">
+                <div className="zf-suborch-banner-meta">
+                  <Badge variant="info">
+                    <FolderTree size={10} /> 工作流编排 Agent
+                  </Badge>
+                  <code className="zf-inline-code">{centerOrchNode.node_key}</code>
+                  <StatusBadge status={centerOrchNode.status} />
+                  {centerOrchSession && (
+                    <Badge variant="neutral" mono>
+                      {centerOrchSession.run_id}
+                    </Badge>
+                  )}
+                  <Badge variant="neutral">Read-Only</Badge>
+                </div>
+                <div className="zf-suborch-banner-actions">
+                  {centerOrchHasChildren && topoScopeKey !== centerOrchNode.node_key && (
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => setTopoScopeKey(centerOrchNode.node_key)}
+                    >
+                      <FolderTree size={11} /> 定位拓扑
+                    </Button>
+                  )}
+                  {canStopCenterOrch && (
+                    <Button
+                      variant="danger"
+                      size="xs"
+                      onClick={() => handleInterruptNode(centerOrchNode.node_key)}
+                    >
+                      <Square size={10} fill="currentColor" /> 停止
+                    </Button>
+                  )}
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={() => setCenterOrchKey(null)}
+                  >
+                    <ArrowLeft size={11} /> 返回总编排
+                  </Button>
+                </div>
+              </div>
+
+              <T3MessagesTimeline
+                items={centerOrchMessages}
+                liveTurn={centerOrchLiveTurn}
+                emptyTitle="该工作流节点的编排 Agent 暂未产生会话轨迹"
+                readOnly
+              />
+
+              <InlineApprovalDock
+                workspaceId={workspaceId}
+                approvals={detail.approvals}
+                onResolved={loadAll}
+                onOpenApprovalCenter={onOpenApprovals}
+              />
+            </>
+          ) : (
+            <>
+              <T3MessagesTimeline
+                items={displayedOrchMessages}
+                liveTurn={liveTurn}
+                onRevertTurn={(id) => void handleRevertTurn(id)}
+              />
+
+              <InlineApprovalDock
+                workspaceId={workspaceId}
+                approvals={detail.approvals}
+                onResolved={loadAll}
+                onOpenApprovalCenter={onOpenApprovals}
+              />
+
+              <ChatComposer
+                runtimeConfigs={runtimeConfigs}
+                selectedRuntimeId={runtimeChoice}
+                selectedModelId={modelChoice}
+                selectedEffort={effortChoice}
+                onSelectModel={(rtId, mId, defEffort) => {
+                  setRuntimeChoice(rtId);
+                  setModelChoice(mId);
+                  setEffortChoice(defEffort ?? "");
+                }}
+                onSelectEffort={setEffortChoice}
+                onSend={handleSendChat}
+                onExecuteSlash={handleExecuteSlash}
+                isBusy={isOrchestratorBusy}
+                queuedMessages={queuedMessages}
+                onInterrupt={() => void handleInterrupt()}
+                onQueueMessage={handleQueueMessage}
+                onSteerMessage={handleSteerMessage}
+                onRemoveQueued={(id) =>
+                  setQueuedMessages((prev) => prev.filter((q) => q.id !== id))
+                }
+                onPromoteQueuedToSteer={handlePromoteQueuedToSteer}
+              />
+            </>
+          )}
         </Panel>
 
-        {/* 右栏：轨迹 / 产物 / 文档 */}
+        {/* 右栏：轨迹 / 交付件 / 文档 */}
         {rightOpen && (
-          <Panel>
-            <PanelHeader>
-              <SegmentedControl<"subagent" | "artifacts" | "docs">
-                fullWidth
-                value={rightTab}
-                onChange={setRightTab}
-                options={[
-                  { value: "subagent", label: "轨迹" },
-                  { value: "artifacts", label: "交付件", count: detail.artifacts.length },
-                  { value: "docs", label: "文档" },
-                ]}
-              />
-            </PanelHeader>
+          <>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="调整编排会话与右侧面板宽度"
+              aria-valuenow={effectivePaneWidths.right}
+              aria-valuemin={MIN_RIGHT_PANE_WIDTH}
+              tabIndex={0}
+              title="拖拽调整宽度（双击重置）"
+              className={`zf-pane-resizer ${resizingSide === "right" ? "is-dragging" : ""}`.trim()}
+              onPointerDown={(e) => handleStartPaneResize("right", e)}
+              onDoubleClick={() => setRightPaneWidth(DEFAULT_RIGHT_PANE_WIDTH)}
+              onKeyDown={(e) => handleResizerKeyDown("right", e)}
+            >
+              <span className="zf-pane-resizer-line" />
+            </div>
 
-            <PanelBody>
-              {rightTab === "subagent" && (
-                <>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 6,
-                      fontSize: "var(--zf-text-xs)",
-                      color: "var(--zf-text-muted)",
-                    }}
-                  >
-                    <code className="zf-inline-code">{selectedNode ?? "-"}</code>
-                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      {canStopSelectedNode && selectedNode && (
-                        <Button
-                          variant="danger"
-                          size="xs"
-                          onClick={() => handleInterruptNode(selectedNode)}
+            <Panel
+              className="zf-split-pane zf-split-pane-right"
+              style={{
+                flex: `0 0 ${effectivePaneWidths.right}px`,
+                width: effectivePaneWidths.right,
+              }}
+            >
+              <PanelHeader>
+                <SegmentedControl<"subagent" | "artifacts" | "docs">
+                  fullWidth
+                  value={rightTab}
+                  onChange={setRightTab}
+                  options={[
+                    { value: "subagent", label: "轨迹" },
+                    { value: "artifacts", label: "交付件", count: groupedArtifacts.length },
+                    { value: "docs", label: "文档" },
+                  ]}
+                />
+              </PanelHeader>
+
+              <PanelBody
+                style={
+                  rightTab === "subagent" ||
+                  rightTab === "docs" ||
+                  (rightTab === "artifacts" && activePreviewRecord)
+                    ? { overflow: "hidden" }
+                    : undefined
+                }
+              >
+                {rightTab === "subagent" && (
+                  <div className="zf-trace-pane">
+                    <div className="zf-trace-toolbar">
+                      <div className="zf-trace-selector-row">
+                        <select
+                          className="zf-select zf-trace-node-select"
+                          aria-label="选择要查看轨迹的节点或工作流编排 Agent"
+                          value={selectedNode ?? ""}
+                          onChange={(e) => {
+                            if (e.target.value) setSelectedNode(e.target.value);
+                          }}
                         >
-                          <Square size={10} fill="currentColor" /> 停止
-                        </Button>
-                      )}
-                      <Badge variant="neutral">Read-Only</Badge>
+                          {workflowNodes.length > 0 && (
+                            <optgroup label="工作流编排 Agent">
+                              {workflowNodes.map((n) => {
+                                const live =
+                                  detail.active_nodes.includes(n.node_key) ||
+                                  LIVE_SUBAGENT_STATUSES.has(n.status);
+                                return (
+                                  <option key={n.node_key} value={n.node_key}>
+                                    {live ? "● " : ""}
+                                    [编排] {n.title} ({n.node_key})
+                                  </option>
+                                );
+                              })}
+                            </optgroup>
+                          )}
+                          {taskNodes.length > 0 && (
+                            <optgroup label="任务执行节点">
+                              {taskNodes.map((n) => {
+                                const live =
+                                  detail.active_nodes.includes(n.node_key) ||
+                                  LIVE_SUBAGENT_STATUSES.has(n.status);
+                                return (
+                                  <option key={n.node_key} value={n.node_key}>
+                                    {live ? "● " : ""}
+                                    {n.title} ({n.node_key})
+                                  </option>
+                                );
+                              })}
+                            </optgroup>
+                          )}
+                          {selectedNodeRec &&
+                            selectedNodeRec.kind !== "workflow" &&
+                            selectedNodeRec.kind !== "task" && (
+                              <optgroup label="控制节点">
+                                <option value={selectedNodeRec.node_key}>
+                                  {selectedNodeRec.title} ({selectedNodeRec.node_key})
+                                </option>
+                              </optgroup>
+                            )}
+                        </select>
+                      </div>
+
+                      <div className="zf-trace-meta-row">
+                        <div className="zf-trace-meta-left">
+                          {selectedNodeRec?.kind === "workflow" ? (
+                            <Badge variant="info">
+                              <Bot size={10} /> 工作流编排 Agent
+                            </Badge>
+                          ) : (
+                            <code className="zf-inline-code">{selectedNode ?? "-"}</code>
+                          )}
+                          {selectedNodeRec && <StatusBadge status={selectedNodeRec.status} />}
+                          {selectedLatestSession && (
+                            <Badge variant="neutral" mono>
+                              {selectedLatestSession.run_id}
+                            </Badge>
+                          )}
+                        </div>
+
+                        <div className="zf-trace-meta-right">
+                          {selectedParentWorkflow && (
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              title={`查看所属工作流「${selectedParentWorkflow.title}」的编排 Agent 轨迹`}
+                              onClick={() => setSelectedNode(selectedParentWorkflow.node_key)}
+                            >
+                              <Bot size={11} /> 所属编排
+                            </Button>
+                          )}
+                          {selectedNodeRec?.kind === "workflow" && (
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              title="在中栏展开查看该工作流编排 Agent 会话轨迹"
+                              onClick={() => setCenterOrchKey(selectedNodeRec.node_key)}
+                            >
+                              <Maximize2 size={11} /> 中栏查看
+                            </Button>
+                          )}
+                          {selectedNodeRec?.kind === "workflow" &&
+                            selectedHasChildren &&
+                            topoScopeKey !== selectedNodeRec.node_key && (
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                title="在左侧拓扑进入该工作流节点内部"
+                                onClick={() => setTopoScopeKey(selectedNodeRec.node_key)}
+                              >
+                                <FolderTree size={11} /> 内部拓扑
+                              </Button>
+                            )}
+                          {canStopSelectedNode && selectedNode && (
+                            <Button
+                              variant="danger"
+                              size="xs"
+                              onClick={() => handleInterruptNode(selectedNode)}
+                            >
+                              <Square size={10} fill="currentColor" /> 停止
+                            </Button>
+                          )}
+                          <Badge variant="neutral">Read-Only</Badge>
+                        </div>
+                      </div>
                     </div>
+
+                    <T3MessagesTimeline
+                      items={subMessages}
+                      liveTurn={activeRightSubTurn}
+                      emptyTitle={
+                        selectedNodeRec?.kind === "workflow"
+                          ? "该工作流节点的编排 Agent 暂无轨迹"
+                          : "暂无轨迹"
+                      }
+                      readOnly
+                    />
                   </div>
+                )}
 
-                  <T3MessagesTimeline
-                    items={subMessages}
-                    liveTurn={activeRightSubTurn}
-                    emptyTitle="暂无轨迹"
-                    readOnly
-                  />
-                </>
-              )}
-
-              {rightTab === "artifacts" && (
-                <>
-                  {detail.artifacts.length === 0 ? (
+                {rightTab === "artifacts" && (
+                  activePreviewRecord && activePreviewGroup ? (
+                    <ArtifactPreview
+                      workspaceId={workspaceId}
+                      flowId={flowId}
+                      artifact={activePreviewRecord}
+                      allVersions={activePreviewGroup.versions}
+                      onSelectVersion={(rec) =>
+                        setPreviewTarget((prev) => ({
+                          artifactKey: rec.artifact_key,
+                          version: rec.version,
+                          mode: prev?.mode ?? "preview",
+                        }))
+                      }
+                      initialMode={previewTarget?.mode ?? "preview"}
+                      onBack={() => setPreviewTarget(null)}
+                      onExpand={() => setArtifactModalOpen(true)}
+                    />
+                  ) : groupedArtifacts.length === 0 ? (
                     <EmptyState icon={<FileCode2 size={16} />} title="暂无交付件" />
                   ) : (
-                    detail.artifacts.map((a) => (
+                    groupedArtifacts.map(({ latest: a, versions }) => (
                       <Card
                         key={`${a.artifact_key}@${a.version}`}
-                        variant="subtle"
+                        variant="interactive"
                         padding="sm"
                         style={{ display: "flex", flexDirection: "column", gap: 6 }}
+                        onClick={() => openArtifactPreview(a, "preview")}
                       >
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: 6,
+                          }}
+                        >
                           <strong
                             className="zf-mono"
                             style={{
@@ -938,78 +1644,237 @@ export function FlowDetailView({
                               display: "inline-flex",
                               alignItems: "center",
                               gap: 5,
+                              minWidth: 0,
+                              overflow: "hidden",
                             }}
+                            title={a.artifact_key}
                           >
-                            <FileCode2 size={13} />
-                            {a.artifact_key} (v{a.version})
+                            <ArtifactTypeIcon
+                              artifactType={a.artifact_type}
+                              mime={a.mime}
+                              size={13}
+                            />
+                            <span className="zf-truncate">{a.artifact_key}</span>
+                            <span style={{ color: "var(--zf-text-muted)", fontWeight: 400 }}>
+                              v{a.version}
+                            </span>
                           </strong>
-                          <Badge variant={a.artifact_type === "code" ? "accent" : "neutral"}>
-                            {a.artifact_type}
-                          </Badge>
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                            {versions.length > 1 && (
+                              <Badge variant="neutral" mono>
+                                {versions.length} 版
+                              </Badge>
+                            )}
+                            <Badge variant={a.artifact_type === "code" ? "accent" : "neutral"}>
+                              {a.artifact_type}
+                            </Badge>
+                          </div>
                         </div>
                         <div
-                          className="zf-mono"
+                          className="zf-mono zf-truncate"
                           style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
+                          title={a.relative_path}
                         >
                           {a.relative_path} · {formatBytes(a.size_bytes)}
                         </div>
-                        {a.artifact_type !== "binary" && (
-                          <div>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 6,
+                          }}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                             <Button
-                              variant="outline"
+                              variant="secondary"
                               size="xs"
-                              onClick={async () => {
-                                const d = await api.getArtifactDiff(
-                                  workspaceId,
-                                  flowId,
-                                  a.artifact_key,
-                                  a.version > 1 ? a.version - 1 : 0,
-                                  a.version
-                                );
-                                setDiffArtifact(`${a.artifact_key} v${a.version}`);
-                                setDiffText(d);
-                              }}
+                              onClick={() => openArtifactPreview(a, "preview")}
                             >
-                              Diff
+                              <Eye size={12} /> 预览
                             </Button>
+                            {a.artifact_type !== "binary" && (
+                              <Button
+                                variant="outline"
+                                size="xs"
+                                onClick={() => openArtifactPreview(a, "diff")}
+                              >
+                                <GitCompare size={12} /> Diff
+                              </Button>
+                            )}
                           </div>
-                        )}
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            title="弹窗放大预览"
+                            aria-label={`弹窗预览 ${a.artifact_key}`}
+                            onClick={() => openArtifactPreview(a, "preview", true)}
+                          >
+                            <Maximize2 size={12} />
+                          </Button>
+                        </div>
                       </Card>
                     ))
-                  )}
-                  {diffText !== null && (
-                    <CodeBlock
-                      title={diffArtifact ?? "Diff"}
-                      language="diff"
-                      code={diffText || "(无文本差异)"}
-                      maxHeight={260}
-                    />
-                  )}
-                </>
-              )}
+                  )
+                )}
 
-              {rightTab === "docs" && (
-                <>
-                  <SegmentedControl<"readme" | "resume">
-                    fullWidth
-                    value={docTab}
-                    onChange={setDocTab}
-                    options={[
-                      { value: "readme", label: "README.md", icon: <FileText size={12} /> },
-                      { value: "resume", label: "RESUME.md", icon: <RotateCcw size={12} /> },
-                    ]}
-                  />
-                  <CodeBlock
-                    title={docTab === "readme" ? "README.md" : "RESUME.md"}
-                    language="markdown"
-                    code={docTab === "readme" ? detail.readme_md : detail.resume_md}
-                  />
-                </>
-              )}
-            </PanelBody>
-          </Panel>
+                {rightTab === "docs" && (
+                  <div className="zf-doc-pane">
+                    <SegmentedControl<"readme" | "resume">
+                      fullWidth
+                      value={docTab}
+                      onChange={setDocTab}
+                      options={[
+                        { value: "readme", label: "README.md", icon: <FileText size={12} /> },
+                        { value: "resume", label: "RESUME.md", icon: <RotateCcw size={12} /> },
+                      ]}
+                    />
+
+                    <div className="zf-doc-toolbar">
+                      <SegmentedControl<"rendered" | "source">
+                        value={docViewMode}
+                        onChange={setDocViewMode}
+                        options={[
+                          { value: "rendered", label: "渲染" },
+                          { value: "source", label: "源码" },
+                        ]}
+                      />
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => void handleCopyDoc()}
+                          title="复制文档 Markdown"
+                        >
+                          {docCopied ? <Check size={12} /> : <Copy size={12} />}
+                          {docCopied ? "已复制" : "复制"}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => setDocModalOpen(true)}
+                          title="放大弹窗阅读"
+                          aria-label="放大弹窗阅读文档"
+                        >
+                          <Maximize2 size={12} />
+                        </Button>
+                      </div>
+                    </div>
+
+                    <div className="zf-doc-scroll">
+                      {docViewMode === "rendered" ? (
+                        activeDocContent.trim() ? (
+                          <div className="zf-doc-surface">
+                            <MarkdownContent content={activeDocContent} variant="document" />
+                          </div>
+                        ) : (
+                          <EmptyState icon={<FileText size={16} />} title="暂无文档内容" />
+                        )
+                      ) : (
+                        <CodeBlock
+                          title={activeDocTitle}
+                          language="markdown"
+                          code={activeDocContent || "(空文档)"}
+                        />
+                      )}
+                    </div>
+                  </div>
+                )}
+              </PanelBody>
+            </Panel>
+          </>
         )}
       </div>
+
+      {/* 交付件弹窗放大预览 */}
+      <Modal
+        open={artifactModalOpen && Boolean(activePreviewRecord)}
+        onClose={() => setArtifactModalOpen(false)}
+        title={
+          activePreviewRecord
+            ? `交付件预览 · ${activePreviewRecord.artifact_key}`
+            : "交付件预览"
+        }
+        subtitle={
+          activePreviewRecord
+            ? `${activePreviewRecord.relative_path} · v${activePreviewRecord.version} · ${formatBytes(activePreviewRecord.size_bytes)}`
+            : undefined
+        }
+        size="xl"
+      >
+        {activePreviewRecord && activePreviewGroup && (
+          <ArtifactPreview
+            workspaceId={workspaceId}
+            flowId={flowId}
+            artifact={activePreviewRecord}
+            allVersions={activePreviewGroup.versions}
+            onSelectVersion={(rec) =>
+              setPreviewTarget((prev) => ({
+                artifactKey: rec.artifact_key,
+                version: rec.version,
+                mode: prev?.mode ?? "preview",
+              }))
+            }
+            initialMode={previewTarget?.mode ?? "preview"}
+            expanded
+          />
+        )}
+      </Modal>
+
+      {/* 文档弹窗放大阅读 */}
+      <Modal
+        open={docModalOpen}
+        onClose={() => setDocModalOpen(false)}
+        title={activeDocTitle}
+        subtitle={`${detail.flow.workflow_name} · ${detail.flow.flow_id}`}
+        size="xl"
+      >
+        <div className="zf-doc-modal-body">
+          <div className="zf-doc-toolbar">
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <SegmentedControl<"readme" | "resume">
+                value={docTab}
+                onChange={setDocTab}
+                options={[
+                  { value: "readme", label: "README.md" },
+                  { value: "resume", label: "RESUME.md" },
+                ]}
+              />
+              <SegmentedControl<"rendered" | "source">
+                value={docViewMode}
+                onChange={setDocViewMode}
+                options={[
+                  { value: "rendered", label: "渲染" },
+                  { value: "source", label: "源码" },
+                ]}
+              />
+            </div>
+            <Button variant="ghost" size="xs" onClick={() => void handleCopyDoc()}>
+              {docCopied ? <Check size={12} /> : <Copy size={12} />}
+              {docCopied ? "已复制" : "复制"}
+            </Button>
+          </div>
+
+          <div className="zf-doc-modal-scroll">
+            {docViewMode === "rendered" ? (
+              activeDocContent.trim() ? (
+                <div className="zf-doc-surface is-modal">
+                  <MarkdownContent content={activeDocContent} variant="document" />
+                </div>
+              ) : (
+                <EmptyState icon={<FileText size={16} />} title="暂无文档内容" />
+              )
+            ) : (
+              <CodeBlock
+                title={activeDocTitle}
+                language="markdown"
+                code={activeDocContent || "(空文档)"}
+              />
+            )}
+          </div>
+        </div>
+      </Modal>
 
       <Modal
         open={deleteModalOpen}

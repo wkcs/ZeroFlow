@@ -108,6 +108,7 @@ pub fn run() {
             commands::list_artifacts,
             commands::get_artifact_diff,
             commands::get_artifact_content,
+            commands::get_artifact_preview,
             commands::list_approvals,
             commands::submit_approval,
             commands::list_review_threads,

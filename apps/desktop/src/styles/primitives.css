@@ -268,6 +268,7 @@
   border-radius: var(--zf-radius-xl);
   display: flex;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
   box-shadow: var(--zf-shadow-sm);
@@ -484,7 +485,7 @@
 }
 
 .zf-modal-xl {
-  width: 820px;
+  width: 960px;
   max-width: 94vw;
 }
 
@@ -512,6 +513,8 @@
 
 .zf-modal-body {
   padding: 16px 18px;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -682,6 +685,19 @@
   background: var(--zf-diff-hunk-bg);
   color: var(--zf-diff-hunk-fg);
   font-weight: 500;
+}
+
+.zf-diff-line.is-file {
+  background: var(--zf-bg-elevated);
+  color: var(--zf-text-primary);
+  font-weight: 600;
+  border-top: 1px solid var(--zf-border-subtle);
+  border-bottom: 1px solid var(--zf-border-subtle);
+}
+
+.zf-diff-line.is-meta {
+  background: var(--zf-bg-subtle);
+  color: var(--zf-text-muted);
 }
 
 .zf-diff-gutter {

@@ -148,6 +148,16 @@ nodes:
         .unwrap();
     assert!(diff.contains("+通过桌面端触发执行"));
 
+    let preview = state
+        .svc_get_artifact_preview(&ws.id, "flow-ui-001", "clarify.prd", Some(1))
+        .await
+        .unwrap();
+    assert_eq!(preview.encoding, "utf8");
+    assert_eq!(preview.artifact_type, "markdown");
+    assert_eq!(preview.mime, "text/markdown");
+    assert!(!preview.truncated);
+    assert!(preview.content.contains("通过桌面端触发执行"));
+
     state
         .svc_submit_approval(
             &ws.id,

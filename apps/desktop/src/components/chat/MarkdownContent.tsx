@@ -81,7 +81,35 @@ function renderInline(text: string, keyPrefix = "in"): ReactNode[] {
       }
     }
 
-    // 3. Markdown links [label](href)
+    // 3. Markdown images ![alt](href)
+    if (ch === "!" && text[idx + 1] === "[") {
+      const closeBracket = text.indexOf("]", idx + 2);
+      if (closeBracket > idx + 1 && text[closeBracket + 1] === "(") {
+        const closeParen = text.indexOf(")", closeBracket + 2);
+        if (closeParen > closeBracket + 1) {
+          const alt = text.slice(idx + 2, closeBracket);
+          const href = text.slice(closeBracket + 2, closeParen).trim();
+          const safeImg =
+            /^https?:\/\//i.test(href) || /^data:image\/(png|jpe?g|gif|webp|bmp|svg\+xml);base64,/i.test(href);
+          if (safeImg) {
+            flushText();
+            out.push(
+              <img
+                key={`${keyPrefix}-img-${k++}`}
+                className="zf-md-img"
+                src={href}
+                alt={alt}
+                loading="lazy"
+              />
+            );
+            idx = closeParen + 1;
+            continue;
+          }
+        }
+      }
+    }
+
+    // 4. Markdown links [label](href)
     if (ch === "[") {
       const closeBracket = text.indexOf("]", idx + 1);
       if (closeBracket > idx && text[closeBracket + 1] === "(") {
@@ -377,9 +405,137 @@ function parseList(
   return { node, nextIdx: i };
 }
 
+interface FrontmatterEntry {
+  key: string;
+  value: string;
+}
+
+function extractFrontmatter(rawLines: string[]): {
+  frontmatter: FrontmatterEntry[];
+  bodyLines: string[];
+} {
+  if (rawLines.length < 3 || rawLines[0].trim() !== "---") {
+    return { frontmatter: [], bodyLines: rawLines };
+  }
+  const maxScan = Math.min(rawLines.length, 48);
+  let closeIdx = -1;
+  for (let i = 1; i < maxScan; i += 1) {
+    const t = rawLines[i].trim();
+    if (t === "---" || t === "...") {
+      closeIdx = i;
+      break;
+    }
+  }
+  if (closeIdx < 1) {
+    return { frontmatter: [], bodyLines: rawLines };
+  }
+
+  const block = rawLines.slice(1, closeIdx);
+  const entries: FrontmatterEntry[] = [];
+  let hasKeyValue = false;
+  for (const line of block) {
+    if (!line.trim() || line.trim().startsWith("#")) continue;
+    const m = /^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/.exec(line);
+    if (m) {
+      hasKeyValue = true;
+      const val = m[2].trim();
+      if (val) {
+        entries.push({ key: m[1], value: val.replace(/^["']|["']$/g, "") });
+      }
+    } else if (/^\s+/.test(line)) {
+      // Nested YAML line inside frontmatter (e.g. zf_template)
+      continue;
+    } else {
+      // Not valid YAML frontmatter; treat original document as normal markdown
+      return { frontmatter: [], bodyLines: rawLines };
+    }
+  }
+  if (!hasKeyValue) {
+    return { frontmatter: [], bodyLines: rawLines };
+  }
+  return { frontmatter: entries, bodyLines: rawLines.slice(closeIdx + 1) };
+}
+
+function stripHtmlCommentsOutsideFences(lines: string[]): string[] {
+  const out: string[] = [];
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+  let inComment = false;
+
+  for (const line of lines) {
+    if (fenceChar) {
+      out.push(line);
+      const trimmed = line.trim();
+      if (
+        trimmed.startsWith(fenceChar.repeat(fenceLen)) &&
+        trimmed.split("").every((c) => c === fenceChar)
+      ) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    const fenceOpen = FENCE_OPEN_RE.exec(line);
+    if (fenceOpen && !inComment) {
+      fenceChar = fenceOpen[1][0];
+      fenceLen = fenceOpen[1].length;
+      out.push(line);
+      continue;
+    }
+
+    if (inComment) {
+      const endIdx = line.indexOf("-->");
+      if (endIdx >= 0) {
+        inComment = false;
+        const rest = line.slice(endIdx + 3);
+        if (rest.trim()) out.push(rest);
+      }
+      continue;
+    }
+
+    // Strip single-line HTML comments or enter multi-line HTML comment (respecting inline code spans)
+    let outLine = "";
+    let idx = 0;
+    let hadComment = false;
+    while (idx < line.length) {
+      if (line[idx] === "`") {
+        let tickLen = 1;
+        while (line[idx + tickLen] === "`") tickLen += 1;
+        const ticks = "`".repeat(tickLen);
+        const end = line.indexOf(ticks, idx + tickLen);
+        if (end > idx) {
+          outLine += line.slice(idx, end + tickLen);
+          idx = end + tickLen;
+          continue;
+        }
+      }
+      if (line.startsWith("<!--", idx)) {
+        hadComment = true;
+        const endIdx = line.indexOf("-->", idx + 4);
+        if (endIdx >= 0) {
+          idx = endIdx + 3;
+          continue;
+        }
+        inComment = true;
+        break;
+      }
+      outLine += line[idx];
+      idx += 1;
+    }
+
+    if (hadComment && !outLine.trim()) {
+      continue;
+    }
+    out.push(outLine);
+  }
+  return out;
+}
+
 function parseBlocks(
   lines: string[],
   compact: boolean,
+  codeMaxHeight: number,
   keyPrefix = "b"
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
@@ -418,7 +574,7 @@ function parseBlocks(
           key={`${keyPrefix}-code-${i}`}
           language={lang}
           code={codeLines.join("\n")}
-          maxHeight={compact ? 180 : 320}
+          maxHeight={codeMaxHeight}
         />
       );
       continue;
@@ -505,7 +661,7 @@ function parseBlocks(
       }
       nodes.push(
         <blockquote key={`${keyPrefix}-q-${i}`} className="zf-md-quote">
-          {parseBlocks(innerLines, compact, `${keyPrefix}-qi-${i}`)}
+          {parseBlocks(innerLines, compact, codeMaxHeight, `${keyPrefix}-qi-${i}`)}
         </blockquote>
       );
       continue;
@@ -548,15 +704,41 @@ function parseBlocks(
 export function MarkdownContent({
   content,
   compact = false,
+  variant = "chat",
 }: {
   content: string;
   compact?: boolean;
+  variant?: "chat" | "document";
 }) {
   if (!content.trim()) return null;
-  const lines = content.replace(/\r\n/g, "\n").split("\n");
+  const rawLines = content.replace(/\r\n/g, "\n").split("\n");
+  const { frontmatter, bodyLines } =
+    variant === "document"
+      ? extractFrontmatter(rawLines)
+      : { frontmatter: [], bodyLines: rawLines };
+  const cleanedLines = stripHtmlCommentsOutsideFences(bodyLines);
+  const codeMaxHeight = compact ? 180 : variant === "document" ? 520 : 320;
+  const cls = [
+    "zf-md",
+    compact ? "is-compact" : "",
+    variant === "document" ? "is-document" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
   return (
-    <div className={compact ? "zf-md is-compact" : "zf-md"}>
-      {parseBlocks(lines, compact)}
+    <div className={cls}>
+      {frontmatter.length > 0 && (
+        <div className="zf-md-frontmatter" aria-label="文档元信息">
+          {frontmatter.map((entry) => (
+            <span key={entry.key} className="zf-md-fm-chip">
+              <span className="zf-md-fm-key">{entry.key}</span>
+              <span className="zf-md-fm-val">{entry.value}</span>
+            </span>
+          ))}
+        </div>
+      )}
+      {parseBlocks(cleanedLines, compact, codeMaxHeight)}
     </div>
   );
 }
