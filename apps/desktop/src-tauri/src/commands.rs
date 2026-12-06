@@ -214,16 +214,21 @@ pub fn open_remote_window_internal(
 }
 
 #[tauri::command]
-pub fn remote_open_window(
+pub async fn remote_open_window(
     app: AppHandle,
-    router: State<'_, AppRouter>,
     req: RemoteOpenRequest,
 ) -> Result<OpenRemoteWindowDto, String> {
-    open_remote_window_internal(&app, &router, req)
+    // Windows WebView2 严禁在同步 IPC 回调（主 UI 线程）中创建新窗口，否则 CreateCoreWebView2Controller 重入死锁导致新窗口永久白屏（wry#583）
+    tauri::async_runtime::spawn_blocking(move || {
+        let router = app.state::<AppRouter>();
+        open_remote_window_internal(&app, &router, req)
+    })
+    .await
+    .map_err(|e| format!("创建远端 ZeroFlow 窗口任务失败: {e}"))?
 }
 
 #[tauri::command]
-pub fn remote_focus_window(app: AppHandle, window_label: String) -> Result<(), String> {
+pub async fn remote_focus_window(app: AppHandle, window_label: String) -> Result<(), String> {
     let win = app
         .get_webview_window(&window_label)
         .ok_or_else(|| format!("窗口 `{window_label}` 已关闭"))?;
@@ -233,30 +238,33 @@ pub fn remote_focus_window(app: AppHandle, window_label: String) -> Result<(), S
 }
 
 #[tauri::command]
-pub fn remote_open_local_window(
-    app: AppHandle,
-    router: State<'_, AppRouter>,
-) -> Result<String, String> {
-    if let Some(main_win) = app.get_webview_window("main") {
-        let _ = main_win.unminimize();
-        let _ = main_win.show();
-        let _ = main_win.set_focus();
-        return Ok("main".into());
-    }
-    let label = router.next_local_window_label();
-    router.register_local_window(label.clone());
-    if let Err(e) = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
-        .title("ZeroFlow")
-        .inner_size(1440.0, 900.0)
-        .min_inner_size(1080.0, 700.0)
-        .decorations(false)
-        .shadow(true)
-        .build()
-    {
-        let _ = router.remove_window(&label);
-        return Err(format!("打开本地 ZeroFlow 窗口失败: {e}"));
-    }
-    Ok(label)
+pub async fn remote_open_local_window(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let router = app.state::<AppRouter>();
+        if let Some(main_win) = app.get_webview_window("main") {
+            let _ = main_win.unminimize();
+            let _ = main_win.show();
+            let _ = main_win.set_focus();
+            return Ok("main".into());
+        }
+        let label = router.next_local_window_label();
+        router.register_local_window(label.clone());
+        if let Err(e) =
+            WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
+                .title("ZeroFlow")
+                .inner_size(1440.0, 900.0)
+                .min_inner_size(1080.0, 700.0)
+                .decorations(false)
+                .shadow(true)
+                .build()
+        {
+            let _ = router.remove_window(&label);
+            return Err(format!("打开本地 ZeroFlow 窗口失败: {e}"));
+        }
+        Ok(label)
+    })
+    .await
+    .map_err(|e| format!("打开本地 ZeroFlow 窗口任务失败: {e}"))?
 }
 
 #[tauri::command]

@@ -123,7 +123,7 @@ impl RemoteSession {
 
     pub fn start_connect(self: Arc<Self>) {
         let epoch = self.connect_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             self.run_connect_pipeline(epoch).await;
         });
     }
