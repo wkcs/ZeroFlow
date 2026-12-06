@@ -29,6 +29,7 @@ import type {
   RemoteProfileInput,
   RemoteTarget,
   RuntimeConfigInput,
+  RuntimeCommandsResult,
   RuntimeInfo,
   RuntimeView,
   SharedMcpInput,
@@ -232,6 +233,10 @@ export const api = {
     isTauriEnv()
       ? call<number>("revert_orchestrator_turn", { workspaceId, flowId, transcriptItemId })
       : mockBackend.revertOrchestratorTurn(workspaceId, flowId, transcriptItemId),
+  clearOrchestratorSession: (workspaceId: string, flowId: string) =>
+    isTauriEnv()
+      ? call<TranscriptItemRecord>("clear_orchestrator_session", { workspaceId, flowId })
+      : mockBackend.clearOrchestratorSession(workspaceId, flowId),
   forkOrchestratorTurn: (workspaceId: string, flowId: string, transcriptItemId: number) =>
     isTauriEnv()
       ? call<FlowRecord>("fork_orchestrator_turn", { workspaceId, flowId, transcriptItemId })
@@ -378,6 +383,14 @@ export const api = {
 
   probeRuntimes: () =>
     isTauriEnv() ? call<RuntimeInfo[]>("probe_runtimes") : mockBackend.probeRuntimes(),
+  probeRuntimeCommands: (workspaceId: string, runtimeId: string, forceRefresh = false) =>
+    isTauriEnv()
+      ? call<RuntimeCommandsResult>("probe_runtime_commands", {
+          workspaceId,
+          runtimeId,
+          forceRefresh,
+        })
+      : mockBackend.probeRuntimeCommands(workspaceId, runtimeId, forceRefresh),
 
   listPlugins: () =>
     isTauriEnv() ? call<PluginDescriptor[]>("list_plugins") : mockBackend.listPlugins(),

@@ -16,7 +16,7 @@ use zf_contracts::zeroflow_runtime::adapter::{
 };
 use zf_contracts::zeroflow_runtime::types::{
     AgentEvent, AttachmentItem, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability,
-    RuntimeInfo, TokenUsage,
+    RuntimeInfo, SlashCommandDescriptor, TokenUsage,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -49,9 +49,146 @@ impl CodexSession {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CodexSlashAction {
+    Compact,
+    Review { instructions: Option<String> },
+    NormalTurn,
+}
+
+fn parse_codex_slash_action(prompt: &str, has_attachments: bool) -> CodexSlashAction {
+    if has_attachments {
+        return CodexSlashAction::NormalTurn;
+    }
+    let trimmed = prompt.trim();
+    if !trimmed.starts_with('/') {
+        return CodexSlashAction::NormalTurn;
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let head = parts.next().unwrap_or("").to_ascii_lowercase();
+    let rest = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    match head.as_str() {
+        "/compact" => CodexSlashAction::Compact,
+        "/review" => CodexSlashAction::Review {
+            instructions: rest.map(ToString::to_string),
+        },
+        _ => CodexSlashAction::NormalTurn,
+    }
+}
+
+fn rewrite_codex_skill_tokens(prompt: &str) -> String {
+    let mut out = String::with_capacity(prompt.len());
+    let mut i = 0;
+    let bytes = prompt.as_bytes();
+    while i < bytes.len() {
+        let at_word_start = i == 0 || bytes[i - 1].is_ascii_whitespace();
+        if at_word_start && prompt[i..].starts_with("/skill:") {
+            let after_prefix = &prompt[i + "/skill:".len()..];
+            let name_len = after_prefix
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+                .count();
+            if name_len > 0 {
+                out.push('$');
+                out.push_str(&after_prefix[..name_len]);
+                i += "/skill:".len() + name_len;
+                continue;
+            }
+        }
+        let ch = prompt[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn default_codex_slash_commands() -> Vec<SlashCommandDescriptor> {
+    vec![
+        SlashCommandDescriptor {
+            name: "compact".into(),
+            description: Some("压缩当前 Codex 会话上下文（thread/compact/start）".into()),
+            argument_hint: None,
+            kind: "command".into(),
+            source: Some("builtin".into()),
+        },
+        SlashCommandDescriptor {
+            name: "review".into(),
+            description: Some("发起 Codex 原生代码审查（review/start）".into()),
+            argument_hint: Some("[自定义审查要求，留空则审查未提交变更]".into()),
+            kind: "command".into(),
+            source: Some("builtin".into()),
+        },
+    ]
+}
+
+fn parse_codex_skills_list(val: &Value) -> Vec<SlashCommandDescriptor> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let Some(data) = val.pointer("/result/data").and_then(|d| d.as_array()) else {
+        return out;
+    };
+    for entry in data {
+        let Some(skills) = entry.get("skills").and_then(|s| s.as_array()) else {
+            continue;
+        };
+        for sk in skills {
+            if sk.get("enabled").and_then(|b| b.as_bool()) == Some(false) {
+                continue;
+            }
+            let Some(name) = sk.get("name").and_then(|v| v.as_str()).map(str::trim) else {
+                continue;
+            };
+            if name.is_empty() || !seen.insert(name.to_ascii_lowercase()) {
+                continue;
+            }
+            let short_desc = sk
+                .pointer("/interface/shortDescription")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let desc = short_desc
+                .or_else(|| {
+                    sk.get("description")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .map(ToString::to_string);
+            let scope = sk
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            out.push(SlashCommandDescriptor {
+                name: name.to_string(),
+                description: desc,
+                argument_hint: None,
+                kind: "skill".to_string(),
+                source: scope,
+            });
+        }
+    }
+    out
+}
+
 #[zpf_sdk::async_trait]
 impl AgentSessionResource for CodexSession {
     async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
+        let slash_action =
+            parse_codex_slash_action(&self.req.prompt, !self.req.attachments.is_empty());
+        if matches!(slash_action, CodexSlashAction::Compact)
+            && self.req.resume_session_id.is_none()
+        {
+            let _ = out
+                .send(&AgentEvent::Failed(
+                    "当前 Codex 会话尚未建立历史线程，无需执行 /compact".into(),
+                ))
+                .await;
+            let _ = out.end();
+            return Ok(());
+        }
+
         let mut cmd = Command::new(&self.binary);
 
         // 将 mcp.json 中的 MCP Servers 通过 `-c mcp_servers.<name>.*=...` 注入 Codex
@@ -147,6 +284,7 @@ impl AgentSessionResource for CodexSession {
         let mut turn_started = false;
         let mut terminal_sent = false;
         let mut last_error: Option<String> = None;
+        let mut streamed_agent_text = false;
 
         while let Ok(Some(line)) = lines.next_line().await {
             let trimmed = line.trim();
@@ -224,33 +362,71 @@ impl AgentSessionResource for CodexSession {
                         let _ = out.send(&AgentEvent::SessionBound(tid.to_string())).await;
                         let tid_req = self.alloc_id();
                         turn_req_id = Some(tid_req);
-                        let input_items =
-                            build_codex_user_inputs(&self.req.prompt, &self.req.attachments);
-                        let mut turn_params = json!({
-                            "threadId": tid,
-                            "cwd": self.req.cwd,
-                            "approvalPolicy": "never",
-                            "input": input_items
-                        });
-                        if !self.req.model.trim().is_empty() {
-                            turn_params["model"] = json!(self.req.model);
+                        match &slash_action {
+                            CodexSlashAction::Compact => {
+                                let _ = self
+                                    .send_rpc(&json!({
+                                        "jsonrpc": "2.0",
+                                        "id": tid_req,
+                                        "method": "thread/compact/start",
+                                        "params": { "threadId": tid }
+                                    }))
+                                    .await;
+                            }
+                            CodexSlashAction::Review { instructions } => {
+                                let target = match instructions {
+                                    Some(inst) => json!({
+                                        "type": "custom",
+                                        "instructions": inst
+                                    }),
+                                    None => json!({
+                                        "type": "uncommittedChanges"
+                                    }),
+                                };
+                                let _ = self
+                                    .send_rpc(&json!({
+                                        "jsonrpc": "2.0",
+                                        "id": tid_req,
+                                        "method": "review/start",
+                                        "params": {
+                                            "threadId": tid,
+                                            "target": target,
+                                            "delivery": "inline"
+                                        }
+                                    }))
+                                    .await;
+                            }
+                            CodexSlashAction::NormalTurn => {
+                                let rewritten = rewrite_codex_skill_tokens(&self.req.prompt);
+                                let input_items =
+                                    build_codex_user_inputs(&rewritten, &self.req.attachments);
+                                let mut turn_params = json!({
+                                    "threadId": tid,
+                                    "cwd": self.req.cwd,
+                                    "approvalPolicy": "never",
+                                    "input": input_items
+                                });
+                                if !self.req.model.trim().is_empty() {
+                                    turn_params["model"] = json!(self.req.model);
+                                }
+                                if let Some(eff) = self
+                                    .req
+                                    .reasoning_effort
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                {
+                                    turn_params["effort"] = json!(eff);
+                                }
+                                let _ = self
+                                    .send_rpc(&json!({
+                                        "jsonrpc": "2.0",
+                                        "id": tid_req,
+                                        "method": "turn/start",
+                                        "params": turn_params
+                                    }))
+                                    .await;
+                            }
                         }
-                        if let Some(eff) = self
-                            .req
-                            .reasoning_effort
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                        {
-                            turn_params["effort"] = json!(eff);
-                        }
-                        let _ = self
-                            .send_rpc(&json!({
-                                "jsonrpc": "2.0",
-                                "id": tid_req,
-                                "method": "turn/start",
-                                "params": turn_params
-                            }))
-                            .await;
                         turn_started = true;
                     }
                 } else if resp_id == turn_req_id {
@@ -275,6 +451,9 @@ impl AgentSessionResource for CodexSession {
                 }
                 "item/agentMessage/delta" => {
                     if let Some(d) = params.get("delta").and_then(|v| v.as_str()) {
+                        if !d.is_empty() {
+                            streamed_agent_text = true;
+                        }
                         let _ = out.send(&AgentEvent::TextDelta(d.to_string())).await;
                     }
                 }
@@ -293,7 +472,15 @@ impl AgentSessionResource for CodexSession {
                         .pointer("/item/type")
                         .and_then(|v| v.as_str())
                         .unwrap_or("tool");
-                    if kind != "agentMessage" && kind != "reasoning" && kind != "userMessage" {
+                    if kind == "contextCompaction" {
+                        let _ = out
+                            .send(&AgentEvent::ToolStarted((
+                                cid,
+                                "context_compaction:正在压缩 Codex 会话上下文...".into(),
+                            )))
+                            .await;
+                    } else if kind != "agentMessage" && kind != "reasoning" && kind != "userMessage"
+                    {
                         let item = params.get("item");
                         let detail_part = item
                             .and_then(|i| {
@@ -328,7 +515,37 @@ impl AgentSessionResource for CodexSession {
                         .pointer("/item/type")
                         .and_then(|v| v.as_str())
                         .unwrap_or("tool");
-                    if kind != "agentMessage" && kind != "reasoning" && kind != "userMessage" {
+                    if kind == "contextCompaction" {
+                        let _ = out
+                            .send(&AgentEvent::ToolFinished((
+                                cid,
+                                false,
+                                "已完成上下文压缩".into(),
+                            )))
+                            .await;
+                        if !streamed_agent_text {
+                            streamed_agent_text = true;
+                            let _ = out
+                                .send(&AgentEvent::TextDelta(
+                                    "Codex 会话上下文已压缩完成。\n".into(),
+                                ))
+                                .await;
+                        }
+                    } else if kind == "exitedReviewMode" {
+                        if !streamed_agent_text {
+                            if let Some(review_txt) = params
+                                .pointer("/item/review")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                streamed_agent_text = true;
+                                let _ = out
+                                    .send(&AgentEvent::TextDelta(review_txt.to_string()))
+                                    .await;
+                            }
+                        }
+                    } else if kind != "agentMessage" && kind != "reasoning" && kind != "userMessage"
+                    {
                         let status_s = params
                             .pointer("/item/status")
                             .and_then(|v| v.as_str())
@@ -522,6 +739,22 @@ impl Adapter for CodexRuntimeImpl {
         Ok(probe_codex_runtime(binary_path.as_deref(), &env).await)
     }
 
+    async fn probe_commands(
+        &self,
+        cwd: Option<String>,
+        binary_path: Option<String>,
+        env: Vec<EnvPair>,
+    ) -> Result<Vec<SlashCommandDescriptor>> {
+        let Some(bin) = resolve_codex_binary(binary_path.as_deref()) else {
+            return Ok(Vec::new());
+        };
+        let mut commands = default_codex_slash_commands();
+        if let Ok(skills) = probe_codex_skills_for_cwd(&bin, cwd.as_deref(), &env).await {
+            commands.extend(skills);
+        }
+        Ok(commands)
+    }
+
     async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
         let Some(binary) = resolve_codex_binary(req.binary_path.as_deref()) else {
             return Ok(WitResult::Err(
@@ -561,8 +794,10 @@ async fn probe_codex_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Run
                 supports_hooks: false,
                 supports_mcp: true,
                 supports_reasoning_effort: true,
+                supports_compact: true,
             },
             models: Vec::new(),
+            slash_commands: Vec::new(),
         };
     };
 
@@ -576,15 +811,19 @@ async fn probe_codex_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Run
             .ok()
             .is_some_and(|v| !v.trim().is_empty());
 
-    let (authenticated, account_label, models, rpc_err) = match rpc_probe {
+    let (authenticated, account_label, models, skills, rpc_err) = match rpc_probe {
         Ok(res) => (
             res.authenticated || has_api_key_env,
             res.account_label,
             res.models,
+            res.skills,
             None,
         ),
-        Err(e) => (has_api_key_env, None, Vec::new(), Some(e)),
+        Err(e) => (has_api_key_env, None, Vec::new(), Vec::new(), Some(e)),
     };
+
+    let mut slash_commands = default_codex_slash_commands();
+    slash_commands.extend(skills);
 
     let online = cli_version.is_some() || !models.is_empty();
     let status_message = if !online {
@@ -622,8 +861,10 @@ async fn probe_codex_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Run
             supports_reasoning_effort: models
                 .iter()
                 .any(|m| !m.supported_reasoning_efforts.is_empty()),
+            supports_compact: true,
         },
         models,
+        slash_commands,
     }
 }
 
@@ -631,6 +872,7 @@ struct CodexProbeResult {
     authenticated: bool,
     account_label: Option<String>,
     models: Vec<ModelDescriptor>,
+    skills: Vec<SlashCommandDescriptor>,
 }
 
 async fn probe_codex_app_server(
@@ -684,9 +926,11 @@ async fn probe_codex_app_server(
     let res = tokio::time::timeout(Duration::from_secs(8), async {
         let mut got_account = false;
         let mut got_models = false;
+        let mut got_skills = false;
         let mut authenticated = false;
         let mut account_label = None;
         let mut models = Vec::new();
+        let mut skills = Vec::new();
 
         while let Ok(Some(line)) = lines.next_line().await {
             let trimmed = line.trim();
@@ -702,6 +946,7 @@ async fn probe_codex_app_server(
                     json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
                     json!({ "jsonrpc": "2.0", "id": 2, "method": "account/read", "params": {} }),
                     json!({ "jsonrpc": "2.0", "id": 3, "method": "model/list", "params": { "includeHidden": false } }),
+                    json!({ "jsonrpc": "2.0", "id": 4, "method": "skills/list", "params": {} }),
                 ] {
                     let mut b = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
                     b.push(b'\n');
@@ -784,9 +1029,14 @@ async fn probe_codex_app_server(
                         });
                     }
                 }
+            } else if id == Some(4) {
+                got_skills = true;
+                if v.get("error").is_none() {
+                    skills = parse_codex_skills_list(&v);
+                }
             }
 
-            if got_account && got_models {
+            if got_account && got_models && got_skills {
                 break;
             }
         }
@@ -795,6 +1045,7 @@ async fn probe_codex_app_server(
             authenticated,
             account_label,
             models,
+            skills,
         })
     })
     .await;
@@ -805,6 +1056,98 @@ async fn probe_codex_app_server(
         Ok(Ok(ok)) => Ok(ok),
         Ok(Err(e)) => Err(e),
         Err(_) => Err("codex app-server 探测超时".into()),
+    }
+}
+
+async fn probe_codex_skills_for_cwd(
+    bin: &str,
+    cwd: Option<&str>,
+    env: &[EnvPair],
+) -> std::result::Result<Vec<SlashCommandDescriptor>, String> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("app-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for kv in env {
+        cmd.env(&kv.key, &kv.value);
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 codex app-server 失败: {e}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "codex stdin 不可用".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "codex stdout 不可用".to_string())?;
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "clientInfo": { "name": "zeroflow-probe-cmds", "version": env!("CARGO_PKG_VERSION") },
+            "capabilities": { "experimentalApi": true }
+        }
+    });
+    let mut init_bytes = serde_json::to_vec(&init_req).map_err(|e| e.to_string())?;
+    init_bytes.push(b'\n');
+    stdin
+        .write_all(&init_bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    stdin.flush().await.map_err(|e| e.to_string())?;
+
+    let skills_params = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => json!({ "cwds": [dir] }),
+        None => json!({}),
+    };
+
+    let mut lines = BufReader::new(stdout).lines();
+    let res = tokio::time::timeout(Duration::from_secs(8), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let id = v.get("id").and_then(|x| x.as_u64());
+            if id == Some(1) {
+                for msg in [
+                    json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+                    json!({ "jsonrpc": "2.0", "id": 2, "method": "skills/list", "params": skills_params }),
+                ] {
+                    let mut b = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
+                    b.push(b'\n');
+                    stdin.write_all(&b).await.map_err(|e| e.to_string())?;
+                }
+                stdin.flush().await.map_err(|e| e.to_string())?;
+            } else if id == Some(2) {
+                if v.get("error").is_some() {
+                    return Ok::<_, String>(Vec::new());
+                }
+                return Ok(parse_codex_skills_list(&v));
+            }
+        }
+        Ok(Vec::new())
+    })
+    .await;
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    match res {
+        Ok(Ok(skills)) => Ok(skills),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err("codex skills/list 探测超时".into()),
     }
 }
 
@@ -1157,5 +1500,63 @@ mod tests {
         assert_eq!(items[0]["type"], "text");
         assert_eq!(items[1]["type"], "localImage");
         assert_eq!(items[1]["path"], img.display().to_string());
+    }
+
+    #[test]
+    fn parses_codex_slash_actions_and_rewrites_skills() {
+        assert_eq!(
+            parse_codex_slash_action("/compact", false),
+            CodexSlashAction::Compact
+        );
+        assert_eq!(
+            parse_codex_slash_action("/review", false),
+            CodexSlashAction::Review { instructions: None }
+        );
+        assert_eq!(
+            parse_codex_slash_action("/review focus on error handling", false),
+            CodexSlashAction::Review {
+                instructions: Some("focus on error handling".into())
+            }
+        );
+        assert_eq!(
+            parse_codex_slash_action("/compact", true),
+            CodexSlashAction::NormalTurn
+        );
+        assert_eq!(
+            rewrite_codex_skill_tokens("请用 /skill:sp-tdd 和 /skill:documents:documents 检查 /src/a.rs"),
+            "请用 $sp-tdd 和 $documents:documents 检查 /src/a.rs"
+        );
+    }
+
+    #[test]
+    fn parses_codex_skills_list_response() {
+        let resp = json!({
+            "id": 2,
+            "result": {
+                "data": [{
+                    "cwd": "/repo",
+                    "skills": [
+                        {
+                            "name": "documents:documents",
+                            "description": "Full desc",
+                            "scope": "user",
+                            "enabled": true,
+                            "interface": { "shortDescription": "Short desc" }
+                        },
+                        {
+                            "name": "disabled-skill",
+                            "description": "Hidden",
+                            "enabled": false
+                        }
+                    ]
+                }]
+            }
+        });
+        let parsed = parse_codex_skills_list(&resp);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "documents:documents");
+        assert_eq!(parsed[0].description.as_deref(), Some("Short desc"));
+        assert_eq!(parsed[0].kind, "skill");
+        assert_eq!(parsed[0].source.as_deref(), Some("user"));
     }
 }

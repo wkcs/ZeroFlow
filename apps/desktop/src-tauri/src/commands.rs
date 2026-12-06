@@ -15,8 +15,9 @@ pub use zf_workbench::service::{
     AgentProfileInput, ArtifactPreviewDto, ChatAttachmentInput, ChatAttachmentPreviewDto,
     ExecuteOutcomeDto, FlowDetailDto, FsDirListingDto, FsEntryDto, HostInfoDto,
     MarketPublishParams, MergedConfigPreviewDto, ModelDescriptorDto, RecoveryDto,
-    RuntimeCapabilityDto, RuntimeConfigInput, RuntimeInfoDto, RuntimeViewDto, SharedMcpInput,
-    WorkflowValidationDto, WorkspaceConfigInput,
+    RuntimeCapabilityDto, RuntimeCommandsResultDto, RuntimeConfigInput, RuntimeInfoDto,
+    RuntimeViewDto, SharedMcpInput, SlashCommandDescriptorDto, WorkflowValidationDto,
+    WorkspaceConfigInput,
 };
 
 use crate::remote::session::{RemoteSession, WindowEventEmitter};
@@ -801,6 +802,33 @@ pub async fn revert_orchestrator_turn(
 }
 
 #[tauri::command]
+pub async fn clear_orchestrator_session(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    flow_id: String,
+) -> Result<TranscriptItemRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_clear_orchestrator_session(&workspace_id, &flow_id)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "clear_orchestrator_session",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "flow_id": flow_id,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
 pub async fn fork_orchestrator_turn(
     window: Window,
     router: State<'_, AppRouter>,
@@ -1346,6 +1374,36 @@ pub async fn probe_runtimes(
         WindowBackend::Remote(sess) => {
             sess.call_typed("probe_runtimes", serde_json::json!({}))
                 .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn probe_runtime_commands(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    runtime_id: String,
+    force_refresh: Option<bool>,
+) -> Result<RuntimeCommandsResultDto, String> {
+    let force = force_refresh.unwrap_or(false);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_probe_runtime_commands(&workspace_id, &runtime_id, force)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "probe_runtime_commands",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "runtime_id": runtime_id,
+                    "force_refresh": force,
+                }),
+            )
+            .await
         }
     }
 }

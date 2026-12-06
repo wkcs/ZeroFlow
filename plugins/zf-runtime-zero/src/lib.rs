@@ -11,7 +11,7 @@ use zf_contracts::zeroflow_runtime::adapter::{
 };
 use zf_contracts::zeroflow_runtime::types::{
     AgentEvent, AttachmentItem, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability,
-    RuntimeInfo, TokenUsage,
+    RuntimeInfo, SlashCommandDescriptor, TokenUsage,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -326,6 +326,7 @@ impl Adapter for ZeroRuntimeImpl {
                 supports_hooks: true,
                 supports_mcp: true,
                 supports_reasoning_effort: false,
+                supports_compact: false,
             },
             models: vec![ModelDescriptor {
                 id: "zero/deterministic-v1".into(),
@@ -336,7 +337,17 @@ impl Adapter for ZeroRuntimeImpl {
                 default_reasoning_effort: None,
                 supported_reasoning_efforts: Vec::new(),
             }],
+            slash_commands: Vec::new(),
         })
+    }
+
+    async fn probe_commands(
+        &self,
+        _cwd: Option<String>,
+        _binary_path: Option<String>,
+        _env: Vec<EnvPair>,
+    ) -> Result<Vec<SlashCommandDescriptor>> {
+        Ok(Vec::new())
     }
 
     async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {

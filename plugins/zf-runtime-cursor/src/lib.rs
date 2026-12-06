@@ -12,7 +12,7 @@ use zf_contracts::zeroflow_runtime::adapter::{
 };
 use zf_contracts::zeroflow_runtime::types::{
     AgentEvent, AttachmentItem, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability,
-    RuntimeInfo,
+    RuntimeInfo, SlashCommandDescriptor,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -27,7 +27,9 @@ struct CursorSession {
 #[zpf_sdk::async_trait]
 impl AgentSessionResource for CursorSession {
     async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
-        let effective_prompt = if self.req.resume_session_id.is_none()
+        let is_slash = self.req.prompt.trim_start().starts_with('/');
+        let effective_prompt = if !is_slash
+            && self.req.resume_session_id.is_none()
             && !self.req.system_prompt.trim().is_empty()
         {
             format!(
@@ -216,6 +218,11 @@ impl Adapter for CursorRuntimeImpl {
         } else {
             Vec::new()
         };
+        let slash_commands = if online {
+            scan_cursor_commands(None)
+        } else {
+            Vec::new()
+        };
         Ok(RuntimeInfo {
             id: "cursor".into(),
             display_name: "Cursor Agent CLI".into(),
@@ -235,9 +242,20 @@ impl Adapter for CursorRuntimeImpl {
                 supports_hooks: false,
                 supports_mcp: false,
                 supports_reasoning_effort: false,
+                supports_compact: false,
             },
             models,
+            slash_commands,
         })
+    }
+
+    async fn probe_commands(
+        &self,
+        cwd: Option<String>,
+        _binary_path: Option<String>,
+        _env: Vec<EnvPair>,
+    ) -> Result<Vec<SlashCommandDescriptor>> {
+        Ok(scan_cursor_commands(cwd.as_deref()))
     }
 
     async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
@@ -347,6 +365,53 @@ fn read_version(bin: &str, env: &[EnvPair]) -> Option<String> {
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if s.is_empty() { None } else { Some(s) }
+}
+
+fn scan_cursor_commands(cwd: Option<&str>) -> Vec<SlashCommandDescriptor> {
+    let mut dirs: Vec<(std::path::PathBuf, &'static str)> = Vec::new();
+    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        dirs.push((Path::new(dir).join(".cursor").join("commands"), "project"));
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)
+    {
+        dirs.push((home.join(".cursor").join("commands"), "user"));
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (dir, source) in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::trim) else {
+                continue;
+            };
+            if stem.is_empty() || !seen.insert(stem.to_ascii_lowercase()) {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).unwrap_or_default();
+            let desc = raw
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("---"))
+                .map(|s| s.chars().take(120).collect());
+            out.push(SlashCommandDescriptor {
+                name: stem.to_string(),
+                description: desc,
+                argument_hint: None,
+                kind: "command".to_string(),
+                source: Some(source.to_string()),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
 }
 
 pub struct CursorRuntimePlugin {

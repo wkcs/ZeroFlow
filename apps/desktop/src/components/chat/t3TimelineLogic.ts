@@ -26,6 +26,7 @@ export interface T3TimelineTurn {
   streaming: boolean;
   interrupted: boolean;
   steered: boolean;
+  session_boundary?: boolean;
   duration_ms?: number;
   startedAt?: number;
   statusText?: string | null;
@@ -384,6 +385,7 @@ function parsedToT3Turn(turn: ParsedTurn): T3TimelineTurn {
     streaming: false,
     interrupted: Boolean(turn.interrupted),
     steered: Boolean(turn.steered),
+    session_boundary: Boolean(turn.session_boundary),
     duration_ms: turn.duration_ms,
     attachments: turn.attachments,
     work: summarizeWork(entries, []),

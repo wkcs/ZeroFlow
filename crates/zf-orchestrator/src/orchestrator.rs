@@ -949,8 +949,45 @@ impl OrchestratorService {
         let deleted =
             store.delete_transcript_items_from(flow_id, "orchestrator", transcript_item_id)?;
         store.update_flow_orchestrator_session(flow_id, None)?;
+        if let Ok(Some(existing)) = store.latest_agent_session_for_node(flow_id, "_orchestrator") {
+            let _ = store.clear_agent_session_vendor_id(&existing.run_id);
+        }
         self.notify_flow_updated(flow_id);
         Ok(deleted)
+    }
+
+    /// 清空当前工作流的编排器运行时会话指针（实现真实 `/clear`），同时在消息时间线写入「新会话」分割标记。
+    pub async fn clear_orchestrator_session(
+        &self,
+        flow_id: &str,
+    ) -> Result<TranscriptItemRecord, OrchestratorError> {
+        if self.active_runs.is_orchestrator_running(flow_id) {
+            return Err(OrchestratorError::Runtime(
+                "当前编排会话正在运行，请等待完成或先停止后再开启新会话".into(),
+            ));
+        }
+        let store = self.engine.store();
+        let _flow = store.get_flow(flow_id)?;
+        store.update_flow_orchestrator_session(flow_id, None)?;
+        if let Some(existing) = store.latest_agent_session_for_node(flow_id, "_orchestrator")? {
+            store.clear_agent_session_vendor_id(&existing.run_id)?;
+        }
+        let rec = store.append_transcript_item(&NewTranscriptItem {
+            flow_id,
+            channel: "orchestrator",
+            node_key: None,
+            attempt: 1,
+            role: "system",
+            runtime_id: None,
+            model_id: None,
+            content: "新会话",
+            metadata: serde_json::json!({
+                "session_boundary": true,
+                "slash_command": "/clear",
+            }),
+        })?;
+        self.notify_flow_updated(flow_id);
+        Ok(rec)
     }
 
     /// 人类与总编排 Agent 对话主通道：支持状态汇总与直接指令（推进/派发、返工、恢复），
@@ -997,6 +1034,16 @@ impl OrchestratorService {
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<TranscriptItemRecord, OrchestratorError> {
         let store = self.engine.store();
+        let trimmed_msg = user_message.trim();
+        let msg_lower = trimmed_msg.to_ascii_lowercase();
+        let first_token = msg_lower.split_whitespace().next().unwrap_or("");
+        if first_token == "/clear"
+            && attachments.is_empty()
+            && trimmed_msg.split_whitespace().count() == 1
+        {
+            return self.clear_orchestrator_session(flow_id).await;
+        }
+
         // 人类发送首条对话指令时正式激活处于 Pending 的工作流与开始节点
         if let Ok(cur_flow) = store.get_flow(flow_id) {
             let start_pending = store
@@ -1021,8 +1068,7 @@ impl OrchestratorService {
 
         let recent_history: Vec<TranscriptItemRecord> = if orch_rt != "zero" {
             let items = store.list_transcript_items(flow_id, Some("orchestrator"), None)?;
-            let skip = items.len().saturating_sub(6);
-            items.into_iter().skip(skip).collect()
+            slice_history_after_session_boundary(items, 6)
         } else {
             Vec::new()
         };
@@ -1030,11 +1076,10 @@ impl OrchestratorService {
         let (stored_atts, runtime_atts, att_prompt_block) =
             self.persist_chat_attachments(flow_id, attachments)?;
 
-        let trimmed_msg = user_message.trim();
         let slash_cmd = trimmed_msg
             .starts_with('/')
             .then(|| trimmed_msg.split_whitespace().next().unwrap_or("").to_string())
-            .filter(|s| s.len() > 1);
+            .filter(|s| s.len() > 1 && !s[1..].contains(['/', '\\']));
         let mut human_meta = serde_json::Map::new();
         if !stored_atts.is_empty() {
             human_meta.insert("attachments".into(), serde_json::json!(stored_atts));
@@ -1207,9 +1252,25 @@ impl OrchestratorService {
         } else if is_status_cmd {
             let ready_keys: Vec<&str> = ready_nodes.iter().map(|n| n.node_key.as_str()).collect();
             let rework_total: u32 = nodes.iter().map(|n| n.rework_count).sum();
+            let sess_label = flow
+                .orchestrator_session_id
+                .as_deref()
+                .unwrap_or("未绑定（新会话）");
+            let model_suffix = orch_model
+                .as_deref()
+                .map(|m| format!(" / {m}"))
+                .unwrap_or_default();
             format!(
-                "工作流 `{}` ({}) 当前状态：`{}`；就绪/返工待派发节点：{:?}；待人类审批：{:?}；累计返工次数：{}。",
-                flow.workflow_name, flow_id, flow.status, ready_keys, pending_aprs, rework_total
+                "工作流 `{}` ({}) 当前状态：`{}`；当前运行时：`{}`{}（会话：`{}`）；就绪/返工待派发节点：{:?}；待人类审批：{:?}；累计返工次数：{}。",
+                flow.workflow_name,
+                flow_id,
+                flow.status,
+                orch_rt,
+                model_suffix,
+                sess_label,
+                ready_keys,
+                pending_aprs,
+                rework_total
             )
         } else if orch_rt != "zero" || trimmed_msg.contains("[SIM:") {
             let orch_sess = self.ensure_root_orchestrator_session(
@@ -1218,150 +1279,172 @@ impl OrchestratorService {
                 orch_model.as_deref(),
                 Some(&wf.orchestrator.agent),
             )?;
-            let turn_lock = self.session_turn_lock(&orch_sess.run_id);
-            let _turn_guard = turn_lock.lock_owned().await;
-            let _ = store.update_agent_session_status(&orch_sess.run_id, "running", None, None);
+            let existing_session_id = flow
+                .orchestrator_session_id
+                .clone()
+                .or_else(|| orch_sess.vendor_session_id.clone());
+            let is_provider_cmd =
+                is_provider_slash_command(trimmed_msg, !stored_atts.is_empty());
 
-            if let Some(cb) = &on_delta {
-                cb(AgentStreamDelta {
-                    flow_id: flow_id.to_string(),
-                    channel: "orchestrator".into(),
-                    node_key: "_orchestrator".into(),
-                    role: "status".into(),
-                    runtime_id: orch_rt.clone(),
-                    model_id: orch_model.clone(),
-                    call_id: None,
-                    tool_name: None,
-                    is_error: None,
-                    content: format!("正在连接 {orch_rt}..."),
-                });
-            }
-            let ready_keys: Vec<&str> = ready_nodes.iter().map(|n| n.node_key.as_str()).collect();
-            let mut history_block = String::new();
-            if !recent_history.is_empty() && flow.orchestrator_session_id.is_none() {
-                history_block.push_str("\n\n近期对话上下文：\n");
-                for h in &recent_history {
-                    let snippet: String = h.content.chars().take(600).collect();
-                    let att_note = extract_history_attachment_note(&h.metadata_json);
-                    if att_note.is_empty() {
-                        history_block.push_str(&format!("[{}] {}\n", h.role, snippet));
-                    } else if snippet.trim().is_empty() {
-                        history_block.push_str(&format!("[{}] {}\n", h.role, att_note));
-                    } else {
-                        history_block.push_str(&format!("[{}] {} {}\n", h.role, snippet, att_note));
-                    }
-                }
-            }
-            let user_section = match (trimmed_msg.is_empty(), att_prompt_block.is_empty()) {
-                (false, true) => trimmed_msg.to_string(),
-                (true, false) => format!("请查看并分析用户上传的附件。\n\n{att_prompt_block}"),
-                (false, false) => format!("{trimmed_msg}\n\n{att_prompt_block}"),
-                (true, true) => String::new(),
-            };
-            let orch_prompt = if trimmed_msg.contains("[SIM:") {
-                format!(
-                    "{user_section}\n\n---\n[ZeroFlow 编排上下文] flow={flow_id}, run_id={}, ready={ready_keys:?}",
-                    orch_sess.run_id
-                )
+            if is_compact_slash_command(trimmed_msg) && existing_session_id.is_none() {
+                "当前编排会话尚未建立运行时历史上下文，无需执行 `/compact`。请先发送普通对话后再压缩。".into()
             } else {
-                format!(
-                    "工作流 `{}` ({}) 状态：`{}`；本编排会话：`{}`；就绪节点：{:?}；待审批：{:?}。{}\n\
-                     请先调用 `zf_flow_status` 核对状态，按 `zf-orchestrator` 规范使用 `zf_dispatch` / `zf_node_complete` / `zf_flow_archive` 推进。\n\n\
-                     用户消息：\n{}",
-                    flow.workflow_name,
-                    flow_id,
-                    flow.status,
-                    orch_sess.run_id,
-                    ready_keys,
-                    pending_aprs,
-                    history_block,
-                    user_section
-                )
-            };
-            let run_res = self
-                .run_runtime_target(
-                    ExecutionTarget {
-                        flow_id,
-                        channel: "orchestrator",
-                        role: RunRole::Orchestrator,
-                        node_key: "_orchestrator",
-                        agent_run_id: Some(&orch_sess.run_id),
-                        parent_run_id: None,
-                        attempt: 1,
-                        rework_count: 0,
-                        eff: orch_eff,
-                        prompt: orch_prompt,
-                        attachments: runtime_atts,
-                        depends_on: Vec::new(),
-                        required_artifacts: Vec::new(),
-                        resume_session_id: flow
-                            .orchestrator_session_id
-                            .clone()
-                            .or_else(|| orch_sess.vendor_session_id.clone()),
-                        semantic_inactivity_timeout: Duration::from_secs(1800),
-                        skip_stop_deliverable_guard: true,
-                    },
-                    on_delta,
-                )
-                .await;
-            let _ = store.update_agent_session_status(&orch_sess.run_id, "idle", None, None);
-            match run_res
-            {
-                Ok(out) => {
-                    let mut meta_map = serde_json::Map::new();
-                    meta_map.insert(
-                        "ready_nodes".into(),
-                        serde_json::json!(ready_nodes.iter().map(|n| &n.node_key).collect::<Vec<_>>()),
-                    );
-                    meta_map.insert("session_id".into(), serde_json::json!(out.session_id));
-                    meta_map.insert("model_id".into(), serde_json::json!(orch_model));
-                    meta_map.insert("duration_ms".into(), serde_json::json!(out.duration_ms));
-                    meta_map.insert(
-                        "exit_status".into(),
-                        serde_json::json!(out.exit_status.as_str()),
-                    );
-                    if out.interrupted {
-                        meta_map.insert("interrupted".into(), serde_json::json!(true));
-                    }
-                    if let Some(thinking_txt) = &out.thinking {
-                        if !thinking_txt.trim().is_empty() {
-                            meta_map.insert(
-                                "thinking".into(),
-                                serde_json::json!({
-                                    "content": thinking_txt,
-                                    "duration_s": out.thinking_duration_s,
-                                }),
-                            );
+                let turn_lock = self.session_turn_lock(&orch_sess.run_id);
+                let _turn_guard = turn_lock.lock_owned().await;
+                let _ = store.update_agent_session_status(&orch_sess.run_id, "running", None, None);
+
+                if let Some(cb) = &on_delta {
+                    cb(AgentStreamDelta {
+                        flow_id: flow_id.to_string(),
+                        channel: "orchestrator".into(),
+                        node_key: "_orchestrator".into(),
+                        role: "status".into(),
+                        runtime_id: orch_rt.clone(),
+                        model_id: orch_model.clone(),
+                        call_id: None,
+                        tool_name: None,
+                        is_error: None,
+                        content: if is_provider_cmd {
+                            format!("正在向 {orch_rt} 发送指令 {first_token}...")
+                        } else {
+                            format!("正在连接 {orch_rt}...")
+                        },
+                    });
+                }
+                let ready_keys: Vec<&str> = ready_nodes.iter().map(|n| n.node_key.as_str()).collect();
+                let mut history_block = String::new();
+                if !recent_history.is_empty() && existing_session_id.is_none() {
+                    history_block.push_str("\n\n近期对话上下文：\n");
+                    for h in &recent_history {
+                        let snippet: String = h.content.chars().take(600).collect();
+                        let att_note = extract_history_attachment_note(&h.metadata_json);
+                        if att_note.is_empty() {
+                            history_block.push_str(&format!("[{}] {}\n", h.role, snippet));
+                        } else if snippet.trim().is_empty() {
+                            history_block.push_str(&format!("[{}] {}\n", h.role, att_note));
+                        } else {
+                            history_block.push_str(&format!("[{}] {} {}\n", h.role, snippet, att_note));
                         }
                     }
-                    if !out.tool_calls.is_empty() {
-                        meta_map.insert("tool_calls".into(), serde_json::json!(out.tool_calls));
-                    }
-                    if !out.work_entries.is_empty() {
-                        meta_map.insert("work_entries".into(), serde_json::json!(out.work_entries));
-                    }
-                    metadata_out = serde_json::Value::Object(meta_map);
-                    out.final_summary
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| {
-                            if out.interrupted {
-                                "已中止当前编排响应。".into()
-                            } else {
-                                "已完成编排会话响应。".into()
-                            }
-                        })
                 }
-                Err(e) => {
-                    metadata_out = serde_json::json!({
-                        "ready_nodes": ready_nodes.iter().map(|n| &n.node_key).collect::<Vec<_>>(),
-                        "is_error": true,
-                        "exit_status": "failed",
-                        "error_message": e.to_string(),
-                    });
+                let user_section = match (trimmed_msg.is_empty(), att_prompt_block.is_empty()) {
+                    (false, true) => trimmed_msg.to_string(),
+                    (true, false) => format!("请查看并分析用户上传的附件。\n\n{att_prompt_block}"),
+                    (false, false) => format!("{trimmed_msg}\n\n{att_prompt_block}"),
+                    (true, true) => String::new(),
+                };
+                let orch_prompt = if is_provider_cmd {
+                    // 原生 `/` 命令必须原封不动透传给底层 Runtime（不可包裹 ZeroFlow 提示词外壳）
+                    trimmed_msg.to_string()
+                } else if let Some(rewritten) =
+                    rewrite_skill_slash_for_runtime(trimmed_msg, &orch_rt)
+                {
+                    if att_prompt_block.is_empty() {
+                        rewritten
+                    } else {
+                        format!("{rewritten}\n\n{att_prompt_block}")
+                    }
+                } else if trimmed_msg.contains("[SIM:") {
                     format!(
-                        "编排器调用 Runtime `{orch_rt}` 未成功：{e}\n\n当前工作流状态：`{}`，就绪节点：{:?}。",
-                        flow.status, ready_keys
+                        "{user_section}\n\n---\n[ZeroFlow 编排上下文] flow={flow_id}, run_id={}, ready={ready_keys:?}",
+                        orch_sess.run_id
                     )
+                } else {
+                    format!(
+                        "工作流 `{}` ({}) 状态：`{}`；本编排会话：`{}`；就绪节点：{:?}；待审批：{:?}。{}\n\
+                         请先调用 `zf_flow_status` 核对状态，按 `zf-orchestrator` 规范使用 `zf_dispatch` / `zf_node_complete` / `zf_flow_archive` 推进。\n\n\
+                         用户消息：\n{}",
+                        flow.workflow_name,
+                        flow_id,
+                        flow.status,
+                        orch_sess.run_id,
+                        ready_keys,
+                        pending_aprs,
+                        history_block,
+                        user_section
+                    )
+                };
+                let run_res = self
+                    .run_runtime_target(
+                        ExecutionTarget {
+                            flow_id,
+                            channel: "orchestrator",
+                            role: RunRole::Orchestrator,
+                            node_key: "_orchestrator",
+                            agent_run_id: Some(&orch_sess.run_id),
+                            parent_run_id: None,
+                            attempt: 1,
+                            rework_count: 0,
+                            eff: orch_eff,
+                            prompt: orch_prompt,
+                            attachments: runtime_atts,
+                            depends_on: Vec::new(),
+                            required_artifacts: Vec::new(),
+                            resume_session_id: existing_session_id,
+                            semantic_inactivity_timeout: Duration::from_secs(1800),
+                            skip_stop_deliverable_guard: true,
+                        },
+                        on_delta,
+                    )
+                    .await;
+                let _ = store.update_agent_session_status(&orch_sess.run_id, "idle", None, None);
+                match run_res {
+                    Ok(out) => {
+                        let mut meta_map = serde_json::Map::new();
+                        meta_map.insert(
+                            "ready_nodes".into(),
+                            serde_json::json!(ready_nodes.iter().map(|n| &n.node_key).collect::<Vec<_>>()),
+                        );
+                        meta_map.insert("session_id".into(), serde_json::json!(out.session_id));
+                        meta_map.insert("model_id".into(), serde_json::json!(orch_model));
+                        meta_map.insert("duration_ms".into(), serde_json::json!(out.duration_ms));
+                        meta_map.insert(
+                            "exit_status".into(),
+                            serde_json::json!(out.exit_status.as_str()),
+                        );
+                        if out.interrupted {
+                            meta_map.insert("interrupted".into(), serde_json::json!(true));
+                        }
+                        if let Some(thinking_txt) = &out.thinking {
+                            if !thinking_txt.trim().is_empty() {
+                                meta_map.insert(
+                                    "thinking".into(),
+                                    serde_json::json!({
+                                        "content": thinking_txt,
+                                        "duration_s": out.thinking_duration_s,
+                                    }),
+                                );
+                            }
+                        }
+                        if !out.tool_calls.is_empty() {
+                            meta_map.insert("tool_calls".into(), serde_json::json!(out.tool_calls));
+                        }
+                        if !out.work_entries.is_empty() {
+                            meta_map.insert("work_entries".into(), serde_json::json!(out.work_entries));
+                        }
+                        metadata_out = serde_json::Value::Object(meta_map);
+                        out.final_summary
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                if out.interrupted {
+                                    "已中止当前编排响应。".into()
+                                } else {
+                                    "已完成编排会话响应。".into()
+                                }
+                            })
+                    }
+                    Err(e) => {
+                        metadata_out = serde_json::json!({
+                            "ready_nodes": ready_nodes.iter().map(|n| &n.node_key).collect::<Vec<_>>(),
+                            "is_error": true,
+                            "exit_status": "failed",
+                            "error_message": e.to_string(),
+                        });
+                        format!(
+                            "编排器调用 Runtime `{orch_rt}` 未成功：{e}\n\n当前工作流状态：`{}`，就绪节点：{:?}。",
+                            flow.status, ready_keys
+                        )
+                    }
                 }
             }
         } else if !pending_aprs.is_empty() {
@@ -5424,6 +5507,72 @@ fn format_bytes_human(bytes: u64) -> String {
     }
 }
 
+fn is_session_boundary_item(item: &TranscriptItemRecord) -> bool {
+    if item.metadata_json.is_empty() || item.metadata_json == "{}" {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(&item.metadata_json)
+        .ok()
+        .and_then(|v| v.get("session_boundary").and_then(|b| b.as_bool()))
+        == Some(true)
+}
+
+fn slice_history_after_session_boundary(
+    items: Vec<TranscriptItemRecord>,
+    limit: usize,
+) -> Vec<TranscriptItemRecord> {
+    let start = items
+        .iter()
+        .rposition(is_session_boundary_item)
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let tail = &items[start..];
+    let skip = tail.len().saturating_sub(limit);
+    tail[skip..].to_vec()
+}
+
+pub fn is_compact_slash_command(trimmed_msg: &str) -> bool {
+    trimmed_msg
+        .split_whitespace()
+        .next()
+        .is_some_and(|t| t.eq_ignore_ascii_case("/compact"))
+}
+
+pub fn is_provider_slash_command(trimmed_msg: &str, has_attachments: bool) -> bool {
+    if has_attachments || !trimmed_msg.starts_with('/') {
+        return false;
+    }
+    let Some(first_token) = trimmed_msg.split_whitespace().next() else {
+        return false;
+    };
+    if first_token.len() <= 1 || first_token[1..].contains(['/', '\\']) {
+        return false;
+    }
+    let lower = first_token.to_ascii_lowercase();
+    if lower.starts_with("/skill:") {
+        return false;
+    }
+    !matches!(
+        lower.as_str(),
+        "/status" | "/recover" | "/dispatch" | "/rework" | "/clear" | "/model" | "/diff"
+    )
+}
+
+fn rewrite_skill_slash_for_runtime(trimmed_msg: &str, runtime_id: &str) -> Option<String> {
+    let rest = trimmed_msg.strip_prefix("/skill:")?;
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let skill_name = parts.next().map(str::trim).filter(|s| !s.is_empty())?;
+    let trailing = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    if runtime_id == "claude-code" {
+        Some(match trailing {
+            Some(args) => format!("/{skill_name} {args}"),
+            None => format!("/{skill_name}"),
+        })
+    } else {
+        None
+    }
+}
+
 fn extract_history_attachment_note(metadata_json: &str) -> String {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(metadata_json) else {
         return String::new();
@@ -5446,5 +5595,126 @@ fn extract_history_attachment_note(metadata_json: &str) -> String {
         String::new()
     } else {
         format!("[附件: {}]", names.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod slash_command_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_provider_slash_commands_and_excludes_paths_and_builtins() {
+        assert!(is_provider_slash_command("/compact", false));
+        assert!(is_provider_slash_command("/review focus on tests", false));
+        assert!(is_provider_slash_command("/code-review", false));
+        assert!(!is_provider_slash_command("/src/main.rs", false));
+        assert!(!is_provider_slash_command("/status", false));
+        assert!(!is_provider_slash_command("/clear", false));
+        assert!(!is_provider_slash_command("/skill:sp-tdd", false));
+        assert!(!is_provider_slash_command("/compact", true));
+        assert_eq!(
+            rewrite_skill_slash_for_runtime("/skill:sp-tdd run it", "claude-code"),
+            Some("/sp-tdd run it".to_string())
+        );
+        assert_eq!(
+            rewrite_skill_slash_for_runtime("/skill:sp-tdd", "codex"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_orchestrator_session_clears_ids_and_slices_history_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().join("ws");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        let tpl_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("ZeroFlow root")
+            .to_path_buf();
+        let runtime_dir = dir.path().join("runtime");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+
+        let store = Store::open(&dir.path().join("host.db")).unwrap();
+        let engine = WorkflowEngine::new("ws-test", "Test", &ws_root, &tpl_root, store.clone())
+            .unwrap();
+        let zpf_host = Arc::new(ZeroFlowZpfHost::boot(&runtime_dir, &ws_root).await.unwrap());
+        let orch = OrchestratorService::new(
+            engine.clone(),
+            zpf_host,
+            RunTokenSigner::random(),
+            "ipc://test",
+            "ws-test",
+        );
+
+        let yaml = r#"
+schema: zeroflow/v1
+id: test-wf
+name: Test Workflow
+version: 0.1.0
+nodes:
+  - id: task1
+    order: 1
+    name: Task 1
+    agent: zf.core/worker
+"#;
+        engine
+            .start_flow("flow-clear-1", yaml, serde_json::json!({}))
+            .unwrap();
+        store
+            .update_flow_orchestrator_session("flow-clear-1", Some("sess-old-1"))
+            .unwrap();
+        let sess = orch
+            .ensure_root_orchestrator_session("flow-clear-1", "claude-code", None, None)
+            .unwrap();
+        assert_eq!(sess.vendor_session_id.as_deref(), Some("sess-old-1"));
+
+        store
+            .append_transcript_item(&NewTranscriptItem {
+                flow_id: "flow-clear-1",
+                channel: "orchestrator",
+                node_key: None,
+                attempt: 1,
+                role: "human",
+                runtime_id: Some("claude-code"),
+                model_id: None,
+                content: "old question",
+                metadata: serde_json::json!({}),
+            })
+            .unwrap();
+
+        let boundary = orch.clear_orchestrator_session("flow-clear-1").await.unwrap();
+        assert_eq!(boundary.role, "system");
+        assert!(is_session_boundary_item(&boundary));
+
+        let flow = store.get_flow("flow-clear-1").unwrap();
+        assert!(flow.orchestrator_session_id.is_none());
+        let sess_after = store
+            .latest_agent_session_for_node("flow-clear-1", "_orchestrator")
+            .unwrap()
+            .unwrap();
+        assert!(sess_after.vendor_session_id.is_none());
+
+        store
+            .append_transcript_item(&NewTranscriptItem {
+                flow_id: "flow-clear-1",
+                channel: "orchestrator",
+                node_key: None,
+                attempt: 1,
+                role: "human",
+                runtime_id: Some("claude-code"),
+                model_id: None,
+                content: "new question",
+                metadata: serde_json::json!({}),
+            })
+            .unwrap();
+
+        let all_items = store
+            .list_transcript_items("flow-clear-1", Some("orchestrator"), None)
+            .unwrap();
+        assert_eq!(all_items.len(), 3);
+        let sliced = slice_history_after_session_boundary(all_items, 6);
+        assert_eq!(sliced.len(), 1);
+        assert_eq!(sliced[0].content, "new question");
     }
 }

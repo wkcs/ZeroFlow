@@ -12,7 +12,7 @@ use zf_contracts::zeroflow_hook::interceptor::InterceptorClient;
 use zf_contracts::zeroflow_market::registry_source::{self, RegistrySourceClient};
 use zf_contracts::zeroflow_notifier::notifier::{self, NotifierClient};
 use zf_contracts::zeroflow_runtime::adapter::{self, AdapterClient};
-use zf_contracts::zeroflow_runtime::types::{EnvPair, RuntimeInfo};
+use zf_contracts::zeroflow_runtime::types::{EnvPair, RuntimeInfo, SlashCommandDescriptor};
 use zf_contracts::zeroflow_vcs::vcs::VcsClient;
 use zpf_contract_kernel::DirContractRegistry;
 use zpf_kernel::boot::Boot;
@@ -304,6 +304,20 @@ catalogs = ["dir:./plugins"]
             .probe_with_config(binary_path, env, InvokeOpts::default())
             .await
             .map_err(|e| anyhow::anyhow!("探测 Runtime `{runtime_id}` 失败: {e}"))
+    }
+
+    pub async fn probe_runtime_commands(
+        &self,
+        runtime_id: &str,
+        cwd: Option<String>,
+        binary_path: Option<String>,
+        env: Vec<EnvPair>,
+    ) -> Result<Vec<SlashCommandDescriptor>> {
+        let client = self.runtime_adapter(runtime_id)?;
+        client
+            .probe_commands(cwd, binary_path, env, InvokeOpts::default())
+            .await
+            .map_err(|e| anyhow::anyhow!("探测 Runtime `{runtime_id}` 命令列表失败: {e}"))
     }
 
     pub async fn probe_all_runtimes(&self) -> Result<Vec<RuntimeInfo>> {

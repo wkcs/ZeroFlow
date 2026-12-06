@@ -44,6 +44,7 @@ import {
   type QueuedFollowupItem,
   type SlashCommandDef,
 } from "../components/chat/chatTypes";
+import { isSkillReloadCommand } from "../components/chat/composerSlashSearch";
 import { FlowTopologyGraph } from "../components/flow/FlowTopologyGraph";
 import {
   Badge,
@@ -65,6 +66,8 @@ import type {
   FlowDetail,
   FlowRecord,
   RuntimeView,
+  SharedSkill,
+  SlashCommandDescriptor,
   TranscriptItemRecord,
   WorkspaceRecord,
 } from "../types";
@@ -375,6 +378,9 @@ export function FlowDetailView({
   const [runtimeChoice, setRuntimeChoice] = useState<string>("");
   const [modelChoice, setModelChoice] = useState<string>("");
   const [effortChoice, setEffortChoice] = useState<string>("");
+  const [providerCommands, setProviderCommands] = useState<SlashCommandDescriptor[]>([]);
+  const [providerCommandsLoading, setProviderCommandsLoading] = useState<boolean>(false);
+  const [sharedSkills, setSharedSkills] = useState<SharedSkill[]>([]);
   const [rightOpen, setRightOpen] = useState(true);
   const [rightTab, setRightTab] = useState<"topology" | "subagent" | "artifacts" | "docs">(
     "topology"
@@ -506,6 +512,67 @@ export function FlowDetailView({
     setModelChoice(pickedModel);
     setEffortChoice(pickedEffort);
   }, [runtimeChoice, runtimeConfigs, activeWorkspace]);
+
+  const loadRuntimeCommands = useCallback(
+    async (rtId: string, forceRefresh = false) => {
+      if (!workspaceId || !rtId) {
+        setProviderCommands([]);
+        return;
+      }
+      setProviderCommandsLoading(true);
+      try {
+        const res = await api.probeRuntimeCommands(workspaceId, rtId, forceRefresh);
+        setProviderCommands(res.commands ?? []);
+      } catch {
+        const fallback =
+          runtimeConfigs.find((r) => r.runtime_id === rtId)?.scan?.slash_commands ?? [];
+        setProviderCommands(fallback);
+      } finally {
+        setProviderCommandsLoading(false);
+      }
+    },
+    [workspaceId, runtimeConfigs]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .listSharedSkills()
+      .then((skills) => {
+        if (!cancelled) setSharedSkills(skills);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [workspaceId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!workspaceId || !runtimeChoice) {
+      setProviderCommands([]);
+      return;
+    }
+    setProviderCommandsLoading(true);
+    void api
+      .probeRuntimeCommands(workspaceId, runtimeChoice, false)
+      .then((res) => {
+        if (!cancelled) setProviderCommands(res.commands ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          const fallback =
+            runtimeConfigs.find((r) => r.runtime_id === runtimeChoice)?.scan?.slash_commands ?? [];
+          setProviderCommands(fallback);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setProviderCommandsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [workspaceId, runtimeChoice, runtimeConfigs]);
 
   const loadAll = useCallback(async () => {
     const d = await api.getFlowDetail(workspaceId, flowId);
@@ -739,6 +806,9 @@ export function FlowDetailView({
           uploads
         );
         await loadAll();
+        if (isSkillReloadCommand(cleanMessage) && runtimeChoice) {
+          void loadRuntimeCommands(runtimeChoice, true);
+        }
       } catch (e) {
         toast.err(String(e));
         await loadAll().catch(() => {});
@@ -748,7 +818,7 @@ export function FlowDetailView({
         setLiveTurn(null);
       }
     },
-    [workspaceId, flowId, runtimeChoice, modelChoice, effortChoice, loadAll, orchMessages]
+    [workspaceId, flowId, runtimeChoice, modelChoice, effortChoice, loadAll, loadRuntimeCommands, orchMessages]
   );
 
   const isOrchestratorBusy =
@@ -938,16 +1008,6 @@ export function FlowDetailView({
     void handleSteerMessage({ text: item.text, attachments: item.attachments });
   };
 
-  const handleRecover = async () => {
-    const rec = await api.recoverFlow(workspaceId, flowId);
-    toast.info(
-      rec.interrupted_nodes.length > 0
-        ? `中断节点: ${rec.interrupted_nodes.join(", ")}`
-        : "恢复扫描完成，无中断节点"
-    );
-    await loadAll();
-  };
-
   const handleInterruptNode = useCallback(
     (nodeKey: string) => {
       void (async () => {
@@ -962,6 +1022,19 @@ export function FlowDetailView({
     [workspaceId, flowId, loadAll]
   );
 
+  const handleExpandDynamicNode = useCallback(
+    async (nodeKey: string) => {
+      try {
+        await api.expandDynamicNode(workspaceId, flowId, nodeKey);
+        toast.ok("已触发动态节点展开");
+        await loadAll();
+      } catch (e) {
+        toast.err(String(e));
+      }
+    },
+    [workspaceId, flowId, loadAll]
+  );
+
   const handleExecuteSlash = async (cmd: SlashCommandDef): Promise<boolean> => {
     if (!detail) return false;
     switch (cmd.command) {
@@ -970,12 +1043,20 @@ export function FlowDetailView({
         setRightTab("artifacts");
         return true;
       }
-      case "/recover": {
-        await handleRecover();
-        return true;
-      }
       default:
         return false;
+    }
+  };
+
+  const handleClearSession = async () => {
+    if (!detail) return;
+    try {
+      await api.clearOrchestratorSession(workspaceId, flowId);
+      setQueuedMessages([]);
+      await loadAll();
+      toast.ok("已开启新会话，后续消息将使用全新运行时上下文");
+    } catch (e) {
+      toast.err(String(e));
     }
   };
 
@@ -1261,7 +1342,7 @@ export function FlowDetailView({
                   <Badge variant="neutral">Read-Only</Badge>
                 </div>
                 <div className="zf-suborch-banner-actions">
-                  {centerOrchHasChildren &&
+                  {(centerOrchHasChildren || centerOrchNode.is_dynamic) &&
                     !(
                       rightOpen &&
                       rightTab === "topology" &&
@@ -1339,6 +1420,12 @@ export function FlowDetailView({
                 selectedRuntimeId={runtimeChoice}
                 selectedModelId={modelChoice}
                 selectedEffort={effortChoice}
+                providerCommands={providerCommands}
+                providerCommandsLoading={providerCommandsLoading}
+                onRefreshProviderCommands={() => {
+                  if (runtimeChoice) void loadRuntimeCommands(runtimeChoice, true);
+                }}
+                sharedSkills={sharedSkills}
                 onSelectModel={(rtId, mId, defEffort) => {
                   setRuntimeChoice(rtId);
                   setModelChoice(mId);
@@ -1347,6 +1434,7 @@ export function FlowDetailView({
                 onSelectEffort={setEffortChoice}
                 onSend={handleSendChat}
                 onExecuteSlash={handleExecuteSlash}
+                onClearSession={handleClearSession}
                 onAttachmentError={(msg) => toast.warn(msg)}
                 onOpenRuntimeSettings={onOpenSettings}
                 restoredDraft={restoredDraft}
@@ -1427,6 +1515,7 @@ export function FlowDetailView({
                   <FlowTopologyGraph
                     flowId={detail.flow.flow_id}
                     flowStatus={detail.flow.status}
+                    workflowYaml={detail.flow.workflow_yaml}
                     nodes={detail.nodes}
                     edges={detail.edges}
                     selectedNodeKey={selectedNode}
@@ -1438,6 +1527,7 @@ export function FlowDetailView({
                     onSelectNode={handleSelectTraceNode}
                     onViewOrchestratorTrace={handleViewWorkflowOrchestrator}
                     onInterruptNode={handleInterruptNode}
+                    onExpandDynamicNode={handleExpandDynamicNode}
                   />
                 </div>
 
@@ -1533,11 +1623,13 @@ export function FlowDetailView({
                               <Maximize2 size={11} /> 主栏查看
                             </Button>
                           )}
-                          {selectedNodeRec?.kind === "workflow" && selectedHasChildren && (
+                          {selectedNodeRec &&
+                            (selectedNodeRec.kind === "workflow" || selectedNodeRec.is_dynamic) &&
+                            (selectedHasChildren || selectedNodeRec.is_dynamic) && (
                             <Button
                               variant="ghost"
                               size="xs"
-                              title="切换到拓扑标签查看该工作流节点内部"
+                              title="切换到拓扑标签查看该节点内部拓扑"
                               onClick={() => {
                                 setTopoScopeKey(selectedNodeRec.node_key);
                                 setRightTab("topology");

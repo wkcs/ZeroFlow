@@ -15,7 +15,8 @@ pub use service::{
     AgentProfileInput, ArtifactPreviewDto, ChatAttachmentInput, ChatAttachmentPreviewDto,
     ExecuteOutcomeDto, FlowDetailDto, FsDirListingDto, FsEntryDto, HostInfoDto,
     MarketPublishParams, MergedConfigPreviewDto, ModelDescriptorDto, RecoveryDto,
-    RuntimeCapabilityDto, RuntimeConfigInput, RuntimeInfoDto, RuntimeViewDto, SharedMcpInput,
-    WorkflowValidationDto, WorkspaceConfigInput,
+    RuntimeCapabilityDto, RuntimeCommandsResultDto, RuntimeConfigInput, RuntimeInfoDto,
+    RuntimeViewDto, SharedMcpInput, SlashCommandDescriptorDto, WorkflowValidationDto,
+    WorkspaceConfigInput,
 };
 pub use state::{NotifyEventDto, WorkbenchBackend, WorkbenchEvent};

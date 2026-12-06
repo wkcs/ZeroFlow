@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Result;
 use chrono::Utc;
@@ -48,8 +49,16 @@ pub struct WorkbenchBackend {
     pub signer: RunTokenSigner,
     pub market: LocalMarketCatalog,
     engines: Mutex<HashMap<String, CachedWorkspace>>,
+    pub(crate) runtime_commands_cache: Mutex<HashMap<(String, String), CachedRuntimeCommands>>,
     event_tx: broadcast::Sender<WorkbenchEvent>,
     notify_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+pub(crate) struct CachedRuntimeCommands {
+    pub(crate) fetched_at: Instant,
+    pub(crate) commands: Vec<crate::service::SlashCommandDescriptorDto>,
+    pub(crate) supports_compact: bool,
+    pub(crate) scanned_at: String,
 }
 
 struct CachedWorkspace {
@@ -126,6 +135,7 @@ impl WorkbenchBackend {
             signer,
             market,
             engines: Mutex::new(HashMap::new()),
+            runtime_commands_cache: Mutex::new(HashMap::new()),
             event_tx,
             notify_task: Mutex::new(Some(notify_task)),
         })

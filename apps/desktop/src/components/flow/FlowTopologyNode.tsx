@@ -19,15 +19,18 @@ import type { NodeRecord, OutputPortSpec } from "../../types";
 import { computeNodeCardWidth } from "../studio/studioLayout";
 import { Badge, StatusBadge } from "../ui";
 
-export const TOPO_NODE_BASE_WIDTH = 276;
+export const TOPO_NODE_BASE_WIDTH = 324;
 export const TOPO_NODE_HEIGHT = 124;
-export const TOPO_CONTROL_SIZE = { width: 152, height: 36 } as const;
+export const TOPO_CONTROL_SIZE = { width: 168, height: 36 } as const;
 
 export interface FlowTopologyNodeData extends Record<string, unknown> {
   node: NodeRecord;
   order: number;
   selected: boolean;
   isContainer: boolean;
+  canEnter: boolean;
+  isTemplatePreview?: boolean;
+  templateChildCount?: number;
   childCount: number;
   doneChildCount: number;
   hasRunningDescendant: boolean;
@@ -65,6 +68,9 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
     order,
     selected,
     isContainer,
+    canEnter,
+    isTemplatePreview,
+    templateChildCount,
     childCount,
     doneChildCount,
     hasRunningDescendant,
@@ -156,6 +162,7 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
         "zf-topo-studio-node",
         isWorkflow ? "is-workflow" : "",
         node.is_dynamic ? "is-dynamic" : "",
+        isTemplatePreview ? "is-template-preview" : "",
         isRunning ? "is-running" : "",
         isWaiting ? "is-waiting" : "",
         isCompleted ? "is-completed" : "",
@@ -220,12 +227,26 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
                 )}
               </button>
             )}
-            {isContainer && childCount > 0 && onEnterSubworkflow && (
+            {canEnter && onEnterSubworkflow && (
               <button
                 type="button"
-                className="zf-studio-subflow-icon-btn nodrag nopan"
-                title="进入内部拓扑"
-                aria-label="进入内部拓扑"
+                className={`zf-studio-subflow-icon-btn ${
+                  node.is_dynamic && !isWorkflow ? "is-dynamic" : ""
+                } nodrag nopan`.trim()}
+                title={
+                  childCount > 0
+                    ? "进入内部拓扑"
+                    : (templateChildCount ?? 0) > 0
+                    ? "查看内部模板拓扑（待动态展开）"
+                    : "展开查看动态节点"
+                }
+                aria-label={
+                  childCount > 0
+                    ? "进入内部拓扑"
+                    : (templateChildCount ?? 0) > 0
+                    ? "查看内部模板拓扑"
+                    : "展开查看动态节点"
+                }
                 onClick={(e) => {
                   e.stopPropagation();
                   onEnterSubworkflow(node.node_key);
@@ -250,7 +271,13 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
             {isWorkflow
               ? childCount > 0
                 ? `编排 · ${doneChildCount}/${childCount} 节点`
+                : (templateChildCount ?? 0) > 0
+                ? `模板 · ${templateChildCount} 节点`
                 : `编排 · ${agentShort}`
+              : node.is_dynamic
+              ? childCount > 0
+                ? `${doneChildCount}/${childCount} 节点`
+                : "待动态展开"
               : isContainer && childCount > 0
               ? `${doneChildCount}/${childCount} 节点`
               : agentShort}
