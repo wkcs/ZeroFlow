@@ -253,6 +253,50 @@ pub struct NodeReportRecord {
     pub reported_at: String,
 }
 
+/// 每次被启动/派发的 Agent 会话记录（包含由谁派发、ZeroFlow 运行 ID、底层 Runtime 会话 ID，用于追踪与恢复）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSessionRecord {
+    pub run_id: String,
+    pub flow_id: String,
+    pub node_key: String,
+    pub role: String,
+    pub title: String,
+    pub agent_id: Option<String>,
+    pub runtime_id: String,
+    pub model_id: Option<String>,
+    pub dispatched_by_run_id: Option<String>,
+    pub dispatched_by_node_key: Option<String>,
+    pub dispatched_by_session_id: Option<String>,
+    pub vendor_session_id: Option<String>,
+    pub status: String,
+    pub brief: String,
+    pub last_summary: Option<String>,
+    pub parent_notified: bool,
+    pub attempt: u32,
+    pub created_at: String,
+    pub updated_at: String,
+    pub finished_at: Option<String>,
+}
+
+/// Agent 间消息传递与自动完成通知审计记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentMessageRecord {
+    pub message_id: String,
+    pub flow_id: String,
+    pub from_run_id: Option<String>,
+    pub from_node_key: String,
+    pub to_run_id: String,
+    pub to_node_key: String,
+    pub to_vendor_session_id: Option<String>,
+    pub kind: String,
+    pub output: Option<String>,
+    pub content: String,
+    pub metadata: serde_json::Value,
+    pub delivery_status: String,
+    pub created_at: String,
+    pub delivered_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrchestratorNoteRecord {
     pub id: i64,
@@ -1626,6 +1670,264 @@ impl Store {
         Ok(())
     }
 
+    pub fn upsert_agent_session(&self, rec: &AgentSessionRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO agent_sessions (
+                run_id, flow_id, node_key, role, title, agent_id, runtime_id, model_id,
+                dispatched_by_run_id, dispatched_by_node_key, dispatched_by_session_id,
+                vendor_session_id, status, brief, last_summary, parent_notified, attempt,
+                created_at, updated_at, finished_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+             ON CONFLICT(run_id) DO UPDATE SET
+                title = excluded.title,
+                agent_id = excluded.agent_id,
+                runtime_id = excluded.runtime_id,
+                model_id = excluded.model_id,
+                dispatched_by_run_id = excluded.dispatched_by_run_id,
+                dispatched_by_node_key = excluded.dispatched_by_node_key,
+                dispatched_by_session_id = excluded.dispatched_by_session_id,
+                vendor_session_id = COALESCE(excluded.vendor_session_id, agent_sessions.vendor_session_id),
+                status = excluded.status,
+                brief = excluded.brief,
+                last_summary = excluded.last_summary,
+                parent_notified = excluded.parent_notified,
+                attempt = excluded.attempt,
+                updated_at = excluded.updated_at,
+                finished_at = excluded.finished_at",
+            params![
+                rec.run_id,
+                rec.flow_id,
+                rec.node_key,
+                rec.role,
+                rec.title,
+                rec.agent_id,
+                rec.runtime_id,
+                rec.model_id,
+                rec.dispatched_by_run_id,
+                rec.dispatched_by_node_key,
+                rec.dispatched_by_session_id,
+                rec.vendor_session_id,
+                rec.status,
+                rec.brief,
+                rec.last_summary,
+                if rec.parent_notified { 1i64 } else { 0i64 },
+                rec.attempt,
+                rec.created_at,
+                rec.updated_at,
+                rec.finished_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_agent_session(&self, run_id: &str) -> Result<AgentSessionRecord, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT run_id, flow_id, node_key, role, title, agent_id, runtime_id, model_id,
+                    dispatched_by_run_id, dispatched_by_node_key, dispatched_by_session_id,
+                    vendor_session_id, status, brief, last_summary, parent_notified, attempt,
+                    created_at, updated_at, finished_at
+             FROM agent_sessions WHERE run_id = ?1",
+        )?;
+        stmt.query_row(params![run_id], map_agent_session_row)
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("agent_session {run_id}")))
+    }
+
+    /// 按 ZeroFlow `run_id` 或底层 Runtime `vendor_session_id` 在同一工作流内解析目标 Agent 会话。
+    pub fn find_agent_session(
+        &self,
+        flow_id: &str,
+        session_ref: &str,
+    ) -> Result<Option<AgentSessionRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT run_id, flow_id, node_key, role, title, agent_id, runtime_id, model_id,
+                    dispatched_by_run_id, dispatched_by_node_key, dispatched_by_session_id,
+                    vendor_session_id, status, brief, last_summary, parent_notified, attempt,
+                    created_at, updated_at, finished_at
+             FROM agent_sessions
+             WHERE flow_id = ?1 AND (run_id = ?2 OR vendor_session_id = ?2)
+             ORDER BY updated_at DESC LIMIT 1",
+        )?;
+        Ok(stmt
+            .query_row(params![flow_id, session_ref], map_agent_session_row)
+            .optional()?)
+    }
+
+    pub fn latest_agent_session_for_node(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+    ) -> Result<Option<AgentSessionRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT run_id, flow_id, node_key, role, title, agent_id, runtime_id, model_id,
+                    dispatched_by_run_id, dispatched_by_node_key, dispatched_by_session_id,
+                    vendor_session_id, status, brief, last_summary, parent_notified, attempt,
+                    created_at, updated_at, finished_at
+             FROM agent_sessions
+             WHERE flow_id = ?1 AND node_key = ?2
+             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        )?;
+        Ok(stmt
+            .query_row(params![flow_id, node_key], map_agent_session_row)
+            .optional()?)
+    }
+
+    pub fn list_agent_sessions(&self, flow_id: &str) -> Result<Vec<AgentSessionRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT run_id, flow_id, node_key, role, title, agent_id, runtime_id, model_id,
+                    dispatched_by_run_id, dispatched_by_node_key, dispatched_by_session_id,
+                    vendor_session_id, status, brief, last_summary, parent_notified, attempt,
+                    created_at, updated_at, finished_at
+             FROM agent_sessions
+             WHERE flow_id = ?1
+             ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![flow_id], map_agent_session_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_agent_session_vendor_id(
+        &self,
+        run_id: &str,
+        vendor_session_id: &str,
+    ) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE agent_sessions SET vendor_session_id = ?2, updated_at = ?3 WHERE run_id = ?1",
+            params![run_id, vendor_session_id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_agent_session_status(
+        &self,
+        run_id: &str,
+        status: &str,
+        last_summary: Option<&str>,
+        finished_at: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE agent_sessions
+             SET status = ?2,
+                 last_summary = COALESCE(?3, last_summary),
+                 finished_at = COALESCE(?4, finished_at),
+                 updated_at = ?5
+             WHERE run_id = ?1",
+            params![run_id, status, last_summary, finished_at, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_agent_session_parent_notified(
+        &self,
+        run_id: &str,
+        notified: bool,
+    ) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE agent_sessions SET parent_notified = ?2, updated_at = ?3 WHERE run_id = ?1",
+            params![run_id, if notified { 1i64 } else { 0i64 }, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_agent_message(&self, msg: &AgentMessageRecord) -> Result<(), StoreError> {
+        let meta_json = serde_json::to_string(&msg.metadata)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO agent_messages (
+                message_id, flow_id, from_run_id, from_node_key, to_run_id, to_node_key,
+                to_vendor_session_id, kind, output, content, metadata_json,
+                delivery_status, created_at, delivered_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                msg.message_id,
+                msg.flow_id,
+                msg.from_run_id,
+                msg.from_node_key,
+                msg.to_run_id,
+                msg.to_node_key,
+                msg.to_vendor_session_id,
+                msg.kind,
+                msg.output,
+                msg.content,
+                meta_json,
+                msg.delivery_status,
+                msg.created_at,
+                msg.delivered_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_agent_message_delivery(
+        &self,
+        message_id: &str,
+        delivery_status: &str,
+        delivered_at: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE agent_messages
+             SET delivery_status = ?2, delivered_at = COALESCE(?3, delivered_at)
+             WHERE message_id = ?1",
+            params![message_id, delivery_status, delivered_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_agent_messages(
+        &self,
+        flow_id: &str,
+        run_id_filter: Option<&str>,
+    ) -> Result<Vec<AgentMessageRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        if let Some(rid) = run_id_filter {
+            let mut stmt = conn.prepare(
+                "SELECT message_id, flow_id, from_run_id, from_node_key, to_run_id, to_node_key,
+                        to_vendor_session_id, kind, output, content, metadata_json,
+                        delivery_status, created_at, delivered_at
+                 FROM agent_messages
+                 WHERE flow_id = ?1 AND (from_run_id = ?2 OR to_run_id = ?2)
+                 ORDER BY created_at ASC, rowid ASC",
+            )?;
+            let rows = stmt.query_map(params![flow_id, rid], map_agent_message_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT message_id, flow_id, from_run_id, from_node_key, to_run_id, to_node_key,
+                        to_vendor_session_id, kind, output, content, metadata_json,
+                        delivery_status, created_at, delivered_at
+                 FROM agent_messages
+                 WHERE flow_id = ?1
+                 ORDER BY created_at ASC, rowid ASC",
+            )?;
+            let rows = stmt.query_map(params![flow_id], map_agent_message_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn upsert_edge(&self, edge: &EdgeRecord) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -2245,10 +2547,56 @@ impl Store {
         let artifacts = self.list_artifact_versions(flow_id)?;
         let approvals = self.list_approvals(flow_id)?;
         let notes = self.list_orchestrator_notes(flow_id)?;
+        let sessions = self.list_agent_sessions(flow_id).unwrap_or_default();
         let readme = render_readme(&flow, &nodes, &artifacts, &approvals, &notes);
-        let resume = render_resume(&flow, &nodes, &artifacts, &approvals);
+        let resume = render_resume(&flow, &nodes, &artifacts, &approvals, &sessions);
         Ok((readme, resume))
     }
+}
+
+fn map_agent_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSessionRecord> {
+    Ok(AgentSessionRecord {
+        run_id: row.get(0)?,
+        flow_id: row.get(1)?,
+        node_key: row.get(2)?,
+        role: row.get(3)?,
+        title: row.get(4)?,
+        agent_id: row.get(5)?,
+        runtime_id: row.get(6)?,
+        model_id: row.get(7)?,
+        dispatched_by_run_id: row.get(8)?,
+        dispatched_by_node_key: row.get(9)?,
+        dispatched_by_session_id: row.get(10)?,
+        vendor_session_id: row.get(11)?,
+        status: row.get(12)?,
+        brief: row.get(13)?,
+        last_summary: row.get(14)?,
+        parent_notified: row.get::<_, i64>(15)? != 0,
+        attempt: row.get(16)?,
+        created_at: row.get(17)?,
+        updated_at: row.get(18)?,
+        finished_at: row.get(19)?,
+    })
+}
+
+fn map_agent_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentMessageRecord> {
+    let meta_str: String = row.get(10)?;
+    Ok(AgentMessageRecord {
+        message_id: row.get(0)?,
+        flow_id: row.get(1)?,
+        from_run_id: row.get(2)?,
+        from_node_key: row.get(3)?,
+        to_run_id: row.get(4)?,
+        to_node_key: row.get(5)?,
+        to_vendor_session_id: row.get(6)?,
+        kind: row.get(7)?,
+        output: row.get(8)?,
+        content: row.get(9)?,
+        metadata: serde_json::from_str(&meta_str).unwrap_or_else(|_| serde_json::json!({})),
+        delivery_status: row.get(11)?,
+        created_at: row.get(12)?,
+        delivered_at: row.get(13)?,
+    })
 }
 
 fn ensure_node_columns(conn: &Connection) -> Result<(), StoreError> {

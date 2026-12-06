@@ -45,29 +45,60 @@ where
 
 pub async fn drain_events_with_watchdog_cancelable<F>(
     session: &AgentSession,
+    rx: TypedReceiver<AgentEvent>,
+    semantic_inactivity_timeout: Duration,
+    total_timeout: Duration,
+    cancel_rx: watch::Receiver<bool>,
+    on_event: F,
+) -> Result<(), WatchdogError>
+where
+    F: FnMut(&AgentEvent),
+{
+    drain_events_with_watchdog_pausable(
+        session,
+        rx,
+        semantic_inactivity_timeout,
+        total_timeout,
+        cancel_rx,
+        || false,
+        on_event,
+    )
+    .await
+}
+
+/// 支持在人类审批/评审阻塞等待期间自动暂停看门狗计时的事件消费循环。
+pub async fn drain_events_with_watchdog_pausable<F, P>(
+    session: &AgentSession,
     mut rx: TypedReceiver<AgentEvent>,
     semantic_inactivity_timeout: Duration,
     total_timeout: Duration,
     mut cancel_rx: watch::Receiver<bool>,
+    is_paused: P,
     mut on_event: F,
 ) -> Result<(), WatchdogError>
 where
     F: FnMut(&AgentEvent),
+    P: Fn() -> bool,
 {
     if *cancel_rx.borrow() {
         let _ = session.interrupt(InvokeOpts::default()).await;
         return Err(WatchdogError::Cancelled);
     }
-    let start = tokio::time::Instant::now();
+    let mut active_elapsed = Duration::ZERO;
     loop {
-        let elapsed = start.elapsed();
-        if elapsed >= total_timeout {
+        let paused_now = is_paused();
+        if !paused_now && active_elapsed >= total_timeout {
             let _ = session.interrupt(InvokeOpts::default()).await;
             return Err(WatchdogError::TotalTimeout(total_timeout));
         }
-        let remaining_total = total_timeout - elapsed;
-        let wait_limit = semantic_inactivity_timeout.min(remaining_total);
+        let wait_limit = if paused_now {
+            semantic_inactivity_timeout.min(Duration::from_secs(2))
+        } else {
+            let remaining_total = total_timeout.saturating_sub(active_elapsed);
+            semantic_inactivity_timeout.min(remaining_total)
+        };
 
+        let tick_start = tokio::time::Instant::now();
         tokio::select! {
             biased;
             changed = cancel_rx.changed() => {
@@ -79,8 +110,13 @@ where
             recv = tokio::time::timeout(wait_limit, rx.recv()) => {
                 match recv {
                     Err(_) => {
+                        if is_paused() {
+                            // 正在阻塞等待人类审批/评审，暂停失活超时判定
+                            continue;
+                        }
+                        active_elapsed += tick_start.elapsed();
                         let _ = session.interrupt(InvokeOpts::default()).await;
-                        if start.elapsed() >= total_timeout {
+                        if active_elapsed >= total_timeout {
                             return Err(WatchdogError::TotalTimeout(total_timeout));
                         }
                         return Err(WatchdogError::SemanticInactivityTimeout(
@@ -90,6 +126,9 @@ where
                     Ok(None) => return Ok(()),
                     Ok(Some(Err(e))) => return Err(WatchdogError::Stream(e.to_string())),
                     Ok(Some(Ok(ev))) => {
+                        if !is_paused() {
+                            active_elapsed += tick_start.elapsed();
+                        }
                         let is_terminal = matches!(ev, AgentEvent::Completed(_) | AgentEvent::Failed(_));
                         on_event(&ev);
                         if is_terminal {

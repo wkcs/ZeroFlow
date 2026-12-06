@@ -125,6 +125,8 @@ nodes:
             workspace_id: "ws-1".into(),
             flow_id: "flow-ipc-1".into(),
             node_key: Some("clarify".into()),
+            agent_run_id: None,
+            parent_run_id: None,
             allowed_artifacts: vec!["prd".into()],
             expires_at: Utc::now() + Duration::hours(1),
         })
@@ -217,6 +219,9 @@ nodes:
     assert!(lines[1].contains("zf_dynamic_expand"));
     assert!(lines[1].contains("zf_node_resume"));
     assert!(lines[1].contains("zf_node_send"));
+    assert!(lines[1].contains("zf_agent_list"));
+    assert!(lines[1].contains("zf_agent_inspect"));
+    assert!(lines[1].contains("zf_agent_send"));
     assert!(lines[1].contains("zf_node_complete"));
     assert!(lines[2].contains(r#""isError":false"#));
     assert!(lines[3].contains("通过 MCP 登记"));
@@ -288,6 +293,8 @@ edges:
             workspace_id: "ws-mcp".into(),
             flow_id: flow_id.into(),
             node_key: Some("_orchestrator".into()),
+            agent_run_id: None,
+            parent_run_id: None,
             allowed_artifacts: Vec::new(),
             expires_at: Utc::now() + Duration::hours(1),
         })
@@ -299,6 +306,8 @@ edges:
             workspace_id: "ws-mcp".into(),
             flow_id: flow_id.into(),
             node_key: Some("clarify".into()),
+            agent_run_id: None,
+            parent_run_id: None,
             allowed_artifacts: vec!["prd".into()],
             expires_at: Utc::now() + Duration::hours(1),
         })
@@ -454,7 +463,7 @@ edges:
             "method": "tools/call",
             "params": {
                 "name": "zf_node_complete",
-                "arguments": { "target": "clarify", "output": "next", "summary": "齐全通过" }
+                "arguments": { "target": "clarify", "output": "next", "summary": "齐全通过", "wait_for_review": false }
             }
         }),
         serde_json::json!({
@@ -500,6 +509,143 @@ edges:
     assert_eq!(verify_payload["data"]["complete"], true);
     assert!(finish_lines[2].contains("node_reported"));
     assert!(finish_lines[3].contains(".tar.zst"));
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn mcp_review_submit_blocks_until_human_approves() {
+    use zf_contracts::model::{ApprovalKind, ApprovalStatus, ApprovalVerdict};
+    use zf_engine::{EngineIpcHandler, RegisterArtifactParams, WorkflowEngine};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("ZeroFlow root")
+        .to_path_buf();
+    let store = Store::open(&dir.path().join("mcp_rev.db")).unwrap();
+    let engine = WorkflowEngine::new("ws-rev", "Rev", dir.path(), &root, store.clone()).unwrap();
+
+    let wf_yaml = r#"
+schema: zeroflow/v1
+id: mcp-rev-demo
+name: MCP 阻塞评审验证
+version: 1.0.0
+orchestrator:
+  agent: builtins/agents/orchestrator.md
+  runtime: zero
+nodes:
+  - id: clarify
+    order: 1
+    name: 需求澄清
+    kind: task
+    artifacts:
+      - name: prd
+        type: markdown
+        path: review/prd.md
+"#;
+    let flow_id = "flow-mcp-rev";
+    engine
+        .start_flow(flow_id, wf_yaml, serde_json::json!({}))
+        .unwrap();
+    engine.dispatch_node(flow_id, "clarify").unwrap();
+    let draft = dir.path().join("prd.md");
+    std::fs::write(&draft, "# PRD\n内容\n").unwrap();
+    engine
+        .register_artifact(RegisterArtifactParams {
+            flow_id,
+            node_key: "clarify",
+            artifact_name: "prd",
+            from_path: Some(draft),
+            from_git: false,
+            registered_by: "executor",
+        })
+        .unwrap();
+
+    let signer = RunTokenSigner::random();
+    let exec_token = signer
+        .sign(&RunTokenClaims {
+            token_id: "t-rev-exec".into(),
+            role: RunRole::Executor,
+            workspace_id: "ws-rev".into(),
+            flow_id: flow_id.into(),
+            node_key: Some("clarify".into()),
+            agent_run_id: None,
+            parent_run_id: None,
+            allowed_artifacts: vec!["prd".into()],
+            expires_at: Utc::now() + Duration::hours(1),
+        })
+        .unwrap();
+
+    let endpoint = default_socket_endpoint("mcp-rev-test");
+    let mut server = start_ipc_server(
+        endpoint.clone(),
+        signer,
+        Arc::new(EngineIpcHandler {
+            engine: engine.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+
+    // 后台模拟人类在 80ms 后通过审批
+    let eng_bg = engine.clone();
+    let store_bg = store.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Some(apr) = store_bg
+                .list_approvals(flow_id)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|a| a.kind == ApprovalKind::ArtifactReview && a.status == ApprovalStatus::Pending)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                eng_bg
+                    .submit_approval(
+                        &apr.approval_id,
+                        ApprovalVerdict::Approve {
+                            summary: Some("MCP 阻塞评审通过".into()),
+                        },
+                    )
+                    .unwrap();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
+
+    let req_line = format!(
+        "{}\n",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "zf_review_submit",
+                "arguments": { "target": "clarify.prd", "title": "请评审 PRD" }
+            }
+        })
+    );
+    let t0 = std::time::Instant::now();
+    let mut out_buf = Vec::new();
+    run_mcp_loop(
+        BufReader::new(req_line.as_bytes()),
+        &mut out_buf,
+        endpoint,
+        exec_token,
+    )
+    .await
+    .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed >= std::time::Duration::from_millis(60),
+        "zf_review_submit 应阻塞至人类完成评审后返回，实际耗时 {elapsed:?}"
+    );
+    let out_str = String::from_utf8(out_buf).unwrap();
+    assert!(out_str.contains(r#""isError":false"#));
+    assert!(out_str.contains("approved"));
+    assert!(out_str.contains("MCP 阻塞评审通过"));
 
     server.shutdown();
 }

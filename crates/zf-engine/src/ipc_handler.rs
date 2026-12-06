@@ -11,7 +11,7 @@ use zf_contracts::model::{ApprovalKind, ApprovalStatus, RunTokenClaims};
 use zf_host::IpcCommandHandler;
 
 use crate::approval::WaitOutcome;
-use crate::engine::{HotWaitApprovalParams, RegisterArtifactParams, WorkflowEngine};
+use crate::engine::{RegisterArtifactParams, WorkflowEngine};
 
 pub struct EngineIpcHandler {
     pub engine: WorkflowEngine,
@@ -20,6 +20,17 @@ pub struct EngineIpcHandler {
 #[async_trait]
 impl IpcCommandHandler for EngineIpcHandler {
     async fn handle(&self, claims: &RunTokenClaims, cmd: IpcCommand) -> IpcResponse {
+        self.handle_with_notifier(claims, cmd, None).await
+    }
+}
+
+impl EngineIpcHandler {
+    pub async fn handle_with_notifier(
+        &self,
+        claims: &RunTokenClaims,
+        cmd: IpcCommand,
+        on_approval_created: Option<&(dyn Fn(&str) + Send + Sync)>,
+    ) -> IpcResponse {
         let flow_id = &claims.flow_id;
         match cmd {
             IpcCommand::FlowInit {
@@ -350,6 +361,7 @@ impl IpcCommandHandler for EngineIpcHandler {
                     payload,
                     hot_wait_ms,
                     resume_session_id,
+                    on_approval_created,
                 )
                 .await
             }
@@ -364,6 +376,7 @@ impl IpcCommandHandler for EngineIpcHandler {
                     payload,
                     hot_wait_ms,
                     resume_session_id,
+                    on_approval_created,
                 )
                 .await
             }
@@ -371,16 +384,46 @@ impl IpcCommandHandler for EngineIpcHandler {
                 artifact_key,
                 patchset_version,
                 title,
+                hot_wait_ms,
+                wait,
             } => {
-                let node_key = claims.node_key.as_deref().unwrap_or("");
-                match self.engine.approvals().create_artifact_review(
-                    flow_id,
-                    node_key,
-                    &artifact_key,
-                    patchset_version,
-                    title.as_deref(),
-                ) {
-                    Ok(apr) => IpcResponse::Ok {
+                let node_key = claims.node_key.as_deref().unwrap_or("_orchestrator");
+                let timeout = hot_wait_ms.map(Duration::from_millis);
+                let notify_cb = |apr: &zf_store::ApprovalRecord| {
+                    if let Some(cb) = on_approval_created {
+                        cb(&apr.flow_id);
+                    }
+                };
+                match self
+                    .engine
+                    .submit_review_blocking(
+                        flow_id,
+                        node_key,
+                        &artifact_key,
+                        patchset_version,
+                        title.as_deref(),
+                        wait,
+                        timeout,
+                        Some(&notify_cb),
+                    )
+                    .await
+                {
+                    Ok((_apr, Some(WaitOutcome::Resolved {
+                        approval_id,
+                        verdict,
+                        threads,
+                    }))) => IpcResponse::Approved {
+                        approval_id,
+                        verdict,
+                        threads,
+                    },
+                    Ok((_apr, Some(WaitOutcome::Suspended { approval_id }))) => {
+                        IpcResponse::Suspended {
+                            approval_id,
+                            message: "评审等待超时，已转为挂起状态".into(),
+                        }
+                    }
+                    Ok((apr, None)) => IpcResponse::Ok {
                         data: serde_json::to_value(apr).unwrap_or_default(),
                     },
                     Err(e) => IpcResponse::Err {
@@ -444,28 +487,177 @@ impl IpcCommandHandler for EngineIpcHandler {
                     message: e.to_string(),
                 },
             },
-            IpcCommand::DynamicExpand { target } => {
-                match self.engine.expand_dynamic_node(flow_id, &target) {
-                    Ok(container) => IpcResponse::Ok {
-                        data: serde_json::to_value(container).unwrap_or_default(),
+            IpcCommand::AgentList {
+                node_key,
+                dispatched_by,
+                status,
+            } => match self.engine.store().list_agent_sessions(flow_id) {
+                Ok(list) => {
+                    let filtered: Vec<_> = list
+                        .into_iter()
+                        .filter(|s| node_key.as_ref().is_none_or(|k| &s.node_key == k))
+                        .filter(|s| {
+                            dispatched_by.as_ref().is_none_or(|d| {
+                                s.dispatched_by_run_id.as_deref() == Some(d.as_str())
+                                    || s.dispatched_by_node_key.as_deref() == Some(d.as_str())
+                            })
+                        })
+                        .filter(|s| status.as_ref().is_none_or(|st| &s.status == st))
+                        .collect();
+                    IpcResponse::Ok {
+                        data: serde_json::json!({
+                            "flow_id": flow_id,
+                            "count": filtered.len(),
+                            "sessions": filtered,
+                        }),
+                    }
+                }
+                Err(e) => IpcResponse::Err {
+                    code: "STORE_ERROR".into(),
+                    message: e.to_string(),
+                },
+            },
+            IpcCommand::AgentInspect { session } => {
+                match self.engine.store().find_agent_session(flow_id, &session) {
+                    Ok(Some(rec)) => {
+                        let messages = self
+                            .engine
+                            .store()
+                            .list_agent_messages(flow_id, Some(&rec.run_id))
+                            .unwrap_or_default();
+                        IpcResponse::Ok {
+                            data: serde_json::json!({
+                                "session": rec,
+                                "messages": messages,
+                            }),
+                        }
+                    }
+                    Ok(None) => IpcResponse::Err {
+                        code: "NOT_FOUND".into(),
+                        message: format!("未在当前工作流 `{flow_id}` 中找到会话 `{session}`"),
                     },
                     Err(e) => IpcResponse::Err {
-                        code: "DYNAMIC_EXPAND_FAILED".into(),
+                        code: "STORE_ERROR".into(),
                         message: e.to_string(),
                     },
                 }
             }
+            IpcCommand::DynamicExpand {
+                target,
+                wait_for_approval,
+            } => match self.engine.expand_dynamic_node(flow_id, &target) {
+                Ok(mut container) => {
+                    let mut review_outcome = serde_json::Value::Null;
+                    if wait_for_approval && container.status == "waiting_plan_approval" {
+                        if let Some(cb) = on_approval_created {
+                            cb(flow_id);
+                        }
+                        if let Some(apr) = self
+                            .engine
+                            .store()
+                            .list_approvals(flow_id)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .rev()
+                            .find(|a| {
+                                a.node_key == target
+                                    && a.kind == ApprovalKind::PlanGate
+                                    && a.status == ApprovalStatus::Pending
+                            })
+                        {
+                            if let Ok(WaitOutcome::Resolved {
+                                approval_id,
+                                verdict,
+                                threads,
+                            }) = self
+                                .engine
+                                .approvals()
+                                .wait_for_resolution(&apr.approval_id, None)
+                                .await
+                            {
+                                review_outcome = serde_json::json!({
+                                    "approval_id": approval_id,
+                                    "verdict": verdict,
+                                    "threads": threads,
+                                });
+                                if let Ok(updated) = self.engine.store().get_node(flow_id, &target) {
+                                    container = updated;
+                                }
+                            }
+                        }
+                    }
+                    let children: Vec<_> = self
+                        .engine
+                        .store()
+                        .list_nodes(flow_id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|n| n.parent_node_key.as_deref() == Some(target.as_str()))
+                        .collect();
+                    IpcResponse::Ok {
+                        data: serde_json::json!({
+                            "node": container,
+                            "children": children,
+                            "approval": review_outcome,
+                        }),
+                    }
+                }
+                Err(e) => IpcResponse::Err {
+                    code: "DYNAMIC_EXPAND_FAILED".into(),
+                    message: e.to_string(),
+                },
+            },
             IpcCommand::NodeComplete {
                 target,
                 output,
                 summary,
+                wait_for_review,
             } => match self.engine.complete_node_with_output(
                 flow_id,
                 &target,
                 Some(output.as_str()),
                 summary.as_deref(),
             ) {
-                Ok(node) => {
+                Ok(mut node) => {
+                    let mut review_outcome = serde_json::Value::Null;
+                    if wait_for_review && node.status == "waiting_review" {
+                        if let Some(cb) = on_approval_created {
+                            cb(flow_id);
+                        }
+                        if let Some(apr) = self
+                            .engine
+                            .store()
+                            .list_approvals(flow_id)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .rev()
+                            .find(|a| {
+                                a.node_key == target
+                                    && a.kind == ApprovalKind::ArtifactReview
+                                    && a.status == ApprovalStatus::Pending
+                            })
+                        {
+                            if let Ok(WaitOutcome::Resolved {
+                                approval_id,
+                                verdict,
+                                threads,
+                            }) = self
+                                .engine
+                                .approvals()
+                                .wait_for_resolution(&apr.approval_id, None)
+                                .await
+                            {
+                                review_outcome = serde_json::json!({
+                                    "approval_id": approval_id,
+                                    "verdict": verdict,
+                                    "threads": threads,
+                                });
+                                if let Ok(updated) = self.engine.store().get_node(flow_id, &target) {
+                                    node = updated;
+                                }
+                            }
+                        }
+                    }
                     let all_nodes = self.engine.store().list_nodes(flow_id).unwrap_or_default();
                     let ready: Vec<String> = all_nodes
                         .iter()
@@ -496,6 +688,7 @@ impl IpcCommandHandler for EngineIpcHandler {
                             "routed_targets": routed_targets,
                             "ready_nodes": ready,
                             "waiting_review": waiting_review,
+                            "review": review_outcome,
                             "readme_path": self.engine.vault().flow_dir(flow_id).join("README.md").display().to_string(),
                         }),
                     }
@@ -539,9 +732,7 @@ impl IpcCommandHandler for EngineIpcHandler {
             },
         }
     }
-}
 
-impl EngineIpcHandler {
     fn handle_flow_status(
         &self,
         claims: &RunTokenClaims,
@@ -675,6 +866,11 @@ impl EngineIpcHandler {
         };
 
         let flow_dir = self.engine.vault().flow_dir(flow_id);
+        let agent_sessions = self
+            .engine
+            .store()
+            .list_agent_sessions(flow_id)
+            .unwrap_or_default();
         IpcResponse::Ok {
             data: serde_json::json!({
                 "flow": flow,
@@ -683,6 +879,8 @@ impl EngineIpcHandler {
                 "caller": {
                     "role": format!("{:?}", claims.role).to_lowercase(),
                     "node_key": claims.node_key,
+                    "agent_run_id": claims.agent_run_id,
+                    "parent_run_id": claims.parent_run_id,
                     "scope": claims.orchestrator_scope(),
                     "is_root_orchestrator": claims.is_root_orchestrator(),
                 },
@@ -693,6 +891,7 @@ impl EngineIpcHandler {
                 "artifacts": latest_artifacts,
                 "pending_approvals": pending_approvals,
                 "node_reports": reports,
+                "dispatched_agents": agent_sessions,
                 "recent_events": recent_events,
                 "readme_path": flow_dir.join("README.md").display().to_string(),
                 "resume_path": flow_dir.join("RESUME.md").display().to_string(),
@@ -832,19 +1031,27 @@ impl EngineIpcHandler {
         payload: zf_contracts::model::ApprovalPayload,
         hot_wait_ms: Option<u64>,
         resume_session_id: Option<String>,
+        on_approval_created: Option<&(dyn Fn(&str) + Send + Sync)>,
     ) -> IpcResponse {
-        let node_key = claims.node_key.as_deref().unwrap_or("flow");
-        let wait = Duration::from_millis(hot_wait_ms.unwrap_or(60_000));
+        let node_key = claims.node_key.as_deref().unwrap_or("_orchestrator");
+        // 未显式指定 hot_wait_ms 时一直阻塞直到人类提交审批；显式指定时按超时返回 Suspended
+        let timeout = hot_wait_ms.map(Duration::from_millis);
+        let notify_cb = |apr: &zf_store::ApprovalRecord| {
+            if let Some(cb) = on_approval_created {
+                cb(&apr.flow_id);
+            }
+        };
         match self
             .engine
-            .request_approval_with_hot_wait(HotWaitApprovalParams {
-                flow_id: &claims.flow_id,
+            .request_approval_blocking(
+                &claims.flow_id,
                 node_key,
                 kind,
                 payload,
-                resume_session_id: resume_session_id.as_deref(),
-                hot_wait: wait,
-            })
+                resume_session_id.as_deref(),
+                timeout,
+                Some(&notify_cb),
+            )
             .await
         {
             Ok(WaitOutcome::Resolved {

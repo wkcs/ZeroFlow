@@ -157,11 +157,11 @@ where
 fn is_blocking_concurrent_cmd(cmd: &IpcCommand) -> bool {
     matches!(
         cmd,
-        IpcCommand::DispatchRun { .. }
-            | IpcCommand::DispatchResume { .. }
-            | IpcCommand::NodeSendMessage { .. }
-            | IpcCommand::Ask { .. }
+        IpcCommand::Ask { .. }
             | IpcCommand::PermissionRequest { .. }
+            | IpcCommand::ReviewSubmit { wait: true, .. }
+            | IpcCommand::NodeComplete { wait_for_review: true, .. }
+            | IpcCommand::DynamicExpand { wait_for_approval: true, .. }
     )
 }
 
@@ -551,6 +551,8 @@ fn build_ipc_command_from_tool(name: &str, args: Value) -> Result<IpcCommand, St
                     .get("title")
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string),
+                hot_wait_ms: args.get("hot_wait_ms").and_then(|v| v.as_u64()),
+                wait: args.get("wait").and_then(|v| v.as_bool()).unwrap_or(true),
             })
         }
         "zf_approval_status" => {
@@ -567,6 +569,62 @@ fn build_ipc_command_from_tool(name: &str, args: Value) -> Result<IpcCommand, St
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
         }),
+        "zf_agent_list" => Ok(IpcCommand::AgentList {
+            node_key: args
+                .get("node_key")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
+            dispatched_by: args
+                .get("dispatched_by")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
+            status: args
+                .get("status")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
+        }),
+        "zf_agent_inspect" => {
+            let session = args
+                .get("session")
+                .or_else(|| args.get("run_id"))
+                .and_then(|v| v.as_str())
+                .ok_or("缺少参数 session")?
+                .to_string();
+            Ok(IpcCommand::AgentInspect { session })
+        }
+        "zf_agent_send" => {
+            let to_session = args
+                .get("to_session")
+                .or_else(|| args.get("to"))
+                .and_then(|v| v.as_str())
+                .ok_or("缺少参数 to_session")?
+                .to_string();
+            let message = args
+                .get("message")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少参数 message")?
+                .to_string();
+            let output = args
+                .get("output")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let artifacts = args
+                .get("artifacts")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(IpcCommand::AgentSend {
+                to_session,
+                message,
+                output,
+                artifacts,
+                metadata: args.get("metadata").cloned().unwrap_or_else(|| json!({})),
+            })
+        }
         "zf_dispatch_run" => {
             let target = args
                 .get("target")
@@ -586,11 +644,20 @@ fn build_ipc_command_from_tool(name: &str, args: Value) -> Result<IpcCommand, St
                 .and_then(|v| v.as_str())
                 .ok_or("缺少参数 target")?
                 .to_string();
+            let session_id = args
+                .get("session_id")
+                .or_else(|| args.get("session"))
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
             let message = args
                 .get("message")
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string);
-            Ok(IpcCommand::DispatchResume { target, message })
+            Ok(IpcCommand::DispatchResume {
+                target,
+                session_id,
+                message,
+            })
         }
         "zf_node_send" => {
             let target = args
@@ -632,7 +699,14 @@ fn build_ipc_command_from_tool(name: &str, args: Value) -> Result<IpcCommand, St
                 .and_then(|v| v.as_str())
                 .ok_or("缺少参数 target")?
                 .to_string();
-            Ok(IpcCommand::DynamicExpand { target })
+            let wait_for_approval = args
+                .get("wait_for_approval")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            Ok(IpcCommand::DynamicExpand {
+                target,
+                wait_for_approval,
+            })
         }
         "zf_node_complete" => {
             let target = args
@@ -649,10 +723,15 @@ fn build_ipc_command_from_tool(name: &str, args: Value) -> Result<IpcCommand, St
                 .get("summary")
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string);
+            let wait_for_review = args
+                .get("wait_for_review")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             Ok(IpcCommand::NodeComplete {
                 target,
                 output,
                 summary,
+                wait_for_review,
             })
         }
         "zf_dispatch_cancel" => {
@@ -861,7 +940,7 @@ fn mcp_tools_catalog() -> Value {
         },
         {
             "name": "zf_ask",
-            "description": "向 ZeroFlow 审批中心发起结构化人类提问并等待裁决",
+            "description": "向 ZeroFlow 发起结构化人类提问（在对话页面即时弹出选择框并同步审批中心），阻塞等待人类回答完成后返回裁决结果",
             "inputSchema": {
                 "type": "object",
                 "required": ["kind", "title", "prompt", "fields"],
@@ -870,13 +949,13 @@ fn mcp_tools_catalog() -> Value {
                     "title": { "type": "string" },
                     "prompt": { "type": "string" },
                     "fields": { "type": "array" },
-                    "hot_wait_ms": { "type": "integer" }
+                    "hot_wait_ms": { "type": "integer", "description": "可选超时毫秒数；缺省一直阻塞直至人类提交回答" }
                 }
             }
         },
         {
             "name": "zf_permission_request",
-            "description": "向 ZeroFlow 审批中心发起敏感操作权限申请",
+            "description": "向 ZeroFlow 发起敏感操作权限申请（即时弹出审批选择框），阻塞等待人类批准或拒绝后返回",
             "inputSchema": {
                 "type": "object",
                 "required": ["kind", "title", "action", "resource", "reason"],
@@ -886,20 +965,22 @@ fn mcp_tools_catalog() -> Value {
                     "action": { "type": "string" },
                     "resource": { "type": "string" },
                     "reason": { "type": "string" },
-                    "hot_wait_ms": { "type": "integer" }
+                    "hot_wait_ms": { "type": "integer", "description": "可选超时毫秒数；缺省一直阻塞直至人类审批" }
                 }
             }
         },
         {
             "name": "zf_review_submit",
-            "description": "显式提交指定版本交付件至审批中心进行 Gerrit 行级评审",
+            "description": "发起交付件评审（在对话页面与审批中心同步弹出），默认阻塞等待人类完成评审后返回裁决与行级批注",
             "inputSchema": {
                 "type": "object",
                 "required": ["target"],
                 "properties": {
                     "target": { "type": "string" },
                     "version": { "type": "integer" },
-                    "title": { "type": "string" }
+                    "title": { "type": "string" },
+                    "wait": { "type": "boolean", "default": true, "description": "默认 true（阻塞等待评审完成）" },
+                    "hot_wait_ms": { "type": "integer" }
                 }
             }
         },
@@ -921,8 +1002,46 @@ fn mcp_tools_catalog() -> Value {
             }
         },
         {
+            "name": "zf_agent_list",
+            "description": "查询工作流内所有已派发 Agent 的详细会话记录（含 run_id、由谁派发、Runtime 会话 ID、当前状态）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_key": { "type": "string" },
+                    "dispatched_by": { "type": "string", "description": "按派发者 run_id 或 node_key 过滤" },
+                    "status": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "zf_agent_inspect",
+            "description": "查看指定 Agent 会话（run_id 或 vendor_session_id）的完整派发元数据与收发消息记录",
+            "inputSchema": {
+                "type": "object",
+                "required": ["session"],
+                "properties": {
+                    "session": { "type": "string", "description": "目标会话的 run_id 或 vendor_session_id" }
+                }
+            }
+        },
+        {
+            "name": "zf_agent_send",
+            "description": "通用 Agent 间点对点发消息与唤醒工具（必须指定目标会话 ID：run_id 或 vendor_session_id）。若子节点主动给派发它的编排 Agent 发消息，节点结束时 ZeroFlow 不会重复发送自动通知",
+            "inputSchema": {
+                "type": "object",
+                "required": ["to_session", "message"],
+                "properties": {
+                    "to_session": { "type": "string", "description": "目标 Agent 的会话 ID（run_id 或 vendor_session_id）" },
+                    "message": { "type": "string", "description": "要发送的消息内容" },
+                    "output": { "type": "string", "description": "可选：节点回报完成时选择的出口 ID（如 next / error）" },
+                    "artifacts": { "type": "array", "items": { "type": "string" } },
+                    "metadata": { "type": "object" }
+                }
+            }
+        },
+        {
             "name": "zf_dispatch_run",
-            "description": "（仅限编排 Agent）派发作用域内指定节点执行并阻塞等待回报；普通节点启动节点 Agent，工作流节点启动该工作流节点的专属编排 Agent，返回结构化上报消息、选择出口与交付件齐全性检查结果",
+            "description": "（仅限编排 Agent）异步派发作用域内指定节点执行并立即返回 run_id 与派发记录；任务完成后由 ZeroFlow 自动回传结果（或由节点主动通过 zf_agent_send 发送）并唤醒编排 Agent",
             "inputSchema": {
                 "type": "object",
                 "required": ["target", "brief"],
@@ -934,19 +1053,20 @@ fn mcp_tools_catalog() -> Value {
         },
         {
             "name": "zf_node_resume",
-            "description": "（仅限编排 Agent）唤醒之前处理该节点的同一节点 Agent 会话（用于交付件不齐全打回继续或断点恢复）并等待回报",
+            "description": "（仅限编排 Agent）异步唤醒指定节点或精确指定 session_id/run_id 的原 Agent 会话继续执行（用于交付件不齐全打回补齐或断点恢复），立即返回回执",
             "inputSchema": {
                 "type": "object",
                 "required": ["target"],
                 "properties": {
                     "target": { "type": "string" },
+                    "session_id": { "type": "string", "description": "可选：精确指定要唤醒的 run_id 或 vendor_session_id" },
                     "message": { "type": "string" }
                 }
             }
         },
         {
             "name": "zf_node_send",
-            "description": "（仅限编排 Agent）向指定节点 Agent 发送追加指令或打回补充要求",
+            "description": "（仅限编排 Agent）向指定节点最新会话异步发送追加指令或打回补充要求",
             "inputSchema": {
                 "type": "object",
                 "required": ["target", "message"],
@@ -971,23 +1091,27 @@ fn mcp_tools_catalog() -> Value {
         },
         {
             "name": "zf_dynamic_expand",
-            "description": "（仅限编排 Agent）依据上游 plan_source 中的 zeroflow-plan 块展开 dynamic=true 节点",
+            "description": "（仅限编排 Agent）依据上游 plan_source 中的 zeroflow-plan 块展开 dynamic=true 节点（若开启 Plan 门禁默认阻塞等待人类批准后再返回）",
             "inputSchema": {
                 "type": "object",
                 "required": ["target"],
-                "properties": { "target": { "type": "string" } }
+                "properties": {
+                    "target": { "type": "string" },
+                    "wait_for_approval": { "type": "boolean", "default": true }
+                }
             }
         },
         {
             "name": "zf_node_complete",
-            "description": "（仅限编排 Agent）交付件齐全检查通过后登记节点完成状态、刷新 README.md 并按节点选择的出口路由解锁下游节点（亦用于闭环 start/end）",
+            "description": "（仅限编排 Agent）交付件齐全检查通过后登记节点完成状态、刷新 README.md 并按所选出口路由（若命中 review_gate 默认阻塞等待人类评审完成）",
             "inputSchema": {
                 "type": "object",
                 "required": ["target"],
                 "properties": {
                     "target": { "type": "string" },
                     "output": { "type": "string" },
-                    "summary": { "type": "string" }
+                    "summary": { "type": "string" },
+                    "wait_for_review": { "type": "boolean", "default": true }
                 }
             }
         },

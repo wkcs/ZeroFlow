@@ -1,8 +1,8 @@
 //! 编排监督级本地 IPC 处理器：`OrchestratorIpcHandler`
 //! 统一驱动普通节点 Agent 与工作流节点专属编排 Agent，实现：
-//! - 派发节点阻塞等待并回传结构化结果（交付件完备性检查 + 选择出口 + 会话句柄）
-//! - 节点交付件不齐全时唤醒同一节点 Agent 会话续跑
-//! - 流状态初始化、状态更新、节点上报与打包归档事件回调
+//! - 异步非阻塞节点派发（`DispatchRun` / `DispatchResume` 立即返回 `run_id` 与派发记录）
+//! - 通用 Agent 间点对点消息与唤醒（`AgentSend` / `NodeSendMessage` / `NodeReport`），若节点主动发消息则抑制自动完成通知
+//! - 阻塞式审批与评审（`Ask` / `PermissionRequest` / `ReviewSubmit` / `review_gate` / `PlanGate`）：阻塞前先触发 UI 推送，待人类审批后再返回工具结果
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -109,146 +109,87 @@ impl OrchestratorIpcHandler {
 impl IpcCommandHandler for OrchestratorIpcHandler {
     async fn handle(&self, claims: &RunTokenClaims, cmd: IpcCommand) -> IpcResponse {
         match cmd {
+            // 1. 异步派发节点：登记详细派发记录并后台执行，立即返回回执
             IpcCommand::DispatchRun { target, brief } => {
-                let resp = self
-                    .inner
-                    .handle(
-                        claims,
-                        IpcCommand::DispatchRun {
-                            target: target.clone(),
-                            brief: brief.clone(),
-                        },
-                    )
-                    .await;
-                if !matches!(resp, IpcResponse::Ok { .. }) {
-                    return resp;
-                }
-                self.emit_updates(&claims.flow_id, false);
-                let node_rec = match self
-                    .orchestrator
-                    .engine()
-                    .store()
-                    .get_node(&claims.flow_id, &target)
-                {
-                    Ok(n) => n,
-                    Err(e) => {
-                        return IpcResponse::Err {
-                            code: "NOT_FOUND".into(),
-                            message: e.to_string(),
-                        }
-                    }
-                };
-                let exec_brief = if brief.trim().is_empty() {
-                    format!("执行节点 `{target}`")
-                } else {
-                    brief
-                };
-                let start_msg = if node_rec.kind == "workflow" {
-                    format!("已派发工作流节点 `{target}`，启动子工作流编排 Agent 并等待回报...")
-                } else {
-                    format!("已派发节点 `{target}`，等待节点 Agent 完成并上报...")
-                };
-                self.emit_child_status(claims, &target, start_msg, None);
-
-                let res = self
-                    .orchestrator
-                    .run_dispatched_node_supervised(
-                        &claims.flow_id,
-                        node_rec,
-                        &exec_brief,
-                        self.node_inactivity_timeout,
-                        self.on_delta.clone(),
-                    )
-                    .await;
-                self.emit_updates(&claims.flow_id, true);
+                let dispatcher_node = claims.orchestrator_scope().unwrap_or("_orchestrator");
+                let res = self.orchestrator.dispatch_node_async(
+                    &claims.flow_id,
+                    &target,
+                    &brief,
+                    claims.agent_run_id.as_deref(),
+                    dispatcher_node,
+                    self.node_inactivity_timeout,
+                    self.on_delta.clone(),
+                );
                 match res {
-                    Ok(sup) => {
-                        let done_msg = if sup.deliverable_check.complete {
+                    Ok(receipt) => {
+                        self.emit_updates(&claims.flow_id, false);
+                        self.emit_child_status(
+                            claims,
+                            &target,
                             format!(
-                                "节点 `{target}` 已回报（status={}, output={}，交付件齐全）",
-                                sup.status,
-                                sup.reported
-                                    .as_ref()
-                                    .map(|r| r.output.as_str())
-                                    .or(sup.active_output.as_deref())
-                                    .unwrap_or("next")
-                            )
-                        } else {
-                            format!(
-                                "节点 `{target}` 已返回，但缺失必填交付件：{:?}（需唤醒原 Agent 补齐）",
-                                sup.deliverable_check.missing
-                            )
-                        };
-                        self.emit_child_status(claims, &target, done_msg, Some(false));
+                                "已异步派发节点 `{target}` (run_id=`{}`)，后台执行中...",
+                                receipt.run_id
+                            ),
+                            None,
+                        );
                         IpcResponse::Ok {
-                            data: serde_json::json!({
-                                "dispatched": sup.node_key,
-                                "node_key": sup.node_key,
-                                "parent_orchestrator": sup.parent_orchestrator,
-                                "kind": sup.kind,
-                                "status": sup.status,
-                                "waiting_approval": sup.waiting_approval,
-                                "session_id": sup.session_id,
-                                "summary": sup.summary,
-                                "active_output": sup.active_output,
-                                "reported": sup.reported,
-                                "deliverable_check": sup.deliverable_check,
-                                "available_outputs": sup.available_outputs,
-                            }),
+                            data: serde_json::to_value(receipt).unwrap_or_default(),
                         }
                     }
                     Err(e) => {
                         self.emit_child_status(
                             claims,
                             &target,
-                            format!("节点 `{target}` 执行失败：{e}"),
+                            format!("派发节点 `{target}` 失败：{e}"),
                             Some(true),
                         );
                         IpcResponse::Err {
-                            code: "CHILD_RUN_FAILED".into(),
+                            code: "DISPATCH_FAILED".into(),
                             message: e.to_string(),
                         }
                     }
                 }
             }
-            IpcCommand::DispatchResume { target, message } => {
-                self.emit_child_status(
-                    claims,
+
+            // 2. 异步唤醒既有节点/会话继续执行，立即返回回执
+            IpcCommand::DispatchResume {
+                target,
+                session_id,
+                message,
+            } => {
+                let dispatcher_node = claims.orchestrator_scope().unwrap_or("_orchestrator");
+                let res = self.orchestrator.resume_node_async(
+                    &claims.flow_id,
                     &target,
-                    format!("唤醒同一节点 Agent `{target}` 续跑，等待回报..."),
-                    None,
+                    session_id.as_deref(),
+                    message.as_deref(),
+                    claims.agent_run_id.as_deref(),
+                    dispatcher_node,
+                    self.node_inactivity_timeout,
+                    self.on_delta.clone(),
                 );
-                let res = self
-                    .orchestrator
-                    .resume_node_supervised(
-                        &claims.flow_id,
-                        &target,
-                        message.as_deref(),
-                        self.node_inactivity_timeout,
-                        self.on_delta.clone(),
-                    )
-                    .await;
-                self.emit_updates(&claims.flow_id, true);
                 match res {
-                    Ok(sup) => {
+                    Ok(receipt) => {
+                        self.emit_updates(&claims.flow_id, false);
                         self.emit_child_status(
                             claims,
                             &target,
                             format!(
-                                "节点 `{target}` 续跑回报（status={}, complete={}）",
-                                sup.status, sup.deliverable_check.complete
+                                "已异步唤醒节点 `{target}` 原会话 (run_id=`{}`)...",
+                                receipt.run_id
                             ),
-                            Some(false),
+                            None,
                         );
                         IpcResponse::Ok {
-                            data: serde_json::to_value(sup).unwrap_or_default(),
+                            data: serde_json::to_value(receipt).unwrap_or_default(),
                         }
                     }
                     Err(e) => {
                         self.emit_child_status(
                             claims,
                             &target,
-                            format!("节点 `{target}` 唤醒续跑失败：{e}"),
+                            format!("唤醒节点 `{target}` 失败：{e}"),
                             Some(true),
                         );
                         IpcResponse::Err {
@@ -258,50 +199,240 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                     }
                 }
             }
+
+            // 3. 按节点 Key 发消息：自动定位该节点最新会话并走通用 Agent 消息唤醒通道
             IpcCommand::NodeSendMessage { target, message } => {
-                self.emit_child_status(
-                    claims,
-                    &target,
-                    format!("向节点 `{target}` 发送补充指令，等待响应..."),
-                    None,
-                );
-                let res = self
+                let sender_node = claims
+                    .node_key
+                    .as_deref()
+                    .unwrap_or("_orchestrator");
+                let latest_sess = self
                     .orchestrator
-                    .send_message_to_node_supervised(
-                        &claims.flow_id,
-                        &target,
-                        &message,
-                        self.node_inactivity_timeout,
-                        self.on_delta.clone(),
-                    )
-                    .await;
-                self.emit_updates(&claims.flow_id, true);
-                match res {
-                    Ok(sup) => {
-                        self.emit_child_status(
-                            claims,
-                            &target,
-                            format!("节点 `{target}` 已处理消息（{}）", sup.status),
-                            Some(false),
-                        );
-                        IpcResponse::Ok {
-                            data: serde_json::to_value(sup).unwrap_or_default(),
+                    .engine()
+                    .store()
+                    .latest_agent_session_for_node(&claims.flow_id, &target)
+                    .ok()
+                    .flatten();
+                if let Some(sess) = latest_sess {
+                    match self
+                        .orchestrator
+                        .send_agent_message(
+                            &claims.flow_id,
+                            claims.agent_run_id.as_deref(),
+                            sender_node,
+                            &sess.run_id,
+                            &message,
+                            None,
+                            Vec::new(),
+                            serde_json::json!({}),
+                            self.node_inactivity_timeout,
+                            self.on_delta.clone(),
+                        )
+                        .await
+                    {
+                        Ok(out) => {
+                            self.emit_updates(&claims.flow_id, false);
+                            self.emit_child_status(
+                                claims,
+                                &target,
+                                format!("已向节点 `{target}` (run_id=`{}`) 投递后续消息", out.to_run_id),
+                                Some(false),
+                            );
+                            IpcResponse::Ok {
+                                data: serde_json::to_value(out).unwrap_or_default(),
+                            }
                         }
-                    }
-                    Err(e) => {
-                        self.emit_child_status(
-                            claims,
-                            &target,
-                            format!("发送消息至 `{target}` 失败：{e}"),
-                            Some(true),
-                        );
-                        IpcResponse::Err {
+                        Err(e) => IpcResponse::Err {
                             code: "SEND_MESSAGE_FAILED".into(),
                             message: e.to_string(),
+                        },
+                    }
+                } else {
+                    // 尚无会话记录则直接异步恢复节点
+                    let dispatcher_node = claims.orchestrator_scope().unwrap_or("_orchestrator");
+                    match self.orchestrator.resume_node_async(
+                        &claims.flow_id,
+                        &target,
+                        None,
+                        Some(&message),
+                        claims.agent_run_id.as_deref(),
+                        dispatcher_node,
+                        self.node_inactivity_timeout,
+                        self.on_delta.clone(),
+                    ) {
+                        Ok(receipt) => {
+                            self.emit_updates(&claims.flow_id, false);
+                            IpcResponse::Ok {
+                                data: serde_json::to_value(receipt).unwrap_or_default(),
+                            }
                         }
+                        Err(e) => IpcResponse::Err {
+                            code: "SEND_MESSAGE_FAILED".into(),
+                            message: e.to_string(),
+                        },
                     }
                 }
             }
+
+            // 4. 通用 Agent 间点对点发消息与唤醒（必须指定目标会话 ID：run_id 或 vendor_session_id）
+            IpcCommand::AgentSend {
+                to_session,
+                message,
+                output,
+                artifacts,
+                metadata,
+            } => {
+                let sender_node = claims
+                    .node_key
+                    .as_deref()
+                    .unwrap_or(match claims.role {
+                        zf_contracts::model::RunRole::Human => "human",
+                        zf_contracts::model::RunRole::Orchestrator => "_orchestrator",
+                        zf_contracts::model::RunRole::Executor => "executor",
+                    });
+                match self
+                    .orchestrator
+                    .send_agent_message(
+                        &claims.flow_id,
+                        claims.agent_run_id.as_deref(),
+                        sender_node,
+                        &to_session,
+                        &message,
+                        output.as_deref(),
+                        artifacts,
+                        metadata,
+                        self.node_inactivity_timeout,
+                        self.on_delta.clone(),
+                    )
+                    .await
+                {
+                    Ok(out) => {
+                        self.emit_updates(&claims.flow_id, false);
+                        IpcResponse::Ok {
+                            data: serde_json::to_value(out).unwrap_or_default(),
+                        }
+                    }
+                    Err(e) => IpcResponse::Err {
+                        code: "AGENT_SEND_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+
+            // 5. 节点完成回报：持久化 node_reports 并自动通过 Agent 消息通道通知派发它的上级编排（标记 parent_notified=true 防重复发送）
+            IpcCommand::NodeReport {
+                output,
+                summary,
+                artifacts,
+                metadata,
+            } => {
+                let Some(node_key) = claims.node_key.as_deref() else {
+                    return IpcResponse::Err {
+                        code: "BAD_TOKEN".into(),
+                        message: "令牌未绑定 node_key，无法上报节点完成状态".into(),
+                    };
+                };
+                if node_key == "_orchestrator" {
+                    return IpcResponse::Err {
+                        code: "BAD_TOKEN".into(),
+                        message: "顶层总编排 Agent 无需调用 node.report，请直接管理顶层节点并在结束时调用 `zf flow archive`".into(),
+                    };
+                }
+                match self.orchestrator.engine().report_node_completion(
+                    &claims.flow_id,
+                    node_key,
+                    &output,
+                    &summary,
+                    artifacts.clone(),
+                    metadata.clone(),
+                ) {
+                    Ok(rep_out) => {
+                        // 查找派发本节点的上级会话 ID，主动发送消息并置 parent_notified = true
+                        let store = self.orchestrator.engine().store();
+                        let sender_sess = claims
+                            .agent_run_id
+                            .as_deref()
+                            .and_then(|rid| store.get_agent_session(rid).ok())
+                            .or_else(|| {
+                                store
+                                    .latest_agent_session_for_node(&claims.flow_id, node_key)
+                                    .ok()
+                                    .flatten()
+                            });
+                        let parent_target_id = sender_sess
+                            .as_ref()
+                            .and_then(|s| s.dispatched_by_run_id.clone())
+                            .or_else(|| claims.parent_run_id.clone())
+                            .or_else(|| {
+                                store
+                                    .latest_agent_session_for_node(
+                                        &claims.flow_id,
+                                        &rep_out.report.parent_orchestrator,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                    .map(|s| s.run_id)
+                            });
+
+                        let mut message_id = None;
+                        if let Some(target_run_id) = &parent_target_id {
+                            let body = format!(
+                                "节点 `{}` 已主动上报完成（出口：`{}`）：{}\n- 交付件齐全性：`complete={}`，已登记 `{:?}`，缺失 `{:?}`",
+                                node_key,
+                                rep_out.report.output,
+                                rep_out.report.summary,
+                                rep_out.deliverable_check.complete,
+                                rep_out.deliverable_check.registered,
+                                rep_out.deliverable_check.missing,
+                            );
+                            if let Ok(sent) = self
+                                .orchestrator
+                                .send_agent_message(
+                                    &claims.flow_id,
+                                    claims.agent_run_id.as_deref(),
+                                    node_key,
+                                    target_run_id,
+                                    &body,
+                                    None,
+                                    Vec::new(),
+                                    serde_json::json!({
+                                        "source": "node_report",
+                                        "output": rep_out.report.output,
+                                        "deliverables_complete": rep_out.deliverable_check.complete,
+                                        "missing_artifacts": rep_out.deliverable_check.missing,
+                                    }),
+                                    self.node_inactivity_timeout,
+                                    self.on_delta.clone(),
+                                )
+                                .await
+                            {
+                                message_id = Some(sent.message_id);
+                            }
+                        }
+
+                        self.emit_updates(&claims.flow_id, false);
+                        IpcResponse::Ok {
+                            data: serde_json::json!({
+                                "reported": true,
+                                "node_key": rep_out.report.node_key,
+                                "parent_orchestrator": rep_out.report.parent_orchestrator,
+                                "parent_run_id": parent_target_id,
+                                "message_id": message_id,
+                                "output": rep_out.report.output,
+                                "summary": rep_out.report.summary,
+                                "artifacts": rep_out.report.artifacts,
+                                "reported_at": rep_out.report.reported_at,
+                                "deliverable_check": rep_out.deliverable_check,
+                            }),
+                        }
+                    }
+                    Err(e) => IpcResponse::Err {
+                        code: "NODE_REPORT_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+
             IpcCommand::DispatchCancel { target } => {
                 match self
                     .orchestrator
@@ -309,6 +440,20 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                     .await
                 {
                     Ok(updated) => {
+                        if let Ok(Some(sess)) = self
+                            .orchestrator
+                            .engine()
+                            .store()
+                            .latest_agent_session_for_node(&claims.flow_id, &target)
+                        {
+                            let now = chrono::Utc::now().to_rfc3339();
+                            let _ = self.orchestrator.engine().store().update_agent_session_status(
+                                &sess.run_id,
+                                "cancelled",
+                                Some("已被编排或人工中止"),
+                                Some(&now),
+                            );
+                        }
                         self.emit_updates(&claims.flow_id, false);
                         self.emit_child_status(
                             claims,
@@ -329,6 +474,8 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                     },
                 }
             }
+
+            // 6. 其他引擎命令（含阻塞式 Ask / PermissionRequest / ReviewSubmit / review_gate / PlanGate）
             other => {
                 let is_approval_event = matches!(
                     &other,
@@ -346,7 +493,6 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                         | IpcCommand::FlowRework { .. }
                         | IpcCommand::FlowArchive { .. }
                         | IpcCommand::ArtifactRegister { .. }
-                        | IpcCommand::NodeReport { .. }
                         | IpcCommand::DynamicSplit { .. }
                         | IpcCommand::DynamicExpand { .. }
                         | IpcCommand::NodeComplete { .. }
@@ -355,7 +501,14 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                         | IpcCommand::PermissionRequest { .. }
                         | IpcCommand::ReviewSubmit { .. }
                 );
-                let resp = self.inner.handle(claims, other).await;
+                // 审批/评审创建后立即推送 UI 弹窗事件，再阻塞等待人类裁决
+                let notify_approval = |fid: &str| {
+                    self.emit_updates(fid, true);
+                };
+                let resp = self
+                    .inner
+                    .handle_with_notifier(claims, other, Some(&notify_approval))
+                    .await;
                 if is_mutating
                     && matches!(
                         resp,

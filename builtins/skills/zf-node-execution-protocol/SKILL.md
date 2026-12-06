@@ -37,29 +37,39 @@ description: 当你作为工作流中的执行节点 Agent 被编排 Agent 派�
    - `zf artifact verify --target-node "$ZF_NODE_ID" --completeness-only`
    - 确认 `complete: true` 且 `missing: []`。
 
-### 4. 选择出口并向直接上级编排 Agent 上报完成
-调用节点上报命令将完成消息、交付内容及选择的出口发回给上一级编排 Agent：
-- CLI：
+### 4. 选择出口并向直接上级编排 Agent 主动发送消息回报
+完成全部必填交付件登记后，主动通过通用 Agent 消息工具（指定环境变量 `$ZF_PARENT_RUN_ID` 中的派发者会话 ID）或 `zf node report` 将完成消息、交付内容及选择的出口发回给直接派发你的上级编排 Agent：
+- 通用消息 CLI（推荐，指定目标会话 ID）：
+  ```bash
+  zf agent send \
+    --to "$ZF_PARENT_RUN_ID" \
+    --output next \
+    --message "已完成 <任务摘要>，已登记交付件：<artifact 列表>，验证结果：<关键证据>。"
+  ```
+- 或节点上报 CLI（内部自动转发消息给派发者会话）：
   ```bash
   zf node report \
     --output next \
     --summary "已完成 <任务摘要>，已登记交付件：<artifact 列表>，验证结果：<关键证据>。"
   ```
-- MCP：
+- MCP（`zf_agent_send` / `zf_node_report`）：
   ```json
   {
+    "to_session": "<parent_run_id>",
     "output": "next",
-    "summary": "已完成 <任务摘要>，已登记交付件：<artifact 列表>，验证结果：<关键证据>。",
+    "message": "已完成 <任务摘要>，已登记交付件：<artifact 列表>，验证结果：<关键证据>。",
     "artifacts": ["<node_key>.<artifact_name>"]
   }
   ```
+- **防重复通知语义**：一旦你主动向派发者发送了消息，ZeroFlow 会标记本次回合已回报，退出时**不会**再次自动发送完成通知；若你未主动发送，退出时 ZeroFlow 会自动将你的完成结果与交付件检查发给上级编排 Agent。
+- **审批与评审阻塞语义**：调用 `zf ask`、`zf permission request`、`zf review submit` 时，会在对话页面即时弹出交互选择框并**阻塞等待人类审批完成后再返回**，无需自行轮询。
 - **出口选择准则**：
   - 正常完成且满足验收标准：选择 `next`（或对应正向业务分支 ID）；
-  - 审查发现 Critical/Important 阻断缺陷、测试失败或上游方案存在不可调和冲突需退回返工：选择 `error`（并在 `summary` 中清晰给出失败证据与归因，同时仍须把诊断/审查/测试报告交付件登记齐全！）。
+  - 审查发现 Critical/Important 阻断缺陷、测试失败或上游方案存在不可调和冲突需退回返工：选择 `error`（并在 `message`/`summary` 中清晰给出失败证据与归因，同时仍须把诊断/审查/测试报告交付件登记齐全！）。
 
-### 5. 被编排 Agent 唤醒打回（Resume）时
-如果编排 Agent 检查发现缺失交付件或触发返工而重新唤醒了你（保留同一会话上下文）：
+### 5. 被编排 Agent 发消息/唤醒打回时
+如果编排 Agent 检查发现缺失交付件或触发返工，通过 `zf agent send --to <你的 run_id>` 或 `zf dispatch resume` 重新唤醒了你（保留同一会话上下文）：
 1. 仔细阅读唤醒消息与任何尚未关闭的 Gerrit 评审批注；
 2. 针对性补齐缺失交付件或修复问题，重新调用 `zf artifact register` 递增版本号；
 3. 再次执行 `zf artifact verify --target-node "$ZF_NODE_ID" --completeness-only` 确认齐全；
-4. 重新调用 `zf node report --output <port> --summary "<补齐/修订说明>"` 向编排 Agent 回报。
+4. 重新调用 `zf agent send --to "$ZF_PARENT_RUN_ID" --output <port> --message "<补齐/修订说明>"`（或 `zf node report`）向上级编排 Agent 回报。

@@ -48,7 +48,7 @@ pub struct SubmitOutcome {
 }
 
 type WaiterMap =
-    Arc<Mutex<HashMap<String, oneshot::Sender<(ApprovalVerdict, Vec<InlineCommentThread>)>>>>;
+    Arc<Mutex<HashMap<String, Vec<oneshot::Sender<(ApprovalVerdict, Vec<InlineCommentThread>)>>>>>;
 
 #[derive(Clone)]
 pub struct ApprovalHub {
@@ -159,11 +159,12 @@ impl ApprovalHub {
         )
     }
 
-    /// 短窗口热等待；超时后释放等待通道返回 `Suspended`，交由引擎持久化 `resume_session_id`。
-    pub async fn wait_hot(
+    /// 阻塞等待审批单被人类裁决；若 `timeout` 为 `None` 则一直阻塞直到裁决完成，
+    /// 若 `Some(d)` 则在超时后释放等待通道并返回 `Suspended`。
+    pub async fn wait_for_resolution(
         &self,
         approval_id: &str,
-        hot_wait: Duration,
+        timeout: Option<Duration>,
     ) -> Result<WaitOutcome, ApprovalError> {
         let existing = self.store.get_approval(approval_id)?;
         if existing.status == ApprovalStatus::Resolved {
@@ -176,26 +177,71 @@ impl ApprovalHub {
                 });
             }
         }
+        if existing.status == ApprovalStatus::Cancelled {
+            return Err(ApprovalError::NotPending(approval_id.to_string()));
+        }
 
         let (tx, rx) = oneshot::channel();
         self.waiters
             .lock()
             .unwrap()
-            .insert(approval_id.to_string(), tx);
+            .entry(approval_id.to_string())
+            .or_default()
+            .push(tx);
 
-        match tokio::time::timeout(hot_wait, rx).await {
-            Ok(Ok((verdict, threads))) => Ok(WaitOutcome::Resolved {
-                approval_id: approval_id.to_string(),
-                verdict,
-                threads,
-            }),
-            _ => {
-                self.waiters.lock().unwrap().remove(approval_id);
-                Ok(WaitOutcome::Suspended {
-                    approval_id: approval_id.to_string(),
-                })
+        // 二次检查消除与 submit_decision 的竞态窗口
+        if let Ok(recheck) = self.store.get_approval(approval_id) {
+            if recheck.status == ApprovalStatus::Resolved {
+                if let Some(verdict) = recheck.verdict {
+                    self.waiters.lock().unwrap().remove(approval_id);
+                    let threads = self.store.list_review_threads(&recheck.flow_id, None)?;
+                    return Ok(WaitOutcome::Resolved {
+                        approval_id: recheck.approval_id,
+                        verdict,
+                        threads,
+                    });
+                }
             }
         }
+
+        match timeout {
+            None => match rx.await {
+                Ok((verdict, threads)) => Ok(WaitOutcome::Resolved {
+                    approval_id: approval_id.to_string(),
+                    verdict,
+                    threads,
+                }),
+                Err(_) => Ok(WaitOutcome::Suspended {
+                    approval_id: approval_id.to_string(),
+                }),
+            },
+            Some(dur) => match tokio::time::timeout(dur, rx).await {
+                Ok(Ok((verdict, threads))) => Ok(WaitOutcome::Resolved {
+                    approval_id: approval_id.to_string(),
+                    verdict,
+                    threads,
+                }),
+                _ => {
+                    self.waiters.lock().unwrap().remove(approval_id);
+                    Ok(WaitOutcome::Suspended {
+                        approval_id: approval_id.to_string(),
+                    })
+                }
+            },
+        }
+    }
+
+    /// 短窗口热等待；超时后释放等待通道返回 `Suspended`，交由引擎持久化 `resume_session_id`。
+    pub async fn wait_hot(
+        &self,
+        approval_id: &str,
+        hot_wait: Duration,
+    ) -> Result<WaitOutcome, ApprovalError> {
+        self.wait_for_resolution(approval_id, Some(hot_wait)).await
+    }
+
+    pub fn has_active_waiters(&self) -> bool {
+        !self.waiters.lock().unwrap().is_empty()
     }
 
     /// 人类提交裁决或 Gerrit Review（支持草稿批注随 `RequestChanges`/`Comment` 原子落盘）。
@@ -268,8 +314,10 @@ impl ApprovalHub {
         record.resolved_at = Some(Utc::now().to_rfc3339());
         self.store.upsert_approval(&record)?;
 
-        if let Some(tx) = self.waiters.lock().unwrap().remove(approval_id) {
-            let _ = tx.send((verdict, created_threads.clone()));
+        if let Some(senders) = self.waiters.lock().unwrap().remove(approval_id) {
+            for tx in senders {
+                let _ = tx.send((verdict.clone(), created_threads.clone()));
+            }
         }
 
         Ok(SubmitOutcome {

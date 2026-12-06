@@ -260,4 +260,52 @@ CREATE TABLE IF NOT EXISTS node_reports (
     PRIMARY KEY(flow_id, node_key),
     FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS agent_sessions (
+    run_id TEXT PRIMARY KEY,
+    flow_id TEXT NOT NULL,
+    node_key TEXT NOT NULL,
+    role TEXT NOT NULL,
+    title TEXT NOT NULL,
+    agent_id TEXT,
+    runtime_id TEXT NOT NULL,
+    model_id TEXT,
+    dispatched_by_run_id TEXT,
+    dispatched_by_node_key TEXT,
+    dispatched_by_session_id TEXT,
+    vendor_session_id TEXT,
+    status TEXT NOT NULL,
+    brief TEXT NOT NULL DEFAULT '',
+    last_summary TEXT,
+    parent_notified INTEGER NOT NULL DEFAULT 0,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT,
+    FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_sessions_flow ON agent_sessions(flow_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_agent_sessions_vendor ON agent_sessions(flow_id, vendor_session_id);
+
+CREATE TABLE IF NOT EXISTS agent_messages (
+    message_id TEXT PRIMARY KEY,
+    flow_id TEXT NOT NULL,
+    from_run_id TEXT,
+    from_node_key TEXT NOT NULL,
+    to_run_id TEXT NOT NULL,
+    to_node_key TEXT NOT NULL,
+    to_vendor_session_id TEXT,
+    kind TEXT NOT NULL,
+    output TEXT,
+    content TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    delivery_status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    delivered_at TEXT,
+    FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_messages_flow ON agent_messages(flow_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_agent_messages_to ON agent_messages(to_run_id, created_at);
 "#;

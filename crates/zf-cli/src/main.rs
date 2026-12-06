@@ -45,6 +45,11 @@ enum TopCmd {
         #[command(subcommand)]
         sub: NodeCmd,
     },
+    /// 已派发 Agent 会话追踪查询与通用 Agent 间点对点发消息/唤醒
+    Agent {
+        #[command(subcommand)]
+        sub: AgentCmd,
+    },
     /// 编排派发、唤醒续跑、动态裂化与出口路由命令（仅限编排 Agent / 人类）
     Dispatch {
         #[command(subcommand)]
@@ -235,6 +240,39 @@ enum NodeCmd {
 }
 
 #[derive(Debug, Subcommand)]
+enum AgentCmd {
+    /// 查询工作流内所有已派发 Agent 的详细会话记录（派发者、run_id、vendor_session_id、状态）
+    List {
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long)]
+        dispatched_by: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// 查询单个 Agent 会话的详细信息与历史消息收发记录
+    Inspect {
+        #[arg(long)]
+        session: String,
+    },
+    /// 通用 Agent 间点对点发消息与唤醒工具（必须指定目标会话 ID：run_id 或 vendor_session_id）
+    Send {
+        /// 目标 Agent 的会话 ID（ZeroFlow `run_id` 或底层 Runtime `vendor_session_id`）
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        message: String,
+        /// 可选出口端口（节点向上级编排汇报完成时传入，如 next / error）
+        #[arg(long)]
+        output: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        artifacts: Vec<String>,
+        #[arg(long)]
+        metadata_json: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum PermissionCmd {
     Request {
         #[arg(long)]
@@ -246,6 +284,7 @@ enum PermissionCmd {
 
 #[derive(Debug, Subcommand)]
 enum ReviewCmd {
+    /// 发起交付件评审（默认阻塞等待人类在对话页或审批中心完成评审后再返回结果）
     Submit {
         #[arg(long)]
         target: String,
@@ -253,6 +292,11 @@ enum ReviewCmd {
         version: Option<u32>,
         #[arg(long)]
         title: Option<String>,
+        #[arg(long)]
+        hot_wait_ms: Option<u64>,
+        /// 不阻塞等待审批结果，仅建单返回
+        #[arg(long)]
+        no_wait: bool,
     },
 }
 
@@ -344,21 +388,23 @@ enum FlowCmd {
 
 #[derive(Debug, Subcommand)]
 enum DispatchCmd {
-    /// 派发下一个节点（或工作流节点的专属编排 Agent）并等待回报
+    /// 异步派发下一个节点（或工作流节点的专属编排 Agent），立即返回 run_id 与派发记录
     Run {
         #[arg(long)]
         target: String,
         #[arg(long, default_value = "")]
         brief: String,
     },
-    /// 唤醒同一节点 Agent 会话（用于交付件不齐全打回续跑或断点恢复）
+    /// 异步唤醒同一节点 Agent 会话（支持显式指定 --session <run_id|vendor_session_id>），立即返回回执
     Resume {
         #[arg(long)]
         target: String,
         #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
         message: Option<String>,
     },
-    /// 向节点 Agent 发送补充消息或打回要求
+    /// 向指定节点最新会话发送补充消息或打回要求（异步投递）
     Send {
         #[arg(long)]
         target: String,
@@ -374,12 +420,14 @@ enum DispatchCmd {
         #[arg(long)]
         edges_json: Option<String>,
     },
-    /// 基于上游 `plan_source` 中的 `zeroflow-plan` 块自动展开 dynamic 节点
+    /// 基于上游 `plan_source` 中的 `zeroflow-plan` 块自动展开 dynamic 节点（命中 Plan 门禁时默认阻塞等待审批）
     Expand {
         #[arg(long)]
         target: String,
+        #[arg(long)]
+        no_wait: bool,
     },
-    /// 交付件核查通过后，登记节点完成状态、更新 README.md 并按所选出口路由至下一节点
+    /// 交付件核查通过后，登记节点完成状态、更新 README.md 并按所选出口路由（命中 review_gate 时默认阻塞等待评审完成）
     Complete {
         #[arg(long)]
         target: String,
@@ -387,6 +435,8 @@ enum DispatchCmd {
         output: String,
         #[arg(long)]
         summary: Option<String>,
+        #[arg(long)]
+        no_wait: bool,
     },
     /// 中止运行中的节点 Agent 并保留会话句柄
     Cancel {
@@ -641,6 +691,37 @@ async fn main() -> Result<()> {
                 }
             }
         },
+        TopCmd::Agent { sub } => match sub {
+            AgentCmd::List {
+                node,
+                dispatched_by,
+                status,
+            } => IpcCommand::AgentList {
+                node_key: node,
+                dispatched_by,
+                status,
+            },
+            AgentCmd::Inspect { session } => IpcCommand::AgentInspect { session },
+            AgentCmd::Send {
+                to,
+                message,
+                output,
+                artifacts,
+                metadata_json,
+            } => {
+                let metadata = match metadata_json {
+                    Some(raw) => serde_json::from_str(&raw)?,
+                    None => serde_json::json!({}),
+                };
+                IpcCommand::AgentSend {
+                    to_session: to,
+                    message,
+                    output,
+                    artifacts,
+                    metadata,
+                }
+            }
+        },
         TopCmd::Ask { json, hot_wait_ms } => {
             let payload: ApprovalPayload = serde_json::from_str(&json)?;
             IpcCommand::Ask {
@@ -665,11 +746,15 @@ async fn main() -> Result<()> {
                     target,
                     version,
                     title,
+                    hot_wait_ms,
+                    no_wait,
                 },
         } => IpcCommand::ReviewSubmit {
             artifact_key: target,
             patchset_version: version,
             title,
+            hot_wait_ms,
+            wait: !no_wait,
         },
         TopCmd::Approval { sub } => match sub {
             ApprovalCmd::Status { id } => IpcCommand::ApprovalStatus { approval_id: id },
@@ -682,9 +767,15 @@ async fn main() -> Result<()> {
         },
         TopCmd::Dispatch { sub } => match sub {
             DispatchCmd::Run { target, brief } => IpcCommand::DispatchRun { target, brief },
-            DispatchCmd::Resume { target, message } => {
-                IpcCommand::DispatchResume { target, message }
-            }
+            DispatchCmd::Resume {
+                target,
+                session,
+                message,
+            } => IpcCommand::DispatchResume {
+                target,
+                session_id: session,
+                message,
+            },
             DispatchCmd::Send { target, message } => {
                 IpcCommand::NodeSendMessage { target, message }
             }
@@ -704,15 +795,20 @@ async fn main() -> Result<()> {
                     edges,
                 }
             }
-            DispatchCmd::Expand { target } => IpcCommand::DynamicExpand { target },
+            DispatchCmd::Expand { target, no_wait } => IpcCommand::DynamicExpand {
+                target,
+                wait_for_approval: !no_wait,
+            },
             DispatchCmd::Complete {
                 target,
                 output,
                 summary,
+                no_wait,
             } => IpcCommand::NodeComplete {
                 target,
                 output,
                 summary,
+                wait_for_review: !no_wait,
             },
             DispatchCmd::Cancel { target } => IpcCommand::DispatchCancel { target },
         },

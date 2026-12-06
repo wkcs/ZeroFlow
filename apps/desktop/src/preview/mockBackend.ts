@@ -1,6 +1,7 @@
 import type {
   AgentProfile,
   AgentProfileInput,
+  AgentSessionRecord,
   ApprovalRecord,
   ApprovalVerdict,
   ArtifactVersionRecord,
@@ -1535,18 +1536,67 @@ export const mockBackend = {
     const flow = state.flows.find((f) => f.flow_id === flowId) ?? state.flows[0];
     const nodes = ensureNodesForFlow(flow.flow_id);
     const activeNodes = nodes.filter((n) => n.kind === "task" && n.status === "running").map((n) => n.node_key);
+    const agentSessions: AgentSessionRecord[] = nodes
+      .filter((n) => n.kind !== "start" && n.kind !== "end" && n.status !== "pending")
+      .map((n, idx) => ({
+        run_id: `zfa-${flow.flow_id.slice(-4)}-${idx + 1}`,
+        flow_id: flow.flow_id,
+        node_key: n.node_key,
+        role: n.kind === "workflow" ? "sub_orchestrator" : "executor",
+        title: n.title,
+        agent_id: n.agent_id,
+        runtime_id: n.runtime_id ?? "claude-code",
+        model_id: n.model_id,
+        dispatched_by_run_id: "zfa-orch-root",
+        dispatched_by_node_key: n.parent_node_key ?? "_orchestrator",
+        dispatched_by_session_id: flow.orchestrator_session_id,
+        vendor_session_id: n.resume_session_id ?? `sess-${n.node_id}`,
+        status: n.status,
+        brief: `执行节点 ${n.title}`,
+        last_summary: n.last_summary,
+        parent_notified: n.status === "completed",
+        attempt: Math.max(1, n.attempts),
+        created_at: n.started_at ?? flow.created_at,
+        updated_at: flow.updated_at,
+        finished_at: n.finished_at,
+      }));
     return {
       flow,
       nodes,
       edges: ensureEdgesForFlow(flow.flow_id),
       artifacts: state.artifactsByFlow[flow.flow_id] ?? [],
       approvals: state.approvals.filter((a) => a.flow_id === flow.flow_id),
+      agent_sessions: agentSessions,
       readme_md: `# Flow ${flow.flow_id} (${flow.workflow_name})\n\n- 状态: \`${flow.status}\`\n- 活跃节点: \`${flow.active_node_key ?? "-"}\`\n- 累计返工: ${flow.total_reworks}\n- 人工介入: ${flow.total_human_turns}\n`,
       resume_md: `# RESUME 断点恢复清单\n\n\`\`\`bash\nzf flow resume ${flow.flow_id}\n\`\`\`\n\n当前挂起/活跃节点: \`${flow.active_node_key ?? "none"}\``,
-      orchestrator_busy: activeNodes.length > 0,
+      orchestrator_busy: false,
       active_nodes: activeNodes,
     };
   },
+
+  listAgentSessions: async (flowId: string): Promise<AgentSessionRecord[]> => {
+    const detail = await mockBackend.getFlowDetail("ws-preview", flowId);
+    return detail.agent_sessions;
+  },
+
+  interruptNode: async (_ws: string, flowId: string, nodeKey: string): Promise<NodeRecord> => {
+    const list = ensureNodesForFlow(flowId);
+    const target = list.find((n) => n.node_key === nodeKey) ?? list[0];
+    target.status = "interrupted";
+    return { ...target };
+  },
+
+  sendAgentMessage: async (
+    _ws: string,
+    _flowId: string,
+    toSession: string,
+    message: string
+  ): Promise<unknown> => ({
+    message_id: `msg-${Date.now()}`,
+    to_run_id: toSession,
+    delivery_status: "delivered_resumed",
+    message,
+  }),
 
   dispatchNode: async (_ws: string, flowId: string, nodeKey: string): Promise<NodeRecord> => {
     const list = ensureNodesForFlow(flowId);

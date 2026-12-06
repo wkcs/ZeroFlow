@@ -15,6 +15,8 @@ import {
 } from "lucide-react";
 import { api, subscribeTauriEvent } from "../api";
 import { ChatComposer } from "../components/chat/ChatComposer";
+import { DispatchedAgentsBar } from "../components/chat/DispatchedAgentsBar";
+import { InlineApprovalDock } from "../components/chat/InlineApprovalDock";
 import { T3MessagesTimeline } from "../components/chat/T3MessagesTimeline";
 import {
   inferToolKind,
@@ -283,6 +285,7 @@ export function FlowDetailView({
   const interruptedByUserRef = useRef(false);
   const prevBusyRef = useRef(false);
   const optimisticAnchorIdRef = useRef<number>(0);
+  const sendingChatRef = useRef(false);
 
   useEffect(() => {
     if (runtimeChoice || runtimeConfigs.length === 0) return;
@@ -337,6 +340,9 @@ export function FlowDetailView({
     setSelectedNode((prev) => prev ?? d.nodes.find((n) => n.kind === "task")?.node_key ?? d.nodes[0]?.node_key ?? null);
     const orch = await api.listTranscripts(flowId, "orchestrator");
     setOrchMessages(orch);
+    if (!d.orchestrator_busy && !sendingChatRef.current) {
+      setLiveTurn(null);
+    }
   }, [workspaceId, flowId]);
 
   useEffect(() => {
@@ -344,6 +350,12 @@ export function FlowDetailView({
     let active = true;
     const cleanups: Array<() => void> = [];
     void subscribeTauriEvent<string>("zeroflow://flow-updated", (fid) => {
+      if (active && fid === flowId) {
+        void loadAll();
+      }
+    }).then((fn) => cleanups.push(fn));
+
+    void subscribeTauriEvent<string>("zeroflow://approval-updated", (fid) => {
       if (active && fid === flowId) {
         void loadAll();
       }
@@ -481,6 +493,7 @@ export function FlowDetailView({
         warnings: [],
       });
 
+      sendingChatRef.current = true;
       try {
         await api.chatOrchestrator(
           workspaceId,
@@ -495,6 +508,7 @@ export function FlowDetailView({
         setBusyMsg(String(e));
         await loadAll().catch(() => {});
       } finally {
+        sendingChatRef.current = false;
         setOptimisticHuman(null);
         setLiveTurn(null);
       }
@@ -503,9 +517,7 @@ export function FlowDetailView({
   );
 
   const isOrchestratorBusy =
-    Boolean(liveTurn) ||
-    Boolean(detail?.orchestrator_busy) ||
-    (detail?.active_nodes?.length ?? 0) > 0;
+    Boolean(liveTurn) || Boolean(detail?.orchestrator_busy);
 
   // Auto-drain queued follow-up messages when turn completes cleanly (NOT when manually interrupted)
   useEffect(() => {
@@ -730,6 +742,40 @@ export function FlowDetailView({
             items={displayedOrchMessages}
             liveTurn={liveTurn}
             onRevertTurn={(id) => void handleRevertTurn(id)}
+          />
+
+          <InlineApprovalDock
+            workspaceId={workspaceId}
+            approvals={detail.approvals}
+            onResolved={loadAll}
+            onOpenApprovalCenter={onOpenApprovals}
+          />
+
+          <DispatchedAgentsBar
+            sessions={detail.agent_sessions ?? []}
+            selectedNodeKey={selectedNode}
+            onSelectSession={(sess) => {
+              setSelectedNode(sess.node_key);
+              setRightOpen(true);
+              setRightTab("subagent");
+            }}
+            onInterruptNode={async (nodeKey) => {
+              try {
+                await api.interruptNode(workspaceId, flowId, nodeKey);
+                await loadAll();
+              } catch (e) {
+                setBusyMsg(String(e));
+              }
+            }}
+            onSendMessage={async (runId, msg) => {
+              try {
+                await api.sendAgentMessage(workspaceId, flowId, runId, msg);
+                setBusyMsg(`已向会话 ${runId} 发送消息`);
+                await loadAll();
+              } catch (e) {
+                setBusyMsg(String(e));
+              }
+            }}
           />
 
           <ChatComposer
