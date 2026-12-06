@@ -291,7 +291,7 @@ impl DesktopAppState {
             )
         });
         let flow = engine
-            .start_flow(&fid, workflow_yaml, inputs)
+            .create_flow(&fid, workflow_yaml, inputs)
             .map_err(|e| e.to_string())?;
         self.emit_event("zeroflow://flow-updated", flow.flow_id.clone());
         Ok(flow)

@@ -2,8 +2,41 @@
    XYFlow (React Flow) Theme-Aware Overrides, Studio & Live Topology Graph
    ========================================================================== */
 
-.zf-studio-canvas,
+.zf-topo-shell {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--zf-bg-inset);
+}
+
+.zf-topo-breadcrumb {
+  border-radius: 0;
+  border-left: none;
+  border-right: none;
+  border-top: none;
+  flex-shrink: 0;
+}
+
+.zf-topo-canvas-host {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+}
+
+.zf-studio-canvas {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: var(--zf-bg-inset);
+}
+
 .zf-topo-canvas {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   min-height: 0;
@@ -81,12 +114,16 @@
 }
 
 .zf-studio-canvas .zf-flow-node > .react-flow__handle-top,
-.zf-studio-canvas .zf-studio-control-node > .react-flow__handle-top {
+.zf-studio-canvas .zf-studio-control-node > .react-flow__handle-top,
+.zf-topo-canvas .zf-flow-node > .react-flow__handle-top,
+.zf-topo-canvas .zf-topo-control-node > .react-flow__handle-top {
   top: -1px;
 }
 
 .zf-studio-canvas .zf-studio-control-node > .react-flow__handle-bottom,
-.zf-studio-canvas .zf-studio-port-item > .react-flow__handle-bottom {
+.zf-studio-canvas .zf-studio-port-item > .react-flow__handle-bottom,
+.zf-topo-canvas .zf-topo-control-node > .react-flow__handle-bottom,
+.zf-topo-canvas .zf-studio-port-item > .react-flow__handle-bottom {
   bottom: -1px;
   left: 50%;
 }
@@ -136,12 +173,21 @@
   box-shadow: 0 0 0 2px var(--zf-accent-soft);
 }
 
+.zf-studio-edge-label.is-readonly {
+  pointer-events: none;
+  cursor: default;
+}
+
 .zf-topo-canvas .react-flow__handle {
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
   background: var(--zf-bg-surface);
-  border: 1.5px solid var(--zf-border-strong);
-  opacity: 0.9;
+  border: 2px solid var(--zf-border-strong);
+  opacity: 0.95;
+}
+
+.zf-topo-canvas .react-flow__handle.is-next {
+  border-color: var(--zf-accent);
 }
 
 /* Flowing Animated Arrow Edges */
@@ -204,9 +250,14 @@
 
 .zf-topo-canvas .zf-edge-dynamic .react-flow__edge-path {
   stroke: var(--zf-dynamic);
-  stroke-width: 2;
+  stroke-width: 1.9;
   stroke-dasharray: 6 6;
-  animation: zf-edge-flow 1.1s linear infinite;
+  animation: none;
+}
+
+.zf-topo-canvas .zf-edge-dynamic.is-active .react-flow__edge-path {
+  stroke-width: 2.2;
+  animation: zf-edge-flow 0.85s linear infinite;
 }
 
 .zf-topo-canvas .zf-edge-error .react-flow__edge-path,
@@ -522,6 +573,71 @@
 .zf-flow-node.is-workflow {
   border-color: var(--zf-info-border);
   background: var(--zf-bg-surface);
+}
+
+/* Topology Live Status Overrides on Editor-Style Node Cards */
+.zf-flow-node.zf-topo-studio-node {
+  cursor: pointer;
+}
+
+.zf-flow-node.zf-topo-studio-node:hover {
+  border-color: var(--zf-border-strong);
+}
+
+.zf-flow-node.zf-topo-studio-node.is-running {
+  border-color: var(--zf-info);
+  box-shadow: 0 0 0 2px var(--zf-info-soft), var(--zf-shadow-md);
+}
+
+.zf-flow-node.zf-topo-studio-node.is-waiting {
+  border-color: var(--zf-warn);
+  box-shadow: 0 0 0 2px var(--zf-warn-soft), var(--zf-shadow-md);
+}
+
+.zf-flow-node.zf-topo-studio-node.is-completed {
+  border-color: var(--zf-ok-border);
+}
+
+.zf-flow-node.zf-topo-studio-node.is-failed {
+  border-color: var(--zf-err-border);
+}
+
+.zf-flow-node.zf-topo-studio-node.is-interrupted {
+  border-color: var(--zf-warn-border);
+}
+
+.zf-flow-node.zf-topo-studio-node.is-selected {
+  border-style: solid;
+  border-color: var(--zf-accent);
+  box-shadow: 0 0 0 2px var(--zf-accent-soft), var(--zf-shadow-md);
+}
+
+.zf-topo-node-top-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.zf-topo-stop-btn {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid var(--zf-err-border);
+  background: var(--zf-err-soft);
+  color: var(--zf-err-fg);
+  cursor: pointer;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-topo-stop-btn:hover {
+  background: var(--zf-err);
+  color: #ffffff;
 }
 
 /* Studio Control Nodes (start / end) */

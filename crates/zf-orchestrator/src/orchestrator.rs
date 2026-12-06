@@ -690,6 +690,16 @@ impl OrchestratorService {
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<TranscriptItemRecord, OrchestratorError> {
         let store = self.engine.store();
+        // 人类发送首条对话指令时正式激活处于 Pending 的工作流与开始节点
+        if let Ok(cur_flow) = store.get_flow(flow_id) {
+            let start_pending = store
+                .get_node(flow_id, "start")
+                .is_ok_and(|n| n.status == "pending");
+            if cur_flow.status == "pending" || start_pending {
+                let _ = self.engine.begin_flow(flow_id);
+                self.notify_flow_updated(flow_id);
+            }
+        }
         let flow = store.get_flow(flow_id)?;
         let wf = parse_workflow_yaml(&flow.workflow_yaml)?;
         let orch_eff = self.resolve_orchestrator_effective_config(
@@ -1078,6 +1088,12 @@ impl OrchestratorService {
         semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<RunOutcome, OrchestratorError> {
+        if let Ok(cur_flow) = self.engine.store().get_flow(flow_id) {
+            if cur_flow.status == "pending" {
+                let _ = self.engine.begin_flow(flow_id);
+                self.notify_flow_updated(flow_id);
+            }
+        }
         let node_before = self.engine.store().get_node(flow_id, node_key)?;
 
         if node_before.is_dynamic {

@@ -11,11 +11,11 @@ import {
   PanelRightOpen,
   RotateCcw,
   ShieldAlert,
+  Square,
   Trash2,
 } from "lucide-react";
 import { api, subscribeTauriEvent } from "../api";
 import { ChatComposer } from "../components/chat/ChatComposer";
-import { DispatchedAgentsBar } from "../components/chat/DispatchedAgentsBar";
 import { InlineApprovalDock } from "../components/chat/InlineApprovalDock";
 import { T3MessagesTimeline } from "../components/chat/T3MessagesTimeline";
 import {
@@ -56,6 +56,16 @@ interface Props {
   onBack: () => void;
   onOpenApprovals: () => void;
 }
+
+const LIVE_SUBAGENT_STATUSES = new Set([
+  "running",
+  "expanding",
+  "verifying",
+  "waiting_approval",
+  "waiting_for_approval",
+  "waiting_review",
+  "waiting_plan_approval",
+]);
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -429,28 +439,48 @@ export function FlowDetailView({
   }, [workspaceId, flowId, loadAll]);
 
   useEffect(() => {
-    if (!selectedNode) return;
-    void api.listTranscripts(flowId, "subagent", selectedNode).then(setSubMessages);
-  }, [flowId, selectedNode, detail?.flow.updated_at]);
-
-  useEffect(() => {
     if (!detail) return;
-    const runningNodes = new Set(
-      detail.nodes.filter((n) => n.status === "running").map((n) => `node:${n.node_key}`)
+    const liveNodeKeys = new Set<string>(
+      (detail.active_nodes ?? []).map((nk) => `node:${nk}`)
     );
-    setLiveSubTurns((prev) => {
-      let changed = false;
-      const next: Record<string, LiveStreamingTurn> = {};
-      for (const [k, v] of Object.entries(prev)) {
-        if (runningNodes.has(k)) {
-          next[k] = v;
-        } else {
-          changed = true;
+    for (const n of detail.nodes) {
+      if (LIVE_SUBAGENT_STATUSES.has(n.status)) {
+        liveNodeKeys.add(`node:${n.node_key}`);
+      }
+    }
+
+    let cancelled = false;
+    const syncSubTraceAndPrune = async () => {
+      if (selectedNode) {
+        try {
+          const items = await api.listTranscripts(flowId, "subagent", selectedNode);
+          if (!cancelled) {
+            setSubMessages(items);
+          }
+        } catch {
+          // ignore transient fetch errors
         }
       }
-      return changed ? next : prev;
-    });
-  }, [detail]);
+      if (cancelled) return;
+      setLiveSubTurns((prev) => {
+        let changed = false;
+        const next: Record<string, LiveStreamingTurn> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (liveNodeKeys.has(k)) {
+            next[k] = v;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    };
+
+    void syncSubTraceAndPrune();
+    return () => {
+      cancelled = true;
+    };
+  }, [flowId, selectedNode, detail]);
 
   const buildChatPrompt = (text: string, attachments: ChatAttachment[], slashCommand?: string) => {
     const parts: string[] = [];
@@ -626,6 +656,20 @@ export function FlowDetailView({
     await loadAll();
   };
 
+  const handleInterruptNode = useCallback(
+    (nodeKey: string) => {
+      void (async () => {
+        try {
+          await api.interruptNode(workspaceId, flowId, nodeKey);
+          await loadAll();
+        } catch (e) {
+          setBusyMsg(String(e));
+        }
+      })();
+    },
+    [workspaceId, flowId, loadAll]
+  );
+
   const handleToggleArchive = async () => {
     if (!detail) return;
     try {
@@ -689,6 +733,14 @@ export function FlowDetailView({
       ? [...orchMessages, optimisticHuman]
       : orchMessages;
   const activeRightSubTurn = selectedNode ? liveSubTurns[`node:${selectedNode}`] ?? null : null;
+  const selectedNodeRec = selectedNode
+    ? detail.nodes.find((n) => n.node_key === selectedNode) ?? null
+    : null;
+  const canStopSelectedNode = Boolean(
+    selectedNodeRec &&
+      (LIVE_SUBAGENT_STATUSES.has(selectedNodeRec.status) ||
+        detail.active_nodes.includes(selectedNodeRec.node_key))
+  );
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
@@ -739,7 +791,7 @@ export function FlowDetailView({
       )}
 
       <div className={`zf-flow-detail-grid ${rightOpen ? "" : "is-right-collapsed"}`.trim()}>
-        {/* 左栏：动态展开折叠的节点与嵌套子工作流拓扑 */}
+        {/* 左栏：对齐编排器风格的实时节点拓扑（支持子工作流钻取与面包屑导航） */}
         <Panel>
           <PanelHeader
             title="节点拓扑"
@@ -750,12 +802,23 @@ export function FlowDetailView({
               </Badge>
             }
           />
-          <div style={{ flex: 1, minHeight: 0, position: "relative" }}>
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              flex: 1,
+              minHeight: 0,
+              position: "relative",
+            }}
+          >
             <FlowTopologyGraph
+              flowId={detail.flow.flow_id}
+              flowStatus={detail.flow.status}
               nodes={detail.nodes}
               edges={detail.edges}
               selectedNodeKey={selectedNode}
               onSelectNode={setSelectedNode}
+              onInterruptNode={handleInterruptNode}
             />
           </div>
         </Panel>
@@ -777,33 +840,6 @@ export function FlowDetailView({
             onOpenApprovalCenter={onOpenApprovals}
           />
 
-          <DispatchedAgentsBar
-            sessions={detail.agent_sessions ?? []}
-            selectedNodeKey={selectedNode}
-            onSelectSession={(sess) => {
-              setSelectedNode(sess.node_key);
-              setRightOpen(true);
-              setRightTab("subagent");
-            }}
-            onInterruptNode={async (nodeKey) => {
-              try {
-                await api.interruptNode(workspaceId, flowId, nodeKey);
-                await loadAll();
-              } catch (e) {
-                setBusyMsg(String(e));
-              }
-            }}
-            onSendMessage={async (runId, msg) => {
-              try {
-                await api.sendAgentMessage(workspaceId, flowId, runId, msg);
-                setBusyMsg(`已向会话 ${runId} 发送消息`);
-                await loadAll();
-              } catch (e) {
-                setBusyMsg(String(e));
-              }
-            }}
-          />
-
           <ChatComposer
             runtimeConfigs={runtimeConfigs}
             selectedRuntimeId={runtimeChoice}
@@ -818,7 +854,6 @@ export function FlowDetailView({
             onSend={handleSendChat}
             onExecuteSlash={handleExecuteSlash}
             isBusy={isOrchestratorBusy}
-            activeNodes={detail.active_nodes}
             queuedMessages={queuedMessages}
             onInterrupt={() => void handleInterrupt()}
             onQueueMessage={handleQueueMessage}
@@ -854,12 +889,24 @@ export function FlowDetailView({
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "space-between",
+                      gap: 6,
                       fontSize: "var(--zf-text-xs)",
                       color: "var(--zf-text-muted)",
                     }}
                   >
                     <code className="zf-inline-code">{selectedNode ?? "-"}</code>
-                    <Badge variant="neutral">Read-Only</Badge>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      {canStopSelectedNode && selectedNode && (
+                        <Button
+                          variant="danger"
+                          size="xs"
+                          onClick={() => handleInterruptNode(selectedNode)}
+                        >
+                          <Square size={10} fill="currentColor" /> 停止
+                        </Button>
+                      )}
+                      <Badge variant="neutral">Read-Only</Badge>
+                    </div>
                   </div>
 
                   <T3MessagesTimeline

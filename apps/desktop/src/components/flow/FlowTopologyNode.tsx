@@ -1,11 +1,17 @@
-import { memo } from "react";
-import { Handle, Position, type Node, type NodeProps } from "@xyflow/react";
+import { memo, useEffect } from "react";
 import {
-  ChevronDown,
-  ChevronRight,
+  Handle,
+  Position,
+  useUpdateNodeInternals,
+  type Node,
+  type NodeProps,
+} from "@xyflow/react";
+import {
   FolderTree,
   Layers,
+  Maximize2,
   PlayCircle,
+  Square,
   StopCircle,
 } from "lucide-react";
 import type { NodeRecord, OutputPortSpec } from "../../types";
@@ -13,42 +19,64 @@ import { Badge, StatusBadge } from "../ui";
 
 export interface FlowTopologyNodeData extends Record<string, unknown> {
   node: NodeRecord;
+  order: number;
   selected: boolean;
   isContainer: boolean;
-  isExpanded: boolean;
   childCount: number;
   doneChildCount: number;
-  onToggleExpand?: (nodeKey: string) => void;
+  hasRunningDescendant: boolean;
+  onEnterSubworkflow?: (nodeKey: string) => void;
+  onInterruptNode?: (nodeKey: string) => void;
 }
 
 export type FlowTopologyNodeType = Node<FlowTopologyNodeData, "flowNode">;
 
-const PORT_TONE: Record<string, string> = {
+const PORT_TONE_CLASS: Record<string, string> = {
   next: "is-next",
   error: "is-error",
   end: "is-end",
   branch: "is-branch",
 };
 
+function isWaitingStatus(status: string): boolean {
+  return (
+    status === "waiting_approval" ||
+    status === "waiting_for_approval" ||
+    status === "waiting_review" ||
+    status === "waiting_plan_approval"
+  );
+}
+
 export const FlowTopologyNode = memo(function FlowTopologyNode({
+  id,
   data,
 }: NodeProps<FlowTopologyNodeType>) {
+  const updateNodeInternals = useUpdateNodeInternals();
   const {
     node,
+    order,
     selected,
     isContainer,
-    isExpanded,
     childCount,
     doneChildCount,
-    onToggleExpand,
+    hasRunningDescendant,
+    onEnterSubworkflow,
+    onInterruptNode,
   } = data;
 
   const isStart = node.kind === "start";
   const isEnd = node.kind === "end";
   const isControl = isStart || isEnd;
   const isWorkflow = node.kind === "workflow";
-  const isRunning = node.status === "running";
+  const isRunning = node.status === "running" || hasRunningDescendant;
+  const isWaiting = isWaitingStatus(node.status);
   const isCompleted = node.status === "completed";
+  const isFailed = node.status === "failed";
+  const isInterrupted = node.status === "interrupted";
+  const canStop =
+    !isControl &&
+    Boolean(onInterruptNode) &&
+    (node.status === "running" || node.status === "waiting_for_approval");
 
   const outputs: OutputPortSpec[] = isEnd
     ? []
@@ -56,130 +84,166 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
     ? node.outputs
     : [{ id: "next", kind: "next", label: "下一步" }];
 
+  const outputsSignature = outputs.map((p) => `${p.id}:${p.label}`).join("|");
+
+  useEffect(() => {
+    updateNodeInternals(id);
+  }, [id, node.kind, outputsSignature, updateNodeInternals]);
+
   if (isControl) {
     return (
       <div
         className={[
           "zf-topo-control-node",
           `is-${node.kind}`,
-          isRunning ? "is-running" : "",
+          node.status === "running" ? "is-running" : "",
           isCompleted ? "is-completed" : "",
           selected ? "is-selected" : "",
         ]
           .filter(Boolean)
           .join(" ")}
       >
-        {!isStart && <Handle id="in" type="target" position={Position.Top} />}
+        {!isStart && (
+          <Handle id="in" type="target" position={Position.Top} className="zf-port-handle is-in" />
+        )}
         <div className="zf-topo-control-inner">
-          {isRunning ? (
+          {node.status === "running" ? (
             <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
           ) : isStart ? (
             <PlayCircle size={13} className="zf-control-icon is-start" />
           ) : (
             <StopCircle size={13} className="zf-control-icon is-end" />
           )}
-          <span>{node.title}</span>
+          <span>{node.title || (isStart ? "开始" : "结束")}</span>
           <StatusBadge status={node.status} />
         </div>
-        {!isEnd && <Handle id="next" type="source" position={Position.Bottom} />}
+        {!isEnd && (
+          <Handle
+            id="next"
+            type="source"
+            position={Position.Bottom}
+            className="zf-port-handle is-next"
+          />
+        )}
       </div>
     );
   }
 
+  const agentShort = node.agent_id
+    ? node.agent_id.split("/").pop()?.replace(/\.md$/i, "") ?? node.agent_id
+    : node.node_id;
+
   return (
     <div
       className={[
-        "zf-topo-node",
+        "zf-flow-node",
+        "zf-topo-studio-node",
         isWorkflow ? "is-workflow" : "",
         node.is_dynamic ? "is-dynamic" : "",
         isRunning ? "is-running" : "",
+        isWaiting ? "is-waiting" : "",
         isCompleted ? "is-completed" : "",
-        isExpanded ? "is-expanded" : "",
+        isFailed ? "is-failed" : "",
+        isInterrupted ? "is-interrupted" : "",
         selected ? "is-selected" : "",
       ]
         .filter(Boolean)
         .join(" ")}
     >
-      <Handle id="in" type="target" position={Position.Top} />
+      <Handle id="in" type="target" position={Position.Top} className="zf-port-handle is-in" />
 
-      <div className="zf-topo-node-head">
-        <div
-          className="zf-topo-node-title"
-          title={node.title}
-          style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}
-        >
-          {isRunning && (
-            <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
-          )}
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-            {node.title}
+      <div className="zf-flow-node-body">
+        <div className="zf-flow-node-top">
+          <div className="zf-flow-node-top-left">
+            <span className="zf-flow-node-order">#{String(order).padStart(2, "0")}</span>
+            {isWorkflow && (
+              <Badge variant="info">
+                <FolderTree size={10} /> 工作流
+              </Badge>
+            )}
+            {node.is_dynamic && (
+              <Badge variant="dynamic">
+                <Layers size={10} /> 动态
+              </Badge>
+            )}
+          </div>
+
+          <div className="zf-topo-node-top-right">
+            <StatusBadge status={node.status} />
+            {canStop && (
+              <button
+                type="button"
+                className="zf-topo-stop-btn nodrag nopan"
+                title="停止该节点"
+                aria-label={`停止节点 ${node.title}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onInterruptNode?.(node.node_key);
+                }}
+              >
+                <Square size={9} fill="currentColor" />
+              </button>
+            )}
+            {isContainer && childCount > 0 && onEnterSubworkflow && (
+              <button
+                type="button"
+                className="zf-studio-subflow-icon-btn nodrag nopan"
+                title="进入内部编排"
+                aria-label="进入内部编排"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onEnterSubworkflow(node.node_key);
+                }}
+              >
+                <Maximize2 size={11} />
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="zf-flow-node-title" title={node.title}>
+          {node.title}
+        </div>
+
+        <div className="zf-flow-node-meta">
+          <span>
+            {node.runtime_id ?? "default"}
+            {node.attempts > 0 ? ` · #${node.attempts}` : ""}
+          </span>
+          <span className="zf-flow-node-meta-right">
+            {isContainer && childCount > 0
+              ? `${doneChildCount}/${childCount} 节点`
+              : agentShort}
           </span>
         </div>
-        <StatusBadge status={node.status} />
-      </div>
 
-      <div className="zf-topo-node-meta">
-        <span className="zf-mono">{node.node_id}</span>
-        <span>·</span>
-        <span className="zf-mono">{node.runtime_id ?? "default"}</span>
-        {node.attempts > 0 && (
-          <>
-            <span>·</span>
-            <span className="zf-tabular">#{node.attempts}</span>
-          </>
-        )}
-        {isWorkflow && (
-          <Badge variant="info">
-            <FolderTree size={10} /> 工作流
-          </Badge>
-        )}
-        {node.is_dynamic && (
-          <Badge variant="dynamic">
-            <Layers size={10} /> dynamic
-          </Badge>
+        {node.last_summary && (
+          <div className="zf-topo-summary" title={node.last_summary}>
+            {node.last_summary}
+          </div>
         )}
       </div>
 
-      {isContainer && (
-        <button
-          type="button"
-          className="zf-topo-wf-toggle nodrag nopan"
-          onClick={(e) => {
-            e.stopPropagation();
-            onToggleExpand?.(node.node_key);
-          }}
-        >
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-            {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-            <span>{isExpanded ? "收起内部节点" : "展开内部节点"}</span>
-          </span>
-          <span className="zf-mono zf-tabular">
-            {doneChildCount}/{childCount}
-          </span>
-        </button>
-      )}
-
-      {node.last_summary && !isContainer && (
-        <div className="zf-topo-summary" title={node.last_summary}>
-          {node.last_summary}
-        </div>
-      )}
-
-      {outputs.map((port, idx) => {
-        const leftPct = ((idx + 1) / (outputs.length + 1)) * 100;
-        const tone = PORT_TONE[port.kind] ?? "is-next";
-        return (
-          <Handle
-            key={port.id}
-            id={port.id}
-            type="source"
-            position={Position.Bottom}
-            style={{ left: `${leftPct}%` }}
-            className={`zf-port-handle ${tone}`}
-            title={`${port.label || port.id} (${port.kind})`}
-          />
-        );
-      })}
+      <div className="zf-studio-ports-row">
+        {outputs.map((port) => {
+          const tone = PORT_TONE_CLASS[port.kind] ?? "is-next";
+          return (
+            <div
+              key={port.id}
+              className="zf-studio-port-item"
+              title={`${port.label || port.id} (${port.id})`}
+            >
+              <span className={`zf-studio-port-chip ${tone}`}>{port.label || port.id}</span>
+              <Handle
+                id={port.id}
+                type="source"
+                position={Position.Bottom}
+                className={`zf-port-handle ${tone}`}
+              />
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 });

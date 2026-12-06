@@ -127,19 +127,30 @@ export const StudioFlowEdge = memo(function StudioFlowEdge({
       />
       {labelText && (
         <EdgeLabelRenderer>
-          <button
-            type="button"
-            className={`zf-studio-edge-label is-${tone} ${selected ? "is-selected" : ""} nodrag nopan`.trim()}
-            style={{
-              transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
-            }}
-            onClick={(e) => {
-              e.stopPropagation();
-              data?.onSelectEdge?.(id);
-            }}
-          >
-            {labelText}
-          </button>
+          {data?.onSelectEdge ? (
+            <button
+              type="button"
+              className={`zf-studio-edge-label is-${tone} ${selected ? "is-selected" : ""} nodrag nopan`.trim()}
+              style={{
+                transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
+              }}
+              onClick={(e) => {
+                e.stopPropagation();
+                data.onSelectEdge?.(id);
+              }}
+            >
+              {labelText}
+            </button>
+          ) : (
+            <span
+              className={`zf-studio-edge-label is-${tone} is-readonly`.trim()}
+              style={{
+                transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
+              }}
+            >
+              {labelText}
+            </span>
+          )}
         </EdgeLabelRenderer>
       )}
     </>

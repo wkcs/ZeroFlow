@@ -104,13 +104,26 @@ nodes:
         .await
         .unwrap();
     assert_eq!(flow.flow_id, "flow-ui-001");
+    assert_eq!(flow.status, "pending");
+    assert_eq!(
+        state.store.get_node("flow-ui-001", "start").unwrap().status,
+        "pending"
+    );
 
-    // 5. 编排对话
+    // 5. 编排对话（首次发消息后才激活工作流与开始节点）
     let chat = state
         .svc_chat_orchestrator(&ws.id, "flow-ui-001", "请汇报当前状态")
         .await
         .unwrap();
     assert!(chat.content.contains("clarify"));
+    assert_eq!(
+        state.store.get_flow("flow-ui-001").unwrap().status,
+        "running"
+    );
+    assert_eq!(
+        state.store.get_node("flow-ui-001", "start").unwrap().status,
+        "running"
+    );
 
     // 6. 使用 zero runtime 通过本地 IPC 登记 PRD 并自动触发 Gerrit Review 门禁
     let draft = dir.path().join("ui_prd.md");
