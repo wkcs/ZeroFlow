@@ -6,7 +6,16 @@ import {
   type Node,
   type NodeProps,
 } from "@xyflow/react";
-import { FolderTree, Layers, Maximize2 } from "lucide-react";
+import {
+  Bot,
+  FileText,
+  FolderTree,
+  GitBranch,
+  Layers,
+  Maximize2,
+  RotateCcw,
+  ShieldCheck,
+} from "lucide-react";
 import type { NodeKind, OutputPortSpec } from "../../types";
 import { Badge } from "../ui";
 
@@ -17,9 +26,16 @@ export interface StudioFlowNodeData extends Record<string, unknown> {
   kind: NodeKind;
   dynamic: boolean;
   outputs: OutputPortSpec[];
-  runtime?: string;
-  agent?: string;
+  agentLabel?: string;
+  agentRuntime?: string;
   subNodeCount?: number;
+  artifactCount?: number;
+  hasReviewGate?: boolean;
+  reviewRequired?: boolean;
+  hasWhen?: boolean;
+  worktreeMode?: string;
+  hasFailurePolicy?: boolean;
+  onSelectNode?: (nodeId: string) => void;
   onEnterSubworkflow?: (nodeId: string) => void;
 }
 
@@ -47,23 +63,31 @@ export const StudioFlowNode = memo(function StudioFlowNode({
     ? []
     : data.outputs && data.outputs.length > 0
     ? data.outputs
-    : [{ id: "next", kind: "next", label: "下一步" }];
+    : [{ id: "next", kind: "next", label: isStart ? "开始" : "下一步" }];
 
-  const outputsSignature = outputs.map((p) => `${p.id}:${p.label}`).join("|");
+  const outputsSignature = outputs.map((p) => `${p.id}:${p.label}:${p.kind}`).join("|");
 
   useEffect(() => {
     updateNodeInternals(id);
   }, [id, data.kind, outputsSignature, updateNodeInternals]);
 
+  const handleCardPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest(".react-flow__handle, .zf-studio-subflow-icon-btn")) return;
+    data.onSelectNode?.(data.nodeId);
+  };
+
   if (isControl) {
     return (
       <div
         className={`zf-studio-control-node is-${data.kind} ${selected ? "is-selected" : ""}`.trim()}
+        onPointerDown={handleCardPointerDown}
       >
         {!isStart && (
           <Handle id="in" type="target" position={Position.Top} className="zf-port-handle is-in" />
         )}
-        <span className="zf-studio-control-title">{isStart ? "开始" : "结束"}</span>
+        <span className="zf-studio-control-title">{data.title || (isStart ? "开始" : "结束")}</span>
         {!isEnd && (
           <Handle
             id="next"
@@ -76,16 +100,25 @@ export const StudioFlowNode = memo(function StudioFlowNode({
     );
   }
 
+  const hasIndicators =
+    (data.artifactCount ?? 0) > 0 ||
+    Boolean(data.hasReviewGate) ||
+    Boolean(data.hasWhen) ||
+    data.worktreeMode === "isolated" ||
+    Boolean(data.hasFailurePolicy);
+
   return (
     <div
       className={[
         "zf-flow-node",
+        "zf-studio-card",
         isWorkflow ? "is-workflow" : "",
         data.dynamic ? "is-dynamic" : "",
         selected ? "is-selected" : "",
       ]
         .filter(Boolean)
         .join(" ")}
+      onPointerDown={handleCardPointerDown}
     >
       <Handle id="in" type="target" position={Position.Top} className="zf-port-handle is-in" />
 
@@ -126,15 +159,49 @@ export const StudioFlowNode = memo(function StudioFlowNode({
         </div>
 
         <div className="zf-flow-node-meta">
-          <span>{data.runtime || "default"}</span>
+          <span className="zf-studio-node-agent-chip" title={`跟随 Agent: ${data.agentLabel || "未指定"}`}>
+            <Bot size={11} />
+            <span>{data.agentLabel || "未指定 Agent"}</span>
+          </span>
           <span className="zf-flow-node-meta-right">
             {isWorkflow
               ? `${data.subNodeCount ?? 0} 节点`
-              : data.agent
-              ? data.agent.split("/").pop()
-              : "agent"}
+              : data.agentRuntime || "跟随 Agent"}
           </span>
         </div>
+
+        {hasIndicators && (
+          <div className="zf-studio-node-indicators">
+            {(data.artifactCount ?? 0) > 0 && (
+              <span className="zf-studio-node-ind" title={`声明 ${data.artifactCount} 个交付产物`}>
+                <FileText size={10} /> {data.artifactCount}
+              </span>
+            )}
+            {data.hasReviewGate && (
+              <span
+                className={`zf-studio-node-ind ${data.reviewRequired ? "is-warn" : "is-info"}`}
+                title={data.reviewRequired ? "必经人工评审门禁" : "可选人工评审门禁"}
+              >
+                <ShieldCheck size={10} /> 门禁
+              </span>
+            )}
+            {data.hasWhen && (
+              <span className="zf-studio-node-ind" title="配置了条件执行表达式">
+                <GitBranch size={10} /> 条件
+              </span>
+            )}
+            {data.worktreeMode === "isolated" && (
+              <span className="zf-studio-node-ind" title="独立 Worktree 隔离">
+                隔离
+              </span>
+            )}
+            {data.hasFailurePolicy && (
+              <span className="zf-studio-node-ind is-err" title="配置了失败返工策略">
+                <RotateCcw size={10} /> 返工
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="zf-studio-ports-row">
