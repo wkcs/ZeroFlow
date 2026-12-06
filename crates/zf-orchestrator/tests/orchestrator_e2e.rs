@@ -1723,3 +1723,331 @@ nodes:
         host.shutdown().await;
     }
 }
+
+fn subworkflow_stop_test_yaml() -> &'static str {
+    r#"
+schema: zeroflow/v1
+id: stop-cascade-demo
+name: 停止级联测试流
+version: 1.0.0
+orchestrator:
+  agent: zf.core/orchestrator
+  runtime: zero
+  model: zero/deterministic-v1
+shared:
+  runtime: zero
+  model: zero/deterministic-v1
+nodes:
+  - id: start
+    order: 0
+    name: 开始
+    kind: start
+  - id: clarify
+    order: 1
+    name: 需求澄清
+    kind: task
+    agent: zf.core/worker
+  - id: dev
+    order: 2
+    name: 开发子流
+    kind: workflow
+    agent: zf.core/orchestrator
+    workflow:
+      nodes:
+        - id: impl
+          order: 1
+          name: 编码实现
+          kind: task
+          agent: zf.core/worker
+  - id: end
+    order: 3
+    name: 结束
+    kind: end
+edges:
+  - id: e1
+    source: start
+    source_output: next
+    target: clarify
+  - id: e2
+    source: start
+    source_output: next
+    target: dev
+  - id: e3
+    source: clarify
+    source_output: next
+    target: end
+  - id: e4
+    source: dev
+    source_output: next
+    target: end
+"#
+}
+
+#[tokio::test]
+async fn interrupt_flow_stops_idle_orchestrator_with_running_children_and_nested_subworkflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("stop_flow.db")).unwrap();
+    let engine = WorkflowEngine::new("ws-stop", "Stop", dir.path(), &root, store.clone()).unwrap();
+    let flow_id = "flow-stop-idle-orch";
+    engine
+        .start_flow(flow_id, subworkflow_stop_test_yaml(), serde_json::json!({}))
+        .unwrap();
+    engine.begin_flow(flow_id).unwrap();
+
+    let zpf_dir = dir.path().join("zpf_stop_flow");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = Arc::new(ZeroFlowZpfHost::boot(&zpf_dir, dir.path()).await.unwrap());
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("stop-idle-orch-e2e");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-stop",
+    );
+    let mut ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer,
+        Arc::new(zf_orchestrator::OrchestratorIpcHandler::new(orch.clone())),
+    )
+    .await
+    .unwrap();
+
+    let orch_sess = orch
+        .ensure_root_orchestrator_session(flow_id, "zero", Some("zero/deterministic-v1"), None)
+        .unwrap();
+
+    let clarify_r = orch
+        .dispatch_node_async(
+            flow_id,
+            "clarify",
+            "[SIM:STALL]",
+            Some(&orch_sess.run_id),
+            "_orchestrator",
+            Duration::from_secs(30),
+            None,
+        )
+        .unwrap();
+    let dev_r = orch
+        .dispatch_node_async(
+            flow_id,
+            "dev",
+            "[SIM:STALL]",
+            Some(&orch_sess.run_id),
+            "_orchestrator",
+            Duration::from_secs(30),
+            None,
+        )
+        .unwrap();
+    let impl_r = orch
+        .dispatch_node_async(
+            flow_id,
+            "dev/impl",
+            "[SIM:STALL]",
+            Some(&dev_r.run_id),
+            "dev",
+            Duration::from_secs(30),
+            None,
+        )
+        .unwrap();
+
+    // 顶层编排器此时并未运行，但存在运行中的子节点与嵌套子工作流子节点
+    assert!(!orch.is_orchestrator_running(flow_id));
+    assert!(orch.is_flow_busy(flow_id));
+    let active = orch.active_node_keys(flow_id);
+    assert!(active.contains(&"clarify".to_string()));
+    assert!(active.contains(&"dev".to_string()));
+    assert!(active.contains(&"dev/impl".to_string()));
+
+    let interrupted = orch.interrupt_flow(flow_id).await.unwrap();
+    assert!(interrupted.contains(&"clarify".to_string()));
+    assert!(interrupted.contains(&"dev".to_string()));
+    assert!(interrupted.contains(&"dev/impl".to_string()));
+    assert!(orch.active_node_keys(flow_id).is_empty());
+    assert!(!orch.is_flow_busy(flow_id));
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for nk in ["clarify", "dev", "dev/impl"] {
+        assert_eq!(store.get_node(flow_id, nk).unwrap().status, "interrupted");
+    }
+    for rid in [&clarify_r.run_id, &dev_r.run_id, &impl_r.run_id] {
+        assert_eq!(store.get_agent_session(rid).unwrap().status, "interrupted");
+    }
+    assert!(store.list_agent_messages(flow_id, None).unwrap().is_empty());
+    assert!(store
+        .list_transcript_items(flow_id, Some("orchestrator"), None)
+        .unwrap()
+        .is_empty());
+
+    ipc_srv.shutdown();
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn interrupt_node_cascades_to_subworkflow_descendants() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("stop_sub.db")).unwrap();
+    let engine = WorkflowEngine::new("ws-sub", "SubStop", dir.path(), &root, store.clone()).unwrap();
+    let flow_id = "flow-stop-subworkflow";
+    engine
+        .start_flow(flow_id, subworkflow_stop_test_yaml(), serde_json::json!({}))
+        .unwrap();
+    engine.begin_flow(flow_id).unwrap();
+
+    let zpf_dir = dir.path().join("zpf_stop_sub");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = Arc::new(ZeroFlowZpfHost::boot(&zpf_dir, dir.path()).await.unwrap());
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("stop-sub-e2e");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-sub",
+    );
+    let mut ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer,
+        Arc::new(zf_orchestrator::OrchestratorIpcHandler::new(orch.clone())),
+    )
+    .await
+    .unwrap();
+
+    let orch_sess = orch
+        .ensure_root_orchestrator_session(flow_id, "zero", Some("zero/deterministic-v1"), None)
+        .unwrap();
+
+    let clarify_r = orch
+        .dispatch_node_async(
+            flow_id,
+            "clarify",
+            "[SIM:STALL]",
+            Some(&orch_sess.run_id),
+            "_orchestrator",
+            Duration::from_secs(30),
+            None,
+        )
+        .unwrap();
+    let dev_r = orch
+        .dispatch_node_async(
+            flow_id,
+            "dev",
+            "[SIM:STALL]",
+            Some(&orch_sess.run_id),
+            "_orchestrator",
+            Duration::from_secs(30),
+            None,
+        )
+        .unwrap();
+    let impl_r = orch
+        .dispatch_node_async(
+            flow_id,
+            "dev/impl",
+            "[SIM:STALL]",
+            Some(&dev_r.run_id),
+            "dev",
+            Duration::from_secs(30),
+            None,
+        )
+        .unwrap();
+
+    // 仅停止子工作流节点 dev，应级联停止 dev 与 dev/impl，而不影响同级兄弟 clarify
+    let stopped_dev = orch.interrupt_node(flow_id, "dev").await.unwrap();
+    assert_eq!(stopped_dev.status, "interrupted");
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(store.get_node(flow_id, "dev").unwrap().status, "interrupted");
+    assert_eq!(store.get_node(flow_id, "dev/impl").unwrap().status, "interrupted");
+    assert_eq!(store.get_agent_session(&dev_r.run_id).unwrap().status, "interrupted");
+    assert_eq!(store.get_agent_session(&impl_r.run_id).unwrap().status, "interrupted");
+
+    assert_eq!(store.get_node(flow_id, "clarify").unwrap().status, "running");
+    assert!(orch.active_node_keys(flow_id) == vec!["clarify".to_string()]);
+    assert_ne!(
+        store.get_agent_session(&clarify_r.run_id).unwrap().status,
+        "interrupted"
+    );
+
+    // 清理同级运行中节点
+    let _ = orch.interrupt_flow(flow_id).await.unwrap();
+
+    ipc_srv.shutdown();
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn interrupt_flow_immediately_after_async_dispatch_cancels_booting_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("stop_boot.db")).unwrap();
+    let engine = WorkflowEngine::new("ws-boot", "BootStop", dir.path(), &root, store.clone()).unwrap();
+    let flow_id = "flow-stop-booting";
+    engine
+        .start_flow(flow_id, subworkflow_stop_test_yaml(), serde_json::json!({}))
+        .unwrap();
+    engine.begin_flow(flow_id).unwrap();
+
+    let zpf_dir = dir.path().join("zpf_stop_boot");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = Arc::new(ZeroFlowZpfHost::boot(&zpf_dir, dir.path()).await.unwrap());
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("stop-boot-e2e");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-boot",
+    );
+    let mut ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer,
+        Arc::new(zf_orchestrator::OrchestratorIpcHandler::new(orch.clone())),
+    )
+    .await
+    .unwrap();
+
+    let orch_sess = orch
+        .ensure_root_orchestrator_session(flow_id, "zero", Some("zero/deterministic-v1"), None)
+        .unwrap();
+
+    let receipt = orch
+        .dispatch_node_async(
+            flow_id,
+            "clarify",
+            "[SIM:STALL]",
+            Some(&orch_sess.run_id),
+            "_orchestrator",
+            Duration::from_secs(30),
+            None,
+        )
+        .unwrap();
+
+    // 不等待 sleep，dispatch_node_async 返回后必须立即可见且可被立即取消
+    assert!(orch.active_node_keys(flow_id).contains(&"clarify".to_string()));
+    assert!(orch.is_flow_busy(flow_id));
+
+    let _ = orch.interrupt_flow(flow_id).await.unwrap();
+    assert!(orch.active_node_keys(flow_id).is_empty());
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(store.get_node(flow_id, "clarify").unwrap().status, "interrupted");
+    assert_eq!(
+        store.get_agent_session(&receipt.run_id).unwrap().status,
+        "interrupted"
+    );
+    assert!(orch.active_node_keys(flow_id).is_empty());
+
+    ipc_srv.shutdown();
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}
