@@ -110,6 +110,42 @@ impl OrchestratorIpcHandler {
 impl IpcCommandHandler for OrchestratorIpcHandler {
     async fn handle(&self, claims: &RunTokenClaims, cmd: IpcCommand) -> IpcResponse {
         match cmd {
+            // 0. 统一异步调度命令（收敛 run / resume / cancel）
+            IpcCommand::Dispatch {
+                action,
+                target,
+                brief,
+                message,
+                session_id,
+            } => match action.trim().to_ascii_lowercase().as_str() {
+                "run" => {
+                    self.handle(
+                        claims,
+                        IpcCommand::DispatchRun {
+                            target,
+                            brief: brief.unwrap_or_default(),
+                        },
+                    )
+                    .await
+                }
+                "resume" => {
+                    self.handle(
+                        claims,
+                        IpcCommand::DispatchResume {
+                            target,
+                            session_id,
+                            message: message.or(brief),
+                        },
+                    )
+                    .await
+                }
+                "cancel" => self.handle(claims, IpcCommand::DispatchCancel { target }).await,
+                other => IpcResponse::Err {
+                    code: "INVALID_ACTION".into(),
+                    message: format!("未知 dispatch action `{other}`，仅支持 run | resume | cancel"),
+                },
+            },
+
             // 1. 异步派发节点：登记详细派发记录并后台执行，立即返回回执
             IpcCommand::DispatchRun { target, brief } => {
                 let dispatcher_node = claims.orchestrator_scope().unwrap_or("_orchestrator");
@@ -498,6 +534,150 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                 }
             }
 
+            IpcCommand::HookPreTool {
+                tool_name,
+                arguments_json,
+                call_id,
+            } => {
+                // 先执行引擎 security_floor + 内置规则检查
+                let inner_resp = self
+                    .inner
+                    .handle_with_notifier(
+                        claims,
+                        IpcCommand::HookPreTool {
+                            tool_name: tool_name.clone(),
+                            arguments_json: arguments_json.clone(),
+                            call_id: call_id.clone(),
+                        },
+                        None,
+                    )
+                    .await;
+                if let IpcResponse::Ok { ref data } = inner_resp {
+                    if data.get("decision").and_then(|v| v.as_str()) != Some("allow") {
+                        return inner_resp;
+                    }
+                }
+                // 再同步转发至 ZPF `zeroflow:hook` 插件链（供第三方扩展安全 Hook 实时拦截）
+                if let Ok(hook) = self.orchestrator.zpf_host().hook_client() {
+                    let hctx = zf_contracts::zeroflow_hook::types::HookContext {
+                        flow_id: claims.flow_id.clone(),
+                        node_id: claims
+                            .node_key
+                            .clone()
+                            .unwrap_or_else(|| "_orchestrator".into()),
+                        step_id: None,
+                        agent_id: claims
+                            .agent_run_id
+                            .clone()
+                            .unwrap_or_else(|| format!("{:?}", claims.role)),
+                        runtime_id: "hook".into(),
+                        workspace_root: self
+                            .orchestrator
+                            .engine()
+                            .workspace_root()
+                            .display()
+                            .to_string(),
+                    };
+                    let inv = zf_contracts::zeroflow_hook::types::ToolInvocation {
+                        call_id: call_id.unwrap_or_default(),
+                        tool_name,
+                        arguments_json,
+                    };
+                    if let Ok(dec) = hook
+                        .before_tool(hctx, inv, zpf_sdk::InvokeOpts::default())
+                        .await
+                    {
+                        match dec {
+                            zf_contracts::zeroflow_hook::types::HookDecision::Allow => {}
+                            zf_contracts::zeroflow_hook::types::HookDecision::Deny(reason) => {
+                                return IpcResponse::Ok {
+                                    data: serde_json::json!({
+                                        "decision": "deny",
+                                        "reason": reason,
+                                    }),
+                                };
+                            }
+                            zf_contracts::zeroflow_hook::types::HookDecision::RequireApproval(
+                                reason,
+                            ) => {
+                                return IpcResponse::Ok {
+                                    data: serde_json::json!({
+                                        "decision": "deny",
+                                        "reason": format!("该工具调用需要审批：{reason}，请先调用 `zf_permission_request`。"),
+                                    }),
+                                };
+                            }
+                            zf_contracts::zeroflow_hook::types::HookDecision::Rewrite(payload) => {
+                                return IpcResponse::Ok {
+                                    data: serde_json::json!({
+                                        "decision": "rewrite",
+                                        "payload": payload,
+                                    }),
+                                };
+                            }
+                        }
+                    }
+                }
+                IpcResponse::Ok {
+                    data: serde_json::json!({ "decision": "allow" }),
+                }
+            }
+
+            IpcCommand::HookPostTool {
+                tool_name,
+                call_id,
+                is_error,
+                output_preview,
+            } => {
+                if let Ok(hook) = self.orchestrator.zpf_host().hook_client() {
+                    let hctx = zf_contracts::zeroflow_hook::types::HookContext {
+                        flow_id: claims.flow_id.clone(),
+                        node_id: claims
+                            .node_key
+                            .clone()
+                            .unwrap_or_else(|| "_orchestrator".into()),
+                        step_id: None,
+                        agent_id: claims
+                            .agent_run_id
+                            .clone()
+                            .unwrap_or_else(|| format!("{:?}", claims.role)),
+                        runtime_id: "hook".into(),
+                        workspace_root: self
+                            .orchestrator
+                            .engine()
+                            .workspace_root()
+                            .display()
+                            .to_string(),
+                    };
+                    let inv = zf_contracts::zeroflow_hook::types::ToolInvocation {
+                        call_id: call_id.unwrap_or_default(),
+                        tool_name: tool_name.clone(),
+                        arguments_json: "{}".into(),
+                    };
+                    let _ = hook
+                        .after_tool(
+                            hctx,
+                            inv,
+                            is_error,
+                            output_preview.clone(),
+                            zpf_sdk::InvokeOpts::default(),
+                        )
+                        .await;
+                }
+                self.inner
+                    .handle_with_notifier(
+                        claims,
+                        IpcCommand::HookPostTool {
+                            tool_name,
+                            call_id: None,
+                            is_error,
+                            output_preview,
+                        },
+                        None,
+                    )
+                    .await
+            }
+
             // 6. 其他引擎命令（含阻塞式 Ask / PermissionRequest / ReviewSubmit / review_gate / PlanGate）
             other => {
                 let is_approval_event = matches!(
@@ -524,6 +704,11 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                         | IpcCommand::PermissionRequest { .. }
                         | IpcCommand::ReviewSubmit { .. }
                 );
+                let is_node_complete_target = match &other {
+                    IpcCommand::NodeComplete { target, .. } => Some(target.clone()),
+                    _ => None,
+                };
+                let is_flow_archive = matches!(&other, IpcCommand::FlowArchive { .. });
                 // 审批/评审创建后立即推送 UI 弹窗事件，再阻塞等待人类裁决
                 let notify_approval = |fid: &str| {
                     self.emit_updates(fid, true);
@@ -532,6 +717,24 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                     .inner
                     .handle_with_notifier(claims, other, Some(&notify_approval))
                     .await;
+                if let Some(target_key) = is_node_complete_target {
+                    if matches!(resp, IpcResponse::Ok { .. })
+                        && self
+                            .orchestrator
+                            .engine()
+                            .store()
+                            .get_node(&claims.flow_id, &target_key)
+                            .is_ok_and(|n| n.status == "completed")
+                    {
+                        let _ = self
+                            .orchestrator
+                            .finalize_node_worktree(&claims.flow_id, &target_key)
+                            .await;
+                    }
+                }
+                if is_flow_archive && matches!(resp, IpcResponse::Ok { .. }) {
+                    self.orchestrator.release_flow_worktrees(&claims.flow_id);
+                }
                 if is_mutating
                     && matches!(
                         resp,

@@ -1,0 +1,212 @@
+schema: zeroflow/v1
+id: hotfix-triage
+name: 缺陷定位与回归修复流
+version: 3.0.0
+description: 遵循 Superpowers 系统化调试与 TDD 修复流：四阶段根因复现诊断 -> 修复与两阶段审查子工作流 -> 全量回归验收评审并归档
+inputs:
+  bug_report:
+    type: markdown
+    required: true
+    label: 缺陷现象与复现线索
+  target_branch:
+    type: string
+    default: main
+
+orchestrator:
+  agent: zf.core/orchestrator
+
+security_floor:
+  readonly_zeroflow: true
+  disallow_native_subagent: false
+  disallow_native_ask: true
+  allow_orchestrator_patch: false
+
+nodes:
+  - id: start
+    order: 0
+    name: 开始
+    kind: start
+    outputs:
+      - id: next
+        label: 开始诊断
+        kind: next
+
+  - id: repro
+    order: 1
+    name: 根因复现与诊断
+    kind: task
+    agent: agents/debugger.md
+    skills:
+      - sp-systematic-debugging
+      - sp-verification-before-completion
+    outputs:
+      - id: next
+        label: 进入修复
+        kind: next
+      - id: error
+        label: 无法复现/阻塞
+        kind: error
+    artifacts:
+      - name: root-cause
+        type: markdown
+        template: templates/root-cause.md
+        path: triage/root-cause.md
+    review_gate:
+      artifacts:
+        - root-cause
+      required: false
+      title: 请审阅根因诊断报告
+
+  - id: fix-cycle
+    order: 2
+    name: 最小化修复与自查子工作流
+    kind: workflow
+    dynamic: false
+    worktree: isolated
+    outputs:
+      - id: next
+        label: 提交回归验收
+        kind: next
+      - id: error
+        label: 退回根因诊断
+        kind: error
+    workflow:
+      orchestrator:
+        agent: zf.core/orchestrator
+      nodes:
+        - id: start
+          order: 0
+          name: 开始
+          kind: start
+          outputs:
+            - id: next
+              label: 开始修复
+              kind: next
+        - id: patch
+          order: 1
+          name: TDD 最小化修复补丁
+          kind: task
+          agent: agents/developer.md
+          skills:
+            - sp-test-driven-development
+            - sp-verification-before-completion
+          prompt_brief: "严格依据上游 root-cause 诊断报告，先编写稳定复现缺陷的失败回归测试，再实施最小化安全修复并验证单测全绿。"
+          outputs:
+            - id: next
+              label: 进入审查
+              kind: next
+            - id: error
+              label: 根因存疑
+              kind: error
+          artifacts:
+            - name: fix-patch
+              type: code
+              path: fix/changes.patch
+        - id: self-review
+          order: 2
+          name: 两阶段代码审查与验证
+          kind: task
+          agent: agents/reviewer.md
+          skills:
+            - sp-code-review
+            - sp-verification-before-completion
+          outputs:
+            - id: next
+              label: 审查通过
+              kind: next
+            - id: error
+              label: 退回重改
+              kind: error
+          artifacts:
+            - name: verify-report
+              type: markdown
+              template: templates/verify.md
+              path: verify/review.md
+          review_gate:
+            artifacts:
+              - verify-report
+            required: false
+        - id: end
+          order: 3
+          name: 结束
+          kind: end
+      edges:
+        - id: fix-e1
+          source: start
+          source_output: next
+          target: patch
+        - id: fix-e2
+          source: patch
+          source_output: next
+          target: self-review
+        - id: fix-e3
+          source: self-review
+          source_output: error
+          target: patch
+          label: 退回修复
+        - id: fix-e4
+          source: self-review
+          source_output: next
+          target: end
+
+  - id: regression
+    order: 3
+    name: 全量回归验收与评审
+    kind: task
+    agent: agents/tester.md
+    skills:
+      - sp-verification-before-completion
+      - sp-code-review
+    outputs:
+      - id: next
+        label: 验收通过
+        kind: next
+      - id: error
+        label: 回归失败退回
+        kind: error
+    artifacts:
+      - name: test-report
+        type: markdown
+        template: templates/test-report.md
+        path: report/regression.md
+    review_gate:
+      artifacts:
+        - test-report
+      required: true
+      title: 请评审缺陷修复回归验收报告
+    on_failure:
+      rework_to: fix-cycle
+      max_reworks: 3
+
+  - id: end
+    order: 4
+    name: 结束
+    kind: end
+
+edges:
+  - id: hf-e1
+    source: start
+    source_output: next
+    target: repro
+  - id: hf-e2
+    source: repro
+    source_output: next
+    target: fix-cycle
+  - id: hf-e3
+    source: fix-cycle
+    source_output: next
+    target: regression
+  - id: hf-e4
+    source: fix-cycle
+    source_output: error
+    target: repro
+    label: 退回重新定位
+  - id: hf-e5
+    source: regression
+    source_output: next
+    target: end
+  - id: hf-e6
+    source: regression
+    source_output: error
+    target: fix-cycle
+    label: 退回修复子流

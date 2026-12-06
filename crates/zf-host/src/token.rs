@@ -1,4 +1,7 @@
-//! 基于 `blake3::keyed_hash` 的作用域 `ZF_RUN_TOKEN` 签发与校验。
+//! 基于 `blake3::keyed_hash` 的作用域 `ZF_RUN_TOKEN` 签发、校验与会话结束即刻吊销。
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use thiserror::Error;
@@ -12,22 +15,36 @@ pub enum TokenError {
     InvalidSignature,
     #[error("令牌已过期")]
     Expired,
+    #[error("令牌已随会话结束被吊销")]
+    Revoked,
 }
 
 #[derive(Clone)]
 pub struct RunTokenSigner {
     key: [u8; 32],
+    revoked_ids: Arc<Mutex<HashSet<String>>>,
 }
 
 impl RunTokenSigner {
     pub fn from_secret(secret: &[u8]) -> Self {
         let key = *blake3::hash(secret).as_bytes();
-        Self { key }
+        Self {
+            key,
+            revoked_ids: Arc::new(Mutex::new(HashSet::new())),
+        }
     }
 
     pub fn random() -> Self {
         let id = uuid::Uuid::new_v4();
         Self::from_secret(id.as_bytes())
+    }
+
+    /// 会话退出时立即吊销该次运行的 `token_id`，确保令牌生命周期严格绑定活跃会话。
+    pub fn revoke_token_id(&self, token_id: &str) {
+        self.revoked_ids
+            .lock()
+            .unwrap()
+            .insert(token_id.to_string());
     }
 
     pub fn sign(&self, claims: &RunTokenClaims) -> Result<String, TokenError> {
@@ -46,10 +63,20 @@ impl RunTokenSigner {
         let payload = hex_decode(payload_hex).ok_or(TokenError::Malformed)?;
         let claims: RunTokenClaims =
             serde_json::from_slice(&payload).map_err(|_| TokenError::Malformed)?;
+        if self.revoked_ids.lock().unwrap().contains(&claims.token_id) {
+            return Err(TokenError::Revoked);
+        }
         if Utc::now() > claims.expires_at {
             return Err(TokenError::Expired);
         }
         Ok(claims)
+    }
+
+    /// 无需密钥仅解码令牌中的 Claims 载荷（供 `zf mcp` 客户端侧动态按角色过滤工具清单，安全裁决仍由服务端 `verify` 执行）。
+    pub fn decode_claims_unverified(token: &str) -> Option<RunTokenClaims> {
+        let (payload_hex, _) = token.split_once('.')?;
+        let payload = hex_decode(payload_hex)?;
+        serde_json::from_slice(&payload).ok()
     }
 }
 
@@ -115,5 +142,12 @@ mod tests {
 
         let tampered = format!("{token}0");
         assert!(signer.verify(&tampered).is_err());
+
+        let unverified = RunTokenSigner::decode_claims_unverified(&token).unwrap();
+        assert_eq!(unverified.token_id, "tok-1");
+        assert_eq!(unverified.role, RunRole::Executor);
+
+        signer.revoke_token_id("tok-1");
+        assert!(matches!(signer.verify(&token), Err(TokenError::Revoked)));
     }
 }

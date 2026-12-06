@@ -5274,6 +5274,7 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "tokio",
+ "uuid",
  "zf-contracts",
  "zpf-codec",
  "zpf-sdk",

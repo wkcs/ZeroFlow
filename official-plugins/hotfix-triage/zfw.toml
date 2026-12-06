@@ -1,0 +1,13 @@
+schema = 1
+id = "hotfix-triage"
+name = "缺陷定位与回归修复流"
+version = "3.0.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+description = "遵循 Superpowers 系统化调试与 TDD 修复流：四阶段根因复现诊断 -> 修复与两阶段审查子工作流 -> 全量回归验收评审并归档"
+tags = ["official", "sdlc", "superpowers", "hotfix"]
+entry = "workflow.zf.yaml"
+
+[assets]
+agents_dir = "agents"
+skills_dir = "skills"
+templates_dir = "templates"

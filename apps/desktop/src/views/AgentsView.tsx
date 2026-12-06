@@ -49,22 +49,28 @@ const MANDATORY_HOOK_DEFS: Array<{
   command: string;
 }> = [
   {
-    id: "protect-zeroflow-dir",
+    id: "zf-hook-pre-tool",
     event: "PreToolUse",
-    matcher: "Edit|Write|Bash",
-    command: "builtin://protect-zeroflow-dir",
+    matcher: "*",
+    command: "zf hook pre-tool",
   },
   {
-    id: "block-native-ask",
-    event: "PreToolUse",
-    matcher: "AskUserQuestion|ask_user",
-    command: "builtin://block-native-ask",
+    id: "zf-hook-session-start",
+    event: "SessionStart",
+    matcher: "startup|resume|compact",
+    command: "zf hook session-start",
   },
   {
-    id: "stop-deliverable-guard",
+    id: "zf-hook-stop",
     event: "Stop",
     matcher: "*",
-    command: "builtin://stop-deliverable-guard",
+    command: "zf hook stop",
+  },
+  {
+    id: "zf-hook-post-tool",
+    event: "PostToolUse",
+    matcher: "*",
+    command: "zf hook post-tool",
   },
 ];
 
@@ -181,7 +187,7 @@ export function AgentsView({
     setAllowFileWrite(true);
     setWorktreeIsolation("");
     setDisallowedText("");
-    setSkills(["zf-artifact-protocol"]);
+    setSkills(["zf-core"]);
     setMcps(["zeroflow-core"]);
     setAuditEnabled(true);
     setCustomHooks([]);

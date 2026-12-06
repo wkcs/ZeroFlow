@@ -14,6 +14,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_read_mode() -> String {
+    "list".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DynamicSplitItem {
     pub id: String,
@@ -99,15 +103,54 @@ pub enum IpcCommand {
         #[serde(default)]
         out_path: Option<String>,
     },
-    /// 登记节点交付件至 .zeroflow 金库（支持 Markdown / Code / Binary）
+    /// 登记节点交付件至宿主真相金库并镜像至 .zeroflow（支持 content 内联文本 / from_path / from_git）
     ArtifactRegister {
         name: String,
         #[serde(default)]
         target_node: Option<String>,
         artifact_type: Option<ArtifactType>,
         from_path: Option<String>,
+        #[serde(default)]
+        content: Option<String>,
         from_git: bool,
         metadata: serde_json::Value,
+    },
+    /// 统一只读查询交付件（合并 list / summary / section / full / diff）
+    ArtifactRead {
+        #[serde(default = "default_read_mode")]
+        mode: String,
+        #[serde(default)]
+        target: Option<String>,
+        #[serde(default)]
+        node_key: Option<String>,
+        #[serde(default)]
+        section: Option<String>,
+        #[serde(default)]
+        offset: Option<usize>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        from_version: Option<u32>,
+        #[serde(default)]
+        to_version: Option<u32>,
+        #[serde(default)]
+        latest_only: bool,
+    },
+    /// 节点/编排一键获取聚合上下文（原始需求、当前节点目标、必填交付件含模板内容、合法出口、上游产物清单与返工批注）
+    Context {
+        #[serde(default)]
+        target: Option<String>,
+    },
+    /// 统一异步调度命令（合并 run / resume / cancel）
+    Dispatch {
+        action: String,
+        target: String,
+        #[serde(default)]
+        brief: Option<String>,
+        #[serde(default)]
+        message: Option<String>,
+        #[serde(default)]
+        session_id: Option<String>,
     },
     /// 校验节点必填交付件是否齐全及 .zeroflow 文件完整性（不评审内容）
     ArtifactVerify {
@@ -234,6 +277,10 @@ pub enum IpcCommand {
         target: String,
         #[serde(default = "default_true")]
         wait_for_approval: bool,
+        #[serde(default)]
+        items: Option<Vec<DynamicSplitItem>>,
+        #[serde(default)]
+        edges: Option<Vec<DynamicSplitEdge>>,
     },
     NodeComplete {
         target: String,
@@ -249,6 +296,34 @@ pub enum IpcCommand {
     },
     GraphPatch {
         patch_json: serde_json::Value,
+    },
+    /// 原生实时钩子：工具调用前安全拦截与 ZPF 扩展 Hook 转发
+    HookPreTool {
+        tool_name: String,
+        #[serde(default)]
+        arguments_json: String,
+        #[serde(default)]
+        call_id: Option<String>,
+    },
+    /// 原生实时钩子：会话启动 / 恢复 / 上下文压缩后注入轻量状态与铁律提醒
+    HookSessionStart {
+        #[serde(default)]
+        source: Option<String>,
+    },
+    /// 原生实时钩子：执行节点退出前检查必填交付件与上报状态
+    HookStop {
+        #[serde(default)]
+        stop_hook_active: bool,
+    },
+    /// 原生实时钩子：工具执行后旁路审计上报
+    HookPostTool {
+        tool_name: String,
+        #[serde(default)]
+        call_id: Option<String>,
+        #[serde(default)]
+        is_error: bool,
+        #[serde(default)]
+        output_preview: String,
     },
 }
 
@@ -304,7 +379,8 @@ pub fn check_rbac(claims: &RunTokenClaims, cmd: &IpcCommand) -> Result<(), Strin
                     "权限拒绝: 子工作流编排 Agent (`{scope}`) 无权调用顶层命令 `{}`，仅顶层总编排 Agent 可执行",
                     cmd_name(cmd)
                 )),
-                IpcCommand::DispatchRun { target, .. }
+                IpcCommand::Dispatch { target, .. }
+                | IpcCommand::DispatchRun { target, .. }
                 | IpcCommand::DispatchResume { target, .. }
                 | IpcCommand::NodeSendMessage { target, .. }
                 | IpcCommand::DispatchCancel { target }
@@ -345,10 +421,14 @@ pub fn check_rbac(claims: &RunTokenClaims, cmd: &IpcCommand) -> Result<(), Strin
             | IpcCommand::FlowUpdate { .. }
             | IpcCommand::FlowNote { .. }
             | IpcCommand::FlowRework { .. }
+            | IpcCommand::FlowEvents { .. }
             | IpcCommand::FlowArchive { .. }
+            | IpcCommand::Dispatch { .. }
             | IpcCommand::DispatchRun { .. }
             | IpcCommand::DispatchResume { .. }
             | IpcCommand::NodeSendMessage { .. }
+            | IpcCommand::AgentList { .. }
+            | IpcCommand::AgentInspect { .. }
             | IpcCommand::DynamicSplit { .. }
             | IpcCommand::DynamicExpand { .. }
             | IpcCommand::NodeComplete { .. }
@@ -357,6 +437,45 @@ pub fn check_rbac(claims: &RunTokenClaims, cmd: &IpcCommand) -> Result<(), Strin
                 "权限拒绝: executor 角色无权调用 `{}`，仅编排 Agent 或人类可执行此操作",
                 cmd_name(cmd)
             )),
+            IpcCommand::Context { target: Some(t) }
+            | IpcCommand::NodeInfo { target: Some(t) } => {
+                if claims.node_key.as_deref() != Some(t.as_str()) {
+                    return Err(format!(
+                        "权限拒绝: executor 仅可查询自身节点 `{}` 上下文，不能越权查询 `{t}`",
+                        claims.node_key.as_deref().unwrap_or("")
+                    ));
+                }
+                Ok(())
+            }
+            IpcCommand::ArtifactVerify {
+                target_node: Some(tn),
+                ..
+            } => {
+                if claims.node_key.as_deref() != Some(tn.as_str()) {
+                    return Err(format!(
+                        "权限拒绝: executor 仅可校验自身节点 `{}` 交付件，不能越权校验 `{tn}`",
+                        claims.node_key.as_deref().unwrap_or("")
+                    ));
+                }
+                Ok(())
+            }
+            IpcCommand::ReviewSubmit { artifact_key, .. } => {
+                let own_prefix = format!("{}.", claims.node_key.as_deref().unwrap_or(""));
+                if claims.node_key.is_none() || !artifact_key.starts_with(&own_prefix) {
+                    return Err(format!(
+                        "权限拒绝: executor 仅可为自身节点交付件发起评审，不能操作 `{artifact_key}`"
+                    ));
+                }
+                Ok(())
+            }
+            IpcCommand::AgentSend { to_session, .. } => {
+                if claims.parent_run_id.as_deref() != Some(to_session.as_str()) {
+                    return Err(format!(
+                        "权限拒绝: executor 禁止向任意会话 `{to_session}` 发送消息，请仅使用 `zf_node_report` 向上级编排回报"
+                    ));
+                }
+                Ok(())
+            }
             IpcCommand::ArtifactRegister {
                 name, target_node, ..
             } => {
@@ -393,6 +512,9 @@ pub fn cmd_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::FlowEvents { .. } => "flow.events",
         IpcCommand::FlowArchive { .. } => "flow.archive",
         IpcCommand::ArtifactRegister { .. } => "artifact.register",
+        IpcCommand::ArtifactRead { .. } => "artifact.read",
+        IpcCommand::Context { .. } => "context",
+        IpcCommand::Dispatch { .. } => "dispatch",
         IpcCommand::ArtifactVerify { .. } => "artifact.verify",
         IpcCommand::ArtifactRecall { .. } => "artifact.recall",
         IpcCommand::ArtifactDiff { .. } => "artifact.diff",
@@ -416,5 +538,9 @@ pub fn cmd_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::NodeComplete { .. } => "node.complete",
         IpcCommand::DispatchCancel { .. } => "dispatch.cancel",
         IpcCommand::GraphPatch { .. } => "graph.patch",
+        IpcCommand::HookPreTool { .. } => "hook.pre_tool",
+        IpcCommand::HookSessionStart { .. } => "hook.session_start",
+        IpcCommand::HookStop { .. } => "hook.stop",
+        IpcCommand::HookPostTool { .. } => "hook.post_tool",
     }
 }

@@ -379,6 +379,14 @@ impl DesktopAppState {
         let flow = engine
             .create_flow(&fid, workflow_yaml, inputs)
             .map_err(|e| e.to_string())?;
+        // 若该工作流对应本地市场/已安装的 `.zfw` 插件包，立即将插件资产快照绑定到当前 Flow 实例
+        if let Ok((_, pkg_dir)) = self.market.ensure_installed_persistent(
+            &flow.workflow_id,
+            Some(&flow.workflow_version),
+            &self.workflows_dir(),
+        ) {
+            let _ = engine.attach_flow_package(&flow.flow_id, &pkg_dir);
+        }
         self.emit_event("zeroflow://flow-updated", flow.flow_id.clone());
         Ok(flow)
     }
@@ -566,10 +574,11 @@ impl DesktopAppState {
         workspace_id: &str,
         flow_id: &str,
     ) -> Result<FlowRecord, String> {
-        let (engine, _) = self
+        let (engine, orch) = self
             .get_workspace_services(workspace_id)
             .await
             .map_err(|e| e.to_string())?;
+        orch.release_flow_worktrees(flow_id);
         let flow = engine.archive_flow(flow_id).map_err(|e| e.to_string())?;
         self.emit_event("zeroflow://flow-updated", flow_id.to_string());
         Ok(flow)
@@ -929,15 +938,71 @@ impl DesktopAppState {
         approval_id: &str,
         verdict: ApprovalVerdict,
     ) -> Result<ApprovalRecord, String> {
-        let (engine, _) = self
+        let (engine, orch) = self
             .get_workspace_services(workspace_id)
             .await
             .map_err(|e| e.to_string())?;
+        let pre_apr = self.store.get_approval(approval_id).ok();
+        let was_suspended = pre_apr.as_ref().is_some_and(|apr| {
+            matches!(
+                apr.kind,
+                zf_contracts::model::ApprovalKind::Question
+                    | zf_contracts::model::ApprovalKind::Permission
+            ) && apr.resume_session_id.is_some()
+                && !engine
+                    .approvals()
+                    .has_active_waiters_for(&apr.flow_id, &apr.node_key)
+        });
+        let verdict_json =
+            serde_json::to_string_pretty(&verdict).unwrap_or_else(|_| "{}".to_string());
         let out = engine
             .submit_approval(approval_id, verdict)
             .map_err(|e| e.to_string())?;
         self.emit_event("zeroflow://flow-updated", out.record.flow_id.clone());
         self.emit_event("zeroflow://approval-updated", out.record.flow_id.clone());
+
+        // ADR-006：若审批发起方已超过热等待窗口并优雅挂起，人类提交裁决后由宿主自动无缝唤醒原会话继续执行
+        if was_suspended {
+            let flow_id = out.record.flow_id.clone();
+            let node_key = out.record.node_key.clone();
+            let resume_sid = out.record.resume_session_id.clone();
+            let wake_msg = format!(
+                "人类已完成审批单 `{approval_id}` 的回复，裁决结果如下：\n```json\n{verdict_json}\n```\n请基于以上人类答复继续完成当前任务。"
+            );
+            if node_key == "_orchestrator" {
+                let orch_bg = orch.clone();
+                let cb = self.make_delta_callback();
+                tokio::spawn(async move {
+                    if let Err(e) = orch_bg
+                        .chat_with_orchestrator_opts(
+                            &flow_id,
+                            &wake_msg,
+                            None,
+                            None,
+                            None,
+                            Some(cb),
+                        )
+                        .await
+                    {
+                        eprintln!("[zeroflow] 审批后自动唤醒顶层编排失败: {e}");
+                    }
+                });
+            } else {
+                let cb = self.make_delta_callback();
+                if let Err(e) = orch.resume_node_async(
+                    &flow_id,
+                    &node_key,
+                    resume_sid.as_deref(),
+                    Some(&wake_msg),
+                    None,
+                    "_orchestrator",
+                    Duration::from_secs(600),
+                    Some(cb),
+                ) {
+                    eprintln!("[zeroflow] 审批后自动唤醒节点 `{node_key}` 失败: {e}");
+                }
+            }
+        }
         Ok(out.record)
     }
 
@@ -991,17 +1056,11 @@ impl DesktopAppState {
     }
 
     pub fn svc_market_get_yaml(&self, id: &str, version: Option<&str>) -> Result<String, String> {
-        let dest = std::env::temp_dir().join(format!(
-            "zf-mkt-read-{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
-        ));
-        let man = self
+        let (man, pkg_dir) = self
             .market
-            .install(id, version.unwrap_or("latest"), &dest)
+            .ensure_installed_persistent(id, version, &self.workflows_dir())
             .map_err(|e| e.to_string())?;
-        let raw = fs::read_to_string(dest.join(&man.entry)).map_err(|e| e.to_string())?;
-        let _ = fs::remove_dir_all(&dest);
-        Ok(raw)
+        fs::read_to_string(pkg_dir.join(&man.entry)).map_err(|e| e.to_string())
     }
 
     pub fn svc_market_get_layout(

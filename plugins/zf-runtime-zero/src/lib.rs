@@ -99,6 +99,7 @@ impl AgentSessionResource for ZeroSession {
                                 target_node: None,
                                 artifact_type: None,
                                 from_path: Some(src_path.to_string()),
+                                content: None,
                                 from_git: false,
                                 metadata: serde_json::json!({}),
                             },

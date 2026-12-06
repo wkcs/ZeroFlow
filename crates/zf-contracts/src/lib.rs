@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod dsl;
 pub mod expr;
+pub mod hook_rules;
 pub mod ipc;
 pub mod model;
 pub mod plan;

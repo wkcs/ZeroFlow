@@ -1,0 +1,813 @@
+//! ZeroFlow 原生实时 Hook 安全规则引擎（由 `zf hook` 与 `zf-hook-builtin` 共享）。
+//!
+//! 设计原则：
+//! 1. **零误杀**：对文件写/编辑类工具（Write/Edit/MultiEdit/NotebookEdit 等）只检验目标路径字段，
+//!    绝不扫描文件内容（`content`/`new_string`/`Replacement`）；
+//! 2. **防绕过**：对 Shell 工具识别 `.zeroflow` 的重定向、破坏性命令（POSIX + PowerShell）、
+//!    `cd .zeroflow` 后继写操作以及脚本内联写入，同时放行只读查看和向 `$ZF_STAGE_DIR` 写含 `.zeroflow` 字样的文档；
+//! 3. **硬拦截原生 Ask，可选拦截原生 Subagent**。
+
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// 被强制禁用的 Runtime 原生交互提问工具（大小写不敏感）。
+pub const NATIVE_ASK_TOOLS: &[&str] = &[
+    "AskUserQuestion",
+    "ask_user",
+    "question",
+    "request_user_input",
+    "ask_human",
+];
+
+/// Runtime 原生子代理工具（仅当 `disallow_native_subagent == true` 时拦截）。
+pub const NATIVE_SUBAGENT_TOOLS: &[&str] = &[
+    "Agent",
+    "Task",
+    "spawn_agent",
+    "invoke_subagent",
+    "subagent",
+];
+
+/// 明确只读工具名（对 `.zeroflow/` 的只读查询始终放行）。
+const READONLY_TOOLS: &[&str] = &[
+    "read",
+    "read_file",
+    "readfile",
+    "view_file",
+    "glob",
+    "grep",
+    "grep_search",
+    "find_by_name",
+    "ls",
+    "list_dir",
+    "listdir",
+    "websearch",
+    "webfetch",
+    "todowrite",
+    "toolsearch",
+];
+
+/// 文件写/编辑工具可能携带目标路径的 JSON 字段名（严禁把 content/new_string 等正文纳入）。
+const FILE_PATH_KEYS: &[&str] = &[
+    "file_path",
+    "path",
+    "target_file",
+    "target_path",
+    "target",
+    "dest",
+    "destination",
+    "src",
+    "source",
+    "new_path",
+    "old_path",
+    "notebook_path",
+    "AbsolutePath",
+    "TargetFile",
+    "Path",
+    "file",
+    "filename",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreToolRuleOptions {
+    pub workspace_root: Option<PathBuf>,
+    pub disallow_native_ask: bool,
+    pub disallow_native_subagent: bool,
+    pub readonly_zeroflow: bool,
+}
+
+impl Default for PreToolRuleOptions {
+    fn default() -> Self {
+        Self {
+            workspace_root: None,
+            disallow_native_ask: true,
+            disallow_native_subagent: false,
+            readonly_zeroflow: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreToolVerdict {
+    Allow,
+    Deny(String),
+}
+
+/// 评估一次工具调用是否违反 ZeroFlow 内核安全红线。
+pub fn evaluate_pre_tool(
+    tool_name: &str,
+    arguments_json: &str,
+    opts: &PreToolRuleOptions,
+) -> PreToolVerdict {
+    let trimmed_tool = tool_name.trim();
+    if trimmed_tool.is_empty() {
+        return PreToolVerdict::Allow;
+    }
+
+    // ZeroFlow 自身 MCP 工具始终由 IPC RBAC 控制，不触发文件直写误杀
+    if is_zeroflow_mcp_tool(trimmed_tool) {
+        return PreToolVerdict::Allow;
+    }
+
+    // 1. 禁止原生交互提问工具
+    if opts.disallow_native_ask && is_native_ask_tool(trimmed_tool) {
+        return PreToolVerdict::Deny(format!(
+            "ZeroFlow 禁止调用 Runtime 原生交互提问工具 `{trimmed_tool}`；请通过 `zf_ask` / `zf_permission_request`（或 `zf ask`）向审批中心发起结构化请求。"
+        ));
+    }
+
+    // 2. 按工作流 security_floor 策略可选拦截原生子代理工具
+    if opts.disallow_native_subagent && is_native_subagent_tool(trimmed_tool) {
+        return PreToolVerdict::Deny(format!(
+            "当前工作流开启了 `security_floor.disallow_native_subagent`，禁止调用原生子代理工具 `{trimmed_tool}`。"
+        ));
+    }
+
+    // 3. 保护 `.zeroflow/` 对所有 AI 严格只读
+    if opts.readonly_zeroflow {
+        if is_readonly_tool(trimmed_tool) {
+            return PreToolVerdict::Allow;
+        }
+        if is_shell_tool(trimmed_tool) {
+            if let Some(cmd) = extract_shell_command(arguments_json) {
+                if shell_mutates_zeroflow(&cmd) {
+                    return PreToolVerdict::Deny(
+                        "`.zeroflow` 对所有 AI 严格只读，禁止通过 Shell 修改或删除其中文件！请改用 `zf_artifact_register`（传 `content` 或先写入 `$ZF_STAGE_DIR`）。".into(),
+                    );
+                }
+            }
+            return PreToolVerdict::Allow;
+        }
+        if is_file_mutation_tool(trimmed_tool) {
+            if file_tool_targets_zeroflow(arguments_json, opts.workspace_root.as_deref()) {
+                return PreToolVerdict::Deny(
+                    "`.zeroflow` 对所有 AI 严格只读，禁止直接写入或编辑其中文件！请改用 `zf_artifact_register`（传 `content` 或先写入 `$ZF_STAGE_DIR`）。".into(),
+                );
+            }
+            return PreToolVerdict::Allow;
+        }
+    }
+
+    PreToolVerdict::Allow
+}
+
+pub fn is_zeroflow_mcp_tool(tool_name: &str) -> bool {
+    let lower = tool_name.to_ascii_lowercase();
+    lower.starts_with("mcp__zeroflow-core__")
+        || lower.starts_with("mcp__zeroflow_core__")
+        || lower.starts_with("zf_")
+}
+
+pub fn is_native_ask_tool(tool_name: &str) -> bool {
+    if is_zeroflow_mcp_tool(tool_name) {
+        return false;
+    }
+    let bare = tool_name.rsplit("__").next().unwrap_or(tool_name);
+    NATIVE_ASK_TOOLS
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(tool_name) || t.eq_ignore_ascii_case(bare))
+}
+
+pub fn is_native_subagent_tool(tool_name: &str) -> bool {
+    if is_zeroflow_mcp_tool(tool_name) {
+        return false;
+    }
+    let bare = tool_name.rsplit("__").next().unwrap_or(tool_name);
+    NATIVE_SUBAGENT_TOOLS
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(tool_name) || t.eq_ignore_ascii_case(bare))
+}
+
+fn is_readonly_tool(tool_name: &str) -> bool {
+    let bare = tool_name
+        .rsplit("__")
+        .next()
+        .unwrap_or(tool_name)
+        .to_ascii_lowercase();
+    READONLY_TOOLS.contains(&bare.as_str())
+}
+
+pub fn is_shell_tool(tool_name: &str) -> bool {
+    let bare = tool_name
+        .rsplit("__")
+        .next()
+        .unwrap_or(tool_name)
+        .to_ascii_lowercase();
+    matches!(
+        bare.as_str(),
+        "bash"
+            | "shell"
+            | "powershell"
+            | "pwsh"
+            | "terminal"
+            | "run_command"
+            | "runcommand"
+            | "exec"
+            | "exec_command"
+            | "execute_command"
+            | "cmd"
+            | "sh"
+    ) || bare.contains("bash")
+        || bare.contains("powershell")
+        || bare.contains("run_command")
+        || bare.contains("shell_exec")
+}
+
+pub fn is_file_mutation_tool(tool_name: &str) -> bool {
+    if is_readonly_tool(tool_name) || is_shell_tool(tool_name) {
+        return false;
+    }
+    let bare = tool_name
+        .rsplit("__")
+        .next()
+        .unwrap_or(tool_name)
+        .to_ascii_lowercase();
+    bare.contains("write")
+        || bare.contains("edit")
+        || bare.contains("delete")
+        || bare.contains("remove")
+        || bare.contains("rename")
+        || bare.contains("move")
+        || bare.contains("patch")
+        || bare.contains("replace_file")
+        || bare.contains("create_file")
+        || bare.contains("mkdir")
+}
+
+/// 仅检验结构化文件写工具的路径字段，绝不扫描 `content` / `new_string` 等正文。
+pub fn file_tool_targets_zeroflow(args_json: &str, workspace_root: Option<&Path>) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(args_json) else {
+        // 无法解析为 JSON 时保守检查是否作为纯路径包含 `.zeroflow`
+        return path_str_targets_zeroflow(args_json, workspace_root);
+    };
+    collect_and_check_paths(&v, workspace_root)
+}
+
+fn collect_and_check_paths(val: &serde_json::Value, workspace_root: Option<&Path>) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    for key in FILE_PATH_KEYS {
+        if let Some(s) = obj.get(*key).and_then(|v| v.as_str()) {
+            if path_str_targets_zeroflow(s, workspace_root) {
+                return true;
+            }
+        }
+    }
+    if let Some(arr) = obj.get("paths").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                if path_str_targets_zeroflow(s, workspace_root) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(arr) = obj.get("edits").and_then(|v| v.as_array()) {
+        for item in arr {
+            if collect_and_check_paths(item, workspace_root) {
+                return true;
+            }
+        }
+    }
+    // apply_patch / patch 工具：仅检查补丁头行的目标文件路径，不检查 diff 正文
+    for patch_key in ["patch", "diff", "input"] {
+        if let Some(patch_str) = obj.get(patch_key).and_then(|v| v.as_str()) {
+            if patch_headers_target_zeroflow(patch_str, workspace_root) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn patch_headers_target_zeroflow(patch_str: &str, workspace_root: Option<&Path>) -> bool {
+    for line in patch_str.lines() {
+        let trimmed = line.trim();
+        let target = trimmed
+            .strip_prefix("*** Update File:")
+            .or_else(|| trimmed.strip_prefix("*** Add File:"))
+            .or_else(|| trimmed.strip_prefix("*** Delete File:"))
+            .or_else(|| trimmed.strip_prefix("*** Move to:"))
+            .or_else(|| trimmed.strip_prefix("+++ "))
+            .or_else(|| trimmed.strip_prefix("--- "));
+        if let Some(raw_path) = target {
+            let clean = raw_path
+                .trim()
+                .strip_prefix("a/")
+                .or_else(|| raw_path.trim().strip_prefix("b/"))
+                .unwrap_or(raw_path.trim());
+            if path_str_targets_zeroflow(clean, workspace_root) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 规范化路径（消除 `.`、`..` 和混合斜杠），判断目标路径是否落在 `.zeroflow` 目录树内。
+pub fn path_str_targets_zeroflow(raw: &str, workspace_root: Option<&Path>) -> bool {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() {
+        return false;
+    }
+    // 统一分隔符以便跨平台正确分段
+    let normalized_sep = trimmed.replace('\\', "/");
+    let candidate = PathBuf::from(&normalized_sep);
+    let full = if candidate.is_absolute() {
+        candidate
+    } else if let Some(ws) = workspace_root {
+        let ws_norm = ws.to_string_lossy().replace('\\', "/");
+        PathBuf::from(ws_norm).join(candidate)
+    } else {
+        candidate
+    };
+
+    let resolved = lexical_normalize(&full);
+    // 判断解析后路径是否包含 `.zeroflow` 目录段
+    resolved.components().any(|c| match c {
+        Component::Normal(seg) => seg.to_string_lossy().eq_ignore_ascii_case(".zeroflow"),
+        _ => false,
+    })
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(stack.last(), Some(Component::Normal(_))) {
+                    stack.pop();
+                } else {
+                    stack.push(comp);
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    let mut out = PathBuf::new();
+    for c in stack {
+        out.push(c.as_os_str());
+    }
+    out
+}
+
+fn extract_shell_command(args_json: &str) -> Option<String> {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(args_json) {
+        for key in ["command", "cmd", "CommandLine", "script", "input"] {
+            if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+                return Some(s.to_string());
+            }
+        }
+        return None;
+    }
+    if !args_json.trim().is_empty() {
+        return Some(args_json.to_string());
+    }
+    None
+}
+
+/// 判断 Shell 命令是否试图修改/删除 `.zeroflow` 目录内的文件。
+///
+/// 精确区分：
+/// - 放行：`cat .zeroflow/flows/1/README.md`、`Get-Content .zeroflow/...`、`rg .zeroflow src/`、
+///   `cat << 'EOF' > $ZF_STAGE_DIR/doc.md`（正文提到 `.zeroflow` 但重定向目标不在 `.zeroflow`）；
+/// - 拦截：`echo x > .zeroflow/...`、`rm -rf .zeroflow`、`Remove-Item .zeroflow`、`Set-Content .zeroflow/...`、
+///   `cd .zeroflow && rm ...`、`python -c "open('.zeroflow/x','w').write('y')"` 等。
+pub fn shell_mutates_zeroflow(command: &str) -> bool {
+    let lower_all = command.to_ascii_lowercase();
+    if !lower_all.contains(".zeroflow") {
+        return false;
+    }
+
+    // 1. 先剥离 heredoc 正文，只保留可执行命令文本（防止写入设计文档时正文含 `.zeroflow` 误杀）
+    let executable = strip_heredoc_bodies(command);
+    let exec_lower = executable.to_ascii_lowercase();
+    if !exec_lower.contains(".zeroflow") {
+        return false;
+    }
+
+    // 2. 检查输出重定向目标（> / >> / 1> / 2>）是否指向 `.zeroflow`
+    if has_redirection_to_zeroflow(&executable) {
+        return true;
+    }
+
+    // 3. 按命令段检查（; / && / || / | / \n）
+    let segments = split_shell_segments(&executable);
+    let mut cwd_in_zeroflow = false;
+
+    for seg in segments {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let seg_lower = trimmed.to_ascii_lowercase();
+        let tokens = tokenize_shell_segment(&seg_lower);
+        let Some(first) = first_effective_cmd(&tokens) else {
+            continue;
+        };
+
+        // 检查是否 cd 进入了 `.zeroflow`
+        if matches!(first, "cd" | "pushd" | "set-location" | "sl" | "chdir") {
+            cwd_in_zeroflow = tokens.iter().skip(1).any(|t| token_has_zeroflow(t));
+            continue;
+        }
+
+        // 如果前序命令已进入 `.zeroflow`，则任何写入/删除/重定向一律拦截
+        if cwd_in_zeroflow
+            && (is_mutating_shell_cmd(first, &tokens)
+                || trimmed.contains('>')
+                || is_script_write_invocation(first, &seg_lower))
+        {
+            return true;
+        }
+
+        // 当前命令段本身包含 `.zeroflow`
+        if seg_lower.contains(".zeroflow") {
+            // a. 明确的写/删/改命令 + 参数指向 `.zeroflow`
+            if is_mutating_shell_cmd(first, &tokens) {
+                // `git commit -m "fix .zeroflow"` 等不修改 `.zeroflow` 文件；但 `git rm`/`git clean`/`git checkout` 指向 `.zeroflow` 要拦截
+                if first == "git" {
+                    let sub = tokens.get(1).map(|s| s.as_str()).unwrap_or("");
+                    if matches!(sub, "rm" | "clean" | "checkout" | "restore" | "mv")
+                        && tokens.iter().skip(2).any(|t| token_has_zeroflow(t))
+                    {
+                        return true;
+                    }
+                } else if tokens.iter().skip(1).any(|t| token_has_zeroflow(t)) {
+                    return true;
+                }
+            }
+
+            // b. 内联脚本解释器（python/node/perl/ruby/pwsh/powershell）在提及 `.zeroflow` 时带有写文件特征
+            if is_script_write_invocation(first, &seg_lower) {
+                return true;
+            }
+
+            // c. PowerShell 静态 .NET 文件写 API（如 [IO.File]::WriteAllText('.zeroflow/...')）
+            if seg_lower.contains("::write")
+                || seg_lower.contains("::delete")
+                || seg_lower.contains("::move")
+                || seg_lower.contains("::copy")
+                || seg_lower.contains("::append")
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn strip_heredoc_bodies(command: &str) -> String {
+    let mut out = Vec::new();
+    let mut delimiter: Option<String> = None;
+    for line in command.lines() {
+        if let Some(ref delim) = delimiter {
+            if line.trim() == delim {
+                delimiter = None;
+            }
+            continue;
+        }
+        out.push(line);
+        // 检测 POSIX heredoc `<< 'EOF'` / `<<EOF` / `<<-EOF`
+        if let Some(idx) = line.find("<<") {
+            let after = &line[idx + 2..];
+            if !after.starts_with('<') {
+                let rest = after.trim_start_matches('-').trim_start();
+                let raw_delim = rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(|c| c == '\'' || c == '"' || c == ';');
+                if !raw_delim.is_empty()
+                    && raw_delim
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    delimiter = Some(raw_delim.to_string());
+                }
+            }
+        }
+    }
+    out.join("\n")
+}
+
+fn has_redirection_to_zeroflow(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && b == b'>' {
+            // 跳过 `->` / `=>`
+            let prev = if i > 0 { Some(bytes[i - 1]) } else { None };
+            if matches!(prev, Some(b'-') | Some(b'=')) {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            if j < bytes.len() && bytes[j] == b'>' {
+                j += 1;
+            }
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let start = j;
+            let mut q: Option<u8> = None;
+            if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                q = Some(bytes[j]);
+                j += 1;
+            }
+            while j < bytes.len() {
+                if let Some(qc) = q {
+                    if bytes[j] == qc {
+                        j += 1;
+                        break;
+                    }
+                } else if bytes[j].is_ascii_whitespace()
+                    || matches!(bytes[j], b';' | b'|' | b'&' | b')')
+                {
+                    break;
+                }
+                j += 1;
+            }
+            let target = command[start..j].trim_matches(|c| c == '"' || c == '\'');
+            if token_has_zeroflow(&target.to_ascii_lowercase()) {
+                return true;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn split_shell_segments(command: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut cur = String::new();
+    let mut chars = command.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                cur.push(c);
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                cur.push(c);
+            }
+            ';' | '\n' if !in_single && !in_double => {
+                segments.push(std::mem::take(&mut cur));
+            }
+            '&' if !in_single && !in_double && chars.peek() == Some(&'&') => {
+                chars.next();
+                segments.push(std::mem::take(&mut cur));
+            }
+            '|' if !in_single && !in_double => {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                segments.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        segments.push(cur);
+    }
+    segments
+}
+
+fn tokenize_shell_segment(seg: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    for c in seg.chars() {
+        match c {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn first_effective_cmd(tokens: &[String]) -> Option<&str> {
+    for tok in tokens {
+        // 跳过环境变量赋值 `FOO=bar` 与常见前置修饰词
+        if tok.contains('=') && !tok.starts_with('-') && !tok.contains('/') && !tok.contains('\\') {
+            continue;
+        }
+        if matches!(tok.as_str(), "env" | "sudo" | "nohup" | "time" | "command") {
+            continue;
+        }
+        let base = tok
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(tok.as_str())
+            .trim_end_matches(".exe");
+        return Some(base);
+    }
+    None
+}
+
+fn token_has_zeroflow(token: &str) -> bool {
+    let norm = token.replace('\\', "/");
+    norm == ".zeroflow"
+        || norm.starts_with(".zeroflow/")
+        || norm.starts_with("./.zeroflow")
+        || norm.contains("/.zeroflow/")
+        || norm.ends_with("/.zeroflow")
+}
+
+fn is_mutating_shell_cmd(cmd: &str, tokens: &[String]) -> bool {
+    match cmd {
+        "rm" | "mv" | "cp" | "mkdir" | "rmdir" | "touch" | "truncate" | "dd" | "ln" | "tee"
+        | "chmod" | "chown" | "install" | "del" | "erase" | "rd" | "ren" | "rename" | "move"
+        | "copy" | "xcopy" | "robocopy" | "set-content" | "add-content" | "out-file"
+        | "new-item" | "remove-item" | "move-item" | "copy-item" | "rename-item"
+        | "clear-content" | "set-itemproperty" | "ri" | "ni" | "sc" | "ac" | "clc" => true,
+        "sed" => tokens.iter().any(|t| t == "-i" || t.starts_with("-i")),
+        "git" => true,
+        _ => false,
+    }
+}
+
+fn is_script_write_invocation(cmd: &str, seg_lower: &str) -> bool {
+    let is_interpreter = matches!(
+        cmd,
+        "python" | "python3" | "py" | "node" | "deno" | "bun" | "perl" | "ruby" | "pwsh" | "powershell"
+    );
+    if !is_interpreter {
+        return false;
+    }
+    let write_hints = [
+        "open(",
+        "write",
+        "unlink",
+        "remove",
+        "rmdir",
+        "shutil",
+        "rename",
+        "replace",
+        "truncate",
+        "fs.",
+        "writefile",
+        "rmsync",
+        "set-content",
+        "add-content",
+        "out-file",
+        "remove-item",
+        "new-item",
+        "clear-content",
+        "::write",
+        "::delete",
+        " -i",
+    ];
+    write_hints.iter().any(|h| seg_lower.contains(h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_tool_allows_source_file_mentioning_zeroflow_in_content() {
+        let opts = PreToolRuleOptions {
+            workspace_root: Some(PathBuf::from("/repo")),
+            ..Default::default()
+        };
+        let args = r#"{"file_path":"crates/zf-vault/src/vault.rs","content":"// protect .zeroflow/flows/1/README.md"}"#;
+        assert_eq!(evaluate_pre_tool("Write", args, &opts), PreToolVerdict::Allow);
+        let edit_args = r#"{"file_path":"/repo/docs/design/02.md","old_string":"old","new_string":"check .zeroflow/ dir"}"#;
+        assert_eq!(
+            evaluate_pre_tool("Edit", edit_args, &opts),
+            PreToolVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn write_tool_blocks_direct_and_dotdot_zeroflow_paths() {
+        let opts = PreToolRuleOptions {
+            workspace_root: Some(PathBuf::from("/repo")),
+            ..Default::default()
+        };
+        let direct = r#"{"file_path":".zeroflow/flows/1/README.md","content":"hack"}"#;
+        assert!(matches!(
+            evaluate_pre_tool("Write", direct, &opts),
+            PreToolVerdict::Deny(_)
+        ));
+        let traversal = r#"{"path":"src/../.zeroflow/flows/1/events.jsonl","content":"hack"}"#;
+        assert!(matches!(
+            evaluate_pre_tool("write_file", traversal, &opts),
+            PreToolVerdict::Deny(_)
+        ));
+        let win_sep = r#"{"file_path":"E:\\repo\\.zeroflow\\flows\\1\\README.md","content":"x"}"#;
+        assert!(matches!(
+            evaluate_pre_tool("Edit", win_sep, &opts),
+            PreToolVerdict::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn shell_allows_reads_and_heredoc_to_stage_but_blocks_zeroflow_mutations() {
+        let opts = PreToolRuleOptions::default();
+        // 只读与普通文档写入放行
+        assert_eq!(
+            evaluate_pre_tool("Bash", r#"{"command":"cat .zeroflow/flows/1/README.md"}"#, &opts),
+            PreToolVerdict::Allow
+        );
+        assert_eq!(
+            evaluate_pre_tool(
+                "PowerShell",
+                r#"{"command":"Get-Content .zeroflow/flows/1/README.md"}"#,
+                &opts
+            ),
+            PreToolVerdict::Allow
+        );
+        assert_eq!(
+            evaluate_pre_tool(
+                "Bash",
+                r#"{"command":"cat << 'EOF' > /tmp/stage/doc.md\nMention .zeroflow/README.md here\nEOF"}"#,
+                &opts
+            ),
+            PreToolVerdict::Allow
+        );
+        assert_eq!(
+            evaluate_pre_tool(
+                "Bash",
+                r#"{"command":"git commit -m \"guard .zeroflow writes\""}"#,
+                &opts
+            ),
+            PreToolVerdict::Allow
+        );
+
+        // 各类写入与绕过尝试必须拦截
+        for bad in [
+            r#"{"command":"echo x > .zeroflow/flows/1/README.md"}"#,
+            r#"{"command":"rm -rf .zeroflow/flows/1"}"#,
+            r#"{"command":"Remove-Item -Recurse -Force .zeroflow\\flows\\1"}"#,
+            r#"{"command":"Set-Content -Path .zeroflow/flows/1/README.md -Value hi"}"#,
+            r#"{"command":"cd .zeroflow/flows/1 && echo hack > README.md"}"#,
+            r#"{"command":"python -c \"open('.zeroflow/flows/1/README.md','w').write('x')\""}"#,
+            r#"{"command":"node -e \"require('fs').writeFileSync('.zeroflow/x','y')\""}"#,
+        ] {
+            assert!(
+                matches!(evaluate_pre_tool("Bash", bad, &opts), PreToolVerdict::Deny(_)),
+                "expected deny for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_ask_blocked_and_subagent_respects_option() {
+        let default_opts = PreToolRuleOptions::default();
+        assert!(matches!(
+            evaluate_pre_tool("AskUserQuestion", "{}", &default_opts),
+            PreToolVerdict::Deny(_)
+        ));
+        assert_eq!(
+            evaluate_pre_tool("mcp__zeroflow-core__zf_ask", "{}", &default_opts),
+            PreToolVerdict::Allow
+        );
+        assert_eq!(
+            evaluate_pre_tool("Agent", "{}", &default_opts),
+            PreToolVerdict::Allow
+        );
+
+        let strict_opts = PreToolRuleOptions {
+            disallow_native_subagent: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_pre_tool("Agent", "{}", &strict_opts),
+            PreToolVerdict::Deny(_)
+        ));
+    }
+}

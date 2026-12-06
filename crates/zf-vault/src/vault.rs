@@ -71,7 +71,9 @@ pub struct RegisterInput {
     pub spec: ArtifactSpec,
     pub dir_rel_path: String,
     pub from_path: Option<PathBuf>,
+    pub content: Option<String>,
     pub from_git: bool,
+    pub git_cwd: Option<PathBuf>,
     pub registered_by: String,
     pub template_root: PathBuf,
     pub metadata: BTreeMap<String, serde_json::Value>,
@@ -135,6 +137,10 @@ pub struct RecallOutput {
 #[derive(Clone)]
 pub struct ArtifactVault {
     workspace_root: PathBuf,
+    /// 可选宿主私有真相根目录（如 `$ZF_HOME/vaults/<ws_id>`）。
+    /// 当设置时，不可变 `.versions/`、`events.jsonl`、`flow.yaml` 与 `package/` 以宿主目录为唯一真相，
+    /// 工作区 `$WORKSPACE/.zeroflow/` 仅作为单向只读物化镜像，随时可从真相库完整重建。
+    truth_root: Option<PathBuf>,
     store: Store,
 }
 
@@ -142,12 +148,33 @@ impl ArtifactVault {
     pub fn new(workspace_root: impl Into<PathBuf>, store: Store) -> Self {
         Self {
             workspace_root: workspace_root.into(),
+            truth_root: None,
+            store,
+        }
+    }
+
+    pub fn with_truth_root(
+        workspace_root: impl Into<PathBuf>,
+        truth_root: impl Into<PathBuf>,
+        store: Store,
+    ) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+            truth_root: Some(truth_root.into()),
             store,
         }
     }
 
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
+    }
+
+    pub fn truth_root(&self) -> Option<&Path> {
+        self.truth_root.as_deref()
+    }
+
+    pub fn is_host_truth_isolated(&self) -> bool {
+        self.truth_root.is_some()
     }
 
     pub fn zeroflow_dir(&self) -> PathBuf {
@@ -158,6 +185,19 @@ impl ArtifactVault {
         self.zeroflow_dir().join("flows").join(flow_id)
     }
 
+    /// 宿主真相流目录：隔离模式下位于 `$ZF_HOME/vaults/<ws>/flows/<flow_id>`，否则退回工作区 `.zeroflow/flows/<flow_id>`。
+    pub fn truth_flow_dir(&self, flow_id: &str) -> PathBuf {
+        match &self.truth_root {
+            Some(root) => root.join("flows").join(flow_id),
+            None => self.flow_dir(flow_id),
+        }
+    }
+
+    /// 锁定在该工作流实例上的 `.zfw` 插件包持久化快照目录。
+    pub fn flow_package_dir(&self, flow_id: &str) -> PathBuf {
+        self.truth_flow_dir(flow_id).join("package")
+    }
+
     pub fn archives_dir(&self) -> PathBuf {
         self.zeroflow_dir().join("archives")
     }
@@ -165,6 +205,9 @@ impl ArtifactVault {
     pub fn init_workspace(&self, cfg: &WorkspaceToml) -> Result<PathBuf, VaultError> {
         let zf_dir = self.zeroflow_dir();
         fs::create_dir_all(zf_dir.join("flows"))?;
+        if let Some(root) = &self.truth_root {
+            fs::create_dir_all(root.join("flows"))?;
+        }
         let cfg_path = zf_dir.join("workspace.toml");
         let toml_str = toml::to_string_pretty(cfg)
             .map_err(|e| VaultError::Validation(format!("序列化 workspace.toml 失败: {e}")))?;
@@ -178,23 +221,31 @@ impl ArtifactVault {
         workflow_yaml: &str,
         node_dirs: &[String],
     ) -> Result<PathBuf, VaultError> {
-        let fdir = self.flow_dir(flow_id);
-        fs::create_dir_all(fdir.join(".versions"))?;
+        let truth_dir = self.truth_flow_dir(flow_id);
+        let mirror_dir = self.flow_dir(flow_id);
+        fs::create_dir_all(truth_dir.join(".versions"))?;
+        fs::create_dir_all(&mirror_dir)?;
         for rel in node_dirs {
-            fs::create_dir_all(fdir.join(rel))?;
+            fs::create_dir_all(truth_dir.join(rel))?;
+            if self.truth_root.is_some() {
+                fs::create_dir_all(mirror_dir.join(rel))?;
+            }
         }
 
         self.write_managed_file(flow_id, "flow.yaml", workflow_yaml.as_bytes())?;
-        let events_path = fdir.join("events.jsonl");
+        let events_path = truth_dir.join("events.jsonl");
         if !events_path.exists() {
             self.write_managed_file(flow_id, "events.jsonl", b"")?;
         }
         self.refresh_flow_docs(flow_id)?;
-        Ok(fdir)
+        Ok(mirror_dir)
     }
 
     pub fn ensure_sub_dir(&self, flow_id: &str, rel_dir: &str) -> Result<(), VaultError> {
-        fs::create_dir_all(self.flow_dir(flow_id).join(rel_dir))?;
+        fs::create_dir_all(self.truth_flow_dir(flow_id).join(rel_dir))?;
+        if self.truth_root.is_some() {
+            fs::create_dir_all(self.flow_dir(flow_id).join(rel_dir))?;
+        }
         Ok(())
     }
 
@@ -208,10 +259,16 @@ impl ArtifactVault {
 
         let (payload_bytes, mime, git_ref, changed_files) = match input.spec.artifact_type {
             ArtifactType::Markdown => {
-                let src = input.from_path.as_ref().ok_or_else(|| {
-                    VaultError::Validation("markdown 类型交付件必须提供 `--from <path>`".into())
-                })?;
-                let bytes = fs::read(src)?;
+                let bytes = if let Some(inline_text) = &input.content {
+                    inline_text.as_bytes().to_vec()
+                } else {
+                    let src = input.from_path.as_ref().ok_or_else(|| {
+                        VaultError::Validation(
+                            "markdown 类型交付件必须提供 `content` 或 `--from <path>`".into(),
+                        )
+                    })?;
+                    fs::read(src)?
+                };
                 let text = String::from_utf8(bytes.clone()).map_err(|_| {
                     VaultError::Validation("markdown 交付件必须是合法 UTF-8 文本".into())
                 })?;
@@ -230,15 +287,25 @@ impl ArtifactVault {
                 }
                 (bytes, "text/markdown".to_string(), None, Vec::new())
             }
-            ArtifactType::Code => match (input.from_git, &input.from_path) {
-                (false, Some(src)) => {
+            ArtifactType::Code => match (input.from_git, &input.from_path, &input.content) {
+                (false, Some(src), _) => {
                     let bytes = fs::read(src)?;
                     (bytes, "text/x-diff".to_string(), None, Vec::new())
                 }
+                (false, None, Some(inline_diff)) => (
+                    inline_diff.as_bytes().to_vec(),
+                    "text/x-diff".to_string(),
+                    None,
+                    Vec::new(),
+                ),
                 _ => {
-                    if !is_git_repo(&self.workspace_root) {
+                    let git_dir = input
+                        .git_cwd
+                        .as_deref()
+                        .unwrap_or(&self.workspace_root);
+                    if !is_git_repo(git_dir) {
                         return Err(VaultError::Validation(
-                            "工作空间不是 Git 仓库，请通过 `--from <patch_file>` 提供代码补丁".into(),
+                            "工作空间不是 Git 仓库，请通过 `--from <patch_file>` 或 `content` 提供代码补丁".into(),
                         ));
                     }
                     let sanitized_key = artifact_key.replace('.', "/");
@@ -247,8 +314,7 @@ impl ArtifactVault {
                         input.flow_id, sanitized_key, next_version
                     );
                     let prev_ref = prev.as_ref().and_then(|p| p.git_checkpoint_ref.as_deref());
-                    let captured =
-                        capture_git_checkpoint(&self.workspace_root, &ref_path, prev_ref)?;
+                    let captured = capture_git_checkpoint(git_dir, &ref_path, prev_ref)?;
                     (
                         captured.unified_diff.into_bytes(),
                         "text/x-diff".to_string(),
@@ -331,10 +397,10 @@ impl ArtifactVault {
         wf: &WorkflowSpec,
         target_node: Option<&str>,
     ) -> Result<Vec<String>, VaultError> {
-        // 1. 核对私有库中记录的全部受管文件 BLAKE3 哈希，抓包 AI 旁路篡改
+        // 1. 核对私有库中记录的全部受管文件 BLAKE3 哈希（宿主真相 + 工作区镜像双校验）
         for (rel, expected_hash) in self.store.list_file_baselines(flow_id)? {
-            let full = self.flow_dir(flow_id).join(&rel);
-            let actual_bytes = fs::read(&full).map_err(|_| VaultError::TamperDetected {
+            let truth_full = self.truth_flow_dir(flow_id).join(&rel);
+            let actual_bytes = fs::read(&truth_full).map_err(|_| VaultError::TamperDetected {
                 path: rel.clone(),
                 expected: expected_hash.clone(),
                 actual: "<missing>".into(),
@@ -346,6 +412,22 @@ impl ArtifactVault {
                     expected: expected_hash,
                     actual: actual_hash,
                 });
+            }
+            if self.truth_root.is_some() && !rel.starts_with(".versions/") {
+                let mirror_full = self.flow_dir(flow_id).join(&rel);
+                let mirror_bytes = fs::read(&mirror_full).map_err(|_| VaultError::TamperDetected {
+                    path: rel.clone(),
+                    expected: expected_hash.clone(),
+                    actual: "<mirror_missing>".into(),
+                })?;
+                let mirror_hash = blake3::hash(&mirror_bytes).to_hex().to_string();
+                if mirror_hash != expected_hash {
+                    return Err(VaultError::TamperDetected {
+                        path: rel,
+                        expected: expected_hash,
+                        actual: mirror_hash,
+                    });
+                }
             }
         }
 
@@ -390,7 +472,7 @@ impl ArtifactVault {
             });
         }
 
-        let text = fs::read_to_string(self.flow_dir(flow_id).join(&rec.relative_path))?;
+        let text = self.read_version_payload(flow_id, &rec)?;
         let headings: Vec<String> = text
             .lines()
             .filter(|l| l.starts_with('#'))
@@ -498,7 +580,7 @@ impl ArtifactVault {
             }
         };
         let p = self
-            .flow_dir(flow_id)
+            .truth_flow_dir(flow_id)
             .join(".versions")
             .join(&rec.artifact_key)
             .join(format!("v{}", rec.version))
@@ -506,9 +588,14 @@ impl ArtifactVault {
         if p.exists() {
             Ok(fs::read_to_string(p)?)
         } else {
-            Ok(fs::read_to_string(
-                self.flow_dir(flow_id).join(&rec.relative_path),
-            )?)
+            let truth_rel = self.truth_flow_dir(flow_id).join(&rec.relative_path);
+            if truth_rel.exists() {
+                Ok(fs::read_to_string(truth_rel)?)
+            } else {
+                Ok(fs::read_to_string(
+                    self.flow_dir(flow_id).join(&rec.relative_path),
+                )?)
+            }
         }
     }
 
@@ -523,7 +610,7 @@ impl ArtifactVault {
             ArtifactType::Binary => "payload.bin",
         };
         let p = self
-            .flow_dir(flow_id)
+            .truth_flow_dir(flow_id)
             .join(".versions")
             .join(&rec.artifact_key)
             .join(format!("v{}", rec.version))
@@ -531,7 +618,12 @@ impl ArtifactVault {
         if p.exists() {
             Ok(fs::read(p)?)
         } else {
-            Ok(fs::read(self.flow_dir(flow_id).join(&rec.relative_path))?)
+            let truth_rel = self.truth_flow_dir(flow_id).join(&rec.relative_path);
+            if truth_rel.exists() {
+                Ok(fs::read(truth_rel)?)
+            } else {
+                Ok(fs::read(self.flow_dir(flow_id).join(&rec.relative_path))?)
+            }
         }
     }
 
@@ -547,7 +639,7 @@ impl ArtifactVault {
             .store
             .append_event(flow_id, event_type, actor, node_key, payload)?;
         let line = serde_json::to_string(&ev).map_err(|e| VaultError::Validation(e.to_string()))?;
-        let events_path = self.flow_dir(flow_id).join("events.jsonl");
+        let events_path = self.truth_flow_dir(flow_id).join("events.jsonl");
         let mut existing = if events_path.exists() {
             fs::read_to_string(&events_path)?
         } else {
@@ -579,15 +671,22 @@ impl ArtifactVault {
         let mut tampered_files = Vec::new();
         if check_integrity {
             for (rel, expected_hash) in self.store.list_file_baselines(flow_id)? {
-                let full = self.flow_dir(flow_id).join(&rel);
-                match fs::read(&full) {
-                    Ok(actual_bytes) => {
-                        let actual_hash = blake3::hash(&actual_bytes).to_hex().to_string();
-                        if actual_hash != expected_hash {
-                            tampered_files.push(rel);
-                        }
+                let truth_full = self.truth_flow_dir(flow_id).join(&rel);
+                let truth_ok = fs::read(&truth_full)
+                    .map(|b| blake3::hash(&b).to_hex().to_string() == expected_hash)
+                    .unwrap_or(false);
+                if !truth_ok {
+                    tampered_files.push(rel);
+                    continue;
+                }
+                if self.truth_root.is_some() && !rel.starts_with(".versions/") {
+                    let mirror_full = self.flow_dir(flow_id).join(&rel);
+                    let mirror_ok = fs::read(&mirror_full)
+                        .map(|b| blake3::hash(&b).to_hex().to_string() == expected_hash)
+                        .unwrap_or(false);
+                    if !mirror_ok {
+                        tampered_files.push(rel);
                     }
-                    Err(_) => tampered_files.push(rel),
                 }
             }
         }
@@ -691,7 +790,7 @@ impl ArtifactVault {
         out_path_opt: Option<&Path>,
     ) -> Result<FlowArchiveBundle, VaultError> {
         self.refresh_flow_docs(flow_id)?;
-        let fdir = self.flow_dir(flow_id);
+        let fdir = self.truth_flow_dir(flow_id);
         if !fdir.is_dir() {
             return Err(VaultError::Validation(format!(
                 "工作流目录 `{}` 不存在，无法打包归档",
@@ -755,6 +854,19 @@ impl ArtifactVault {
         let manifest_bytes = serde_json::to_vec_pretty(&manifest_json)
             .map_err(|e| VaultError::Validation(e.to_string()))?;
         write_readonly_file(&manifest_path, &manifest_bytes)?;
+        if out_path_opt.is_none() {
+            if let Some(root) = &self.truth_root {
+                let truth_arch_dir = root.join("archives");
+                let _ = write_readonly_file(
+                    &truth_arch_dir.join(format!("{flow_id}.tar.zst")),
+                    &compressed_buf,
+                );
+                let _ = write_readonly_file(
+                    &truth_arch_dir.join(format!("{flow_id}.manifest.json")),
+                    &manifest_bytes,
+                );
+            }
+        }
 
         Ok(FlowArchiveBundle {
             flow_id: flow_id.to_string(),
@@ -774,12 +886,43 @@ impl ArtifactVault {
         bytes: &[u8],
     ) -> Result<(), VaultError> {
         let norm_rel = rel_path.replace('\\', "/");
-        let full = self.flow_dir(flow_id).join(&norm_rel);
-        write_readonly_file(&full, bytes)?;
+        // 1. 始终先写入宿主真相目录
+        let truth_full = self.truth_flow_dir(flow_id).join(&norm_rel);
+        write_readonly_file(&truth_full, bytes)?;
+        // 2. 宿主真相与工作区隔离时，单向物化镜像至工作区 `.zeroflow/`（内部 `.versions/` 仅留存于宿主真相库）
+        if self.truth_root.is_some() && !norm_rel.starts_with(".versions/") {
+            let mirror_full = self.flow_dir(flow_id).join(&norm_rel);
+            write_readonly_file(&mirror_full, bytes)?;
+        }
         let hash = blake3::hash(bytes).to_hex().to_string();
         self.store
             .upsert_file_baseline(flow_id, &norm_rel, &hash)?;
         Ok(())
+    }
+
+    /// 当检测到工作区 `.zeroflow/` 镜像被意外修改或删除时，从宿主真相库无损重建整个流镜像目录。
+    pub fn rebuild_workspace_mirror(&self, flow_id: &str) -> Result<usize, VaultError> {
+        if self.truth_root.is_none() {
+            self.refresh_flow_docs(flow_id)?;
+            return Ok(0);
+        }
+        let truth_dir = self.truth_flow_dir(flow_id);
+        if !truth_dir.is_dir() {
+            return Ok(0);
+        }
+        let mut rel_files = Vec::new();
+        collect_files_recursive(&truth_dir, &truth_dir, &mut rel_files)?;
+        let mut restored = 0usize;
+        for rel in rel_files {
+            if rel.starts_with(".versions/") || rel.starts_with("package/") {
+                continue;
+            }
+            let bytes = fs::read(truth_dir.join(&rel))?;
+            let mirror_full = self.flow_dir(flow_id).join(&rel);
+            write_readonly_file(&mirror_full, &bytes)?;
+            restored += 1;
+        }
+        Ok(restored)
     }
 }
 
@@ -1296,7 +1439,9 @@ nodes:
                 spec: clarify_spec.artifacts[0].clone(),
                 dir_rel_path: "01-clarify".into(),
                 from_path: Some(bad_file),
+                content: None,
                 from_git: false,
+                git_cwd: None,
                 registered_by: "analyst".into(),
                 template_root: tpl_root.clone(),
                 metadata: BTreeMap::new(),
@@ -1314,7 +1459,9 @@ nodes:
                 spec: clarify_spec.artifacts[0].clone(),
                 dir_rel_path: "01-clarify".into(),
                 from_path: Some(v1_file),
+                content: None,
                 from_git: false,
+                git_cwd: None,
                 registered_by: "analyst".into(),
                 template_root: tpl_root.clone(),
                 metadata: BTreeMap::new(),
@@ -1332,7 +1479,9 @@ nodes:
                 spec: clarify_spec.artifacts[0].clone(),
                 dir_rel_path: "01-clarify".into(),
                 from_path: Some(v2_file),
+                content: None,
                 from_git: false,
+                git_cwd: None,
                 registered_by: "analyst".into(),
                 template_root: tpl_root,
                 metadata: BTreeMap::new(),
@@ -1389,7 +1538,9 @@ nodes:
                 spec: impl_spec.artifacts[0].clone(),
                 dir_rel_path: "02-impl".into(),
                 from_path: None,
+                content: None,
                 from_git: true,
+                git_cwd: None,
                 registered_by: "developer".into(),
                 template_root: tpl_root,
                 metadata: BTreeMap::new(),
@@ -1407,5 +1558,149 @@ nodes:
             .output()
             .unwrap();
         assert!(String::from_utf8_lossy(&staged.stdout).trim().is_empty());
+    }
+
+    #[test]
+    fn host_truth_vault_survives_workspace_tampering_and_rebuilds_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_dir = dir.path().join("workspace");
+        let truth_dir = dir.path().join("host_truth");
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::create_dir_all(&truth_dir).unwrap();
+
+        let store = Store::open(&truth_dir.join("host.db")).unwrap();
+        let wf_yaml = r#"
+schema: zeroflow/v1
+id: truth-test
+name: 宿主真相金库测试
+version: 1.0.0
+orchestrator:
+  agent: builtins/agents/orchestrator.md
+nodes:
+  - id: clarify
+    order: 1
+    name: 需求澄清
+    artifacts:
+      - name: prd
+        type: markdown
+        path: review/prd.md
+"#;
+        let wf = parse_workflow_yaml(wf_yaml).unwrap();
+        store
+            .upsert_workspace(&WorkspaceRecord {
+                id: "ws-truth".into(),
+                name: "truth".into(),
+                root_path: ws_dir.display().to_string(),
+                default_runtime: "claude-code".into(),
+                default_model: None,
+                default_reasoning_effort: None,
+                max_concurrency: 2,
+                skills: Vec::new(),
+                mcps: vec!["zeroflow-core".into()],
+                hooks: Vec::new(),
+                cli_tools: vec!["zf".into()],
+                env: BTreeMap::new(),
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+        store
+            .insert_flow(&FlowRecord {
+                flow_id: "flow-truth".into(),
+                workspace_id: "ws-truth".into(),
+                workflow_id: wf.id.clone(),
+                workflow_name: wf.name.clone(),
+                workflow_version: wf.version.clone(),
+                status: "running".into(),
+                workflow_yaml: wf_yaml.into(),
+                inputs_json: "{}".into(),
+                orchestrator_session_id: None,
+                active_node_key: Some("clarify".into()),
+                total_reworks: 0,
+                total_human_turns: 0,
+                created_at: Utc::now().to_rfc3339(),
+                updated_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+        store
+            .upsert_node(&NodeRecord {
+                flow_id: "flow-truth".into(),
+                node_key: "clarify".into(),
+                parent_node_key: None,
+                node_id: "clarify".into(),
+                title: "需求澄清".into(),
+                dir_rel_path: "01-clarify".into(),
+                kind: "task".into(),
+                is_dynamic: false,
+                mode: "task".into(),
+                status: "running".into(),
+                depends_on: vec![],
+                outputs: vec![],
+                active_output: None,
+                agent_id: None,
+                runtime_id: None,
+                model_id: None,
+                resume_session_id: None,
+                last_summary: None,
+                attempts: 1,
+                rework_count: 0,
+                human_turns: 0,
+                started_at: Some(Utc::now().to_rfc3339()),
+                finished_at: None,
+            })
+            .unwrap();
+
+        let vault = ArtifactVault::with_truth_root(&ws_dir, &truth_dir, store);
+        vault
+            .init_flow_space("flow-truth", wf_yaml, &["01-clarify".into()])
+            .unwrap();
+        let clarify_spec = find_node_spec(&wf, "clarify").unwrap();
+
+        // 通过 inline content 直接登记，无需临时文件
+        let rec = vault
+            .register_artifact(RegisterInput {
+                flow_id: "flow-truth".into(),
+                node_key: "clarify".into(),
+                spec: clarify_spec.artifacts[0].clone(),
+                dir_rel_path: "01-clarify".into(),
+                from_path: None,
+                content: Some("# PRD v1\n权威内容\n".into()),
+                from_git: false,
+                git_cwd: None,
+                registered_by: "worker".into(),
+                template_root: dir.path().to_path_buf(),
+                metadata: BTreeMap::new(),
+            })
+            .unwrap();
+        assert_eq!(rec.version, 1);
+
+        // .versions/ 仅存在于宿主真相库，不暴露在工作区 .zeroflow/
+        assert!(vault.truth_flow_dir("flow-truth").join(".versions").is_dir());
+        assert!(!vault.flow_dir("flow-truth").join(".versions").exists());
+
+        // 模拟恶意 AI 彻底破坏工作区 .zeroflow 镜像
+        let mirror_prd = vault.flow_dir("flow-truth").join("01-clarify/review/prd.md");
+        let mut perms = fs::metadata(&mirror_prd).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&mirror_prd, perms).unwrap();
+        fs::write(&mirror_prd, "CORRUPTED BY AGENT").unwrap();
+
+        // verify 抓到镜像漂移，但 recall 仍从宿主真相读取未受损内容
+        assert!(matches!(
+            vault.verify_artifacts("flow-truth", &wf, Some("clarify")),
+            Err(VaultError::TamperDetected { .. })
+        ));
+        let recalled = vault
+            .recall_artifact("flow-truth", "clarify.prd", RecallLevel::Full, None, None, None)
+            .unwrap();
+        assert!(recalled.content.contains("权威内容"));
+
+        // 从宿主真相库无损重建工作区镜像后，verify 再次通过
+        let restored = vault.rebuild_workspace_mirror("flow-truth").unwrap();
+        assert!(restored >= 4);
+        vault
+            .verify_artifacts("flow-truth", &wf, Some("clarify"))
+            .unwrap();
+        assert_eq!(fs::read_to_string(&mirror_prd).unwrap(), "# PRD v1\n权威内容\n");
     }
 }

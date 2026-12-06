@@ -48,6 +48,19 @@ pub enum DslError {
     SecurityFloorViolation(String),
 }
 
+/// ZeroFlow Core 唯一内置的 2 个基础 Agent 标识。
+pub const DEFAULT_CORE_ORCHESTRATOR_AGENT: &str = "zf.core/orchestrator";
+pub const DEFAULT_CORE_WORKER_AGENT: &str = "zf.core/worker";
+
+/// ZeroFlow Core 全员默认自动启用的核心 Skill（不可移除）。
+pub const MANDATORY_CORE_SKILLS: &[&str] = &["zf-core"];
+/// ZeroFlow Core 编排角色默认自动启用的核心 Skill（不可移除）。
+pub const MANDATORY_ORCHESTRATOR_SKILLS: &[&str] = &["zf-orchestrator"];
+
+fn default_orchestrator_agent() -> String {
+    DEFAULT_CORE_ORCHESTRATOR_AGENT.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowSpec {
     pub schema: String,
@@ -58,6 +71,7 @@ pub struct WorkflowSpec {
     pub description: Option<String>,
     #[serde(default)]
     pub inputs: BTreeMap<String, InputSpec>,
+    #[serde(default)]
     pub orchestrator: OrchestratorSpec,
     #[serde(default)]
     pub shared: SharedConfig,
@@ -82,6 +96,7 @@ pub struct InputSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrchestratorSpec {
+    #[serde(default = "default_orchestrator_agent")]
     pub agent: String,
     #[serde(default)]
     pub runtime: Option<String>,
@@ -91,6 +106,18 @@ pub struct OrchestratorSpec {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub extra_prompt: Option<String>,
+}
+
+impl Default for OrchestratorSpec {
+    fn default() -> Self {
+        Self {
+            agent: default_orchestrator_agent(),
+            runtime: None,
+            model: None,
+            reasoning_effort: None,
+            extra_prompt: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -947,7 +974,13 @@ pub fn resolve_merged_execution_config(
     node: &NodeSpec,
     agent_layer: Option<&AgentConfigLayer>,
 ) -> EffectiveNodeConfig {
-    let agent = node.agent.clone();
+    let agent = node.agent.clone().or_else(|| {
+        if node.kind == NodeKind::Task {
+            Some(DEFAULT_CORE_WORKER_AGENT.to_string())
+        } else {
+            None
+        }
+    });
 
     let runtime = node
         .runtime
@@ -974,7 +1007,30 @@ pub fn resolve_merged_execution_config(
         .or_else(|| workspace.and_then(|w| w.default_reasoning_effort.clone()))
         .or_else(|| runtime_defaults.and_then(|r| r.default_reasoning_effort.clone()));
 
+    let is_orchestrator = node.kind == NodeKind::Workflow
+        || node.id == "_orchestrator"
+        || agent_layer.is_some_and(|a| a.id == "orchestrator" || a.id == "sub-orchestrator")
+        || agent.as_deref().is_some_and(|a| {
+            let norm = crate::agent::normalize_agent_id(a);
+            norm == "orchestrator" || norm == "sub-orchestrator"
+        });
+
     let mut skills = Vec::new();
+    // 1. 全员自动默认启用 Core 核心 Skill（无需在工作流或 Agent 中重复声明）
+    for core_sk in MANDATORY_CORE_SKILLS {
+        let s = (*core_sk).to_string();
+        if !skills.contains(&s) {
+            skills.push(s);
+        }
+    }
+    if is_orchestrator {
+        for orch_sk in MANDATORY_ORCHESTRATOR_SKILLS {
+            let s = (*orch_sk).to_string();
+            if !skills.contains(&s) {
+                skills.push(s);
+            }
+        }
+    }
     if let Some(ws) = workspace {
         push_unique(&mut skills, &ws.skills);
     }
@@ -1370,9 +1426,10 @@ nodes:
         assert_eq!(eff.extra_args, vec!["--flag"]);
         assert_eq!(eff.system_prompt_override.as_deref(), Some("custom prompt"));
 
-        for s in ["ws-skill", "wf-skill", "node-skill", "agent-skill"] {
+        for s in ["zf-core", "ws-skill", "wf-skill", "node-skill", "agent-skill"] {
             assert!(eff.skills.contains(&s.to_string()), "missing skill {s}");
         }
+        assert!(!eff.skills.contains(&"zf-orchestrator".to_string()));
         for m in ["zeroflow-core", "ws-mcp", "wf-mcp", "node-mcp", "agent-mcp"] {
             assert!(eff.mcp.contains(&m.to_string()), "missing mcp {m}");
         }

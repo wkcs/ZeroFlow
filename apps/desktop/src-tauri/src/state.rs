@@ -11,11 +11,9 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 use zf_contracts::agent::{parse_agent_markdown, AgentHookConfig, AgentHookKind};
-use zf_contracts::dsl::parse_workflow_yaml;
 use zf_engine::WorkflowEngine;
 use zf_host::{
     default_socket_endpoint, start_ipc_server, IpcServerHandle, RunTokenSigner, ZeroFlowZpfHost,
-    ZF_PUBLISHER,
 };
 use zf_market::{pack_workflow_dir, LocalMarketCatalog};
 use zf_orchestrator::{
@@ -52,16 +50,25 @@ impl DesktopAppState {
         let mcp_dir = data_dir.join("mcp");
         let hooks_dir = data_dir.join("hooks");
         let market_dir = data_dir.join("market");
+        let workflows_dir = data_dir.join("workflows");
         let zpf_rt = data_dir.join("zpf_runtime");
-        for dir in [&skills_dir, &agents_dir, &mcp_dir, &hooks_dir, &market_dir, &zpf_rt] {
+        for dir in [
+            &skills_dir,
+            &agents_dir,
+            &mcp_dir,
+            &hooks_dir,
+            &market_dir,
+            &workflows_dir,
+            &zpf_rt,
+        ] {
             fs::create_dir_all(dir)?;
         }
 
         let store = Store::open(&data_dir.join("desktop.db"))?;
         let market = LocalMarketCatalog::open(&market_dir)?;
 
-        // 自动将仓库 builtins/workflows/ 中的示例工作流打包发布进本地市场，开箱即用
-        seed_builtin_market(&builtins_root, &market)?;
+        // 自动将 official-plugins/ 中的官方自包含工作流插件打包发布至本地市场并持久化安装到 workflows/
+        seed_builtin_market(&builtins_root, &workflows_dir, &market)?;
         // 幂等灌入并双向同步 ~/.zeroflow/{skills,agents,mcp,hooks} 及 ~/.agents/skills
         seed_builtin_shared_assets(&builtins_root, &data_dir, &store)?;
         seed_builtin_agents(&builtins_root, &data_dir, &store)?;
@@ -98,6 +105,10 @@ impl DesktopAppState {
 
     pub fn hooks_dir(&self) -> PathBuf {
         self.data_dir.join("hooks")
+    }
+
+    pub fn workflows_dir(&self) -> PathBuf {
+        self.data_dir.join("workflows")
     }
 
     pub fn agents_home_skills_dir(&self) -> Option<PathBuf> {
@@ -147,12 +158,14 @@ impl DesktopAppState {
             created_at: Utc::now().to_rfc3339(),
         };
         self.store.upsert_workspace(&ws)?;
-        // 初始化工作空间下的 .zeroflow/workspace.toml
-        let _ = WorkflowEngine::new(
+        // 初始化工作空间下的 .zeroflow/workspace.toml 及宿主真相金库目录
+        let truth_root = self.data_dir.join("vaults").join(&ws.id);
+        let _ = WorkflowEngine::new_with_truth_root(
             &ws.id,
             &ws.name,
             &ws.root_path,
             &self.builtins_root,
+            Some(truth_root),
             self.store.clone(),
         )?;
         Ok(ws)
@@ -171,11 +184,13 @@ impl DesktopAppState {
             .get_workspace(workspace_id)?
             .ok_or_else(|| anyhow::anyhow!("工作空间 `{workspace_id}` 不存在"))?;
 
-        let engine = WorkflowEngine::new(
+        let truth_root = self.data_dir.join("vaults").join(&ws.id);
+        let engine = WorkflowEngine::new_with_truth_root(
             &ws.id,
             &ws.name,
             &ws.root_path,
             &self.builtins_root,
+            Some(truth_root),
             self.store.clone(),
         )?;
         let endpoint = default_socket_endpoint(&ws.id);
@@ -242,59 +257,41 @@ impl DesktopAppState {
     }
 }
 
-fn seed_builtin_market(builtins_root: &Path, market: &LocalMarketCatalog) -> Result<()> {
-    let wf_dir = builtins_root.join("builtins").join("workflows");
-    if !wf_dir.is_dir() {
+fn seed_builtin_market(
+    builtins_root: &Path,
+    workflows_dir: &Path,
+    market: &LocalMarketCatalog,
+) -> Result<()> {
+    let plugins_dir = builtins_root.join("official-plugins");
+    if !plugins_dir.is_dir() {
         return Ok(());
     }
-    let mut files: Vec<PathBuf> = fs::read_dir(&wf_dir)?
+    let mut pkg_dirs: Vec<PathBuf> = fs::read_dir(&plugins_dir)?
         .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .filter(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".zf.yaml"))
-        })
+        .filter(|p| p.is_dir() && p.join("zfw.toml").is_file())
         .collect();
-    files.sort();
+    pkg_dirs.sort();
 
-    for wf_file in files {
-        let raw = fs::read_to_string(&wf_file)?;
-        let wf = parse_workflow_yaml(&raw)?;
-        let existing = market.search(&wf.id)?;
-        if existing
+    for pkg_dir in pkg_dirs {
+        let man_raw = fs::read_to_string(pkg_dir.join("zfw.toml"))?;
+        let man: zf_market::WorkflowPackageManifest = toml::from_str(&man_raw)?;
+        let existing = market.search(&man.id)?;
+        let already_published = existing
             .iter()
-            .any(|e| e.id == wf.id && e.version == wf.version)
-        {
-            continue;
+            .any(|e| e.id == man.id && e.version == man.version);
+        if !already_published {
+            let zfw_path = std::env::temp_dir().join(format!(
+                "zf-seed-{}-{}-{}.zfw",
+                man.id,
+                man.version,
+                std::process::id()
+            ));
+            pack_workflow_dir(&pkg_dir, &zfw_path)?;
+            market.publish_archive(&zfw_path)?;
+            let _ = fs::remove_file(&zfw_path);
         }
-
-        let extra_tags = match wf.id.as_str() {
-            "feature-delivery" => "[\"builtin\", \"superpowers\", \"dynamic-dag\", \"gerrit\"]",
-            "hotfix-triage" => "[\"builtin\", \"superpowers\", \"hotfix\", \"debugging\", \"gerrit\"]",
-            _ => "[\"builtin\"]",
-        };
-        let stage = std::env::temp_dir().join(format!(
-            "zf-seed-{}-{}",
-            wf.id,
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&stage);
-        fs::create_dir_all(&stage)?;
-        let desc = wf.description.unwrap_or_default().replace('"', "\\\"");
-        fs::write(
-            stage.join("zfw.toml"),
-            format!(
-                "schema = 1\nid = \"{}\"\nname = \"{}\"\nversion = \"{}\"\npublisher = \"{ZF_PUBLISHER}\"\ndescription = \"{}\"\ntags = {}\n",
-                wf.id, wf.name, wf.version, desc, extra_tags
-            ),
-        )?;
-        fs::write(stage.join("workflow.zf.yaml"), &raw)?;
-        let zfw_path = std::env::temp_dir().join(format!("{}-{}.zfw", wf.id, wf.version));
-        pack_workflow_dir(&stage, &zfw_path)?;
-        market.publish_archive(&zfw_path)?;
-        let _ = fs::remove_dir_all(&stage);
-        let _ = fs::remove_file(&zfw_path);
+        // 确保官方插件持久化安装在 `$ZF_HOME/workflows/<id>/<version>/`，保留配套 agents/skills/templates
+        let _ = market.ensure_installed_persistent(&man.id, Some(&man.version), workflows_dir);
     }
     Ok(())
 }
@@ -723,8 +720,9 @@ pub fn sync_agent_to_disk(agents_dir: &Path, rec: &AgentProfileRecord) -> Result
         tools_policy: &rec.tools_policy,
         env: &rec.env,
     };
-    let yaml_fm = serde_json::to_string_pretty(&fm)?;
-    let md = format!("---\n{yaml_fm}\n---\n{}\n", rec.system_prompt.trim_end());
+    let yaml_fm = zf_contracts::yaml::to_yaml_string(&fm)
+        .map_err(|e| anyhow::anyhow!("序列化 Agent YAML Frontmatter 失败: {e}"))?;
+    let md = format!("---\n{}\n---\n{}\n", yaml_fm.trim(), rec.system_prompt.trim_end());
     fs::write(agents_dir.join(format!("{}.md", rec.id)), md)?;
     Ok(())
 }

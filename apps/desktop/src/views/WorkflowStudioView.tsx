@@ -164,12 +164,12 @@ const SLUG_REGEX = /^[a-z][a-z0-9_-]{0,63}$/;
 const DEFAULT_STUDIO_YAML = `schema: zeroflow/v1
 id: custom-delivery
 name: 自定义交付流
-version: 2.0.0
+version: 3.0.0
 description: 需求澄清与并行研发交付流
 orchestrator:
-  agent: orchestrator
+  agent: zf.core/orchestrator
 shared:
-  skills: [zf-artifact-protocol, zf-approval-protocol]
+  skills: [zf-core]
   mcp: [zeroflow-core]
 nodes:
   - id: start
@@ -184,7 +184,7 @@ nodes:
     order: 1
     name: 需求澄清
     kind: task
-    agent: analyst
+    agent: zf.core/worker
     outputs:
       - id: next
         kind: next
@@ -195,7 +195,6 @@ nodes:
     artifacts:
       - name: prd
         type: markdown
-        template: builtins/templates/prd.md
         path: review/prd.md
     review_gate:
       artifacts: [prd]
@@ -210,6 +209,8 @@ nodes:
         kind: next
         label: 收敛完成
     workflow:
+      orchestrator:
+        agent: zf.core/orchestrator
       nodes:
         - id: start
           order: 0
@@ -219,7 +220,7 @@ nodes:
           order: 1
           name: 编码实现
           kind: task
-          agent: developer
+          agent: zf.core/worker
         - id: end
           order: 99
           name: 结束
@@ -264,10 +265,10 @@ function buildNewWorkflowYaml(opts: {
     name: opts.name,
     version: opts.version || "1.0.0",
     orchestrator: {
-      agent: "orchestrator",
+      agent: "zf.core/orchestrator",
     },
     shared: {
-      skills: ["zf-artifact-protocol", "zf-approval-protocol"],
+      skills: ["zf-core"],
       mcp: ["zeroflow-core"],
     },
     nodes:
@@ -285,7 +286,7 @@ function buildNewWorkflowYaml(opts: {
               order: 1,
               name: "任务 1",
               kind: "task",
-              agent: "developer",
+              agent: "zf.core/worker",
               outputs: [{ id: "next", kind: "next", label: "下一步" }],
             },
             {
@@ -987,9 +988,10 @@ export function WorkflowStudioView({
               dynamic: false,
               outputs: defaultOutputsForKind("workflow"),
               workflow: {
+                orchestrator: { agent: "zf.core/orchestrator" },
                 nodes: [
                   { id: "start", order: 0, name: "开始", kind: "start" },
-                  { id: "task-1", order: 1, name: "子任务 1", kind: "task", agent: "developer" },
+                  { id: "task-1", order: 1, name: "子任务 1", kind: "task", agent: "zf.core/worker" },
                   { id: "end", order: 99, name: "结束", kind: "end" },
                 ],
                 edges: [
@@ -1005,7 +1007,7 @@ export function WorkflowStudioView({
               kind: "task",
               dynamic: false,
               outputs: defaultOutputsForKind("task"),
-              agent: "developer",
+              agent: "zf.core/worker",
             };
 
       // Place newly added node cleanly without overlapping existing cards
@@ -1474,14 +1476,14 @@ export function WorkflowStudioView({
                       <>
                         <Field label="子工作流编排 Agent">
                           <Select
-                            value={activeNode.workflow?.orchestrator?.agent ?? "sub-orchestrator"}
+                            value={activeNode.workflow?.orchestrator?.agent ?? "zf.core/orchestrator"}
                             onChange={(e) => {
                               const val = e.target.value;
                               mutateSelectedNode((t) => {
                                 t.workflow = t.workflow ?? { nodes: [], edges: [] };
                                 t.workflow.orchestrator = {
-                                  ...(t.workflow.orchestrator ?? { agent: "sub-orchestrator" }),
-                                  agent: val || "sub-orchestrator",
+                                  ...(t.workflow.orchestrator ?? { agent: "zf.core/orchestrator" }),
+                                  agent: val || "zf.core/orchestrator",
                                 };
                               });
                             }}
@@ -1510,7 +1512,7 @@ export function WorkflowStudioView({
                               mutateSelectedNode((t) => {
                                 t.workflow = t.workflow ?? { nodes: [], edges: [] };
                                 t.workflow.orchestrator = {
-                                  ...(t.workflow.orchestrator ?? { agent: "sub-orchestrator" }),
+                                  ...(t.workflow.orchestrator ?? { agent: "zf.core/orchestrator" }),
                                   runtime: val || undefined,
                                   model: undefined,
                                   reasoning_effort: undefined,

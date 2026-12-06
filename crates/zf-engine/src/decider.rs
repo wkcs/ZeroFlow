@@ -177,7 +177,12 @@ pub fn ensure_node_transition(
             NodeStatus::Completed | NodeStatus::Reworking | NodeStatus::Cancelled
         ) | (
             NodeStatus::Reworking,
-            NodeStatus::Ready | NodeStatus::Running | NodeStatus::Completed | NodeStatus::Failed | NodeStatus::Cancelled
+            NodeStatus::Ready
+                | NodeStatus::Running
+                | NodeStatus::Verifying
+                | NodeStatus::Completed
+                | NodeStatus::Failed
+                | NodeStatus::Cancelled
         ) | (
             NodeStatus::Completed | NodeStatus::Failed | NodeStatus::Cancelled,
             NodeStatus::Reworking | NodeStatus::Running

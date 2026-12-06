@@ -47,8 +47,13 @@ pub struct SubmitOutcome {
     pub feedback_markdown: Option<String>,
 }
 
-type WaiterMap =
-    Arc<Mutex<HashMap<String, Vec<oneshot::Sender<(ApprovalVerdict, Vec<InlineCommentThread>)>>>>>;
+struct ApprovalWaiterEntry {
+    flow_id: String,
+    node_key: String,
+    senders: Vec<oneshot::Sender<(ApprovalVerdict, Vec<InlineCommentThread>)>>,
+}
+
+type WaiterMap = Arc<Mutex<HashMap<String, ApprovalWaiterEntry>>>;
 
 #[derive(Clone)]
 pub struct ApprovalHub {
@@ -186,7 +191,12 @@ impl ApprovalHub {
             .lock()
             .unwrap()
             .entry(approval_id.to_string())
-            .or_default()
+            .or_insert_with(|| ApprovalWaiterEntry {
+                flow_id: existing.flow_id.clone(),
+                node_key: existing.node_key.clone(),
+                senders: Vec::new(),
+            })
+            .senders
             .push(tx);
 
         // 二次检查消除与 submit_decision 的竞态窗口
@@ -261,6 +271,30 @@ impl ApprovalHub {
         !self.waiters.lock().unwrap().is_empty()
     }
 
+    /// 精确判断指定 `(flow_id, node_key)` 是否正在阻塞等待人工审批/评审（避免全局误暂停其他并发节点看门狗）。
+    /// 注意：编排节点调用 `zf_node_complete` 等待子节点 `review_gate` 时，审批单的 `node_key` 为子节点；
+    /// 若传入 `_orchestrator`，同时匹配同 flow 下等待评审的直接子节点；若传入子工作流 `<scope>`，匹配 `<scope>` 及 `<scope>/*`。
+    pub fn has_active_waiters_for(&self, flow_id: &str, node_key: &str) -> bool {
+        let guard = self.waiters.lock().unwrap();
+        guard.values().any(|entry| {
+            if entry.flow_id != flow_id {
+                return false;
+            }
+            if entry.node_key == node_key {
+                return true;
+            }
+            if node_key == "_orchestrator" {
+                // 顶层编排可能在等顶层节点的 review_gate 或 PlanGate
+                return !entry.node_key.contains('/');
+            }
+            // 子工作流编排 `<scope>` 可能在等其直接子节点的 review_gate 或 PlanGate
+            entry
+                .node_key
+                .strip_prefix(node_key)
+                .is_some_and(|rest| rest.starts_with('/') && !rest[1..].contains('/'))
+        })
+    }
+
     /// 人类提交裁决或 Gerrit Review（支持草稿批注随 `RequestChanges`/`Comment` 原子落盘）。
     pub fn submit_decision(
         &self,
@@ -331,8 +365,8 @@ impl ApprovalHub {
         record.resolved_at = Some(Utc::now().to_rfc3339());
         self.store.upsert_approval(&record)?;
 
-        if let Some(senders) = self.waiters.lock().unwrap().remove(approval_id) {
-            for tx in senders {
+        if let Some(entry) = self.waiters.lock().unwrap().remove(approval_id) {
+            for tx in entry.senders {
                 let _ = tx.send((verdict.clone(), created_threads.clone()));
             }
         }
