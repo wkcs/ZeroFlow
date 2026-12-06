@@ -1,10 +1,12 @@
-//! `zf mcp` 标准 stdio JSON-RPC 2.0 MCP Server，将工具调用透传至 ZeroFlow 本地 IPC 网关。
+//! `zf mcp` 标准 stdio JSON-RPC 2.0 MCP Server，将完整 ZeroFlow CLI 能力同源透传至本地 IPC 网关。
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use zf_contracts::ipc::{IpcCommand, IpcEnvelope, IpcResponse, RecallLevel};
+use zf_contracts::ipc::{
+    DynamicSplitEdge, DynamicSplitItem, IpcCommand, IpcEnvelope, IpcResponse, RecallLevel,
+};
 use zf_contracts::model::ApprovalPayload;
 use zf_host::send_ipc_request;
 
@@ -44,44 +46,164 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut lines = reader.lines();
-    while let Some(line) = lines.next_line().await? {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
-            Ok(r) => r,
-            Err(e) => {
-                let err_resp = JsonRpcResponse {
-                    jsonrpc: "2.0",
-                    id: Value::Null,
-                    result: None,
-                    error: Some(JsonRpcError {
-                        code: -32700,
-                        message: format!("JSON 解析失败: {e}"),
-                    }),
-                };
-                write_json_line(&mut writer, &err_resp).await?;
-                continue;
+    let (resp_tx, mut resp_rx) = tokio::sync::mpsc::unbounded_channel::<JsonRpcResponse>();
+    let mut in_flight: usize = 0;
+
+    loop {
+        tokio::select! {
+            Some(done_resp) = resp_rx.recv(), if in_flight > 0 => {
+                in_flight -= 1;
+                write_json_line(&mut writer, &done_resp).await?;
             }
-        };
+            line_res = lines.next_line() => {
+                let Some(line) = line_res? else {
+                    break;
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let err_resp = JsonRpcResponse {
+                            jsonrpc: "2.0",
+                            id: Value::Null,
+                            result: None,
+                            error: Some(JsonRpcError {
+                                code: -32700,
+                                message: format!("JSON 解析失败: {e}"),
+                            }),
+                        };
+                        write_json_line(&mut writer, &err_resp).await?;
+                        continue;
+                    }
+                };
 
-        // 通知类消息无需响应
-        let Some(id) = req.id.clone() else {
-            continue;
-        };
+                // 通知类消息无需响应
+                let Some(id) = req.id.clone() else {
+                    continue;
+                };
 
-        let resp = dispatch_mcp_method(
-            id,
-            &req.method,
-            req.params.unwrap_or(Value::Null),
-            &socket_endpoint,
-            &run_token,
-        )
-        .await;
-        write_json_line(&mut writer, &resp).await?;
+                if req.method == "tools/call" {
+                    let params = req.params.unwrap_or(Value::Null);
+                    let tool_name = params
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    match build_ipc_command_from_tool(&tool_name, args) {
+                        Err(msg) => {
+                            let resp = JsonRpcResponse {
+                                jsonrpc: "2.0",
+                                id,
+                                result: Some(json!({
+                                    "isError": true,
+                                    "content": [{ "type": "text", "text": msg }]
+                                })),
+                                error: None,
+                            };
+                            write_json_line(&mut writer, &resp).await?;
+                        }
+                        Ok(cmd) if is_blocking_concurrent_cmd(&cmd) => {
+                            in_flight += 1;
+                            let tx = resp_tx.clone();
+                            let ep = socket_endpoint.clone();
+                            let tok = run_token.clone();
+                            tokio::spawn(async move {
+                                let resp = execute_ipc_tool_call(id, cmd, &ep, &tok).await;
+                                let _ = tx.send(resp);
+                            });
+                        }
+                        Ok(cmd) => {
+                            let resp = execute_ipc_tool_call(
+                                id,
+                                cmd,
+                                &socket_endpoint,
+                                &run_token,
+                            )
+                            .await;
+                            write_json_line(&mut writer, &resp).await?;
+                        }
+                    }
+                    continue;
+                }
+
+                let resp = dispatch_mcp_method(
+                    id,
+                    &req.method,
+                    req.params.unwrap_or(Value::Null),
+                    &socket_endpoint,
+                    &run_token,
+                )
+                .await;
+                write_json_line(&mut writer, &resp).await?;
+            }
+        }
+    }
+
+    while in_flight > 0 {
+        if let Some(done_resp) = resp_rx.recv().await {
+            in_flight -= 1;
+            write_json_line(&mut writer, &done_resp).await?;
+        } else {
+            break;
+        }
     }
     Ok(())
+}
+
+fn is_blocking_concurrent_cmd(cmd: &IpcCommand) -> bool {
+    matches!(
+        cmd,
+        IpcCommand::DispatchRun { .. }
+            | IpcCommand::DispatchResume { .. }
+            | IpcCommand::NodeSendMessage { .. }
+            | IpcCommand::Ask { .. }
+            | IpcCommand::PermissionRequest { .. }
+    )
+}
+
+async fn execute_ipc_tool_call(
+    id: Value,
+    cmd: IpcCommand,
+    socket_endpoint: &str,
+    run_token: &str,
+) -> JsonRpcResponse {
+    let env = IpcEnvelope {
+        token: run_token.to_string(),
+        command: cmd,
+    };
+    match send_ipc_request(socket_endpoint, &env).await {
+        Ok(ipc_resp) => {
+            let (is_error, text) = match &ipc_resp {
+                IpcResponse::Err { code, message } => (true, format!("[{code}] {message}")),
+                other => (
+                    false,
+                    serde_json::to_string_pretty(other).unwrap_or_default(),
+                ),
+            };
+            JsonRpcResponse {
+                jsonrpc: "2.0",
+                id,
+                result: Some(json!({
+                    "isError": is_error,
+                    "content": [{ "type": "text", "text": text }]
+                })),
+                error: None,
+            }
+        }
+        Err(e) => JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: Some(json!({
+                "isError": true,
+                "content": [{ "type": "text", "text": format!("IPC 通信失败: {e}") }]
+            })),
+            error: None,
+        },
+    }
 }
 
 async fn dispatch_mcp_method(
@@ -136,43 +258,7 @@ async fn dispatch_mcp_method(
                     })),
                     error: None,
                 },
-                Ok(cmd) => {
-                    let env = IpcEnvelope {
-                        token: run_token.to_string(),
-                        command: cmd,
-                    };
-                    match send_ipc_request(socket_endpoint, &env).await {
-                        Ok(ipc_resp) => {
-                            let (is_error, text) = match &ipc_resp {
-                                IpcResponse::Err { code, message } => {
-                                    (true, format!("[{code}] {message}"))
-                                }
-                                other => (
-                                    false,
-                                    serde_json::to_string_pretty(other).unwrap_or_default(),
-                                ),
-                            };
-                            JsonRpcResponse {
-                                jsonrpc: "2.0",
-                                id,
-                                result: Some(json!({
-                                    "isError": is_error,
-                                    "content": [{ "type": "text", "text": text }]
-                                })),
-                                error: None,
-                            }
-                        }
-                        Err(e) => JsonRpcResponse {
-                            jsonrpc: "2.0",
-                            id,
-                            result: Some(json!({
-                                "isError": true,
-                                "content": [{ "type": "text", "text": format!("IPC 通信失败: {e}") }]
-                            })),
-                            error: None,
-                        },
-                    }
-                }
+                Ok(cmd) => execute_ipc_tool_call(id, cmd, socket_endpoint, run_token).await,
             }
         }
         other => JsonRpcResponse {
@@ -189,12 +275,111 @@ async fn dispatch_mcp_method(
 
 fn build_ipc_command_from_tool(name: &str, args: Value) -> Result<IpcCommand, String> {
     match name {
+        "zf_flow_init" => {
+            let request = args
+                .get("request")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少参数 request")?
+                .to_string();
+            Ok(IpcCommand::FlowInit {
+                request,
+                inputs_json: args.get("inputs").cloned(),
+                summary: args
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+            })
+        }
+        "zf_flow_status" => Ok(IpcCommand::FlowStatus {
+            scope: args
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
+            include_events: args
+                .get("include_events")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            events_limit: args
+                .get("events_limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize),
+        }),
+        "zf_flow_update" => {
+            let status = args
+                .get("status")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少参数 status")?
+                .to_string();
+            Ok(IpcCommand::FlowUpdate {
+                status,
+                active_node_key: args
+                    .get("active_node_key")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                summary: args
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+            })
+        }
+        "zf_flow_note" => {
+            let append = args
+                .get("append")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少参数 append")?
+                .to_string();
+            Ok(IpcCommand::FlowNote { append })
+        }
+        "zf_flow_rework" => {
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少参数 target")?
+                .to_string();
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少参数 reason")?
+                .to_string();
+            Ok(IpcCommand::FlowRework {
+                target,
+                reason,
+                max_reworks: args
+                    .get("max_reworks")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32),
+            })
+        }
+        "zf_flow_events" => Ok(IpcCommand::FlowEvents {
+            node_key: args
+                .get("node_key")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
+            limit: args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize),
+        }),
+        "zf_flow_archive" => Ok(IpcCommand::FlowArchive {
+            summary: args
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
+            out_path: args
+                .get("out_path")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
+        }),
         "zf_artifact_register" => {
             let art_name = args
                 .get("name")
                 .and_then(|v| v.as_str())
                 .ok_or("缺少参数 name")?
                 .to_string();
+            let target_node = args
+                .get("target_node")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
             let from_path = args
                 .get("from_path")
                 .and_then(|v| v.as_str())
@@ -205,6 +390,7 @@ fn build_ipc_command_from_tool(name: &str, args: Value) -> Result<IpcCommand, St
                 .unwrap_or(false);
             Ok(IpcCommand::ArtifactRegister {
                 name: art_name,
+                target_node,
                 artifact_type: None,
                 from_path,
                 from_git,
@@ -244,7 +430,86 @@ fn build_ipc_command_from_tool(name: &str, args: Value) -> Result<IpcCommand, St
                 .get("target_node")
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string),
+            completeness_only: args
+                .get("completeness_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         }),
+        "zf_artifact_list" => Ok(IpcCommand::ArtifactList {
+            node_key: args
+                .get("node_key")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
+            latest_only: args
+                .get("latest_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        }),
+        "zf_artifact_inspect" => {
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少参数 target")?
+                .to_string();
+            Ok(IpcCommand::ArtifactInspect {
+                target,
+                version: args
+                    .get("version")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32),
+            })
+        }
+        "zf_artifact_diff" => {
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少参数 target")?
+                .to_string();
+            Ok(IpcCommand::ArtifactDiff {
+                target,
+                from_version: args
+                    .get("from_version")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32),
+                to_version: args
+                    .get("to_version")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32),
+            })
+        }
+        "zf_node_info" => Ok(IpcCommand::NodeInfo {
+            target: args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
+        }),
+        "zf_node_report" => {
+            let output = args
+                .get("output")
+                .and_then(|v| v.as_str())
+                .unwrap_or("next")
+                .to_string();
+            let summary = args
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少参数 summary")?
+                .to_string();
+            let artifacts = args
+                .get("artifacts")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(IpcCommand::NodeReport {
+                output,
+                summary,
+                artifacts,
+                metadata: args.get("metadata").cloned().unwrap_or_else(|| json!({})),
+            })
+        }
         "zf_ask" => {
             let payload: ApprovalPayload = serde_json::from_value(args.clone())
                 .map_err(|e| format!("QuestionPayload 解析失败: {e}"))?;
@@ -257,7 +522,51 @@ fn build_ipc_command_from_tool(name: &str, args: Value) -> Result<IpcCommand, St
                     .map(ToString::to_string),
             })
         }
-        "zf_flow_status" => Ok(IpcCommand::FlowStatus),
+        "zf_permission_request" => {
+            let payload: ApprovalPayload = serde_json::from_value(args.clone())
+                .map_err(|e| format!("PermissionPayload 解析失败: {e}"))?;
+            Ok(IpcCommand::PermissionRequest {
+                payload,
+                hot_wait_ms: args.get("hot_wait_ms").and_then(|v| v.as_u64()),
+                resume_session_id: args
+                    .get("resume_session_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+            })
+        }
+        "zf_review_submit" => {
+            let artifact_key = args
+                .get("target")
+                .or_else(|| args.get("artifact_key"))
+                .and_then(|v| v.as_str())
+                .ok_or("缺少参数 target")?
+                .to_string();
+            Ok(IpcCommand::ReviewSubmit {
+                artifact_key,
+                patchset_version: args
+                    .get("version")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32),
+                title: args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+            })
+        }
+        "zf_approval_status" => {
+            let approval_id = args
+                .get("approval_id")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少参数 approval_id")?
+                .to_string();
+            Ok(IpcCommand::ApprovalStatus { approval_id })
+        }
+        "zf_approval_list" => Ok(IpcCommand::ApprovalList {
+            pending_only: args
+                .get("pending_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        }),
         "zf_dispatch_run" => {
             let target = args
                 .get("target")
@@ -271,12 +580,184 @@ fn build_ipc_command_from_tool(name: &str, args: Value) -> Result<IpcCommand, St
                 .to_string();
             Ok(IpcCommand::DispatchRun { target, brief })
         }
+        "zf_node_resume" => {
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少参数 target")?
+                .to_string();
+            let message = args
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            Ok(IpcCommand::DispatchResume { target, message })
+        }
+        "zf_node_send" => {
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少参数 target")?
+                .to_string();
+            let message = args
+                .get("message")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少参数 message")?
+                .to_string();
+            Ok(IpcCommand::NodeSendMessage { target, message })
+        }
+        "zf_dynamic_split" => {
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少参数 target")?
+                .to_string();
+            let items_val = args.get("items").cloned().ok_or("缺少参数 items")?;
+            let items: Vec<DynamicSplitItem> =
+                serde_json::from_value(items_val).map_err(|e| format!("items 解析失败: {e}"))?;
+            let edges: Vec<DynamicSplitEdge> = match args.get("edges") {
+                Some(ev) if !ev.is_null() => {
+                    serde_json::from_value(ev.clone()).map_err(|e| format!("edges 解析失败: {e}"))?
+                }
+                _ => Vec::new(),
+            };
+            Ok(IpcCommand::DynamicSplit {
+                target,
+                items,
+                edges,
+            })
+        }
+        "zf_dynamic_expand" => {
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少参数 target")?
+                .to_string();
+            Ok(IpcCommand::DynamicExpand { target })
+        }
+        "zf_node_complete" => {
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少参数 target")?
+                .to_string();
+            let output = args
+                .get("output")
+                .and_then(|v| v.as_str())
+                .unwrap_or("next")
+                .to_string();
+            let summary = args
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            Ok(IpcCommand::NodeComplete {
+                target,
+                output,
+                summary,
+            })
+        }
+        "zf_dispatch_cancel" => {
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少参数 target")?
+                .to_string();
+            Ok(IpcCommand::DispatchCancel { target })
+        }
+        "zf_graph_patch" => {
+            let patch_json = args
+                .get("patch")
+                .cloned()
+                .ok_or("缺少参数 patch")?;
+            Ok(IpcCommand::GraphPatch { patch_json })
+        }
         _ => Err(format!("未知 ZeroFlow MCP 工具 `{name}`")),
     }
 }
 
 fn mcp_tools_catalog() -> Value {
     json!([
+        {
+            "name": "zf_flow_init",
+            "description": "（仅限编排 Agent）进入 start 节点后初始化工作流或子工作流状态，并将用户的原始请求写入 README.md（禁止 Agent 自行修改 README.md）",
+            "inputSchema": {
+                "type": "object",
+                "required": ["request"],
+                "properties": {
+                    "request": { "type": "string", "description": "用户的原始任务需求或上游传入的任务要求" },
+                    "inputs": { "type": "object", "description": "可选附加结构化输入参数" },
+                    "summary": { "type": "string", "description": "初始化备注摘要" }
+                }
+            }
+        },
+        {
+            "name": "zf_flow_status",
+            "description": "查询当前工作流实时状态、节点拓扑、就绪节点、当前节点交付要求、已登记交付件与待审批项",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string" },
+                    "include_events": { "type": "boolean" },
+                    "events_limit": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "zf_flow_update",
+            "description": "（仅限顶层编排 Agent）更新工作流级状态并同步刷新 README.md / RESUME.md",
+            "inputSchema": {
+                "type": "object",
+                "required": ["status"],
+                "properties": {
+                    "status": { "type": "string", "enum": ["running", "paused", "completed", "failed", "cancelled"] },
+                    "active_node_key": { "type": "string" },
+                    "summary": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "zf_flow_note",
+            "description": "（仅限编排 Agent）向 README.md 编排决策备注区追加记录",
+            "inputSchema": {
+                "type": "object",
+                "required": ["append"],
+                "properties": { "append": { "type": "string" } }
+            }
+        },
+        {
+            "name": "zf_flow_rework",
+            "description": "（仅限编排 Agent）对作用域内指定节点触发定向局部返工",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target", "reason"],
+                "properties": {
+                    "target": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "max_reworks": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "zf_flow_events",
+            "description": "查询当前工作流审计事件时间线（可按节点过滤）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_key": { "type": "string" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "zf_flow_archive",
+            "description": "（仅限顶层总编排 Agent）工作流推进到 end 且核查完上一节点产物后，更新状态、刷新 README.md 并打包归档工作流至 .zeroflow/archives/",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "summary": { "type": "string" },
+                    "out_path": { "type": "string" }
+                }
+            }
+        },
         {
             "name": "zf_artifact_register",
             "description": "通过宿主金库登记交付件至 .zeroflow 并递增版本号（支持 markdown/code/binary）",
@@ -285,9 +766,21 @@ fn mcp_tools_catalog() -> Value {
                 "required": ["name"],
                 "properties": {
                     "name": { "type": "string" },
+                    "target_node": { "type": "string" },
                     "from_path": { "type": "string" },
                     "from_git": { "type": "boolean" },
                     "metadata": { "type": "object" }
+                }
+            }
+        },
+        {
+            "name": "zf_artifact_verify",
+            "description": "检查节点必填交付件是否齐全（只检查齐全性与文件基线完整性，不评审内容）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_node": { "type": "string" },
+                    "completeness_only": { "type": "boolean" }
                 }
             }
         },
@@ -300,16 +793,70 @@ fn mcp_tools_catalog() -> Value {
                 "properties": {
                     "target": { "type": "string" },
                     "level": { "type": "string", "enum": ["summary", "section", "full"] },
-                    "section": { "type": "string" }
+                    "section": { "type": "string" },
+                    "offset": { "type": "integer" },
+                    "limit": { "type": "integer" }
                 }
             }
         },
         {
-            "name": "zf_artifact_verify",
-            "description": "校验必填交付件与 .zeroflow 完整性基线",
+            "name": "zf_artifact_list",
+            "description": "列出工作流或指定节点的已登记交付件清单",
             "inputSchema": {
                 "type": "object",
-                "properties": { "target_node": { "type": "string" } }
+                "properties": {
+                    "node_key": { "type": "string" },
+                    "latest_only": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "zf_artifact_inspect",
+            "description": "查看指定交付件的完整版本历史元数据与 Gerrit 评审线程状态",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target"],
+                "properties": {
+                    "target": { "type": "string" },
+                    "version": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "zf_artifact_diff",
+            "description": "查看指定交付件的跨版本文本 Diff",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target"],
+                "properties": {
+                    "target": { "type": "string" },
+                    "from_version": { "type": "integer" },
+                    "to_version": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "zf_node_info",
+            "description": "查询指定节点（缺省为当前节点）的应产交付件清单、可用出口、路由边与最近上报记录",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "zf_node_report",
+            "description": "节点 Agent（或子工作流编排 Agent）完成后，向直接派发它的上一级编排 Agent 上报完成消息、交付内容及选择的出口",
+            "inputSchema": {
+                "type": "object",
+                "required": ["summary"],
+                "properties": {
+                    "output": { "type": "string", "description": "节点选择的出口 ID（如 next / error / branch-*）", "default": "next" },
+                    "summary": { "type": "string", "description": "完成消息与交付内容摘要" },
+                    "artifacts": { "type": "array", "items": { "type": "string" }, "description": "本次登记的交付件 Key 列表" },
+                    "metadata": { "type": "object" }
+                }
             }
         },
         {
@@ -322,18 +869,60 @@ fn mcp_tools_catalog() -> Value {
                     "kind": { "type": "string", "enum": ["question"] },
                     "title": { "type": "string" },
                     "prompt": { "type": "string" },
-                    "fields": { "type": "array" }
+                    "fields": { "type": "array" },
+                    "hot_wait_ms": { "type": "integer" }
                 }
             }
         },
         {
-            "name": "zf_flow_status",
-            "description": "查询当前工作流实时 DAG 状态",
-            "inputSchema": { "type": "object", "properties": {} }
+            "name": "zf_permission_request",
+            "description": "向 ZeroFlow 审批中心发起敏感操作权限申请",
+            "inputSchema": {
+                "type": "object",
+                "required": ["kind", "title", "action", "resource", "reason"],
+                "properties": {
+                    "kind": { "type": "string", "enum": ["permission"] },
+                    "title": { "type": "string" },
+                    "action": { "type": "string" },
+                    "resource": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "hot_wait_ms": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "zf_review_submit",
+            "description": "显式提交指定版本交付件至审批中心进行 Gerrit 行级评审",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target"],
+                "properties": {
+                    "target": { "type": "string" },
+                    "version": { "type": "integer" },
+                    "title": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "zf_approval_status",
+            "description": "查询指定审批单的最新状态与人类裁决结果",
+            "inputSchema": {
+                "type": "object",
+                "required": ["approval_id"],
+                "properties": { "approval_id": { "type": "string" } }
+            }
+        },
+        {
+            "name": "zf_approval_list",
+            "description": "列出当前工作流的审批记录（可过滤仅看待处理）",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "pending_only": { "type": "boolean" } }
+            }
         },
         {
             "name": "zf_dispatch_run",
-            "description": "（仅限编排 Agent）派发指定节点或 Step 执行",
+            "description": "（仅限编排 Agent）派发作用域内指定节点执行并阻塞等待回报；普通节点启动节点 Agent，工作流节点启动该工作流节点的专属编排 Agent，返回结构化上报消息、选择出口与交付件齐全性检查结果",
             "inputSchema": {
                 "type": "object",
                 "required": ["target", "brief"],
@@ -341,6 +930,85 @@ fn mcp_tools_catalog() -> Value {
                     "target": { "type": "string" },
                     "brief": { "type": "string" }
                 }
+            }
+        },
+        {
+            "name": "zf_node_resume",
+            "description": "（仅限编排 Agent）唤醒之前处理该节点的同一节点 Agent 会话（用于交付件不齐全打回继续或断点恢复）并等待回报",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target"],
+                "properties": {
+                    "target": { "type": "string" },
+                    "message": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "zf_node_send",
+            "description": "（仅限编排 Agent）向指定节点 Agent 发送追加指令或打回补充要求",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target", "message"],
+                "properties": {
+                    "target": { "type": "string" },
+                    "message": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "zf_dynamic_split",
+            "description": "（仅限编排 Agent）将带有 dynamic=true 的普通节点或工作流节点裂化为多个子工作流/子节点并编排内部连接边",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target", "items"],
+                "properties": {
+                    "target": { "type": "string" },
+                    "items": { "type": "array" },
+                    "edges": { "type": "array" }
+                }
+            }
+        },
+        {
+            "name": "zf_dynamic_expand",
+            "description": "（仅限编排 Agent）依据上游 plan_source 中的 zeroflow-plan 块展开 dynamic=true 节点",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target"],
+                "properties": { "target": { "type": "string" } }
+            }
+        },
+        {
+            "name": "zf_node_complete",
+            "description": "（仅限编排 Agent）交付件齐全检查通过后登记节点完成状态、刷新 README.md 并按节点选择的出口路由解锁下游节点（亦用于闭环 start/end）",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target"],
+                "properties": {
+                    "target": { "type": "string" },
+                    "output": { "type": "string" },
+                    "summary": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "zf_dispatch_cancel",
+            "description": "（仅限编排 Agent）停止指定正在运行中的节点 Agent 并保留会话以便后续恢复",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target"],
+                "properties": {
+                    "target": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "zf_graph_patch",
+            "description": "（仅限顶层编排 Agent，需工作流开启 allow_orchestrator_patch）向工作流动态追加受控节点补丁",
+            "inputSchema": {
+                "type": "object",
+                "required": ["patch"],
+                "properties": { "patch": { "type": "object" } }
             }
         }
     ])

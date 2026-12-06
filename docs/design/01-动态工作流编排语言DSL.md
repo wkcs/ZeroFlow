@@ -218,7 +218,7 @@ shared:
     - zf-approval-protocol
   hooks:
     - protect-zeroflow-dir
-    - block-native-subagent-and-ask
+    - block-native-ask
     - audit-and-telemetry
     - stop-deliverable-guard
   cli: [zf]
@@ -226,7 +226,7 @@ shared:
 
 security_floor:
   readonly_zeroflow: true
-  disallow_native_subagent: true
+  disallow_native_subagent: false
   disallow_native_ask: true
   allow_orchestrator_patch: false
 

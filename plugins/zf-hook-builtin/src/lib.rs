@@ -1,4 +1,4 @@
-//! ZeroFlow 内置强制安全 Hook 插件：`protect-zeroflow-dir`、`block-native-subagent-and-ask`、`stop-deliverable-guard`。
+//! ZeroFlow 内置强制安全 Hook 插件：`protect-zeroflow-dir`、`block-native-ask`、`stop-deliverable-guard`。
 
 use zf_contracts::zeroflow_hook::{
     interceptor::{self, Interceptor, InterceptorServer},
@@ -7,11 +7,7 @@ use zf_contracts::zeroflow_hook::{
 use zpf_sdk::prelude::*;
 
 const NATIVE_DISALLOWED_TOOLS: &[&str] = &[
-    "Agent",
-    "Task",
     "AskUserQuestion",
-    "spawn_agent",
-    "create_subagent",
     "ask_user",
 ];
 
@@ -22,13 +18,13 @@ struct BuiltinHookImpl {
 #[zpf_sdk::async_trait]
 impl Interceptor for BuiltinHookImpl {
     async fn before_tool(&self, _hctx: HookContext, call: ToolInvocation) -> Result<HookDecision> {
-        // 1. 禁止原生 Subagent 与 Ask 工具
+        // 1. 禁止原生交互 Ask 工具（允许节点内部按需使用原生子代理，但人类提问必须走审批中心）
         if NATIVE_DISALLOWED_TOOLS
             .iter()
             .any(|t| t.eq_ignore_ascii_case(&call.tool_name))
         {
             return Ok(HookDecision::Deny(format!(
-                "ZeroFlow 禁止调用 Runtime 原生工具 `{}`；请通过 `zf ask` 发起审批，或由编排 Agent 派发节点。",
+                "ZeroFlow 禁止调用 Runtime 原生交互提问工具 `{}`；请通过 `zf ask` 或 `zf permission request` 向审批中心发起结构化请求。",
                 call.tool_name
             )));
         }

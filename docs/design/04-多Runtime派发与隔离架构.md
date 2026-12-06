@@ -39,15 +39,15 @@
 
 ---
 
-## 4. 禁止 Runtime 原生 Subagent 与原生 Ask 的三层强制策略
+## 4. Runtime 原生 Ask 强拦截与 Subagent 分层策略
 
-为贯彻 **“所有派发归 ZeroFlow，所有人类提问与权限审批归 ZeroFlow 审批面板”**，对所有执行 Agent 与编排 Agent 实施三层防护（[ADR-007](../adr/ADR-007-禁用Runtime原生Subagent与Ask策略.md)）：
+为贯彻 **“人类提问与权限审批 100% 归 ZeroFlow 审批面板，`.zeroflow/` 由 CLI/Core 独占维护，同时允许节点内部使用原生 Subagent 提升工程质量”**，对所有执行 Agent 与编排 Agent 实施三层防护（[ADR-007](../adr/ADR-007-禁用Runtime原生Subagent与Ask策略.md)）：
 
 | 防护层级 | 作用时机 | 各 Runtime 具体实施细节 |
 | --- | --- | --- |
-| **第一层：启动期工具黑名单与非交互隔离** | 进程拉起前 | **Claude Code**：强制注入 `--disallowedTools "Agent,Task,AskUserQuestion"`（编排 Agent 同样禁用底层 `Agent`/`Task`），并封闭 stdin。<br>**Codex (`app-server`)**：在协议配置中禁用内部子代理派生；对协议发出的原生 `requestApproval` 请求，适配器**不放行命令行输入**，而是直接拦截并转为 `ApprovalHub` 审批单。<br>**OpenCode / Cursor**：注入受控临时配置目录，屏蔽原生 subagent / ask 工具并仅挂载 `zeroflow-core` MCP。<br>**ZeroAgent**：在 `session-options.tools` 白名单中剔除任何子会话工具，仅挂载 `zf.*` 工具。 |
-| **第二层：PreToolUse Hook 强拦截** | 工具调用前 | 全局共享 `block-native-subagent-and-ask` Hook 拦截任何尝试派发子代理或交互提问的工具调用，返回 `deny` 并引导指令：`禁止使用原生子代理或交互提问，请通过 zf ask 提交审批中心，或向编排 Agent 上报`。 |
-| **第三层：封闭 Stdin + `stop-deliverable-guard` 守卫** | 进程尝试退出时 | 所有子进程 stdin 在未注入新消息前保持封闭/非交互；当执行 Agent 未登记必选交付件、也未调用 `zf ask` 挂起，却企图直接输出文本“请问用户我该选 A 还是 B？”后结束回合时，Hook 在退出前核查交付件状态，发现缺失且无挂起审批单，则拦截退出并要求 AI 调用 `zf ask` 或补齐交付件。 |
+| **第一层：启动期工具黑名单与非交互隔离** | 进程拉起前 | **Claude Code**：默认注入 `--disallowedTools "AskUserQuestion,ask_user"`，**默认放开原生 `Agent`/`Task` 子代理**供节点内部探索与自检（若工作流显式设 `security_floor.disallow_native_subagent: true` 再按需封禁），并封闭 stdin。<br>**Codex (`app-server`)**：对协议发出的原生 `requestApproval` 请求，适配器**不放行命令行输入**，直接拦截并转为 `ApprovalHub` 审批单。<br>**OpenCode / Cursor**：注入受控临时配置目录，屏蔽原生 `question` 提问工具并挂载 `zeroflow-core` MCP。<br>**ZeroAgent**：仅挂载声明工具与 `zf.*` IPC 通道。 |
+| **第二层：PreToolUse Hook 强拦截** | 工具调用前 | 全局共享 `block-native-ask` Hook 拦截任何尝试触发终端原生交互提问的工具调用（`AskUserQuestion`/`ask_user`），返回 `deny` 并引导使用 `zf ask`；同时 `protect-zeroflow-dir` Hook 拦截所有 Agent（及其派生原生子代理）对 `.zeroflow/`（含 `README.md`）的直接写入。 |
+| **第三层：封闭 Stdin + 编排监督 / `stop-deliverable-guard` 守卫** | 进程尝试退出时 | 所有子进程 stdin 在未注入新消息前保持封闭/非交互；直跑模式下 `stop-deliverable-guard` 在退出前核查交付件状态；编排监督模式下，节点 Agent 须通过 `zf node report` 向直接上级编排 Agent 回报，由编排 Agent 核查交付件齐全性，缺失则唤醒**同一节点 Agent 会话**打回补齐。 |
 
 ---
 

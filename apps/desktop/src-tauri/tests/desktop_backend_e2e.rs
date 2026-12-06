@@ -27,9 +27,21 @@ async fn desktop_backend_full_workbench_lifecycle() {
 
     let state = DesktopAppState::boot(app_data, repo_root()).await.unwrap();
 
-    // 1. 内置市场已自动发布 feature-delivery
+    // 1. 内置市场已自动发布两个预定义工作流：feature-delivery 与 hotfix-triage
     let catalog = state.svc_market_search("").unwrap();
     assert!(catalog.iter().any(|c| c.id == "feature-delivery"));
+    assert!(catalog.iter().any(|c| c.id == "hotfix-triage"));
+
+    // 校验 9 个内置 Agents（含 sub-orchestrator / debugger）与 13 个内置 Skills 均已灌入
+    let seeded_agents = state.svc_list_agents().unwrap();
+    assert!(seeded_agents.iter().any(|a| a.id == "sub-orchestrator"));
+    assert!(seeded_agents.iter().any(|a| a.id == "debugger"));
+    let seeded_skills = state.svc_list_shared_skills().unwrap();
+    assert!(seeded_skills.iter().any(|s| s.id == "zf-orchestration-protocol"));
+    assert!(seeded_skills.iter().any(|s| s.id == "zf-node-execution-protocol"));
+    assert!(seeded_skills.iter().any(|s| s.id == "sp-brainstorming"));
+    assert!(seeded_skills.iter().any(|s| s.id == "sp-systematic-debugging"));
+    assert!(seeded_skills.iter().any(|s| s.id == "sp-test-driven-development"));
 
     // 2. 探测 5 个 Runtime
     let rts = state.svc_probe_runtimes().await.unwrap();
@@ -135,11 +147,35 @@ nodes:
         .unwrap();
 
     let final_detail = state.svc_get_flow_detail(&ws.id, "flow-ui-001").await.unwrap();
-    assert_eq!(final_detail.flow.status, "completed");
+    assert_eq!(final_detail.nodes.iter().find(|n| n.node_key == "clarify").unwrap().status, "completed");
+    assert_eq!(final_detail.nodes.iter().find(|n| n.node_key == "end").unwrap().status, "ready");
+    assert!(!final_detail.edges.is_empty());
 
-    // 7b. 归档、恢复与删除工作流 + 市场工作流删除
+    let (eng, _) = state.get_workspace_services(&ws.id).await.unwrap();
+    eng.complete_node("flow-ui-001", "end").unwrap();
+    let completed_detail = state.svc_get_flow_detail(&ws.id, "flow-ui-001").await.unwrap();
+    assert_eq!(completed_detail.flow.status, "completed");
+
+    // 7a. 校验编排会话退回与停止能力
+    let orch_msgs = state
+        .svc_list_transcripts("flow-ui-001", Some("orchestrator"), None)
+        .unwrap();
+    assert_eq!(orch_msgs.len(), 2);
+    let deleted = state
+        .svc_revert_orchestrator_turn(&ws.id, "flow-ui-001", orch_msgs[0].id)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 2);
+    let _ = state
+        .svc_interrupt_orchestrator(&ws.id, "flow-ui-001")
+        .await
+        .unwrap();
+
+    // 7b. 归档（含打包 .tar.zst）、恢复与删除工作流 + 市场工作流删除
     let archived = state.svc_archive_flow(&ws.id, "flow-ui-001").await.unwrap();
     assert_eq!(archived.status, "archived");
+    assert!(ws_dir.join(".zeroflow/archives/flow-ui-001.tar.zst").is_file());
+    assert!(ws_dir.join(".zeroflow/archives/flow-ui-001.manifest.json").is_file());
     let unarchived = state.svc_unarchive_flow(&ws.id, "flow-ui-001").await.unwrap();
     assert_eq!(unarchived.status, "completed");
 

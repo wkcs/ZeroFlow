@@ -228,14 +228,14 @@ impl IpcCommandHandler for VaultIpcHandler {
         match cmd {
             IpcCommand::ArtifactRegister {
                 name,
+                target_node,
                 from_path,
                 from_git,
                 metadata,
                 ..
             } => {
-                let node_key = claims
-                    .node_key
-                    .clone()
+                let node_key = target_node
+                    .or_else(|| claims.node_key.clone())
                     .unwrap_or_else(|| self.workflow.nodes[0].id.clone());
                 let Some(node_spec) = self.workflow.nodes.iter().find(|n| n.id == node_key) else {
                     return IpcResponse::Err {
@@ -255,7 +255,6 @@ impl IpcCommandHandler for VaultIpcHandler {
                 match self.vault.register_artifact(RegisterInput {
                     flow_id: claims.flow_id.clone(),
                     node_key,
-                    step_key: claims.step_key.clone(),
                     spec: art_spec.clone(),
                     dir_rel_path: dir_rel,
                     from_path: from_path.map(PathBuf::from),
@@ -291,28 +290,92 @@ impl IpcCommandHandler for VaultIpcHandler {
                     message: e.to_string(),
                 },
             },
-            IpcCommand::ArtifactVerify { target_node } => match self.vault.verify_artifacts(
+            IpcCommand::ArtifactVerify {
+                target_node,
+                completeness_only,
+            } => match self.vault.check_deliverable_completeness(
                 &claims.flow_id,
                 &self.workflow,
                 target_node.as_deref(),
+                !completeness_only,
             ) {
-                Ok(verified) => IpcResponse::Ok {
-                    data: serde_json::json!({ "verified": verified }),
+                Ok(check) => IpcResponse::Ok {
+                    data: serde_json::json!({
+                        "passed": check.passed,
+                        "complete": check.complete,
+                        "integrity_ok": check.integrity_ok,
+                        "verified": check.registered,
+                        "required": check.required,
+                        "registered": check.registered,
+                        "missing": check.missing,
+                        "tampered_files": check.tampered_files,
+                    }),
                 },
                 Err(e) => IpcResponse::Err {
                     code: "VERIFY_FAILED".into(),
                     message: e.to_string(),
                 },
             },
-            IpcCommand::ArtifactList { node_key } => {
-                match self.store.list_artifact_versions(&claims.flow_id) {
-                    Ok(list) => {
-                        let filtered: Vec<_> = list
-                            .into_iter()
-                            .filter(|a| node_key.as_ref().is_none_or(|k| &a.node_key == k))
-                            .collect();
+            IpcCommand::ArtifactList {
+                node_key,
+                latest_only,
+            } => match self.store.list_artifact_versions(&claims.flow_id) {
+                Ok(list) => {
+                    let filtered: Vec<_> = list
+                        .into_iter()
+                        .filter(|a| node_key.as_ref().is_none_or(|k| &a.node_key == k))
+                        .collect();
+                    if latest_only {
+                        let mut best: std::collections::HashMap<String, _> =
+                            std::collections::HashMap::new();
+                        for a in filtered {
+                            best.entry(a.artifact_key.clone())
+                                .and_modify(|cur: &mut zf_store::ArtifactVersionRecord| {
+                                    if a.version > cur.version {
+                                        *cur = a.clone();
+                                    }
+                                })
+                                .or_insert(a);
+                        }
+                        let mut out: Vec<_> = best.into_values().collect();
+                        out.sort_by(|a, b| a.artifact_key.cmp(&b.artifact_key));
+                        IpcResponse::Ok {
+                            data: serde_json::to_value(out).unwrap_or_default(),
+                        }
+                    } else {
                         IpcResponse::Ok {
                             data: serde_json::to_value(filtered).unwrap_or_default(),
+                        }
+                    }
+                }
+                Err(e) => IpcResponse::Err {
+                    code: "STORE_ERROR".into(),
+                    message: e.to_string(),
+                },
+            },
+            IpcCommand::ArtifactInspect { target, version } => {
+                match self.store.list_artifact_versions(&claims.flow_id) {
+                    Ok(list) => {
+                        let versions: Vec<_> = list
+                            .into_iter()
+                            .filter(|a| a.artifact_key == target)
+                            .collect();
+                        let selected = match version {
+                            Some(v) => versions.iter().find(|a| a.version == v).cloned(),
+                            None => versions.last().cloned(),
+                        };
+                        match selected {
+                            Some(art) => IpcResponse::Ok {
+                                data: serde_json::json!({
+                                    "artifact": art,
+                                    "versions_count": versions.len(),
+                                    "versions": versions,
+                                }),
+                            },
+                            None => IpcResponse::Err {
+                                code: "NOT_FOUND".into(),
+                                message: format!("未找到交付件 `{target}`"),
+                            },
                         }
                     }
                     Err(e) => IpcResponse::Err {
@@ -337,7 +400,7 @@ impl IpcCommandHandler for VaultIpcHandler {
                     message: e.to_string(),
                 },
             },
-            IpcCommand::FlowStatus => match self.store.get_flow(&claims.flow_id) {
+            IpcCommand::FlowStatus { .. } => match self.store.get_flow(&claims.flow_id) {
                 Ok(flow) => {
                     let nodes = self.store.list_nodes(&claims.flow_id).unwrap_or_default();
                     IpcResponse::Ok {

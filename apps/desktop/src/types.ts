@@ -45,6 +45,17 @@ export interface FlowRecord {
   updated_at: string;
 }
 
+export type NodeKind = "start" | "end" | "task" | "workflow";
+
+export type OutputKind = "next" | "error" | "end" | "branch";
+
+export interface OutputPortSpec {
+  id: string;
+  kind: OutputKind | string;
+  label: string;
+  condition?: string | null;
+}
+
 export interface NodeRecord {
   flow_id: string;
   node_key: string;
@@ -52,12 +63,18 @@ export interface NodeRecord {
   node_id: string;
   title: string;
   dir_rel_path: string;
+  kind: NodeKind | string;
+  is_dynamic: boolean;
   mode: string;
   status: string;
   depends_on: string[];
+  outputs: OutputPortSpec[];
+  active_output: string | null;
   agent_id: string | null;
   runtime_id: string | null;
   model_id: string | null;
+  resume_session_id: string | null;
+  last_summary: string | null;
   attempts: number;
   rework_count: number;
   human_turns: number;
@@ -65,24 +82,15 @@ export interface NodeRecord {
   finished_at: string | null;
 }
 
-export interface StepRecord {
+export interface EdgeRecord {
   flow_id: string;
-  node_key: string;
-  step_key: string;
-  step_id: string;
-  title: string;
-  dir_rel_path: string;
-  status: string;
-  depends_on: string[];
-  agent_id: string | null;
-  runtime_id: string | null;
-  model_id: string | null;
-  resume_session_id: string | null;
-  attempts: number;
-  rework_count: number;
-  human_turns: number;
-  started_at: string | null;
-  finished_at: string | null;
+  edge_id: string;
+  scope_node_key: string | null;
+  source_key: string;
+  source_output: string;
+  target_key: string;
+  label: string | null;
+  active: boolean;
 }
 
 export interface ArtifactVersionRecord {
@@ -90,7 +98,6 @@ export interface ArtifactVersionRecord {
   artifact_key: string;
   version: number;
   node_key: string;
-  step_key: string | null;
   name: string;
   artifact_type: "markdown" | "code" | "binary";
   relative_path: string;
@@ -164,7 +171,7 @@ export type ApprovalVerdict =
   | { verdict: "answered"; answers: Record<string, unknown> }
   | { verdict: "dismissed"; reason?: string }
   | { verdict: "allow_once" }
-  | { verdict: "allow_for_step" }
+  | { verdict: "allow_for_node" }
   | { verdict: "allow_for_flow" }
   | { verdict: "deny"; reason: string }
   | { verdict: "approve"; summary?: string }
@@ -175,7 +182,6 @@ export interface ApprovalRecord {
   approval_id: string;
   flow_id: string;
   node_key: string;
-  step_key: string | null;
   kind: ApprovalKind;
   status: ApprovalStatus;
   payload: ApprovalPayload;
@@ -209,7 +215,6 @@ export interface TranscriptItemRecord {
   flow_id: string;
   channel: string;
   node_key: string | null;
-  step_key: string | null;
   attempt: number;
   role: string;
   runtime_id: string | null;
@@ -222,11 +227,13 @@ export interface TranscriptItemRecord {
 export interface FlowDetail {
   flow: FlowRecord;
   nodes: NodeRecord[];
-  steps: StepRecord[];
+  edges: EdgeRecord[];
   artifacts: ArtifactVersionRecord[];
   approvals: ApprovalRecord[];
   readme_md: string;
   resume_md: string;
+  orchestrator_busy: boolean;
+  active_nodes: string[];
 }
 
 export interface ModelDescriptor {

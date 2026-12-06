@@ -68,7 +68,6 @@ impl ApprovalHub {
         &self,
         flow_id: &str,
         node_key: &str,
-        step_key: Option<&str>,
         kind: ApprovalKind,
         payload: ApprovalPayload,
         resume_session_id: Option<&str>,
@@ -78,7 +77,6 @@ impl ApprovalHub {
             approval_id,
             flow_id: flow_id.to_string(),
             node_key: node_key.to_string(),
-            step_key: step_key.map(ToString::to_string),
             kind,
             status: ApprovalStatus::Pending,
             payload,
@@ -102,7 +100,6 @@ impl ApprovalHub {
         self.create_approval(
             flow_id,
             node_key,
-            None,
             ApprovalKind::PlanGate,
             ApprovalPayload::PlanGate {
                 title: format!("请确认动态工作流展开计划 ({node_key})"),
@@ -118,7 +115,6 @@ impl ApprovalHub {
         &self,
         flow_id: &str,
         node_key: &str,
-        step_key: Option<&str>,
         artifact_key: &str,
         patchset_version: Option<u32>,
         title: Option<&str>,
@@ -149,7 +145,6 @@ impl ApprovalHub {
         self.create_approval(
             flow_id,
             node_key,
-            step_key,
             ApprovalKind::ArtifactReview,
             ApprovalPayload::ArtifactReview {
                 title: title

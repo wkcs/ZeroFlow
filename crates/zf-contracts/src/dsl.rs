@@ -1,4 +1,7 @@
 //! `.zf.yaml`（`schema: zeroflow/v1`）DSL 定义、静态校验与多层配置继承解析。
+//! 采用纯粹的「工作流 / 节点」递归嵌套模型：无 Step 概念，支持普通节点（`task`）与工作流节点（`workflow`），
+//! 二者均支持 `dynamic: true` 裂化，单输入端口、多输出端口（`next` / `error` / `end` / `branch`），
+//! 且每个工作流及子工作流均包含由编排 Agent 管控的 `start` 与 `end` 节点。
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -20,11 +23,11 @@ pub enum DslError {
     InvalidSchema(String),
     #[error("ID `{0}` 格式非法")]
     InvalidId(String),
-    #[error("节点或 Step ID 重复: `{0}`")]
+    #[error("节点 ID 重复: `{0}`")]
     DuplicateId(String),
     #[error("节点集合不能为空")]
     EmptyNodes,
-    #[error("`{entity}` 依赖不存在的前置 `{dep}`")]
+    #[error("`{entity}` 依赖或引用不存在的节点 `{dep}`")]
     MissingDependency { entity: String, dep: String },
     #[error("存在依赖环: {0}")]
     CycleDetected(String),
@@ -37,8 +40,8 @@ pub enum DslError {
     UnsafePath(String),
     #[error("条件表达式 `{expr}` 非法: {reason}")]
     InvalidExpr { expr: String, reason: String },
-    #[error("动态节点 `{0}` 必须声明 `plan_source` 与 `item_template`")]
-    IncompleteDynamicNode(String),
+    #[error("工作流结构错误（{scope}）: {reason}")]
+    InvalidWorkflowStructure { scope: String, reason: String },
     #[error("动态节点 `{node}` 的 `plan_source` 格式 `{plan_source}` 非法，应为 `<node_id>.<artifact_name>`")]
     InvalidPlanSource { node: String, plan_source: String },
     #[error("安全红线 violation: {0}")]
@@ -61,6 +64,8 @@ pub struct WorkflowSpec {
     #[serde(default)]
     pub security_floor: SecurityFloor,
     pub nodes: Vec<NodeSpec>,
+    #[serde(default)]
+    pub edges: Vec<EdgeSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,7 +117,7 @@ pub struct SharedConfig {
 pub struct SecurityFloor {
     #[serde(default = "default_true")]
     pub readonly_zeroflow: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub disallow_native_subagent: bool,
     #[serde(default = "default_true")]
     pub disallow_native_ask: bool,
@@ -126,7 +131,7 @@ impl Default for SecurityFloor {
     fn default() -> Self {
         Self {
             readonly_zeroflow: true,
-            disallow_native_subagent: true,
+            disallow_native_subagent: false,
             disallow_native_ask: true,
             allow_orchestrator_patch: false,
             require_approval_for_patch: true,
@@ -138,12 +143,57 @@ fn default_true() -> bool {
     true
 }
 
+fn default_output_next() -> String {
+    "next".to_string()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum NodeMode {
+pub enum NodeKind {
+    Start,
+    End,
     #[default]
-    Standard,
-    DynamicDag,
+    Task,
+    Workflow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputKind {
+    #[default]
+    Next,
+    Error,
+    End,
+    Branch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputPortSpec {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub kind: OutputKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeSpec {
+    pub id: String,
+    pub source: String,
+    #[serde(default = "default_output_next")]
+    pub source_output: String,
+    pub target: String,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SubWorkflowSpec {
+    /// 子工作流节点专属编排 Agent（缺省使用 `builtins/agents/sub-orchestrator.md`）
+    #[serde(default)]
+    pub orchestrator: Option<OrchestratorSpec>,
+    pub nodes: Vec<NodeSpec>,
+    #[serde(default)]
+    pub edges: Vec<EdgeSpec>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -202,34 +252,21 @@ fn default_max_concurrency() -> u32 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DynamicItemTemplate {
-    #[serde(default)]
-    pub worktree: WorktreeMode,
-    #[serde(default)]
-    pub agent: Option<String>,
-    #[serde(default)]
-    pub runtime: Option<String>,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub reasoning_effort: Option<String>,
-    #[serde(default)]
-    pub steps: Vec<StepSpec>,
-    #[serde(default)]
-    pub artifacts: Vec<ArtifactSpec>,
-    #[serde(default)]
-    pub review_gate: Option<ReviewGateSpec>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeSpec {
     pub id: String,
+    #[serde(default)]
     pub order: u32,
     pub name: String,
     #[serde(default)]
-    pub mode: NodeMode,
+    pub kind: NodeKind,
+    #[serde(default)]
+    pub dynamic: bool,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub outputs: Vec<OutputPortSpec>,
+    #[serde(default)]
+    pub workflow: Option<SubWorkflowSpec>,
     #[serde(default)]
     pub when: Option<String>,
     #[serde(default)]
@@ -253,13 +290,9 @@ pub struct NodeSpec {
     #[serde(default)]
     pub worktree: WorktreeMode,
     #[serde(default)]
-    pub steps: Vec<StepSpec>,
-    #[serde(default)]
     pub artifacts: Vec<ArtifactSpec>,
     #[serde(default)]
     pub review_gate: Option<ReviewGateSpec>,
-    #[serde(default)]
-    pub transitions: Vec<TransitionSpec>,
     #[serde(default)]
     pub on_failure: Option<FailurePolicy>,
     #[serde(default)]
@@ -269,44 +302,7 @@ pub struct NodeSpec {
     #[serde(default)]
     pub join_policy: JoinPolicy,
     #[serde(default)]
-    pub item_template: Option<DynamicItemTemplate>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StepSpec {
-    pub id: String,
-    pub order: u32,
-    pub name: String,
-    #[serde(default)]
-    pub depends_on: Vec<String>,
-    #[serde(default)]
-    pub when: Option<String>,
-    #[serde(default)]
-    pub agent: Option<String>,
-    #[serde(default)]
-    pub runtime: Option<String>,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub reasoning_effort: Option<String>,
-    #[serde(default)]
-    pub skills: Vec<String>,
-    #[serde(default)]
-    pub hooks: Vec<String>,
-    #[serde(default)]
-    pub mcp: Vec<String>,
-    #[serde(default)]
-    pub cli: Vec<String>,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    #[serde(default)]
-    pub artifacts: Vec<ArtifactSpec>,
-    #[serde(default)]
-    pub review_gate: Option<ReviewGateSpec>,
-    #[serde(default)]
     pub prompt_brief: Option<String>,
-    #[serde(default)]
-    pub timeout: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -328,12 +324,6 @@ pub struct ReviewGateSpec {
     pub required: bool,
     #[serde(default)]
     pub title: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TransitionSpec {
-    pub when: String,
-    pub target: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -410,9 +400,9 @@ impl From<&AgentManifest> for AgentConfigLayer {
     }
 }
 
-/// 合并后的有效 Step 执行配置。
+/// 合并后的有效节点执行配置。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct EffectiveStepConfig {
+pub struct EffectiveNodeConfig {
     pub runtime: String,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
@@ -430,14 +420,245 @@ pub struct EffectiveStepConfig {
     pub system_prompt_override: Option<String>,
 }
 
+pub type EffectiveStepConfig = EffectiveNodeConfig;
+
+pub fn default_outputs_for_kind(kind: NodeKind) -> Vec<OutputPortSpec> {
+    match kind {
+        NodeKind::Start => vec![OutputPortSpec {
+            id: "next".into(),
+            label: "开始".into(),
+            kind: OutputKind::Next,
+        }],
+        NodeKind::End => Vec::new(),
+        NodeKind::Task | NodeKind::Workflow => vec![
+            OutputPortSpec {
+                id: "next".into(),
+                label: "下一步".into(),
+                kind: OutputKind::Next,
+            },
+            OutputPortSpec {
+                id: "error".into(),
+                label: "出错".into(),
+                kind: OutputKind::Error,
+            },
+        ],
+    }
+}
+
+pub fn make_control_node(kind: NodeKind, order: u32) -> NodeSpec {
+    let (id, name) = match kind {
+        NodeKind::Start => ("start", "开始"),
+        NodeKind::End => ("end", "结束"),
+        _ => ("node", "节点"),
+    };
+    NodeSpec {
+        id: id.into(),
+        order,
+        name: name.into(),
+        kind,
+        dynamic: false,
+        depends_on: Vec::new(),
+        outputs: default_outputs_for_kind(kind),
+        workflow: None,
+        when: None,
+        agent: None,
+        runtime: None,
+        model: None,
+        reasoning_effort: None,
+        skills: Vec::new(),
+        hooks: Vec::new(),
+        mcp: Vec::new(),
+        cli: Vec::new(),
+        env: BTreeMap::new(),
+        worktree: WorktreeMode::Inherit,
+        artifacts: Vec::new(),
+        review_gate: None,
+        on_failure: None,
+        plan_source: None,
+        constraints: None,
+        join_policy: JoinPolicy::AllSuccess,
+        prompt_brief: None,
+    }
+}
+
 pub fn parse_workflow_yaml(raw: &str) -> Result<WorkflowSpec, DslError> {
-    let wf: WorkflowSpec = from_yaml_str(raw).map_err(|e| DslError::Yaml(e.to_string()))?;
+    let mut wf: WorkflowSpec = from_yaml_str(raw).map_err(|e| DslError::Yaml(e.to_string()))?;
+    normalize_graph(&mut wf.nodes, &mut wf.edges);
     validate_workflow(&wf)?;
     Ok(wf)
 }
 
 pub fn serialize_workflow_yaml(wf: &WorkflowSpec) -> Result<String, DslError> {
     to_yaml_string(wf).map_err(|e| DslError::Yaml(e.to_string()))
+}
+
+/// 递归规范化每个工作流图层：
+/// 1. 为未显式声明端口的节点填充默认单输入多输出端口；
+/// 2. 将遗留 `depends_on` / `on_failure.rework_to` 转为显式 `EdgeSpec`；
+/// 3. 自动补齐由编排 Agent 管控的 `start` 与 `end` 节点及入口/出口连线；
+/// 4. 从非 Error 边反写每个节点的 `depends_on`。
+pub fn normalize_graph(nodes: &mut Vec<NodeSpec>, edges: &mut Vec<EdgeSpec>) {
+    if nodes.is_empty() {
+        return;
+    }
+
+    for n in nodes.iter_mut() {
+        if n.id == "start" && n.kind == NodeKind::Task {
+            n.kind = NodeKind::Start;
+        } else if n.id == "end" && n.kind == NodeKind::Task {
+            n.kind = NodeKind::End;
+        }
+        if n.outputs.is_empty() {
+            n.outputs = default_outputs_for_kind(n.kind);
+        } else if n.kind == NodeKind::End {
+            n.outputs.clear();
+        }
+        if let Some(sub) = n.workflow.as_mut() {
+            normalize_graph(&mut sub.nodes, &mut sub.edges);
+        }
+    }
+
+    // 遗留 `depends_on` 转为 next 边（当显式边未覆盖时）
+    if edges.is_empty() {
+        for n in nodes.iter() {
+            for dep in &n.depends_on {
+                if dep != &n.id {
+                    edges.push(EdgeSpec {
+                        id: format!("{dep}:next->{}", n.id),
+                        source: dep.clone(),
+                        source_output: "next".into(),
+                        target: n.id.clone(),
+                        label: Some("下一步".into()),
+                    });
+                }
+            }
+            if let Some(fail) = &n.on_failure {
+                if let Some(rework_to) = &fail.rework_to {
+                    edges.push(EdgeSpec {
+                        id: format!("{}:error->{}", n.id, rework_to),
+                        source: n.id.clone(),
+                        source_output: "error".into(),
+                        target: rework_to.clone(),
+                        label: Some("出错".into()),
+                    });
+                }
+            }
+        }
+    }
+
+    // 确保存在唯一 Start 节点
+    let start_id = if let Some(s) = nodes.iter().find(|n| n.kind == NodeKind::Start) {
+        s.id.clone()
+    } else {
+        let s = make_control_node(NodeKind::Start, 0);
+        let sid = s.id.clone();
+        nodes.insert(0, s);
+        sid
+    };
+
+    // 确保存在唯一 End 节点
+    let max_order = nodes.iter().map(|n| n.order).max().unwrap_or(0);
+    let end_id = if let Some(e) = nodes.iter().find(|n| n.kind == NodeKind::End) {
+        e.id.clone()
+    } else {
+        let e = make_control_node(NodeKind::End, max_order + 1);
+        let eid = e.id.clone();
+        nodes.push(e);
+        eid
+    };
+
+    // 收集节点输出类型表
+    let output_kind_map: HashMap<(&str, &str), OutputKind> = nodes
+        .iter()
+        .flat_map(|n| {
+            n.outputs
+                .iter()
+                .map(move |o| ((n.id.as_str(), o.id.as_str()), o.kind))
+        })
+        .collect();
+
+    let is_error_edge = |e: &EdgeSpec| -> bool {
+        output_kind_map
+            .get(&(e.source.as_str(), e.source_output.as_str()))
+            .is_some_and(|k| *k == OutputKind::Error)
+            || e.source_output == "error"
+    };
+
+    // 若 start 没有任何连出边，连接 start -> 所有无非Error入边的普通/工作流节点
+    if !edges.iter().any(|e| e.source == start_id) {
+        let non_ctrl_targets: HashSet<String> = edges
+            .iter()
+            .filter(|e| !is_error_edge(e) && e.source != start_id)
+            .map(|e| e.target.clone())
+            .collect();
+        let entry_ids: Vec<String> = nodes
+            .iter()
+            .filter(|n| n.kind != NodeKind::Start && n.kind != NodeKind::End && !non_ctrl_targets.contains(&n.id))
+            .map(|n| n.id.clone())
+            .collect();
+        if entry_ids.is_empty() {
+            edges.push(EdgeSpec {
+                id: format!("{start_id}:next->{end_id}"),
+                source: start_id.clone(),
+                source_output: "next".into(),
+                target: end_id.clone(),
+                label: Some("开始".into()),
+            });
+        } else {
+            for eid in entry_ids {
+                edges.push(EdgeSpec {
+                    id: format!("{start_id}:next->{eid}"),
+                    source: start_id.clone(),
+                    source_output: "next".into(),
+                    target: eid,
+                    label: Some("开始".into()),
+                });
+            }
+        }
+    }
+
+    // 若没有任何边指向 end，将所有没有非Error出边的叶子节点连接到 end
+    if !edges.iter().any(|e| e.target == end_id) {
+        let non_ctrl_sources: HashSet<String> = edges
+            .iter()
+            .filter(|e| !is_error_edge(e) && e.target != end_id)
+            .map(|e| e.source.clone())
+            .collect();
+        let leaf_ids: Vec<String> = nodes
+            .iter()
+            .filter(|n| n.kind != NodeKind::Start && n.kind != NodeKind::End && !non_ctrl_sources.contains(&n.id))
+            .map(|n| n.id.clone())
+            .collect();
+        for lid in leaf_ids {
+            edges.push(EdgeSpec {
+                id: format!("{lid}:next->{end_id}"),
+                source: lid,
+                source_output: "next".into(),
+                target: end_id.clone(),
+                label: Some("下一步".into()),
+            });
+        }
+    }
+
+    // 反写节点 depends_on（仅记录非 Error 边前置）
+    let mut deps_by_target: HashMap<String, Vec<String>> = HashMap::new();
+    for e in edges.iter() {
+        let err_edge = nodes
+            .iter()
+            .find(|n| n.id == e.source)
+            .and_then(|n| n.outputs.iter().find(|o| o.id == e.source_output))
+            .is_some_and(|o| o.kind == OutputKind::Error)
+            || e.source_output == "error";
+        if !err_edge {
+            let list = deps_by_target.entry(e.target.clone()).or_default();
+            if !list.contains(&e.source) {
+                list.push(e.source.clone());
+            }
+        }
+    }
+    for n in nodes.iter_mut() {
+        n.depends_on = deps_by_target.remove(&n.id).unwrap_or_default();
+    }
 }
 
 pub fn validate_workflow(wf: &WorkflowSpec) -> Result<(), DslError> {
@@ -447,86 +668,143 @@ pub fn validate_workflow(wf: &WorkflowSpec) -> Result<(), DslError> {
     if !is_valid_slug(&wf.id) {
         return Err(DslError::InvalidId(wf.id.clone()));
     }
-    if !wf.security_floor.readonly_zeroflow
-        || !wf.security_floor.disallow_native_subagent
-        || !wf.security_floor.disallow_native_ask
-    {
+    if !wf.security_floor.readonly_zeroflow || !wf.security_floor.disallow_native_ask {
         return Err(DslError::SecurityFloorViolation(
-            "readonly_zeroflow、disallow_native_subagent 与 disallow_native_ask 在 v1 中强制为 true"
-                .into(),
+            "readonly_zeroflow 与 disallow_native_ask 在 v1 中强制为 true".into(),
         ));
     }
-    if wf.nodes.is_empty() {
+
+    validate_graph("workflow", &wf.nodes, &wf.edges)?;
+    validate_plan_sources_recursive(wf, &wf.nodes)
+}
+
+fn validate_graph(scope: &str, nodes: &[NodeSpec], edges: &[EdgeSpec]) -> Result<(), DslError> {
+    if nodes.is_empty() {
         return Err(DslError::EmptyNodes);
     }
 
     let mut node_ids = HashSet::new();
-    for node in &wf.nodes {
+    let mut start_count = 0usize;
+    let mut end_count = 0usize;
+
+    for node in nodes {
         if !is_valid_slug(&node.id) {
             return Err(DslError::InvalidId(node.id.clone()));
         }
-        if !node_ids.insert(node.id.clone()) {
-            return Err(DslError::DuplicateId(node.id.clone()));
+        if !node_ids.insert(node.id.as_str()) {
+            return Err(DslError::DuplicateId(format!("{scope}.{}", node.id)));
+        }
+        match node.kind {
+            NodeKind::Start => start_count += 1,
+            NodeKind::End => end_count += 1,
+            NodeKind::Task => {}
+            NodeKind::Workflow => {
+                let sub = node.workflow.as_ref().ok_or_else(|| {
+                    DslError::InvalidWorkflowStructure {
+                        scope: format!("{scope}.{}", node.id),
+                        reason: "workflow 节点必须包含内部子工作流定义".into(),
+                    }
+                })?;
+                validate_graph(&format!("{scope}.{}", node.id), &sub.nodes, &sub.edges)?;
+            }
         }
         validate_node(node)?;
     }
 
-    // 顶层 Node DAG 环检测
-    validate_dag(
-        "workflow",
-        wf.nodes
-            .iter()
-            .map(|n| (n.id.as_str(), n.depends_on.as_slice())),
-    )?;
+    if start_count != 1 || end_count != 1 {
+        return Err(DslError::InvalidWorkflowStructure {
+            scope: scope.to_string(),
+            reason: format!(
+                "每个工作流必须恰好包含 1 个 start 节点与 1 个 end 节点（当前 start={start_count}, end={end_count}）"
+            ),
+        });
+    }
 
-    // 验证 dynamic_dag 的 plan_source 引用必须存在于已声明的节点及产物中
-    let node_map: HashMap<&str, &NodeSpec> = wf.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    for node in &wf.nodes {
-        if node.mode == NodeMode::DynamicDag {
-            let src = node
-                .plan_source
-                .as_deref()
-                .ok_or_else(|| DslError::IncompleteDynamicNode(node.id.clone()))?;
-            let tpl = node
-                .item_template
-                .as_ref()
-                .ok_or_else(|| DslError::IncompleteDynamicNode(node.id.clone()))?;
-            let (ref_node, ref_artifact) = src.split_once('.').ok_or_else(|| {
-                DslError::InvalidPlanSource {
-                    node: node.id.clone(),
-                    plan_source: src.to_string(),
-                }
-            })?;
-            let target_node = node_map.get(ref_node).ok_or_else(|| {
-                DslError::MissingDependency {
-                    entity: node.id.clone(),
-                    dep: ref_node.to_string(),
-                }
-            })?;
-            let has_art = target_node
-                .artifacts
-                .iter()
-                .any(|a| a.name == ref_artifact)
-                || target_node
-                    .steps
-                    .iter()
-                    .flat_map(|s| s.artifacts.iter())
-                    .any(|a| a.name == ref_artifact);
-            if !has_art {
-                return Err(DslError::InvalidPlanSource {
-                    node: node.id.clone(),
-                    plan_source: src.to_string(),
-                });
+    let node_map: HashMap<&str, &NodeSpec> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut non_error_deps: HashMap<&str, Vec<String>> =
+        nodes.iter().map(|n| (n.id.as_str(), Vec::new())).collect();
+
+    for edge in edges {
+        let src = node_map.get(edge.source.as_str()).ok_or_else(|| {
+            DslError::MissingDependency {
+                entity: format!("{scope}:edge:{}", edge.id),
+                dep: edge.source.clone(),
             }
-            if !tpl.steps.is_empty() {
-                validate_steps(&format!("{}.item_template", node.id), &tpl.steps)?;
+        })?;
+        let tgt = node_map.get(edge.target.as_str()).ok_or_else(|| {
+            DslError::MissingDependency {
+                entity: format!("{scope}:edge:{}", edge.id),
+                dep: edge.target.clone(),
             }
-            for art in &tpl.artifacts {
-                validate_artifact(art)?;
-            }
+        })?;
+        if src.kind == NodeKind::End {
+            return Err(DslError::InvalidWorkflowStructure {
+                scope: scope.to_string(),
+                reason: format!("end 节点 `{}` 不允许连出边", src.id),
+            });
+        }
+        if tgt.kind == NodeKind::Start {
+            return Err(DslError::InvalidWorkflowStructure {
+                scope: scope.to_string(),
+                reason: format!("start 节点 `{}` 不允许作为入边目标", tgt.id),
+            });
+        }
+        let port_opt = src.outputs.iter().find(|o| o.id == edge.source_output);
+        let Some(port) = port_opt else {
+            return Err(DslError::InvalidWorkflowStructure {
+                scope: scope.to_string(),
+                reason: format!(
+                    "节点 `{}` 不存在输出端口 `{}`",
+                    src.id, edge.source_output
+                ),
+            });
+        };
+        if port.kind != OutputKind::Error {
+            non_error_deps
+                .entry(tgt.id.as_str())
+                .or_default()
+                .push(src.id.clone());
         }
     }
 
+    validate_dag(
+        scope,
+        non_error_deps
+            .iter()
+            .map(|(&id, deps)| (id, deps.as_slice())),
+    )?;
+
+    Ok(())
+}
+
+fn validate_plan_sources_recursive(wf: &WorkflowSpec, nodes: &[NodeSpec]) -> Result<(), DslError> {
+    for node in nodes {
+        if node.dynamic {
+            if let Some(src) = node.plan_source.as_deref() {
+                let (ref_node, ref_artifact) = src.split_once('.').ok_or_else(|| {
+                    DslError::InvalidPlanSource {
+                        node: node.id.clone(),
+                        plan_source: src.to_string(),
+                    }
+                })?;
+                let target_node = find_node_spec(wf, ref_node).ok_or_else(|| {
+                    DslError::MissingDependency {
+                        entity: node.id.clone(),
+                        dep: ref_node.to_string(),
+                    }
+                })?;
+                if !target_node.artifacts.iter().any(|a| a.name == ref_artifact) {
+                    return Err(DslError::InvalidPlanSource {
+                        node: node.id.clone(),
+                        plan_source: src.to_string(),
+                    });
+                }
+            }
+        }
+        if let Some(sub) = &node.workflow {
+            validate_plan_sources_recursive(wf, &sub.nodes)?;
+        }
+    }
     Ok(())
 }
 
@@ -537,46 +815,10 @@ fn validate_node(node: &NodeSpec) -> Result<(), DslError> {
             reason: e.to_string(),
         })?;
     }
-    for tr in &node.transitions {
-        validate_expr(&tr.when).map_err(|e| DslError::InvalidExpr {
-            expr: tr.when.clone(),
-            reason: e.to_string(),
-        })?;
-    }
     for art in &node.artifacts {
         validate_artifact(art)?;
     }
-    if !node.steps.is_empty() {
-        validate_steps(&node.id, &node.steps)?;
-    }
     Ok(())
-}
-
-fn validate_steps(scope: &str, steps: &[StepSpec]) -> Result<(), DslError> {
-    let mut step_ids = HashSet::new();
-    for s in steps {
-        if !is_valid_slug(&s.id) {
-            return Err(DslError::InvalidId(s.id.clone()));
-        }
-        if !step_ids.insert(s.id.clone()) {
-            return Err(DslError::DuplicateId(format!("{scope}.{}", s.id)));
-        }
-        if let Some(expr) = &s.when {
-            validate_expr(expr).map_err(|e| DslError::InvalidExpr {
-                expr: expr.clone(),
-                reason: e.to_string(),
-            })?;
-        }
-        for art in &s.artifacts {
-            validate_artifact(art)?;
-        }
-    }
-    validate_dag(
-        scope,
-        steps
-            .iter()
-            .map(|s| (s.id.as_str(), s.depends_on.as_slice())),
-    )
 }
 
 fn validate_artifact(art: &ArtifactSpec) -> Result<(), DslError> {
@@ -662,46 +904,71 @@ where
     Ok(())
 }
 
+/// 根据层级 `node_key`（如 `clarify`、`dev-tasks/implement`、`dev-tasks/auth/implement`）递归解析所属 `NodeSpec`。
+pub fn find_node_spec<'a>(wf: &'a WorkflowSpec, node_key: &str) -> Option<&'a NodeSpec> {
+    let segs: Vec<&str> = node_key.split('/').filter(|s| !s.is_empty()).collect();
+    find_node_spec_segments(&wf.nodes, &segs)
+}
+
+fn find_node_spec_segments<'a>(nodes: &'a [NodeSpec], segs: &[&str]) -> Option<&'a NodeSpec> {
+    let (&first, rest) = segs.split_first()?;
+    let node = nodes.iter().find(|n| n.id == first)?;
+    if rest.is_empty() {
+        return Some(node);
+    }
+    if node.dynamic {
+        if rest.len() == 1 {
+            return Some(node);
+        }
+        if let Some(sub) = &node.workflow {
+            if let Some(found) = find_node_spec_segments(&sub.nodes, &rest[1..]) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(sub) = &node.workflow {
+        return find_node_spec_segments(&sub.nodes, rest);
+    }
+    None
+}
+
 /// 强制不可削弱的内置安全 Hooks。
 pub const MANDATORY_SECURITY_HOOKS: &[&str] = &[
     "protect-zeroflow-dir",
-    "block-native-subagent-and-ask",
+    "block-native-ask",
     "stop-deliverable-guard",
 ];
 
-/// 按 `Workspace < Workflow.shared < Node < Agent < Step` 与 `RuntimeDefaults` 计算有效配置并保留安全不可削弱集合。
+/// 按 `Workspace < Workflow.shared < Node < Agent` 与 `RuntimeDefaults` 计算有效配置并保留安全不可削弱集合。
 pub fn resolve_merged_execution_config(
     workspace: Option<&WorkspaceMergeLayer>,
     runtime_defaults: Option<&RuntimeDefaultsLayer>,
     wf: &WorkflowSpec,
     node: &NodeSpec,
-    step: Option<&StepSpec>,
     agent_layer: Option<&AgentConfigLayer>,
-) -> EffectiveStepConfig {
-    let agent = step
-        .and_then(|s| s.agent.clone())
-        .or_else(|| node.agent.clone());
+) -> EffectiveNodeConfig {
+    let agent = node.agent.clone();
 
-    let runtime = step
-        .and_then(|s| s.runtime.clone())
-        .or_else(|| node.runtime.clone())
+    let runtime = node
+        .runtime
+        .clone()
         .or_else(|| agent_layer.and_then(|a| a.runtime_id.clone()))
         .or_else(|| wf.shared.runtime.clone())
         .or_else(|| workspace.and_then(|w| w.default_runtime.clone()))
         .or_else(|| runtime_defaults.map(|r| r.runtime_id.clone()))
         .unwrap_or_else(|| "zero".to_string());
 
-    let model = step
-        .and_then(|s| s.model.clone())
-        .or_else(|| node.model.clone())
+    let model = node
+        .model
+        .clone()
         .or_else(|| agent_layer.and_then(|a| a.model_id.clone()))
         .or_else(|| wf.shared.model.clone())
         .or_else(|| workspace.and_then(|w| w.default_model.clone()))
         .or_else(|| runtime_defaults.and_then(|r| r.default_model.clone()));
 
-    let reasoning_effort = step
-        .and_then(|s| s.reasoning_effort.clone())
-        .or_else(|| node.reasoning_effort.clone())
+    let reasoning_effort = node
+        .reasoning_effort
+        .clone()
         .or_else(|| agent_layer.and_then(|a| a.reasoning_effort.clone()))
         .or_else(|| wf.shared.reasoning_effort.clone())
         .or_else(|| workspace.and_then(|w| w.default_reasoning_effort.clone()))
@@ -716,12 +983,8 @@ pub fn resolve_merged_execution_config(
     if let Some(a) = agent_layer {
         push_unique(&mut skills, &a.skills);
     }
-    if let Some(s) = step {
-        push_unique(&mut skills, &s.skills);
-    }
 
     let mut hooks = Vec::new();
-    // 强制安全 Hook 置顶且不可去除
     for h in MANDATORY_SECURITY_HOOKS {
         let s = (*h).to_string();
         if !hooks.contains(&s) {
@@ -735,9 +998,6 @@ pub fn resolve_merged_execution_config(
     push_unique(&mut hooks, &node.hooks);
     if let Some(a) = agent_layer {
         push_unique(&mut hooks, &a.hooks);
-    }
-    if let Some(s) = step {
-        push_unique(&mut hooks, &s.hooks);
     }
 
     let custom_hooks = agent_layer
@@ -753,9 +1013,6 @@ pub fn resolve_merged_execution_config(
     if let Some(a) = agent_layer {
         push_unique(&mut mcp, &a.mcps);
     }
-    if let Some(s) = step {
-        push_unique(&mut mcp, &s.mcp);
-    }
 
     let mut cli = vec!["zf".to_string()];
     if let Some(ws) = workspace {
@@ -766,11 +1023,7 @@ pub fn resolve_merged_execution_config(
     if let Some(a) = agent_layer {
         push_unique(&mut cli, &a.cli);
     }
-    if let Some(s) = step {
-        push_unique(&mut cli, &s.cli);
-    }
 
-    // 环境变量合并：RuntimeDefaults < Workspace < Workflow.shared < Node < Agent < Step
     let mut env = BTreeMap::new();
     if let Some(rt) = runtime_defaults {
         for (k, v) in &rt.env {
@@ -793,25 +1046,26 @@ pub fn resolve_merged_execution_config(
             env.insert(k.clone(), v.clone());
         }
     }
-    if let Some(s) = step {
-        for (k, v) in &s.env {
-            env.insert(k.clone(), v.clone());
-        }
-    }
 
     let tools_policy = agent_layer
         .map(|a| a.tools_policy.clone())
         .unwrap_or_default();
 
-    let mut disallowed_tools = vec![
-        "Agent".to_string(),
-        "Task".to_string(),
-        "AskUserQuestion".to_string(),
-        "spawn_agent".to_string(),
-    ];
+    let mut disallowed_tools = vec!["AskUserQuestion".to_string(), "ask_user".to_string()];
+    if wf.security_floor.disallow_native_subagent {
+        push_unique(
+            &mut disallowed_tools,
+            &[
+                "Agent".to_string(),
+                "Task".to_string(),
+                "spawn_agent".to_string(),
+                "create_subagent".to_string(),
+            ],
+        );
+    }
     push_unique(&mut disallowed_tools, &tools_policy.disallowed_tools);
 
-    EffectiveStepConfig {
+    EffectiveNodeConfig {
         runtime,
         model,
         reasoning_effort,
@@ -832,27 +1086,34 @@ pub fn resolve_merged_execution_config(
     }
 }
 
-/// 按 `Workflow.shared < Node < agent.md < Step` 计算有效配置并保留安全不可削弱集合。
-pub fn resolve_effective_step_config(
+/// 按 `Workflow.shared < Node < agent.md` 计算有效配置并保留安全不可削弱集合。
+pub fn resolve_effective_node_config(
     wf: &WorkflowSpec,
     node: &NodeSpec,
-    step: Option<&StepSpec>,
     agent_manifest: Option<&AgentManifest>,
-) -> EffectiveStepConfig {
+) -> EffectiveNodeConfig {
     let agent_layer = agent_manifest.map(AgentConfigLayer::from);
-    // 兼容既有优先级：agent_manifest 的 runtime/model 仅在 node 未显式指定时生效（由调用方或此处保留）
-    let mut eff = resolve_merged_execution_config(None, None, wf, node, step, agent_layer.as_ref());
-    if step.and_then(|s| s.runtime.as_ref()).is_none() {
+    let mut eff = resolve_merged_execution_config(None, None, wf, node, agent_layer.as_ref());
+    if node.runtime.is_none() {
         if let Some(rt) = agent_manifest.and_then(|a| a.default_runtime.as_ref()) {
             eff.runtime = rt.clone();
         }
     }
-    if step.and_then(|s| s.model.as_ref()).is_none() {
+    if node.model.is_none() {
         if let Some(m) = agent_manifest.and_then(|a| a.default_model.as_ref()) {
             eff.model = Some(m.clone());
         }
     }
     eff
+}
+
+pub fn resolve_effective_step_config(
+    wf: &WorkflowSpec,
+    node: &NodeSpec,
+    _unused: Option<&()>,
+    agent_manifest: Option<&AgentManifest>,
+) -> EffectiveNodeConfig {
+    resolve_effective_node_config(wf, node, agent_manifest)
 }
 
 fn push_unique(dest: &mut Vec<String>, items: &[String]) {
@@ -875,7 +1136,7 @@ id: bad-tpl
 name: Bad
 version: 1.0.0
 orchestrator:
-  agent: zf.builtin/orchestrator
+  agent: orchestrator
 nodes:
   - id: impl
     order: 1
@@ -900,7 +1161,7 @@ id: bad-path
 name: Bad
 version: 1.0.0
 orchestrator:
-  agent: zf.builtin/orchestrator
+  agent: orchestrator
 nodes:
   - id: impl
     order: 1
@@ -924,7 +1185,7 @@ id: cycle-wf
 name: Cycle
 version: 1.0.0
 orchestrator:
-  agent: zf.builtin/orchestrator
+  agent: orchestrator
 nodes:
   - id: a
     order: 1
@@ -942,7 +1203,88 @@ nodes:
     }
 
     #[test]
-    fn merge_workspace_runtime_workflow_node_agent_step_layers() {
+    fn auto_injects_start_end_and_allows_error_rework_edge() {
+        let yaml = r#"
+schema: zeroflow/v1
+id: nested-flow
+name: Nested Flow
+version: 1.0.0
+orchestrator:
+  agent: orchestrator
+nodes:
+  - id: start
+    order: 0
+    name: 开始
+    kind: start
+    outputs:
+      - id: next
+        label: 开始
+        kind: next
+  - id: build
+    order: 1
+    name: 子工作流
+    kind: workflow
+    dynamic: true
+    outputs:
+      - id: next
+        label: 完成
+        kind: next
+      - id: error
+        label: 失败
+        kind: error
+    workflow:
+      nodes:
+        - id: code
+          order: 1
+          name: 编码
+          agent: developer
+  - id: verify
+    order: 2
+    name: 验收
+    kind: task
+    agent: tester
+    outputs:
+      - id: next
+        label: 通过
+        kind: next
+      - id: error
+        label: 返工
+        kind: error
+  - id: end
+    order: 3
+    name: 结束
+    kind: end
+edges:
+  - id: e1
+    source: start
+    source_output: next
+    target: build
+  - id: e2
+    source: build
+    source_output: next
+    target: verify
+  - id: e3
+    source: verify
+    source_output: next
+    target: end
+  - id: e4
+    source: verify
+    source_output: error
+    target: build
+"#;
+        let wf = parse_workflow_yaml(yaml).unwrap();
+        assert_eq!(wf.nodes.len(), 4);
+        let sub = wf.nodes[1].workflow.as_ref().unwrap();
+        assert!(sub.nodes.iter().any(|n| n.kind == NodeKind::Start));
+        assert!(sub.nodes.iter().any(|n| n.kind == NodeKind::End));
+        assert_eq!(
+            find_node_spec(&wf, "build/auth/code").map(|n| n.id.as_str()),
+            Some("code")
+        );
+    }
+
+    #[test]
+    fn merge_workspace_runtime_workflow_node_agent_layers() {
         let yaml = r#"
 schema: zeroflow/v1
 id: merge-test
@@ -964,24 +1306,16 @@ nodes:
     order: 1
     name: Build
     agent: developer
+    reasoning_effort: high
     skills: [node-skill]
     mcp: [node-mcp]
+    cli: [cargo]
     env:
       OVERRIDE_ME: from_node
-    steps:
-      - id: code
-        order: 1
-        name: Code
-        reasoning_effort: high
-        skills: [step-skill]
-        mcp: [step-mcp]
-        cli: [cargo]
-        env:
-          STEP_VAR: from_step
+      NODE_VAR: from_node
 "#;
         let wf = parse_workflow_yaml(yaml).unwrap();
-        let node = &wf.nodes[0];
-        let step = &node.steps[0];
+        let node = wf.nodes.iter().find(|n| n.id == "build").unwrap();
 
         let ws = WorkspaceMergeLayer {
             default_runtime: Some("zero".into()),
@@ -1026,7 +1360,6 @@ nodes:
             Some(&rt),
             &wf,
             node,
-            Some(step),
             Some(&agent),
         );
 
@@ -1037,21 +1370,24 @@ nodes:
         assert_eq!(eff.extra_args, vec!["--flag"]);
         assert_eq!(eff.system_prompt_override.as_deref(), Some("custom prompt"));
 
-        for s in ["ws-skill", "wf-skill", "node-skill", "agent-skill", "step-skill"] {
+        for s in ["ws-skill", "wf-skill", "node-skill", "agent-skill"] {
             assert!(eff.skills.contains(&s.to_string()), "missing skill {s}");
         }
-        for m in ["zeroflow-core", "ws-mcp", "wf-mcp", "node-mcp", "agent-mcp", "step-mcp"] {
+        for m in ["zeroflow-core", "ws-mcp", "wf-mcp", "node-mcp", "agent-mcp"] {
             assert!(eff.mcp.contains(&m.to_string()), "missing mcp {m}");
         }
-        for h in ["protect-zeroflow-dir", "block-native-subagent-and-ask", "stop-deliverable-guard", "ws-hook", "wf-hook", "agent-hook"] {
+        for h in ["protect-zeroflow-dir", "block-native-ask", "stop-deliverable-guard", "ws-hook", "wf-hook", "agent-hook"] {
             assert!(eff.hooks.contains(&h.to_string()), "missing hook {h}");
         }
+        assert!(eff.disallowed_tools.contains(&"AskUserQuestion".to_string()));
+        assert!(!eff.disallowed_tools.contains(&"Agent".to_string()));
+        assert!(!eff.disallowed_tools.contains(&"Task".to_string()));
         for c in ["zf", "rg", "git", "rustc", "cargo"] {
             assert!(eff.cli.contains(&c.to_string()), "missing cli {c}");
         }
         assert_eq!(eff.env.get("RT_VAR").map(String::as_str), Some("from_rt"));
         assert_eq!(eff.env.get("SHARED_VAR").map(String::as_str), Some("from_wf"));
         assert_eq!(eff.env.get("OVERRIDE_ME").map(String::as_str), Some("from_agent"));
-        assert_eq!(eff.env.get("STEP_VAR").map(String::as_str), Some("from_step"));
+        assert_eq!(eff.env.get("NODE_VAR").map(String::as_str), Some("from_node"));
     }
 }

@@ -12,15 +12,15 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 use zf_contracts::agent::{parse_agent_markdown, AgentHookConfig, AgentHookKind};
 use zf_contracts::dsl::parse_workflow_yaml;
-use zf_contracts::ipc::{IpcCommand, IpcResponse};
-use zf_contracts::model::RunTokenClaims;
-use zf_engine::{EngineIpcHandler, WorkflowEngine};
+use zf_engine::WorkflowEngine;
 use zf_host::{
-    default_socket_endpoint, start_ipc_server, IpcCommandHandler, IpcServerHandle, RunTokenSigner,
-    ZeroFlowZpfHost, ZF_PUBLISHER,
+    default_socket_endpoint, start_ipc_server, IpcServerHandle, RunTokenSigner, ZeroFlowZpfHost,
+    ZF_PUBLISHER,
 };
 use zf_market::{pack_workflow_dir, LocalMarketCatalog};
-use zf_orchestrator::{default_mandatory_agent_hooks, AgentDeltaCallback, OrchestratorService};
+use zf_orchestrator::{
+    default_mandatory_agent_hooks, OrchestratorIpcHandler, OrchestratorService,
+};
 use zf_store::{
     AgentProfileRecord, RuntimeConfigRecord, SharedMcpRecord, SharedSkillRecord, Store,
     WorkspaceRecord,
@@ -165,16 +165,29 @@ impl DesktopAppState {
                 let _ = handle.emit("zeroflow://flow-updated", fid);
             }
         }));
+        let delta_slot = Arc::clone(&self.app_handle);
+        let flow_upd_slot = Arc::clone(&self.app_handle);
+        let apr_upd_slot = Arc::clone(&self.app_handle);
+        let ipc_handler = OrchestratorIpcHandler::new(orchestrator.clone())
+            .with_delta_callback(Arc::new(move |delta| {
+                if let Some(handle) = delta_slot.read().unwrap().as_ref() {
+                    let _ = handle.emit("zeroflow://agent-delta", delta);
+                }
+            }))
+            .with_flow_updated_callback(Arc::new(move |fid| {
+                if let Some(handle) = flow_upd_slot.read().unwrap().as_ref() {
+                    let _ = handle.emit("zeroflow://flow-updated", fid);
+                }
+            }))
+            .with_approval_updated_callback(Arc::new(move |fid| {
+                if let Some(handle) = apr_upd_slot.read().unwrap().as_ref() {
+                    let _ = handle.emit("zeroflow://approval-updated", fid);
+                }
+            }));
         let ipc_srv = start_ipc_server(
             endpoint.clone(),
             self.signer.clone(),
-            Arc::new(DesktopIpcHandler {
-                inner: EngineIpcHandler {
-                    engine: engine.clone(),
-                },
-                orchestrator: orchestrator.clone(),
-                app_handle: Arc::clone(&self.app_handle),
-            }),
+            Arc::new(ipc_handler),
         )
         .await?;
         guard.insert(
@@ -202,140 +215,60 @@ impl DesktopAppState {
     }
 }
 
-struct DesktopIpcHandler {
-    inner: EngineIpcHandler,
-    orchestrator: OrchestratorService,
-    app_handle: Arc<RwLock<Option<AppHandle>>>,
-}
+fn seed_builtin_market(builtins_root: &Path, market: &LocalMarketCatalog) -> Result<()> {
+    let wf_dir = builtins_root.join("builtins").join("workflows");
+    if !wf_dir.is_dir() {
+        return Ok(());
+    }
+    let mut files: Vec<PathBuf> = fs::read_dir(&wf_dir)?
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".zf.yaml"))
+        })
+        .collect();
+    files.sort();
 
-#[async_trait::async_trait]
-impl IpcCommandHandler for DesktopIpcHandler {
-    async fn handle(&self, claims: &RunTokenClaims, cmd: IpcCommand) -> IpcResponse {
-        let dispatch_args = match &cmd {
-            IpcCommand::DispatchRun { target, brief } => Some((target.clone(), brief.clone())),
-            _ => None,
-        };
-        let is_ask = matches!(&cmd, IpcCommand::Ask { .. });
-        let is_mutating = matches!(
-            &cmd,
-            IpcCommand::DispatchRun { .. }
-                | IpcCommand::ArtifactRegister { .. }
-                | IpcCommand::FlowRework { .. }
-                | IpcCommand::GraphPatch { .. }
-                | IpcCommand::Ask { .. }
-        );
-
-        let resp = self.inner.handle(claims, cmd).await;
-
-        if let Some((target, brief)) = dispatch_args {
-            if matches!(resp, IpcResponse::Ok { .. }) {
-                let flow_id = claims.flow_id.clone();
-                if let Some(handle) = self.app_handle.read().unwrap().as_ref() {
-                    let _ = handle.emit("zeroflow://flow-updated", flow_id.clone());
-                }
-                let orch = self.orchestrator.clone();
-                let slot = Arc::clone(&self.app_handle);
-                tokio::spawn(async move {
-                    let delta_slot = Arc::clone(&slot);
-                    let delta_cb: AgentDeltaCallback = Arc::new(move |delta| {
-                        if let Some(handle) = delta_slot.read().unwrap().as_ref() {
-                            let _ = handle.emit("zeroflow://agent-delta", delta);
-                        }
-                    });
-                    let exec_brief = if brief.trim().is_empty() {
-                        format!("执行任务 `{target}`")
-                    } else {
-                        brief
-                    };
-                    if target.contains('.') {
-                        if let Ok(step_rec) = orch.engine().store().get_step(&flow_id, &target) {
-                            let _ = orch
-                                .run_dispatched_step_streaming(
-                                    &flow_id,
-                                    step_rec,
-                                    &exec_brief,
-                                    None,
-                                    None,
-                                    None,
-                                    std::time::Duration::from_secs(300),
-                                    Some(delta_cb),
-                                )
-                                .await;
-                        }
-                    } else if let Ok(node_rec) = orch.engine().store().get_node(&flow_id, &target) {
-                        let _ = orch
-                            .run_dispatched_node_streaming(
-                                &flow_id,
-                                node_rec,
-                                &exec_brief,
-                                None,
-                                None,
-                                None,
-                                std::time::Duration::from_secs(300),
-                                Some(delta_cb),
-                            )
-                            .await;
-                    }
-                    if let Some(handle) = slot.read().unwrap().as_ref() {
-                        let _ = handle.emit("zeroflow://flow-updated", flow_id.clone());
-                        let _ = handle.emit("zeroflow://approval-updated", flow_id);
-                    }
-                });
-            }
-        } else if is_mutating
-            && matches!(
-                resp,
-                IpcResponse::Ok { .. }
-                    | IpcResponse::Approved { .. }
-                    | IpcResponse::Suspended { .. }
-            )
+    for wf_file in files {
+        let raw = fs::read_to_string(&wf_file)?;
+        let wf = parse_workflow_yaml(&raw)?;
+        let existing = market.search(&wf.id)?;
+        if existing
+            .iter()
+            .any(|e| e.id == wf.id && e.version == wf.version)
         {
-            if let Some(handle) = self.app_handle.read().unwrap().as_ref() {
-                let _ = handle.emit("zeroflow://flow-updated", claims.flow_id.clone());
-                if is_ask {
-                    let _ = handle.emit("zeroflow://approval-updated", claims.flow_id.clone());
-                }
-            }
+            continue;
         }
 
-        resp
-    }
-}
-
-fn seed_builtin_market(builtins_root: &Path, market: &LocalMarketCatalog) -> Result<()> {
-    let wf_file = builtins_root
-        .join("builtins")
-        .join("workflows")
-        .join("feature-delivery.zf.yaml");
-    if !wf_file.is_file() {
-        return Ok(());
-    }
-    let existing = market.search("feature-delivery")?;
-    if !existing.is_empty() {
-        return Ok(());
-    }
-    let raw = fs::read_to_string(&wf_file)?;
-    let wf = parse_workflow_yaml(&raw)?;
-
-    let stage = std::env::temp_dir().join(format!("zf-seed-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&stage);
-    fs::create_dir_all(&stage)?;
-    fs::write(
-        stage.join("zfw.toml"),
-        format!(
-            "schema = 1\nid = \"{}\"\nname = \"{}\"\nversion = \"{}\"\npublisher = \"{ZF_PUBLISHER}\"\ndescription = \"{}\"\ntags = [\"builtin\", \"dynamic-dag\", \"gerrit\"]\n",
+        let extra_tags = match wf.id.as_str() {
+            "feature-delivery" => "[\"builtin\", \"superpowers\", \"dynamic-dag\", \"gerrit\"]",
+            "hotfix-triage" => "[\"builtin\", \"superpowers\", \"hotfix\", \"debugging\", \"gerrit\"]",
+            _ => "[\"builtin\"]",
+        };
+        let stage = std::env::temp_dir().join(format!(
+            "zf-seed-{}-{}",
             wf.id,
-            wf.name,
-            wf.version,
-            wf.description.unwrap_or_default()
-        ),
-    )?;
-    fs::write(stage.join("workflow.zf.yaml"), &raw)?;
-    let zfw_path = std::env::temp_dir().join(format!("{}-{}.zfw", wf.id, wf.version));
-    pack_workflow_dir(&stage, &zfw_path)?;
-    market.publish_archive(&zfw_path)?;
-    let _ = fs::remove_dir_all(&stage);
-    let _ = fs::remove_file(&zfw_path);
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&stage);
+        fs::create_dir_all(&stage)?;
+        let desc = wf.description.unwrap_or_default().replace('"', "\\\"");
+        fs::write(
+            stage.join("zfw.toml"),
+            format!(
+                "schema = 1\nid = \"{}\"\nname = \"{}\"\nversion = \"{}\"\npublisher = \"{ZF_PUBLISHER}\"\ndescription = \"{}\"\ntags = {}\n",
+                wf.id, wf.name, wf.version, desc, extra_tags
+            ),
+        )?;
+        fs::write(stage.join("workflow.zf.yaml"), &raw)?;
+        let zfw_path = std::env::temp_dir().join(format!("{}-{}.zfw", wf.id, wf.version));
+        pack_workflow_dir(&stage, &zfw_path)?;
+        market.publish_archive(&zfw_path)?;
+        let _ = fs::remove_dir_all(&stage);
+        let _ = fs::remove_file(&zfw_path);
+    }
     Ok(())
 }
 
@@ -374,6 +307,11 @@ pub fn seed_builtin_shared_assets(builtins_root: &Path, store: &Store) -> Result
             }
             let content = fs::read_to_string(&skill_md)?;
             let (name, description) = parse_skill_title_and_desc(&id, &content);
+            let tags = if id.starts_with("sp-") {
+                vec!["builtin".into(), "superpowers".into()]
+            } else {
+                vec!["builtin".into(), "protocol".into()]
+            };
             store.upsert_shared_skill(&SharedSkillRecord {
                 id: id.clone(),
                 name,
@@ -381,7 +319,7 @@ pub fn seed_builtin_shared_assets(builtins_root: &Path, store: &Store) -> Result
                 source: "builtin".into(),
                 source_path: Some(skill_md.display().to_string()),
                 content_md: content,
-                tags: vec!["builtin".into(), "protocol".into()],
+                tags,
                 enabled: true,
                 created_at: now.clone(),
                 updated_at: now.clone(),

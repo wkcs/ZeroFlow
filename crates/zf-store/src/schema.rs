@@ -125,12 +125,18 @@ CREATE TABLE IF NOT EXISTS node_instances (
     node_id TEXT NOT NULL,
     title TEXT NOT NULL,
     dir_rel_path TEXT NOT NULL,
-    mode TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'task',
+    is_dynamic INTEGER NOT NULL DEFAULT 0,
+    mode TEXT NOT NULL DEFAULT 'task',
     status TEXT NOT NULL,
     depends_on_json TEXT NOT NULL,
+    outputs_json TEXT NOT NULL DEFAULT '[]',
+    active_output TEXT,
     agent_id TEXT,
     runtime_id TEXT,
     model_id TEXT,
+    resume_session_id TEXT,
+    last_summary TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
     rework_count INTEGER NOT NULL DEFAULT 0,
     human_turns INTEGER NOT NULL DEFAULT 0,
@@ -140,27 +146,20 @@ CREATE TABLE IF NOT EXISTS node_instances (
     FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
 );
 
-CREATE TABLE IF NOT EXISTS step_runs (
+CREATE TABLE IF NOT EXISTS flow_edges (
     flow_id TEXT NOT NULL,
-    node_key TEXT NOT NULL,
-    step_key TEXT NOT NULL,
-    step_id TEXT NOT NULL,
-    title TEXT NOT NULL,
-    dir_rel_path TEXT NOT NULL,
-    status TEXT NOT NULL,
-    depends_on_json TEXT NOT NULL,
-    agent_id TEXT,
-    runtime_id TEXT,
-    model_id TEXT,
-    resume_session_id TEXT,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    rework_count INTEGER NOT NULL DEFAULT 0,
-    human_turns INTEGER NOT NULL DEFAULT 0,
-    started_at TEXT,
-    finished_at TEXT,
-    PRIMARY KEY(flow_id, step_key),
-    FOREIGN KEY(flow_id, node_key) REFERENCES node_instances(flow_id, node_key) ON DELETE CASCADE
+    edge_id TEXT NOT NULL,
+    scope_node_key TEXT,
+    source_key TEXT NOT NULL,
+    source_output TEXT NOT NULL DEFAULT 'next',
+    target_key TEXT NOT NULL,
+    label TEXT,
+    active INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(flow_id, edge_id),
+    FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
 );
+
+CREATE INDEX IF NOT EXISTS idx_flow_edges_flow ON flow_edges(flow_id, scope_node_key);
 
 CREATE TABLE IF NOT EXISTS artifact_versions (
     flow_id TEXT NOT NULL,
@@ -248,4 +247,17 @@ CREATE TABLE IF NOT EXISTS transcript_items (
 );
 
 CREATE INDEX IF NOT EXISTS idx_transcript_flow ON transcript_items(flow_id, channel, id);
+
+CREATE TABLE IF NOT EXISTS node_reports (
+    flow_id TEXT NOT NULL,
+    node_key TEXT NOT NULL,
+    parent_orchestrator TEXT NOT NULL,
+    output TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    artifacts_json TEXT NOT NULL DEFAULT '[]',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    reported_at TEXT NOT NULL,
+    PRIMARY KEY(flow_id, node_key),
+    FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
+);
 "#;

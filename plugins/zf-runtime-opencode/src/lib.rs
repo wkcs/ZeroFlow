@@ -36,7 +36,7 @@ impl AgentSessionResource for OpenCodeSession {
             } else {
                 serde_json::json!({})
             },
-            "permission": { "task": "deny", "question": "deny" }
+            "permission": { "question": "deny" }
         });
         let _ = std::fs::write(cfg_dir.join("opencode.json"), cfg_json.to_string());
 

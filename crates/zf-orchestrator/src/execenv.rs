@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 use zf_contracts::agent::{normalize_agent_id, parse_agent_markdown, AgentHookKind};
-use zf_contracts::dsl::EffectiveStepConfig;
+use zf_contracts::dsl::EffectiveNodeConfig;
 use zf_contracts::zeroflow_runtime::types::{EnvPair, ExecRequest};
 
 #[derive(Debug, Error)]
@@ -41,8 +41,7 @@ pub struct ExecEnvSpec<'a> {
     pub run_token: &'a str,
     pub flow_id: &'a str,
     pub node_key: &'a str,
-    pub step_key: Option<&'a str>,
-    pub eff: &'a EffectiveStepConfig,
+    pub eff: &'a EffectiveNodeConfig,
     pub resolved_skills: &'a [ResolvedSkillContent],
     pub resolved_mcps: &'a [ResolvedMcpServer],
     pub prompt: String,
@@ -90,7 +89,6 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
                 "ZF_RUN_TOKEN": spec.run_token,
                 "ZF_FLOW_ID": spec.flow_id,
                 "ZF_NODE_ID": spec.node_key,
-                "ZF_STEP_ID": spec.step_key.unwrap_or(""),
                 "ZF_STAGE_DIR": stage_dir.display().to_string(),
                 "ZF_WORKSPACE": spec.workspace_root.display().to_string(),
             }
@@ -129,8 +127,9 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
     )?;
 
     // 2. 先计算禁用/允许工具集合，再生成符合 Claude Code `--settings` 规范的 hooks.json
+    // 取消禁止原生子代理限制：仅强制禁用原生交互提问工具，允许 Agent 按需使用原生子代理辅助探索与并行处理
     let mut disallowed_tools = spec.eff.disallowed_tools.clone();
-    for mandatory in ["Agent", "Task", "AskUserQuestion", "spawn_agent"] {
+    for mandatory in ["AskUserQuestion", "ask_user"] {
         if !disallowed_tools.iter().any(|t| t == mandatory) {
             disallowed_tools.push(mandatory.to_string());
         }
@@ -164,6 +163,8 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         "WebFetch",
         "TodoWrite",
         "ToolSearch",
+        "Agent",
+        "Task",
     ] {
         if !disallowed_tools.iter().any(|d| d == tool) {
             allowed_tools.push(tool.to_string());
@@ -233,7 +234,7 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
     let guard_meta_path = root_dir.join("zeroflow-guard.json");
     let guard_meta = serde_json::json!({
         "readonly_zeroflow": true,
-        "disallow_native_subagent": true,
+        "disallow_native_subagent": false,
         "disallow_native_ask": true,
         "hooks": spec.eff.hooks,
     });
@@ -301,8 +302,9 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
 
     sys_prompt.push_str(
         "\n[ZeroFlow 系统约束]\n\
-         - `.zeroflow/` 对所有 AI 严格只读，写入草稿至 `$ZF_STAGE_DIR` 并调用 `zf artifact register`；\n\
-         - 禁止调用原生 Subagent 或 Ask 工具，人工确认必须调用 `zf ask` 或 `zf permission request`。\n",
+         - `.zeroflow/`（含 `README.md`、`RESUME.md`、`events.jsonl` 与全部交付目录）对所有 AI 严格只读，严禁直接修改；工作流状态与 `README.md` 必须通过 `zf` CLI / `zeroflow-core` MCP 更新，交付件须先写入 `$ZF_STAGE_DIR` 再调用 `zf artifact register`；\n\
+         - 禁止调用原生交互提问工具（`AskUserQuestion`），人工确认或权限申请必须通过 `zf ask` / `zf permission request` 提交审批中心；\n\
+         - 允许在当前节点内部按需使用 Runtime 原生子代理（如 Explore / Agent / Task）辅助代码库调研、并行实现或独立代码自审，但最终交付件登记与节点完成上报必须由当前节点 Agent 通过 `zf` CLI / MCP 统一收口，且只汇报给直接派发它的上一级编排 Agent。\n",
     );
     if !spec.eff.cli.is_empty() {
         sys_prompt.push_str(&format!(
@@ -351,10 +353,6 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
     merged_env.insert("ZF_RUN_TOKEN".into(), spec.run_token.to_string());
     merged_env.insert("ZF_FLOW_ID".into(), spec.flow_id.to_string());
     merged_env.insert("ZF_NODE_ID".into(), spec.node_key.to_string());
-    merged_env.insert(
-        "ZF_STEP_ID".into(),
-        spec.step_key.unwrap_or("").to_string(),
-    );
     merged_env.insert("ZF_STAGE_DIR".into(), stage_dir.display().to_string());
     merged_env.insert(
         "ZF_WORKSPACE".into(),
@@ -427,12 +425,12 @@ fn resolve_zf_binary(templates_root: &Path) -> String {
 mod tests {
     use super::*;
     use zf_contracts::agent::{AgentHookConfig, AgentHookKind, ToolsPolicy};
-    use zf_contracts::dsl::EffectiveStepConfig;
+    use zf_contracts::dsl::EffectiveNodeConfig;
 
     #[test]
     fn execenv_injects_blacklist_shared_mcps_skills_and_hooks() {
         let dir = tempfile::tempdir().unwrap();
-        let eff = EffectiveStepConfig {
+        let eff = EffectiveNodeConfig {
             agent: None,
             runtime: "claude-code".into(),
             model: Some("sonnet".into()),
@@ -469,7 +467,6 @@ mod tests {
             run_token: "tok-123",
             flow_id: "f1",
             node_key: "clarify",
-            step_key: None,
             eff: &eff,
             resolved_skills: &[ResolvedSkillContent {
                 id: "custom-skill".into(),
@@ -493,9 +490,12 @@ mod tests {
         })
         .unwrap();
 
-        for banned in ["Agent", "Task", "AskUserQuestion", "spawn_agent", "Bash"] {
+        for banned in ["AskUserQuestion", "ask_user", "Bash"] {
             assert!(prep.request.disallowed_tools.iter().any(|t| t == banned));
         }
+        assert!(!prep.request.disallowed_tools.iter().any(|t| t == "Agent"));
+        assert!(!prep.request.disallowed_tools.iter().any(|t| t == "Task"));
+        assert!(!prep.request.disallowed_tools.iter().any(|t| t == "spawn_agent"));
         assert_eq!(prep.request.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(prep.request.binary_path.as_deref(), Some("C:/bin/claude.exe"));
         assert_eq!(prep.request.extra_args, vec!["--max-turns", "5"]);
@@ -520,6 +520,7 @@ mod tests {
         let parsed_hooks: serde_json::Value = serde_json::from_str(&hooks_raw).unwrap();
         let allow_list = parsed_hooks["permissions"]["allow"].as_array().unwrap();
         assert!(!allow_list.iter().any(|v| v.as_str() == Some("Bash")));
-        assert!(!allow_list.iter().any(|v| v.as_str() == Some("Agent")));
+        assert!(allow_list.iter().any(|v| v.as_str() == Some("Agent")));
+        assert!(allow_list.iter().any(|v| v.as_str() == Some("Task")));
     }
 }

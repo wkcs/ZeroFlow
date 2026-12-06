@@ -1,5 +1,5 @@
 //! Claude Code CLI Runtime 适配器（`claude -p --output-format stream-json --verbose`）。
-//! 强制禁用原生 `Agent` / `Task` / `AskUserQuestion` 工具，封闭交互 stdin，并挂载 ZeroFlow MCP 与 Hooks。
+//! 强制禁用原生 `AskUserQuestion` 工具，允许节点内按需使用子代理，封闭交互 stdin，并挂载 ZeroFlow MCP 与 Hooks。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -100,12 +100,8 @@ impl AgentSessionResource for ClaudeSession {
             cmd.args(["--resume", rsid]);
         }
 
-        // 三层禁权第一层：强制禁用原生 subagent 与 ask 工具
-        let mut disallowed = vec![
-            "Agent".to_string(),
-            "Task".to_string(),
-            "AskUserQuestion".to_string(),
-        ];
+        // 强制禁用原生交互提问工具；允许节点内部按需使用原生子代理（Agent / Task）
+        let mut disallowed = vec!["AskUserQuestion".to_string()];
         for t in &self.req.disallowed_tools {
             if !disallowed.iter().any(|d| d == t) {
                 disallowed.push(t.clone());
@@ -113,7 +109,7 @@ impl AgentSessionResource for ClaudeSession {
         }
         cmd.args(["--disallowedTools", &disallowed.join(",")]);
 
-        // 预授权 ZeroFlow Core MCP、所有已挂载共享 MCP 与非禁用基础工具，防止 headless 下触发交互拒绝
+        // 预授权 ZeroFlow Core MCP、所有已挂载共享 MCP 与非禁用基础工具（含子代理工具），防止 headless 下触发交互拒绝
         let mut allowed_tools = Vec::new();
         let mut mcp_keys = vec!["zeroflow-core".to_string()];
         if let Some(mcp_path) = &self.req.mcp_config_path {
@@ -142,6 +138,8 @@ impl AgentSessionResource for ClaudeSession {
             "WebFetch",
             "TodoWrite",
             "ToolSearch",
+            "Agent",
+            "Task",
             "Edit",
             "Write",
             "MultiEdit",
@@ -232,6 +230,15 @@ impl AgentSessionResource for ClaudeSession {
                         if inner_type == "message_start" {
                             streamed_text_in_turn = false;
                             streamed_thinking_in_turn = false;
+                        } else if inner_type == "content_block_start" {
+                            if ev.pointer("/content_block/type").and_then(|t| t.as_str())
+                                == Some("thinking")
+                                && streamed_thinking_in_turn
+                            {
+                                let _ = out
+                                    .send(&AgentEvent::ThinkingDelta("\n\n".to_string()))
+                                    .await;
+                            }
                         } else if inner_type == "content_block_delta" {
                             if let Some(delta) = ev.get("delta") {
                                 match delta.get("type").and_then(|t| t.as_str()) {

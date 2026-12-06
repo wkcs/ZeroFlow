@@ -4,6 +4,7 @@ import type {
   ApprovalRecord,
   ApprovalVerdict,
   ArtifactVersionRecord,
+  EdgeRecord,
   FlowDetail,
   FlowRecord,
   InlineCommentThread,
@@ -18,7 +19,6 @@ import type {
   SharedMcpServer,
   SharedSkill,
   SharedSkillInput,
-  StepRecord,
   TranscriptItemRecord,
   WorkflowValidationResult,
   WorkspaceConfigInput,
@@ -44,8 +44,8 @@ const SAMPLE_DIFF = `@@ -14,9 +14,15 @@ export async function dispatchStepExecut
 const SAMPLE_YAML_FEATURE = `schema: zeroflow/v1
 id: feature-delivery
 name: 全栈特性端到端交付流
-version: 1.2.0
-description: 需求澄清 -> 方案设计 -> 动态拆分 -> 并行研发 -> 集成验收
+version: 2.0.0
+description: start -> 需求澄清 -> 方案设计 -> 任务拆分 -> 并行研发子工作流(dynamic) -> 动态验收(dynamic) -> end
 orchestrator:
   agent: builtins/agents/orchestrator.md
   runtime: zero
@@ -54,10 +54,26 @@ shared:
   runtime: codex
   skills: [zf-artifact-protocol, zf-approval-protocol]
 nodes:
+  - id: start
+    order: 0
+    name: 开始
+    kind: start
+    outputs:
+      - id: next
+        kind: next
+        label: 下一步
   - id: clarify
     order: 1
     name: 需求澄清
+    kind: task
     agent: builtins/agents/analyst.md
+    outputs:
+      - id: next
+        kind: next
+        label: 下一步
+      - id: error
+        kind: error
+        label: 异常返工
     artifacts:
       - name: prd
         type: markdown
@@ -69,62 +85,203 @@ nodes:
   - id: design
     order: 2
     name: 架构与方案设计
-    depends_on: [clarify]
+    kind: task
     agent: builtins/agents/architect.md
   - id: task-split
     order: 3
     name: 开发任务拆分
-    depends_on: [design]
+    kind: task
     agent: builtins/agents/planner.md
   - id: dev-tasks
     order: 4
-    name: 并行研发子图
-    depends_on: [task-split]
-    mode: dynamic_dag
-    plan_source: task-split.task-plan
-    constraints:
-      max_nodes: 16
-      max_concurrency: 3
-      require_acyclic: true
-      approve_plan_before_expand: true
-    item_template:
-      worktree: isolated
-      steps:
+    name: 并行研发子工作流
+    kind: workflow
+    dynamic: true
+    outputs:
+      - id: next
+        kind: next
+        label: 收敛通过
+      - id: error
+        kind: error
+        label: 失败回退
+    workflow:
+      orchestrator:
+        agent: builtins/agents/sub-orchestrator.md
+        runtime: zero
+      nodes:
+        - id: start
+          order: 0
+          name: 开始
+          kind: start
         - id: implement
           order: 1
           name: 编码实现
+          kind: task
+          agent: builtins/agents/developer.md
           runtime: codex
         - id: verify
           order: 2
           name: 单测与校验
-          depends_on: [implement]
+          kind: task
+          agent: builtins/agents/tester.md
           runtime: zero
+          outputs:
+            - id: next
+              kind: next
+              label: 通过
+            - id: error
+              kind: error
+              label: 修复重试
+        - id: end
+          order: 99
+          name: 结束
+          kind: end
+      edges:
+        - id: e-sub-1
+          source: start
+          source_output: next
+          target: implement
+        - id: e-sub-2
+          source: implement
+          source_output: next
+          target: verify
+        - id: e-sub-3
+          source: verify
+          source_output: next
+          target: end
+        - id: e-sub-err
+          source: verify
+          source_output: error
+          target: implement
+          label: 回炉修复
+  - id: qa-suite
+    order: 5
+    name: 动态验收门禁
+    kind: task
+    dynamic: true
+    agent: builtins/agents/tester.md
+  - id: end
+    order: 99
+    name: 结束
+    kind: end
+edges:
+  - id: e1
+    source: start
+    source_output: next
+    target: clarify
+  - id: e2
+    source: clarify
+    source_output: next
+    target: design
+  - id: e3
+    source: design
+    source_output: next
+    target: task-split
+  - id: e4
+    source: task-split
+    source_output: next
+    target: dev-tasks
+  - id: e5
+    source: dev-tasks
+    source_output: next
+    target: qa-suite
+  - id: e6
+    source: qa-suite
+    source_output: next
+    target: end
 `;
 
 const SAMPLE_YAML_BUGFIX = `schema: zeroflow/v1
 id: hotfix-triage
 name: 缺陷定位与回归修复流
-version: 1.0.4
-description: 复现定位 -> 最小补丁 -> 回归测试 -> 产物审批
+version: 2.1.0
+description: 四阶段根因复现诊断 -> 修复与两阶段审查子工作流 -> 全量回归验收评审并归档
 orchestrator:
   agent: builtins/agents/orchestrator.md
   runtime: zero
 nodes:
+  - id: start
+    order: 0
+    name: 开始
+    kind: start
   - id: repro
     order: 1
-    name: 根因复现
-    agent: builtins/agents/analyst.md
-  - id: patch
+    name: 根因复现与诊断
+    kind: task
+    agent: builtins/agents/debugger.md
+  - id: fix-cycle
     order: 2
-    name: 最小化修复补丁
-    depends_on: [repro]
-    agent: builtins/agents/developer.md
-    runtime: claude-code
+    name: 最小化修复与自查子工作流
+    kind: workflow
+    dynamic: false
+    workflow:
+      orchestrator:
+        agent: builtins/agents/sub-orchestrator.md
+        runtime: zero
+      nodes:
+        - id: start
+          order: 0
+          name: 开始
+          kind: start
+        - id: patch
+          order: 1
+          name: TDD 最小化修复补丁
+          kind: task
+          agent: builtins/agents/developer.md
+          runtime: codex
+        - id: self-review
+          order: 2
+          name: 两阶段代码审查与验证
+          kind: task
+          agent: builtins/agents/reviewer.md
+          runtime: claude-code
+        - id: end
+          order: 3
+          name: 结束
+          kind: end
+      edges:
+        - id: fix-e1
+          source: start
+          source_output: next
+          target: patch
+        - id: fix-e2
+          source: patch
+          source_output: next
+          target: self-review
+        - id: fix-e3
+          source: self-review
+          source_output: error
+          target: patch
+        - id: fix-e4
+          source: self-review
+          source_output: next
+          target: end
   - id: regression
     order: 3
-    name: 回归验证与评审
-    depends_on: [patch]
-    agent: builtins/agents/reviewer.md
+    name: 全量回归验收与评审
+    kind: task
+    agent: builtins/agents/tester.md
+  - id: end
+    order: 99
+    name: 结束
+    kind: end
+edges:
+  - id: e1
+    source: start
+    source_output: next
+    target: repro
+  - id: e2
+    source: repro
+    source_output: next
+    target: fix-cycle
+  - id: e3
+    source: fix-cycle
+    source_output: next
+    target: regression
+  - id: e4
+    source: regression
+    source_output: next
+    target: end
 `;
 
 const SAMPLE_YAML_AUDIT = `schema: zeroflow/v1
@@ -136,22 +293,44 @@ orchestrator:
   agent: builtins/agents/orchestrator.md
   runtime: zero
 nodes:
+  - id: start
+    order: 0
+    name: 开始
+    kind: start
   - id: static-scan
     order: 1
     name: 静态契约检查
+    kind: task
     agent: builtins/agents/reviewer.md
   - id: sandbox-probe
     order: 2
     name: 只读沙箱渗透验证
-    depends_on: [static-scan]
+    kind: task
     agent: builtins/agents/tester.md
+  - id: end
+    order: 99
+    name: 结束
+    kind: end
+edges:
+  - id: e1
+    source: start
+    source_output: next
+    target: static-scan
+  - id: e2
+    source: static-scan
+    source_output: next
+    target: sandbox-probe
+  - id: e3
+    source: sandbox-probe
+    source_output: next
+    target: end
 `;
 
 const state: {
   workspaces: WorkspaceRecord[];
   flows: FlowRecord[];
   nodesByFlow: Record<string, NodeRecord[]>;
-  stepsByFlow: Record<string, StepRecord[]>;
+  edgesByFlow: Record<string, EdgeRecord[]>;
   artifactsByFlow: Record<string, ArtifactVersionRecord[]>;
   approvals: ApprovalRecord[];
   threads: InlineCommentThread[];
@@ -283,17 +462,51 @@ const state: {
     "20261205-001": [
       {
         flow_id: "20261205-001",
+        node_key: "start",
+        parent_node_key: null,
+        node_id: "start",
+        title: "开始",
+        dir_rel_path: "00-start",
+        kind: "start",
+        is_dynamic: false,
+        mode: "control",
+        status: "completed",
+        depends_on: [],
+        outputs: [{ id: "next", kind: "next", label: "下一步" }],
+        active_output: "next",
+        agent_id: null,
+        runtime_id: null,
+        model_id: null,
+        resume_session_id: null,
+        last_summary: null,
+        attempts: 1,
+        rework_count: 0,
+        human_turns: 0,
+        started_at: "2026-12-05T10:15:00Z",
+        finished_at: "2026-12-05T10:15:01Z",
+      },
+      {
+        flow_id: "20261205-001",
         node_key: "clarify",
         parent_node_key: null,
         node_id: "clarify",
         title: "01 · 需求澄清",
         dir_rel_path: "01-clarify",
+        kind: "task",
+        is_dynamic: false,
         mode: "standard",
         status: "completed",
-        depends_on: [],
+        depends_on: ["start"],
+        outputs: [
+          { id: "next", kind: "next", label: "下一步" },
+          { id: "error", kind: "error", label: "返工" },
+        ],
+        active_output: "next",
         agent_id: "builtins/agents/analyst.md",
         runtime_id: "zero",
         model_id: "zero/deterministic-v1",
+        resume_session_id: "zero-sess-101",
+        last_summary: "需求澄清 PRD 已完成并归档",
         attempts: 1,
         rework_count: 0,
         human_turns: 1,
@@ -307,12 +520,18 @@ const state: {
         node_id: "design",
         title: "02 · 架构与方案设计",
         dir_rel_path: "02-design",
+        kind: "task",
+        is_dynamic: false,
         mode: "standard",
         status: "completed",
         depends_on: ["clarify"],
+        outputs: [{ id: "next", kind: "next", label: "下一步" }],
+        active_output: "next",
         agent_id: "builtins/agents/architect.md",
         runtime_id: "claude-code",
         model_id: "claude-sonnet-4",
+        resume_session_id: "claude-sess-201",
+        last_summary: "完成节点与子工作流统一编排架构",
         attempts: 1,
         rework_count: 0,
         human_turns: 0,
@@ -326,12 +545,18 @@ const state: {
         node_id: "task-split",
         title: "03 · 开发任务拆分",
         dir_rel_path: "03-task-split",
+        kind: "task",
+        is_dynamic: false,
         mode: "standard",
         status: "completed",
         depends_on: ["design"],
+        outputs: [{ id: "next", kind: "next", label: "下一步" }],
+        active_output: "next",
         agent_id: "builtins/agents/planner.md",
         runtime_id: "codex",
         model_id: "gpt-5-codex",
+        resume_session_id: "codex-sess-301",
+        last_summary: "已产出并行研发裂化计划",
         attempts: 1,
         rework_count: 0,
         human_turns: 1,
@@ -343,14 +568,23 @@ const state: {
         node_key: "dev-tasks",
         parent_node_key: null,
         node_id: "dev-tasks",
-        title: "04 · 并行研发子图 (dynamic_dag)",
+        title: "04 · 并行研发子工作流",
         dir_rel_path: "04-dev-tasks",
-        mode: "dynamic_dag",
+        kind: "workflow",
+        is_dynamic: true,
+        mode: "workflow",
         status: "running",
         depends_on: ["task-split"],
+        outputs: [
+          { id: "next", kind: "next", label: "收敛通过" },
+          { id: "error", kind: "error", label: "失败回退" },
+        ],
+        active_output: null,
         agent_id: null,
         runtime_id: "codex",
         model_id: "gpt-5-codex",
+        resume_session_id: null,
+        last_summary: null,
         attempts: 1,
         rework_count: 1,
         human_turns: 0,
@@ -359,17 +593,48 @@ const state: {
       },
       {
         flow_id: "20261205-001",
+        node_key: "dev-tasks/start",
+        parent_node_key: "dev-tasks",
+        node_id: "start",
+        title: "子流开始",
+        dir_rel_path: "04-dev-tasks/00-start",
+        kind: "start",
+        is_dynamic: false,
+        mode: "control",
+        status: "completed",
+        depends_on: [],
+        outputs: [{ id: "next", kind: "next", label: "下一步" }],
+        active_output: "next",
+        agent_id: null,
+        runtime_id: null,
+        model_id: null,
+        resume_session_id: null,
+        last_summary: null,
+        attempts: 1,
+        rework_count: 0,
+        human_turns: 0,
+        started_at: "2026-12-05T10:50:05Z",
+        finished_at: "2026-12-05T10:50:06Z",
+      },
+      {
+        flow_id: "20261205-001",
         node_key: "dev-tasks/token-layer",
         parent_node_key: "dev-tasks",
         node_id: "token-layer",
         title: "设计 Token 与亮暗切换引擎",
         dir_rel_path: "04-dev-tasks/token-layer",
+        kind: "task",
+        is_dynamic: false,
         mode: "standard",
         status: "completed",
-        depends_on: [],
+        depends_on: ["dev-tasks/start"],
+        outputs: [{ id: "next", kind: "next", label: "下一步" }],
+        active_output: "next",
         agent_id: "builtins/agents/developer.md",
         runtime_id: "codex",
         model_id: "gpt-5-codex",
+        resume_session_id: "codex-sess-401",
+        last_summary: "完成 Theme Token 引擎",
         attempts: 1,
         rework_count: 0,
         human_turns: 0,
@@ -383,12 +648,21 @@ const state: {
         node_id: "auth-token",
         title: "UI 原语组件库与工作台视图",
         dir_rel_path: "04-dev-tasks/auth-token",
+        kind: "task",
+        is_dynamic: false,
         mode: "standard",
         status: "running",
         depends_on: ["dev-tasks/token-layer"],
+        outputs: [
+          { id: "next", kind: "next", label: "通过" },
+          { id: "error", kind: "error", label: "异常重试" },
+        ],
+        active_output: null,
         agent_id: "builtins/agents/developer.md",
         runtime_id: "codex",
         model_id: "gpt-5-codex",
+        resume_session_id: "codex-sess-991",
+        last_summary: null,
         attempts: 2,
         rework_count: 1,
         human_turns: 0,
@@ -402,12 +676,46 @@ const state: {
         node_id: "e2e-verify",
         title: "视觉回归与构建校验",
         dir_rel_path: "04-dev-tasks/e2e-verify",
+        kind: "task",
+        is_dynamic: false,
         mode: "standard",
-        status: "ready",
+        status: "pending",
         depends_on: ["dev-tasks/auth-token"],
+        outputs: [
+          { id: "next", kind: "next", label: "通过" },
+          { id: "error", kind: "error", label: "回炉修改" },
+        ],
+        active_output: null,
         agent_id: "builtins/agents/tester.md",
         runtime_id: "zero",
         model_id: "zero/deterministic-v1",
+        resume_session_id: null,
+        last_summary: null,
+        attempts: 0,
+        rework_count: 0,
+        human_turns: 0,
+        started_at: null,
+        finished_at: null,
+      },
+      {
+        flow_id: "20261205-001",
+        node_key: "dev-tasks/end",
+        parent_node_key: "dev-tasks",
+        node_id: "end",
+        title: "子流结束",
+        dir_rel_path: "04-dev-tasks/99-end",
+        kind: "end",
+        is_dynamic: false,
+        mode: "control",
+        status: "pending",
+        depends_on: ["dev-tasks/e2e-verify"],
+        outputs: [],
+        active_output: null,
+        agent_id: null,
+        runtime_id: null,
+        model_id: null,
+        resume_session_id: null,
+        last_summary: null,
         attempts: 0,
         rework_count: 0,
         human_turns: 0,
@@ -421,12 +729,46 @@ const state: {
         node_id: "qa-suite",
         title: "05 · 动态验收门禁",
         dir_rel_path: "05-qa-suite",
-        mode: "dynamic_dag",
-        status: "ready",
+        kind: "task",
+        is_dynamic: true,
+        mode: "dynamic",
+        status: "pending",
         depends_on: ["dev-tasks"],
+        outputs: [
+          { id: "next", kind: "next", label: "验收通过" },
+          { id: "end", kind: "end", label: "直通结束" },
+        ],
+        active_output: null,
         agent_id: null,
         runtime_id: "codex",
         model_id: "gpt-5-codex",
+        resume_session_id: null,
+        last_summary: null,
+        attempts: 0,
+        rework_count: 0,
+        human_turns: 0,
+        started_at: null,
+        finished_at: null,
+      },
+      {
+        flow_id: "20261205-001",
+        node_key: "end",
+        parent_node_key: null,
+        node_id: "end",
+        title: "结束",
+        dir_rel_path: "99-end",
+        kind: "end",
+        is_dynamic: false,
+        mode: "control",
+        status: "pending",
+        depends_on: ["qa-suite"],
+        outputs: [],
+        active_output: null,
+        agent_id: null,
+        runtime_id: null,
+        model_id: null,
+        resume_session_id: null,
+        last_summary: null,
         attempts: 0,
         rework_count: 0,
         human_turns: 0,
@@ -435,46 +777,19 @@ const state: {
       },
     ],
   },
-  stepsByFlow: {
+  edgesByFlow: {
     "20261205-001": [
-      {
-        flow_id: "20261205-001",
-        node_key: "dev-tasks/auth-token",
-        step_key: "dev-tasks/auth-token/implement",
-        step_id: "implement",
-        title: "编写 UI Primitives 与主题样式",
-        dir_rel_path: "04-dev-tasks/auth-token/01-implement",
-        status: "completed",
-        depends_on: [],
-        agent_id: "builtins/agents/developer.md",
-        runtime_id: "codex",
-        model_id: "gpt-5-codex",
-        resume_session_id: "codex-sess-991",
-        attempts: 1,
-        rework_count: 0,
-        human_turns: 0,
-        started_at: "2026-12-05T11:22:00Z",
-        finished_at: "2026-12-05T11:45:00Z",
-      },
-      {
-        flow_id: "20261205-001",
-        node_key: "dev-tasks/auth-token",
-        step_key: "dev-tasks/auth-token/verify",
-        step_id: "verify",
-        title: "运行 TypeScript 与主题校验",
-        dir_rel_path: "04-dev-tasks/auth-token/02-verify",
-        status: "ready",
-        depends_on: ["dev-tasks/auth-token/implement"],
-        agent_id: "builtins/agents/tester.md",
-        runtime_id: "zero",
-        model_id: "zero/deterministic-v1",
-        resume_session_id: null,
-        attempts: 0,
-        rework_count: 0,
-        human_turns: 0,
-        started_at: null,
-        finished_at: null,
-      },
+      { flow_id: "20261205-001", edge_id: "e0", scope_node_key: null, source_key: "start", source_output: "next", target_key: "clarify", label: null, active: true },
+      { flow_id: "20261205-001", edge_id: "e1", scope_node_key: null, source_key: "clarify", source_output: "next", target_key: "design", label: null, active: true },
+      { flow_id: "20261205-001", edge_id: "e2", scope_node_key: null, source_key: "design", source_output: "next", target_key: "task-split", label: null, active: true },
+      { flow_id: "20261205-001", edge_id: "e3", scope_node_key: null, source_key: "task-split", source_output: "next", target_key: "dev-tasks", label: null, active: true },
+      { flow_id: "20261205-001", edge_id: "e4", scope_node_key: null, source_key: "dev-tasks", source_output: "next", target_key: "qa-suite", label: null, active: false },
+      { flow_id: "20261205-001", edge_id: "e5", scope_node_key: null, source_key: "qa-suite", source_output: "next", target_key: "end", label: null, active: false },
+      { flow_id: "20261205-001", edge_id: "es1", scope_node_key: "dev-tasks", source_key: "dev-tasks/start", source_output: "next", target_key: "dev-tasks/token-layer", label: null, active: true },
+      { flow_id: "20261205-001", edge_id: "es2", scope_node_key: "dev-tasks", source_key: "dev-tasks/token-layer", source_output: "next", target_key: "dev-tasks/auth-token", label: null, active: true },
+      { flow_id: "20261205-001", edge_id: "es3", scope_node_key: "dev-tasks", source_key: "dev-tasks/auth-token", source_output: "next", target_key: "dev-tasks/e2e-verify", label: null, active: false },
+      { flow_id: "20261205-001", edge_id: "es-err", scope_node_key: "dev-tasks", source_key: "dev-tasks/e2e-verify", source_output: "error", target_key: "dev-tasks/auth-token", label: "异常回退", active: false },
+      { flow_id: "20261205-001", edge_id: "es4", scope_node_key: "dev-tasks", source_key: "dev-tasks/e2e-verify", source_output: "next", target_key: "dev-tasks/end", label: null, active: false },
     ],
   },
   artifactsByFlow: {
@@ -484,7 +799,6 @@ const state: {
         artifact_key: "clarify.prd",
         version: 1,
         node_key: "clarify",
-        step_key: null,
         name: "prd",
         artifact_type: "markdown",
         relative_path: "review/prd.md",
@@ -501,7 +815,6 @@ const state: {
         artifact_key: "dev-tasks/auth-token.patch",
         version: 2,
         node_key: "dev-tasks/auth-token",
-        step_key: "dev-tasks/auth-token/implement",
         name: "patch",
         artifact_type: "code",
         relative_path: "patches/ui-redesign-v2.diff",
@@ -523,12 +836,11 @@ const state: {
       approval_id: "apr-review-104",
       flow_id: "20261205-002",
       node_key: "patch",
-      step_key: "patch/implement",
       kind: "artifact_review",
       status: "pending",
       payload: {
         kind: "artifact_review",
-        title: "审批代码交付件: dispatch-step-sandbox.diff (v2)",
+        title: "审批代码交付件: dispatch-node-sandbox.diff (v2)",
         artifact_key: "dev-tasks/auth-token.patch",
         artifact_type: "code",
         patchset_version: 2,
@@ -543,12 +855,11 @@ const state: {
       approval_id: "apr-plan-103",
       flow_id: "20261205-001",
       node_key: "dev-tasks",
-      step_key: null,
       kind: "plan_gate",
       status: "pending",
       payload: {
         kind: "plan_gate",
-        title: "确认 dynamic_dag 动态任务拆分计划",
+        title: "确认 dynamic 动态任务拆分计划",
         summary: "共拆分为 3 个独立子任务，采用 Git isolated worktree 并行交付并由 verify 门禁校验。",
         tasks: [
           { id: "token-layer", title: "建立 3 层 CSS Token 与亮暗/主题引擎", depends_on: [] },
@@ -565,7 +876,6 @@ const state: {
       approval_id: "apr-perm-102",
       flow_id: "20261205-001",
       node_key: "dev-tasks/auth-token",
-      step_key: "dev-tasks/auth-token/verify",
       kind: "permission",
       status: "pending",
       payload: {
@@ -584,7 +894,6 @@ const state: {
       approval_id: "apr-ask-101",
       flow_id: "20261205-001",
       node_key: "clarify",
-      step_key: null,
       kind: "question",
       status: "resolved",
       payload: {
@@ -649,19 +958,19 @@ const state: {
       flow_id: "20261205-001",
       channel: "orchestrator",
       node_key: null,
-      step_key: null,
       attempt: 1,
       role: "assistant",
       runtime_id: "codex",
       model_id: "gpt-5-codex",
       content:
-        "工作流 `20261205-001` 前置阶段已完成，目前 `dev-tasks` 动态子图正在执行 `auth-token`。\n\n- **已完成**：`clarify`、`design`、`task-split`、`dev-tasks/token-layer`\n- **运行中**：`dev-tasks/auth-token`（Step `verify` 待触发）\n- **待展开**：`qa-suite`（`dynamic_dag`）",
+        "工作流 `20261205-001` 前置阶段已完成，目前已进入 `dev-tasks` 并行研发子工作流并正在执行 `dev-tasks/auth-token`。\n\n- **已完成**：`start`、`clarify`、`design`、`task-split`、`dev-tasks/token-layer`\n- **运行中**：`dev-tasks/auth-token`\n- **待执行**：`dev-tasks/e2e-verify` → `dev-tasks/end` → `qa-suite`",
       metadata_json: JSON.stringify({
         model_id: "gpt-5-codex",
+        duration_ms: 4820,
         thinking: {
           duration_s: 1.6,
           content:
-            "检查 SQLite DAG 状态快照：前置 3 个顶层节点已归档，dev-tasks 已展开 3 个子任务，其中 token-layer 完成，auth-token 进入第 2 次尝试。下游 qa-suite 处于 ready 状态，等待上游收敛或人工提前展开。",
+            "检查 SQLite DAG 状态快照：前置阶段节点已归档，`dev-tasks` 子工作流已展开，其中 `token-layer` 完成，`auth-token` 进入第 2 次尝试。下游 `qa-suite` 处于 `pending` 状态，等待子工作流收敛。",
         },
         tool_calls: [
           {
@@ -691,17 +1000,16 @@ const state: {
       flow_id: "20261205-001",
       channel: "orchestrator",
       node_key: null,
-      step_key: null,
       attempt: 1,
       role: "human",
       runtime_id: null,
       model_id: null,
-      content: "把拓扑图改成带流动箭头的流程图，对话区域按照 Codex 的样式重构并加上文件上传和 / 命令。",
+      content: "把拓扑图改成带流动箭头的流程图，对话区域按照 T3 Code 样式重构并支持打断、退回和追加。",
       metadata_json: JSON.stringify({
         attachments: [
           {
             id: "att-seed-1",
-            name: "codex-ui-spec.md",
+            name: "t3code-ui-spec.md",
             size: 3840,
             mime: "text/markdown",
           },
@@ -714,19 +1022,19 @@ const state: {
       flow_id: "20261205-001",
       channel: "orchestrator",
       node_key: null,
-      step_key: null,
       attempt: 1,
       role: "assistant",
       runtime_id: "codex",
       model_id: "gpt-5-codex",
       content:
-        "已将需求同步到当前执行上下文：\n\n1. **动态流程图**：采用 XYFlow 有向连接 + 流动虚线动画，`dynamic_dag` 展开后自动重算拓扑布局。\n2. **Codex 对话流**：分离可折叠 `Thinking` 块、紧凑单行工具调用轨与 Markdown 正文。\n3. **增强输入器**：支持文件拖拽/粘贴上传、`/` 斜杠命令面板与模型切换。\n\n```bash\nyarn --cwd apps/desktop typecheck && yarn --cwd apps/desktop build\n```",
+        "已将需求同步到当前执行上下文：\n\n1. **统一节点拓扑**：移除 Step 层，子工作流进入即展开、退出自动折叠。\n2. **T3 Code 对话流**：工作过程收敛为 `Worked for` 可折叠工作区，支持流式 Markdown 渲染。\n3. **会话管控**：支持停止/打断（级联停止子节点）、轮次退回及队列追加/即时插入。",
       metadata_json: JSON.stringify({
         model_id: "gpt-5-codex",
+        duration_ms: 6150,
         thinking: {
           duration_s: 2.3,
           content:
-            "读取附件 codex-ui-spec.md 并对比 FlowDetailView 现有三栏布局。需要保留 Tauri chat_orchestrator(workspaceId, flowId, message) 签名不变，并在前端解析 metadata_json 的 thinking / tool_calls 字段。",
+            "对比 `t3code` MessagesTimeline 工作折叠逻辑：将 thinking、tool_call、child_node 收敛进可折叠工作轨迹，默认已完成轮次折叠、运行中及最近打断轮次展开。",
         },
         tool_calls: [
           {
@@ -745,17 +1053,7 @@ const state: {
             target: "apps/desktop/src/components/flow/FlowTopologyGraph.tsx",
             status: "done",
             duration_ms: 190,
-            diff_stat: "+248 -0",
-            output: "Created dynamic topological layout & animated smoothstep edges",
-          },
-          {
-            id: "tc-203",
-            kind: "command",
-            title: "Ran",
-            target: "yarn --cwd apps/desktop typecheck",
-            status: "done",
-            duration_ms: 940,
-            output: "$ tsc --noEmit\nDone in 0.94s.",
+            output: "Updated dynamic subworkflow expand/collapse topology",
           },
         ],
       }),
@@ -766,39 +1064,12 @@ const state: {
       flow_id: "20261205-001",
       channel: "subagent",
       node_key: "dev-tasks/auth-token",
-      step_key: "dev-tasks/auth-token/implement",
       attempt: 1,
       role: "assistant",
       runtime_id: "codex",
       model_id: "gpt-5-codex",
       content: "已完成 UI 原语组件库、5 套双模态主题与工作台重构。",
-      metadata_json: JSON.stringify({
-        model_id: "gpt-5-codex",
-        thinking: {
-          duration_s: 1.4,
-          content: "逐个核对 Button、Badge、Panel、SegmentedControl 在亮暗两种模式下的边框与字体对比度。",
-        },
-        tool_calls: [
-          {
-            id: "tc-sub-1",
-            kind: "edit",
-            title: "Edited",
-            target: "apps/desktop/src/styles/tokens.css",
-            status: "done",
-            duration_ms: 120,
-            diff_stat: "+310 -0",
-          },
-          {
-            id: "tc-sub-2",
-            kind: "edit",
-            title: "Edited",
-            target: "apps/desktop/src/components/ui/Button.tsx",
-            status: "done",
-            duration_ms: 85,
-            diff_stat: "+46 -0",
-          },
-        ],
-      }),
+      metadata_json: JSON.stringify({}),
       created_at: "2026-12-05T11:40:00Z",
     },
   ],
@@ -1105,22 +1376,104 @@ function ensureNodesForFlow(flowId: string): NodeRecord[] {
   return [
     {
       flow_id: flowId,
+      node_key: "start",
+      parent_node_key: null,
+      node_id: "start",
+      title: "开始",
+      dir_rel_path: "00-start",
+      kind: "start",
+      is_dynamic: false,
+      mode: "control",
+      status: "completed",
+      depends_on: [],
+      outputs: [{ id: "next", kind: "next", label: "下一步" }],
+      active_output: "next",
+      agent_id: null,
+      runtime_id: null,
+      model_id: null,
+      resume_session_id: null,
+      last_summary: null,
+      attempts: 1,
+      rework_count: 0,
+      human_turns: 0,
+      started_at: flow?.created_at ?? new Date().toISOString(),
+      finished_at: flow?.created_at ?? new Date().toISOString(),
+    },
+    {
+      flow_id: flowId,
       node_key: "stage-1",
       parent_node_key: null,
       node_id: "stage-1",
       title: `01 · ${flow?.workflow_name ?? "初始化执行"}`,
       dir_rel_path: "01-stage-1",
+      kind: "task",
+      is_dynamic: false,
       mode: "standard",
       status: flow?.status === "completed" ? "completed" : "ready",
-      depends_on: [],
+      depends_on: ["start"],
+      outputs: [{ id: "next", kind: "next", label: "下一步" }],
+      active_output: null,
       agent_id: "builtins/agents/developer.md",
       runtime_id: "codex",
       model_id: "gpt-5-codex",
+      resume_session_id: null,
+      last_summary: null,
       attempts: 1,
       rework_count: 0,
       human_turns: 0,
       started_at: flow?.created_at ?? new Date().toISOString(),
       finished_at: null,
+    },
+    {
+      flow_id: flowId,
+      node_key: "end",
+      parent_node_key: null,
+      node_id: "end",
+      title: "结束",
+      dir_rel_path: "99-end",
+      kind: "end",
+      is_dynamic: false,
+      mode: "control",
+      status: flow?.status === "completed" ? "completed" : "pending",
+      depends_on: ["stage-1"],
+      outputs: [],
+      active_output: null,
+      agent_id: null,
+      runtime_id: null,
+      model_id: null,
+      resume_session_id: null,
+      last_summary: null,
+      attempts: 0,
+      rework_count: 0,
+      human_turns: 0,
+      started_at: null,
+      finished_at: null,
+    },
+  ];
+}
+
+function ensureEdgesForFlow(flowId: string): EdgeRecord[] {
+  if (state.edgesByFlow[flowId]) return state.edgesByFlow[flowId];
+  return [
+    {
+      flow_id: flowId,
+      edge_id: "e-start",
+      scope_node_key: null,
+      source_key: "start",
+      source_output: "next",
+      target_key: "stage-1",
+      label: null,
+      active: true,
+    },
+    {
+      flow_id: flowId,
+      edge_id: "e-end",
+      scope_node_key: null,
+      source_key: "stage-1",
+      source_output: "next",
+      target_key: "end",
+      label: null,
+      active: false,
     },
   ];
 }
@@ -1180,14 +1533,18 @@ export const mockBackend = {
 
   getFlowDetail: async (_workspaceId: string, flowId: string): Promise<FlowDetail> => {
     const flow = state.flows.find((f) => f.flow_id === flowId) ?? state.flows[0];
+    const nodes = ensureNodesForFlow(flow.flow_id);
+    const activeNodes = nodes.filter((n) => n.kind === "task" && n.status === "running").map((n) => n.node_key);
     return {
       flow,
-      nodes: ensureNodesForFlow(flow.flow_id),
-      steps: state.stepsByFlow[flow.flow_id] ?? [],
+      nodes,
+      edges: ensureEdgesForFlow(flow.flow_id),
       artifacts: state.artifactsByFlow[flow.flow_id] ?? [],
       approvals: state.approvals.filter((a) => a.flow_id === flow.flow_id),
       readme_md: `# Flow ${flow.flow_id} (${flow.workflow_name})\n\n- 状态: \`${flow.status}\`\n- 活跃节点: \`${flow.active_node_key ?? "-"}\`\n- 累计返工: ${flow.total_reworks}\n- 人工介入: ${flow.total_human_turns}\n`,
       resume_md: `# RESUME 断点恢复清单\n\n\`\`\`bash\nzf flow resume ${flow.flow_id}\n\`\`\`\n\n当前挂起/活跃节点: \`${flow.active_node_key ?? "none"}\``,
+      orchestrator_busy: activeNodes.length > 0,
+      active_nodes: activeNodes,
     };
   },
 
@@ -1198,27 +1555,48 @@ export const mockBackend = {
     return { ...target };
   },
 
-  dispatchStep: async (_ws: string, flowId: string, stepKey: string): Promise<StepRecord> => {
-    const list = state.stepsByFlow[flowId] ?? [];
-    const target = list.find((s) => s.step_key === stepKey);
-    if (!target) throw new Error(`Step not found: ${stepKey}`);
-    target.status = "running";
-    return { ...target };
-  },
-
   expandDynamicNode: async (_ws: string, flowId: string, containerKey: string): Promise<NodeRecord> => {
     const list = ensureNodesForFlow(flowId);
     state.nodesByFlow[flowId] = list;
+    const edges = ensureEdgesForFlow(flowId);
+    state.edgesByFlow[flowId] = edges;
     const target = list.find((n) => n.node_key === containerKey) ?? list[0];
     target.status = "running";
 
     const existingChildren = list.filter((n) => n.parent_node_key === containerKey);
     if (existingChildren.length === 0) {
       const now = new Date().toISOString();
+      const startKey = `${containerKey}/start`;
       const child1Key = `${containerKey}/unit`;
       const child2Key = `${containerKey}/visual`;
       const child3Key = `${containerKey}/report`;
+      const endKey = `${containerKey}/end`;
       list.push(
+        {
+          flow_id: flowId,
+          node_key: startKey,
+          parent_node_key: containerKey,
+          node_id: "start",
+          title: "子流开始",
+          dir_rel_path: `${target.dir_rel_path}/00-start`,
+          kind: "start",
+          is_dynamic: false,
+          mode: "control",
+          status: "completed",
+          depends_on: [],
+          outputs: [{ id: "next", kind: "next", label: "下一步" }],
+          active_output: "next",
+          agent_id: null,
+          runtime_id: null,
+          model_id: null,
+          resume_session_id: null,
+          last_summary: null,
+          attempts: 1,
+          rework_count: 0,
+          human_turns: 0,
+          started_at: now,
+          finished_at: now,
+        },
         {
           flow_id: flowId,
           node_key: child1Key,
@@ -1226,12 +1604,18 @@ export const mockBackend = {
           node_id: "unit",
           title: "单测与类型校验",
           dir_rel_path: `${target.dir_rel_path}/unit`,
+          kind: "task",
+          is_dynamic: false,
           mode: "standard",
           status: "running",
-          depends_on: [],
+          depends_on: [startKey],
+          outputs: [{ id: "next", kind: "next", label: "下一步" }],
+          active_output: null,
           agent_id: "builtins/agents/tester.md",
           runtime_id: "zero",
           model_id: "zero/deterministic-v1",
+          resume_session_id: null,
+          last_summary: null,
           attempts: 1,
           rework_count: 0,
           human_turns: 0,
@@ -1245,12 +1629,18 @@ export const mockBackend = {
           node_id: "visual",
           title: "多主题视觉回归",
           dir_rel_path: `${target.dir_rel_path}/visual`,
+          kind: "task",
+          is_dynamic: false,
           mode: "standard",
           status: "ready",
-          depends_on: [],
+          depends_on: [startKey],
+          outputs: [{ id: "next", kind: "next", label: "下一步" }],
+          active_output: null,
           agent_id: "builtins/agents/tester.md",
           runtime_id: "codex",
           model_id: "gpt-5-codex",
+          resume_session_id: null,
+          last_summary: null,
           attempts: 0,
           rework_count: 0,
           human_turns: 0,
@@ -1264,12 +1654,43 @@ export const mockBackend = {
           node_id: "report",
           title: "生成验收报告",
           dir_rel_path: `${target.dir_rel_path}/report`,
+          kind: "task",
+          is_dynamic: false,
           mode: "standard",
           status: "pending",
           depends_on: [child1Key, child2Key],
+          outputs: [{ id: "next", kind: "next", label: "下一步" }],
+          active_output: null,
           agent_id: "builtins/agents/reviewer.md",
           runtime_id: "claude-code",
           model_id: "claude-sonnet-4",
+          resume_session_id: null,
+          last_summary: null,
+          attempts: 0,
+          rework_count: 0,
+          human_turns: 0,
+          started_at: null,
+          finished_at: null,
+        },
+        {
+          flow_id: flowId,
+          node_key: endKey,
+          parent_node_key: containerKey,
+          node_id: "end",
+          title: "子流结束",
+          dir_rel_path: `${target.dir_rel_path}/99-end`,
+          kind: "end",
+          is_dynamic: false,
+          mode: "control",
+          status: "pending",
+          depends_on: [child3Key],
+          outputs: [],
+          active_output: null,
+          agent_id: null,
+          runtime_id: null,
+          model_id: null,
+          resume_session_id: null,
+          last_summary: null,
           attempts: 0,
           rework_count: 0,
           human_turns: 0,
@@ -1277,27 +1698,13 @@ export const mockBackend = {
           finished_at: null,
         }
       );
-      const steps = state.stepsByFlow[flowId] ?? [];
-      steps.push({
-        flow_id: flowId,
-        node_key: child1Key,
-        step_key: `${child1Key}/tsc`,
-        step_id: "tsc-check",
-        title: "tsc --noEmit",
-        dir_rel_path: `${target.dir_rel_path}/unit/01-tsc`,
-        status: "running",
-        depends_on: [],
-        agent_id: "builtins/agents/tester.md",
-        runtime_id: "zero",
-        model_id: "zero/deterministic-v1",
-        resume_session_id: null,
-        attempts: 1,
-        rework_count: 0,
-        human_turns: 0,
-        started_at: now,
-        finished_at: null,
-      });
-      state.stepsByFlow[flowId] = steps;
+      edges.push(
+        { flow_id: flowId, edge_id: `ed-${containerKey}-1`, scope_node_key: containerKey, source_key: startKey, source_output: "next", target_key: child1Key, label: null, active: true },
+        { flow_id: flowId, edge_id: `ed-${containerKey}-2`, scope_node_key: containerKey, source_key: startKey, source_output: "next", target_key: child2Key, label: null, active: true },
+        { flow_id: flowId, edge_id: `ed-${containerKey}-3`, scope_node_key: containerKey, source_key: child1Key, source_output: "next", target_key: child3Key, label: null, active: false },
+        { flow_id: flowId, edge_id: `ed-${containerKey}-4`, scope_node_key: containerKey, source_key: child2Key, source_output: "next", target_key: child3Key, label: null, active: false },
+        { flow_id: flowId, edge_id: `ed-${containerKey}-5`, scope_node_key: containerKey, source_key: child3Key, source_output: "next", target_key: endKey, label: null, active: false }
+      );
     }
 
     const flow = state.flows.find((f) => f.flow_id === flowId);
@@ -1315,16 +1722,6 @@ export const mockBackend = {
     return { session_id: "preview-sess", final_summary: `节点 ${nodeKey} 预览执行完成` };
   },
 
-  executeStepWithRuntime: async (_ws: string, flowId: string, stepKey: string) => {
-    const list = state.stepsByFlow[flowId] ?? [];
-    const target = list.find((s) => s.step_key === stepKey);
-    if (target) {
-      target.status = "completed";
-      target.attempts += 1;
-    }
-    return { session_id: "preview-sess", final_summary: `Step ${stepKey} 预览执行完成` };
-  },
-
   triggerRework: async (_ws: string, flowId: string, targetNodeKey: string): Promise<NodeRecord> => {
     const list = ensureNodesForFlow(flowId);
     const target = list.find((n) => n.node_key === targetNodeKey) ?? list[0];
@@ -1335,7 +1732,7 @@ export const mockBackend = {
 
   recoverFlow: async (_ws: string, flowId: string) => ({
     flow_id: flowId,
-    interrupted_steps: [],
+    interrupted_nodes: [],
     pending_approvals: state.approvals
       .filter((a) => a.flow_id === flowId && a.status === "pending")
       .map((a) => a.approval_id),
@@ -1360,10 +1757,47 @@ export const mockBackend = {
   deleteFlow: async (_ws: string, flowId: string): Promise<void> => {
     state.flows = state.flows.filter((f) => f.flow_id !== flowId);
     delete state.nodesByFlow[flowId];
-    delete state.stepsByFlow[flowId];
+    delete state.edgesByFlow[flowId];
     delete state.artifactsByFlow[flowId];
     state.approvals = state.approvals.filter((a) => a.flow_id !== flowId);
     state.transcripts = state.transcripts.filter((t) => t.flow_id !== flowId);
+  },
+
+  interruptOrchestrator: async (_ws: string, flowId: string): Promise<string[]> => {
+    const nodes = ensureNodesForFlow(flowId);
+    const interrupted: string[] = [];
+    for (const n of nodes) {
+      if (n.status === "running") {
+        n.status = "interrupted";
+        interrupted.push(n.node_key);
+      }
+    }
+    return interrupted;
+  },
+
+  revertOrchestratorTurn: async (_ws: string, flowId: string, transcriptItemId: number): Promise<number> => {
+    const before = state.transcripts.length;
+    state.transcripts = state.transcripts.filter(
+      (t) => !(t.flow_id === flowId && t.channel === "orchestrator" && t.id >= transcriptItemId)
+    );
+    return before - state.transcripts.length;
+  },
+
+  sendOrchestratorFollowup: async (_ws: string, flowId: string, message: string): Promise<boolean> => {
+    state.transcripts.push({
+      id: Date.now(),
+      flow_id: flowId,
+      channel: "orchestrator",
+      node_key: null,
+      attempt: 1,
+      role: "human",
+      runtime_id: null,
+      model_id: null,
+      content: message,
+      metadata_json: JSON.stringify({ steered: true }),
+      created_at: new Date().toISOString(),
+    });
+    return true;
   },
 
   chatOrchestrator: async (
@@ -1408,7 +1842,6 @@ export const mockBackend = {
       flow_id: flowId,
       channel: "orchestrator",
       node_key: null,
-      step_key: null,
       attempt: 1,
       role: "human",
       runtime_id: null,
@@ -1423,7 +1856,6 @@ export const mockBackend = {
       flow_id: flowId,
       channel: "orchestrator",
       node_key: null,
-      step_key: null,
       attempt: 1,
       role: "assistant",
       runtime_id: "codex",
@@ -1434,6 +1866,7 @@ export const mockBackend = {
           : `已使用 \`${modelId}\` 处理你的指令${attachments.length > 0 ? `（附带 ${attachments.map((a) => `\`${a.name}\``).join("、")}）` : ""}。\n\n当前活跃节点：${activeNodes.map((k) => `\`${k}\``).join("、") || "无"}。`,
       metadata_json: JSON.stringify({
         model_id: modelId,
+        duration_ms: 1420,
         thinking: {
           duration_s: 0.9,
           content: `解析指令上下文并读取 flow ${flowId} 最新状态投影，共 ${flowNodes.length} 个拓扑节点。`,
@@ -1459,15 +1892,13 @@ export const mockBackend = {
   listTranscripts: async (
     flowId: string,
     channel?: string,
-    nodeKey?: string,
-    stepKey?: string
+    nodeKey?: string
   ): Promise<TranscriptItemRecord[]> =>
     state.transcripts.filter(
       (t) =>
         t.flow_id === flowId &&
         (!channel || t.channel === channel) &&
-        (!nodeKey || t.node_key === nodeKey) &&
-        (!stepKey || t.step_key === stepKey)
+        (!nodeKey || t.node_key === nodeKey)
     ),
 
   listArtifacts: async (flowId: string): Promise<ArtifactVersionRecord[]> =>
@@ -1685,7 +2116,7 @@ export const mockBackend = {
       mcp: Array.from(new Set(["zeroflow-core", ...(ws?.mcps ?? []), ...(agent?.mcps ?? [])])),
       cli: Array.from(new Set(["zf", ...(ws?.cli_tools ?? []), ...(agent?.cli_tools ?? [])])),
       env: { ...(ws?.env ?? {}), ...(agent?.env ?? {}) },
-      disallowed_tools: ["Agent", "Task", "AskUserQuestion", "spawn_agent"],
+      disallowed_tools: ["AskUserQuestion", "ask_user"],
       tools_policy: agent?.tools_policy ?? {
         allow_shell: true,
         allow_file_write: true,

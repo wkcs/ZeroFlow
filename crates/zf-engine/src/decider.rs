@@ -1,7 +1,7 @@
-//! 纯函数状态机迁移校验器（Flow / Node / Step 三层生命周期）。
+//! 纯函数状态机迁移校验器（Flow / Node 双层生命周期，无 Step）。
 
 use thiserror::Error;
-use zf_contracts::model::{FlowStatus, NodeStatus, StepStatus};
+use zf_contracts::model::{FlowStatus, NodeStatus};
 
 #[derive(Debug, Error)]
 pub enum DeciderError {
@@ -12,12 +12,6 @@ pub enum DeciderError {
         node: String,
         from: NodeStatus,
         to: NodeStatus,
-    },
-    #[error("非法 Step `{step}` 状态迁移: {from:?} -> {to:?}")]
-    InvalidStepTransition {
-        step: String,
-        from: StepStatus,
-        to: StepStatus,
     },
     #[error("目标 `{target}` 返工次数已达上限 `{max_reworks}`")]
     MaxReworksExceeded { target: String, max_reworks: u32 },
@@ -57,6 +51,8 @@ pub fn parse_node_status(s: &str) -> NodeStatus {
         "expanding" => NodeStatus::Expanding,
         "waiting_plan_approval" => NodeStatus::WaitingPlanApproval,
         "running" => NodeStatus::Running,
+        "waiting_for_approval" => NodeStatus::WaitingForApproval,
+        "interrupted" => NodeStatus::Interrupted,
         "verifying" => NodeStatus::Verifying,
         "waiting_review" => NodeStatus::WaitingReview,
         "reworking" => NodeStatus::Reworking,
@@ -75,6 +71,8 @@ pub fn node_status_str(s: NodeStatus) -> &'static str {
         NodeStatus::Expanding => "expanding",
         NodeStatus::WaitingPlanApproval => "waiting_plan_approval",
         NodeStatus::Running => "running",
+        NodeStatus::WaitingForApproval => "waiting_for_approval",
+        NodeStatus::Interrupted => "interrupted",
         NodeStatus::Verifying => "verifying",
         NodeStatus::WaitingReview => "waiting_review",
         NodeStatus::Reworking => "reworking",
@@ -82,39 +80,6 @@ pub fn node_status_str(s: NodeStatus) -> &'static str {
         NodeStatus::Skipped => "skipped",
         NodeStatus::Failed => "failed",
         NodeStatus::Cancelled => "cancelled",
-    }
-}
-
-pub fn parse_step_status(s: &str) -> StepStatus {
-    match s {
-        "pending" => StepStatus::Pending,
-        "ready" => StepStatus::Ready,
-        "running" => StepStatus::Running,
-        "waiting_for_approval" => StepStatus::WaitingForApproval,
-        "interrupted" => StepStatus::Interrupted,
-        "verifying" => StepStatus::Verifying,
-        "reworking" => StepStatus::Reworking,
-        "completed" => StepStatus::Completed,
-        "skipped" => StepStatus::Skipped,
-        "failed" => StepStatus::Failed,
-        "cancelled" => StepStatus::Cancelled,
-        _ => StepStatus::Pending,
-    }
-}
-
-pub fn step_status_str(s: StepStatus) -> &'static str {
-    match s {
-        StepStatus::Pending => "pending",
-        StepStatus::Ready => "ready",
-        StepStatus::Running => "running",
-        StepStatus::WaitingForApproval => "waiting_for_approval",
-        StepStatus::Interrupted => "interrupted",
-        StepStatus::Verifying => "verifying",
-        StepStatus::Reworking => "reworking",
-        StepStatus::Completed => "completed",
-        StepStatus::Skipped => "skipped",
-        StepStatus::Failed => "failed",
-        StepStatus::Cancelled => "cancelled",
     }
 }
 
@@ -188,7 +153,22 @@ pub fn ensure_node_transition(
             NodeStatus::Running | NodeStatus::Reworking | NodeStatus::Failed | NodeStatus::Cancelled
         ) | (
             NodeStatus::Running,
-            NodeStatus::Verifying | NodeStatus::Completed | NodeStatus::Failed | NodeStatus::Cancelled | NodeStatus::Reworking
+            NodeStatus::WaitingForApproval
+                | NodeStatus::Interrupted
+                | NodeStatus::Verifying
+                | NodeStatus::Completed
+                | NodeStatus::Failed
+                | NodeStatus::Cancelled
+                | NodeStatus::Reworking
+        ) | (
+            NodeStatus::WaitingForApproval,
+            NodeStatus::Running
+                | NodeStatus::Interrupted
+                | NodeStatus::Cancelled
+                | NodeStatus::Failed
+        ) | (
+            NodeStatus::Interrupted,
+            NodeStatus::Running | NodeStatus::Ready | NodeStatus::Reworking | NodeStatus::Cancelled
         ) | (
             NodeStatus::Verifying,
             NodeStatus::WaitingReview | NodeStatus::Completed | NodeStatus::Failed | NodeStatus::Reworking
@@ -197,10 +177,10 @@ pub fn ensure_node_transition(
             NodeStatus::Completed | NodeStatus::Reworking | NodeStatus::Cancelled
         ) | (
             NodeStatus::Reworking,
-            NodeStatus::Ready | NodeStatus::Running | NodeStatus::Failed | NodeStatus::Cancelled
+            NodeStatus::Ready | NodeStatus::Running | NodeStatus::Completed | NodeStatus::Failed | NodeStatus::Cancelled
         ) | (
-            NodeStatus::Completed | NodeStatus::Failed,
-            NodeStatus::Reworking
+            NodeStatus::Completed | NodeStatus::Failed | NodeStatus::Cancelled,
+            NodeStatus::Reworking | NodeStatus::Running
         )
     );
     if ok {
@@ -208,55 +188,6 @@ pub fn ensure_node_transition(
     } else {
         Err(DeciderError::InvalidNodeTransition {
             node: node.to_string(),
-            from,
-            to,
-        })
-    }
-}
-
-pub fn ensure_step_transition(
-    step: &str,
-    from: StepStatus,
-    to: StepStatus,
-) -> Result<(), DeciderError> {
-    if from == to {
-        return Ok(());
-    }
-    let ok = matches!(
-        (from, to),
-        (
-            StepStatus::Pending,
-            StepStatus::Ready | StepStatus::Skipped | StepStatus::Cancelled
-        ) | (StepStatus::Ready, StepStatus::Running | StepStatus::Skipped | StepStatus::Cancelled)
-            | (
-                StepStatus::Running,
-                StepStatus::WaitingForApproval
-                    | StepStatus::Interrupted
-                    | StepStatus::Verifying
-                    | StepStatus::Completed
-                    | StepStatus::Failed
-                    | StepStatus::Cancelled
-            )
-            | (
-                StepStatus::WaitingForApproval,
-                StepStatus::Running | StepStatus::Interrupted | StepStatus::Cancelled | StepStatus::Failed
-            )
-            | (StepStatus::Interrupted, StepStatus::Running | StepStatus::Cancelled)
-            | (
-                StepStatus::Verifying,
-                StepStatus::Completed | StepStatus::Reworking | StepStatus::Failed
-            )
-            | (
-                StepStatus::Reworking,
-                StepStatus::Ready | StepStatus::Running | StepStatus::Failed
-            )
-            | (StepStatus::Completed | StepStatus::Failed, StepStatus::Reworking)
-    );
-    if ok {
-        Ok(())
-    } else {
-        Err(DeciderError::InvalidStepTransition {
-            step: step.to_string(),
             from,
             to,
         })

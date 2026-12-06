@@ -103,7 +103,6 @@ mod tests {
             workspace_id: "ws-1".into(),
             flow_id: "flow-1".into(),
             node_key: Some("clarify".into()),
-            step_key: None,
             allowed_artifacts: vec!["prd".into()],
             expires_at: Utc::now() + Duration::hours(1),
         };

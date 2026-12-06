@@ -5067,6 +5067,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "zf-contracts",
+ "zf-engine",
  "zf-host",
  "zf-market",
  "zf-store",
@@ -5212,9 +5213,11 @@ name = "zf-orchestrator"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -5226,6 +5229,7 @@ dependencies = [
  "zf-vault",
  "zpf-codec",
  "zpf-sdk",
+ "zstd",
 ]
 
 [[package]]
@@ -5309,11 +5313,13 @@ dependencies = [
  "serde",
  "serde_json",
  "similar",
+ "tar",
  "tempfile",
  "thiserror 1.0.69",
  "toml 0.8.23",
  "zf-contracts",
  "zf-store",
+ "zstd",
 ]
 
 [[package]]

@@ -20,9 +20,8 @@ use zf_orchestrator::{
     AgentDeltaCallback,
 };
 use zf_store::{
-    AgentProfileRecord, ApprovalRecord, ArtifactVersionRecord, FlowRecord, NodeRecord,
-    RuntimeConfigRecord, SharedMcpRecord, SharedSkillRecord, StepRecord, TranscriptItemRecord,
-    WorkspaceRecord,
+    AgentProfileRecord, ApprovalRecord, ArtifactVersionRecord, EdgeRecord, FlowRecord, NodeRecord,
+    RuntimeConfigRecord, SharedMcpRecord, SharedSkillRecord, TranscriptItemRecord, WorkspaceRecord,
 };
 use zf_vault::{ArtifactVault, WorkspaceToml};
 
@@ -43,11 +42,13 @@ pub struct MarketPublishParams<'a> {
 pub struct FlowDetailDto {
     pub flow: FlowRecord,
     pub nodes: Vec<NodeRecord>,
-    pub steps: Vec<StepRecord>,
+    pub edges: Vec<EdgeRecord>,
     pub artifacts: Vec<ArtifactVersionRecord>,
     pub approvals: Vec<ApprovalRecord>,
     pub readme_md: String,
     pub resume_md: String,
+    pub orchestrator_busy: bool,
+    pub active_nodes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -249,7 +250,7 @@ pub struct ExecuteOutcomeDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecoveryDto {
     pub flow_id: String,
-    pub interrupted_steps: Vec<String>,
+    pub interrupted_nodes: Vec<String>,
     pub pending_approvals: Vec<String>,
 }
 
@@ -299,13 +300,13 @@ impl DesktopAppState {
         workspace_id: &str,
         flow_id: &str,
     ) -> Result<FlowDetailDto, String> {
-        let (engine, _) = self
+        let (engine, orch) = self
             .get_workspace_services(workspace_id)
             .await
             .map_err(|e| e.to_string())?;
         let flow = engine.store().get_flow(flow_id).map_err(|e| e.to_string())?;
         let nodes = engine.store().list_nodes(flow_id).map_err(|e| e.to_string())?;
-        let steps = engine.store().list_steps(flow_id).map_err(|e| e.to_string())?;
+        let edges = engine.store().list_edges(flow_id).map_err(|e| e.to_string())?;
         let artifacts = engine
             .store()
             .list_artifact_versions(flow_id)
@@ -318,14 +319,18 @@ impl DesktopAppState {
             .store()
             .render_flow_docs(flow_id)
             .map_err(|e| e.to_string())?;
+        let orchestrator_busy = orch.is_flow_busy(flow_id);
+        let active_nodes = orch.active_node_keys(flow_id);
         Ok(FlowDetailDto {
             flow,
             nodes,
-            steps,
+            edges,
             artifacts,
             approvals,
             readme_md,
             resume_md,
+            orchestrator_busy,
+            active_nodes,
         })
     }
 
@@ -341,21 +346,6 @@ impl DesktopAppState {
             .map_err(|e| e.to_string())?;
         engine
             .dispatch_node(flow_id, node_key)
-            .map_err(|e| e.to_string())
-    }
-
-    pub async fn svc_dispatch_step(
-        &self,
-        workspace_id: &str,
-        flow_id: &str,
-        step_key: &str,
-    ) -> Result<StepRecord, String> {
-        let (engine, _) = self
-            .get_workspace_services(workspace_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        engine
-            .dispatch_step(flow_id, step_key)
             .map_err(|e| e.to_string())
     }
 
@@ -443,63 +433,6 @@ impl DesktopAppState {
         })
     }
 
-    pub async fn svc_execute_step_with_runtime(
-        &self,
-        workspace_id: &str,
-        flow_id: &str,
-        step_key: &str,
-        brief: &str,
-        runtime_override: Option<&str>,
-    ) -> Result<ExecuteOutcomeDto, String> {
-        self.svc_execute_step_with_options(
-            workspace_id,
-            flow_id,
-            step_key,
-            brief,
-            runtime_override,
-            None,
-            None,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn svc_execute_step_with_options(
-        &self,
-        workspace_id: &str,
-        flow_id: &str,
-        step_key: &str,
-        brief: &str,
-        runtime_override: Option<&str>,
-        model_override: Option<&str>,
-        effort_override: Option<&str>,
-    ) -> Result<ExecuteOutcomeDto, String> {
-        let (_, orch) = self
-            .get_workspace_services(workspace_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        let cb = self.make_delta_callback();
-        let res = orch
-            .execute_step_with_options_streaming(
-                flow_id,
-                step_key,
-                brief,
-                runtime_override,
-                model_override,
-                effort_override,
-                Duration::from_secs(300),
-                Some(cb),
-            )
-            .await;
-        self.emit_event("zeroflow://flow-updated", flow_id.to_string());
-        self.emit_event("zeroflow://approval-updated", flow_id.to_string());
-        let out = res.map_err(|e| e.to_string())?;
-        Ok(ExecuteOutcomeDto {
-            session_id: out.session_id,
-            final_summary: out.final_summary,
-        })
-    }
-
     pub async fn svc_trigger_rework(
         &self,
         workspace_id: &str,
@@ -530,7 +463,7 @@ impl DesktopAppState {
         let plan = engine.recover_flow(flow_id).map_err(|e| e.to_string())?;
         Ok(RecoveryDto {
             flow_id: plan.flow_id,
-            interrupted_steps: plan.interrupted_steps,
+            interrupted_nodes: plan.interrupted_nodes,
             pending_approvals: plan.pending_approvals,
         })
     }
@@ -614,15 +547,69 @@ impl DesktopAppState {
         Ok(rec)
     }
 
+    pub async fn svc_interrupt_orchestrator(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+    ) -> Result<Vec<String>, String> {
+        let (_, orch) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let interrupted = orch
+            .interrupt_flow(flow_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        Ok(interrupted)
+    }
+
+    pub async fn svc_revert_orchestrator_turn(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        transcript_item_id: i64,
+    ) -> Result<usize, String> {
+        let (_, orch) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let deleted = orch
+            .revert_orchestrator_turn(flow_id, transcript_item_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        Ok(deleted)
+    }
+
+    pub async fn svc_send_orchestrator_followup(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        message: &str,
+    ) -> Result<bool, String> {
+        let (_, orch) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let delivered = orch
+            .send_orchestrator_followup(flow_id, message)
+            .await
+            .map_err(|e| e.to_string())?;
+        if delivered {
+            self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        }
+        Ok(delivered)
+    }
+
     pub fn svc_list_transcripts(
         &self,
         flow_id: &str,
         channel: Option<&str>,
         node_key: Option<&str>,
-        step_key: Option<&str>,
     ) -> Result<Vec<TranscriptItemRecord>, String> {
         self.store
-            .list_transcript_items(flow_id, channel, node_key, step_key)
+            .list_transcript_items(flow_id, channel, node_key)
             .map_err(|e| e.to_string())
     }
 
@@ -832,7 +819,10 @@ impl DesktopAppState {
             .iter()
             .find(|e| e.id == id && (version.is_empty() || version == "latest" || e.version == version))
         {
-            if entry.tags.iter().any(|t| t == "builtin") || entry.id == "feature-delivery" {
+            if entry.tags.iter().any(|t| t == "builtin")
+                || entry.id == "feature-delivery"
+                || entry.id == "hotfix-triage"
+            {
                 return Err(format!("内置工作流 `{id}` 不可删除"));
             }
         }
@@ -1524,18 +1514,6 @@ pub async fn dispatch_node(
 }
 
 #[tauri::command]
-pub async fn dispatch_step(
-    state: State<'_, DesktopAppState>,
-    workspace_id: String,
-    flow_id: String,
-    step_key: String,
-) -> Result<StepRecord, String> {
-    state
-        .svc_dispatch_step(&workspace_id, &flow_id, &step_key)
-        .await
-}
-
-#[tauri::command]
 pub async fn expand_dynamic_node(
     state: State<'_, DesktopAppState>,
     workspace_id: String,
@@ -1564,31 +1542,6 @@ pub async fn execute_node_with_runtime(
             &workspace_id,
             &flow_id,
             &node_key,
-            &brief,
-            runtime_override.as_deref(),
-            model_override.as_deref(),
-            reasoning_effort.as_deref(),
-        )
-        .await
-}
-
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub async fn execute_step_with_runtime(
-    state: State<'_, DesktopAppState>,
-    workspace_id: String,
-    flow_id: String,
-    step_key: String,
-    brief: String,
-    runtime_override: Option<String>,
-    model_override: Option<String>,
-    reasoning_effort: Option<String>,
-) -> Result<ExecuteOutcomeDto, String> {
-    state
-        .svc_execute_step_with_options(
-            &workspace_id,
-            &flow_id,
-            &step_key,
             &brief,
             runtime_override.as_deref(),
             model_override.as_deref(),
@@ -1669,19 +1622,48 @@ pub async fn chat_orchestrator(
 }
 
 #[tauri::command]
+pub async fn interrupt_orchestrator(
+    state: State<'_, DesktopAppState>,
+    workspace_id: String,
+    flow_id: String,
+) -> Result<Vec<String>, String> {
+    state
+        .svc_interrupt_orchestrator(&workspace_id, &flow_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn revert_orchestrator_turn(
+    state: State<'_, DesktopAppState>,
+    workspace_id: String,
+    flow_id: String,
+    transcript_item_id: i64,
+) -> Result<usize, String> {
+    state
+        .svc_revert_orchestrator_turn(&workspace_id, &flow_id, transcript_item_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn send_orchestrator_followup(
+    state: State<'_, DesktopAppState>,
+    workspace_id: String,
+    flow_id: String,
+    message: String,
+) -> Result<bool, String> {
+    state
+        .svc_send_orchestrator_followup(&workspace_id, &flow_id, &message)
+        .await
+}
+
+#[tauri::command]
 pub fn list_transcripts(
     state: State<'_, DesktopAppState>,
     flow_id: String,
     channel: Option<String>,
     node_key: Option<String>,
-    step_key: Option<String>,
 ) -> Result<Vec<TranscriptItemRecord>, String> {
-    state.svc_list_transcripts(
-        &flow_id,
-        channel.as_deref(),
-        node_key.as_deref(),
-        step_key.as_deref(),
-    )
+    state.svc_list_transcripts(&flow_id, channel.as_deref(), node_key.as_deref())
 }
 
 #[tauri::command]
