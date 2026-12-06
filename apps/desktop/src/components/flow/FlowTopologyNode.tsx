@@ -8,6 +8,7 @@ import {
 } from "@xyflow/react";
 import {
   Bot,
+  ChevronDown,
   FolderTree,
   Layers,
   Maximize2,
@@ -17,7 +18,7 @@ import {
 } from "lucide-react";
 import type { NodeRecord, OutputPortSpec } from "../../types";
 import { computeNodeCardWidth } from "../studio/studioLayout";
-import { Badge, StatusBadge } from "../ui";
+import { Badge, StatusBadge, resolveNodeDisplayStatus } from "../ui";
 
 export const TOPO_NODE_BASE_WIDTH = 324;
 export const TOPO_NODE_HEIGHT = 124;
@@ -35,9 +36,14 @@ export interface FlowTopologyNodeData extends Record<string, unknown> {
   doneChildCount: number;
   hasRunningDescendant: boolean;
   isLiveActive?: boolean;
+  latestSessionStatus?: string | null;
+  agentDisplayName?: string;
+  runtimeDisplay?: string;
+  isAgentConfigOpen?: boolean;
   onEnterSubworkflow?: (nodeKey: string) => void;
   onViewOrchestratorTrace?: (nodeKey: string) => void;
   onInterruptNode?: (nodeKey: string) => void;
+  onConfigureAgent?: (nodeKey: string) => void;
 }
 
 export type FlowTopologyNodeType = Node<FlowTopologyNodeData, "flowNode">;
@@ -75,27 +81,45 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
     doneChildCount,
     hasRunningDescendant,
     isLiveActive,
+    latestSessionStatus,
+    agentDisplayName,
+    runtimeDisplay,
+    isAgentConfigOpen,
     onEnterSubworkflow,
     onViewOrchestratorTrace,
     onInterruptNode,
+    onConfigureAgent,
   } = data;
 
   const isStart = node.kind === "start";
   const isEnd = node.kind === "end";
   const isControl = isStart || isEnd;
   const isWorkflow = node.kind === "workflow";
-  const isRunning = node.status === "running" || hasRunningDescendant;
-  const isWaiting = isWaitingStatus(node.status);
-  const isCompleted = node.status === "completed";
-  const isFailed = node.status === "failed";
-  const isInterrupted = node.status === "interrupted";
+  const displayStatus = resolveNodeDisplayStatus(
+    node.status,
+    node.kind,
+    Boolean(isLiveActive),
+    hasRunningDescendant,
+    latestSessionStatus
+  );
+  const isRunning = isControl
+    ? node.status === "running"
+    : Boolean(isLiveActive) ||
+      hasRunningDescendant ||
+      node.status === "expanding" ||
+      node.status === "verifying";
+  const isWaiting = isWaitingStatus(displayStatus);
+  const isCompleted = displayStatus === "completed";
+  const isFailed = displayStatus === "failed";
+  const isInterrupted = displayStatus === "interrupted";
   const canStop =
     !isControl &&
     Boolean(onInterruptNode) &&
-    (node.status === "running" ||
+    (Boolean(isLiveActive) ||
+      hasRunningDescendant ||
       node.status === "waiting_for_approval" ||
-      Boolean(isLiveActive) ||
-      hasRunningDescendant);
+      node.status === "expanding" ||
+      node.status === "verifying");
 
   const outputs: OutputPortSpec[] = isEnd
     ? []
@@ -148,9 +172,27 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
     );
   }
 
-  const agentShort = node.agent_id
-    ? node.agent_id.split("/").pop()?.replace(/\.md$/i, "") ?? node.agent_id
-    : node.node_id;
+  const agentShort =
+    agentDisplayName ||
+    (node.agent_id
+      ? node.agent_id.split("/").pop()?.replace(/\.md$/i, "") ?? node.agent_id
+      : isWorkflow
+      ? "统一编排 Agent"
+      : "默认执行 Agent");
+  const effectiveRuntime = runtimeDisplay || node.runtime_id || "default";
+  const rightMetaText = isWorkflow
+    ? childCount > 0
+      ? `${doneChildCount}/${childCount} 节点`
+      : (templateChildCount ?? 0) > 0
+      ? `模板 · ${templateChildCount} 节点`
+      : effectiveRuntime
+    : node.is_dynamic
+    ? childCount > 0
+      ? `${doneChildCount}/${childCount} 节点`
+      : "待动态展开"
+    : isContainer && childCount > 0
+    ? `${doneChildCount}/${childCount} 节点`
+    : `${effectiveRuntime}${node.attempts > 0 ? ` · #${node.attempts}` : ""}`;
   const cardWidth = computeNodeCardWidth(outputs.length, TOPO_NODE_BASE_WIDTH);
   const cardTooltip = node.last_summary
     ? `${node.title}\n${node.last_summary}`
@@ -195,7 +237,7 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
           </div>
 
           <div className="zf-topo-node-top-right">
-            <StatusBadge status={node.status} />
+            <StatusBadge status={displayStatus} />
             {canStop && (
               <button
                 type="button"
@@ -266,24 +308,35 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
         </div>
 
         <div className="zf-flow-node-meta">
-          <span>
-            {node.runtime_id ?? "default"}
-            {node.attempts > 0 ? ` · #${node.attempts}` : ""}
-          </span>
-          <span className="zf-flow-node-meta-right">
-            {isWorkflow
-              ? childCount > 0
-                ? `编排 · ${doneChildCount}/${childCount} 节点`
-                : (templateChildCount ?? 0) > 0
-                ? `模板 · ${templateChildCount} 节点`
-                : `编排 · ${agentShort}`
-              : node.is_dynamic
-              ? childCount > 0
-                ? `${doneChildCount}/${childCount} 节点`
-                : "待动态展开"
-              : isContainer && childCount > 0
-              ? `${doneChildCount}/${childCount} 节点`
-              : agentShort}
+          {onConfigureAgent ? (
+            <button
+              type="button"
+              className={`zf-topo-agent-btn nodrag nopan ${
+                isAgentConfigOpen ? "is-active" : ""
+              }`.trim()}
+              title={
+                isWorkflow
+                  ? `点击指定子工作流编排 Agent（当前：${agentShort}）`
+                  : `点击指定节点执行 Agent（当前：${agentShort}）`
+              }
+              aria-label={`为节点 ${node.title} 指定 Agent`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onConfigureAgent(node.node_key);
+              }}
+            >
+              <Bot size={11} className="zf-topo-agent-btn-icon" />
+              <span className="zf-topo-agent-btn-label">{agentShort}</span>
+              <ChevronDown size={10} className="zf-topo-agent-btn-caret" />
+            </button>
+          ) : (
+            <span className="zf-studio-node-agent-chip" title={agentShort}>
+              <Bot size={11} />
+              <span>{agentShort}</span>
+            </span>
+          )}
+          <span className="zf-flow-node-meta-right" title={`${effectiveRuntime} · ${rightMetaText}`}>
+            {rightMetaText}
           </span>
         </div>
       </div>

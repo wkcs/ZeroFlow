@@ -937,6 +937,34 @@ pub fn find_node_spec<'a>(wf: &'a WorkflowSpec, node_key: &str) -> Option<&'a No
     find_node_spec_segments(&wf.nodes, &segs)
 }
 
+/// 按精确节点路径段（不跳过动态实例名）定位可变 `NodeSpec`。
+/// - `clarify` -> 顶层 `clarify`
+/// - `fix-cycle/patch` -> `fix-cycle.workflow.nodes[id="patch"]`
+/// - `dev-tasks` -> 顶层 `dev-tasks`
+/// - `dev-tasks/implement` -> `dev-tasks.workflow.nodes[id="implement"]`（动态容器内部模板节点）
+pub fn find_node_spec_mut_exact<'a>(
+    wf: &'a mut WorkflowSpec,
+    node_key: &str,
+) -> Option<&'a mut NodeSpec> {
+    let segs: Vec<&str> = node_key.split('/').filter(|s| !s.is_empty()).collect();
+    find_node_spec_mut_exact_segments(&mut wf.nodes, &segs)
+}
+
+fn find_node_spec_mut_exact_segments<'a>(
+    nodes: &'a mut [NodeSpec],
+    segs: &[&str],
+) -> Option<&'a mut NodeSpec> {
+    let (&first, rest) = segs.split_first()?;
+    let node = nodes.iter_mut().find(|n| n.id == first)?;
+    if rest.is_empty() {
+        return Some(node);
+    }
+    if let Some(sub) = node.workflow.as_mut() {
+        return find_node_spec_mut_exact_segments(&mut sub.nodes, rest);
+    }
+    None
+}
+
 fn find_node_spec_segments<'a>(nodes: &'a [NodeSpec], segs: &[&str]) -> Option<&'a NodeSpec> {
     let (&first, rest) = segs.split_first()?;
     let node = nodes.iter().find(|n| n.id == first)?;
@@ -989,7 +1017,7 @@ pub fn resolve_merged_execution_config(
         .or_else(|| wf.shared.runtime.clone())
         .or_else(|| workspace.and_then(|w| w.default_runtime.clone()))
         .or_else(|| runtime_defaults.map(|r| r.runtime_id.clone()))
-        .unwrap_or_else(|| "zero".to_string());
+        .unwrap_or_else(|| "claude-code".to_string());
 
     let model = node
         .model
@@ -1374,7 +1402,7 @@ nodes:
         let node = wf.nodes.iter().find(|n| n.id == "build").unwrap();
 
         let ws = WorkspaceMergeLayer {
-            default_runtime: Some("zero".into()),
+            default_runtime: Some("claude-code".into()),
             default_model: Some("ws-model".into()),
             default_reasoning_effort: Some("low".into()),
             skills: vec!["ws-skill".into()],
@@ -1446,5 +1474,55 @@ nodes:
         assert_eq!(eff.env.get("SHARED_VAR").map(String::as_str), Some("from_wf"));
         assert_eq!(eff.env.get("OVERRIDE_ME").map(String::as_str), Some("from_agent"));
         assert_eq!(eff.env.get("NODE_VAR").map(String::as_str), Some("from_node"));
+    }
+
+    #[test]
+    fn find_node_spec_mut_exact_distinguishes_template_vs_dynamic_instance() {
+        let yaml = r#"
+schema: zeroflow/v1
+id: nested-test
+name: Nested Test
+version: 1.0.0
+orchestrator:
+  agent: zf.core/orchestrator
+nodes:
+  - id: clarify
+    order: 1
+    name: 澄清
+    kind: task
+    agent: agents/analyst.md
+  - id: dev-tasks
+    order: 2
+    name: 动态研发
+    kind: workflow
+    dynamic: true
+    depends_on: [clarify]
+    workflow:
+      orchestrator:
+        agent: zf.core/orchestrator
+      nodes:
+        - id: implement
+          order: 1
+          name: 编码
+          kind: task
+          agent: agents/developer.md
+"#;
+        let mut wf = parse_workflow_yaml(yaml).unwrap();
+        assert_eq!(
+            find_node_spec_mut_exact(&mut wf, "clarify").unwrap().id,
+            "clarify"
+        );
+        assert_eq!(
+            find_node_spec_mut_exact(&mut wf, "dev-tasks").unwrap().id,
+            "dev-tasks"
+        );
+        assert_eq!(
+            find_node_spec_mut_exact(&mut wf, "dev-tasks/implement")
+                .unwrap()
+                .id,
+            "implement"
+        );
+        // 动态实例路径不应误命中模板节点
+        assert!(find_node_spec_mut_exact(&mut wf, "dev-tasks/auth/implement").is_none());
     }
 }

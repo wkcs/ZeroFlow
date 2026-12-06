@@ -3571,6 +3571,10 @@
   gap: 8px;
 }
 
+.zf-t3-tool-turn {
+  gap: 4px;
+}
+
 .zf-t3-turn-meta {
   display: flex;
   align-items: center;

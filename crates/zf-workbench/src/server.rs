@@ -101,7 +101,18 @@ where
                         break;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if ev_tx
+                        .send(WireMessage::Event {
+                            event: "zeroflow://flow-updated".into(),
+                            payload: serde_json::Value::String("*".into()),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }

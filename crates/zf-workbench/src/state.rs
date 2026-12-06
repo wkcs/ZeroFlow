@@ -70,6 +70,14 @@ struct CachedWorkspace {
 
 impl WorkbenchBackend {
     pub async fn boot(data_dir: PathBuf, builtins_root: PathBuf) -> Result<Self> {
+        Self::boot_with_extra_plugins(data_dir, builtins_root, &[]).await
+    }
+
+    pub async fn boot_with_extra_plugins(
+        data_dir: PathBuf,
+        builtins_root: PathBuf,
+        extra_plugins: &[(&str, &'static zf_host::StaticPlugin)],
+    ) -> Result<Self> {
         fs::create_dir_all(&data_dir)?;
         let skills_dir = data_dir.join("skills");
         let agents_dir = data_dir.join("agents");
@@ -91,6 +99,7 @@ impl WorkbenchBackend {
         }
 
         let store = Store::open(&data_dir.join("desktop.db"))?;
+        let _ = store.reconcile_orphaned_running_state();
         let market = LocalMarketCatalog::open(&market_dir)?;
 
         // 自动将 official-plugins/ 中的官方自包含工作流插件打包发布至本地市场并持久化安装到 workflows/
@@ -101,10 +110,16 @@ impl WorkbenchBackend {
         seed_default_runtime_configs(&store)?;
 
         let zpf_host = Arc::new(
-            ZeroFlowZpfHost::boot_with_market_dir(&zpf_rt, &builtins_root, &market_dir).await?,
+            ZeroFlowZpfHost::boot_with_extra_plugins(
+                &zpf_rt,
+                &builtins_root,
+                &market_dir,
+                extra_plugins,
+            )
+            .await?,
         );
         let signer = RunTokenSigner::random();
-        let (event_tx, _) = broadcast::channel::<WorkbenchEvent>(512);
+        let (event_tx, _) = broadcast::channel::<WorkbenchEvent>(4096);
 
         let notify_tx = event_tx.clone();
         let mut rx_notify = zf_notifier_desktop::subscribe_notifications();
@@ -376,10 +391,11 @@ fn seed_builtin_market(
             .any(|e| e.id == man.id && e.version == man.version);
         if !already_published {
             let zfw_path = std::env::temp_dir().join(format!(
-                "zf-seed-{}-{}-{}.zfw",
+                "zf-seed-{}-{}-{}-{}.zfw",
                 man.id,
                 man.version,
-                std::process::id()
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
             ));
             pack_workflow_dir(&pkg_dir, &zfw_path)?;
             market.publish_archive(&zfw_path)?;
@@ -1071,8 +1087,40 @@ fn agent_profile_from_builtin_def(
 }
 
 pub fn seed_default_runtime_configs(store: &Store) -> Result<()> {
-    // 移除已废弃的内置 zero (ZeroAgent) 运行时
-    let _ = store.delete_runtime_config("zero");
+    const KNOWN_ADAPTERS: &[&str] = &["claude-code", "codex", "opencode", "cursor"];
+    if let Ok(existing) = store.list_runtime_configs() {
+        for cfg in existing {
+            if !KNOWN_ADAPTERS.contains(&cfg.adapter_id.as_str()) {
+                let _ = store.delete_runtime_config(&cfg.runtime_id);
+            }
+        }
+    }
+
+    // 清理旧库中遗留的已下线运行时标识（如 `zero`），避免工作空间/Agent 继承到无适配器的运行时
+    if let Ok(workspaces) = store.list_workspaces() {
+        for mut ws in workspaces {
+            if !KNOWN_ADAPTERS.contains(&ws.default_runtime.as_str()) {
+                ws.default_runtime = "claude-code".into();
+                ws.default_model = None;
+                ws.default_reasoning_effort = None;
+                let _ = store.upsert_workspace(&ws);
+            }
+        }
+    }
+    if let Ok(agents) = store.list_agents() {
+        for mut ag in agents {
+            if ag
+                .runtime_id
+                .as_deref()
+                .is_some_and(|rt| !rt.trim().is_empty() && !KNOWN_ADAPTERS.contains(&rt.trim()))
+            {
+                ag.runtime_id = None;
+                ag.model_id = None;
+                ag.reasoning_effort = None;
+                let _ = store.upsert_agent(&ag);
+            }
+        }
+    }
 
     let now = Utc::now().to_rfc3339();
     let defaults = [

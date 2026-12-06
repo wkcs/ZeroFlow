@@ -255,7 +255,7 @@ impl AgentSessionResource for ClaudeSession {
                     last_error = Some(err_msg.clone());
                     let _ = out.send(&AgentEvent::Failed(err_msg)).await;
                     completed_sent = true;
-                    continue;
+                    break;
                 }
                 if ev_type == "system" {
                     let subtype = v.get("subtype").and_then(|s| s.as_str()).unwrap_or("");
@@ -522,6 +522,7 @@ impl AgentSessionResource for ClaudeSession {
                         let _ = out.send(&AgentEvent::Completed(summary)).await;
                     }
                     completed_sent = true;
+                    break;
                 }
             }
         }
@@ -568,16 +569,30 @@ impl AgentSessionResource for ClaudeSession {
 
     async fn interrupt(&self) -> Result<WitResult<(), String>> {
         if let Some(mut c) = self.child.lock().await.take() {
-            let _ = c.kill().await;
+            kill_child_process_tree(&mut c).await;
         }
         Ok(WitResult::Ok(()))
     }
 
     async fn on_release(&self) {
         if let Some(mut c) = self.child.lock().await.take() {
-            let _ = c.kill().await;
+            kill_child_process_tree(&mut c).await;
         }
     }
+}
+
+async fn kill_child_process_tree(child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let mut tk = Command::new("taskkill");
+        tk.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000);
+        let _ = tk.status().await;
+    }
+    let _ = child.kill().await;
 }
 
 struct ClaudeRuntimeImpl;

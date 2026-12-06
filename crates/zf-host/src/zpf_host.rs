@@ -1,4 +1,4 @@
-//! ZeroPluginFW 微内核嵌入宿主：加载安全 Hook、VCS、5 大 Runtime 及工作流市场插件。
+//! ZeroPluginFW 微内核嵌入宿主：加载安全 Hook、VCS、4 大 Runtime 及工作流市场插件。
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -158,6 +158,15 @@ impl ZeroFlowZpfHost {
         workspace_dir: &Path,
         market_dir: &Path,
     ) -> Result<Self> {
+        Self::boot_with_extra_plugins(runtime_dir, workspace_dir, market_dir, &[]).await
+    }
+
+    pub async fn boot_with_extra_plugins(
+        runtime_dir: &Path,
+        workspace_dir: &Path,
+        market_dir: &Path,
+        extra_plugins: &[(&str, &'static StaticPlugin)],
+    ) -> Result<Self> {
         let _guard = BOOT_LOCK.lock().await;
         *CAPTURED_CTX.lock().unwrap() = None;
 
@@ -186,10 +195,12 @@ impl ZeroFlowZpfHost {
             .display()
             .to_string()
             .replace('\\', "/");
-        #[cfg(any(test, feature = "test-zero-runtime"))]
-        let zero_runtime_line = "\"zf.runtime.zero\"     = { version = \"^0.1\", publisher = \"zeroflow\" }\n";
-        #[cfg(not(any(test, feature = "test-zero-runtime")))]
-        let zero_runtime_line = "";
+        let mut extra_plugin_lines = String::new();
+        for (plugin_name, _) in extra_plugins {
+            extra_plugin_lines.push_str(&format!(
+                "\"{plugin_name}\" = {{ version = \"^0.1\", publisher = \"zeroflow\" }}\n"
+            ));
+        }
 
         let profile_path = runtime_dir.join("zpf.app.toml");
         let profile_toml = format!(
@@ -215,7 +226,7 @@ catalogs = ["dir:./plugins"]
 "zeroflow.notifier"   = {{ version = "^1.0", publisher = "zeroflow" }}
 "zf.hook.builtin"     = {{ version = "^0.1", publisher = "zeroflow" }}
 "zf.vcs.git"          = {{ version = "^0.1", publisher = "zeroflow" }}
-{zero_runtime_line}"zf.runtime.claude"   = {{ version = "^0.1", publisher = "zeroflow" }}
+"zf.runtime.claude"   = {{ version = "^0.1", publisher = "zeroflow" }}
 "zf.runtime.codex"    = {{ version = "^0.1", publisher = "zeroflow" }}
 "zf.runtime.opencode" = {{ version = "^0.1", publisher = "zeroflow" }}
 "zf.runtime.cursor"   = {{ version = "^0.1", publisher = "zeroflow" }}
@@ -223,7 +234,7 @@ catalogs = ["dir:./plugins"]
 "zf.market.git"       = {{ version = "^0.1", publisher = "zeroflow", config = {{ cache_dir = "{git_mkt_escaped}" }} }}
 "zf.checker.builtin"  = {{ version = "^0.1", publisher = "zeroflow" }}
 "zf.notifier.desktop" = {{ version = "^0.1", publisher = "zeroflow" }}
-"#
+{extra_plugin_lines}"#
         );
         std::fs::write(&profile_path, profile_toml)?;
 
@@ -246,13 +257,10 @@ catalogs = ["dir:./plugins"]
         };
         let contracts =
             Arc::new(DirContractRegistry::open(&resolved_contracts_dir).with_builtin_kernel());
-        let boot = Boot::new()
+        let mut boot = Boot::new()
             .contracts(contracts)
             .static_plugin(&zf_hook_builtin::PLUGIN)
-            .static_plugin(&zf_vcs_git::PLUGIN);
-        #[cfg(any(test, feature = "test-zero-runtime"))]
-        let boot = boot.static_plugin(&zf_runtime_zero::PLUGIN);
-        let builder = boot
+            .static_plugin(&zf_vcs_git::PLUGIN)
             .static_plugin(&zf_runtime_claude::PLUGIN)
             .static_plugin(&zf_runtime_codex::PLUGIN)
             .static_plugin(&zf_runtime_opencode::PLUGIN)
@@ -260,7 +268,11 @@ catalogs = ["dir:./plugins"]
             .static_plugin(&zf_market_local::PLUGIN)
             .static_plugin(&zf_market_git::PLUGIN)
             .static_plugin(&zf_checker_builtin::PLUGIN)
-            .static_plugin(&zf_notifier_desktop::PLUGIN)
+            .static_plugin(&zf_notifier_desktop::PLUGIN);
+        for (_, plugin) in extra_plugins {
+            boot = boot.static_plugin(plugin);
+        }
+        let builder = boot
             .profile(&profile_path)
             .into_builder()
             .with_context(|| format!("加载 ZPF 应用配置 {} 失败", profile_path.display()))?
@@ -437,10 +449,6 @@ fn classify_plugin(name: &str) -> (&'static str, &'static str) {
             "runtime_adapter",
             "提供 Cursor Agent CLI 适配能力（需本机安装 cursor-agent）",
         ),
-        "zf.runtime.zero" => (
-            "runtime_adapter",
-            "内置确定性仿真与协议测试运行时插件（零外部 CLI 依赖）",
-        ),
         "zf.hook.builtin" => (
             "hook",
             "强制保护 .zeroflow 只读金库、禁用原生 Subagent/Ask 与交付守卫",
@@ -475,14 +483,12 @@ mod tests {
     use zf_contracts::zeroflow_hook::types::{HookContext, HookDecision, ToolInvocation};
 
     #[tokio::test]
-    async fn zpf_host_boots_all_five_runtimes_and_enforces_hooks() {
+    async fn zpf_host_boots_all_four_runtimes_and_enforces_hooks() {
         let dir = tempfile::tempdir().unwrap();
         let host = ZeroFlowZpfHost::boot(dir.path(), dir.path()).await.unwrap();
 
         let runtimes = host.probe_all_runtimes().await.unwrap();
-        assert_eq!(runtimes.len(), 5);
-        let zero = runtimes.iter().find(|r| r.id == "zero").unwrap();
-        assert!(zero.authenticated);
+        assert_eq!(runtimes.len(), 4);
         assert!(runtimes.iter().any(|r| r.id == "claude-code"));
         assert!(runtimes.iter().any(|r| r.id == "codex"));
         assert!(runtimes.iter().any(|r| r.id == "opencode"));

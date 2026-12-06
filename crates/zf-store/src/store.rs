@@ -2559,6 +2559,52 @@ impl Store {
         Ok(out)
     }
 
+    /// 宿主启动时清理上次进程异常退出遗留的僵尸运行会话与卡死中间态节点：
+    /// - 所有处于 `running`/`dispatched` 的 `agent_sessions` 标记为 `interrupted`；
+    /// - 处于 `expanding`/`verifying` 的节点以及最新会话刚被回收为僵尸的 `running` 节点标记为 `interrupted`；
+    /// - 已正常完成回合（最新会话为 `completed`）等待上级 `complete_node` 的 `running` 节点保持原样，避免重启后阻塞正常推进。
+    pub fn reconcile_orphaned_running_state(&self) -> Result<(usize, usize), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let mut orphaned_nodes: Vec<(String, String)> = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT flow_id, node_key FROM agent_sessions WHERE status IN ('running', 'dispatched') AND node_key != '_orchestrator'",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                orphaned_nodes.push(r?);
+            }
+        }
+        let sessions_updated = conn.execute(
+            "UPDATE agent_sessions
+             SET status = 'interrupted',
+                 last_summary = COALESCE(NULLIF(last_summary, ''), '宿主重启，先前运行会话已中止'),
+                 updated_at = ?1,
+                 finished_at = COALESCE(finished_at, ?1)
+             WHERE status IN ('running', 'dispatched')",
+            params![now],
+        )?;
+        let mut nodes_updated = conn.execute(
+            "UPDATE node_instances
+             SET status = 'interrupted'
+             WHERE status IN ('expanding', 'verifying')",
+            [],
+        )?;
+        for (fid, nk) in orphaned_nodes {
+            let n = conn.execute(
+                "UPDATE node_instances
+                 SET status = 'interrupted'
+                 WHERE flow_id = ?1 AND node_key = ?2 AND status = 'running'",
+                params![fid, nk],
+            )?;
+            nodes_updated += n;
+        }
+        Ok((sessions_updated, nodes_updated))
+    }
+
     /// 确定性渲染该工作流的 `README.md` 与 `RESUME.md`。
     pub fn render_flow_docs(&self, flow_id: &str) -> Result<(String, String), StoreError> {
         let flow = self.get_flow(flow_id)?;
@@ -2889,5 +2935,130 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.get_agent("dev-1").unwrap().unwrap().skills, vec!["rust-pro"]);
+    }
+
+    #[test]
+    fn reconcile_orphaned_running_state_marks_stale_sessions_and_preserves_completed_supervised_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("orphan.db")).unwrap();
+        let now = Utc::now().to_rfc3339();
+        store
+            .upsert_workspace(&WorkspaceRecord {
+                id: "ws-orphan".into(),
+                name: "OrphanWS".into(),
+                root_path: dir.path().display().to_string(),
+                default_runtime: "claude-code".into(),
+                default_model: None,
+                default_reasoning_effort: None,
+                max_concurrency: 3,
+                skills: Vec::new(),
+                mcps: vec!["zeroflow-core".into()],
+                hooks: Vec::new(),
+                cli_tools: vec!["zf".into()],
+                env: BTreeMap::new(),
+                created_at: now.clone(),
+            })
+            .unwrap();
+        let flow_id = "flow-orphan-1";
+        store
+            .insert_flow(&FlowRecord {
+                flow_id: flow_id.into(),
+                workspace_id: "ws-orphan".into(),
+                workflow_id: "feature-delivery".into(),
+                workflow_name: "孤儿状态测试".into(),
+                workflow_version: "1.0.0".into(),
+                status: "running".into(),
+                workflow_yaml: "schema: zeroflow/v1".into(),
+                inputs_json: "{}".into(),
+                orchestrator_session_id: None,
+                active_node_key: Some("n-orphan-run".into()),
+                total_reworks: 0,
+                total_human_turns: 0,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+
+        let mk_node = |key: &str, status: &str| NodeRecord {
+            flow_id: flow_id.into(),
+            node_key: key.into(),
+            parent_node_key: None,
+            node_id: key.into(),
+            title: key.into(),
+            dir_rel_path: key.into(),
+            kind: "task".into(),
+            is_dynamic: false,
+            mode: "task".into(),
+            status: status.into(),
+            depends_on: vec![],
+            outputs: vec![],
+            active_output: None,
+            agent_id: None,
+            runtime_id: None,
+            model_id: None,
+            resume_session_id: None,
+            last_summary: None,
+            attempts: 1,
+            rework_count: 0,
+            human_turns: 0,
+            started_at: Some(now.clone()),
+            finished_at: None,
+        };
+        let mk_sess = |run_id: &str, node_key: &str, status: &str| AgentSessionRecord {
+            run_id: run_id.into(),
+            flow_id: flow_id.into(),
+            node_key: node_key.into(),
+            role: "executor".into(),
+            title: node_key.into(),
+            agent_id: None,
+            runtime_id: "claude-code".into(),
+            model_id: None,
+            dispatched_by_run_id: None,
+            dispatched_by_node_key: Some("_orchestrator".into()),
+            dispatched_by_session_id: None,
+            vendor_session_id: None,
+            status: status.into(),
+            brief: String::new(),
+            last_summary: None,
+            parent_notified: false,
+            attempt: 1,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            finished_at: if status == "completed" { Some(now.clone()) } else { None },
+        };
+
+        store.upsert_node(&mk_node("n-orphan-run", "running")).unwrap();
+        store.upsert_node(&mk_node("n-orphan-disp", "running")).unwrap();
+        store.upsert_node(&mk_node("n-expanding", "expanding")).unwrap();
+        store.upsert_node(&mk_node("n-verifying", "verifying")).unwrap();
+        store.upsert_node(&mk_node("n-supervised-done", "running")).unwrap();
+
+        store
+            .upsert_agent_session(&mk_sess("run-1", "n-orphan-run", "running"))
+            .unwrap();
+        store
+            .upsert_agent_session(&mk_sess("run-2", "n-orphan-disp", "dispatched"))
+            .unwrap();
+        store
+            .upsert_agent_session(&mk_sess("run-3", "n-supervised-done", "completed"))
+            .unwrap();
+
+        let (reconciled_sessions, reconciled_nodes) =
+            store.reconcile_orphaned_running_state().unwrap();
+        assert_eq!(reconciled_sessions, 2);
+        assert_eq!(reconciled_nodes, 4);
+
+        // 孤儿运行态会话与节点必须归位为 interrupted
+        assert_eq!(store.get_agent_session("run-1").unwrap().status, "interrupted");
+        assert!(store.get_agent_session("run-1").unwrap().finished_at.is_some());
+        assert_eq!(store.get_agent_session("run-2").unwrap().status, "interrupted");
+        assert_eq!(store.get_node(flow_id, "n-orphan-run").unwrap().status, "interrupted");
+        assert_eq!(store.get_node(flow_id, "n-orphan-disp").unwrap().status, "interrupted");
+        assert_eq!(store.get_node(flow_id, "n-expanding").unwrap().status, "interrupted");
+        assert_eq!(store.get_node(flow_id, "n-verifying").unwrap().status, "interrupted");
+
+        // 正常结束回合等待父编排 complete_node 的受监督节点保持 running 不被误杀
+        assert_eq!(store.get_agent_session("run-3").unwrap().status, "completed");
+        assert_eq!(store.get_node(flow_id, "n-supervised-done").unwrap().status, "running");
     }
 }

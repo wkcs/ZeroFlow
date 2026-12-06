@@ -271,6 +271,15 @@ impl ApprovalHub {
         !self.waiters.lock().unwrap().is_empty()
     }
 
+    /// 精确判断指定审批单当前是否仍有活跃的热等待接收方（未超窗挂起）。
+    pub fn has_active_waiter(&self, approval_id: &str) -> bool {
+        self.waiters
+            .lock()
+            .unwrap()
+            .get(approval_id)
+            .is_some_and(|entry| !entry.senders.is_empty())
+    }
+
     /// 释放指定工作流关联的所有挂起审批等待器（工作流被用户主动停止时调用，不修改持久化审批单状态）。
     pub fn release_waiters_for_flow(&self, flow_id: &str) {
         self.waiters
@@ -537,5 +546,107 @@ mod tests {
         let (mapped, drifted) = relocate_line_with_diff(v2, v3, 4);
         assert!(drifted);
         assert_eq!(mapped, 3);
+    }
+
+    #[tokio::test]
+    async fn has_active_waiter_is_isolated_per_approval_id() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        store
+            .upsert_workspace(&zf_store::WorkspaceRecord {
+                id: "ws1".into(),
+                name: "WS".into(),
+                root_path: "/tmp".into(),
+                default_runtime: "claude-code".into(),
+                default_model: None,
+                default_reasoning_effort: None,
+                max_concurrency: 2,
+                skills: Vec::new(),
+                mcps: Vec::new(),
+                hooks: Vec::new(),
+                cli_tools: Vec::new(),
+                env: Default::default(),
+                created_at: now.clone(),
+            })
+            .unwrap();
+        store
+            .insert_flow(&zf_store::FlowRecord {
+                flow_id: "flow-w1".into(),
+                workspace_id: "ws1".into(),
+                workflow_id: "wf".into(),
+                workflow_name: "WF".into(),
+                workflow_version: "0.1.0".into(),
+                status: "running".into(),
+                workflow_yaml: String::new(),
+                inputs_json: "{}".into(),
+                orchestrator_session_id: None,
+                active_node_key: None,
+                total_reworks: 0,
+                total_human_turns: 0,
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .unwrap();
+        let hub = ApprovalHub::new(store);
+        let apr1 = hub
+            .create_approval(
+                "flow-w1",
+                "_orchestrator",
+                ApprovalKind::Question,
+                ApprovalPayload::Question {
+                    title: "Q1".into(),
+                    prompt: "P1".into(),
+                    fields: vec![],
+                },
+                Some("sess-1"),
+            )
+            .unwrap();
+        let apr2 = hub
+            .create_approval(
+                "flow-w1",
+                "task1",
+                ApprovalKind::Question,
+                ApprovalPayload::Question {
+                    title: "Q2".into(),
+                    prompt: "P2".into(),
+                    fields: vec![],
+                },
+                Some("sess-2"),
+            )
+            .unwrap();
+
+        assert!(!hub.has_active_waiter(&apr1.approval_id));
+        assert!(!hub.has_active_waiter(&apr2.approval_id));
+
+        let hub_bg = hub.clone();
+        let apr2_id = apr2.approval_id.clone();
+        let wait_task = tokio::spawn(async move {
+            hub_bg
+                .wait_for_resolution(&apr2_id, Some(Duration::from_secs(5)))
+                .await
+        });
+
+        for _ in 0..50 {
+            if hub.has_active_waiter(&apr2.approval_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // apr2 正在热等待，但 apr1 已挂起无等待器，二者互不串扰
+        assert!(hub.has_active_waiter(&apr2.approval_id));
+        assert!(!hub.has_active_waiter(&apr1.approval_id));
+        // 即使 scope 级 has_active_waiters_for("_orchestrator") 受子节点影响返回 true，单审批查询仍精确返回 false
+        assert!(hub.has_active_waiters_for("flow-w1", "_orchestrator"));
+
+        hub.submit_decision(
+            &apr2.approval_id,
+            ApprovalVerdict::Answered {
+                answers: serde_json::json!({ "ok": true }),
+            },
+        )
+        .unwrap();
+        let outcome = wait_task.await.unwrap().unwrap();
+        assert!(matches!(outcome, WaitOutcome::Resolved { .. }));
+        assert!(!hub.has_active_waiter(&apr2.approval_id));
     }
 }

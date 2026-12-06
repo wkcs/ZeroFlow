@@ -17,7 +17,10 @@ use zf_contracts::dsl::{
     AgentConfigLayer, ArtifactSpec, EffectiveNodeConfig, NodeKind, NodeSpec, OutputPortSpec,
     RuntimeDefaultsLayer, WorkflowSpec, WorkspaceMergeLayer,
 };
-use zf_contracts::model::{ArtifactType, RunRole, RunTokenClaims, ThreadStatus};
+use zf_contracts::model::{
+    ApprovalKind, ApprovalPayload, ApprovalVerdict, ArtifactType, RunRole, RunTokenClaims,
+    ThreadStatus,
+};
 use zf_contracts::zeroflow_checker::checker::{ArtifactKind, CheckRequest, Severity};
 use zf_contracts::zeroflow_hook::types::{HookContext, HookDecision};
 use zf_contracts::zeroflow_notifier::notifier::{Notification, NotifyKind};
@@ -27,8 +30,8 @@ use zf_contracts::zeroflow_vcs::vcs::{WorktreeLease, WorktreeSpec};
 use zf_engine::{render_review_feedback, EngineError, WorkflowEngine};
 use zf_host::{RunTokenSigner, ZeroFlowZpfHost};
 use zf_store::{
-    AgentMessageRecord, AgentSessionRecord, NewTranscriptItem, NodeRecord, NodeReportRecord, Store,
-    StoreError, TranscriptItemRecord,
+    AgentMessageRecord, AgentSessionRecord, ApprovalRecord, NewTranscriptItem, NodeRecord,
+    NodeReportRecord, Store, StoreError, TranscriptItemRecord,
 };
 use zf_vault::DeliverableCompleteness;
 use zpf_codec::WitResult;
@@ -803,6 +806,95 @@ impl Drop for PendingWakeupGuard {
     }
 }
 
+fn emit_turn_end_delta(
+    on_delta: &Option<AgentDeltaCallback>,
+    flow_id: &str,
+    channel: &str,
+    node_key: &str,
+    runtime_id: &str,
+    model_id: Option<String>,
+) {
+    if let Some(cb) = on_delta {
+        cb(AgentStreamDelta {
+            flow_id: flow_id.to_string(),
+            channel: channel.to_string(),
+            node_key: node_key.to_string(),
+            role: "turn_end".into(),
+            runtime_id: runtime_id.to_string(),
+            model_id,
+            call_id: None,
+            tool_name: None,
+            is_error: None,
+            content: String::new(),
+        });
+    }
+}
+
+struct TurnEndGuard {
+    orch: OrchestratorService,
+    flow_id: String,
+    channel: String,
+    node_key: String,
+    runtime_id: String,
+    model_id: Option<String>,
+    on_delta: Option<AgentDeltaCallback>,
+    notify_flow: bool,
+    armed: bool,
+}
+
+impl TurnEndGuard {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        orch: OrchestratorService,
+        flow_id: impl Into<String>,
+        channel: impl Into<String>,
+        node_key: impl Into<String>,
+        runtime_id: impl Into<String>,
+        model_id: Option<String>,
+        on_delta: Option<AgentDeltaCallback>,
+        notify_flow: bool,
+    ) -> Self {
+        Self {
+            orch,
+            flow_id: flow_id.into(),
+            channel: channel.into(),
+            node_key: node_key.into(),
+            runtime_id: runtime_id.into(),
+            model_id,
+            on_delta,
+            notify_flow,
+            armed: true,
+        }
+    }
+
+    fn emit_now(&self) {
+        emit_turn_end_delta(
+            &self.on_delta,
+            &self.flow_id,
+            &self.channel,
+            &self.node_key,
+            &self.runtime_id,
+            self.model_id.clone(),
+        );
+        if self.notify_flow {
+            self.orch.notify_flow_updated(&self.flow_id);
+        }
+    }
+
+    fn finish(mut self) {
+        self.emit_now();
+        self.armed = false;
+    }
+}
+
+impl Drop for TurnEndGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.emit_now();
+        }
+    }
+}
+
 async fn interrupt_sessions_concurrently(sessions: Vec<Arc<AgentSession>>) {
     if sessions.is_empty() {
         return;
@@ -1141,18 +1233,7 @@ impl OrchestratorService {
     }
 
     pub fn is_flow_busy(&self, flow_id: &str) -> bool {
-        if self.active_runs.is_busy(flow_id) {
-            return true;
-        }
-        self.engine
-            .store()
-            .list_nodes(flow_id)
-            .map(|nodes| {
-                nodes
-                    .iter()
-                    .any(|n| n.kind == "task" && n.status == "running")
-            })
-            .unwrap_or(false)
+        self.active_runs.is_busy(flow_id)
     }
 
     pub fn active_node_keys(&self, flow_id: &str) -> Vec<String> {
@@ -1162,25 +1243,29 @@ impl OrchestratorService {
     /// 停止总编排 Agent，并级联中止该工作流当前所有运行中/启动中/唤醒队列中的子节点与子编排 Agent。
     pub async fn interrupt_flow(&self, flow_id: &str) -> Result<Vec<String>, OrchestratorError> {
         // 先将运行中/已派发的会话落盘标记为 interrupted 并抑制自动完成唤醒，消除并发竞态
-        let now = Utc::now().to_rfc3339();
-        if let Ok(agent_sessions) = self.engine.store().list_agent_sessions(flow_id) {
-            for s in agent_sessions {
-                if matches!(s.status.as_str(), "running" | "dispatched") {
-                    if s.node_key != "_orchestrator" {
-                        let _ = self
-                            .engine
-                            .store()
-                            .mark_agent_session_parent_notified(&s.run_id, true);
+        let mark_db_sessions_interrupted = || {
+            let now = Utc::now().to_rfc3339();
+            if let Ok(agent_sessions) = self.engine.store().list_agent_sessions(flow_id) {
+                for s in agent_sessions {
+                    if matches!(s.status.as_str(), "running" | "dispatched") {
+                        if s.node_key != "_orchestrator" {
+                            let _ = self
+                                .engine
+                                .store()
+                                .mark_agent_session_parent_notified(&s.run_id, true);
+                        }
+                        let _ = self.engine.store().update_agent_session_status(
+                            &s.run_id,
+                            "interrupted",
+                            Some("用户主动停止工作流"),
+                            Some(&now),
+                        );
                     }
-                    let _ = self.engine.store().update_agent_session_status(
-                        &s.run_id,
-                        "interrupted",
-                        Some("用户主动停止工作流"),
-                        Some(&now),
-                    );
                 }
             }
-        }
+        };
+
+        mark_db_sessions_interrupted();
         let cancel = self.active_runs.signal_cancel_all(flow_id);
         for tid in &cancel.token_ids {
             self.signer.revoke_token_id(tid);
@@ -1188,10 +1273,23 @@ impl OrchestratorService {
         self.engine.approvals().release_waiters_for_flow(flow_id);
         interrupt_sessions_concurrently(cancel.sessions).await;
 
+        // 二次清扫：收尾 await 期间刚落盘或刚注册的并发派发，防止子 Agent 漏停
+        mark_db_sessions_interrupted();
+        let cancel_second = self.active_runs.signal_cancel_all(flow_id);
+        for tid in &cancel_second.token_ids {
+            self.signer.revoke_token_id(tid);
+        }
+        self.engine.approvals().release_waiters_for_flow(flow_id);
+        if !cancel_second.sessions.is_empty() {
+            interrupt_sessions_concurrently(cancel_second.sessions).await;
+            mark_db_sessions_interrupted();
+        }
+
         let db_interrupted = self.engine.interrupt_running_nodes(flow_id)?;
         let mut merged = BTreeSet::new();
         merged.extend(db_interrupted);
         merged.extend(cancel.cancelled_node_keys);
+        merged.extend(cancel_second.cancelled_node_keys);
         let interrupted: Vec<String> = merged.into_iter().collect();
         self.notify_flow_updated(flow_id);
         Ok(interrupted)
@@ -1204,68 +1302,79 @@ impl OrchestratorService {
         flow_id: &str,
         node_key: &str,
     ) -> Result<NodeRecord, OrchestratorError> {
-        let store = self.engine.store();
-        let all_nodes = store.list_nodes(flow_id).unwrap_or_default();
-        let all_sessions = store.list_agent_sessions(flow_id).unwrap_or_default();
+        let collect_subtree_targets = || -> (HashSet<String>, HashSet<String>) {
+            let store = self.engine.store();
+            let all_nodes = store.list_nodes(flow_id).unwrap_or_default();
+            let all_sessions = store.list_agent_sessions(flow_id).unwrap_or_default();
 
-        let mut target_node_keys = HashSet::new();
-        target_node_keys.insert(node_key.to_string());
-        let key_prefix = format!("{node_key}/");
-        for n in &all_nodes {
-            if n.node_key.starts_with(&key_prefix) {
-                target_node_keys.insert(n.node_key.clone());
-            }
-        }
-
-        let mut target_run_ids = HashSet::new();
-        loop {
-            let mut changed = false;
+            let mut target_node_keys = HashSet::new();
+            target_node_keys.insert(node_key.to_string());
+            let key_prefix = format!("{node_key}/");
             for n in &all_nodes {
-                if n.parent_node_key
-                    .as_deref()
-                    .is_some_and(|p| target_node_keys.contains(p))
-                    && target_node_keys.insert(n.node_key.clone())
-                {
-                    changed = true;
+                if n.node_key.starts_with(&key_prefix) {
+                    target_node_keys.insert(n.node_key.clone());
                 }
             }
-            for s in &all_sessions {
-                let matched = target_node_keys.contains(&s.node_key)
-                    || s.dispatched_by_run_id
+
+            let mut target_run_ids = HashSet::new();
+            loop {
+                let mut changed = false;
+                for n in &all_nodes {
+                    if n.parent_node_key
                         .as_deref()
-                        .is_some_and(|r| target_run_ids.contains(r))
-                    || s.dispatched_by_node_key
-                        .as_deref()
-                        .is_some_and(|k| target_node_keys.contains(k));
-                if matched {
-                    if target_run_ids.insert(s.run_id.clone()) {
-                        changed = true;
-                    }
-                    if s.node_key != "_orchestrator" && target_node_keys.insert(s.node_key.clone())
+                        .is_some_and(|p| target_node_keys.contains(p))
+                        && target_node_keys.insert(n.node_key.clone())
                     {
                         changed = true;
                     }
                 }
+                for s in &all_sessions {
+                    let matched = target_node_keys.contains(&s.node_key)
+                        || s.dispatched_by_run_id
+                            .as_deref()
+                            .is_some_and(|r| target_run_ids.contains(r))
+                        || s.dispatched_by_node_key
+                            .as_deref()
+                            .is_some_and(|k| target_node_keys.contains(k));
+                    if matched {
+                        if target_run_ids.insert(s.run_id.clone()) {
+                            changed = true;
+                        }
+                        if s.node_key != "_orchestrator"
+                            && target_node_keys.insert(s.node_key.clone())
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
             }
-            if !changed {
-                break;
-            }
-        }
+            (target_node_keys, target_run_ids)
+        };
 
-        let now = Utc::now().to_rfc3339();
-        for s in &all_sessions {
-            if target_run_ids.contains(&s.run_id)
-                && matches!(s.status.as_str(), "running" | "dispatched")
-            {
-                let _ = store.mark_agent_session_parent_notified(&s.run_id, true);
-                let _ = store.update_agent_session_status(
-                    &s.run_id,
-                    "interrupted",
-                    Some("用户主动停止节点"),
-                    Some(&now),
-                );
+        let mark_subtree_sessions_interrupted = |target_run_ids: &HashSet<String>| {
+            let store = self.engine.store();
+            let all_sessions = store.list_agent_sessions(flow_id).unwrap_or_default();
+            let now = Utc::now().to_rfc3339();
+            for s in &all_sessions {
+                if target_run_ids.contains(&s.run_id)
+                    && matches!(s.status.as_str(), "running" | "dispatched")
+                {
+                    let _ = store.mark_agent_session_parent_notified(&s.run_id, true);
+                    let _ = store.update_agent_session_status(
+                        &s.run_id,
+                        "interrupted",
+                        Some("用户主动停止节点"),
+                        Some(&now),
+                    );
+                }
             }
-        }
+        };
+
+        let (mut target_node_keys, target_run_ids) = collect_subtree_targets();
+        mark_subtree_sessions_interrupted(&target_run_ids);
 
         let cancel =
             self.active_runs
@@ -1277,6 +1386,24 @@ impl OrchestratorService {
             .approvals()
             .release_waiters_for_nodes(flow_id, &target_node_keys);
         interrupt_sessions_concurrently(cancel.sessions).await;
+
+        // 二次清扫：收尾 await 期间该子树新派发的后代节点与会话
+        let (target_node_keys_2, target_run_ids_2) = collect_subtree_targets();
+        mark_subtree_sessions_interrupted(&target_run_ids_2);
+        let cancel_2 =
+            self.active_runs
+                .signal_cancel_nodes(flow_id, &target_node_keys_2, &target_run_ids_2);
+        for tid in &cancel_2.token_ids {
+            self.signer.revoke_token_id(tid);
+        }
+        self.engine
+            .approvals()
+            .release_waiters_for_nodes(flow_id, &target_node_keys_2);
+        if !cancel_2.sessions.is_empty() {
+            interrupt_sessions_concurrently(cancel_2.sessions).await;
+            mark_subtree_sessions_interrupted(&target_run_ids_2);
+        }
+        target_node_keys.extend(target_node_keys_2);
 
         let updated = self.engine.interrupt_node(flow_id, node_key)?;
         for nk in &target_node_keys {
@@ -1480,11 +1607,9 @@ impl OrchestratorService {
         let orch_rt = orch_eff.runtime.clone();
         let orch_model = orch_eff.model.clone();
 
-        let recent_history: Vec<TranscriptItemRecord> = if orch_rt != "zero" {
+        let recent_history: Vec<TranscriptItemRecord> = {
             let items = store.list_transcript_items(flow_id, Some("orchestrator"), None)?;
             slice_history_after_session_boundary(items, 6)
-        } else {
-            Vec::new()
         };
 
         let (stored_atts, runtime_atts, att_prompt_block) =
@@ -1531,7 +1656,6 @@ impl OrchestratorService {
         };
         if !request_summary.is_empty()
             && !trimmed_msg.starts_with('/')
-            && !trimmed_msg.contains("[SIM:")
             && extract_user_request(&flow.inputs_json).is_none()
         {
             let mut inputs_val: serde_json::Value =
@@ -1564,30 +1688,12 @@ impl OrchestratorService {
             "ready_nodes": ready_nodes.iter().map(|n| &n.node_key).collect::<Vec<_>>(),
         });
 
-        let is_recover_cmd = if orch_rt == "zero" {
-            user_message.contains("恢复") || msg_lower.contains("recover")
-        } else {
-            first_token == "/recover"
-        };
-        let is_rework_cmd = if orch_rt == "zero" {
-            user_message.contains("返工") || msg_lower.contains("rework")
-        } else {
-            first_token == "/rework"
-        };
-        let is_dispatch_cmd = if orch_rt == "zero" {
-            user_message.contains("推进")
-                || user_message.contains("派发")
-                || user_message.contains("执行")
-                || msg_lower.contains("dispatch")
-                || msg_lower.contains("run")
-        } else {
-            first_token == "/dispatch"
-        };
-        let is_status_cmd = if orch_rt == "zero" {
-            user_message.contains("状态") || msg_lower.contains("status")
-        } else {
-            first_token == "/status"
-        };
+        let is_recover_cmd = first_token == "/recover";
+        let is_rework_cmd = first_token == "/rework";
+        let is_dispatch_cmd = first_token == "/dispatch";
+        let is_status_cmd = first_token == "/status";
+
+        let mut orchestrator_turn_end: Option<TurnEndGuard> = None;
 
         let reply_text = if is_recover_cmd {
             let plan = self.engine.recover_flow(flow_id)?;
@@ -1639,7 +1745,7 @@ impl OrchestratorService {
                         model_override,
                         effort_override,
                         Duration::from_secs(300),
-                        on_delta,
+                        on_delta.clone(),
                     )
                     .await
                 {
@@ -1686,7 +1792,7 @@ impl OrchestratorService {
                 pending_aprs,
                 rework_total
             )
-        } else if orch_rt != "zero" || trimmed_msg.contains("[SIM:") {
+        } else {
             let orch_sess = self.ensure_root_orchestrator_session(
                 flow_id,
                 &orch_rt,
@@ -1706,6 +1812,16 @@ impl OrchestratorService {
                 let turn_lock = self.session_turn_lock(&orch_sess.run_id);
                 let _turn_guard = turn_lock.lock_owned().await;
                 let _ = store.update_agent_session_status(&orch_sess.run_id, "running", None, None);
+                orchestrator_turn_end = Some(TurnEndGuard::new(
+                    self.clone(),
+                    flow_id,
+                    "orchestrator",
+                    "_orchestrator",
+                    orch_rt.clone(),
+                    orch_model.clone(),
+                    on_delta.clone(),
+                    true,
+                ));
 
                 if let Some(cb) = &on_delta {
                     cb(AgentStreamDelta {
@@ -1799,7 +1915,7 @@ impl OrchestratorService {
                             skip_stop_deliverable_guard: true,
                             pre_registered: None,
                         },
-                        on_delta,
+                        on_delta.clone(),
                     )
                     .await;
                 let (next_orch_status, next_orch_finished) = match &run_res {
@@ -1871,35 +1987,6 @@ impl OrchestratorService {
                     }
                 }
             }
-        } else if !pending_aprs.is_empty() {
-            format!(
-                "当前工作流存在 {} 个待审批项（{:?}），请先在审批面板处理后我再继续推进下游节点。",
-                pending_aprs.len(),
-                pending_aprs
-            )
-        } else if !ready_nodes.is_empty() {
-            let ready_keys: Vec<&str> = ready_nodes.iter().map(|n| n.node_key.as_str()).collect();
-            let display_req = if !trimmed_msg.is_empty() {
-                trimmed_msg.to_string()
-            } else {
-                request_summary.clone()
-            };
-            format!(
-                "已收到指令「{}」。当前就绪节点为 `{}`，发送“推进”即可自动派发执行。",
-                display_req,
-                ready_keys.join("`, `")
-            )
-        } else {
-            let display_req = if !trimmed_msg.is_empty() {
-                trimmed_msg.to_string()
-            } else {
-                request_summary.clone()
-            };
-            format!(
-                "已记录指令「{}」，当前工作流状态为 `{}`。",
-                display_req,
-                flow.status
-            )
         };
 
         let assistant_rec = store.append_transcript_item(&NewTranscriptItem {
@@ -1913,6 +2000,19 @@ impl OrchestratorService {
             content: &reply_text,
             metadata: metadata_out,
         })?;
+        if let Some(guard) = orchestrator_turn_end.take() {
+            guard.finish();
+        } else {
+            emit_turn_end_delta(
+                &on_delta,
+                flow_id,
+                "orchestrator",
+                "_orchestrator",
+                &orch_rt,
+                orch_model,
+            );
+            self.notify_flow_updated(flow_id);
+        }
         Ok(assistant_rec)
     }
 
@@ -2136,7 +2236,7 @@ impl OrchestratorService {
                     if nspec.plan_source.is_some() {
                         let expanded = self.engine.expand_dynamic_node(flow_id, node_key)?;
                         self.notify_flow_updated(flow_id);
-                        if expanded.status == "waiting_approval" {
+                        if expanded.status == "waiting_plan_approval" {
                             self.broadcast_notification(
                                 NotifyKind::ApprovalRequested,
                                 flow_id,
@@ -2193,6 +2293,21 @@ impl OrchestratorService {
         semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<RunOutcome, OrchestratorError> {
+        let _turn_end_guard = TurnEndGuard::new(
+            self.clone(),
+            flow_id,
+            "subagent",
+            node_rec.node_key.clone(),
+            runtime_override
+                .map(ToString::to_string)
+                .or_else(|| node_rec.runtime_id.clone())
+                .unwrap_or_else(|| "runtime".into()),
+            model_override
+                .map(ToString::to_string)
+                .or_else(|| node_rec.model_id.clone()),
+            on_delta.clone(),
+            false,
+        );
         let (outcome, _) = self
             .run_dispatched_node_with_mode(
                 flow_id,
@@ -2409,13 +2524,32 @@ impl OrchestratorService {
             (RunRole::Orchestrator, eff, sub_prompt)
         } else {
             let agent_ref = node_rec.agent_id.as_deref().or(nspec.agent.as_deref());
+            let agent_overridden = node_rec.agent_id.is_some()
+                && node_rec.agent_id.as_deref() != nspec.agent.as_deref();
+            let eff_rt_override = runtime_override.or_else(|| {
+                if agent_overridden {
+                    node_rec
+                        .runtime_id
+                        .as_deref()
+                        .filter(|r| self.is_registered_runtime(r))
+                } else {
+                    None
+                }
+            });
+            let eff_model_override = model_override.or_else(|| {
+                if agent_overridden {
+                    node_rec.model_id.as_deref()
+                } else {
+                    None
+                }
+            });
             let mut eff = match self.resolve_execution_config(
                 flow_id,
                 &wf,
                 nspec,
                 agent_ref,
-                runtime_override,
-                model_override,
+                eff_rt_override,
+                eff_model_override,
                 effort_override,
             ) {
                 Ok(cfg) => cfg,
@@ -2460,6 +2594,15 @@ impl OrchestratorService {
         };
 
         let required_artifacts = nspec.artifacts.clone();
+        if let Some(rid) = agent_run_id {
+            if let Ok(mut sess) = store.get_agent_session(rid) {
+                if sess.runtime_id != eff.runtime || sess.model_id != eff.model {
+                    sess.runtime_id = eff.runtime.clone();
+                    sess.model_id = eff.model.clone();
+                    let _ = store.upsert_agent_session(&sess);
+                }
+            }
+        }
         if let Some(cb) = &on_delta {
             cb(AgentStreamDelta {
                 flow_id: flow_id.to_string(),
@@ -2516,19 +2659,21 @@ impl OrchestratorService {
                 } else {
                     format!("执行失败：{e}")
                 };
-                if let Some(cb) = &on_delta {
-                    cb(AgentStreamDelta {
-                        flow_id: flow_id.to_string(),
-                        channel: "subagent".into(),
-                        node_key: node_key.clone(),
-                        role: "system".into(),
-                        runtime_id: rt_name.clone(),
-                        model_id: model_name.clone(),
-                        call_id: None,
-                        tool_name: None,
-                        is_error: Some(!is_cancelled),
-                        content: err_msg.clone(),
-                    });
+                if !is_cancelled {
+                    if let Some(cb) = &on_delta {
+                        cb(AgentStreamDelta {
+                            flow_id: flow_id.to_string(),
+                            channel: "subagent".into(),
+                            node_key: node_key.clone(),
+                            role: "system".into(),
+                            runtime_id: rt_name.clone(),
+                            model_id: model_name.clone(),
+                            call_id: None,
+                            tool_name: None,
+                            is_error: Some(true),
+                            content: err_msg.clone(),
+                        });
+                    }
                 }
                 let _ = store.append_transcript_item(&NewTranscriptItem {
                     flow_id,
@@ -2763,6 +2908,23 @@ impl OrchestratorService {
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<AsyncDispatchReceipt, OrchestratorError> {
         let store = self.engine.store();
+        // 拦截来自已停止/已取消上级编排的在途派发，防止级联停止后子 Agent 漏网启动
+        if let Some(rid) = dispatcher_run_id {
+            if store
+                .get_agent_session(rid)
+                .is_ok_and(|s| matches!(s.status.as_str(), "interrupted" | "cancelled"))
+            {
+                return Err(OrchestratorError::Watchdog(WatchdogError::Cancelled));
+            }
+        }
+        if dispatcher_node_key != "_orchestrator"
+            && store
+                .get_node(flow_id, dispatcher_node_key)
+                .is_ok_and(|n| matches!(n.status.as_str(), "interrupted" | "cancelled"))
+        {
+            return Err(OrchestratorError::Watchdog(WatchdogError::Cancelled));
+        }
+        let epoch_at_dispatch = self.active_runs.interrupt_epoch(flow_id);
         let node_rec = self.engine.dispatch_node(flow_id, target_node_key)?;
 
         // 解析派发者会话记录（含派发者 run_id 与 vendor_session_id），若顶层编排尚未登记则自动补建
@@ -2782,11 +2944,18 @@ impl OrchestratorService {
                     .orchestrator
                     .runtime
                     .as_deref()
-                    .or(wf.shared.runtime.as_deref())
-                    .unwrap_or("claude-code");
+                    .filter(|r| self.is_registered_runtime(r))
+                    .or_else(|| {
+                        wf.shared
+                            .runtime
+                            .as_deref()
+                            .filter(|r| self.is_registered_runtime(r))
+                    })
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| self.fallback_registered_runtime(None).0);
                 self.ensure_root_orchestrator_session(
                     flow_id,
-                    rt,
+                    &rt,
                     wf.orchestrator.model.as_deref(),
                     Some(&wf.orchestrator.agent),
                 )
@@ -2817,6 +2986,29 @@ impl OrchestratorService {
             brief.to_string()
         };
 
+        let ws_default_rt = store
+            .get_workspace(&self.workspace_id)
+            .ok()
+            .flatten()
+            .map(|w| w.default_runtime)
+            .filter(|r| self.is_registered_runtime(r));
+        let valid_node_rt = node_rec
+            .runtime_id
+            .clone()
+            .filter(|r| self.is_registered_runtime(r));
+        let initial_rt = valid_node_rt
+            .or_else(|| {
+                if node_rec.kind == "workflow" {
+                    dispatcher_sess
+                        .as_ref()
+                        .map(|s| s.runtime_id.clone())
+                        .filter(|r| self.is_registered_runtime(r))
+                } else {
+                    None
+                }
+            })
+            .or(ws_default_rt)
+            .unwrap_or_else(|| "claude-code".to_string());
         let session_rec = AgentSessionRecord {
             run_id: run_id.clone(),
             flow_id: flow_id.to_string(),
@@ -2824,10 +3016,7 @@ impl OrchestratorService {
             role: role_str.to_string(),
             title: node_rec.title.clone(),
             agent_id: node_rec.agent_id.clone(),
-            runtime_id: node_rec
-                .runtime_id
-                .clone()
-                .unwrap_or_else(|| "claude-code".to_string()),
+            runtime_id: initial_rt,
             model_id: node_rec.model_id.clone(),
             dispatched_by_run_id: dispatched_by_run_id.clone(),
             dispatched_by_node_key: Some(dispatcher_node_key.to_string()),
@@ -2897,6 +3086,7 @@ impl OrchestratorService {
             semantic_inactivity_timeout,
             on_delta,
             pre_registered,
+            Some(epoch_at_dispatch),
         );
 
         Ok(AsyncDispatchReceipt {
@@ -2935,6 +3125,22 @@ impl OrchestratorService {
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<AsyncDispatchReceipt, OrchestratorError> {
         let store = self.engine.store();
+        if let Some(rid) = dispatcher_run_id {
+            if store
+                .get_agent_session(rid)
+                .is_ok_and(|s| matches!(s.status.as_str(), "interrupted" | "cancelled"))
+            {
+                return Err(OrchestratorError::Watchdog(WatchdogError::Cancelled));
+            }
+        }
+        if dispatcher_node_key != "_orchestrator"
+            && store
+                .get_node(flow_id, dispatcher_node_key)
+                .is_ok_and(|n| matches!(n.status.as_str(), "interrupted" | "cancelled"))
+        {
+            return Err(OrchestratorError::Watchdog(WatchdogError::Cancelled));
+        }
+        let epoch_at_dispatch = self.active_runs.interrupt_epoch(flow_id);
         let cur_node = store.get_node(flow_id, target_node_key)?;
         let node_rec = if cur_node.status != "running" {
             self.engine.dispatch_node(flow_id, target_node_key)?
@@ -2957,13 +3163,54 @@ impl OrchestratorService {
             .unwrap_or("请基于既有进度与上下文继续完成当前节点任务，补齐缺失交付件并回报结果。")
             .to_string();
 
+        let dispatcher_sess = dispatcher_run_id
+            .and_then(|rid| store.get_agent_session(rid).ok())
+            .or_else(|| {
+                store
+                    .latest_agent_session_for_node(flow_id, dispatcher_node_key)
+                    .ok()
+                    .flatten()
+            });
+        let ws_default_rt = store
+            .get_workspace(&self.workspace_id)
+            .ok()
+            .flatten()
+            .map(|w| w.default_runtime)
+            .filter(|r| self.is_registered_runtime(r));
+        let valid_node_rt = node_rec
+            .runtime_id
+            .clone()
+            .filter(|r| self.is_registered_runtime(r));
+        let fallback_rt = valid_node_rt
+            .clone()
+            .or_else(|| {
+                if node_rec.kind == "workflow" {
+                    dispatcher_sess
+                        .as_ref()
+                        .map(|s| s.runtime_id.clone())
+                        .filter(|r| self.is_registered_runtime(r))
+                } else {
+                    None
+                }
+            })
+            .or(ws_default_rt)
+            .unwrap_or_else(|| "claude-code".to_string());
+
         let session_rec = if let Some(mut sess) = existing {
             sess.status = "running".to_string();
             sess.parent_notified = false;
             sess.attempt += 1;
             sess.updated_at = now;
             sess.finished_at = None;
-            if sess.vendor_session_id.is_none() {
+            if !self.is_registered_runtime(&sess.runtime_id) {
+                sess.runtime_id = fallback_rt.clone();
+                sess.model_id = if valid_node_rt.is_some() {
+                    node_rec.model_id.clone()
+                } else {
+                    None
+                };
+                sess.vendor_session_id = None;
+            } else if sess.vendor_session_id.is_none() {
                 sess.vendor_session_id = node_rec.resume_session_id.clone();
             }
             if sess.dispatched_by_run_id.is_none() {
@@ -2978,14 +3225,6 @@ impl OrchestratorService {
                 "executor"
             };
             let run_id = format!("zfa-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-            let dispatcher_sess = dispatcher_run_id
-                .and_then(|rid| store.get_agent_session(rid).ok())
-                .or_else(|| {
-                    store
-                        .latest_agent_session_for_node(flow_id, dispatcher_node_key)
-                        .ok()
-                        .flatten()
-                });
             let sess = AgentSessionRecord {
                 run_id,
                 flow_id: flow_id.to_string(),
@@ -2993,10 +3232,7 @@ impl OrchestratorService {
                 role: role_str.to_string(),
                 title: node_rec.title.clone(),
                 agent_id: node_rec.agent_id.clone(),
-                runtime_id: node_rec
-                    .runtime_id
-                    .clone()
-                    .unwrap_or_else(|| "claude-code".to_string()),
+                runtime_id: fallback_rt,
                 model_id: node_rec.model_id.clone(),
                 dispatched_by_run_id: dispatcher_sess
                     .as_ref()
@@ -3066,6 +3302,7 @@ impl OrchestratorService {
             semantic_inactivity_timeout,
             on_delta,
             pre_registered,
+            Some(epoch_at_dispatch),
         );
 
         Ok(AsyncDispatchReceipt {
@@ -3088,6 +3325,415 @@ impl OrchestratorService {
                 node_rec.node_key
             ),
         })
+    }
+
+    /// ADR-006：审批单在热等待超窗挂起后收到人类裁决，将审批结果以结构化工具消息（`role = "tool_result"`）
+    /// 写入对应会话时间线，并在后台无缝唤醒原发起会话（顶层总编排或节点/子工作流会话）继续执行。
+    pub fn wake_after_approval(
+        &self,
+        record: &ApprovalRecord,
+        verdict: &ApprovalVerdict,
+        semantic_inactivity_timeout: Duration,
+        on_delta: Option<AgentDeltaCallback>,
+    ) -> Result<TranscriptItemRecord, OrchestratorError> {
+        let store = self.engine.store();
+        let flow_id = record.flow_id.as_str();
+        let approval_msg = build_approval_tool_message(record, verdict);
+
+        if record.node_key == "_orchestrator" {
+            let flow = store.get_flow(flow_id)?;
+            let wf = parse_workflow_yaml(&flow.workflow_yaml)?;
+            let existing_sess = store.latest_agent_session_for_node(flow_id, "_orchestrator")?;
+            let orch_eff = self.resolve_orchestrator_effective_config(
+                flow_id,
+                &wf,
+                existing_sess.as_ref().map(|s| s.runtime_id.as_str()),
+                existing_sess.as_ref().and_then(|s| s.model_id.as_deref()),
+                None,
+            )?;
+            let orch_sess = self.ensure_root_orchestrator_session(
+                flow_id,
+                &orch_eff.runtime,
+                orch_eff.model.as_deref(),
+                Some(&wf.orchestrator.agent),
+            )?;
+
+            let tool_item = store.append_transcript_item(&NewTranscriptItem {
+                flow_id,
+                channel: "orchestrator",
+                node_key: None,
+                attempt: 1,
+                role: "tool_result",
+                runtime_id: Some(&orch_eff.runtime),
+                model_id: orch_eff.model.as_deref(),
+                content: &approval_msg.output_json,
+                metadata: approval_msg.metadata,
+            })?;
+
+            if self.is_registered_runtime(&orch_eff.runtime) {
+                let (wakeup_guard, mut cancel_rx, _epoch) = self
+                    .active_runs
+                    .register_pending_wakeup(flow_id, "_orchestrator");
+                let orch = self.clone();
+                let flow_id_owned = flow_id.to_string();
+                let approval_id = record.approval_id.clone();
+                let record_resume_sid = record.resume_session_id.clone();
+                let wake_prompt = approval_msg.wake_prompt;
+                tokio::spawn(async move {
+                    if *cancel_rx.borrow() {
+                        drop(wakeup_guard);
+                        orch.notify_flow_updated(&flow_id_owned);
+                        return;
+                    }
+
+                    // 若编排会话当前正活跃且支持在线追加，优先直接注入审批裁决
+                    if let Some((live_session, _rt_id)) = orch
+                        .active_runs
+                        .active_orchestrator_session(&flow_id_owned)
+                    {
+                        if let Ok(WitResult::Ok(())) = live_session
+                            .send_followup(wake_prompt.clone(), Vec::new(), InvokeOpts::default())
+                            .await
+                        {
+                            drop(wakeup_guard);
+                            orch.notify_flow_updated(&flow_id_owned);
+                            return;
+                        }
+                    }
+
+                    let turn_lock = orch.session_turn_lock(&orch_sess.run_id);
+                    let Some(_turn_guard) = lock_or_cancel(turn_lock, &mut cancel_rx).await else {
+                        drop(wakeup_guard);
+                        orch.notify_flow_updated(&flow_id_owned);
+                        return;
+                    };
+                    if *cancel_rx.borrow() {
+                        drop(wakeup_guard);
+                        orch.notify_flow_updated(&flow_id_owned);
+                        return;
+                    }
+
+                    let store = orch.engine.store();
+                    let Ok(latest_flow) = store.get_flow(&flow_id_owned) else {
+                        drop(wakeup_guard);
+                        orch.notify_flow_updated(&flow_id_owned);
+                        return;
+                    };
+                    if matches!(latest_flow.status.as_str(), "archived" | "cancelled") {
+                        drop(wakeup_guard);
+                        orch.notify_flow_updated(&flow_id_owned);
+                        return;
+                    }
+                    let latest_sess = store
+                        .get_agent_session(&orch_sess.run_id)
+                        .unwrap_or_else(|_| orch_sess.clone());
+                    let resume_sid = latest_sess
+                        .vendor_session_id
+                        .clone()
+                        .or_else(|| latest_flow.orchestrator_session_id.clone())
+                        .or_else(|| {
+                            record_resume_sid
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty() && !s.starts_with("zfa-"))
+                                .map(ToString::to_string)
+                        });
+
+                    let mut final_prompt = wake_prompt;
+                    if resume_sid.is_none() {
+                        if let Ok(items) =
+                            store.list_transcript_items(&flow_id_owned, Some("orchestrator"), None)
+                        {
+                            let recent = slice_history_after_session_boundary(items, 6);
+                            if !recent.is_empty() {
+                                let mut history_block = String::from("\n\n近期对话上下文：\n");
+                                for h in &recent {
+                                    let snippet: String = h.content.chars().take(600).collect();
+                                    history_block
+                                        .push_str(&format!("[{}] {}\n", h.role, snippet));
+                                }
+                                final_prompt.push_str(&history_block);
+                            }
+                        }
+                    }
+
+                    let _ =
+                        store.update_agent_session_status(&latest_sess.run_id, "running", None, None);
+                    if let Some(cb) = &on_delta {
+                        cb(AgentStreamDelta {
+                            flow_id: flow_id_owned.clone(),
+                            channel: "orchestrator".into(),
+                            node_key: "_orchestrator".into(),
+                            role: "status".into(),
+                            runtime_id: orch_eff.runtime.clone(),
+                            model_id: orch_eff.model.clone(),
+                            call_id: None,
+                            tool_name: None,
+                            is_error: None,
+                            content: format!(
+                                "收到审批单 `{approval_id}` 裁决结果，正在唤醒总编排 Agent..."
+                            ),
+                        });
+                    }
+                    orch.notify_flow_updated(&flow_id_owned);
+
+                    let run_res = orch
+                        .run_runtime_target(
+                            ExecutionTarget {
+                                flow_id: &flow_id_owned,
+                                channel: "orchestrator",
+                                role: RunRole::Orchestrator,
+                                node_key: "_orchestrator",
+                                agent_run_id: Some(&latest_sess.run_id),
+                                parent_run_id: None,
+                                attempt: 1,
+                                rework_count: 0,
+                                eff: orch_eff.clone(),
+                                prompt: final_prompt,
+                                attachments: Vec::new(),
+                                depends_on: Vec::new(),
+                                required_artifacts: Vec::new(),
+                                resume_session_id: resume_sid,
+                                semantic_inactivity_timeout,
+                                skip_stop_deliverable_guard: true,
+                                pre_registered: None,
+                            },
+                            on_delta.clone(),
+                        )
+                        .await;
+
+                    let (next_orch_status, next_orch_finished) = match &run_res {
+                        Ok(out) if out.interrupted => {
+                            ("interrupted", Some(Utc::now().to_rfc3339()))
+                        }
+                        _ => ("idle", None),
+                    };
+                    let _ = store.update_agent_session_status(
+                        &latest_sess.run_id,
+                        next_orch_status,
+                        None,
+                        next_orch_finished.as_deref(),
+                    );
+
+                    match run_res {
+                        Ok(out) => {
+                            let mut meta_map = serde_json::Map::new();
+                            meta_map.insert("session_id".into(), serde_json::json!(out.session_id));
+                            meta_map.insert("model_id".into(), serde_json::json!(orch_eff.model));
+                            meta_map
+                                .insert("duration_ms".into(), serde_json::json!(out.duration_ms));
+                            meta_map.insert(
+                                "exit_status".into(),
+                                serde_json::json!(out.exit_status.as_str()),
+                            );
+                            meta_map.insert(
+                                "woken_by_approval".into(),
+                                serde_json::json!(approval_id),
+                            );
+                            if out.interrupted {
+                                meta_map.insert("interrupted".into(), serde_json::json!(true));
+                            }
+                            if let Some(thinking_txt) = &out.thinking {
+                                if !thinking_txt.trim().is_empty() {
+                                    meta_map.insert(
+                                        "thinking".into(),
+                                        serde_json::json!({
+                                            "content": thinking_txt,
+                                            "duration_s": out.thinking_duration_s,
+                                        }),
+                                    );
+                                }
+                            }
+                            if !out.tool_calls.is_empty() {
+                                meta_map
+                                    .insert("tool_calls".into(), serde_json::json!(out.tool_calls));
+                            }
+                            if !out.work_entries.is_empty() {
+                                meta_map.insert(
+                                    "work_entries".into(),
+                                    serde_json::json!(out.work_entries),
+                                );
+                            }
+                            let reply_text = out
+                                .final_summary
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    if out.interrupted {
+                                        "已中止当前编排响应。".into()
+                                    } else {
+                                        "已处理审批裁决。".into()
+                                    }
+                                });
+                            let _ = store.append_transcript_item(&NewTranscriptItem {
+                                flow_id: &flow_id_owned,
+                                channel: "orchestrator",
+                                node_key: None,
+                                attempt: 1,
+                                role: "assistant",
+                                runtime_id: Some(&orch_eff.runtime),
+                                model_id: orch_eff.model.as_deref(),
+                                content: &reply_text,
+                                metadata: serde_json::Value::Object(meta_map),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = store.append_transcript_item(&NewTranscriptItem {
+                                flow_id: &flow_id_owned,
+                                channel: "orchestrator",
+                                node_key: None,
+                                attempt: 1,
+                                role: "assistant",
+                                runtime_id: Some(&orch_eff.runtime),
+                                model_id: orch_eff.model.as_deref(),
+                                content: &format!(
+                                    "收到审批单 `{approval_id}` 裁决后唤醒总编排失败：{e}"
+                                ),
+                                metadata: serde_json::json!({
+                                    "woken_by_approval": approval_id,
+                                    "is_error": true,
+                                    "exit_status": "failed",
+                                    "error_message": e.to_string(),
+                                }),
+                            });
+                        }
+                    }
+
+                    drop(wakeup_guard);
+                    emit_turn_end_delta(
+                        &on_delta,
+                        &flow_id_owned,
+                        "orchestrator",
+                        "_orchestrator",
+                        &orch_eff.runtime,
+                        orch_eff.model.clone(),
+                    );
+                    orch.notify_flow_updated(&flow_id_owned);
+                });
+            }
+
+            return Ok(tool_item);
+        }
+
+        // 子节点 / 子工作流编排节点在审批挂起后恢复执行：以工具消息记录审批结果，避免伪装成派发指令或人类消息
+        let target_node_key = record.node_key.as_str();
+        let cur_node = store.get_node(flow_id, target_node_key)?;
+        let node_rec = if cur_node.status != "running" {
+            self.engine.dispatch_node(flow_id, target_node_key)?
+        } else {
+            let mut updated = cur_node;
+            updated.attempts += 1;
+            store.upsert_node(&updated)?;
+            updated
+        };
+
+        let existing = if let Some(sid) = record
+            .resume_session_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            store.find_agent_session(flow_id, sid)?
+        } else {
+            store.latest_agent_session_for_node(flow_id, target_node_key)?
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let valid_node_rt = node_rec
+            .runtime_id
+            .clone()
+            .filter(|r| self.is_registered_runtime(r));
+        let (fallback_rt, _) = self.fallback_registered_runtime(Some(flow_id));
+        let effective_wake_rt = valid_node_rt.clone().unwrap_or(fallback_rt);
+        let session_rec = if let Some(mut sess) = existing {
+            sess.status = "running".to_string();
+            sess.parent_notified = false;
+            sess.attempt += 1;
+            sess.updated_at = now;
+            sess.finished_at = None;
+            if !self.is_registered_runtime(&sess.runtime_id) {
+                sess.runtime_id = effective_wake_rt.clone();
+                sess.model_id = if valid_node_rt.is_some() {
+                    node_rec.model_id.clone()
+                } else {
+                    None
+                };
+                sess.vendor_session_id = None;
+            } else if sess.vendor_session_id.is_none() {
+                sess.vendor_session_id = node_rec.resume_session_id.clone();
+            }
+            store.upsert_agent_session(&sess)?;
+            sess
+        } else {
+            let role_str = if node_rec.kind == "workflow" {
+                "sub_orchestrator"
+            } else {
+                "executor"
+            };
+            let run_id = format!("zfa-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+            let dispatcher_sess = store
+                .latest_agent_session_for_node(flow_id, "_orchestrator")
+                .ok()
+                .flatten();
+            let sess = AgentSessionRecord {
+                run_id,
+                flow_id: flow_id.to_string(),
+                node_key: node_rec.node_key.clone(),
+                role: role_str.to_string(),
+                title: node_rec.title.clone(),
+                agent_id: node_rec.agent_id.clone(),
+                runtime_id: effective_wake_rt,
+                model_id: if valid_node_rt.is_some() {
+                    node_rec.model_id.clone()
+                } else {
+                    None
+                },
+                dispatched_by_run_id: dispatcher_sess.as_ref().map(|s| s.run_id.clone()),
+                dispatched_by_node_key: Some("_orchestrator".to_string()),
+                dispatched_by_session_id: dispatcher_sess
+                    .as_ref()
+                    .and_then(|s| s.vendor_session_id.clone()),
+                vendor_session_id: node_rec.resume_session_id.clone(),
+                status: "running".to_string(),
+                brief: approval_msg.wake_prompt.clone(),
+                last_summary: node_rec.last_summary.clone(),
+                parent_notified: false,
+                attempt: node_rec.attempts.max(1),
+                created_at: now.clone(),
+                updated_at: now,
+                finished_at: None,
+            };
+            store.upsert_agent_session(&sess)?;
+            sess
+        };
+
+        let tool_item = store.append_transcript_item(&NewTranscriptItem {
+            flow_id,
+            channel: "subagent",
+            node_key: Some(&node_rec.node_key),
+            attempt: session_rec.attempt,
+            role: "tool_result",
+            runtime_id: Some(&session_rec.runtime_id),
+            model_id: session_rec.model_id.as_deref(),
+            content: &approval_msg.output_json,
+            metadata: approval_msg.metadata,
+        })?;
+
+        let pre_registered = self.active_runs.register_pending(
+            flow_id,
+            Some(&session_rec.node_key),
+            Some(&session_rec.run_id),
+            session_rec.runtime_id.clone(),
+        );
+        let epoch_at_wake = self.active_runs.interrupt_epoch(flow_id);
+        self.notify_flow_updated(flow_id);
+        self.spawn_agent_session_turn(
+            session_rec,
+            approval_msg.wake_prompt,
+            semantic_inactivity_timeout,
+            on_delta,
+            pre_registered,
+            Some(epoch_at_wake),
+        );
+
+        Ok(tool_item)
     }
 
     /// 通用 Agent 间点对点发消息与唤醒入口（按 `run_id` 或 `vendor_session_id` 精确定位目标会话）。
@@ -3270,14 +3916,39 @@ impl OrchestratorService {
         semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
         pre_registered: (ActiveRunGuard, watch::Receiver<bool>),
+        epoch_at_enqueue: Option<u64>,
     ) {
         let orch = self.clone();
         let (active_guard, mut cancel_rx) = pre_registered;
         tokio::spawn(async move {
             let flow_id = session_rec.flow_id.clone();
-            let turn_lock = orch.session_turn_lock(&session_rec.run_id);
+            let node_key = session_rec.node_key.clone();
+            let run_id = session_rec.run_id.clone();
+            let runtime_id = session_rec.runtime_id.clone();
+            let model_id = session_rec.model_id.clone();
+            let turn_lock = orch.session_turn_lock(&run_id);
             let Some(_guard) = lock_or_cancel(turn_lock, &mut cancel_rx).await else {
+                let now = Utc::now().to_rfc3339();
+                let _ = orch
+                    .engine
+                    .store()
+                    .mark_agent_session_parent_notified(&run_id, true);
+                let _ = orch.engine.store().update_agent_session_status(
+                    &run_id,
+                    "interrupted",
+                    Some("节点已被用户主动暂停"),
+                    Some(&now),
+                );
+                let _ = orch.engine.interrupt_node(&flow_id, &node_key);
                 drop(active_guard);
+                emit_turn_end_delta(
+                    &on_delta,
+                    &flow_id,
+                    "subagent",
+                    &node_key,
+                    &runtime_id,
+                    model_id,
+                );
                 orch.notify_flow_updated(&flow_id);
                 return;
             };
@@ -3286,11 +3957,20 @@ impl OrchestratorService {
                 session_rec,
                 &brief,
                 semantic_inactivity_timeout,
-                on_delta,
+                on_delta.clone(),
                 Some((token, cancel_rx)),
+                epoch_at_enqueue,
             )
             .await;
             drop(active_guard);
+            emit_turn_end_delta(
+                &on_delta,
+                &flow_id,
+                "subagent",
+                &node_key,
+                &runtime_id,
+                model_id,
+            );
             orch.notify_flow_updated(&flow_id);
         });
     }
@@ -3302,6 +3982,7 @@ impl OrchestratorService {
         semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
         pre_registered: Option<(u64, watch::Receiver<bool>)>,
+        epoch_at_enqueue: Option<u64>,
     ) {
         let store = self.engine.store();
         let flow_id = session_rec.flow_id.clone();
@@ -3322,13 +4003,30 @@ impl OrchestratorService {
             }
         };
 
+        let epoch_aborted =
+            epoch_at_enqueue.is_some_and(|ep| self.active_runs.interrupt_epoch(&flow_id) != ep);
         let db_already_stopped = store
             .get_agent_session(&run_id)
             .is_ok_and(|s| matches!(s.status.as_str(), "interrupted" | "cancelled"))
             || store
                 .get_node(&flow_id, &node_key)
                 .is_ok_and(|n| matches!(n.status.as_str(), "interrupted" | "cancelled"));
-        if *cancel_rx.borrow() || db_already_stopped {
+        if *cancel_rx.borrow() || epoch_aborted || db_already_stopped {
+            let now = Utc::now().to_rfc3339();
+            let _ = store.mark_agent_session_parent_notified(&run_id, true);
+            if store
+                .get_agent_session(&run_id)
+                .is_ok_and(|s| matches!(s.status.as_str(), "running" | "dispatched"))
+            {
+                let _ = store.update_agent_session_status(
+                    &run_id,
+                    "interrupted",
+                    Some("节点已被用户主动暂停"),
+                    Some(&now),
+                );
+            }
+            let _ = self.engine.interrupt_node(&flow_id, &node_key);
+            self.notify_flow_updated(&flow_id);
             return;
         }
 
@@ -3770,6 +4468,8 @@ impl OrchestratorService {
                     "skipped_flow_missing",
                     None,
                 );
+                drop(wakeup_guard);
+                orch.notify_flow_updated(&flow_id);
                 return;
             };
             if matches!(flow.status.as_str(), "archived" | "cancelled") {
@@ -3778,6 +4478,8 @@ impl OrchestratorService {
                     "skipped_flow_closed",
                     None,
                 );
+                drop(wakeup_guard);
+                orch.notify_flow_updated(&flow_id);
                 return;
             }
 
@@ -3821,7 +4523,7 @@ impl OrchestratorService {
                         &msg,
                         &formatted,
                         semantic_inactivity_timeout,
-                        on_delta,
+                        on_delta.clone(),
                     )
                     .await;
                 let now = Utc::now().to_rfc3339();
@@ -3831,8 +4533,19 @@ impl OrchestratorService {
                     Some(&now),
                 );
                 drop(wakeup_guard);
+                emit_turn_end_delta(
+                    &on_delta,
+                    &flow_id,
+                    "orchestrator",
+                    "_orchestrator",
+                    &latest_target.runtime_id,
+                    latest_target.model_id.clone(),
+                );
                 orch.notify_flow_updated(&flow_id);
             } else {
+                let target_node_key = latest_target.node_key.clone();
+                let target_runtime_id = latest_target.runtime_id.clone();
+                let target_model_id = latest_target.model_id.clone();
                 // 目标为子节点或子工作流编排 Agent：重置 parent_notified 并以原会话续跑
                 let _ = orch
                     .engine
@@ -3886,11 +4599,24 @@ impl OrchestratorService {
                     latest_target,
                     &formatted,
                     semantic_inactivity_timeout,
-                    on_delta,
+                    on_delta.clone(),
                     None,
+                    if msg.from_node_key == "human" {
+                        None
+                    } else {
+                        Some(epoch_at_enqueue)
+                    },
                 )
                 .await;
                 drop(wakeup_guard);
+                emit_turn_end_delta(
+                    &on_delta,
+                    &flow_id,
+                    "subagent",
+                    &target_node_key,
+                    &target_runtime_id,
+                    target_model_id,
+                );
                 orch.notify_flow_updated(&flow_id);
             }
         });
@@ -4167,7 +4893,17 @@ impl OrchestratorService {
         let pkg_root = self.engine.flow_package_root(flow_id);
         let ws_layer = store
             .get_workspace(&self.workspace_id)?
-            .map(workspace_to_merge_layer);
+            .map(workspace_to_merge_layer)
+            .map(|mut w| {
+                if let Some(ref rt) = w.default_runtime {
+                    if !self.is_registered_runtime(rt) {
+                        w.default_runtime = None;
+                        w.default_model = None;
+                        w.default_reasoning_effort = None;
+                    }
+                }
+                w
+            });
         let effective_agent_ref = agent_ref.or_else(|| {
             if nspec.kind == NodeKind::Task {
                 Some("zf.core/worker")
@@ -4180,15 +4916,38 @@ impl OrchestratorService {
             self.engine.template_root(),
             pkg_root.as_deref(),
             effective_agent_ref,
-        );
+        )
+        .map(|mut a| {
+            if let Some(ref rt) = a.runtime_id {
+                if !self.is_registered_runtime(rt) {
+                    a.runtime_id = None;
+                    a.model_id = None;
+                    a.reasoning_effort = None;
+                }
+            }
+            a
+        });
 
-        let prelim_rt = runtime_override
+        let valid_rt_override = runtime_override
+            .map(str::trim)
+            .filter(|r| self.is_registered_runtime(r));
+        let prelim_rt = valid_rt_override
             .map(ToString::to_string)
-            .or_else(|| nspec.runtime.clone())
+            .or_else(|| {
+                nspec
+                    .runtime
+                    .clone()
+                    .filter(|r| self.is_registered_runtime(r))
+            })
             .or_else(|| agent_layer.as_ref().and_then(|a| a.runtime_id.clone()))
-            .or_else(|| wf.shared.runtime.clone())
+            .or_else(|| {
+                wf.shared
+                    .runtime
+                    .clone()
+                    .filter(|r| self.is_registered_runtime(r))
+            })
             .or_else(|| ws_layer.as_ref().and_then(|w| w.default_runtime.clone()))
-            .unwrap_or_else(|| "claude-code".to_string());
+            .unwrap_or_else(|| self.fallback_registered_runtime(Some(flow_id)).0);
 
         let rt_defaults = load_runtime_defaults_layer(store, &prelim_rt)?;
         let mut eff = resolve_merged_execution_config(
@@ -4198,7 +4957,7 @@ impl OrchestratorService {
             nspec,
             agent_layer.as_ref(),
         );
-        if let Some(rt) = runtime_override.filter(|s| !s.trim().is_empty()) {
+        if let Some(rt) = valid_rt_override {
             eff.runtime = rt.to_string();
             if let Some(rt_def) = load_runtime_defaults_layer(store, rt)? {
                 eff.binary_path = rt_def.binary_path;
@@ -4212,6 +4971,12 @@ impl OrchestratorService {
                 }
             }
         }
+        self.ensure_registered_effective_runtime(
+            Some(flow_id),
+            &mut eff,
+            model_override,
+            effort_override,
+        )?;
         if let Some(m) = model_override.filter(|s| !s.trim().is_empty()) {
             eff.model = Some(m.to_string());
         }
@@ -4233,13 +4998,33 @@ impl OrchestratorService {
         let pkg_root = self.engine.flow_package_root(flow_id);
         let ws_layer = store
             .get_workspace(&self.workspace_id)?
-            .map(workspace_to_merge_layer);
+            .map(workspace_to_merge_layer)
+            .map(|mut w| {
+                if let Some(ref rt) = w.default_runtime {
+                    if !self.is_registered_runtime(rt) {
+                        w.default_runtime = None;
+                        w.default_model = None;
+                        w.default_reasoning_effort = None;
+                    }
+                }
+                w
+            });
         let agent_layer = load_agent_layer(
             store,
             self.engine.template_root(),
             pkg_root.as_deref(),
             Some(&wf.orchestrator.agent),
-        );
+        )
+        .map(|mut a| {
+            if let Some(ref rt) = a.runtime_id {
+                if !self.is_registered_runtime(rt) {
+                    a.runtime_id = None;
+                    a.model_id = None;
+                    a.reasoning_effort = None;
+                }
+            }
+            a
+        });
         let synth_node = NodeSpec {
             id: "_orchestrator".into(),
             order: 0,
@@ -4251,7 +5036,11 @@ impl OrchestratorService {
             workflow: None,
             when: None,
             agent: Some(wf.orchestrator.agent.clone()),
-            runtime: wf.orchestrator.runtime.clone(),
+            runtime: wf
+                .orchestrator
+                .runtime
+                .clone()
+                .filter(|r| self.is_registered_runtime(r)),
             model: wf.orchestrator.model.clone(),
             reasoning_effort: wf.orchestrator.reasoning_effort.clone(),
             skills: Vec::new(),
@@ -4268,13 +5057,21 @@ impl OrchestratorService {
             join_policy: zf_contracts::dsl::JoinPolicy::AllSuccess,
             prompt_brief: None,
         };
-        let prelim_rt = runtime_override
+        let valid_rt_override = runtime_override
+            .map(str::trim)
+            .filter(|r| self.is_registered_runtime(r));
+        let prelim_rt = valid_rt_override
             .map(ToString::to_string)
-            .or_else(|| wf.orchestrator.runtime.clone())
+            .or_else(|| synth_node.runtime.clone())
             .or_else(|| agent_layer.as_ref().and_then(|a| a.runtime_id.clone()))
-            .or_else(|| wf.shared.runtime.clone())
+            .or_else(|| {
+                wf.shared
+                    .runtime
+                    .clone()
+                    .filter(|r| self.is_registered_runtime(r))
+            })
             .or_else(|| ws_layer.as_ref().and_then(|w| w.default_runtime.clone()))
-            .unwrap_or_else(|| "claude-code".to_string());
+            .unwrap_or_else(|| self.fallback_registered_runtime(None).0);
         let rt_defaults = load_runtime_defaults_layer(store, &prelim_rt)?;
         let mut eff = resolve_merged_execution_config(
             ws_layer.as_ref(),
@@ -4283,7 +5080,7 @@ impl OrchestratorService {
             &synth_node,
             agent_layer.as_ref(),
         );
-        if let Some(rt) = runtime_override.filter(|s| !s.trim().is_empty()) {
+        if let Some(rt) = valid_rt_override {
             eff.runtime = rt.to_string();
             if let Some(rt_def) = load_runtime_defaults_layer(store, rt)? {
                 eff.binary_path = rt_def.binary_path;
@@ -4294,6 +5091,12 @@ impl OrchestratorService {
                 }
             }
         }
+        self.ensure_registered_effective_runtime(
+            None,
+            &mut eff,
+            model_override,
+            effort_override,
+        )?;
         if let Some(m) = model_override.filter(|s| !s.trim().is_empty()) {
             eff.model = Some(m.to_string());
         }
@@ -4301,6 +5104,68 @@ impl OrchestratorService {
             eff.reasoning_effort = Some(e.to_string());
         }
         Ok(eff)
+    }
+
+    fn is_registered_runtime(&self, rt: &str) -> bool {
+        let trimmed = rt.trim();
+        !trimmed.is_empty() && self.zpf_host.runtime_adapter(trimmed).is_ok()
+    }
+
+    fn fallback_registered_runtime(&self, flow_id: Option<&str>) -> (String, Option<String>) {
+        let store = self.engine.store();
+        if let Some(fid) = flow_id {
+            if let Ok(Some(orch_sess)) = store.latest_agent_session_for_node(fid, "_orchestrator") {
+                if self.is_registered_runtime(&orch_sess.runtime_id) {
+                    let model = orch_sess.model_id.filter(|m| !m.trim().is_empty());
+                    return (orch_sess.runtime_id, model);
+                }
+            }
+        }
+        if let Ok(Some(ws)) = store.get_workspace(&self.workspace_id) {
+            if self.is_registered_runtime(&ws.default_runtime) {
+                return (ws.default_runtime, ws.default_model);
+            }
+        }
+        if let Ok(configs) = store.list_runtime_configs() {
+            if let Some(cfg) = configs
+                .iter()
+                .find(|c| c.enabled && self.is_registered_runtime(&c.runtime_id))
+            {
+                return (cfg.runtime_id.clone(), cfg.default_model.clone());
+            }
+        }
+        ("claude-code".to_string(), None)
+    }
+
+    fn ensure_registered_effective_runtime(
+        &self,
+        flow_id: Option<&str>,
+        eff: &mut EffectiveNodeConfig,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
+    ) -> Result<(), OrchestratorError> {
+        if self.is_registered_runtime(&eff.runtime) {
+            return Ok(());
+        }
+        let store = self.engine.store();
+        let (fb_rt, fb_model) = self.fallback_registered_runtime(flow_id);
+        eff.runtime = fb_rt.clone();
+        if let Some(rt_def) = load_runtime_defaults_layer(store, &fb_rt)? {
+            eff.binary_path = rt_def.binary_path;
+            eff.extra_args = rt_def.extra_args;
+            for (k, v) in rt_def.env {
+                eff.env.entry(k).or_insert(v);
+            }
+            if model_override.is_none() {
+                eff.model = fb_model.or(rt_def.default_model);
+            }
+            if effort_override.is_none() {
+                eff.reasoning_effort = rt_def.default_reasoning_effort;
+            }
+        } else if model_override.is_none() {
+            eff.model = fb_model;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4318,7 +5183,17 @@ impl OrchestratorService {
         let pkg_root = self.engine.flow_package_root(flow_id);
         let ws_layer = store
             .get_workspace(&self.workspace_id)?
-            .map(workspace_to_merge_layer);
+            .map(workspace_to_merge_layer)
+            .map(|mut w| {
+                if let Some(ref rt) = w.default_runtime {
+                    if !self.is_registered_runtime(rt) {
+                        w.default_runtime = None;
+                        w.default_model = None;
+                        w.default_reasoning_effort = None;
+                    }
+                }
+                w
+            });
         let sub_orch = nspec.workflow.as_ref().and_then(|s| s.orchestrator.as_ref());
         let agent_ref = node_rec
             .agent_id
@@ -4331,10 +5206,60 @@ impl OrchestratorService {
             self.engine.template_root(),
             pkg_root.as_deref(),
             Some(agent_ref),
-        );
+        )
+        .map(|mut a| {
+            if let Some(ref rt) = a.runtime_id {
+                if !self.is_registered_runtime(rt) {
+                    a.runtime_id = None;
+                    a.model_id = None;
+                    a.reasoning_effort = None;
+                }
+            }
+            a
+        });
 
         let skills = nspec.skills.clone();
 
+        let valid_node_rt = node_rec
+            .runtime_id
+            .clone()
+            .filter(|r| self.is_registered_runtime(r));
+        let valid_sub_orch_rt = sub_orch
+            .and_then(|o| o.runtime.clone())
+            .filter(|r| self.is_registered_runtime(r));
+        let valid_nspec_rt = nspec
+            .runtime
+            .clone()
+            .filter(|r| self.is_registered_runtime(r));
+        let valid_wf_orch_rt = wf
+            .orchestrator
+            .runtime
+            .clone()
+            .filter(|r| self.is_registered_runtime(r));
+        let valid_wf_shared_rt = wf
+            .shared
+            .runtime
+            .clone()
+            .filter(|r| self.is_registered_runtime(r));
+        let root_orch_sess = store
+            .latest_agent_session_for_node(flow_id, "_orchestrator")
+            .ok()
+            .flatten();
+        let root_orch_rt = root_orch_sess
+            .as_ref()
+            .map(|s| s.runtime_id.as_str())
+            .filter(|r| self.is_registered_runtime(r))
+            .map(ToString::to_string);
+        let root_orch_model = root_orch_sess
+            .as_ref()
+            .and_then(|s| s.model_id.clone())
+            .filter(|m| !m.trim().is_empty());
+
+        let sub_agent_overridden = node_rec.agent_id.is_some()
+            && node_rec.agent_id.as_deref()
+                != sub_orch
+                    .map(|o| o.agent.as_str())
+                    .or(nspec.agent.as_deref());
         let synth_node = NodeSpec {
             id: nspec.id.clone(),
             order: nspec.order,
@@ -4346,16 +5271,31 @@ impl OrchestratorService {
             workflow: None,
             when: None,
             agent: Some(agent_ref.to_string()),
-            runtime: sub_orch
-                .and_then(|o| o.runtime.clone())
-                .or_else(|| node_rec.runtime_id.clone())
-                .or_else(|| nspec.runtime.clone())
-                .or_else(|| wf.orchestrator.runtime.clone()),
-            model: sub_orch
-                .and_then(|o| o.model.clone())
-                .or_else(|| node_rec.model_id.clone())
-                .or_else(|| nspec.model.clone())
-                .or_else(|| wf.orchestrator.model.clone()),
+            runtime: if sub_agent_overridden {
+                agent_layer
+                    .as_ref()
+                    .and_then(|a| a.runtime_id.clone())
+                    .or_else(|| valid_node_rt.clone())
+                    .or_else(|| valid_wf_orch_rt.clone())
+            } else {
+                valid_sub_orch_rt
+                    .or(valid_nspec_rt)
+                    .or_else(|| valid_node_rt.clone())
+                    .or(valid_wf_orch_rt)
+            },
+            model: if sub_agent_overridden {
+                agent_layer
+                    .as_ref()
+                    .and_then(|a| a.model_id.clone())
+                    .or_else(|| valid_node_rt.as_ref().and(node_rec.model_id.clone()))
+                    .or_else(|| wf.orchestrator.model.clone())
+            } else {
+                sub_orch
+                    .and_then(|o| o.model.clone())
+                    .or_else(|| nspec.model.clone())
+                    .or_else(|| valid_node_rt.as_ref().and(node_rec.model_id.clone()))
+                    .or_else(|| wf.orchestrator.model.clone())
+            },
             reasoning_effort: sub_orch
                 .and_then(|o| o.reasoning_effort.clone())
                 .or_else(|| nspec.reasoning_effort.clone())
@@ -4375,13 +5315,17 @@ impl OrchestratorService {
             prompt_brief: nspec.prompt_brief.clone(),
         };
 
-        let prelim_rt = runtime_override
+        let valid_rt_override = runtime_override
+            .map(str::trim)
+            .filter(|r| self.is_registered_runtime(r));
+        let prelim_rt = valid_rt_override
             .map(ToString::to_string)
             .or_else(|| synth_node.runtime.clone())
             .or_else(|| agent_layer.as_ref().and_then(|a| a.runtime_id.clone()))
-            .or_else(|| wf.shared.runtime.clone())
+            .or_else(|| valid_wf_shared_rt.clone())
+            .or_else(|| root_orch_rt.clone())
             .or_else(|| ws_layer.as_ref().and_then(|w| w.default_runtime.clone()))
-            .unwrap_or_else(|| "claude-code".to_string());
+            .unwrap_or_else(|| self.fallback_registered_runtime(Some(flow_id)).0);
         let rt_defaults = load_runtime_defaults_layer(store, &prelim_rt)?;
         let mut eff = resolve_merged_execution_config(
             ws_layer.as_ref(),
@@ -4390,7 +5334,19 @@ impl OrchestratorService {
             &synth_node,
             agent_layer.as_ref(),
         );
-        if let Some(rt) = runtime_override.filter(|s| !s.trim().is_empty()) {
+        if valid_rt_override.is_none()
+            && synth_node.runtime.is_none()
+            && agent_layer.as_ref().and_then(|a| a.runtime_id.as_ref()).is_none()
+            && valid_wf_shared_rt.is_none()
+        {
+            if let Some(rt) = &root_orch_rt {
+                eff.runtime = rt.clone();
+                if eff.model.is_none() {
+                    eff.model = root_orch_model.clone();
+                }
+            }
+        }
+        if let Some(rt) = valid_rt_override {
             eff.runtime = rt.to_string();
             if let Some(rt_def) = load_runtime_defaults_layer(store, rt)? {
                 eff.binary_path = rt_def.binary_path;
@@ -4401,6 +5357,12 @@ impl OrchestratorService {
                 }
             }
         }
+        self.ensure_registered_effective_runtime(
+            Some(flow_id),
+            &mut eff,
+            model_override,
+            effort_override,
+        )?;
         if let Some(m) = model_override.filter(|s| !s.trim().is_empty()) {
             eff.model = Some(m.to_string());
         }
@@ -5228,6 +6190,130 @@ fn format_incoming_agent_message(msg: &AgentMessageRecord) -> String {
     out
 }
 
+struct ApprovalToolMessage {
+    output_json: String,
+    metadata: serde_json::Value,
+    wake_prompt: String,
+}
+
+fn build_approval_tool_message(
+    record: &ApprovalRecord,
+    verdict: &ApprovalVerdict,
+) -> ApprovalToolMessage {
+    let (tool_name, tool_short_name) = match record.kind {
+        ApprovalKind::Question => ("mcp__zeroflow-core__zf_ask", "zf_ask"),
+        ApprovalKind::Permission => (
+            "mcp__zeroflow-core__zf_permission_request",
+            "zf_permission_request",
+        ),
+        ApprovalKind::ArtifactReview => ("mcp__zeroflow-core__zf_review_submit", "zf_review_submit"),
+        ApprovalKind::PlanGate => ("mcp__zeroflow-core__zf_dynamic_expand", "zf_dynamic_expand"),
+    };
+
+    let (approval_title, target_val) = match &record.payload {
+        ApprovalPayload::Question {
+            title,
+            prompt,
+            fields,
+        } => (
+            title.as_str(),
+            serde_json::json!({
+                "approval_id": record.approval_id,
+                "title": title,
+                "prompt": prompt,
+                "fields": fields,
+            }),
+        ),
+        ApprovalPayload::Permission {
+            title,
+            action,
+            resource,
+            reason,
+        } => (
+            title.as_str(),
+            serde_json::json!({
+                "approval_id": record.approval_id,
+                "title": title,
+                "action": action,
+                "resource": resource,
+                "reason": reason,
+            }),
+        ),
+        ApprovalPayload::PlanGate {
+            title,
+            summary,
+            tasks,
+        } => (
+            title.as_str(),
+            serde_json::json!({
+                "approval_id": record.approval_id,
+                "title": title,
+                "summary": summary,
+                "tasks": tasks,
+            }),
+        ),
+        ApprovalPayload::ArtifactReview {
+            title,
+            artifact_key,
+            patchset_version,
+            ..
+        } => (
+            title.as_str(),
+            serde_json::json!({
+                "approval_id": record.approval_id,
+                "title": title,
+                "artifact_key": artifact_key,
+                "patchset_version": patchset_version,
+            }),
+        ),
+    };
+
+    let output_val = serde_json::json!({
+        "status": "approved",
+        "approval_id": record.approval_id,
+        "verdict": verdict,
+    });
+    let output_json =
+        serde_json::to_string_pretty(&output_val).unwrap_or_else(|_| "{}".to_string());
+    let target_json = serde_json::to_string(&target_val).unwrap_or_else(|_| "{}".to_string());
+
+    let recorded_tool = RecordedToolCall {
+        id: record.approval_id.clone(),
+        kind: "command".to_string(),
+        title: tool_name.to_string(),
+        target: Some(target_json),
+        status: "done".to_string(),
+        duration_ms: None,
+        output: Some(output_json.clone()),
+    };
+
+    let metadata = serde_json::json!({
+        "approval_result": true,
+        "approval_id": record.approval_id,
+        "approval_kind": record.kind,
+        "approval_title": approval_title,
+        "tool_name": tool_name,
+        "verdict": verdict,
+        "tool_calls": [&recorded_tool],
+        "work_entries": [
+            RecordedWorkEntry::Tool {
+                tool: recorded_tool,
+            }
+        ],
+    });
+
+    let wake_prompt = format!(
+        "人类已完成审批单 `{}`（`{}`）的回复，工具返回裁决结果如下：\n```json\n{}\n```\n请基于以上审批结果继续完成当前任务。",
+        record.approval_id, tool_short_name, output_json
+    );
+
+    ApprovalToolMessage {
+        output_json,
+        metadata,
+        wake_prompt,
+    }
+}
+
 fn extract_user_request(inputs_json: &str) -> Option<String> {
     let val: serde_json::Value = serde_json::from_str(inputs_json).ok()?;
     for key in ["user_request", "requirement", "bug_report"] {
@@ -5251,7 +6337,6 @@ fn build_task_node_prompt(
     user_request: Option<&str>,
 ) -> String {
     let mut out = String::new();
-    // 保留原始指令在最前（兼容 ZeroRuntime `[SIM:...]` 仿真指令按行解析）
     out.push_str(brief);
     out.push_str("\n\n---\n### ZeroFlow 节点执行上下文\n");
     out.push_str(&format!(
@@ -6293,5 +7378,95 @@ nodes:
         let sliced = slice_history_after_session_boundary(all_items, 6);
         assert_eq!(sliced.len(), 1);
         assert_eq!(sliced[0].content, "new question");
+    }
+
+    #[tokio::test]
+    async fn wake_after_approval_records_tool_result_instead_of_human_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().join("ws");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        let tpl_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("ZeroFlow root")
+            .to_path_buf();
+        let runtime_dir = dir.path().join("runtime");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+
+        let store = Store::open(&dir.path().join("host.db")).unwrap();
+        let engine = WorkflowEngine::new("ws-apr", "Test", &ws_root, &tpl_root, store.clone())
+            .unwrap();
+        let zpf_host = Arc::new(ZeroFlowZpfHost::boot(&runtime_dir, &ws_root).await.unwrap());
+        let orch = OrchestratorService::new(
+            engine.clone(),
+            zpf_host,
+            RunTokenSigner::random(),
+            "ipc://test",
+            "ws-apr",
+        );
+
+        let yaml = r#"
+schema: zeroflow/v1
+id: test-apr-wf
+name: Approval Wake Workflow
+version: 0.1.0
+orchestrator:
+  runtime: unregistered-test-rt
+nodes:
+  - id: task1
+    order: 1
+    name: Task 1
+    agent: zf.core/worker
+    runtime: unregistered-test-rt
+"#;
+        engine
+            .start_flow("flow-apr-1", yaml, serde_json::json!({}))
+            .unwrap();
+
+        let apr = engine
+            .approvals()
+            .create_approval(
+                "flow-apr-1",
+                "_orchestrator",
+                ApprovalKind::Question,
+                ApprovalPayload::Question {
+                    title: "失败恢复方案".into(),
+                    prompt: "请选择恢复方式".into(),
+                    fields: vec![],
+                },
+                Some("sess-orch-1"),
+            )
+            .unwrap();
+        let verdict = ApprovalVerdict::Answered {
+            answers: serde_json::json!({ "recovery": "暂停工作流，等待运行时维护" }),
+        };
+        let out = engine
+            .submit_approval(&apr.approval_id, verdict.clone())
+            .unwrap();
+
+        let recorded = orch
+            .wake_after_approval(&out.record, &verdict, Duration::from_secs(30), None)
+            .unwrap();
+        assert_eq!(recorded.role, "tool_result");
+        assert_eq!(recorded.channel, "orchestrator");
+
+        let orch_items = store
+            .list_transcript_items("flow-apr-1", Some("orchestrator"), None)
+            .unwrap();
+        assert!(
+            orch_items.iter().all(|i| i.role != "human"),
+            "审批结果绝不可作为 human 人类消息落盘"
+        );
+        assert_eq!(orch_items.len(), 1);
+        let meta: serde_json::Value = serde_json::from_str(&orch_items[0].metadata_json).unwrap();
+        assert_eq!(meta["approval_result"], true);
+        assert_eq!(meta["approval_id"], apr.approval_id);
+        assert_eq!(meta["tool_name"], "mcp__zeroflow-core__zf_ask");
+        assert_eq!(meta["tool_calls"][0]["title"], "mcp__zeroflow-core__zf_ask");
+        assert_eq!(meta["work_entries"][0]["entry_kind"], "tool");
+        assert!(meta["tool_calls"][0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("暂停工作流，等待运行时维护"));
     }
 }

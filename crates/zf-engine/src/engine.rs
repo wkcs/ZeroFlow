@@ -11,9 +11,10 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zf_contracts::dsl::{
-    default_outputs_for_kind, find_node_spec, parse_workflow_yaml, resolve_effective_node_config,
-    serialize_workflow_yaml, validate_workflow, ArtifactSpec, EdgeSpec, NodeKind, NodeSpec,
-    OutputKind, WorkflowSpec,
+    default_outputs_for_kind, find_node_spec, find_node_spec_mut_exact, parse_workflow_yaml,
+    resolve_effective_node_config, serialize_workflow_yaml, validate_workflow, ArtifactSpec,
+    EdgeSpec, NodeKind, NodeSpec, OrchestratorSpec, OutputKind, WorkflowSpec,
+    DEFAULT_CORE_ORCHESTRATOR_AGENT,
 };
 use zf_contracts::expr::eval_bool;
 use zf_contracts::ipc::{DynamicSplitEdge, DynamicSplitItem};
@@ -421,26 +422,29 @@ impl WorkflowEngine {
             let (agent_id, runtime_id, model_id) = match node.kind {
                 NodeKind::Task => {
                     let eff = resolve_effective_node_config(wf, node, None);
-                    (eff.agent, Some(eff.runtime), eff.model)
+                    let explicit_rt = node
+                        .runtime
+                        .clone()
+                        .or_else(|| wf.shared.runtime.clone());
+                    (eff.agent, explicit_rt, eff.model)
                 }
                 NodeKind::Workflow => {
                     let sub_orch = node.workflow.as_ref().and_then(|s| s.orchestrator.as_ref());
                     let agent = sub_orch
                         .map(|o| o.agent.clone())
                         .or_else(|| node.agent.clone())
-                        .unwrap_or_else(|| "zf.core/orchestrator".to_string());
+                        .unwrap_or_else(|| wf.orchestrator.agent.clone());
                     let rt = sub_orch
                         .and_then(|o| o.runtime.clone())
                         .or_else(|| node.runtime.clone())
                         .or_else(|| wf.orchestrator.runtime.clone())
-                        .or_else(|| wf.shared.runtime.clone())
-                        .unwrap_or_else(|| "zero".to_string());
+                        .or_else(|| wf.shared.runtime.clone());
                     let model = sub_orch
                         .and_then(|o| o.model.clone())
                         .or_else(|| node.model.clone())
                         .or_else(|| wf.orchestrator.model.clone())
                         .or_else(|| wf.shared.model.clone());
-                    (Some(agent), Some(rt), model)
+                    (Some(agent), rt, model)
                 }
                 NodeKind::Start | NodeKind::End => (None, None, None),
             };
@@ -610,6 +614,252 @@ impl WorkflowEngine {
         Ok(())
     }
 
+    fn has_dynamic_ancestor(
+        &self,
+        flow_id: &str,
+        parent_key: Option<&str>,
+    ) -> Result<bool, EngineError> {
+        let mut cur = parent_key.map(ToString::to_string);
+        let mut visited = HashSet::new();
+        while let Some(pk) = cur {
+            if !visited.insert(pk.clone()) {
+                break;
+            }
+            match self.store.get_node(flow_id, &pk) {
+                Ok(parent) => {
+                    if parent.is_dynamic {
+                        return Ok(true);
+                    }
+                    cur = parent.parent_node_key;
+                }
+                Err(StoreError::NotFound(_)) => break,
+                Err(e) => return Err(EngineError::Store(e)),
+            }
+        }
+        Ok(false)
+    }
+
+    /// 为工作流实例中的节点指定或更新 Agent（支持普通节点、子工作流节点、动态容器、动态裂化子节点及未展开的动态模板节点）。
+    pub fn update_node_agent(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        agent_id: Option<&str>,
+        runtime_id: Option<&str>,
+        model_id: Option<&str>,
+    ) -> Result<NodeRecord, EngineError> {
+        let flow = self.store.get_flow(flow_id)?;
+        if matches!(parse_flow_status(&flow.status), FlowStatus::Archived) {
+            return Err(EngineError::Rejected(
+                "已归档的工作流不允许修改节点 Agent".into(),
+            ));
+        }
+
+        let cleaned_agent = agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let cleaned_runtime = runtime_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let cleaned_model = model_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        match self.store.get_node(flow_id, node_key) {
+            Ok(mut node) => {
+                if matches!(node.kind.as_str(), "start" | "end") {
+                    return Err(EngineError::Rejected(
+                        "开始/结束控制节点不支持指定 Agent".into(),
+                    ));
+                }
+                if node.kind == "workflow" && cleaned_agent.is_none() {
+                    return Err(EngineError::Rejected(
+                        "工作流节点必须指定一个编排 Agent".into(),
+                    ));
+                }
+                let cur_status = parse_node_status(&node.status);
+                if matches!(
+                    cur_status,
+                    NodeStatus::Running
+                        | NodeStatus::Expanding
+                        | NodeStatus::Verifying
+                        | NodeStatus::WaitingForApproval
+                ) {
+                    return Err(EngineError::Rejected(format!(
+                        "节点 `{node_key}` 当前处于 `{}` 状态，请先停止该节点后再更改 Agent",
+                        node.status
+                    )));
+                }
+
+                let prev_agent = node.agent_id.clone();
+                let changed = prev_agent != cleaned_agent;
+                node.agent_id = cleaned_agent.clone();
+                node.runtime_id = cleaned_runtime.clone();
+                node.model_id = cleaned_model.clone();
+                if changed {
+                    node.resume_session_id = None;
+                }
+                self.store.upsert_node(&node)?;
+
+                let has_dyn_anc =
+                    self.has_dynamic_ancestor(flow_id, node.parent_node_key.as_deref())?;
+                if !has_dyn_anc {
+                    if let Ok(mut wf) = parse_workflow_yaml(&flow.workflow_yaml) {
+                        if let Some(spec) = find_node_spec_mut_exact(&mut wf, node_key) {
+                            apply_agent_to_spec(
+                                spec,
+                                cleaned_agent.as_deref(),
+                                cleaned_runtime.is_some(),
+                                cleaned_model.is_some(),
+                            );
+                            validate_workflow(&wf)?;
+                            let updated_yaml = serialize_workflow_yaml(&wf)?;
+                            self.store
+                                .update_flow_workflow_yaml(flow_id, &updated_yaml)?;
+                            self.vault.write_managed_file(
+                                flow_id,
+                                "flow.yaml",
+                                updated_yaml.as_bytes(),
+                            )?;
+                        }
+                    }
+                }
+
+                self.vault.append_event_and_refresh(
+                    flow_id,
+                    "node_agent_updated",
+                    "human",
+                    Some(node_key),
+                    &serde_json::json!({
+                        "previous_agent": prev_agent,
+                        "agent_id": node.agent_id,
+                        "runtime_id": node.runtime_id,
+                        "model_id": node.model_id,
+                    }),
+                )?;
+                Ok(node)
+            }
+            Err(StoreError::NotFound(_)) => {
+                // 未实例化节点：检查是否为未展开动态子工作流内的模板节点（如 `dev-tasks/implement`）
+                let mut wf = parse_workflow_yaml(&flow.workflow_yaml)?;
+                let (prev_agent, template_record) = {
+                    let Some(spec) = find_node_spec_mut_exact(&mut wf, node_key) else {
+                        return Err(EngineError::Store(StoreError::NotFound(format!(
+                            "节点 {flow_id}/{node_key}"
+                        ))));
+                    };
+                    if matches!(spec.kind, NodeKind::Start | NodeKind::End) {
+                        return Err(EngineError::Rejected(
+                            "开始/结束控制节点不支持指定 Agent".into(),
+                        ));
+                    }
+                    if spec.kind == NodeKind::Workflow && cleaned_agent.is_none() {
+                        return Err(EngineError::Rejected(
+                            "工作流节点必须指定一个编排 Agent".into(),
+                        ));
+                    }
+
+                    let parent_key = node_key
+                        .rsplit_once('/')
+                        .map(|(p, _)| p.to_string());
+                    if let Some(ref pk) = parent_key {
+                        if let Ok(parent_node) = self.store.get_node(flow_id, pk) {
+                            if matches!(
+                                parse_node_status(&parent_node.status),
+                                NodeStatus::Expanding
+                            ) {
+                                return Err(EngineError::Rejected(format!(
+                                    "动态节点 `{pk}` 正在展开中，暂不可修改内部模板 Agent"
+                                )));
+                            }
+                        }
+                    }
+
+                    let prev = if spec.kind == NodeKind::Workflow {
+                        spec.workflow
+                            .as_ref()
+                            .and_then(|s| s.orchestrator.as_ref())
+                            .map(|o| o.agent.clone())
+                            .or_else(|| spec.agent.clone())
+                    } else {
+                        spec.agent.clone()
+                    };
+
+                    apply_agent_to_spec(
+                        spec,
+                        cleaned_agent.as_deref(),
+                        cleaned_runtime.is_some(),
+                        cleaned_model.is_some(),
+                    );
+
+                    let outputs = if spec.outputs.is_empty() {
+                        default_outputs_for_kind(spec.kind)
+                    } else {
+                        spec.outputs.clone()
+                    };
+                    let rec = NodeRecord {
+                        flow_id: flow_id.to_string(),
+                        node_key: node_key.to_string(),
+                        parent_node_key: parent_key.clone(),
+                        node_id: spec.id.clone(),
+                        title: spec.name.clone(),
+                        dir_rel_path: format!("{:02}-{}", spec.order, spec.id),
+                        kind: node_kind_str(spec.kind).to_string(),
+                        is_dynamic: spec.dynamic,
+                        mode: "template_preview".to_string(),
+                        status: node_status_str(NodeStatus::Pending).to_string(),
+                        depends_on: spec
+                            .depends_on
+                            .iter()
+                            .map(|d| match &parent_key {
+                                Some(pk) => format!("{pk}/{d}"),
+                                None => d.clone(),
+                            })
+                            .collect(),
+                        outputs,
+                        active_output: None,
+                        agent_id: cleaned_agent.clone(),
+                        runtime_id: cleaned_runtime.clone(),
+                        model_id: cleaned_model.clone(),
+                        resume_session_id: None,
+                        last_summary: None,
+                        attempts: 0,
+                        rework_count: 0,
+                        human_turns: 0,
+                        started_at: None,
+                        finished_at: None,
+                    };
+                    (prev, rec)
+                };
+
+                validate_workflow(&wf)?;
+                let updated_yaml = serialize_workflow_yaml(&wf)?;
+                self.store
+                    .update_flow_workflow_yaml(flow_id, &updated_yaml)?;
+                self.vault
+                    .write_managed_file(flow_id, "flow.yaml", updated_yaml.as_bytes())?;
+                self.vault.append_event_and_refresh(
+                    flow_id,
+                    "node_agent_updated",
+                    "human",
+                    Some(node_key),
+                    &serde_json::json!({
+                        "previous_agent": prev_agent,
+                        "agent_id": template_record.agent_id,
+                        "runtime_id": template_record.runtime_id,
+                        "model_id": template_record.model_id,
+                        "template_preview": true,
+                    }),
+                )?;
+                Ok(template_record)
+            }
+            Err(e) => Err(EngineError::Store(e)),
+        }
+    }
+
     pub fn interrupt_node(&self, flow_id: &str, node_key: &str) -> Result<NodeRecord, EngineError> {
         let mut node = self.store.get_node(flow_id, node_key)?;
         let cur = parse_node_status(&node.status);
@@ -676,6 +926,7 @@ impl WorkflowEngine {
         if matches!(
             cur,
             NodeStatus::Running
+                | NodeStatus::Expanding
                 | NodeStatus::Verifying
                 | NodeStatus::Ready
                 | NodeStatus::Reworking
@@ -944,16 +1195,52 @@ impl WorkflowEngine {
 
         let mut container = self.store.get_node(flow_id, container_key)?;
         let cur = parse_node_status(&container.status);
+
+        // 若容器已停在 WaitingPlanApproval 且存在未裁决的 PlanGate 审批单，则幂等返回以避免重复建单
+        if cur == NodeStatus::WaitingPlanApproval {
+            let has_pending_plan_gate = self
+                .store
+                .list_approvals(flow_id)?
+                .into_iter()
+                .any(|a| {
+                    a.node_key == container_key
+                        && a.kind == ApprovalKind::PlanGate
+                        && a.status == ApprovalStatus::Pending
+                });
+            if has_pending_plan_gate {
+                return Ok(container);
+            }
+        }
+
+        // 若容器处于 Running 且已存在动态展开子节点，禁止重复覆盖展开（未展开的空容器允许从 Running/Failed/Interrupted/Reworking 展开）
+        let existing_children_count = self
+            .store
+            .list_nodes(flow_id)?
+            .into_iter()
+            .filter(|n| n.parent_node_key.as_deref() == Some(container_key))
+            .count();
+        if existing_children_count > 0 && cur == NodeStatus::Running {
+            return Err(EngineError::Rejected(format!(
+                "动态节点 `{container_key}` 已展开（已有 {existing_children_count} 个子节点），无需重复展开；请通过 `zf_flow_status` 查看内部子任务或对指定子任务触发返工"
+            )));
+        }
+
+        // 先校验状态迁移与上游计划合法性，再落盘进入 Expanding，防止计划校验失败导致容器卡死在 expanding
         ensure_node_transition(container_key, cur, NodeStatus::Expanding)?;
+        let plan = self.load_and_validate_dynamic_plan(flow_id, node_spec)?;
+        let constraints = node_spec.constraints.clone().unwrap_or_default();
+
         container.status = node_status_str(NodeStatus::Expanding).to_string();
-        container.attempts += 1;
+        if !matches!(cur, NodeStatus::Running | NodeStatus::Expanding) {
+            container.attempts += 1;
+        } else {
+            container.attempts = container.attempts.max(1);
+        }
         if container.started_at.is_none() {
             container.started_at = Some(Utc::now().to_rfc3339());
         }
+        container.finished_at = None;
         self.store.upsert_node(&container)?;
-
-        let plan = self.load_and_validate_dynamic_plan(flow_id, node_spec)?;
-        let constraints = node_spec.constraints.clone().unwrap_or_default();
 
         if constraints.approve_plan_before_expand {
             ensure_node_transition(
@@ -1032,7 +1319,7 @@ impl WorkflowEngine {
             }
         }
 
-        // 将 container 状态置为 Running
+        // 将 container 状态置为 Running（支持 Ready/Expanding/WaitingPlanApproval/Reworking/Failed/Interrupted 恢复展开）
         let mut container = self.store.get_node(flow_id, container_key)?;
         let cur = parse_node_status(&container.status);
         if matches!(
@@ -1041,9 +1328,12 @@ impl WorkflowEngine {
                 | NodeStatus::Expanding
                 | NodeStatus::WaitingPlanApproval
                 | NodeStatus::Reworking
+                | NodeStatus::Failed
+                | NodeStatus::Interrupted
         ) {
             ensure_node_transition(container_key, cur, NodeStatus::Running)?;
             container.status = node_status_str(NodeStatus::Running).to_string();
+            container.finished_at = None;
             if container.attempts == 0 {
                 container.attempts = 1;
             }
@@ -1074,6 +1364,7 @@ impl WorkflowEngine {
         if cur != NodeStatus::Running {
             ensure_node_transition(container_key, cur, NodeStatus::Running)?;
             container.status = node_status_str(NodeStatus::Running).to_string();
+            container.finished_at = None;
             self.store.upsert_node(&container)?;
         }
         self.store.update_flow_status(
@@ -1229,33 +1520,45 @@ impl WorkflowEngine {
                 .workflow
                 .as_ref()
                 .and_then(|s| s.orchestrator.as_ref());
-            let runtime = item
-                .runtime
-                .clone()
-                .or_else(|| sub_orch.and_then(|o| o.runtime.clone()))
-                .or_else(|| container_spec.runtime.clone())
-                .or_else(|| wf.orchestrator.runtime.clone())
-                .or_else(|| wf.shared.runtime.clone());
-            let model = item
-                .model
-                .clone()
-                .or_else(|| sub_orch.and_then(|o| o.model.clone()))
-                .or_else(|| container_spec.model.clone())
-                .or_else(|| wf.orchestrator.model.clone())
-                .or_else(|| wf.shared.model.clone());
-            let agent = item
-                .agent
-                .clone()
-                .or_else(|| {
-                    if container_spec.kind == NodeKind::Workflow {
-                        sub_orch
-                            .map(|o| o.agent.clone())
-                            .or_else(|| container_spec.agent.clone())
-                            .or_else(|| Some("zf.core/orchestrator".to_string()))
-                    } else {
-                        container_spec.agent.clone()
-                    }
-                });
+            let (agent, runtime, model) = if container_spec.kind == NodeKind::Workflow {
+                let ag = container
+                    .agent_id
+                    .clone()
+                    .or_else(|| sub_orch.map(|o| o.agent.clone()))
+                    .or_else(|| container_spec.agent.clone())
+                    .or_else(|| Some(wf.orchestrator.agent.clone()));
+                let rt = container
+                    .runtime_id
+                    .clone()
+                    .or_else(|| sub_orch.and_then(|o| o.runtime.clone()))
+                    .or_else(|| container_spec.runtime.clone())
+                    .or_else(|| wf.orchestrator.runtime.clone())
+                    .or_else(|| wf.shared.runtime.clone());
+                let md = container
+                    .model_id
+                    .clone()
+                    .or_else(|| sub_orch.and_then(|o| o.model.clone()))
+                    .or_else(|| container_spec.model.clone())
+                    .or_else(|| wf.orchestrator.model.clone())
+                    .or_else(|| wf.shared.model.clone());
+                (ag, rt, md)
+            } else {
+                let ag = container
+                    .agent_id
+                    .clone()
+                    .or_else(|| container_spec.agent.clone());
+                let rt = container
+                    .runtime_id
+                    .clone()
+                    .or_else(|| container_spec.runtime.clone())
+                    .or_else(|| wf.shared.runtime.clone());
+                let md = container
+                    .model_id
+                    .clone()
+                    .or_else(|| container_spec.model.clone())
+                    .or_else(|| wf.shared.model.clone());
+                (ag, rt, md)
+            };
 
             let deps_from_edges: Vec<String> = raw_edges
                 .iter()
@@ -1712,6 +2015,10 @@ impl WorkflowEngine {
 
         let dir_rel = format!("{:02}-{}", new_node.order, new_node.id);
         self.vault.ensure_sub_dir(flow_id, &dir_rel)?;
+        let explicit_rt = new_node
+            .runtime
+            .clone()
+            .or_else(|| wf.shared.runtime.clone());
         let eff = resolve_effective_node_config(&wf, &new_node, None);
         self.store.upsert_node(&NodeRecord {
             flow_id: flow_id.to_string(),
@@ -1728,7 +2035,7 @@ impl WorkflowEngine {
             outputs: default_outputs_for_kind(new_node.kind),
             active_output: None,
             agent_id: eff.agent,
-            runtime_id: Some(eff.runtime),
+            runtime_id: explicit_rt,
             model_id: eff.model,
             resume_session_id: None,
             last_summary: None,
@@ -2504,6 +2811,54 @@ fn copy_package_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn apply_agent_to_spec(
+    spec: &mut NodeSpec,
+    agent_id: Option<&str>,
+    clear_legacy_runtime: bool,
+    clear_legacy_model: bool,
+) {
+    match spec.kind {
+        NodeKind::Workflow => {
+            let target_agent = agent_id
+                .unwrap_or(DEFAULT_CORE_ORCHESTRATOR_AGENT)
+                .to_string();
+            if let Some(sub) = spec.workflow.as_mut() {
+                if let Some(orch) = sub.orchestrator.as_mut() {
+                    orch.agent = target_agent.clone();
+                    if clear_legacy_runtime {
+                        orch.runtime = None;
+                    }
+                    if clear_legacy_model {
+                        orch.model = None;
+                    }
+                } else {
+                    sub.orchestrator = Some(OrchestratorSpec {
+                        agent: target_agent.clone(),
+                        ..Default::default()
+                    });
+                }
+            }
+            spec.agent = Some(target_agent);
+            if clear_legacy_runtime {
+                spec.runtime = None;
+            }
+            if clear_legacy_model {
+                spec.model = None;
+            }
+        }
+        NodeKind::Task => {
+            spec.agent = agent_id.map(ToString::to_string);
+            if clear_legacy_runtime {
+                spec.runtime = None;
+            }
+            if clear_legacy_model {
+                spec.model = None;
+            }
+        }
+        NodeKind::Start | NodeKind::End => {}
+    }
 }
 
 fn node_kind_str(kind: NodeKind) -> &'static str {

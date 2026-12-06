@@ -105,8 +105,8 @@ version: 2.0.0
 description: start -> 需求澄清 -> 方案设计 -> 任务拆分 -> 并行研发子工作流(dynamic) -> 动态验收(dynamic) -> end
 orchestrator:
   agent: zf.core/orchestrator
-  runtime: zero
-  model: zero/deterministic-v1
+  runtime: claude-code
+  model: claude-sonnet-4-6
 shared:
   runtime: codex
   skills: [zf-core]
@@ -164,7 +164,7 @@ nodes:
     workflow:
       orchestrator:
         agent: zf.core/orchestrator
-        runtime: zero
+        runtime: claude-code
       nodes:
         - id: start
           order: 0
@@ -181,7 +181,7 @@ nodes:
           name: 单测与校验
           kind: task
           agent: builtins/agents/tester.md
-          runtime: zero
+          runtime: claude-code
           outputs:
             - id: next
               kind: next
@@ -255,7 +255,7 @@ version: 2.1.0
 description: 四阶段根因复现诊断 -> 修复与两阶段审查子工作流 -> 全量回归验收评审并归档
 orchestrator:
   agent: builtins/agents/orchestrator.md
-  runtime: zero
+  runtime: claude-code
 nodes:
   - id: start
     order: 0
@@ -274,7 +274,7 @@ nodes:
     workflow:
       orchestrator:
         agent: zf.core/orchestrator
-        runtime: zero
+        runtime: claude-code
       nodes:
         - id: start
           order: 0
@@ -348,7 +348,7 @@ version: 2.0.0
 description: 扫描 .zeroflow 只读防线、WIT 契约边界与依赖签名
 orchestrator:
   agent: builtins/agents/orchestrator.md
-  runtime: zero
+  runtime: claude-code
 nodes:
   - id: start
     order: 0
@@ -561,9 +561,9 @@ const state: {
         ],
         active_output: "next",
         agent_id: "builtins/agents/analyst.md",
-        runtime_id: "zero",
-        model_id: "zero/deterministic-v1",
-        resume_session_id: "zero-sess-101",
+        runtime_id: "claude-code",
+        model_id: "claude-sonnet-4-6",
+        resume_session_id: "claude-sess-101",
         last_summary: "需求澄清 PRD 已完成并归档",
         attempts: 1,
         rework_count: 0,
@@ -745,8 +745,8 @@ const state: {
         ],
         active_output: null,
         agent_id: "builtins/agents/tester.md",
-        runtime_id: "zero",
-        model_id: "zero/deterministic-v1",
+        runtime_id: "claude-code",
+        model_id: "claude-sonnet-4-6",
         resume_session_id: null,
         last_summary: null,
         attempts: 0,
@@ -944,7 +944,7 @@ const state: {
         reason: "需要验证所有新 UI 组件与主题 CSS 在 TypeScript strict 模式下的编译输出。",
       },
       verdict: null,
-      resume_session_id: "zero-sess-102",
+      resume_session_id: "claude-sess-102",
       created_at: "2026-12-05T14:40:00Z",
       resolved_at: null,
     },
@@ -983,7 +983,7 @@ const state: {
           notes: "参考 Codex 与 T3 Code，支持亮暗切换与多主题预设",
         },
       },
-      resume_session_id: "zero-sess-101",
+      resume_session_id: "claude-sess-101",
       created_at: "2026-12-05T10:18:00Z",
       resolved_at: "2026-12-05T10:19:40Z",
     },
@@ -1290,34 +1290,6 @@ const state: {
   },
   marketLayouts: {},
   runtimes: [
-    {
-      id: "zero",
-      display_name: "ZeroAgent Builtin Runtime",
-      cli_version: "0.1.0",
-      binary_path: "builtin://zf.runtime.zero",
-      online: true,
-      authenticated: true,
-      account_label: "ZeroPluginFW 内核内置",
-      status_message: "内置确定性 ZeroPluginFW Runtime 已就绪（零外部依赖）",
-      capabilities: {
-        supports_resume: true,
-        supports_tool_blacklist: true,
-        supports_hooks: true,
-        supports_mcp: true,
-        supports_reasoning_effort: false,
-      },
-      models: [
-        {
-          id: "zero/deterministic-v1",
-          display_name: "Zero Deterministic v1",
-          context_window: 128000,
-          description: "确定性本地仿真",
-          is_default: true,
-          default_reasoning_effort: null,
-          supported_reasoning_efforts: [],
-        },
-      ],
-    },
     {
       id: "codex",
       display_name: "OpenAI Codex CLI",
@@ -1889,6 +1861,7 @@ export const mockBackend = {
       artifacts: state.artifactsByFlow[flow.flow_id] ?? [],
       approvals: state.approvals.filter((a) => a.flow_id === flow.flow_id),
       agent_sessions: agentSessions,
+      package_agents: [],
       readme_md: `<!-- ZEROFLOW:AUTO-GENERATED:HEADER -->\n# 工作流运行报告：${flow.workflow_name} (\`${flow.flow_id}\`)\n\n> 本文件由 ZeroFlow Core (\`zf\` CLI) 自动维护并受只读基线保护，禁止任何 Agent 直接编辑。\n\n- **模板**：\`${flow.workflow_id}@${flow.workflow_version}\`\n- **当前状态**：\`${flow.status}\`（当前活跃：\`${flow.active_node_key ?? "无"}\`）\n- **累计指标**：返工次数 \`${flow.total_reworks}\` | 人工参与次数 \`${flow.total_human_turns}\`\n\n## 1. 节点执行总览\n\n| 节点 | 类型 | 状态 | Runtime |\n| --- | --- | --- | --- |\n${nodes
         .slice(0, 6)
         .map((n) => `| \`${n.node_key}\` (${n.title}) | \`${n.kind}\` | \`${n.status}\` | ${n.runtime_id ?? "-"} |`)
@@ -1902,6 +1875,150 @@ export const mockBackend = {
   listAgentSessions: async (flowId: string): Promise<AgentSessionRecord[]> => {
     const detail = await mockBackend.getFlowDetail("ws-preview", flowId);
     return detail.agent_sessions;
+  },
+
+  updateNodeAgent: async (
+    _ws: string,
+    flowId: string,
+    nodeKey: string,
+    agentId: string | null
+  ): Promise<NodeRecord> => {
+    const flow = state.flows.find((f) => f.flow_id === flowId) ?? state.flows[0];
+    if (flow.status === "archived") {
+      throw new Error("已归档的工作流不允许修改节点 Agent");
+    }
+    const cleanAgent = agentId?.trim() ? agentId.trim() : null;
+    const matchedAgent = cleanAgent
+      ? state.agents.find((a) => a.id === cleanAgent) ?? null
+      : null;
+
+    const list = ensureNodesForFlow(flow.flow_id);
+    const byKey = new Map(list.map((n) => [n.node_key, n]));
+    const target = byKey.get(nodeKey);
+
+    const mutateYamlSpec = () => {
+      if (!flow.workflow_yaml?.trim()) return null;
+      try {
+        const doc = yaml.load(flow.workflow_yaml) as {
+          nodes?: Array<{
+            id: string;
+            name?: string;
+            order?: number;
+            kind?: string;
+            dynamic?: boolean;
+            agent?: string;
+            workflow?: { orchestrator?: { agent: string }; nodes?: unknown[] };
+          }>;
+        } | null;
+        if (!doc || !Array.isArray(doc.nodes)) return null;
+        const segs = nodeKey.split("/").filter(Boolean);
+        let curList = doc.nodes;
+        let found: (typeof doc.nodes)[number] | null = null;
+        for (let i = 0; i < segs.length; i++) {
+          const hit = curList.find((n) => n.id === segs[i]);
+          if (!hit) return null;
+          if (i === segs.length - 1) {
+            found = hit;
+          } else if (hit.workflow && Array.isArray(hit.workflow.nodes)) {
+            curList = hit.workflow.nodes as typeof doc.nodes;
+          } else {
+            return null;
+          }
+        }
+        if (!found) return null;
+        const kind = found.kind ?? (found.workflow ? "workflow" : "task");
+        if (kind === "start" || kind === "end") {
+          throw new Error("开始/结束控制节点不支持指定 Agent");
+        }
+        if (kind === "workflow") {
+          if (!cleanAgent) throw new Error("工作流节点必须指定一个编排 Agent");
+          found.workflow = found.workflow ?? { nodes: [] };
+          found.workflow.orchestrator = {
+            ...(found.workflow.orchestrator ?? { agent: cleanAgent }),
+            agent: cleanAgent,
+          };
+          found.agent = cleanAgent;
+        } else if (cleanAgent) {
+          found.agent = cleanAgent;
+        } else {
+          delete found.agent;
+        }
+        flow.workflow_yaml = yaml.dump(doc, { lineWidth: -1, noRefs: true });
+        flow.updated_at = new Date().toISOString();
+        return found;
+      } catch (e) {
+        if (e instanceof Error && e.message.includes("节点")) throw e;
+        return null;
+      }
+    };
+
+    if (target) {
+      if (target.kind === "start" || target.kind === "end") {
+        throw new Error("开始/结束控制节点不支持指定 Agent");
+      }
+      if (target.kind === "workflow" && !cleanAgent) {
+        throw new Error("工作流节点必须指定一个编排 Agent");
+      }
+      if (
+        ["running", "expanding", "verifying", "waiting_for_approval", "waiting_approval"].includes(
+          target.status
+        )
+      ) {
+        throw new Error(`节点 ${nodeKey} 当前处于运行中状态，请先停止该节点后再更改 Agent`);
+      }
+      if (target.agent_id !== cleanAgent) {
+        target.resume_session_id = null;
+      }
+      target.agent_id = cleanAgent;
+      target.runtime_id = matchedAgent?.runtime_id ?? null;
+      target.model_id = matchedAgent?.model_id ?? null;
+      let hasDynamicAncestor = false;
+      let curParent = target.parent_node_key;
+      while (curParent) {
+        const p = byKey.get(curParent);
+        if (!p) break;
+        if (p.is_dynamic) {
+          hasDynamicAncestor = true;
+          break;
+        }
+        curParent = p.parent_node_key;
+      }
+      if (!hasDynamicAncestor) {
+        mutateYamlSpec();
+      }
+      return { ...target };
+    }
+
+    const updatedSpec = mutateYamlSpec();
+    if (!updatedSpec) {
+      throw new Error(`节点 ${flowId}/${nodeKey} 不存在`);
+    }
+    const parentKey = nodeKey.includes("/") ? nodeKey.slice(0, nodeKey.lastIndexOf("/")) : null;
+    return {
+      flow_id: flow.flow_id,
+      node_key: nodeKey,
+      parent_node_key: parentKey,
+      node_id: updatedSpec.id,
+      title: updatedSpec.name ?? updatedSpec.id,
+      dir_rel_path: `${String(updatedSpec.order ?? 1).padStart(2, "0")}-${updatedSpec.id}`,
+      kind: updatedSpec.kind ?? (updatedSpec.workflow ? "workflow" : "task"),
+      is_dynamic: Boolean(updatedSpec.dynamic),
+      mode: "template_preview",
+      status: "pending",
+      depends_on: [],
+      outputs: [{ id: "next", kind: "next", label: "下一步" }],
+      active_output: null,
+      agent_id: cleanAgent,
+      runtime_id: matchedAgent?.runtime_id ?? null,
+      model_id: matchedAgent?.model_id ?? null,
+      resume_session_id: null,
+      last_summary: null,
+      attempts: 0,
+      rework_count: 0,
+      human_turns: 0,
+      started_at: null,
+      finished_at: null,
+    };
   },
 
   interruptNode: async (_ws: string, flowId: string, nodeKey: string): Promise<NodeRecord> => {
@@ -2012,8 +2129,8 @@ export const mockBackend = {
           outputs: [{ id: "next", kind: "next", label: "下一步" }],
           active_output: null,
           agent_id: "builtins/agents/tester.md",
-          runtime_id: "zero",
-          model_id: "zero/deterministic-v1",
+          runtime_id: "claude-code",
+          model_id: "claude-sonnet-4-6",
           resume_session_id: null,
           last_summary: null,
           attempts: 1,
@@ -2611,16 +2728,14 @@ export const mockBackend = {
     state.market = state.market.filter((m) => !(m.id === id && m.version === version));
   },
 
-  probeRuntimes: async (): Promise<RuntimeInfo[]> =>
-    state.runtimes.filter((r) => r.id !== "zero"),
+  probeRuntimes: async (): Promise<RuntimeInfo[]> => state.runtimes,
 
-  listPlugins: async (): Promise<PluginDescriptor[]> =>
-    state.plugins.filter((p) => p.name !== "zf.runtime.zero"),
+  listPlugins: async (): Promise<PluginDescriptor[]> => state.plugins,
 
   listRuntimeConfigs: async (): Promise<RuntimeView[]> => {
     if (state.runtimeConfigs.length === 0) {
       state.runtimeConfigs = state.runtimes
-        .filter((rt) => rt.id !== "zero" && (rt.online || Boolean(rt.binary_path)))
+        .filter((rt) => rt.online || Boolean(rt.binary_path))
         .map((rt) => ({
           runtime_id: rt.id,
           display_name: rt.display_name,
@@ -2638,7 +2753,7 @@ export const mockBackend = {
         }));
     }
     return state.runtimeConfigs.filter(
-      (rt) => rt.runtime_id !== "zero" && (rt.scan?.online || Boolean(rt.scan?.binary_path))
+      (rt) => rt.scan?.online || Boolean(rt.scan?.binary_path)
     );
   },
 

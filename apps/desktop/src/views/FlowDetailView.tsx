@@ -58,9 +58,11 @@ import {
   PanelHeader,
   SegmentedControl,
   StatusBadge,
+  resolveNodeDisplayStatus,
   toast,
 } from "../components/ui";
 import type {
+  AgentProfile,
   ArtifactVersionRecord,
   ChatAttachmentUpload,
   FlowDetail,
@@ -71,11 +73,13 @@ import type {
   TranscriptItemRecord,
   WorkspaceRecord,
 } from "../types";
+import { resolveAgentProfile } from "../components/studio/studioModel";
 
 interface Props {
   workspaceId: string;
   flowId: string;
   runtimeConfigs: RuntimeView[];
+  agents: AgentProfile[];
   activeWorkspace: WorkspaceRecord | null;
   isVisible?: boolean;
   onOpenApprovals: () => void;
@@ -83,17 +87,23 @@ interface Props {
   onFlowForked?: (flow: FlowRecord) => void;
 }
 
-const LIVE_SUBAGENT_STATUSES = new Set([
-  "running",
+const LIVE_TRANSIENT_NODE_STATUSES = new Set([
   "expanding",
   "verifying",
-  "waiting_approval",
-  "waiting_for_approval",
-  "waiting_review",
-  "waiting_plan_approval",
 ]);
 
-function hasActiveInSubtree(rootKey: string, d: FlowDetail): boolean {
+const STOPPABLE_WAITING_STATUSES = new Set([
+  "waiting_for_approval",
+  "waiting_approval",
+  "waiting_plan_approval",
+  "waiting_review",
+]);
+
+function hasActiveInSubtree(
+  rootKey: string,
+  d: FlowDetail,
+  includeWaiting = false
+): boolean {
   const activeSet = new Set(d.active_nodes ?? []);
   if (activeSet.has(rootKey)) return true;
   const prefix = `${rootKey}/`;
@@ -117,7 +127,13 @@ function hasActiveInSubtree(rootKey: string, d: FlowDetail): boolean {
     visited.add(cur);
     if (activeSet.has(cur)) return true;
     const node = byKey.get(cur);
-    if (node && LIVE_SUBAGENT_STATUSES.has(node.status)) return true;
+    if (
+      node &&
+      (LIVE_TRANSIENT_NODE_STATUSES.has(node.status) ||
+        (includeWaiting && STOPPABLE_WAITING_STATUSES.has(node.status)))
+    ) {
+      return true;
+    }
     for (const child of childrenMap.get(cur) ?? []) {
       stack.push(child.node_key);
     }
@@ -381,10 +397,65 @@ function applyDeltaBatchToLiveTurn(
   return next;
 }
 
+function isOrchestratorDelta(d: AgentStreamDeltaPayload): boolean {
+  return d.channel === "orchestrator" || d.node_key === "_orchestrator";
+}
+
+function applyOrchestratorDeltaBatch(
+  prev: LiveStreamingTurn | null,
+  batch: AgentStreamDeltaPayload[],
+  allowCreateFromChildStatus: boolean
+): LiveStreamingTurn | null {
+  let current = prev;
+  let chunk: AgentStreamDeltaPayload[] = [];
+
+  const flushChunk = () => {
+    if (chunk.length === 0) return;
+    if (
+      current === null &&
+      !allowCreateFromChildStatus &&
+      chunk.every((d) => d.role === "child_node")
+    ) {
+      chunk = [];
+      return;
+    }
+    current = applyDeltaBatchToLiveTurn(current, chunk);
+    chunk = [];
+  };
+
+  for (const d of batch) {
+    if (d.role === "turn_end") {
+      chunk = [];
+      current = null;
+      continue;
+    }
+    chunk.push(d);
+  }
+  flushChunk();
+  return current;
+}
+
+function applySubagentDeltaBatch(
+  prev: Record<string, LiveStreamingTurn>,
+  batch: AgentStreamDeltaPayload[]
+): Record<string, LiveStreamingTurn> {
+  const next = { ...prev };
+  for (const d of batch) {
+    const nKey = `node:${d.node_key}`;
+    if (d.role === "turn_end") {
+      delete next[nKey];
+      continue;
+    }
+    next[nKey] = applyDeltaBatchToLiveTurn(next[nKey] ?? null, [d]);
+  }
+  return next;
+}
+
 export function FlowDetailView({
   workspaceId,
   flowId,
   runtimeConfigs,
+  agents,
   activeWorkspace,
   isVisible = true,
   onOpenApprovals,
@@ -435,11 +506,41 @@ export function FlowDetailView({
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const pendingDeltasRef = useRef<AgentStreamDeltaPayload[]>([]);
   const rafScheduledRef = useRef(false);
+  const rafIdRef = useRef<number | null>(null);
+  const loadSeqRef = useRef<number>(0);
+  const detailRef = useRef<FlowDetail | null>(null);
   const interruptedByUserRef = useRef(false);
   const prevBusyRef = useRef(false);
   const optimisticAnchorIdRef = useRef<number>(0);
   const sendingChatRef = useRef(false);
   const stoppingRef = useRef(false);
+
+  const cancelPendingDeltaFrame = useCallback(() => {
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    rafScheduledRef.current = false;
+  }, []);
+
+  const clearOrchestratorLiveState = useCallback(() => {
+    if (pendingDeltasRef.current.length > 0) {
+      pendingDeltasRef.current = pendingDeltasRef.current.filter(
+        (d) => !isOrchestratorDelta(d)
+      );
+      if (pendingDeltasRef.current.length === 0) {
+        cancelPendingDeltaFrame();
+      }
+    }
+    setLiveTurn(null);
+  }, [cancelPendingDeltaFrame]);
+
+  const clearAllLiveState = useCallback(() => {
+    pendingDeltasRef.current = [];
+    cancelPendingDeltaFrame();
+    setLiveTurn(null);
+    setLiveSubTurns({});
+  }, [cancelPendingDeltaFrame]);
 
   // Persist user-adjusted right pane width
   useEffect(() => {
@@ -473,16 +574,20 @@ export function FlowDetailView({
 
   // Reset per-flow UI state & preview modals when switching flows
   useEffect(() => {
+    loadSeqRef.current += 1;
+    detailRef.current = null;
+    sendingChatRef.current = false;
+    clearAllLiveState();
+    setOptimisticHuman(null);
     setTopoScopeKey(null);
     setSelectedNode(null);
     setCenterOrchKey(null);
     setSubMessages([]);
     setCenterOrchMessages([]);
-    setLiveSubTurns({});
     setPreviewTarget(null);
     setArtifactModalOpen(false);
     setDocModalOpen(false);
-  }, [flowId]);
+  }, [flowId, clearAllLiveState]);
 
   useEffect(() => {
     return () => {
@@ -608,7 +713,12 @@ export function FlowDetailView({
   }, [workspaceId, runtimeChoice, runtimeConfigs]);
 
   const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     const d = await api.getFlowDetail(workspaceId, flowId);
+    if (seq !== loadSeqRef.current) return;
+    const orch = await api.listTranscripts(flowId, "orchestrator");
+    if (seq !== loadSeqRef.current) return;
+    detailRef.current = d;
     setDetail(d);
     setSelectedNode((prev) => {
       if (prev && d.nodes.some((n) => n.node_key === prev)) return prev;
@@ -622,81 +732,82 @@ export function FlowDetailView({
     setCenterOrchKey((prev) =>
       prev && d.nodes.some((n) => n.node_key === prev && n.kind === "workflow") ? prev : null
     );
-    const orch = await api.listTranscripts(flowId, "orchestrator");
     setOrchMessages(orch);
     if (!d.orchestrator_busy && !sendingChatRef.current) {
-      setLiveTurn(null);
+      clearOrchestratorLiveState();
     }
-  }, [workspaceId, flowId]);
+  }, [workspaceId, flowId, clearOrchestratorLiveState]);
 
   useEffect(() => {
     void loadAll();
     let active = true;
     const cleanups: Array<() => void> = [];
+    const registerCleanup = (fn: () => void) => {
+      if (!active) {
+        fn();
+        return;
+      }
+      cleanups.push(fn);
+    };
+
     void subscribeTauriEvent<string>("zeroflow://flow-updated", (fid) => {
-      if (active && fid === flowId) {
+      if (active && (fid === flowId || fid === "*")) {
         void loadAll();
       }
-    }).then((fn) => cleanups.push(fn));
+    }).then(registerCleanup);
 
     void subscribeTauriEvent<string>("zeroflow://approval-updated", (fid) => {
-      if (active && fid === flowId) {
+      if (active && (fid === flowId || fid === "*")) {
         void loadAll();
       }
-    }).then((fn) => cleanups.push(fn));
+    }).then(registerCleanup);
 
     void subscribeTauriEvent<AgentStreamDeltaPayload>("zeroflow://agent-delta", (delta) => {
       if (!active || delta.flow_id !== flowId) return;
       pendingDeltasRef.current.push(delta);
       if (!rafScheduledRef.current) {
         rafScheduledRef.current = true;
-        requestAnimationFrame(() => {
+        rafIdRef.current = requestAnimationFrame(() => {
           rafScheduledRef.current = false;
+          rafIdRef.current = null;
+          if (!active) return;
           const batch = pendingDeltasRef.current.splice(0);
           if (batch.length === 0) return;
 
-          const orchBatch = batch.filter(
-            (d) => d.channel === "orchestrator" || d.node_key === "_orchestrator"
-          );
-          const subBatch = batch.filter(
-            (d) => d.channel !== "orchestrator" && d.node_key !== "_orchestrator"
-          );
+          const orchBatch = batch.filter(isOrchestratorDelta);
+          const subBatch = batch.filter((d) => !isOrchestratorDelta(d));
 
           if (orchBatch.length > 0) {
-            setLiveTurn((prev) => applyDeltaBatchToLiveTurn(prev, orchBatch));
+            const allowChildCreate =
+              sendingChatRef.current || Boolean(detailRef.current?.orchestrator_busy);
+            setLiveTurn((prev) =>
+              applyOrchestratorDeltaBatch(prev, orchBatch, allowChildCreate)
+            );
           }
 
           if (subBatch.length > 0) {
-            setLiveSubTurns((prev) => {
-              const next = { ...prev };
-              for (const d of subBatch) {
-                const nKey = `node:${d.node_key}`;
-                next[nKey] = applyDeltaBatchToLiveTurn(next[nKey] ?? null, [d]);
-              }
-              return next;
-            });
+            setLiveSubTurns((prev) => applySubagentDeltaBatch(prev, subBatch));
           }
         });
       }
-    }).then((fn) => cleanups.push(fn));
+    }).then(registerCleanup);
 
     return () => {
       active = false;
+      pendingDeltasRef.current = [];
+      cancelPendingDeltaFrame();
       for (const fn of cleanups) fn();
     };
-  }, [workspaceId, flowId, loadAll]);
+  }, [workspaceId, flowId, loadAll, cancelPendingDeltaFrame]);
 
   useEffect(() => {
     if (!detail) return;
     const activeSet = new Set<string>(
       (detail.active_nodes ?? []).map((nk) => `node:${nk}`)
     );
-    const dispatchedSet = new Set<string>();
     const runningSessionSet = new Set<string>();
     for (const s of detail.agent_sessions ?? []) {
-      if (s.status === "dispatched") {
-        dispatchedSet.add(`node:${s.node_key}`);
-      } else if (s.status === "running") {
+      if (s.status === "running" || s.status === "dispatched") {
         runningSessionSet.add(`node:${s.node_key}`);
       }
     }
@@ -737,7 +848,7 @@ export function FlowDetailView({
             runningSessionSet.has(k) &&
             v.work_entries.length === 0 &&
             now - v.startedAt < 4000;
-          if (activeSet.has(k) || dispatchedSet.has(k) || isBooting) {
+          if (activeSet.has(k) || isBooting) {
             next[k] = v;
           } else {
             changed = true;
@@ -838,21 +949,52 @@ export function FlowDetailView({
           effortChoice || undefined,
           uploads
         );
+        sendingChatRef.current = false;
         await loadAll();
         if (isSkillReloadCommand(cleanMessage) && runtimeChoice) {
           void loadRuntimeCommands(runtimeChoice, true);
         }
       } catch (e) {
+        sendingChatRef.current = false;
         toast.err(String(e));
-        await loadAll().catch(() => {});
+        try {
+          await loadAll();
+        } catch {
+          clearOrchestratorLiveState();
+        }
       } finally {
         sendingChatRef.current = false;
         setOptimisticHuman(null);
-        setLiveTurn(null);
+        if (!detailRef.current?.orchestrator_busy) {
+          clearOrchestratorLiveState();
+        }
       }
     },
-    [workspaceId, flowId, runtimeChoice, modelChoice, effortChoice, loadAll, loadRuntimeCommands, orchMessages]
+    [
+      workspaceId,
+      flowId,
+      runtimeChoice,
+      modelChoice,
+      effortChoice,
+      loadAll,
+      loadRuntimeCommands,
+      orchMessages,
+      clearOrchestratorLiveState,
+    ]
   );
+
+  // Self-healing reconciliation if streaming state (`liveTurn`) and backend busy snapshot disagree
+  useEffect(() => {
+    if (sendingChatRef.current || !detail) return;
+    const hasStaleLiveTurn = Boolean(liveTurn) && !detail.orchestrator_busy;
+    const hasQuietBusyFlag = !liveTurn && Boolean(detail.orchestrator_busy);
+    if (!hasStaleLiveTurn && !hasQuietBusyFlag) return;
+    const delayMs = hasStaleLiveTurn ? 1200 : 2000;
+    const timer = window.setTimeout(() => {
+      void loadAll().catch(() => {});
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [liveTurn, detail, loadAll]);
 
   const runningChildNodes = useMemo(() => {
     if (!detail) return [];
@@ -887,8 +1029,7 @@ export function FlowDetailView({
     interruptedByUserRef.current = true;
     try {
       const interruptedNodes = await api.interruptOrchestrator(workspaceId, flowId);
-      setLiveTurn(null);
-      setLiveSubTurns({});
+      clearAllLiveState();
       toast.info(
         interruptedNodes.length > 0
           ? `已停止编排及子节点：${interruptedNodes.join(", ")}`
@@ -1089,6 +1230,25 @@ export function FlowDetailView({
       }
     },
     [workspaceId, flowId, loadAll]
+  );
+
+  const handleUpdateNodeAgent = useCallback(
+    async (nodeKey: string, agentId: string | null) => {
+      try {
+        const updated = await api.updateNodeAgent(workspaceId, flowId, nodeKey, agentId);
+        await loadAll();
+        const combinedAgents = [...(detail?.package_agents ?? []), ...agents];
+        const matched = resolveAgentProfile(combinedAgents, agentId);
+        const agentLabel = matched
+          ? `${matched.name} (${matched.id})`
+          : agentId || "默认执行 Agent";
+        toast.ok(`已为节点「${updated.title || nodeKey}」指定 Agent：${agentLabel}`);
+      } catch (e) {
+        toast.err(String(e));
+        throw e;
+      }
+    },
+    [workspaceId, flowId, loadAll, detail?.package_agents, agents]
   );
 
   const handleExecuteSlash = async (cmd: SlashCommandDef): Promise<boolean> => {
@@ -1306,8 +1466,17 @@ export function FlowDetailView({
         .find((s) => s.node_key === selectedNode) ?? null
     : null;
   const canStopSelectedNode = Boolean(
-    selectedNodeRec && hasActiveInSubtree(selectedNodeRec.node_key, detail)
+    selectedNodeRec && hasActiveInSubtree(selectedNodeRec.node_key, detail, true)
   );
+  const selectedNodeDisplayStatus = selectedNodeRec
+    ? resolveNodeDisplayStatus(
+        selectedNodeRec.status,
+        selectedNodeRec.kind,
+        (detail.active_nodes ?? []).includes(selectedNodeRec.node_key),
+        hasActiveInSubtree(selectedNodeRec.node_key, detail),
+        selectedLatestSession?.status ?? null
+      )
+    : null;
 
   const centerOrchNode = centerOrchKey
     ? detail.nodes.find((n) => n.node_key === centerOrchKey) ?? null
@@ -1325,8 +1494,17 @@ export function FlowDetailView({
       detail.nodes.some((n) => n.parent_node_key === centerOrchNode.node_key)
   );
   const canStopCenterOrch = Boolean(
-    centerOrchNode && hasActiveInSubtree(centerOrchNode.node_key, detail)
+    centerOrchNode && hasActiveInSubtree(centerOrchNode.node_key, detail, true)
   );
+  const centerOrchDisplayStatus = centerOrchNode
+    ? resolveNodeDisplayStatus(
+        centerOrchNode.status,
+        centerOrchNode.kind,
+        (detail.active_nodes ?? []).includes(centerOrchNode.node_key),
+        hasActiveInSubtree(centerOrchNode.node_key, detail),
+        centerOrchSession?.status ?? null
+      )
+    : null;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
@@ -1383,7 +1561,7 @@ export function FlowDetailView({
                     <FolderTree size={10} /> 工作流编排 Agent
                   </Badge>
                   <code className="zf-inline-code">{centerOrchNode.node_key}</code>
-                  <StatusBadge status={centerOrchNode.status} />
+                  <StatusBadge status={centerOrchDisplayStatus ?? centerOrchNode.status} />
                   {centerOrchSession && (
                     <Badge variant="neutral" mono>
                       {centerOrchSession.run_id}
@@ -1571,6 +1749,11 @@ export function FlowDetailView({
                     edges={detail.edges}
                     selectedNodeKey={selectedNode}
                     activeNodeKeys={detail.active_nodes}
+                    agentSessions={detail.agent_sessions}
+                    agents={agents}
+                    packageAgents={detail.package_agents ?? []}
+                    runtimeConfigs={runtimeConfigs}
+                    defaultRuntime={activeWorkspace?.default_runtime ?? null}
                     scopeKey={topoScopeKey}
                     visible={isVisible && rightOpen && rightTab === "topology"}
                     onScopeChange={setTopoScopeKey}
@@ -1579,6 +1762,8 @@ export function FlowDetailView({
                     onViewOrchestratorTrace={handleViewWorkflowOrchestrator}
                     onInterruptNode={handleInterruptNode}
                     onExpandDynamicNode={handleExpandDynamicNode}
+                    onUpdateNodeAgent={handleUpdateNodeAgent}
+                    onOpenSettings={onOpenSettings}
                   />
                 </div>
 
@@ -1612,7 +1797,7 @@ export function FlowDetailView({
                               {taskNodes.map((n) => {
                                 const live =
                                   detail.active_nodes.includes(n.node_key) ||
-                                  LIVE_SUBAGENT_STATUSES.has(n.status);
+                                  LIVE_TRANSIENT_NODE_STATUSES.has(n.status);
                                 return (
                                   <option key={n.node_key} value={n.node_key}>
                                     {live ? "● " : ""}
@@ -1643,7 +1828,11 @@ export function FlowDetailView({
                           ) : (
                             <code className="zf-inline-code">{selectedNode ?? "-"}</code>
                           )}
-                          {selectedNodeRec && <StatusBadge status={selectedNodeRec.status} />}
+                          {selectedNodeRec && (
+                            <StatusBadge
+                              status={selectedNodeDisplayStatus ?? selectedNodeRec.status}
+                            />
+                          )}
                           {selectedLatestSession && (
                             <Badge variant="neutral" mono>
                               {selectedLatestSession.run_id}

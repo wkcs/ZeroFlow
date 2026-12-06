@@ -1,4 +1,4 @@
-//! ZeroFlow 内置纯插件确定性 Runtime (`zf.runtime.zero`)，零外部 CLI 依赖。
+//! 测试专用确定性仿真 Runtime (`zf.test.stub`)，仅用于离线集成测试。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -17,7 +17,26 @@ use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
 use zpf_sdk::prelude::*;
 
-struct ZeroSession {
+const STUB_MANIFEST: &str = r#"
+schema = 1
+
+[plugin]
+name = "zf.test.stub"
+version = "0.1.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"zeroflow.runtime" = "^1.0"
+
+[[provides]]
+interface = "zeroflow.runtime/adapter@1.0.0"
+attributes = { runtime = "stub" }
+"#;
+
+struct StubSession {
     session_id: String,
     req: ExecRequest,
     interrupted: Arc<AtomicBool>,
@@ -26,13 +45,12 @@ struct ZeroSession {
 }
 
 #[zpf_sdk::async_trait]
-impl AgentSessionResource for ZeroSession {
+impl AgentSessionResource for StubSession {
     async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
         let _ = out
             .send(&AgentEvent::SessionBound(self.session_id.clone()))
             .await;
 
-        // 供故障测试使用：遇到 [SIM:FAIL:<reason>] 立即模拟运行时异常退出（如模型不可用）
         for line in self.req.prompt.lines() {
             let trimmed = line.trim();
             if let Some(rest) = trimmed.strip_prefix("[SIM:FAIL:") {
@@ -49,7 +67,6 @@ impl AgentSessionResource for ZeroSession {
             }
         }
 
-        // 供语义看门狗测试使用：遇到 [SIM:STALL] 指令后保持静默直到被中断/释放
         if self.req.prompt.contains("[SIM:STALL]") {
             while !self.interrupted.load(Ordering::SeqCst) {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -67,7 +84,6 @@ impl AgentSessionResource for ZeroSession {
             ))
             .await;
 
-        // 解析仿真指令并通过真实本地 IPC 网关执行（支持 REGISTER / REPORT / FLOW_INIT / ARCHIVE / IPC）
         let socket = self
             .req
             .env
@@ -249,14 +265,13 @@ impl AgentSessionResource for ZeroSession {
             format!(" [attachments={}]", names.join(","))
         };
         let reply = format!(
-            "ZeroRuntime({}) 已完成处理：{}{}",
+            "StubRuntime({}) 已完成处理：{}{}",
             self.req.model,
             self.req.prompt.lines().next().unwrap_or(""),
             att_suffix
         );
         let _ = out.send(&AgentEvent::TextDelta(reply.clone())).await;
 
-        // 若有续话消息进入，可按序处理
         if let Some(mut rx) = self.followup_rx.lock().await.take() {
             while let Ok(msg) = rx.try_recv() {
                 let _ = out
@@ -298,10 +313,10 @@ impl AgentSessionResource for ZeroSession {
     }
 }
 
-struct ZeroRuntimeImpl;
+struct StubRuntimeImpl;
 
 #[zpf_sdk::async_trait]
-impl Adapter for ZeroRuntimeImpl {
+impl Adapter for StubRuntimeImpl {
     async fn probe(&self) -> Result<RuntimeInfo> {
         self.probe_with_config(None, Vec::new()).await
     }
@@ -312,14 +327,14 @@ impl Adapter for ZeroRuntimeImpl {
         _env: Vec<EnvPair>,
     ) -> Result<RuntimeInfo> {
         Ok(RuntimeInfo {
-            id: "zero".into(),
-            display_name: "ZeroAgent Builtin Runtime".into(),
-            cli_version: Some(env!("CARGO_PKG_VERSION").into()),
-            binary_path: Some("builtin://zf.runtime.zero".into()),
+            id: "stub".into(),
+            display_name: "Test Stub Runtime".into(),
+            cli_version: Some("0.1.0".into()),
+            binary_path: Some("stub://zf.test.stub".into()),
             online: true,
             authenticated: true,
-            account_label: Some("ZeroPluginFW 内核内置".into()),
-            status_message: Some("内置纯插件运行时就绪（零外部依赖）".into()),
+            account_label: Some("Test Stub".into()),
+            status_message: Some("测试桩运行时就绪".into()),
             capabilities: RuntimeCapability {
                 supports_resume: true,
                 supports_tool_blacklist: true,
@@ -329,10 +344,10 @@ impl Adapter for ZeroRuntimeImpl {
                 supports_compact: false,
             },
             models: vec![ModelDescriptor {
-                id: "zero/deterministic-v1".into(),
-                display_name: "Zero Deterministic v1".into(),
+                id: "stub/v1".into(),
+                display_name: "Stub v1".into(),
                 context_window: 128_000,
-                description: Some("确定性本地仿真与协议执行引擎".into()),
+                description: Some("离线集成测试桩模型".into()),
                 is_default: true,
                 default_reasoning_effort: None,
                 supported_reasoning_efforts: Vec::new(),
@@ -354,9 +369,9 @@ impl Adapter for ZeroRuntimeImpl {
         let session_id = req
             .resume_session_id
             .clone()
-            .unwrap_or_else(|| format!("zero:{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+            .unwrap_or_else(|| format!("stub:{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
         let (tx, rx) = mpsc::unbounded_channel();
-        let session = AgentSession::local(ZeroSession {
+        let session = AgentSession::local(StubSession {
             session_id,
             req,
             interrupted: Arc::new(AtomicBool::new(false)),
@@ -367,7 +382,10 @@ impl Adapter for ZeroRuntimeImpl {
     }
 }
 
-async fn send_ipc_request(endpoint: &str, env: &IpcEnvelope) -> std::result::Result<IpcResponse, String> {
+async fn send_ipc_request(
+    endpoint: &str,
+    env: &IpcEnvelope,
+) -> std::result::Result<IpcResponse, String> {
     let mut payload = serde_json::to_vec(env).map_err(|e| e.to_string())?;
     payload.push(b'\n');
 
@@ -398,19 +416,18 @@ async fn send_ipc_request(endpoint: &str, env: &IpcEnvelope) -> std::result::Res
     serde_json::from_str(line.trim()).map_err(|e| e.to_string())
 }
 
-pub struct ZeroRuntimePlugin {
-    server: AdapterServer<ZeroRuntimeImpl>,
+pub struct StubRuntimePlugin {
+    server: AdapterServer<StubRuntimeImpl>,
 }
 
-#[zpf_plugin]
 #[zpf_sdk::async_trait]
-impl Plugin for ZeroRuntimePlugin {
+impl Plugin for StubRuntimePlugin {
     async fn init(ctx: &HostContext) -> Result<Self> {
         let base = adapter::register_attributes();
-        let attrs = [base[0], base[1], ("runtime", "zero")];
+        let attrs = [base[0], base[1], ("runtime", "stub")];
         ctx.register(adapter::INTERFACE, &attrs)?;
         Ok(Self {
-            server: adapter::serve_adapter(ctx, ZeroRuntimeImpl),
+            server: adapter::serve_adapter(ctx, StubRuntimeImpl),
         })
     }
 
@@ -422,3 +439,5 @@ impl Plugin for ZeroRuntimePlugin {
         self.server.dispatch_stream(call, end).await
     }
 }
+
+pub static PLUGIN: StaticPlugin = zpf_sdk::static_plugin::<StubRuntimePlugin>(STUB_MANIFEST);

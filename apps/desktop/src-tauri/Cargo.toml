@@ -35,4 +35,6 @@ zf-workbench.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-zf-host = { workspace = true, features = ["test-zero-runtime"] }
+zf-host.workspace = true
+zpf-codec.workspace = true
+zpf-sdk.workspace = true

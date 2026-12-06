@@ -109,7 +109,12 @@ pub fn run() {
                                 let _ = ev_handle.emit_to(&label, &ev.event, &ev.payload);
                             }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let local_labels = ev_handle.state::<AppRouter>().local_window_labels();
+                            for label in local_labels {
+                                let _ = ev_handle.emit_to(&label, "zeroflow://flow-updated", "*");
+                            }
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -171,6 +176,7 @@ pub fn run() {
             commands::list_flows,
             commands::start_flow,
             commands::get_flow_detail,
+            commands::update_node_agent,
             commands::dispatch_node,
             commands::expand_dynamic_node,
             commands::execute_node_with_runtime,

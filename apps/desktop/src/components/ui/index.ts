@@ -8,6 +8,6 @@ export { Field, Input, Select, Textarea, type InputProps } from "./Input";
 export { Modal } from "./Modal";
 export { Panel, PanelBody, PanelFooter, PanelHeader } from "./Panel";
 export { SegmentedControl, type SegmentedOption } from "./SegmentedControl";
-export { StatusBadge } from "./StatusBadge";
+export { StatusBadge, resolveNodeDisplayStatus } from "./StatusBadge";
 export { ToastBanner, type BannerTone } from "./ToastBanner";
 export { ToastHost, dismissToast, showToast, toast, type ToastItem } from "./ToastHost";

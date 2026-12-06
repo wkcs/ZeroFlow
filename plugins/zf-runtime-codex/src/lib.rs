@@ -637,7 +637,27 @@ impl AgentSessionResource for CodexSession {
                     last_error = Some(err_txt.to_string());
                     let _ = out.send(&AgentEvent::Warning(err_txt.to_string())).await;
                 }
-                _ => {}
+                other => {
+                    // 任何未显式支持的 Server -> Client RPC 请求（如 requestUserInput / elicitation）
+                    // 必须立即返回错误响应，防止 codex app-server 无限阻塞等待客户端交互。
+                    if let Some(req_id) = msg.get("id").cloned() {
+                        let _ = out
+                            .send(&AgentEvent::Warning(format!(
+                                "拦截 Codex 原生交互请求（{other}）；请通过 `zf_ask` 或 `zf_permission_request` 发起交互"
+                            )))
+                            .await;
+                        let _ = self
+                            .send_rpc(&json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": -32601,
+                                    "message": "Native interactive requests are disabled in ZeroFlow headless mode; use zf_ask or zf_permission_request instead."
+                                }
+                            }))
+                            .await;
+                    }
+                }
             }
         }
 
@@ -701,26 +721,42 @@ impl AgentSessionResource for CodexSession {
             if let Some(turn_id) = self.turn_id.lock().await.clone() {
                 params["turnId"] = json!(turn_id);
             }
-            let _ = self
-                .send_rpc(&json!({
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                self.send_rpc(&json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "method": "turn/interrupt",
                     "params": params
-                }))
-                .await;
+                })),
+            )
+            .await;
         }
         if let Some(mut c) = self.child.lock().await.take() {
-            let _ = c.kill().await;
+            kill_child_process_tree(&mut c).await;
         }
         Ok(WitResult::Ok(()))
     }
 
     async fn on_release(&self) {
         if let Some(mut c) = self.child.lock().await.take() {
-            let _ = c.kill().await;
+            kill_child_process_tree(&mut c).await;
         }
     }
+}
+
+async fn kill_child_process_tree(child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let mut tk = Command::new("taskkill");
+        tk.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000);
+        let _ = tk.status().await;
+    }
+    let _ = child.kill().await;
 }
 
 struct CodexRuntimeImpl;

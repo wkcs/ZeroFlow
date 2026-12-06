@@ -661,3 +661,537 @@ nodes:
     );
     assert!(recovery.resume_markdown_path.exists());
 }
+
+#[test]
+fn update_node_agent_covers_static_workflow_template_dynamic_and_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("host_state.db")).unwrap();
+    let engine = WorkflowEngine::new(
+        "ws-agent-assign",
+        "Agent Assign Workspace",
+        dir.path(),
+        &root,
+        store.clone(),
+    )
+    .unwrap();
+
+    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let wf_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
+    let flow_id = "20261206-agent";
+    engine
+        .create_flow(
+            flow_id,
+            &wf_yaml,
+            serde_json::json!({ "requirement": "测试节点 Agent 指定" }),
+        )
+        .unwrap();
+
+    // 1. 拒绝控制节点
+    assert!(engine
+        .update_node_agent(flow_id, "start", Some("worker"), None, None)
+        .is_err());
+    assert!(engine
+        .update_node_agent(flow_id, "end", Some("worker"), None, None)
+        .is_err());
+
+    // 2. 更新静态任务节点：更新 DB + workflow_yaml，并清理旧 resume_session_id
+    engine
+        .set_node_session_id(flow_id, "clarify", Some("old-vendor-sess"))
+        .unwrap();
+    let updated_clarify = engine
+        .update_node_agent(
+            flow_id,
+            "clarify",
+            Some("custom-analyst"),
+            Some("codex"),
+            Some("gpt-5.4"),
+        )
+        .unwrap();
+    assert_eq!(updated_clarify.agent_id.as_deref(), Some("custom-analyst"));
+    assert_eq!(updated_clarify.runtime_id.as_deref(), Some("codex"));
+    assert_eq!(updated_clarify.model_id.as_deref(), Some("gpt-5.4"));
+    assert_eq!(updated_clarify.resume_session_id, None);
+    let refreshed_flow = store.get_flow(flow_id).unwrap();
+    let parsed_wf = zf_contracts::dsl::parse_workflow_yaml(&refreshed_flow.workflow_yaml).unwrap();
+    assert_eq!(
+        zf_contracts::dsl::find_node_spec(&parsed_wf, "clarify")
+            .unwrap()
+            .agent
+            .as_deref(),
+        Some("custom-analyst")
+    );
+
+    // 3. 更新工作流节点编排 Agent（且不允许为空）
+    assert!(engine
+        .update_node_agent(flow_id, "dev-tasks", None, None, None)
+        .is_err());
+    let updated_wf_node = engine
+        .update_node_agent(
+            flow_id,
+            "dev-tasks",
+            Some("custom-orch"),
+            Some("claude-code"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(updated_wf_node.agent_id.as_deref(), Some("custom-orch"));
+
+    // 4. 在动态节点展开前，为模板预览子节点指定 Agent（写入 flow.workflow_yaml）
+    let updated_tpl = engine
+        .update_node_agent(
+            flow_id,
+            "dev-tasks/implement",
+            Some("custom-dev"),
+            Some("codex"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(updated_tpl.mode, "template_preview");
+    assert_eq!(updated_tpl.agent_id.as_deref(), Some("custom-dev"));
+
+    // 5. 推进动态容器展开，验证新生成的子任务实例自动继承模板 Agent 与容器编排 Agent
+    engine.begin_flow(flow_id).unwrap();
+    // 正在运行的节点禁止切换 Agent
+    engine.dispatch_node(flow_id, "clarify").unwrap();
+    assert!(engine
+        .update_node_agent(flow_id, "clarify", Some("worker"), None, None)
+        .is_err());
+
+    // 将 dev-tasks 置为 ready 后动态裂化为 2 个子工作流实例
+    let mut dev_node = store.get_node(flow_id, "dev-tasks").unwrap();
+    dev_node.status = "ready".into();
+    store.upsert_node(&dev_node).unwrap();
+    engine
+        .dynamic_split_node(
+            flow_id,
+            "dev-tasks",
+            vec![
+                DynamicSplitItem {
+                    id: "auth".into(),
+                    title: "鉴权模块".into(),
+                    brief: None,
+                    agent: None,
+                    runtime: None,
+                    model: None,
+                    depends_on: vec![],
+                },
+                DynamicSplitItem {
+                    id: "billing".into(),
+                    title: "计费模块".into(),
+                    brief: None,
+                    agent: None,
+                    runtime: None,
+                    model: None,
+                    depends_on: vec![],
+                },
+            ],
+            vec![],
+        )
+        .unwrap();
+
+    assert_eq!(
+        store.get_node(flow_id, "dev-tasks/auth").unwrap().agent_id.as_deref(),
+        Some("custom-orch")
+    );
+    assert_eq!(
+        store
+            .get_node(flow_id, "dev-tasks/auth/implement")
+            .unwrap()
+            .agent_id
+            .as_deref(),
+        Some("custom-dev")
+    );
+    assert_eq!(
+        store
+            .get_node(flow_id, "dev-tasks/billing/implement")
+            .unwrap()
+            .agent_id
+            .as_deref(),
+        Some("custom-dev")
+    );
+
+    // 6. 单独修改某个动态实例子节点的 Agent，不应污染兄弟实例或模板 YAML
+    engine
+        .update_node_agent(
+            flow_id,
+            "dev-tasks/auth/implement",
+            Some("special-auth-dev"),
+            Some("claude-code"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .get_node(flow_id, "dev-tasks/auth/implement")
+            .unwrap()
+            .agent_id
+            .as_deref(),
+        Some("special-auth-dev")
+    );
+    assert_eq!(
+        store
+            .get_node(flow_id, "dev-tasks/billing/implement")
+            .unwrap()
+            .agent_id
+            .as_deref(),
+        Some("custom-dev")
+    );
+    let mut wf_after_dyn =
+        zf_contracts::dsl::parse_workflow_yaml(&store.get_flow(flow_id).unwrap().workflow_yaml)
+            .unwrap();
+    assert_eq!(
+        zf_contracts::dsl::find_node_spec_mut_exact(&mut wf_after_dyn, "dev-tasks/implement")
+            .unwrap()
+            .agent
+            .as_deref(),
+        Some("custom-dev")
+    );
+
+    // 7. 已归档工作流禁止修改
+    let mut f = store.get_flow(flow_id).unwrap();
+    f.status = "archived".into();
+    store
+        .update_flow_status(flow_id, "archived", f.active_node_key.as_deref())
+        .unwrap();
+    assert!(engine
+        .update_node_agent(flow_id, "design", Some("worker"), None, None)
+        .is_err());
+}
+
+#[test]
+fn feature_delivery_dynamic_split_preserves_workflow_agents_and_inner_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("fd_dyn.db")).unwrap();
+    let engine =
+        WorkflowEngine::new("ws-fd-dyn", "FdDyn", dir.path(), &root, store.clone()).unwrap();
+
+    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let raw_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
+    let flow_id = "flow-fd-dyn-1";
+    engine
+        .start_flow(flow_id, &raw_yaml, serde_json::json!({}))
+        .unwrap();
+    engine.attach_flow_package(flow_id, &pkg_dir).unwrap();
+
+    // 1. feature-delivery@3.0.0 未显式指定 runtime，建流后 dev-tasks.runtime_id 必须为 None（绝不写入无效默认 runtime）
+    let dt_init = store.get_node(flow_id, "dev-tasks").unwrap();
+    assert_eq!(dt_init.agent_id.as_deref(), Some("zf.core/orchestrator"));
+    assert_eq!(dt_init.runtime_id, None);
+
+    // 模拟用户将 dev-tasks 指定为自定义编排 Agent
+    engine
+        .update_node_agent(flow_id, "dev-tasks", Some("custom-root-orch"), None, None)
+        .unwrap();
+
+    // 2. 通过 dynamic_split_node 传入 LLM 伪造的 item.agent / item.runtime，引擎必须严格忽略并继承工作流配置
+    let created = engine
+        .dynamic_split_node(
+            flow_id,
+            "dev-tasks",
+            vec![
+                DynamicSplitItem {
+                    id: "slice-a".into(),
+                    title: "切片 A".into(),
+                    brief: Some("实现切片 A".into()),
+                    agent: Some("made-up-agent-a".into()),
+                    runtime: Some("fake-rt".into()),
+                    model: Some("fake-model".into()),
+                    depends_on: vec![],
+                },
+                DynamicSplitItem {
+                    id: "slice-b".into(),
+                    title: "切片 B".into(),
+                    brief: Some("实现切片 B".into()),
+                    agent: Some("made-up-agent-b".into()),
+                    runtime: None,
+                    model: None,
+                    depends_on: vec!["slice-a".into()],
+                },
+            ],
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(created.len(), 2);
+
+    for slice_id in ["slice-a", "slice-b"] {
+        let child_key = format!("dev-tasks/{slice_id}");
+        let child = store.get_node(flow_id, &child_key).unwrap();
+        assert_eq!(child.kind, "workflow");
+        assert_eq!(child.agent_id.as_deref(), Some("custom-root-orch"));
+        assert_eq!(child.runtime_id, None);
+
+        // 原动态节点内部子工作流节点与边必须原样保留
+        let inner_impl = store.get_node(flow_id, &format!("{child_key}/implement")).unwrap();
+        assert_eq!(inner_impl.agent_id.as_deref(), Some("agents/developer.md"));
+        let inner_verify = store
+            .get_node(flow_id, &format!("{child_key}/self-verify"))
+            .unwrap();
+        assert_eq!(inner_verify.agent_id.as_deref(), Some("agents/reviewer.md"));
+        assert!(store
+            .get_node(flow_id, &format!("{child_key}/start"))
+            .is_ok());
+        assert!(store.get_node(flow_id, &format!("{child_key}/end")).is_ok());
+
+        let scope_edges = store
+            .list_edges(flow_id)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.scope_node_key.as_deref() == Some(child_key.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(scope_edges.len(), 4);
+        assert!(scope_edges.iter().any(|e| {
+            e.source_key == format!("{child_key}/self-verify")
+                && e.source_output == "error"
+                && e.target_key == format!("{child_key}/implement")
+        }));
+    }
+
+    // 3. 验证 expand_dynamic_node 同样忽略 zeroflow-plan 中自造的 agent / runtime
+    let flow_id2 = "flow-fd-dyn-2";
+    engine
+        .start_flow(flow_id2, &raw_yaml, serde_json::json!({}))
+        .unwrap();
+    engine.attach_flow_package(flow_id2, &pkg_dir).unwrap();
+    let stage = dir.path().join("stage2");
+    fs::create_dir_all(&stage).unwrap();
+    for (node_key, art_name, body) in [
+        (
+            "clarify",
+            "prd",
+            "---\ntitle: PRD\nstatus: final\n---\n# PRD\n## 1. 背景与目标\nA\n## 2. 需求范围\nB\n## 3. 验收标准\nC\n",
+        ),
+        (
+            "design",
+            "tech-spec",
+            "---\ntitle: Spec\nstatus: final\n---\n# Spec\n## 1. 架构概述\nA\n## 2. 模块与接口设计\nB\n## 3. 风险与验证策略\nC\n",
+        ),
+        (
+            "task-split",
+            "task-plan",
+            "---\ntitle: Plan\n---\n# Plan\n## 1. 拆分策略\nS\n## 2. 子任务清单\n```zeroflow-plan\nschema: zeroflow-plan/v1\nsummary: 1 个子任务\ntasks:\n  - id: core-mod\n    title: 核心模块\n    agent: invented-agent\n    runtime: invented-rt\n```\n",
+        ),
+    ] {
+        engine.dispatch_node(flow_id2, node_key).unwrap();
+        let p = stage.join(format!("{node_key}.md"));
+        fs::write(&p, body).unwrap();
+        engine
+            .register_artifact(RegisterArtifactParams {
+                flow_id: flow_id2,
+                node_key,
+                artifact_name: art_name,
+                from_path: Some(p),
+                from_git: false,
+                registered_by: "tester",
+            })
+            .unwrap();
+        engine.complete_node(flow_id2, node_key).unwrap();
+        let apr = store
+            .list_approvals(flow_id2)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.status == ApprovalStatus::Pending)
+            .unwrap();
+        engine
+            .submit_approval(&apr.approval_id, ApprovalVerdict::Approve { summary: None })
+            .unwrap();
+    }
+
+    engine.expand_dynamic_node(flow_id2, "dev-tasks").unwrap();
+    let plan_gate = store
+        .list_approvals(flow_id2)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.status == ApprovalStatus::Pending && a.kind == ApprovalKind::PlanGate)
+        .unwrap();
+    engine
+        .submit_approval(&plan_gate.approval_id, ApprovalVerdict::Approve { summary: None })
+        .unwrap();
+
+    let expanded_child = store.get_node(flow_id2, "dev-tasks/core-mod").unwrap();
+    assert_eq!(expanded_child.agent_id.as_deref(), Some("zf.core/orchestrator"));
+    assert_eq!(expanded_child.runtime_id, None);
+    assert_eq!(
+        store
+            .get_node(flow_id2, "dev-tasks/core-mod/implement")
+            .unwrap()
+            .agent_id
+            .as_deref(),
+        Some("agents/developer.md")
+    );
+}
+
+#[test]
+fn dynamic_expand_recovers_from_running_failed_interrupted_and_reworking_and_guards_existing_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("fd_expand_recover.db")).unwrap();
+    let engine =
+        WorkflowEngine::new("ws-fd-exp", "FdExp", dir.path(), &root, store.clone()).unwrap();
+
+    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let raw_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
+    let flow_id = "flow-fd-exp-recover";
+    engine
+        .start_flow(flow_id, &raw_yaml, serde_json::json!({}))
+        .unwrap();
+    engine.attach_flow_package(flow_id, &pkg_dir).unwrap();
+
+    let stage = dir.path().join("stage_exp");
+    fs::create_dir_all(&stage).unwrap();
+
+    // 完成并审批通过 clarify -> design -> task-split（生成已批准的 task-plan）
+    for (node_key, art_name, body) in [
+        (
+            "clarify",
+            "prd",
+            "---\ntitle: PRD\nstatus: final\n---\n# PRD\n## 1. 背景与目标\nA\n## 2. 需求范围\nB\n## 3. 验收标准\nC\n",
+        ),
+        (
+            "design",
+            "tech-spec",
+            "---\ntitle: Spec\nstatus: final\n---\n# Spec\n## 1. 架构概述\nA\n## 2. 模块与接口设计\nB\n## 3. 风险与验证策略\nC\n",
+        ),
+        (
+            "task-split",
+            "task-plan",
+            "---\ntitle: Plan\n---\n# Plan\n## 1. 拆分策略\nS\n## 2. 子任务清单\n```zeroflow-plan\nschema: zeroflow-plan/v1\nsummary: 2 个研发子任务\ntasks:\n  - id: slice-a\n    title: 切片 A\n  - id: slice-b\n    title: 切片 B\n    depends_on: [slice-a]\n```\n",
+        ),
+    ] {
+        engine.dispatch_node(flow_id, node_key).unwrap();
+        let p = stage.join(format!("{node_key}.md"));
+        fs::write(&p, body).unwrap();
+        engine
+            .register_artifact(RegisterArtifactParams {
+                flow_id,
+                node_key,
+                artifact_name: art_name,
+                from_path: Some(p),
+                from_git: false,
+                registered_by: "tester",
+            })
+            .unwrap();
+        engine.complete_node(flow_id, node_key).unwrap();
+        let apr = store
+            .list_approvals(flow_id)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.status == ApprovalStatus::Pending)
+            .unwrap();
+        engine
+            .submit_approval(&apr.approval_id, ApprovalVerdict::Approve { summary: None })
+            .unwrap();
+    }
+
+    // 1. 精确复现线上卡死状态：dev-tasks 处于 running、attempts=4、无任何动态子节点
+    let mut dt = store.get_node(flow_id, "dev-tasks").unwrap();
+    dt.status = "running".into();
+    dt.attempts = 4;
+    dt.finished_at = None;
+    store.upsert_node(&dt).unwrap();
+
+    // 从 Running（0 子节点）直接展开必须成功，进入 waiting_plan_approval 且不重复自增 attempts
+    let expanded = engine.expand_dynamic_node(flow_id, "dev-tasks").unwrap();
+    assert_eq!(expanded.status, "waiting_plan_approval");
+    assert_eq!(expanded.attempts, 4);
+    let pending_gates: Vec<_> = store
+        .list_approvals(flow_id)
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.status == ApprovalStatus::Pending && a.kind == ApprovalKind::PlanGate)
+        .collect();
+    assert_eq!(pending_gates.len(), 1);
+
+    // 2. waiting_plan_approval 幂等重复调用：不得重复创建 PlanGate
+    let idempotent = engine.expand_dynamic_node(flow_id, "dev-tasks").unwrap();
+    assert_eq!(idempotent.status, "waiting_plan_approval");
+    let pending_gates_after: Vec<_> = store
+        .list_approvals(flow_id)
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.status == ApprovalStatus::Pending && a.kind == ApprovalKind::PlanGate)
+        .collect();
+    assert_eq!(pending_gates_after.len(), 1);
+
+    // 3. PlanGate 被打回后进入 reworking，再次调用 expand_dynamic_node 必须可重新展开
+    engine
+        .submit_approval(
+            &pending_gates[0].approval_id,
+            ApprovalVerdict::RequestChanges {
+                summary: "请补充拆分细节".into(),
+                comments: vec![],
+            },
+        )
+        .unwrap();
+    assert_eq!(store.get_node(flow_id, "dev-tasks").unwrap().status, "reworking");
+
+    // 同样验证 Failed / Interrupted 状态（无子节点）均允许直接重新展开
+    for stuck_status in ["failed", "interrupted", "reworking"] {
+        let mut n = store.get_node(flow_id, "dev-tasks").unwrap();
+        n.status = stuck_status.into();
+        n.finished_at = Some("2026-12-06T00:00:00Z".into());
+        store.upsert_node(&n).unwrap();
+
+        let rec = engine.expand_dynamic_node(flow_id, "dev-tasks").unwrap();
+        assert_eq!(rec.status, "waiting_plan_approval");
+        assert!(rec.finished_at.is_none());
+
+        // 取消刚刚生成的 PlanGate 以便测试下一个恢复状态，最后一次保留用于审批展开
+        if stuck_status != "reworking" {
+            let gate = store
+                .list_approvals(flow_id)
+                .unwrap()
+                .into_iter()
+                .find(|a| a.status == ApprovalStatus::Pending && a.kind == ApprovalKind::PlanGate)
+                .unwrap();
+            engine
+                .submit_approval(
+                    &gate.approval_id,
+                    ApprovalVerdict::Dismissed {
+                        reason: Some("test reset".into()),
+                    },
+                )
+                .unwrap();
+        }
+    }
+
+    // 4. 审批通过最后一次 PlanGate 后实例化子图，并禁止对已有子节点的 Running 容器重复展开
+    let final_gate = store
+        .list_approvals(flow_id)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.status == ApprovalStatus::Pending && a.kind == ApprovalKind::PlanGate)
+        .unwrap();
+    engine
+        .submit_approval(
+            &final_gate.approval_id,
+            ApprovalVerdict::Approve { summary: None },
+        )
+        .unwrap();
+    assert_eq!(store.get_node(flow_id, "dev-tasks").unwrap().status, "running");
+    assert!(store.get_node(flow_id, "dev-tasks/slice-a").is_ok());
+    assert!(store.get_node(flow_id, "dev-tasks/slice-b").is_ok());
+
+    let reexpand_err = engine.expand_dynamic_node(flow_id, "dev-tasks");
+    assert!(
+        reexpand_err.is_err(),
+        "已有动态子节点的 Running 容器禁止重复展开覆盖"
+    );
+
+    // 5. 计划缺失/校验失败时必须先报错且不得把容器卡死在 expanding 状态
+    let flow_missing = "flow-fd-missing-plan";
+    engine
+        .start_flow(flow_missing, &raw_yaml, serde_json::json!({}))
+        .unwrap();
+    engine.attach_flow_package(flow_missing, &pkg_dir).unwrap();
+    let mut dt_missing = store.get_node(flow_missing, "dev-tasks").unwrap();
+    dt_missing.status = "running".into();
+    store.upsert_node(&dt_missing).unwrap();
+    assert!(engine.expand_dynamic_node(flow_missing, "dev-tasks").is_err());
+    assert_eq!(
+        store.get_node(flow_missing, "dev-tasks").unwrap().status,
+        "running",
+        "计划校验失败后容器不得停留在 expanding 状态"
+    );
+}

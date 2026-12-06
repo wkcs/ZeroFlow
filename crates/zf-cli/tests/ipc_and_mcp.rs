@@ -267,9 +267,9 @@ security_floor:
   allow_orchestrator_patch: true
 orchestrator:
   agent: zf.core/orchestrator
-  runtime: zero
+  runtime: claude-code
 shared:
-  runtime: zero
+  runtime: claude-code
 nodes:
   - id: start
     order: 0
@@ -541,7 +541,7 @@ name: MCP Ask 严格 Schema 与挂起/取消验证
 version: 1.0.0
 orchestrator:
   agent: zf.core/orchestrator
-  runtime: zero
+  runtime: claude-code
 nodes:
   - id: clarify
     order: 1

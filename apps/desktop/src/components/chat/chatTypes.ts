@@ -267,7 +267,7 @@ export interface SlashCommandDef {
 
 export interface ParsedTurn {
   id: number;
-  role: "human" | "assistant";
+  role: "human" | "assistant" | "tool";
   content: string;
   created_at: string;
   model_id: string | null;
@@ -314,9 +314,76 @@ interface RawMetadata {
   is_error?: boolean;
   session_id?: string | null;
   woken_by_message?: string;
+  woken_by_approval?: string;
   agent_message_id?: string;
   is_dispatch_brief?: boolean;
   dispatch_run_id?: string;
+  approval_result?: boolean;
+  approval_id?: string;
+  approval_kind?: string;
+  approval_title?: string;
+  tool_name?: string;
+  verdict?: unknown;
+}
+
+const LEGACY_SUBAGENT_WAKE_PREFIX_RE = /^\*\*唤醒[^\r\n]+\*\*\r?\n\r?\n/;
+const LEGACY_APPROVAL_WAKE_RE =
+  /^人类已完成审批单\s*`([^`]+)`\s*的回复，裁决结果如下：\r?\n```json\r?\n([\s\S]*?)\r?\n```\r?\n请基于以上人类答复继续完成当前任务。$/;
+
+function inferApprovalToolName(verdictObj: Record<string, unknown> | null, kind?: string): string {
+  if (kind === "permission") return "mcp__zeroflow-core__zf_permission_request";
+  if (kind === "artifact_review") return "mcp__zeroflow-core__zf_review_submit";
+  if (kind === "plan_gate") return "mcp__zeroflow-core__zf_dynamic_expand";
+  if (kind === "question") return "mcp__zeroflow-core__zf_ask";
+  const v = typeof verdictObj?.verdict === "string" ? verdictObj.verdict : "";
+  if (v === "allow_once" || v === "allow_for_node" || v === "allow_for_flow" || v === "deny") {
+    return "mcp__zeroflow-core__zf_permission_request";
+  }
+  if (v === "approve" || v === "request_changes" || v === "comment") {
+    return "mcp__zeroflow-core__zf_review_submit";
+  }
+  return "mcp__zeroflow-core__zf_ask";
+}
+
+function extractLegacyApprovalResult(item: TranscriptItemRecord): ToolCallItem | null {
+  if (item.role !== "human" && item.role !== "system") return null;
+  let text = (item.content ?? "").trim();
+  if (item.role === "system") {
+    text = text.replace(LEGACY_SUBAGENT_WAKE_PREFIX_RE, "").trim();
+  }
+  const match = LEGACY_APPROVAL_WAKE_RE.exec(text);
+  if (!match) return null;
+  const approvalId = match[1].trim();
+  const verdictRaw = match[2].trim();
+  let parsedVerdict: Record<string, unknown> | null = null;
+  try {
+    const val = JSON.parse(verdictRaw);
+    if (val && typeof val === "object" && !Array.isArray(val)) {
+      parsedVerdict = val as Record<string, unknown>;
+    }
+  } catch {
+    parsedVerdict = null;
+  }
+  const toolName = inferApprovalToolName(parsedVerdict);
+  const output = parsedVerdict
+    ? JSON.stringify(
+        {
+          status: "approved",
+          approval_id: approvalId,
+          verdict: parsedVerdict,
+        },
+        null,
+        2
+      )
+    : verdictRaw;
+  return {
+    id: approvalId || `apr-${item.id}`,
+    kind: inferToolKind(toolName),
+    title: toolName,
+    target: JSON.stringify({ approval_id: approvalId }),
+    status: "done",
+    output,
+  };
 }
 
 export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
@@ -333,6 +400,30 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
   let parsedAttachments: ChatAttachment[] = Array.isArray(meta.attachments)
     ? meta.attachments
     : [];
+
+  // 兼容历史会话：旧版审批超窗唤醒曾以 human / system 文本落盘，统一还原为工具消息呈现
+  if (!meta.approval_result && parsedAttachments.length === 0) {
+    const legacyApprovalTool = extractLegacyApprovalResult(item);
+    if (legacyApprovalTool) {
+      return {
+        id: item.id,
+        role: "tool",
+        content: "",
+        created_at: item.created_at,
+        model_id: meta.model_id ?? item.model_id,
+        runtime_id: item.runtime_id,
+        duration_ms: meta.duration_ms,
+        interrupted: false,
+        steered: false,
+        session_boundary: false,
+        tool_calls: [legacyApprovalTool],
+        child_nodes: [],
+        work_entries: [{ kind: "tool", id: legacyApprovalTool.id, tool: legacyApprovalTool }],
+        attachments: [],
+      };
+    }
+  }
+
   if (item.role === "human" && parsedAttachments.length === 0 && body.startsWith("[files:")) {
     const legacy = extractLegacyHumanAttachments(item.id, body);
     if (legacy) {
@@ -341,11 +432,20 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
     }
   }
 
+  const isToolMessage =
+    item.role === "tool_result" || item.role === "tool" || Boolean(meta.approval_result);
+
   let thinking = meta.thinking;
   const toolCalls: ToolCallItem[] = Array.isArray(meta.tool_calls) ? [...meta.tool_calls] : [];
 
   // Fallback parser when Rust backend emits [ToolCall] / [Thinking] / [Status] lines directly
-  if (item.role !== "human" && !thinking && toolCalls.length === 0 && body.includes("[")) {
+  if (
+    !isToolMessage &&
+    item.role !== "human" &&
+    !thinking &&
+    toolCalls.length === 0 &&
+    body.includes("[")
+  ) {
     const lines = body.split("\n");
     const keptLines: string[] = [];
     const thinkLines: string[] = [];
@@ -433,6 +533,7 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
     });
     // 兼容旧版仅存 thinking/tool 而未将文本编入 work_entries 的历史记录
     if (
+      !isToolMessage &&
       item.role !== "human" &&
       body.trim() &&
       !workEntries.some((e) => e.kind === "text" && e.content.trim().length > 0)
@@ -442,6 +543,38 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
         id: `txt-${item.id}-tail`,
         content: body,
       });
+    }
+  } else if (isToolMessage) {
+    if (toolCalls.length > 0) {
+      for (const tc of toolCalls) {
+        workEntries.push({ kind: "tool", id: tc.id, tool: tc });
+      }
+    } else {
+      const fallbackTitle =
+        meta.tool_name ||
+        inferApprovalToolName(
+          meta.verdict && typeof meta.verdict === "object"
+            ? (meta.verdict as Record<string, unknown>)
+            : null,
+          meta.approval_kind
+        );
+      const fallbackTarget =
+        meta.approval_id || meta.approval_title
+          ? JSON.stringify({
+              ...(meta.approval_id ? { approval_id: meta.approval_id } : {}),
+              ...(meta.approval_title ? { title: meta.approval_title } : {}),
+            })
+          : undefined;
+      const fallbackTool: ToolCallItem = {
+        id: meta.approval_id ?? `tc-${item.id}`,
+        kind: inferToolKind(fallbackTitle),
+        title: fallbackTitle,
+        target: fallbackTarget,
+        status: meta.is_error ? "error" : "done",
+        output: body.trim() || undefined,
+      };
+      toolCalls.push(fallbackTool);
+      workEntries.push({ kind: "tool", id: fallbackTool.id, tool: fallbackTool });
     }
   } else if (item.role === "system") {
     if (body.trim()) {
@@ -486,16 +619,17 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
     .filter((e): e is Extract<WorkEntryItem, { kind: "text" }> => e.kind === "text")
     .map((e) => e.content.trim())
     .filter(Boolean);
-  const fullContent =
-    item.role === "human"
-      ? body
-      : textEntries.length > 0
-      ? textEntries.join("\n\n")
-      : body;
+  const fullContent = isToolMessage
+    ? ""
+    : item.role === "human"
+    ? body
+    : textEntries.length > 0
+    ? textEntries.join("\n\n")
+    : body;
 
   return {
     id: item.id,
-    role: item.role === "human" ? "human" : "assistant",
+    role: isToolMessage ? "tool" : item.role === "human" ? "human" : "assistant",
     content: fullContent,
     created_at: item.created_at,
     model_id: meta.model_id ?? item.model_id,
@@ -570,6 +704,7 @@ function hasStructuredTurnMetadata(item: TranscriptItemRecord): boolean {
         meta.slash_command ||
         meta.duration_ms != null ||
         meta.is_dispatch_brief ||
+        Boolean(meta.approval_result) ||
         Boolean(meta.agent_message_id)
     );
   } catch {

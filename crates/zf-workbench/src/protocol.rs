@@ -136,6 +136,27 @@ pub async fn dispatch_rpc(
             let p: P = parse_params(params)?;
             to_json(backend.svc_get_flow_detail(&p.workspace_id, &p.flow_id).await?)
         }
+        "update_node_agent" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                node_key: String,
+                #[serde(default)]
+                agent_id: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_update_node_agent(
+                        &p.workspace_id,
+                        &p.flow_id,
+                        &p.node_key,
+                        p.agent_id.as_deref(),
+                    )
+                    .await?,
+            )
+        }
         "dispatch_node" => {
             #[derive(Deserialize)]
             struct P {

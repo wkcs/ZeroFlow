@@ -150,6 +150,20 @@ export const api = {
     isTauriEnv()
       ? call<FlowDetail>("get_flow_detail", { workspaceId, flowId })
       : mockBackend.getFlowDetail(workspaceId, flowId),
+  updateNodeAgent: (
+    workspaceId: string,
+    flowId: string,
+    nodeKey: string,
+    agentId: string | null
+  ) =>
+    isTauriEnv()
+      ? call<NodeRecord>("update_node_agent", {
+          workspaceId,
+          flowId,
+          nodeKey,
+          agentId,
+        })
+      : mockBackend.updateNodeAgent(workspaceId, flowId, nodeKey, agentId),
   dispatchNode: (workspaceId: string, flowId: string, nodeKey: string) =>
     isTauriEnv()
       ? call<NodeRecord>("dispatch_node", { workspaceId, flowId, nodeKey })

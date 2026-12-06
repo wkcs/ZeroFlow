@@ -8,6 +8,8 @@ use zf_host::{default_socket_endpoint, start_ipc_server, RunTokenSigner, ZeroFlo
 use zf_orchestrator::{OrchestratorError, OrchestratorService, WatchdogError};
 use zf_store::Store;
 
+mod stub_runtime;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -16,8 +18,22 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+async fn boot_test_host(zpf_dir: &std::path::Path, ws_dir: &std::path::Path) -> Arc<ZeroFlowZpfHost> {
+    let market_dir = zpf_dir.join("market");
+    Arc::new(
+        ZeroFlowZpfHost::boot_with_extra_plugins(
+            zpf_dir,
+            ws_dir,
+            &market_dir,
+            &[("zf.test.stub", &stub_runtime::PLUGIN)],
+        )
+        .await
+        .unwrap(),
+    )
+}
+
 #[tokio::test]
-async fn orchestrator_runs_zero_runtime_end_to_end_and_triggers_watchdog() {
+async fn orchestrator_runs_stub_runtime_end_to_end_and_triggers_watchdog() {
     let dir = tempfile::tempdir().unwrap();
     let root = repo_root();
     let store = Store::open(&dir.path().join("host.db")).unwrap();
@@ -30,11 +46,11 @@ name: 双核编排测试流
 version: 1.0.0
 orchestrator:
   agent: builtins/agents/orchestrator.md
-  runtime: zero
-  model: zero/deterministic-v1
+  runtime: stub
+  model: stub/v1
 shared:
-  runtime: zero
-  model: zero/deterministic-v1
+  runtime: stub
+  model: stub/v1
   skills: [zf-core]
 nodes:
   - id: clarify
@@ -54,7 +70,7 @@ nodes:
 
     let zpf_dir = dir.path().join("zpf_rt");
     fs::create_dir_all(&zpf_dir).unwrap();
-    let zpf_host = Arc::new(ZeroFlowZpfHost::boot(&zpf_dir, dir.path()).await.unwrap());
+    let zpf_host = boot_test_host(&zpf_dir, dir.path()).await;
     let signer = RunTokenSigner::random();
     let endpoint = default_socket_endpoint("orch-e2e");
     let mut ipc_srv = start_ipc_server(
@@ -77,7 +93,7 @@ nodes:
 
     // 1. 编排对话测试
     let reply = orch
-        .chat_with_orchestrator(flow_id, "请汇报当前工作流状态")
+        .chat_with_orchestrator(flow_id, "/status")
         .await
         .unwrap();
     assert!(reply.content.contains("clarify"));
@@ -95,7 +111,7 @@ nodes:
             flow_id,
             "clarify",
             "什么都不登记直接退出",
-            Some("zero"),
+            Some("stub"),
             Duration::from_secs(5),
         )
         .await
@@ -112,7 +128,7 @@ nodes:
             flow_id,
             "clarify",
             "[SIM:STALL]",
-            Some("zero"),
+            Some("stub"),
             Duration::from_millis(120),
         )
         .await
@@ -139,7 +155,7 @@ nodes:
             flow_id,
             "clarify",
             &prompt,
-            Some("zero"),
+            Some("stub"),
             Duration::from_secs(5),
         )
         .await
@@ -219,20 +235,20 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
     let hotfix_pkg_dir = root.join("official-plugins/hotfix-triage");
     let raw_hotfix = fs::read_to_string(hotfix_pkg_dir.join("workflow.zf.yaml"))
         .expect("read hotfix-triage workflow.zf.yaml");
-    let hotfix_zero_yaml = raw_hotfix.replace(
+    let hotfix_stub_yaml = raw_hotfix.replace(
         "orchestrator:\n  agent: zf.core/orchestrator",
-        "orchestrator:\n  agent: zf.core/orchestrator\n  runtime: zero\n  model: zero/deterministic-v1\nshared:\n  runtime: zero\n  model: zero/deterministic-v1",
+        "orchestrator:\n  agent: zf.core/orchestrator\n  runtime: stub\n  model: stub/v1\nshared:\n  runtime: stub\n  model: stub/v1",
     );
 
     let flow_id = "flow-hotfix-async";
     engine
-        .start_flow(flow_id, &hotfix_zero_yaml, serde_json::json!({}))
+        .start_flow(flow_id, &hotfix_stub_yaml, serde_json::json!({}))
         .unwrap();
     engine.attach_flow_package(flow_id, &hotfix_pkg_dir).unwrap();
 
     let zpf_dir = dir.path().join("zpf_hier");
     fs::create_dir_all(&zpf_dir).unwrap();
-    let zpf_host = Arc::new(ZeroFlowZpfHost::boot(&zpf_dir, dir.path()).await.unwrap());
+    let zpf_host = boot_test_host(&zpf_dir, dir.path()).await;
     let signer = RunTokenSigner::random();
     let endpoint = default_socket_endpoint("hier-async-e2e");
 
@@ -255,8 +271,8 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
     let root_sess = orch
         .ensure_root_orchestrator_session(
             flow_id,
-            "zero",
-            Some("zero/deterministic-v1"),
+            "stub",
+            Some("stub/v1"),
             Some("builtins/agents/orchestrator.md"),
         )
         .unwrap();
@@ -905,11 +921,11 @@ name: 人工停止不唤醒编排测试
 version: 1.0.0
 orchestrator:
   agent: zf.core/orchestrator
-  runtime: zero
-  model: zero/deterministic-v1
+  runtime: stub
+  model: stub/v1
 shared:
-  runtime: zero
-  model: zero/deterministic-v1
+  runtime: stub
+  model: stub/v1
 nodes:
   - id: clarify
     order: 1
@@ -928,7 +944,7 @@ nodes:
 
     let zpf_dir = dir.path().join("zpf_rt");
     fs::create_dir_all(&zpf_dir).unwrap();
-    let zpf_host = Arc::new(ZeroFlowZpfHost::boot(&zpf_dir, &root).await.unwrap());
+    let zpf_host = boot_test_host(&zpf_dir, &root).await;
     let signer = RunTokenSigner::random();
     let endpoint = default_socket_endpoint("stop-guard-e2e");
     let orch = OrchestratorService::new(
@@ -947,7 +963,7 @@ nodes:
     .unwrap();
 
     let orch_sess = orch
-        .ensure_root_orchestrator_session(flow_id, "zero", Some("zero/deterministic-v1"), None)
+        .ensure_root_orchestrator_session(flow_id, "stub", Some("stub/v1"), None)
         .unwrap();
 
     // 1. 测试：即使 IPC 调用方传入极短 hot_wait_ms（如 20ms），审批中心仍始终阻塞且绝不返回 Suspended
@@ -1149,11 +1165,11 @@ name: 无产物节点异常中止测试
 version: 1.0.0
 orchestrator:
   agent: builtins/agents/orchestrator.md
-  runtime: zero
-  model: zero/deterministic-v1
+  runtime: stub
+  model: stub/v1
 shared:
-  runtime: zero
-  model: zero/deterministic-v1
+  runtime: stub
+  model: stub/v1
 nodes:
   - id: start
     order: 0
@@ -1164,8 +1180,8 @@ nodes:
     name: 环境巡检（无交付产物）
     kind: task
     agent: zf.core/worker
-    runtime: zero
-    model: zero/deterministic-v1
+    runtime: stub
+    model: stub/v1
   - id: end
     order: 2
     name: 结束
@@ -1187,7 +1203,7 @@ edges:
 
     let zpf_dir = dir.path().join("zpf_fail");
     fs::create_dir_all(&zpf_dir).unwrap();
-    let zpf_host = Arc::new(ZeroFlowZpfHost::boot(&zpf_dir, &root).await.unwrap());
+    let zpf_host = boot_test_host(&zpf_dir, &root).await;
     let signer = RunTokenSigner::random();
     let endpoint = default_socket_endpoint("fail-exit-e2e");
     let orch = OrchestratorService::new(
@@ -1206,7 +1222,7 @@ edges:
     .unwrap();
 
     let root_sess = orch
-        .ensure_root_orchestrator_session(flow_id, "zero", Some("zero/deterministic-v1"), None)
+        .ensure_root_orchestrator_session(flow_id, "stub", Some("stub/v1"), None)
         .unwrap();
     let root_tok = signer
         .sign(&RunTokenClaims {
@@ -1338,13 +1354,13 @@ async fn workflow_node_auto_inherits_child_deliverables_without_copy_and_auto_ve
     let hotfix_pkg_dir = root.join("official-plugins/hotfix-triage");
     let raw_hotfix = fs::read_to_string(hotfix_pkg_dir.join("workflow.zf.yaml"))
         .expect("read hotfix-triage workflow.zf.yaml");
-    let hotfix_zero = raw_hotfix.replace(
+    let hotfix_stub = raw_hotfix.replace(
         "orchestrator:\n  agent: zf.core/orchestrator",
-        "orchestrator:\n  agent: zf.core/orchestrator\n  runtime: zero\n  model: zero/deterministic-v1\nshared:\n  runtime: zero\n  model: zero/deterministic-v1",
+        "orchestrator:\n  agent: zf.core/orchestrator\n  runtime: stub\n  model: stub/v1\nshared:\n  runtime: stub\n  model: stub/v1",
     );
     let flow_id = "flow-inherit-static";
     engine
-        .start_flow(flow_id, &hotfix_zero, serde_json::json!({}))
+        .start_flow(flow_id, &hotfix_stub, serde_json::json!({}))
         .unwrap();
     engine.attach_flow_package(flow_id, &hotfix_pkg_dir).unwrap();
 
@@ -1393,7 +1409,7 @@ async fn workflow_node_auto_inherits_child_deliverables_without_copy_and_auto_ve
     // 启动 IPC + Orchestrator，验证 fix-cycle 子编排通过 zf agent send 返回时工具自动验收并汇报
     let zpf_dir = dir.path().join("zpf_inh");
     fs::create_dir_all(&zpf_dir).unwrap();
-    let zpf_host = Arc::new(ZeroFlowZpfHost::boot(&zpf_dir, &root).await.unwrap());
+    let zpf_host = boot_test_host(&zpf_dir, &root).await;
     let signer = RunTokenSigner::random();
     let endpoint = default_socket_endpoint("inherit-e2e");
     let orch = OrchestratorService::new(
@@ -1412,7 +1428,7 @@ async fn workflow_node_auto_inherits_child_deliverables_without_copy_and_auto_ve
     .unwrap();
 
     let root_sess = orch
-        .ensure_root_orchestrator_session(flow_id, "zero", Some("zero/deterministic-v1"), None)
+        .ensure_root_orchestrator_session(flow_id, "stub", Some("stub/v1"), None)
         .unwrap();
     let root_tok = signer
         .sign(&RunTokenClaims {
@@ -1643,9 +1659,9 @@ name: 真实 Worktree 隔离测试流
 version: 1.0.0
 orchestrator:
   agent: zf.core/orchestrator
-  runtime: zero
+  runtime: stub
 shared:
-  runtime: zero
+  runtime: stub
 nodes:
   - id: task-a
     order: 1
@@ -1663,7 +1679,7 @@ nodes:
 
     let zpf_dir = dir.path().join("zpf_wt");
     fs::create_dir_all(&zpf_dir).unwrap();
-    let zpf_host = Arc::new(ZeroFlowZpfHost::boot(&zpf_dir, &repo).await.unwrap());
+    let zpf_host = boot_test_host(&zpf_dir, &repo).await;
     let signer = RunTokenSigner::random();
     let endpoint = default_socket_endpoint("wt-e2e");
     let orch = OrchestratorService::new(
@@ -1686,7 +1702,7 @@ nodes:
             flow_id,
             "task-a",
             "准备在隔离 worktree 写代码",
-            Some("zero"),
+            Some("stub"),
             Duration::from_secs(5),
         )
         .await;
@@ -1732,11 +1748,11 @@ name: 停止级联测试流
 version: 1.0.0
 orchestrator:
   agent: zf.core/orchestrator
-  runtime: zero
-  model: zero/deterministic-v1
+  runtime: stub
+  model: stub/v1
 shared:
-  runtime: zero
-  model: zero/deterministic-v1
+  runtime: stub
+  model: stub/v1
 nodes:
   - id: start
     order: 0
@@ -1797,7 +1813,7 @@ async fn interrupt_flow_stops_idle_orchestrator_with_running_children_and_nested
 
     let zpf_dir = dir.path().join("zpf_stop_flow");
     fs::create_dir_all(&zpf_dir).unwrap();
-    let zpf_host = Arc::new(ZeroFlowZpfHost::boot(&zpf_dir, dir.path()).await.unwrap());
+    let zpf_host = boot_test_host(&zpf_dir, dir.path()).await;
     let signer = RunTokenSigner::random();
     let endpoint = default_socket_endpoint("stop-idle-orch-e2e");
     let orch = OrchestratorService::new(
@@ -1816,7 +1832,7 @@ async fn interrupt_flow_stops_idle_orchestrator_with_running_children_and_nested
     .unwrap();
 
     let orch_sess = orch
-        .ensure_root_orchestrator_session(flow_id, "zero", Some("zero/deterministic-v1"), None)
+        .ensure_root_orchestrator_session(flow_id, "stub", Some("stub/v1"), None)
         .unwrap();
 
     let clarify_r = orch
@@ -1901,7 +1917,7 @@ async fn interrupt_node_cascades_to_subworkflow_descendants() {
 
     let zpf_dir = dir.path().join("zpf_stop_sub");
     fs::create_dir_all(&zpf_dir).unwrap();
-    let zpf_host = Arc::new(ZeroFlowZpfHost::boot(&zpf_dir, dir.path()).await.unwrap());
+    let zpf_host = boot_test_host(&zpf_dir, dir.path()).await;
     let signer = RunTokenSigner::random();
     let endpoint = default_socket_endpoint("stop-sub-e2e");
     let orch = OrchestratorService::new(
@@ -1920,7 +1936,7 @@ async fn interrupt_node_cascades_to_subworkflow_descendants() {
     .unwrap();
 
     let orch_sess = orch
-        .ensure_root_orchestrator_session(flow_id, "zero", Some("zero/deterministic-v1"), None)
+        .ensure_root_orchestrator_session(flow_id, "stub", Some("stub/v1"), None)
         .unwrap();
 
     let clarify_r = orch
@@ -1997,7 +2013,7 @@ async fn interrupt_flow_immediately_after_async_dispatch_cancels_booting_child()
 
     let zpf_dir = dir.path().join("zpf_stop_boot");
     fs::create_dir_all(&zpf_dir).unwrap();
-    let zpf_host = Arc::new(ZeroFlowZpfHost::boot(&zpf_dir, dir.path()).await.unwrap());
+    let zpf_host = boot_test_host(&zpf_dir, dir.path()).await;
     let signer = RunTokenSigner::random();
     let endpoint = default_socket_endpoint("stop-boot-e2e");
     let orch = OrchestratorService::new(
@@ -2016,7 +2032,7 @@ async fn interrupt_flow_immediately_after_async_dispatch_cancels_booting_child()
     .unwrap();
 
     let orch_sess = orch
-        .ensure_root_orchestrator_session(flow_id, "zero", Some("zero/deterministic-v1"), None)
+        .ensure_root_orchestrator_session(flow_id, "stub", Some("stub/v1"), None)
         .unwrap();
 
     let receipt = orch
@@ -2043,6 +2059,495 @@ async fn interrupt_flow_immediately_after_async_dispatch_cancels_booting_child()
     assert_eq!(
         store.get_agent_session(&receipt.run_id).unwrap().status,
         "interrupted"
+    );
+    assert!(orch.active_node_keys(flow_id).is_empty());
+
+    ipc_srv.shutdown();
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn feature_delivery_dev_tasks_inherits_orchestrator_runtime_and_recovers_legacy_invalid_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("fd_dev_tasks.db")).unwrap();
+    let engine =
+        WorkflowEngine::new("ws-fd-rt", "FdRt", dir.path(), &root, store.clone()).unwrap();
+
+    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let raw_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
+    let flow_id = "flow-fd-dev-tasks-rt";
+    engine
+        .start_flow(flow_id, &raw_yaml, serde_json::json!({}))
+        .unwrap();
+    engine.attach_flow_package(flow_id, &pkg_dir).unwrap();
+
+    // 1. 建流时 dev-tasks 不得被写入失效默认 runtime，且保持工作流定义的编排 Agent
+    let dt_init = store.get_node(flow_id, "dev-tasks").unwrap();
+    assert_eq!(dt_init.runtime_id, None);
+    assert_eq!(dt_init.agent_id.as_deref(), Some("zf.core/orchestrator"));
+
+    // 模拟前置节点均已通过，使 dev-tasks 就绪
+    for key in ["clarify", "design", "task-split"] {
+        let mut n = store.get_node(flow_id, key).unwrap();
+        n.status = "completed".into();
+        n.active_output = Some("next".into());
+        store.upsert_node(&n).unwrap();
+    }
+    let mut dt = store.get_node(flow_id, "dev-tasks").unwrap();
+    dt.status = "ready".into();
+    // 模拟旧版库中遗留了已不存在的运行时标识
+    dt.runtime_id = Some("nonexistent-legacy-rt".into());
+    store.upsert_node(&dt).unwrap();
+
+    let zpf_dir = dir.path().join("zpf_fd_rt");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = boot_test_host(&zpf_dir, dir.path()).await;
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("fd-rt-e2e");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-fd-rt",
+    );
+    let mut ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer,
+        Arc::new(zf_orchestrator::OrchestratorIpcHandler::new(orch.clone())),
+    )
+    .await
+    .unwrap();
+
+    // 顶层总编排会话运行在 stub 上；派发 dev-tasks 时必须自动忽略失效历史 runtime 并继承总编排运行时
+    let orch_sess = orch
+        .ensure_root_orchestrator_session(flow_id, "stub", Some("stub/v1"), None)
+        .unwrap();
+
+    let receipt = orch
+        .dispatch_node_async(
+            flow_id,
+            "dev-tasks",
+            "[SIM:AGENT_SEND:$PARENT:next:已收到 dev-tasks 编排上下文]",
+            Some(&orch_sess.run_id),
+            "_orchestrator",
+            Duration::from_secs(10),
+            None,
+        )
+        .unwrap();
+    assert_eq!(receipt.runtime_id, "stub");
+
+    wait_until("dev-tasks sub-orchestrator finished on inherited runtime", || {
+        store
+            .get_agent_session(&receipt.run_id)
+            .is_ok_and(|s| s.status == "completed")
+    })
+    .await;
+
+    let final_sess = store.get_agent_session(&receipt.run_id).unwrap();
+    assert_eq!(final_sess.status, "completed");
+    assert_eq!(final_sess.runtime_id, "stub");
+
+    ipc_srv.shutdown();
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn agent_turn_completion_emits_turn_end_and_idle_flow_updated() {
+    use std::sync::Mutex as StdMutex;
+    use zf_orchestrator::AgentStreamDelta;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("turn_end.db")).unwrap();
+    let engine =
+        WorkflowEngine::new("ws-te", "TurnEnd", dir.path(), &root, store.clone()).unwrap();
+    let flow_id = "flow-turn-end-1";
+    engine
+        .start_flow(flow_id, subworkflow_stop_test_yaml(), serde_json::json!({}))
+        .unwrap();
+    engine.begin_flow(flow_id).unwrap();
+
+    let zpf_dir = dir.path().join("zpf_turn_end");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = boot_test_host(&zpf_dir, dir.path()).await;
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("turn-end-e2e");
+
+    let flow_updated_count = Arc::new(StdMutex::new(0usize));
+    let flow_updated_count_cb = Arc::clone(&flow_updated_count);
+
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-te",
+    )
+    .with_flow_updated_callback(Arc::new(move |fid| {
+        if fid == flow_id {
+            *flow_updated_count_cb.lock().unwrap() += 1;
+        }
+    }));
+
+    let deltas: Arc<StdMutex<Vec<AgentStreamDelta>>> = Arc::new(StdMutex::new(Vec::new()));
+    let deltas_cb = Arc::clone(&deltas);
+    let on_delta: zf_orchestrator::AgentDeltaCallback = Arc::new(move |d| {
+        deltas_cb.lock().unwrap().push(d);
+    });
+
+    let mut ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer,
+        Arc::new(
+            zf_orchestrator::OrchestratorIpcHandler::new(orch.clone())
+                .with_delta_callback(Arc::clone(&on_delta)),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // 1. 直接编排对话：Agent 主动回复结束后必须释放 busy 状态、发出 turn_end 并在之后触发 flow-updated
+    let before_updates = *flow_updated_count.lock().unwrap();
+    let _rec = orch
+        .chat_with_orchestrator_opts(
+            flow_id,
+            "请暂停并等待我确认下一步方案",
+            Some("stub"),
+            Some("stub/v1"),
+            None,
+            Some(Arc::clone(&on_delta)),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        !orch.is_orchestrator_running(flow_id),
+        "编排回合结束后 is_orchestrator_running 必须回到 false"
+    );
+    assert!(
+        orch.active_node_keys(flow_id).is_empty(),
+        "无子节点运行时 active_node_keys 必须为空"
+    );
+    assert!(
+        *flow_updated_count.lock().unwrap() > before_updates,
+        "编排回合结束后必须触发 flow-updated 回调"
+    );
+    {
+        let recorded = deltas.lock().unwrap();
+        let orch_deltas: Vec<_> = recorded
+            .iter()
+            .filter(|d| d.channel == "orchestrator" || d.node_key == "_orchestrator")
+            .collect();
+        assert_eq!(
+            orch_deltas.last().map(|d| d.role.as_str()),
+            Some("turn_end"),
+            "编排回合的最后一个 delta 必须是 turn_end，实际为: {:?}",
+            orch_deltas.iter().map(|d| d.role.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    // 2. 子节点派发完成并自动唤醒总编排回复后：子节点与总编排均应发出 turn_end 且全部回到空闲态
+    deltas.lock().unwrap().clear();
+    let orch_sess = orch
+        .ensure_root_orchestrator_session(flow_id, "stub", Some("stub/v1"), None)
+        .unwrap();
+    let _receipt = orch
+        .dispatch_node_async(
+            flow_id,
+            "clarify",
+            "[SIM:AGENT_SEND:$PARENT:next:已整理问题，请确认]",
+            Some(&orch_sess.run_id),
+            "_orchestrator",
+            Duration::from_secs(15),
+            Some(Arc::clone(&on_delta)),
+        )
+        .unwrap();
+
+    wait_until("woken orchestrator turn finished and emitted turn_end", || {
+        let recorded = deltas.lock().unwrap();
+        let has_sub_end = recorded
+            .iter()
+            .any(|d| d.channel == "subagent" && d.node_key == "clarify" && d.role == "turn_end");
+        let has_orch_end = recorded
+            .iter()
+            .any(|d| d.channel == "orchestrator" && d.role == "turn_end");
+        has_sub_end
+            && has_orch_end
+            && !orch.is_orchestrator_running(flow_id)
+            && orch.active_node_keys(flow_id).is_empty()
+    })
+    .await;
+
+    assert!(!orch.is_orchestrator_running(flow_id));
+    assert!(orch.active_node_keys(flow_id).is_empty());
+
+    ipc_srv.shutdown();
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn sub_orchestrator_expands_running_dev_tasks_and_recovers_legacy_zero_runtime() {
+    use zf_contracts::ipc::IpcCommand;
+    use zf_contracts::model::{ApprovalKind, ApprovalStatus, ApprovalVerdict};
+    use zf_engine::RegisterArtifactParams;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("fd_suborch_expand.db")).unwrap();
+    let engine =
+        WorkflowEngine::new("ws-fd-exp", "FdExp", dir.path(), &root, store.clone()).unwrap();
+
+    // 模拟历史工作区把 default_runtime 设成了已移除的 `zero`
+    let mut ws = store.get_workspace("ws-fd-exp").unwrap().unwrap();
+    ws.default_runtime = "zero".into();
+    store.upsert_workspace(&ws).unwrap();
+
+    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let raw_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
+    let flow_id = "flow-fd-suborch-expand";
+    engine
+        .start_flow(flow_id, &raw_yaml, serde_json::json!({}))
+        .unwrap();
+    engine.attach_flow_package(flow_id, &pkg_dir).unwrap();
+
+    let stage = dir.path().join("stage_suborch");
+    fs::create_dir_all(&stage).unwrap();
+    for (node_key, art_name, body) in [
+        (
+            "clarify",
+            "prd",
+            "---\ntitle: PRD\nstatus: final\n---\n# PRD\n## 1. 背景与目标\nA\n## 2. 需求范围\nB\n## 3. 验收标准\nC\n",
+        ),
+        (
+            "design",
+            "tech-spec",
+            "---\ntitle: Spec\nstatus: final\n---\n# Spec\n## 1. 架构概述\nA\n## 2. 模块与接口设计\nB\n## 3. 风险与验证策略\nC\n",
+        ),
+        (
+            "task-split",
+            "task-plan",
+            "---\ntitle: Plan\n---\n# Plan\n## 1. 拆分策略\nS\n## 2. 子任务清单\n```zeroflow-plan\nschema: zeroflow-plan/v1\nsummary: 核心切片\ntasks:\n  - id: core-mod\n    title: 核心模块实现\n```\n",
+        ),
+    ] {
+        engine.dispatch_node(flow_id, node_key).unwrap();
+        let p = stage.join(format!("{node_key}.md"));
+        fs::write(&p, body).unwrap();
+        engine
+            .register_artifact(RegisterArtifactParams {
+                flow_id,
+                node_key,
+                artifact_name: art_name,
+                from_path: Some(p),
+                from_git: false,
+                registered_by: "tester",
+            })
+            .unwrap();
+        engine.complete_node(flow_id, node_key).unwrap();
+        let apr = store
+            .list_approvals(flow_id)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.status == ApprovalStatus::Pending)
+            .unwrap();
+        engine
+            .submit_approval(&apr.approval_id, ApprovalVerdict::Approve { summary: None })
+            .unwrap();
+    }
+
+    // 模拟 dev-tasks 卡在 running + attempt 4 + 遗留 zero runtime 且无动态子节点
+    let mut dt = store.get_node(flow_id, "dev-tasks").unwrap();
+    dt.status = "running".into();
+    dt.attempts = 4;
+    dt.runtime_id = Some("zero".into());
+    store.upsert_node(&dt).unwrap();
+
+    let zpf_dir = dir.path().join("zpf_fd_exp");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = boot_test_host(&zpf_dir, dir.path()).await;
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("fd-suborch-exp");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-fd-exp",
+    );
+    let mut ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer,
+        Arc::new(zf_orchestrator::OrchestratorIpcHandler::new(orch.clone())),
+    )
+    .await
+    .unwrap();
+
+    // 总编排会话运行在 stub 上；派发 dev-tasks 子编排并调用 zf_dynamic_expand(target="dev-tasks")
+    let orch_sess = orch
+        .ensure_root_orchestrator_session(flow_id, "stub", Some("stub/v1"), None)
+        .unwrap();
+    let expand_cmd = serde_json::to_string(&IpcCommand::DynamicExpand {
+        target: "dev-tasks".into(),
+        wait_for_approval: true,
+        items: None,
+        edges: None,
+    })
+    .unwrap();
+    let receipt = orch
+        .dispatch_node_async(
+            flow_id,
+            "dev-tasks",
+            &format!("[SIM:IPC:{expand_cmd}]"),
+            Some(&orch_sess.run_id),
+            "_orchestrator",
+            Duration::from_secs(15),
+            None,
+        )
+        .unwrap();
+    assert_eq!(receipt.runtime_id, "stub");
+
+    // 等待子编排通过 IPC 触发动态展开并创建待审批的 PlanGate
+    wait_until("dev-tasks created pending PlanGate approval", || {
+        store.list_approvals(flow_id).is_ok_and(|list| {
+            list.iter()
+                .any(|a| a.status == ApprovalStatus::Pending && a.kind == ApprovalKind::PlanGate)
+        })
+    })
+    .await;
+
+    let gate = store
+        .list_approvals(flow_id)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.status == ApprovalStatus::Pending && a.kind == ApprovalKind::PlanGate)
+        .unwrap();
+    engine
+        .submit_approval(&gate.approval_id, ApprovalVerdict::Approve { summary: None })
+        .unwrap();
+
+    // 等待子编排回合结束并验证动态子图已完整实例化
+    wait_until("dev-tasks sub-orchestrator completed after plan approval", || {
+        store
+            .get_agent_session(&receipt.run_id)
+            .is_ok_and(|s| s.status == "completed")
+    })
+    .await;
+
+    assert!(store.get_node(flow_id, "dev-tasks/core-mod").is_ok());
+    assert!(store.get_node(flow_id, "dev-tasks/core-mod/implement").is_ok());
+    assert!(store.get_node(flow_id, "dev-tasks/core-mod/self-verify").is_ok());
+
+    ipc_srv.shutdown();
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn stopped_orchestrator_rejects_late_child_dispatch_and_flow_is_not_busy_after_turn_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("stop_guard.db")).unwrap();
+    let engine =
+        WorkflowEngine::new("ws-sg", "StopGuard", dir.path(), &root, store.clone()).unwrap();
+    let flow_id = "flow-stop-guard-1";
+    engine
+        .start_flow(flow_id, subworkflow_stop_test_yaml(), serde_json::json!({}))
+        .unwrap();
+    engine.begin_flow(flow_id).unwrap();
+
+    let zpf_dir = dir.path().join("zpf_stop_guard");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = boot_test_host(&zpf_dir, dir.path()).await;
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("stop-late-dispatch-e2e");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-sg",
+    );
+    let mut ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer,
+        Arc::new(zf_orchestrator::OrchestratorIpcHandler::new(orch.clone())),
+    )
+    .await
+    .unwrap();
+
+    let orch_sess = orch
+        .ensure_root_orchestrator_session(flow_id, "stub", Some("stub/v1"), None)
+        .unwrap();
+
+    // 1. 子节点正常结束单轮对话但尚未被父编排 complete_node：DB 仍为 running，但 is_flow_busy 必须为 false
+    let receipt = orch
+        .dispatch_node_async(
+            flow_id,
+            "clarify",
+            "完成第一轮调研，等待总编排确认",
+            Some(&orch_sess.run_id),
+            "_orchestrator",
+            Duration::from_secs(10),
+            None,
+        )
+        .unwrap();
+    wait_until("clarify session completed", || {
+        store
+            .get_agent_session(&receipt.run_id)
+            .is_ok_and(|s| s.status == "completed")
+            && orch.active_node_keys(flow_id).is_empty()
+    })
+    .await;
+
+    assert_eq!(store.get_node(flow_id, "clarify").unwrap().status, "running");
+    assert!(
+        !orch.is_flow_busy(flow_id),
+        "所有活跃会话结束后 is_flow_busy 不得因 DB node.status==running 误报为忙碌"
+    );
+
+    // 2. 总编排会话已被停止（interrupted）后，迟到的子节点派发/唤醒请求必须被直接拒绝
+    let _ = store.update_agent_session_status(
+        &orch_sess.run_id,
+        "interrupted",
+        Some("用户手动停止"),
+        Some("2026-12-06T00:00:00Z"),
+    );
+    let late_dispatch = orch.dispatch_node_async(
+        flow_id,
+        "dev-tasks",
+        "[SIM:STALL]",
+        Some(&orch_sess.run_id),
+        "_orchestrator",
+        Duration::from_secs(10),
+        None,
+    );
+    assert!(
+        matches!(late_dispatch, Err(OrchestratorError::Watchdog(WatchdogError::Cancelled))),
+        "已停止父编排发出的迟到 dispatch 必须返回 Cancelled，实际: {:?}",
+        late_dispatch
+    );
+    let late_resume = orch.resume_node_async(
+        flow_id,
+        "clarify",
+        None,
+        Some("[SIM:STALL]"),
+        Some(&orch_sess.run_id),
+        "_orchestrator",
+        Duration::from_secs(10),
+        None,
+    );
+    assert!(
+        matches!(late_resume, Err(OrchestratorError::Watchdog(WatchdogError::Cancelled))),
+        "已停止父编排发出的迟到 resume 必须返回 Cancelled，实际: {:?}",
+        late_resume
     );
     assert!(orch.active_node_keys(flow_id).is_empty());
 

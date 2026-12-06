@@ -38,8 +38,8 @@
 | `zf.runtime.opencode` | `opencode run --format json` + 隔离 `$XDG_CONFIG_HOME` | `--session <id>` | **支持**（按 OpenCode 规范完整写入 `zeroflow-core` 与全部扩展 MCP） | 隔离目录必须使用 **UUID（`zf-opencode-<uuid>`）** 而非宿主 PID，杜绝并行节点互相覆写删除配置；补齐 `system_prompt` 透传；如实上报 `supports_hooks: false`、`supports_tool_blacklist: false`（`permission.question: "deny"` 屏蔽原生提问） |
 | `zf.runtime.cursor` | `cursor-agent -p --output-format stream-json` | `--resume <id>` | **按真实 CLI 能力透传**（若无法隔离注入则如实报 `supports_mcp: false`，回退至 `zf` CLI） | 必须透传 `system_prompt`；如实上报不支持的能力位，在 UI 提示防篡改由宿主真相金库兜底 |
 
-### 开发与 CI 专用仿真插件（非生产运行时）
-- `zf.runtime.zero`：仅在 `#[cfg(any(test, feature = "test-zero-runtime"))]` 下启用，用于无 API 费用毫秒级端到端自动化测试；**生产构建与编排热路径（`orchestrator.rs`）严禁掺杂 `[SIM:...]` 或 `orch_rt == "zero"` 特殊分支**。
+### 测试桩 Runtime（仅测试代码注入，非生产插件）
+- 生产环境仅加载 `claude-code`、`codex`、`opencode`、`cursor` 四个真实 CLI Runtime；离线集成测试通过测试专用静态插件注入 `stub` 运行时，**生产构建与编排热路径（`orchestrator.rs`）严禁掺杂 `[SIM:...]` 或测试运行时特殊分支**。
 
 ---
 
