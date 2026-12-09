@@ -10,17 +10,33 @@ import type {
   ApprovalVerdict,
   ArtifactPreview,
   ArtifactVersionRecord,
+  AutonomyProfile,
   ChatAttachmentPreview,
   ChatAttachmentUpload,
+  EffectiveNodeConfig,
+  EffectiveNodeConfigInput,
   FlowDetail,
+  FlowMetricsSummary,
+  FlowOverview,
   FlowRecord,
   FsDirListing,
+  GraphPatchOutcome,
+  GraphPatchTx,
   HostInfo,
   InlineCommentThread,
   MarketEntry,
+  McpTestResult,
   MergedConfigPreview,
+  NodeOverrideInput,
   NodeRecord,
+  NotificationChannel,
+  NotificationChannelInput,
+  NotificationTestResult,
   OpenRemoteWindow,
+  PackageFileContent,
+  PackageFileEntry,
+  PlaybookExportRequest,
+  PlaybookExportResult,
   PluginDescriptor,
   RemoteConnectionStatus,
   RemoteInventory,
@@ -28,15 +44,24 @@ import type {
   RemoteProfile,
   RemoteProfileInput,
   RemoteTarget,
+  ResiliencePolicy,
   RuntimeConfigInput,
   RuntimeCommandsResult,
   RuntimeInfo,
   RuntimeView,
+  SaveSharedSkillInput,
   SharedMcpInput,
   SharedMcpServer,
   SharedSkill,
+  StudioCopilotRequest,
+  StudioCopilotResult,
+  TimeTravelForkOutcome,
+  TimeTravelForkRequest,
   TranscriptItemRecord,
+  WatchdogHealthItem,
   WindowContext,
+  WorktreeInfo,
+  WorktreeMergeOutcome,
   WorkflowValidationResult,
   WorkspaceConfigInput,
   WorkspaceRecord,
@@ -463,4 +488,152 @@ export const api = {
     isTauriEnv() ? call<void>("delete_shared_mcp", { id }) : mockBackend.deleteSharedMcp(id),
   scanLocalMcps: () =>
     isTauriEnv() ? call<SharedMcpServer[]>("scan_local_mcps") : mockBackend.scanLocalMcps(),
+
+  listAllFlowsOverview: () =>
+    isTauriEnv()
+      ? call<FlowOverview[]>("list_all_flows_overview")
+      : mockBackend.listAllFlowsOverview(),
+  previewEffectiveNodeConfig: (input: EffectiveNodeConfigInput) =>
+    isTauriEnv()
+      ? call<EffectiveNodeConfig>("preview_effective_node_config", { input })
+      : mockBackend.previewEffectiveNodeConfig(input),
+  saveSharedSkill: (input: SaveSharedSkillInput) =>
+    isTauriEnv()
+      ? call<SharedSkill>("save_shared_skill", { input })
+      : mockBackend.saveSharedSkill(input),
+  testSharedMcp: (input: SharedMcpInput) =>
+    isTauriEnv()
+      ? call<McpTestResult>("test_shared_mcp", { input })
+      : mockBackend.testSharedMcp(input),
+  updateNodeOverrides: (input: NodeOverrideInput) =>
+    isTauriEnv()
+      ? call<NodeRecord>("update_node_overrides", { input })
+      : mockBackend.updateNodeOverrides(input),
+  applyGraphPatchTx: (workspaceId: string, flowId: string, patch: GraphPatchTx) =>
+    isTauriEnv()
+      ? call<GraphPatchOutcome>("apply_graph_patch_tx", { workspaceId, flowId, patch })
+      : mockBackend.applyGraphPatchTx(workspaceId, flowId, patch),
+  proposeGraphPatch: (
+    workspaceId: string,
+    flowId: string,
+    nodeKey: string,
+    reason: string,
+    patch: GraphPatchTx
+  ) =>
+    isTauriEnv()
+      ? call<ApprovalRecord>("propose_graph_patch", {
+          workspaceId,
+          flowId,
+          nodeKey,
+          reason,
+          patch,
+        })
+      : mockBackend.proposeGraphPatch(workspaceId, flowId, nodeKey, reason, patch),
+
+  updateFlowResilience: (
+    workspaceId: string,
+    flowId: string,
+    autonomyProfile: AutonomyProfile,
+    resilience: ResiliencePolicy
+  ) =>
+    isTauriEnv()
+      ? call<FlowRecord>("update_flow_resilience", {
+          workspaceId,
+          flowId,
+          autonomyProfile,
+          resilience,
+        })
+      : mockBackend.updateFlowResilience(workspaceId, flowId, autonomyProfile, resilience),
+
+  listWatchdogHealth: () =>
+    isTauriEnv()
+      ? call<WatchdogHealthItem[]>("list_watchdog_health")
+      : mockBackend.listWatchdogHealth(),
+
+  getMetricsSummary: (flowId?: string | null) =>
+    isTauriEnv()
+      ? call<FlowMetricsSummary>("get_metrics_summary", { flowId: flowId ?? null })
+      : mockBackend.getMetricsSummary(flowId ?? null),
+
+  listWorkspaceWorktrees: (workspaceId: string) =>
+    isTauriEnv()
+      ? call<WorktreeInfo[]>("list_workspace_worktrees", { workspaceId })
+      : mockBackend.listWorkspaceWorktrees(workspaceId),
+
+  mergeWorktree: (workspaceId: string, worktreePath: string, targetBranch: string) =>
+    isTauriEnv()
+      ? call<WorktreeMergeOutcome>("merge_worktree", {
+          workspaceId,
+          worktreePath,
+          targetBranch,
+        })
+      : mockBackend.mergeWorktree(workspaceId, worktreePath, targetBranch),
+
+  removeWorktree: (workspaceId: string, worktreePath: string, force = false) =>
+    isTauriEnv()
+      ? call<void>("remove_worktree", { workspaceId, worktreePath, force })
+      : mockBackend.removeWorktree(workspaceId, worktreePath, force),
+
+  listNotificationChannels: () =>
+    isTauriEnv()
+      ? call<NotificationChannel[]>("list_notification_channels")
+      : mockBackend.listNotificationChannels(),
+
+  saveNotificationChannel: (input: NotificationChannelInput) =>
+    isTauriEnv()
+      ? call<NotificationChannel>("save_notification_channel", { input })
+      : mockBackend.saveNotificationChannel(input),
+
+  deleteNotificationChannel: (id: string) =>
+    isTauriEnv()
+      ? call<void>("delete_notification_channel", { id })
+      : mockBackend.deleteNotificationChannel(id),
+
+  testNotificationChannel: (id: string) =>
+    isTauriEnv()
+      ? call<NotificationTestResult>("test_notification_channel", { id })
+      : mockBackend.testNotificationChannel(id),
+
+  forkFlowFromNode: (workspaceId: string, request: TimeTravelForkRequest) =>
+    isTauriEnv()
+      ? call<TimeTravelForkOutcome>("fork_flow_from_node", { workspaceId, request })
+      : mockBackend.forkFlowFromNode(workspaceId, request),
+
+  exportFlowAsPlaybook: (
+    workspaceId: string,
+    flowId: string,
+    request: PlaybookExportRequest
+  ) =>
+    isTauriEnv()
+      ? call<PlaybookExportResult>("export_flow_as_playbook", {
+          workspaceId,
+          flowId,
+          request,
+        })
+      : mockBackend.exportFlowAsPlaybook(workspaceId, flowId, request),
+
+  marketListPackageFiles: (id: string, version: string) =>
+    isTauriEnv()
+      ? call<PackageFileEntry[]>("market_list_package_files", { id, version })
+      : mockBackend.marketListPackageFiles(id, version),
+
+  marketReadPackageFile: (id: string, version: string, relPath: string) =>
+    isTauriEnv()
+      ? call<PackageFileContent>("market_read_package_file", { id, version, relPath })
+      : mockBackend.marketReadPackageFile(id, version, relPath),
+
+  marketSavePackageFile: (id: string, version: string, relPath: string, content: string) =>
+    isTauriEnv()
+      ? call<MarketEntry>("market_save_package_file", { id, version, relPath, content })
+      : mockBackend.marketSavePackageFile(id, version, relPath, content),
+
+  marketDeletePackageFile: (id: string, version: string, relPath: string) =>
+    isTauriEnv()
+      ? call<MarketEntry>("market_delete_package_file", { id, version, relPath })
+      : mockBackend.marketDeletePackageFile(id, version, relPath),
+
+  studioCopilotGenerate: (request: StudioCopilotRequest) =>
+    isTauriEnv()
+      ? call<StudioCopilotResult>("studio_copilot_generate", { request })
+      : mockBackend.studioCopilotGenerate(request),
 };

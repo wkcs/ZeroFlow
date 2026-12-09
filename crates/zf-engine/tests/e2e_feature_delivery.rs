@@ -5,10 +5,12 @@ use std::time::Duration;
 use zf_contracts::ipc::{DynamicSplitEdge, DynamicSplitItem};
 use zf_contracts::model::{
     ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict, CommentSeverity, DiffSide,
-    DraftInlineComment, QuestionField, QuestionFieldType, ThreadStatus,
+    DraftInlineComment, GraphPatchOp, GraphPatchTx, PlanGateTaskSummary, QuestionField,
+    QuestionFieldType, ThreadStatus, TimeTravelForkRequest,
 };
 use zf_engine::{
-    ApprovalError, HotWaitApprovalParams, RegisterArtifactParams, WaitOutcome, WorkflowEngine,
+    ApprovalError, HotWaitApprovalParams, NodeOverridePatch, RegisterArtifactParams, WaitOutcome,
+    WorkflowEngine,
 };
 use zf_store::Store;
 
@@ -1194,4 +1196,625 @@ fn dynamic_expand_recovers_from_running_failed_interrupted_and_reworking_and_gua
         "running",
         "计划校验失败后容器不得停留在 expanding 状态"
     );
+}
+
+#[test]
+fn node_in_place_override_persists_runtime_model_brief_and_skills() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("host_state.db")).unwrap();
+    let engine = WorkflowEngine::new(
+        "ws-override",
+        "Override Test WS",
+        dir.path(),
+        &root,
+        store.clone(),
+    )
+    .unwrap();
+
+    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let raw_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
+    let flow_id = "flow-override-test";
+    engine
+        .start_flow(flow_id, &raw_yaml, serde_json::json!({}))
+        .unwrap();
+
+    // Update a pending/ready node with runtime, model, reasoning_effort, prompt_brief, skills
+    let updated = engine
+        .update_node_overrides(
+            flow_id,
+            "clarify",
+            NodeOverridePatch {
+                agent_id: Some("architect".into()),
+                runtime_id: Some("codex".into()),
+                model_id: Some("o3".into()),
+                reasoning_effort: Some("high".into()),
+                prompt_brief: Some("只关注核心边界条件并输出简洁 PRD".into()),
+                skills: Some(vec!["rust-patterns".into(), "rust-patterns".into()]),
+            },
+        )
+        .unwrap();
+
+    assert_eq!(updated.agent_id.as_deref(), Some("architect"));
+    assert_eq!(updated.runtime_id.as_deref(), Some("codex"));
+    assert_eq!(updated.model_id.as_deref(), Some("o3"));
+
+    // Verify persisted workflow_yaml contains all overrides without stripping
+    let flow = store.get_flow(flow_id).unwrap();
+    let wf = zf_contracts::dsl::parse_workflow_yaml(&flow.workflow_yaml).unwrap();
+    let spec = zf_contracts::dsl::find_node_spec(&wf, "clarify").unwrap();
+    assert_eq!(spec.agent.as_deref(), Some("architect"));
+    assert_eq!(spec.runtime.as_deref(), Some("codex"));
+    assert_eq!(spec.model.as_deref(), Some("o3"));
+    assert_eq!(spec.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(
+        spec.prompt_brief.as_deref(),
+        Some("只关注核心边界条件并输出简洁 PRD")
+    );
+    assert_eq!(spec.skills, vec!["rust-patterns".to_string()]);
+
+    // Running node must reject in-place override until stopped
+    engine.dispatch_node(flow_id, "clarify").unwrap();
+    let err = engine.update_node_overrides(
+        flow_id,
+        "clarify",
+        NodeOverridePatch {
+            model_id: Some("claude-sonnet-4".into()),
+            ..Default::default()
+        },
+    );
+    assert!(err.is_err(), "运行中的节点应禁止直接修改执行配置");
+}
+
+#[test]
+fn ghost_plan_gate_approve_plan_applies_edited_dag_per_task_models_and_concurrency() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("host_state.db")).unwrap();
+    let engine = WorkflowEngine::new(
+        "ws-ghost",
+        "Ghost PlanGate WS",
+        dir.path(),
+        &root,
+        store.clone(),
+    )
+    .unwrap();
+
+    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let raw_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
+    let flow_id = "flow-ghost-plan-gate";
+    engine
+        .start_flow(flow_id, &raw_yaml, serde_json::json!({}))
+        .unwrap();
+    engine.attach_flow_package(flow_id, &pkg_dir).unwrap();
+
+    // 登记一个带 zeroflow-plan 的上游计划产物，并让 dev-tasks 触发 PlanGate
+    let stage = dir.path().join("stage");
+    fs::create_dir_all(&stage).unwrap();
+    let plan_md = stage.join("tasks.md");
+    fs::write(
+        &plan_md,
+        r#"---
+title: 开发拆分
+status: draft
+---
+# 任务拆分
+
+## 1. 拆分策略
+按模块边界拆分并行开发切片。
+
+## 2. 子任务清单
+```zeroflow-plan
+schema: zeroflow-plan/v1
+summary: 初始 2 任务计划
+tasks:
+  - id: core-api
+    title: 核心接口
+    depends_on: []
+  - id: web-ui
+    title: 前端页面
+    depends_on: [core-api]
+```
+"#,
+    )
+    .unwrap();
+    engine
+        .register_artifact(RegisterArtifactParams {
+            flow_id,
+            node_key: "task-split",
+            artifact_name: "task-plan",
+            from_path: Some(plan_md),
+            from_git: false,
+            registered_by: "planner",
+        })
+        .unwrap();
+
+    let mut dt = store.get_node(flow_id, "dev-tasks").unwrap();
+    dt.status = "ready".into();
+    store.upsert_node(&dt).unwrap();
+
+    let waiting = engine.expand_dynamic_node(flow_id, "dev-tasks").unwrap();
+    assert_eq!(waiting.status, "waiting_plan_approval");
+
+    let gate = store
+        .list_approvals(flow_id)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.kind == ApprovalKind::PlanGate && a.status == ApprovalStatus::Pending)
+        .expect("PlanGate approval should exist");
+
+    // 确认 payload 中带上了 max_concurrency
+    if let ApprovalPayload::PlanGate { max_concurrency, tasks, .. } = &gate.payload {
+        assert!(max_concurrency.is_some());
+        assert_eq!(tasks.len(), 2);
+    } else {
+        panic!("expected PlanGate payload");
+    }
+
+    // 1. 存在环路的编辑后计划必须被拦截
+    let cyclic_err = engine.submit_approval(
+        &gate.approval_id,
+        ApprovalVerdict::ApprovePlan {
+            summary: Some("cyclic".into()),
+            max_concurrency: Some(2),
+            tasks: vec![
+                PlanGateTaskSummary {
+                    id: "a".into(),
+                    title: "A".into(),
+                    depends_on: vec!["b".into()],
+                    agent: None,
+                    runtime: None,
+                    model: None,
+                    brief: None,
+                },
+                PlanGateTaskSummary {
+                    id: "b".into(),
+                    title: "B".into(),
+                    depends_on: vec!["a".into()],
+                    agent: None,
+                    runtime: None,
+                    model: None,
+                    brief: None,
+                },
+            ],
+        },
+    );
+    assert!(cyclic_err.is_err(), "带环路的幽灵裂化计划必须被引擎拒绝");
+    // 预校验拦截后，原 PlanGate 审批单必须仍保持 Pending，允许用户修正后重新提交！
+    assert_eq!(
+        store.get_approval(&gate.approval_id).unwrap().status,
+        ApprovalStatus::Pending
+    );
+
+    // 2. 用户在同一个幽灵裂化台自定义 3 个任务、不同模型/Runtime 与并发度=2，直接批准并点燃
+    engine
+        .submit_approval(
+            &gate.approval_id,
+            ApprovalVerdict::ApprovePlan {
+                summary: Some("按自定义模型与并发度点燃".into()),
+                max_concurrency: Some(2),
+                tasks: vec![
+                    PlanGateTaskSummary {
+                        id: "auth-core".into(),
+                        title: "鉴权核心".into(),
+                        depends_on: vec![],
+                        agent: Some("architect".into()),
+                        runtime: Some("claude-code".into()),
+                        model: Some("claude-opus-4-1".into()),
+                        brief: Some("实现 JWT 签名与密钥轮换".into()),
+                    },
+                    PlanGateTaskSummary {
+                        id: "billing-core".into(),
+                        title: "账单核心".into(),
+                        depends_on: vec![],
+                        agent: Some("developer".into()),
+                        runtime: Some("codex".into()),
+                        model: Some("o3".into()),
+                        brief: None,
+                    },
+                    PlanGateTaskSummary {
+                        id: "integration".into(),
+                        title: "联调验证".into(),
+                        depends_on: vec!["auth-core".into(), "billing-core".into()],
+                        agent: Some("qa".into()),
+                        runtime: None,
+                        model: None,
+                        brief: Some("覆盖端到端回归".into()),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+    let auth = store.get_node(flow_id, "dev-tasks/auth-core").unwrap();
+    let billing = store.get_node(flow_id, "dev-tasks/billing-core").unwrap();
+    let integ = store.get_node(flow_id, "dev-tasks/integration").unwrap();
+    assert_eq!(auth.agent_id.as_deref(), Some("architect"));
+    assert_eq!(auth.runtime_id.as_deref(), Some("claude-code"));
+    assert_eq!(auth.model_id.as_deref(), Some("claude-opus-4-1"));
+    assert_eq!(billing.runtime_id.as_deref(), Some("codex"));
+    assert_eq!(billing.model_id.as_deref(), Some("o3"));
+    assert_eq!(integ.depends_on.len(), 2);
+
+    // 验证 max_concurrency=2 持久化到 flow.workflow_yaml
+    let updated_flow = store.get_flow(flow_id).unwrap();
+    let wf = zf_contracts::dsl::parse_workflow_yaml(&updated_flow.workflow_yaml).unwrap();
+    let dt_spec = zf_contracts::dsl::find_node_spec(&wf, "dev-tasks").unwrap();
+    assert_eq!(dt_spec.constraints.as_ref().unwrap().max_concurrency, 2);
+}
+
+#[test]
+fn transactional_runtime_graph_patch_insert_skip_rerun_cycle_guard_and_ai_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("host_state.db")).unwrap();
+    let engine = WorkflowEngine::new(
+        "ws-patch",
+        "GraphPatch Test WS",
+        dir.path(),
+        &root,
+        store.clone(),
+    )
+    .unwrap();
+
+    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let raw_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
+    let flow_id = "flow-graph-patch-tx";
+    engine
+        .start_flow(flow_id, &raw_yaml, serde_json::json!({}))
+        .unwrap();
+
+    // 1. 事务在 design 前插入 security-check：自动切开 clarify -> design 为 clarify -> security-check -> design
+    let outcome = engine
+        .apply_graph_patch_tx(
+            flow_id,
+            GraphPatchTx {
+                scope_node_key: None,
+                reason: "补充安全前置审查".into(),
+                ops: vec![GraphPatchOp::InsertNode {
+                    id: "security-check".into(),
+                    title: "安全前置审查".into(),
+                    agent: Some("architect".into()),
+                    runtime: Some("claude-code".into()),
+                    model: Some("claude-sonnet-4".into()),
+                    prompt_brief: Some("审计鉴权边界".into()),
+                    depends_on: vec![],
+                    insert_before: Some("design".into()),
+                }],
+            },
+            "human",
+        )
+        .unwrap();
+    assert_eq!(outcome.applied_ops, 1);
+    let sec = store.get_node(flow_id, "security-check").unwrap();
+    assert_eq!(sec.agent_id.as_deref(), Some("architect"));
+    assert_eq!(sec.model_id.as_deref(), Some("claude-sonnet-4"));
+    let design = store.get_node(flow_id, "design").unwrap();
+    assert_eq!(design.depends_on, vec!["security-check".to_string()]);
+
+    // 2. 跳过 clarify，验证下游 security-check 立即自动解锁为 ready
+    engine
+        .apply_graph_patch_tx(
+            flow_id,
+            GraphPatchTx {
+                scope_node_key: None,
+                reason: "跳过需求澄清".into(),
+                ops: vec![GraphPatchOp::SkipNode {
+                    node_key: "clarify".into(),
+                    reason: Some("需求已在线下确认".into()),
+                }],
+            },
+            "human",
+        )
+        .unwrap();
+    assert_eq!(store.get_node(flow_id, "clarify").unwrap().status, "skipped");
+    assert_eq!(
+        store.get_node(flow_id, "security-check").unwrap().status,
+        "ready"
+    );
+
+    // 3. 局部重跑已跳过的 clarify
+    engine
+        .apply_graph_patch_tx(
+            flow_id,
+            GraphPatchTx {
+                scope_node_key: None,
+                reason: "重跑 clarify".into(),
+                ops: vec![GraphPatchOp::RerunNode {
+                    node_key: "clarify".into(),
+                    reason: Some("补齐验收标准".into()),
+                }],
+            },
+            "human",
+        )
+        .unwrap();
+    assert_eq!(
+        store.get_node(flow_id, "clarify").unwrap().status,
+        "reworking"
+    );
+
+    // 4. 制造环路的 AddEdge 必须被 Kahn 无环校验事务拦截
+    let cycle_err = engine.apply_graph_patch_tx(
+        flow_id,
+        GraphPatchTx {
+            scope_node_key: None,
+            reason: "测试环路拦截".into(),
+            ops: vec![GraphPatchOp::AddEdge {
+                source_key: "design".into(),
+                target_key: "security-check".into(),
+                label: None,
+            }],
+        },
+        "human",
+    );
+    assert!(cycle_err.is_err(), "形成环路的 AddEdge 必须被拒绝");
+
+    // 5. AI 提议补丁进入审批单，人工批准后事务落盘
+    let apr = engine
+        .propose_graph_patch(
+            flow_id,
+            "_orchestrator",
+            "orchestrator",
+            "在 task-split 前增加架构压测评估",
+            GraphPatchTx {
+                scope_node_key: None,
+                reason: "压测评估".into(),
+                ops: vec![GraphPatchOp::InsertNode {
+                    id: "perf-eval".into(),
+                    title: "压测评估".into(),
+                    agent: Some("qa".into()),
+                    runtime: None,
+                    model: None,
+                    prompt_brief: None,
+                    depends_on: vec![],
+                    insert_before: Some("task-split".into()),
+                }],
+            },
+        )
+        .unwrap();
+    assert_eq!(apr.kind, ApprovalKind::GraphPatch);
+    assert!(store.get_node(flow_id, "perf-eval").is_err());
+
+    engine
+        .submit_approval(&apr.approval_id, ApprovalVerdict::Approve { summary: None })
+        .unwrap();
+    let perf = store.get_node(flow_id, "perf-eval").unwrap();
+    assert_eq!(perf.title, "压测评估");
+    assert_eq!(
+        store.get_node(flow_id, "task-split").unwrap().depends_on,
+        vec!["perf-eval".to_string()]
+    );
+}
+
+#[test]
+fn autonomy_profile_unattended_overnight_auto_expands_and_persists_resilience() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("host_state.db")).unwrap();
+    let engine = WorkflowEngine::new(
+        "ws-autonomy",
+        "Autonomy Test WS",
+        dir.path(),
+        &root,
+        store.clone(),
+    )
+    .unwrap();
+
+    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let raw_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
+    let flow_id = "flow-overnight-autonomy";
+    engine
+        .start_flow(flow_id, &raw_yaml, serde_json::json!({}))
+        .unwrap();
+    engine.attach_flow_package(flow_id, &pkg_dir).unwrap();
+
+    // 1. 切换至无人值守过夜模式并配置退避重试与备用模型链
+    let updated_flow = engine
+        .update_flow_resilience(
+            flow_id,
+            zf_contracts::dsl::AutonomyProfile::UnattendedOvernight,
+            zf_contracts::dsl::ResiliencePolicy {
+                max_auto_retries: 3,
+                retry_backoff_secs: 5,
+                stall_timeout_secs: 600,
+                fallback_chain: vec!["codex:o3".into(), "claude-code:claude-sonnet-4".into()],
+                notify_on_blocker: true,
+            },
+        )
+        .unwrap();
+
+    let wf = zf_contracts::dsl::parse_workflow_yaml(&updated_flow.workflow_yaml).unwrap();
+    assert_eq!(
+        wf.autonomy_profile,
+        zf_contracts::dsl::AutonomyProfile::UnattendedOvernight
+    );
+    assert_eq!(wf.resilience.max_auto_retries, 3);
+    assert_eq!(wf.resilience.stall_timeout_secs, 600);
+    assert_eq!(wf.resilience.fallback_chain.len(), 2);
+
+    // 2. 无人值守过夜模式下，expand_dynamic_node 应越过 PlanGate 阻塞直接展开动态子任务
+    let stage = dir.path().join("stage");
+    fs::create_dir_all(&stage).unwrap();
+    let plan_md = stage.join("tasks.md");
+    fs::write(
+        &plan_md,
+        r#"---
+title: 过夜批量研发
+status: draft
+---
+# 任务拆分
+
+## 1. 拆分策略
+过夜并行执行。
+
+## 2. 子任务清单
+```zeroflow-plan
+schema: zeroflow-plan/v1
+summary: 过夜 2 子任务
+tasks:
+  - id: night-a
+    title: 夜间任务 A
+    depends_on: []
+  - id: night-b
+    title: 夜间任务 B
+    depends_on: [night-a]
+```
+"#,
+    )
+    .unwrap();
+    engine
+        .register_artifact(RegisterArtifactParams {
+            flow_id,
+            node_key: "task-split",
+            artifact_name: "task-plan",
+            from_path: Some(plan_md),
+            from_git: false,
+            registered_by: "planner",
+        })
+        .unwrap();
+
+    let mut dt = store.get_node(flow_id, "dev-tasks").unwrap();
+    dt.status = "ready".into();
+    store.upsert_node(&dt).unwrap();
+
+    let expanded = engine.expand_dynamic_node(flow_id, "dev-tasks").unwrap();
+    assert_eq!(expanded.status, "running");
+    assert!(store.get_node(flow_id, "dev-tasks/night-a").is_ok());
+    assert!(store.get_node(flow_id, "dev-tasks/night-b").is_ok());
+}
+
+#[test]
+fn time_travel_fork_from_node_preserves_upstream_artifacts_and_resets_downstream() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("host_state.db")).unwrap();
+    let engine = WorkflowEngine::new(
+        "ws-tt-fork",
+        "TimeTravel WS",
+        dir.path(),
+        &root,
+        store.clone(),
+    )
+    .unwrap();
+
+    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let raw_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
+    let src_flow_id = "flow-tt-src";
+    engine
+        .start_flow(
+            src_flow_id,
+            &raw_yaml,
+            serde_json::json!({ "requirement": "高并发订单引擎" }),
+        )
+        .unwrap();
+    engine.attach_flow_package(src_flow_id, &pkg_dir).unwrap();
+
+    let stage = dir.path().join("stage");
+    fs::create_dir_all(&stage).unwrap();
+
+    // 1. 完成上游节点 clarify 并通过审批，使其进入 design
+    engine.dispatch_node(src_flow_id, "clarify").unwrap();
+    let prd_file = stage.join("prd.md");
+    fs::write(
+        &prd_file,
+        "---\ntitle: 订单引擎需求\nstatus: ready\n---\n# 订单引擎\n## 1. 背景与目标\n目标\n## 2. 需求范围\n范围\n## 3. 验收标准\n标准\n",
+    )
+    .unwrap();
+    engine
+        .register_artifact(RegisterArtifactParams {
+            flow_id: src_flow_id,
+            node_key: "clarify",
+            artifact_name: "prd",
+            from_path: Some(prd_file),
+            from_git: false,
+            registered_by: "analyst",
+        })
+        .unwrap();
+    engine.complete_node(src_flow_id, "clarify").unwrap();
+    let apr = store
+        .list_approvals(src_flow_id)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.status == ApprovalStatus::Pending)
+        .unwrap();
+    engine
+        .submit_approval(
+            &apr.approval_id,
+            ApprovalVerdict::Approve { summary: None },
+        )
+        .unwrap();
+    assert_eq!(store.get_node(src_flow_id, "clarify").unwrap().status, "completed");
+    assert_eq!(store.get_node(src_flow_id, "design").unwrap().status, "ready");
+
+    // 2. 模拟 design 也已经执行并登记了一份旧架构方案
+    engine.dispatch_node(src_flow_id, "design").unwrap();
+    let arch_file = stage.join("arch.md");
+    fs::write(
+        &arch_file,
+        "---\ntitle: 旧架构方案\nstatus: draft\n---\n# 架构设计\n## 1. 架构概述\n旧方案\n## 2. 模块与接口设计\n模型\n## 3. 风险与验证策略\n风险\n",
+    )
+    .unwrap();
+    engine
+        .register_artifact(RegisterArtifactParams {
+            flow_id: src_flow_id,
+            node_key: "design",
+            artifact_name: "tech-spec",
+            from_path: Some(arch_file),
+            from_git: false,
+            registered_by: "architect",
+        })
+        .unwrap();
+
+    // 3. 从 `design` 节点发起时光机分叉，同时在分叉点切换模型与覆写指令
+    let outcome = engine
+        .fork_flow_from_node(&TimeTravelForkRequest {
+            source_flow_id: src_flow_id.into(),
+            from_node_key: "design".into(),
+            new_flow_id: Some("flow-tt-branch-b".into()),
+            override_agent: None,
+            override_runtime: Some("codex".into()),
+            override_model: Some("o3".into()),
+            override_prompt_brief: Some("改用事件溯源 + CQRS 架构重设计".into()),
+        })
+        .unwrap();
+
+    assert_eq!(outcome.flow.flow_id, "flow-tt-branch-b");
+    assert_eq!(outcome.flow.status, "paused");
+    assert_eq!(outcome.copied_artifacts, 1, "仅应保留 clarify 上游交付件，不携带 design 旧产物");
+    assert!(outcome.copied_nodes.contains(&"clarify".to_string()));
+    assert!(outcome.reset_nodes.contains(&"design".to_string()));
+    assert!(outcome.reset_nodes.contains(&"task-split".to_string()));
+
+    // 验证上游 clarify 状态与金库产物完整性（含 BLAKE3 基线）均被无损克隆
+    assert_eq!(
+        store.get_node("flow-tt-branch-b", "clarify").unwrap().status,
+        "completed"
+    );
+    let forked_arts = store.list_artifact_versions("flow-tt-branch-b").unwrap();
+    assert_eq!(forked_arts.len(), 1);
+    assert_eq!(forked_arts[0].artifact_key, "clarify.prd");
+
+    let forked_wf = zf_contracts::dsl::parse_workflow_yaml(&outcome.flow.workflow_yaml).unwrap();
+    engine
+        .vault()
+        .verify_artifacts("flow-tt-branch-b", &forked_wf, Some("clarify"))
+        .expect("分叉流上游金库 BLAKE3 完整性校验必须通过");
+
+    // 验证分叉点 design 已置 ready 并应用了新模型与指令覆写，下游均置 pending
+    let forked_design = store.get_node("flow-tt-branch-b", "design").unwrap();
+    assert_eq!(forked_design.status, "ready");
+    assert_eq!(forked_design.runtime_id.as_deref(), Some("codex"));
+    assert_eq!(forked_design.model_id.as_deref(), Some("o3"));
+    assert_eq!(
+        store.get_node("flow-tt-branch-b", "task-split").unwrap().status,
+        "pending"
+    );
+    assert_eq!(
+        store.get_node("flow-tt-branch-b", "dev-tasks").unwrap().status,
+        "pending"
+    );
+
+    // 验证源工作流未受任何影响
+    assert_eq!(store.get_node(src_flow_id, "design").unwrap().status, "running");
+    assert_eq!(store.list_artifact_versions(src_flow_id).unwrap().len(), 2);
 }

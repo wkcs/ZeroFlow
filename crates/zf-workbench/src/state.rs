@@ -122,22 +122,42 @@ impl WorkbenchBackend {
         let (event_tx, _) = broadcast::channel::<WorkbenchEvent>(4096);
 
         let notify_tx = event_tx.clone();
+        let notify_store = store.clone();
         let mut rx_notify = zf_notifier_desktop::subscribe_notifications();
         let notify_task = tokio::spawn(async move {
             while let Ok(msg) = rx_notify.recv().await {
+                let kind_str = format!("{:?}", msg.kind);
                 let dto = NotifyEventDto {
-                    kind: format!("{:?}", msg.kind),
-                    flow_id: msg.flow_id,
-                    workspace_name: msg.workspace_name,
-                    title: msg.title,
-                    summary: msg.summary,
-                    action_id: msg.action_id,
+                    kind: kind_str.clone(),
+                    flow_id: msg.flow_id.clone(),
+                    workspace_name: msg.workspace_name.clone(),
+                    title: msg.title.clone(),
+                    summary: msg.summary.clone(),
+                    action_id: msg.action_id.clone(),
                 };
                 if let Ok(payload) = serde_json::to_value(dto) {
                     let _ = notify_tx.send(WorkbenchEvent {
                         event: "zeroflow://notification".into(),
                         payload,
                     });
+                }
+                // v4.0 M3: 异步转发匹配事件至已启用的外部通知通道（Webhook / 飞书 / 钉钉 / Slack / 企微）
+                if let Ok(channels) = notify_store.list_notification_channels() {
+                    let alert = crate::notifier::ExternalAlertPayload {
+                        event_type: kind_str,
+                        flow_id: msg.flow_id,
+                        workspace_name: msg.workspace_name,
+                        title: msg.title,
+                        summary: msg.summary,
+                    };
+                    for ch in channels {
+                        if crate::notifier::channel_matches_event(&ch, &alert.event_type) {
+                            let alert_clone = alert.clone();
+                            tokio::spawn(async move {
+                                let _ = crate::notifier::send_channel_alert(&ch, &alert_clone).await;
+                            });
+                        }
+                    }
                 }
             }
         });
@@ -246,6 +266,22 @@ impl WorkbenchBackend {
             self.store.clone(),
         )?;
         Ok(ws)
+    }
+
+    pub(crate) async fn active_state_if_loaded(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+    ) -> (bool, Vec<String>) {
+        let guard = self.engines.lock().await;
+        if let Some(cached) = guard.get(workspace_id) {
+            (
+                cached.orchestrator.is_orchestrator_running(flow_id),
+                cached.orchestrator.active_node_keys(flow_id),
+            )
+        } else {
+            (false, Vec::new())
+        }
     }
 
     pub async fn get_workspace_services(

@@ -257,6 +257,60 @@
   cursor: default;
 }
 
+/* v4.0 Studio Edge Midpoint Overlay & Quick-Insert "+" Button */
+.zf-studio-edge-overlay {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  pointer-events: all;
+  z-index: 4;
+}
+
+.zf-studio-edge-overlay .zf-studio-edge-label {
+  position: static;
+  transform: none;
+}
+
+.zf-studio-edge-insert-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--zf-border-strong);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-secondary);
+  box-shadow: var(--zf-shadow-sm);
+  cursor: pointer;
+  opacity: 0.72;
+  transition: opacity var(--zf-duration-fast) var(--zf-ease),
+    transform var(--zf-duration-fast) var(--zf-ease),
+    background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-studio-edge-overlay:hover .zf-studio-edge-insert-btn,
+.zf-studio-edge-insert-btn:hover,
+.zf-studio-edge-insert-btn:focus-visible {
+  opacity: 1;
+  transform: scale(1.08);
+  border-color: var(--zf-accent);
+  background: var(--zf-accent);
+  color: var(--zf-accent-fg);
+}
+
+.zf-studio-canvas .react-flow__minimap,
+.zf-topo-canvas .react-flow__minimap {
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-surface);
+  box-shadow: var(--zf-shadow-md);
+  overflow: hidden;
+}
+
 .zf-topo-canvas .react-flow__handle {
   width: 8px;
   height: 8px;
@@ -1418,4 +1472,454 @@
 .zf-topo-agent-drawer-foot {
   display: flex;
   justify-content: flex-end;
+}
+
+/* ==========================================================================
+   ZeroFlow v4.0 M2 — Inline Compound Subgraphs, Interactive Ghost Sub-DAG
+   PlanGate Decision Stage & Controlled Runtime Hot-Mutation UI
+   ========================================================================== */
+
+.zf-topo-left-actions {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Compound Group Container (原地可展开复合子图) */
+.zf-compound-group {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: var(--zf-radius-xl);
+  border: 1.5px solid var(--zf-info-border);
+  background: rgba(96, 165, 250, 0.045);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), var(--zf-shadow-sm);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  box-sizing: border-box;
+  transition: border-color var(--zf-duration-fast) var(--zf-ease),
+    box-shadow var(--zf-duration-fast) var(--zf-ease);
+}
+
+[data-mode="light"] .zf-compound-group {
+  background: rgba(37, 99, 235, 0.035);
+}
+
+.zf-compound-group.is-dynamic {
+  border-style: dashed;
+  border-color: var(--zf-dynamic-border);
+  background: rgba(192, 132, 252, 0.055);
+}
+
+[data-mode="light"] .zf-compound-group.is-dynamic {
+  background: rgba(124, 58, 237, 0.04);
+}
+
+.zf-compound-group.is-running {
+  border-color: var(--zf-info);
+  box-shadow: 0 0 0 2px var(--zf-info-soft), var(--zf-shadow-md);
+}
+
+.zf-compound-group.is-waiting {
+  border-color: var(--zf-warn);
+  box-shadow: 0 0 0 2px var(--zf-warn-soft), var(--zf-shadow-md);
+}
+
+.zf-compound-group.is-completed {
+  border-color: var(--zf-ok-border);
+}
+
+.zf-compound-group.is-failed {
+  border-color: var(--zf-err-border);
+}
+
+.zf-compound-group.is-selected {
+  border-color: var(--zf-accent);
+  box-shadow: 0 0 0 2px var(--zf-accent-soft), var(--zf-shadow-md);
+}
+
+.zf-compound-group > .react-flow__handle-top {
+  top: -1px;
+}
+
+.zf-compound-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 44px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-surface);
+  border-radius: calc(var(--zf-radius-xl) - 1.5px) calc(var(--zf-radius-xl) - 1.5px) 0 0;
+  flex-shrink: 0;
+}
+
+.zf-compound-header-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.zf-compound-title {
+  font-size: var(--zf-text-sm);
+  font-weight: 600;
+  color: var(--zf-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-compound-progress {
+  padding: 1px 6px;
+  border-radius: var(--zf-radius-pill);
+  background: var(--zf-bg-inset);
+  border: 1px solid var(--zf-border-subtle);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--zf-text-muted);
+  flex-shrink: 0;
+}
+
+.zf-compound-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.zf-compound-ports-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 12px;
+  height: 22px;
+  pointer-events: none;
+}
+
+.zf-compound-ports-bar .zf-studio-port-item {
+  pointer-events: all;
+}
+
+/* Pending Ghost PlanGate Banner & Luminous Pill */
+.zf-ghost-alert-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--zf-dynamic-border);
+  background: var(--zf-dynamic-soft);
+  color: var(--zf-text-primary);
+  font-size: var(--zf-text-xs);
+  flex-shrink: 0;
+}
+
+.zf-ghost-alert-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.zf-ghost-alert-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.zf-ghost-trigger-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--zf-radius-pill);
+  border: 1px solid var(--zf-dynamic-border);
+  background: var(--zf-dynamic-soft);
+  color: var(--zf-dynamic-fg);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-ghost-trigger-pill:hover {
+  background: var(--zf-dynamic);
+  color: #ffffff;
+}
+
+/* Interactive Ghost Sub-DAG PlanGate Editor (交互式幽灵裂化台) */
+.zf-ghost-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 540px;
+}
+
+.zf-ghost-stage.is-compact {
+  min-height: 440px;
+}
+
+.zf-ghost-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-dynamic-border);
+  background: var(--zf-dynamic-soft);
+}
+
+.zf-ghost-toolbar-left,
+.zf-ghost-toolbar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.zf-ghost-conc-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: var(--zf-radius-pill);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-surface);
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-secondary);
+}
+
+.zf-ghost-conc-control input[type="range"] {
+  width: 72px;
+  accent-color: var(--zf-dynamic);
+  cursor: pointer;
+}
+
+.zf-ghost-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(280px, 0.85fr);
+  gap: 12px;
+  flex: 1;
+  min-height: 400px;
+}
+
+@media (max-width: 920px) {
+  .zf-ghost-split {
+    grid-template-columns: 1fr;
+  }
+}
+
+.zf-ghost-canvas-wrap {
+  position: relative;
+  min-height: 380px;
+  border-radius: var(--zf-radius-lg);
+  border: 1px dashed var(--zf-dynamic-border);
+  background: var(--zf-bg-inset);
+  overflow: hidden;
+}
+
+.zf-ghost-canvas-wrap .react-flow__attribution {
+  display: none;
+}
+
+.zf-ghost-canvas-hint {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  z-index: 5;
+  padding: 4px 10px;
+  border-radius: var(--zf-radius-pill);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-muted);
+  font-size: 11px;
+  pointer-events: none;
+  box-shadow: var(--zf-shadow-sm);
+}
+
+.zf-ghost-node {
+  width: 224px;
+  padding: 9px 11px;
+  border-radius: var(--zf-radius-lg);
+  border: 1.5px dashed var(--zf-dynamic-border);
+  background: var(--zf-bg-surface);
+  box-shadow: var(--zf-shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  cursor: pointer;
+  transition: border-color var(--zf-duration-fast) var(--zf-ease),
+    box-shadow var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-ghost-node:hover {
+  border-color: var(--zf-dynamic);
+}
+
+.zf-ghost-node.is-selected {
+  border-style: solid;
+  border-color: var(--zf-dynamic);
+  box-shadow: 0 0 0 2px var(--zf-dynamic-soft), var(--zf-shadow-md);
+}
+
+.zf-ghost-node-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.zf-ghost-node-top-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.zf-ghost-del-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: var(--zf-radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--zf-text-muted);
+  cursor: pointer;
+}
+
+.zf-ghost-del-btn:hover {
+  border-color: var(--zf-err-border);
+  background: var(--zf-err-soft);
+  color: var(--zf-err-fg);
+}
+
+.zf-ghost-node-title {
+  font-size: var(--zf-text-sm);
+  font-weight: 600;
+  color: var(--zf-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-ghost-node-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.zf-ghost-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  color: var(--zf-text-muted);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-ghost-meta-chip.is-accent {
+  padding: 1px 5px;
+  border-radius: var(--zf-radius-xs);
+  background: var(--zf-dynamic-soft);
+  color: var(--zf-dynamic-fg);
+}
+
+.zf-ghost-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--zf-radius-lg);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-subtle);
+  overflow-y: auto;
+  max-height: 450px;
+}
+
+.zf-ghost-inspector-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+}
+
+.zf-ghost-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+  flex-wrap: wrap;
+}
+
+/* Controlled Runtime Hot-Mutation Box & Approval Diff Rows */
+.zf-hot-ops-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 10px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-subtle);
+}
+
+.zf-hot-ops-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--zf-text-2xs);
+  font-weight: 600;
+  color: var(--zf-text-muted);
+}
+
+.zf-hot-ops-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.zf-patch-op-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-surface);
+  font-size: var(--zf-text-xs);
+}
+
+.zf-patch-op-desc {
+  flex: 1;
+  min-width: 0;
+  color: var(--zf-text-primary);
+  line-height: 1.45;
 }

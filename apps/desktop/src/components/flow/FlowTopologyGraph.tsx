@@ -15,41 +15,59 @@ import {
 import {
   Bot,
   CornerUpLeft,
+  FastForward,
+  FoldVertical,
   FolderTree,
+  GitBranch,
+  History,
   Layers,
   Lock,
   Maximize2,
-  Settings,
+  Pencil,
+  Plus,
+  RotateCcw,
+  Save,
   Sparkles,
+  UnfoldVertical,
   X,
 } from "lucide-react";
 import { useTheme } from "../../theme/ThemeProvider";
 import type {
   AgentProfile,
   AgentSessionRecord,
+  ApprovalRecord,
+  ApprovalVerdict,
   EdgeRecord,
+  GraphPatchTx,
   NodeKind,
+  NodeOverrideInput,
   NodeRecord,
   OutputPortSpec,
   RuntimeView,
 } from "../../types";
+import { EffectiveConfigWaterfall } from "../config/EffectiveConfigWaterfall";
 import {
   Badge,
   Button,
   Field,
+  Input,
+  Modal,
   Select,
   StatusBadge,
+  Textarea,
   resolveNodeDisplayStatus,
+  toast,
 } from "../ui";
-import { AgentInheritanceSummary } from "../studio/AgentInheritanceSummary";
 import {
   StudioFlowEdge,
   type StudioFlowEdgeData,
 } from "../studio/StudioFlowEdge";
 import {
   computeStudioLayout,
+  computeNodeCardWidth,
   type LayoutEdgeInput,
   type LayoutNodeInput,
+  type NodeDimensions,
 } from "../studio/studioLayout";
 import {
   DEFAULT_ORCHESTRATOR_AGENT,
@@ -63,15 +81,29 @@ import {
   type StudioWorkflowDoc,
 } from "../studio/studioModel";
 import {
+  COMPOUND_HEADER_HEIGHT,
+  COMPOUND_PAD_BOTTOM,
+  COMPOUND_PAD_TOP,
+  COMPOUND_PAD_X,
+  CompoundGroupNode,
+  type CompoundGroupNodeData,
+} from "./CompoundGroupNode";
+import {
   FlowTopologyNode,
   TOPO_CONTROL_SIZE,
   TOPO_NODE_BASE_WIDTH,
   TOPO_NODE_HEIGHT,
   type FlowTopologyNodeData,
 } from "./FlowTopologyNode";
+import { GhostPlanGateEditor } from "./GhostPlanGateEditor";
+
+type TopoRfNode =
+  | Node<FlowTopologyNodeData, "flowNode">
+  | Node<CompoundGroupNodeData, "compoundGroup">;
 
 const NODE_TYPES = {
   flowNode: FlowTopologyNode,
+  compoundGroup: CompoundGroupNode,
 };
 
 const EDGE_TYPES = {
@@ -79,6 +111,7 @@ const EDGE_TYPES = {
 };
 
 interface Props {
+  workspaceId?: string | null;
   flowId: string;
   flowStatus: string;
   workflowYaml?: string;
@@ -91,6 +124,7 @@ interface Props {
   packageAgents?: AgentProfile[];
   runtimeConfigs?: RuntimeView[];
   defaultRuntime?: string | null;
+  pendingApprovals?: ApprovalRecord[];
   scopeKey?: string | null;
   visible?: boolean;
   onScopeChange?: (scopeKey: string | null) => void;
@@ -100,6 +134,22 @@ interface Props {
   onInterruptNode?: (nodeKey: string) => void;
   onExpandDynamicNode?: (nodeKey: string) => Promise<void> | void;
   onUpdateNodeAgent?: (nodeKey: string, agentId: string | null) => Promise<void> | void;
+  onUpdateNodeOverrides?: (
+    nodeKey: string,
+    patch: Omit<NodeOverrideInput, "workspace_id" | "flow_id" | "node_key">
+  ) => Promise<void> | void;
+  onSubmitApproval?: (approvalId: string, verdict: ApprovalVerdict) => Promise<void>;
+  onApplyGraphPatch?: (patch: GraphPatchTx) => Promise<void>;
+  onForkFromNode?: (
+    nodeKey: string,
+    overrides: {
+      override_agent?: string | null;
+      override_runtime?: string | null;
+      override_model?: string | null;
+      override_prompt_brief?: string | null;
+    }
+  ) => Promise<void>;
+  onEditAgent?: (agent: AgentProfile | null, mode: "edit" | "create" | "clone") => void;
   onOpenSettings?: () => void;
 }
 
@@ -395,6 +445,7 @@ function resolveEdgePresentation(
 }
 
 export function FlowTopologyGraph({
+  workspaceId = null,
   flowId,
   flowStatus,
   workflowYaml,
@@ -407,6 +458,7 @@ export function FlowTopologyGraph({
   packageAgents = [],
   runtimeConfigs = [],
   defaultRuntime = null,
+  pendingApprovals = [],
   scopeKey: controlledScopeKey,
   visible = true,
   onScopeChange,
@@ -416,10 +468,14 @@ export function FlowTopologyGraph({
   onInterruptNode,
   onExpandDynamicNode,
   onUpdateNodeAgent,
-  onOpenSettings,
+  onUpdateNodeOverrides,
+  onSubmitApproval,
+  onApplyGraphPatch,
+  onForkFromNode,
+  onEditAgent,
 }: Props) {
   const { resolvedMode } = useTheme();
-  const rfRef = useRef<ReactFlowInstance<Node<FlowTopologyNodeData>, Edge<StudioFlowEdgeData>> | null>(
+  const rfRef = useRef<ReactFlowInstance<TopoRfNode, Edge<StudioFlowEdgeData>> | null>(
     null
   );
   const [internalScopeKey, setInternalScopeKey] = useState<string | null>(null);
@@ -434,11 +490,36 @@ export function FlowTopologyGraph({
     },
     [isControlledScope, onScopeChange]
   );
-  const [rfNodes, setRfNodes, onNodesChange] = useNodesState<Node<FlowTopologyNodeData>>([]);
+  const [rfNodes, setRfNodes, onNodesChange] = useNodesState<TopoRfNode>([]);
   const [rfEdges, setRfEdges, onEdgesChange] = useEdgesState<Edge<StudioFlowEdgeData>>([]);
   const [expandingKey, setExpandingKey] = useState<string | null>(null);
   const [configNodeKey, setConfigNodeKey] = useState<string | null>(null);
   const [savingAgent, setSavingAgent] = useState<boolean>(false);
+  const [overrideRuntime, setOverrideRuntime] = useState<string>("");
+  const [overrideModel, setOverrideModel] = useState<string>("");
+  const [overrideBrief, setOverrideBrief] = useState<string>("");
+
+  // M2: 原地可展开复合子图集合、交互式幽灵裂化台 Modal、受控热改图 Modal
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [ghostApprovalId, setGhostApprovalId] = useState<string | null>(null);
+  const [hotInsertOpen, setHotInsertOpen] = useState<boolean>(false);
+  const [hotInsertBefore, setHotInsertBefore] = useState<string>("");
+  const [hotInsertId, setHotInsertId] = useState<string>("");
+  const [hotInsertTitle, setHotInsertTitle] = useState<string>("");
+  const [hotInsertAgent, setHotInsertAgent] = useState<string>("");
+  const [hotInsertRuntime, setHotInsertRuntime] = useState<string>("");
+  const [hotInsertModel, setHotInsertModel] = useState<string>("");
+  const [hotInsertBrief, setHotInsertBrief] = useState<string>("");
+  const [hotInsertDeps, setHotInsertDeps] = useState<string[]>([]);
+  const [hotPatching, setHotPatching] = useState<boolean>(false);
+
+  // M4: 节点级时光机分叉 Modal 状态
+  const [forkTargetNode, setForkTargetNode] = useState<NodeRecord | null>(null);
+  const [forkAgent, setForkAgent] = useState<string>("");
+  const [forkRuntime, setForkRuntime] = useState<string>("");
+  const [forkModel, setForkModel] = useState<string>("");
+  const [forkBrief, setForkBrief] = useState<string>("");
+  const [forking, setForking] = useState<boolean>(false);
 
   // 缓存每个作用域的布局坐标，避免实时对话刷新节点状态时抖动或丢失位置
   const layoutCacheRef = useRef<Map<string, Record<string, { x: number; y: number }>>>(new Map());
@@ -490,9 +571,30 @@ export function FlowTopologyGraph({
     prevFlowIdRef.current = flowId;
     setScopeKey(null);
     setConfigNodeKey(null);
+    setExpandedGroups({});
+    setGhostApprovalId(null);
     layoutCacheRef.current.clear();
     lastFitSigRef.current = "";
   }, [flowId, setScopeKey]);
+
+  // 切换选中配置节点时，回填该节点的当前覆写值
+  useEffect(() => {
+    if (!configNodeKey) return;
+    const found = nodes.find((n) => n.node_key === configNodeKey);
+    let parsedDoc: StudioWorkflowDoc | null = null;
+    if (workflowYaml) {
+      try {
+        parsedDoc = yaml.load(workflowYaml) as StudioWorkflowDoc | null;
+      } catch {
+        parsedDoc = null;
+      }
+    }
+    const map = new Map(nodes.map((n) => [n.node_key, n]));
+    const spec = findSpecNodeByKey(parsedDoc, map, configNodeKey);
+    setOverrideRuntime(spec?.runtime ?? found?.runtime_id ?? "");
+    setOverrideModel(spec?.model ?? found?.model_id ?? "");
+    setOverrideBrief(spec?.prompt_brief ?? "");
+  }, [configNodeKey]);
 
   const byKey = useMemo(() => new Map(nodes.map((n) => [n.node_key, n])), [nodes]);
   const activeKeySet = useMemo(() => new Set(activeNodeKeys), [activeNodeKeys]);
@@ -645,6 +747,108 @@ export function FlowTopologyGraph({
     };
   }, [flowId, scopeKey, realScopeNodes, currentScopeSpec, edges]);
 
+  const pendingPlanGates = useMemo(
+    () =>
+      pendingApprovals.filter(
+        (a) =>
+          a.flow_id === flowId &&
+          a.status === "pending" &&
+          a.kind === "plan_gate" &&
+          a.payload.kind === "plan_gate"
+      ),
+    [pendingApprovals, flowId]
+  );
+
+  const planGateByNodeKey = useMemo(() => {
+    const map = new Map<string, ApprovalRecord>();
+    for (const apr of pendingPlanGates) {
+      map.set(apr.node_key, apr);
+    }
+    return map;
+  }, [pendingPlanGates]);
+
+  const activeGhostApproval = useMemo(
+    () => pendingPlanGates.find((a) => a.approval_id === ghostApprovalId) ?? null,
+    [pendingPlanGates, ghostApprovalId]
+  );
+
+  const handleOpenGhostPlanGate = useCallback(
+    (nodeKey: string) => {
+      const apr = planGateByNodeKey.get(nodeKey);
+      if (apr) {
+        setGhostApprovalId(apr.approval_id);
+      }
+    },
+    [planGateByNodeKey]
+  );
+
+  const toggleInlineExpand = useCallback((nodeKey: string) => {
+    setExpandedGroups((prev) => ({ ...prev, [nodeKey]: !prev[nodeKey] }));
+  }, []);
+
+  // 提取某容器可原地展开的子节点与子边（剔除内部 start/end 保持复合子图紧凑清晰）
+  const getInlineSubgraph = useCallback(
+    (
+      containerNode: NodeRecord
+    ): { children: NodeRecord[]; childEdges: EdgeRecord[]; isTemplate: boolean } => {
+      const realKids = (childrenByParent.get(containerNode.node_key) ?? []).filter(
+        (k) => k.kind !== "start" && k.kind !== "end"
+      );
+      if (realKids.length > 0) {
+        const kidSet = new Set(realKids.map((k) => k.node_key));
+        const kidEdges = edges.filter(
+          (e) =>
+            e.scope_node_key === containerNode.node_key &&
+            kidSet.has(e.source_key) &&
+            kidSet.has(e.target_key)
+        );
+        return { children: realKids, childEdges: kidEdges, isTemplate: false };
+      }
+      if (containerNode.kind === "workflow") {
+        const spec = findSpecNodeByKey(parsedWorkflowDoc, byKey, containerNode.node_key);
+        if (spec && inferNodeKind(spec) === "workflow" && (spec.workflow?.nodes?.length ?? 0) > 0) {
+          const tpl = buildTemplateScope(flowId, containerNode.node_key, spec);
+          const workNodes = tpl.nodes.filter((k) => k.kind !== "start" && k.kind !== "end");
+          const kidSet = new Set(workNodes.map((k) => k.node_key));
+          const workEdges = tpl.edges.filter(
+            (e) => kidSet.has(e.source_key) && kidSet.has(e.target_key)
+          );
+          if (workNodes.length > 0) {
+            return { children: workNodes, childEdges: workEdges, isTemplate: true };
+          }
+        }
+      }
+      return { children: [], childEdges: [], isTemplate: false };
+    },
+    [childrenByParent, edges, parsedWorkflowDoc, byKey, flowId]
+  );
+
+  const expandableContainerKeys = useMemo(() => {
+    const keys: string[] = [];
+    for (const n of scopeNodes) {
+      if (n.kind === "workflow" || n.is_dynamic) {
+        const sub = getInlineSubgraph(n);
+        if (sub.children.length > 0) keys.push(n.node_key);
+      }
+    }
+    return keys;
+  }, [scopeNodes, getInlineSubgraph]);
+
+  const anyGroupExpanded = expandableContainerKeys.some((k) => Boolean(expandedGroups[k]));
+
+  const expandedSig = useMemo(
+    () =>
+      Object.entries(expandedGroups)
+        .filter(([, v]) => v)
+        .map(([k]) => {
+          const sub = byKey.get(k) ? getInlineSubgraph(byKey.get(k)!) : null;
+          return `${k}(${sub?.children.map((c) => c.node_key).sort().join(",") ?? ""})`;
+        })
+        .sort()
+        .join(";"),
+    [expandedGroups, byKey, getInlineSubgraph]
+  );
+
   const structureSig = useMemo(() => {
     const nSig = scopeNodes
       .map((n) => `${n.node_key}:${n.kind}:${n.outputs.map((o) => o.id).join(",")}`)
@@ -654,11 +858,96 @@ export function FlowTopologyGraph({
       .map((e) => `${e.source_key}:${e.source_output}->${e.target_key}`)
       .sort()
       .join("|");
-    return `${flowId}::${scopeKey ?? "root"}::${isTemplateScope ? "tpl" : "live"}::${nSig}::${eSig}`;
-  }, [flowId, scopeKey, isTemplateScope, scopeNodes, scopeEdges]);
+    return `${flowId}::${scopeKey ?? "root"}::${isTemplateScope ? "tpl" : "live"}::${nSig}::${eSig}::exp[${expandedSig}]`;
+  }, [flowId, scopeKey, isTemplateScope, scopeNodes, scopeEdges, expandedSig]);
 
-  // 同步当前作用域的 React Flow 节点与边（保留已测量的尺寸，避免刷新时消失或跳动）
+  // 同步当前作用域的 React Flow 节点与边（支持原地可展开复合子图 + 动态包围盒排布）
   useEffect(() => {
+    // 1. 先为所有已原地展开的复合容器计算内部布局与包围盒尺寸
+    const inlineLayouts = new Map<
+      string,
+      {
+        children: NodeRecord[];
+        childEdges: EdgeRecord[];
+        isTemplate: boolean;
+        childPositions: Record<string, { x: number; y: number }>;
+        size: NodeDimensions;
+      }
+    >();
+    const measuredSizes: Record<string, NodeDimensions> = {};
+
+    for (const n of scopeNodes) {
+      if (!expandedGroups[n.node_key]) continue;
+      if (n.kind !== "workflow" && !n.is_dynamic) continue;
+      const sub = getInlineSubgraph(n);
+      if (sub.children.length === 0) continue;
+
+      const innerLayoutNodes: LayoutNodeInput[] = sub.children.map((c, cIdx) => ({
+        id: c.node_key,
+        order: inferOrder(c, cIdx),
+        kind: normalizeKind(c.kind),
+        outputs: resolveOutputs(c),
+        dynamic: c.is_dynamic,
+      }));
+      const innerLayoutEdges: LayoutEdgeInput[] = sub.childEdges.map((e) => ({
+        id: e.edge_id,
+        source: e.source_key,
+        source_output: e.source_output || "next",
+        target: e.target_key,
+      }));
+      const rawChildPos = computeStudioLayout(innerLayoutNodes, innerLayoutEdges, {
+        centerX: 0,
+        topY: 0,
+        hGap: 32,
+        vGap: 42,
+        cardWidth: TOPO_NODE_BASE_WIDTH,
+        cardHeight: TOPO_NODE_HEIGHT,
+        controlSize: { ...TOPO_CONTROL_SIZE },
+      });
+
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const c of sub.children) {
+        const p = rawChildPos[c.node_key] ?? { x: 0, y: 0 };
+        const cw = computeNodeCardWidth(resolveOutputs(c).length, TOPO_NODE_BASE_WIDTH);
+        minX = Math.min(minX, p.x);
+        minY = Math.min(minY, p.y);
+        maxX = Math.max(maxX, p.x + cw);
+        maxY = Math.max(maxY, p.y + TOPO_NODE_HEIGHT);
+      }
+      if (!Number.isFinite(minX)) {
+        minX = 0;
+        minY = 0;
+        maxX = TOPO_NODE_BASE_WIDTH;
+        maxY = TOPO_NODE_HEIGHT;
+      }
+
+      const normalizedChildPos: Record<string, { x: number; y: number }> = {};
+      for (const c of sub.children) {
+        const p = rawChildPos[c.node_key] ?? { x: 0, y: 0 };
+        normalizedChildPos[c.node_key] = {
+          x: Math.round(p.x - minX + COMPOUND_PAD_X),
+          y: Math.round(p.y - minY + COMPOUND_HEADER_HEIGHT + COMPOUND_PAD_TOP),
+        };
+      }
+
+      const groupW = Math.max(360, Math.round(maxX - minX + COMPOUND_PAD_X * 2));
+      const groupH = Math.max(
+        180,
+        Math.round(maxY - minY + COMPOUND_HEADER_HEIGHT + COMPOUND_PAD_TOP + COMPOUND_PAD_BOTTOM)
+      );
+      const size = { width: groupW, height: groupH };
+      measuredSizes[n.node_key] = size;
+      inlineLayouts.set(n.node_key, {
+        ...sub,
+        childPositions: normalizedChildPos,
+        size,
+      });
+    }
+
+    // 2. 使用精确 measuredSizes 排布外层作用域节点（确保展开后的复合子图不与兄弟节点重叠）
     let positions = layoutCacheRef.current.get(structureSig);
     if (!positions) {
       const layoutNodes: LayoutNodeInput[] = scopeNodes.map((n, idx) => ({
@@ -682,101 +971,168 @@ export function FlowTopologyGraph({
         cardWidth: TOPO_NODE_BASE_WIDTH,
         cardHeight: TOPO_NODE_HEIGHT,
         controlSize: { ...TOPO_CONTROL_SIZE },
+        measuredSizes,
       });
       layoutCacheRef.current.set(structureSig, positions);
     }
 
-    const posMap = positions;
-    setRfNodes((prev) => {
-      const prevMap = new Map(prev.map((n) => [n.id, n]));
-      return scopeNodes.map((n, idx) => {
-        const kids = isTemplateScope ? [] : childrenByParent.get(n.node_key) ?? [];
-        const spec = findSpecNodeByKey(parsedWorkflowDoc, byKey, n.node_key);
-        const tplCount =
-          n.kind === "workflow" &&
-          kids.length === 0 &&
-          spec &&
-          inferNodeKind(spec) === "workflow" &&
-          (spec.workflow?.nodes?.length ?? 0) > 0
-            ? ensureScopeControlNodes(spec.workflow!.nodes, spec.workflow!.edges ?? []).nodes.length
-            : 0;
-        const isContainer = n.kind === "workflow" || Boolean(n.is_dynamic);
-        const canEnter = kids.length > 0 || tplCount > 0 || Boolean(n.is_dynamic);
-        const doneChildCount = kids.filter((c) => c.status === "completed").length;
-        const pos = posMap[n.node_key] ?? { x: 160, y: 28 + idx * 140 };
-        const existing = prevMap.get(n.node_key);
-        const isControlNode = n.kind === "start" || n.kind === "end";
-        const resolvedAgent = isControlNode
-          ? null
-          : resolveAgentProfile(
-              allAgents,
-              n.agent_id ||
-                (n.kind === "workflow" ? DEFAULT_ORCHESTRATOR_AGENT : DEFAULT_WORKER_AGENT)
-            );
-        const agentDisplayName = isControlNode
-          ? undefined
-          : resolvedAgent
-          ? resolvedAgent.name
-          : n.agent_id
-          ? normalizeAgentId(n.agent_id) || n.agent_id
-          : n.kind === "workflow"
-          ? "统一编排 Agent"
-          : "默认执行 Agent";
-        const runtimeDisplay = isControlNode
-          ? undefined
-          : resolvedAgent?.runtime_id ??
-            n.runtime_id ??
-            defaultRuntime ??
-            "default";
+    const buildFlowNodeData = (
+      n: NodeRecord,
+      idx: number,
+      templatePreview: boolean
+    ): FlowTopologyNodeData => {
+      const kids = templatePreview ? [] : childrenByParent.get(n.node_key) ?? [];
+      const spec = findSpecNodeByKey(parsedWorkflowDoc, byKey, n.node_key);
+      const tplCount =
+        n.kind === "workflow" &&
+        kids.length === 0 &&
+        spec &&
+        inferNodeKind(spec) === "workflow" &&
+        (spec.workflow?.nodes?.length ?? 0) > 0
+          ? ensureScopeControlNodes(spec.workflow!.nodes, spec.workflow!.edges ?? []).nodes.length
+          : 0;
+      const isContainer = n.kind === "workflow" || Boolean(n.is_dynamic);
+      const canEnter = kids.length > 0 || tplCount > 0 || Boolean(n.is_dynamic);
+      const canInline =
+        !templatePreview && isContainer && getInlineSubgraph(n).children.length > 0;
+      const doneChildCount = kids.filter((c) => c.status === "completed").length;
+      const isControlNode = n.kind === "start" || n.kind === "end";
+      const resolvedAgent = isControlNode
+        ? null
+        : resolveAgentProfile(
+            allAgents,
+            n.agent_id ||
+              (n.kind === "workflow" ? DEFAULT_ORCHESTRATOR_AGENT : DEFAULT_WORKER_AGENT)
+          );
+      const agentDisplayName = isControlNode
+        ? undefined
+        : resolvedAgent
+        ? resolvedAgent.name
+        : n.agent_id
+        ? normalizeAgentId(n.agent_id) || n.agent_id
+        : n.kind === "workflow"
+        ? "统一编排 Agent"
+        : "默认执行 Agent";
+      const runtimeDisplay = isControlNode
+        ? undefined
+        : resolvedAgent?.runtime_id ?? n.runtime_id ?? defaultRuntime ?? "default";
 
-        const nextData: FlowTopologyNodeData = {
+      return {
+        node: n,
+        order: inferOrder(n, idx),
+        selected: selectedNodeKey === n.node_key || configNodeKey === n.node_key,
+        isContainer,
+        canEnter,
+        canInlineExpand: canInline,
+        hasPendingPlanGate: planGateByNodeKey.has(n.node_key),
+        isTemplatePreview: templatePreview,
+        templateChildCount: tplCount,
+        childCount: kids.length,
+        doneChildCount,
+        hasRunningDescendant: templatePreview ? false : runningContainerSet.has(n.node_key),
+        isLiveActive: templatePreview ? false : activeKeySet.has(n.node_key),
+        latestSessionStatus: templatePreview
+          ? null
+          : latestSessionStatusByNode.get(n.node_key) ?? null,
+        agentDisplayName,
+        runtimeDisplay,
+        isAgentConfigOpen: configNodeKey === n.node_key,
+        onToggleInlineExpand: canInline ? toggleInlineExpand : undefined,
+        onOpenGhostPlanGate: planGateByNodeKey.has(n.node_key)
+          ? handleOpenGhostPlanGate
+          : undefined,
+        onEnterSubworkflow: canEnter ? enterSubworkflow : undefined,
+        onViewOrchestratorTrace:
+          !templatePreview && n.kind === "workflow"
+            ? onViewOrchestratorTrace ?? onSelectNode
+            : undefined,
+        onInterruptNode: templatePreview ? undefined : onInterruptNode,
+        onConfigureAgent:
+          !isControlNode && onUpdateNodeAgent ? handleOpenAgentConfig : undefined,
+      };
+    };
+
+    const posMap = positions;
+    const builtNodes: TopoRfNode[] = [];
+    const allEdgesToRender: EdgeRecord[] = [...scopeEdges];
+
+    scopeNodes.forEach((n, idx) => {
+      const pos = posMap[n.node_key] ?? { x: 160, y: 28 + idx * 140 };
+      const inline = inlineLayouts.get(n.node_key);
+
+      if (inline) {
+        const doneChildCount = inline.children.filter((c) => c.status === "completed").length;
+        const groupData: CompoundGroupNodeData = {
           node: n,
           order: inferOrder(n, idx),
           selected: selectedNodeKey === n.node_key || configNodeKey === n.node_key,
-          isContainer,
-          canEnter,
-          isTemplatePreview: isTemplateScope,
-          templateChildCount: tplCount,
-          childCount: kids.length,
+          isTemplatePreview: inline.isTemplate,
+          childCount: inline.children.length,
           doneChildCount,
-          hasRunningDescendant: isTemplateScope ? false : runningContainerSet.has(n.node_key),
-          isLiveActive: isTemplateScope ? false : activeKeySet.has(n.node_key),
-          latestSessionStatus: isTemplateScope
+          hasRunningDescendant: inline.isTemplate ? false : runningContainerSet.has(n.node_key),
+          isLiveActive: inline.isTemplate ? false : activeKeySet.has(n.node_key),
+          latestSessionStatus: inline.isTemplate
             ? null
             : latestSessionStatusByNode.get(n.node_key) ?? null,
-          agentDisplayName,
-          runtimeDisplay,
-          isAgentConfigOpen: configNodeKey === n.node_key,
-          onEnterSubworkflow: canEnter ? enterSubworkflow : undefined,
+          hasPendingPlanGate: planGateByNodeKey.has(n.node_key),
+          onToggleInlineExpand: toggleInlineExpand,
+          onEnterSubworkflow: enterSubworkflow,
           onViewOrchestratorTrace:
-            !isTemplateScope && n.kind === "workflow"
+            !inline.isTemplate && n.kind === "workflow"
               ? onViewOrchestratorTrace ?? onSelectNode
               : undefined,
-          onInterruptNode: isTemplateScope ? undefined : onInterruptNode,
-          onConfigureAgent:
-            !isControlNode && onUpdateNodeAgent ? handleOpenAgentConfig : undefined,
+          onInterruptNode: inline.isTemplate ? undefined : onInterruptNode,
+          onOpenGhostPlanGate: planGateByNodeKey.has(n.node_key)
+            ? handleOpenGhostPlanGate
+            : undefined,
         };
+        // 父复合容器必须排在所有子节点之前
+        builtNodes.push({
+          id: n.node_key,
+          type: "compoundGroup",
+          position: pos,
+          selected: selectedNodeKey === n.node_key,
+          style: {
+            width: inline.size.width,
+            height: inline.size.height,
+          },
+          zIndex: 0,
+          data: groupData,
+        });
 
-        if (existing) {
-          return {
-            ...existing,
-            position: pos,
-            selected: selectedNodeKey === n.node_key,
-            data: nextData,
+        inline.children.forEach((child, cIdx) => {
+          const cPos = inline.childPositions[child.node_key] ?? {
+            x: COMPOUND_PAD_X,
+            y: COMPOUND_HEADER_HEIGHT + COMPOUND_PAD_TOP + cIdx * 130,
           };
-        }
+          builtNodes.push({
+            id: child.node_key,
+            type: "flowNode",
+            parentId: n.node_key,
+            extent: "parent",
+            position: cPos,
+            selected: selectedNodeKey === child.node_key,
+            zIndex: 2,
+            data: buildFlowNodeData(child, cIdx, inline.isTemplate),
+          });
+        });
 
-        return {
+        allEdgesToRender.push(...inline.childEdges);
+      } else {
+        builtNodes.push({
           id: n.node_key,
           type: "flowNode",
           position: pos,
           selected: selectedNodeKey === n.node_key,
-          data: nextData,
-        };
-      });
+          zIndex: 2,
+          data: buildFlowNodeData(n, idx, isTemplateScope),
+        });
+      }
     });
 
-    const nextEdges: Edge<StudioFlowEdgeData>[] = scopeEdges.map((e) => {
+    setRfNodes(builtNodes);
+
+    const nextEdges: Edge<StudioFlowEdgeData>[] = allEdgesToRender.map((e) => {
       const src = byKey.get(e.source_key);
       const tgt = byKey.get(e.target_key);
       const { cls, markerColor, tone } = resolveEdgePresentation(
@@ -802,6 +1158,7 @@ export function FlowTopologyGraph({
         sourceHandle: e.source_output || "next",
         target: e.target_key,
         targetHandle: "in",
+        zIndex: 4,
         className: cls,
         data: {
           tone,
@@ -848,6 +1205,11 @@ export function FlowTopologyGraph({
     configNodeKey,
     onUpdateNodeAgent,
     handleOpenAgentConfig,
+    expandedGroups,
+    getInlineSubgraph,
+    planGateByNodeKey,
+    toggleInlineExpand,
+    handleOpenGhostPlanGate,
   ]);
 
   const configNode = useMemo(() => {
@@ -931,9 +1293,161 @@ export function FlowTopologyGraph({
       ? "该动态节点尚未裂化出子任务实例，可由编排 Agent 或点击下方按钮根据已批准的任务计划重新触发动态展开。"
       : "该动态节点当前暂无已裂化的子任务实例。";
 
+  const openHotInsertModal = useCallback(
+    (insertBeforeKey?: string) => {
+      const scopeCount = scopeNodes.filter((n) => n.kind !== "start" && n.kind !== "end").length;
+      let idx = scopeCount + 1;
+      let candidate = `hot-step-${idx}`;
+      while (scopeNodes.some((n) => n.node_id === candidate)) {
+        idx += 1;
+        candidate = `hot-step-${idx}`;
+      }
+      setHotInsertId(candidate);
+      setHotInsertTitle(insertBeforeKey ? `补充前置步骤 ${idx}` : `热插执行节点 ${idx}`);
+      setHotInsertBefore(insertBeforeKey ?? "");
+      setHotInsertDeps([]);
+      setHotInsertAgent("");
+      setHotInsertRuntime("");
+      setHotInsertModel("");
+      setHotInsertBrief("");
+      setHotInsertOpen(true);
+    },
+    [scopeNodes]
+  );
+
+  const handleSubmitHotInsert = async () => {
+    if (!onApplyGraphPatch) return;
+    const cleanId = hotInsertId.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+    if (!cleanId || !/^[a-z][a-z0-9_-]{0,63}$/.test(cleanId)) {
+      toast.err("节点 ID 须以小写字母开头，仅含小写字母/数字/-/_");
+      return;
+    }
+    if (!hotInsertTitle.trim()) {
+      toast.err("请输入节点标题");
+      return;
+    }
+    setHotPatching(true);
+    try {
+      await onApplyGraphPatch({
+        scope_node_key: scopeKey,
+        reason: `人工热插节点 ${cleanId}`,
+        ops: [
+          {
+            op: "insert_node",
+            id: cleanId,
+            title: hotInsertTitle.trim(),
+            agent: hotInsertAgent || null,
+            runtime: hotInsertRuntime || null,
+            model: hotInsertModel || null,
+            prompt_brief: hotInsertBrief.trim() || null,
+            depends_on: hotInsertBefore ? [] : hotInsertDeps,
+            insert_before: hotInsertBefore || null,
+          },
+        ],
+      });
+      setHotInsertOpen(false);
+    } finally {
+      setHotPatching(false);
+    }
+  };
+
+  const handleQuickHotOp = async (
+    kind: "skip_node" | "rerun_node",
+    nodeKey: string,
+    title: string
+  ) => {
+    if (!onApplyGraphPatch) return;
+    const targetParent = byKey.get(nodeKey)?.parent_node_key ?? null;
+    setHotPatching(true);
+    try {
+      await onApplyGraphPatch({
+        scope_node_key: targetParent,
+        reason: kind === "skip_node" ? `人工跳过节点 ${title}` : `人工触发局部重跑 ${title}`,
+        ops: [
+          kind === "skip_node"
+            ? { op: "skip_node", node_key: nodeKey, reason: "人工热干预跳过" }
+            : { op: "rerun_node", node_key: nodeKey, reason: "人工热干预局部重跑" },
+        ],
+      });
+    } finally {
+      setHotPatching(false);
+    }
+  };
+
+  const canHotMutate =
+    Boolean(onApplyGraphPatch) && !isTemplateScope && flowStatus !== "archived" && flowStatus !== "cancelled";
+
   return (
     <div className="zf-topo-shell">
+      {/* 待确认动态裂化 PlanGate 悬浮唤醒条（直接留在活体画布上打开交互式幽灵裂化台） */}
+      {pendingPlanGates.length > 0 && (
+        <div className="zf-ghost-alert-bar">
+          <div className="zf-ghost-alert-left">
+            <Sparkles size={14} style={{ color: "var(--zf-dynamic)", flexShrink: 0 }} />
+            <span>
+              <strong>{pendingPlanGates.length} 个动态容器待确认裂化计划</strong>
+              <span className="zf-text-muted" style={{ marginLeft: 8 }}>
+                可在点燃前自由调整依赖连线、单任务模型与最大并发数
+              </span>
+            </span>
+          </div>
+          <div className="zf-ghost-alert-actions">
+            {pendingPlanGates.map((apr) => (
+              <Button
+                key={apr.approval_id}
+                variant="primary"
+                size="xs"
+                onClick={() => setGhostApprovalId(apr.approval_id)}
+              >
+                <Sparkles size={11} /> 打开「{apr.node_key}」幽灵裂化台 (
+                {apr.payload.kind === "plan_gate" ? apr.payload.tasks.length : 0})
+              </Button>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div className="zf-topo-canvas-host">
+        {/* 画布左上角悬浮工具条：原地展开复合子图 + 事务型运行期热插节点 */}
+        <div className="zf-topo-left-actions">
+          {expandableContainerKeys.length > 0 && (
+            <Button
+              variant="secondary"
+              size="xs"
+              title={anyGroupExpanded ? "折叠所有已展开的复合子图" : "在当前画布原地展开所有工作流/动态子图"}
+              onClick={() => {
+                if (anyGroupExpanded) {
+                  setExpandedGroups({});
+                } else {
+                  const next: Record<string, boolean> = {};
+                  for (const k of expandableContainerKeys) next[k] = true;
+                  setExpandedGroups(next);
+                }
+              }}
+            >
+              {anyGroupExpanded ? (
+                <>
+                  <FoldVertical size={12} /> 全部折叠
+                </>
+              ) : (
+                <>
+                  <UnfoldVertical size={12} /> 原地展开子图 ({expandableContainerKeys.length})
+                </>
+              )}
+            </Button>
+          )}
+          {canHotMutate && (
+            <Button
+              variant="secondary"
+              size="xs"
+              title="在当前作用域内事务型插入新任务节点（受 Kahn 无环校验保护）"
+              onClick={() => openHotInsertModal()}
+            >
+              <Plus size={12} /> 热插节点
+            </Button>
+          )}
+        </div>
+
         {scopeKey !== null && (
           <div className="zf-topo-top-actions">
             {isTemplateScope && canManualExpandScope && currentRealScopeNode && (
@@ -1045,6 +1559,10 @@ export function FlowTopologyGraph({
             onNodeClick={(_, n) => {
               const isControl =
                 n.data.node.kind === "start" || n.data.node.kind === "end";
+              const isGroup = n.type === "compoundGroup";
+              const canEnterNode = isGroup
+                ? true
+                : Boolean((n.data as FlowTopologyNodeData).canEnter);
               if (n.data.isTemplatePreview) {
                 if (!isControl && onUpdateNodeAgent) {
                   setConfigNodeKey(n.id);
@@ -1056,7 +1574,7 @@ export function FlowTopologyGraph({
                 onHighlightNode?.(n.id);
                 return;
               }
-              if (isControl || n.data.canEnter) {
+              if (isControl || canEnterNode) {
                 if (onHighlightNode) {
                   onHighlightNode(n.id);
                 } else {
@@ -1070,7 +1588,7 @@ export function FlowTopologyGraph({
               if (configNodeKey !== null) setConfigNodeKey(null);
             }}
             onNodeDoubleClick={(_, n) => {
-              if (n.data.canEnter) {
+              if (n.type === "compoundGroup" || (n.data as FlowTopologyNodeData).canEnter) {
                 enterSubworkflow(n.id);
               }
             }}
@@ -1319,21 +1837,191 @@ export function FlowTopologyGraph({
                   </Select>
                 </Field>
 
-                <AgentInheritanceSummary
-                  agentRef={summaryAgentRef}
-                  agents={allAgents}
-                  runtimeConfigs={runtimeConfigs}
-                  roleHint={
-                    resolvedConfigAgent?.source === "package"
-                      ? "当前为该工作流插件包内置 Agent；可直接切换为任意全局配置 Agent。"
-                      : "以上 Runtime、模型、Skills、MCP、CLI、Hooks 与提示词将自动跟随所选 Agent。"
-                  }
+                {onUpdateNodeOverrides && !isLocked && (
+                  <div className="zf-override-box" style={{ marginTop: 4 }}>
+                    <div className="zf-override-box-body">
+                      <div className="zf-form-grid-2">
+                        <Field label="运行时覆写">
+                          <Select
+                            value={overrideRuntime}
+                            onChange={(e) => {
+                              setOverrideRuntime(e.target.value);
+                              setOverrideModel("");
+                            }}
+                          >
+                            <option value="">继承 Agent / 项目默认</option>
+                            {runtimeConfigs
+                              .filter((r) => r.enabled || r.runtime_id === overrideRuntime)
+                              .map((r) => (
+                                <option key={r.runtime_id} value={r.runtime_id}>
+                                  {r.display_name}
+                                </option>
+                              ))}
+                          </Select>
+                        </Field>
+                        <Field label="模型覆写">
+                          <Select
+                            value={overrideModel}
+                            onChange={(e) => setOverrideModel(e.target.value)}
+                          >
+                            <option value="">继承默认</option>
+                            {(
+                              runtimeConfigs.find(
+                                (r) =>
+                                  r.runtime_id ===
+                                  (overrideRuntime ||
+                                    resolvedConfigAgent?.runtime_id ||
+                                    defaultRuntime ||
+                                    "")
+                              )?.scan?.models ?? []
+                            ).map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.display_name}
+                              </option>
+                            ))}
+                          </Select>
+                        </Field>
+                      </div>
+                      <Field label="节点专属指令覆写（可选）">
+                        <Textarea
+                          rows={2}
+                          value={overrideBrief}
+                          placeholder="留空则沿用原工作流模板指令..."
+                          onChange={(e) => setOverrideBrief(e.target.value)}
+                        />
+                      </Field>
+                      <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                        <Button
+                          variant="primary"
+                          size="xs"
+                          disabled={savingAgent}
+                          onClick={async () => {
+                            setSavingAgent(true);
+                            try {
+                              await onUpdateNodeOverrides(configNode.node_key, {
+                                agent_id: selectVal || null,
+                                runtime_id: overrideRuntime || null,
+                                model_id: overrideModel || null,
+                                prompt_brief: overrideBrief.trim() || null,
+                              });
+                            } finally {
+                              setSavingAgent(false);
+                            }
+                          }}
+                        >
+                          <Save size={11} /> 应用节点覆写
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <EffectiveConfigWaterfall
+                  compact
+                  input={{
+                    workspace_id: workspaceId,
+                    agent_ref: summaryAgentRef,
+                    node_runtime: overrideRuntime || configNode.runtime_id || null,
+                    node_model: overrideModel || configNode.model_id || null,
+                    node_prompt_brief: overrideBrief || configSpec?.prompt_brief || null,
+                  }}
                 />
 
-                {onOpenSettings && (
+                {/* M2 受控运行期热干预操作栏（仅非运行态真实节点可用） */}
+                {canHotMutate && !isConfigTemplate && !isLocked && (
+                  <div className="zf-hot-ops-box">
+                    <div className="zf-hot-ops-title">
+                      <GitBranch size={11} /> 运行期热干预（事务改图）
+                    </div>
+                    <div className="zf-hot-ops-btns">
+                      {!["completed"].includes(configNode.status) && (
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          disabled={hotPatching}
+                          onClick={() => openHotInsertModal(configNode.node_key)}
+                        >
+                          <Plus size={11} /> 前置插节点
+                        </Button>
+                      )}
+                      {["pending", "ready", "failed", "interrupted"].includes(configNode.status) && (
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          disabled={hotPatching}
+                          onClick={() =>
+                            void handleQuickHotOp("skip_node", configNode.node_key, configNode.title)
+                          }
+                        >
+                          <FastForward size={11} /> 跳过此节点
+                        </Button>
+                      )}
+                      {["completed", "failed", "interrupted", "skipped", "cancelled"].includes(
+                        configNode.status
+                      ) && (
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          disabled={hotPatching}
+                          onClick={() =>
+                            void handleQuickHotOp("rerun_node", configNode.node_key, configNode.title)
+                          }
+                        >
+                          <RotateCcw size={11} /> 局部重跑
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* M4 节点级时光机分叉（历史已完成/失败/运行中真实节点均可分叉） */}
+                {onForkFromNode &&
+                  !isConfigTemplate &&
+                  configNode.kind !== "start" &&
+                  configNode.kind !== "end" && (
+                    <div className="zf-timetravel-box">
+                      <div className="zf-timetravel-title">
+                        <History size={11} /> 时光机节点分叉（Time-Travel Fork）
+                      </div>
+                      <p className="zf-timetravel-desc">
+                        完整保留本节点上游已完成状态与金库交付件，从本节点起换模型或改指令开启独立分支。
+                      </p>
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        onClick={() => {
+                          setForkTargetNode(configNode);
+                          setForkAgent(configNode.agent_id ?? "");
+                          setForkRuntime(configNode.runtime_id ?? "");
+                          setForkModel(configNode.model_id ?? "");
+                          setForkBrief(configSpec?.prompt_brief ?? "");
+                        }}
+                      >
+                        <History size={11} /> 从「{configNode.title}」分叉新工作流
+                      </Button>
+                    </div>
+                  )}
+
+                {onEditAgent && (
                   <div className="zf-topo-agent-drawer-foot">
-                    <Button variant="ghost" size="xs" onClick={onOpenSettings}>
-                      <Settings size={11} /> 前往「设置 → Agents」管理配置
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() =>
+                        onEditAgent(
+                          resolvedConfigAgent && resolvedConfigAgent.source !== "package"
+                            ? resolvedConfigAgent
+                            : null,
+                          resolvedConfigAgent && resolvedConfigAgent.source !== "package"
+                            ? "edit"
+                            : "create"
+                        )
+                      }
+                    >
+                      <Pencil size={11} />
+                      {resolvedConfigAgent && resolvedConfigAgent.source !== "package"
+                        ? "侧滑就地编辑此 Agent 预设"
+                        : "就地新建自定义 Agent"}
                     </Button>
                   </div>
                 )}
@@ -1341,6 +2029,298 @@ export function FlowTopologyGraph({
             </div>
           );
         })()}
+
+      {/* M2 交互式幽灵裂化台 Modal（在活体画布原位调整依赖、单任务模型与并发后直接点燃子图） */}
+      <Modal
+        open={Boolean(activeGhostApproval)}
+        onClose={() => setGhostApprovalId(null)}
+        title={
+          activeGhostApproval
+            ? `交互式幽灵裂化台 · ${activeGhostApproval.node_key}`
+            : "交互式幽灵裂化台"
+        }
+        size="xl"
+      >
+        {activeGhostApproval && onSubmitApproval && (
+          <GhostPlanGateEditor
+            approval={activeGhostApproval}
+            agents={allAgents}
+            runtimeConfigs={runtimeConfigs}
+            onApprovePlan={async (tasks, maxConc, summary) => {
+              await onSubmitApproval(activeGhostApproval.approval_id, {
+                verdict: "approve_plan",
+                summary,
+                tasks,
+                max_concurrency: maxConc,
+              });
+              setGhostApprovalId(null);
+            }}
+            onRejectPlan={async (reason) => {
+              await onSubmitApproval(activeGhostApproval.approval_id, {
+                verdict: "request_changes",
+                summary: reason,
+                comments: [],
+              });
+              setGhostApprovalId(null);
+            }}
+          />
+        )}
+      </Modal>
+
+      {/* M2 事务型热插节点 Modal */}
+      <Modal
+        open={hotInsertOpen}
+        onClose={() => setHotInsertOpen(false)}
+        title={hotInsertBefore ? `在「${hotInsertBefore}」前热插节点` : "运行期事务热插新节点"}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setHotInsertOpen(false)}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              disabled={hotPatching || !hotInsertId.trim() || !hotInsertTitle.trim()}
+              onClick={() => void handleSubmitHotInsert()}
+            >
+              <Plus size={13} /> {hotPatching ? "应用中..." : "事务写入工作流图"}
+            </Button>
+          </>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div className="zf-form-grid-2">
+            <Field label="新节点 ID（小写 slug）">
+              <Input
+                value={hotInsertId}
+                onChange={(e) => setHotInsertId(e.target.value)}
+                placeholder="例如: security-audit"
+              />
+            </Field>
+            <Field label="节点标题">
+              <Input
+                value={hotInsertTitle}
+                onChange={(e) => setHotInsertTitle(e.target.value)}
+                placeholder="例如: 安全边界复核"
+              />
+            </Field>
+          </div>
+
+          <Field
+            label="插入位置（切入某未运行节点之前，或留空改为按前置依赖挂载）"
+            hint="事务引擎将自动执行 Kahn 无环校验并重连上下游边"
+          >
+            <Select
+              value={hotInsertBefore}
+              onChange={(e) => setHotInsertBefore(e.target.value)}
+            >
+              <option value="">按前置依赖挂载（不切开现有节点）</option>
+              {scopeNodes
+                .filter(
+                  (n) =>
+                    n.kind !== "start" &&
+                    n.kind !== "end" &&
+                    !["running", "expanding", "verifying", "waiting_for_approval", "completed"].includes(
+                      n.status
+                    )
+                )
+                .map((n) => (
+                  <option key={n.node_key} value={n.node_key}>
+                    切入「{n.title} ({n.node_id})」之前
+                  </option>
+                ))}
+            </Select>
+          </Field>
+
+          {!hotInsertBefore && (
+            <Field label="前置依赖节点（留空则从 start 直接出发）">
+              <div className="zf-studio-toggle-chips">
+                {scopeNodes
+                  .filter((n) => n.kind !== "end")
+                  .map((n) => {
+                    const active = hotInsertDeps.includes(n.node_key);
+                    return (
+                      <button
+                        key={n.node_key}
+                        type="button"
+                        className={`zf-studio-toggle-chip ${active ? "is-active" : ""}`.trim()}
+                        onClick={() =>
+                          setHotInsertDeps((prev) =>
+                            active ? prev.filter((k) => k !== n.node_key) : [...prev, n.node_key]
+                          )
+                        }
+                      >
+                        {n.title} ({n.node_id})
+                      </button>
+                    );
+                  })}
+              </div>
+            </Field>
+          )}
+
+          <div className="zf-form-grid-2">
+            <Field label="执行 Agent">
+              <Select value={hotInsertAgent} onChange={(e) => setHotInsertAgent(e.target.value)}>
+                <option value="">默认执行 Agent</option>
+                {allAgents.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name} ({a.id})
+                  </option>
+                ))}
+              </Select>
+            </Field>
+            <Field label="运行时覆写（可选）">
+              <Select
+                value={hotInsertRuntime}
+                onChange={(e) => {
+                  setHotInsertRuntime(e.target.value);
+                  setHotInsertModel("");
+                }}
+              >
+                <option value="">继承默认</option>
+                {runtimeConfigs
+                  .filter((r) => r.enabled)
+                  .map((r) => (
+                    <option key={r.runtime_id} value={r.runtime_id}>
+                      {r.display_name}
+                    </option>
+                  ))}
+              </Select>
+            </Field>
+          </div>
+
+          {hotInsertRuntime && (
+            <Field label="模型覆写（可选）">
+              <Select value={hotInsertModel} onChange={(e) => setHotInsertModel(e.target.value)}>
+                <option value="">Runtime 默认模型</option>
+                {(
+                  runtimeConfigs.find((r) => r.runtime_id === hotInsertRuntime)?.scan?.models ?? []
+                ).map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.display_name}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          )}
+
+          <Field label="任务执行简报（Prompt Brief）">
+            <Textarea
+              rows={3}
+              value={hotInsertBrief}
+              onChange={(e) => setHotInsertBrief(e.target.value)}
+              placeholder="告诉执行 Agent 这个热插节点需要完成什么具体工程交付..."
+            />
+          </Field>
+        </div>
+      </Modal>
+
+      {/* M4 节点级时光机分叉 Modal */}
+      <Modal
+        open={Boolean(forkTargetNode)}
+        onClose={() => setForkTargetNode(null)}
+        title={
+          forkTargetNode
+            ? `时光机分叉 · 从「${forkTargetNode.title}」出发`
+            : "时光机节点分叉"
+        }
+        subtitle={
+          forkTargetNode
+            ? `源工作流 ${flowId} · 分叉点 ${forkTargetNode.node_key}`
+            : undefined
+        }
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setForkTargetNode(null)}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              disabled={forking || !forkTargetNode || !onForkFromNode}
+              onClick={async () => {
+                if (!forkTargetNode || !onForkFromNode) return;
+                setForking(true);
+                try {
+                  await onForkFromNode(forkTargetNode.node_key, {
+                    override_agent: forkAgent.trim() || null,
+                    override_runtime: forkRuntime.trim() || null,
+                    override_model: forkModel.trim() || null,
+                    override_prompt_brief: forkBrief.trim() || null,
+                  });
+                  setForkTargetNode(null);
+                  setConfigNodeKey(null);
+                } finally {
+                  setForking(false);
+                }
+              }}
+            >
+              <History size={13} /> {forking ? "分叉构建中..." : "创建分叉工作流并切换"}
+            </Button>
+          </>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div className="zf-config-hint-banner">
+            将完整克隆该节点上游的所有已完成节点状态与金库交付件（含 BLAKE3 完整性基线），仅将分叉点置为{" "}
+            <code className="zf-inline-code">ready</code>、下游重置为{" "}
+            <code className="zf-inline-code">pending</code>，源工作流不受任何影响。
+          </div>
+
+          <div className="zf-form-grid-2">
+            <Field label="分叉点执行 Agent（可选覆写）">
+              <Select value={forkAgent} onChange={(e) => setForkAgent(e.target.value)}>
+                <option value="">沿用原节点 Agent</option>
+                {allAgents.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name} ({a.id})
+                  </option>
+                ))}
+              </Select>
+            </Field>
+            <Field label="运行时覆写（可选）">
+              <Select
+                value={forkRuntime}
+                onChange={(e) => {
+                  setForkRuntime(e.target.value);
+                  setForkModel("");
+                }}
+              >
+                <option value="">沿用原节点/默认 Runtime</option>
+                {runtimeConfigs
+                  .filter((r) => r.enabled)
+                  .map((r) => (
+                    <option key={r.runtime_id} value={r.runtime_id}>
+                      {r.display_name}
+                    </option>
+                  ))}
+              </Select>
+            </Field>
+          </div>
+
+          <Field label="模型覆写（可选，便于 A/B 切换更强模型对比效果）">
+            <Select value={forkModel} onChange={(e) => setForkModel(e.target.value)}>
+              <option value="">沿用原节点/Runtime 默认模型</option>
+              {(
+                runtimeConfigs.find(
+                  (r) => r.runtime_id === (forkRuntime || defaultRuntime || "")
+                )?.scan?.models ?? []
+              ).map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.display_name}
+                </option>
+              ))}
+            </Select>
+          </Field>
+
+          <Field label="分叉点专属指令覆写（可选）">
+            <Textarea
+              rows={3}
+              value={forkBrief}
+              onChange={(e) => setForkBrief(e.target.value)}
+              placeholder="例如：改用更保守的并发锁方案，或补充边界集成测试..."
+            />
+          </Field>
+        </div>
+      </Modal>
     </div>
   );
 }

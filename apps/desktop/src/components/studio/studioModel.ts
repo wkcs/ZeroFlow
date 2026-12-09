@@ -267,14 +267,19 @@ function isNonEmptyObject(obj: unknown): obj is Record<string, unknown> {
   return Boolean(obj && typeof obj === "object" && !Array.isArray(obj) && Object.keys(obj).length > 0);
 }
 
-function countStrippedFromOrchestrator(orch?: StudioOrchestratorSpec): number {
-  if (!orch) return 0;
-  let count = 0;
-  if (orch.runtime !== undefined) count += 1;
-  if (orch.model !== undefined) count += 1;
-  if (orch.reasoning_effort !== undefined) count += 1;
-  if (orch.extra_prompt !== undefined) count += 1;
-  return count;
+export interface StudioDiagnostic {
+  id: string;
+  severity: "error" | "warn";
+  scopePath: string[];
+  nodeId?: string;
+  field?: string;
+  message: string;
+}
+
+function preserveAgentRef(raw?: string | null): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  return trimmed;
 }
 
 function sanitizeNodeRecursive(node: StudioNodeData): {
@@ -282,15 +287,8 @@ function sanitizeNodeRecursive(node: StudioNodeData): {
   strippedCount: number;
 } {
   let stripped = 0;
-  if (node.runtime !== undefined) stripped += 1;
-  if (node.model !== undefined) stripped += 1;
-  if (node.reasoning_effort !== undefined) stripped += 1;
-  if (node.skills && node.skills.length > 0) stripped += 1;
-  if (node.hooks && node.hooks.length > 0) stripped += 1;
-  if (node.mcp && node.mcp.length > 0) stripped += 1;
+  // v4.0: 仅剥离已废弃的 `cli` 字段，完整保留节点级 `prompt_brief` / `runtime` / `model` / `skills` / `mcp` 与 `.zfw` 相对 Agent 路径
   if (node.cli && node.cli.length > 0) stripped += 1;
-  if (isNonEmptyObject(node.env)) stripped += 1;
-  if (node.prompt_brief !== undefined && node.prompt_brief !== "") stripped += 1;
 
   const kind = inferNodeKind(node);
   const clean: StudioNodeData = {
@@ -308,10 +306,37 @@ function sanitizeNodeRecursive(node: StudioNodeData): {
       clean.when = node.when.trim();
     }
     if (kind === "task") {
-      const ag = normalizeAgentId(node.agent);
+      const ag = preserveAgentRef(node.agent);
       if (ag) {
         clean.agent = ag;
       }
+    }
+    if (node.runtime && node.runtime.trim()) {
+      clean.runtime = node.runtime.trim();
+    }
+    if (node.model && node.model.trim()) {
+      clean.model = node.model.trim();
+    }
+    if (node.reasoning_effort && node.reasoning_effort.trim()) {
+      clean.reasoning_effort = node.reasoning_effort.trim();
+    }
+    if (node.skills && node.skills.length > 0) {
+      const list = Array.from(new Set(node.skills.map((s) => s.trim()).filter(Boolean)));
+      if (list.length > 0) clean.skills = list;
+    }
+    if (node.mcp && node.mcp.length > 0) {
+      const list = Array.from(new Set(node.mcp.map((s) => s.trim()).filter(Boolean)));
+      if (list.length > 0) clean.mcp = list;
+    }
+    if (node.hooks && node.hooks.length > 0) {
+      const list = Array.from(new Set(node.hooks.map((s) => s.trim()).filter(Boolean)));
+      if (list.length > 0) clean.hooks = list;
+    }
+    if (isNonEmptyObject(node.env)) {
+      clean.env = { ...node.env };
+    }
+    if (node.prompt_brief && node.prompt_brief.trim()) {
+      clean.prompt_brief = node.prompt_brief;
     }
     if (node.worktree && node.worktree !== "inherit") {
       clean.worktree = node.worktree;
@@ -436,7 +461,6 @@ function sanitizeNodeRecursive(node: StudioNodeData): {
 
     if (kind === "workflow") {
       const sub = node.workflow ?? { nodes: [], edges: [] };
-      stripped += countStrippedFromOrchestrator(sub.orchestrator);
       const subNodes: StudioNodeData[] = [];
       for (const sn of sub.nodes ?? []) {
         const res = sanitizeNodeRecursive(sn);
@@ -444,9 +468,18 @@ function sanitizeNodeRecursive(node: StudioNodeData): {
         stripped += res.strippedCount;
       }
       const subOrchAgent =
-        normalizeAgentId(sub.orchestrator?.agent) || DEFAULT_ORCHESTRATOR_AGENT;
+        preserveAgentRef(sub.orchestrator?.agent) || DEFAULT_ORCHESTRATOR_AGENT;
+      const cleanSubOrch: StudioOrchestratorSpec = { agent: subOrchAgent };
+      if (sub.orchestrator?.runtime?.trim()) cleanSubOrch.runtime = sub.orchestrator.runtime.trim();
+      if (sub.orchestrator?.model?.trim()) cleanSubOrch.model = sub.orchestrator.model.trim();
+      if (sub.orchestrator?.reasoning_effort?.trim()) {
+        cleanSubOrch.reasoning_effort = sub.orchestrator.reasoning_effort.trim();
+      }
+      if (sub.orchestrator?.extra_prompt?.trim()) {
+        cleanSubOrch.extra_prompt = sub.orchestrator.extra_prompt;
+      }
       const cleanSub: StudioSubWorkflowData = {
-        orchestrator: { agent: subOrchAgent },
+        orchestrator: cleanSubOrch,
         nodes: subNodes,
       };
       if (sub.edges && sub.edges.length > 0) {
@@ -473,19 +506,13 @@ function sanitizeEdge(edge: StudioEdgeData): StudioEdgeData {
 }
 
 /**
- * Strictly removes all agent-owned overrides from workflow & nodes:
- * runtime, model, reasoning_effort, skills, mcp, cli, hooks, env, prompt_brief,
- * extra_prompt, shared.*, constraints.allowed_runtimes.
+ * v4.0 温和清理：仅去除空字段与已废弃的 `cli` 字段，完整保留节点级覆写、动态简报 `prompt_brief` 与 `.zfw` 相对资产路径。
  */
 export function sanitizeWorkflowDoc(doc: StudioWorkflowDoc): {
   doc: StudioWorkflowDoc;
   strippedCount: number;
 } {
   let stripped = 0;
-  if (isNonEmptyObject(doc.shared)) {
-    stripped += Object.keys(doc.shared).length;
-  }
-  stripped += countStrippedFromOrchestrator(doc.orchestrator);
 
   const cleanNodes: StudioNodeData[] = [];
   for (const n of doc.nodes ?? []) {
@@ -494,16 +521,36 @@ export function sanitizeWorkflowDoc(doc: StudioWorkflowDoc): {
     stripped += res.strippedCount;
   }
 
+  const cleanOrch: StudioOrchestratorSpec = {
+    agent: preserveAgentRef(doc.orchestrator?.agent) || DEFAULT_ORCHESTRATOR_AGENT,
+  };
+  if (doc.orchestrator?.runtime?.trim()) cleanOrch.runtime = doc.orchestrator.runtime.trim();
+  if (doc.orchestrator?.model?.trim()) cleanOrch.model = doc.orchestrator.model.trim();
+  if (doc.orchestrator?.reasoning_effort?.trim()) {
+    cleanOrch.reasoning_effort = doc.orchestrator.reasoning_effort.trim();
+  }
+  if (doc.orchestrator?.extra_prompt?.trim()) {
+    cleanOrch.extra_prompt = doc.orchestrator.extra_prompt;
+  }
+
   const clean: StudioWorkflowDoc = {
     schema: doc.schema || "zeroflow/v1",
     id: doc.id ?? "",
     name: doc.name ?? "",
     version: doc.version ?? "1.0.0",
-    orchestrator: {
-      agent: normalizeAgentId(doc.orchestrator?.agent) || DEFAULT_ORCHESTRATOR_AGENT,
-    },
+    orchestrator: cleanOrch,
     nodes: cleanNodes,
   };
+  if (isNonEmptyObject(doc.shared)) {
+    const nextShared = { ...doc.shared };
+    if ("cli" in nextShared) {
+      delete nextShared.cli;
+      stripped += 1;
+    }
+    if (Object.keys(nextShared).length > 0) {
+      clean.shared = nextShared;
+    }
+  }
 
   if (doc.description && doc.description.trim()) {
     clean.description = doc.description;
@@ -571,6 +618,241 @@ export function sanitizeWorkflowYaml(raw: string): {
   } catch {
     return null;
   }
+}
+
+export function lintWorkflowDoc(
+  doc: StudioWorkflowDoc | null,
+  agents: AgentProfile[]
+): StudioDiagnostic[] {
+  const diags: StudioDiagnostic[] = [];
+  if (!doc) {
+    diags.push({
+      id: "yaml-invalid",
+      severity: "error",
+      scopePath: [],
+      message: "YAML 语法无效或缺少顶层 nodes 数组",
+    });
+    return diags;
+  }
+
+  if (!isValidSlug(doc.id ?? "")) {
+    diags.push({
+      id: "wf-id",
+      severity: "error",
+      scopePath: [],
+      field: "id",
+      message: `工作流 ID "${doc.id || "(空)"}" 需以小写字母开头，仅含小写字母/数字/-/_`,
+    });
+  }
+
+  const allArtRefs = new Set(collectAllArtifactRefs(doc).map((r) => r.ref));
+
+  const walkScope = (
+    rawNodes: StudioNodeData[],
+    rawEdges: StudioEdgeData[],
+    scopePath: string[]
+  ) => {
+    const seenIds = new Set<string>();
+    const nodeById = new Map<string, StudioNodeData>();
+    let hasStart = false;
+    let hasEnd = false;
+
+    for (const n of rawNodes) {
+      const kind = inferNodeKind(n);
+      if (kind === "start") hasStart = true;
+      if (kind === "end") hasEnd = true;
+      if (!isValidSlug(n.id)) {
+        diags.push({
+          id: `${scopePath.join("/")}/${n.id}:id`,
+          severity: "error",
+          scopePath,
+          nodeId: n.id,
+          field: "id",
+          message: `节点 "${n.name || n.id}" 的 ID 格式不合法`,
+        });
+      }
+      if (seenIds.has(n.id)) {
+        diags.push({
+          id: `${scopePath.join("/")}/${n.id}:dup`,
+          severity: "error",
+          scopePath,
+          nodeId: n.id,
+          field: "id",
+          message: `同级作用域存在重复节点 ID "${n.id}"`,
+        });
+      }
+      seenIds.add(n.id);
+      nodeById.set(n.id, n);
+
+      if (kind !== "start" && kind !== "end") {
+        const agentRef = kind === "workflow" ? n.workflow?.orchestrator?.agent : n.agent;
+        if (
+          agentRef &&
+          !agentRef.startsWith("agents/") &&
+          !agentRef.startsWith("zf.core/") &&
+          !resolveAgentProfile(agents, agentRef)
+        ) {
+          diags.push({
+            id: `${scopePath.join("/")}/${n.id}:agent`,
+            severity: "warn",
+            scopePath,
+            nodeId: n.id,
+            field: "agent",
+            message: `节点「${n.name}」引用的 Agent "${agentRef}" 未在本地定义（运行时将回退默认角色）`,
+          });
+        }
+
+        for (const art of n.artifacts ?? []) {
+          if (!isValidSafeRelPath(art.path)) {
+            diags.push({
+              id: `${scopePath.join("/")}/${n.id}:art:${art.name}`,
+              severity: "error",
+              scopePath,
+              nodeId: n.id,
+              field: "artifacts",
+              message: `节点「${n.name}」的交付件 "${art.name}" 路径不合法（禁止绝对路径或 ..）`,
+            });
+          }
+          if (art.type !== "markdown" && art.template?.trim()) {
+            diags.push({
+              id: `${scopePath.join("/")}/${n.id}:tpl:${art.name}`,
+              severity: "error",
+              scopePath,
+              nodeId: n.id,
+              field: "artifacts",
+              message: `节点「${n.name}」的非 markdown 产物 "${art.name}" 不可配置模板`,
+            });
+          }
+        }
+
+        if (n.dynamic && n.plan_source?.trim()) {
+          const ps = n.plan_source.trim();
+          const parts = ps.split(".");
+          if (parts.length !== 2 || parts.some((p) => !p.trim())) {
+            diags.push({
+              id: `${scopePath.join("/")}/${n.id}:plan_source`,
+              severity: "error",
+              scopePath,
+              nodeId: n.id,
+              field: "plan_source",
+              message: `动态节点「${n.name}」的计划来源 "${ps}" 格式须为 <node_id>.<artifact_name>`,
+            });
+          } else if (allArtRefs.size > 0 && !allArtRefs.has(ps)) {
+            diags.push({
+              id: `${scopePath.join("/")}/${n.id}:plan_missing`,
+              severity: "warn",
+              scopePath,
+              nodeId: n.id,
+              field: "plan_source",
+              message: `动态节点「${n.name}」引用的计划产物 "${ps}" 未在当前工作流中声明`,
+            });
+          }
+        }
+
+        if (kind === "workflow") {
+          const subNodes = n.workflow?.nodes ?? [];
+          const subEdges = n.workflow?.edges ?? [];
+          walkScope(subNodes, subEdges, [...scopePath, n.id]);
+        }
+      }
+    }
+
+    if (!hasStart || !hasEnd) {
+      diags.push({
+        id: `${scopePath.join("/")}:control`,
+        severity: "error",
+        scopePath,
+        message: `${scopePath.length === 0 ? "主流程" : `子流程 ${scopePath.join("/")}`} 缺少 start 或 end 控制节点`,
+      });
+    }
+
+    // 孤立节点检查 + 正向边环检测
+    const inDeg = new Map<string, number>();
+    const outDeg = new Map<string, number>();
+    const adj = new Map<string, string[]>();
+    for (const id of nodeById.keys()) {
+      inDeg.set(id, 0);
+      outDeg.set(id, 0);
+      adj.set(id, []);
+    }
+
+    for (const e of rawEdges) {
+      if (!nodeById.has(e.source) || !nodeById.has(e.target)) {
+        diags.push({
+          id: `${scopePath.join("/")}:edge:${e.id}`,
+          severity: "error",
+          scopePath,
+          message: `连线 "${e.id}" 引用了不存在的节点 (${e.source} -> ${e.target})`,
+        });
+        continue;
+      }
+      outDeg.set(e.source, (outDeg.get(e.source) ?? 0) + 1);
+      inDeg.set(e.target, (inDeg.get(e.target) ?? 0) + 1);
+      const srcNode = nodeById.get(e.source)!;
+      const outPort = (srcNode.outputs ?? defaultOutputsForKind(inferNodeKind(srcNode))).find(
+        (p) => p.id === (e.source_output || "next")
+      );
+      const isErrorEdge = outPort?.kind === "error" || e.source_output === "error";
+      if (!isErrorEdge) {
+        adj.get(e.source)!.push(e.target);
+      }
+    }
+
+    for (const n of rawNodes) {
+      const k = inferNodeKind(n);
+      if (k !== "start" && k !== "end") {
+        if ((inDeg.get(n.id) ?? 0) === 0) {
+          diags.push({
+            id: `${scopePath.join("/")}/${n.id}:orphan-in`,
+            severity: "warn",
+            scopePath,
+            nodeId: n.id,
+            message: `节点「${n.name}」没有任何前置连线，运行期不会被自动触发`,
+          });
+        }
+        if ((outDeg.get(n.id) ?? 0) === 0) {
+          diags.push({
+            id: `${scopePath.join("/")}/${n.id}:orphan-out`,
+            severity: "warn",
+            scopePath,
+            nodeId: n.id,
+            message: `节点「${n.name}」没有后继连线，完成后无法流转到下一阶段`,
+          });
+        }
+      }
+    }
+
+    // Kahn 正向环检测
+    const kahnIn = new Map<string, number>();
+    for (const id of nodeById.keys()) kahnIn.set(id, 0);
+    for (const targets of adj.values()) {
+      for (const t of targets) kahnIn.set(t, (kahnIn.get(t) ?? 0) + 1);
+    }
+    const queue = Array.from(kahnIn.entries())
+      .filter(([, d]) => d === 0)
+      .map(([id]) => id);
+    let visited = 0;
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      visited += 1;
+      for (const nxt of adj.get(cur) ?? []) {
+        const nd = (kahnIn.get(nxt) ?? 1) - 1;
+        kahnIn.set(nxt, nd);
+        if (nd === 0) queue.push(nxt);
+      }
+    }
+    if (visited < nodeById.size) {
+      diags.push({
+        id: `${scopePath.join("/")}:cycle`,
+        severity: "error",
+        scopePath,
+        message: `${scopePath.length === 0 ? "主流程" : `子流程 ${scopePath.join("/")}`} 存在正向有向环（返工回路请使用 error 出口）`,
+      });
+    }
+  };
+
+  walkScope(doc.nodes ?? [], doc.edges ?? [], []);
+  return diags;
 }
 
 export function buildNewWorkflowDoc(opts: {

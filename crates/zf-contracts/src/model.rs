@@ -70,6 +70,7 @@ pub enum ApprovalKind {
     Permission,
     PlanGate,
     ArtifactReview,
+    GraphPatch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +99,8 @@ pub enum ApprovalPayload {
         title: String,
         summary: String,
         tasks: Vec<PlanGateTaskSummary>,
+        #[serde(default)]
+        max_concurrency: Option<u32>,
     },
     ArtifactReview {
         title: String,
@@ -106,13 +109,87 @@ pub enum ApprovalPayload {
         patchset_version: u32,
         compare_from_version: Option<u32>,
     },
+    GraphPatch {
+        title: String,
+        reason: String,
+        proposed_by: String,
+        patch: GraphPatchTx,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanGateTaskSummary {
     pub id: String,
     pub title: String,
+    #[serde(default)]
     pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub brief: Option<String>,
+}
+
+/// 事务型运行期热改图补丁（同时支持 AI 提议审批与人类直接热干预）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphPatchTx {
+    #[serde(default)]
+    pub scope_node_key: Option<String>,
+    #[serde(default)]
+    pub reason: String,
+    pub ops: Vec<GraphPatchOp>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum GraphPatchOp {
+    InsertNode {
+        id: String,
+        title: String,
+        #[serde(default)]
+        agent: Option<String>,
+        #[serde(default)]
+        runtime: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        prompt_brief: Option<String>,
+        #[serde(default)]
+        depends_on: Vec<String>,
+        #[serde(default)]
+        insert_before: Option<String>,
+    },
+    SkipNode {
+        node_key: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    RerunNode {
+        node_key: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    AddEdge {
+        source_key: String,
+        target_key: String,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    RemoveEdge {
+        source_key: String,
+        target_key: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphPatchOutcome {
+    pub flow_id: String,
+    pub scope_node_key: Option<String>,
+    pub applied_ops: usize,
+    pub affected_nodes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +232,14 @@ pub enum ApprovalVerdict {
     },
     Approve {
         summary: Option<String>,
+    },
+    /// 交互式幽灵裂化台：用户调整子 DAG 任务、依赖、单任务模型或并发度后批准并点燃子图。
+    ApprovePlan {
+        #[serde(default)]
+        summary: Option<String>,
+        tasks: Vec<PlanGateTaskSummary>,
+        #[serde(default)]
+        max_concurrency: Option<u32>,
     },
     RequestChanges {
         summary: String,
@@ -317,4 +402,237 @@ pub struct NodeLayout {
     pub height: Option<f64>,
     #[serde(default)]
     pub collapsed: bool,
+}
+
+// ============================================================================
+// v4.0 M3: 外部异步通知通道、工程度量指标、Worktree 生命周期与 Watchdog 健康态
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationChannelKind {
+    Webhook,
+    Feishu,
+    Dingtalk,
+    Slack,
+    Wecom,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationChannelRecord {
+    pub id: String,
+    pub name: String,
+    pub kind: NotificationChannelKind,
+    pub webhook_url: String,
+    #[serde(default)]
+    pub secret: Option<String>,
+    #[serde(default = "default_channel_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub events: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn default_channel_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeMetricRecord {
+    pub id: i64,
+    pub flow_id: String,
+    pub node_key: String,
+    pub attempt: u32,
+    pub runtime_id: String,
+    pub model_id: Option<String>,
+    pub status: String,
+    pub duration_ms: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub estimated_cost_usd: f64,
+    pub retry_count: u32,
+    pub fallback_used: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeMetricBucket {
+    pub runtime_id: String,
+    pub model_id: String,
+    pub runs: usize,
+    pub failures: usize,
+    pub total_duration_ms: u64,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeMetricBucket {
+    pub node_key: String,
+    pub runs: usize,
+    pub failures: usize,
+    pub avg_duration_ms: u64,
+    pub total_retries: u32,
+    pub estimated_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlowMetricsSummary {
+    pub scope_flow_id: Option<String>,
+    pub total_runs: usize,
+    pub completed_runs: usize,
+    pub failed_runs: usize,
+    pub first_pass_rate: f64,
+    pub total_duration_ms: u64,
+    pub avg_node_duration_ms: u64,
+    pub total_retries: u32,
+    pub total_fallbacks: usize,
+    pub total_reworks: u32,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_estimated_cost_usd: f64,
+    pub by_runtime: Vec<RuntimeMetricBucket>,
+    pub by_node: Vec<NodeMetricBucket>,
+    pub recent: Vec<NodeMetricRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeInfo {
+    pub workspace_id: String,
+    pub path: String,
+    pub branch: String,
+    pub head_oid: String,
+    pub is_main: bool,
+    pub is_zeroflow: bool,
+    pub flow_id: Option<String>,
+    pub task_key: Option<String>,
+    pub dirty_files_count: usize,
+    pub dirty_preview: Vec<String>,
+    pub ahead_commits: u32,
+    pub has_conflict: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeMergeOutcome {
+    pub merged: bool,
+    pub target_branch: String,
+    pub source_branch: String,
+    pub conflict_files: Vec<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchdogHealthItem {
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub flow_id: String,
+    pub workflow_name: String,
+    pub node_key: String,
+    pub node_title: String,
+    pub runtime_id: String,
+    pub model_id: Option<String>,
+    pub status: String,
+    pub elapsed_secs: u64,
+    pub stall_timeout_secs: u64,
+    pub attempts: u32,
+    pub rework_count: u32,
+    pub autonomy_profile: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub status_code: Option<u16>,
+    pub message: String,
+}
+
+// ============================================================================
+// v4.0 M4: 时光机节点级分叉、Run-to-Playbook、.zfw 多文件包编辑与 AI 编排副驾
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TimeTravelForkRequest {
+    pub source_flow_id: String,
+    pub from_node_key: String,
+    #[serde(default)]
+    pub new_flow_id: Option<String>,
+    #[serde(default)]
+    pub override_agent: Option<String>,
+    #[serde(default)]
+    pub override_runtime: Option<String>,
+    #[serde(default)]
+    pub override_model: Option<String>,
+    #[serde(default)]
+    pub override_prompt_brief: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageFileEntry {
+    pub rel_path: String,
+    pub category: String,
+    pub size_bytes: u64,
+    pub editable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageFileContent {
+    pub id: String,
+    pub version: String,
+    pub rel_path: String,
+    pub content: String,
+    pub readonly: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybookExportRequest {
+    pub new_id: String,
+    pub new_name: String,
+    pub new_version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default = "default_true_m4")]
+    pub include_runtime_patches: bool,
+    #[serde(default)]
+    pub publish_to_market: bool,
+}
+
+fn default_true_m4() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybookExportResult {
+    pub workflow_yaml: String,
+    pub node_count: usize,
+    pub edge_count: usize,
+    pub published_id: Option<String>,
+    pub published_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioCopilotRequest {
+    pub instruction: String,
+    #[serde(default)]
+    pub current_yaml: Option<String>,
+    #[serde(default)]
+    pub runtime_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub prefer_llm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioCopilotResult {
+    pub proposed_yaml: String,
+    pub summary: String,
+    pub engine_used: String,
+    #[serde(default)]
+    pub changes: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }

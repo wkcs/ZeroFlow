@@ -10,8 +10,17 @@ use serde::{Deserialize, Serialize};
 use zf_contracts::agent::{
     normalize_agent_id, parse_agent_markdown, AgentHookConfig, AgentHookKind, ToolsPolicy,
 };
-use zf_contracts::dsl::{parse_workflow_yaml, NodeSpec};
-use zf_contracts::model::{ApprovalVerdict, InlineCommentThread};
+use zf_contracts::dsl::{
+    default_outputs_for_kind, parse_workflow_yaml, serialize_workflow_yaml, validate_workflow,
+    EdgeSpec, NodeKind, NodeSpec,
+};
+use zf_contracts::model::{
+    ApprovalVerdict, InlineCommentThread, PackageFileContent, PackageFileEntry,
+    PlaybookExportRequest, PlaybookExportResult, StudioCopilotRequest, StudioCopilotResult,
+    TimeTravelForkRequest,
+};
+use zf_contracts::plan::is_valid_slug;
+pub use zf_engine::TimeTravelForkOutcome;
 use zf_contracts::zeroflow_runtime::types::{
     EnvPair, ModelDescriptor, RuntimeCapability, RuntimeInfo, SlashCommandDescriptor,
 };
@@ -301,6 +310,24 @@ pub struct SharedMcpInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationChannelInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub kind: zf_contracts::model::NotificationChannelKind,
+    pub webhook_url: String,
+    #[serde(default)]
+    pub secret: Option<String>,
+    #[serde(default = "default_notif_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub events: Vec<String>,
+}
+
+fn default_notif_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MergedConfigPreviewDto {
     pub runtime: String,
     pub model: Option<String>,
@@ -314,6 +341,135 @@ pub struct MergedConfigPreviewDto {
     pub env: BTreeMap<String, String>,
     pub disallowed_tools: Vec<String>,
     pub tools_policy: ToolsPolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlowStageOverviewDto {
+    pub node_key: String,
+    pub title: String,
+    pub kind: String,
+    pub is_dynamic: bool,
+    pub status: String,
+    pub child_total: usize,
+    pub child_done: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlowOverviewDto {
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub workspace_root_path: String,
+    pub flow: FlowRecord,
+    pub total_nodes: usize,
+    pub completed_nodes: usize,
+    pub running_nodes: usize,
+    pub failed_nodes: usize,
+    pub interrupted_nodes: usize,
+    pub waiting_nodes: usize,
+    pub dynamic_nodes: usize,
+    pub pending_approvals: usize,
+    pub orchestrator_busy: bool,
+    pub active_nodes: Vec<String>,
+    pub stages: Vec<FlowStageOverviewDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigProvenanceItemDto {
+    pub field: String,
+    pub label: String,
+    pub value: String,
+    /// `core` | `runtime` | `workspace` | `workflow` | `agent` | `node`
+    pub source_layer: String,
+    pub source_detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EffectiveNodeConfigInput {
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub agent_ref: Option<String>,
+    #[serde(default)]
+    pub workflow_runtime: Option<String>,
+    #[serde(default)]
+    pub workflow_model: Option<String>,
+    #[serde(default)]
+    pub workflow_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub workflow_skills: Vec<String>,
+    #[serde(default)]
+    pub workflow_mcp: Vec<String>,
+    #[serde(default)]
+    pub node_runtime: Option<String>,
+    #[serde(default)]
+    pub node_model: Option<String>,
+    #[serde(default)]
+    pub node_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub node_skills: Vec<String>,
+    #[serde(default)]
+    pub node_mcp: Vec<String>,
+    #[serde(default)]
+    pub node_prompt_brief: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EffectiveNodeConfigDto {
+    pub runtime: String,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub agent: Option<String>,
+    pub skills: Vec<String>,
+    pub mcp: Vec<String>,
+    pub hooks: Vec<String>,
+    pub prompt_brief: Option<String>,
+    pub provenance: Vec<ConfigProvenanceItemDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveSharedSkillInput {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub content_md: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpDiscoveredToolDto {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpTestResultDto {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub server_name: Option<String>,
+    pub server_version: Option<String>,
+    pub tools: Vec<McpDiscoveredToolDto>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeOverrideInput {
+    pub workspace_id: String,
+    pub flow_id: String,
+    pub node_key: String,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub runtime_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub prompt_brief: Option<String>,
+    #[serde(default)]
+    pub skills: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -708,6 +864,844 @@ impl WorkbenchBackend {
             .map_err(|e| e.to_string())?;
         self.emit_event("zeroflow://flow-updated", flow_id.to_string());
         Ok(updated)
+    }
+
+    pub async fn svc_update_node_overrides(
+        &self,
+        input: NodeOverrideInput,
+    ) -> Result<NodeRecord, String> {
+        let (engine, orch) = self
+            .get_workspace_services(&input.workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        if orch
+            .active_node_keys(&input.flow_id)
+            .iter()
+            .any(|k| k == &input.node_key)
+        {
+            return Err(format!(
+                "节点 `{}` 正在执行中，请先停止该节点后再修改配置",
+                input.node_key
+            ));
+        }
+
+        let updated = engine
+            .update_node_overrides(
+                &input.flow_id,
+                &input.node_key,
+                zf_engine::NodeOverridePatch {
+                    agent_id: input.agent_id,
+                    runtime_id: input.runtime_id,
+                    model_id: input.model_id,
+                    reasoning_effort: input.reasoning_effort,
+                    prompt_brief: input.prompt_brief,
+                    skills: input.skills,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", input.flow_id);
+        Ok(updated)
+    }
+
+    pub async fn svc_apply_graph_patch_tx(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        patch: zf_contracts::model::GraphPatchTx,
+    ) -> Result<zf_contracts::model::GraphPatchOutcome, String> {
+        let (engine, orch) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        // 防止热改图直接操作正在活跃执行的节点
+        let active_set: BTreeSet<String> = orch.active_node_keys(flow_id).into_iter().collect();
+        let scope = patch
+            .scope_node_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let qualify = |raw: &str| -> String {
+            let t = raw.trim();
+            match scope {
+                Some(sc) if !t.starts_with(&format!("{sc}/")) => format!("{sc}/{t}"),
+                _ => t.to_string(),
+            }
+        };
+        for op in &patch.ops {
+            let check_key = match op {
+                zf_contracts::model::GraphPatchOp::SkipNode { node_key, .. }
+                | zf_contracts::model::GraphPatchOp::RerunNode { node_key, .. } => {
+                    Some(qualify(node_key))
+                }
+                zf_contracts::model::GraphPatchOp::InsertNode {
+                    insert_before: Some(bk),
+                    ..
+                } => Some(qualify(bk)),
+                zf_contracts::model::GraphPatchOp::AddEdge { target_key, .. }
+                | zf_contracts::model::GraphPatchOp::RemoveEdge { target_key, .. } => {
+                    Some(qualify(target_key))
+                }
+                _ => None,
+            };
+            if let Some(k) = check_key {
+                if active_set.contains(&k) {
+                    return Err(format!(
+                        "节点 `{k}` 正在活跃执行中，请先停止该节点后再执行热改图"
+                    ));
+                }
+            }
+        }
+
+        let outcome = engine
+            .apply_graph_patch_tx(flow_id, patch, "human")
+            .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        Ok(outcome)
+    }
+
+    pub async fn svc_propose_graph_patch(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        node_key: &str,
+        reason: &str,
+        patch: zf_contracts::model::GraphPatchTx,
+    ) -> Result<ApprovalRecord, String> {
+        let (engine, _orch) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let apr = engine
+            .propose_graph_patch(flow_id, node_key, "human", reason, patch)
+            .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        self.emit_event("zeroflow://approval-updated", flow_id.to_string());
+        Ok(apr)
+    }
+
+    // ========================================================================
+    // v4.0 M3: 运行介入档位 / 容错自愈 / Watchdog 健康 / Worktree 生命周期 / 度量 / 外部通知
+    // ========================================================================
+
+    pub async fn svc_update_flow_resilience(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        autonomy_profile: zf_contracts::dsl::AutonomyProfile,
+        resilience: zf_contracts::dsl::ResiliencePolicy,
+    ) -> Result<FlowRecord, String> {
+        let (engine, _orch) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let updated = engine
+            .update_flow_resilience(flow_id, autonomy_profile, resilience)
+            .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        Ok(updated)
+    }
+
+    pub async fn svc_list_watchdog_health(
+        &self,
+    ) -> Result<Vec<zf_contracts::model::WatchdogHealthItem>, String> {
+        let workspaces = self.store.list_workspaces().map_err(|e| e.to_string())?;
+        let now = Utc::now();
+        let mut out = Vec::new();
+        for ws in workspaces {
+            let flows = self.svc_list_flows(&ws.id).unwrap_or_default();
+            for flow in flows {
+                if matches!(flow.status.as_str(), "archived" | "completed" | "cancelled") {
+                    continue;
+                }
+                let (autonomy_str, stall_timeout_secs) =
+                    match zf_contracts::dsl::parse_workflow_yaml(&flow.workflow_yaml) {
+                        Ok(wf) => (
+                            match wf.autonomy_profile {
+                                zf_contracts::dsl::AutonomyProfile::Strict => "strict",
+                                zf_contracts::dsl::AutonomyProfile::Standard => "standard",
+                                zf_contracts::dsl::AutonomyProfile::UnattendedOvernight => {
+                                    "unattended_overnight"
+                                }
+                            }
+                            .to_string(),
+                            wf.resilience.stall_timeout_secs,
+                        ),
+                        Err(_) => ("standard".to_string(), 300),
+                    };
+                let (_, active_nodes) = self.active_state_if_loaded(&ws.id, &flow.flow_id).await;
+                let active_set: BTreeSet<&str> = active_nodes.iter().map(String::as_str).collect();
+                let nodes = self.store.list_nodes(&flow.flow_id).unwrap_or_default();
+                for n in nodes {
+                    if matches!(n.kind.as_str(), "start" | "end") {
+                        continue;
+                    }
+                    let is_interesting = active_set.contains(n.node_key.as_str())
+                        || matches!(
+                            n.status.as_str(),
+                            "running"
+                                | "expanding"
+                                | "verifying"
+                                | "waiting_for_approval"
+                                | "waiting_plan_approval"
+                                | "waiting_review"
+                                | "interrupted"
+                                | "failed"
+                        );
+                    if !is_interesting {
+                        continue;
+                    }
+                    let elapsed_secs = n
+                        .started_at
+                        .as_deref()
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds().max(0) as u64)
+                        .unwrap_or(0);
+                    out.push(zf_contracts::model::WatchdogHealthItem {
+                        workspace_id: ws.id.clone(),
+                        workspace_name: ws.name.clone(),
+                        flow_id: flow.flow_id.clone(),
+                        workflow_name: flow.workflow_name.clone(),
+                        node_key: n.node_key,
+                        node_title: n.title,
+                        runtime_id: n.runtime_id.unwrap_or_else(|| ws.default_runtime.clone()),
+                        model_id: n.model_id,
+                        status: n.status,
+                        elapsed_secs,
+                        stall_timeout_secs,
+                        attempts: n.attempts,
+                        rework_count: n.rework_count,
+                        autonomy_profile: autonomy_str.clone(),
+                    });
+                }
+            }
+        }
+        out.sort_by_key(|a| std::cmp::Reverse(a.elapsed_secs));
+        Ok(out)
+    }
+
+    pub fn svc_get_metrics_summary(
+        &self,
+        flow_id: Option<&str>,
+    ) -> Result<zf_contracts::model::FlowMetricsSummary, String> {
+        let records = self
+            .store
+            .list_node_metrics(flow_id, 500)
+            .map_err(|e| e.to_string())?;
+        let total_runs = records.len();
+        let completed_runs = records.iter().filter(|r| r.status == "completed").count();
+        let failed_runs = records.iter().filter(|r| r.status == "failed").count();
+        let first_pass_runs = records
+            .iter()
+            .filter(|r| r.status == "completed" && r.retry_count == 0 && r.attempt <= 1)
+            .count();
+        let first_pass_rate = if total_runs > 0 {
+            (first_pass_runs as f64 / total_runs as f64) * 100.0
+        } else {
+            100.0
+        };
+        let total_duration_ms: u64 = records.iter().map(|r| r.duration_ms).sum();
+        let avg_node_duration_ms = if total_runs > 0 {
+            total_duration_ms / total_runs as u64
+        } else {
+            0
+        };
+        let total_retries: u32 = records.iter().map(|r| r.retry_count).sum();
+        let total_fallbacks = records.iter().filter(|r| r.fallback_used).count();
+        let total_input_tokens: u64 = records.iter().map(|r| r.input_tokens).sum();
+        let total_output_tokens: u64 = records.iter().map(|r| r.output_tokens).sum();
+        let total_estimated_cost_usd: f64 = records.iter().map(|r| r.estimated_cost_usd).sum();
+
+        let total_reworks: u32 = if let Some(fid) = flow_id {
+            self.store
+                .get_flow(fid)
+                .map(|f| f.total_reworks)
+                .unwrap_or(0)
+        } else {
+            self.store
+                .list_workspaces()
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|w| self.svc_list_flows(&w.id).unwrap_or_default())
+                .map(|f| f.total_reworks)
+                .sum()
+        };
+
+        let mut rt_map: BTreeMap<(String, String), zf_contracts::model::RuntimeMetricBucket> =
+            BTreeMap::new();
+        let mut node_map: BTreeMap<String, (usize, usize, u64, u32, f64)> = BTreeMap::new();
+
+        for r in &records {
+            let model_label = r
+                .model_id
+                .clone()
+                .unwrap_or_else(|| "default".to_string());
+            let entry = rt_map
+                .entry((r.runtime_id.clone(), model_label.clone()))
+                .or_insert(zf_contracts::model::RuntimeMetricBucket {
+                    runtime_id: r.runtime_id.clone(),
+                    model_id: model_label,
+                    runs: 0,
+                    failures: 0,
+                    total_duration_ms: 0,
+                    total_tokens: 0,
+                    estimated_cost_usd: 0.0,
+                });
+            entry.runs += 1;
+            if r.status == "failed" {
+                entry.failures += 1;
+            }
+            entry.total_duration_ms += r.duration_ms;
+            entry.total_tokens += r.input_tokens + r.output_tokens;
+            entry.estimated_cost_usd += r.estimated_cost_usd;
+
+            let n_entry = node_map
+                .entry(r.node_key.clone())
+                .or_insert((0, 0, 0, 0, 0.0));
+            n_entry.0 += 1;
+            if r.status == "failed" {
+                n_entry.1 += 1;
+            }
+            n_entry.2 += r.duration_ms;
+            n_entry.3 += r.retry_count;
+            n_entry.4 += r.estimated_cost_usd;
+        }
+
+        let mut by_runtime: Vec<_> = rt_map.into_values().collect();
+        by_runtime.sort_by_key(|a| std::cmp::Reverse(a.runs));
+
+        let mut by_node: Vec<_> = node_map
+            .into_iter()
+            .map(|(node_key, (runs, failures, dur, retries, cost))| {
+                zf_contracts::model::NodeMetricBucket {
+                    node_key,
+                    runs,
+                    failures,
+                    avg_duration_ms: if runs > 0 { dur / runs as u64 } else { 0 },
+                    total_retries: retries,
+                    estimated_cost_usd: (cost * 10_000.0).round() / 10_000.0,
+                }
+            })
+            .collect();
+        by_node.sort_by_key(|a| std::cmp::Reverse(a.avg_duration_ms));
+
+        Ok(zf_contracts::model::FlowMetricsSummary {
+            scope_flow_id: flow_id.map(ToString::to_string),
+            total_runs,
+            completed_runs,
+            failed_runs,
+            first_pass_rate: (first_pass_rate * 10.0).round() / 10.0,
+            total_duration_ms,
+            avg_node_duration_ms,
+            total_retries,
+            total_fallbacks,
+            total_reworks,
+            total_input_tokens,
+            total_output_tokens,
+            total_estimated_cost_usd: (total_estimated_cost_usd * 10_000.0).round() / 10_000.0,
+            by_runtime,
+            by_node,
+            recent: records.into_iter().take(40).collect(),
+        })
+    }
+
+    pub fn svc_list_workspace_worktrees(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<zf_contracts::model::WorktreeInfo>, String> {
+        let ws = self
+            .store
+            .get_workspace(workspace_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到项目 `{workspace_id}`"))?;
+        let root = PathBuf::from(&ws.root_path);
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .map_err(|e| format!("无法执行 git worktree list: {e}"))?;
+        if !out.status.success() {
+            return Ok(Vec::new());
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut parsed: Vec<(String, String, String)> = Vec::new();
+        let mut cur_path = String::new();
+        let mut cur_head = String::new();
+        let mut cur_branch = String::new();
+        for line in stdout.lines() {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                if !cur_path.is_empty() {
+                    parsed.push((cur_path.clone(), cur_head.clone(), cur_branch.clone()));
+                }
+                cur_path = p.trim().to_string();
+                cur_head.clear();
+                cur_branch.clear();
+            } else if let Some(h) = line.strip_prefix("HEAD ") {
+                cur_head = h.trim().chars().take(10).collect();
+            } else if let Some(b) = line.strip_prefix("branch ") {
+                cur_branch = b
+                    .trim()
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(b.trim())
+                    .to_string();
+            } else if line.trim() == "detached" && cur_branch.is_empty() {
+                cur_branch = "(detached)".to_string();
+            }
+        }
+        if !cur_path.is_empty() {
+            parsed.push((cur_path, cur_head, cur_branch));
+        }
+
+        let main_branch = parsed
+            .first()
+            .map(|(_, _, b)| b.clone())
+            .filter(|b| !b.is_empty() && b != "(detached)")
+            .unwrap_or_else(|| "main".to_string());
+
+        let mut list = Vec::new();
+        for (idx, (wt_path, head_oid, branch)) in parsed.into_iter().enumerate() {
+            let is_main = idx == 0;
+            let (is_zeroflow, flow_id, task_key) = if let Some(rest) = branch.strip_prefix("zf/") {
+                let mut parts = rest.splitn(2, '/');
+                (
+                    true,
+                    parts.next().map(ToString::to_string),
+                    parts.next().map(ToString::to_string),
+                )
+            } else {
+                (false, None, None)
+            };
+
+            let status_out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&wt_path)
+                .args(["status", "--porcelain"])
+                .output()
+                .ok();
+            let mut dirty_lines: Vec<String> = Vec::new();
+            let mut has_conflict = false;
+            if let Some(st) = status_out {
+                if st.status.success() {
+                    for l in String::from_utf8_lossy(&st.stdout).lines() {
+                        let t = l.trim_end();
+                        if t.is_empty() || t.contains(".zeroflow") {
+                            continue;
+                        }
+                        if t.starts_with("UU")
+                            || t.starts_with("AA")
+                            || t.starts_with("DD")
+                            || t.starts_with("UD")
+                            || t.starts_with("DU")
+                        {
+                            has_conflict = true;
+                        }
+                        dirty_lines.push(t.to_string());
+                    }
+                }
+            }
+
+            let ahead_commits = if !is_main && !branch.is_empty() && branch != "(detached)" {
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&root)
+                    .args(["rev-list", "--count", &format!("{main_branch}..{branch}")])
+                    .output()
+                    .ok()
+                    .and_then(|o| {
+                        if o.status.success() {
+                            String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+
+            list.push(zf_contracts::model::WorktreeInfo {
+                workspace_id: workspace_id.to_string(),
+                path: wt_path,
+                branch,
+                head_oid,
+                is_main,
+                is_zeroflow,
+                flow_id,
+                task_key,
+                dirty_files_count: dirty_lines.len(),
+                dirty_preview: dirty_lines.into_iter().take(10).collect(),
+                ahead_commits,
+                has_conflict,
+            });
+        }
+        Ok(list)
+    }
+
+    pub fn svc_merge_worktree(
+        &self,
+        workspace_id: &str,
+        worktree_path: &str,
+        target_branch: &str,
+    ) -> Result<zf_contracts::model::WorktreeMergeOutcome, String> {
+        let ws = self
+            .store
+            .get_workspace(workspace_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到项目 `{workspace_id}`"))?;
+        let worktrees = self.svc_list_workspace_worktrees(workspace_id)?;
+        let wt = worktrees
+            .into_iter()
+            .find(|w| w.path == worktree_path)
+            .ok_or_else(|| format!("未找到目标 Worktree: `{worktree_path}`"))?;
+        if wt.is_main {
+            return Err("主工作区不支持合并到自身".into());
+        }
+        if wt.branch.is_empty() || wt.branch == "(detached)" {
+            return Err("当前 Worktree 处于 detached HEAD，无法直接合并".into());
+        }
+
+        // 若有未提交改动（不含 .zeroflow），先自动生成快照提交
+        if wt.dirty_files_count > 0 {
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&wt.path)
+                .args(["add", "-A", "--", ".", ":!.zeroflow"])
+                .output();
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&wt.path)
+                .args([
+                    "-c",
+                    "user.name=ZeroFlow",
+                    "-c",
+                    "user.email=zeroflow@local",
+                    "commit",
+                    "--no-gpg-sign",
+                    "-m",
+                    &format!("zeroflow snapshot before merge ({})", wt.branch),
+                ])
+                .output();
+        }
+
+        let target = target_branch.trim();
+        let checkout = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&ws.root_path)
+            .args(["checkout", target])
+            .output()
+            .map_err(|e| format!("git checkout 失败: {e}"))?;
+        if !checkout.status.success() {
+            return Err(format!(
+                "切换目标分支 `{target}` 失败: {}",
+                String::from_utf8_lossy(&checkout.stderr).trim()
+            ));
+        }
+
+        let merge = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&ws.root_path)
+            .args([
+                "-c",
+                "user.name=ZeroFlow",
+                "-c",
+                "user.email=zeroflow@local",
+                "merge",
+                "--no-ff",
+                "--no-gpg-sign",
+                "-m",
+                &format!("Merge ZeroFlow worktree branch {}", wt.branch),
+                &wt.branch,
+            ])
+            .output()
+            .map_err(|e| format!("git merge 失败: {e}"))?;
+
+        if !merge.status.success() {
+            let diff_unmerged = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&ws.root_path)
+                .args(["diff", "--name-only", "--diff-filter=U"])
+                .output()
+                .ok();
+            let conflict_files: Vec<String> = diff_unmerged
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&ws.root_path)
+                .args(["merge", "--abort"])
+                .output();
+            return Ok(zf_contracts::model::WorktreeMergeOutcome {
+                merged: false,
+                target_branch: target.to_string(),
+                source_branch: wt.branch,
+                conflict_files,
+                message: format!(
+                    "检测到合并冲突并已安全回滚现场：{}",
+                    String::from_utf8_lossy(&merge.stderr).trim()
+                ),
+            });
+        }
+
+        Ok(zf_contracts::model::WorktreeMergeOutcome {
+            merged: true,
+            target_branch: target.to_string(),
+            source_branch: wt.branch.clone(),
+            conflict_files: Vec::new(),
+            message: format!("已将 `{}` 成功合并至 `{target}`", wt.branch),
+        })
+    }
+
+    pub fn svc_remove_worktree(
+        &self,
+        workspace_id: &str,
+        worktree_path: &str,
+        force: bool,
+    ) -> Result<(), String> {
+        let ws = self
+            .store
+            .get_workspace(workspace_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到项目 `{workspace_id}`"))?;
+        let worktrees = self.svc_list_workspace_worktrees(workspace_id)?;
+        let wt = worktrees
+            .into_iter()
+            .find(|w| w.path == worktree_path)
+            .ok_or_else(|| format!("未找到 Worktree: `{worktree_path}`"))?;
+        if wt.is_main {
+            return Err("严禁删除主仓库根目录 Worktree".into());
+        }
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C").arg(&ws.root_path).args(["worktree", "remove"]);
+        if force {
+            cmd.arg("--force");
+        }
+        cmd.arg(&wt.path);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("执行 git worktree remove 失败: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "清理 Worktree 失败（可勾选强制清理）：{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&ws.root_path)
+            .args(["worktree", "prune"])
+            .output();
+        Ok(())
+    }
+
+    pub fn svc_list_notification_channels(
+        &self,
+    ) -> Result<Vec<zf_contracts::model::NotificationChannelRecord>, String> {
+        self.store
+            .list_notification_channels()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn svc_save_notification_channel(
+        &self,
+        input: NotificationChannelInput,
+    ) -> Result<zf_contracts::model::NotificationChannelRecord, String> {
+        let name = input.name.trim().to_string();
+        if name.is_empty() {
+            return Err("通知通道名称不能为空".into());
+        }
+        let url = input.webhook_url.trim().to_string();
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err("Webhook URL 必须以 http:// 或 https:// 开头".into());
+        }
+        let now = Utc::now().to_rfc3339();
+        let existing = self.store.list_notification_channels().unwrap_or_default();
+        let id = input
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("ch-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+        let created_at = existing
+            .into_iter()
+            .find(|c| c.id == id)
+            .map(|c| c.created_at)
+            .unwrap_or_else(|| now.clone());
+
+        let rec = zf_contracts::model::NotificationChannelRecord {
+            id,
+            name,
+            kind: input.kind,
+            webhook_url: url,
+            secret: input
+                .secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            enabled: input.enabled,
+            events: dedup_vec(input.events),
+            created_at,
+            updated_at: now,
+        };
+        self.store
+            .upsert_notification_channel(&rec)
+            .map_err(|e| e.to_string())?;
+        Ok(rec)
+    }
+
+    pub fn svc_delete_notification_channel(&self, id: &str) -> Result<(), String> {
+        self.store
+            .delete_notification_channel(id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn svc_test_notification_channel(
+        &self,
+        id: &str,
+    ) -> Result<zf_contracts::model::NotificationTestResult, String> {
+        let ch = self
+            .store
+            .list_notification_channels()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| format!("未找到通知通道 `{id}`"))?;
+        let alert = crate::notifier::ExternalAlertPayload {
+            event_type: "test_ping".into(),
+            flow_id: "zeroflow-self-check".into(),
+            workspace_name: "ZeroFlow Control Tower".into(),
+            title: "ZeroFlow 外部异步告警连通性测试".into(),
+            summary: format!("通道「{}」已连接成功，长时工作流阻塞/失败告警将实时推送至此。", ch.name),
+        };
+        Ok(crate::notifier::send_channel_alert(&ch, &alert).await)
+    }
+
+    pub async fn svc_list_all_flows_overview(&self) -> Result<Vec<FlowOverviewDto>, String> {
+        let workspaces = self.store.list_workspaces().map_err(|e| e.to_string())?;
+        let all_approvals = self.svc_list_approvals(None)?;
+        let mut pending_by_flow: BTreeMap<String, usize> = BTreeMap::new();
+        for apr in all_approvals {
+            if matches!(apr.status, zf_contracts::model::ApprovalStatus::Pending) {
+                *pending_by_flow.entry(apr.flow_id).or_insert(0) += 1;
+            }
+        }
+
+        let mut out = Vec::new();
+        for ws in workspaces {
+            let flows = self.svc_list_flows(&ws.id).unwrap_or_default();
+            for flow in flows {
+                let nodes = self.store.list_nodes(&flow.flow_id).unwrap_or_default();
+                let (orchestrator_busy, active_nodes) =
+                    self.active_state_if_loaded(&ws.id, &flow.flow_id).await;
+                let active_set: BTreeSet<&str> = active_nodes.iter().map(String::as_str).collect();
+
+                let mut total_nodes = 0usize;
+                let mut completed_nodes = 0usize;
+                let mut running_nodes = 0usize;
+                let mut failed_nodes = 0usize;
+                let mut interrupted_nodes = 0usize;
+                let mut waiting_nodes = 0usize;
+                let mut dynamic_nodes = 0usize;
+
+                let mut children_counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+                for n in &nodes {
+                    if n.kind == "start" || n.kind == "end" {
+                        continue;
+                    }
+                    total_nodes += 1;
+                    if n.is_dynamic {
+                        dynamic_nodes += 1;
+                    }
+                    let is_live = active_set.contains(n.node_key.as_str())
+                        || matches!(n.status.as_str(), "running" | "expanding" | "verifying");
+                    if n.status == "completed" {
+                        completed_nodes += 1;
+                    } else if is_live {
+                        running_nodes += 1;
+                    } else if n.status == "failed" {
+                        failed_nodes += 1;
+                    } else if n.status == "interrupted" {
+                        interrupted_nodes += 1;
+                    } else if matches!(
+                        n.status.as_str(),
+                        "waiting_approval"
+                            | "waiting_for_approval"
+                            | "waiting_review"
+                            | "waiting_plan_approval"
+                    ) {
+                        waiting_nodes += 1;
+                    }
+
+                    if let Some(ref pk) = n.parent_node_key {
+                        let entry = children_counts.entry(pk.clone()).or_insert((0, 0));
+                        entry.0 += 1;
+                        if n.status == "completed" {
+                            entry.1 += 1;
+                        }
+                    }
+                }
+
+                let stages: Vec<FlowStageOverviewDto> = nodes
+                    .iter()
+                    .filter(|n| n.parent_node_key.is_none() && n.kind != "start" && n.kind != "end")
+                    .map(|n| {
+                        let (child_total, child_done) = children_counts
+                            .get(&n.node_key)
+                            .copied()
+                            .unwrap_or((0, 0));
+                        let eff_status = if active_set.contains(n.node_key.as_str()) {
+                            "running".to_string()
+                        } else {
+                            n.status.clone()
+                        };
+                        FlowStageOverviewDto {
+                            node_key: n.node_key.clone(),
+                            title: n.title.clone(),
+                            kind: n.kind.clone(),
+                            is_dynamic: n.is_dynamic,
+                            status: eff_status,
+                            child_total,
+                            child_done,
+                        }
+                    })
+                    .collect();
+
+                let pending_approvals = pending_by_flow
+                    .get(&flow.flow_id)
+                    .copied()
+                    .unwrap_or(0);
+
+                out.push(FlowOverviewDto {
+                    workspace_id: ws.id.clone(),
+                    workspace_name: ws.name.clone(),
+                    workspace_root_path: ws.root_path.clone(),
+                    flow,
+                    total_nodes,
+                    completed_nodes,
+                    running_nodes,
+                    failed_nodes,
+                    interrupted_nodes,
+                    waiting_nodes,
+                    dynamic_nodes,
+                    pending_approvals,
+                    orchestrator_busy,
+                    active_nodes,
+                    stages,
+                });
+            }
+        }
+
+        out.sort_by(|a, b| b.flow.updated_at.cmp(&a.flow.updated_at));
+        Ok(out)
     }
 
     pub async fn svc_dispatch_node(
@@ -2216,6 +3210,428 @@ impl WorkbenchBackend {
         Ok(rec)
     }
 
+    pub fn svc_preview_effective_node_config(
+        &self,
+        input: EffectiveNodeConfigInput,
+    ) -> Result<EffectiveNodeConfigDto, String> {
+        let ws = match input.workspace_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ws_id) => self.store.get_workspace(ws_id).map_err(|e| e.to_string())?,
+            None => None,
+        };
+        let norm_agent = input
+            .agent_ref
+            .as_deref()
+            .map(normalize_agent_id)
+            .filter(|s| !s.is_empty());
+        let agent_rec = match (&input.agent_ref, &norm_agent) {
+            (Some(raw), Some(norm)) => self
+                .store
+                .get_agent(raw.trim())
+                .ok()
+                .flatten()
+                .or_else(|| self.store.get_agent(norm).ok().flatten()),
+            _ => None,
+        };
+
+        let runtimes = self.store.list_runtime_configs().unwrap_or_default();
+        let clean_opt = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
+
+        let mut provenance = Vec::new();
+
+        // 1. Runtime resolution: RuntimeDefault < Workspace < Workflow < Agent < Node
+        let (runtime, rt_layer, rt_detail) = if let Some(rt) = clean_opt(&input.node_runtime) {
+            (rt, "node", "节点显式覆写".to_string())
+        } else if let Some(rt) = agent_rec.as_ref().and_then(|a| clean_opt(&a.runtime_id)) {
+            (rt, "agent", format!("Agent ({})", agent_rec.as_ref().map(|a| a.id.as_str()).unwrap_or("")))
+        } else if let Some(rt) = clean_opt(&input.workflow_runtime) {
+            (rt, "workflow", "工作流共享配置".to_string())
+        } else if let Some(ref w) = ws {
+            (w.default_runtime.clone(), "workspace", format!("项目「{}」默认", w.name))
+        } else if let Some(enabled_rt) = runtimes.iter().find(|r| r.enabled) {
+            (enabled_rt.runtime_id.clone(), "runtime", "全局默认运行时".to_string())
+        } else {
+            ("claude-code".to_string(), "core", "系统缺省".to_string())
+        };
+        provenance.push(ConfigProvenanceItemDto {
+            field: "runtime".into(),
+            label: "运行时 Runtime".into(),
+            value: runtime.clone(),
+            source_layer: rt_layer.into(),
+            source_detail: rt_detail,
+        });
+
+        let rt_rec = runtimes.iter().find(|r| r.runtime_id == runtime);
+
+        // 2. Model resolution: RuntimeDefault < Workspace < Workflow < Agent < Node
+        let (model, m_layer, m_detail) = if let Some(m) = clean_opt(&input.node_model) {
+            (Some(m), "node", "节点显式覆写".to_string())
+        } else if let Some(m) = agent_rec.as_ref().and_then(|a| clean_opt(&a.model_id)) {
+            (Some(m), "agent", format!("Agent ({})", agent_rec.as_ref().map(|a| a.id.as_str()).unwrap_or("")))
+        } else if let Some(m) = clean_opt(&input.workflow_model) {
+            (Some(m), "workflow", "工作流共享配置".to_string())
+        } else if let Some(m) = ws.as_ref().and_then(|w| clean_opt(&w.default_model)) {
+            (Some(m), "workspace", format!("项目「{}」默认", ws.as_ref().map(|w| w.name.as_str()).unwrap_or("")))
+        } else if let Some(m) = rt_rec.and_then(|r| clean_opt(&r.default_model)) {
+            (Some(m), "runtime", format!("运行时 {} 默认", runtime))
+        } else {
+            (None, "runtime", "跟随 Runtime CLI 默认".to_string())
+        };
+        provenance.push(ConfigProvenanceItemDto {
+            field: "model".into(),
+            label: "模型 Model".into(),
+            value: model.clone().unwrap_or_else(|| "Runtime CLI 默认".into()),
+            source_layer: m_layer.into(),
+            source_detail: m_detail,
+        });
+
+        // 3. Reasoning effort resolution
+        let (effort, e_layer, e_detail) = if let Some(ef) = clean_opt(&input.node_reasoning_effort) {
+            (Some(ef), "node", "节点显式覆写".to_string())
+        } else if let Some(ef) = agent_rec.as_ref().and_then(|a| clean_opt(&a.reasoning_effort)) {
+            (Some(ef), "agent", format!("Agent ({})", agent_rec.as_ref().map(|a| a.id.as_str()).unwrap_or("")))
+        } else if let Some(ef) = clean_opt(&input.workflow_reasoning_effort) {
+            (Some(ef), "workflow", "工作流共享配置".to_string())
+        } else if let Some(ef) = ws.as_ref().and_then(|w| clean_opt(&w.default_reasoning_effort)) {
+            (Some(ef), "workspace", format!("项目「{}」默认", ws.as_ref().map(|w| w.name.as_str()).unwrap_or("")))
+        } else if let Some(ef) = rt_rec.and_then(|r| clean_opt(&r.default_reasoning_effort)) {
+            (Some(ef), "runtime", format!("运行时 {} 默认", runtime))
+        } else {
+            (None, "runtime", "跟随模型默认".to_string())
+        };
+        provenance.push(ConfigProvenanceItemDto {
+            field: "reasoning_effort".into(),
+            label: "思考等级".into(),
+            value: effort.clone().unwrap_or_else(|| "默认".into()),
+            source_layer: e_layer.into(),
+            source_detail: e_detail,
+        });
+
+        // 4. Additive Skills: Core ∪ Workspace ∪ Workflow ∪ Agent ∪ Node
+        let mut skills = vec!["zf-core".to_string()];
+        let is_orch = agent_rec
+            .as_ref()
+            .is_some_and(|a| a.role_kind == "orchestrator")
+            || norm_agent.as_deref() == Some("orchestrator");
+        if is_orch {
+            skills.push("zf-orchestrator".to_string());
+        }
+        let mut skill_sources = vec!["Core 必启".to_string()];
+        let mut push_skills = |items: &[String], tag: &str| {
+            let mut added = 0usize;
+            for s in items {
+                let t = s.trim();
+                if !t.is_empty() && !skills.iter().any(|x| x == t) {
+                    skills.push(t.to_string());
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                skill_sources.push(format!("{tag} +{added}"));
+            }
+        };
+        if let Some(ref w) = ws {
+            push_skills(&w.skills, "项目");
+        }
+        push_skills(&input.workflow_skills, "工作流");
+        if let Some(ref a) = agent_rec {
+            push_skills(&a.skills, "Agent");
+        }
+        push_skills(&input.node_skills, "节点覆写");
+        provenance.push(ConfigProvenanceItemDto {
+            field: "skills".into(),
+            label: "启用 Skills".into(),
+            value: skills.join(", "),
+            source_layer: if !input.node_skills.is_empty() {
+                "node"
+            } else if agent_rec.as_ref().is_some_and(|a| !a.skills.is_empty()) {
+                "agent"
+            } else {
+                "core"
+            }
+            .into(),
+            source_detail: skill_sources.join(" · "),
+        });
+
+        // 5. Additive MCP: zeroflow-core ∪ Workspace ∪ Workflow ∪ Agent ∪ Node
+        let mut mcps = vec!["zeroflow-core".to_string()];
+        let mut mcp_sources = vec!["Core 必启".to_string()];
+        let mut push_mcps = |items: &[String], tag: &str| {
+            let mut added = 0usize;
+            for m in items {
+                let t = m.trim();
+                if !t.is_empty() && !mcps.iter().any(|x| x == t) {
+                    mcps.push(t.to_string());
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                mcp_sources.push(format!("{tag} +{added}"));
+            }
+        };
+        if let Some(ref w) = ws {
+            push_mcps(&w.mcps, "项目");
+        }
+        push_mcps(&input.workflow_mcp, "工作流");
+        if let Some(ref a) = agent_rec {
+            push_mcps(&a.mcps, "Agent");
+        }
+        push_mcps(&input.node_mcp, "节点覆写");
+        provenance.push(ConfigProvenanceItemDto {
+            field: "mcp".into(),
+            label: "启用 MCP".into(),
+            value: mcps.join(", "),
+            source_layer: if !input.node_mcp.is_empty() {
+                "node"
+            } else if agent_rec.as_ref().is_some_and(|a| a.mcps.len() > 1) {
+                "agent"
+            } else if ws.as_ref().is_some_and(|w| w.mcps.len() > 1) {
+                "workspace"
+            } else {
+                "core"
+            }
+            .into(),
+            source_detail: mcp_sources.join(" · "),
+        });
+
+        let hooks = vec![
+            "zf-hook-pre-tool".to_string(),
+            "zf-hook-session-start".to_string(),
+            "zf-hook-stop".to_string(),
+        ];
+        provenance.push(ConfigProvenanceItemDto {
+            field: "hooks".into(),
+            label: "安全钩子 Hooks".into(),
+            value: hooks.join(", "),
+            source_layer: "core".into(),
+            source_detail: "内核强制自动启用（只读金库 + 禁原生Ask）".into(),
+        });
+
+        let brief = clean_opt(&input.node_prompt_brief);
+        if let Some(ref b) = brief {
+            let preview = if b.chars().count() > 64 {
+                format!("{}...", b.chars().take(64).collect::<String>())
+            } else {
+                b.clone()
+            };
+            provenance.push(ConfigProvenanceItemDto {
+                field: "prompt_brief".into(),
+                label: "节点任务简报".into(),
+                value: preview,
+                source_layer: "node".into(),
+                source_detail: "节点专属动态指令（支持 {{task.*}} 模板）".into(),
+            });
+        }
+
+        Ok(EffectiveNodeConfigDto {
+            runtime,
+            model,
+            reasoning_effort: effort,
+            agent: input.agent_ref.or(norm_agent),
+            skills,
+            mcp: mcps,
+            hooks,
+            prompt_brief: brief,
+            provenance,
+        })
+    }
+
+    pub fn svc_save_shared_skill(
+        &self,
+        input: SaveSharedSkillInput,
+    ) -> Result<SharedSkillRecord, String> {
+        let skill_id = sanitize_skill_id(&input.id)?;
+        if let Some(existing) = self
+            .store
+            .get_shared_skill(&skill_id)
+            .map_err(|e| e.to_string())?
+        {
+            if existing.source == "builtin" {
+                return Err(format!("`{skill_id}` 为内置核心 Skill，不可直接修改"));
+            }
+        }
+
+        let trimmed_body = input.content_md.trim();
+        let final_content = if trimmed_body.starts_with("---") {
+            input.content_md.clone()
+        } else {
+            let clean_name = if input.name.trim().is_empty() {
+                skill_id.clone()
+            } else {
+                input.name.trim().to_string()
+            };
+            let clean_desc = input.description.trim().replace('"', "\\\"");
+            format!(
+                "---\nname: {clean_name}\ndescription: \"{clean_desc}\"\n---\n\n{}",
+                input.content_md
+            )
+        };
+
+        let dest_dir = self.skills_dir().join(&skill_id);
+        fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
+        let dest_md = dest_dir.join("SKILL.md");
+        fs::write(&dest_md, &final_content).map_err(|e| e.to_string())?;
+
+        let (parsed_name, parsed_desc) = parse_skill_title_and_desc(&skill_id, &final_content);
+        let final_name = if input.name.trim().is_empty() {
+            parsed_name
+        } else {
+            input.name.trim().to_string()
+        };
+        let final_desc = if input.description.trim().is_empty() {
+            parsed_desc
+        } else {
+            input.description.trim().to_string()
+        };
+
+        let existing = self
+            .store
+            .get_shared_skill(&skill_id)
+            .map_err(|e| e.to_string())?;
+        let now = Utc::now().to_rfc3339();
+        let mut tags = dedup_vec(input.tags);
+        if tags.is_empty() {
+            tags.push("zeroflow".into());
+        }
+        let rec = SharedSkillRecord {
+            id: skill_id,
+            name: final_name,
+            description: final_desc,
+            source: "zeroflow".into(),
+            source_path: Some(dest_md.display().to_string()),
+            content_md: final_content,
+            tags,
+            enabled: true,
+            created_at: existing
+                .map(|s| s.created_at)
+                .unwrap_or_else(|| now.clone()),
+            updated_at: now,
+        };
+        self.store
+            .upsert_shared_skill(&rec)
+            .map_err(|e| e.to_string())?;
+        Ok(rec)
+    }
+
+    pub async fn svc_test_shared_mcp(&self, input: SharedMcpInput) -> Result<McpTestResultDto, String> {
+        let start = Instant::now();
+        if input.id.trim() == "zeroflow-core" {
+            return Ok(McpTestResultDto {
+                ok: true,
+                latency_ms: start.elapsed().as_millis() as u64,
+                server_name: Some("zeroflow-core".into()),
+                server_version: Some(env!("CARGO_PKG_VERSION").into()),
+                tools: vec![
+                    McpDiscoveredToolDto { name: "zf_flow_status".into(), description: Some("查看当前工作流状态与就绪节点".into()) },
+                    McpDiscoveredToolDto { name: "zf_dispatch".into(), description: Some("异步派发或恢复节点执行".into()) },
+                    McpDiscoveredToolDto { name: "zf_dynamic_expand".into(), description: Some("按 Plan 展开动态子图".into()) },
+                    McpDiscoveredToolDto { name: "zf_artifact_register".into(), description: Some("向宿主真相金库登记交付件".into()) },
+                    McpDiscoveredToolDto { name: "zf_ask".into(), description: Some("向审批中心发起结构化人类提问".into()) },
+                    McpDiscoveredToolDto { name: "zf_node_complete".into(), description: Some("验收交付件并推进节点完成".into()) },
+                ],
+                message: "ZeroFlow 内置核心 MCP 服务在线（按 Token 角色动态裁剪工具集）".into(),
+            });
+        }
+
+        if input.transport == "stdio" {
+            let cmd_str = input
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "请填写 stdio 启动命令".to_string())?;
+            let probe = tokio::time::timeout(
+                Duration::from_secs(7),
+                probe_stdio_mcp(cmd_str, &input.args, &input.env),
+            )
+            .await;
+            let latency_ms = start.elapsed().as_millis() as u64;
+            match probe {
+                Ok(Ok((server_name, server_version, tools))) => Ok(McpTestResultDto {
+                    ok: true,
+                    latency_ms,
+                    server_name,
+                    server_version,
+                    message: format!("MCP 握手成功，探测到 {} 个工具", tools.len()),
+                    tools,
+                }),
+                Ok(Err(err)) => Ok(McpTestResultDto {
+                    ok: false,
+                    latency_ms,
+                    server_name: None,
+                    server_version: None,
+                    tools: Vec::new(),
+                    message: err,
+                }),
+                Err(_) => Ok(McpTestResultDto {
+                    ok: false,
+                    latency_ms,
+                    server_name: None,
+                    server_version: None,
+                    tools: Vec::new(),
+                    message: "连接探测超时（7s 内未收到 MCP initialize 响应）".into(),
+                }),
+            }
+        } else {
+            let url = input
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "请填写远端 MCP URL".to_string())?;
+            let parsed = parse_http_host_port(url);
+            let latency_ms = start.elapsed().as_millis() as u64;
+            match parsed {
+                Some((host, port)) => {
+                    let addr = format!("{host}:{port}");
+                    match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        tokio::net::TcpStream::connect(&addr),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_stream)) => Ok(McpTestResultDto {
+                            ok: true,
+                            latency_ms: start.elapsed().as_millis() as u64,
+                            server_name: Some(host),
+                            server_version: None,
+                            tools: Vec::new(),
+                            message: format!("网络端点 {addr} 连通正常（{}）", input.transport),
+                        }),
+                        Ok(Err(e)) => Ok(McpTestResultDto {
+                            ok: false,
+                            latency_ms: start.elapsed().as_millis() as u64,
+                            server_name: None,
+                            server_version: None,
+                            tools: Vec::new(),
+                            message: format!("无法连接端点 {addr}: {e}"),
+                        }),
+                        Err(_) => Ok(McpTestResultDto {
+                            ok: false,
+                            latency_ms: start.elapsed().as_millis() as u64,
+                            server_name: None,
+                            server_version: None,
+                            tools: Vec::new(),
+                            message: format!("连接端点 {addr} 超时（5s）"),
+                        }),
+                    }
+                }
+                None => Ok(McpTestResultDto {
+                    ok: false,
+                    latency_ms,
+                    server_name: None,
+                    server_version: None,
+                    tools: Vec::new(),
+                    message: "URL 格式无效，请以 http:// 或 https:// 开头".into(),
+                }),
+            }
+        }
+    }
+
     pub fn svc_preview_merged_agent_config(
         &self,
         workspace_id: &str,
@@ -2539,6 +3955,399 @@ impl WorkbenchBackend {
 
         let _ = sync_mcps_to_disk(&self.mcp_dir(), &self.store);
         self.svc_list_shared_mcps()
+    }
+
+    // ========================================================================
+    // v4.0 M4: 时光机节点级分叉、Run-to-Playbook、.zfw 多文件包编辑与 AI 编排副驾
+    // ========================================================================
+
+    /// 节点级时光机分叉：保留 `from_node_key` 上游全部产物与状态，从分叉点重新推演执行。
+    pub async fn svc_fork_flow_from_node(
+        &self,
+        workspace_id: &str,
+        req: &TimeTravelForkRequest,
+    ) -> Result<TimeTravelForkOutcome, String> {
+        let (engine, _) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let outcome = engine.fork_flow_from_node(req).map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", outcome.flow.flow_id.clone());
+        Ok(outcome)
+    }
+
+    /// Run-to-Playbook：将一次真实工作流运行（可选包含运行期热插拔节点与覆写参数）蒸馏为
+    /// 干净、可复用的 `zeroflow/v1` YAML，并可选直接发布到本地工作流市场。
+    pub async fn svc_export_flow_as_playbook(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        req: &PlaybookExportRequest,
+    ) -> Result<PlaybookExportResult, String> {
+        let new_id = req.new_id.trim();
+        let new_name = req.new_name.trim();
+        let new_version = req.new_version.trim();
+        if !is_valid_slug(new_id) {
+            return Err(format!(
+                "Playbook ID `{new_id}` 格式非法，请使用小写字母、数字、连字符或下划线"
+            ));
+        }
+        if new_name.is_empty() {
+            return Err("Playbook 名称不能为空".into());
+        }
+        if new_version.is_empty() {
+            return Err("Playbook 版本号不能为空（例如 1.0.0）".into());
+        }
+
+        let (engine, _) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let store = engine.store();
+        let flow = store.get_flow(flow_id).map_err(|e| e.to_string())?;
+        let mut wf = parse_workflow_yaml(&flow.workflow_yaml).map_err(|e| e.to_string())?;
+
+        wf.id = new_id.to_string();
+        wf.name = new_name.to_string();
+        wf.version = new_version.to_string();
+        if !req.description.trim().is_empty() {
+            wf.description = Some(req.description.trim().to_string());
+        } else if wf.description.is_none() {
+            wf.description = Some(format!("由历史运行 `{flow_id}` 沉淀的可复用 Playbook"));
+        }
+
+        if req.include_runtime_patches {
+            let nodes = store.list_nodes(flow_id).map_err(|e| e.to_string())?;
+            let edges = store.list_edges(flow_id).map_err(|e| e.to_string())?;
+
+            // 1. 同步顶层节点的真实运行时覆写与运行期热插拔的新节点
+            let existing_ids: BTreeSet<String> = wf.nodes.iter().map(|n| n.id.clone()).collect();
+            for rec in &nodes {
+                if rec.parent_node_key.is_some() {
+                    continue;
+                }
+                if let Some(spec) = wf.nodes.iter_mut().find(|n| n.id == rec.node_id) {
+                    if !matches!(spec.kind, NodeKind::Start | NodeKind::End) {
+                        if let Some(ref ag) = rec.agent_id {
+                            if !ag.trim().is_empty() {
+                                spec.agent = Some(ag.clone());
+                            }
+                        }
+                        if let Some(ref rt) = rec.runtime_id {
+                            if !rt.trim().is_empty() {
+                                spec.runtime = Some(rt.clone());
+                            }
+                        }
+                        if let Some(ref md) = rec.model_id {
+                            if !md.trim().is_empty() {
+                                spec.model = Some(md.clone());
+                            }
+                        }
+                    }
+                } else if !existing_ids.contains(&rec.node_id) && is_valid_slug(&rec.node_id) {
+                    let kind = match rec.kind.as_str() {
+                        "workflow" => NodeKind::Workflow,
+                        "start" => NodeKind::Start,
+                        "end" => NodeKind::End,
+                        _ => NodeKind::Task,
+                    };
+                    let new_spec = NodeSpec {
+                        id: rec.node_id.clone(),
+                        order: wf.nodes.len() as u32,
+                        name: rec.title.clone(),
+                        kind,
+                        dynamic: rec.is_dynamic,
+                        outputs: if rec.outputs.is_empty() {
+                            default_outputs_for_kind(kind)
+                        } else {
+                            rec.outputs.clone()
+                        },
+                        agent: rec.agent_id.clone(),
+                        runtime: rec.runtime_id.clone(),
+                        model: rec.model_id.clone(),
+                        ..Default::default()
+                    };
+                    if let Some(end_pos) = wf.nodes.iter().position(|n| n.kind == NodeKind::End) {
+                        wf.nodes.insert(end_pos, new_spec);
+                    } else {
+                        wf.nodes.push(new_spec);
+                    }
+                }
+            }
+
+            // 2. 补齐顶层运行期热插拔产生的连线
+            let final_ids: BTreeSet<String> = wf.nodes.iter().map(|n| n.id.clone()).collect();
+            let mut existing_edge_pairs: BTreeSet<(String, String, String)> = wf
+                .edges
+                .iter()
+                .map(|e| (e.source.clone(), e.source_output.clone(), e.target.clone()))
+                .collect();
+            for edge in &edges {
+                if edge.scope_node_key.is_some() {
+                    continue;
+                }
+                if final_ids.contains(&edge.source_key) && final_ids.contains(&edge.target_key) {
+                    let key = (
+                        edge.source_key.clone(),
+                        edge.source_output.clone(),
+                        edge.target_key.clone(),
+                    );
+                    if existing_edge_pairs.insert(key) {
+                        wf.edges.push(EdgeSpec {
+                            id: edge.edge_id.clone(),
+                            source: edge.source_key.clone(),
+                            source_output: edge.source_output.clone(),
+                            target: edge.target_key.clone(),
+                            label: edge.label.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        validate_workflow(&wf).map_err(|e| format!("沉淀的 Playbook 未通过静态校验: {e}"))?;
+        let workflow_yaml = serialize_workflow_yaml(&wf).map_err(|e| e.to_string())?;
+        let node_count = wf.nodes.len();
+        let edge_count = wf.edges.len();
+
+        let (published_id, published_version) = if req.publish_to_market {
+            let entry = self.svc_market_publish_from_yaml(MarketPublishParams {
+                id: new_id,
+                name: new_name,
+                version: new_version,
+                description: wf.description.as_deref().unwrap_or(""),
+                tags: req.tags.clone(),
+                workflow_yaml: &workflow_yaml,
+                layout_json: None,
+            })?;
+            (Some(entry.id), Some(entry.version))
+        } else {
+            (None, None)
+        };
+
+        Ok(PlaybookExportResult {
+            workflow_yaml,
+            node_count,
+            edge_count,
+            published_id,
+            published_version,
+        })
+    }
+
+    fn resolve_package_dir(
+        &self,
+        id: &str,
+        version: &str,
+    ) -> Result<(zf_market::WorkflowPackageManifest, PathBuf, bool), String> {
+        let ver_opt = if version.is_empty() || version == "latest" {
+            None
+        } else {
+            Some(version)
+        };
+        let (manifest, pkg_dir) = self
+            .market
+            .ensure_installed_persistent(id, ver_opt, &self.workflows_dir())
+            .map_err(|e| e.to_string())?;
+        let readonly = self.is_builtin_workflow_id(&manifest.id)?
+            || manifest.tags.iter().any(|t| t == "builtin" || t == "official")
+            || manifest.id == "feature-delivery"
+            || manifest.id == "hotfix-triage";
+        Ok((manifest, pkg_dir, readonly))
+    }
+
+    fn repack_installed_package(&self, pkg_dir: &Path) -> Result<CatalogEntry, String> {
+        let (manifest, _) =
+            zf_market::validate_workflow_package_dir(pkg_dir).map_err(|e| e.to_string())?;
+        let zfw_out = std::env::temp_dir().join(format!(
+            "zf-repack-{}-{}-{}.zfw",
+            manifest.id,
+            manifest.version,
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let pack_res = (|| -> Result<CatalogEntry, String> {
+            pack_workflow_dir(pkg_dir, &zfw_out).map_err(|e| e.to_string())?;
+            let entry = self
+                .market
+                .publish_archive(&zfw_out)
+                .map_err(|e| e.to_string())?;
+            let _ = self.market.install_persistent(
+                &entry.id,
+                &entry.version,
+                &self.workflows_dir(),
+            );
+            Ok(entry)
+        })();
+        let _ = fs::remove_file(&zfw_out);
+        pack_res
+    }
+
+    /// 列出 `.zfw` 工作流包内的多文件资产树（`workflow.zf.yaml` / `zfw.toml` / `agents/` / `skills/` / `templates/`）。
+    pub fn svc_market_list_package_files(
+        &self,
+        id: &str,
+        version: &str,
+    ) -> Result<Vec<PackageFileEntry>, String> {
+        let (_, pkg_dir, readonly) = self.resolve_package_dir(id, version)?;
+        let mut entries = Vec::new();
+        collect_package_files_recursive(&pkg_dir, &pkg_dir, readonly, &mut entries)?;
+        entries.sort_by(|a, b| {
+            package_category_rank(&a.category)
+                .cmp(&package_category_rank(&b.category))
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+        });
+        Ok(entries)
+    }
+
+    /// 读取 `.zfw` 工作流包内指定相对路径的文本文件内容。
+    pub fn svc_market_read_package_file(
+        &self,
+        id: &str,
+        version: &str,
+        rel_path: &str,
+    ) -> Result<PackageFileContent, String> {
+        let norm = rel_path.trim().replace('\\', "/");
+        if !is_safe_rel_path(&norm) {
+            return Err(format!("非法相对路径：`{rel_path}`"));
+        }
+        let (entry, pkg_dir, readonly) = self.resolve_package_dir(id, version)?;
+        let full = pkg_dir.join(&norm);
+        if !full.is_file() {
+            return Err(format!("工作流包内不存在文件 `{norm}`"));
+        }
+        let content = fs::read_to_string(&full)
+            .map_err(|e| format!("读取 `{norm}` 失败（仅支持 UTF-8 文本资产）: {e}"))?;
+        Ok(PackageFileContent {
+            id: entry.id,
+            version: entry.version,
+            rel_path: norm,
+            content,
+            readonly,
+        })
+    }
+
+    /// 保存或新增 `.zfw` 自定义工作流包内资产文件，执行完整性与 DSL/Agent 校验并原子重新打包发布 `.zfw`。
+    pub fn svc_market_save_package_file(
+        &self,
+        id: &str,
+        version: &str,
+        rel_path: &str,
+        content: &str,
+    ) -> Result<CatalogEntry, String> {
+        let norm = rel_path.trim().replace('\\', "/");
+        if !is_safe_rel_path(&norm) {
+            return Err(format!("非法相对路径：`{rel_path}`"));
+        }
+        if matches!(norm.as_str(), "CHECKSUMS.blake3" | "SIGNATURE.toml") {
+            return Err(format!("安全校验文件 `{norm}` 由打包器自动生成，禁止手动修改"));
+        }
+        let (_, pkg_dir, readonly) = self.resolve_package_dir(id, version)?;
+        if readonly {
+            return Err(format!(
+                "内置工作流 `{id}` 为只读包，请先在编排工坊中「另存为自定义工作流」后再编辑其包内资产"
+            ));
+        }
+
+        let full = pkg_dir.join(&norm);
+        let prev_bytes = if full.is_file() {
+            Some(fs::read(&full).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&full, content.as_bytes()).map_err(|e| e.to_string())?;
+
+        match self.repack_installed_package(&pkg_dir) {
+            Ok(updated) => Ok(updated),
+            Err(err) => {
+                // 校验/打包失败时原子回滚，确保工作流包不被破坏
+                match prev_bytes {
+                    Some(old) => {
+                        let _ = fs::write(&full, old);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&full);
+                    }
+                }
+                Err(format!("保存失败并已自动回滚：{err}"))
+            }
+        }
+    }
+
+    /// 删除 `.zfw` 自定义工作流包内非核心资产文件并重新打包。
+    pub fn svc_market_delete_package_file(
+        &self,
+        id: &str,
+        version: &str,
+        rel_path: &str,
+    ) -> Result<CatalogEntry, String> {
+        let norm = rel_path.trim().replace('\\', "/");
+        if !is_safe_rel_path(&norm) {
+            return Err(format!("非法相对路径：`{rel_path}`"));
+        }
+        if matches!(
+            norm.as_str(),
+            "workflow.zf.yaml" | "zfw.toml" | "CHECKSUMS.blake3" | "SIGNATURE.toml"
+        ) {
+            return Err(format!("核心清单或入口文件 `{norm}` 不可删除"));
+        }
+        let (_, pkg_dir, readonly) = self.resolve_package_dir(id, version)?;
+        if readonly {
+            return Err(format!("内置工作流 `{id}` 为只读包，不可删除包内资产"));
+        }
+        let full = pkg_dir.join(&norm);
+        if !full.is_file() {
+            return Err(format!("工作流包内不存在文件 `{norm}`"));
+        }
+        let prev_bytes = fs::read(&full).map_err(|e| e.to_string())?;
+        fs::remove_file(&full).map_err(|e| e.to_string())?;
+        match self.repack_installed_package(&pkg_dir) {
+            Ok(updated) => Ok(updated),
+            Err(err) => {
+                let _ = fs::write(&full, prev_bytes);
+                Err(format!("删除失败（可能仍有节点引用该资产）并已自动回滚：{err}"))
+            }
+        }
+    }
+
+    /// Studio AI Flow Copilot：将自然语言编排需求转化为通过静态 DAG 校验的 `zeroflow/v1` YAML 提案。
+    pub async fn svc_studio_copilot_generate(
+        &self,
+        req: &StudioCopilotRequest,
+    ) -> Result<StudioCopilotResult, String> {
+        let mut fallback_warnings = Vec::new();
+        if req.prefer_llm {
+            let candidate_cfg = if let Some(ref rt_id) = req.runtime_id {
+                self.store.get_runtime_config(rt_id).ok().flatten()
+            } else {
+                self.store
+                    .list_runtime_configs()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|c| {
+                        c.enabled
+                            && c.binary_path.as_deref().is_some_and(|b| !b.trim().is_empty())
+                            && (c.runtime_id.contains("claude") || c.runtime_id.contains("codex"))
+                    })
+            };
+
+            if let Some(cfg) = candidate_cfg {
+                match crate::copilot::try_llm_copilot_generate(req, &cfg).await {
+                    Ok(res) => return Ok(res),
+                    Err(err) => {
+                        fallback_warnings.push(format!(
+                            "本地运行时 `{}` 推理未就绪，已自动降级为确定性工程编排引擎（{err}）",
+                            cfg.runtime_id
+                        ));
+                    }
+                }
+            } else {
+                fallback_warnings
+                    .push("未检测到已就绪的本地 LLM Runtime，已使用确定性工程编排引擎生成提案".into());
+            }
+        }
+        crate::copilot::synthesize_workflow_deterministic(req, fallback_warnings)
     }
 }
 
@@ -2916,4 +4725,432 @@ fn resolve_agent_runtime_model(
         }
     }
     (None, None)
+}
+
+fn parse_http_host_port(url: &str) -> Option<(String, u16)> {
+    let trimmed = url.trim();
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (443u16, r)
+    } else {
+        let r = trimmed.strip_prefix("http://")?;
+        (80u16, r)
+    };
+    let authority = rest.split(['/', '?', '#']).next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        let end = bracketed.find(']')?;
+        let host = bracketed[..end].to_string();
+        let after = &bracketed[end + 1..];
+        let port = after
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        return Some((host, port));
+    }
+    if let Some((h, p)) = host_port.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            return Some((h.to_string(), port));
+        }
+    }
+    Some((host_port.to_string(), default_port))
+}
+
+async fn probe_stdio_mcp(
+    command: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<(Option<String>, Option<String>, Vec<McpDiscoveredToolDto>), String> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let mut cmd = if cfg!(windows)
+        && matches!(
+            command.to_ascii_lowercase().as_str(),
+            "npx" | "npm" | "pnpm" | "yarn" | "uvx"
+        ) {
+        let mut c = tokio::process::Command::new("cmd");
+        c.arg("/C").arg(command);
+        c.args(args);
+        c
+    } else {
+        let mut c = tokio::process::Command::new(command);
+        c.args(args);
+        c
+    };
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法启动命令 `{command}`: {e}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "无法打开 MCP 子进程 stdin".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法打开 MCP 子进程 stdout".to_string())?;
+
+    let init_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "zeroflow-probe", "version": env!("CARGO_PKG_VERSION") }
+        }
+    });
+    let init_notif = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    });
+    let tools_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {}
+    });
+
+    let write_res = async {
+        stdin
+            .write_all(format!("{}\n", init_req).as_bytes())
+            .await
+            .map_err(|e| format!("写入 initialize 失败: {e}"))?;
+        stdin.flush().await.map_err(|e| format!("flush 失败: {e}"))?;
+        Ok::<(), String>(())
+    }
+    .await;
+    if let Err(e) = write_res {
+        let _ = child.kill().await;
+        return Err(e);
+    }
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut server_name: Option<String> = None;
+    let mut server_version: Option<String> = None;
+    let mut initialized = false;
+    let mut tools = Vec::new();
+
+    for _ in 0..32 {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .await
+            .map_err(|e| format!("读取 MCP 响应失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        if val.get("id").and_then(|v| v.as_i64()) == Some(1) {
+            if let Some(err) = val.get("error") {
+                let _ = child.kill().await;
+                return Err(format!("MCP initialize 返回错误: {err}"));
+            }
+            if let Some(info) = val.pointer("/result/serverInfo") {
+                server_name = info
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                server_version = info
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+            }
+            initialized = true;
+            let _ = stdin
+                .write_all(format!("{}\n{}\n", init_notif, tools_req).as_bytes())
+                .await;
+            let _ = stdin.flush().await;
+        } else if val.get("id").and_then(|v| v.as_i64()) == Some(2) {
+            if let Some(arr) = val.pointer("/result/tools").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                        tools.push(McpDiscoveredToolDto {
+                            name: name.to_string(),
+                            description: item
+                                .get("description")
+                                .and_then(|v| v.as_str())
+                                .map(ToString::to_string),
+                        });
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    let _ = child.kill().await;
+    if !initialized {
+        return Err("MCP 进程已退出或未返回有效 initialize 响应".into());
+    }
+    Ok((server_name, server_version, tools))
+}
+
+fn package_category_rank(cat: &str) -> u8 {
+    match cat {
+        "workflow" => 0,
+        "manifest" => 1,
+        "agent" => 2,
+        "skill" => 3,
+        "template" => 4,
+        "config" => 5,
+        _ => 6,
+    }
+}
+
+fn collect_package_files_recursive(
+    root: &Path,
+    cur: &Path,
+    readonly: bool,
+    out: &mut Vec<PackageFileEntry>,
+) -> Result<(), String> {
+    let rd = fs::read_dir(cur).map_err(|e| e.to_string())?;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(
+            name_str.as_ref(),
+            ".git" | "node_modules" | "CHECKSUMS.blake3" | "SIGNATURE.toml" | ".zf.layout.json"
+        ) {
+            continue;
+        }
+        if path.is_dir() {
+            collect_package_files_recursive(root, &path, readonly, out)?;
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let category = if rel == "workflow.zf.yaml" || rel.ends_with(".zf.yaml") {
+                "workflow"
+            } else if rel == "zfw.toml" {
+                "manifest"
+            } else if rel.starts_with("agents/") {
+                "agent"
+            } else if rel.starts_with("skills/") {
+                "skill"
+            } else if rel.starts_with("templates/") {
+                "template"
+            } else if rel.ends_with(".json") || rel.ends_with(".toml") {
+                "config"
+            } else {
+                "other"
+            }
+            .to_string();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_text = matches!(
+                ext.as_str(),
+                "yaml" | "yml" | "md" | "toml" | "json" | "txt"
+            );
+            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            out.push(PackageFileEntry {
+                rel_path: rel,
+                category,
+                size_bytes,
+                editable: !readonly && is_text,
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_http_and_https_endpoints() {
+        assert_eq!(
+            parse_http_host_port("https://mcp.example.com/sse"),
+            Some(("mcp.example.com".into(), 443))
+        );
+        assert_eq!(
+            parse_http_host_port("http://127.0.0.1:8787/mcp?token=1"),
+            Some(("127.0.0.1".into(), 8787))
+        );
+        assert_eq!(
+            parse_http_host_port("http://[::1]:9000/v1"),
+            Some(("::1".into(), 9000))
+        );
+        assert_eq!(parse_http_host_port("ftp://invalid"), None);
+    }
+
+    #[test]
+    fn sanitizes_skill_ids_against_traversal() {
+        assert_eq!(sanitize_skill_id("rust-tdd").unwrap(), "rust-tdd");
+        assert!(sanitize_skill_id("../escape").is_err());
+        assert!(sanitize_skill_id("a/b").is_err());
+        assert!(sanitize_skill_id("  ").is_err());
+    }
+
+    #[tokio::test]
+    async fn m4_package_studio_edit_rollback_and_playbook_export() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("repo root")
+            .to_path_buf();
+        let tmp_base = std::env::temp_dir().join(format!(
+            "zf-m4-test-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let data_dir = tmp_base.join("home");
+        let ws_dir = tmp_base.join("ws");
+        fs::create_dir_all(&ws_dir).unwrap();
+
+        let backend = WorkbenchBackend::boot(data_dir, root).await.unwrap();
+
+        // 1. 内置工作流包为只读，修改必须被拒绝
+        let builtin_files = backend
+            .svc_market_list_package_files("feature-delivery", "")
+            .unwrap();
+        assert!(builtin_files.iter().any(|f| f.rel_path == "workflow.zf.yaml"));
+        assert!(builtin_files.iter().all(|f| !f.editable));
+        assert!(backend
+            .svc_market_save_package_file("feature-delivery", "", "templates/hack.md", "# no")
+            .is_err());
+
+        // 2. 通过 Studio Copilot 生成工作流并发布为自定义包，再执行 .zfw 多文件增删改与原子回滚
+        let copilot_res = backend
+            .svc_studio_copilot_generate(&StudioCopilotRequest {
+                instruction: "生成微服务工程流，包含安全审计与灰度发布".into(),
+                current_yaml: None,
+                runtime_id: None,
+                model_id: None,
+                prefer_llm: false,
+            })
+            .await
+            .unwrap();
+        let pub_entry = backend
+            .svc_market_publish_from_yaml(MarketPublishParams {
+                id: "m4-custom-pkg",
+                name: "M4 自定义包",
+                version: "1.0.0",
+                description: "测试多文件包编辑",
+                tags: vec!["test".into()],
+                workflow_yaml: &copilot_res.proposed_yaml,
+                layout_json: None,
+            })
+            .unwrap();
+        assert_eq!(pub_entry.id, "m4-custom-pkg");
+
+        // 新增一个合法的包内 Agent 文件 -> 校验并重打包成功
+        backend
+            .svc_market_save_package_file(
+                "m4-custom-pkg",
+                "1.0.0",
+                "agents/sec-auditor.md",
+                "---\nschema: zeroflow-agent/v1\nid: sec-auditor\nname: 安全审计员\nrole_kind: executor\n---\n负责安全边界核查。\n",
+            )
+            .unwrap();
+        let pkg_files = backend
+            .svc_market_list_package_files("m4-custom-pkg", "1.0.0")
+            .unwrap();
+        assert!(pkg_files
+            .iter()
+            .any(|f| f.rel_path == "agents/sec-auditor.md" && f.editable));
+        let read_back = backend
+            .svc_market_read_package_file("m4-custom-pkg", "1.0.0", "agents/sec-auditor.md")
+            .unwrap();
+        assert!(read_back.content.contains("安全审计员"));
+
+        // 写入语法损坏的 workflow.zf.yaml -> 必须报错并原子回滚到旧有效 YAML
+        assert!(backend
+            .svc_market_save_package_file(
+                "m4-custom-pkg",
+                "1.0.0",
+                "workflow.zf.yaml",
+                "schema: broken/v0\nnodes: []\n"
+            )
+            .is_err());
+        let after_rollback = backend
+            .svc_market_read_package_file("m4-custom-pkg", "1.0.0", "workflow.zf.yaml")
+            .unwrap();
+        assert!(after_rollback.content.contains("schema: zeroflow/v1"));
+
+        // 核心文件不可删，普通资产可删
+        assert!(backend
+            .svc_market_delete_package_file("m4-custom-pkg", "1.0.0", "workflow.zf.yaml")
+            .is_err());
+        backend
+            .svc_market_delete_package_file("m4-custom-pkg", "1.0.0", "agents/sec-auditor.md")
+            .unwrap();
+
+        // 3. Run-to-Playbook：创建运行并热插新节点，随后一键沉淀为新 Playbook 并发布市场
+        let ws = backend
+            .svc_register_workspace("M4 WS", &ws_dir.display().to_string())
+            .unwrap();
+        let flow = backend
+            .svc_start_flow(
+                &ws.id,
+                &copilot_res.proposed_yaml,
+                serde_json::json!({ "user_request": "灰度发布服务" }),
+                Some("m4-pb-src".to_string()),
+            )
+            .await
+            .unwrap();
+        backend
+            .svc_apply_graph_patch_tx(
+                &ws.id,
+                &flow.flow_id,
+                zf_contracts::model::GraphPatchTx {
+                    scope_node_key: None,
+                    reason: "运行期热插合规检查".into(),
+                    ops: vec![zf_contracts::model::GraphPatchOp::InsertNode {
+                        id: "compliance-check".into(),
+                        title: "上线合规复核".into(),
+                        agent: None,
+                        runtime: None,
+                        model: None,
+                        prompt_brief: None,
+                        depends_on: vec![],
+                        insert_before: Some("implement".into()),
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+
+        let exported = backend
+            .svc_export_flow_as_playbook(
+                &ws.id,
+                &flow.flow_id,
+                &PlaybookExportRequest {
+                    new_id: "distilled-microservice-pb".into(),
+                    new_name: "微服务沉淀 Playbook".into(),
+                    new_version: "1.0.0".into(),
+                    description: "包含运行期热插拔的合规节点".into(),
+                    tags: vec!["playbook".into()],
+                    include_runtime_patches: true,
+                    publish_to_market: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            exported.published_id.as_deref(),
+            Some("distilled-microservice-pb")
+        );
+        let parsed_pb = parse_workflow_yaml(&exported.workflow_yaml).unwrap();
+        assert!(parsed_pb.nodes.iter().any(|n| n.id == "compliance-check"));
+
+        let _ = fs::remove_dir_all(&tmp_base);
+    }
 }

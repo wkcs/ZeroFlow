@@ -13,16 +13,18 @@ import {
   Layers,
   Maximize2,
   PlayCircle,
+  Sparkles,
   Square,
   StopCircle,
+  UnfoldVertical,
 } from "lucide-react";
 import type { NodeRecord, OutputPortSpec } from "../../types";
 import { computeNodeCardWidth } from "../studio/studioLayout";
 import { Badge, StatusBadge, resolveNodeDisplayStatus } from "../ui";
 
-export const TOPO_NODE_BASE_WIDTH = 324;
-export const TOPO_NODE_HEIGHT = 124;
-export const TOPO_CONTROL_SIZE = { width: 168, height: 36 } as const;
+export const TOPO_NODE_BASE_WIDTH = 252;
+export const TOPO_NODE_HEIGHT = 112;
+export const TOPO_CONTROL_SIZE = { width: 152, height: 34 } as const;
 
 export interface FlowTopologyNodeData extends Record<string, unknown> {
   node: NodeRecord;
@@ -40,6 +42,10 @@ export interface FlowTopologyNodeData extends Record<string, unknown> {
   agentDisplayName?: string;
   runtimeDisplay?: string;
   isAgentConfigOpen?: boolean;
+  canInlineExpand?: boolean;
+  hasPendingPlanGate?: boolean;
+  onToggleInlineExpand?: (nodeKey: string) => void;
+  onOpenGhostPlanGate?: (nodeKey: string) => void;
   onEnterSubworkflow?: (nodeKey: string) => void;
   onViewOrchestratorTrace?: (nodeKey: string) => void;
   onInterruptNode?: (nodeKey: string) => void;
@@ -85,6 +91,10 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
     agentDisplayName,
     runtimeDisplay,
     isAgentConfigOpen,
+    canInlineExpand,
+    hasPendingPlanGate,
+    onToggleInlineExpand,
+    onOpenGhostPlanGate,
     onEnterSubworkflow,
     onViewOrchestratorTrace,
     onInterruptNode,
@@ -180,19 +190,32 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
       ? "统一编排 Agent"
       : "默认执行 Agent");
   const effectiveRuntime = runtimeDisplay || node.runtime_id || "default";
+  const elapsedLabel = (() => {
+    if (!node.started_at) return null;
+    const startTs = Date.parse(node.started_at);
+    if (Number.isNaN(startTs)) return null;
+    const endTs = node.finished_at ? Date.parse(node.finished_at) : Date.now();
+    const sec = Math.max(0, Math.floor((endTs - startTs) / 1000));
+    if (sec < 60) return `${sec}s`;
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `${min}m${sec % 60}s`;
+    return `${Math.floor(min / 60)}h${min % 60}m`;
+  })();
   const rightMetaText = isWorkflow
     ? childCount > 0
-      ? `${doneChildCount}/${childCount} 节点`
+      ? `${doneChildCount}/${childCount} 子任务`
       : (templateChildCount ?? 0) > 0
       ? `模板 · ${templateChildCount} 节点`
       : effectiveRuntime
     : node.is_dynamic
     ? childCount > 0
-      ? `${doneChildCount}/${childCount} 节点`
-      : "待动态展开"
+      ? `${doneChildCount}/${childCount} 子任务`
+      : "待动态裂化"
     : isContainer && childCount > 0
     ? `${doneChildCount}/${childCount} 节点`
-    : `${effectiveRuntime}${node.attempts > 0 ? ` · #${node.attempts}` : ""}`;
+    : `${node.model_id || effectiveRuntime}${elapsedLabel ? ` · ${elapsedLabel}` : ""}${
+        node.rework_count > 0 ? ` · R${node.rework_count}` : ""
+      }`;
   const cardWidth = computeNodeCardWidth(outputs.length, TOPO_NODE_BASE_WIDTH);
   const cardTooltip = node.last_summary
     ? `${node.title}\n${node.last_summary}`
@@ -272,6 +295,22 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
                 )}
               </button>
             )}
+            {canInlineExpand && onToggleInlineExpand && (
+              <button
+                type="button"
+                className={`zf-studio-subflow-icon-btn ${
+                  node.is_dynamic && !isWorkflow ? "is-dynamic" : ""
+                } nodrag nopan`.trim()}
+                title="原地展开复合子图"
+                aria-label={`原地展开 ${node.title} 子图`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleInlineExpand(node.node_key);
+                }}
+              >
+                <UnfoldVertical size={11} />
+              </button>
+            )}
             {canEnter && onEnterSubworkflow && (
               <button
                 type="button"
@@ -306,6 +345,21 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
         <div className="zf-flow-node-title" title={node.title}>
           {node.title}
         </div>
+
+        {hasPendingPlanGate && onOpenGhostPlanGate && (
+          <button
+            type="button"
+            className="zf-ghost-trigger-pill nodrag nopan"
+            style={{ alignSelf: "flex-start" }}
+            title="打开交互式幽灵裂化台，调整任务/依赖/模型/并发后点燃子图"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenGhostPlanGate(node.node_key);
+            }}
+          >
+            <Sparkles size={11} /> 幽灵裂化台 · 待点燃
+          </button>
+        )}
 
         <div className="zf-flow-node-meta">
           {onConfigureAgent ? (

@@ -61,6 +61,62 @@ fn default_orchestrator_agent() -> String {
     DEFAULT_CORE_ORCHESTRATOR_AGENT.to_string()
 }
 
+fn default_max_auto_retries() -> u32 {
+    0
+}
+
+fn default_retry_backoff_secs() -> u64 {
+    10
+}
+
+fn default_stall_timeout_secs() -> u64 {
+    300
+}
+
+fn default_notify_on_blocker() -> bool {
+    true
+}
+
+/// 长时运行介入档位（v4.0）：严控 / 标准 / 无人值守过夜。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutonomyProfile {
+    /// 严控模式：高风险变更与门禁强暂停，关闭自动模型降级
+    Strict,
+    /// 标准模式（默认）：遵循工作流门禁并开启受控容错
+    #[default]
+    Standard,
+    /// 无人值守过夜模式：最大化自动退避重试与备用模型自愈，遇阻外部异步告警并安全冻结现场
+    UnattendedOvernight,
+}
+
+/// 容错自愈策略（v4.0）：退避重试、语义失活超时、备用模型链与阻塞告警。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResiliencePolicy {
+    #[serde(default = "default_max_auto_retries")]
+    pub max_auto_retries: u32,
+    #[serde(default = "default_retry_backoff_secs")]
+    pub retry_backoff_secs: u64,
+    #[serde(default = "default_stall_timeout_secs")]
+    pub stall_timeout_secs: u64,
+    #[serde(default)]
+    pub fallback_chain: Vec<String>,
+    #[serde(default = "default_notify_on_blocker")]
+    pub notify_on_blocker: bool,
+}
+
+impl Default for ResiliencePolicy {
+    fn default() -> Self {
+        Self {
+            max_auto_retries: default_max_auto_retries(),
+            retry_backoff_secs: default_retry_backoff_secs(),
+            stall_timeout_secs: default_stall_timeout_secs(),
+            fallback_chain: Vec::new(),
+            notify_on_blocker: default_notify_on_blocker(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowSpec {
     pub schema: String,
@@ -77,6 +133,10 @@ pub struct WorkflowSpec {
     pub shared: SharedConfig,
     #[serde(default)]
     pub security_floor: SecurityFloor,
+    #[serde(default)]
+    pub autonomy_profile: AutonomyProfile,
+    #[serde(default)]
+    pub resilience: ResiliencePolicy,
     pub nodes: Vec<NodeSpec>,
     #[serde(default)]
     pub edges: Vec<EdgeSpec>,
@@ -278,7 +338,7 @@ fn default_max_concurrency() -> u32 {
     3
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NodeSpec {
     pub id: String,
     #[serde(default)]

@@ -122,7 +122,12 @@ export interface ArtifactPreview {
   truncated: boolean;
 }
 
-export type ApprovalKind = "question" | "permission" | "plan_gate" | "artifact_review";
+export type ApprovalKind =
+  | "question"
+  | "permission"
+  | "plan_gate"
+  | "artifact_review"
+  | "graph_patch";
 export type ApprovalStatus = "pending" | "resolved" | "cancelled";
 
 export interface QuestionField {
@@ -138,6 +143,57 @@ export interface PlanGateTaskSummary {
   id: string;
   title: string;
   depends_on: string[];
+  agent?: string | null;
+  runtime?: string | null;
+  model?: string | null;
+  brief?: string | null;
+}
+
+export type GraphPatchOp =
+  | {
+      op: "insert_node";
+      id: string;
+      title: string;
+      agent?: string | null;
+      runtime?: string | null;
+      model?: string | null;
+      prompt_brief?: string | null;
+      depends_on?: string[];
+      insert_before?: string | null;
+    }
+  | {
+      op: "skip_node";
+      node_key: string;
+      reason?: string | null;
+    }
+  | {
+      op: "rerun_node";
+      node_key: string;
+      reason?: string | null;
+    }
+  | {
+      op: "add_edge";
+      source_key: string;
+      target_key: string;
+      label?: string | null;
+    }
+  | {
+      op: "remove_edge";
+      source_key: string;
+      target_key: string;
+    };
+
+export interface GraphPatchTx {
+  scope_node_key?: string | null;
+  reason?: string;
+  ops: GraphPatchOp[];
+}
+
+export interface GraphPatchOutcome {
+  flow_id: string;
+  scope_node_key: string | null;
+  applied_ops: number;
+  affected_nodes: string[];
 }
 
 export type ApprovalPayload =
@@ -159,6 +215,7 @@ export type ApprovalPayload =
       title: string;
       summary: string;
       tasks: PlanGateTaskSummary[];
+      max_concurrency?: number | null;
     }
   | {
       kind: "artifact_review";
@@ -167,6 +224,13 @@ export type ApprovalPayload =
       artifact_type: "markdown" | "code" | "binary";
       patchset_version: number;
       compare_from_version: number | null;
+    }
+  | {
+      kind: "graph_patch";
+      title: string;
+      reason: string;
+      proposed_by: string;
+      patch: GraphPatchTx;
     };
 
 export interface DraftInlineComment {
@@ -187,6 +251,12 @@ export type ApprovalVerdict =
   | { verdict: "allow_for_flow" }
   | { verdict: "deny"; reason: string }
   | { verdict: "approve"; summary?: string }
+  | {
+      verdict: "approve_plan";
+      summary?: string;
+      tasks: PlanGateTaskSummary[];
+      max_concurrency?: number | null;
+    }
   | { verdict: "request_changes"; summary: string; comments: DraftInlineComment[] }
   | { verdict: "comment"; summary: string; comments: DraftInlineComment[] };
 
@@ -682,4 +752,328 @@ export interface ChatAttachmentPreview {
   encoding: "utf8" | "base64" | "unsupported";
   content: string;
   truncated: boolean;
+}
+
+export interface FlowStageOverview {
+  node_key: string;
+  title: string;
+  kind: string;
+  is_dynamic: boolean;
+  status: string;
+  child_total: number;
+  child_done: number;
+}
+
+export interface FlowOverview {
+  workspace_id: string;
+  workspace_name: string;
+  workspace_root_path: string;
+  flow: FlowRecord;
+  total_nodes: number;
+  completed_nodes: number;
+  running_nodes: number;
+  failed_nodes: number;
+  interrupted_nodes: number;
+  waiting_nodes: number;
+  dynamic_nodes: number;
+  pending_approvals: number;
+  orchestrator_busy: boolean;
+  active_nodes: string[];
+  stages: FlowStageOverview[];
+}
+
+export type ConfigProvenanceLayer =
+  | "core"
+  | "runtime"
+  | "workspace"
+  | "workflow"
+  | "agent"
+  | "node";
+
+export interface ConfigProvenanceItem {
+  field: string;
+  label: string;
+  value: string;
+  source_layer: ConfigProvenanceLayer | string;
+  source_detail: string;
+}
+
+export interface EffectiveNodeConfigInput {
+  workspace_id?: string | null;
+  agent_ref?: string | null;
+  workflow_runtime?: string | null;
+  workflow_model?: string | null;
+  workflow_reasoning_effort?: string | null;
+  workflow_skills?: string[];
+  workflow_mcp?: string[];
+  node_runtime?: string | null;
+  node_model?: string | null;
+  node_reasoning_effort?: string | null;
+  node_skills?: string[];
+  node_mcp?: string[];
+  node_prompt_brief?: string | null;
+}
+
+export interface EffectiveNodeConfig {
+  runtime: string;
+  model: string | null;
+  reasoning_effort: string | null;
+  agent: string | null;
+  skills: string[];
+  mcp: string[];
+  hooks: string[];
+  prompt_brief: string | null;
+  provenance: ConfigProvenanceItem[];
+}
+
+export interface SaveSharedSkillInput {
+  id: string;
+  name: string;
+  description?: string;
+  content_md: string;
+  tags?: string[];
+}
+
+export interface McpDiscoveredTool {
+  name: string;
+  description?: string | null;
+}
+
+export interface McpTestResult {
+  ok: boolean;
+  latency_ms: number;
+  server_name?: string | null;
+  server_version?: string | null;
+  tools: McpDiscoveredTool[];
+  message: string;
+}
+
+export interface NodeOverrideInput {
+  workspace_id: string;
+  flow_id: string;
+  node_key: string;
+  agent_id?: string | null;
+  runtime_id?: string | null;
+  model_id?: string | null;
+  reasoning_effort?: string | null;
+  prompt_brief?: string | null;
+  skills?: string[];
+}
+
+// ============================================================================
+// v4.0 M3: 运行介入档位 / 容错自愈 / Watchdog 健康 / Worktree 生命周期 / 度量 / 外部通知
+// ============================================================================
+
+export type AutonomyProfile = "strict" | "standard" | "unattended_overnight";
+
+export interface ResiliencePolicy {
+  max_auto_retries: number;
+  retry_backoff_secs: number;
+  stall_timeout_secs: number;
+  fallback_chain: string[];
+  notify_on_blocker: boolean;
+}
+
+export type NotificationChannelKind =
+  | "webhook"
+  | "feishu"
+  | "dingtalk"
+  | "slack"
+  | "wecom";
+
+export interface NotificationChannel {
+  id: string;
+  name: string;
+  kind: NotificationChannelKind;
+  webhook_url: string;
+  secret?: string | null;
+  enabled: boolean;
+  events: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NotificationChannelInput {
+  id?: string | null;
+  name: string;
+  kind: NotificationChannelKind;
+  webhook_url: string;
+  secret?: string | null;
+  enabled: boolean;
+  events: string[];
+}
+
+export interface NotificationTestResult {
+  ok: boolean;
+  latency_ms: number;
+  status_code?: number | null;
+  message: string;
+}
+
+export interface NodeMetricRecord {
+  id: number;
+  flow_id: string;
+  node_key: string;
+  attempt: number;
+  runtime_id: string;
+  model_id: string | null;
+  status: string;
+  duration_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  estimated_cost_usd: number;
+  retry_count: number;
+  fallback_used: boolean;
+  created_at: string;
+}
+
+export interface RuntimeMetricBucket {
+  runtime_id: string;
+  model_id: string;
+  runs: number;
+  failures: number;
+  total_duration_ms: number;
+  total_tokens: number;
+  estimated_cost_usd: number;
+}
+
+export interface NodeMetricBucket {
+  node_key: string;
+  runs: number;
+  failures: number;
+  avg_duration_ms: number;
+  total_retries: number;
+  estimated_cost_usd: number;
+}
+
+export interface FlowMetricsSummary {
+  scope_flow_id: string | null;
+  total_runs: number;
+  completed_runs: number;
+  failed_runs: number;
+  first_pass_rate: number;
+  total_duration_ms: number;
+  avg_node_duration_ms: number;
+  total_retries: number;
+  total_fallbacks: number;
+  total_reworks: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_estimated_cost_usd: number;
+  by_runtime: RuntimeMetricBucket[];
+  by_node: NodeMetricBucket[];
+  recent: NodeMetricRecord[];
+}
+
+export interface WorktreeInfo {
+  workspace_id: string;
+  path: string;
+  branch: string;
+  head_oid: string;
+  is_main: boolean;
+  is_zeroflow: boolean;
+  flow_id: string | null;
+  task_key: string | null;
+  dirty_files_count: number;
+  dirty_preview: string[];
+  ahead_commits: number;
+  has_conflict: boolean;
+}
+
+export interface WorktreeMergeOutcome {
+  merged: boolean;
+  target_branch: string;
+  source_branch: string;
+  conflict_files: string[];
+  message: string;
+}
+
+export interface WatchdogHealthItem {
+  workspace_id: string;
+  workspace_name: string;
+  flow_id: string;
+  workflow_name: string;
+  node_key: string;
+  node_title: string;
+  runtime_id: string;
+  model_id: string | null;
+  status: string;
+  elapsed_secs: number;
+  stall_timeout_secs: number;
+  attempts: number;
+  rework_count: number;
+  autonomy_profile: AutonomyProfile | string;
+}
+
+// ============================================================================
+// v4.0 M4: 时光机节点级分叉 / Run-to-Playbook / .zfw 多文件包编辑 / AI 编排副驾
+// ============================================================================
+
+export interface TimeTravelForkRequest {
+  source_flow_id: string;
+  from_node_key: string;
+  new_flow_id?: string | null;
+  override_agent?: string | null;
+  override_runtime?: string | null;
+  override_model?: string | null;
+  override_prompt_brief?: string | null;
+}
+
+export interface TimeTravelForkOutcome {
+  flow: FlowRecord;
+  source_flow_id: string;
+  from_node_key: string;
+  copied_nodes: string[];
+  reset_nodes: string[];
+  copied_artifacts: number;
+  git_checkpoint_ref: string | null;
+}
+
+export interface PackageFileEntry {
+  rel_path: string;
+  category: "workflow" | "manifest" | "agent" | "skill" | "template" | "config" | "other" | string;
+  size_bytes: number;
+  editable: boolean;
+}
+
+export interface PackageFileContent {
+  id: string;
+  version: string;
+  rel_path: string;
+  content: string;
+  readonly: boolean;
+}
+
+export interface PlaybookExportRequest {
+  new_id: string;
+  new_name: string;
+  new_version: string;
+  description?: string;
+  tags?: string[];
+  include_runtime_patches?: boolean;
+  publish_to_market?: boolean;
+}
+
+export interface PlaybookExportResult {
+  workflow_yaml: string;
+  node_count: number;
+  edge_count: number;
+  published_id: string | null;
+  published_version: string | null;
+}
+
+export interface StudioCopilotRequest {
+  instruction: string;
+  current_yaml?: string | null;
+  runtime_id?: string | null;
+  model_id?: string | null;
+  prefer_llm?: boolean;
+}
+
+export interface StudioCopilotResult {
+  proposed_yaml: string;
+  summary: string;
+  engine_used: string;
+  changes: string[];
+  warnings: string[];
 }

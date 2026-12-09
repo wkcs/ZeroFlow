@@ -7,11 +7,13 @@ import {
   type Edge,
   type EdgeProps,
 } from "@xyflow/react";
+import { Plus } from "lucide-react";
 
 export interface StudioFlowEdgeData extends Record<string, unknown> {
   tone?: string;
   label?: string;
   onSelectEdge?: (edgeId: string) => void;
+  onInsertNodeOnEdge?: (edgeId: string) => void;
 }
 
 export type StudioFlowEdgeType = Edge<StudioFlowEdgeData, "studioEdge">;
@@ -115,6 +117,7 @@ export const StudioFlowEdge = memo(function StudioFlowEdge({
 
   const labelText = typeof data?.label === "string" ? data.label.trim() : "";
   const tone = data?.tone ?? "next";
+  const canInsert = Boolean(data?.onInsertNodeOnEdge) && tone !== "error" && !isBackEdge;
 
   return (
     <>
@@ -125,32 +128,46 @@ export const StudioFlowEdge = memo(function StudioFlowEdge({
         style={style}
         interactionWidth={20}
       />
-      {labelText && (
+      {(labelText || canInsert) && (
         <EdgeLabelRenderer>
-          {data?.onSelectEdge ? (
-            <button
-              type="button"
-              className={`zf-studio-edge-label is-${tone} ${selected ? "is-selected" : ""} nodrag nopan`.trim()}
-              style={{
-                transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
-              }}
-              onClick={(e) => {
-                e.stopPropagation();
-                data.onSelectEdge?.(id);
-              }}
-            >
-              {labelText}
-            </button>
-          ) : (
-            <span
-              className={`zf-studio-edge-label is-${tone} is-readonly`.trim()}
-              style={{
-                transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
-              }}
-            >
-              {labelText}
-            </span>
-          )}
+          <div
+            className="zf-studio-edge-overlay nodrag nopan"
+            style={{
+              transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
+            }}
+          >
+            {labelText &&
+              (data?.onSelectEdge ? (
+                <button
+                  type="button"
+                  className={`zf-studio-edge-label is-${tone} ${selected ? "is-selected" : ""}`.trim()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    data.onSelectEdge?.(id);
+                  }}
+                >
+                  {labelText}
+                </button>
+              ) : (
+                <span className={`zf-studio-edge-label is-${tone} is-readonly`.trim()}>
+                  {labelText}
+                </span>
+              ))}
+            {canInsert && (
+              <button
+                type="button"
+                className={`zf-studio-edge-insert-btn ${selected ? "is-visible" : ""}`.trim()}
+                title="在此连线中点插入新任务节点"
+                aria-label="在此连线中点插入新任务节点"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  data?.onInsertNodeOnEdge?.(id);
+                }}
+              >
+                <Plus size={11} />
+              </button>
+            )}
+          </div>
         </EdgeLabelRenderer>
       )}
     </>

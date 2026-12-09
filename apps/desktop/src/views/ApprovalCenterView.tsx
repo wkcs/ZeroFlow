@@ -1,16 +1,21 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  ArrowUpRight,
   CheckCircle2,
+  FastForward,
+  GitBranch,
   GitCompare,
   Inbox,
   MessageSquare,
   MessageSquarePlus,
   Plus,
+  RotateCcw,
   ShieldCheck,
   Trash2,
   XCircle,
 } from "lucide-react";
 import { api } from "../api";
+import { GhostPlanGateEditor } from "../components/flow/GhostPlanGateEditor";
 import {
   Badge,
   Button,
@@ -25,29 +30,51 @@ import {
   Select,
   StatusBadge,
   Textarea,
+  toast,
 } from "../components/ui";
 import type {
+  AgentProfile,
   ApprovalKind,
   ApprovalRecord,
   DraftInlineComment,
+  FlowRecord,
   InlineCommentThread,
+  RuntimeView,
+  WorkspaceRecord,
 } from "../types";
 
 interface Props {
   workspaceId: string | null;
+  workspaces?: WorkspaceRecord[];
+  flowsByWorkspace?: Record<string, FlowRecord[]>;
+  agents?: AgentProfile[];
+  runtimeConfigs?: RuntimeView[];
   approvals: ApprovalRecord[];
   onRefresh: () => Promise<void>;
+  onJumpToFlowNode?: (workspaceId: string, flowId: string, nodeKey: string) => void;
 }
 
 const KIND_LABELS: Record<ApprovalKind, string> = {
   question: "AI 提问",
   permission: "权限审批",
-  plan_gate: "Plan 门禁",
+  plan_gate: "幽灵裂化门禁",
   artifact_review: "Gerrit 评审",
+  graph_patch: "运行期热改图",
 };
 
-export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props) {
-  const [filter, setFilter] = useState<"all" | "pending" | "resolved">("all");
+export function ApprovalCenterView({
+  workspaceId,
+  workspaces = [],
+  flowsByWorkspace = {},
+  agents = [],
+  runtimeConfigs = [],
+  approvals,
+  onRefresh,
+  onJumpToFlowNode,
+}: Props) {
+  const [filter, setFilter] = useState<"all" | "pending" | "resolved">("pending");
+  const [kindFilter, setKindFilter] = useState<string>("all");
+  const [wsFilter, setWsFilter] = useState<string>("all");
   const [selectedId, setSelectedId] = useState<string | null>(approvals[0]?.approval_id ?? null);
   const [answers, setAnswers] = useState<Record<string, unknown>>({});
   const [summary, setSummary] = useState("");
@@ -64,16 +91,59 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
     "suggestion"
   );
 
+  // 跨项目自动映射每条审批所属 Workspace
+  const flowToWorkspace = useMemo(() => {
+    const map = new Map<string, WorkspaceRecord>();
+    const wsById = new Map(workspaces.map((w) => [w.id, w]));
+    for (const [wsId, flows] of Object.entries(flowsByWorkspace)) {
+      const ws = wsById.get(wsId);
+      if (!ws) continue;
+      for (const fl of flows) {
+        map.set(fl.flow_id, ws);
+      }
+    }
+    return map;
+  }, [workspaces, flowsByWorkspace]);
+
   const filteredApprovals = useMemo(() => {
-    if (filter === "pending") return approvals.filter((a) => a.status === "pending");
-    if (filter === "resolved") return approvals.filter((a) => a.status !== "pending");
-    return approvals;
-  }, [approvals, filter]);
+    return approvals.filter((a) => {
+      if (filter === "pending" && a.status !== "pending") return false;
+      if (filter === "resolved" && a.status === "pending") return false;
+      if (kindFilter !== "all" && a.kind !== kindFilter) return false;
+      if (wsFilter !== "all") {
+        const ownerWsId = flowToWorkspace.get(a.flow_id)?.id;
+        if (ownerWsId !== wsFilter) return false;
+      }
+      return true;
+    });
+  }, [approvals, filter, kindFilter, wsFilter, flowToWorkspace]);
 
   const selected =
     filteredApprovals.find((a) => a.approval_id === selectedId) ??
     filteredApprovals[0] ??
     null;
+
+  const activeWsId = selected
+    ? flowToWorkspace.get(selected.flow_id)?.id ?? workspaceId ?? workspaces[0]?.id ?? null
+    : workspaceId ?? workspaces[0]?.id ?? null;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (filteredApprovals.length === 0) return;
+      const idx = filteredApprovals.findIndex((a) => a.approval_id === selected?.approval_id);
+      if (e.key === "j") {
+        const next = filteredApprovals[Math.min(filteredApprovals.length - 1, Math.max(0, idx + 1))];
+        if (next) setSelectedId(next.approval_id);
+      } else if (e.key === "k") {
+        const prev = filteredApprovals[Math.max(0, idx - 1)];
+        if (prev) setSelectedId(prev.approval_id);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [filteredApprovals, selected?.approval_id]);
 
   useEffect(() => {
     if (!selected && filteredApprovals[0]) {
@@ -82,7 +152,7 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
   }, [filteredApprovals, selected]);
 
   useEffect(() => {
-    if (!selected || !workspaceId) return;
+    if (!selected || !activeWsId) return;
     if (selected.payload.kind === "artifact_review") {
       const p = selected.payload;
       const fromV = p.compare_from_version ?? 0;
@@ -90,7 +160,7 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
       setFromVer(fromV);
       setToVer(toV);
       void api
-        .getArtifactDiff(workspaceId, selected.flow_id, p.artifact_key, fromV, toV)
+        .getArtifactDiff(activeWsId, selected.flow_id, p.artifact_key, fromV, toV)
         .then(setDiffText)
         .catch(() => setDiffText(""));
       void api
@@ -100,14 +170,14 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
     }
     setDrafts([]);
     setCommentLine(null);
-  }, [selected?.approval_id, workspaceId]);
+  }, [selected?.approval_id, activeWsId]);
 
   const reloadCustomDiff = async (fv: number, tv: number) => {
-    if (!selected || !workspaceId || selected.payload.kind !== "artifact_review") return;
+    if (!selected || !activeWsId || selected.payload.kind !== "artifact_review") return;
     setFromVer(fv);
     setToVer(tv);
     const d = await api.getArtifactDiff(
-      workspaceId,
+      activeWsId,
       selected.flow_id,
       selected.payload.artifact_key,
       fv,
@@ -136,20 +206,20 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
   };
 
   const handleSubmitReview = async (kind: "approve" | "request_changes" | "comment") => {
-    if (!selected || !workspaceId) return;
+    if (!selected || !activeWsId) return;
     if (kind === "approve") {
-      await api.submitApproval(workspaceId, selected.approval_id, {
+      await api.submitApproval(activeWsId, selected.approval_id, {
         verdict: "approve",
         summary: summary || undefined,
       });
     } else if (kind === "request_changes") {
-      await api.submitApproval(workspaceId, selected.approval_id, {
+      await api.submitApproval(activeWsId, selected.approval_id, {
         verdict: "request_changes",
         summary: summary || "请按行级批注修改",
         comments: drafts,
       });
     } else {
-      await api.submitApproval(workspaceId, selected.approval_id, {
+      await api.submitApproval(activeWsId, selected.approval_id, {
         verdict: "comment",
         summary: summary || "评审备注",
         comments: drafts,
@@ -160,25 +230,17 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
     await onRefresh();
   };
 
-  if (!workspaceId) {
-    return (
-      <Card padding="lg" style={{ maxWidth: 440, margin: "48px auto" }}>
-        <EmptyState icon={<ShieldCheck size={20} />} title="未选择项目" />
-      </Card>
-    );
-  }
-
   const pendingTotal = approvals.filter((a) => a.status === "pending").length;
 
   return (
     <div className="zf-approval-grid">
       <Panel>
         <PanelHeader
-          title="审批队列"
+          title="决策收件箱（跨项目）"
           icon={<Inbox size={14} />}
           actions={
             <Badge variant={pendingTotal > 0 ? "warn" : "neutral"} className="zf-tabular">
-              {pendingTotal}
+              {pendingTotal} 待办
             </Badge>
           }
         />
@@ -186,6 +248,9 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
           style={{
             padding: "8px var(--zf-panel-pad-x)",
             borderBottom: "1px solid var(--zf-border-subtle)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
           }}
         >
           <SegmentedControl<"all" | "pending" | "resolved">
@@ -193,11 +258,43 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
             value={filter}
             onChange={setFilter}
             options={[
-              { value: "all", label: "全部", count: approvals.length },
               { value: "pending", label: "待处理", count: pendingTotal },
+              { value: "all", label: "全部", count: approvals.length },
               { value: "resolved", label: "已处理", count: approvals.length - pendingTotal },
             ]}
           />
+          <div className="zf-form-grid-2">
+            <Select value={kindFilter} onChange={(e) => setKindFilter(e.target.value)}>
+              <option value="all">全部类型</option>
+              <option value="plan_gate">幽灵裂化门禁</option>
+              <option value="graph_patch">运行期热改图</option>
+              <option value="artifact_review">Gerrit 评审</option>
+              <option value="permission">权限审批</option>
+              <option value="question">AI 提问</option>
+            </Select>
+            {workspaces.length > 1 ? (
+              <Select value={wsFilter} onChange={(e) => setWsFilter(e.target.value)}>
+                <option value="all">全部项目</option>
+                {workspaces.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name}
+                  </option>
+                ))}
+              </Select>
+            ) : (
+              <span
+                style={{
+                  fontSize: "var(--zf-text-2xs)",
+                  color: "var(--zf-text-faint)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "flex-end",
+                }}
+              >
+                J / K 快捷切换
+              </span>
+            )}
+          </div>
         </div>
 
         <PanelBody>
@@ -231,6 +328,7 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
                   className="zf-mono"
                   style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
                 >
+                  {flowToWorkspace.get(a.flow_id)?.name ? `${flowToWorkspace.get(a.flow_id)?.name} · ` : ""}
                   {a.flow_id} · {a.node_key}
                 </div>
               </Card>
@@ -255,7 +353,22 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
                   </Badge>
                 </span>
               }
-              actions={<StatusBadge status={selected.status} />}
+              actions={
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  {onJumpToFlowNode && activeWsId && (
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      onClick={() =>
+                        onJumpToFlowNode(activeWsId, selected.flow_id, selected.node_key)
+                      }
+                    >
+                      <ArrowUpRight size={12} /> 定位到画布节点
+                    </Button>
+                  )}
+                  <StatusBadge status={selected.status} />
+                </div>
+              }
             />
 
             <PanelBody style={{ gap: 12 }}>
@@ -300,7 +413,8 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
                       <Button
                         variant="primary"
                         onClick={async () => {
-                          await api.submitApproval(workspaceId, selected.approval_id, {
+                          if (!activeWsId) return;
+                          await api.submitApproval(activeWsId, selected.approval_id, {
                             verdict: "answered",
                             answers,
                           });
@@ -341,7 +455,8 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
                       <Button
                         variant="success"
                         onClick={async () => {
-                          await api.submitApproval(workspaceId, selected.approval_id, {
+                          if (!activeWsId) return;
+                          await api.submitApproval(activeWsId, selected.approval_id, {
                             verdict: "allow_once",
                           });
                           await onRefresh();
@@ -352,7 +467,8 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
                       <Button
                         variant="primary"
                         onClick={async () => {
-                          await api.submitApproval(workspaceId, selected.approval_id, {
+                          if (!activeWsId) return;
+                          await api.submitApproval(activeWsId, selected.approval_id, {
                             verdict: "allow_for_flow",
                           });
                           await onRefresh();
@@ -363,7 +479,8 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
                       <Button
                         variant="danger"
                         onClick={async () => {
-                          await api.submitApproval(workspaceId, selected.approval_id, {
+                          if (!activeWsId) return;
+                          await api.submitApproval(activeWsId, selected.approval_id, {
                             verdict: "deny",
                             reason: "人工拒绝授权",
                           });
@@ -378,67 +495,185 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
               )}
 
               {selected.payload.kind === "plan_gate" && (
+                <GhostPlanGateEditor
+                  approval={selected}
+                  agents={agents}
+                  runtimeConfigs={runtimeConfigs}
+                  onApprovePlan={async (tasks, maxConcurrency, note) => {
+                    if (!activeWsId) return;
+                    try {
+                      await api.submitApproval(activeWsId, selected.approval_id, {
+                        verdict: "approve_plan",
+                        summary: note,
+                        tasks,
+                        max_concurrency: maxConcurrency,
+                      });
+                      toast.ok(`已批准并点燃子图（${tasks.length} 个子任务）`);
+                      await onRefresh();
+                    } catch (e) {
+                      toast.err(`点燃子图失败：${String(e)}`);
+                    }
+                  }}
+                  onRejectPlan={async (reason) => {
+                    if (!activeWsId) return;
+                    try {
+                      await api.submitApproval(activeWsId, selected.approval_id, {
+                        verdict: "request_changes",
+                        summary: reason,
+                        comments: [],
+                      });
+                      toast.info("已打回给编排 Agent 重新拆分");
+                      await onRefresh();
+                    } catch (e) {
+                      toast.err(`打回失败：${String(e)}`);
+                    }
+                  }}
+                />
+              )}
+
+              {selected.payload.kind === "graph_patch" && (
                 <Card variant="subtle" padding="md" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                  <div style={{ fontSize: "var(--zf-text-base)", color: "var(--zf-text-primary)" }}>
-                    {selected.payload.summary}
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                      <Badge variant="dynamic">
+                        <GitBranch size={11} /> AI 提议热改图
+                      </Badge>
+                      <span className="zf-text-xs zf-text-muted">
+                        发起方：{selected.payload.proposed_by}
+                        {selected.payload.patch.scope_node_key
+                          ? ` · 作用域：${selected.payload.patch.scope_node_key}`
+                          : " · 主流程顶层"}
+                      </span>
+                    </div>
+                    <Badge variant="neutral" mono>
+                      {selected.payload.patch.ops.length} 项事务变更
+                    </Badge>
                   </div>
+
+                  {selected.payload.reason && (
+                    <div className="zf-text-sm" style={{ color: "var(--zf-text-primary)", lineHeight: 1.55 }}>
+                      <strong>变更理由：</strong>
+                      {selected.payload.reason}
+                    </div>
+                  )}
+
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {selected.payload.tasks.map((t, index) => (
-                      <Card
-                        key={t.id}
-                        variant="default"
-                        padding="sm"
-                        style={{
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          gap: 10,
-                        }}
-                      >
-                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                          <Badge variant="neutral" mono>
-                            #{index + 1}
-                          </Badge>
-                          <strong className="zf-mono" style={{ fontSize: "var(--zf-text-xs)" }}>
-                            {t.id}
-                          </strong>
-                          <span style={{ fontSize: "var(--zf-text-sm)" }}>{t.title}</span>
-                        </div>
-                        <span
-                          className="zf-mono"
-                          style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
+                    {selected.payload.patch.ops.map((op, idx) => (
+                      <div key={idx} className="zf-patch-op-row">
+                        <Badge
+                          variant={
+                            op.op === "insert_node" || op.op === "add_edge"
+                              ? "ok"
+                              : op.op === "skip_node" || op.op === "remove_edge"
+                              ? "warn"
+                              : "info"
+                          }
                         >
-                          依赖: {t.depends_on.length > 0 ? t.depends_on.join(", ") : "无"}
-                        </span>
-                      </Card>
+                          {op.op === "insert_node" && (
+                            <>
+                              <Plus size={10} /> 插入节点
+                            </>
+                          )}
+                          {op.op === "skip_node" && (
+                            <>
+                              <FastForward size={10} /> 跳过节点
+                            </>
+                          )}
+                          {op.op === "rerun_node" && (
+                            <>
+                              <RotateCcw size={10} /> 局部重跑
+                            </>
+                          )}
+                          {op.op === "add_edge" && "+ 新增依赖边"}
+                          {op.op === "remove_edge" && "- 移除依赖边"}
+                        </Badge>
+                        <div className="zf-patch-op-desc">
+                          {op.op === "insert_node" && (
+                            <>
+                              <strong>{op.title}</strong>{" "}
+                              <code className="zf-inline-code">{op.id}</code>
+                              {op.insert_before && (
+                                <span className="zf-text-muted">
+                                  {" "}
+                                  · 切入 <code>{op.insert_before}</code> 之前
+                                </span>
+                              )}
+                              {op.depends_on && op.depends_on.length > 0 && (
+                                <span className="zf-text-muted">
+                                  {" "}
+                                  · 依赖: {op.depends_on.join(", ")}
+                                </span>
+                              )}
+                              {op.agent && (
+                                <span className="zf-text-muted"> · Agent: {op.agent}</span>
+                              )}
+                              {op.model && (
+                                <span className="zf-text-muted"> · Model: {op.model}</span>
+                              )}
+                            </>
+                          )}
+                          {op.op === "skip_node" && (
+                            <>
+                              跳过 <code className="zf-inline-code">{op.node_key}</code>
+                              {op.reason && <span className="zf-text-muted"> · {op.reason}</span>}
+                            </>
+                          )}
+                          {op.op === "rerun_node" && (
+                            <>
+                              重跑 <code className="zf-inline-code">{op.node_key}</code>
+                              {op.reason && <span className="zf-text-muted"> · {op.reason}</span>}
+                            </>
+                          )}
+                          {op.op === "add_edge" && (
+                            <>
+                              <code className="zf-inline-code">{op.source_key}</code> →{" "}
+                              <code className="zf-inline-code">{op.target_key}</code>
+                            </>
+                          )}
+                          {op.op === "remove_edge" && (
+                            <>
+                              断开 <code className="zf-inline-code">{op.source_key}</code> →{" "}
+                              <code className="zf-inline-code">{op.target_key}</code>
+                            </>
+                          )}
+                        </div>
+                      </div>
                     ))}
                   </div>
+
                   {selected.status === "pending" && (
-                    <div style={{ display: "flex", gap: 8 }}>
-                      <Button
-                        variant="success"
-                        onClick={async () => {
-                          await api.submitApproval(workspaceId, selected.approval_id, {
-                            verdict: "approve",
-                            summary: "同意按此子 DAG 展开派发",
-                          });
-                          await onRefresh();
-                        }}
-                      >
-                        <CheckCircle2 size={14} /> 批准展开子 DAG
-                      </Button>
+                    <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                       <Button
                         variant="danger"
                         onClick={async () => {
-                          await api.submitApproval(workspaceId, selected.approval_id, {
-                            verdict: "request_changes",
-                            summary: "拆分粒度需调整",
-                            comments: [],
+                          if (!activeWsId) return;
+                          await api.submitApproval(activeWsId, selected.approval_id, {
+                            verdict: "deny",
+                            reason: "人工拒绝此次运行期改图补丁",
                           });
+                          toast.info("已拒绝图补丁提案");
                           await onRefresh();
                         }}
                       >
-                        <XCircle size={14} /> 打回重新拆分
+                        <XCircle size={14} /> 拒绝修改
+                      </Button>
+                      <Button
+                        variant="success"
+                        onClick={async () => {
+                          if (!activeWsId) return;
+                          try {
+                            await api.submitApproval(activeWsId, selected.approval_id, {
+                              verdict: "approve",
+                              summary: "批准事务型运行期图补丁",
+                            });
+                            toast.ok("图补丁已事务应用到活体工作流");
+                            await onRefresh();
+                          } catch (e) {
+                            toast.err(`应用补丁失败：${String(e)}`);
+                          }
+                        }}
+                      >
+                        <CheckCircle2 size={14} /> 批准并事务应用补丁
                       </Button>
                     </div>
                   )}
@@ -686,8 +921,9 @@ export function ApprovalCenterView({ workspaceId, approvals, onRefresh }: Props)
                               variant="outline"
                               size="xs"
                               onClick={async () => {
+                                if (!activeWsId) return;
                                 await api.resolveReviewThread(
-                                  workspaceId,
+                                  activeWsId,
                                   selected.flow_id,
                                   t.thread_id
                                 );

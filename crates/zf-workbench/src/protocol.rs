@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use zf_contracts::model::ApprovalVerdict;
 
 use crate::service::{
-    AgentProfileInput, ChatAttachmentInput, HostInfoDto, MarketPublishParams, RuntimeConfigInput,
+    AgentProfileInput, ChatAttachmentInput, EffectiveNodeConfigInput, HostInfoDto,
+    MarketPublishParams, NodeOverrideInput, RuntimeConfigInput, SaveSharedSkillInput,
     SharedMcpInput, WorkspaceConfigInput,
 };
 use crate::state::WorkbenchBackend;
@@ -752,6 +753,255 @@ pub async fn dispatch_rpc(
             Ok(serde_json::Value::Null)
         }
         "scan_local_mcps" => to_json(backend.svc_scan_local_mcps()?),
+        "list_all_flows_overview" => to_json(backend.svc_list_all_flows_overview().await?),
+        "preview_effective_node_config" => {
+            #[derive(Deserialize)]
+            struct P {
+                input: EffectiveNodeConfigInput,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_preview_effective_node_config(p.input)?)
+        }
+        "save_shared_skill" => {
+            #[derive(Deserialize)]
+            struct P {
+                input: SaveSharedSkillInput,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_save_shared_skill(p.input)?)
+        }
+        "test_shared_mcp" => {
+            #[derive(Deserialize)]
+            struct P {
+                input: SharedMcpInput,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_test_shared_mcp(p.input).await?)
+        }
+        "update_node_overrides" => {
+            #[derive(Deserialize)]
+            struct P {
+                input: NodeOverrideInput,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_update_node_overrides(p.input).await?)
+        }
+        "apply_graph_patch_tx" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                patch: zf_contracts::model::GraphPatchTx,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_apply_graph_patch_tx(&p.workspace_id, &p.flow_id, p.patch)
+                    .await?,
+            )
+        }
+        "propose_graph_patch" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                node_key: String,
+                reason: String,
+                patch: zf_contracts::model::GraphPatchTx,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_propose_graph_patch(
+                        &p.workspace_id,
+                        &p.flow_id,
+                        &p.node_key,
+                        &p.reason,
+                        p.patch,
+                    )
+                    .await?,
+            )
+        }
+        "update_flow_resilience" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                autonomy_profile: zf_contracts::dsl::AutonomyProfile,
+                resilience: zf_contracts::dsl::ResiliencePolicy,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_update_flow_resilience(
+                        &p.workspace_id,
+                        &p.flow_id,
+                        p.autonomy_profile,
+                        p.resilience,
+                    )
+                    .await?,
+            )
+        }
+        "list_watchdog_health" => to_json(backend.svc_list_watchdog_health().await?),
+        "get_metrics_summary" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(default)]
+                flow_id: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_get_metrics_summary(p.flow_id.as_deref())?)
+        }
+        "list_workspace_worktrees" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_list_workspace_worktrees(&p.workspace_id)?)
+        }
+        "merge_worktree" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                worktree_path: String,
+                target_branch: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_merge_worktree(
+                &p.workspace_id,
+                &p.worktree_path,
+                &p.target_branch,
+            )?)
+        }
+        "remove_worktree" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                worktree_path: String,
+                #[serde(default)]
+                force: bool,
+            }
+            let p: P = parse_params(params)?;
+            backend.svc_remove_worktree(&p.workspace_id, &p.worktree_path, p.force)?;
+            Ok(serde_json::Value::Null)
+        }
+        "list_notification_channels" => to_json(backend.svc_list_notification_channels()?),
+        "save_notification_channel" => {
+            #[derive(Deserialize)]
+            struct P {
+                input: crate::service::NotificationChannelInput,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_save_notification_channel(p.input)?)
+        }
+        "delete_notification_channel" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+            }
+            let p: P = parse_params(params)?;
+            backend.svc_delete_notification_channel(&p.id)?;
+            Ok(serde_json::Value::Null)
+        }
+        "test_notification_channel" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_test_notification_channel(&p.id).await?)
+        }
+        "fork_flow_from_node" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                request: zf_contracts::model::TimeTravelForkRequest,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_fork_flow_from_node(&p.workspace_id, &p.request)
+                    .await?,
+            )
+        }
+        "export_flow_as_playbook" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                request: zf_contracts::model::PlaybookExportRequest,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_export_flow_as_playbook(&p.workspace_id, &p.flow_id, &p.request)
+                    .await?,
+            )
+        }
+        "market_list_package_files" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+                #[serde(default)]
+                version: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_market_list_package_files(&p.id, &p.version)?)
+        }
+        "market_read_package_file" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+                #[serde(default)]
+                version: String,
+                rel_path: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend.svc_market_read_package_file(&p.id, &p.version, &p.rel_path)?,
+            )
+        }
+        "market_save_package_file" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+                #[serde(default)]
+                version: String,
+                rel_path: String,
+                content: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_market_save_package_file(
+                &p.id,
+                &p.version,
+                &p.rel_path,
+                &p.content,
+            )?)
+        }
+        "market_delete_package_file" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+                #[serde(default)]
+                version: String,
+                rel_path: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_market_delete_package_file(
+                &p.id,
+                &p.version,
+                &p.rel_path,
+            )?)
+        }
+        "studio_copilot_generate" => {
+            #[derive(Deserialize)]
+            struct P {
+                request: zf_contracts::model::StudioCopilotRequest,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_studio_copilot_generate(&p.request).await?)
+        }
         other => Err(format!("未知远端 RPC 方法: `{other}`")),
     }
 }

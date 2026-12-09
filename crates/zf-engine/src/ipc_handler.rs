@@ -776,10 +776,53 @@ impl EngineIpcHandler {
                 }
             }
             IpcCommand::GraphPatch { patch_json } => {
+                // v4.0 事务型热改图：优先识别 GraphPatchTx（AI 提议必须进入人工审批门禁；人类可直接应用）
+                if let Ok(tx) = serde_json::from_value::<zf_contracts::model::GraphPatchTx>(
+                    patch_json.clone(),
+                ) {
+                    if matches!(claims.role, zf_contracts::model::RunRole::Human) {
+                        return match self.engine.apply_graph_patch_tx(flow_id, tx, "human") {
+                            Ok(outcome) => IpcResponse::Ok {
+                                data: serde_json::to_value(outcome).unwrap_or_default(),
+                            },
+                            Err(e) => IpcResponse::Err {
+                                code: "PATCH_FAILED".into(),
+                                message: e.to_string(),
+                            },
+                        };
+                    }
+                    let reason = if tx.reason.trim().is_empty() {
+                        "编排 Agent 请求动态调整工作流图".to_string()
+                    } else {
+                        tx.reason.clone()
+                    };
+                    let target_node = tx
+                        .scope_node_key
+                        .clone()
+                        .unwrap_or_else(|| "_orchestrator".to_string());
+                    return match self.engine.propose_graph_patch(
+                        flow_id,
+                        &target_node,
+                        "orchestrator",
+                        &reason,
+                        tx,
+                    ) {
+                        Ok(apr) => IpcResponse::Suspended {
+                            approval_id: apr.approval_id,
+                            message: "AI 运行期改图补丁已提交审批中心，待人类批准后事务应用".into(),
+                        },
+                        Err(e) => IpcResponse::Err {
+                            code: "PATCH_VALIDATION_FAILED".into(),
+                            message: e.to_string(),
+                        },
+                    };
+                }
+
+                // 兼容旧版单节点 NodeSpec 补丁
                 let Ok(node_spec) = serde_json::from_value::<NodeSpec>(patch_json) else {
                     return IpcResponse::Err {
                         code: "INVALID_PATCH".into(),
-                        message: "补丁 JSON 不是合法的 NodeSpec".into(),
+                        message: "补丁 JSON 既不是合法的 GraphPatchTx，也不是合法的 NodeSpec".into(),
                     };
                 };
                 match self.engine.apply_graph_patch(flow_id, node_spec) {

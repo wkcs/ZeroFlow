@@ -29,8 +29,9 @@ interface Props {
 const KIND_META: Record<ApprovalKind, { label: string; tone: "accent" | "warn" | "info" }> = {
   question: { label: "AI 提问", tone: "info" },
   permission: { label: "权限审批", tone: "warn" },
-  plan_gate: { label: "Plan 展开审批", tone: "accent" },
+  plan_gate: { label: "幽灵裂化审批", tone: "accent" },
   artifact_review: { label: "交付件评审", tone: "accent" },
+  graph_patch: { label: "运行期热改图", tone: "warn" },
 };
 
 export function InlineApprovalDock({
@@ -500,6 +501,52 @@ export function InlineApprovalDock({
                 onClick={onOpenApprovalCenter}
               >
                 行级 Gerrit 评审
+              </button>
+            </div>
+          </>
+        )}
+
+        {active.payload.kind === "graph_patch" && (
+          <>
+            <div className="zf-inline-approval-title">{active.payload.title}</div>
+            <div className="zf-inline-perm-meta">
+              <span>
+                理由：{active.payload.reason || "运行期图补丁提案"}（{active.payload.patch.ops.length} 项变更）
+              </span>
+            </div>
+            <div className="zf-inline-approval-actions">
+              <button
+                type="button"
+                className="zf-inline-act-btn is-success"
+                disabled={submitting}
+                onClick={() =>
+                  void submit({
+                    verdict: "approve",
+                    summary: "批准并事务应用运行期图补丁",
+                  })
+                }
+              >
+                <CheckCircle2 size={13} /> 批准应用
+              </button>
+              <button
+                type="button"
+                className="zf-inline-act-btn is-danger"
+                disabled={submitting}
+                onClick={() =>
+                  void submit({
+                    verdict: "deny",
+                    reason: "拒绝此运行期改图补丁",
+                  })
+                }
+              >
+                <XCircle size={13} /> 拒绝
+              </button>
+              <button
+                type="button"
+                className="zf-inline-act-btn is-ghost"
+                onClick={onOpenApprovalCenter}
+              >
+                查看补丁详情
               </button>
             </div>
           </>

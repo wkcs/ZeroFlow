@@ -10,7 +10,7 @@ use thiserror::Error;
 use tokio::sync::oneshot;
 use zf_contracts::model::{
     ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict, ArtifactType, CommentSeverity,
-    InlineComment, InlineCommentThread, PlanGateTaskSummary, ThreadStatus,
+    GraphPatchTx, InlineComment, InlineCommentThread, PlanGateTaskSummary, ThreadStatus,
 };
 use zf_store::{ApprovalRecord, Store, StoreError};
 
@@ -101,6 +101,7 @@ impl ApprovalHub {
         node_key: &str,
         summary: &str,
         tasks: Vec<PlanGateTaskSummary>,
+        max_concurrency: Option<u32>,
     ) -> Result<ApprovalRecord, ApprovalError> {
         self.create_approval(
             flow_id,
@@ -110,6 +111,30 @@ impl ApprovalHub {
                 title: format!("请确认动态工作流展开计划 ({node_key})"),
                 summary: summary.to_string(),
                 tasks,
+                max_concurrency,
+            },
+            None,
+        )
+    }
+
+    pub fn create_graph_patch_approval(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        proposed_by: &str,
+        reason: &str,
+        patch: GraphPatchTx,
+    ) -> Result<ApprovalRecord, ApprovalError> {
+        let count = patch.ops.len();
+        self.create_approval(
+            flow_id,
+            node_key,
+            ApprovalKind::GraphPatch,
+            ApprovalPayload::GraphPatch {
+                title: format!("运行期工作流图补丁审批 ({count} 项变更)"),
+                reason: reason.to_string(),
+                proposed_by: proposed_by.to_string(),
+                patch,
             },
             None,
         )
