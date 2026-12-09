@@ -180,6 +180,7 @@ pub fn ensure_node_transition(
                 | NodeStatus::Ready
                 | NodeStatus::Expanding
                 | NodeStatus::Reworking
+                | NodeStatus::Skipped
                 | NodeStatus::Cancelled
         ) | (
             NodeStatus::Verifying,
@@ -202,7 +203,10 @@ pub fn ensure_node_transition(
                 | NodeStatus::Cancelled
         ) | (
             NodeStatus::Failed,
-            NodeStatus::Expanding
+            NodeStatus::Expanding | NodeStatus::Skipped
+        ) | (
+            NodeStatus::Skipped,
+            NodeStatus::Ready | NodeStatus::Reworking
         ) | (
             NodeStatus::Completed | NodeStatus::Failed | NodeStatus::Cancelled,
             NodeStatus::Reworking | NodeStatus::Running

@@ -1,5 +1,17 @@
 import { useEffect, useState } from "react";
-import { Bot, Check, Lock, Plus, RotateCcw, Save, Search, Trash2 } from "lucide-react";
+import {
+  Bot,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Lock,
+  Plus,
+  RotateCcw,
+  Save,
+  Search,
+  Shield,
+  Trash2,
+} from "lucide-react";
 import { api } from "../api";
 import {
   Badge,
@@ -12,7 +24,6 @@ import {
   PanelBody,
   PanelFooter,
   PanelHeader,
-  SegmentedControl,
   Select,
   Textarea,
   toast,
@@ -48,30 +59,15 @@ const MANDATORY_HOOK_DEFS: Array<{
   matcher: string;
   command: string;
 }> = [
-  {
-    id: "zf-hook-pre-tool",
-    event: "PreToolUse",
-    matcher: "*",
-    command: "zf hook pre-tool",
-  },
+  { id: "zf-hook-pre-tool", event: "PreToolUse", matcher: "*", command: "zf hook pre-tool" },
   {
     id: "zf-hook-session-start",
     event: "SessionStart",
     matcher: "startup|resume|compact",
     command: "zf hook session-start",
   },
-  {
-    id: "zf-hook-stop",
-    event: "Stop",
-    matcher: "*",
-    command: "zf hook stop",
-  },
-  {
-    id: "zf-hook-post-tool",
-    event: "PostToolUse",
-    matcher: "*",
-    command: "zf hook post-tool",
-  },
+  { id: "zf-hook-stop", event: "Stop", matcher: "*", command: "zf hook stop" },
+  { id: "zf-hook-post-tool", event: "PostToolUse", matcher: "*", command: "zf hook post-tool" },
 ];
 
 const MANDATORY_HOOK_IDS = new Set(MANDATORY_HOOK_DEFS.map((h) => h.id));
@@ -123,7 +119,7 @@ export function AgentsView({
   const [selectedId, setSelectedId] = useState<string>(agents[0]?.id ?? "");
   const [isNew, setIsNew] = useState(false);
   const [query, setQuery] = useState("");
-  const [tab, setTab] = useState<"basic" | "skills" | "mcps" | "cli" | "hooks" | "prompt">("basic");
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const [id, setId] = useState("");
@@ -141,7 +137,6 @@ export function AgentsView({
   const [mcps, setMcps] = useState<string[]>(["zeroflow-core"]);
   const [auditEnabled, setAuditEnabled] = useState(true);
   const [customHooks, setCustomHooks] = useState<AgentHookConfig[]>([]);
-  const [cliText, setCliText] = useState("");
   const [envPairs, setEnvPairs] = useState<Array<{ key: string; value: string }>>([]);
   const [systemPrompt, setSystemPrompt] = useState("");
 
@@ -166,10 +161,13 @@ export function AgentsView({
     setAuditEnabled(auditHook ? auditHook.enabled : true);
     setCustomHooks(
       selected.hooks
-        .filter((h) => h.kind === "command" || (!MANDATORY_HOOK_IDS.has(h.id) && h.id !== "audit-and-telemetry"))
+        .filter(
+          (h) =>
+            h.kind === "command" ||
+            (!MANDATORY_HOOK_IDS.has(h.id) && h.id !== "audit-and-telemetry")
+        )
         .map((h) => ({ ...h }))
     );
-    setCliText(selected.cli_tools.filter((c) => c !== "zf").join(", "));
     setEnvPairs(Object.entries(selected.env).map(([key, value]) => ({ key, value })));
     setSystemPrompt(selected.system_prompt);
   }, [selected?.id, selected?.updated_at, isNew]);
@@ -191,10 +189,9 @@ export function AgentsView({
     setMcps(["zeroflow-core"]);
     setAuditEnabled(true);
     setCustomHooks([]);
-    setCliText("");
     setEnvPairs([]);
-    setSystemPrompt("# Agent\n\n");
-    setTab("basic");
+    setSystemPrompt("# 角色职责与交付准则\n\n");
+    setShowAdvanced(false);
   };
 
   const boundRt = runtimeConfigs.find((r) => r.runtime_id === runtimeId) ?? null;
@@ -219,19 +216,10 @@ export function AgentsView({
     );
   });
 
-  const toggleSkill = (sid: string) => {
-    setSkills((prev) => (prev.includes(sid) ? prev.filter((x) => x !== sid) : [...prev, sid]));
-  };
-
-  const toggleMcp = (mid: string) => {
-    if (mid === "zeroflow-core") return;
-    setMcps((prev) => (prev.includes(mid) ? prev.filter((x) => x !== mid) : [...prev, mid]));
-  };
-
   const handleSave = async () => {
     const cleanId = id.trim();
     if (!cleanId) {
-      toast.err("请填写 ID");
+      toast.err("请填写 Agent ID");
       return;
     }
     setSaving(true);
@@ -246,7 +234,6 @@ export function AgentsView({
         ...(auditEnabled ? [buildBuiltinHookConfig("audit-and-telemetry", true)] : []),
         ...customHooks.filter((h) => h.id.trim() || h.command.trim()),
       ];
-      const cliTools = Array.from(new Set(["zf", ...parseCommaList(cliText)]));
       const input: AgentProfileInput = {
         id: cleanId,
         name: name.trim() || cleanId,
@@ -258,7 +245,7 @@ export function AgentsView({
         skills,
         mcps: Array.from(new Set(["zeroflow-core", ...mcps])),
         hooks,
-        cli_tools: cliTools,
+        cli_tools: ["zf"],
         tools_policy: {
           allow_shell: allowShell,
           allow_file_write: allowFileWrite,
@@ -273,7 +260,7 @@ export function AgentsView({
       onUpdated(next);
       setIsNew(false);
       setSelectedId(saved.id);
-      toast.ok(`已保存 ${saved.id}`);
+      toast.ok(`已保存 Agent「${saved.name}」`);
     } catch (e) {
       toast.err(String(e));
     } finally {
@@ -289,7 +276,7 @@ export function AgentsView({
       const next = await api.listAgents();
       onUpdated(next);
       setSelectedId(restored.id);
-      toast.ok(`已重置 ${restored.id}`);
+      toast.ok(`已重置内置角色 ${restored.id}`);
     } catch (e) {
       toast.err(String(e));
     } finally {
@@ -318,30 +305,30 @@ export function AgentsView({
       <div className="zf-view-header">
         <div className="zf-view-title-group">
           <Bot size={17} style={{ color: "var(--zf-text-secondary)" }} />
-          <h2 className="zf-view-title">Agents</h2>
+          <h2 className="zf-view-title">Agent 角色预设</h2>
           <Badge variant="neutral" className="zf-tabular">
             {agents.length}
           </Badge>
         </div>
 
         <Button variant="primary" size="sm" onClick={handleStartCreate}>
-          <Plus size={14} /> 新建
+          <Plus size={14} /> 新建角色
         </Button>
       </div>
 
       <div className="zf-config-split">
         <Panel>
-          <PanelHeader title="Agents" icon={<Bot size={14} />} />
+          <PanelHeader title="角色列表" icon={<Bot size={14} />} />
           <PanelBody>
             <Input
               leftIcon={<Search size={13} />}
-              placeholder="筛选..."
+              placeholder="搜索角色名称或 ID..."
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
 
             {filteredAgents.length === 0 ? (
-              <EmptyState icon={<Bot size={16} />} title="暂无 Agent" />
+              <EmptyState icon={<Bot size={16} />} title="暂无匹配 Agent" />
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 {filteredAgents.map((a) => {
@@ -362,10 +349,10 @@ export function AgentsView({
                         <strong style={{ fontSize: "var(--zf-text-sm)" }}>{a.name}</strong>
                         <div style={{ display: "inline-flex", gap: 4 }}>
                           <Badge variant={a.role_kind === "orchestrator" ? "accent" : "neutral"}>
-                            {a.role_kind}
+                            {a.role_kind === "orchestrator" ? "编排" : "执行"}
                           </Badge>
                           <Badge variant={a.source === "builtin" ? "ok" : "warn"}>
-                            {a.source}
+                            {a.source === "builtin" ? "内置" : "自定义"}
                           </Badge>
                         </div>
                       </div>
@@ -404,421 +391,267 @@ export function AgentsView({
         <Panel>
           {!isNew && !selected ? (
             <PanelBody>
-              <EmptyState icon={<Bot size={18} />} title="选择或新建 Agent" />
+              <EmptyState icon={<Bot size={18} />} title="选择或新建 Agent 角色" />
             </PanelBody>
           ) : (
             <>
-              <PanelHeader>
-                <SegmentedControl<"basic" | "skills" | "mcps" | "cli" | "hooks" | "prompt">
-                  fullWidth
-                  value={tab}
-                  onChange={setTab}
-                  options={[
-                    { value: "basic", label: "基础" },
-                    { value: "skills", label: "Skills", count: skills.length },
-                    { value: "mcps", label: "MCP", count: mcps.length },
-                    { value: "cli", label: "CLI" },
-                    { value: "hooks", label: "Hooks" },
-                    { value: "prompt", label: "提示词" },
-                  ]}
-                />
-              </PanelHeader>
+              <PanelHeader
+                title={isNew ? "新建 Agent 角色预设" : `${selected?.name ?? id} (${selected?.id ?? id})`}
+                icon={<Bot size={14} />}
+                actions={
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <Badge variant="ok">
+                      <Shield size={10} /> 内核必启安全基线已就绪
+                    </Badge>
+                  </div>
+                }
+              />
 
-              <PanelBody>
-                {tab === "basic" && (
-                  <>
-                    <div className="zf-form-grid-2">
-                      <Field label="ID">
-                        <Input
-                          value={id}
-                          disabled={!isNew}
-                          placeholder="rust-architect"
-                          onChange={(e) => setId(e.target.value)}
-                        />
-                      </Field>
+              {/* v4.0 单页渐进式表单（废除 6 个割裂子 Tab 与废弃 CLI 字段） */}
+              <PanelBody style={{ gap: 16 }}>
+                <section className="zf-agent-form-block">
+                  <div className="zf-agent-form-block-title">身份与执行模型</div>
+                  <div className="zf-form-grid-2">
+                    <Field label="角色 ID">
+                      <Input
+                        className="zf-mono"
+                        value={id}
+                        disabled={!isNew}
+                        placeholder="rust-architect"
+                        onChange={(e) => setId(e.target.value)}
+                      />
+                    </Field>
+                    <Field label="显示名称">
+                      <Input
+                        value={name}
+                        placeholder="Rust 架构师"
+                        onChange={(e) => setName(e.target.value)}
+                      />
+                    </Field>
+                  </div>
 
-                      <Field label="名称">
-                        <Input
-                          value={name}
-                          placeholder="Rust 架构师"
-                          onChange={(e) => setName(e.target.value)}
-                        />
-                      </Field>
-                    </div>
+                  <div className="zf-form-grid-2">
+                    <Field label="角色职责">
+                      <Select value={roleKind} onChange={(e) => setRoleKind(e.target.value)}>
+                        <option value="executor">执行者（负责节点具体工程任务）</option>
+                        <option value="orchestrator">编排者（负责监督与动态路由）</option>
+                      </Select>
+                    </Field>
+                    <Field label="简介">
+                      <Input
+                        value={description}
+                        placeholder="一句话描述该角色的专长"
+                        onChange={(e) => setDescription(e.target.value)}
+                      />
+                    </Field>
+                  </div>
 
-                    <div className="zf-form-grid-2">
-                      <Field label="角色">
-                        <Select value={roleKind} onChange={(e) => setRoleKind(e.target.value)}>
-                          <option value="executor">执行者</option>
-                          <option value="orchestrator">编排者</option>
-                        </Select>
-                      </Field>
-
-                      <Field label="描述">
-                        <Input
-                          value={description}
-                          onChange={(e) => setDescription(e.target.value)}
-                        />
-                      </Field>
-                    </div>
-
-                    <div className="zf-form-grid-2">
-                      <Field label="Runtime">
-                        <Select
-                          value={runtimeId}
-                          onChange={(e) => {
-                            setRuntimeId(e.target.value);
-                            setModelId("");
-                            setReasoningEffort("");
-                          }}
-                        >
-                          <option value="">跟随默认</option>
-                          {runtimeConfigs
-                            .filter((rt) => rt.enabled || rt.runtime_id === runtimeId)
-                            .map((rt) => (
-                              <option
-                                key={rt.runtime_id}
-                                value={rt.runtime_id}
-                                disabled={!rt.enabled}
-                              >
-                                {rt.display_name} · {RUNTIME_STATUS_LABEL[rt.status]}
-                              </option>
-                            ))}
-                        </Select>
-                      </Field>
-
-                      <Field label="模型">
-                        <Select
-                          value={modelId}
-                          disabled={!runtimeId}
-                          onChange={(e) => {
-                            setModelId(e.target.value);
-                            setReasoningEffort("");
-                          }}
-                        >
-                          <option value="">
-                            跟随 Runtime 默认{boundRt?.default_model ? ` (${boundRt.default_model})` : ""}
+                  <div className="zf-form-grid-2">
+                    <Field label="默认 Runtime">
+                      <Select
+                        value={runtimeId}
+                        onChange={(e) => {
+                          setRuntimeId(e.target.value);
+                          setModelId("");
+                          setReasoningEffort("");
+                        }}
+                      >
+                        <option value="">跟随项目 / 全局默认</option>
+                        {runtimeConfigs
+                          .filter((rt) => rt.enabled || rt.runtime_id === runtimeId)
+                          .map((rt) => (
+                            <option
+                              key={rt.runtime_id}
+                              value={rt.runtime_id}
+                              disabled={!rt.enabled}
+                            >
+                              {rt.display_name} · {RUNTIME_STATUS_LABEL[rt.status]}
+                            </option>
+                          ))}
+                      </Select>
+                    </Field>
+                    <Field label="默认模型">
+                      <Select
+                        value={modelId}
+                        disabled={!runtimeId}
+                        onChange={(e) => {
+                          setModelId(e.target.value);
+                          setReasoningEffort("");
+                        }}
+                      >
+                        <option value="">
+                          跟随 Runtime 默认{boundRt?.default_model ? ` (${boundRt.default_model})` : ""}
+                        </option>
+                        {hasMissingModelFallback && <option value={modelId}>{modelId}</option>}
+                        {scannedModels.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.display_name} ({m.id})
                           </option>
-                          {hasMissingModelFallback && <option value={modelId}>{modelId}</option>}
-                          {scannedModels.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.display_name} ({m.id})
-                            </option>
-                          ))}
-                        </Select>
-                      </Field>
-                    </div>
+                        ))}
+                      </Select>
+                    </Field>
+                  </div>
 
-                    {supportedEfforts.length > 0 && (
-                      <Field label="思考等级">
-                        <Select
-                          value={reasoningEffort}
-                          onChange={(e) => setReasoningEffort(e.target.value)}
-                        >
-                          <option value="">跟随默认</option>
-                          {supportedEfforts.map((eff) => (
-                            <option key={eff} value={eff}>
-                              {eff}
-                              {effectiveModelObj?.default_reasoning_effort === eff ? " (默认)" : ""}
-                            </option>
-                          ))}
-                        </Select>
-                      </Field>
-                    )}
+                  {supportedEfforts.length > 0 && (
+                    <Field label="思考等级">
+                      <Select
+                        value={reasoningEffort}
+                        onChange={(e) => setReasoningEffort(e.target.value)}
+                      >
+                        <option value="">跟随模型默认</option>
+                        {supportedEfforts.map((eff) => (
+                          <option key={eff} value={eff}>
+                            {eff}
+                            {effectiveModelObj?.default_reasoning_effort === eff ? " (默认)" : ""}
+                          </option>
+                        ))}
+                      </Select>
+                    </Field>
+                  )}
+                </section>
 
-                    <div className="zf-form-grid-2">
-                      <Field label="Worktree">
-                        <Select
-                          value={worktreeIsolation}
-                          onChange={(e) => setWorktreeIsolation(e.target.value)}
-                        >
-                          <option value="">默认</option>
-                          <option value="isolated">隔离</option>
-                          <option value="shared">共享</option>
-                        </Select>
-                      </Field>
-
-                      <Field label="禁用工具">
-                        <Input
-                          value={disallowedText}
-                          placeholder="逗号分隔"
-                          onChange={(e) => setDisallowedText(e.target.value)}
-                        />
-                      </Field>
-                    </div>
-
-                    <div style={{ display: "flex", gap: 18, flexWrap: "wrap", fontSize: "var(--zf-text-xs)" }}>
-                      <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        <input
-                          type="checkbox"
-                          checked={allowShell}
-                          onChange={(e) => setAllowShell(e.target.checked)}
-                        />
-                        允许 Shell
-                      </label>
-                      <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        <input
-                          type="checkbox"
-                          checked={allowFileWrite}
-                          onChange={(e) => setAllowFileWrite(e.target.checked)}
-                        />
-                        允许写文件
-                      </label>
-                    </div>
-                  </>
-                )}
-
-                {tab === "skills" && (
-                  sharedSkills.length === 0 ? (
-                    <EmptyState title="暂无 Skill" />
-                  ) : (
-                    <div className="zf-picker-grid">
+                <section className="zf-agent-form-block">
+                  <div className="zf-agent-form-block-title">能力包（Skills 与 MCP）</div>
+                  <Field label={`已启用 Skills (${skills.length})`} hint="zf-core 与编排协议技能由内核自动注入">
+                    <div className="zf-studio-toggle-chips">
                       {sharedSkills.map((sk) => {
                         const checked = skills.includes(sk.id);
                         return (
                           <button
                             key={sk.id}
                             type="button"
-                            className={`zf-picker-card ${checked ? "is-checked" : ""}`.trim()}
-                            onClick={() => toggleSkill(sk.id)}
+                            className={`zf-studio-toggle-chip ${checked ? "is-active" : ""}`.trim()}
+                            onClick={() =>
+                              setSkills((prev) =>
+                                prev.includes(sk.id)
+                                  ? prev.filter((x) => x !== sk.id)
+                                  : [...prev, sk.id]
+                              )
+                            }
                           >
-                            <span
-                              style={{
-                                width: 16,
-                                height: 16,
-                                marginTop: 2,
-                                borderRadius: 4,
-                                border: "1px solid var(--zf-border-strong)",
-                                display: "inline-flex",
-                                alignItems: "center",
-                                justifyContent: "center",
-                                background: checked ? "var(--zf-accent)" : "transparent",
-                                color: "var(--zf-accent-fg)",
-                                flexShrink: 0,
-                              }}
-                            >
-                              {checked && <Check size={11} />}
-                            </span>
-                            <span style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
-                              <strong style={{ fontSize: "var(--zf-text-xs)" }}>{sk.name}</strong>
-                              <code className="zf-mono" style={{ fontSize: "10.5px", color: "var(--zf-text-muted)" }}>
-                                {sk.id}
-                              </code>
-                              {sk.description && (
-                                <span style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-secondary)" }}>
-                                  {sk.description}
-                                </span>
-                              )}
-                            </span>
+                            {checked && <Check size={10} />}
+                            <span>{sk.name}</span>
                           </button>
                         );
                       })}
                     </div>
-                  )
-                )}
+                  </Field>
 
-                {tab === "mcps" && (
-                  <div className="zf-picker-grid">
-                    {sharedMcps.map((mcp) => {
-                      const locked = mcp.id === "zeroflow-core";
-                      const checked = locked || mcps.includes(mcp.id);
-                      return (
-                        <button
-                          key={mcp.id}
-                          type="button"
-                          className={`zf-picker-card ${checked ? "is-checked" : ""}`.trim()}
-                          onClick={() => toggleMcp(mcp.id)}
-                          style={locked ? { cursor: "default" } : undefined}
-                        >
-                          <span
-                            style={{
-                              width: 16,
-                              height: 16,
-                              marginTop: 2,
-                              borderRadius: 4,
-                              border: "1px solid var(--zf-border-strong)",
-                              display: "inline-flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                              background: checked ? "var(--zf-accent)" : "transparent",
-                              color: "var(--zf-accent-fg)",
-                              flexShrink: 0,
+                  <Field label={`已挂载 MCP (${mcps.length})`}>
+                    <div className="zf-studio-toggle-chips">
+                      {sharedMcps.map((m) => {
+                        const locked = m.id === "zeroflow-core";
+                        const checked = locked || mcps.includes(m.id);
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            className={`zf-studio-toggle-chip ${checked ? "is-active" : ""}`.trim()}
+                            onClick={() => {
+                              if (locked) return;
+                              setMcps((prev) =>
+                                prev.includes(m.id)
+                                  ? prev.filter((x) => x !== m.id)
+                                  : [...prev, m.id]
+                              );
                             }}
                           >
-                            {locked ? <Lock size={10} /> : checked ? <Check size={11} /> : null}
-                          </span>
-                          <span style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
-                            <span style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                              <strong style={{ fontSize: "var(--zf-text-xs)" }}>{mcp.name}</strong>
-                              <Badge variant="accent" mono>
-                                {mcp.transport}
-                              </Badge>
-                            </span>
-                            <code className="zf-mono" style={{ fontSize: "10.5px", color: "var(--zf-text-muted)" }}>
-                              {mcp.id}
-                            </code>
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
+                            {locked ? <Lock size={10} /> : checked ? <Check size={10} /> : null}
+                            <span>{m.name}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </Field>
+                </section>
 
-                {tab === "cli" && (
-                  <>
-                    <Field label="CLI 工具">
-                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <Badge variant="ok" mono>
-                          <Lock size={10} /> zf
-                        </Badge>
-                        <div style={{ flex: 1 }}>
-                          <Input
-                            value={cliText}
-                            placeholder="git, cargo, npm"
-                            onChange={(e) => setCliText(e.target.value)}
+                <section className="zf-agent-form-block">
+                  <div className="zf-agent-form-block-title">系统提示词 (System Prompt)</div>
+                  <Textarea
+                    rows={8}
+                    className="zf-mono"
+                    value={systemPrompt}
+                    placeholder="定义该角色的工程方法论、交付标准与严守边界..."
+                    onChange={(e) => setSystemPrompt(e.target.value)}
+                  />
+                </section>
+
+                <section className="zf-agent-form-block">
+                  <button
+                    type="button"
+                    className="zf-inline-disclosure-btn"
+                    onClick={() => setShowAdvanced((prev) => !prev)}
+                  >
+                    {showAdvanced ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <span>
+                      高级权限、自定义 Hooks 与环境变量
+                      {customHooks.length + envPairs.length > 0
+                        ? ` (${customHooks.length} Hooks · ${envPairs.length} Env)`
+                        : ""}
+                    </span>
+                  </button>
+
+                  {showAdvanced && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 10 }}>
+                      <div style={{ display: "flex", gap: 18, flexWrap: "wrap", fontSize: "var(--zf-text-xs)" }}>
+                        <label className="zf-studio-check-label">
+                          <input
+                            type="checkbox"
+                            checked={allowShell}
+                            onChange={(e) => setAllowShell(e.target.checked)}
                           />
-                        </div>
+                          <span>允许执行 Shell</span>
+                        </label>
+                        <label className="zf-studio-check-label">
+                          <input
+                            type="checkbox"
+                            checked={allowFileWrite}
+                            onChange={(e) => setAllowFileWrite(e.target.checked)}
+                          />
+                          <span>允许写文件</span>
+                        </label>
+                        <label className="zf-studio-check-label">
+                          <input
+                            type="checkbox"
+                            checked={auditEnabled}
+                            onChange={(e) => setAuditEnabled(e.target.checked)}
+                          />
+                          <span>启用工具审计遥测</span>
+                        </label>
                       </div>
-                    </Field>
 
-                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                        <strong style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)" }}>
-                          环境变量 ({envPairs.length})
-                        </strong>
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          onClick={() => setEnvPairs((prev) => [...prev, { key: "", value: "" }])}
-                        >
-                          <Plus size={12} /> 添加
-                        </Button>
-                      </div>
-
-                      {envPairs.map((row, idx) => (
-                        <div key={idx} className="zf-kv-row">
-                          <Input
-                            placeholder="KEY"
-                            value={row.key}
-                            onChange={(e) =>
-                              setEnvPairs((prev) =>
-                                prev.map((r, i) => (i === idx ? { ...r, key: e.target.value } : r))
-                              )
-                            }
-                          />
-                          <Input
-                            placeholder="VALUE"
-                            value={row.value}
-                            onChange={(e) =>
-                              setEnvPairs((prev) =>
-                                prev.map((r, i) => (i === idx ? { ...r, value: e.target.value } : r))
-                              )
-                            }
-                          />
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            onClick={() => setEnvPairs((prev) => prev.filter((_, i) => i !== idx))}
+                      <div className="zf-form-grid-2">
+                        <Field label="Worktree 策略">
+                          <Select
+                            value={worktreeIsolation}
+                            onChange={(e) => setWorktreeIsolation(e.target.value)}
                           >
-                            <Trash2 size={13} />
-                          </Button>
-                        </div>
-                      ))}
-                    </div>
-                  </>
-                )}
-
-                {tab === "hooks" && (
-                  <>
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                      {MANDATORY_HOOK_DEFS.map((h) => (
-                        <div
-                          key={h.id}
-                          className="zf-hook-row"
-                          style={{
-                            flexDirection: "row",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            padding: "8px 10px",
-                          }}
-                        >
-                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                            <Lock size={12} style={{ color: "var(--zf-ok)" }} />
-                            <strong className="zf-mono" style={{ fontSize: "var(--zf-text-xs)" }}>
-                              {h.id}
-                            </strong>
-                            <Badge variant="neutral" mono>
-                              {h.event}
-                            </Badge>
-                          </span>
-                          <Badge variant="ok">内置</Badge>
-                        </div>
-                      ))}
-
-                      <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "var(--zf-text-xs)", paddingTop: 4 }}>
-                        <input
-                          type="checkbox"
-                          checked={auditEnabled}
-                          onChange={(e) => setAuditEnabled(e.target.checked)}
-                        />
-                        审计日志 (<code className="zf-inline-code">audit-and-telemetry</code>)
-                      </label>
-                    </div>
-
-                    <div
-                      style={{
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 8,
-                        paddingTop: 10,
-                        borderTop: "1px solid var(--zf-border-subtle)",
-                      }}
-                    >
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                        <strong style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)" }}>
-                          自定义 Hooks ({customHooks.length})
-                        </strong>
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          onClick={() =>
-                            setCustomHooks((prev) => [
-                              ...prev,
-                              {
-                                id: `hook-${prev.length + 1}`,
-                                kind: "command",
-                                event: "PostToolUse",
-                                matcher: "Edit|Write",
-                                command: "",
-                                timeout_ms: 15000,
-                                enabled: true,
-                              },
-                            ])
-                          }
-                        >
-                          <Plus size={12} /> 添加
-                        </Button>
+                            <option value="">跟随节点与项目设置</option>
+                            <option value="isolated">强制独立隔离</option>
+                            <option value="shared">共享工作区</option>
+                          </Select>
+                        </Field>
+                        <Field label="禁用工具黑名单" hint="逗号分隔">
+                          <Input
+                            className="zf-mono"
+                            value={disallowedText}
+                            placeholder="例如：AskUserQuestion"
+                            onChange={(e) => setDisallowedText(e.target.value)}
+                          />
+                        </Field>
                       </div>
 
-                      {customHooks.map((hk, idx) => (
-                        <div key={`${hk.id}-${idx}`} className="zf-hook-row">
-                          <div className="zf-form-grid-2">
-                            <Field label="ID">
-                              <Input
-                                value={hk.id}
-                                onChange={(e) =>
-                                  setCustomHooks((prev) =>
-                                    prev.map((row, i) => (i === idx ? { ...row, id: e.target.value } : row))
-                                  )
-                                }
-                              />
-                            </Field>
-                            <Field label="事件">
+                      <Field label={`自定义 Command Hooks (${customHooks.length})`}>
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          {customHooks.map((h, idx) => (
+                            <div key={idx} className="zf-kv-row" style={{ gridTemplateColumns: "110px 1fr 1fr auto" }}>
                               <Select
-                                value={hk.event}
+                                value={h.event}
                                 onChange={(e) =>
                                   setCustomHooks((prev) =>
-                                    prev.map((row, i) => (i === idx ? { ...row, event: e.target.value } : row))
+                                    prev.map((item, i) =>
+                                      i === idx ? { ...item, event: e.target.value } : item
+                                    )
                                   )
                                 }
                               >
@@ -826,114 +659,153 @@ export function AgentsView({
                                 <option value="PostToolUse">PostToolUse</option>
                                 <option value="Stop">Stop</option>
                               </Select>
-                            </Field>
-                          </div>
-
-                          <div className="zf-form-grid-2">
-                            <Field label="Matcher">
                               <Input
-                                value={hk.matcher}
-                                placeholder="Edit|Write"
+                                className="zf-mono"
+                                placeholder="matcher (*)"
+                                value={h.matcher}
                                 onChange={(e) =>
                                   setCustomHooks((prev) =>
-                                    prev.map((row, i) => (i === idx ? { ...row, matcher: e.target.value } : row))
-                                  )
-                                }
-                              />
-                            </Field>
-                            <Field label="超时 (ms)">
-                              <Input
-                                type="number"
-                                value={hk.timeout_ms ?? 15000}
-                                onChange={(e) =>
-                                  setCustomHooks((prev) =>
-                                    prev.map((row, i) =>
-                                      i === idx
-                                        ? { ...row, timeout_ms: Number(e.target.value) || null }
-                                        : row
+                                    prev.map((item, i) =>
+                                      i === idx ? { ...item, matcher: e.target.value } : item
                                     )
                                   )
                                 }
                               />
-                            </Field>
-                          </div>
-
-                          <Field label="命令">
-                            <Input
-                              value={hk.command}
-                              placeholder="cargo fmt --check"
-                              onChange={(e) =>
-                                setCustomHooks((prev) =>
-                                  prev.map((row, i) => (i === idx ? { ...row, command: e.target.value } : row))
-                                )
-                              }
-                            />
-                          </Field>
-
-                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--zf-text-xs)" }}>
-                              <input
-                                type="checkbox"
-                                checked={hk.enabled}
+                              <Input
+                                className="zf-mono"
+                                placeholder="shell command"
+                                value={h.command}
                                 onChange={(e) =>
                                   setCustomHooks((prev) =>
-                                    prev.map((row, i) => (i === idx ? { ...row, enabled: e.target.checked } : row))
+                                    prev.map((item, i) =>
+                                      i === idx ? { ...item, command: e.target.value } : item
+                                    )
                                   )
                                 }
                               />
-                              启用
-                            </label>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                onClick={() =>
+                                  setCustomHooks((prev) => prev.filter((_, i) => i !== idx))
+                                }
+                              >
+                                <Trash2 size={13} />
+                              </Button>
+                            </div>
+                          ))}
+                          <div>
                             <Button
-                              variant="ghost"
+                              variant="outline"
                               size="xs"
-                              onClick={() => setCustomHooks((prev) => prev.filter((_, i) => i !== idx))}
+                              onClick={() =>
+                                setCustomHooks((prev) => [
+                                  ...prev,
+                                  {
+                                    id: `custom-hook-${prev.length + 1}`,
+                                    kind: "command",
+                                    event: "PostToolUse",
+                                    matcher: "*",
+                                    command: "",
+                                    timeout_ms: 10000,
+                                    enabled: true,
+                                  },
+                                ])
+                              }
                             >
-                              <Trash2 size={12} /> 删除
+                              <Plus size={12} /> 添加 Hook
                             </Button>
                           </div>
                         </div>
-                      ))}
-                    </div>
-                  </>
-                )}
+                      </Field>
 
-                {tab === "prompt" && (
-                  <Textarea
-                    className="zf-mono"
-                    style={{ flex: 1, minHeight: 340, fontSize: 12 }}
-                    value={systemPrompt}
-                    onChange={(e) => setSystemPrompt(e.target.value)}
-                  />
-                )}
+                      <Field label={`角色专属环境变量 (${envPairs.length})`}>
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          {envPairs.map((row, idx) => (
+                            <div key={idx} className="zf-kv-row">
+                              <Input
+                                className="zf-mono"
+                                placeholder="KEY"
+                                value={row.key}
+                                onChange={(e) =>
+                                  setEnvPairs((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx ? { ...item, key: e.target.value } : item
+                                    )
+                                  )
+                                }
+                              />
+                              <Input
+                                className="zf-mono"
+                                placeholder="VALUE"
+                                value={row.value}
+                                onChange={(e) =>
+                                  setEnvPairs((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx ? { ...item, value: e.target.value } : item
+                                    )
+                                  )
+                                }
+                              />
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                onClick={() =>
+                                  setEnvPairs((prev) => prev.filter((_, i) => i !== idx))
+                                }
+                              >
+                                <Trash2 size={13} />
+                              </Button>
+                            </div>
+                          ))}
+                          <div>
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              onClick={() =>
+                                setEnvPairs((prev) => [...prev, { key: "", value: "" }])
+                              }
+                            >
+                              <Plus size={12} /> 添加变量
+                            </Button>
+                          </div>
+                        </div>
+                      </Field>
+                    </div>
+                  )}
+                </section>
               </PanelBody>
 
               <PanelFooter>
-                <div style={{ display: "flex", gap: 8 }}>
+                <div style={{ display: "inline-flex", gap: 8 }}>
                   {!isNew && selected?.source === "builtin" && (
                     <Button
-                      variant="outline"
+                      variant="secondary"
                       size="sm"
                       disabled={saving}
                       onClick={() => void handleResetBuiltin()}
                     >
-                      <RotateCcw size={14} /> 重置默认
+                      <RotateCcw size={13} /> 重置为内置默认
                     </Button>
                   )}
-
-                  {!isNew && selected?.source !== "builtin" && (
+                  {!isNew && selected && selected.source !== "builtin" && (
                     <Button
                       variant="danger"
                       size="sm"
                       disabled={saving}
                       onClick={() => void handleDelete()}
                     >
-                      <Trash2 size={14} /> 删除
+                      <Trash2 size={13} /> 删除
                     </Button>
                   )}
                 </div>
-
-                <Button variant="primary" size="sm" disabled={saving} onClick={() => void handleSave()}>
-                  <Save size={14} /> {saving ? "保存中..." : "保存"}
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={saving || !id.trim()}
+                  onClick={() => void handleSave()}
+                >
+                  <Save size={14} /> {saving ? "保存中..." : "保存角色"}
                 </Button>
               </PanelFooter>
             </>

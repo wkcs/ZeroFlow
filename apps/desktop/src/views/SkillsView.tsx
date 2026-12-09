@@ -1,11 +1,15 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   BookOpen,
   Download,
   FolderInput,
   FolderOpen,
+  Lock,
+  Pencil,
+  Plus,
   RefreshCw,
+  Save,
   Search,
   Trash2,
 } from "lucide-react";
@@ -18,6 +22,7 @@ import {
   Card,
   CodeBlock,
   EmptyState,
+  Field,
   Input,
   Modal,
   Panel,
@@ -25,6 +30,7 @@ import {
   PanelFooter,
   PanelHeader,
   SegmentedControl,
+  Textarea,
   toast,
 } from "../components/ui";
 import type { SharedSkill } from "../types";
@@ -55,12 +61,67 @@ function sourceBadgeMeta(source: string): {
 export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }: Props) {
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string>(skills[0]?.id ?? "");
-  const [viewMode, setViewMode] = useState<"rendered" | "source">("rendered");
+  const [isNew, setIsNew] = useState(false);
+  const [viewMode, setViewMode] = useState<"rendered" | "split" | "source">("rendered");
   const [busy, setBusy] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<SharedSkill | null>(null);
   const [remoteSkillPickerOpen, setRemoteSkillPickerOpen] = useState(false);
 
-  const selected = skills.find((s) => s.id === selectedId) ?? skills[0] ?? null;
+  // Editable draft state
+  const [draftId, setDraftId] = useState("");
+  const [draftName, setDraftName] = useState("");
+  const [draftDesc, setDraftDesc] = useState("");
+  const [draftContent, setDraftContent] = useState("");
+
+  const selected = !isNew
+    ? skills.find((s) => s.id === selectedId) ?? skills[0] ?? null
+    : null;
+
+  useEffect(() => {
+    if (isNew || !selected) return;
+    setDraftId(selected.id);
+    setDraftName(selected.name);
+    setDraftDesc(selected.description);
+    setDraftContent(selected.content_md);
+  }, [selected?.id, selected?.updated_at, isNew]);
+
+  const handleStartNew = () => {
+    setIsNew(true);
+    setDraftId("");
+    setDraftName("");
+    setDraftDesc("");
+    setDraftContent(
+      `---\nname: my-skill\ndescription: "描述何时触发该工程技能"\n---\n\n# 工程技能指南\n\n## 执行步骤\n1. 先读取相关上下文\n2. 严格验证修改结果\n`
+    );
+    setViewMode("split");
+  };
+
+  const handleSaveSkill = async () => {
+    const cleanId = draftId.trim();
+    if (!cleanId) {
+      toast.err("请填写 Skill ID（如 rust-perf-audit）");
+      return;
+    }
+    setBusy(true);
+    try {
+      const saved = await api.saveSharedSkill({
+        id: cleanId,
+        name: draftName.trim() || cleanId,
+        description: draftDesc.trim(),
+        content_md: draftContent,
+        tags: ["zeroflow"],
+      });
+      const next = await api.listSharedSkills();
+      onUpdated(next);
+      setIsNew(false);
+      setSelectedId(saved.id);
+      toast.ok(`已保存 Skill「${saved.name}」`);
+    } catch (e) {
+      toast.err(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const importSkillPath = async (picked: string) => {
     setBusy(true);
@@ -68,6 +129,7 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
       const imported = await api.importSkillFromPath(picked);
       const next = await api.listSharedSkills();
       onUpdated(next);
+      setIsNew(false);
       setSelectedId(imported.id);
       toast.ok(`已导入 Skill：${imported.id}`);
     } catch (e) {
@@ -142,29 +204,29 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
     );
   });
 
+  const isBuiltin = !isNew && selected?.source === "builtin";
+  const canEdit = isNew || (selected !== null && !isBuiltin);
+  const hasUnsaved =
+    isNew ||
+    (selected !== null &&
+      (draftName !== selected.name ||
+        draftDesc !== selected.description ||
+        draftContent !== selected.content_md));
   const selectedSourceMeta = selected ? sourceBadgeMeta(selected.source) : null;
 
   return (
-    <div
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        gap: "var(--zf-gap)",
-        flex: 1,
-        minHeight: 0,
-      }}
-    >
+    <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
       <div className="zf-view-header">
         <div className="zf-view-title-group">
           <BookOpen size={17} style={{ color: "var(--zf-text-secondary)" }} />
-          <h2 className="zf-view-title">Skills</h2>
+          <h2 className="zf-view-title">Skills 工程技能库</h2>
           <Badge variant="neutral" className="zf-tabular">
             {skills.length}
           </Badge>
         </div>
 
         <div className="zf-view-actions">
-          <div style={{ width: 200 }}>
+          <div style={{ width: 190 }}>
             <Input
               leftIcon={<Search size={13} />}
               placeholder="搜索 Skill..."
@@ -172,22 +234,15 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
               onChange={(e) => setQuery(e.target.value)}
             />
           </div>
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled={busy}
-            onClick={() => void handleScanLocal()}
-          >
+          <Button variant="secondary" size="sm" disabled={busy} onClick={() => void handleScanLocal()}>
             {busy ? <RefreshCw size={14} className="zf-spin" /> : <Download size={14} />}
             {isRemote ? "同步远端" : "同步本机"}
           </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={busy}
-            onClick={() => void handleImportSkillDir()}
-          >
-            <FolderInput size={14} /> 导入 Skill
+          <Button variant="secondary" size="sm" disabled={busy} onClick={() => void handleImportSkillDir()}>
+            <FolderInput size={14} /> 导入目录
+          </Button>
+          <Button variant="primary" size="sm" disabled={busy} onClick={handleStartNew}>
+            <Plus size={14} /> 新建 Skill
           </Button>
         </div>
       </div>
@@ -219,11 +274,11 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
               <EmptyState
                 icon={<BookOpen size={18} />}
                 title="暂无 Skill"
-                description="可点击右上角「导入 Skill」将本地 Skill 目录导入 ~/.zeroflow/skills，或直接放入 ~/.agents/skills。"
+                description="可直接点击「新建 Skill」在工作台内编写，或点击「导入目录」导入已有 SKILL.md。"
               />
             ) : (
               filtered.map((s) => {
-                const active = selected?.id === s.id;
+                const active = !isNew && selected?.id === s.id;
                 const meta = sourceBadgeMeta(s.source);
                 return (
                   <Card
@@ -231,17 +286,13 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
                     variant="interactive"
                     selected={active}
                     padding="sm"
-                    onClick={() => setSelectedId(s.id)}
+                    onClick={() => {
+                      setIsNew(false);
+                      setSelectedId(s.id);
+                    }}
                     style={{ display: "flex", flexDirection: "column", gap: 4 }}
                   >
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        gap: 6,
-                      }}
-                    >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
                       <strong style={{ fontSize: "var(--zf-text-sm)" }}>{s.name}</strong>
                       <Badge variant={meta.variant}>{meta.label}</Badge>
                     </div>
@@ -268,27 +319,32 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
         </Panel>
 
         <Panel>
-          {!selected ? (
+          {!isNew && !selected ? (
             <PanelBody>
-              <EmptyState icon={<BookOpen size={18} />} title="选择 Skill 查看详情" />
+              <EmptyState icon={<BookOpen size={18} />} title="选择或新建 Skill" />
             </PanelBody>
           ) : (
             <>
               <PanelHeader
-                title={selected.name}
+                title={isNew ? "新建工程 Skill" : selected?.name ?? draftId}
                 actions={
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                    {selectedSourceMeta && (
-                      <Badge variant={selectedSourceMeta.variant}>
-                        {selectedSourceMeta.label}
+                    {isBuiltin ? (
+                      <Badge variant="info">
+                        <Lock size={10} /> 内置只读
                       </Badge>
+                    ) : selectedSourceMeta ? (
+                      <Badge variant={selectedSourceMeta.variant}>{selectedSourceMeta.label}</Badge>
+                    ) : (
+                      <Badge variant="accent">新建草稿</Badge>
                     )}
-                    <SegmentedControl<"rendered" | "source">
-                      value={viewMode}
+                    <SegmentedControl<"rendered" | "split" | "source">
+                      value={isBuiltin && viewMode === "split" ? "rendered" : viewMode}
                       onChange={setViewMode}
                       options={[
                         { value: "rendered", label: "预览" },
-                        { value: "source", label: "源码" },
+                        ...(!isBuiltin ? [{ value: "split" as const, label: "分屏编辑", icon: <Pencil size={11} /> }] : []),
+                        { value: "source", label: isBuiltin ? "源码" : "编辑源码" },
                       ]}
                     />
                   </div>
@@ -296,63 +352,135 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
               />
 
               <PanelBody style={{ gap: 12 }}>
-                <Card
-                  variant="subtle"
-                  padding="sm"
-                  style={{ display: "flex", flexDirection: "column", gap: 5 }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <code className="zf-inline-code">{selected.id}</code>
-                    {selected.tags.map((tag) => (
-                      <Badge key={tag} variant="neutral">
-                        {tag}
-                      </Badge>
-                    ))}
+                {canEdit && (viewMode !== "rendered" || isNew) ? (
+                  <div className="zf-form-grid-2">
+                    <Field label="Skill ID" hint={isNew ? "小写字母开头，将保存至 ~/.zeroflow/skills/<id>/" : undefined}>
+                      <Input
+                        className="zf-mono"
+                        disabled={!isNew}
+                        placeholder="rust-code-review"
+                        value={draftId}
+                        onChange={(e) => setDraftId(e.target.value)}
+                      />
+                    </Field>
+                    <Field label="显示名称">
+                      <Input
+                        placeholder="Rust 代码审查准则"
+                        value={draftName}
+                        onChange={(e) => setDraftName(e.target.value)}
+                      />
+                    </Field>
                   </div>
-                  {selected.description && (
-                    <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)" }}>
-                      {selected.description}
+                ) : (
+                  <Card variant="subtle" padding="sm" style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <code className="zf-inline-code">{selected?.id}</code>
+                      {(selected?.tags ?? []).map((tag) => (
+                        <Badge key={tag} variant="neutral">
+                          {tag}
+                        </Badge>
+                      ))}
                     </div>
-                  )}
-                  {selected.source_path && (
-                    <div
-                      className="zf-mono zf-truncate"
-                      style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
-                      title={selected.source_path}
-                    >
-                      路径：{selected.source_path}
-                    </div>
-                  )}
-                </Card>
+                    {selected?.description && (
+                      <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)" }}>
+                        {selected.description}
+                      </div>
+                    )}
+                    {selected?.source_path && (
+                      <div
+                        className="zf-mono zf-truncate"
+                        style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
+                        title={selected.source_path}
+                      >
+                        路径：{selected.source_path}
+                      </div>
+                    )}
+                  </Card>
+                )}
 
-                <div style={{ flex: 1, minHeight: 0 }}>
-                  {viewMode === "rendered" ? (
-                    <div className="zf-doc-surface">
-                      <MarkdownContent content={selected.content_md} variant="document" />
-                    </div>
-                  ) : (
-                    <CodeBlock
-                      title="SKILL.md"
-                      language="markdown"
-                      code={selected.content_md || "(空)"}
+                {canEdit && (viewMode !== "rendered" || isNew) && (
+                  <Field label="触发描述（用于 Agent 渐进披露自动识别何时加载）">
+                    <Input
+                      placeholder="例如：当需要审查 Rust 并发安全与错误处理时启用"
+                      value={draftDesc}
+                      onChange={(e) => setDraftDesc(e.target.value)}
                     />
+                  </Field>
+                )}
+
+                <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
+                  {viewMode === "rendered" ? (
+                    <div className="zf-doc-surface" style={{ flex: 1, overflow: "auto" }}>
+                      <MarkdownContent content={draftContent} variant="document" />
+                    </div>
+                  ) : viewMode === "split" && canEdit ? (
+                    <div className="zf-skill-split-editor">
+                      <Textarea
+                        className="zf-mono zf-skill-editor-textarea"
+                        value={draftContent}
+                        onChange={(e) => setDraftContent(e.target.value)}
+                        placeholder="# Skill Markdown 内容..."
+                      />
+                      <div className="zf-doc-surface zf-skill-split-preview">
+                        <MarkdownContent content={draftContent} variant="document" />
+                      </div>
+                    </div>
+                  ) : canEdit ? (
+                    <Textarea
+                      className="zf-mono zf-skill-editor-textarea"
+                      style={{ flex: 1, minHeight: 280 }}
+                      value={draftContent}
+                      onChange={(e) => setDraftContent(e.target.value)}
+                      placeholder="# Skill Markdown 内容..."
+                    />
+                  ) : (
+                    <CodeBlock title="SKILL.md" language="markdown" code={draftContent || "(空)"} />
                   )}
                 </div>
               </PanelBody>
 
               <PanelFooter>
-                <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                  仅支持只读预览、导入与删除（请在外部编辑器中修改 Skill 文件）
-                </span>
-                {selected.source !== "builtin" && (
-                  <Button
-                    variant="danger"
-                    size="sm"
-                    disabled={busy}
-                    onClick={() => setDeleteTarget(selected)}
-                  >
-                    <Trash2 size={14} /> 删除
-                  </Button>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  {!isNew && selected && !isBuiltin && (
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => setDeleteTarget(selected)}
+                    >
+                      <Trash2 size={14} /> 删除
+                    </Button>
+                  )}
+                  {isBuiltin && (
+                    <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
+                      内置协议 Skill 受保护不可修改；可点击右上角「新建 Skill」创建自定义技能
+                    </span>
+                  )}
+                </div>
+
+                {canEdit && (
+                  <div style={{ display: "inline-flex", gap: 8 }}>
+                    {isNew && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          setIsNew(false);
+                          setViewMode("rendered");
+                        }}
+                      >
+                        取消
+                      </Button>
+                    )}
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={busy || !draftId.trim() || (!hasUnsaved && !isNew)}
+                      onClick={() => void handleSaveSkill()}
+                    >
+                      <Save size={14} /> {busy ? "保存中..." : "保存到本地 Skill 库"}
+                    </Button>
+                  </div>
                 )}
               </PanelFooter>
             </>
@@ -375,15 +503,7 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
           </>
         }
       >
-        <div
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: 8,
-            fontSize: "var(--zf-text-sm)",
-            color: "var(--zf-text-secondary)",
-          }}
-        >
+        <div style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
           <div>
             确定要删除 Skill <strong>{deleteTarget?.name}</strong>（
             <code className="zf-inline-code">{deleteTarget?.id}</code>）？
@@ -403,7 +523,9 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
           mode="directory"
           title="选择远端 Skill 目录（含 SKILL.md）"
           hostLabel={remoteLabel ?? undefined}
-          onSelect={(picked) => void importSkillPath(picked)}
+          onSelect={(picked) => {
+            void importSkillPath(picked);
+          }}
         />
       )}
     </div>

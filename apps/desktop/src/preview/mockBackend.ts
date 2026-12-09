@@ -7,18 +7,34 @@ import type {
   ApprovalVerdict,
   ArtifactPreview,
   ArtifactVersionRecord,
+  AutonomyProfile,
   ChatAttachmentPreview,
   ChatAttachmentUpload,
   EdgeRecord,
+  EffectiveNodeConfig,
+  EffectiveNodeConfigInput,
   FlowDetail,
+  FlowMetricsSummary,
+  FlowOverview,
   FlowRecord,
   FsDirListing,
+  GraphPatchOutcome,
+  GraphPatchTx,
   HostInfo,
   InlineCommentThread,
   MarketEntry,
+  McpTestResult,
   MergedConfigPreview,
+  NodeOverrideInput,
   NodeRecord,
+  NotificationChannel,
+  NotificationChannelInput,
+  NotificationTestResult,
   OpenRemoteWindow,
+  PackageFileContent,
+  PackageFileEntry,
+  PlaybookExportRequest,
+  PlaybookExportResult,
   PluginDescriptor,
   RemoteConnectionStatus,
   RemoteInventory,
@@ -26,17 +42,26 @@ import type {
   RemoteProfile,
   RemoteProfileInput,
   RemoteTarget,
+  ResiliencePolicy,
   RuntimeConfigInput,
   RuntimeCommandsResult,
   RuntimeInfo,
   RuntimeView,
+  SaveSharedSkillInput,
   SharedMcpInput,
   SharedMcpServer,
   SharedSkill,
+  StudioCopilotRequest,
+  StudioCopilotResult,
+  TimeTravelForkOutcome,
+  TimeTravelForkRequest,
   TranscriptItemRecord,
+  WatchdogHealthItem,
   WindowContext,
   WorkflowValidationResult,
   WorkspaceConfigInput,
+  WorktreeInfo,
+  WorktreeMergeOutcome,
   WorkspaceRecord,
 } from "../types";
 
@@ -3084,4 +3109,487 @@ export const mockBackend = {
     message: `预览模式：模拟探测 ${target.label} 成功`,
     logs: [],
   }),
+
+  listAllFlowsOverview: async (): Promise<FlowOverview[]> => {
+    const wsList = await mockBackend.listWorkspaces();
+    const aprs = await mockBackend.listApprovals();
+    const out: FlowOverview[] = [];
+    for (const ws of wsList) {
+      const flows = await mockBackend.listFlows(ws.id);
+      for (const flow of flows) {
+        const detail = await mockBackend.getFlowDetail(ws.id, flow.flow_id);
+        const workNodes = detail.nodes.filter((n) => n.kind !== "start" && n.kind !== "end");
+        const pendingApprovals = aprs.filter(
+          (a) => a.flow_id === flow.flow_id && a.status === "pending"
+        ).length;
+        const stages = workNodes
+          .filter((n) => !n.parent_node_key)
+          .map((n) => {
+            const kids = workNodes.filter((c) => c.parent_node_key === n.node_key);
+            return {
+              node_key: n.node_key,
+              title: n.title,
+              kind: String(n.kind),
+              is_dynamic: n.is_dynamic,
+              status: n.status,
+              child_total: kids.length,
+              child_done: kids.filter((c) => c.status === "completed").length,
+            };
+          });
+        out.push({
+          workspace_id: ws.id,
+          workspace_name: ws.name,
+          workspace_root_path: ws.root_path,
+          flow,
+          total_nodes: workNodes.length,
+          completed_nodes: workNodes.filter((n) => n.status === "completed").length,
+          running_nodes: workNodes.filter((n) => n.status === "running").length,
+          failed_nodes: workNodes.filter((n) => n.status === "failed").length,
+          interrupted_nodes: workNodes.filter((n) => n.status === "interrupted").length,
+          waiting_nodes: workNodes.filter((n) => n.status.includes("waiting")).length,
+          dynamic_nodes: workNodes.filter((n) => n.is_dynamic).length,
+          pending_approvals: pendingApprovals,
+          orchestrator_busy: detail.orchestrator_busy,
+          active_nodes: detail.active_nodes,
+          stages,
+        });
+      }
+    }
+    return out;
+  },
+
+  previewEffectiveNodeConfig: async (
+    input: EffectiveNodeConfigInput
+  ): Promise<EffectiveNodeConfig> => {
+    const runtime = input.node_runtime || input.workflow_runtime || "claude-code";
+    const model = input.node_model || input.workflow_model || "claude-sonnet-4-6";
+    const effort = input.node_reasoning_effort || input.workflow_reasoning_effort || null;
+    const skills = Array.from(
+      new Set(["zf-core", ...(input.workflow_skills ?? []), ...(input.node_skills ?? [])])
+    );
+    const mcp = Array.from(
+      new Set(["zeroflow-core", ...(input.workflow_mcp ?? []), ...(input.node_mcp ?? [])])
+    );
+    const hooks = ["zf-hook-pre-tool", "zf-hook-session-start", "zf-hook-stop"];
+    return {
+      runtime,
+      model,
+      reasoning_effort: effort,
+      agent: input.agent_ref ?? null,
+      skills,
+      mcp,
+      hooks,
+      prompt_brief: input.node_prompt_brief ?? null,
+      provenance: [
+        {
+          field: "runtime",
+          label: "运行时 Runtime",
+          value: runtime,
+          source_layer: input.node_runtime ? "node" : input.agent_ref ? "agent" : "workspace",
+          source_detail: input.node_runtime ? "节点显式覆写" : "继承默认配置",
+        },
+        {
+          field: "model",
+          label: "模型 Model",
+          value: model ?? "Runtime CLI 默认",
+          source_layer: input.node_model ? "node" : input.agent_ref ? "agent" : "runtime",
+          source_detail: input.node_model ? "节点显式覆写" : "继承默认配置",
+        },
+        {
+          field: "skills",
+          label: "启用 Skills",
+          value: skills.join(", "),
+          source_layer: (input.node_skills?.length ?? 0) > 0 ? "node" : "core",
+          source_detail: "Core 必启 + 继承叠加",
+        },
+        {
+          field: "mcp",
+          label: "启用 MCP",
+          value: mcp.join(", "),
+          source_layer: (input.node_mcp?.length ?? 0) > 0 ? "node" : "core",
+          source_detail: "Core 必启 + 继承叠加",
+        },
+      ],
+    };
+  },
+
+  saveSharedSkill: async (input: SaveSharedSkillInput): Promise<SharedSkill> => {
+    const now = new Date().toISOString();
+    const rec: SharedSkill = {
+      id: input.id.trim(),
+      name: input.name.trim() || input.id.trim(),
+      description: input.description ?? "",
+      source: "zeroflow",
+      source_path: `~/.zeroflow/skills/${input.id.trim()}/SKILL.md`,
+      content_md: input.content_md,
+      tags: input.tags && input.tags.length > 0 ? input.tags : ["zeroflow"],
+      enabled: true,
+      created_at: now,
+      updated_at: now,
+    };
+    const existing = await mockBackend.listSharedSkills();
+    const idx = existing.findIndex((s) => s.id === rec.id);
+    if (idx >= 0) {
+      existing[idx] = rec;
+    } else {
+      existing.unshift(rec);
+    }
+    return rec;
+  },
+
+  testSharedMcp: async (input: SharedMcpInput): Promise<McpTestResult> => ({
+    ok: true,
+    latency_ms: 42,
+    server_name: input.name || input.id,
+    server_version: "1.0.0",
+    tools: [
+      { name: `${input.id}_query`, description: "预览模式模拟探测到的工具" },
+      { name: `${input.id}_execute`, description: "预览模式模拟执行工具" },
+    ],
+    message: "预览模式：MCP 握手模拟成功，探测到 2 个工具",
+  }),
+
+  updateNodeOverrides: async (input: NodeOverrideInput): Promise<NodeRecord> => {
+    const updated = await mockBackend.updateNodeAgent(
+      input.workspace_id,
+      input.flow_id,
+      input.node_key,
+      input.agent_id ?? null
+    );
+    return {
+      ...updated,
+      runtime_id: input.runtime_id ?? updated.runtime_id,
+      model_id: input.model_id ?? updated.model_id,
+    };
+  },
+
+  applyGraphPatchTx: async (
+    _workspaceId: string,
+    flowId: string,
+    patch: GraphPatchTx
+  ): Promise<GraphPatchOutcome> => ({
+    flow_id: flowId,
+    scope_node_key: patch.scope_node_key ?? null,
+    applied_ops: patch.ops.length,
+    affected_nodes: patch.ops.map((op) =>
+      op.op === "insert_node"
+        ? op.id
+        : op.op === "skip_node" || op.op === "rerun_node"
+        ? op.node_key
+        : op.target_key
+    ),
+  }),
+
+  proposeGraphPatch: async (
+    _workspaceId: string,
+    flowId: string,
+    nodeKey: string,
+    reason: string,
+    patch: GraphPatchTx
+  ): Promise<ApprovalRecord> => ({
+    approval_id: `apr-patch-${Date.now().toString(36).slice(-6)}`,
+    flow_id: flowId,
+    node_key: nodeKey,
+    kind: "graph_patch",
+    status: "pending",
+    payload: {
+      kind: "graph_patch",
+      title: `运行期工作流图补丁审批 (${patch.ops.length} 项变更)`,
+      reason,
+      proposed_by: "human",
+      patch,
+    },
+    verdict: null,
+    resume_session_id: null,
+    created_at: new Date().toISOString(),
+    resolved_at: null,
+  }),
+
+  updateFlowResilience: async (
+    workspaceId: string,
+    flowId: string,
+    _autonomyProfile: AutonomyProfile,
+    _resilience: ResiliencePolicy
+  ): Promise<FlowRecord> => {
+    const flows = await mockBackend.listFlows(workspaceId);
+    const found = flows.find((f) => f.flow_id === flowId) ?? flows[0];
+    return found;
+  },
+
+  listWatchdogHealth: async (): Promise<WatchdogHealthItem[]> => [
+    {
+      workspace_id: "ws-demo",
+      workspace_name: "ZeroFlow Demo",
+      flow_id: "20261205-001",
+      workflow_name: "标准特性研发交付流",
+      node_key: "dev-tasks/token-layer",
+      node_title: "三层设计 Token 引擎",
+      runtime_id: "codex",
+      model_id: "gpt-5-codex",
+      status: "running",
+      elapsed_secs: 48,
+      stall_timeout_secs: 300,
+      attempts: 1,
+      rework_count: 0,
+      autonomy_profile: "standard",
+    },
+  ],
+
+  getMetricsSummary: async (flowId: string | null): Promise<FlowMetricsSummary> => ({
+    scope_flow_id: flowId,
+    total_runs: 12,
+    completed_runs: 11,
+    failed_runs: 1,
+    first_pass_rate: 91.7,
+    total_duration_ms: 482000,
+    avg_node_duration_ms: 40166,
+    total_retries: 1,
+    total_fallbacks: 1,
+    total_reworks: 1,
+    total_input_tokens: 184200,
+    total_output_tokens: 61400,
+    total_estimated_cost_usd: 1.482,
+    by_runtime: [
+      {
+        runtime_id: "claude-code",
+        model_id: "claude-sonnet-4",
+        runs: 7,
+        failures: 0,
+        total_duration_ms: 280000,
+        total_tokens: 145000,
+        estimated_cost_usd: 0.84,
+      },
+      {
+        runtime_id: "codex",
+        model_id: "gpt-5-codex",
+        runs: 5,
+        failures: 1,
+        total_duration_ms: 202000,
+        total_tokens: 100600,
+        estimated_cost_usd: 0.642,
+      },
+    ],
+    by_node: [
+      {
+        node_key: "dev-tasks/token-layer",
+        runs: 3,
+        failures: 0,
+        avg_duration_ms: 52000,
+        total_retries: 0,
+        estimated_cost_usd: 0.42,
+      },
+    ],
+    recent: [],
+  }),
+
+  listWorkspaceWorktrees: async (workspaceId: string): Promise<WorktreeInfo[]> => [
+    {
+      workspace_id: workspaceId,
+      path: "/workspace/zeroflow",
+      branch: "main",
+      head_oid: "a1b2c3d4",
+      is_main: true,
+      is_zeroflow: false,
+      flow_id: null,
+      task_key: null,
+      dirty_files_count: 0,
+      dirty_preview: [],
+      ahead_commits: 0,
+      has_conflict: false,
+    },
+  ],
+
+  mergeWorktree: async (
+    _workspaceId: string,
+    _worktreePath: string,
+    targetBranch: string
+  ): Promise<WorktreeMergeOutcome> => ({
+    merged: true,
+    target_branch: targetBranch,
+    source_branch: "zf/demo/slice-a",
+    conflict_files: [],
+    message: `预览模式：已模拟合入 ${targetBranch}`,
+  }),
+
+  removeWorktree: async (
+    _workspaceId: string,
+    _worktreePath: string,
+    _force = false
+  ): Promise<void> => {},
+
+  listNotificationChannels: async (): Promise<NotificationChannel[]> => [],
+
+  saveNotificationChannel: async (
+    input: NotificationChannelInput
+  ): Promise<NotificationChannel> => {
+    const now = new Date().toISOString();
+    return {
+      id: input.id || `ch-${Date.now().toString(36).slice(-6)}`,
+      name: input.name,
+      kind: input.kind,
+      webhook_url: input.webhook_url,
+      secret: input.secret ?? null,
+      enabled: input.enabled,
+      events: input.events,
+      created_at: now,
+      updated_at: now,
+    };
+  },
+
+  deleteNotificationChannel: async (_id: string): Promise<void> => {},
+
+  testNotificationChannel: async (_id: string): Promise<NotificationTestResult> => ({
+    ok: true,
+    latency_ms: 88,
+    status_code: 200,
+    message: "预览模式：外部通知推送模拟成功（HTTP 200 · 88ms）",
+  }),
+
+  forkFlowFromNode: async (
+    workspaceId: string,
+    request: TimeTravelForkRequest
+  ): Promise<TimeTravelForkOutcome> => {
+    const newFlowId = request.new_flow_id || `20261209-tt-${Math.random().toString(36).slice(2, 6)}`;
+    const now = new Date().toISOString();
+    const forkedFlow: FlowRecord = {
+      flow_id: newFlowId,
+      workspace_id: workspaceId,
+      workflow_id: "feature-delivery",
+      workflow_name: `功能全生命周期交付 (时光分叉@${request.from_node_key})`,
+      workflow_version: "1.0.0",
+      status: "paused",
+      workflow_yaml: "",
+      inputs_json: JSON.stringify({
+        forked_from_flow_id: request.source_flow_id,
+        forked_from_node_key: request.from_node_key,
+      }),
+      orchestrator_session_id: null,
+      active_node_key: request.from_node_key,
+      total_reworks: 0,
+      total_human_turns: 0,
+      created_at: now,
+      updated_at: now,
+    };
+    return {
+      flow: forkedFlow,
+      source_flow_id: request.source_flow_id,
+      from_node_key: request.from_node_key,
+      copied_nodes: ["clarify", "design"],
+      reset_nodes: [request.from_node_key],
+      copied_artifacts: 2,
+      git_checkpoint_ref: "refs/zf/checkpoints/mock/v1",
+    };
+  },
+
+  exportFlowAsPlaybook: async (
+    _workspaceId: string,
+    _flowId: string,
+    request: PlaybookExportRequest
+  ): Promise<PlaybookExportResult> => {
+    const wfYaml = `schema: zeroflow/v1\nid: ${request.new_id}\nname: ${request.new_name}\nversion: ${request.new_version}\ndescription: ${request.description || "由运行沉淀的可复用 Playbook"}\nnodes:\n  - id: start\n    order: 0\n    name: 开始\n    kind: start\n  - id: implement\n    order: 1\n    name: 核心工程实现\n    kind: task\n  - id: end\n    order: 2\n    name: 验收结束\n    kind: end\nedges:\n  - id: e-start-impl\n    source: start\n    source_output: next\n    target: implement\n  - id: e-impl-end\n    source: implement\n    source_output: next\n    target: end\n`;
+    return {
+      workflow_yaml: wfYaml,
+      node_count: 3,
+      edge_count: 2,
+      published_id: request.publish_to_market ? request.new_id : null,
+      published_version: request.publish_to_market ? request.new_version : null,
+    };
+  },
+
+  marketListPackageFiles: async (id: string, _version: string): Promise<PackageFileEntry[]> => {
+    const ro = id === "feature-delivery" || id === "hotfix-triage";
+    return [
+      { rel_path: "workflow.zf.yaml", category: "workflow", size_bytes: 2048, editable: !ro },
+      { rel_path: "zfw.toml", category: "manifest", size_bytes: 256, editable: !ro },
+      { rel_path: "agents/developer.md", category: "agent", size_bytes: 640, editable: !ro },
+      { rel_path: "templates/prd.md", category: "template", size_bytes: 512, editable: !ro },
+    ];
+  },
+
+  marketReadPackageFile: async (
+    id: string,
+    version: string,
+    relPath: string
+  ): Promise<PackageFileContent> => ({
+    id,
+    version: version || "1.0.0",
+    rel_path: relPath,
+    content: `# ${relPath}\n\n预览模式示例资产内容。`,
+    readonly: id === "feature-delivery" || id === "hotfix-triage",
+  }),
+
+  marketSavePackageFile: async (
+    id: string,
+    version: string,
+    _relPath: string,
+    _content: string
+  ): Promise<MarketEntry> => ({
+    id,
+    name: id,
+    version: version || "1.0.0",
+    publisher: "preview",
+    description: "预览模式已保存并重打包",
+    tags: ["custom"],
+    archive_rel_path: `${id}.zfw`,
+    blake3: "preview-blake3",
+  }),
+
+  marketDeletePackageFile: async (
+    id: string,
+    version: string,
+    _relPath: string
+  ): Promise<MarketEntry> => ({
+    id,
+    name: id,
+    version: version || "1.0.0",
+    publisher: "preview",
+    description: "预览模式已删除并重打包",
+    tags: ["custom"],
+    archive_rel_path: `${id}.zfw`,
+    blake3: "preview-blake3",
+  }),
+
+  studioCopilotGenerate: async (request: StudioCopilotRequest): Promise<StudioCopilotResult> => {
+    const base = request.current_yaml?.trim();
+    if (base) {
+      const parsed = (yaml.load(base) as Record<string, unknown>) || {};
+      const nodes = Array.isArray(parsed.nodes) ? [...(parsed.nodes as Record<string, unknown>[])] : [];
+      const edges = Array.isArray(parsed.edges) ? [...(parsed.edges as Record<string, unknown>[])] : [];
+      const newId = "security-audit";
+      if (!nodes.some((n) => n.id === newId)) {
+        const endIdx = nodes.findIndex((n) => n.kind === "end");
+        const newNode = {
+          id: newId,
+          order: Math.max(1, nodes.length - 1),
+          name: "安全边界审计与门禁",
+          kind: "task",
+          agent: "zf.core/worker",
+          review_gate: { artifacts: ["security-report"], required: true, title: "安全审计审批门禁" },
+          artifacts: [{ name: "security-report", type: "markdown", path: "security-audit.md", required: true }],
+        };
+        if (endIdx >= 0) nodes.splice(endIdx, 0, newNode);
+        else nodes.push(newNode);
+        for (const e of edges) {
+          if (e.target === "end") e.target = newId;
+        }
+        edges.push({ id: `e-${newId}-end`, source: newId, source_output: "next", target: "end" });
+      }
+      parsed.nodes = nodes;
+      parsed.edges = edges;
+      return {
+        proposed_yaml: yaml.dump(parsed, { noRefs: true, lineWidth: 120 }),
+        summary: "预览模式 Copilot 已生成增量编排提案",
+        engine_used: "mock_synthesizer",
+        changes: ["+ 新增节点 `安全边界审计与门禁` (`security-audit`) + 人工评审门禁"],
+        warnings: [],
+      };
+    }
+    return {
+      proposed_yaml: `schema: zeroflow/v1\nid: copilot-demo\nname: AI 生成工程流\nversion: 0.1.0\nautonomy_profile: standard\nnodes:\n  - id: start\n    order: 0\n    name: 开始\n    kind: start\n  - id: implement\n    order: 1\n    name: 工程实现\n    kind: task\n  - id: end\n    order: 2\n    name: 验收结束\n    kind: end\nedges:\n  - id: e-start-impl\n    source: start\n    source_output: next\n    target: implement\n  - id: e-impl-end\n    source: implement\n    source_output: next\n    target: end\n`,
+      summary: "预览模式 Copilot 已从零生成工作流提案",
+      engine_used: "mock_synthesizer",
+      changes: ["全新生成工作流（3 个节点、2 条边）"],
+      warnings: [],
+    };
+  },
 };

@@ -9,10 +9,12 @@ import {
   Palette,
   Plug,
   Puzzle,
+  Sparkles,
   Sun,
 } from "lucide-react";
 import {
   Badge,
+  Button,
   Card,
   Field,
   Panel,
@@ -61,6 +63,7 @@ interface Props {
   onPluginsUpdated: (next: PluginDescriptor[]) => void;
   isRemote?: boolean;
   remoteLabel?: string | null;
+  onOpenOnboarding?: () => void;
 }
 
 export function SettingsView({
@@ -77,6 +80,7 @@ export function SettingsView({
   onPluginsUpdated,
   isRemote = false,
   remoteLabel,
+  onOpenOnboarding,
 }: Props) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const { mode, resolvedMode, theme, density, setMode, setTheme, setDensity } = useTheme();
@@ -308,11 +312,25 @@ export function SettingsView({
                 <Card variant="subtle" padding="sm">
                   <div
                     style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      flexWrap: "wrap",
                       fontSize: "var(--zf-text-xs)",
                       color: "var(--zf-text-muted)",
                     }}
                   >
-                    快捷键提示：按下 <code className="zf-inline-code">Ctrl + ,</code> 可快速打开或返回设置页面。
+                    <span>
+                      快捷键：<code className="zf-inline-code">Ctrl + K</code> 全局命令面板 ·{" "}
+                      <code className="zf-inline-code">1 / 2 / 3</code> 切换画布视图 ·{" "}
+                      <code className="zf-inline-code">Ctrl + ,</code> 打开设置
+                    </span>
+                    {onOpenOnboarding && (
+                      <Button variant="secondary" size="xs" onClick={onOpenOnboarding}>
+                        <Sparkles size={12} /> 运行 60 秒配置向导
+                      </Button>
+                    )}
                   </div>
                 </Card>
               </PanelBody>

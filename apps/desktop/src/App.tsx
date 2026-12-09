@@ -2,12 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
+  Activity,
   Archive,
   ArchiveRestore,
   CheckSquare,
+  Command,
   Folder,
   FolderOpen,
   FolderPlus,
+  HeartPulse,
   MessageSquarePlus,
   Play,
   Plug,
@@ -23,8 +26,16 @@ import {
   Workflow,
 } from "lucide-react";
 import { api, isTauriEnv, subscribeTauriEvent } from "./api";
+import { CommandPalette } from "./components/CommandPalette";
+import { OnboardingWizardModal } from "./components/OnboardingWizardModal";
 import { WindowTitleBar } from "./components/WindowTitleBar";
 import { WorkspaceConfigModal } from "./components/WorkspaceConfigModal";
+import {
+  FlowLaunchForm,
+  buildDefaultInputValues,
+  extractWorkflowInputs,
+  serializeLaunchInputs,
+} from "./components/flow/FlowLaunchForm";
 import { RemoteConnectModal } from "./components/remote/RemoteConnectModal";
 import { RemoteConnectionOverlay } from "./components/remote/RemoteConnectionOverlay";
 import { RemotePathPickerModal } from "./components/remote/RemotePathPickerModal";
@@ -37,13 +48,13 @@ import {
   Input,
   Modal,
   Select,
-  Textarea,
   ToastHost,
   toast,
 } from "./components/ui";
 import type {
   AgentProfile,
   ApprovalRecord,
+  FlowOverview,
   FlowRecord,
   MarketEntry,
   PluginDescriptor,
@@ -55,15 +66,18 @@ import type {
   WorkspaceRecord,
 } from "./types";
 import { ApprovalCenterView } from "./views/ApprovalCenterView";
+import { ControlTowerView } from "./views/ControlTowerView";
 import { FlowDetailView } from "./views/FlowDetailView";
 import { MarketView } from "./views/MarketView";
+import { OpsConsoleView } from "./views/OpsConsoleView";
 import { SettingsView } from "./views/SettingsView";
 import {
   WorkflowStudioView,
   type WorkflowStudioHandle,
 } from "./views/WorkflowStudioView";
 
-type Tab = "flow" | "approvals" | "studio" | "market" | "settings";
+type Tab = "tower" | "flow" | "approvals" | "ops" | "studio" | "market" | "settings";
+const ONBOARDING_DISMISSED_KEY = "zeroflow.onboarding.dismissed.v4";
 
 const DEFAULT_VISIBLE_SESSIONS = 6;
 
@@ -149,9 +163,13 @@ export function App() {
   const [remoteModalOpen, setRemoteModalOpen] = useState(false);
   const [remoteDirPickerOpen, setRemoteDirPickerOpen] = useState(false);
 
-  const [tab, setTab] = useState<Tab>("flow");
+  const [tab, setTab] = useState<Tab>("tower");
   const [studioDirty, setStudioDirty] = useState(false);
   const [studioTargetEntryKey, setStudioTargetEntryKey] = useState<string | null>(null);
+  const [studioDraftYaml, setStudioDraftYaml] = useState<string | null>(null);
+  const [focusNodeKey, setFocusNodeKey] = useState<string | null>(null);
+  const [cmdPaletteOpen, setCmdPaletteOpen] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [windowMaximized, setWindowMaximized] = useState(false);
 
@@ -181,6 +199,8 @@ export function App() {
   const [workspaces, setWorkspaces] = useState<WorkspaceRecord[]>([]);
   const [activeWsId, setActiveWsId] = useState<string | null>(null);
   const [flowsByWorkspace, setFlowsByWorkspace] = useState<Record<string, FlowRecord[]>>({});
+  const [flowOverviews, setFlowOverviews] = useState<FlowOverview[]>([]);
+  const [overviewsLoading, setOverviewsLoading] = useState(false);
   const [activeFlowId, setActiveFlowId] = useState<string | null>(null);
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
   const [marketEntries, setMarketEntries] = useState<MarketEntry[]>([]);
@@ -203,11 +223,12 @@ export function App() {
   const [newWsName, setNewWsName] = useState("");
   const [newWsPath, setNewWsPath] = useState("");
 
-  // New Session Modal
+  // New Session Modal (v4.0 动态解析 inputs Schema)
   const [newSessionWsId, setNewSessionWsId] = useState<string | null>(null);
   const [selectedMarketKey, setSelectedMarketKey] = useState("");
+  const [newSessionYaml, setNewSessionYaml] = useState<string | null>(null);
+  const [newSessionInputs, setNewSessionInputs] = useState<Record<string, unknown>>({});
   const [customFlowId, setCustomFlowId] = useState("");
-  const [requirement, setRequirement] = useState("");
   const [creatingSession, setCreatingSession] = useState(false);
 
   // Delete Session Confirmation Modal
@@ -236,6 +257,41 @@ export function App() {
       setSelectedMarketKey(marketOptionKey(sortedMarketEntries[0]));
     }
   }, [sortedMarketEntries, selectedMarketKey]);
+
+  useEffect(() => {
+    if (!newSessionWsId || !selectedMarketKey) {
+      setNewSessionYaml(null);
+      return;
+    }
+    const [mid, ver] = selectedMarketKey.split("@");
+    let active = true;
+    void api
+      .marketGetYaml(mid, ver)
+      .then((raw) => {
+        if (!active) return;
+        setNewSessionYaml(raw);
+        setNewSessionInputs(buildDefaultInputValues(extractWorkflowInputs(raw)));
+      })
+      .catch(() => {
+        if (active) setNewSessionYaml(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [newSessionWsId, selectedMarketKey]);
+
+  const refreshFlowOverviews = useCallback(async () => {
+    setOverviewsLoading(true);
+    try {
+      const list = await api.listAllFlowsOverview();
+      setFlowOverviews(list);
+      return list;
+    } catch {
+      return [];
+    } finally {
+      setOverviewsLoading(false);
+    }
+  }, []);
 
   const refreshAllProjectFlows = useCallback(async (wsList: WorkspaceRecord[]) => {
     const entries = await Promise.all(
@@ -286,6 +342,17 @@ export function App() {
       setSharedMcps(mcps);
 
       const flowsMap = await refreshAllProjectFlows(wsList);
+      void refreshFlowOverviews();
+
+      if (wsList.length === 0) {
+        try {
+          if (!window.localStorage.getItem(ONBOARDING_DISMISSED_KEY)) {
+            setOnboardingOpen(true);
+          }
+        } catch {
+          // ignore storage errors
+        }
+      }
 
       setActiveWsId((prevWs) => {
         const chosenWs =
@@ -377,10 +444,13 @@ export function App() {
     })();
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === ",") {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCmdPaletteOpen((prev) => !prev);
+      } else if ((e.ctrlKey || e.metaKey) && e.key === ",") {
         e.preventDefault();
         runWithStudioGuard(() => {
-          setTab((prev) => (prev === "settings" ? "flow" : "settings"));
+          setTab((prev) => (prev === "settings" ? "tower" : "settings"));
         });
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "r") {
         e.preventDefault();
@@ -446,6 +516,7 @@ export function App() {
       void api.listApprovals().then((aprs) => {
         if (active) setApprovals(aprs);
       });
+      void refreshFlowOverviews();
     }).then((fn) => cleanups.push(fn));
 
     void subscribeTauriEvent<string>("zeroflow://flow-updated", () => {
@@ -454,13 +525,14 @@ export function App() {
         if (!active) return;
         void refreshAllProjectFlows(wsList);
       });
+      void refreshFlowOverviews();
     }).then((fn) => cleanups.push(fn));
 
     return () => {
       active = false;
       for (const fn of cleanups) fn();
     };
-  }, [isBackendReady, loadBootstrap, refreshAllProjectFlows]);
+  }, [isBackendReady, loadBootstrap, refreshAllProjectFlows, refreshFlowOverviews]);
 
   const handleBindProject = async () => {
     if (!newWsName.trim() || !newWsPath.trim()) return;
@@ -478,6 +550,21 @@ export function App() {
     }
   };
 
+  const handleStartFromYaml = async (
+    targetWsId: string,
+    yamlStr: string,
+    inputs: Record<string, unknown>,
+    flowId?: string
+  ) => {
+    const created = await api.startFlow(targetWsId, yamlStr, inputs, flowId);
+    await refreshProjectFlows(targetWsId);
+    void refreshFlowOverviews();
+    setActiveWsId(targetWsId);
+    setActiveFlowId(created.flow_id);
+    setCollapsedProjects((prev) => ({ ...prev, [targetWsId]: false }));
+    setTab("flow");
+  };
+
   const handleStartFromMarket = async (
     targetWsId: string,
     marketId: string,
@@ -486,12 +573,7 @@ export function App() {
     flowId?: string
   ) => {
     const yamlStr = await api.marketGetYaml(marketId, version);
-    const created = await api.startFlow(targetWsId, yamlStr, inputs, flowId);
-    await refreshProjectFlows(targetWsId);
-    setActiveWsId(targetWsId);
-    setActiveFlowId(created.flow_id);
-    setCollapsedProjects((prev) => ({ ...prev, [targetWsId]: false }));
-    setTab("flow");
+    await handleStartFromYaml(targetWsId, yamlStr, inputs, flowId);
   };
 
   const openNewSessionModal = (wsId: string) => {
@@ -514,17 +596,19 @@ export function App() {
     if (!chosenEntry) return;
     setCreatingSession(true);
     try {
+      const fields = extractWorkflowInputs(newSessionYaml);
+      const inputs = serializeLaunchInputs(fields, newSessionInputs);
       await handleStartFromMarket(
         newSessionWsId,
         chosenEntry.id,
         chosenEntry.version,
-        requirement.trim() ? { requirement: requirement.trim() } : {},
+        inputs,
         customFlowId.trim() || undefined
       );
       setNewSessionWsId(null);
-      setRequirement("");
+      setNewSessionInputs({});
       setCustomFlowId("");
-      toast.ok("已创建新会话");
+      toast.ok("已启动工程工作流");
     } catch (e) {
       toast.err(String(e));
     } finally {
@@ -575,20 +659,24 @@ export function App() {
 
   const titlebarContext = (() => {
     switch (tab) {
+      case "tower":
+        return { sub: null, title: "运行态势总览" };
       case "flow":
         return {
           sub: activeWs?.name ?? null,
           title: activeFlow ? getSessionDisplayTitle(activeFlow) : null,
         };
       case "approvals":
-        return { sub: activeWs?.name ?? null, title: "审批" };
+        return { sub: null, title: "决策收件箱" };
+      case "ops":
+        return { sub: null, title: "长时运维与工程度量" };
       case "studio":
         return {
           sub: null,
-          title: studioDirty ? "编排器 · 有未发布修改" : "编排器",
+          title: studioDirty ? "编排工坊 · 有未发布修改" : "编排工坊",
         };
       case "market":
-        return { sub: null, title: "市场" };
+        return { sub: null, title: "工作流市场" };
       case "settings":
         return { sub: null, title: "设置" };
     }
@@ -644,17 +732,44 @@ export function App() {
       <div className={`zf-app-shell ${sidebarCollapsed ? "is-collapsed" : ""}`.trim()}>
         <aside className="zf-sidebar">
           <div className="zf-sidebar-scroll">
-          {/* 工作台工具入口（已删除看板，配置入口已全部移交设置） */}
+          {/* 工作台核心顶层导航 + Cmd+K 命令面板入口 */}
           <div className="zf-nav-group">
+            {!sidebarCollapsed && (
+              <button
+                type="button"
+                className="zf-sidebar-cmdk-btn"
+                title="打开全局命令面板 (Ctrl+K)"
+                onClick={() => setCmdPaletteOpen(true)}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <Command size={12} />
+                  <span>快捷命令 / 搜索...</span>
+                </span>
+                <kbd className="zf-kbd">Ctrl+K</kbd>
+              </button>
+            )}
+
             <button
               type="button"
-              title="审批"
+              title="运行态势总览"
+              className={`zf-nav-item ${tab === "tower" ? "is-active" : ""}`.trim()}
+              onClick={() => runWithStudioGuard(() => setTab("tower"))}
+            >
+              <span className="zf-nav-item-main">
+                <Activity size={15} style={{ flexShrink: 0 }} />
+                {!sidebarCollapsed && <span className="zf-nav-label">运行态势</span>}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              title="决策收件箱（跨项目）"
               className={`zf-nav-item ${tab === "approvals" ? "is-active" : ""}`.trim()}
               onClick={() => runWithStudioGuard(() => setTab("approvals"))}
             >
               <span className="zf-nav-item-main">
                 <CheckSquare size={15} style={{ flexShrink: 0 }} />
-                {!sidebarCollapsed && <span className="zf-nav-label">审批</span>}
+                {!sidebarCollapsed && <span className="zf-nav-label">决策收件箱</span>}
               </span>
               {!sidebarCollapsed && pendingCount > 0 && (
                 <Badge variant="warn" className="zf-tabular">
@@ -665,32 +780,44 @@ export function App() {
 
             <button
               type="button"
-              title={studioDirty ? "编排器（有未发布修改）" : "编排器"}
+              title="长时运维与度量（Watchdog / Worktree / 成本 / 外部告警）"
+              className={`zf-nav-item ${tab === "ops" ? "is-active" : ""}`.trim()}
+              onClick={() => runWithStudioGuard(() => setTab("ops"))}
+            >
+              <span className="zf-nav-item-main">
+                <HeartPulse size={15} style={{ flexShrink: 0 }} />
+                {!sidebarCollapsed && <span className="zf-nav-label">运维与度量</span>}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              title={studioDirty ? "编排工坊（有未发布修改）" : "编排工坊"}
               className={`zf-nav-item ${tab === "studio" ? "is-active" : ""}`.trim()}
               onClick={() => setTab("studio")}
             >
               <span className="zf-nav-item-main">
                 <Workflow size={15} style={{ flexShrink: 0 }} />
-                {!sidebarCollapsed && <span className="zf-nav-label">编排器</span>}
+                {!sidebarCollapsed && <span className="zf-nav-label">编排工坊</span>}
               </span>
               {studioDirty && (
                 <span
                   className="zf-studio-nav-dirty-dot"
                   title="有未发布修改"
-                  aria-label="编排器有未发布修改"
+                  aria-label="编排工坊有未发布修改"
                 />
               )}
             </button>
 
             <button
               type="button"
-              title="市场"
+              title="工作流市场"
               className={`zf-nav-item ${tab === "market" ? "is-active" : ""}`.trim()}
               onClick={() => runWithStudioGuard(() => setTab("market"))}
             >
               <span className="zf-nav-item-main">
                 <Store size={15} style={{ flexShrink: 0 }} />
-                {!sidebarCollapsed && <span className="zf-nav-label">市场</span>}
+                {!sidebarCollapsed && <span className="zf-nav-label">工作流市场</span>}
               </span>
             </button>
           </div>
@@ -1050,6 +1177,31 @@ export function App() {
 
       <main className="zf-main-shell">
         <div className="zf-content-viewport">
+          {tab === "tower" && (
+            <ControlTowerView
+              overviews={flowOverviews}
+              workspaces={workspaces}
+              marketEntries={sortedMarketEntries}
+              runtimeConfigs={runtimeConfigs}
+              loading={overviewsLoading}
+              onRefresh={async () => {
+                await refreshFlowOverviews();
+                const aprs = await api.listApprovals();
+                setApprovals(aprs);
+              }}
+              onOpenFlow={(wsId, flowId, nodeKey) => {
+                setActiveWsId(wsId);
+                setActiveFlowId(flowId);
+                if (nodeKey) setFocusNodeKey(nodeKey);
+                setTab("flow");
+              }}
+              onOpenApprovals={() => setTab("approvals")}
+              onOpenStudio={() => setTab("studio")}
+              onAddWorkspace={() => setWsModalOpen(true)}
+              onStartFlow={handleStartFromMarket}
+            />
+          )}
+
           {activeWsId && activeFlowId && (
             <div
               style={{
@@ -1064,13 +1216,18 @@ export function App() {
                 flowId={activeFlowId}
                 runtimeConfigs={runtimeConfigs}
                 agents={agents}
+                sharedMcps={sharedMcps}
                 activeWorkspace={activeWs}
+                focusNodeKey={focusNodeKey}
+                onFocusNodeConsumed={() => setFocusNodeKey(null)}
                 isVisible={tab === "flow"}
                 onOpenApprovals={() => setTab("approvals")}
                 onOpenSettings={() => runWithStudioGuard(() => setTab("settings"))}
+                onAgentsUpdated={setAgents}
                 onFlowForked={(forkedFlow) => {
                   void (async () => {
                     await refreshProjectFlows(forkedFlow.workspace_id);
+                    void refreshFlowOverviews();
                     setActiveWsId(forkedFlow.workspace_id);
                     setActiveFlowId(forkedFlow.flow_id);
                     setCollapsedProjects((prev) => ({
@@ -1078,6 +1235,20 @@ export function App() {
                       [forkedFlow.workspace_id]: false,
                     }));
                     setTab("flow");
+                  })();
+                }}
+                onOpenPlaybookInStudio={(playbookYaml, publishedEntryKey) => {
+                  void (async () => {
+                    if (publishedEntryKey) {
+                      const mkts = await api.marketSearch("");
+                      setMarketEntries(mkts);
+                      setStudioDraftYaml(null);
+                      setStudioTargetEntryKey(publishedEntryKey);
+                    } else {
+                      setStudioTargetEntryKey(null);
+                      setStudioDraftYaml(playbookYaml);
+                    }
+                    setTab("studio");
                   })();
                 }}
               />
@@ -1127,11 +1298,36 @@ export function App() {
           {tab === "approvals" && (
             <ApprovalCenterView
               workspaceId={activeWsId}
+              workspaces={workspaces}
+              flowsByWorkspace={flowsByWorkspace}
+              agents={agents}
+              runtimeConfigs={runtimeConfigs}
               approvals={approvals}
               onRefresh={async () => {
                 const list = await api.listApprovals();
                 setApprovals(list);
+                void refreshFlowOverviews();
                 if (activeWsId) await refreshProjectFlows(activeWsId);
+              }}
+              onJumpToFlowNode={(wsId, flowId, nodeKey) => {
+                setActiveWsId(wsId);
+                setActiveFlowId(flowId);
+                setFocusNodeKey(nodeKey);
+                setTab("flow");
+              }}
+            />
+          )}
+
+          {tab === "ops" && (
+            <OpsConsoleView
+              workspaces={workspaces}
+              activeWorkspaceId={activeWsId}
+              flowOverviews={flowOverviews}
+              onJumpToFlowNode={(wsId, flowId, nodeKey) => {
+                setActiveWsId(wsId);
+                setActiveFlowId(flowId);
+                setFocusNodeKey(nodeKey ?? null);
+                setTab("flow");
               }}
             />
           )}
@@ -1142,9 +1338,17 @@ export function App() {
               marketEntries={marketEntries}
               runtimeConfigs={runtimeConfigs}
               agents={agents}
+              sharedSkills={sharedSkills}
+              sharedMcps={sharedMcps}
+              workspaces={workspaces}
+              activeWorkspaceId={activeWsId}
               initialEntryKey={studioTargetEntryKey}
               onInitialEntryConsumed={() => setStudioTargetEntryKey(null)}
+              initialDraftYaml={studioDraftYaml}
+              onInitialDraftConsumed={() => setStudioDraftYaml(null)}
               onDirtyChange={setStudioDirty}
+              onAgentsUpdated={setAgents}
+              onRunWorkflowYaml={handleStartFromYaml}
               onPublished={async () => {
                 const mkts = await api.marketSearch("");
                 setMarketEntries(mkts);
@@ -1187,6 +1391,7 @@ export function App() {
               onPluginsUpdated={setPlugins}
               isRemote={isRemote}
               remoteLabel={remoteLabel}
+              onOpenOnboarding={() => setOnboardingOpen(true)}
             />
           )}
         </div>
@@ -1283,21 +1488,13 @@ export function App() {
             ))}
           </Select>
         </Field>
-        <Field label="会话 ID（可选）" hint="留空将自动生成">
-          <Input
-            placeholder="例如：feat-login-001"
-            value={customFlowId}
-            onChange={(e) => setCustomFlowId(e.target.value)}
-          />
-        </Field>
-        <Field label="任务说明（可选）">
-          <Textarea
-            rows={4}
-            placeholder="输入本次会话的原始需求或任务目标（也可进入会话后再发送）"
-            value={requirement}
-            onChange={(e) => setRequirement(e.target.value)}
-          />
-        </Field>
+        <FlowLaunchForm
+          workflowYaml={newSessionYaml}
+          values={newSessionInputs}
+          onChangeValues={setNewSessionInputs}
+          customFlowId={customFlowId}
+          onChangeCustomFlowId={setCustomFlowId}
+        />
       </Modal>
 
       {/* 删除会话确认 Modal */}
@@ -1366,6 +1563,52 @@ export function App() {
         open={remoteModalOpen}
         onClose={() => setRemoteModalOpen(false)}
         windowContext={windowContext}
+      />
+
+      {/* 全局命令面板 (Ctrl+K / Cmd+K) */}
+      <CommandPalette
+        open={cmdPaletteOpen}
+        onClose={() => setCmdPaletteOpen(false)}
+        overviews={flowOverviews}
+        workspaces={workspaces}
+        pendingApprovals={pendingCount}
+        onNavigateTab={(nextTab) => runWithStudioGuard(() => setTab(nextTab))}
+        onOpenFlow={(wsId, flowId) =>
+          runWithStudioGuard(() => {
+            setActiveWsId(wsId);
+            setActiveFlowId(flowId);
+            setTab("flow");
+          })
+        }
+        onNewSession={(wsId) => openNewSessionModal(wsId)}
+        onAddWorkspace={() => setWsModalOpen(true)}
+      />
+
+      {/* 首启 60 秒工程环境初始化向导 */}
+      <OnboardingWizardModal
+        open={onboardingOpen}
+        onClose={() => {
+          setOnboardingOpen(false);
+          try {
+            window.localStorage.setItem(ONBOARDING_DISMISSED_KEY, "1");
+          } catch {
+            // ignore
+          }
+        }}
+        runtimeConfigs={runtimeConfigs}
+        onRuntimeConfigsUpdated={setRuntimeConfigs}
+        sharedSkills={sharedSkills}
+        onSharedSkillsUpdated={setSharedSkills}
+        sharedMcps={sharedMcps}
+        onSharedMcpsUpdated={setSharedMcps}
+        isRemote={isRemote}
+        onWorkspaceCreated={async (ws) => {
+          setWorkspaces((prev) => [ws, ...prev.filter((w) => w.id !== ws.id)]);
+          setActiveWsId(ws.id);
+          await refreshProjectFlows(ws.id);
+          await refreshFlowOverviews();
+          setTab("tower");
+        }}
       />
     </div>
   );

@@ -9,13 +9,13 @@
   --zf-font-mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo,
     Consolas, monospace;
 
-  --zf-text-2xs: 10.5px;
-  --zf-text-xs: 11.5px;
-  --zf-text-sm: 12.5px;
-  --zf-text-base: 13px;
-  --zf-text-md: 14px;
-  --zf-text-lg: 15.5px;
-  --zf-text-xl: 18px;
+  --zf-text-2xs: 11.5px;
+  --zf-text-xs: 12px;
+  --zf-text-sm: 13px;
+  --zf-text-base: 13.5px;
+  --zf-text-md: 14.5px;
+  --zf-text-lg: 16px;
+  --zf-text-xl: 19px;
 
   /* Radii */
   --zf-radius-xs: 4px;

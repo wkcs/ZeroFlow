@@ -12,6 +12,7 @@ import {
   BackgroundVariant,
   Controls,
   MarkerType,
+  MiniMap,
   ReactFlow,
   useEdgesState,
   useNodesState,
@@ -24,9 +25,12 @@ import {
 } from "@xyflow/react";
 import yaml from "js-yaml";
 import {
+  AlertCircle,
   AlertTriangle,
   Check,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   Code2,
   CornerUpLeft,
   FilePlus2,
@@ -35,15 +39,28 @@ import {
   Layers,
   LayoutGrid,
   Lock,
+  Package,
+  Play,
   Plus,
+  Redo2,
   RotateCcw,
   SlidersHorizontal,
   Sparkles,
+  Undo2,
   Upload,
 } from "lucide-react";
 import { api } from "../api";
+import { InlineAgentDrawer } from "../components/config/InlineAgentDrawer";
+import {
+  FlowLaunchForm,
+  buildDefaultInputValues,
+  extractWorkflowInputs,
+  serializeLaunchInputs,
+} from "../components/flow/FlowLaunchForm";
 import { EdgeInspectorPanel } from "../components/studio/EdgeInspectorPanel";
 import { NodeInspectorPanel } from "../components/studio/NodeInspectorPanel";
+import { PackageAssetsPane } from "../components/studio/PackageAssetsPane";
+import { StudioCopilotDrawer } from "../components/studio/StudioCopilotDrawer";
 import {
   StudioFlowEdge,
   type StudioFlowEdgeData,
@@ -73,6 +90,7 @@ import {
   isBuiltinWorkflowEntry,
   isBuiltinWorkflowId,
   isValidSlug,
+  lintWorkflowDoc,
   normalizeAgentId,
   posKey,
   resolveAgentProfile,
@@ -81,6 +99,7 @@ import {
   sanitizeWorkflowYaml,
   serializeLayoutSignature,
   suggestForkWorkflowIdentity,
+  type StudioDiagnostic,
   type StudioEdgeData,
   type StudioNodeData,
   type StudioWorkflowDoc,
@@ -88,6 +107,7 @@ import {
 import { StudioWorkflowSwitcher } from "../components/studio/StudioWorkflowSwitcher";
 import { WorkflowInspectorPanel } from "../components/studio/WorkflowInspectorPanel";
 import {
+  Badge,
   Button,
   EmptyState,
   Field,
@@ -97,11 +117,19 @@ import {
   PanelBody,
   PanelHeader,
   SegmentedControl,
+  Select,
   Textarea,
   toast,
 } from "../components/ui";
 import { useTheme } from "../theme/ThemeProvider";
-import type { AgentProfile, MarketEntry, RuntimeView } from "../types";
+import type {
+  AgentProfile,
+  MarketEntry,
+  RuntimeView,
+  SharedMcpServer,
+  SharedSkill,
+  WorkspaceRecord,
+} from "../types";
 
 export interface WorkflowStudioHandle {
   isDirty: () => boolean;
@@ -112,9 +140,22 @@ interface Props {
   marketEntries: MarketEntry[];
   runtimeConfigs: RuntimeView[];
   agents: AgentProfile[];
+  sharedSkills?: SharedSkill[];
+  sharedMcps?: SharedMcpServer[];
+  workspaces?: WorkspaceRecord[];
+  activeWorkspaceId?: string | null;
   initialEntryKey?: string | null;
   onInitialEntryConsumed?: () => void;
+  initialDraftYaml?: string | null;
+  onInitialDraftConsumed?: () => void;
   onPublished: () => Promise<void>;
+  onAgentsUpdated?: (next: AgentProfile[]) => void;
+  onRunWorkflowYaml?: (
+    workspaceId: string,
+    workflowYaml: string,
+    inputs: Record<string, unknown>,
+    flowId?: string
+  ) => Promise<void>;
   onDirtyChange?: (dirty: boolean) => void;
 }
 
@@ -164,9 +205,17 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       marketEntries,
       runtimeConfigs,
       agents,
+      sharedSkills = [],
+      sharedMcps = [],
+      workspaces = [],
+      activeWorkspaceId = null,
       initialEntryKey,
       onInitialEntryConsumed,
+      initialDraftYaml,
+      onInitialDraftConsumed,
       onPublished,
+      onAgentsUpdated,
+      onRunWorkflowYaml,
       onDirtyChange,
     },
     ref
@@ -187,7 +236,10 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     const [edges, setEdges, onEdgesChange] = useEdgesState<Edge<StudioFlowEdgeData>>([]);
     const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
     const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
-    const [inspectorTab, setInspectorTab] = useState<"props" | "workflow" | "yaml">("workflow");
+    const [inspectorTab, setInspectorTab] = useState<"props" | "workflow" | "yaml" | "package">(
+      "workflow"
+    );
+    const [copilotOpen, setCopilotOpen] = useState(false);
 
     // New Workflow Modal state
     const [newCanvasOpen, setNewCanvasOpen] = useState(false);
@@ -210,6 +262,55 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       kind: "navigate" | "close";
     } | null>(null);
 
+    // v4.0 Undo/Redo history, Problems drawer, Quick Run modal, Inline Agent drawer
+    const [undoStack, setUndoStack] = useState<string[]>([]);
+    const [redoStack, setRedoStack] = useState<string[]>([]);
+    const [problemsOpen, setProblemsOpen] = useState(false);
+    const [runModalOpen, setRunModalOpen] = useState(false);
+    const [runWorkspaceId, setRunWorkspaceId] = useState<string>(
+      activeWorkspaceId ?? workspaces[0]?.id ?? ""
+    );
+    const [runInputs, setRunInputs] = useState<Record<string, unknown>>({});
+    const [runCustomFlowId, setRunCustomFlowId] = useState("");
+    const [runningDraft, setRunningDraft] = useState(false);
+    const [agentDrawer, setAgentDrawer] = useState<{
+      open: boolean;
+      mode: "edit" | "create" | "clone";
+      agent: AgentProfile | null;
+      bindToSelectedNode: boolean;
+    }>({ open: false, mode: "edit", agent: null, bindToSelectedNode: true });
+
+    const yamlTextRef = useRef(yamlText);
+    yamlTextRef.current = yamlText;
+
+    const commitYamlWithHistory = useCallback((nextYaml: string) => {
+      const prev = yamlTextRef.current;
+      if (nextYaml === prev) return;
+      setUndoStack((s) => [...s.slice(-49), prev]);
+      setRedoStack([]);
+      setYamlText(nextYaml);
+    }, []);
+
+    const handleUndo = useCallback(() => {
+      setUndoStack((prev) => {
+        if (prev.length === 0) return prev;
+        const target = prev[prev.length - 1];
+        setRedoStack((r) => [...r.slice(-49), yamlTextRef.current]);
+        setYamlText(target);
+        return prev.slice(0, -1);
+      });
+    }, []);
+
+    const handleRedo = useCallback(() => {
+      setRedoStack((prev) => {
+        if (prev.length === 0) return prev;
+        const target = prev[prev.length - 1];
+        setUndoStack((u) => [...u.slice(-49), yamlTextRef.current]);
+        setYamlText(target);
+        return prev.slice(0, -1);
+      });
+    }, []);
+
     const positionsRef = useRef<Record<string, { x: number; y: number }>>({});
     const rfInstanceRef = useRef<ReactFlowInstance<
       Node<StudioFlowNodeData>,
@@ -220,6 +321,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     const nodesRef = useRef<Node<StudioFlowNodeData>[]>([]);
     const autoLoadedInitialRef = useRef(false);
     const isDirtyRef = useRef(false);
+    const insertNodeOnEdgeRef = useRef<((edgeId: string) => void) | null>(null);
 
     selectedNodeIdRef.current = selectedNodeId;
     selectedEdgeIdRef.current = selectedEdgeId;
@@ -444,6 +546,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   tone,
                   label: e.label?.trim() ? e.label : undefined,
                   onSelectEdge: selectEdge,
+                  onInsertNodeOnEdge: insertNodeOnEdgeRef.current ?? undefined,
                 },
                 markerEnd: {
                   type: MarkerType.ArrowClosed,
@@ -538,6 +641,8 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           setInspectorTab("workflow");
           setYamlText(loadedYaml);
           setBaselineYaml(loadedYaml);
+          setUndoStack([]);
+          setRedoStack([]);
           setBaselineLayoutSig(sig);
           setLayoutSig(sig);
           syncGraphFromYaml(loadedYaml, [], parsedPos);
@@ -559,6 +664,28 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       void doLoadEntry(initialEntryKey, true);
       onInitialEntryConsumed?.();
     }, [initialEntryKey, doLoadEntry, onInitialEntryConsumed]);
+
+    // Support opening an exported Run-to-Playbook YAML draft directly in Studio
+    useEffect(() => {
+      if (!initialDraftYaml) return;
+      autoLoadedInitialRef.current = true;
+      positionsRef.current = {};
+      setScopePath([]);
+      setSelectedNodeId(null);
+      setSelectedEdgeId(null);
+      setInspectorTab("workflow");
+      setActiveEntryKey(null);
+      setIsNewDraft(true);
+      setBaselineLayoutSig("");
+      setLayoutSig("");
+      setYamlText(initialDraftYaml);
+      setBaselineYaml("");
+      setUndoStack([]);
+      setRedoStack([]);
+      syncGraphFromYaml(initialDraftYaml, []);
+      scheduleFitView(120);
+      onInitialDraftConsumed?.();
+    }, [initialDraftYaml, onInitialDraftConsumed, scheduleFitView, syncGraphFromYaml]);
 
     // On initial mount, load the first user-published workflow, or fall back to the first built-in workflow
     useEffect(() => {
@@ -599,9 +726,9 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         mutator(doc);
         const { doc: sanitized } = sanitizeWorkflowDoc(doc);
         const nextYaml = dumpWorkflowYaml(sanitized);
-        setYamlText(nextYaml);
+        commitYamlWithHistory(nextYaml);
       },
-      [parseDoc]
+      [parseDoc, commitYamlWithHistory]
     );
 
     const updateScope = useCallback(
@@ -927,6 +1054,70 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       });
     };
 
+    const insertNodeOnEdge = useCallback(
+      (edgeId: string) => {
+        updateScope((sn, se) => {
+          const targetEdge = se.find((e) => e.id === edgeId);
+          if (!targetEdge) return { nodes: sn, edges: se };
+          const workCount = sn.filter((n) => {
+            const k = inferNodeKind(n);
+            return k !== "start" && k !== "end";
+          }).length;
+          const order = workCount + 1;
+          let id = `node-${order}`;
+          let suffix = order;
+          while (sn.some((n) => n.id === id)) {
+            suffix += 1;
+            id = `node-${suffix}`;
+          }
+          const newNode: StudioNodeData = {
+            id,
+            order,
+            name: `新节点 ${order}`,
+            kind: "task",
+            outputs: defaultOutputsForKind("task"),
+            agent: DEFAULT_WORKER_AGENT,
+          };
+
+          const srcPos = positionsRef.current[posKey(scopePath, targetEdge.source)];
+          const tgtPos = positionsRef.current[posKey(scopePath, targetEdge.target)];
+          if (srcPos && tgtPos) {
+            positionsRef.current[posKey(scopePath, id)] = {
+              x: Math.round((srcPos.x + tgtPos.x) / 2),
+              y: Math.round((srcPos.y + tgtPos.y) / 2),
+            };
+          }
+
+          const nextNodes = [...sn];
+          const tgtIdx = nextNodes.findIndex((n) => n.id === targetEdge.target);
+          if (tgtIdx >= 0) nextNodes.splice(tgtIdx, 0, newNode);
+          else nextNodes.push(newNode);
+
+          const e1: StudioEdgeData = {
+            id: `e-${targetEdge.source}-${id}-${Date.now().toString(36).slice(-3)}`,
+            source: targetEdge.source,
+            source_output: targetEdge.source_output || "next",
+            target: id,
+            label: targetEdge.label,
+          };
+          const e2: StudioEdgeData = {
+            id: `e-${id}-${targetEdge.target}-${Date.now().toString(36).slice(-3)}`,
+            source: id,
+            source_output: "next",
+            target: targetEdge.target,
+          };
+          const nextEdges = se.filter((e) => e.id !== edgeId).concat([e1, e2]);
+          setSelectedNodeId(id);
+          setSelectedEdgeId(null);
+          setInspectorTab("props");
+          return { nodes: nextNodes, edges: nextEdges };
+        });
+      },
+      [scopePath, updateScope]
+    );
+
+    insertNodeOnEdgeRef.current = insertNodeOnEdge;
+
     const addNode = (kind: "task" | "workflow") => {
       updateScope((sn, se) => {
         const workCount = sn.filter((n) => {
@@ -1177,19 +1368,88 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       }
     };
 
-    // Ctrl+S / Cmd+S quick publish inside Studio
+    // Ctrl+S quick publish + Ctrl+Z / Ctrl+Shift+Z Undo/Redo inside Studio
     useEffect(() => {
       const onKeyDown = (e: KeyboardEvent) => {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
           e.preventDefault();
           void handlePublish();
+        } else if (!isTyping && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+          e.preventDefault();
+          if (e.shiftKey) handleRedo();
+          else handleUndo();
+        } else if (!isTyping && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+          e.preventDefault();
+          handleRedo();
         }
       };
       window.addEventListener("keydown", onKeyDown);
       return () => window.removeEventListener("keydown", onKeyDown);
-    }, [handlePublish]);
+    }, [handlePublish, handleUndo, handleRedo]);
 
     const doc = parseDoc();
+    const diagnostics = useMemo(() => lintWorkflowDoc(doc, agents), [doc, agents]);
+    const errorCount = diagnostics.filter((d) => d.severity === "error").length;
+    const warnCount = diagnostics.filter((d) => d.severity === "warn").length;
+    const workflowInputKeys = useMemo(() => Object.keys(doc?.inputs ?? {}), [doc]);
+
+    const handleOpenQuickRun = () => {
+      if (workspaces.length === 0) {
+        toast.warn("请先在左侧添加至少一个本地或远端项目，再试跑工作流");
+        return;
+      }
+      if (errorCount > 0) {
+        setProblemsOpen(true);
+        toast.warn(`当前工作流存在 ${errorCount} 处校验错误，请先修复后再试跑`);
+        return;
+      }
+      const targetWs = activeWorkspaceId ?? workspaces[0]?.id ?? "";
+      setRunWorkspaceId(targetWs);
+      const parsedFields = extractWorkflowInputs(yamlText);
+      setRunInputs(buildDefaultInputValues(parsedFields));
+      setRunCustomFlowId("");
+      setRunModalOpen(true);
+    };
+
+    const handleConfirmQuickRun = async () => {
+      if (!onRunWorkflowYaml || !runWorkspaceId) return;
+      const cleaned = sanitizeWorkflowYaml(yamlText);
+      if (!cleaned) {
+        toast.err("YAML 语法无效，无法启动试跑");
+        return;
+      }
+      setRunningDraft(true);
+      try {
+        const fields = extractWorkflowInputs(cleaned.yaml);
+        const payload = serializeLaunchInputs(fields, runInputs);
+        await onRunWorkflowYaml(
+          runWorkspaceId,
+          cleaned.yaml,
+          payload,
+          runCustomFlowId.trim() || undefined
+        );
+        setRunModalOpen(false);
+        toast.ok("已直接启动试跑并切入活体工作流画布");
+      } catch (e) {
+        toast.err(`启动试跑失败：${String(e)}`);
+      } finally {
+        setRunningDraft(false);
+      }
+    };
+
+    const handleJumpToDiagnostic = (diag: StudioDiagnostic) => {
+      setScopePath(diag.scopePath);
+      if (diag.nodeId) {
+        setSelectedNodeId(diag.nodeId);
+        setSelectedEdgeId(null);
+        setInspectorTab("props");
+      } else {
+        setInspectorTab("workflow");
+      }
+      scheduleFitView(180);
+    };
     const scopeContainer = doc ? getScopeContainer(doc, scopePath) : null;
     const activeScope = scopeContainer
       ? ensureScopeControlNodes(scopeContainer.nodes, scopeContainer.edges)
@@ -1309,6 +1569,29 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
 
             <span className="zf-studio-toolbar-sep" aria-hidden="true" />
 
+            <Button
+              variant="ghost"
+              size="icon"
+              disabled={undoStack.length === 0}
+              title="撤销 (Ctrl+Z)"
+              aria-label="撤销"
+              onClick={handleUndo}
+            >
+              <Undo2 size={14} />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              disabled={redoStack.length === 0}
+              title="重做 (Ctrl+Shift+Z)"
+              aria-label="重做"
+              onClick={handleRedo}
+            >
+              <Redo2 size={14} />
+            </Button>
+
+            <span className="zf-studio-toolbar-sep" aria-hidden="true" />
+
             <Button variant="secondary" size="sm" onClick={() => addNode("task")}>
               <Plus size={14} /> 节点
             </Button>
@@ -1317,6 +1600,15 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             </Button>
             <Button variant="secondary" size="sm" onClick={autoTopologicalLayout}>
               <LayoutGrid size={14} /> 自动布局
+            </Button>
+            <Button
+              variant={copilotOpen ? "primary" : "secondary"}
+              size="sm"
+              className="zf-studio-copilot-btn"
+              title="自然语言编排副驾 + 可视化图 Diff 预览"
+              onClick={() => setCopilotOpen((prev) => !prev)}
+            >
+              <Sparkles size={14} /> AI 编排副驾
             </Button>
           </div>
 
@@ -1328,12 +1620,22 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 title="放弃当前未发布改动"
                 onClick={handleRevertChanges}
               >
-                <RotateCcw size={13} /> 还原修改
+                <RotateCcw size={13} /> 还原
               </Button>
             )}
             <Button variant="secondary" size="sm" onClick={() => void handleValidate()}>
               <Check size={14} /> 校验
             </Button>
+            {onRunWorkflowYaml && (
+              <Button
+                variant="success"
+                size="sm"
+                title="一键在选定项目中试跑当前画布草稿（无需先发布）"
+                onClick={handleOpenQuickRun}
+              >
+                <Play size={13} /> 立即试跑
+              </Button>
+            )}
             <Button
               variant="primary"
               size="sm"
@@ -1460,20 +1762,110 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   color="var(--zf-border-default)"
                 />
                 <Controls />
+                <MiniMap
+                  pannable
+                  zoomable
+                  style={{ width: 136, height: 86 }}
+                  nodeColor={(n) =>
+                    n.data?.dynamic
+                      ? "var(--zf-dynamic)"
+                      : n.data?.kind === "workflow"
+                      ? "var(--zf-info)"
+                      : "var(--zf-border-strong)"
+                  }
+                />
               </ReactFlow>
+
+              <StudioCopilotDrawer
+                open={copilotOpen}
+                currentYaml={yamlText}
+                runtimeConfigs={runtimeConfigs}
+                onClose={() => setCopilotOpen(false)}
+                onApplyYaml={(nextYaml, applyMode) => {
+                  if (applyMode === "replace") {
+                    positionsRef.current = {};
+                    setScopePath([]);
+                    setActiveEntryKey(null);
+                    setIsNewDraft(true);
+                  }
+                  commitYamlWithHistory(nextYaml);
+                  window.setTimeout(() => {
+                    autoTopologicalLayout();
+                  }, 40);
+                }}
+              />
+            </div>
+
+            {/* 底部持久静态校验诊断栏 (Problems Panel) */}
+            <div className={`zf-studio-problems ${problemsOpen ? "is-open" : ""}`.trim()}>
+              <button
+                type="button"
+                className="zf-studio-problems-bar"
+                onClick={() => setProblemsOpen((prev) => !prev)}
+              >
+                <span className="zf-studio-problems-summary">
+                  {errorCount > 0 ? (
+                    <Badge variant="err">
+                      <AlertCircle size={11} /> {errorCount} 错误
+                    </Badge>
+                  ) : (
+                    <Badge variant="ok">
+                      <Check size={11} /> 结构有效
+                    </Badge>
+                  )}
+                  {warnCount > 0 && (
+                    <Badge variant="warn">
+                      <AlertTriangle size={11} /> {warnCount} 提示
+                    </Badge>
+                  )}
+                  <span style={{ color: "var(--zf-text-muted)", fontSize: "var(--zf-text-xs)" }}>
+                    实时静态校验（点击条目直接定位节点）
+                  </span>
+                </span>
+                {problemsOpen ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+              </button>
+
+              {problemsOpen && (
+                <div className="zf-studio-problems-list">
+                  {diagnostics.length === 0 ? (
+                    <div className="zf-studio-problems-empty">
+                      当前工作流无结构错误或警告，可随时点击「立即试跑」验证。
+                    </div>
+                  ) : (
+                    diagnostics.map((d) => (
+                      <button
+                        key={d.id}
+                        type="button"
+                        className={`zf-studio-problem-item is-${d.severity}`}
+                        onClick={() => handleJumpToDiagnostic(d)}
+                      >
+                        {d.severity === "error" ? (
+                          <AlertCircle size={13} style={{ color: "var(--zf-err)", flexShrink: 0 }} />
+                        ) : (
+                          <AlertTriangle size={13} style={{ color: "var(--zf-warn)", flexShrink: 0 }} />
+                        )}
+                        <span className="zf-studio-problem-msg">{d.message}</span>
+                        {d.nodeId && (
+                          <code className="zf-mono zf-studio-id-chip">{d.nodeId}</code>
+                        )}
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
             </div>
           </Panel>
 
           <Panel>
             <PanelHeader>
-              <SegmentedControl<"props" | "workflow" | "yaml">
+              <SegmentedControl<"props" | "workflow" | "yaml" | "package">
                 fullWidth
                 value={inspectorTab}
                 onChange={setInspectorTab}
                 options={[
                   {
                     value: "props",
-                    label: activeEdge ? "连线属性" : activeNode ? "节点属性" : "节点/连线",
+                    label: activeEdge ? "连线" : activeNode ? "节点" : "属性",
                     icon: activeEdge ? (
                       <GitBranch size={12} />
                     ) : (
@@ -1482,8 +1874,13 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   },
                   {
                     value: "workflow",
-                    label: "工作流属性",
+                    label: "流程",
                     icon: <Layers size={12} />,
+                  },
+                  {
+                    value: "package",
+                    label: "包资产",
+                    icon: <Package size={12} />,
                   },
                   {
                     value: "yaml",
@@ -1509,12 +1906,23 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                     scopeNodes={activeScope.nodes}
                     scopeEdges={activeScope.edges}
                     allArtifactRefs={allArtifactRefs}
+                    workflowInputKeys={workflowInputKeys}
                     agents={agents}
                     runtimeConfigs={runtimeConfigs}
+                    sharedSkills={sharedSkills}
+                    activeWorkspaceId={activeWorkspaceId}
                     onMutateNode={mutateSelectedNode}
                     onRenameNode={renameNode}
                     onDeleteNode={deleteNode}
                     onEnterSubworkflow={enterSubworkflow}
+                    onEditAgent={(ag, mode) =>
+                      setAgentDrawer({
+                        open: true,
+                        mode,
+                        agent: ag,
+                        bindToSelectedNode: true,
+                      })
+                    }
                   />
                 ) : (
                   <EmptyState
@@ -1548,14 +1956,27 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                     description="请切换到 YAML 页签修复语法后再返回可视化编辑。"
                   />
                 )
+              ) : inspectorTab === "package" ? (
+                <PackageAssetsPane
+                  activeEntryKey={activeEntryKey}
+                  isBuiltinCurrent={isCurrentBuiltin}
+                  onRequestForkBuiltin={() => {
+                    if (doc) openRenamePublishModal(doc);
+                  }}
+                  onWorkflowYamlUpdated={(nextYaml) => {
+                    commitYamlWithHistory(nextYaml);
+                    setBaselineYaml(nextYaml);
+                  }}
+                  onPackageRepacked={onPublished}
+                />
               ) : (
                 <div className="zf-studio-yaml-pane">
                   <div className="zf-studio-yaml-hint-bar">
                     <span>
-                      Agent 能力（Runtime、模型、思考等级、Skills、MCP、CLI、Hooks、Env、提示词）跟随所选 Agent，发布时自动清理冗余字段。
+                      支持节点级 <code className="zf-inline-code">prompt_brief</code> / <code className="zf-inline-code">model</code> / <code className="zf-inline-code">skills</code> 就地覆写，与画布双向无损同步。
                     </span>
                     <Button variant="ghost" size="xs" onClick={handleFormatAndCleanYaml}>
-                      <Sparkles size={11} /> 格式化清理
+                      <Sparkles size={11} /> 格式化
                     </Button>
                   </div>
                   <Textarea
@@ -1803,6 +2224,80 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             </div>
           </div>
         </Modal>
+        {/* 一键立即试跑 Modal */}
+        <Modal
+          open={runModalOpen}
+          onClose={() => {
+            if (!runningDraft) setRunModalOpen(false);
+          }}
+          title={`立即试跑 · ${doc?.name || doc?.id || "当前工作流"}`}
+          subtitle="直接以当前画布草稿启动工作流实例，无需先发布到市场"
+          size="md"
+          footer={
+            <>
+              <Button variant="ghost" disabled={runningDraft} onClick={() => setRunModalOpen(false)}>
+                取消
+              </Button>
+              <Button
+                variant="primary"
+                disabled={runningDraft || !runWorkspaceId}
+                onClick={() => void handleConfirmQuickRun()}
+              >
+                <Play size={13} /> {runningDraft ? "启动中..." : "启动并进入活体画布"}
+              </Button>
+            </>
+          }
+        >
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <Field label="目标项目">
+              <Select
+                value={runWorkspaceId}
+                onChange={(e) => setRunWorkspaceId(e.target.value)}
+              >
+                {workspaces.map((ws) => (
+                  <option key={ws.id} value={ws.id}>
+                    {ws.name} ({ws.root_path})
+                  </option>
+                ))}
+              </Select>
+            </Field>
+            <FlowLaunchForm
+              workflowYaml={yamlText}
+              values={runInputs}
+              onChangeValues={setRunInputs}
+              customFlowId={runCustomFlowId}
+              onChangeCustomFlowId={setRunCustomFlowId}
+            />
+          </div>
+        </Modal>
+
+        {/* 就地侧滑编辑 / 派生 Agent 抽屉 */}
+        <InlineAgentDrawer
+          open={agentDrawer.open}
+          mode={agentDrawer.mode}
+          sourceAgent={agentDrawer.agent}
+          defaultRoleKind={activeNode && inferNodeKind(activeNode) === "workflow" ? "orchestrator" : "executor"}
+          runtimeConfigs={runtimeConfigs}
+          sharedSkills={sharedSkills}
+          sharedMcps={sharedMcps}
+          onClose={() => setAgentDrawer((prev) => ({ ...prev, open: false }))}
+          onSaved={(saved, nextAgents) => {
+            onAgentsUpdated?.(nextAgents);
+            if (agentDrawer.bindToSelectedNode && selectedNodeId) {
+              mutateSelectedNode((t) => {
+                if (inferNodeKind(t) === "workflow") {
+                  t.workflow = t.workflow ?? createDefaultSubWorkflow(t.order || 1);
+                  t.workflow.orchestrator = {
+                    ...(t.workflow.orchestrator ?? { agent: saved.id }),
+                    agent: saved.id,
+                  };
+                } else {
+                  t.agent = saved.id;
+                }
+              });
+            }
+          }}
+        />
       </div>
     );
   }

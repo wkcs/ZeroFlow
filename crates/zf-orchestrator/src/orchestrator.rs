@@ -2617,12 +2617,10 @@ impl OrchestratorService {
                     None
                 }
             });
-            let eff_model_override = model_override.or_else(|| {
-                if agent_overridden {
-                    node_rec.model_id.as_deref()
-                } else {
-                    None
-                }
+            let eff_model_override = model_override.or(if agent_overridden {
+                node_rec.model_id.as_deref()
+            } else {
+                None
             });
             let mut eff = match self.resolve_execution_config(
                 flow_id,
@@ -2703,38 +2701,218 @@ impl OrchestratorService {
             });
         }
 
-        let rt_name = eff.runtime.clone();
-        let model_name = eff.model.clone();
+        let exec_started = std::time::Instant::now();
+        let prompt_chars = prompt.chars().count() as u64;
+        let max_auto_retries = match wf.autonomy_profile {
+            zf_contracts::dsl::AutonomyProfile::Strict => 0,
+            zf_contracts::dsl::AutonomyProfile::Standard => wf.resilience.max_auto_retries.min(5),
+            zf_contracts::dsl::AutonomyProfile::UnattendedOvernight => {
+                wf.resilience.max_auto_retries.clamp(2, 6)
+            }
+        };
+        let effective_inactivity_timeout = if semantic_inactivity_timeout.as_secs() < 30 {
+            // 保留单元测试显式设置的极短超时
+            semantic_inactivity_timeout
+        } else {
+            Duration::from_secs(wf.resilience.stall_timeout_secs.clamp(30, 7200))
+                .min(semantic_inactivity_timeout)
+        };
+
+        let mut cur_eff = eff;
+        let mut cur_resume_session_id = node_rec.resume_session_id.clone();
+        let mut pending_pre_registered = pre_registered;
+        let mut retries_used: u32 = 0;
+        let mut fallback_used = false;
+        let mut last_err: Option<OrchestratorError> = None;
+        let mut outcome_opt = None;
+
         let skip_guard =
             is_workflow_node || mode == DispatchCompletionMode::OrchestratorSupervised;
-        let outcome = match self
-            .run_runtime_target(
-                ExecutionTarget {
-                    flow_id,
-                    channel: "subagent",
-                    role,
-                    node_key: &node_key,
-                    agent_run_id,
-                    parent_run_id,
-                    attempt: node_rec.attempts,
-                    rework_count: node_rec.rework_count,
-                    eff,
-                    prompt,
-                    attachments: Vec::new(),
-                    depends_on: node_rec.depends_on.clone(),
-                    required_artifacts: required_artifacts.clone(),
-                    resume_session_id: node_rec.resume_session_id.clone(),
-                    semantic_inactivity_timeout,
-                    skip_stop_deliverable_guard: skip_guard,
-                    pre_registered,
-                },
-                on_delta.clone(),
-            )
-            .await
-        {
-            Ok(out) => out,
-            Err(e) => {
+
+        for attempt_idx in 0..=max_auto_retries {
+            let attempt_rt = cur_eff.runtime.clone();
+            let attempt_model = cur_eff.model.clone();
+            match self
+                .run_runtime_target(
+                    ExecutionTarget {
+                        flow_id,
+                        channel: "subagent",
+                        role,
+                        node_key: &node_key,
+                        agent_run_id,
+                        parent_run_id,
+                        attempt: node_rec.attempts + attempt_idx,
+                        rework_count: node_rec.rework_count,
+                        eff: cur_eff.clone(),
+                        prompt: prompt.clone(),
+                        attachments: Vec::new(),
+                        depends_on: node_rec.depends_on.clone(),
+                        required_artifacts: required_artifacts.clone(),
+                        resume_session_id: cur_resume_session_id.clone(),
+                        semantic_inactivity_timeout: effective_inactivity_timeout,
+                        skip_stop_deliverable_guard: skip_guard,
+                        pre_registered: pending_pre_registered.take(),
+                    },
+                    on_delta.clone(),
+                )
+                .await
+            {
+                Ok(out) => {
+                    outcome_opt = Some(out);
+                    break;
+                }
+                Err(e) => {
+                    let is_cancelled =
+                        matches!(e, OrchestratorError::Watchdog(WatchdogError::Cancelled));
+                    let is_retryable = !is_cancelled
+                        && matches!(
+                            e,
+                            OrchestratorError::Watchdog(WatchdogError::SemanticInactivityTimeout(_))
+                                | OrchestratorError::Watchdog(WatchdogError::Stream(_))
+                                | OrchestratorError::Runtime(_)
+                        );
+
+                    if is_retryable && attempt_idx < max_auto_retries {
+                        retries_used += 1;
+                        // 若配置了备用模型链，则按尝试次数依次降级至可用备用 Runtime/Model
+                        if let Some(fb_spec) = wf.resilience.fallback_chain.get(attempt_idx as usize) {
+                            let (fb_rt, fb_model) = match fb_spec.split_once(':') {
+                                Some((r, m)) => (r.trim(), Some(m.trim().to_string())),
+                                None => (fb_spec.trim(), None),
+                            };
+                            if !fb_rt.is_empty() && self.is_registered_runtime(fb_rt) {
+                                cur_eff.runtime = fb_rt.to_string();
+                                if let Some(m) = fb_model.filter(|s| !s.is_empty()) {
+                                    cur_eff.model = Some(m);
+                                }
+                                cur_resume_session_id = None;
+                                fallback_used = true;
+                            }
+                        }
+
+                        let backoff_secs = wf
+                            .resilience
+                            .retry_backoff_secs
+                            .saturating_mul(1u64 << attempt_idx.min(4))
+                            .min(120);
+                        let retry_msg = format!(
+                            "触发容错自愈（第 {retries_used}/{max_auto_retries} 次重试）：{e}；{}秒后以 `{}`{} 重试",
+                            backoff_secs,
+                            cur_eff.runtime,
+                            cur_eff
+                                .model
+                                .as_deref()
+                                .map(|m| format!(" ({m})"))
+                                .unwrap_or_default()
+                        );
+                        if let Some(cb) = &on_delta {
+                            cb(AgentStreamDelta {
+                                flow_id: flow_id.to_string(),
+                                channel: "subagent".into(),
+                                node_key: node_key.clone(),
+                                role: "status".into(),
+                                runtime_id: cur_eff.runtime.clone(),
+                                model_id: cur_eff.model.clone(),
+                                call_id: None,
+                                tool_name: None,
+                                is_error: None,
+                                content: retry_msg.clone(),
+                            });
+                        }
+                        let _ = store.append_transcript_item(&NewTranscriptItem {
+                            flow_id,
+                            channel: "subagent",
+                            node_key: Some(&node_key),
+                            attempt: node_rec.attempts + attempt_idx,
+                            role: "system",
+                            runtime_id: Some(&attempt_rt),
+                            model_id: attempt_model.as_deref(),
+                            content: &retry_msg,
+                            metadata: serde_json::json!({
+                                "resilience_retry": retries_used,
+                                "fallback_used": fallback_used,
+                            }),
+                        });
+                        let _ = store.append_event(
+                            flow_id,
+                            "resilience_auto_retry",
+                            "watchdog",
+                            Some(&node_key),
+                            &serde_json::json!({
+                                "retry": retries_used,
+                                "backoff_secs": backoff_secs,
+                                "next_runtime": cur_eff.runtime,
+                                "next_model": cur_eff.model,
+                                "fallback_used": fallback_used,
+                                "error": e.to_string(),
+                            }),
+                        );
+                        if backoff_secs > 0 {
+                            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                        }
+                        continue;
+                    }
+
+                    last_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        let rt_name = cur_eff.runtime.clone();
+        let model_name = cur_eff.model.clone();
+        let duration_ms = exec_started.elapsed().as_millis() as u64;
+        let outcome = match outcome_opt {
+            Some(out) => {
+                let out_chars = out
+                    .final_summary
+                    .as_deref()
+                    .map(|s| s.chars().count() as u64)
+                    .unwrap_or(0);
+                let in_tok = (prompt_chars / 3).max(64);
+                let out_tok = (out_chars / 3).max(32);
+                let cost = estimate_run_cost_usd(model_name.as_deref(), in_tok, out_tok);
+                let _ = store.record_node_metric(&zf_contracts::model::NodeMetricRecord {
+                    id: 0,
+                    flow_id: flow_id.to_string(),
+                    node_key: node_key.clone(),
+                    attempt: node_rec.attempts.max(1),
+                    runtime_id: rt_name.clone(),
+                    model_id: model_name.clone(),
+                    status: "completed".into(),
+                    duration_ms,
+                    input_tokens: in_tok,
+                    output_tokens: out_tok,
+                    estimated_cost_usd: cost,
+                    retry_count: retries_used,
+                    fallback_used,
+                    created_at: Utc::now().to_rfc3339(),
+                });
+                out
+            }
+            None => {
+                let e = last_err.unwrap_or_else(|| {
+                    OrchestratorError::Runtime("节点执行异常中止".to_string())
+                });
                 let is_cancelled = matches!(e, OrchestratorError::Watchdog(WatchdogError::Cancelled));
+                let in_tok = (prompt_chars / 3).max(64);
+                let cost = estimate_run_cost_usd(model_name.as_deref(), in_tok, 0);
+                let _ = store.record_node_metric(&zf_contracts::model::NodeMetricRecord {
+                    id: 0,
+                    flow_id: flow_id.to_string(),
+                    node_key: node_key.clone(),
+                    attempt: node_rec.attempts.max(1),
+                    runtime_id: rt_name.clone(),
+                    model_id: model_name.clone(),
+                    status: if is_cancelled { "interrupted" } else { "failed" }.into(),
+                    duration_ms,
+                    input_tokens: in_tok,
+                    output_tokens: 0,
+                    estimated_cost_usd: cost,
+                    retry_count: retries_used,
+                    fallback_used,
+                    created_at: Utc::now().to_rfc3339(),
+                });
                 let err_msg = if is_cancelled {
                     "节点执行已被用户或编排中枢中止".to_string()
                 } else {
@@ -6882,6 +7060,7 @@ fn build_approval_tool_message(
         ),
         ApprovalKind::ArtifactReview => ("mcp__zeroflow-core__zf_review_submit", "zf_review_submit"),
         ApprovalKind::PlanGate => ("mcp__zeroflow-core__zf_dynamic_expand", "zf_dynamic_expand"),
+        ApprovalKind::GraphPatch => ("mcp__zeroflow-core__zf_graph_patch", "zf_graph_patch"),
     };
 
     let (approval_title, target_val) = match &record.payload {
@@ -6917,6 +7096,7 @@ fn build_approval_tool_message(
             title,
             summary,
             tasks,
+            max_concurrency,
         } => (
             title.as_str(),
             serde_json::json!({
@@ -6924,6 +7104,7 @@ fn build_approval_tool_message(
                 "title": title,
                 "summary": summary,
                 "tasks": tasks,
+                "max_concurrency": max_concurrency,
             }),
         ),
         ApprovalPayload::ArtifactReview {
@@ -6938,6 +7119,21 @@ fn build_approval_tool_message(
                 "title": title,
                 "artifact_key": artifact_key,
                 "patchset_version": patchset_version,
+            }),
+        ),
+        ApprovalPayload::GraphPatch {
+            title,
+            reason,
+            proposed_by,
+            patch,
+        } => (
+            title.as_str(),
+            serde_json::json!({
+                "approval_id": record.approval_id,
+                "title": title,
+                "reason": reason,
+                "proposed_by": proposed_by,
+                "ops_count": patch.ops.len(),
             }),
         ),
     };
@@ -7497,6 +7693,8 @@ pub fn preview_merged_agent_config(
         },
         shared: Default::default(),
         security_floor: Default::default(),
+        autonomy_profile: Default::default(),
+        resilience: Default::default(),
         nodes: Vec::new(),
         edges: Vec::new(),
     };
@@ -7932,6 +8130,23 @@ fn extract_history_attachment_note(metadata_json: &str) -> String {
     } else {
         format!("[附件: {}]", names.join(", "))
     }
+}
+
+/// 按模型档位粗估单次节点调用费用（USD），用于工程成本看板趋势对比。
+fn estimate_run_cost_usd(model_id: Option<&str>, input_tokens: u64, output_tokens: u64) -> f64 {
+    let m = model_id.unwrap_or("").to_ascii_lowercase();
+    let (in_per_1m, out_per_1m) = if m.contains("opus") || m.contains("o1") || m.contains("gpt-5") {
+        (15.0_f64, 75.0_f64)
+    } else if m.contains("o3") || m.contains("sonnet") || m.contains("codex") || m.contains("pro") {
+        (3.0_f64, 15.0_f64)
+    } else if m.contains("haiku") || m.contains("mini") || m.contains("flash") {
+        (0.4_f64, 1.6_f64)
+    } else {
+        (2.5_f64, 10.0_f64)
+    };
+    let cost = (input_tokens as f64 / 1_000_000.0) * in_per_1m
+        + (output_tokens as f64 / 1_000_000.0) * out_per_1m;
+    (cost * 10_000.0).round() / 10_000.0
 }
 
 #[cfg(test)]

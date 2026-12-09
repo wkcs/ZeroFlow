@@ -5333,6 +5333,8 @@ dependencies = [
  "async-trait",
  "blake3",
  "chrono",
+ "hex",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",

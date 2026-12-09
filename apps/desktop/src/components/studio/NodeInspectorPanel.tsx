@@ -3,20 +3,22 @@ import {
   AlertTriangle,
   Bot,
   Check,
-  FileText,
+  Copy,
   FolderTree,
   GitBranch,
   Layers,
   Maximize2,
+  Pencil,
   Plus,
   RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
 } from "lucide-react";
-import type { AgentProfile, OutputKind, RuntimeView } from "../../types";
-import { Badge, Button, Field, Input, Select } from "../ui";
-import { AgentInheritanceSummary } from "./AgentInheritanceSummary";
+import type { AgentProfile, OutputKind, RuntimeView, SharedSkill } from "../../types";
+import { EffectiveConfigWaterfall } from "../config/EffectiveConfigWaterfall";
+import { Badge, Button, Field, Input, Select, Textarea } from "../ui";
 import {
   createDefaultSubWorkflow,
   DEFAULT_ORCHESTRATOR_AGENT,
@@ -26,7 +28,7 @@ import {
   inferNodeKind,
   isValidSafeRelPath,
   isValidSlug,
-  normalizeAgentId,
+  resolveAgentProfile,
   type ArtifactRefOption,
   type ArtifactType,
   type JoinPolicy,
@@ -41,29 +43,43 @@ interface Props {
   scopeNodes: StudioNodeData[];
   scopeEdges: StudioEdgeData[];
   allArtifactRefs: ArtifactRefOption[];
+  workflowInputKeys?: string[];
   agents: AgentProfile[];
   runtimeConfigs: RuntimeView[];
+  sharedSkills?: SharedSkill[];
+  activeWorkspaceId?: string | null;
   onMutateNode: (
     fn: (node: StudioNodeData, edges: StudioEdgeData[]) => StudioEdgeData[] | void
   ) => void;
   onRenameNode: (oldId: string, newId: string) => void;
   onDeleteNode: (nodeId: string) => void;
   onEnterSubworkflow: (nodeId: string) => void;
+  onEditAgent?: (agent: AgentProfile | null, mode: "edit" | "create" | "clone") => void;
 }
 
 const FAILURE_STRATEGY_PRESETS = ["targeted_subtasks", "full_retry"];
+const DYNAMIC_TEMPLATE_VARS = [
+  { token: "{{task.id}}", label: "子任务ID" },
+  { token: "{{task.title}}", label: "子任务标题" },
+  { token: "{{task.inputs.scope}}", label: "作用域" },
+  { token: "{{task.inputs.acceptance}}", label: "验收标准" },
+];
 
 export function NodeInspectorPanel({
   node,
   scopeNodes,
   scopeEdges,
   allArtifactRefs,
+  workflowInputKeys = [],
   agents,
   runtimeConfigs,
+  sharedSkills = [],
+  activeWorkspaceId = null,
   onMutateNode,
   onRenameNode,
   onDeleteNode,
   onEnterSubworkflow,
+  onEditAgent,
 }: Props) {
   const kind = inferNodeKind(node);
   const isControl = kind === "start" || kind === "end";
@@ -71,10 +87,19 @@ export function NodeInspectorPanel({
 
   const [idDraftState, setIdDraftState] = useState({ forId: node.id, value: node.id });
   const [customReviewArt, setCustomReviewArt] = useState("");
+  const [showOverridePanel, setShowOverridePanel] = useState(false);
 
   useEffect(() => {
     setIdDraftState({ forId: node.id, value: node.id });
     setCustomReviewArt("");
+    setShowOverridePanel(
+      Boolean(
+        node.runtime ||
+          node.model ||
+          node.reasoning_effort ||
+          (node.skills && node.skills.length > 0)
+      )
+    );
   }, [node.id]);
 
   const idDraft = idDraftState.forId === node.id ? idDraftState.value : node.id;
@@ -114,36 +139,20 @@ export function NodeInspectorPanel({
           </span>
         </div>
 
-        <StudioSection title="基础配置" icon={<SlidersHorizontal size={12} />} defaultOpen>
-          <div className="zf-form-grid-2">
-            <Field label="名称 (name)">
-              <Input
-                value={node.name}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  onMutateNode((t) => {
-                    t.name = val;
-                  });
-                }}
-              />
-            </Field>
-            <Field label="排序序号 (order)">
-              <Input
-                type="number"
-                className="zf-mono"
-                value={String(node.order ?? 0)}
-                onChange={(e) => {
-                  const num = Number.parseInt(e.target.value, 10);
-                  onMutateNode((t) => {
-                    t.order = Number.isNaN(num) ? 0 : Math.max(0, num);
-                  });
-                }}
-              />
-            </Field>
-          </div>
-
+        <StudioSection title="控制节点设置" icon={<SlidersHorizontal size={12} />} defaultOpen>
+          <Field label="节点名称">
+            <Input
+              value={node.name}
+              onChange={(e) => {
+                const val = e.target.value;
+                onMutateNode((t) => {
+                  t.name = val;
+                });
+              }}
+            />
+          </Field>
           {kind === "start" && primaryPort && (
-            <Field label="入口出口名称 (outputs[0].label)">
+            <Field label="入口连线标签">
               <Input
                 value={primaryPort.label}
                 placeholder="开始"
@@ -161,20 +170,26 @@ export function NodeInspectorPanel({
               />
             </Field>
           )}
-
           <div className="zf-studio-empty-hint">
             {kind === "start"
-              ? "开始节点由编排 Agent 自动管控，负责初始化工作流并向首个就绪节点派发，不可删除。"
-              : "结束节点由编排 Agent 自动管控，负责收口验收与打包归档，不可删除。"}
+              ? "开始节点由确定性引擎自动初始化并派发首个就绪节点，不可删除。"
+              : "结束节点由顶层编排 Agent 负责交付验收与归档收口，不可删除。"}
           </div>
         </StudioSection>
       </div>
     );
   }
 
-  const boundAgentNorm = isWorkflow
-    ? normalizeAgentId(node.workflow?.orchestrator?.agent) || DEFAULT_ORCHESTRATOR_AGENT
-    : normalizeAgentId(node.agent);
+  const rawBoundAgent = isWorkflow
+    ? node.workflow?.orchestrator?.agent ?? DEFAULT_ORCHESTRATOR_AGENT
+    : node.agent ?? "";
+  const resolvedAgent = resolveAgentProfile(agents, rawBoundAgent);
+  const selectAgentValue =
+    agents.some((a) => a.id === rawBoundAgent)
+      ? rawBoundAgent
+      : resolvedAgent && !rawBoundAgent.startsWith("agents/")
+      ? resolvedAgent.id
+      : rawBoundAgent;
 
   const sortedAgents = [...agents].sort((a, b) => {
     const preferRole = isWorkflow ? "orchestrator" : "executor";
@@ -205,29 +220,65 @@ export function NodeInspectorPanel({
   const onFailureEnabled = Boolean(node.on_failure);
   const allowedAgents = node.constraints?.allowed_agents ?? [];
 
+  const nodeOverrideRuntime = node.runtime ?? "";
+  const nodeOverrideModel = node.model ?? "";
+  const nodeOverrideEffort = node.reasoning_effort ?? "";
+  const nodeSkills = node.skills ?? [];
+  const hasNodeOverrides = Boolean(
+    nodeOverrideRuntime || nodeOverrideModel || nodeOverrideEffort || nodeSkills.length > 0
+  );
+
+  const effectiveRuntimeId =
+    nodeOverrideRuntime || resolvedAgent?.runtime_id || runtimeConfigs.find((r) => r.enabled)?.runtime_id || "";
+  const effectiveRtObj =
+    runtimeConfigs.find((r) => r.runtime_id === effectiveRuntimeId) ?? null;
+  const scannedModels = effectiveRtObj?.scan?.models ?? [];
+  const selectedModelObj =
+    scannedModels.find((m) => m.id === (nodeOverrideModel || resolvedAgent?.model_id || effectiveRtObj?.default_model)) ??
+    null;
+  const supportedEfforts = selectedModelObj?.supported_reasoning_efforts ?? [];
+
   const toggleReviewArtifact = (name: string) => {
     const clean = name.trim();
     if (!clean) return;
     onMutateNode((t) => {
       const current = t.review_gate ?? { artifacts: [], required: true };
       const list = current.artifacts ?? [];
-      const next = list.includes(clean)
-        ? list.filter((x) => x !== clean)
-        : [...list, clean];
+      const next = list.includes(clean) ? list.filter((x) => x !== clean) : [...list, clean];
       t.review_gate = { ...current, artifacts: next };
     });
   };
 
-  const toggleAllowedAgent = (agentId: string) => {
+  const toggleNodeSkill = (skillId: string) => {
     onMutateNode((t) => {
-      t.constraints = t.constraints ?? {};
-      const list = t.constraints.allowed_agents ?? [];
-      const next = list.includes(agentId)
-        ? list.filter((x) => x !== agentId)
-        : [...list, agentId];
-      t.constraints.allowed_agents = next.length > 0 ? next : undefined;
+      const cur = t.skills ?? [];
+      const next = cur.includes(skillId) ? cur.filter((x) => x !== skillId) : [...cur, skillId];
+      t.skills = next.length > 0 ? next : undefined;
     });
   };
+
+  const insertBriefToken = (token: string) => {
+    onMutateNode((t) => {
+      const prev = t.prompt_brief ?? "";
+      t.prompt_brief = prev ? `${prev}${prev.endsWith(" ") ? "" : " "}${token}` : token;
+    });
+  };
+
+  const resetAllOverrides = () => {
+    onMutateNode((t) => {
+      delete t.runtime;
+      delete t.model;
+      delete t.reasoning_effort;
+      delete t.skills;
+    });
+  };
+
+  const advancedCount =
+    (node.when?.trim() ? 1 : 0) +
+    (node.worktree && node.worktree !== "inherit" ? 1 : 0) +
+    (node.join_policy && node.join_policy !== "all_success" ? 1 : 0) +
+    (onFailureEnabled ? 1 : 0) +
+    (outputs.length > 1 ? 1 : 0);
 
   return (
     <div className="zf-studio-inspector-stack">
@@ -236,36 +287,32 @@ export function NodeInspectorPanel({
           <Badge variant={isWorkflow ? "info" : "neutral"}>
             {isWorkflow ? (
               <>
-                <FolderTree size={10} /> 工作流节点
+                <FolderTree size={10} /> 子工作流
               </>
             ) : (
-              "普通节点"
+              "任务节点"
             )}
           </Badge>
           {node.dynamic && (
             <Badge variant="dynamic">
-              <Layers size={10} /> 动态
+              <Layers size={10} /> 动态裂化
             </Badge>
           )}
           <code className="zf-mono zf-studio-id-chip">{node.id}</code>
         </div>
         {isWorkflow && (
-          <Button
-            variant="outline"
-            size="xs"
-            onClick={() => onEnterSubworkflow(node.id)}
-          >
-            <Maximize2 size={11} /> 进入内部编排
+          <Button variant="outline" size="xs" onClick={() => onEnterSubworkflow(node.id)}>
+            <Maximize2 size={11} /> 进入子流画布
           </Button>
         )}
       </div>
 
-      {/* 1. 基础配置 */}
-      <StudioSection title="基础配置" icon={<SlidersHorizontal size={12} />} defaultOpen>
-        <Field label="节点名称 (name)">
+      {/* 黄金第 1 项：做什么（名称 + 节点任务简报 prompt_brief） */}
+      <StudioSection title="1. 做什么" icon={<Sparkles size={12} />} defaultOpen>
+        <Field label="节点名称">
           <Input
             value={node.name}
-            placeholder="例如：需求澄清"
+            placeholder="例如：需求澄清 / TDD 编码实现"
             onChange={(e) => {
               const val = e.target.value;
               onMutateNode((t) => {
@@ -275,16 +322,734 @@ export function NodeInspectorPanel({
           />
         </Field>
 
+        <Field
+          label="节点任务简报（可选）"
+          hint="下发给该节点的专属上下文指令，支持动态变量插值"
+        >
+          <Textarea
+            rows={3}
+            value={node.prompt_brief ?? ""}
+            placeholder="例如：遵循 TDD 实现 {{task.title}}，重点覆盖边界条件..."
+            onChange={(e) => {
+              const val = e.target.value;
+              onMutateNode((t) => {
+                t.prompt_brief = val.trim() ? val : undefined;
+              });
+            }}
+          />
+          <div className="zf-studio-toggle-chips" style={{ marginTop: 4 }}>
+            {DYNAMIC_TEMPLATE_VARS.map((v) => (
+              <button
+                key={v.token}
+                type="button"
+                className="zf-studio-toggle-chip"
+                title={`插入 ${v.token}`}
+                onClick={() => insertBriefToken(v.token)}
+              >
+                <Plus size={9} />
+                <span>{v.label}</span>
+              </button>
+            ))}
+            {workflowInputKeys.slice(0, 3).map((key) => (
+              <button
+                key={key}
+                type="button"
+                className="zf-studio-toggle-chip"
+                title={`插入 {{inputs.${key}}}`}
+                onClick={() => insertBriefToken(`{{inputs.${key}}}`)}
+              >
+                <Plus size={9} />
+                <span className="zf-mono">inputs.{key}</span>
+              </button>
+            ))}
+          </div>
+        </Field>
+      </StudioSection>
+
+      {/* 黄金第 2 项：谁来做（Agent 选择 + 内联编辑 + Override Pill + 生效溯源） */}
+      <StudioSection
+        title="2. 谁来做"
+        icon={<Bot size={12} />}
+        badge={
+          hasNodeOverrides ? (
+            <Badge variant="dynamic">节点已覆写</Badge>
+          ) : resolvedAgent ? (
+            <Badge variant="neutral" mono>
+              {resolvedAgent.id}
+            </Badge>
+          ) : undefined
+        }
+        action={
+          onEditAgent ? (
+            <div style={{ display: "inline-flex", gap: 4 }}>
+              {resolvedAgent && (
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  title="侧滑就地编辑该 Agent 预设（无需离开编排器）"
+                  onClick={() => onEditAgent(resolvedAgent, "edit")}
+                >
+                  <Pencil size={11} /> 编辑
+                </Button>
+              )}
+              <Button
+                variant="ghost"
+                size="xs"
+                title={resolvedAgent ? "基于当前 Agent 派生新角色" : "就地新建 Agent 预设"}
+                onClick={() =>
+                  onEditAgent(resolvedAgent ?? null, resolvedAgent ? "clone" : "create")
+                }
+              >
+                {resolvedAgent ? <Copy size={11} /> : <Plus size={11} />}
+                {resolvedAgent ? "派生" : "新建"}
+              </Button>
+            </div>
+          ) : undefined
+        }
+        defaultOpen
+      >
+        <Field label={isWorkflow ? "子工作流编排 Agent" : "执行 Agent"}>
+          <Select
+            value={selectAgentValue}
+            onChange={(e) => {
+              const val = e.target.value;
+              onMutateNode((t) => {
+                if (isWorkflow) {
+                  t.workflow = t.workflow ?? createDefaultSubWorkflow(t.order || 1);
+                  t.workflow.orchestrator = {
+                    ...(t.workflow.orchestrator ?? { agent: DEFAULT_ORCHESTRATOR_AGENT }),
+                    agent: val || DEFAULT_ORCHESTRATOR_AGENT,
+                  };
+                } else {
+                  t.agent = val || undefined;
+                }
+              });
+            }}
+          >
+            {!isWorkflow && <option value="">跟随默认执行角色 (zf.core/worker)</option>}
+            {selectAgentValue && !agents.some((a) => a.id === selectAgentValue) && (
+              <option value={selectAgentValue}>
+                {selectAgentValue.startsWith("agents/")
+                  ? `${selectAgentValue}（工作流包内置）`
+                  : `${selectAgentValue}（未在本地定义）`}
+              </option>
+            )}
+            {sortedAgents.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name} ({a.id})
+                {a.role_kind === "orchestrator" ? " · 编排" : ""}
+              </option>
+            ))}
+          </Select>
+        </Field>
+
+        {/* Override Pill 就地微调区 */}
+        <div className="zf-override-box">
+          <div className="zf-override-box-head">
+            <button
+              type="button"
+              className="zf-inline-disclosure-btn"
+              onClick={() => setShowOverridePanel((prev) => !prev)}
+            >
+              <SlidersHorizontal size={11} />
+              <span>本节点就地微调（模型 / 思考等级 / 追加 Skills）</span>
+            </button>
+            {hasNodeOverrides && (
+              <button
+                type="button"
+                className="zf-override-reset-btn"
+                title="清除本节点覆写，恢复完全继承 Agent"
+                onClick={resetAllOverrides}
+              >
+                <RotateCcw size={10} /> 还原继承
+              </button>
+            )}
+          </div>
+
+          {showOverridePanel && (
+            <div className="zf-override-box-body">
+              <div className="zf-form-grid-2">
+                <Field label="运行时覆写">
+                  <Select
+                    value={nodeOverrideRuntime}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      onMutateNode((t) => {
+                        t.runtime = val || undefined;
+                        if (!val) {
+                          delete t.model;
+                          delete t.reasoning_effort;
+                        }
+                      });
+                    }}
+                  >
+                    <option value="">继承 Agent / 项目默认</option>
+                    {runtimeConfigs
+                      .filter((r) => r.enabled || r.runtime_id === nodeOverrideRuntime)
+                      .map((r) => (
+                        <option key={r.runtime_id} value={r.runtime_id}>
+                          {r.display_name}
+                        </option>
+                      ))}
+                  </Select>
+                </Field>
+
+                <Field label="模型覆写">
+                  <Select
+                    value={nodeOverrideModel}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      onMutateNode((t) => {
+                        t.model = val || undefined;
+                        if (!val) delete t.reasoning_effort;
+                      });
+                    }}
+                  >
+                    <option value="">继承默认</option>
+                    {nodeOverrideModel && !scannedModels.some((m) => m.id === nodeOverrideModel) && (
+                      <option value={nodeOverrideModel}>{nodeOverrideModel}</option>
+                    )}
+                    {scannedModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.display_name}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+              </div>
+
+              {supportedEfforts.length > 0 && (
+                <Field label="思考等级覆写">
+                  <Select
+                    value={nodeOverrideEffort}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      onMutateNode((t) => {
+                        t.reasoning_effort = val || undefined;
+                      });
+                    }}
+                  >
+                    <option value="">继承默认</option>
+                    {supportedEfforts.map((lv) => (
+                      <option key={lv} value={lv}>
+                        {lv}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+              )}
+
+              {sharedSkills.length > 0 && (
+                <Field label="本节点追加 Skills" hint="与 Agent 自身 Skills 取并集">
+                  <div className="zf-studio-toggle-chips">
+                    {sharedSkills
+                      .filter((sk) => sk.id !== "zf-core" && sk.id !== "zf-orchestrator")
+                      .map((sk) => {
+                        const active = nodeSkills.includes(sk.id);
+                        return (
+                          <button
+                            key={sk.id}
+                            type="button"
+                            className={`zf-studio-toggle-chip ${active ? "is-active" : ""}`.trim()}
+                            onClick={() => toggleNodeSkill(sk.id)}
+                          >
+                            {active && <Check size={10} />}
+                            <span>{sk.name}</span>
+                          </button>
+                        );
+                      })}
+                  </div>
+                </Field>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* 生效配置溯源器 */}
+        <EffectiveConfigWaterfall
+          compact
+          input={{
+            workspace_id: activeWorkspaceId,
+            agent_ref: rawBoundAgent || null,
+            node_runtime: node.runtime ?? null,
+            node_model: node.model ?? null,
+            node_reasoning_effort: node.reasoning_effort ?? null,
+            node_skills: node.skills ?? [],
+            node_mcp: node.mcp ?? [],
+            node_prompt_brief: node.prompt_brief ?? null,
+          }}
+        />
+      </StudioSection>
+
+      {/* 黄金第 3 项：交付产物与人工评审门禁 */}
+      <StudioSection
+        title="3. 交付与门禁"
+        icon={<ShieldCheck size={12} />}
+        badge={
+          <div style={{ display: "inline-flex", gap: 4 }}>
+            {artifacts.length > 0 && (
+              <Badge variant="neutral" className="zf-tabular">
+                {artifacts.length} 产物
+              </Badge>
+            )}
+            {reviewGateEnabled && (
+              <Badge variant={node.review_gate?.required ? "warn" : "info"}>
+                {node.review_gate?.required ? "必审" : "可选审"}
+              </Badge>
+            )}
+          </div>
+        }
+        action={
+          <Button
+            variant="ghost"
+            size="xs"
+            onClick={() =>
+              onMutateNode((t) => {
+                const list = [...(t.artifacts ?? [])];
+                const idx = list.length + 1;
+                list.push({
+                  name: `artifact-${idx}`,
+                  type: "markdown",
+                  path: `outputs/artifact-${idx}.md`,
+                  required: true,
+                });
+                t.artifacts = list;
+              })
+            }
+          >
+            <Plus size={12} /> 产物
+          </Button>
+        }
+        defaultOpen={artifacts.length > 0 || reviewGateEnabled}
+      >
+        {artifacts.length === 0 ? (
+          <div className="zf-studio-empty-hint">
+            未声明交付产物。声明后引擎会在节点完成时自动验收完整性并归档至金库。
+          </div>
+        ) : (
+          <div className="zf-studio-subcard-list">
+            {artifacts.map((art, idx) => {
+              const pathOk = isValidSafeRelPath(art.path);
+              const tplOk = !art.template?.trim() || isValidSafeRelPath(art.template);
+              return (
+                <div key={idx} className="zf-studio-subcard">
+                  <div className="zf-studio-subcard-row">
+                    <Field label="产物标识">
+                      <Input
+                        className="zf-mono"
+                        value={art.name}
+                        placeholder="prd"
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          onMutateNode((t) => {
+                            const list = [...(t.artifacts ?? [])];
+                            const oldName = list[idx]?.name;
+                            if (list[idx]) list[idx] = { ...list[idx], name: val };
+                            t.artifacts = list;
+                            if (t.review_gate && oldName && oldName !== val) {
+                              const nextVal = val.trim();
+                              const mapped = nextVal
+                                ? t.review_gate.artifacts.map((a) => (a === oldName ? nextVal : a))
+                                : t.review_gate.artifacts.filter((a) => a !== oldName);
+                              t.review_gate = {
+                                ...t.review_gate,
+                                artifacts: Array.from(new Set(mapped.filter(Boolean))),
+                              };
+                            }
+                          });
+                        }}
+                      />
+                    </Field>
+                    <Field label="类型">
+                      <Select
+                        value={art.type}
+                        onChange={(e) => {
+                          const nextType = e.target.value as ArtifactType;
+                          onMutateNode((t) => {
+                            const list = [...(t.artifacts ?? [])];
+                            if (list[idx]) {
+                              list[idx] = {
+                                ...list[idx],
+                                type: nextType,
+                                template: nextType === "markdown" ? list[idx].template : undefined,
+                              };
+                            }
+                            t.artifacts = list;
+                          });
+                        }}
+                      >
+                        <option value="markdown">Markdown 文档</option>
+                        <option value="code">代码补丁 (Code)</option>
+                        <option value="binary">二进制产物</option>
+                      </Select>
+                    </Field>
+                  </div>
+
+                  <Field label="镜像路径" hint={!pathOk ? "须为不含 .. 的相对路径" : undefined}>
+                    <Input
+                      className="zf-mono"
+                      value={art.path}
+                      placeholder="review/prd.md"
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        onMutateNode((t) => {
+                          const list = [...(t.artifacts ?? [])];
+                          if (list[idx]) list[idx] = { ...list[idx], path: val };
+                          t.artifacts = list;
+                        });
+                      }}
+                    />
+                  </Field>
+
+                  {art.type === "markdown" && (
+                    <Field label="校验模板（可选）" hint={!tplOk ? "须为安全相对路径" : undefined}>
+                      <Input
+                        className="zf-mono"
+                        value={art.template ?? ""}
+                        placeholder="templates/prd.md"
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          onMutateNode((t) => {
+                            const list = [...(t.artifacts ?? [])];
+                            if (list[idx]) {
+                              list[idx] = {
+                                ...list[idx],
+                                template: val.trim() ? val : undefined,
+                              };
+                            }
+                            t.artifacts = list;
+                          });
+                        }}
+                      />
+                    </Field>
+                  )}
+
+                  <div className="zf-studio-subcard-foot">
+                    <label className="zf-studio-check-label">
+                      <input
+                        type="checkbox"
+                        checked={art.required !== false}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          onMutateNode((t) => {
+                            const list = [...(t.artifacts ?? [])];
+                            if (list[idx]) {
+                              list[idx] = { ...list[idx], required: checked ? undefined : false };
+                            }
+                            t.artifacts = list;
+                          });
+                        }}
+                      />
+                      <span>必填交付件</span>
+                    </label>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      style={{ color: "var(--zf-err-fg)" }}
+                      onClick={() =>
+                        onMutateNode((t) => {
+                          const removedName = t.artifacts?.[idx]?.name;
+                          const next = (t.artifacts ?? []).filter((_, i) => i !== idx);
+                          t.artifacts = next.length > 0 ? next : undefined;
+                          if (removedName && t.review_gate) {
+                            t.review_gate = {
+                              ...t.review_gate,
+                              artifacts: t.review_gate.artifacts.filter((a) => a !== removedName),
+                            };
+                          }
+                        })
+                      }
+                    >
+                      <Trash2 size={12} /> 移除
+                    </Button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="zf-studio-divider" />
+
+        <label className="zf-studio-check-label">
+          <input
+            type="checkbox"
+            checked={reviewGateEnabled}
+            onChange={(e) => {
+              const enabled = e.target.checked;
+              onMutateNode((t) => {
+                if (enabled) {
+                  t.review_gate = {
+                    artifacts: (t.artifacts ?? []).map((a) => a.name).filter(Boolean),
+                    required: true,
+                    title: `请评审「${t.name}」交付产物`,
+                  };
+                } else {
+                  delete t.review_gate;
+                }
+              });
+            }}
+          />
+          <span>完成前触发 Gerrit 风格人工评审门禁</span>
+        </label>
+
+        {reviewGateEnabled && node.review_gate && (
+          <>
+            <label className="zf-studio-check-label">
+              <input
+                type="checkbox"
+                checked={node.review_gate.required}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  onMutateNode((t) => {
+                    if (t.review_gate) t.review_gate.required = checked;
+                  });
+                }}
+              />
+              <span>必须人工批准后才能放行（强制阻塞）</span>
+            </label>
+
+            <Field label="评审提示标题">
+              <Input
+                value={node.review_gate.title ?? ""}
+                placeholder="例如：请评审技术方案 (Tech Spec)"
+                onChange={(e) => {
+                  const val = e.target.value;
+                  onMutateNode((t) => {
+                    if (t.review_gate) t.review_gate.title = val.trim() ? val : undefined;
+                  });
+                }}
+              />
+            </Field>
+
+            <Field label="纳入评审的产物">
+              {artifacts.length > 0 && (
+                <div className="zf-studio-toggle-chips">
+                  {artifacts
+                    .filter((a) => a.name.trim())
+                    .map((a) => {
+                      const active = reviewArtifacts.includes(a.name);
+                      return (
+                        <button
+                          key={a.name}
+                          type="button"
+                          className={`zf-studio-toggle-chip ${active ? "is-active" : ""}`.trim()}
+                          onClick={() => toggleReviewArtifact(a.name)}
+                        >
+                          {active && <Check size={10} />}
+                          <span className="zf-mono">{a.name}</span>
+                        </button>
+                      );
+                    })}
+                </div>
+              )}
+              <div className="zf-studio-inline-add" style={{ marginTop: 4 }}>
+                <Input
+                  className="zf-mono"
+                  value={customReviewArt}
+                  placeholder="补充继承产物名..."
+                  onChange={(e) => setCustomReviewArt(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && customReviewArt.trim()) {
+                      e.preventDefault();
+                      toggleReviewArtifact(customReviewArt);
+                      setCustomReviewArt("");
+                    }
+                  }}
+                />
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={!customReviewArt.trim()}
+                  onClick={() => {
+                    toggleReviewArtifact(customReviewArt);
+                    setCustomReviewArt("");
+                  }}
+                >
+                  添加
+                </Button>
+              </div>
+            </Field>
+          </>
+        )}
+      </StudioSection>
+
+      {/* 黄金第 4 项：动态裂化能力 */}
+      <StudioSection
+        title="4. 动态裂化（核心亮点）"
+        icon={<Layers size={12} />}
+        badge={node.dynamic ? <Badge variant="dynamic">已开启</Badge> : undefined}
+        defaultOpen={Boolean(node.dynamic)}
+      >
+        <label className="zf-studio-check-label">
+          <input
+            type="checkbox"
+            checked={Boolean(node.dynamic)}
+            onChange={(e) => {
+              const checked = e.target.checked;
+              onMutateNode((t) => {
+                t.dynamic = checked || undefined;
+                if (!checked) {
+                  delete t.plan_source;
+                  delete t.constraints;
+                }
+              });
+            }}
+          />
+          <span>运行期按上游计划自动裂化为并发子任务 DAG</span>
+        </label>
+
+        {node.dynamic && (
+          <>
+            <Field
+              label="上游计划来源"
+              hint={
+                planSourceInvalid
+                  ? "格式须为 <节点ID>.<产物名>"
+                  : "点选上游产出 zeroflow-plan/v1 块的交付件"
+              }
+            >
+              <Input
+                className="zf-mono"
+                value={planSourceVal}
+                placeholder="例如：task-split.task-plan"
+                onChange={(e) => {
+                  const val = e.target.value;
+                  onMutateNode((t) => {
+                    t.plan_source = val.trim() ? val : undefined;
+                  });
+                }}
+              />
+              {allArtifactRefs.filter((r) => r.nodeId !== node.id).length > 0 && (
+                <div className="zf-studio-toggle-chips" style={{ marginTop: 4 }}>
+                  {allArtifactRefs
+                    .filter((r) => r.nodeId !== node.id)
+                    .map((opt) => (
+                      <button
+                        key={opt.ref}
+                        type="button"
+                        className={`zf-studio-toggle-chip ${
+                          planSourceVal === opt.ref ? "is-active" : ""
+                        }`.trim()}
+                        title={`${opt.nodeName} · ${opt.path}`}
+                        onClick={() =>
+                          onMutateNode((t) => {
+                            t.plan_source = t.plan_source === opt.ref ? undefined : opt.ref;
+                          })
+                        }
+                      >
+                        <span className="zf-mono">{opt.ref}</span>
+                      </button>
+                    ))}
+                </div>
+              )}
+            </Field>
+
+            <div className="zf-form-grid-2">
+              <Field label="子任务上限">
+                <Input
+                  type="number"
+                  className="zf-mono"
+                  min={1}
+                  value={String(node.constraints?.max_nodes ?? 25)}
+                  onChange={(e) => {
+                    const num = Number.parseInt(e.target.value, 10);
+                    onMutateNode((t) => {
+                      t.constraints = t.constraints ?? {};
+                      t.constraints.max_nodes = Number.isNaN(num) ? 25 : Math.max(1, num);
+                    });
+                  }}
+                />
+              </Field>
+              <Field label="并行度上限">
+                <Input
+                  type="number"
+                  className="zf-mono"
+                  min={1}
+                  value={String(node.constraints?.max_concurrency ?? 3)}
+                  onChange={(e) => {
+                    const num = Number.parseInt(e.target.value, 10);
+                    onMutateNode((t) => {
+                      t.constraints = t.constraints ?? {};
+                      t.constraints.max_concurrency = Number.isNaN(num) ? 3 : Math.max(1, num);
+                    });
+                  }}
+                />
+              </Field>
+            </div>
+
+            <Field label="Git Worktree 隔离">
+              <Select
+                value={node.worktree ?? "inherit"}
+                onChange={(e) => {
+                  const val = e.target.value as WorktreeMode;
+                  onMutateNode((t) => {
+                    t.worktree = val === "inherit" ? undefined : val;
+                  });
+                }}
+              >
+                <option value="inherit">继承工作区默认</option>
+                <option value="isolated">每个子任务独立 Worktree 隔离（推荐并发研发）</option>
+                <option value="none">不隔离（共享目录）</option>
+              </Select>
+            </Field>
+
+            <label className="zf-studio-check-label">
+              <input
+                type="checkbox"
+                checked={node.constraints?.approve_plan_before_expand ?? false}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  onMutateNode((t) => {
+                    t.constraints = t.constraints ?? {};
+                    t.constraints.approve_plan_before_expand = checked;
+                  });
+                }}
+              />
+              <span>裂化展开前先由人类审批计划（Plan Gate）</span>
+            </label>
+
+            <label className="zf-studio-check-label">
+              <input
+                type="checkbox"
+                checked={node.constraints?.require_acyclic ?? true}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  onMutateNode((t) => {
+                    t.constraints = t.constraints ?? {};
+                    t.constraints.require_acyclic = checked;
+                  });
+                }}
+              />
+              <span>强制无环 DAG 校验</span>
+            </label>
+          </>
+        )}
+      </StudioSection>
+
+      {/* 渐进折叠：高级流控与策略（将 20+ 低频工程字段统一收拢） */}
+      <StudioSection
+        title="高级流控与策略"
+        icon={<SlidersHorizontal size={12} />}
+        badge={
+          advancedCount > 0 ? (
+            <Badge variant="neutral" className="zf-tabular">
+              {advancedCount} 项已配
+            </Badge>
+          ) : undefined
+        }
+        defaultOpen={false}
+      >
         <div className="zf-form-grid-2">
           <Field
-            label="节点 ID (id)"
+            label="节点 ID"
             hint={
               !idValid
                 ? idDuplicate
                   ? "同级 ID 重复"
-                  : "小写字母开头 (a-z/0-9/-/_)"
+                  : "小写字母开头"
                 : idChanged
-                ? "失焦或按回车生效"
+                ? "失焦或回车生效"
                 : undefined
             }
           >
@@ -294,14 +1059,12 @@ export function NodeInspectorPanel({
               onChange={(e) => setIdDraftState({ forId: node.id, value: e.target.value })}
               onBlur={commitNodeId}
               onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.currentTarget.blur();
-                }
+                if (e.key === "Enter") e.currentTarget.blur();
               }}
             />
           </Field>
 
-          <Field label="排序序号 (order)">
+          <Field label="目录序号">
             <Input
               type="number"
               className="zf-mono"
@@ -316,50 +1079,34 @@ export function NodeInspectorPanel({
           </Field>
         </div>
 
-        <Field label="节点类型 (kind)">
-          <Select
-            value={kind}
-            onChange={(e) => {
-              const nextKind = e.target.value as "task" | "workflow";
-              if (nextKind === kind) return;
-              onMutateNode((t) => {
-                t.kind = nextKind;
-                if (nextKind === "workflow") {
-                  delete t.agent;
-                  t.workflow = t.workflow ?? createDefaultSubWorkflow(t.order || 1);
-                  if (!t.workflow.orchestrator) {
-                    t.workflow.orchestrator = { agent: DEFAULT_ORCHESTRATOR_AGENT };
-                  }
-                } else {
-                  delete t.workflow;
-                  t.agent = t.agent || DEFAULT_WORKER_AGENT;
-                }
-              });
-            }}
-          >
-            <option value="task">普通任务节点 (task)</option>
-            <option value="workflow">子工作流节点 (workflow)</option>
-          </Select>
-        </Field>
-
         <div className="zf-form-grid-2">
-          <Field label="Worktree 隔离 (worktree)">
+          <Field label="节点类型">
             <Select
-              value={node.worktree ?? "inherit"}
+              value={kind}
               onChange={(e) => {
-                const val = e.target.value as WorktreeMode;
+                const nextKind = e.target.value as "task" | "workflow";
+                if (nextKind === kind) return;
                 onMutateNode((t) => {
-                  t.worktree = val === "inherit" ? undefined : val;
+                  t.kind = nextKind;
+                  if (nextKind === "workflow") {
+                    delete t.agent;
+                    t.workflow = t.workflow ?? createDefaultSubWorkflow(t.order || 1);
+                    if (!t.workflow.orchestrator) {
+                      t.workflow.orchestrator = { agent: DEFAULT_ORCHESTRATOR_AGENT };
+                    }
+                  } else {
+                    delete t.workflow;
+                    t.agent = t.agent || DEFAULT_WORKER_AGENT;
+                  }
                 });
               }}
             >
-              <option value="inherit">继承工作区 (inherit)</option>
-              <option value="isolated">独立隔离 (isolated)</option>
-              <option value="none">不隔离 (none)</option>
+              <option value="task">普通任务节点</option>
+              <option value="workflow">嵌套子工作流</option>
             </Select>
           </Field>
 
-          <Field label="汇聚策略 (join_policy)">
+          <Field label="汇聚策略">
             <Select
               value={node.join_policy ?? "all_success"}
               onChange={(e) => {
@@ -369,17 +1116,32 @@ export function NodeInspectorPanel({
                 });
               }}
             >
-              <option value="all_success">全部成功 (all_success)</option>
-              <option value="fail_fast">快速失败 (fail_fast)</option>
-              <option value="allow_partial_success">允许部分成功 (allow_partial_success)</option>
+              <option value="all_success">全部成功</option>
+              <option value="fail_fast">快速失败</option>
+              <option value="allow_partial_success">允许部分成功</option>
             </Select>
           </Field>
         </div>
 
-        <Field
-          label="执行条件 (when)"
-          hint="可选只读表达式，留空表示无条件执行"
-        >
+        {!node.dynamic && (
+          <Field label="Git Worktree 隔离">
+            <Select
+              value={node.worktree ?? "inherit"}
+              onChange={(e) => {
+                const val = e.target.value as WorktreeMode;
+                onMutateNode((t) => {
+                  t.worktree = val === "inherit" ? undefined : val;
+                });
+              }}
+            >
+              <option value="inherit">继承工作区</option>
+              <option value="isolated">独立隔离</option>
+              <option value="none">不隔离</option>
+            </Select>
+          </Field>
+        )}
+
+        <Field label="条件执行表达式" hint="留空表示无条件执行">
           <Input
             className="zf-mono"
             value={node.when ?? ""}
@@ -393,7 +1155,7 @@ export function NodeInspectorPanel({
           />
         </Field>
 
-        <Field label="前置依赖 (depends_on)" hint="由画布非异常连线自动推导">
+        <Field label="前置依赖（由画布连线自动推导）">
           {incomingDeps.length === 0 ? (
             <span className="zf-studio-empty-inline">无前置连线</span>
           ) : (
@@ -409,75 +1171,20 @@ export function NodeInspectorPanel({
             </div>
           )}
         </Field>
-      </StudioSection>
 
-      {/* 2. Agent 绑定（无 skill/mcp/cli/提示词/runtime/模型/思考等级编辑） */}
-      <StudioSection
-        title={isWorkflow ? "子工作流编排 Agent" : "执行 Agent"}
-        icon={<Bot size={12} />}
-        badge={
-          boundAgentNorm ? (
-            <Badge variant="neutral" mono>
-              {boundAgentNorm}
-            </Badge>
-          ) : undefined
-        }
-        defaultOpen
-      >
-        <Field label={isWorkflow ? "编排 Agent (workflow.orchestrator.agent)" : "Agent (agent)"}>
-          <Select
-            value={boundAgentNorm}
-            onChange={(e) => {
-              const val = e.target.value;
-              onMutateNode((t) => {
-                if (isWorkflow) {
-                  t.workflow = t.workflow ?? createDefaultSubWorkflow(t.order || 1);
-                  t.workflow.orchestrator = { agent: val || DEFAULT_ORCHESTRATOR_AGENT };
-                } else {
-                  t.agent = val || undefined;
-                }
-              });
-            }}
-          >
-            {!isWorkflow && <option value="">未指定</option>}
-            {boundAgentNorm && !agents.some((a) => a.id === boundAgentNorm) && (
-              <option value={boundAgentNorm}>{boundAgentNorm}（未在本地定义）</option>
-            )}
-            {sortedAgents.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name} ({a.id})
-                {a.role_kind === "orchestrator" ? " · 编排" : ""}
-              </option>
-            ))}
-          </Select>
-        </Field>
-
-        <AgentInheritanceSummary
-          agentRef={boundAgentNorm}
-          agents={agents}
-          runtimeConfigs={runtimeConfigs}
-        />
-      </StudioSection>
-
-      {/* 3. 出口端口 */}
-      <StudioSection
-        title="出口端口 (outputs)"
-        icon={<GitBranch size={12} />}
-        badge={
-          <Badge variant="neutral" className="zf-tabular">
-            {outputs.length}
-          </Badge>
-        }
-        action={
+        {/* 多出口端口管理 */}
+        <div className="zf-studio-divider" />
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <strong style={{ fontSize: "var(--zf-text-xs)", display: "inline-flex", alignItems: "center", gap: 5 }}>
+            <GitBranch size={11} /> 出口端口 ({outputs.length})
+          </strong>
           <Button
             variant="ghost"
             size="xs"
             onClick={() =>
               onMutateNode((t) => {
                 const list =
-                  t.outputs && t.outputs.length > 0
-                    ? [...t.outputs]
-                    : defaultOutputsForKind(kind);
+                  t.outputs && t.outputs.length > 0 ? [...t.outputs] : defaultOutputsForKind(kind);
                 const idx = list.length + 1;
                 const pid = list.some((p) => p.id === "error") ? `branch-${idx}` : "error";
                 list.push({
@@ -489,11 +1196,9 @@ export function NodeInspectorPanel({
               })
             }
           >
-            <Plus size={12} /> 添加
+            <Plus size={11} /> 添加出口
           </Button>
-        }
-        defaultOpen
-      >
+        </div>
         <div className="zf-studio-ports-editor">
           {outputs.map((port, idx, arr) => (
             <div key={idx} className="zf-studio-port-editor-row">
@@ -538,8 +1243,8 @@ export function NodeInspectorPanel({
               </Select>
               <Input
                 value={port.label}
-                placeholder="名称"
-                aria-label="出口名称"
+                placeholder="标签"
+                aria-label="出口标签"
                 onChange={(e) => {
                   const val = e.target.value;
                   onMutateNode((t) => {
@@ -554,20 +1259,15 @@ export function NodeInspectorPanel({
                   variant="ghost"
                   size="icon"
                   title="删除出口"
-                  aria-label="删除出口"
                   onClick={() =>
                     onMutateNode((t, curEdges) => {
                       const removedId = port.id;
-                      const list = (t.outputs ?? defaultOutputsForKind(kind)).filter(
+                      t.outputs = (t.outputs ?? defaultOutputsForKind(kind)).filter(
                         (_, i) => i !== idx
                       );
-                      t.outputs = list;
                       return curEdges.filter(
                         (edge) =>
-                          !(
-                            edge.source === t.id &&
-                            (edge.source_output || "next") === removedId
-                          )
+                          !(edge.source === t.id && (edge.source_output || "next") === removedId)
                       );
                     })
                   }
@@ -580,521 +1280,9 @@ export function NodeInspectorPanel({
             </div>
           ))}
         </div>
-      </StudioSection>
 
-      {/* 4. 交付产物 */}
-      <StudioSection
-        title="交付产物 (artifacts)"
-        icon={<FileText size={12} />}
-        badge={
-          artifacts.length > 0 ? (
-            <Badge variant="neutral" className="zf-tabular">
-              {artifacts.length}
-            </Badge>
-          ) : undefined
-        }
-        action={
-          <Button
-            variant="ghost"
-            size="xs"
-            onClick={() =>
-              onMutateNode((t) => {
-                const list = [...(t.artifacts ?? [])];
-                const idx = list.length + 1;
-                list.push({
-                  name: `artifact-${idx}`,
-                  type: "markdown",
-                  path: `outputs/artifact-${idx}.md`,
-                  required: true,
-                });
-                t.artifacts = list;
-              })
-            }
-          >
-            <Plus size={12} /> 添加
-          </Button>
-        }
-        defaultOpen={artifacts.length > 0}
-      >
-        {artifacts.length === 0 ? (
-          <div className="zf-studio-empty-hint">
-            未配置节点交付产物。配置后，编排 Agent 将在节点完成时自动验收产物齐全性。
-          </div>
-        ) : (
-          <div className="zf-studio-subcard-list">
-            {artifacts.map((art, idx) => {
-              const pathOk = isValidSafeRelPath(art.path);
-              const tplOk = !art.template?.trim() || isValidSafeRelPath(art.template);
-              return (
-                <div key={idx} className="zf-studio-subcard">
-                  <div className="zf-studio-subcard-row">
-                    <Field label="名称 (name)">
-                      <Input
-                        className="zf-mono"
-                        value={art.name}
-                        placeholder="prd"
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          onMutateNode((t) => {
-                            const list = [...(t.artifacts ?? [])];
-                            const oldName = list[idx]?.name;
-                            if (list[idx]) {
-                              list[idx] = { ...list[idx], name: val };
-                            }
-                            t.artifacts = list;
-                            if (t.review_gate && oldName && oldName !== val) {
-                              const nextVal = val.trim();
-                              const mapped = nextVal
-                                ? t.review_gate.artifacts.map((a) =>
-                                    a === oldName ? nextVal : a
-                                  )
-                                : t.review_gate.artifacts.filter((a) => a !== oldName);
-                              t.review_gate = {
-                                ...t.review_gate,
-                                artifacts: Array.from(
-                                  new Set(mapped.map((a) => a.trim()).filter(Boolean))
-                                ),
-                              };
-                            }
-                          });
-                        }}
-                      />
-                    </Field>
-                    <Field label="类型 (type)">
-                      <Select
-                        value={art.type}
-                        onChange={(e) => {
-                          const nextType = e.target.value as ArtifactType;
-                          onMutateNode((t) => {
-                            const list = [...(t.artifacts ?? [])];
-                            if (list[idx]) {
-                              list[idx] = {
-                                ...list[idx],
-                                type: nextType,
-                                template: nextType === "markdown" ? list[idx].template : undefined,
-                              };
-                            }
-                            t.artifacts = list;
-                          });
-                        }}
-                      >
-                        <option value="markdown">markdown</option>
-                        <option value="code">code</option>
-                        <option value="binary">binary</option>
-                      </Select>
-                    </Field>
-                  </div>
-
-                  <Field
-                    label="相对路径 (path)"
-                    hint={!pathOk ? "必须为不含 .. 的相对路径" : undefined}
-                  >
-                    <Input
-                      className="zf-mono"
-                      value={art.path}
-                      placeholder="review/prd.md"
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        onMutateNode((t) => {
-                          const list = [...(t.artifacts ?? [])];
-                          if (list[idx]) list[idx] = { ...list[idx], path: val };
-                          t.artifacts = list;
-                        });
-                      }}
-                    />
-                  </Field>
-
-                  {art.type === "markdown" && (
-                    <Field
-                      label="模板路径 (template，可选)"
-                      hint={!tplOk ? "必须为不含 .. 的相对路径" : undefined}
-                    >
-                      <Input
-                        className="zf-mono"
-                        value={art.template ?? ""}
-                        placeholder="例如：builtins/templates/prd.md"
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          onMutateNode((t) => {
-                            const list = [...(t.artifacts ?? [])];
-                            if (list[idx]) {
-                              list[idx] = {
-                                ...list[idx],
-                                template: val.trim() ? val : undefined,
-                              };
-                            }
-                            t.artifacts = list;
-                          });
-                        }}
-                      />
-                    </Field>
-                  )}
-
-                  <div className="zf-studio-subcard-foot">
-                    <label className="zf-studio-check-label">
-                      <input
-                        type="checkbox"
-                        checked={art.required !== false}
-                        onChange={(e) => {
-                          const checked = e.target.checked;
-                          onMutateNode((t) => {
-                            const list = [...(t.artifacts ?? [])];
-                            if (list[idx]) {
-                              list[idx] = {
-                                ...list[idx],
-                                required: checked ? undefined : false,
-                              };
-                            }
-                            t.artifacts = list;
-                          });
-                        }}
-                      />
-                      <span>必填交付件 (required)</span>
-                    </label>
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      style={{ color: "var(--zf-err-fg)" }}
-                      onClick={() =>
-                        onMutateNode((t) => {
-                          const removedName = t.artifacts?.[idx]?.name;
-                          const next = (t.artifacts ?? []).filter((_, i) => i !== idx);
-                          t.artifacts = next.length > 0 ? next : undefined;
-                          if (removedName && t.review_gate) {
-                            t.review_gate = {
-                              ...t.review_gate,
-                              artifacts: t.review_gate.artifacts.filter((a) => a !== removedName),
-                            };
-                          }
-                        })
-                      }
-                    >
-                      <Trash2 size={12} /> 删除
-                    </Button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </StudioSection>
-
-      {/* 5. 人工评审门禁 */}
-      <StudioSection
-        title="人工评审门禁 (review_gate)"
-        icon={<ShieldCheck size={12} />}
-        badge={
-          reviewGateEnabled ? (
-            <Badge variant={node.review_gate?.required ? "warn" : "info"}>
-              {node.review_gate?.required ? "必审" : "可选"}
-            </Badge>
-          ) : undefined
-        }
-        defaultOpen={reviewGateEnabled}
-      >
-        <label className="zf-studio-check-label">
-          <input
-            type="checkbox"
-            checked={reviewGateEnabled}
-            onChange={(e) => {
-              const enabled = e.target.checked;
-              onMutateNode((t) => {
-                if (enabled) {
-                  t.review_gate = {
-                    artifacts: (t.artifacts ?? []).map((a) => a.name).filter(Boolean),
-                    required: true,
-                    title: `请评审「${t.name}」交付产物`,
-                  };
-                } else {
-                  delete t.review_gate;
-                }
-              });
-            }}
-          />
-          <span>节点完成前触发人工评审门禁</span>
-        </label>
-
-        {reviewGateEnabled && node.review_gate && (
-          <>
-            <label className="zf-studio-check-label">
-              <input
-                type="checkbox"
-                checked={node.review_gate.required}
-                onChange={(e) => {
-                  const checked = e.target.checked;
-                  onMutateNode((t) => {
-                    if (t.review_gate) t.review_gate.required = checked;
-                  });
-                }}
-              />
-              <span>必须人工审批通过才能放行 (required)</span>
-            </label>
-
-            <Field label="评审标题 (title)">
-              <Input
-                value={node.review_gate.title ?? ""}
-                placeholder="例如：请评审需求澄清文档 (PRD)"
-                onChange={(e) => {
-                  const val = e.target.value;
-                  onMutateNode((t) => {
-                    if (t.review_gate) {
-                      t.review_gate.title = val.trim() ? val : undefined;
-                    }
-                  });
-                }}
-              />
-            </Field>
-
-            <Field label="关联评审产物 (artifacts)">
-              {artifacts.length > 0 && (
-                <div className="zf-studio-toggle-chips">
-                  {artifacts
-                    .filter((a) => a.name.trim())
-                    .map((a) => {
-                      const active = reviewArtifacts.includes(a.name);
-                      return (
-                        <button
-                          key={a.name}
-                          type="button"
-                          className={`zf-studio-toggle-chip ${active ? "is-active" : ""}`.trim()}
-                          onClick={() => toggleReviewArtifact(a.name)}
-                        >
-                          {active && <Check size={10} />}
-                          <span className="zf-mono">{a.name}</span>
-                        </button>
-                      );
-                    })}
-                </div>
-              )}
-
-              {reviewArtifacts.filter(
-                (name) => name.trim() && !artifacts.some((a) => a.name === name)
-              ).length > 0 && (
-                <div className="zf-studio-toggle-chips" style={{ marginTop: 4 }}>
-                  {reviewArtifacts
-                    .filter((name) => name.trim() && !artifacts.some((a) => a.name === name))
-                    .map((extra) => (
-                      <button
-                        key={extra}
-                        type="button"
-                        className="zf-studio-toggle-chip is-active"
-                        title="点击移除"
-                        onClick={() => toggleReviewArtifact(extra)}
-                      >
-                        <Check size={10} />
-                        <span className="zf-mono">{extra}</span>
-                      </button>
-                    ))}
-                </div>
-              )}
-
-              <div className="zf-studio-inline-add">
-                <Input
-                  className="zf-mono"
-                  value={customReviewArt}
-                  placeholder="补充产物名（如子工作流继承产物）"
-                  onChange={(e) => setCustomReviewArt(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && customReviewArt.trim()) {
-                      e.preventDefault();
-                      toggleReviewArtifact(customReviewArt);
-                      setCustomReviewArt("");
-                    }
-                  }}
-                />
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={!customReviewArt.trim()}
-                  onClick={() => {
-                    toggleReviewArtifact(customReviewArt);
-                    setCustomReviewArt("");
-                  }}
-                >
-                  添加
-                </Button>
-              </div>
-            </Field>
-          </>
-        )}
-      </StudioSection>
-
-      {/* 6. 动态拆分与约束 */}
-      <StudioSection
-        title="动态拆分与约束 (dynamic)"
-        icon={<Layers size={12} />}
-        badge={node.dynamic ? <Badge variant="dynamic">已开启</Badge> : undefined}
-        defaultOpen={Boolean(node.dynamic)}
-      >
-        <label className="zf-studio-check-label">
-          <input
-            type="checkbox"
-            checked={Boolean(node.dynamic)}
-            onChange={(e) => {
-              const checked = e.target.checked;
-              onMutateNode((t) => {
-                t.dynamic = checked || undefined;
-                if (!checked) {
-                  delete t.plan_source;
-                  delete t.constraints;
-                }
-              });
-            }}
-          />
-          <span>允许运行时动态裂化为子任务 DAG (dynamic)</span>
-        </label>
-
-        {node.dynamic && (
-          <>
-            <Field
-              label="计划来源 (plan_source)"
-              hint={
-                planSourceInvalid
-                  ? "格式必须为 <node_id>.<artifact_name>"
-                  : "可选：引用上游节点产物中的 zeroflow-plan 块"
-              }
-            >
-              <Input
-                className="zf-mono"
-                value={planSourceVal}
-                placeholder="例如：task-split.task-plan"
-                onChange={(e) => {
-                  const val = e.target.value;
-                  onMutateNode((t) => {
-                    t.plan_source = val.trim() ? val : undefined;
-                  });
-                }}
-              />
-              {allArtifactRefs.filter((r) => r.nodeId !== node.id).length > 0 && (
-                <div className="zf-studio-toggle-chips" style={{ marginTop: 4 }}>
-                  {allArtifactRefs
-                    .filter((r) => r.nodeId !== node.id)
-                    .map((opt) => (
-                      <button
-                        key={opt.ref}
-                        type="button"
-                        className={`zf-studio-toggle-chip ${
-                          planSourceVal === opt.ref ? "is-active" : ""
-                        }`.trim()}
-                        title={`${opt.nodeName} · ${opt.path}`}
-                        onClick={() =>
-                          onMutateNode((t) => {
-                            t.plan_source = t.plan_source === opt.ref ? undefined : opt.ref;
-                          })
-                        }
-                      >
-                        <span className="zf-mono">{opt.ref}</span>
-                      </button>
-                    ))}
-                </div>
-              )}
-            </Field>
-
-            <div className="zf-form-grid-2">
-              <Field label="最大节点数 (max_nodes)">
-                <Input
-                  type="number"
-                  className="zf-mono"
-                  min={1}
-                  value={String(node.constraints?.max_nodes ?? 25)}
-                  onChange={(e) => {
-                    const num = Number.parseInt(e.target.value, 10);
-                    onMutateNode((t) => {
-                      t.constraints = t.constraints ?? {};
-                      t.constraints.max_nodes = Number.isNaN(num) ? 25 : Math.max(1, num);
-                    });
-                  }}
-                />
-              </Field>
-
-              <Field label="最大并发数 (max_concurrency)">
-                <Input
-                  type="number"
-                  className="zf-mono"
-                  min={1}
-                  value={String(node.constraints?.max_concurrency ?? 3)}
-                  onChange={(e) => {
-                    const num = Number.parseInt(e.target.value, 10);
-                    onMutateNode((t) => {
-                      t.constraints = t.constraints ?? {};
-                      t.constraints.max_concurrency = Number.isNaN(num) ? 3 : Math.max(1, num);
-                    });
-                  }}
-                />
-              </Field>
-            </div>
-
-            <label className="zf-studio-check-label">
-              <input
-                type="checkbox"
-                checked={node.constraints?.require_acyclic ?? true}
-                onChange={(e) => {
-                  const checked = e.target.checked;
-                  onMutateNode((t) => {
-                    t.constraints = t.constraints ?? {};
-                    t.constraints.require_acyclic = checked;
-                  });
-                }}
-              />
-              <span>强制无环 DAG 校验 (require_acyclic)</span>
-            </label>
-
-            <label className="zf-studio-check-label">
-              <input
-                type="checkbox"
-                checked={node.constraints?.approve_plan_before_expand ?? false}
-                onChange={(e) => {
-                  const checked = e.target.checked;
-                  onMutateNode((t) => {
-                    t.constraints = t.constraints ?? {};
-                    t.constraints.approve_plan_before_expand = checked;
-                  });
-                }}
-              />
-              <span>展开前需人工审批计划 (approve_plan_before_expand)</span>
-            </label>
-
-            <Field
-              label="允许使用的 Agent 白名单 (allowed_agents)"
-              hint={allowedAgents.length === 0 ? "未选则允许全部 Agent" : `已限 ${allowedAgents.length} 个`}
-            >
-              <div className="zf-studio-toggle-chips">
-                {agents.map((ag) => {
-                  const active = allowedAgents.includes(ag.id);
-                  return (
-                    <button
-                      key={ag.id}
-                      type="button"
-                      className={`zf-studio-toggle-chip ${active ? "is-active" : ""}`.trim()}
-                      onClick={() => toggleAllowedAgent(ag.id)}
-                    >
-                      {active && <Check size={10} />}
-                      <span>{ag.name}</span>
-                      <code className="zf-mono" style={{ opacity: 0.7 }}>
-                        {ag.id}
-                      </code>
-                    </button>
-                  );
-                })}
-              </div>
-            </Field>
-          </>
-        )}
-      </StudioSection>
-
-      {/* 7. 失败与返工策略 */}
-      <StudioSection
-        title="失败与返工策略 (on_failure)"
-        icon={<RotateCcw size={12} />}
-        badge={
-          onFailureEnabled ? (
-            <Badge variant="err">
-              <AlertTriangle size={10} /> 已配置
-            </Badge>
-          ) : undefined
-        }
-        defaultOpen={onFailureEnabled}
-      >
+        {/* 失败返工策略 */}
+        <div className="zf-studio-divider" />
         <label className="zf-studio-check-label">
           <input
             type="checkbox"
@@ -1102,23 +1290,21 @@ export function NodeInspectorPanel({
             onChange={(e) => {
               const enabled = e.target.checked;
               onMutateNode((t) => {
-                if (enabled) {
-                  t.on_failure = {
-                    max_reworks: 3,
-                  };
-                } else {
-                  delete t.on_failure;
-                }
+                if (enabled) t.on_failure = { max_reworks: 3 };
+                else delete t.on_failure;
               });
             }}
           />
-          <span>配置失败返工策略</span>
+          <span>
+            <AlertTriangle size={11} style={{ verticalAlign: "-1px", marginRight: 4 }} />
+            配置失败定向返工策略
+          </span>
         </label>
 
         {onFailureEnabled && node.on_failure && (
           <>
             <div className="zf-form-grid-2">
-              <Field label="返工目标节点 (rework_to)">
+              <Field label="返工目标节点">
                 <Select
                   value={node.on_failure.rework_to ?? ""}
                   onChange={(e) => {
@@ -1130,12 +1316,6 @@ export function NodeInspectorPanel({
                   }}
                 >
                   <option value="">不指定</option>
-                  {node.on_failure.rework_to &&
-                    !siblingWorkNodes.some((n) => n.id === node.on_failure?.rework_to) && (
-                      <option value={node.on_failure.rework_to}>
-                        {node.on_failure.rework_to}
-                      </option>
-                    )}
                   {siblingWorkNodes.map((n) => (
                     <option key={n.id} value={n.id}>
                       {n.name} ({n.id})
@@ -1144,7 +1324,7 @@ export function NodeInspectorPanel({
                 </Select>
               </Field>
 
-              <Field label="最大返工次数 (max_reworks)">
+              <Field label="最大返工次数">
                 <Input
                   type="number"
                   className="zf-mono"
@@ -1161,20 +1341,8 @@ export function NodeInspectorPanel({
               </Field>
             </div>
 
-            <Field label="返工策略 (strategy)">
-              <Input
-                className="zf-mono"
-                value={node.on_failure.strategy ?? ""}
-                placeholder="可选，如 targeted_subtasks"
-                onChange={(e) => {
-                  const val = e.target.value;
-                  onMutateNode((t) => {
-                    t.on_failure = t.on_failure ?? { max_reworks: 3 };
-                    t.on_failure.strategy = val.trim() ? val : undefined;
-                  });
-                }}
-              />
-              <div className="zf-studio-toggle-chips" style={{ marginTop: 4 }}>
+            <Field label="返工粒度策略">
+              <div className="zf-studio-toggle-chips">
                 {FAILURE_STRATEGY_PRESETS.map((preset) => (
                   <button
                     key={preset}
@@ -1193,6 +1361,42 @@ export function NodeInspectorPanel({
                     <span className="zf-mono">{preset}</span>
                   </button>
                 ))}
+              </div>
+            </Field>
+          </>
+        )}
+
+        {node.dynamic && agents.length > 0 && (
+          <>
+            <div className="zf-studio-divider" />
+            <Field
+              label="动态子任务允许使用的 Agent 白名单"
+              hint={allowedAgents.length === 0 ? "留空表示允许全部" : `已限 ${allowedAgents.length} 个`}
+            >
+              <div className="zf-studio-toggle-chips">
+                {agents.map((ag) => {
+                  const active = allowedAgents.includes(ag.id);
+                  return (
+                    <button
+                      key={ag.id}
+                      type="button"
+                      className={`zf-studio-toggle-chip ${active ? "is-active" : ""}`.trim()}
+                      onClick={() =>
+                        onMutateNode((t) => {
+                          t.constraints = t.constraints ?? {};
+                          const list = t.constraints.allowed_agents ?? [];
+                          const next = list.includes(ag.id)
+                            ? list.filter((x) => x !== ag.id)
+                            : [...list, ag.id];
+                          t.constraints.allowed_agents = next.length > 0 ? next : undefined;
+                        })
+                      }
+                    >
+                      {active && <Check size={10} />}
+                      <span>{ag.name}</span>
+                    </button>
+                  );
+                })}
               </div>
             </Field>
           </>

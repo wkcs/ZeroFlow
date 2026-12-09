@@ -1,6 +1,8 @@
 //! ZeroFlow 无头工作台核心后端与远端 RPC 服务（供桌面本地宿主与 SSH/WSL 远端 `zf serve` 共用）。
 
 pub mod assets;
+pub mod copilot;
+pub mod notifier;
 pub mod protocol;
 pub mod server;
 pub mod service;

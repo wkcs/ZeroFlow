@@ -387,6 +387,11 @@ fn summarize_payload(payload: &ApprovalPayload) -> String {
             patchset_version,
             ..
         } => format!("{title} [{artifact_key}@v{patchset_version}]"),
+        ApprovalPayload::GraphPatch {
+            title,
+            patch,
+            ..
+        } => format!("{title} ({} 项图变更)", patch.ops.len()),
     }
 }
 
@@ -399,6 +404,9 @@ fn summarize_verdict(v: &ApprovalVerdict) -> String {
         ApprovalVerdict::AllowForFlow => "允许本 Flow (AllowForFlow)".into(),
         ApprovalVerdict::Deny { reason } => format!("拒绝: {reason}"),
         ApprovalVerdict::Approve { .. } => "通过 (Approved)".into(),
+        ApprovalVerdict::ApprovePlan { tasks, .. } => {
+            format!("调整并点燃子图 ({} 子任务)", tasks.len())
+        }
         ApprovalVerdict::RequestChanges { summary, comments } => {
             format!("打回修改 ({} 条批注): {summary}", comments.len())
         }

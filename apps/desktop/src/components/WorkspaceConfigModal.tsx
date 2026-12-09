@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, Lock, Plus, Save, Trash2 } from "lucide-react";
+import { Check, Info, Lock, Plus, Save, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { Badge, Button, Field, Input, Modal, Select, toast } from "../components/ui";
 import type {
@@ -13,30 +13,16 @@ interface Props {
   open: boolean;
   workspace: WorkspaceRecord | null;
   runtimeConfigs: RuntimeView[];
-  sharedSkills: SharedSkill[];
+  sharedSkills?: SharedSkill[];
   sharedMcps: SharedMcpServer[];
   onClose: () => void;
   onSaved: (ws: WorkspaceRecord) => void;
-}
-
-function parseCommaList(raw: string): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const part of raw.split(",")) {
-    const t = part.trim();
-    if (t && !seen.has(t)) {
-      seen.add(t);
-      out.push(t);
-    }
-  }
-  return out;
 }
 
 export function WorkspaceConfigModal({
   open,
   workspace,
   runtimeConfigs,
-  sharedSkills,
   sharedMcps,
   onClose,
   onSaved,
@@ -46,10 +32,7 @@ export function WorkspaceConfigModal({
   const [defaultModel, setDefaultModel] = useState("");
   const [defaultEffort, setDefaultEffort] = useState("");
   const [maxConcurrency, setMaxConcurrency] = useState(3);
-  const [skills, setSkills] = useState<string[]>([]);
   const [mcps, setMcps] = useState<string[]>(["zeroflow-core"]);
-  const [hooksText, setHooksText] = useState("");
-  const [cliText, setCliText] = useState("");
   const [envPairs, setEnvPairs] = useState<Array<{ key: string; value: string }>>([]);
   const [saving, setSaving] = useState(false);
 
@@ -60,16 +43,12 @@ export function WorkspaceConfigModal({
   useEffect(() => {
     if (!open || !workspace) return;
     setName(workspace.name);
-    const fallbackRt =
-      runtimeConfigs.find((r) => r.enabled)?.runtime_id ?? "claude-code";
+    const fallbackRt = runtimeConfigs.find((r) => r.enabled)?.runtime_id ?? "claude-code";
     setDefaultRuntime(workspace.default_runtime || fallbackRt);
     setDefaultModel(workspace.default_model ?? "");
     setDefaultEffort(workspace.default_reasoning_effort ?? "");
     setMaxConcurrency(Math.max(1, workspace.max_concurrency || 3));
-    setSkills([...workspace.skills]);
     setMcps(Array.from(new Set(["zeroflow-core", ...workspace.mcps])));
-    setHooksText(workspace.hooks.join(", "));
-    setCliText(workspace.cli_tools.filter((c) => c !== "zf").join(", "));
     setEnvPairs(Object.entries(workspace.env).map(([key, value]) => ({ key, value })));
   }, [open, workspace, runtimeConfigs]);
 
@@ -101,10 +80,11 @@ export function WorkspaceConfigModal({
         default_model: defaultModel.trim() || null,
         default_reasoning_effort: defaultEffort.trim() || null,
         max_concurrency: Math.max(1, Number(maxConcurrency) || 3),
-        skills,
+        // v4.0 三层配置分离：Skills 与 Hooks 归属 Agent 预设与工作流节点，保留既有值不重复配置
+        skills: workspace.skills,
         mcps: Array.from(new Set(["zeroflow-core", ...mcps])),
-        hooks: parseCommaList(hooksText),
-        cli_tools: Array.from(new Set(["zf", ...parseCommaList(cliText)])),
+        hooks: workspace.hooks,
+        cli_tools: ["zf"],
         env,
       });
       onSaved(updated);
@@ -122,24 +102,31 @@ export function WorkspaceConfigModal({
       onClose={onClose}
       title={`项目配置 · ${workspace.name}`}
       subtitle={workspace.root_path}
-      size="lg"
+      size="md"
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>
             取消
           </Button>
           <Button variant="primary" disabled={saving} onClick={() => void handleSave()}>
-            <Save size={14} /> {saving ? "保存中..." : "保存"}
+            <Save size={14} /> {saving ? "保存中..." : "保存配置"}
           </Button>
         </>
       }
     >
       <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <div className="zf-config-hint-banner">
+          <Info size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+          <span>
+            此处仅配置<strong>项目级默认执行参数</strong>（兜底 Runtime、并发上限、项目专属 MCP 与环境变量）。角色技能与提示词归属 Agent 或节点就地微调。
+          </span>
+        </div>
+
         <div className="zf-form-grid-2">
-          <Field label="名称">
+          <Field label="项目名称">
             <Input value={name} onChange={(e) => setName(e.target.value)} />
           </Field>
-          <Field label="并发上限">
+          <Field label="并发子任务上限" hint="动态裂化同时运行的 Agent 上限">
             <Input
               type="number"
               min={1}
@@ -192,9 +179,9 @@ export function WorkspaceConfigModal({
         </div>
 
         {supportedEfforts.length > 0 && (
-          <Field label="思考等级">
+          <Field label="默认思考等级">
             <Select value={defaultEffort} onChange={(e) => setDefaultEffort(e.target.value)}>
-              <option value="">跟随默认</option>
+              <option value="">跟随模型默认</option>
               {supportedEfforts.map((eff) => (
                 <option key={eff} value={eff}>
                   {eff}
@@ -204,51 +191,7 @@ export function WorkspaceConfigModal({
           </Field>
         )}
 
-        <Field label="Skills">
-          <div className="zf-picker-grid">
-            {sharedSkills.map((sk) => {
-              const checked = skills.includes(sk.id);
-              return (
-                <button
-                  key={sk.id}
-                  type="button"
-                  className={`zf-picker-card ${checked ? "is-checked" : ""}`.trim()}
-                  onClick={() =>
-                    setSkills((prev) =>
-                      prev.includes(sk.id) ? prev.filter((x) => x !== sk.id) : [...prev, sk.id]
-                    )
-                  }
-                >
-                  <span
-                    style={{
-                      width: 15,
-                      height: 15,
-                      marginTop: 2,
-                      borderRadius: 4,
-                      border: "1px solid var(--zf-border-strong)",
-                      display: "inline-flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      background: checked ? "var(--zf-accent)" : "transparent",
-                      color: "var(--zf-accent-fg)",
-                      flexShrink: 0,
-                    }}
-                  >
-                    {checked && <Check size={10} />}
-                  </span>
-                  <span style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
-                    <strong style={{ fontSize: "var(--zf-text-xs)" }}>{sk.name}</strong>
-                    <code className="zf-mono" style={{ fontSize: "10px", color: "var(--zf-text-muted)" }}>
-                      {sk.id}
-                    </code>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </Field>
-
-        <Field label="MCP">
+        <Field label="项目专属挂载 MCP" hint="zeroflow-core 内核强制挂载；此处可为本项目额外追加数据库/仓库等 MCP">
           <div className="zf-picker-grid">
             {sharedMcps.map((mcp) => {
               const locked = mcp.id === "zeroflow-core";
@@ -289,7 +232,7 @@ export function WorkspaceConfigModal({
                         {mcp.transport}
                       </Badge>
                     </span>
-                    <code className="zf-mono" style={{ fontSize: "10px", color: "var(--zf-text-muted)" }}>
+                    <code className="zf-mono" style={{ fontSize: "10.5px", color: "var(--zf-text-muted)" }}>
                       {mcp.id}
                     </code>
                   </span>
@@ -299,39 +242,23 @@ export function WorkspaceConfigModal({
           </div>
         </Field>
 
-        <div className="zf-form-grid-2">
-          <Field label="CLI 工具">
-            <Input
-              value={cliText}
-              placeholder="cargo, git, npm"
-              onChange={(e) => setCliText(e.target.value)}
-            />
-          </Field>
-          <Field label="Hooks">
-            <Input
-              value={hooksText}
-              placeholder="逗号分隔"
-              onChange={(e) => setHooksText(e.target.value)}
-            />
-          </Field>
-        </div>
-
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <strong style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)" }}>
-              环境变量 ({envPairs.length})
+              项目环境变量 ({envPairs.length})
             </strong>
             <Button
               variant="outline"
               size="xs"
               onClick={() => setEnvPairs((prev) => [...prev, { key: "", value: "" }])}
             >
-              <Plus size={12} /> 添加
+              <Plus size={12} /> 添加变量
             </Button>
           </div>
           {envPairs.map((row, idx) => (
             <div key={idx} className="zf-kv-row">
               <Input
+                className="zf-mono"
                 placeholder="KEY"
                 value={row.key}
                 onChange={(e) =>
@@ -341,6 +268,7 @@ export function WorkspaceConfigModal({
                 }
               />
               <Input
+                className="zf-mono"
                 placeholder="VALUE"
                 value={row.value}
                 onChange={(e) =>

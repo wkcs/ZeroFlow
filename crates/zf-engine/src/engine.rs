@@ -2,7 +2,7 @@
 //! 统一基于「工作流 + 节点」（无 Step），支持普通节点与子工作流嵌套、双类型节点 `dynamic` 裂化、
 //! 单输入多输出端口路由以及 `start`/`end` 编排管控。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -13,17 +13,19 @@ use thiserror::Error;
 use zf_contracts::dsl::{
     default_outputs_for_kind, find_node_spec, find_node_spec_mut_exact, parse_workflow_yaml,
     resolve_effective_node_config, serialize_workflow_yaml, validate_workflow, ArtifactSpec,
-    EdgeSpec, NodeKind, NodeSpec, OrchestratorSpec, OutputKind, WorkflowSpec,
-    DEFAULT_CORE_ORCHESTRATOR_AGENT,
+    AutonomyProfile, EdgeSpec, NodeKind, NodeSpec, OrchestratorSpec, OutputKind, ResiliencePolicy,
+    WorkflowSpec, DEFAULT_CORE_ORCHESTRATOR_AGENT,
 };
 use zf_contracts::expr::eval_bool;
 use zf_contracts::ipc::{DynamicSplitEdge, DynamicSplitItem};
 use zf_contracts::model::{
-    ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict, FlowStatus, NodeStatus,
-    PlanGateTaskSummary,
+    ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict, ArtifactType, FlowStatus,
+    GraphPatchOp, GraphPatchOutcome, GraphPatchTx, NodeStatus, PlanGateTaskSummary,
+    TimeTravelForkRequest,
 };
 use zf_contracts::plan::{
-    extract_plan_from_markdown, is_valid_slug, validate_plan, DynamicPlan, PlanError,
+    extract_plan_from_markdown, is_valid_slug, validate_plan, DynamicPlan, DynamicTaskSpec,
+    PlanError,
 };
 use zf_store::{
     ApprovalRecord, ArtifactVersionRecord, EdgeRecord, FlowRecord, NodeRecord, NodeReportRecord,
@@ -92,6 +94,17 @@ pub struct ArchiveFlowOutcome {
     pub archive: FlowArchiveBundle,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeTravelForkOutcome {
+    pub flow: FlowRecord,
+    pub source_flow_id: String,
+    pub from_node_key: String,
+    pub copied_nodes: Vec<String>,
+    pub reset_nodes: Vec<String>,
+    pub copied_artifacts: usize,
+    pub git_checkpoint_ref: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RegisterArtifactParams<'a> {
     pub flow_id: &'a str,
@@ -110,6 +123,16 @@ pub struct HotWaitApprovalParams<'a> {
     pub payload: ApprovalPayload,
     pub resume_session_id: Option<&'a str>,
     pub hot_wait: Duration,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NodeOverridePatch {
+    pub agent_id: Option<String>,
+    pub runtime_id: Option<String>,
+    pub model_id: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub prompt_brief: Option<String>,
+    pub skills: Option<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -860,6 +883,249 @@ impl WorkflowEngine {
         }
     }
 
+    /// 运行期就地覆写节点配置（支持 Agent、Runtime、Model、思考等级、任务简报与节点 Skills）。
+    pub fn update_node_overrides(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        patch: NodeOverridePatch,
+    ) -> Result<NodeRecord, EngineError> {
+        let flow = self.store.get_flow(flow_id)?;
+        if matches!(parse_flow_status(&flow.status), FlowStatus::Archived) {
+            return Err(EngineError::Rejected(
+                "已归档的工作流不允许修改节点配置".into(),
+            ));
+        }
+
+        let cleaned_agent = patch
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let cleaned_runtime = patch
+            .runtime_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let cleaned_model = patch
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let cleaned_effort = patch
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let cleaned_brief = patch
+            .prompt_brief
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let cleaned_skills = patch.skills.map(|list| {
+            let mut out = Vec::new();
+            for item in list {
+                let t = item.trim().to_string();
+                if !t.is_empty() && !out.contains(&t) {
+                    out.push(t);
+                }
+            }
+            out
+        });
+
+        let apply_overrides_to_spec = |spec: &mut NodeSpec| {
+            match spec.kind {
+                NodeKind::Workflow => {
+                    let target_agent = cleaned_agent
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_CORE_ORCHESTRATOR_AGENT.to_string());
+                    if let Some(sub) = spec.workflow.as_mut() {
+                        if let Some(orch) = sub.orchestrator.as_mut() {
+                            orch.agent = target_agent.clone();
+                            orch.runtime = cleaned_runtime.clone();
+                            orch.model = cleaned_model.clone();
+                            orch.reasoning_effort = cleaned_effort.clone();
+                        } else {
+                            sub.orchestrator = Some(OrchestratorSpec {
+                                agent: target_agent.clone(),
+                                runtime: cleaned_runtime.clone(),
+                                model: cleaned_model.clone(),
+                                reasoning_effort: cleaned_effort.clone(),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    spec.agent = Some(target_agent);
+                    spec.runtime = cleaned_runtime.clone();
+                    spec.model = cleaned_model.clone();
+                    spec.reasoning_effort = cleaned_effort.clone();
+                    spec.prompt_brief = cleaned_brief.clone();
+                    if let Some(sk) = cleaned_skills.clone() {
+                        spec.skills = sk;
+                    }
+                }
+                NodeKind::Task => {
+                    spec.agent = cleaned_agent.clone();
+                    spec.runtime = cleaned_runtime.clone();
+                    spec.model = cleaned_model.clone();
+                    spec.reasoning_effort = cleaned_effort.clone();
+                    spec.prompt_brief = cleaned_brief.clone();
+                    if let Some(sk) = cleaned_skills.clone() {
+                        spec.skills = sk;
+                    }
+                }
+                NodeKind::Start | NodeKind::End => {}
+            }
+        };
+
+        match self.store.get_node(flow_id, node_key) {
+            Ok(mut node) => {
+                if matches!(node.kind.as_str(), "start" | "end") {
+                    return Err(EngineError::Rejected(
+                        "开始/结束控制节点不支持覆写执行配置".into(),
+                    ));
+                }
+                let cur_status = parse_node_status(&node.status);
+                if matches!(
+                    cur_status,
+                    NodeStatus::Running
+                        | NodeStatus::Expanding
+                        | NodeStatus::Verifying
+                        | NodeStatus::WaitingForApproval
+                ) {
+                    return Err(EngineError::Rejected(format!(
+                        "节点 `{node_key}` 当前处于 `{}` 状态，请先停止该节点后再修改配置",
+                        node.status
+                    )));
+                }
+
+                let changed_identity = node.agent_id != cleaned_agent
+                    || node.runtime_id != cleaned_runtime
+                    || node.model_id != cleaned_model;
+                node.agent_id = cleaned_agent.clone();
+                node.runtime_id = cleaned_runtime.clone();
+                node.model_id = cleaned_model.clone();
+                if changed_identity {
+                    node.resume_session_id = None;
+                }
+                self.store.upsert_node(&node)?;
+
+                let has_dyn_anc =
+                    self.has_dynamic_ancestor(flow_id, node.parent_node_key.as_deref())?;
+                if !has_dyn_anc {
+                    if let Ok(mut wf) = parse_workflow_yaml(&flow.workflow_yaml) {
+                        if let Some(spec) = find_node_spec_mut_exact(&mut wf, node_key) {
+                            apply_overrides_to_spec(spec);
+                            validate_workflow(&wf)?;
+                            let updated_yaml = serialize_workflow_yaml(&wf)?;
+                            self.store
+                                .update_flow_workflow_yaml(flow_id, &updated_yaml)?;
+                            self.vault.write_managed_file(
+                                flow_id,
+                                "flow.yaml",
+                                updated_yaml.as_bytes(),
+                            )?;
+                        }
+                    }
+                }
+
+                self.vault.append_event_and_refresh(
+                    flow_id,
+                    "node_overrides_updated",
+                    "human",
+                    Some(node_key),
+                    &serde_json::json!({
+                        "agent_id": node.agent_id,
+                        "runtime_id": node.runtime_id,
+                        "model_id": node.model_id,
+                        "reasoning_effort": cleaned_effort,
+                        "has_prompt_brief": cleaned_brief.is_some(),
+                    }),
+                )?;
+                Ok(node)
+            }
+            Err(StoreError::NotFound(_)) => {
+                let mut wf = parse_workflow_yaml(&flow.workflow_yaml)?;
+                let template_record = {
+                    let Some(spec) = find_node_spec_mut_exact(&mut wf, node_key) else {
+                        return Err(EngineError::Store(StoreError::NotFound(format!(
+                            "节点 {flow_id}/{node_key}"
+                        ))));
+                    };
+                    if matches!(spec.kind, NodeKind::Start | NodeKind::End) {
+                        return Err(EngineError::Rejected(
+                            "开始/结束控制节点不支持覆写执行配置".into(),
+                        ));
+                    }
+                    let parent_key = node_key.rsplit_once('/').map(|(p, _)| p.to_string());
+                    apply_overrides_to_spec(spec);
+                    let outputs = if spec.outputs.is_empty() {
+                        default_outputs_for_kind(spec.kind)
+                    } else {
+                        spec.outputs.clone()
+                    };
+                    NodeRecord {
+                        flow_id: flow_id.to_string(),
+                        node_key: node_key.to_string(),
+                        parent_node_key: parent_key.clone(),
+                        node_id: spec.id.clone(),
+                        title: spec.name.clone(),
+                        dir_rel_path: format!("{:02}-{}", spec.order, spec.id),
+                        kind: node_kind_str(spec.kind).to_string(),
+                        is_dynamic: spec.dynamic,
+                        mode: "template_preview".to_string(),
+                        status: node_status_str(NodeStatus::Pending).to_string(),
+                        depends_on: spec
+                            .depends_on
+                            .iter()
+                            .map(|d| match &parent_key {
+                                Some(pk) => format!("{pk}/{d}"),
+                                None => d.clone(),
+                            })
+                            .collect(),
+                        outputs,
+                        active_output: None,
+                        agent_id: cleaned_agent.clone(),
+                        runtime_id: cleaned_runtime.clone(),
+                        model_id: cleaned_model.clone(),
+                        resume_session_id: None,
+                        last_summary: None,
+                        attempts: 0,
+                        rework_count: 0,
+                        human_turns: 0,
+                        started_at: None,
+                        finished_at: None,
+                    }
+                };
+                validate_workflow(&wf)?;
+                let updated_yaml = serialize_workflow_yaml(&wf)?;
+                self.store
+                    .update_flow_workflow_yaml(flow_id, &updated_yaml)?;
+                self.vault
+                    .write_managed_file(flow_id, "flow.yaml", updated_yaml.as_bytes())?;
+                self.vault.append_event_and_refresh(
+                    flow_id,
+                    "node_overrides_updated",
+                    "human",
+                    Some(node_key),
+                    &serde_json::json!({
+                        "agent_id": template_record.agent_id,
+                        "runtime_id": template_record.runtime_id,
+                        "model_id": template_record.model_id,
+                        "template_preview": true,
+                    }),
+                )?;
+                Ok(template_record)
+            }
+            Err(e) => Err(EngineError::Store(e)),
+        }
+    }
+
     pub fn interrupt_node(&self, flow_id: &str, node_key: &str) -> Result<NodeRecord, EngineError> {
         let mut node = self.store.get_node(flow_id, node_key)?;
         let cur = parse_node_status(&node.status);
@@ -1242,7 +1508,11 @@ impl WorkflowEngine {
         container.finished_at = None;
         self.store.upsert_node(&container)?;
 
-        if constraints.approve_plan_before_expand {
+        // 无人值守过夜档位允许自动越过 PlanGate 直接展开；严控/标准档位严格遵循 approve_plan_before_expand
+        let require_plan_gate = constraints.approve_plan_before_expand
+            && wf.autonomy_profile != AutonomyProfile::UnattendedOvernight;
+
+        if require_plan_gate {
             ensure_node_transition(
                 container_key,
                 NodeStatus::Expanding,
@@ -1263,11 +1533,24 @@ impl WorkflowEngine {
                     id: t.id.clone(),
                     title: t.title.clone(),
                     depends_on: t.depends_on.clone(),
+                    agent: t.agent.clone(),
+                    runtime: t.runtime.clone(),
+                    model: t.model.clone(),
+                    brief: t
+                        .inputs
+                        .get("brief")
+                        .or_else(|| t.inputs.get("scope"))
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string),
                 })
                 .collect();
-            let apr =
-                self.approvals
-                    .create_plan_gate(flow_id, container_key, &plan.summary, summaries)?;
+            let apr = self.approvals.create_plan_gate(
+                flow_id,
+                container_key,
+                &plan.summary,
+                summaries,
+                Some(constraints.max_concurrency),
+            )?;
             self.vault.append_event_and_refresh(
                 flow_id,
                 "plan_gate_requested",
@@ -1278,7 +1561,7 @@ impl WorkflowEngine {
             return Ok(container);
         }
 
-        self.instantiate_split_from_plan(flow_id, &wf, container_key, node_spec, &plan)?;
+        self.instantiate_split_from_plan(flow_id, &wf, container_key, node_spec, &plan, false)?;
         Ok(self.store.get_node(flow_id, container_key)?)
     }
 
@@ -1348,7 +1631,15 @@ impl WorkflowEngine {
             Some(container_key),
         )?;
 
-        self.instantiate_dynamic_items(flow_id, &wf, &container, container_spec, &items, &edges)
+        self.instantiate_dynamic_items(
+            flow_id,
+            &wf,
+            &container,
+            container_spec,
+            &items,
+            &edges,
+            false,
+        )
     }
 
     fn instantiate_split_from_plan(
@@ -1358,6 +1649,7 @@ impl WorkflowEngine {
         container_key: &str,
         container_spec: &NodeSpec,
         plan: &DynamicPlan,
+        allow_item_overrides: bool,
     ) -> Result<(), EngineError> {
         let mut container = self.store.get_node(flow_id, container_key)?;
         let cur = parse_node_status(&container.status);
@@ -1379,17 +1671,31 @@ impl WorkflowEngine {
             .map(|t| DynamicSplitItem {
                 id: t.id.clone(),
                 title: t.title.clone(),
-                brief: None,
+                brief: t
+                    .inputs
+                    .get("brief")
+                    .or_else(|| t.inputs.get("scope"))
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
                 agent: t.agent.clone(),
                 runtime: t.runtime.clone(),
                 model: t.model.clone(),
                 depends_on: t.depends_on.clone(),
             })
             .collect();
-        self.instantiate_dynamic_items(flow_id, wf, &container, container_spec, &items, &[])?;
+        self.instantiate_dynamic_items(
+            flow_id,
+            wf,
+            &container,
+            container_spec,
+            &items,
+            &[],
+            allow_item_overrides,
+        )?;
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn instantiate_dynamic_items(
         &self,
         flow_id: &str,
@@ -1398,6 +1704,7 @@ impl WorkflowEngine {
         container_spec: &NodeSpec,
         items: &[DynamicSplitItem],
         custom_edges: &[DynamicSplitEdge],
+        allow_item_overrides: bool,
     ) -> Result<Vec<NodeRecord>, EngineError> {
         let container_key = &container.node_key;
         let container_dir = &container.dir_rel_path;
@@ -1520,41 +1827,50 @@ impl WorkflowEngine {
                 .workflow
                 .as_ref()
                 .and_then(|s| s.orchestrator.as_ref());
+            let item_agent = if allow_item_overrides {
+                item.agent.clone().filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            };
+            let item_runtime = if allow_item_overrides {
+                item.runtime.clone().filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            };
+            let item_model = if allow_item_overrides {
+                item.model.clone().filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            };
             let (agent, runtime, model) = if container_spec.kind == NodeKind::Workflow {
-                let ag = container
-                    .agent_id
-                    .clone()
+                let ag = item_agent
+                    .or_else(|| container.agent_id.clone())
                     .or_else(|| sub_orch.map(|o| o.agent.clone()))
                     .or_else(|| container_spec.agent.clone())
                     .or_else(|| Some(wf.orchestrator.agent.clone()));
-                let rt = container
-                    .runtime_id
-                    .clone()
+                let rt = item_runtime
+                    .or_else(|| container.runtime_id.clone())
                     .or_else(|| sub_orch.and_then(|o| o.runtime.clone()))
                     .or_else(|| container_spec.runtime.clone())
                     .or_else(|| wf.orchestrator.runtime.clone())
                     .or_else(|| wf.shared.runtime.clone());
-                let md = container
-                    .model_id
-                    .clone()
+                let md = item_model
+                    .or_else(|| container.model_id.clone())
                     .or_else(|| sub_orch.and_then(|o| o.model.clone()))
                     .or_else(|| container_spec.model.clone())
                     .or_else(|| wf.orchestrator.model.clone())
                     .or_else(|| wf.shared.model.clone());
                 (ag, rt, md)
             } else {
-                let ag = container
-                    .agent_id
-                    .clone()
+                let ag = item_agent
+                    .or_else(|| container.agent_id.clone())
                     .or_else(|| container_spec.agent.clone());
-                let rt = container
-                    .runtime_id
-                    .clone()
+                let rt = item_runtime
+                    .or_else(|| container.runtime_id.clone())
                     .or_else(|| container_spec.runtime.clone())
                     .or_else(|| wf.shared.runtime.clone());
-                let md = container
-                    .model_id
-                    .clone()
+                let md = item_model
+                    .or_else(|| container.model_id.clone())
                     .or_else(|| container_spec.model.clone())
                     .or_else(|| wf.shared.model.clone());
                 (ag, rt, md)
@@ -1815,6 +2131,66 @@ impl WorkflowEngine {
         approval_id: &str,
         verdict: ApprovalVerdict,
     ) -> Result<SubmitOutcome, EngineError> {
+        // 原子性预校验：若 ApprovePlan 存在环路/越权或 GraphPatch 校验失败，在落盘裁决前拦截，保留审批单为 Pending
+        if let Ok(pre) = self.store.get_approval(approval_id) {
+            if pre.status == ApprovalStatus::Pending {
+                match (&pre.kind, &verdict) {
+                    (
+                        ApprovalKind::PlanGate,
+                        ApprovalVerdict::ApprovePlan { summary, tasks, .. },
+                    ) => {
+                        let flow = self.store.get_flow(&pre.flow_id)?;
+                        let wf = parse_workflow_yaml(&flow.workflow_yaml)?;
+                        let node_spec = find_node_spec(&wf, &pre.node_key).ok_or_else(|| {
+                            EngineError::Rejected(format!("未知节点 `{}`", pre.node_key))
+                        })?;
+                        let constraints = node_spec.constraints.clone().unwrap_or_default();
+                        let check_plan = DynamicPlan {
+                            schema: "zeroflow-plan/v1".into(),
+                            summary: summary.clone().unwrap_or_default(),
+                            tasks: tasks
+                                .iter()
+                                .map(|t| DynamicTaskSpec {
+                                    id: t.id.trim().to_string(),
+                                    title: t.title.trim().to_string(),
+                                    depends_on: t.depends_on.clone(),
+                                    agent: t
+                                        .agent
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string),
+                                    runtime: t
+                                        .runtime
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string),
+                                    model: t
+                                        .model
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string),
+                                    inputs: BTreeMap::new(),
+                                })
+                                .collect(),
+                        };
+                        validate_plan(&check_plan, &constraints)?;
+                    }
+                    (
+                        ApprovalKind::GraphPatch,
+                        ApprovalVerdict::Approve { .. } | ApprovalVerdict::AllowOnce,
+                    ) => {
+                        if let ApprovalPayload::GraphPatch { patch, .. } = &pre.payload {
+                            self.validate_graph_patch_tx(&pre.flow_id, patch)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let outcome = self.approvals.submit_decision(approval_id, verdict.clone())?;
         let flow_id = &outcome.record.flow_id;
         let node_key = &outcome.record.node_key;
@@ -1827,11 +2203,130 @@ impl WorkflowEngine {
                     let node_spec = find_node_spec(&wf, node_key)
                         .ok_or_else(|| EngineError::Rejected(format!("未知节点 `{node_key}`")))?;
                     let plan = self.load_and_validate_dynamic_plan(flow_id, node_spec)?;
-                    self.instantiate_split_from_plan(flow_id, &wf, node_key, node_spec, &plan)?;
+                    self.instantiate_split_from_plan(flow_id, &wf, node_key, node_spec, &plan, false)?;
+                }
+                ApprovalVerdict::ApprovePlan {
+                    summary,
+                    tasks,
+                    max_concurrency,
+                } => {
+                    let flow = self.store.get_flow(flow_id)?;
+                    let mut wf = parse_workflow_yaml(&flow.workflow_yaml)?;
+                    let node_spec_snapshot = find_node_spec(&wf, node_key)
+                        .cloned()
+                        .ok_or_else(|| EngineError::Rejected(format!("未知节点 `{node_key}`")))?;
+                    let constraints = node_spec_snapshot.constraints.clone().unwrap_or_default();
+
+                    let edited_plan = DynamicPlan {
+                        schema: "zeroflow-plan/v1".into(),
+                        summary: summary.clone().unwrap_or_default(),
+                        tasks: tasks
+                            .iter()
+                            .map(|t| {
+                                let mut inputs = BTreeMap::new();
+                                if let Some(b) = t.brief.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                    inputs.insert(
+                                        "brief".into(),
+                                        serde_json::Value::String(b.to_string()),
+                                    );
+                                }
+                                DynamicTaskSpec {
+                                    id: t.id.trim().to_string(),
+                                    title: t.title.trim().to_string(),
+                                    depends_on: t.depends_on.clone(),
+                                    agent: t
+                                        .agent
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string),
+                                    runtime: t
+                                        .runtime
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string),
+                                    model: t
+                                        .model
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string),
+                                    inputs,
+                                }
+                            })
+                            .collect(),
+                    };
+                    validate_plan(&edited_plan, &constraints)?;
+
+                    if let Some(mc) = max_concurrency.filter(|v| *v >= 1) {
+                        if let Some(spec_mut) = find_node_spec_mut_exact(&mut wf, node_key) {
+                            let c = spec_mut.constraints.get_or_insert_with(Default::default);
+                            c.max_concurrency = mc;
+                            if let Ok(updated_yaml) = serialize_workflow_yaml(&wf) {
+                                let _ = self
+                                    .store
+                                    .update_flow_workflow_yaml(flow_id, &updated_yaml);
+                                let _ = self.vault.write_managed_file(
+                                    flow_id,
+                                    "flow.yaml",
+                                    updated_yaml.as_bytes(),
+                                );
+                            }
+                        }
+                    }
+
+                    let refreshed_spec = find_node_spec(&wf, node_key)
+                        .ok_or_else(|| EngineError::Rejected(format!("未知节点 `{node_key}`")))?;
+                    self.instantiate_split_from_plan(
+                        flow_id,
+                        &wf,
+                        node_key,
+                        refreshed_spec,
+                        &edited_plan,
+                        true,
+                    )?;
+                    self.vault.append_event_and_refresh(
+                        flow_id,
+                        "plan_gate_approved_with_override",
+                        "human",
+                        Some(node_key),
+                        &serde_json::json!({
+                            "approval_id": approval_id,
+                            "task_count": edited_plan.tasks.len(),
+                            "max_concurrency": max_concurrency,
+                        }),
+                    )?;
                 }
                 ApprovalVerdict::RequestChanges { summary, .. }
                 | ApprovalVerdict::Deny { reason: summary } => {
                     self.trigger_rework(flow_id, node_key, summary, 5)?;
+                }
+                _ => {}
+            },
+            ApprovalKind::GraphPatch => match &verdict {
+                ApprovalVerdict::Approve { .. } | ApprovalVerdict::AllowOnce => {
+                    if let ApprovalPayload::GraphPatch { patch, .. } = &outcome.record.payload {
+                        self.apply_graph_patch_tx(flow_id, patch.clone(), "human_approved_patch")?;
+                    }
+                }
+                ApprovalVerdict::Deny { reason } => {
+                    self.vault.append_event_and_refresh(
+                        flow_id,
+                        "graph_patch_rejected",
+                        "human",
+                        Some(node_key),
+                        &serde_json::json!({ "approval_id": approval_id, "reason": reason }),
+                    )?;
+                }
+                ApprovalVerdict::RequestChanges { summary, .. } => {
+                    self.vault.append_event_and_refresh(
+                        flow_id,
+                        "graph_patch_rejected",
+                        "human",
+                        Some(node_key),
+                        &serde_json::json!({ "approval_id": approval_id, "reason": summary }),
+                    )?;
                 }
                 _ => {}
             },
@@ -2054,6 +2549,735 @@ impl WorkflowEngine {
             &serde_json::json!({}),
         )?;
         Ok(())
+    }
+
+    /// 预校验并提交受控运行期图补丁审批单（面向 AI 编排提议热改图场景）。
+    pub fn propose_graph_patch(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        proposed_by: &str,
+        reason: &str,
+        patch: GraphPatchTx,
+    ) -> Result<ApprovalRecord, EngineError> {
+        self.validate_graph_patch_tx(flow_id, &patch)?;
+        let apr = self.approvals.create_graph_patch_approval(
+            flow_id,
+            node_key,
+            proposed_by,
+            reason,
+            patch,
+        )?;
+        self.vault.append_event_and_refresh(
+            flow_id,
+            "graph_patch_proposed",
+            proposed_by,
+            Some(node_key),
+            &serde_json::json!({
+                "approval_id": apr.approval_id,
+                "reason": reason,
+            }),
+        )?;
+        Ok(apr)
+    }
+
+    /// 校验事务型运行期图补丁：在落盘前检测状态锁、slug 合法性、节点存在性与 Kahn 拓扑无环性。
+    pub fn validate_graph_patch_tx(
+        &self,
+        flow_id: &str,
+        patch: &GraphPatchTx,
+    ) -> Result<(), EngineError> {
+        if patch.ops.is_empty() {
+            return Err(EngineError::Rejected("图补丁至少需要包含 1 项操作".into()));
+        }
+        let flow = self.store.get_flow(flow_id)?;
+        if matches!(
+            parse_flow_status(&flow.status),
+            FlowStatus::Archived | FlowStatus::Cancelled
+        ) {
+            return Err(EngineError::Rejected(
+                "已归档或已取消的工作流不允许执行热改图".into(),
+            ));
+        }
+
+        let scope = patch
+            .scope_node_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let qualify = |raw: &str| -> String {
+            let t = raw.trim();
+            match scope {
+                Some(sc) if !t.starts_with(&format!("{sc}/")) => format!("{sc}/{t}"),
+                _ => t.to_string(),
+            }
+        };
+
+        let all_nodes = self.store.list_nodes(flow_id)?;
+        let mut sim_nodes: HashMap<String, NodeStatus> = all_nodes
+            .iter()
+            .filter(|n| n.parent_node_key.as_deref() == scope)
+            .map(|n| (n.node_key.clone(), parse_node_status(&n.status)))
+            .collect();
+        let mut sim_edges: Vec<(String, String)> = self
+            .store
+            .list_edges(flow_id)?
+            .into_iter()
+            .filter(|e| e.scope_node_key.as_deref() == scope && e.source_output != "error")
+            .map(|e| (e.source_key, e.target_key))
+            .collect();
+
+        for op in &patch.ops {
+            match op {
+                GraphPatchOp::InsertNode {
+                    id,
+                    title,
+                    depends_on,
+                    insert_before,
+                    ..
+                } => {
+                    let clean_id = id.trim();
+                    if !is_valid_slug(clean_id) || clean_id == "start" || clean_id == "end" {
+                        return Err(EngineError::Plan(PlanError::InvalidTaskId(
+                            clean_id.to_string(),
+                        )));
+                    }
+                    if title.trim().is_empty() {
+                        return Err(EngineError::Rejected("插入节点标题不能为空".into()));
+                    }
+                    let new_key = qualify(clean_id);
+                    if sim_nodes.contains_key(&new_key) || all_nodes.iter().any(|n| n.node_key == new_key) {
+                        return Err(EngineError::Rejected(format!(
+                            "节点 `{new_key}` 已存在，不能重复插入"
+                        )));
+                    }
+                    if let Some(before_raw) = insert_before.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        let before_key = qualify(before_raw);
+                        let Some(&st) = sim_nodes.get(&before_key) else {
+                            return Err(EngineError::Rejected(format!(
+                                "目标前置插入节点 `{before_key}` 不存在于当前作用域"
+                            )));
+                        };
+                        if matches!(
+                            st,
+                            NodeStatus::Running
+                                | NodeStatus::Expanding
+                                | NodeStatus::Verifying
+                                | NodeStatus::WaitingForApproval
+                                | NodeStatus::Completed
+                        ) {
+                            return Err(EngineError::Rejected(format!(
+                                "节点 `{before_key}` 当前处于 `{st:?}` 状态，禁止在其前置插入新节点"
+                            )));
+                        }
+                        let mut rewired = Vec::new();
+                        for (s, t) in sim_edges.drain(..) {
+                            if t == before_key {
+                                rewired.push((s, new_key.clone()));
+                            } else {
+                                rewired.push((s, t));
+                            }
+                        }
+                        rewired.push((new_key.clone(), before_key));
+                        sim_edges = rewired;
+                    }
+                    for dep_raw in depends_on {
+                        let dep_key = qualify(dep_raw);
+                        if !sim_nodes.contains_key(&dep_key) {
+                            return Err(EngineError::Rejected(format!(
+                                "前置依赖节点 `{dep_key}` 不存在于当前作用域"
+                            )));
+                        }
+                        if !sim_edges.iter().any(|(s, t)| s == &dep_key && t == &new_key) {
+                            sim_edges.push((dep_key, new_key.clone()));
+                        }
+                    }
+                    sim_nodes.insert(new_key, NodeStatus::Pending);
+                }
+                GraphPatchOp::SkipNode { node_key, .. } => {
+                    let key = qualify(node_key);
+                    let Some(&st) = sim_nodes.get(&key) else {
+                        return Err(EngineError::Rejected(format!("未知节点 `{key}`")));
+                    };
+                    if key.ends_with("/start") || key == "start" || key.ends_with("/end") || key == "end" {
+                        return Err(EngineError::Rejected("控制节点 start/end 不可跳过".into()));
+                    }
+                    ensure_node_transition(&key, st, NodeStatus::Skipped)?;
+                    sim_nodes.insert(key, NodeStatus::Skipped);
+                }
+                GraphPatchOp::RerunNode { node_key, .. } => {
+                    let key = qualify(node_key);
+                    let Some(&st) = sim_nodes.get(&key) else {
+                        return Err(EngineError::Rejected(format!("未知节点 `{key}`")));
+                    };
+                    if key.ends_with("/start") || key == "start" || key.ends_with("/end") || key == "end" {
+                        return Err(EngineError::Rejected("控制节点 start/end 不可局部重跑".into()));
+                    }
+                    ensure_node_transition(&key, st, NodeStatus::Reworking)?;
+                    sim_nodes.insert(key, NodeStatus::Reworking);
+                }
+                GraphPatchOp::AddEdge {
+                    source_key,
+                    target_key,
+                    ..
+                } => {
+                    let src = qualify(source_key);
+                    let tgt = qualify(target_key);
+                    if src == tgt {
+                        return Err(EngineError::Plan(PlanError::CycleDetected(src)));
+                    }
+                    if !sim_nodes.contains_key(&src) {
+                        return Err(EngineError::Rejected(format!("源节点 `{src}` 不存在")));
+                    }
+                    let Some(&tgt_st) = sim_nodes.get(&tgt) else {
+                        return Err(EngineError::Rejected(format!("目标节点 `{tgt}` 不存在")));
+                    };
+                    if matches!(
+                        tgt_st,
+                        NodeStatus::Running
+                            | NodeStatus::Expanding
+                            | NodeStatus::Verifying
+                            | NodeStatus::Completed
+                    ) {
+                        return Err(EngineError::Rejected(format!(
+                            "目标节点 `{tgt}` 当前状态为 `{tgt_st:?}`，不可新增前置依赖"
+                        )));
+                    }
+                    if !sim_edges.iter().any(|(s, t)| s == &src && t == &tgt) {
+                        sim_edges.push((src, tgt));
+                    }
+                }
+                GraphPatchOp::RemoveEdge {
+                    source_key,
+                    target_key,
+                } => {
+                    let src = qualify(source_key);
+                    let tgt = qualify(target_key);
+                    let Some(&tgt_st) = sim_nodes.get(&tgt) else {
+                        return Err(EngineError::Rejected(format!("目标节点 `{tgt}` 不存在")));
+                    };
+                    if matches!(
+                        tgt_st,
+                        NodeStatus::Running | NodeStatus::Expanding | NodeStatus::Verifying
+                    ) {
+                        return Err(EngineError::Rejected(format!(
+                            "目标节点 `{tgt}` 正在运行中，不可移除其依赖边"
+                        )));
+                    }
+                    sim_edges.retain(|(s, t)| !(s == &src && t == &tgt));
+                }
+            }
+        }
+
+        // Kahn 拓扑排序无环性校验
+        let mut indegree: HashMap<String, usize> = sim_nodes.keys().map(|k| (k.clone(), 0)).collect();
+        let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+        for (s, t) in &sim_edges {
+            if indegree.contains_key(s) && indegree.contains_key(t) {
+                adj.entry(s.clone()).or_default().push(t.clone());
+                if let Some(d) = indegree.get_mut(t) {
+                    *d += 1;
+                }
+            }
+        }
+        let mut q: VecDeque<String> = indegree
+            .iter()
+            .filter_map(|(k, d)| if *d == 0 { Some(k.clone()) } else { None })
+            .collect();
+        let mut visited = 0usize;
+        while let Some(u) = q.pop_front() {
+            visited += 1;
+            if let Some(neighbors) = adj.get(&u) {
+                for v in neighbors {
+                    if let Some(d) = indegree.get_mut(v) {
+                        *d -= 1;
+                        if *d == 0 {
+                            q.push_back(v.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if visited != sim_nodes.len() {
+            let stuck: Vec<String> = indegree
+                .into_iter()
+                .filter_map(|(k, d)| if d > 0 { Some(k) } else { None })
+                .collect();
+            return Err(EngineError::Plan(PlanError::CycleDetected(
+                stuck.join(", "),
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// 事务型运行期热改图：全量预校验通过后原子落盘节点、边与 workflow YAML，并自动解锁下游就绪节点。
+    pub fn apply_graph_patch_tx(
+        &self,
+        flow_id: &str,
+        patch: GraphPatchTx,
+        actor: &str,
+    ) -> Result<GraphPatchOutcome, EngineError> {
+        self.validate_graph_patch_tx(flow_id, &patch)?;
+
+        let scope = patch
+            .scope_node_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let qualify = |raw: &str| -> String {
+            let t = raw.trim();
+            match scope.as_deref() {
+                Some(sc) if !t.starts_with(&format!("{sc}/")) => format!("{sc}/{t}"),
+                _ => t.to_string(),
+            }
+        };
+
+        let flow = self.store.get_flow(flow_id)?;
+        let mut wf = parse_workflow_yaml(&flow.workflow_yaml)?;
+        let mut yaml_dirty = false;
+        let mut affected_nodes = Vec::new();
+        let mut applied_ops = 0usize;
+
+        let scope_dir_prefix = match scope.as_deref() {
+            Some(sc) => Some(self.store.get_node(flow_id, sc)?.dir_rel_path),
+            None => None,
+        };
+
+        for op in &patch.ops {
+            match op {
+                GraphPatchOp::InsertNode {
+                    id,
+                    title,
+                    agent,
+                    runtime,
+                    model,
+                    prompt_brief,
+                    depends_on,
+                    insert_before,
+                } => {
+                    let clean_id = id.trim().to_string();
+                    let new_key = qualify(&clean_id);
+                    let existing_in_scope: Vec<NodeRecord> = self
+                        .store
+                        .list_nodes(flow_id)?
+                        .into_iter()
+                        .filter(|n| n.parent_node_key == scope)
+                        .collect();
+                    let next_order = (existing_in_scope
+                        .iter()
+                        .filter(|n| n.kind != "start" && n.kind != "end")
+                        .count() as u32)
+                        + 1;
+                    let dir_rel = match &scope_dir_prefix {
+                        Some(p) => format!("{p}/{next_order:02}-{clean_id}"),
+                        None => format!("{next_order:02}-{clean_id}"),
+                    };
+                    self.vault.ensure_sub_dir(flow_id, &dir_rel)?;
+
+                    let mut new_deps: Vec<String> = depends_on
+                        .iter()
+                        .map(|d| qualify(d))
+                        .collect();
+
+                    // 若指定 insert_before，切开 target 的非 error 入边：src -> new_node -> before_key
+                    let before_key = insert_before
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(&qualify);
+
+                    if let Some(ref bk) = before_key {
+                        let scope_edges: Vec<EdgeRecord> = self
+                            .store
+                            .list_edges(flow_id)?
+                            .into_iter()
+                            .filter(|e| {
+                                e.scope_node_key == scope
+                                    && e.target_key == *bk
+                                    && e.source_output != "error"
+                            })
+                            .collect();
+                        for old_e in scope_edges {
+                            self.store.delete_edge(flow_id, &old_e.edge_id)?;
+                            if !new_deps.contains(&old_e.source_key) {
+                                new_deps.push(old_e.source_key.clone());
+                            }
+                            self.store.upsert_edge(&EdgeRecord {
+                                flow_id: flow_id.to_string(),
+                                edge_id: format!(
+                                    "patch-{}->{}",
+                                    old_e.source_key.replace('/', "_"),
+                                    new_key.replace('/', "_")
+                                ),
+                                scope_node_key: scope.clone(),
+                                source_key: old_e.source_key,
+                                source_output: old_e.source_output,
+                                target_key: new_key.clone(),
+                                label: old_e.label,
+                                active: old_e.active,
+                            })?;
+                        }
+                        self.store.upsert_edge(&EdgeRecord {
+                            flow_id: flow_id.to_string(),
+                            edge_id: format!(
+                                "patch-{}->{}",
+                                new_key.replace('/', "_"),
+                                bk.replace('/', "_")
+                            ),
+                            scope_node_key: scope.clone(),
+                            source_key: new_key.clone(),
+                            source_output: "next".into(),
+                            target_key: bk.clone(),
+                            label: Some("下一步".into()),
+                            active: false,
+                        })?;
+
+                        if let Ok(mut before_node) = self.store.get_node(flow_id, bk) {
+                            before_node.depends_on = vec![new_key.clone()];
+                            if parse_node_status(&before_node.status) == NodeStatus::Ready {
+                                before_node.status = node_status_str(NodeStatus::Pending).to_string();
+                            }
+                            self.store.upsert_node(&before_node)?;
+                        }
+                    }
+
+                    // 为显式 depends_on 补边；若既无 insert_before 又无 depends_on，则自动挂到 start 与 end
+                    for dep_key in &new_deps {
+                        let existing_e = self.store.list_edges(flow_id)?.into_iter().any(|e| {
+                            e.scope_node_key == scope
+                                && e.source_key == *dep_key
+                                && e.target_key == new_key
+                                && e.source_output != "error"
+                        });
+                        if !existing_e {
+                            self.store.upsert_edge(&EdgeRecord {
+                                flow_id: flow_id.to_string(),
+                                edge_id: format!(
+                                    "patch-{}->{}",
+                                    dep_key.replace('/', "_"),
+                                    new_key.replace('/', "_")
+                                ),
+                                scope_node_key: scope.clone(),
+                                source_key: dep_key.clone(),
+                                source_output: "next".into(),
+                                target_key: new_key.clone(),
+                                label: Some("下一步".into()),
+                                active: false,
+                            })?;
+                        }
+                    }
+                    if new_deps.is_empty() {
+                        let start_key = qualify("start");
+                        if self.store.get_node(flow_id, &start_key).is_ok() {
+                            new_deps.push(start_key.clone());
+                            self.store.upsert_edge(&EdgeRecord {
+                                flow_id: flow_id.to_string(),
+                                edge_id: format!("patch-start->{}", new_key.replace('/', "_")),
+                                scope_node_key: scope.clone(),
+                                source_key: start_key,
+                                source_output: "next".into(),
+                                target_key: new_key.clone(),
+                                label: Some("开始".into()),
+                                active: true,
+                            })?;
+                        }
+                    }
+                    if before_key.is_none() {
+                        let end_key = qualify("end");
+                        if self.store.get_node(flow_id, &end_key).is_ok() {
+                            self.store.upsert_edge(&EdgeRecord {
+                                flow_id: flow_id.to_string(),
+                                edge_id: format!("patch-{}->end", new_key.replace('/', "_")),
+                                scope_node_key: scope.clone(),
+                                source_key: new_key.clone(),
+                                source_output: "next".into(),
+                                target_key: end_key.clone(),
+                                label: Some("完成".into()),
+                                active: false,
+                            })?;
+                            if let Ok(mut end_node) = self.store.get_node(flow_id, &end_key) {
+                                if !end_node.depends_on.contains(&new_key) {
+                                    end_node.depends_on.push(new_key.clone());
+                                }
+                                if parse_node_status(&end_node.status) == NodeStatus::Ready {
+                                    end_node.status = node_status_str(NodeStatus::Pending).to_string();
+                                }
+                                self.store.upsert_node(&end_node)?;
+                            }
+                        }
+                    }
+
+                    let clean_agent = agent
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let clean_rt = runtime
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let clean_model = model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let clean_brief = prompt_brief
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+
+                    self.store.upsert_node(&NodeRecord {
+                        flow_id: flow_id.to_string(),
+                        node_key: new_key.clone(),
+                        parent_node_key: scope.clone(),
+                        node_id: clean_id.clone(),
+                        title: title.trim().to_string(),
+                        dir_rel_path: dir_rel,
+                        kind: "task".into(),
+                        is_dynamic: false,
+                        mode: "patched".into(),
+                        status: node_status_str(NodeStatus::Pending).to_string(),
+                        depends_on: new_deps.clone(),
+                        outputs: default_outputs_for_kind(NodeKind::Task),
+                        active_output: None,
+                        agent_id: clean_agent.clone(),
+                        runtime_id: clean_rt.clone(),
+                        model_id: clean_model.clone(),
+                        resume_session_id: None,
+                        last_summary: clean_brief.clone(),
+                        attempts: 0,
+                        rework_count: 0,
+                        human_turns: 0,
+                        started_at: None,
+                        finished_at: None,
+                    })?;
+
+                    // 同步写入 workflow.yaml（顶层作用域可直接同步，保障配置覆写与运行期提示词生效）
+                    if scope.is_none() {
+                        let local_deps: Vec<String> = new_deps
+                            .iter()
+                            .filter(|d| *d != "start")
+                            .cloned()
+                            .collect();
+                        let new_spec = NodeSpec {
+                            id: clean_id.clone(),
+                            order: next_order,
+                            name: title.trim().to_string(),
+                            kind: NodeKind::Task,
+                            agent: clean_agent,
+                            runtime: clean_rt,
+                            model: clean_model,
+                            prompt_brief: clean_brief,
+                            depends_on: local_deps,
+                            outputs: default_outputs_for_kind(NodeKind::Task),
+                            ..Default::default()
+                        };
+                        let end_pos = wf
+                            .nodes
+                            .iter()
+                            .position(|n| n.kind == NodeKind::End)
+                            .unwrap_or(wf.nodes.len());
+                        wf.nodes.insert(end_pos, new_spec);
+                        if let Some(ref bk) = before_key {
+                            for e in &mut wf.edges {
+                                if e.target == *bk && e.source_output != "error" {
+                                    e.target = clean_id.clone();
+                                }
+                            }
+                            wf.edges.push(EdgeSpec {
+                                id: format!("patch-{clean_id}-{bk}"),
+                                source: clean_id.clone(),
+                                source_output: "next".into(),
+                                target: bk.clone(),
+                                label: Some("下一步".into()),
+                            });
+                            if let Some(bn) = wf.nodes.iter_mut().find(|n| n.id == *bk) {
+                                bn.depends_on = vec![clean_id.clone()];
+                            }
+                        } else {
+                            for d in &new_deps {
+                                wf.edges.push(EdgeSpec {
+                                    id: format!("patch-{d}-{clean_id}"),
+                                    source: d.clone(),
+                                    source_output: "next".into(),
+                                    target: clean_id.clone(),
+                                    label: Some("下一步".into()),
+                                });
+                            }
+                            if wf.nodes.iter().any(|n| n.kind == NodeKind::End) {
+                                wf.edges.push(EdgeSpec {
+                                    id: format!("patch-{clean_id}-end"),
+                                    source: clean_id.clone(),
+                                    source_output: "next".into(),
+                                    target: "end".into(),
+                                    label: Some("完成".into()),
+                                });
+                            }
+                        }
+                        yaml_dirty = true;
+                    }
+
+                    affected_nodes.push(new_key);
+                    applied_ops += 1;
+                }
+                GraphPatchOp::SkipNode { node_key, reason } => {
+                    let key = qualify(node_key);
+                    let mut node = self.store.get_node(flow_id, &key)?;
+                    let cur = parse_node_status(&node.status);
+                    ensure_node_transition(&key, cur, NodeStatus::Skipped)?;
+                    node.status = node_status_str(NodeStatus::Skipped).to_string();
+                    node.active_output = Some("next".into());
+                    node.finished_at = Some(Utc::now().to_rfc3339());
+                    if let Some(r) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        node.last_summary = Some(format!("[已跳过] {r}"));
+                    }
+                    self.store.upsert_node(&node)?;
+
+                    for e in self.store.list_edges(flow_id)? {
+                        if e.scope_node_key == scope
+                            && e.source_key == key
+                            && e.source_output == "next"
+                        {
+                            self.store.mark_edge_active(flow_id, &e.edge_id, true)?;
+                        }
+                    }
+
+                    affected_nodes.push(key);
+                    applied_ops += 1;
+                }
+                GraphPatchOp::RerunNode { node_key, reason } => {
+                    let key = qualify(node_key);
+                    let reason_txt = reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("热干预触发局部重跑");
+                    self.trigger_rework(flow_id, &key, reason_txt, 50)?;
+                    affected_nodes.push(key);
+                    applied_ops += 1;
+                }
+                GraphPatchOp::AddEdge {
+                    source_key,
+                    target_key,
+                    label,
+                } => {
+                    let src = qualify(source_key);
+                    let tgt = qualify(target_key);
+                    let edge_id = format!(
+                        "patch-{}->{}",
+                        src.replace('/', "_"),
+                        tgt.replace('/', "_")
+                    );
+                    let exists = self.store.list_edges(flow_id)?.into_iter().any(|e| {
+                        e.scope_node_key == scope
+                            && e.source_key == src
+                            && e.target_key == tgt
+                            && e.source_output != "error"
+                    });
+                    if !exists {
+                        self.store.upsert_edge(&EdgeRecord {
+                            flow_id: flow_id.to_string(),
+                            edge_id,
+                            scope_node_key: scope.clone(),
+                            source_key: src.clone(),
+                            source_output: "next".into(),
+                            target_key: tgt.clone(),
+                            label: label.clone(),
+                            active: false,
+                        })?;
+                    }
+                    let mut tgt_node = self.store.get_node(flow_id, &tgt)?;
+                    if !tgt_node.depends_on.contains(&src) {
+                        tgt_node.depends_on.push(src.clone());
+                    }
+                    if parse_node_status(&tgt_node.status) == NodeStatus::Ready {
+                        let src_done = self.store.get_node(flow_id, &src).is_ok_and(|s| {
+                            matches!(
+                                parse_node_status(&s.status),
+                                NodeStatus::Completed | NodeStatus::Skipped
+                            )
+                        });
+                        if !src_done {
+                            tgt_node.status = node_status_str(NodeStatus::Pending).to_string();
+                        }
+                    }
+                    self.store.upsert_node(&tgt_node)?;
+                    if scope.is_none() {
+                        wf.edges.push(EdgeSpec {
+                            id: format!("patch-{src}-{tgt}"),
+                            source: src,
+                            source_output: "next".into(),
+                            target: tgt.clone(),
+                            label: label.clone(),
+                        });
+                        yaml_dirty = true;
+                    }
+                    affected_nodes.push(tgt);
+                    applied_ops += 1;
+                }
+                GraphPatchOp::RemoveEdge {
+                    source_key,
+                    target_key,
+                } => {
+                    let src = qualify(source_key);
+                    let tgt = qualify(target_key);
+                    for e in self.store.list_edges(flow_id)? {
+                        if e.scope_node_key == scope
+                            && e.source_key == src
+                            && e.target_key == tgt
+                            && e.source_output != "error"
+                        {
+                            self.store.delete_edge(flow_id, &e.edge_id)?;
+                        }
+                    }
+                    if let Ok(mut tgt_node) = self.store.get_node(flow_id, &tgt) {
+                        tgt_node.depends_on.retain(|d| d != &src);
+                        self.store.upsert_node(&tgt_node)?;
+                    }
+                    if scope.is_none() {
+                        wf.edges.retain(|e| {
+                            !(e.source == src && e.target == tgt && e.source_output != "error")
+                        });
+                        yaml_dirty = true;
+                    }
+                    affected_nodes.push(tgt);
+                    applied_ops += 1;
+                }
+            }
+        }
+
+        if yaml_dirty {
+            if let Ok(updated_yaml) = serialize_workflow_yaml(&wf) {
+                self.store
+                    .update_flow_workflow_yaml(flow_id, &updated_yaml)?;
+                self.vault
+                    .write_managed_file(flow_id, "flow.yaml", updated_yaml.as_bytes())?;
+            }
+        }
+
+        self.unlock_ready_nodes_in_scope(flow_id, scope.as_deref())?;
+        self.vault.append_event_and_refresh(
+            flow_id,
+            "graph_patched_tx",
+            actor,
+            scope.as_deref(),
+            &serde_json::json!({
+                "reason": patch.reason,
+                "applied_ops": applied_ops,
+                "affected_nodes": affected_nodes,
+            }),
+        )?;
+
+        Ok(GraphPatchOutcome {
+            flow_id: flow_id.to_string(),
+            scope_node_key: scope,
+            applied_ops,
+            affected_nodes,
+        })
     }
 
     /// 断点恢复：将遗留 `running` 节点标为 `interrupted` 并保留 `resume_session_id`。
@@ -2786,6 +4010,378 @@ impl WorkflowEngine {
             let _ = std::fs::remove_dir_all(&truth_dir);
         }
         Ok(())
+    }
+
+    /// 运行期动态切换工作流的介入档位（严控 / 标准 / 无人值守过夜）与容错自愈策略。
+    pub fn update_flow_resilience(
+        &self,
+        flow_id: &str,
+        autonomy_profile: AutonomyProfile,
+        resilience: ResiliencePolicy,
+    ) -> Result<FlowRecord, EngineError> {
+        let flow = self.store.get_flow(flow_id)?;
+        if matches!(
+            parse_flow_status(&flow.status),
+            FlowStatus::Archived | FlowStatus::Cancelled
+        ) {
+            return Err(EngineError::Rejected(
+                "已归档或已取消的工作流不可修改运行介入档位".into(),
+            ));
+        }
+        let mut wf = parse_workflow_yaml(&flow.workflow_yaml)?;
+        wf.autonomy_profile = autonomy_profile;
+        wf.resilience = ResiliencePolicy {
+            max_auto_retries: resilience.max_auto_retries.min(10),
+            retry_backoff_secs: resilience.retry_backoff_secs.min(300),
+            stall_timeout_secs: resilience.stall_timeout_secs.clamp(30, 7200),
+            fallback_chain: resilience
+                .fallback_chain
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            notify_on_blocker: resilience.notify_on_blocker,
+        };
+        let updated_yaml = serialize_workflow_yaml(&wf)?;
+        self.store
+            .update_flow_workflow_yaml(flow_id, &updated_yaml)?;
+        self.vault
+            .write_managed_file(flow_id, "flow.yaml", updated_yaml.as_bytes())?;
+        self.vault.append_event_and_refresh(
+            flow_id,
+            "resilience_policy_updated",
+            "human",
+            None,
+            &serde_json::json!({
+                "autonomy_profile": wf.autonomy_profile,
+                "resilience": wf.resilience,
+            }),
+        )?;
+        Ok(self.store.get_flow(flow_id)?)
+    }
+
+    /// 节点级时光机分叉（Time-Travel Fork）：
+    /// 基于历史或运行中的源 Flow，完整保留指定 `from_node_key` 上游全部已完成节点及其金库交付产物（含 BLAKE3 基线），
+    /// 将 `from_node_key` 置为 `ready`（支持同时覆写 Agent / Runtime / Model / 提示指令），并将其全部下游与子孙节点重置为 `pending`，
+    /// 生成一条全新的可独立推演与执行的分支工作流。
+    pub fn fork_flow_from_node(
+        &self,
+        req: &TimeTravelForkRequest,
+    ) -> Result<TimeTravelForkOutcome, EngineError> {
+        let source_flow = self.store.get_flow(&req.source_flow_id)?;
+        let source_nodes = self.store.list_nodes(&req.source_flow_id)?;
+        let source_edges = self.store.list_edges(&req.source_flow_id)?;
+
+        let Some(target_node) = source_nodes.iter().find(|n| n.node_key == req.from_node_key)
+        else {
+            return Err(EngineError::Store(StoreError::NotFound(format!(
+                "节点 {}/{}",
+                req.source_flow_id, req.from_node_key
+            ))));
+        };
+        if matches!(target_node.kind.as_str(), "start" | "end") {
+            return Err(EngineError::Rejected(
+                "开始/结束控制节点不支持时光机分叉，请选择具体的业务任务或子工作流节点".into(),
+            ));
+        }
+
+        // 1. 计算祖先容器链（例如 dev/t1 -> ancestors = { "dev" }）
+        let mut ancestors: HashSet<String> = HashSet::new();
+        {
+            let mut cur = req.from_node_key.as_str();
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                ancestors.insert(parent.to_string());
+                cur = parent;
+            }
+        }
+
+        // 2. 构建正向推进邻接表（仅沿非 error 返工回边及 node.depends_on 向下游扩散，避免返工回边误伤上游已完成节点）
+        let mut forward_adj: HashMap<String, Vec<String>> = HashMap::new();
+        for edge in &source_edges {
+            if edge.source_output == "error" {
+                continue;
+            }
+            forward_adj
+                .entry(edge.source_key.clone())
+                .or_default()
+                .push(edge.target_key.clone());
+        }
+        for node in &source_nodes {
+            for dep in &node.depends_on {
+                forward_adj
+                    .entry(dep.clone())
+                    .or_default()
+                    .push(node.node_key.clone());
+            }
+        }
+
+        let mut reset_set: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        reset_set.insert(req.from_node_key.clone());
+        queue.push_back(req.from_node_key.clone());
+
+        let enqueue_descendants =
+            |parent_key: &str,
+             all_nodes: &[NodeRecord],
+             reset: &mut HashSet<String>,
+             q: &mut VecDeque<String>| {
+                let prefix = format!("{parent_key}/");
+                for n in all_nodes {
+                    if n.node_key.starts_with(&prefix) && reset.insert(n.node_key.clone()) {
+                        q.push_back(n.node_key.clone());
+                    }
+                }
+            };
+
+        enqueue_descendants(&req.from_node_key, &source_nodes, &mut reset_set, &mut queue);
+
+        while let Some(cur) = queue.pop_front() {
+            if let Some(nexts) = forward_adj.get(&cur) {
+                for nxt in nexts {
+                    if !ancestors.contains(nxt) && reset_set.insert(nxt.clone()) {
+                        queue.push_back(nxt.clone());
+                        enqueue_descendants(nxt, &source_nodes, &mut reset_set, &mut queue);
+                    }
+                }
+            }
+        }
+
+        // 3. 构造新 Flow 的 inputs（记录血缘元信息与分支标题）
+        let mut forked_inputs: serde_json::Value =
+            serde_json::from_str(&source_flow.inputs_json).unwrap_or_else(|_| serde_json::json!({}));
+        if !forked_inputs.is_object() {
+            forked_inputs = serde_json::json!({});
+        }
+        if let Some(obj) = forked_inputs.as_object_mut() {
+            obj.insert(
+                "forked_from_flow_id".into(),
+                serde_json::json!(req.source_flow_id),
+            );
+            obj.insert(
+                "forked_from_node_key".into(),
+                serde_json::json!(req.from_node_key),
+            );
+            let tag = format!("(时光分叉@{})", req.from_node_key);
+            let mut labeled = false;
+            for key in ["user_request", "requirement", "bug_report"] {
+                if let Some(existing) = obj.get(key).and_then(|v| v.as_str()).map(str::trim) {
+                    if !existing.is_empty() {
+                        let next_title = if existing.contains("(时光分叉@") {
+                            existing.to_string()
+                        } else {
+                            format!("{existing} {tag}")
+                        };
+                        obj.insert(key.into(), serde_json::json!(next_title));
+                        labeled = true;
+                        break;
+                    }
+                }
+            }
+            if !labeled {
+                obj.insert(
+                    "user_request".into(),
+                    serde_json::json!(format!("{} {tag}", source_flow.workflow_name)),
+                );
+            }
+        }
+
+        let new_flow_id = req
+            .new_flow_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "{}-tt-{}",
+                    Utc::now().format("%Y%m%d"),
+                    &uuid::Uuid::new_v4().simple().to_string()[..4]
+                )
+            });
+
+        self.create_flow(&new_flow_id, &source_flow.workflow_yaml, forked_inputs)?;
+        if let Some(pkg_dir) = self.flow_package_root(&req.source_flow_id) {
+            let _ = self.attach_flow_package(&new_flow_id, &pkg_dir);
+        }
+
+        // 4. 克隆所有节点实例（含动态裂化与热插拔节点），上游保留，分叉点置 ready，下游置 pending
+        let mut copied_nodes = Vec::new();
+        let mut reset_nodes = Vec::new();
+        for mut node in source_nodes {
+            self.vault.ensure_sub_dir(&new_flow_id, &node.dir_rel_path)?;
+            node.flow_id = new_flow_id.clone();
+            node.resume_session_id = None;
+            if node.node_key == req.from_node_key {
+                node.status = node_status_str(NodeStatus::Ready).to_string();
+                node.active_output = None;
+                node.last_summary = None;
+                node.attempts = 0;
+                node.rework_count = 0;
+                node.started_at = None;
+                node.finished_at = None;
+                reset_nodes.push(node.node_key.clone());
+            } else if reset_set.contains(&node.node_key) {
+                node.status = node_status_str(NodeStatus::Pending).to_string();
+                node.active_output = None;
+                node.last_summary = None;
+                node.attempts = 0;
+                node.rework_count = 0;
+                node.started_at = None;
+                node.finished_at = None;
+                reset_nodes.push(node.node_key.clone());
+            } else if ancestors.contains(&node.node_key) {
+                node.status = node_status_str(NodeStatus::Running).to_string();
+                node.active_output = None;
+                node.finished_at = None;
+                copied_nodes.push(node.node_key.clone());
+            } else {
+                // 避免把源流正在运行/审批中的并行节点错误标为运行中
+                if matches!(
+                    parse_node_status(&node.status),
+                    NodeStatus::Running
+                        | NodeStatus::WaitingForApproval
+                        | NodeStatus::Expanding
+                        | NodeStatus::Verifying
+                ) {
+                    node.status = node_status_str(NodeStatus::Interrupted).to_string();
+                }
+                if !matches!(node.kind.as_str(), "start" | "end") {
+                    copied_nodes.push(node.node_key.clone());
+                }
+            }
+            self.store.upsert_node(&node)?;
+        }
+
+        // 5. 克隆边，重置由 reset_set 发出的边为未激活状态，保留上游激活态
+        for mut edge in source_edges {
+            edge.flow_id = new_flow_id.clone();
+            if reset_set.contains(&edge.source_key) {
+                edge.active = false;
+            }
+            self.store.upsert_edge(&edge)?;
+        }
+
+        // 6. 克隆保留节点的所有金库交付件（版本快照 + 工作副本 + BLAKE3 基线）
+        let source_artifacts = self.store.list_artifact_versions(&req.source_flow_id)?;
+        let mut latest_ver_by_key: HashMap<String, u32> = HashMap::new();
+        for art in &source_artifacts {
+            if !reset_set.contains(&art.node_key) {
+                let entry = latest_ver_by_key
+                    .entry(art.artifact_key.clone())
+                    .or_insert(0);
+                if art.version > *entry {
+                    *entry = art.version;
+                }
+            }
+        }
+
+        let src_truth_dir = self.vault.truth_flow_dir(&req.source_flow_id);
+        let src_mirror_dir = self.vault.flow_dir(&req.source_flow_id);
+        let mut copied_artifacts = 0usize;
+        let mut latest_git_checkpoint: Option<String> = None;
+
+        for art in source_artifacts {
+            if reset_set.contains(&art.node_key) {
+                continue;
+            }
+            let payload_name = match art.artifact_type {
+                ArtifactType::Markdown => "payload.md",
+                ArtifactType::Code => "payload.patch",
+                ArtifactType::Binary => "payload.bin",
+            };
+            let ver_rel_dir = format!(".versions/{}/v{}", art.artifact_key, art.version);
+            let ver_payload_rel = format!("{ver_rel_dir}/{payload_name}");
+            let bytes = std::fs::read(src_truth_dir.join(&ver_payload_rel))
+                .or_else(|_| std::fs::read(src_truth_dir.join(&art.relative_path)))
+                .or_else(|_| std::fs::read(src_mirror_dir.join(&art.relative_path)))
+                .ok();
+            let Some(payload_bytes) = bytes else {
+                continue;
+            };
+
+            self.vault
+                .write_managed_file(&new_flow_id, &ver_payload_rel, &payload_bytes)?;
+            let mut cloned_art = art.clone();
+            cloned_art.flow_id = new_flow_id.clone();
+            let meta_json = serde_json::to_vec_pretty(&cloned_art)
+                .map_err(|e| EngineError::Vault(VaultError::Validation(e.to_string())))?;
+            self.vault.write_managed_file(
+                &new_flow_id,
+                &format!("{ver_rel_dir}/meta.json"),
+                &meta_json,
+            )?;
+
+            if latest_ver_by_key.get(&art.artifact_key) == Some(&art.version) {
+                self.vault.write_managed_file(
+                    &new_flow_id,
+                    &cloned_art.relative_path,
+                    &payload_bytes,
+                )?;
+            }
+
+            if let Some(ref git_ref) = cloned_art.git_checkpoint_ref {
+                latest_git_checkpoint = Some(git_ref.clone());
+            }
+            self.store.insert_artifact_version(&cloned_art)?;
+            copied_artifacts += 1;
+        }
+
+        // 7. 克隆保留节点的回报记录
+        for mut rep in self.store.list_node_reports(&req.source_flow_id)? {
+            if !reset_set.contains(&rep.node_key) {
+                rep.flow_id = new_flow_id.clone();
+                self.store.upsert_node_report(&rep)?;
+            }
+        }
+
+        // 8. 若用户在分叉时指定了新 Agent / Runtime / Model / 提示覆写，立即应用到分叉点
+        let has_override = req.override_agent.is_some()
+            || req.override_runtime.is_some()
+            || req.override_model.is_some()
+            || req.override_prompt_brief.is_some();
+        if has_override {
+            self.update_node_overrides(
+                &new_flow_id,
+                &req.from_node_key,
+                NodeOverridePatch {
+                    agent_id: req.override_agent.clone(),
+                    runtime_id: req.override_runtime.clone(),
+                    model_id: req.override_model.clone(),
+                    reasoning_effort: None,
+                    prompt_brief: req.override_prompt_brief.clone(),
+                    skills: None,
+                },
+            )?;
+        }
+
+        // 9. 将分叉流状态置为 paused，高亮待执行分叉点，记录血缘事件并刷新文档
+        self.store
+            .update_flow_status(&new_flow_id, "paused", Some(&req.from_node_key))?;
+        self.vault.append_event_and_refresh(
+            &new_flow_id,
+            "flow_time_travel_forked",
+            "human",
+            Some(&req.from_node_key),
+            &serde_json::json!({
+                "source_flow_id": req.source_flow_id,
+                "from_node_key": req.from_node_key,
+                "copied_nodes": copied_nodes,
+                "reset_nodes": reset_nodes,
+                "copied_artifacts": copied_artifacts,
+                "git_checkpoint_ref": latest_git_checkpoint,
+            }),
+        )?;
+
+        let flow = self.store.get_flow(&new_flow_id)?;
+        Ok(TimeTravelForkOutcome {
+            flow,
+            source_flow_id: req.source_flow_id.clone(),
+            from_node_key: req.from_node_key.clone(),
+            copied_nodes,
+            reset_nodes,
+            copied_artifacts,
+            git_checkpoint_ref: latest_git_checkpoint,
+        })
     }
 
     pub fn workspace_root(&self) -> &PathBuf {

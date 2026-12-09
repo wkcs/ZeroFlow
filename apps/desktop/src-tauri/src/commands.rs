@@ -3,7 +3,13 @@
 use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, Window};
-use zf_contracts::model::{ApprovalVerdict, InlineCommentThread};
+use zf_contracts::dsl::{AutonomyProfile, ResiliencePolicy};
+use zf_contracts::model::{
+    ApprovalVerdict, FlowMetricsSummary, GraphPatchOutcome, GraphPatchTx, InlineCommentThread,
+    NotificationChannelRecord, NotificationTestResult, PackageFileContent, PackageFileEntry,
+    PlaybookExportRequest, PlaybookExportResult, StudioCopilotRequest, StudioCopilotResult,
+    TimeTravelForkRequest, WatchdogHealthItem, WorktreeInfo, WorktreeMergeOutcome,
+};
 use zf_host::PluginDescriptor;
 use zf_market::CatalogEntry;
 use zf_store::{
@@ -13,11 +19,14 @@ use zf_store::{
 
 pub use zf_workbench::service::{
     AgentProfileInput, ArtifactPreviewDto, ChatAttachmentInput, ChatAttachmentPreviewDto,
-    ExecuteOutcomeDto, FlowDetailDto, FsDirListingDto, FsEntryDto, HostInfoDto,
-    MarketPublishParams, MergedConfigPreviewDto, ModelDescriptorDto, RecoveryDto,
-    RuntimeCapabilityDto, RuntimeCommandsResultDto, RuntimeConfigInput, RuntimeInfoDto,
-    RuntimeViewDto, SharedMcpInput, SlashCommandDescriptorDto, WorkflowValidationDto,
-    WorkspaceConfigInput,
+    ConfigProvenanceItemDto, EffectiveNodeConfigDto, EffectiveNodeConfigInput, ExecuteOutcomeDto,
+    FlowDetailDto, FlowOverviewDto, FlowStageOverviewDto, FsDirListingDto, FsEntryDto, HostInfoDto,
+    MarketPublishParams, McpDiscoveredToolDto, McpTestResultDto, MergedConfigPreviewDto,
+    ModelDescriptorDto, NodeOverrideInput, NotificationChannelInput, RecoveryDto,
+    RuntimeCapabilityDto,
+    RuntimeCommandsResultDto, RuntimeConfigInput, RuntimeInfoDto, RuntimeViewDto,
+    SaveSharedSkillInput, SharedMcpInput, SlashCommandDescriptorDto, TimeTravelForkOutcome,
+    WorkflowValidationDto, WorkspaceConfigInput,
 };
 
 use crate::remote::session::{RemoteSession, WindowEventEmitter};
@@ -1728,6 +1737,519 @@ pub async fn scan_local_mcps(
         WindowBackend::Remote(sess) => {
             sess.call_typed("scan_local_mcps", serde_json::json!({}))
                 .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn list_all_flows_overview(
+    window: Window,
+    router: State<'_, AppRouter>,
+) -> Result<Vec<FlowOverviewDto>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_list_all_flows_overview().await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("list_all_flows_overview", serde_json::json!({}))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn preview_effective_node_config(
+    window: Window,
+    router: State<'_, AppRouter>,
+    input: EffectiveNodeConfigInput,
+) -> Result<EffectiveNodeConfigDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_preview_effective_node_config(input),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "preview_effective_node_config",
+                serde_json::json!({ "input": input }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn save_shared_skill(
+    window: Window,
+    router: State<'_, AppRouter>,
+    input: SaveSharedSkillInput,
+) -> Result<SharedSkillRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_save_shared_skill(input),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("save_shared_skill", serde_json::json!({ "input": input }))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn test_shared_mcp(
+    window: Window,
+    router: State<'_, AppRouter>,
+    input: SharedMcpInput,
+) -> Result<McpTestResultDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_test_shared_mcp(input).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("test_shared_mcp", serde_json::json!({ "input": input }))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn update_node_overrides(
+    window: Window,
+    router: State<'_, AppRouter>,
+    input: NodeOverrideInput,
+) -> Result<NodeRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_update_node_overrides(input).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "update_node_overrides",
+                serde_json::json!({ "input": input }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn apply_graph_patch_tx(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    flow_id: String,
+    patch: GraphPatchTx,
+) -> Result<GraphPatchOutcome, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_apply_graph_patch_tx(&workspace_id, &flow_id, patch)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "apply_graph_patch_tx",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "flow_id": flow_id,
+                    "patch": patch,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn propose_graph_patch(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    flow_id: String,
+    node_key: String,
+    reason: String,
+    patch: GraphPatchTx,
+) -> Result<ApprovalRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_propose_graph_patch(&workspace_id, &flow_id, &node_key, &reason, patch)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "propose_graph_patch",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "flow_id": flow_id,
+                    "node_key": node_key,
+                    "reason": reason,
+                    "patch": patch,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn update_flow_resilience(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    flow_id: String,
+    autonomy_profile: AutonomyProfile,
+    resilience: ResiliencePolicy,
+) -> Result<FlowRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_update_flow_resilience(&workspace_id, &flow_id, autonomy_profile, resilience)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "update_flow_resilience",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "flow_id": flow_id,
+                    "autonomy_profile": autonomy_profile,
+                    "resilience": resilience,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn list_watchdog_health(
+    window: Window,
+    router: State<'_, AppRouter>,
+) -> Result<Vec<WatchdogHealthItem>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_list_watchdog_health().await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("list_watchdog_health", serde_json::json!({}))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn get_metrics_summary(
+    window: Window,
+    router: State<'_, AppRouter>,
+    flow_id: Option<String>,
+) -> Result<FlowMetricsSummary, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_get_metrics_summary(flow_id.as_deref()),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "get_metrics_summary",
+                serde_json::json!({ "flow_id": flow_id }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn list_workspace_worktrees(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+) -> Result<Vec<WorktreeInfo>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_list_workspace_worktrees(&workspace_id),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "list_workspace_worktrees",
+                serde_json::json!({ "workspace_id": workspace_id }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn merge_worktree(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    worktree_path: String,
+    target_branch: String,
+) -> Result<WorktreeMergeOutcome, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_merge_worktree(&workspace_id, &worktree_path, &target_branch)
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "merge_worktree",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "worktree_path": worktree_path,
+                    "target_branch": target_branch,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn remove_worktree(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    worktree_path: String,
+    force: bool,
+) -> Result<(), String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_remove_worktree(&workspace_id, &worktree_path, force)
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "remove_worktree",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "worktree_path": worktree_path,
+                    "force": force,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn list_notification_channels(
+    window: Window,
+    router: State<'_, AppRouter>,
+) -> Result<Vec<NotificationChannelRecord>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_list_notification_channels(),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("list_notification_channels", serde_json::json!({}))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn save_notification_channel(
+    window: Window,
+    router: State<'_, AppRouter>,
+    input: NotificationChannelInput,
+) -> Result<NotificationChannelRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_save_notification_channel(input),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "save_notification_channel",
+                serde_json::json!({ "input": input }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn delete_notification_channel(
+    window: Window,
+    router: State<'_, AppRouter>,
+    id: String,
+) -> Result<(), String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_delete_notification_channel(&id),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("delete_notification_channel", serde_json::json!({ "id": id }))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn test_notification_channel(
+    window: Window,
+    router: State<'_, AppRouter>,
+    id: String,
+) -> Result<NotificationTestResult, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_test_notification_channel(&id).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("test_notification_channel", serde_json::json!({ "id": id }))
+                .await
+        }
+    }
+}
+
+// ============================================================================
+// v4.0 M4: 时光机节点分叉、Run-to-Playbook、.zfw 包多文件资产编辑与 Studio Copilot
+// ============================================================================
+
+#[tauri::command]
+pub async fn fork_flow_from_node(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    request: TimeTravelForkRequest,
+) -> Result<TimeTravelForkOutcome, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_fork_flow_from_node(&workspace_id, &request)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "fork_flow_from_node",
+                serde_json::json!({ "workspace_id": workspace_id, "request": request }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn export_flow_as_playbook(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    flow_id: String,
+    request: PlaybookExportRequest,
+) -> Result<PlaybookExportResult, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_export_flow_as_playbook(&workspace_id, &flow_id, &request)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "export_flow_as_playbook",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "flow_id": flow_id,
+                    "request": request,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn market_list_package_files(
+    window: Window,
+    router: State<'_, AppRouter>,
+    id: String,
+    version: String,
+) -> Result<Vec<PackageFileEntry>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_market_list_package_files(&id, &version),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "market_list_package_files",
+                serde_json::json!({ "id": id, "version": version }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn market_read_package_file(
+    window: Window,
+    router: State<'_, AppRouter>,
+    id: String,
+    version: String,
+    rel_path: String,
+) -> Result<PackageFileContent, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_market_read_package_file(&id, &version, &rel_path)
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "market_read_package_file",
+                serde_json::json!({ "id": id, "version": version, "rel_path": rel_path }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn market_save_package_file(
+    window: Window,
+    router: State<'_, AppRouter>,
+    id: String,
+    version: String,
+    rel_path: String,
+    content: String,
+) -> Result<CatalogEntry, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_market_save_package_file(&id, &version, &rel_path, &content)
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "market_save_package_file",
+                serde_json::json!({
+                    "id": id,
+                    "version": version,
+                    "rel_path": rel_path,
+                    "content": content,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn market_delete_package_file(
+    window: Window,
+    router: State<'_, AppRouter>,
+    id: String,
+    version: String,
+    rel_path: String,
+) -> Result<CatalogEntry, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_market_delete_package_file(&id, &version, &rel_path)
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "market_delete_package_file",
+                serde_json::json!({ "id": id, "version": version, "rel_path": rel_path }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn studio_copilot_generate(
+    window: Window,
+    router: State<'_, AppRouter>,
+    request: StudioCopilotRequest,
+) -> Result<StudioCopilotResult, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_studio_copilot_generate(&request).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "studio_copilot_generate",
+                serde_json::json!({ "request": request }),
+            )
+            .await
         }
     }
 }

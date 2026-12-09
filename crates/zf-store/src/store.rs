@@ -13,7 +13,7 @@ use zf_contracts::dsl::OutputPortSpec;
 use zf_contracts::model::{
     ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict, ArtifactType,
     ArtifactVersionMeta, CommentSeverity, DiffSide, FlowEvent, InlineComment, InlineCommentThread,
-    ThreadStatus,
+    NodeMetricRecord, NotificationChannelKind, NotificationChannelRecord, ThreadStatus,
 };
 
 use crate::render::{render_readme, render_resume};
@@ -2012,6 +2012,15 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_edge(&self, flow_id: &str, edge_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM flow_edges WHERE flow_id = ?1 AND edge_id = ?2",
+            params![flow_id, edge_id],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_edges_in_scope(
         &self,
         flow_id: &str,
@@ -2617,6 +2626,175 @@ impl Store {
         let resume = render_resume(&flow, &nodes, &artifacts, &approvals, &sessions);
         Ok((readme, resume))
     }
+
+    // ========================================================================
+    // v4.0 M3: 节点工程度量与外部异步通知通道 CRUD
+    // ========================================================================
+
+    pub fn record_node_metric(&self, rec: &NodeMetricRecord) -> Result<i64, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO node_metrics (
+                flow_id, node_key, attempt, runtime_id, model_id, status,
+                duration_ms, input_tokens, output_tokens, estimated_cost_usd,
+                retry_count, fallback_used, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                rec.flow_id,
+                rec.node_key,
+                rec.attempt as i64,
+                rec.runtime_id,
+                rec.model_id,
+                rec.status,
+                rec.duration_ms as i64,
+                rec.input_tokens as i64,
+                rec.output_tokens as i64,
+                rec.estimated_cost_usd,
+                rec.retry_count as i64,
+                if rec.fallback_used { 1i64 } else { 0i64 },
+                rec.created_at,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_node_metrics(
+        &self,
+        flow_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<NodeMetricRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let lim = limit.clamp(1, 2000) as i64;
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<NodeMetricRecord> {
+            Ok(NodeMetricRecord {
+                id: row.get(0)?,
+                flow_id: row.get(1)?,
+                node_key: row.get(2)?,
+                attempt: row.get::<_, i64>(3)?.max(0) as u32,
+                runtime_id: row.get(4)?,
+                model_id: row.get(5)?,
+                status: row.get(6)?,
+                duration_ms: row.get::<_, i64>(7)?.max(0) as u64,
+                input_tokens: row.get::<_, i64>(8)?.max(0) as u64,
+                output_tokens: row.get::<_, i64>(9)?.max(0) as u64,
+                estimated_cost_usd: row.get(10)?,
+                retry_count: row.get::<_, i64>(11)?.max(0) as u32,
+                fallback_used: row.get::<_, i64>(12)? != 0,
+                created_at: row.get(13)?,
+            })
+        };
+        let mut out = Vec::new();
+        if let Some(fid) = flow_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, flow_id, node_key, attempt, runtime_id, model_id, status,
+                        duration_ms, input_tokens, output_tokens, estimated_cost_usd,
+                        retry_count, fallback_used, created_at
+                 FROM node_metrics
+                 WHERE flow_id = ?1
+                 ORDER BY id DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![fid, lim], map_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, flow_id, node_key, attempt, runtime_id, model_id, status,
+                        duration_ms, input_tokens, output_tokens, estimated_cost_usd,
+                        retry_count, fallback_used, created_at
+                 FROM node_metrics
+                 ORDER BY id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![lim], map_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_notification_channel(
+        &self,
+        ch: &NotificationChannelRecord,
+    ) -> Result<(), StoreError> {
+        let kind_json = serde_json::to_string(&ch.kind)?;
+        let events_json = serde_json::to_string(&ch.events)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO notification_channels (
+                id, name, kind, webhook_url, secret, enabled, events_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               kind = excluded.kind,
+               webhook_url = excluded.webhook_url,
+               secret = excluded.secret,
+               enabled = excluded.enabled,
+               events_json = excluded.events_json,
+               updated_at = excluded.updated_at",
+            params![
+                ch.id,
+                ch.name,
+                kind_json,
+                ch.webhook_url,
+                ch.secret,
+                if ch.enabled { 1i64 } else { 0i64 },
+                events_json,
+                ch.created_at,
+                ch.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_notification_channels(&self) -> Result<Vec<NotificationChannelRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, kind, webhook_url, secret, enabled, events_json, created_at, updated_at
+             FROM notification_channels
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, name, kind_raw, webhook_url, secret, enabled, events_raw, created_at, updated_at) = r?;
+            let kind: NotificationChannelKind =
+                serde_json::from_str(&kind_raw).unwrap_or(NotificationChannelKind::Webhook);
+            let events: Vec<String> = serde_json::from_str(&events_raw).unwrap_or_default();
+            out.push(NotificationChannelRecord {
+                id,
+                name,
+                kind,
+                webhook_url,
+                secret,
+                enabled: enabled != 0,
+                events,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn delete_notification_channel(&self, id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM notification_channels WHERE id = ?1", params![id])?;
+        Ok(())
+    }
 }
 
 fn map_agent_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSessionRecord> {
@@ -3060,5 +3238,55 @@ mod tests {
         // 正常结束回合等待父编排 complete_node 的受监督节点保持 running 不被误杀
         assert_eq!(store.get_agent_session("run-3").unwrap().status, "completed");
         assert_eq!(store.get_node(flow_id, "n-supervised-done").unwrap().status, "running");
+    }
+
+    #[test]
+    fn node_metrics_and_notification_channels_crud() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("metrics.db")).unwrap();
+        let now = Utc::now().to_rfc3339();
+
+        let id = store
+            .record_node_metric(&NodeMetricRecord {
+                id: 0,
+                flow_id: "flow-m1".into(),
+                node_key: "design".into(),
+                attempt: 1,
+                runtime_id: "claude-code".into(),
+                model_id: Some("claude-sonnet-4".into()),
+                status: "completed".into(),
+                duration_ms: 18500,
+                input_tokens: 4200,
+                output_tokens: 1600,
+                estimated_cost_usd: 0.0366,
+                retry_count: 1,
+                fallback_used: true,
+                created_at: now.clone(),
+            })
+            .unwrap();
+        assert!(id > 0);
+        let list = store.list_node_metrics(Some("flow-m1"), 20).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].retry_count, 1);
+        assert!(list[0].fallback_used);
+
+        store
+            .upsert_notification_channel(&NotificationChannelRecord {
+                id: "ch-feishu-1".into(),
+                name: "值守飞书".into(),
+                kind: NotificationChannelKind::Feishu,
+                webhook_url: "https://open.feishu.cn/open-apis/bot/v2/hook/test".into(),
+                secret: Some("sec-123".into()),
+                enabled: true,
+                events: vec!["approval".into(), "failed".into()],
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .unwrap();
+        let chs = store.list_notification_channels().unwrap();
+        assert_eq!(chs.len(), 1);
+        assert_eq!(chs[0].kind, NotificationChannelKind::Feishu);
+        store.delete_notification_channel("ch-feishu-1").unwrap();
+        assert!(store.list_notification_channels().unwrap().is_empty());
     }
 }
