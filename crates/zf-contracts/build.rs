@@ -22,21 +22,23 @@ fn main() {
     std::fs::write(out_dir.join("bindings.rs"), src).expect("写入 OUT_DIR/bindings.rs 失败");
 
     println!("cargo:rerun-if-env-changed=ZPF_ROOT");
-    let zpf_root = std::env::var_os("ZPF_ROOT")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            repo_root
-                .parent()
-                .expect("ZeroFlow 上级目录")
-                .join("ZeroPluginFW")
-        });
-    let kernel_wit = zpf_root
-        .join("crates")
-        .join("zpf-contract-kernel")
-        .join("contracts")
-        .join("kernel.wit");
-    println!("cargo:rerun-if-changed={}", kernel_wit.display());
+    let kernel_wit = match std::env::var_os("ZPF_ROOT").filter(|v| !v.is_empty()) {
+        Some(zpf_root) => {
+            let path = PathBuf::from(zpf_root)
+                .join("crates")
+                .join("zpf-contract-kernel")
+                .join("contracts")
+                .join("kernel.wit");
+            println!("cargo:rerun-if-changed={}", path.display());
+            path
+        }
+        None => {
+            let path = out_dir.join("kernel.wit");
+            std::fs::write(&path, zpf_contract_kernel::KERNEL_CONTRACT_WIT)
+                .expect("写入 OUT_DIR/kernel.wit 失败");
+            path
+        }
+    };
 
     let kernel_src = generate(&Options {
         contract: kernel_wit,

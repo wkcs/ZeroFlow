@@ -5090,6 +5090,7 @@ dependencies = [
  "yaml-rust",
  "zpf-bindgen",
  "zpf-codec",
+ "zpf-contract-kernel",
  "zpf-sdk",
 ]
 
@@ -5366,10 +5367,12 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 [[package]]
 name = "zpf-abi"
 version = "0.1.0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#b9b34cdd6aba229c2f8f3527e33fc8bc314ba85a"
 
 [[package]]
 name = "zpf-bindgen"
 version = "0.1.0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#b9b34cdd6aba229c2f8f3527e33fc8bc314ba85a"
 dependencies = [
  "semver",
  "zpf-contract",
@@ -5378,6 +5381,7 @@ dependencies = [
 [[package]]
 name = "zpf-codec"
 version = "0.1.0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#b9b34cdd6aba229c2f8f3527e33fc8bc314ba85a"
 dependencies = [
  "ciborium",
  "serde",
@@ -5389,6 +5393,7 @@ dependencies = [
 [[package]]
 name = "zpf-contract"
 version = "0.1.0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#b9b34cdd6aba229c2f8f3527e33fc8bc314ba85a"
 dependencies = [
  "blake3",
  "semver",
@@ -5400,6 +5405,7 @@ dependencies = [
 [[package]]
 name = "zpf-contract-kernel"
 version = "0.1.0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#b9b34cdd6aba229c2f8f3527e33fc8bc314ba85a"
 dependencies = [
  "semver",
  "tracing",
@@ -5410,6 +5416,7 @@ dependencies = [
 [[package]]
 name = "zpf-kernel"
 version = "0.1.0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#b9b34cdd6aba229c2f8f3527e33fc8bc314ba85a"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -5432,6 +5439,7 @@ dependencies = [
 [[package]]
 name = "zpf-sdk"
 version = "0.1.0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#b9b34cdd6aba229c2f8f3527e33fc8bc314ba85a"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5445,6 +5453,7 @@ dependencies = [
 [[package]]
 name = "zpf-sdk-macros"
 version = "0.1.0"
+source = "git+https://github.com/wkcs/ZeroPluginFW.git?branch=main#b9b34cdd6aba229c2f8f3527e33fc8bc314ba85a"
 dependencies = [
  "proc-macro2",
  "quote",

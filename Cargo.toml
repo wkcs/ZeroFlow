@@ -49,12 +49,12 @@ uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
 yaml-rust = "0.4"
 zstd = "0.13"
 
-# ZeroPluginFW 公开 crate（相对路径引用同级项目）
-zpf-bindgen = { path = "../ZeroPluginFW/crates/zpf-bindgen" }
-zpf-codec = { path = "../ZeroPluginFW/crates/zpf-codec", default-features = false }
-zpf-contract-kernel = { path = "../ZeroPluginFW/crates/zpf-contract-kernel" }
-zpf-kernel = { path = "../ZeroPluginFW/crates/zpf-kernel" }
-zpf-sdk = { path = "../ZeroPluginFW/crates/zpf-sdk" }
+# ZeroPluginFW 公开 crate（GitHub 依赖）
+zpf-bindgen = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch = "main" }
+zpf-codec = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch = "main", default-features = false }
+zpf-contract-kernel = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch = "main" }
+zpf-kernel = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch = "main" }
+zpf-sdk = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch = "main" }
 
 # ZeroFlow 内部 crate & 插件
 zf-contracts = { path = "crates/zf-contracts" }
