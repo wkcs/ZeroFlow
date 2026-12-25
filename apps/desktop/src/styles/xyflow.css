@@ -259,6 +259,9 @@
 
 /* v4.0 Studio Edge Midpoint Overlay & Quick-Insert "+" Button */
 .zf-studio-edge-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
   display: inline-flex;
   align-items: center;
   gap: 4px;
