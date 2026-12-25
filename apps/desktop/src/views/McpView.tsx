@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  Bookmark,
   CheckCircle2,
   Code2,
   Download,
@@ -8,7 +9,6 @@ import {
   RefreshCw,
   Save,
   Search,
-  Sparkles,
   Trash2,
   Wifi,
   XCircle,
@@ -351,7 +351,7 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
             />
           </div>
           <Button variant="secondary" size="sm" onClick={() => setPresetModalOpen(true)}>
-            <Sparkles size={13} /> 常用预设
+            <Bookmark size={14} /> 常用预设
           </Button>
           <Button variant="secondary" size="sm" onClick={() => setJsonImportOpen(true)}>
             <Code2 size={13} /> JSON 导入
@@ -653,7 +653,7 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
         </div>
       </Modal>
 
-      {/* 标准 mcpServers JSON 一键导入 */}
+      {/* 标准 mcpServers JSON 导入 */}
       <Modal
         open={jsonImportOpen}
         onClose={() => setJsonImportOpen(false)}

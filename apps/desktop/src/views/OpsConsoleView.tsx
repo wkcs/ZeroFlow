@@ -615,57 +615,58 @@ export function OpsConsoleView({
 
           {metrics && (
             <>
-              <div className="zf-tower-kpi-grid">
-                <Card variant="subtle" padding="sm" className="zf-tower-kpi-card">
+              <div className="zf-telemetry-strip">
+                <div className="zf-telemetry-cell">
                   <span className="zf-tower-kpi-label">一次通过率 (FPY)</span>
                   <strong className="zf-tower-kpi-val zf-tabular" style={{ color: "var(--zf-ok-fg)" }}>
                     {metrics.first_pass_rate.toFixed(1)}%
                   </strong>
-                  <span className="zf-tower-kpi-sub">
+                  <span className="zf-tower-kpi-sub zf-tabular">
                     共 {metrics.total_runs} 次节点执行 · 失败 {metrics.failed_runs}
                   </span>
-                </Card>
+                </div>
 
-                <Card variant="subtle" padding="sm" className="zf-tower-kpi-card">
+                <div className="zf-telemetry-cell">
                   <span className="zf-tower-kpi-label">平均节点耗时</span>
                   <strong className="zf-tower-kpi-val zf-tabular">
                     {formatDurationMs(metrics.avg_node_duration_ms)}
                   </strong>
-                  <span className="zf-tower-kpi-sub">
+                  <span className="zf-tower-kpi-sub zf-tabular">
                     累计执行 {formatDurationMs(metrics.total_duration_ms)}
                   </span>
-                </Card>
+                </div>
 
-                <Card variant="subtle" padding="sm" className="zf-tower-kpi-card">
-                  <span className="zf-tower-kpi-label">容错自愈 / 返工</span>
+                <div className="zf-telemetry-cell">
+                  <span className="zf-tower-kpi-label">容错重试 / 返工</span>
                   <strong className="zf-tower-kpi-val zf-tabular">
                     {metrics.total_retries} / {metrics.total_reworks}
                   </strong>
-                  <span className="zf-tower-kpi-sub">
-                    自动重试 {metrics.total_retries} · 备用模型降级 {metrics.total_fallbacks}
+                  <span className="zf-tower-kpi-sub zf-tabular">
+                    自动重试 {metrics.total_retries} · 模型降级 {metrics.total_fallbacks}
                   </span>
-                </Card>
+                </div>
 
-                <Card variant="subtle" padding="sm" className="zf-tower-kpi-card">
+                <div className="zf-telemetry-cell">
                   <span className="zf-tower-kpi-label">估算 Token 与成本</span>
                   <strong className="zf-tower-kpi-val zf-tabular">
                     ${metrics.total_estimated_cost_usd.toFixed(3)}
                   </strong>
-                  <span className="zf-tower-kpi-sub">
+                  <span className="zf-tower-kpi-sub zf-tabular">
                     In {formatTokens(metrics.total_input_tokens)} · Out {formatTokens(metrics.total_output_tokens)}
                   </span>
-                </Card>
+                </div>
               </div>
 
-              <div className="zf-form-grid-2">
+              <div className="zf-ops-metrics-grid">
                 <Panel>
                   <PanelHeader title="按 Runtime / 模型执行分布" icon={<BarChart3 size={14} />} />
-                  <PanelBody style={{ gap: 8 }}>
+                  <PanelBody style={{ gap: 12 }}>
                     {metrics.by_runtime.length === 0 ? (
                       <div className="zf-text-xs zf-text-muted">暂无节点执行遥测记录</div>
                     ) : (
-                      metrics.by_runtime.map((b) => {
+                      metrics.by_runtime.map((b, idx) => {
                         const pct = Math.max(8, Math.round((b.runs / maxRuntimeRuns) * 100));
+                        const isLead = idx === 0 || b.runs === maxRuntimeRuns;
                         return (
                           <div key={`${b.runtime_id}:${b.model_id}`} className="zf-ops-dist-row">
                             <div className="zf-ops-dist-head">
@@ -677,7 +678,10 @@ export function OpsConsoleView({
                               </span>
                             </div>
                             <div className="zf-ops-bar-track">
-                              <div className="zf-ops-bar-fill is-info" style={{ width: `${pct}%` }} />
+                              <div
+                                className={`zf-ops-bar-fill ${isLead ? "is-accent" : "is-muted-bar"}`}
+                                style={{ width: `${pct}%` }}
+                              />
                             </div>
                           </div>
                         );

@@ -202,7 +202,7 @@ export function RemoteConnectionOverlay({
           <span>{status.message}</span>
         </div>
 
-        {/* 远端缺少 zf 服务二进制时提供一键自动安装 / 手动指定修复面板 */}
+        {/* 远端缺少 zf 服务二进制时提供自动安装 / 手动指定修复面板 */}
         {isMissingBinary && (
           <Card variant="subtle" padding="md" className="zf-remote-fix-card">
             <div style={{ fontSize: "var(--zf-text-sm)", fontWeight: 600 }}>
@@ -237,7 +237,7 @@ export function RemoteConnectionOverlay({
                   disabled={busy}
                   onClick={() => void handleAutoInstallWithRustup()}
                 >
-                  <Download size={13} /> 一键自动安装
+                  <Download size={13} /> 自动安装
                 </Button>
               </div>
             )}

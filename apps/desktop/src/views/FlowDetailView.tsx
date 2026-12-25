@@ -1587,6 +1587,73 @@ export function FlowDetailView({
       : orchMessages;
   }, [orchMessages, optimisticHuman]);
 
+  const flowResilienceState = useMemo<{
+    autonomy: AutonomyProfile;
+    resilience: ResiliencePolicy;
+  }>(() => {
+    const defaults: { autonomy: AutonomyProfile; resilience: ResiliencePolicy } = {
+      autonomy: "standard",
+      resilience: {
+        max_auto_retries: 0,
+        retry_backoff_secs: 10,
+        stall_timeout_secs: 300,
+        fallback_chain: [],
+        notify_on_blocker: true,
+      },
+    };
+    const raw = detail?.flow.workflow_yaml;
+    if (!raw) return defaults;
+    try {
+      const parsed = yaml.load(raw) as {
+        autonomy_profile?: AutonomyProfile;
+        resilience?: Partial<ResiliencePolicy>;
+      } | null;
+      return {
+        autonomy: parsed?.autonomy_profile ?? "standard",
+        resilience: {
+          max_auto_retries: parsed?.resilience?.max_auto_retries ?? 0,
+          retry_backoff_secs: parsed?.resilience?.retry_backoff_secs ?? 10,
+          stall_timeout_secs: parsed?.resilience?.stall_timeout_secs ?? 300,
+          fallback_chain: parsed?.resilience?.fallback_chain ?? [],
+          notify_on_blocker: parsed?.resilience?.notify_on_blocker ?? true,
+        },
+      };
+    } catch {
+      return defaults;
+    }
+  }, [detail?.flow.workflow_yaml]);
+
+  const handleForkFromNode = useCallback(
+    async (
+      nodeKey: string,
+      overrides: {
+        override_agent?: string | null;
+        override_runtime?: string | null;
+        override_model?: string | null;
+        override_prompt_brief?: string | null;
+      }
+    ) => {
+      try {
+        const outcome = await api.forkFlowFromNode(workspaceId, {
+          source_flow_id: flowId,
+          from_node_key: nodeKey,
+          override_agent: overrides.override_agent ?? null,
+          override_runtime: overrides.override_runtime ?? null,
+          override_model: overrides.override_model ?? null,
+          override_prompt_brief: overrides.override_prompt_brief ?? null,
+        });
+        toast.ok(
+          `时间分叉成功：${outcome.flow.flow_id}（保留 ${outcome.copied_nodes.length} 节点、${outcome.copied_artifacts} 交付件）`
+        );
+        onFlowForked?.(outcome.flow);
+      } catch (e) {
+        toast.err(`时间分叉失败：${String(e)}`);
+        throw e;
+      }
+    },
+    [flowId, onFlowForked, workspaceId]
+  );
+
   if (!detail) {
     return (
       <Card padding="lg" style={{ margin: "32px auto", maxWidth: 360 }}>
@@ -1798,42 +1865,6 @@ export function FlowDetailView({
     </>
   );
 
-  const flowResilienceState = useMemo<{
-    autonomy: AutonomyProfile;
-    resilience: ResiliencePolicy;
-  }>(() => {
-    const defaults: { autonomy: AutonomyProfile; resilience: ResiliencePolicy } = {
-      autonomy: "standard",
-      resilience: {
-        max_auto_retries: 0,
-        retry_backoff_secs: 10,
-        stall_timeout_secs: 300,
-        fallback_chain: [],
-        notify_on_blocker: true,
-      },
-    };
-    const raw = detail?.flow.workflow_yaml;
-    if (!raw) return defaults;
-    try {
-      const parsed = yaml.load(raw) as {
-        autonomy_profile?: AutonomyProfile;
-        resilience?: Partial<ResiliencePolicy>;
-      } | null;
-      return {
-        autonomy: parsed?.autonomy_profile ?? "standard",
-        resilience: {
-          max_auto_retries: parsed?.resilience?.max_auto_retries ?? 0,
-          retry_backoff_secs: parsed?.resilience?.retry_backoff_secs ?? 10,
-          stall_timeout_secs: parsed?.resilience?.stall_timeout_secs ?? 300,
-          fallback_chain: parsed?.resilience?.fallback_chain ?? [],
-          notify_on_blocker: parsed?.resilience?.notify_on_blocker ?? true,
-        },
-      };
-    } catch {
-      return defaults;
-    }
-  }, [detail?.flow.workflow_yaml]);
-
   const openResilienceModal = () => {
     setEditAutonomy(flowResilienceState.autonomy);
     setEditMaxRetries(flowResilienceState.resilience.max_auto_retries);
@@ -1866,37 +1897,6 @@ export function FlowDetailView({
       setSavingResilience(false);
     }
   };
-
-  const handleForkFromNode = useCallback(
-    async (
-      nodeKey: string,
-      overrides: {
-        override_agent?: string | null;
-        override_runtime?: string | null;
-        override_model?: string | null;
-        override_prompt_brief?: string | null;
-      }
-    ) => {
-      try {
-        const outcome = await api.forkFlowFromNode(workspaceId, {
-          source_flow_id: flowId,
-          from_node_key: nodeKey,
-          override_agent: overrides.override_agent ?? null,
-          override_runtime: overrides.override_runtime ?? null,
-          override_model: overrides.override_model ?? null,
-          override_prompt_brief: overrides.override_prompt_brief ?? null,
-        });
-        toast.ok(
-          `时光机分叉成功：${outcome.flow.flow_id}（保留 ${outcome.copied_nodes.length} 节点、${outcome.copied_artifacts} 交付件）`
-        );
-        onFlowForked?.(outcome.flow);
-      } catch (e) {
-        toast.err(`时光机分叉失败：${String(e)}`);
-        throw e;
-      }
-    },
-    [flowId, onFlowForked, workspaceId]
-  );
 
   const openPlaybookModal = () => {
     const baseSlug = detail.flow.workflow_id
@@ -1952,7 +1952,7 @@ export function FlowDetailView({
       {/* 顶栏：工作流状态、介入档位、断点恢复条与 3 态视图切换 (1/2/3) */}
       <div className="zf-flow-command-bar">
         <div className="zf-flow-command-left">
-          <Workflow size={15} style={{ color: "var(--zf-dynamic)", flexShrink: 0 }} />
+          <Workflow size={15} style={{ flexShrink: 0, color: "var(--zf-text-secondary)" }} />
           <strong className="zf-truncate" style={{ fontSize: "var(--zf-text-sm)" }}>
             {detail.flow.workflow_name}
           </strong>
@@ -2000,7 +2000,7 @@ export function FlowDetailView({
           <Button
             variant="secondary"
             size="xs"
-            title="将本次真实运行（含运行期热插拔与节点覆写）一键沉淀为可复用 Playbook"
+            title="将本次真实运行（含运行期热插拔与节点覆写）导出为可复用 Playbook 模板"
             onClick={openPlaybookModal}
           >
             <BookMarked size={12} /> 沉淀 Playbook
@@ -2083,7 +2083,7 @@ export function FlowDetailView({
           isResizingRight ? "is-resizing" : ""
         }`.trim()}
       >
-        {/* 主视野（60% 协同分屏 / 100% 全屏画布）：活体动态 DAG 画布 */}
+        {/* 主视野（60% 协同分屏 / 100% 全屏画布）：运行画布 */}
         {viewMode !== "chat" && (
           <Panel className="zf-split-pane zf-split-pane-center zf-canvas-primary-pane">
             <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, position: "relative" }}>
@@ -2159,7 +2159,7 @@ export function FlowDetailView({
               <div
                 role="separator"
                 aria-orientation="vertical"
-                aria-label="调整活体画布与右侧控制栏宽度"
+                aria-label="调整运行画布与右侧控制栏宽度"
                 aria-valuenow={effectiveRightPaneWidth}
                 aria-valuemin={MIN_RIGHT_PANE_WIDTH}
                 tabIndex={0}
@@ -2337,7 +2337,7 @@ export function FlowDetailView({
                             <Button
                               variant="ghost"
                               size="xs"
-                              title="在左侧活体画布中定位该节点内部拓扑"
+                              title="在左侧运行画布中定位该节点内部拓扑"
                               onClick={() => {
                                 setTopoScopeKey(selectedNodeRec.node_key);
                                 if (viewMode === "chat") setViewMode("split");
@@ -2776,7 +2776,7 @@ export function FlowDetailView({
       <Modal
         open={playbookModalOpen}
         onClose={() => setPlaybookModalOpen(false)}
-        title="Run-to-Playbook · 一键沉淀可复用工程模板"
+        title="导出为可复用工程模板"
         subtitle={`提取工作流 ${detail.flow.flow_id} 的结构、容错档位与运行期最佳实践`}
         footer={
           <>

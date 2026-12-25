@@ -20,10 +20,10 @@ import {
   Bot,
   CheckCircle2,
   GitBranch,
+  GitFork,
   Layers,
   Plus,
   RotateCcw,
-  Sparkles,
   Trash2,
   XCircle,
   Zap,
@@ -85,7 +85,7 @@ const GhostTaskNode = memo(function GhostTaskNode({
           <button
             type="button"
             className="zf-ghost-del-btn nodrag nopan"
-            title="移除此幽灵子任务"
+            title="移除此计划子任务"
             onClick={(e) => {
               e.stopPropagation();
               onDelete(task.id);
@@ -455,7 +455,7 @@ function GhostPlanGateEditorInner({
       <div className="zf-ghost-toolbar">
         <div className="zf-ghost-toolbar-left">
           <Badge variant="dynamic">
-            <Sparkles size={11} /> 幽灵裂化台
+            <GitFork size={12} /> 展开计划审批
           </Badge>
           <span className="zf-text-xs zf-text-muted">
             {payload.summary || `容器 ${approval.node_key} 待裂化`}
@@ -511,7 +511,7 @@ function GhostPlanGateEditorInner({
         </div>
       </div>
 
-      {/* 中部主体：左幽灵交互画布 + 右单任务配置器 */}
+      {/* 中部主体：左展开计划画布 + 右单任务配置器 */}
       <div className="zf-ghost-split">
         <div className="zf-ghost-canvas-wrap">
           <ReactFlow
@@ -691,7 +691,7 @@ function GhostPlanGateEditorInner({
             </>
           ) : (
             <div className="zf-text-xs zf-text-muted" style={{ padding: 12 }}>
-              点击左侧幽灵画布中的任意子任务节点，可调整其 ID、标题、依赖与专属模型。
+              点击左侧画布中的任意子任务节点，可调整其 ID、标题、依赖与专属模型。
             </div>
           )}
         </div>

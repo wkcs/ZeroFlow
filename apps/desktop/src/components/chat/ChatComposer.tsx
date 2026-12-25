@@ -13,13 +13,13 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Cpu,
   Image as ImageIcon,
   Pencil,
   Plus,
   RefreshCw,
   Search,
   Settings2,
-  Sparkles,
   Square,
   SquareCode,
   SquareTerminal,
@@ -208,7 +208,7 @@ function RuntimeBrandIcon({ runtimeId, size = 16 }: { runtimeId: string; size?: 
   if (lower.includes("opencode")) {
     return <Terminal size={size - 1} className="zf-rt-brand-icon is-opencode" aria-hidden="true" />;
   }
-  return <Sparkles size={size - 1} className="zf-rt-brand-icon is-default" aria-hidden="true" />;
+  return <Cpu size={size - 1} className="zf-rt-brand-icon is-default" aria-hidden="true" />;
 }
 
 function readFileAsBase64(file: File): Promise<string> {

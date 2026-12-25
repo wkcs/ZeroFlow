@@ -108,7 +108,7 @@ export function CommandPalette({
         id: "nav-studio",
         group: "工作台视图",
         title: "动态工作流编排工坊 (Studio)",
-        subtitle: "可视化编排递归动态 DAG 并一键试跑",
+        subtitle: "可视化编排递归动态 DAG 并直接试跑",
         icon: <Workflow size={14} />,
         keywords: "studio editor yaml dag 编排",
         onSelect: () => onNavigateTab("studio"),

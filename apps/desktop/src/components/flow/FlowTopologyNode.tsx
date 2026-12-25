@@ -10,10 +10,10 @@ import {
   Bot,
   ChevronDown,
   FolderTree,
+  GitFork,
   Layers,
   Maximize2,
   PlayCircle,
-  Sparkles,
   Square,
   StopCircle,
   UnfoldVertical,
@@ -22,7 +22,7 @@ import type { NodeRecord, OutputPortSpec } from "../../types";
 import { computeNodeCardWidth } from "../studio/studioLayout";
 import { Badge, StatusBadge, resolveNodeDisplayStatus } from "../ui";
 
-export const TOPO_NODE_BASE_WIDTH = 252;
+export const TOPO_NODE_BASE_WIDTH = 280;
 export const TOPO_NODE_HEIGHT = 112;
 export const TOPO_CONTROL_SIZE = { width: 152, height: 34 } as const;
 
@@ -351,13 +351,13 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
             type="button"
             className="zf-ghost-trigger-pill nodrag nopan"
             style={{ alignSelf: "flex-start" }}
-            title="打开交互式幽灵裂化台，调整任务/依赖/模型/并发后点燃子图"
+            title="打开动态展开计划编辑，调整任务、依赖、模型与并发后启动子图"
             onClick={(e) => {
               e.stopPropagation();
               onOpenGhostPlanGate(node.node_key);
             }}
           >
-            <Sparkles size={11} /> 幽灵裂化台 · 待点燃
+            <GitFork size={12} /> 展开计划 · 待确认
           </button>
         )}
 

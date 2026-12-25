@@ -299,7 +299,6 @@
 .zf-studio-edge-insert-btn:hover,
 .zf-studio-edge-insert-btn:focus-visible {
   opacity: 1;
-  transform: scale(1.08);
   border-color: var(--zf-accent);
   background: var(--zf-accent);
   color: var(--zf-accent-fg);
@@ -782,7 +781,8 @@
 }
 
 .zf-flow-node.zf-topo-studio-node .zf-flow-node-top {
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
+  row-gap: 4px;
   min-height: 22px;
   gap: 6px;
 }
@@ -834,6 +834,7 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  margin-left: auto;
   flex-shrink: 0;
 }
 
@@ -1664,7 +1665,7 @@
   color: #ffffff;
 }
 
-/* Interactive Ghost Sub-DAG PlanGate Editor (交互式幽灵裂化台) */
+/* 展开计划审批编辑器 (PlanGate Editor) */
 .zf-ghost-stage {
   display: flex;
   flex-direction: column;

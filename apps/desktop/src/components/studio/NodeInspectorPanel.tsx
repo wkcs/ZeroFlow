@@ -4,6 +4,7 @@ import {
   Bot,
   Check,
   Copy,
+  FileText,
   FolderTree,
   GitBranch,
   Layers,
@@ -13,7 +14,6 @@ import {
   RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   Trash2,
 } from "lucide-react";
 import type { AgentProfile, OutputKind, RuntimeView, SharedSkill } from "../../types";
@@ -308,7 +308,7 @@ export function NodeInspectorPanel({
       </div>
 
       {/* 黄金第 1 项：做什么（名称 + 节点任务简报 prompt_brief） */}
-      <StudioSection title="1. 做什么" icon={<Sparkles size={12} />} defaultOpen>
+      <StudioSection title="1. 做什么" icon={<FileText size={12} />} defaultOpen>
         <Field label="节点名称">
           <Input
             value={node.name}

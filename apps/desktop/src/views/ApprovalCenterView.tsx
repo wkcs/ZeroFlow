@@ -57,10 +57,36 @@ interface Props {
 const KIND_LABELS: Record<ApprovalKind, string> = {
   question: "AI 提问",
   permission: "权限审批",
-  plan_gate: "幽灵裂化门禁",
+  plan_gate: "展开计划审批",
   artifact_review: "Gerrit 评审",
   graph_patch: "运行期热改图",
 };
+
+// 审批记录独立状态文案，避免复用节点状态将 pending 误显示为「待启动」
+function ApprovalStatusBadge({ status }: { status: string }) {
+  if (status === "pending") {
+    return (
+      <Badge variant="warn" dot>
+        待审批
+      </Badge>
+    );
+  }
+  if (status === "approved" || status === "resolved") {
+    return (
+      <Badge variant="ok" dot>
+        已通过
+      </Badge>
+    );
+  }
+  if (status === "rejected" || status === "request_changes") {
+    return (
+      <Badge variant="err" dot>
+        已退回
+      </Badge>
+    );
+  }
+  return <StatusBadge status={status} />;
+}
 
 export function ApprovalCenterView({
   workspaceId,
@@ -266,7 +292,7 @@ export function ApprovalCenterView({
           <div className="zf-form-grid-2">
             <Select value={kindFilter} onChange={(e) => setKindFilter(e.target.value)}>
               <option value="all">全部类型</option>
-              <option value="plan_gate">幽灵裂化门禁</option>
+              <option value="plan_gate">展开计划审批</option>
               <option value="graph_patch">运行期热改图</option>
               <option value="artifact_review">Gerrit 评审</option>
               <option value="permission">权限审批</option>
@@ -289,9 +315,12 @@ export function ApprovalCenterView({
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "flex-end",
+                  gap: 4,
                 }}
               >
-                J / K 快捷切换
+                <kbd className="zf-kbd">J</kbd>
+                <kbd className="zf-kbd">K</kbd>
+                <span>切换</span>
               </span>
             )}
           </div>
@@ -312,7 +341,7 @@ export function ApprovalCenterView({
               >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
                   <Badge variant="accent">{KIND_LABELS[a.kind] ?? a.kind}</Badge>
-                  <StatusBadge status={a.status} />
+                  <ApprovalStatusBadge status={a.status} />
                 </div>
                 <div
                   style={{
@@ -366,7 +395,7 @@ export function ApprovalCenterView({
                       <ArrowUpRight size={12} /> 定位到画布节点
                     </Button>
                   )}
-                  <StatusBadge status={selected.status} />
+                  <ApprovalStatusBadge status={selected.status} />
                 </div>
               }
             />
@@ -666,7 +695,7 @@ export function ApprovalCenterView({
                               verdict: "approve",
                               summary: "批准事务型运行期图补丁",
                             });
-                            toast.ok("图补丁已事务应用到活体工作流");
+                            toast.ok("图补丁已应用到当前工作流");
                             await onRefresh();
                           } catch (e) {
                             toast.err(`应用补丁失败：${String(e)}`);

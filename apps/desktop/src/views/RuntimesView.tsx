@@ -8,7 +8,6 @@ import {
   Power,
   RefreshCw,
   Save,
-  Sparkles,
   Trash2,
 } from "lucide-react";
 import { api, isTauriEnv } from "../api";
@@ -515,7 +514,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
                       color: "var(--zf-text-secondary)",
                     }}
                   >
-                    <Sparkles size={13} /> 可用模型 ({realModels.length})
+                    <Cpu size={14} /> 可用模型 ({realModels.length})
                   </div>
                   {realModels.length === 0 ? (
                     <EmptyState title="未发现可用模型" />

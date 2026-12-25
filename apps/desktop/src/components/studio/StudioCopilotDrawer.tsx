@@ -3,6 +3,7 @@ import yaml from "js-yaml";
 import {
   AlertTriangle,
   ArrowRight,
+  Bot,
   Check,
   Code2,
   Cpu,
@@ -10,7 +11,6 @@ import {
   Minus,
   Plus,
   RefreshCw,
-  Sparkles,
   Wand2,
   X,
 } from "lucide-react";
@@ -281,7 +281,7 @@ export function StudioCopilotDrawer({
   const handleApply = () => {
     if (!result) return;
     onApplyYaml(result.proposed_yaml, mode === "fresh" ? "replace" : "mutate");
-    toast.ok("已应用 AI 编排变更到画布（可随时 Ctrl+Z 一键撤销）");
+    toast.ok("已应用编排变更到画布（可按 Ctrl+Z 撤销）");
     setResult(null);
     onClose();
   };
@@ -290,7 +290,7 @@ export function StudioCopilotDrawer({
     <div className="zf-copilot-drawer" role="region" aria-label="Studio AI 编排副驾">
       <div className="zf-copilot-head">
         <div className="zf-copilot-title-row">
-          <Sparkles size={15} style={{ color: "var(--zf-dynamic)" }} />
+          <Bot size={15} />
           <strong>AI 编排副驾 · Visual Graph Diff</strong>
           <Badge variant="dynamic">v4.0</Badge>
         </div>
@@ -384,7 +384,7 @@ export function StudioCopilotDrawer({
             disabled={generating || !instruction.trim()}
             onClick={() => void handleGenerate()}
           >
-            {generating ? <RefreshCw size={13} className="zf-spin" /> : <Sparkles size={13} />}
+            {generating ? <RefreshCw size={13} className="zf-spin" /> : <Bot size={13} />}
             {generating ? "推演编排中..." : "生成图 Diff 提案"}
           </Button>
         </div>
@@ -430,7 +430,7 @@ export function StudioCopilotDrawer({
               <div className="zf-copilot-meta-diffs">
                 {graphDiff.metaChanges.map((m, i) => (
                   <div key={i} className="zf-copilot-meta-pill">
-                    <Sparkles size={11} />
+                    <GitCompare size={11} />
                     <span>{m}</span>
                   </div>
                 ))}

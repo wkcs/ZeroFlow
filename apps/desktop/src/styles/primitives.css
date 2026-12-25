@@ -21,7 +21,8 @@
   transition: background-color var(--zf-duration-fast) var(--zf-ease),
     border-color var(--zf-duration-fast) var(--zf-ease),
     color var(--zf-duration-fast) var(--zf-ease),
-    box-shadow var(--zf-duration-fast) var(--zf-ease);
+    transform var(--zf-duration-fast) var(--zf-ease),
+    opacity var(--zf-duration-fast) var(--zf-ease);
 }
 
 .zf-btn:hover:not(:disabled) {
@@ -30,7 +31,7 @@
 }
 
 .zf-btn:active:not(:disabled) {
-  transform: translateY(0.5px);
+  transform: scale(0.98);
 }
 
 .zf-btn:disabled {
@@ -47,13 +48,13 @@
 
 .zf-btn-sm {
   height: 28px;
-  padding: 0 10px;
+  padding: 0 12px;
   font-size: var(--zf-text-xs);
 }
 
 .zf-btn-md {
   height: 32px;
-  padding: 0 12px;
+  padding: 0 16px;
   font-size: var(--zf-text-sm);
 }
 
@@ -67,7 +68,8 @@
   background: var(--zf-accent);
   border-color: var(--zf-accent);
   color: var(--zf-accent-fg);
-  font-weight: 600;
+  font-weight: 500;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
 
 .zf-btn-primary:hover:not(:disabled) {
@@ -131,14 +133,14 @@
   border-color: var(--zf-ok);
 }
 
-/* Badges */
+/* 工程标签徽章：6px 微圆角替代药丸造型 */
 .zf-badge {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   height: 20px;
-  padding: 0 7px;
-  border-radius: var(--zf-radius-pill);
+  padding: 0 8px;
+  border-radius: var(--zf-radius-sm);
   border: 1px solid var(--zf-border-subtle);
   background: var(--zf-bg-subtle);
   color: var(--zf-text-secondary);
@@ -150,7 +152,7 @@
 
 .zf-badge-mono {
   font-family: var(--zf-font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
 }
 
 .zf-badge-neutral {
@@ -250,7 +252,7 @@
 }
 
 .zf-card-pad-sm {
-  padding: 8px 10px;
+  padding: 8px 12px;
 }
 
 .zf-card-pad-md {
@@ -258,7 +260,7 @@
 }
 
 .zf-card-pad-lg {
-  padding: 16px;
+  padding: 20px;
 }
 
 /* Panels */
@@ -275,7 +277,7 @@
 }
 
 .zf-panel-header {
-  min-height: 42px;
+  min-height: 44px;
   padding: 8px var(--zf-panel-pad-x);
   border-bottom: 1px solid var(--zf-border-subtle);
   background: var(--zf-bg-subtle);
@@ -290,7 +292,7 @@
 .zf-panel-title {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   font-size: var(--zf-text-sm);
   font-weight: 600;
   color: var(--zf-text-primary);
@@ -308,7 +310,7 @@
 }
 
 .zf-panel-footer {
-  padding: 10px var(--zf-panel-pad-x);
+  padding: 12px var(--zf-panel-pad-x);
   border-top: 1px solid var(--zf-border-subtle);
   background: var(--zf-bg-subtle);
   flex-shrink: 0;
@@ -366,18 +368,18 @@
 .zf-input,
 .zf-select {
   height: 32px;
-  padding: 0 10px;
+  padding: 0 12px;
 }
 
 .zf-input.has-icon {
-  padding-left: 30px;
+  padding-left: 32px;
 }
 
 .zf-textarea {
-  padding: 8px 10px;
-  min-height: 78px;
+  padding: 8px 12px;
+  min-height: 80px;
   resize: vertical;
-  line-height: 1.5;
+  line-height: 1.55;
 }
 
 .zf-input::placeholder,
@@ -418,9 +420,9 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  height: 26px;
-  padding: 0 10px;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
   border-radius: calc(var(--zf-radius-md) - 2px);
   border: none;
   background: transparent;
@@ -430,8 +432,7 @@
   cursor: pointer;
   white-space: nowrap;
   transition: background-color var(--zf-duration-fast) var(--zf-ease),
-    color var(--zf-duration-fast) var(--zf-ease),
-    box-shadow var(--zf-duration-fast) var(--zf-ease);
+    color var(--zf-duration-fast) var(--zf-ease);
 }
 
 .zf-segmented-item:hover:not(.is-active) {
@@ -445,11 +446,12 @@
 }
 
 .zf-segmented-count {
-  font-size: 10px;
-  padding: 1px 5px;
-  border-radius: var(--zf-radius-pill);
-  background: var(--zf-bg-hover);
-  color: var(--zf-text-secondary);
+  font-family: var(--zf-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  padding: 0 4px;
+  border-radius: var(--zf-radius-xs);
+  color: var(--zf-text-muted);
 }
 
 /* Modal */
@@ -487,7 +489,7 @@
 }
 
 .zf-modal-header {
-  padding: 14px 18px;
+  padding: 16px 20px;
   border-bottom: 1px solid var(--zf-border-subtle);
   display: flex;
   align-items: flex-start;
@@ -503,23 +505,23 @@
 }
 
 .zf-modal-subtitle {
-  margin: 3px 0 0;
+  margin: 4px 0 0;
   font-size: var(--zf-text-xs);
   color: var(--zf-text-muted);
 }
 
 .zf-modal-body {
-  padding: 16px 18px;
+  padding: 16px 20px;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
 }
 
 .zf-modal-footer {
-  padding: 12px 18px;
+  padding: 12px 20px;
   border-top: 1px solid var(--zf-border-subtle);
   background: var(--zf-bg-subtle);
   display: flex;
@@ -816,6 +818,9 @@
   border: 1px solid var(--zf-border-default);
   border-radius: var(--zf-radius-lg);
   overflow: auto;
+  min-height: 220px;
+  max-height: 52vh;
+  flex-shrink: 0;
   background: var(--zf-bg-inset);
 }
 

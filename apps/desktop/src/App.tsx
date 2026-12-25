@@ -40,7 +40,6 @@ import { RemoteConnectModal } from "./components/remote/RemoteConnectModal";
 import { RemoteConnectionOverlay } from "./components/remote/RemoteConnectionOverlay";
 import { RemotePathPickerModal } from "./components/remote/RemotePathPickerModal";
 import {
-  Badge,
   Button,
   Card,
   EmptyState,
@@ -743,7 +742,7 @@ export function App() {
               >
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                   <Command size={12} />
-                  <span>快捷命令 / 搜索...</span>
+                  <span>搜索命令</span>
                 </span>
                 <kbd className="zf-kbd">Ctrl+K</kbd>
               </button>
@@ -772,9 +771,9 @@ export function App() {
                 {!sidebarCollapsed && <span className="zf-nav-label">决策收件箱</span>}
               </span>
               {!sidebarCollapsed && pendingCount > 0 && (
-                <Badge variant="warn" className="zf-tabular">
+                <span className="zf-settings-tab-count zf-tabular" style={{ color: "var(--zf-warn-fg)", fontWeight: 500 }}>
                   {pendingCount}
-                </Badge>
+                </span>
               )}
             </button>
 
@@ -1584,7 +1583,7 @@ export function App() {
         onAddWorkspace={() => setWsModalOpen(true)}
       />
 
-      {/* 首启 60 秒工程环境初始化向导 */}
+      {/* 首启工程环境初始化向导 */}
       <OnboardingWizardModal
         open={onboardingOpen}
         onClose={() => {

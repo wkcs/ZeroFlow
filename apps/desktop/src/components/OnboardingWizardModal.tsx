@@ -10,7 +10,6 @@ import {
   FolderPlus,
   Plug,
   RefreshCw,
-  Sparkles,
   Terminal,
 } from "lucide-react";
 import { api, isTauriEnv } from "../api";
@@ -96,7 +95,7 @@ export function OnboardingWizardModal({
     try {
       const ws = await api.registerWorkspace(wsName.trim(), wsPath.trim());
       await onWorkspaceCreated(ws);
-      toast.ok(`已绑定项目「${ws.name}」，欢迎使用 ZeroFlow`);
+      toast.ok(`已绑定项目「${ws.name}」`);
       onClose();
     } catch (e) {
       toast.err(String(e));
@@ -109,8 +108,8 @@ export function OnboardingWizardModal({
     <Modal
       open={open}
       onClose={onClose}
-      title="欢迎使用 ZeroFlow · 60 秒工程环境初始化"
-      subtitle="三步完成本机 AI 运行时探测、资产复用与首个代码仓库绑定"
+      title="初始化工程环境"
+      subtitle="完成本机运行时探测、技能同步与首个仓库绑定"
       size="md"
       footer={
         <div style={{ display: "flex", justifyContent: "space-between", width: "100%", alignItems: "center" }}>
@@ -220,8 +219,8 @@ export function OnboardingWizardModal({
 
           {readyCount > 0 && (
             <div className="zf-config-hint-banner">
-              <Sparkles size={13} style={{ color: "var(--zf-ok)" }} />
-              <span>已就绪 {readyCount} 个运行时，可直接进入下一步！</span>
+              <CheckCircle2 size={14} style={{ color: "var(--zf-ok)" }} />
+              <span>已就绪 {readyCount} 个运行时，可继续下一步</span>
             </div>
           )}
         </div>
@@ -237,7 +236,7 @@ export function OnboardingWizardModal({
           <div className="zf-form-grid-2">
             <Card variant="subtle" padding="md" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <BookOpen size={14} style={{ color: "var(--zf-info)" }} />
+                <BookOpen size={14} />
                 <strong>工程 Skills</strong>
               </div>
               <div style={{ fontSize: "20px", fontWeight: 700 }} className="zf-tabular">
@@ -249,7 +248,7 @@ export function OnboardingWizardModal({
             </Card>
             <Card variant="subtle" padding="md" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <Plug size={14} style={{ color: "var(--zf-dynamic)" }} />
+                <Plug size={14} />
                 <strong>MCP 服务</strong>
               </div>
               <div style={{ fontSize: "20px", fontWeight: 700 }} className="zf-tabular">
@@ -268,7 +267,7 @@ export function OnboardingWizardModal({
             onClick={() => void handleImportLocalAssets()}
           >
             {importingAssets ? <RefreshCw size={13} className="zf-spin" /> : <Download size={13} />}
-            {importingAssets ? "正在同步本机资产..." : "一键扫描并导入本机 Skills & MCP"}
+            {importingAssets ? "正在同步本机资产..." : "扫描并导入本机 Skills 与 MCP"}
           </Button>
         </div>
       )}

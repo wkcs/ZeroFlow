@@ -29,7 +29,7 @@ interface Props {
 const KIND_META: Record<ApprovalKind, { label: string; tone: "accent" | "warn" | "info" }> = {
   question: { label: "AI 提问", tone: "info" },
   permission: { label: "权限审批", tone: "warn" },
-  plan_gate: { label: "幽灵裂化审批", tone: "accent" },
+  plan_gate: { label: "展开计划审批", tone: "accent" },
   artifact_review: { label: "交付件评审", tone: "accent" },
   graph_patch: { label: "运行期热改图", tone: "warn" },
 };

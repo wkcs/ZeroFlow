@@ -20,9 +20,16 @@ body,
   color: var(--zf-text-primary);
   font-family: var(--zf-font-sans);
   font-size: var(--zf-text-base);
-  line-height: 1.5;
+  line-height: 1.55;
+  line-break: strict;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+h1,
+h2,
+h3 {
+  text-wrap: balance;
 }
 
 button,
@@ -73,16 +80,14 @@ pre,
   background: var(--zf-border-strong);
 }
 
-/* Subtle Animations */
+/* 柔和的状态透明度过渡，移除缩放抖动 */
 @keyframes zf-pulse {
   0%,
   100% {
     opacity: 1;
-    transform: scale(1);
   }
   50% {
-    opacity: 0.48;
-    transform: scale(0.86);
+    opacity: 0.45;
   }
 }
 

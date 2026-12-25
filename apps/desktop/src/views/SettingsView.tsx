@@ -9,7 +9,7 @@ import {
   Palette,
   Plug,
   Puzzle,
-  Sparkles,
+  SlidersHorizontal,
   Sun,
 } from "lucide-react";
 import {
@@ -151,9 +151,7 @@ export function SettingsView({
               {item.icon}
               <span>{item.label}</span>
               {item.badge && (
-                <Badge variant={active ? "accent" : "neutral"} mono className="zf-tabular">
-                  {item.badge}
-                </Badge>
+                <span className="zf-settings-tab-count zf-tabular">{item.badge}</span>
               )}
             </button>
           );
@@ -322,13 +320,14 @@ export function SettingsView({
                     }}
                   >
                     <span>
-                      快捷键：<code className="zf-inline-code">Ctrl + K</code> 全局命令面板 ·{" "}
-                      <code className="zf-inline-code">1 / 2 / 3</code> 切换画布视图 ·{" "}
-                      <code className="zf-inline-code">Ctrl + ,</code> 打开设置
+                      快捷键：<kbd className="zf-kbd">Ctrl+K</kbd> 全局命令 ·{" "}
+                      <kbd className="zf-kbd">1</kbd> <kbd className="zf-kbd">2</kbd>{" "}
+                      <kbd className="zf-kbd">3</kbd> 切换视图 ·{" "}
+                      <kbd className="zf-kbd">Ctrl+,</kbd> 打开设置
                     </span>
                     {onOpenOnboarding && (
                       <Button variant="secondary" size="xs" onClick={onOpenOnboarding}>
-                        <Sparkles size={12} /> 运行 60 秒配置向导
+                        <SlidersHorizontal size={12} /> 环境初始化向导
                       </Button>
                     )}
                   </div>

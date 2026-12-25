@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  BookOpen,
   Bot,
   FileCode2,
   FileText,
@@ -10,7 +11,6 @@ import {
   RefreshCw,
   Save,
   Settings2,
-  Sparkles,
   Trash2,
 } from "lucide-react";
 import { api } from "../../api";
@@ -55,7 +55,7 @@ function categoryIcon(cat: string) {
     case "agent":
       return <Bot size={13} />;
     case "skill":
-      return <Sparkles size={13} />;
+      return <BookOpen size={13} />;
     case "template":
       return <FileText size={13} />;
     default:

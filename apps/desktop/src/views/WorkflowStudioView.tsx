@@ -25,8 +25,10 @@ import {
 } from "@xyflow/react";
 import yaml from "js-yaml";
 import {
+  AlignLeft,
   AlertCircle,
   AlertTriangle,
+  Bot,
   Check,
   ChevronDown,
   ChevronRight,
@@ -45,7 +47,6 @@ import {
   Redo2,
   RotateCcw,
   SlidersHorizontal,
-  Sparkles,
   Undo2,
   Upload,
 } from "lucide-react";
@@ -1431,7 +1432,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           runCustomFlowId.trim() || undefined
         );
         setRunModalOpen(false);
-        toast.ok("已直接启动试跑并切入活体工作流画布");
+        toast.ok("已启动试跑并打开运行画布");
       } catch (e) {
         toast.err(`启动试跑失败：${String(e)}`);
       } finally {
@@ -1605,10 +1606,10 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               variant={copilotOpen ? "primary" : "secondary"}
               size="sm"
               className="zf-studio-copilot-btn"
-              title="自然语言编排副驾 + 可视化图 Diff 预览"
+              title="自然语言编排助手与可视化图 Diff 预览"
               onClick={() => setCopilotOpen((prev) => !prev)}
             >
-              <Sparkles size={14} /> AI 编排副驾
+              <Bot size={14} /> 编排助手
             </Button>
           </div>
 
@@ -1630,10 +1631,10 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               <Button
                 variant="success"
                 size="sm"
-                title="一键在选定项目中试跑当前画布草稿（无需先发布）"
+                title="在选定项目中试跑当前画布草稿（无需先发布）"
                 onClick={handleOpenQuickRun}
               >
-                <Play size={13} /> 立即试跑
+                <Play size={13} /> 试跑
               </Button>
             )}
             <Button
@@ -1976,7 +1977,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                       支持节点级 <code className="zf-inline-code">prompt_brief</code> / <code className="zf-inline-code">model</code> / <code className="zf-inline-code">skills</code> 就地覆写，与画布双向无损同步。
                     </span>
                     <Button variant="ghost" size="xs" onClick={handleFormatAndCleanYaml}>
-                      <Sparkles size={11} /> 格式化
+                      <AlignLeft size={12} /> 格式化
                     </Button>
                   </div>
                   <Textarea
@@ -2224,13 +2225,13 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             </div>
           </div>
         </Modal>
-        {/* 一键立即试跑 Modal */}
+        {/* 试跑草稿 Modal */}
         <Modal
           open={runModalOpen}
           onClose={() => {
             if (!runningDraft) setRunModalOpen(false);
           }}
-          title={`立即试跑 · ${doc?.name || doc?.id || "当前工作流"}`}
+          title={`试跑草稿 · ${doc?.name || doc?.id || "当前工作流"}`}
           subtitle="直接以当前画布草稿启动工作流实例，无需先发布到市场"
           size="md"
           footer={
@@ -2243,7 +2244,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 disabled={runningDraft || !runWorkspaceId}
                 onClick={() => void handleConfirmQuickRun()}
               >
-                <Play size={13} /> {runningDraft ? "启动中..." : "启动并进入活体画布"}
+                <Play size={13} /> {runningDraft ? "启动中..." : "启动并打开画布"}
               </Button>
             </>
           }

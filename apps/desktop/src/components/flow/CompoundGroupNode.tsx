@@ -10,9 +10,9 @@ import {
   Bot,
   ChevronUp,
   FolderTree,
+  GitFork,
   Layers,
   Maximize2,
-  Sparkles,
   Square,
 } from "lucide-react";
 import type { NodeRecord, OutputPortSpec } from "../../types";
@@ -157,13 +157,13 @@ export const CompoundGroupNode = memo(function CompoundGroupNode({
             <button
               type="button"
               className="zf-ghost-trigger-pill"
-              title="打开交互式幽灵裂化台，调整任务依赖/模型/并发后点燃子图"
+              title="打开动态展开计划编辑，调整任务依赖、模型与并发后启动子图"
               onClick={(e) => {
                 e.stopPropagation();
                 onOpenGhostPlanGate(node.node_key);
               }}
             >
-              <Sparkles size={11} /> 幽灵裂化台
+              <GitFork size={12} /> 展开计划
             </button>
           )}
           {canStop && (

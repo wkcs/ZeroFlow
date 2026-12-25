@@ -19,6 +19,7 @@ import {
   FoldVertical,
   FolderTree,
   GitBranch,
+  GitFork,
   History,
   Layers,
   Lock,
@@ -27,7 +28,6 @@ import {
   Plus,
   RotateCcw,
   Save,
-  Sparkles,
   UnfoldVertical,
   X,
 } from "lucide-react";
@@ -499,7 +499,7 @@ export function FlowTopologyGraph({
   const [overrideModel, setOverrideModel] = useState<string>("");
   const [overrideBrief, setOverrideBrief] = useState<string>("");
 
-  // M2: 原地可展开复合子图集合、交互式幽灵裂化台 Modal、受控热改图 Modal
+  // M2: 原地可展开复合子图集合、展开计划审批 Modal、受控热改图 Modal
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [ghostApprovalId, setGhostApprovalId] = useState<string | null>(null);
   const [hotInsertOpen, setHotInsertOpen] = useState<boolean>(false);
@@ -1379,15 +1379,15 @@ export function FlowTopologyGraph({
 
   return (
     <div className="zf-topo-shell">
-      {/* 待确认动态裂化 PlanGate 悬浮唤醒条（直接留在活体画布上打开交互式幽灵裂化台） */}
+      {/* 待确认动态展开 PlanGate 提示条 */}
       {pendingPlanGates.length > 0 && (
         <div className="zf-ghost-alert-bar">
           <div className="zf-ghost-alert-left">
-            <Sparkles size={14} style={{ color: "var(--zf-dynamic)", flexShrink: 0 }} />
+            <GitFork size={14} style={{ flexShrink: 0 }} />
             <span>
-              <strong>{pendingPlanGates.length} 个动态容器待确认裂化计划</strong>
+              <strong>{pendingPlanGates.length} 个动态容器待确认展开计划</strong>
               <span className="zf-text-muted" style={{ marginLeft: 8 }}>
-                可在点燃前自由调整依赖连线、单任务模型与最大并发数
+                可在启动前调整依赖连线、单任务模型与最大并发数
               </span>
             </span>
           </div>
@@ -1399,7 +1399,7 @@ export function FlowTopologyGraph({
                 size="xs"
                 onClick={() => setGhostApprovalId(apr.approval_id)}
               >
-                <Sparkles size={11} /> 打开「{apr.node_key}」幽灵裂化台 (
+                <GitFork size={12} /> 审核「{apr.node_key}」展开计划 (
                 {apr.payload.kind === "plan_gate" ? apr.payload.tasks.length : 0})
               </Button>
             ))}
@@ -1457,7 +1457,7 @@ export function FlowTopologyGraph({
                 disabled={expandingKey === currentRealScopeNode.node_key}
                 onClick={() => void handleTriggerExpand(currentRealScopeNode.node_key)}
               >
-                <Sparkles size={11} />
+                <GitFork size={12} />
                 {expandingKey === currentRealScopeNode.node_key ? "展开中..." : "立即展开"}
               </Button>
             )}
@@ -1533,7 +1533,7 @@ export function FlowTopologyGraph({
                         disabled={expandingKey === currentRealScopeNode.node_key}
                         onClick={() => void handleTriggerExpand(currentRealScopeNode.node_key)}
                       >
-                        <Sparkles size={12} />
+                        <GitFork size={12} />
                         {expandingKey === currentRealScopeNode.node_key
                           ? "正在展开..."
                           : "立即展开动态节点"}
@@ -2030,14 +2030,14 @@ export function FlowTopologyGraph({
           );
         })()}
 
-      {/* M2 交互式幽灵裂化台 Modal（在活体画布原位调整依赖、单任务模型与并发后直接点燃子图） */}
+      {/* 展开计划审批 Modal（在运行画布原位调整依赖、单任务模型与并发后启动子图） */}
       <Modal
         open={Boolean(activeGhostApproval)}
         onClose={() => setGhostApprovalId(null)}
         title={
           activeGhostApproval
-            ? `交互式幽灵裂化台 · ${activeGhostApproval.node_key}`
-            : "交互式幽灵裂化台"
+            ? `展开计划审批 · ${activeGhostApproval.node_key}`
+            : "展开计划审批"
         }
         size="xl"
       >
