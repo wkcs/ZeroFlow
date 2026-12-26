@@ -430,10 +430,41 @@
 /* ---------- GerritArtifactReviewer（Markdown 原位批注 + 代码高亮 Diff） ---------- */
 
 .zf-gerrit-reviewer {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 8px;
   outline: none;
+}
+
+.zf-gerrit-selection-cta {
+  position: absolute;
+  z-index: var(--zf-z-popover);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border: 1px solid var(--zf-accent-border);
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-accent);
+  color: var(--zf-accent-fg);
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  line-height: 1.3;
+  box-shadow: var(--zf-shadow-md);
+  cursor: pointer;
+  white-space: nowrap;
+  touch-action: manipulation;
+  transition: opacity 120ms var(--zf-ease), transform 120ms var(--zf-ease);
+}
+
+.zf-gerrit-selection-cta:hover {
+  opacity: 0.92;
+}
+
+.zf-gerrit-selection-cta:focus-visible {
+  outline: 2px solid var(--zf-accent-border);
+  outline-offset: 2px;
 }
 
 .zf-gerrit-toolbar {

@@ -26,9 +26,18 @@ interface ParsedDiffRow {
   newLine: number | null;
   side: "old" | "new";
   anchorLine: number | null;
+  /** 所属文件相对路径（用于多文件 Patch 精确推断高亮语言与绑定批注路径） */
+  filePath: string | null;
 }
 
 const HUNK_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+const DIFF_GIT_RE = /^diff --git a\/.+ b\/(.+)$/;
+
+function normalizeDiffPath(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "/dev/null") return null;
+  return trimmed.startsWith("b/") ? trimmed.slice(2) : trimmed.startsWith("a/") ? trimmed.slice(2) : trimmed;
+}
 
 function parseUnifiedDiff(diffText: string): ParsedDiffRow[] {
   if (!diffText) return [];
@@ -36,21 +45,59 @@ function parseUnifiedDiff(diffText: string): ParsedDiffRow[] {
   const rows: ParsedDiffRow[] = [];
   let oldLine = 0;
   let newLine = 0;
+  let currentFile: string | null = null;
 
   for (const raw of lines) {
     if (raw.startsWith("diff --git ") || raw.startsWith("Index: ")) {
-      rows.push({ kind: "file", raw, body: raw, oldLine: null, newLine: null, side: "new", anchorLine: null });
+      const gm = DIFF_GIT_RE.exec(raw);
+      if (gm) {
+        currentFile = normalizeDiffPath(gm[1]);
+      } else if (raw.startsWith("Index: ")) {
+        currentFile = normalizeDiffPath(raw.slice("Index: ".length));
+      }
+      rows.push({
+        kind: "file",
+        raw,
+        body: raw,
+        oldLine: null,
+        newLine: null,
+        side: "new",
+        anchorLine: null,
+        filePath: currentFile,
+      });
       continue;
     }
     if (raw.startsWith("+++") || raw.startsWith("---")) {
-      rows.push({ kind: "meta", raw, body: raw, oldLine: null, newLine: null, side: "new", anchorLine: null });
+      if (raw.startsWith("+++ ")) {
+        const nextFile = normalizeDiffPath(raw.slice(4));
+        if (nextFile) currentFile = nextFile;
+      }
+      rows.push({
+        kind: "meta",
+        raw,
+        body: raw,
+        oldLine: null,
+        newLine: null,
+        side: "new",
+        anchorLine: null,
+        filePath: currentFile,
+      });
       continue;
     }
     const hm = HUNK_RE.exec(raw);
     if (hm) {
       oldLine = Number(hm[1]);
       newLine = Number(hm[2]);
-      rows.push({ kind: "hunk", raw, body: raw, oldLine: null, newLine: null, side: "new", anchorLine: null });
+      rows.push({
+        kind: "hunk",
+        raw,
+        body: raw,
+        oldLine: null,
+        newLine: null,
+        side: "new",
+        anchorLine: null,
+        filePath: currentFile,
+      });
       continue;
     }
     if (raw.startsWith("+")) {
@@ -63,6 +110,7 @@ function parseUnifiedDiff(diffText: string): ParsedDiffRow[] {
         newLine: ln,
         side: "new",
         anchorLine: ln,
+        filePath: currentFile,
       });
       newLine = ln + 1;
       continue;
@@ -77,6 +125,7 @@ function parseUnifiedDiff(diffText: string): ParsedDiffRow[] {
         newLine: null,
         side: "old",
         anchorLine: ln,
+        filePath: currentFile,
       });
       oldLine = ln + 1;
       continue;
@@ -92,6 +141,7 @@ function parseUnifiedDiff(diffText: string): ParsedDiffRow[] {
         newLine: nln,
         side: "new",
         anchorLine: nln,
+        filePath: currentFile,
       });
       if (oldLine > 0) oldLine += 1;
       newLine = nln + 1;
@@ -106,6 +156,7 @@ function parseUnifiedDiff(diffText: string): ParsedDiffRow[] {
       newLine: fallbackLine,
       side: "new",
       anchorLine: fallbackLine,
+      filePath: currentFile,
     });
     newLine = fallbackLine + 1;
   }
@@ -118,6 +169,16 @@ interface ComposerTarget {
   lineEnd: number;
   side: "old" | "new";
   snippet: string;
+  /** 多文件 Patch 批注时记录具体文件路径 */
+  filePath?: string;
+}
+
+interface SelectionCtaState {
+  lineStart: number;
+  lineEnd: number;
+  text: string;
+  top: number;
+  left: number;
 }
 
 export interface GerritArtifactReviewerProps {
@@ -207,6 +268,7 @@ export function GerritArtifactReviewer({
   );
   const [activeAnchorIdx, setActiveAnchorIdx] = useState<number>(-1);
   const [flashAnchorId, setFlashAnchorId] = useState<string | null>(null);
+  const [selectionCta, setSelectionCta] = useState<SelectionCtaState | null>(null);
   const lastClickedLineRef = useRef<{ line: number; side: "old" | "new" } | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
 
@@ -217,11 +279,30 @@ export function GerritArtifactReviewer({
     setComposer(null);
     setComposerBody("");
     setActiveAnchorIdx(-1);
+    setSelectionCta(null);
   }, [artifactKey, isMarkdown, defaultViewMode]);
 
   useEffect(() => {
+    setSelectionCta(null);
     onViewModeChange?.(viewMode);
   }, [viewMode, onViewModeChange]);
+
+  // 滚动或点击评审容器外部时自动隐藏划选批注浮标
+  useEffect(() => {
+    if (!selectionCta) return;
+    const clear = () => setSelectionCta(null);
+    const onMouseDown = (ev: MouseEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (target?.closest(".zf-gerrit-selection-cta")) return;
+      clear();
+    };
+    window.addEventListener("scroll", clear, true);
+    document.addEventListener("mousedown", onMouseDown);
+    return () => {
+      window.removeEventListener("scroll", clear, true);
+      document.removeEventListener("mousedown", onMouseDown);
+    };
+  }, [selectionCta]);
 
   const lang = useMemo(
     () => inferHighlightLanguage(filePath ?? artifactKey, mime, artifactType),
@@ -291,13 +372,21 @@ export function GerritArtifactReviewer({
   };
 
   const openComposer = useCallback(
-    (lineStart: number, lineEnd: number, side: "old" | "new", snippet: string) => {
+    (
+      lineStart: number,
+      lineEnd: number,
+      side: "old" | "new",
+      snippet: string,
+      targetFilePath?: string | null
+    ) => {
       if (!annotatable) return;
+      setSelectionCta(null);
       setComposer({
         lineStart: Math.min(lineStart, lineEnd),
         lineEnd: Math.max(lineStart, lineEnd),
         side,
         snippet: snippet.trim().slice(0, 140),
+        filePath: targetFilePath ?? undefined,
       });
       setComposerBody("");
     },
@@ -305,13 +394,19 @@ export function GerritArtifactReviewer({
   );
 
   const handleLineGutterClick = useCallback(
-    (lineNo: number, side: "old" | "new", snippet: string, shiftKey: boolean) => {
+    (
+      lineNo: number,
+      side: "old" | "new",
+      snippet: string,
+      shiftKey: boolean,
+      targetFilePath?: string | null
+    ) => {
       if (!annotatable) return;
       const prev = lastClickedLineRef.current;
       if (shiftKey && prev && prev.side === side) {
-        openComposer(prev.line, lineNo, side, snippet);
+        openComposer(prev.line, lineNo, side, snippet, targetFilePath);
       } else {
-        openComposer(lineNo, lineNo, side, snippet);
+        openComposer(lineNo, lineNo, side, snippet, targetFilePath);
       }
       lastClickedLineRef.current = { line: lineNo, side };
     },
@@ -321,7 +416,7 @@ export function GerritArtifactReviewer({
   const submitDraft = useCallback(() => {
     if (!composer || !composerBody.trim() || !onAddDraft) return;
     onAddDraft({
-      file_path: filePath || artifactKey,
+      file_path: composer.filePath ?? filePath ?? artifactKey,
       side: composer.side,
       line_start: composer.lineStart,
       line_end: composer.lineEnd,
@@ -531,6 +626,37 @@ export function GerritArtifactReviewer({
       return (
         <div
           className={`zf-gerrit-md-block ${count > 0 ? "has-annotations" : ""} ${isComposingHere ? "is-composing" : ""}`}
+          onMouseUp={(e) => {
+            if (!annotatable || viewMode !== "rendered") return;
+            const target = e.target as HTMLElement | null;
+            if (target?.closest(".zf-gerrit-md-attachments") || target?.closest("button")) return;
+            const sel = window.getSelection();
+            if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+              setSelectionCta(null);
+              return;
+            }
+            const text = sel.toString().trim();
+            if (text.length < 2 || text.length > 300) {
+              setSelectionCta(null);
+              return;
+            }
+            const range = sel.getRangeAt(0);
+            const blockEl = e.currentTarget;
+            if (!blockEl.contains(range.commonAncestorContainer)) return;
+            const rootRect = rootRef.current?.getBoundingClientRect();
+            const rangeRect = range.getBoundingClientRect();
+            if (!rootRect || (rangeRect.width === 0 && rangeRect.height === 0)) return;
+            const top = Math.max(4, Math.round(rangeRect.top - rootRect.top - 34));
+            const rawLeft = Math.round(rangeRect.left - rootRect.left + rangeRect.width / 2 - 58);
+            const left = Math.max(8, Math.min(Math.max(8, rootRect.width - 132), rawLeft));
+            setSelectionCta({
+              lineStart: meta.lineStart,
+              lineEnd: meta.lineEnd,
+              text,
+              top,
+              left,
+            });
+          }}
         >
           <div className="zf-gerrit-md-row">
             <div className="zf-gerrit-md-gutter">
@@ -565,7 +691,7 @@ export function GerritArtifactReviewer({
         </div>
       );
     },
-    [annotatable, composer, drafts, openComposer, threads, flashAnchorId, composerBody, composerSeverity]
+    [annotatable, composer, drafts, openComposer, threads, flashAnchorId, composerBody, composerSeverity, viewMode]
   );
 
   return (
@@ -683,6 +809,25 @@ export function GerritArtifactReviewer({
       </div>
 
       {/* 主体评审画布 */}
+      {selectionCta && annotatable && viewMode === "rendered" && (
+        <button
+          type="button"
+          className="zf-gerrit-selection-cta"
+          style={{ top: selectionCta.top, left: selectionCta.left }}
+          onClick={() => {
+            openComposer(
+              selectionCta.lineStart,
+              selectionCta.lineEnd,
+              "new",
+              selectionCta.text
+            );
+            window.getSelection()?.removeAllRanges();
+          }}
+        >
+          <MessageSquarePlus size={13} strokeWidth={1.5} />
+          <span>批注选中内容</span>
+        </button>
+      )}
       {loading ? (
         <div className="zf-gerrit-empty">
           <EmptyState icon={<Eye size={18} strokeWidth={1.5} />} title="加载交付件内容中…" />
@@ -783,7 +928,10 @@ export function GerritArtifactReviewer({
               row.anchorLine <= composer.lineEnd;
 
             const isCodeRow = row.kind === "add" || row.kind === "del" || row.kind === "ctx";
-            const highlightedBody = isCodeRow ? highlightLineToHtml(row.body, lang) : null;
+            const rowLang = row.filePath
+              ? inferHighlightLanguage(row.filePath, undefined, "code")
+              : lang;
+            const highlightedBody = isCodeRow ? highlightLineToHtml(row.body, rowLang) : null;
             const prefix = row.kind === "add" ? "+" : row.kind === "del" ? "-" : row.kind === "ctx" ? " " : "";
 
             return (
@@ -802,7 +950,13 @@ export function GerritArtifactReviewer({
                     }
                     onClick={(e) => {
                       if (row.anchorLine !== null) {
-                        handleLineGutterClick(row.anchorLine, row.side, row.body || row.raw, e.shiftKey);
+                        handleLineGutterClick(
+                          row.anchorLine,
+                          row.side,
+                          row.body || row.raw,
+                          e.shiftKey,
+                          row.filePath
+                        );
                       }
                     }}
                   >
