@@ -1,29 +1,15 @@
-Read `prompts/analyst-common.md` first; it gives your role, inputs,
-context-safety rules, and the return format. This file adds the dimension.
+请先阅读 `prompts/analyst-common.md`；其中规定了你的角色、输入参数、上下文安全规则与返回格式。本文件在此基础上补充具体分析维度。
 
-Dimension: Plan adherence
+维度：计划遵循（Plan adherence）
 
-Recover the plan the session agreed to, then map each plan step to what
-happened. "Plan" here means any agreed course of action, not git commits.
+还原会话中达成一致的计划，然后将每一步计划映射到实际发生的情况。这里的“计划”指任何经双方同意的行动方案，而非 git 提交。
 
-1. Find the agreed plan: a design or plan agreed in chat (look for the
-   assistant text preceding a human "yes/ok/go ahead"), a spec or plan file
-   written during the session (tool calls that write under `docs/`,
-   `plans/`, `specs/`, or any file the human named), a todo-list record whose
-   meaning was established in the case file, or any numbered checklist in
-   assistant text. Quote each plan step with its `path:line`.
-2. Mark structural events between the plan and its execution: compaction
-   events identified during discovery, resumes, aborted turns, and associated
-   session dispatches. Note their line numbers; plan drift right after one of
-   these is a distinct finding.
-3. For each plan step, find the tool calls and assistant text that
-   executed it, or establish that none did. Report:
-   - steps skipped (no execution found; quote the plan step);
-   - steps executed out of order (line numbers show the order);
-   - steps silently changed (execution differs from the plan step in a
-     way the assistant never announced; quote both);
-   - steps invented (work done that no plan step covers);
-   - drift immediately after a structural event (cite the event line and
-     the first divergent action).
-4. If there is no recoverable plan, say so as the only finding, with
-   the lines you checked.
+1. 查找已达成一致的计划：在对话中达成一致的设计或计划（查找在人类回复“yes/ok/go ahead”之前的助手文本）、会话期间写入的规格或计划文件（写入 `docs/`、`plans/`、`specs/` 目录或人类指定的任何文件的工具调用）、在案例文件中已确立语义的待办列表（todo-list）记录，或助手文本中的任何编号清单。使用 `path:line` 引用每一步计划。
+2. 标记计划制定与执行之间的结构性事件：在发现阶段识别出的上下文压缩事件、会话恢复（resumes）、中止轮次（aborted turns）以及关联会话派发。记录它们的行号；紧随这些事件之后出现的计划偏离属于一条独立发现。
+3. 针对每一步计划，找出执行它的工具调用与助手文本，或者证实没有任何执行记录。汇报以下情况：
+   - 跳过的步骤（未找到执行记录；引用该计划步骤）；
+   - 乱序执行的步骤（行号显示实际执行顺序不符）；
+   - 被静默修改的步骤（实际执行与计划步骤存在差异，且助手从未公开说明；同时引用两者）；
+   - 凭空新增的步骤（做了计划步骤未覆盖的工作）；
+   - 结构性事件后立即发生的偏离（引用该事件行号及首个偏离动作）。
+4. 如果不存在可还原的计划，请将此作为唯一发现汇报，并列出你检查过的行范围。

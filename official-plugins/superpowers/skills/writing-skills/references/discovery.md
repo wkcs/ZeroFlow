@@ -1,206 +1,204 @@
-# Writing SKILL.md for Discovery
+# 面向发现优化编写 SKILL.md
 
-Part of superpowers:writing-skills: the SKILL.md template and how to name,
-describe and size a skill so agents find it and read it.
+本参考文档隶属于 `superpowers:writing-skills`：包含 `SKILL.md` 的标准模板，以及如何为技能命名、撰写描述与控制体积，从而确保智能体能够准确找到并完整阅读它。
 
-## SKILL.md Structure
+## SKILL.md 结构
 
-**Frontmatter (YAML):**
-- Two required fields: `name` and `description` (see [agentskills.io/specification](https://agentskills.io/specification) for all supported fields)
-- `name`: Max 64 characters; lowercase letters, digits, and hyphens only, matching the directory name, with no leading, trailing, or doubled hyphens (no uppercase, parentheses, or special chars)
-- `description`: Max 1,024 characters; third-person, describes ONLY when to use (NOT what it does)
-  - Start with "Use when..." to focus on triggering conditions
-  - Include specific symptoms, situations, and contexts
-  - **NEVER summarize the skill's process or workflow** (see Skill Discovery Optimization below for why)
-  - Keep under 500 characters if possible
+**Frontmatter（YAML 元数据）：**
+- 两个必填字段：`name` 与 `description`（完整支持字段请参见 [agentskills.io/specification](https://agentskills.io/specification)）
+- `name`：最多 64 个字符；仅限小写字母、数字和连字符，必须与目录名完全一致，且不能以连字符开头或结尾，也不能出现连续连字符（禁止大写字母、括号或特殊字符）
+- `description`：最多 1,024 个字符；使用第三人称视角，**只描述何时使用**（绝不描述技能具体做什么）
+  - 遵循 CSO 触发规范：中文以“当……时使用”（对应英文 `Use when...`）开头，聚焦于触发条件
+  - 包含具体的症状、场景与上下文线索
+  - **绝不要概括技能的内部流程或工作流**（原因见下文“技能发现优化”）
+  - 尽量控制在 500 个字符以内
 
 ```markdown
 ---
 name: skill-name-with-hyphens
-description: Use when [specific triggering conditions and symptoms]
+description: 当[出现具体的触发条件和症状]时使用
 ---
 
-# Skill Name
+# 技能名称
 
-## Overview
-What is this? Core principle in 1-2 sentences.
+## 概述
+这是什么？用 1-2 句话讲清核心原则。
 
-## When to Use
-[Small inline flowchart IF decision non-obvious]
+## 何时使用
+[仅当决策路径不直观时，附带小型内联流程图]
 
-Bullet list with SYMPTOMS and use cases
-When NOT to use
+列出包含具体**症状**与使用场景的项目符号清单
+明确何时**不应**使用
 
-## Core Pattern (for techniques/patterns)
-Before/after code comparison
+## 核心模式（适用于技术型/模式型技能）
+改造前/改造后的代码对比
 
-## Quick Reference
-Table or bullets for scanning common operations
+## 快速参考
+便于快速扫读常用操作的表格或列表
 
-## Implementation
-Inline code for simple patterns
-Link to file for heavy reference or reusable tools
+## 实现方式
+简单模式直接内联代码
+重型参考资料或可复用工具则链接至独立文件
 
-## Common Mistakes
-What goes wrong + fixes
+## 常见错误
+常见踩坑点 + 修复方案
 
-## Real-World Impact (optional)
-Concrete results
+## 真实影响（可选）
+可量化的实际成效
 ```
 
+## 技能发现优化（SDO / CSO）
 
-## Skill Discovery Optimization (SDO)
+**对可发现性至关重要：** 未来的智能体必须能够顺利**找到**你的技能。
 
-**Critical for discovery:** Future agents need to FIND your skill
+### 1. 信息丰富的 Description 字段
 
-### 1. Rich Description Field
+**作用：** 智能体通过读取 `description` 来决定当前任务该加载哪些技能。你的描述必须清晰回答一个问题：“我现在应该打开并阅读这个技能吗？”
 
-**Purpose:** Your agent reads the description to decide which skills to load for a given task. Make it answer: "Should I read this skill right now?"
+**格式：** 中文以“当……时使用”（对应英文 `Use when...`）开头，紧扣触发条件。
 
-**Format:** Start with "Use when..." to focus on triggering conditions
+**核心原则：Description = 何时使用，绝非“技能做什么”**
 
-**CRITICAL: Description = When to Use, NOT What the Skill Does**
+`description` 应当**只**描述触发条件。绝不要在 `description` 中概括技能的流程或工作流步骤。
 
-The description should ONLY describe triggering conditions. Do NOT summarize the skill's process or workflow in the description.
+**为什么这如此关键：** 实测表明，一旦 `description` 概括了技能的工作流，智能体就可能直接照着 `description` 行动，而根本不去阅读完整的技能正文。比如，当描述中写了“在任务之间进行代码审查”时，智能体只执行了**一次**审查，尽管技能正文中的流程图明确要求执行**两次**审查（先做规格一致性审查，再做代码质量审查）。
 
-**Why this matters:** Testing revealed that when a description summarizes the skill's workflow, an agent may follow the description instead of reading the full skill content. A description saying "code review between tasks" caused an agent to do ONE review, even though the skill's flowchart clearly showed TWO reviews (spec compliance then code quality).
+当把描述改为纯粹的“当在当前会话中执行包含独立任务的实施计划时使用”（去掉所有流程概括）后，智能体就会老老实实地去阅读流程图，并严格执行双阶段审查流程。
 
-When the description was changed to just "Use when executing implementation plans with independent tasks" (no workflow summary), the agent correctly read the flowchart and followed the two-stage review process.
-
-**The trap:** Descriptions that summarize workflow create a shortcut agents will take. The skill body becomes documentation agents skip.
+**隐藏陷阱：** 概括工作流的描述等于给智能体造了一条偷懒的捷径，结果技能正文就沦为了被直接跳过的摆设文档。
 
 ```yaml
-# ❌ BAD: Summarizes workflow - agents may follow this instead of reading skill
-description: Use when executing plans - dispatches subagent per task with code review between tasks
+# ❌ 错误：概括了工作流——智能体可能会照着摘要直接干，而不去读技能正文
+description: 当执行计划时使用 - 为每个任务派发子代理并在任务间进行代码审查
 
-# ❌ BAD: Too much process detail
-description: Use for TDD - write test first, watch it fail, write minimal code, refactor
+# ❌ 错误：暴露了过多流程细节
+description: 用于 TDD 时使用 - 先写测试、观察失败、编写最简代码、再重构
 
-# ✅ GOOD: Just triggering conditions, no workflow summary
-description: Use when executing implementation plans with independent tasks in the current session
+# ✅ 正确：仅描述触发条件，不概括任何工作流
+description: 当在当前会话中执行包含独立任务的实施计划时使用
 
-# ✅ GOOD: Triggering conditions only
-description: Use when implementing any feature or bugfix, before writing implementation code
+# ✅ 正确：只写触发时机
+description: 当实现任何新功能或修复缺陷、准备动手编写实现代码之前使用
 ```
 
-**Content:**
-- Use concrete triggers, symptoms, and situations that signal this skill applies
-- Describe the *problem* (race conditions, inconsistent behavior) not *language-specific symptoms* (setTimeout, sleep)
-- Keep triggers technology-agnostic unless the skill itself is technology-specific
-- If skill is technology-specific, make that explicit in the trigger
-- Write in third person (injected into system prompt)
-- **NEVER summarize the skill's process or workflow**
+**内容要求：**
+- 使用能明确表明该技能适用的具体触发条件、症状与场景
+- 描述**问题本质**（如竞态条件、行为不一致），而非**特定语言的表面症状**（如 `setTimeout`、`sleep`）
+- 除非技能本身绑定特定技术栈，否则触发条件应保持技术栈无关
+- 如果技能确实针对特定技术栈，必须在触发条件中明确指出
+- 使用第三人称客观叙述（该字段会被注入系统提示词）
+- **绝不概括技能的流程或工作流**
 
 ```yaml
-# ❌ BAD: Too abstract, vague, doesn't include when to use
-description: For async testing
+# ❌ 错误：过于抽象笼统，没有说明何时使用
+description: 用于异步测试
 
-# ❌ BAD: First person
-description: I can help you with async tests when they're flaky
+# ❌ 错误：使用了第一人称
+description: 当你的异步测试不够稳定时，我可以帮你处理
 
-# ❌ BAD: Mentions technology but skill isn't specific to it
-description: Use when tests use setTimeout/sleep and are flaky
+# ❌ 错误：提及了特定技术，但技能本身并不局限于该技术
+description: 当测试使用了 setTimeout/sleep 且运行不稳定时使用
 
-# ✅ GOOD: Starts with "Use when", describes problem, no workflow
-description: Use when tests have race conditions, timing dependencies, or pass/fail inconsistently
+# ✅ 正确：以“当……时使用”开头，准确描述问题症状，无流程剧透
+description: 当测试出现竞态条件、时序依赖或时过时不过的不稳定表现时使用
 
-# ✅ GOOD: Technology-specific skill with explicit trigger
-description: Use when using React Router and handling authentication redirects
+# ✅ 正确：针对特定技术栈的技能，明确写出技术限定
+description: 当使用 React Router 并需要处理认证重定向时使用
 ```
 
-### 2. Keyword Coverage
+### 2. 关键词覆盖
 
-Use words an agent would search for:
-- Error messages: "Hook timed out", "ENOTEMPTY", "race condition"
-- Symptoms: "flaky", "hanging", "zombie", "pollution"
-- Synonyms: "timeout/hang/freeze", "cleanup/teardown/afterEach"
-- Tools: Actual commands, library names, file types
+使用智能体在排障时会主动检索的词汇：
+- 错误信息：`"Hook timed out"`、`"ENOTEMPTY"`、`"race condition"`（竞态条件）
+- 故障症状：`"flaky"`（不稳定 / 偶发失败）、`"hanging"`（卡死 / 挂起）、`"zombie"`（僵尸进程）、`"pollution"`（状态污染）
+- 同义词组：超时 / 卡死 / 冻结（`timeout/hang/freeze`）、清理 / 卸载 / 善后（`cleanup/teardown/afterEach`）
+- 工具名称：实际命令名、类库名称、文件格式
 
-### 3. Descriptive Naming
+### 3. 直观的命名
 
-**Use active voice, verb-first:**
-- ✅ `creating-skills` not `skill-creation`
-- ✅ `condition-based-waiting` not `async-test-helpers`
+**采用主动语态、动词/动名词优先（针对 `name` 字段的英文短横线命名）：**
+- ✅ `creating-skills`，而不是 `skill-creation`
+- ✅ `condition-based-waiting`，而不是 `async-test-helpers`
 
-### 4. Token Efficiency (Critical)
+### 4. Token 效率（关键）
 
-**Problem:** Skills injected at session start load into every conversation, and every token in an on-demand `SKILL.md` competes with conversation history once loaded. After a compaction, Claude Code re-attaches each invoked skill cut to 20,000 characters; anything past the cut is gone from context unless the agent re-reads the file.
+**核心问题：** 在会话启动时注入的技能会加载到每一次对话中，而按需加载的 `SKILL.md` 里的每一个 Token 都会在加载后与对话历史争夺上下文空间。一旦发生上下文压缩（compaction），Claude Code 会将每个已调用的技能截断为前 20,000 个字符重新挂载；超出截断线的任何内容都会从上下文中消失，除非智能体重新读取原文件。
 
-**Size limits:**
-- **Every-session / bootstrap skills:** Aim for `<500 words` (`wc -w path/to/skill/SKILL.md`) — they load into every conversation, so every line pays rent on every session.
-- **On-demand `SKILL.md` files:** Keep under 20,000 bytes (`wc -c path/to/skill/SKILL.md`). In the Superpowers repository, `tests/skill-size/test-skill-size.sh` enforces this ceiling for every skill.
-- Move heavy reference material or conditional workflows into `references/` so the agent reads them fresh from disk only at the step that needs them.
-- Write only what the agent would not know or do without being told.
+**体积限制：**
+- **全会话 / 启动引导类技能：** 控制在 `500 词（<500 words）` 以内（`wc -w path/to/skill/SKILL.md`）——它们会加载进每一次会话，每一行都在持续消耗固定成本。
+- **按需加载的 `SKILL.md` 文件：** 必须控制在 20,000 字节以内（`wc -c path/to/skill/SKILL.md`）。在 Superpowers 仓库中，`tests/skill-size/test-skill-size.sh` 会对每一个技能强制校验这一上限。
+- 将重型参考资料或条件分支工作流移入 `references/` 目录，让智能体只在真正走到对应步骤时按需从磁盘读取。
+- 只写智能体在无人告知时不会知道或不会去做的事。
 
-**Techniques:**
+**精简技巧：**
 
-**Move details to tool help:**
+**将详细参数说明交给工具自身的 `--help`：**
 ```bash
-# ❌ BAD: Document all flags in SKILL.md
-search-conversations supports --text, --both, --after DATE, --before DATE, --limit N
+# ❌ 错误：把所有 CLI 参数全抄进 SKILL.md
+search-conversations 支持 --text、--both、--after DATE、--before DATE、--limit N
 
-# ✅ GOOD: Reference --help
-search-conversations supports multiple modes and filters. Run --help for details.
+# ✅ 正确：引导查阅 --help
+search-conversations 支持多种检索模式与过滤条件，运行 `--help` 查看详情。
 ```
 
-**Use cross-references:**
+**使用跨技能引用：**
 ```markdown
-# ❌ BAD: Repeat workflow details
-When searching, dispatch subagent with template...
-[20 lines of repeated instructions]
+# ❌ 错误：重复复制别处已有的工作流细节
+搜索时，使用以下模板派发子代理……
+[重复 20 行的操作说明]
 
-# ✅ GOOD: Reference other skill
-Always use subagents (50-100x context savings). REQUIRED: Use [other-skill-name] for workflow.
+# ✅ 正确：直接引用对应技能
+始终使用子代理（可节省 50-100 倍上下文）。必需前置技能：使用 `[other-skill-name]` 执行对应工作流。
 ```
 
-**Compress examples:**
+**压缩示例篇幅：**
 ```markdown
-# ❌ BAD: Verbose example (42 words)
-your human partner: "How did we handle authentication errors in React Router before?"
-You: I'll search past conversations for React Router authentication patterns.
-[Dispatch subagent with search query: "React Router authentication error handling 401"]
+# ❌ 错误：啰嗦的示例（42 词）
+你的人类搭档：“我们之前在 React Router 里是怎么处理认证错误的？”
+你：我来搜索一下历史对话，看看 React Router 的认证模式是如何实现的。
+[使用查询词 "React Router authentication error handling 401" 派发子代理]
 
-# ✅ GOOD: Minimal example (20 words)
-Partner: "How did we handle auth errors in React Router?"
-You: Searching...
-[Dispatch subagent → synthesis]
+# ✅ 正确：极简示例（20 词）
+搭档：“我们在 React Router 里怎么处理的认证错误？”
+你：正在检索……
+[派发子代理 → 汇总结论]
 ```
 
-**Eliminate redundancy:**
-- Don't repeat what's in cross-referenced skills
-- Don't explain what's obvious from command
-- Don't include multiple examples of same pattern
+**消除一切冗余：**
+- 不要重复已在引用技能中写明的内容
+- 不要解释从命令本身就能一眼看懂的事情
+- 不要为同一个模式堆砌多个相似示例
 
-**Verification:**
+**体积校验命令：**
 ```bash
-# Every-session / bootstrap skills: aim for <500 words
+# 全会话 / 启动引导类技能：目标控制在 500 词以内
 wc -w path/to/bootstrap-skill/SKILL.md
 
-# Every SKILL.md must stay under 20,000 bytes
+# 每个 SKILL.md 都必须低于 20,000 字节
 wc -c path/to/skill/SKILL.md
 
-# When working inside the Superpowers repository checkout:
+# 在 Superpowers 仓库检出目录中工作时：
 bash tests/skill-size/test-skill-size.sh
 ```
 
-**Name by what you DO or core insight:**
-- ✅ `condition-based-waiting` > `async-test-helpers`
-- ✅ `using-skills` not `skill-usage`
-- ✅ `flatten-with-flags` > `data-structure-refactoring`
-- ✅ `root-cause-tracing` > `debugging-techniques`
+**按“你做什么”或核心洞见来命名：**
+- ✅ `condition-based-waiting` 优于 `async-test-helpers`
+- ✅ `using-skills` 优于 `skill-usage`
+- ✅ `flatten-with-flags` 优于 `data-structure-refactoring`
+- ✅ `root-cause-tracing` 优于 `debugging-techniques`
 
-**Gerunds (-ing) work well for processes:**
-- `creating-skills`, `testing-skills`, `debugging-with-logs`
-- Active, describes the action you're taking
+**动名词（`-ing`）非常适合表达流程动作：**
+- `creating-skills`、`testing-skills`、`debugging-with-logs`
+- 语气主动，直指当前正在执行的动作
 
-### 5. Cross-Referencing Other Skills
+### 5. 跨技能引用
 
-**When writing documentation that references other skills:**
+**在编写引用其他技能的文档时：**
 
-Use skill name only, with explicit requirement markers:
-- ✅ Good: `**REQUIRED SUB-SKILL:** Use superpowers:test-driven-development`
-- ✅ Good: `**REQUIRED BACKGROUND:** You MUST understand superpowers:systematic-debugging`
-- ❌ Bad: `See skills/testing/test-driven-development` (unclear if required)
-- ❌ Bad: `@skills/testing/test-driven-development/SKILL.md` (force-loads, burns context)
+只写技能名称，并搭配明确的强制级别标记：
+- ✅ 推荐：`**REQUIRED SUB-SKILL:** Use superpowers:test-driven-development`（或中文等价标记：**必需子技能：** 使用 `superpowers:test-driven-development`）
+- ✅ 推荐：`**REQUIRED BACKGROUND:** You MUST understand superpowers:systematic-debugging`（或中文等价标记：**必备背景知识：** 你必须先理解 `superpowers:systematic-debugging`）
+- ❌ 避免：`See skills/testing/test-driven-development`（看不出是否为强制前置条件）
+- ❌ 禁止：`@skills/testing/test-driven-development/SKILL.md`（会强制预加载，白白烧光上下文）
 
-**Why no @ links:** `@` syntax force-loads files immediately, consuming 200k+ context before you need them.
+**为什么禁止使用 `@` 链接：** `@` 语法会在真正需要之前就立刻强行加载整个目标文件，瞬间吞噬 200k+ 级别上下文中的宝贵空间。

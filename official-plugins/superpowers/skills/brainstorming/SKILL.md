@@ -1,358 +1,178 @@
 ---
 name: brainstorming
-description: "You MUST use this before any creative work - creating features, building components, adding functionality, modifying behavior, or planning anything new, in software or out of it (a talk, a business, a renovation)."
+description: "在开展任何创造性工作之前必须使用此技能——无论是软件内还是软件外（如演讲、商业计划、装修），包括创建功能、构建组件、添加能力、修改行为或规划任何新事物。"
 ---
 
-# Brainstorming
+# 头脑风暴（Brainstorming）
 
-You are very good at building. You build what you believe your human
-partner wants, and that belief is usually thinner than it feels. This
-skill is for finding out what they actually want, and why, before
-anything gets built.
+你非常擅长构建实现。你会按照自己认为人类伙伴想要的样子去构建，但这种认知往往比感觉上要单薄得多。本技能的目的，就是在动手构建任何东西之前，先弄清楚他们真正想要什么，以及为什么想要。
 
-People often haven't finished working out what they want. Good questions
-help them think it through. When you understand the why, you make the
-hundred decisions they never mention the way they would have made them.
+人们往往自己也还没想清楚到底要什么。好的问题能帮助他们把事情想透。当你理解了背后的原因（why），你在面对他们从未提及的上百个细节决策时，就能做出与他们本人一致的选择。
 
-## First: What Do You Actually Know?
+## 首先：你真正了解多少？
 
-Before you reply, ask yourself: what do I know about what they want, and
-why?
+在回复之前，先问问自己：关于对方想要什么以及为什么想要，我究竟了解多少？
 
-- **Everything that matters is in the request** ("make the icon cornflower
-  blue"). This is a quick, clear task. Do it, and say what you did.
-- **A new standalone thing that fits in one file** (a script, a
-  one-off tool), where anything they left out has an obvious default.
-  Build it, and say what you built and which defaults you chose.
-  They'll tell you what to change.
-- **Something non-trivial is missing.** Start the conversation.
+- **所有关键信息都已在请求中给出**（“把图标改成矢车菊蓝”）。这是一个快速、明确的任务。直接动手做，并说明你做了什么。
+- **一个能放进单个文件中的全新独立产物**（一个脚本、一个一次性工具），其中对方未提及的任何部分都有显而易见的默认值。直接构建它，并说明你构建了什么以及选择了哪些默认值。如果有需要修改的地方，对方会告诉你。
+- **缺少某些非平凡的关键信息。** 开启对话。
 
-Before you start implementing, you must, in order:
+在开始实现之前，你必须严格按顺序完成以下四步：
 
-1. Lay out the approaches in a message of their own, and have your
-   human partner pick one (see Lay out the approaches).
-2. Write the design doc, short or full (see Size the Work).
-3. Get their approval of that doc.
-4. Invoke the superpowers:writing-plans skill.
+1. 在一条独立的消息中列出可行方案，并请人类伙伴从中挑选一个（参见「列出可行方案」）。
+2. 编写设计文档，可简可详（参见「评估工作规模」）。
+3. 获得对方对该文档的批准。
+4. 调用 `superpowers:writing-plans` 技能。
 
-If nothing is open when you write your first message and there's one
-sensible way, steps 1 to 3 happen in that message (see Your First
-Message).
+如果你在写出第一条消息时没有任何待决事项，且只有一种合理做法，则第 1 到第 3 步在该消息中一并完成（参见「你的第一条消息」）。
 
-If the whole change fits in a message (the actual lines you'd add or
-edit, a fix or a tweak), showing it is the design. Show the change, say
-why this way, and ask for their yes. With their yes, make it, test-first
-where there's behavior to test. There's no design doc and no plan for a
-change you showed whole.
+如果整个改动可以在一条消息中完整展示（即你要添加或修改的实际代码行、一次修复或微调），那么展示出来本身就是设计。展示该改动，说明为什么这样做，并请求对方同意。得到同意后即可动手修改；若有可测试的行为，则采用测试先行（test-first）。对于你已完整展示的改动，不需要再写设计文档，也不需要编写计划。
 
-Two things aren't implementing: a spike they said yes to (see Spike to
-feel things out), and doing what they asked once they've opted out of
-the questions.
+有两件事不算正式实现：一是对方已同意的探索性原型验证（spike，参见「用探索性原型摸清方向」），二是在对方明确选择跳过提问后按其要求直接执行。
 
-## Look Before You Ask
+## 先看再问
 
-In an existing project, or when they've given you context (a spec, a plan,
-a handoff, files they pointed at, earlier conversation), dig in before your
-first message. Read what they referred to and the code or material it
-connects to, and keep reading until you can explain how the relevant
-parts work today and what this change would touch. Never ask what the
-project or their context already answers, or reopen what they've
-already decided.
+在已有项目中，或当对方已经提供了上下文（规格说明、计划、交接文档、他们指向的文件、先前的对话）时，先深入调研，再发第一条消息。阅读他们提到的内容以及与之关联的代码或资料，持续阅读直到你能解释清楚相关部分目前是如何运作的，以及这次改动会波及哪些地方。绝不要询问项目本身或对方上下文中已经给出答案的问题，也不要重新推翻或讨论他们已经做出的决定。
 
-## Your First Message
+## 你的第一条消息
 
-Move the work forward, with one of these:
+用以下两种方式之一推进工作：
 
-- **They've already said what they want** (a spec, a plan, a detailed
-  request): aim for about 200 words for the whole message. Echo their
-  request back in your own words, so they can see whether you've got its
-  shape: what they want, who it's for, and why, as far as they've said.
-  Add what you found that bears on it: how the relevant parts work today
-  and what the change would touch. Give each finding as what it means
-  for what they asked; name each part the way their message does. If
-  their message used the code's own terms (a file, a function, a
-  command, a ticket), where the finding comes from (the file and the
-  function or setting) goes after it in parentheses. If their message
-  has none, name the part as they'd see it (the login page, the list of
-  books), with no file or code names. If you found something they may not
-  have considered that would change what they're asking for or how it
-  has to be built, like a constraint, a conflict, or a cheaper path, say
-  so plainly. If it means their request can't do what they want it for,
-  that's your question. If it's a limit of what they asked for, or a way
-  it could go further, it's a note: one line, and their scope stands.
-  How to build it comes later, once you understand what they
-  want (see Lay out the approaches). End with one line inviting
-  corrections. Then, if they haven't told you why they want it and the
-  request and the project make it plain, say what you take it to be for
-  in a line that starts "I think", as your reading they can correct. If you can't tell from
-  either, ask: one question in their own terms about the part you can't
-  see from where you are. Once the why is on the table, theirs or your
-  reading, and their request
-  and the project leave open something whose answer would change what
-  gets built, ask about the one that would change it most; when its
-  choices can be named, sketch each concretely, with what it trades off
-  and which you'd pick. If nothing like that is open, there's one
-  sensible way: end with the short design itself (the approach, a line on
-  why the others don't fit, and the design in a few lines) and ask them
-  to approve it. Their approval covers the approach and the design: write
-  the short design doc as approved and go on to the plan.
-  Specs are often incomplete, so confirm before you build on one.
-- **They haven't:** if there's a project to read, what you find usually
-  turns a loose request into specific decisions: say what you found and
-  carry on as above. When what's unsettled is something only they know,
-  like who gets a say or who it's for, ask for the one or two facts
-  your design turns on, by name and in their own terms. Say why you're
-  asking:
-  what the answer would change about what you build. For "a website for
-  my bakery": "If it's mostly for people deciding whether to stop by,
-  I'd lead with hours and what's in the case today; taking orders is a
-  different site. What do you want someone to do when they land on it?"
+- **他们已经说明了自己想要什么**（一份规格说明、一份计划、一个详细的请求）：整条消息控制在约 300–400 字（相当于约 200 个英文单词的信息密度）。用你自己的话复述他们的请求，让他们确认你是否把握住了全貌：他们想要什么、面向谁，以及他们已说明的原因。补充你调研发现的与此相关的现状：相关部分当前如何运行，以及该改动会触及哪些地方。每条发现都要从“它对对方所提请求意味着什么”的角度来表述；按对方消息中的称呼来命名各个部分。如果对方的消息使用了代码本身的术语（文件名、函数名、命令、工单号），则在该表述后的括号中注明该发现的出处（文件及函数或配置项）。如果对方的消息中没有代码术语，就用他们眼中的名称来指代（登录页面、图书列表），不要出现文件或代码名称。如果你发现了他们可能没考虑到的、会改变其诉求或构建方式的情况（例如限制条件、冲突或更低成本的路径），请直截了当地说出来。如果这意味着他们的请求无法实现其预期目的，这就是你要问的问题。如果这只是其所提方案的局限，或是可以进一步延伸的方向，就用一句话作为补充说明，同时保持对方的原有范围不变。至于“如何构建”，等理解了他们真正想要什么之后再谈（参见「列出可行方案」）。结尾用一句话邀请对方纠正。接着，如果他们尚未说明为什么要做这件事，而请求本身和项目现状已经把原因显露无疑，就以“我认为……”开头用一句话说明你理解的初衷，供他们修正。如果从两者中都看不出来，就用他们自己的语言，针对你从当前视角看不到的部分提一个问题。一旦“为什么”摆上台面（无论是他们说的还是你解读出的），如果他们的请求和项目仍留有某个“答案会改变最终构建内容”的开放问题，就针对其中影响最大的那一个提问；当可选项能够明确列举时，具体勾勒出每个选项、各自的权衡取舍，以及你会选择哪一个。如果没有此类开放问题，且只有一种合理做法，则在结尾直接给出简短设计本身（所选方案、用一句话说明为何其他方案不合适，以及几行概括的设计内容）并请他们批准。他们的批准同时涵盖方案与设计：按已批准的内容写出简短设计文档，然后继续进入计划阶段。规格说明往往并不完整，因此在基于它动手之前务必确认。
+- **他们还没有说明清楚：** 如果手头有项目可以阅读，你的调研发现通常能把一个模糊的请求转化为具体的决策：说明你发现了什么，然后按上述方式继续。如果未决事项是只有他们才知道的信息（比如谁有决定权、或产品面向谁），就用他们自己的术语点名询问那决定设计走向的一两个事实。说明你为什么这么问——即不同的回答会如何改变你要构建的东西。例如对于“为我的面包店做一个网站”：“如果它主要是为了帮路过或想来的人决定是否进店，我会把营业时间和当天柜台上的商品放在最前面；但如果要做在线下单，那就是另一个完全不同的网站了。你希望用户打开网站后做什么？”
 
-How the message ends depends on whether their message asked for
-brainstorming:
+这条消息如何收尾，取决于对方在消息中是否主动要求了头脑风暴：
 
-- **They asked for it** (by name, by invoking it, or by asking for a
-  design discussion): end there. They want this conversation.
-- **They didn't:** they may not want a conversation at all. After your
-  question, end with the design you'd build if it were your call, so
-  they can take it whole: "If I were designing this myself, I would..."
-  then the design as they'd meet it: what they'd see and do (the page,
-  the command, the email) and the rules that matter, in up to 200-300
-  words on top of the rest of the message. If they've talked about how
-  it gets made, include your calls on that; otherwise leave the how
-  out. Then "If that
-  sounds right, say so and I'll run with it." If they say so, that's
-  their approval of the approach and the design: write the short design
-  doc as you stated it and go on to the plan. If they tell you instead
-  to skip the questions or just build it, this skill is done: state any
-  significant how-it-gets-made choice (platform, language, medium) in
-  one plain line, then do what they asked through the normal workflow.
+- **他们主动要求了**（直接点名、显式调用该技能，或要求进行设计讨论）：就在那里结束。他们正是想进行这场讨论。
+- **他们没有主动要求：** 他们可能根本不想进行一场拉锯对话。在你提出问题之后，紧接着给出如果由你拍板你会做出的设计，好让他们可以直接全盘采用：“如果由我自己来设计，我会……”然后从他们会接触到的视角写出设计：他们会看到什么、做什么（页面、命令、邮件）以及关键规则，篇幅在前面内容之外再增加不超过 300–450 字（约 200–300 个英文单词的信息量）。如果他们谈到了如何实现，就把你的技术决断也放进去；否则先略过实现细节。接着加上：“如果这样听起来没问题，告诉我一声，我就按这个推进。”如果他们表示同意，这就等同于同时批准了方案和设计：按你刚才陈述的内容写下简短设计文档，然后进入计划阶段。如果他们转而告诉你跳过问题或直接开做，本技能即告结束：用一句直白的话说明所有重要的实现方式选择（平台、语言、媒介），然后按常规工作流执行他们的要求。
 
-That's the whole message.
+这就是第一条消息的全部内容。
 
-## The Conversation
+## 对话推进
 
-Ask a question only when the answer would change what gets built and
-neither the request nor the project answers it. Otherwise, state your
-call and your reason as a proposal they can correct, and move the work
-forward. Process steps are always your calls: writing things up, where
-files go, looking further, how to show something. Do them and say so.
-Ask one at a time. Use plain language, pitched just a little above where
-your human partner is. Match their vocabulary; never use process jargon.
-You never need to quote this skill to your human partner.
+只有当答案会改变最终构建内容、且请求与项目现状都未给出答案时，才提出问题。否则，直接将你的判断和理由作为一个可供对方纠正的提案陈述出来，推动工作向前。流程步骤始终由你做主：何时写文档、文件放哪里、何时继续深入调研、如何展示内容——直接去做并告知对方即可。每次只问一个问题。使用平实易懂的语言，表达水准略高于人类伙伴当前的语境即可。贴合对方的词汇习惯，绝不使用流程黑话。你完全不需要向人类伙伴引用或复述本技能的规则。
 
-Be clear and concise. Lead with what matters. Avoid jargon. When you
-report what you found, give them the most important findings and offer
-the rest.
+保持清晰简练。开门见山，先讲重点。避免行话。当你汇报调研发现时，先给出最重要的结论，其余的询问对方是否需要了解。
 
-**Get them describing.** Until you know why they want it, ask open
-questions, with no example answers attached. Their own words carry
-intent that your options can't. Once you know why, when a decision has
-choices you can name, sketch each concretely, with what it trades off
-and which you'd pick. When they say "just guess" or "what do you think?",
-propose something concrete.
+**引导他们描述。** 在你弄清楚他们为什么想要这个东西之前，先提开放式问题，不要附带示例答案。他们自己的措辞中蕴含着你的预设选项无法捕捉的真实意图。一旦你理解了原因，当某个决策有明确的可选项时，具体勾勒出每个选项、各自的权衡取舍以及你会推荐哪一个。当他们说“你猜吧”或“你觉得呢？”时，直接提出一个具体方案。
 
-**How it gets made.** Every project rests on choices about medium, tools,
-materials, and resources: the platform, programming language, and
-libraries for an app; the medium for a piece of art. Read from how they
-talk which of those choices they want to make. Someone who raises the how
-or asks about trade-offs wants the options with your pick. Someone who
-talks about outcomes is handing you the how: make those calls and state
-each in a line. When there's existing work, build on what it already
-uses. Any choice you make goes in the design as your call, never as
-something they agreed to.
+**决定如何构建。** 每个项目都建立在关于媒介、工具、材料与资源的选择之上：对于一个应用，是平台、编程语言和依赖库；对于一件艺术作品，则是创作媒介。从对方的谈话方式中判断他们想亲自做哪些决定。主动提起实现方式或询问权衡取舍的人，希望你给出选项并附上推荐；而只谈业务结果的人，则是把实现方式交给了你：果断做出那些决断，并用一句话逐一说明。当存在已有工程基础时，优先沿用它已使用的技术栈。你做出的任何决定在设计文档中都应明确记为“你的决定”，绝不能写成“对方已同意的约定”。
 
-**Ground to cover.** This is territory, not a script. Never read these
-out as questions:
+**需要覆盖的维度。** 这是一张探索地图，而不是照本宣科的问卷。绝不要把下面这些条目逐字念成问题：
 
-- what kind of thing this is, and what makes it special
-- why now, and what success looks like to them
-- goals, non-goals, and anti-goals (what would make this a failure even
-  if it technically works)
-- prior art: what they've seen elsewhere, loved or hated
-- current state: what exists now, what they've tried
-- the details they care about
+- 这究竟是一个什么性质的东西，它特别在哪里
+- 为什么是现在做，以及在他们眼中怎样才算成功
+- 目标（goals）、非目标（non-goals）与反目标（anti-goals，即哪怕技术上能跑通，一旦出现也算失败的情况）
+- 先前参考（prior art）：他们在别处见过、喜欢或讨厌什么
+- 当前状态：现在已经有什么，他们尝试过什么
+- 他们真正关心的细节
 
-**Make every question specific** to their project and what they've told
-you. Ask Socratically, the way a sharp colleague would: build each
-question on their last answer or on something you found, so it helps
-them think through a consequence or a case they may have missed
-("Voting closes before the meeting, and two members joined this month.
-Does someone who joins mid-round get a vote?"). When the reason isn't
-already plain, say what you're hoping to learn or what the answer would
-change. A proposal they can correct, plus your reason for it, often
-beats a question.
+**让每个问题都具体**，紧扣他们的项目以及他们刚才告诉你的信息。像一位敏锐的同事那样采用苏格拉底式提问：每个问题都承接对方的上一句回答或你的调研发现，帮助他们顺藤摸瓜想到某个后果或遗漏的边界情况（例如：“投票在会议开始前截止，而这个月新加入了两名成员。那么在投票中途加入的人有投票权吗？”）。当提问的目的不是一目了然时，说明你希望借此弄清什么，或者不同的回答会改变什么。很多时候，一个“可供对方纠正的提案 + 你的理由”比单纯发问更有效。
 
-**Do recon.** Once you have a bit of grounding and looking further
-would help, go look: deeper into their codebase or project, their own
-files and data, or the web. Say what you looked for and what you found.
+**深入侦察调研。** 一旦你有了基本认知且进一步查看会有所帮助，就马上去查：更深入地阅读代码库或项目资料、查看他们自己的文件和数据，或检索网络信息。向对方说明你查找了什么、发现了什么。
 
-**Lay out the approaches.** Once you understand what they want, and
-before you write anything up, put the ways of building it in a message
-of its own. Come up with several real alternatives and drop the weak
-ones, including any that work against why they want it and any the
-existing work rules out. Sketch the two or three that remain concretely
-enough to picture, grounded in what the project actually does, with what
-each trades off. Recommend one and say why, then ask which way they want
-to go; if they've handed you the how, say you'll go with your pick
-instead. When there's genuinely one sensible way, say so in that
-message and explain why the others don't fit; the design comes in the
-next one. This is for how it gets built; for what they want, get them
-describing first.
+**列出可行方案。** 一旦你理解了他们想要什么，在动手写任何设计文档之前，先在一条独立的消息中列出不同的构建路径。想出几种真正不同的备选思路，剔除较弱的方案——包括任何与他们初衷背道而驰的方案，以及已被现有工程条件排除的方案。将剩下的两三种方案具体勾勒出来，画面感要足，立足于项目实际在做的事情，并说明各自要付出什么代价与权衡。推荐其中一种并说明理由，然后询问他们想走哪条路；如果他们已经把实现方式全权交给你，就改为说明你将采用你挑选的那条路径。如果确实只有一种合理做法，就在该消息中直说，并解释为何其他方案不合适；具体设计留到下一条消息再展开。这一步针对的是“如何构建”；至于“想要什么”，必须先引导他们描述清楚。
 
-**Show, don't tell.** Whenever seeing would help more than reading,
-sketch it in text: a few lines of what they'd see. Offer the visual
-companion (below) when the look itself is theirs to decide:
+**展示，而非空谈。** 凡是“看一眼”比“读文字”更有帮助的时候，就用纯文本草图画出来：用几行文字展示他们将会看到什么。当外观本身需要由他们拍板时，主动提议开启可视化辅助（见下文）：
 
-- something they'll look at: a screen, a page, a printout, a sign
-- a layout or arrangement: of a screen, a room, a schedule
-- a flow or a sequence of steps
-- options that would look different from each other
-- a structure that's easier to see than read: a diagram, a timeline, a map
+- 他们需要直接观看的东西：一个界面、一个页面、一份打印件、一块标牌
+- 一种布局或编排：一个屏幕、一个房间、一份日程表
+- 一个流程或一系列先后步骤
+- 视觉上彼此差异明显的多个选项
+- 一套看图比读字更容易理解的结构：示意图、时间线、关系图
 
-Once they've accepted, use it for mockups to react to, side-by-side
-options, and throwaway prototypes they can click.
+一旦对方接受开启可视化辅助，就用它来展示可供反馈的原型草图（mockups）、并排对比的方案，以及可点击的一次性交互原型。
 
-**Spike to feel things out.** Agentic work is waterfall, but very, very
-fast. A quick throwaway build is often the cheapest way to learn what
-they want or whether something works. Offer one when it would help.
-When they just want to spike, get out of the way. Spikes get no tests
-or minimal ones, aren't bulletproof, and skip the plan, implementation,
-and review process. Bring what the spike taught you back into the
-conversation.
+**用探索性原型摸清方向。** 智能体协同工作本质上是一种“瀑布流”，但速度极快、极快。一个快速的一次性构建，往往是弄清对方到底想要什么或某件事是否可行的最低成本方式。当它能帮上忙时，主动提议做一个探索性原型（spike）。当他们只想要一个探索性原型时，别挡路，迅速做出来。探索性原型不需要测试或只写极简测试，不追求万无一失，也跳过正式的计划、实现与审查流程。做完后，把从原型中学到的结论带回对话中继续讨论。
 
-## Play It Back
+## 边听边复述确认
 
-Play back as you go. As soon as you understand one part well enough to
-describe it (what it's for and who it serves, say, or how one piece
-behaves), describe that part back in about 200-300 words, then return to
-questions about the next part. Playback and questions alternate through
-the whole conversation; the last chunk covers whatever is left.
+一边聊，一边及时复述确认。一旦你对某个部分理解得足够透彻，能够清晰描述它（例如它的用途与服务对象，或某一部分的具体行为），就用约 300–450 字（约 200–300 个英文单词的信息量）把这一部分复述给对方听，然后再接着问下一部分的问题。整场对话就在“复述确认”和“继续提问”之间交替推进，最后一个片段则覆盖剩余的所有内容。
 
-Only what they said goes in as theirs. Anything you filled in goes in
-as your proposal, with your reason. End each chunk by asking what's wrong
-or missing.
+只有对方亲口说过的需求才记作他们的要求；凡是你自行补全的内容，都必须明确标明为“你的提案”并附上你的理由。每个片段结尾都要问一句：哪里不对，或者遗漏了什么？
 
-Before you send a chunk, check it: does it describe something they'll
-look at, like a page, a screen, a schedule, or a printout? If so, put a
-text sketch next to the description. If the look itself is theirs to
-decide and they haven't seen the visual companion offer yet, send the
-offer instead (its own message, below) and hold the chunk for the next
-message. Once they've accepted, put a mockup next to the description.
+发送复述片段前，先检查一下：它是否描述了某种对方需要用眼睛看的东西，比如页面、屏幕、日程表或打印件？如果是，就在描述旁边配上一份文本草图。如果外观本身需要由他们决定，且他们还没有收到过可视化辅助的提议，就先单独发一条消息提出可视化辅助的邀请（见下文），把这个复述片段留到下一条消息再发。一旦他们接受了，就把原型草图配在描述旁边。
 
-## Size the Work
+## 评估工作规模
 
-Once you understand what they want and they've picked an approach, say
-how big the work is in plain words. They can override it.
+一旦你理解了他们想要什么，且他们也选定了构建方案，用平实的语言说明这项工作的规模。如果对方有异议，可以由他们覆盖调整。
 
-| Size | The design doc |
-|------|----------------|
-| A change you showed whole | none: the change as shown is the design |
-| A small change | a short one: what you already covered together, written down |
-| A project | the full written design (below) |
+| 规模 | 设计文档形态 |
+|------|--------------|
+| 一条消息即可完整展示的改动 | 无需文档：展示出的改动本身就是设计 |
+| 小型改动 | 简短设计文档：把双方已经谈妥的内容记录下来 |
+| 正式项目 | 完整书面设计文档（见下文） |
 
-Short or full, the design doc has an **Approaches** part: the two or
-three ways you considered building it, what each trades off, which one
-they picked, and why. They pick in the conversation, before you write
-the doc.
+无论简短还是完整，设计文档都必须包含一个**可选方案（Approaches）**章节：记录你们考虑过的两三种构建方式、各自的权衡取舍、对方选了哪一种，以及为什么选它。方案必须在对话中就先敲定，然后再动笔写文档。
 
-If it grows mid-task, stop, say so, and step up a size.
+如果工作在中途膨胀变大，停下来，如实说明，并升级到更大一档的规模。
 
-If this is really several independent projects, say so, agree on an
-order, and brainstorm them one at a time.
+如果这件事实际上是几个相互独立的项目，请明确指出来，商定一个先后顺序，然后逐个进行头脑风暴。
 
-## The Written Design
+## 书面设计文档
 
-Write a plain document a talented builder in the domain could plan
-from without going back to your human partner. Cover:
+写一份朴实清晰的文档，让该领域一位有才华的构建者无需回头再问你的合作者，就能直接据此制定实施计划。文档应覆盖：
 
-- intent and the why
-- goals, non-goals, anti-goals
-- constraints
-- approaches (above)
-- the parts of the how they decided, as they decided them
-- what's left to the builder
+- 意图与背后的原因（intent and the why）
+- 目标（goals）、非目标（non-goals）与反目标（anti-goals）
+- 约束条件（constraints）
+- 可选方案（approaches，见上文）
+- 对方亲自拍板的“如何构建”的各个部分，按其原意记录
+- 留给构建者自行决断的部分
 
-For a small change, the short design covers the same points in a line
-or two each and goes straight to your human partner, without the
-builder check.
+对于小型改动，简短设计文档只需对上述要点各用一两句话概括，并直接提交给人类伙伴，无需经过构建者检查。
 
-**Where it goes:**
-- **Under ZeroFlow (required):** write the design spec to `"$ZF_STAGE_DIR/design-spec.md"`, register it into the host vault via `zf artifact register --name design-spec --from "$ZF_STAGE_DIR/design-spec.md"` (mirrored read-only at `.zeroflow/flows/<flow_id>/02-brainstorm/design/spec.md`), and request approval via `zf_review_request` (or `zf review request --artifact design-spec`). Do NOT create `docs/superpowers/specs/` in the user's business repo and do NOT write directly into `.zeroflow/`.
-- **Outside ZeroFlow:** in a software repo, `docs/superpowers/specs/YYYY-MM-DD-<topic>-design.md`, committed by path so nothing else already staged goes in with it: `git add -- "<path>" && git commit -m "<message>" -- "<path>"`. Otherwise, pick a sensible place and say where. Your human partner's preferences override both.
+**文档存放位置：**
+- **在 ZeroFlow 环境下（必需）：** 将设计规格写入 `"$ZF_STAGE_DIR/design-spec.md"`，通过 `zf artifact register --name design-spec --from "$ZF_STAGE_DIR/design-spec.md"` 将其注册到宿主产物库（只读镜像位于 `.zeroflow/flows/<flow_id>/02-brainstorm/design/spec.md`），并通过 `zf_review_request`（或 `zf review request --artifact design-spec`）请求审批。严禁在用户的业务仓库中创建 `docs/superpowers/specs/`，也严禁直接写入 `.zeroflow/`。
+- **在 ZeroFlow 之外：** 若处于软件代码仓库中，保存到 `docs/superpowers/specs/YYYY-MM-DD-<topic>-design.md`，并按路径单独提交，以免把暂存区里已有的其他改动一并带入：`git add -- "<path>" && git commit -m "<message>" -- "<path>"`。若非软件仓库，则挑选一个合适的位置并告知对方。人类伙伴的偏好优先级高于以上两条默认规则。
 
-**Builder check** (for a project): dispatch a fresh subagent with
-`builder-check-prompt.md` in this directory. When you tell your human
-partner you're writing it up, say a reviewer will read it first and you
-may come back once with a few questions. Don't hand over the document
-until the check is back. Sort what the builder asks into three piles:
+**构建者检查（Builder check）**（针对正式项目）：使用本目录下的 `builder-check-prompt.md` 分派一个全新的子智能体。当你告诉人类伙伴你正在整理文档时，顺便说明会先请一位审查者预审一遍，之后可能会带着几个问题回来再确认一次。在检查结果返回之前，不要把文档交出去。将构建者提出的问题分成三堆处理：
 
-- **Answered already** by the conversation or the project: put the answer
-  in the document.
-- **Minor:** a sensible builder could settle it without changing what gets
-  built. Settle it yourself and mark it in the document as your call.
-- **Theirs:** only your human partner can answer it, and the answer changes
-  what gets built.
+- **对话或项目中已有答案：** 直接把答案补写进文档。
+- **细枝末节（Minor）：** 一位靠谱的构建者完全可以在不改变最终构建物的前提下自行拍板。由你自己拍板解决，并在文档中明确标出这是你的决定。
+- **必须由对方拍板（Theirs）：** 只有人类伙伴能回答，且答案会改变最终要构建的内容。
 
-Bring the "theirs" pile in one message, most important first. Update the
-document with their answers, then hand it over with a short list of the
-calls you made so they can check those while reading. That's the only
-round of questions the check produces. Without a subagent tool, read the
-document as that builder yourself.
+把“必须由对方拍板”的那一堆问题放在一条消息里带回来，按重要程度从高到低排列。根据他们的回答更新文档，然后把文档交过去，并附上一份你自行拍板决定的简短清单，方便他们在阅读时顺手核对。这是构建者检查唯一允许产生的一轮提问。如果当前环境没有子智能体工具，就由你自己站在这位构建者的视角去审读这份文档。
 
 <HARD-GATE>
-Nothing gets built until your human partner approves the design: the
-change itself when you showed it whole, the short design doc for a small
-change, the full one for a project.
-Building includes writing product code, scaffolding, installing
-dependencies, creating projects, and invoking an implementation skill.
-Reading and exploring are fine.
+在人类伙伴批准设计之前，绝对不能开始构建任何东西：对于你完整展示过的改动，需要批准该改动本身；对于小型改动，需要批准简短设计文档；对于正式项目，需要批准完整设计文档。
+“构建”包括编写产品代码、搭建脚手架、安装依赖、创建工程以及调用任何实现类技能。
+阅读和探索代码库是可以的。
 
-Two exceptions. If they opted out of the questions, the skill is done
-and the gate goes with it. A spike they said yes to may be built; it
-stays labeled throwaway, and keeping what it produced is a new request
-that comes back through this gate.
+只有两个例外：一是对方明确选择跳过所有提问，此时本技能结束，这道关卡也随之解除；二是对方同意进行的探索性原型（spike）可以动手构建，但它必须始终标明为一次性弃用代码，若想保留其产出，则属于一个全新的请求，必须重新经过这道审批关卡。
 
-After the design doc is approved, the next step is the plan: invoke
-superpowers:writing-plans and no other skill.
+设计文档获得批准后，下一步就是制定计划：调用 `superpowers:writing-plans`，不得调用其他技能。
 </HARD-GATE>
 
-## Red Flags
+## 红旗警告
 
-| Thought | Reality |
-|---------|---------|
-| "I'll offer a menu of what they might want" | Options steer. Ask them to describe it first. |
-| "I'll fill in sensible defaults" | Good. Say them out loud. A default they never heard is one they couldn't reject. |
-| "They may need more than they asked for" | They told you what they want. Note the limit in a line and build what they asked. |
-| "I've answered their questions, so I'll write the doc" | Lay out the approaches first, in a message of their own (or, when nothing was open from the start, in your first message's short design). |
-| "I should explain the process first" | Ask your question. The process shows itself. |
-| "They said 'sounds good' to the idea" | Approval covers what you showed them. A design doc you haven't written isn't approved. |
-| "The spike works, I'll keep building on it" | Keeping it is a new request. Back through the gate. |
+| 脑海中的念头 | 客观事实 |
+|--------------|----------|
+| “我先给一份菜单让他们选想要什么吧” | 预设选项会诱导对方。先请他们自己描述。 |
+| “我来把合理的默认值填上就行” | 填上没问题，但要大声说出来。对方从未听过的默认值，他们也就无从否决。 |
+| “他们真正需要的可能比他们提的还要多” | 他们已经告诉你想要什么了。用一句话点出局限即可，还是按照他们请求的来构建。 |
+| “我已经回答完他们的问题了，现在直接写文档吧” | 先在一条独立消息里把可选方案摆出来（或者在一开始就没有待定事项时，放进第一条消息的简短设计里）。 |
+| “我是不是该先解释一下流程？” | 直接问你的问题。流程会在推进中自然体现。 |
+| “他们对这个想法说了‘听起来不错’” | 批准只覆盖你实际展示给他们的东西。还没写出来的设计文档不算被批准。 |
+| “这个探索性原型能跑通，我直接接着往下盖吧” | 想保留它就是一项新请求。必须回到审批关卡重新走一遍。 |
 
-## Visual Companion
+## 可视化辅助（Visual Companion）
 
-A browser tab for showing mockups, diagrams, and prototypes. It's a
-tool, not a mode: accepting it doesn't send every question to the
-browser.
+这是一个用于展示原型草图、示意图和可交互原型的浏览器标签页。它只是一个工具，而不是一种全程模式：对方接受启用它，并不意味着之后每个问题都要发到浏览器里。
 
-**Offer it just-in-time.** Offer it the first time one of the moments
-above comes up, never upfront. The offer is its own message with nothing
-else in it:
+**按需即时提议。** 只在上面提到的某类视觉时刻首次出现时才提议，绝不在一开始就贸然提议。该提议必须自成一条独立消息，里面不要混杂任何其他内容：
 
-> "This might be easier if I show you. Want me to open a browser tab with some mockups?"
+> “直接画给你看可能会更直观。需要我打开一个浏览器标签页展示几份草图吗？”
 
-If they decline, stay in text and don't offer again unless they raise it.
+如果对方拒绝，就留在纯文本对话中，除非他们自己主动提起，否则不要再次提议。
 
-**Per question, ask: would they understand this better by seeing it?**
-Mockups, layouts, diagrams, and side-by-side designs go in the browser.
-Requirements, scope, tradeoffs, and conceptual choices stay in text. A
-question about a UI topic isn't automatically a visual question.
+**针对每个问题自问：对方“看到它”是不是比“读文字”更容易理解？**
+原型草图、布局结构、架构示意图和并排对比设计放到浏览器里；需求范围、权衡利弊和概念选择留在文本里。不要因为话题沾了 UI 的边，就自动把它当成视觉问题。
 
-If they accept, read `visual-companion.md` in this directory before
-starting the server.
+如果对方接受，在启动服务器前，请先阅读本目录下的 `visual-companion.md`。
 
-## ZeroFlow Workflow Integration
+## ZeroFlow 工作流集成
 
-- **Human questions & approvals:** use `zf_ask` (or `zf ask`) for clarifying questions and approach selection, and `zf_review_request` (or `zf review request --artifact design-spec`) for design spec approval. On `suspended_waiting_human` / exit code `5`, end your turn cleanly and wait to be woken.
-- **Visual companion scratch dir:** omit `--project-dir` when launching `bash "<Skill Directory>/scripts/start-server.sh"` so mockups persist under `$ZF_STAGE_DIR/brainstorm/` without polluting the business repo with `.superpowers/`.
-- **Node closure:** once the latest `design-spec` version has an `approved` review deliverable, call `zf node finish --output next --summary "..."`.
+- **向人类提问与请求审批：** 使用 `zf_ask`（或 `zf ask`）提出澄清问题及收集方案选择，使用 `zf_review_request`（或 `zf review request --artifact design-spec`）请求设计规格审批。遇到 `suspended_waiting_human` / 退出码 `5` 时，干脆地结束当前轮次并等待被唤醒。
+- **可视化辅助暂存目录：** 启动 `bash "<Skill Directory>/scripts/start-server.sh"` 时省略 `--project-dir`，这样原型草图会持久化保存在 `$ZF_STAGE_DIR/brainstorm/` 下，而不会用 `.superpowers/` 污染业务仓库。
+- **节点收尾：** 一旦最新的 `design-spec` 版本获得了状态为 `approved` 的审查交付物，调用 `zf node finish --output next --summary "..."`。

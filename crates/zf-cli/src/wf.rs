@@ -1372,7 +1372,7 @@ pub fn wf_lint(
                                     dimension: "skill_cso".into(),
                                     node_id: None,
                                     message: format!(
-                                        "Skill `{}` 的 frontmatter 缺少 CSO 触发规范（`description:` 须包含 `Use when` / `Use on` / `Use before` / `You MUST use`）",
+                                        "Skill `{}` 的 frontmatter 缺少 CSO 触发规范（`description:` 须说明使用时机，例如中文“当……时使用/必须使用……”或英文 `Use when`/`Use on`/`Use before`）",
                                         ent.file_name().to_string_lossy()
                                     ),
                                 });
@@ -1442,7 +1442,7 @@ pub fn wf_lint(
 }
 
 /// 检查 Skill frontmatter 的 `description` 是否遵循 CSO 触发规范
-/// （兼容标准 `Use when` / `Use on` / `Use before` 与原版 brainstorming 的 `You MUST use`）。
+/// （支持中文触发规范与英文 `Use when` / `Use on` / `Use before` / `You MUST use`）。
 fn has_cso_trigger_description(content: &str) -> bool {
     let Some(rest) = content.strip_prefix("---") else {
         return false;
@@ -1454,14 +1454,23 @@ fn has_cso_trigger_description(content: &str) -> bool {
     for line in fm.lines() {
         let trimmed = line.trim();
         if let Some(val) = trimmed.strip_prefix("description:") {
-            let lower = val
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .to_ascii_lowercase();
-            return ["use when", "use on", "use before", "you must use"]
+            let clean = val.trim().trim_matches('"').trim_matches('\'').trim();
+            let lower = clean.to_ascii_lowercase();
+            let en_ok = ["use when", "use on", "use before", "you must use"]
                 .iter()
                 .any(|prefix| lower.contains(prefix));
+            let zh_ok = (clean.contains("使用") || clean.contains("加载") || clean.contains("调用"))
+                && (clean.starts_with("当")
+                    || clean.starts_with("在")
+                    || clean.starts_with("每当")
+                    || clean.starts_with("遇到")
+                    || clean.starts_with("任何")
+                    || clean.starts_with("使用时机")
+                    || clean.contains("时使用")
+                    || clean.contains("前使用")
+                    || clean.contains("后使用")
+                    || clean.contains("必须使用"));
+            return en_ok || zh_ok;
         }
     }
     false

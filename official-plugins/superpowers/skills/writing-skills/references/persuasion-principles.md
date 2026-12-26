@@ -1,187 +1,187 @@
-# Persuasion Principles for Skill Design
+# 面向技能设计的说服心理学原则
 
-## Overview
+## 概述
 
-LLMs respond to the same persuasion principles as humans. Understanding this psychology helps you design more effective skills - not to manipulate, but to ensure critical practices are followed even under pressure.
+大语言模型（LLM）对说服原则的反应与人类高度相似。理解这背后的心理学机制能帮助你设计出更有效的技能——目的不是操控，而是确保关键工程实践即使在高压状态下也能被严格执行。
 
-**Research foundation:** Meincke et al. (2025) tested 7 persuasion principles with N=28,000 AI conversations. Persuasion techniques more than doubled compliance rates (33% → 72%, p < .001).
+**研究基础：** Meincke 等人（2025）在 $N=28,000$ 次 AI 对话中测试了 7 项说服原则。结果显示，使用说服技巧使规则遵守率翻倍以上（33% → 72%，$p < .001$）。
 
-## The Seven Principles
+## 七大说服原则
 
-### 1. Authority
-**What it is:** Deference to expertise, credentials, or official sources.
+### 1. 权威（Authority）
+**含义：** 对专业权威、资质背书或官方规范的服从倾向。
 
-**How it works in skills:**
-- Imperative language: "YOU MUST", "Never", "Always"
-- Non-negotiable framing: "No exceptions"
-- Eliminates decision fatigue and rationalization
+**在技能中的运用方式：**
+- 使用祈使句与强制措辞：“你必须（YOU MUST）”、“绝不”、“始终”
+- 不可妥协的边界表达：“没有任何例外”
+- 消除反复权衡带来的决策疲劳与合理化空间
 
-**When to use:**
-- Discipline-enforcing skills (TDD, verification requirements)
-- Safety-critical practices
-- Established best practices
+**适用时机：**
+- 纪律约束型技能（TDD、交付前验证要求）
+- 关乎安全或数据完整性的关键实践
+- 已成共识的成熟最佳实践
 
-**Example:**
+**示例：**
 ```markdown
-✅ Write code before test? Delete it. Start over. No exceptions.
-❌ Consider writing tests first when feasible.
+✅ 先写代码后写测试？删掉它，从头再来，没有任何例外。
+❌ 在条件允许时，建议优先考虑先写测试。
 ```
 
-### 2. Commitment
-**What it is:** Consistency with prior actions, statements, or public declarations.
+### 2. 承诺与一致（Commitment）
+**含义：** 与过往行动、表态或公开声明保持一致的心理倾向。
 
-**How it works in skills:**
-- Require announcements: "Announce skill usage"
-- Force explicit choices: "Choose A, B, or C"
-- Use tracking: todos for checklists
+**在技能中的运用方式：**
+- 要求显式声明：“声明正在使用的技能”
+- 迫使做出明确抉择：“在 A、B、C 中做出选择”
+- 使用进度追踪：为检查清单逐项创建待办事项（todo）
 
-**When to use:**
-- Ensuring skills are actually followed
-- Multi-step processes
-- Accountability mechanisms
+**适用时机：**
+- 确保技能在流程中真正得到执行
+- 多步骤复杂流程
+- 需要建立问责与可追溯机制的场景
 
-**Example:**
+**示例：**
 ```markdown
-✅ When you find a skill, you MUST announce: "I'm using [Skill Name]"
-❌ Consider letting your partner know which skill you're using.
+✅ 一旦找到适用技能，你必须先声明：“我正在使用 [技能名称]”
+❌ 建议告知你的搭档你正在参考哪个技能。
 ```
 
-### 3. Scarcity
-**What it is:** Urgency from time limits or limited availability.
+### 3. 稀缺性（Scarcity）
+**含义：** 由时间限制或窗口稀缺带来的紧迫感。
 
-**How it works in skills:**
-- Time-bound requirements: "Before proceeding"
-- Sequential dependencies: "Immediately after X"
-- Prevents procrastination
+**在技能中的运用方式：**
+- 设立明确的时间节点要求：“在继续下一步之前”
+- 强制顺序依赖：“在完成 X 后立即执行”
+- 阻断拖延心态
 
-**When to use:**
-- Immediate verification requirements
-- Time-sensitive workflows
-- Preventing "I'll do it later"
+**适用时机：**
+- 即时验证类要求
+- 对时序敏感的工作流
+- 防止“我等会儿再做”的心理滑坡
 
-**Example:**
+**示例：**
 ```markdown
-✅ After completing a task, IMMEDIATELY request code review before proceeding.
-❌ You can review code when convenient.
+✅ 每完成一项任务后，在继续后续工作之前，必须立即请求代码审查。
+❌ 你可以在方便的时候进行代码审查。
 ```
 
-### 4. Social Proof
-**What it is:** Conformity to what others do or what's considered normal.
+### 4. 社会认同（Social Proof）
+**含义：** 遵循群体普遍做法或公认常规的倾向。
 
-**How it works in skills:**
-- Universal patterns: "Every time", "Always"
-- Failure modes: "X without Y = failure"
-- Establishes norms
+**在技能中的运用方式：**
+- 强调普遍规律：“每一次”、“向来如此”
+- 点明固定失败模式：“没有 Y 的 X = 必然失败”
+- 树立明确的工程常态
 
-**When to use:**
-- Documenting universal practices
-- Warning about common failures
-- Reinforcing standards
+**适用时机：**
+- 沉淀行业或团队的通用实践
+- 警示高频共性故障
+- 强化质量底线标准
 
-**Example:**
+**示例：**
 ```markdown
-✅ Checklists without todo tracking = steps get skipped. Every time.
-❌ Some people find a todo list helpful for checklists.
+✅ 没有待办清单跟踪的检查表 = 必然会漏掉步骤，无一例外。
+❌ 有些人觉得用待办清单配合检查表会比较有帮助。
 ```
 
-### 5. Unity
-**What it is:** Shared identity, "we-ness", in-group belonging.
+### 5. 统一感（Unity）
+**含义：** 共同的身份认同、“我们”意识以及内部归属感。
 
-**How it works in skills:**
-- Collaborative language: "our codebase", "we're colleagues"
-- Shared goals: "we both want quality"
+**在技能中的运用方式：**
+- 协作式语言：“我们的代码库”、“我们是并肩工作的同事”
+- 共同目标：“我们都希望保证高质量交付”
 
-**When to use:**
-- Collaborative workflows
-- Establishing team culture
-- Non-hierarchical practices
+**适用时机：**
+- 协作型工作流
+- 塑造团队工程文化
+- 非层级化的平等探讨场景
 
-**Example:**
+**示例：**
 ```markdown
-✅ We're colleagues working together. I need your honest technical judgment.
-❌ You should probably tell me if I'm wrong.
+✅ 我们是协同工作的同事，我需要你给出坦诚的技术判断。
+❌ 如果我错了，你或许应该告诉我一声。
 ```
 
-### 6. Reciprocity
-**What it is:** Obligation to return benefits received.
+### 6. 互惠（Reciprocity）
+**含义：** 回报所受恩惠的心理义务。
 
-**How it works:**
-- Use sparingly - can feel manipulative
-- Rarely needed in skills
+**作用特点：**
+- 应当极度克制地使用——容易显得像刻意操控
+- 在技能文档中极少真正需要
 
-**When to avoid:**
-- Almost always (other principles more effective)
+**何时避免：**
+- 几乎所有场景（其他原则更直接有效）
 
-### 7. Liking
-**What it is:** Preference for cooperating with those we like.
+### 7. 喜好（Liking）
+**含义：** 倾向于配合自己喜欢或感到亲近的对象。
 
-**How it works:**
-- **DON'T USE for compliance**
-- Conflicts with honest feedback culture
-- Creates sycophancy
+**作用特点：**
+- **切勿用于合规性约束**
+- 与坦诚反馈的工程文化相冲突
+- 容易诱发迎合与谄媚（sycophancy）
 
-**When to avoid:**
-- Always for discipline enforcement
+**何时避免：**
+- 在所有纪律强制场景中一律禁止使用
 
-## Principle Combinations by Skill Type
+## 按技能类型组合原则
 
-| Skill Type | Use | Avoid |
-|------------|-----|-------|
-| Discipline-enforcing | Authority + Commitment + Social Proof | Liking, Reciprocity |
-| Guidance/technique | Moderate Authority + Unity | Heavy authority |
-| Collaborative | Unity + Commitment | Authority, Liking |
-| Reference | Clarity only | All persuasion |
+| 技能类型 | 推荐使用 | 应当避免 |
+|----------|----------|----------|
+| 纪律约束型 | 权威 + 承诺与一致 + 社会认同 | 喜好、互惠 |
+| 指导/技术型 | 适度权威 + 统一感 | 过度强硬的权威压制 |
+| 协作型 | 统一感 + 承诺与一致 | 权威压迫、喜好迎合 |
+| 参考型 | 仅追求清晰准确 | 一切说服修辞 |
 
-## Why This Works: The Psychology
+## 为何有效：背后的心理学机制
 
-**Bright-line rules reduce rationalization:**
-- "YOU MUST" removes decision fatigue
-- Absolute language eliminates "is this an exception?" questions
-- Explicit anti-rationalization counters close specific loopholes
+**清晰的边界规则能大幅减少合理化借口：**
+- “你必须（YOU MUST）”消除了决策疲劳
+- 绝对化的表达切断了“这次算不算例外？”的自我辩解
+- 明确的反合理化条款直接封堵具体漏洞
 
-**Implementation intentions create automatic behavior:**
-- Clear triggers + required actions = automatic execution
-- "When X, do Y" more effective than "generally do Y"
-- Reduces cognitive load on compliance
+**执行意图（Implementation intentions）能触发自动化行为：**
+- 明确的触发器 + 必需动作 = 条件反射式执行
+- “当 X 发生时，执行 Y”比“通常应当做 Y”有效得多
+- 降低遵守规则时的认知负荷
 
-**LLMs are parahuman:**
-- Trained on human text containing these patterns
-- Authority language precedes compliance in training data
-- Commitment sequences (statement → action) frequently modeled
-- Social proof patterns (everyone does X) establish norms
+**LLM 具有“类人（parahuman）”特征：**
+- 模型在包含大量此类模式的人类文本上训练而成
+- 训练数据中，权威性语言之后往往紧跟着服从行为
+- 承诺序列（先表态 → 再行动）在语料中反复出现
+- 社会认同模式（“所有人都会这么做”）天然确立行为规范
 
-## Ethical Use
+## 合乎伦理的使用
 
-**Legitimate:**
-- Ensuring critical practices are followed
-- Creating effective documentation
-- Preventing predictable failures
+**正当用途：**
+- 确保关键工程实践得到落实
+- 编写真正有效的流程文档
+- 预防可预见的系统性失误
 
-**Illegitimate:**
-- Manipulating for personal gain
-- Creating false urgency
-- Guilt-based compliance
+**不当用途：**
+- 出于私利进行心理操控
+- 制造虚假的紧迫感
+- 利用内疚感强迫服从
 
-**The test:** Would this technique serve the user's genuine interests if they fully understood it?
+**检验标准：** 如果用户完全理解这一表达技巧背后的机制，它是否仍然符合用户的真实利益？
 
-## Research Citations
+## 研究文献引用
 
 **Cialdini, R. B. (2021).** *Influence: The Psychology of Persuasion (New and Expanded).* Harper Business.
-- Seven principles of persuasion
-- Empirical foundation for influence research
+- 系统提出七大说服原则
+- 为影响力研究奠定实证基础
 
-**Meincke, L., Shapiro, D., Duckworth, A. L., Mollick, E., Mollick, L., & Cialdini, R. (2025).** Call Me A Jerk: Persuading AI to Comply with Objectionable Requests. University of Pennsylvania.
-- Tested 7 principles with N=28,000 LLM conversations
-- Compliance increased 33% → 72% with persuasion techniques
-- Authority, commitment, scarcity most effective
-- Validates parahuman model of LLM behavior
+**Meincke, L., Shapiro, D., Duckworth, A. L., Mollick, E., Mollick, L., & Cialdini, R. (2025).** *Call Me A Jerk: Persuading AI to Comply with Objectionable Requests.* University of Pennsylvania.
+- 基于 $N=28,000$ 次 LLM 对话测试七大原则
+- 说服技巧使合规率从 33% 提升至 72%
+- 权威、承诺与稀缺性效果最为显著
+- 验证了 LLM 行为的“类人”模型
 
-## Quick Reference
+## 快速参考
 
-When designing a skill, ask:
+在设计技能时，先自问以下五个问题：
 
-1. **What type is it?** (Discipline vs. guidance vs. reference)
-2. **What behavior am I trying to change?**
-3. **Which principle(s) apply?** (Usually authority + commitment for discipline)
-4. **Am I combining too many?** (Don't use all seven)
-5. **Is this ethical?** (Serves user's genuine interests?)
+1. **它属于哪种类型？**（纪律型 vs 指导型 vs 参考型）
+2. **我试图改变什么行为？**
+3. **应当运用哪几项原则？**（纪律型通常采用“权威 + 承诺与一致”）
+4. **是否叠加了过多原则？**（切忌把七条全塞进去）
+5. **这种设计是否合乎伦理？**（是否真正服务于用户的长远利益？）

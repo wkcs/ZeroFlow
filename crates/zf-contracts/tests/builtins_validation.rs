@@ -65,6 +65,42 @@ fn skill_exists_in_pkg_or_core(root: &Path, pkg_dir: &Path, skill_id: &str) -> b
             .is_file()
 }
 
+fn is_cso_trigger_description(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("---") else {
+        return false;
+    };
+    let Some(end) = rest.find("\n---") else {
+        return false;
+    };
+    let fm = &rest[..end];
+    for line in fm.lines() {
+        if let Some(val) = line.trim().strip_prefix("description:") {
+            let clean = val.trim().trim_matches('"').trim_matches('\'').trim();
+            let lower = clean.to_ascii_lowercase();
+            let en_ok = ["use when", "use on", "use before", "you must use"]
+                .iter()
+                .any(|k| lower.contains(k));
+            let zh_ok = (clean.contains("使用") || clean.contains("加载") || clean.contains("调用"))
+                && (clean.starts_with("当")
+                    || clean.starts_with("在")
+                    || clean.starts_with("每当")
+                    || clean.starts_with("遇到")
+                    || clean.starts_with("任何")
+                    || clean.starts_with("使用时机")
+                    || clean.contains("时使用")
+                    || clean.contains("前使用")
+                    || clean.contains("后使用")
+                    || clean.contains("必须使用"));
+            return en_ok || zh_ok;
+        }
+    }
+    false
+}
+
+fn contains_cjk(s: &str) -> bool {
+    s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+}
+
 #[test]
 fn validate_minimal_core_builtins_and_self_contained_official_plugins() {
     let root = repo_root();
@@ -108,8 +144,8 @@ fn validate_minimal_core_builtins_and_self_contained_official_plugins() {
             let raw = std::fs::read_to_string(&sk_md).unwrap();
             assert!(raw.starts_with("---"), "Core Skill {:?} 缺少 frontmatter", sk_md);
             assert!(
-                raw.contains("description: Use "),
-                "Core Skill {:?} 必须遵循 CSO 触发描述规范 (Use ...)",
+                is_cso_trigger_description(&raw) && contains_cjk(&raw),
+                "Core Skill {:?} 必须使用中文遵循 CSO 触发描述规范",
                 sk_md
             );
             core_skill_ids.push(entry.file_name().to_string_lossy().to_string());
@@ -157,12 +193,12 @@ fn validate_minimal_core_builtins_and_self_contained_official_plugins() {
             "Core Skill `{core_id}` 应包含 <EXTREMELY-IMPORTANT> 强纪律包裹"
         );
         assert!(
-            raw.contains("Rationalization Table"),
-            "Core Skill `{core_id}` 应包含 Rationalization Table 反借口表"
+            raw.contains("Rationalization Table") || raw.contains("反合理化") || raw.contains("反借口"),
+            "Core Skill `{core_id}` 应包含反合理化/反借口表"
         );
         assert!(
-            raw.contains("Red Flags"),
-            "Core Skill `{core_id}` 应包含 Red Flags 自检清单"
+            raw.contains("Red Flags") || raw.contains("红旗"),
+            "Core Skill `{core_id}` 应包含红旗警告自检清单"
         );
         assert!(
             raw.contains("```dot"),
@@ -236,13 +272,18 @@ fn validate_minimal_core_builtins_and_self_contained_official_plugins() {
             let sk_name = entry.file_name().to_string_lossy().to_string();
             let sk_md = entry.path().join("SKILL.md");
             let raw = std::fs::read_to_string(&sk_md).unwrap();
-            let lower = raw.to_ascii_lowercase();
             assert!(
-                lower.contains("use when")
-                    || lower.contains("use on")
-                    || lower.contains("use before")
-                    || lower.contains("you must use"),
-                "Skill {:?} 缺少 CSO 触发描述",
+                is_cso_trigger_description(&raw) && contains_cjk(&raw),
+                "Skill {:?} 缺少中文 CSO 触发描述",
+                sk_md
+            );
+            let desc_line = raw
+                .lines()
+                .find(|l| l.trim_start().starts_with("description:"))
+                .unwrap_or("");
+            assert!(
+                contains_cjk(desc_line),
+                "Skill {:?} 的 description 必须已翻译为中文: {desc_line}",
                 sk_md
             );
             assert!(

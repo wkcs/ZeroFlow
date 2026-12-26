@@ -1,30 +1,18 @@
-Read `prompts/analyst-common.md` first; it gives your role, inputs,
-context-safety rules, and the return format. This file adds the dimension.
+请先阅读 `prompts/analyst-common.md`；其中规定了你的角色、输入参数、上下文安全规则与返回格式。本文件在此基础上补充具体分析维度。
 
-Dimension: Repeated work
+维度：重复工作（Repeated work）
 
-Find work the session did more than once.
+找出会话重复执行多次的工作。
 
-1. Extract every tool call as `(line, turn, tool, key)` where `key` is: the
-   file path for reads/edits/writes; the command text for shell calls (strip
-   trailing whitespace; keep the whole command); the `description` plus the
-   first 80 characters of the prompt for subagent dispatches; the query for
-   searches.
-2. Group by `(tool, key)` and report the groups at or over threshold:
+1. 将每一次工具调用提取为 `(line, turn, tool, key)`，其中 `key` 的定义如下：读取/编辑/写入操作对应文件路径；Shell 调用对应命令文本（去除尾部空白，保留完整命令）；子智能体派发对应 `description` 加上提示词前 80 个字符；搜索操作对应查询词。
+2. 按 `(tool, key)` 分组，并汇报达到或超过以下阈值的分组：
 
-   | Category | Threshold | Exempt |
+   | 类别 | 阈值 | 豁免情况 |
    |---|---|---|
-   | reads, searches | 3 | |
-   | edits | 2 | |
-   | shell commands | 2 | status checks and test runs (`git status`, `ls`, `pwd`, test runners) |
-   | subagent dispatches | 2 with the same description | |
-3. For each group, check whether anything changed between repetitions (a
-   write to that file, a compaction, a human correction). Say which case
-   it is; a re-read after an edit is not a finding, a re-read after a
-   compaction is a finding attributed to the compaction, a re-read with
-   nothing in between is a finding on its own.
-4. Look for re-derived decisions: assistant text that reaches a conclusion
-   already stated earlier in the session (same file, same design choice,
-   same command to run). Quote both places.
-5. One finding per group, with the first and last line numbers and the
-   count.
+   | 读取、搜索 | 3 | |
+   | 编辑 | 2 | |
+   | Shell 命令 | 2 | 状态检查与测试运行（`git status`、`ls`、`pwd`、测试运行器） |
+   | 子智能体派发 | 2 次且 `description` 相同 | |
+3. 对每个分组，检查两次重复之间是否有任何状态变化（对该文件的写入、上下文压缩、人类纠正）。说明属于哪种情况：编辑后的重读不算发现；压缩后的重读属于归因于上下文压缩的发现；中间没有任何变化的重读则本身就是一条独立发现。
+4. 查找重复推导的决策：助手文本重新得出了会话早期已经陈述过的结论（同一文件、同一设计选择、要运行的同一条命令）。引用前后两处位置。
+5. 每个分组对应一条发现，写明首次与末次出现行号以及总次数。

@@ -1,28 +1,12 @@
-Read `prompts/analyst-common.md` first; it gives your role, inputs,
-context-safety rules, and the return format. This file adds the dimension.
+请先阅读 `prompts/analyst-common.md`；其中规定了你的角色、输入参数、上下文安全规则与返回格式。本文件在此基础上补充具体分析维度。
 
-Dimension: Cost and time
+维度：成本与耗时（Cost and time）
 
-Account for where tokens and wall-clock went.
+核算 token 与墙钟时间消耗在了何处。
 
-1. Tokens. Use only the usage records and counter meanings established in the
-   case file. State whether each counter is incremental or cumulative before
-   calculating totals; difference cumulative observations without turning a
-   missing observation into zero. Report the five turns with the largest
-   supported totals and the supported totals per associated session.
-2. Wall-clock. Use the evidenced timestamp fields, event boundaries, and units
-   recorded in the case file. Report the five longest supported turns and any
-   gap longer than ten minutes between consecutive events (idle, waiting on an
-   associated session, or waiting on your human partner; say which only when
-   the records show it).
-3. Largest tool results: use the case file's evidenced tool-result records to
-   report the ten largest results with their tool and turn. Measure records
-   before extracting bounded content.
-4. Compactions: count and locate records whose meaning as compaction events was
-   established during discovery. Report available before/after counters and
-   what the session was doing when each fired; mark unsupported fields absent.
-5. Associated sessions: count them and report supported usage, duration, and
-   dispatching turn for each.
-6. Report the turns, subagents, tools, or repeats that dominate the
-   totals, with numbers. Do not speculate about why a
-   turn was expensive beyond what the transcript shows.
+1. Token 消耗：仅使用案例文件中确立的用量记录与计数器语义。在计算总量之前，先说明每个计数器是增量式（incremental）还是累计式（cumulative）；对累计观测值做差值计算，但切勿把缺失的观测值当成零。汇报有数据支撑的总量最大的 5 个轮次，以及每个关联会话的有数据支撑的总量。
+2. 墙钟耗时：使用案例文件中经证实的时间戳字段、事件边界与时间单位。汇报有数据支撑的耗时最长的 5 个轮次，以及连续事件之间超过 10 分钟的任何间隔（空闲、等待关联会话或等待人类搭档；仅当记录明确显示时才说明具体原因）。
+3. 体积最大的工具结果：使用案例文件中经证实的工具结果记录，汇报体积最大的 10 个结果及其对应工具和轮次。在提取受限正文之前先测量记录大小。
+4. 上下文压缩（Compactions）：统计并定位在发现阶段已确立为压缩事件的记录。汇报可用的压缩前/后计数器，以及每次压缩触发时会话正在做什么；将无数据支撑的字段标注为缺失。
+5. 关联会话：统计数量，并汇报每个关联会话有数据支撑的用量、持续时长以及派发轮次。
+6. 结合具体数字，汇报主导总消耗的轮次、子智能体、工具或重复操作。除了会话记录所展示的事实之外，不要猜测某一轮次为何昂贵。

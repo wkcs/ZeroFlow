@@ -1,6 +1,6 @@
 ---
 name: zf-workflow-studio
-description: Use when designing, analyzing, linting, explaining, or incrementally modifying zeroflow/v1 (.zf.yaml) workflows in ZeroFlow Studio or the built-in studio workspace
+description: 当在 ZeroFlow 编排工坊或内置编排工作区中设计、分析、校验、解释或增量修改 zeroflow/v1（.zf.yaml）工作流时使用
 ---
 
 # ZeroFlow 编排工坊技能（`zf-workflow-studio`）
@@ -63,13 +63,13 @@ digraph studio_flow {
 3. **Harness 工程**：`security_floor` 保持 `readonly_zeroflow: true`、`disallow_native_ask: true`、`protect_secrets: true`；所有 `dynamic: true` 或并发修改代码的子流节点开启 `worktree: isolated`。
 4. **Loop 工程**：所有存在 `error` 返工边的节点显式配置 `on_failure.max_reworks`（通常 2–5）和 `escalation_after`（通常 2–3）；重要文档/终审节点配置 `human_review` + `review_required: true`。
 
-## 面向小白的回复配方（Positive Recipe）
+## 面向零基础用户的回复配方
 1. **一句话说清变化**：改了哪几个阶段、为什么这样排；
 2. **把关点与兜底**：哪里需要用户点头、哪里自动并行/自动防死循环；
 3. **验证结果**：附上 `zf wf lint` 与 `zf wf dry-run` 的真实结果（error/warning 数）。
 4. 已写入 `draft.workflow.yaml` 时**不要**在正文里重复粘贴整份 YAML。
 
-## Rationalization Table（常见借口 vs 现实）
+## 反合理化对照表（常见借口 vs 现实）
 
 | 常见借口 | 现实反制 |
 | --- | --- |
@@ -79,7 +79,7 @@ digraph studio_flow {
 | “把 `protect_secrets` 关掉免得麻烦” | 安全底线只能加强不可削弱；永远保持 `true`。 |
 | “并发子工作流不用设 `worktree: isolated`” | 多任务同时改同一工作区必引发文件覆盖与 Git 冲突。 |
 
-## Red Flags — 立刻 STOP
+## 红旗警告 — 立刻停止
 - 没读 `draft.workflow.yaml` 或 `available-assets.json` 就开始写 YAML
 - 出现 `..` 路径、重复 `start`/`end`、非 `error` 边成环、或给 `code`/`binary` 配了 `template`
 - 改完草稿没跑 `zf wf lint` + `zf wf dry-run` 就回复完成

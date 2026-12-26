@@ -1,289 +1,233 @@
 ---
 name: finishing-a-development-branch
-description: Use when implementation is complete, all tests pass, and you need to decide how to integrate the work
+description: 当实现完成、所有测试均已通过且需要决定如何集成当前工作时使用
 ---
 
-# Finishing a Development Branch
+# 收尾开发分支
 
-## Overview
+## 概述
 
-**Core principle:** Verify tests → Detect environment → Present options → Execute choice → Clean up.
+**核心原则：** 验证测试 → 探测环境 → 展示选项 → 执行选择 → 清理收尾。
 
-**Announce at start:** "I'm using the finishing-a-development-branch skill to complete this work."
+**开始时声明：** “我正在使用 `finishing-a-development-branch` 技能来收尾当前工作。”
 
-## Never-committed files are not yours to delete
+## 从未提交过的文件不属于你，无权删除
 
-A file in a worktree that was never committed (anything `git status
---porcelain` lists) exists nowhere else: not on any branch, not in git
-history, not recoverable. Do not delete it yourself, by any route: no
-`rm`, no `git clean`, no `git stash`, no `git checkout`/`git restore`, no
-`git worktree remove --force`. "Clean up", "remove the worktree" and
-"delete the branch" do not cover these files. Only your human partner's
-answer about these specific files does.
+工作树中任何从未提交过的文件（`git status --porcelain` 列出的所有文件）在别处都不存在：不在任何分支上，不在 git 历史中，一旦丢失便无法恢复。切勿通过任何途径自行删除它们：禁止 `rm`、禁止 `git clean`、禁止 `git stash`、禁止 `git checkout`/`git restore`、禁止 `git worktree remove --force`。即使对方说了“清理一下”、“移除工作树”或“删除分支”，这些话也**不**涵盖这些未提交文件。只有你的人类协作者针对这些具体文件给出的答复才算数。
 
-If you ask and get no answer (the question is skipped, the session is
-non-interactive, or they don't reply), the answer is **keep them**: leave
-the files and their worktree in place, finish the rest of the work, and
-end your turn with the file list and the question.
+如果你询问后没有得到答复（问题被跳过、处于非交互式会话、或对方未回复），默认答案就是**保留它们**：让这些文件及其工作树留在原地，完成其余收尾工作，并在你的最终消息末尾附上文件列表和这个问题。
 
-## Step 1: Verify Tests
+## 第 1 步：验证测试
 
-Run the project's full test suite (`npm test` / `cargo test` / `pytest` / `go test ./...`).
+运行项目的完整测试套件（`npm test` / `cargo test` / `pytest` / `go test ./...`）。
 
-**If tests fail**, report the failures and stop — the menu comes after a green suite:
+**如果测试失败**，汇报失败详情并立即停下——必须在测试全绿之后才能进入选项菜单：
 
 ```
-Tests failing (<N> failures). Must fix before completing:
+测试失败（<N> 处失败）。必须先修复才能完成收尾：
 
-[Show failures]
+[展示失败详情]
 ```
 
-**If tests pass:** continue to Step 2.
+**如果测试通过：** 继续第 2 步。
 
-## Step 2: Detect Environment
+## 第 2 步：探测环境
 
 ```bash
 GIT_DIR=$(cd "$(git rev-parse --git-dir)" 2>/dev/null && pwd -P)
 GIT_COMMON=$(cd "$(git rev-parse --git-common-dir)" 2>/dev/null && pwd -P)
-# Capture now, while still inside the workspace — Step 5 changes directory
-# before cleanup (Step 6) needs this value
+# 趁仍在工作区内先捕获该路径——第 5 步会切换目录，而第 6 步清理时需要此值
 WORKTREE_PATH=$(git rev-parse --show-toplevel)
 ```
 
-If `GIT_DIR != GIT_COMMON`, list files that exist only in this worktree:
+如果 `GIT_DIR != GIT_COMMON`，列出仅存在于该工作树中的文件：
 
 ```bash
 git status --porcelain -uall
 ```
 
-If it prints anything, the worktree cannot be cleaned up until your human
-partner decides what happens to those files (see Step 6). Tests and the
-chosen integration can still go ahead.
+如果输出了任何内容，则在人类协作者决定如何处理这些文件之前，绝对不能清理该工作树（参见第 6 步）。测试与所选的集成操作仍可继续进行。
 
-Superpowers' own plan workspaces and persisted brainstorm sessions ignore
-themselves, so `git status` omits them and Step 6's `git worktree remove`
-deletes them without refusing. From the top of the worktree, check for
-surviving directories there too:
+Superpowers 自有的计划工作区以及持久化的头脑风暴会话目录都会自动忽略自身，因此 `git status` 会跳过它们，第 6 步的 `git worktree remove` 也会直接删掉它们而不会报错拦截。请在工作树顶层目录下也检查是否存在仍保留的这类目录：
 
 ```bash
 find .superpowers/sdd .superpowers/brainstorm -mindepth 1 -maxdepth 1 -type d 2>/dev/null || true
 ```
 
-Each printed directory (an unfinished or sibling plan workspace, or a
-persisted `--project-dir` brainstorm session) counts alongside the
-`git status` listing above and stops cleanup until your human partner
-decides (see Step 6).
+上述命令打印出的每一个目录（未完成或同级计划的工作区，或通过 `--project-dir` 持久化的头脑风暴会话）都应与前面的 `git status` 列表同等对待，在人类协作者决定之前阻止清理（参见第 6 步）。
 
-This determines which menu to show and how cleanup works:
+环境状态决定了展示哪套菜单以及如何清理：
 
-| State | Menu | Cleanup |
-|-------|------|---------|
-| `GIT_DIR == GIT_COMMON` (normal repo) | Standard 3 options | No worktree to clean up |
-| `GIT_DIR != GIT_COMMON`, named branch | Standard 3 options | Provenance-based (see Step 6) |
-| `GIT_DIR != GIT_COMMON`, detached HEAD | Reduced 2 options (no merge) | Externally managed — leave in place |
+| 状态 | 菜单 | 清理方式 |
+|---|---|---|
+| `GIT_DIR == GIT_COMMON`（普通仓库） | 标准 3 个选项 | 无需清理工作树 |
+| `GIT_DIR != GIT_COMMON`，具名分支 | 标准 3 个选项 | 按归属来源判断（见第 6 步） |
+| `GIT_DIR != GIT_COMMON`，游离 HEAD | 精简 2 个选项（无本地合并） | 由外部环境托管——保留在原地 |
 
-## Step 3: Determine Base Branch
+## 第 3 步：确认基础分支
 
-The base branch is whatever this work forked from — usually named in the
-plan, the conversation, or the branch's upstream. If it is not already
-known, ask: "This branch split from <your best guess> - is that correct?"
-Confirm before merging: merging into the wrong base is expensive to undo.
+基础分支是当前工作分叉出去的源头分支——通常在实现计划、对话记录或分支的 upstream 中有所体现。如果尚不明确，请询问：“当前分支是从 `<你最把握的猜测>` 分叉出来的——是否准确？”在合并之前务必确认：合并到错误的基础分支，撤回成本极高。
 
-## Step 4: Present Options
+## 第 4 步：展示选项
 
-**Normal repo and named-branch worktree — present exactly these 3 options:**
+**普通仓库及具名分支工作树——严格展示以下 3 个选项：**
 
 ```
-Implementation complete. What would you like to do?
+实现已完成。你希望如何处理？
 
-1. Merge back to <base-branch> locally
-2. Push and create a Pull Request
-3. Keep the branch as-is (I'll handle it later)
+1. 在本地合并回 <base-branch>
+2. 推送分支并创建 Pull Request
+3. 原样保留该分支（我稍后自行处理）
 
-Which option?
+请选择哪一项？
 ```
 
-**Detached HEAD — present exactly these 2 options:**
+**游离 HEAD——严格展示以下 2 个选项：**
 
 ```
-Implementation complete. You're on a detached HEAD (externally managed workspace).
+实现已完成。当前处于游离 HEAD（外部托管工作区）。
 
-1. Push as new branch and create a Pull Request
-2. Keep as-is (I'll handle it later)
+1. 推送为新分支并创建 Pull Request
+2. 原样保留当前状态（我稍后自行处理）
 
-Which option?
+请选择哪一项？
 ```
 
-Present the menu exactly as written — concise, with every option coming
-from the list above. Discarding the work happens only in response to your
-human partner explicitly asking for it (see "If your human partner asks to
-discard the work" below). Wait for their answer; the integration decision
-is theirs.
+严格按上述文本展示菜单——言简意赅，每个选项都必须出自上述列表。只有在人类协作者明确要求丢弃工作时，才触发丢弃流程（见下方“如果人类协作者要求丢弃工作”）。请等待对方回复；如何集成由他们拍板。
 
-## Step 5: Execute Choice
+## 第 5 步：执行选择
 
-### Option 1: Merge Locally
+### 选项 1：本地合并
 
 ```bash
-# Get main repo root for CWD safety
+# 获取主仓库根目录以确保当前工作目录安全
 MAIN_ROOT=$(git -C "$(git rev-parse --git-common-dir)/.." rev-parse --show-toplevel)
 cd "$MAIN_ROOT"
 
-# Merge first — verify success before removing anything
+# 先合并——验证全部成功后再移除任何东西
 git checkout <base-branch>
 git pull
 git merge <feature-branch>
 
-# Verify tests on merged result
+# 在合并后的结果上验证测试
 <test command>
 ```
 
-If tests fail on the merged result: stop, leave the worktree and branch in
-place, and investigate — nothing has been pushed, so the merge is local
-and recoverable.
+如果合并后的结果测试失败：立即停止，保留工作树和分支不动，着手排查原因——此时尚未推送到远端，因此这次合并仍完全停留在本地、随时可恢复。
 
-Once the merged result is green: clean up the worktree (Step 6), then
-delete the branch:
+当合并后的测试全部绿灯通过：先清理工作树（第 6 步），然后删除特性分支：
 
 ```bash
 git branch -d <feature-branch>
 ```
 
-### Option 2: Push and Create PR
+### 选项 2：推送并创建 PR
 
 ```bash
 git push -u origin <feature-branch>
-# From a detached HEAD, name the new branch on the remote:
+# 若从游离 HEAD 推送，需在远端指定新分支名：
 # git push origin HEAD:refs/heads/<new-branch>
 ```
 
-Then create the pull/merge request against <base-branch> with the forge's
-tooling — its CLI if one is available, or the creation URL most forges
-print when you push — following the repo's PR template and conventions if
-present, and report the URL to your human partner.
+随后使用代码托管平台的工具（如果有可用 CLI 则调用 CLI，否则使用大多数托管平台在 push 后打印出的创建链接）向 `<base-branch>` 创建 Pull/Merge Request，若仓库存在 PR 模板与规范则予以遵循，并将生成的链接汇报给你的人类协作者。
 
-If a plan executor's final message listed deferred minors or parked
-findings, copy those lines into the PR description under
-"Deferred items": that is where your human partner reviews, and it
-outlives the session.
+如果计划执行者的最终消息中列出了延后处理的次要问题（deferred minors）或暂存的发现（parked findings），请把这些行一并复制到 PR 描述的“Deferred items（延后处理事项）”小节中：那里是人类协作者进行评审的地方，而且 PR 描述的生命周期比当前会话更持久。
 
-Keep the worktree — your human partner iterates on PR feedback there.
+保留工作树——人类协作者后续还需要在该工作树上针对 PR 评审意见进行迭代修改。
 
-### Option 3: Keep As-Is
+### 选项 3：原样保留
 
-Report: "Keeping branch <name>. Worktree preserved at <path>."
+汇报：“已保留分支 `<name>`。工作树保留于 `<path>`。”
 
-### If your human partner asks to discard the work
+### 如果人类协作者要求丢弃工作
 
-This path exists only as a response to an explicit request to throw the
-work away. Confirm first:
+此路径仅在对方明确提出丢弃当前工作时触发。必须先二次确认：
 
 ```
-This will permanently delete:
-- Branch <name>
-- All commits: <commit-list>
-- Worktree at <path>
+此操作将永久删除：
+- 分支 <name>
+- 所有提交：<commit-list>
+- 位于 <path> 的工作树
 
-Type 'discard' to confirm.
+请输入 'discard' 以确认。
 ```
 
-Wait for that exact confirmation. When it arrives:
+等待对方精确输入该确认词。收到确认后执行：
 
 ```bash
 MAIN_ROOT=$(git -C "$(git rev-parse --git-common-dir)/.." rev-parse --show-toplevel)
 cd "$MAIN_ROOT"
 ```
 
-Then clean up the worktree (Step 6) and force-delete the branch:
+然后清理工作树（第 6 步）并强制删除分支：
 
 ```bash
 git branch -D <feature-branch>
 ```
 
-## Step 6: Cleanup Workspace
+## 第 6 步：清理工作区
 
-**Runs for Option 1 and confirmed discards.** Options 2 and 3 always
-preserve the worktree. Both callers have already changed directory to the
-main repo root — worktree removal must run from outside the worktree —
-and use the `GIT_DIR`/`GIT_COMMON`/`WORKTREE_PATH` values captured in
-Step 2, from before that directory change.
+**仅在选项 1 以及已确认的丢弃操作时执行。** 选项 2 和选项 3 始终保留工作树。前述两种调用方均已提前将工作目录切换回主仓库根目录——移除工作树必须在工作树外部执行——并且使用的都是第 2 步切目录之前捕获的 `GIT_DIR` / `GIT_COMMON` / `WORKTREE_PATH`。
 
-**If `GIT_DIR == GIT_COMMON`:** Normal repo, no worktree to clean up. Done.
+**如果 `GIT_DIR == GIT_COMMON`：** 属于普通仓库，没有需要清理的工作树。直接完成。
 
-**If `WORKTREE_PATH` is under `.worktrees/` or `worktrees/`, or under the worktree directory your instructions declare:** Superpowers
-created this worktree — we own cleanup:
+**如果 `WORKTREE_PATH` 位于 `.worktrees/`、`worktrees/` 下，或位于你的指令明确声明的工作树目录下：** 说明这是 Superpowers 创建的工作树——由我们负责清理：
 
-Run the block below only when both Step 2 checks, re-run against
-`"$WORKTREE_PATH"` (`git -C "$WORKTREE_PATH" status --porcelain -uall` and
-`find "$WORKTREE_PATH/.superpowers/sdd" "$WORKTREE_PATH/.superpowers/brainstorm" -mindepth 1 -maxdepth 1 -type d 2>/dev/null || true`),
-print nothing (`git worktree remove` deletes `.superpowers/` without
-refusing):
+仅当对 `"$WORKTREE_PATH"` 重新执行第 2 步两项检查（`git -C "$WORKTREE_PATH" status --porcelain -uall` 以及 `find "$WORKTREE_PATH/.superpowers/sdd" "$WORKTREE_PATH/.superpowers/brainstorm" -mindepth 1 -maxdepth 1 -type d 2>/dev/null || true`）均无任何输出时，才运行下方命令（`git worktree remove` 会直接删除 `.superpowers/` 而不报错拦截）：
 
 ```bash
 git worktree remove "$WORKTREE_PATH"
-git worktree prune  # Self-healing: clean up any stale registrations
+git worktree prune  # 自愈：清理失效的工作树注册信息
 ```
 
-**If removal is refused** (`contains modified or untracked files`), or
-Step 2 listed files: the worktree holds files that exist nowhere else —
-uncommitted plans, notes, or scratch work. Stop cleanup here. Leave the
-worktree, its files, and its branch exactly as they are, and ask:
+**如果移除操作被拒绝**（提示 `contains modified or untracked files`），或者第 2 步列出了文件：说明该工作树中存有在别处都不存在的文件——未提交的计划、笔记或草稿。立即停止清理。原封不动地保留工作树、其中的文件及其分支，并询问：
 
 ```
-Merged and tested. I stopped before removing the worktree, because these
-files in <path> were never committed and exist nowhere else (not in git
-history):
+已完成合并与测试。我在移除工作树前停了下来，因为位于 <path> 的以下文件从未提交过，在别处都不存在（也不在 git 历史中）：
 
 <file list>
 
-a. Commit them to <branch>, then I remove the worktree
-b. Move them into <main repo root>, then I remove the worktree
-c. Delete them permanently
-d. Leave the worktree as it is
+a. 将它们提交到 <branch>，然后我再移除工作树
+b. 将它们移动到 <主仓库根目录>，然后我再移除工作树
+c. 永久删除它们
+d. 原样保留工作树不动
 
-Which?
+请选择？
 ```
 
-Act only on the choice they pick. No answer means (d), leave the
-worktree. Never pick (c), delete, for them, and never describe deleted
-files as recoverable.
+严格按对方选择的选项执行。没有答复就视为选 (d)，保留工作树。绝不要替对方选择 (c) 删除，也绝不要将已删除的文件描述为“可恢复”。
 
-Directories under `.superpowers/` (legacy) or `$ZF_STAGE_DIR` (ZeroFlow staging)
-are local scratch and mockups, not branch commits — never commit or force-add (`git add -f`) them.
-Under ZeroFlow, summarize rulings and deferred minors from `zf ledger list`, stage the
-final report at `"$ZF_STAGE_DIR/finish-report.md"`, register it via
-`zf artifact register --name finish-report --from "$ZF_STAGE_DIR/finish-report.md"`,
-and request human approval via `zf_review_request` (or `zf review request --artifact finish-report`).
-Once both Step 2 checks print nothing, remove the worktree.
+位于 `.superpowers/`（旧版）或 `$ZF_STAGE_DIR`（ZeroFlow 暂存区）下的目录属于本地草稿与原型产物，绝非分支提交内容——切勿提交或使用 `git add -f` 强制加入版本库。
+在 ZeroFlow 下，请通过 `zf ledger list` 汇总裁决记录与延后处理的次要问题，将最终报告暂存至 `"$ZF_STAGE_DIR/finish-report.md"`，调用 `zf artifact register --name finish-report --from "$ZF_STAGE_DIR/finish-report.md"` 完成注册，并通过 `zf_review_request`（或 `zf review request --artifact finish-report`）发起人工审批。
+待第 2 步的两项检查均无任何输出后，再移除工作树。
 
-**Otherwise:** The host environment owns this workspace — leave it in
-place. If your platform provides a workspace-exit tool, use it.
+**其他情况：** 说明该工作区归宿主环境所有——请将它保留在原地。如果所在平台提供了退出工作区的专用工具，请使用该工具。
 
-## Quick Reference
+## 速查参考
 
-| Option | Merge | Push | Keep Worktree | Cleanup Branch |
-|--------|-------|------|---------------|----------------|
-| 1. Merge locally | yes | - | - | yes |
-| 2. Create PR | - | yes | yes | - |
-| 3. Keep as-is | - | - | yes | - |
-| Discard (explicit request only) | - | - | - | yes (force) |
+| 选项 | 合并 | 推送 | 保留工作树 | 清理分支 |
+|---|---|---|---|---|
+| 1. 本地合并 | 是 | - | - | 是 |
+| 2. 创建 PR | - | 是 | 是 | - |
+| 3. 原样保留 | - | - | 是 | - |
+| 丢弃（仅限明确要求） | - | - | - | 是（强制） |
 
-## Common Rationalizations
+## 常见合理化借口
 
-| Excuse | Reality |
-|--------|---------|
-| "Tests passed earlier this session" | Run the suite on the tree you are about to integrate. A green run only proves the tree it ran on. |
-| "They obviously want it merged" | Integration is your human partner's decision. Present the menu and wait. |
-| "They seem done with this feature — I'll offer to discard it" | The menu is complete as written. Discard happens only when your human partner asks for it in so many words. |
-| "'Yeah, get rid of it' counts as confirmation" | Only the typed word `discard` authorizes deletion. |
-| "The PR is up, so the worktree is clutter now" | PR feedback gets fixed in that worktree. It stays until the work lands. |
-| "This other worktree looks stale — I'll clean it too" | Clean up only worktrees under `.worktrees/` or `worktrees/`, or under the worktree directory your instructions declare. Everything else belongs to the host. |
-| "Removal refused — `--force` is just finishing the cleanup" | The refusal means files exist only in that worktree. `--force` destroys them permanently. Show your human partner and ask. |
-| "I'll delete the untracked files first, so removal works without `--force`" | Same loss as `--force`. `rm`, `git clean`, and `git stash` are all deletion here. Show the list and ask. |
-| "They said clean up, so that covers these files" | They asked to clean up a worktree. They have not seen these files. Ask about the files. |
-| "I asked, the question was skipped, so I'll use my judgment" | A skipped question is not a yes. Keep the files, leave the worktree, ask in your final message. |
-| "They're only scratch notes" | You can't know what they're worth. Only your human partner can. |
-| "They can be restored from git history" | Never-committed files are not in git history. Once deleted, they are gone. |
-| "The merged-result failure is probably flaky" | A failing merged result stops everything. Branch and worktree stay put while you investigate. |
-| "The base branch is obviously main" | Confirm the fork point or ask. Merging into the wrong base is expensive to undo. |
-| "The push was rejected — force-push will fix it" | A rejected push means the remote moved. Investigate; force-push only on your human partner's explicit request. |
+| 借口 | 事实 |
+|---|---|
+| “这轮会话早些时候测试已经通过了” | 必须在你即将集成的那棵代码树上重新运行测试套件。绿灯结果只证明它实际运行过的那一刻代码树。 |
+| “他们显然是想让我直接合并” | 如何集成是人类协作者的决定。展示选项菜单并等待答复。 |
+| “看样子他们不想要这个特性了——我主动提供丢弃选项吧” | 菜单内容必须严格按文档写定。只有人类协作者明确开口要求丢弃时，才进入丢弃确认流程。 |
+| “‘好啊，删掉吧’就算确认了” | 只有精确输入 `discard` 这个词才授权执行删除。 |
+| “PR 已经提好了，工作树留着也是占地” | 后续要在那个工作树里修改 PR 反馈。在合并落地前它必须一直保留。 |
+| “旁边另一个工作树看起来也过时了——顺手一起清了吧” | 只清理位于 `.worktrees/`、`worktrees/` 下或指令明确声明的工作树目录内的工作树。其他一切均归宿主环境所有。 |
+| “移除被拒绝了——加个 `--force` 不就清干净了吗” | 被拒绝意味着工作树里有仅此一份的文件。`--force` 会永久销毁它们。把清单展示给人类协作者并询问。 |
+| “我先把未跟踪文件删了，这样不用 `--force` 就能移除了” | 这和 `--force` 一样都是数据销毁。`rm`、`git clean` 和 `git stash` 在这里都等同于删除。把清单展示出来并询问。 |
+| “他们都说‘清理干净’了，当然包括这些文件” | 他们说的是清理工作树。他们根本没看到这些具体文件。必须针对这些文件本身询问。 |
+| “我问过了但问题被跳过了，那我自行判断吧” | 被跳过的问题不等于同意。保留文件、留下工作树，并在最终消息里继续追问。 |
+| “那些只是随手写的草稿笔记” | 你无法替他们判断那些文件值不值钱。只有你的人类协作者能判断。 |
+| “可以从 git 历史里恢复” | 从未提交过的文件不在 git 历史中。一旦删除，彻底消失。 |
+| “合并后的失败大概是偶发抖动” | 合并结果一旦失败就必须全停。保留分支与工作树不动，立刻排查。 |
+| “基础分支肯定就是 main 啊” | 必须确认分叉基点或开口询问。合并错分支的回滚代价非常高。 |
+| “push 被拒了——force-push 一下就能修好” | push 被拒意味着远端分支有新推进。先调查原因；只有人类协作者明确要求时才可 force-push。 |

@@ -1,125 +1,125 @@
 ---
 name: verification-before-completion
-description: Use when about to claim work is complete, fixed, or passing, before committing or creating PRs - requires running verification commands and confirming output before making any success claims; evidence before assertions always
+description: 在声称工作已完成、已修复或测试通过之前，以及在提交或创建 PR 之前使用
 ---
 
-# Verification Before Completion
+# 完成前验证
 
-## Overview
+## 概述
 
-**Core principle:** Evidence before claims, always.
+**核心原则：** 永远先有证据，再下结论。
 
-**Violating the letter of this rule is violating the spirit of this rule.**
+**违背本规则的字面要求，就是违背本规则的核心精神。**
 
-## The Iron Law
-
-```
-NO COMPLETION CLAIMS WITHOUT FRESH VERIFICATION EVIDENCE
-```
-
-If you haven't run the verification command in this message, you cannot claim it passes.
-
-## The Gate Function
+## 铁律
 
 ```
-BEFORE claiming any status or expressing satisfaction:
-
-1. IDENTIFY: What command proves this claim?
-2. RUN: Execute the FULL command (fresh, complete)
-3. READ: Full output, check exit code, count failures
-4. VERIFY: Does output confirm the claim?
-   - If NO: State actual status with evidence
-   - If YES: State claim WITH evidence
-5. ONLY THEN: Make the claim
-
-Skip any step = lying, not verifying
+没有新鲜的验证证据，绝不允许声称任何工作已完成
 ```
 
-## Common Failures
+如果你没有在当前这条消息所在的执行周期中实际运行过验证命令，你就无权宣称它已经通过。
 
-| Claim | Requires | Not Sufficient |
-|-------|----------|----------------|
-| Tests pass | Test command output: 0 failures | Previous run, "should pass" |
-| Linter clean | Linter output: 0 errors | Partial check, extrapolation |
-| Build succeeds | Build command: exit 0 | Linter passing, logs look good |
-| Bug fixed | Test original symptom: passes | Code changed, assumed fixed |
-| Regression test works | Red-green cycle verified | Test passes once |
-| Agent completed | VCS diff shows changes | Agent reports "success" |
-| Requirements met | Line-by-line checklist | Tests passing |
+## 门禁函数
 
-## Red Flags - STOP
-
-- Using "should", "probably", "seems to"
-- Expressing satisfaction before verification ("Great!", "Perfect!", "Done!", etc.)
-- About to commit/push/PR without verification
-- Trusting agent success reports
-- Relying on partial verification
-- Thinking "just this once"
-- Tired and wanting work over
-- **ANY wording implying success without having run verification**
-
-## Rationalization Prevention
-
-| Excuse | Reality |
-|--------|---------|
-| "Should work now" | RUN the verification |
-| "I'm confident" | Confidence ≠ evidence |
-| "Just this once" | No exceptions |
-| "Linter passed" | Linter ≠ compiler |
-| "Agent said success" | Verify independently |
-| "I'm tired" | Exhaustion ≠ excuse |
-| "Partial check is enough" | Partial proves nothing |
-| "Different words so rule doesn't apply" | Spirit over letter |
-
-## Key Patterns
-
-**Tests:**
 ```
-✅ [Run test command] [See: 34/34 pass] "All tests pass"
-❌ "Should pass now" / "Looks correct"
+在声称任何状态或表达任何满意结论之前：
+
+1. 识别（IDENTIFY）：哪一条命令能够证明这项断言？
+2. 运行（RUN）：执行完整命令（新鲜执行、完整跑完）
+3. 通读（READ）：通读完整输出，检查退出码，清点失败数
+4. 核实（VERIFY）：输出是否真正证实了该断言？
+   - 若否：附带真实证据陈述当前实际状态
+   - 若是：附带真实证据作出状态声明
+5. 唯有在此之后：才能提出该声明
+
+跳过其中任何一步 = 在撒谎，而不是在验证
 ```
 
-**Regression tests (TDD Red-Green):**
+## 常见失效形式
+
+| 断言 | 必须具备的证据 | 尚不足够的依据 |
+|---|---|---|
+| 测试通过 | 测试命令完整输出：0 失败 | 之前跑过的结果、“应该能过” |
+| Linter 干净 | Linter 完整输出：0 错误 | 局部检查、凭经验推算 |
+| 构建成功 | 构建命令：退出码为 0 | Linter 通过、日志看起来正常 |
+| Bug 已修复 | 针对原始症状的测试：运行通过 | 改了代码、推测已修好 |
+| 回归测试有效 | 已验证红-绿（Red-Green）循环 | 测试只通过过一次 |
+| 智能体已完成工作 | VCS diff 显示实际变更 | 智能体自己汇报“success” |
+| 全部需求已满足 | 逐行对照检查清单核实 | 仅测试通过 |
+
+## 红旗警告 — 立即停下
+
+- 使用“应该”、“大概”、“看起来”等字眼
+- 在验证前就提前表达满意情绪（“太好了！”、“完美！”、“搞定！”等）
+- 未经验证就准备 commit / push / 提 PR
+- 盲目轻信子智能体的成功汇报
+- 依赖局部、不完整的验证
+- 心想“就破例这一次”
+- 感到疲惫、只想赶紧收工了事
+- **任何尚未运行验证却暗示成功或完成的话术**
+
+## 防止合理化
+
+| 借口 | 事实 |
+|---|---|
+| “现在应该能跑通了” | **去运行**验证命令 |
+| “我很有信心” | 信心 ≠ 证据 |
+| “就这一次例外” | 没有任何例外 |
+| “Linter 通过了” | Linter ≠ 编译器 |
+| “智能体说已经成功了” | 必须独立核实 |
+| “我太累了” | 疲惫 ≠ 借口 |
+| “只测一部分就够了” | 局部验证什么也证明不了 |
+| “换个说法就不算违反规则了吧” | 核心精神重于字面咬文嚼字 |
+
+## 关键模式
+
+**测试：**
 ```
-✅ Write → Run (pass) → Revert fix → Run (MUST FAIL) → Restore → Run (pass)
-❌ "I've written a regression test" (without red-green verification)
+✅ [运行测试命令] [亲眼看到：34/34 pass] “所有测试通过”
+❌ “现在应该通过了” / “看起来没问题”
 ```
 
-**Build:**
+**回归测试（TDD 红-绿循环）：**
 ```
-✅ [Run build] [See: exit 0] "Build passes"
-❌ "Linter passed" (linter doesn't check compilation)
-```
-
-**Requirements:**
-```
-✅ Re-read plan → Create checklist → Verify each → Report gaps or completion
-❌ "Tests pass, phase complete"
+✅ 编写测试 → 运行（通过） → 临时回退修复 → 运行（必须失败） → 恢复修复 → 运行（通过）
+❌ “我已经补了一条回归测试”（未经红-绿反转验证）
 ```
 
-**Agent delegation:**
+**构建：**
 ```
-✅ Agent reports success → Check VCS diff → Verify changes → Report actual state
-❌ Trust agent report
+✅ [运行构建命令] [亲眼看到：exit 0] “构建通过”
+❌ “Linter 通过了”（Linter 不检查编译）
 ```
 
-## When To Apply
+**需求核对：**
+```
+✅ 重读计划 → 列出逐项检查清单 → 逐条核实 → 如实汇报缺口或完成状态
+❌ “测试过了，本阶段完成”
+```
 
-**ALWAYS before:**
-- ANY variation of success/completion claims
-- ANY expression of satisfaction
-- ANY positive statement about work state
-- Committing, PR creation, task completion
-- Moving to next task
-- Delegating to agents
+**委派智能体：**
+```
+✅ 智能体汇报成功 → 检查 VCS diff → 独立运行验证变更 → 汇报真实状态
+❌ 直接采信智能体汇报
+```
 
-**Rule applies to:**
-- Exact phrases
-- Paraphrases and synonyms
-- Implications of success
-- ANY communication suggesting completion/correctness
+## 何时适用
 
-## ZeroFlow Workflow Integration
+**在以下一切时刻之前必须执行：**
+- 任何形式的成功/完成声明
+- 任何表达满意状态的措辞
+- 任何关于工作状态的正面陈述
+- 提交代码（commit）、创建 PR、标记任务完成
+- 推进到下一项任务
+- 向下游智能体交接或委派
 
-- Fresh verification evidence is mandatory before calling `zf node finish` or registering `finish-report`.
-- Note exact commands, exit codes, and pass counts in the artifact or `--summary`; Stop Hook and deliverable verification will reject missing artifacts or stale approvals with exit code `3`.
+**本规则适用于：**
+- 原封不动的字面说法
+- 换汤不换药的同义改写
+- 隐含成功意味的表述
+- 任何暗示“已完成/已正确”的沟通内容
+
+## ZeroFlow 工作流集成
+
+- 在调用 `zf node finish` 或注册 `finish-report` 之前，必须具备新鲜的验证证据。
+- 请在产物文件或 `--summary` 中写明精确的命令、退出码与通过计数；若缺失产物或存在过期未刷新审批，Stop Hook 与交付物校验将会以退出码 `3` 驳回。

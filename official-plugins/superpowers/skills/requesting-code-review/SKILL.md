@@ -1,75 +1,75 @@
 ---
 name: requesting-code-review
-description: Use when completing tasks, implementing major features, or before merging to verify work meets requirements
+description: 当完成任务、实现主要功能后，或在合并前需要验证工作是否符合需求时使用
 ---
 
-# Requesting Code Review
+# 请求代码审查（Requesting Code Review）
 
-Dispatch a code reviewer subagent to catch issues before they cascade. The reviewer gets precisely crafted context for evaluation — never your session's history.
+分派一位代码审查者子智能体（code reviewer subagent），在问题级联扩散之前及早拦截。审查者只接收为评估而精确构造的上下文——绝不继承你当前会话的历史记录。
 
-**Core principle:** Review early, review often.
+**核心原则：** 尽早审查，经常审查。
 
-## When to Request Review
+## 何时请求审查
 
-**Mandatory:**
-- After completing major feature
-- Before merge to main
+**强制时机：**
+- 完成主要功能之后
+- 合并到 `main` 分支之前
 
-**Optional but valuable:**
-- When stuck (fresh perspective)
-- Before refactoring (baseline check)
-- After fixing complex bug
+**可选但极具价值的时机：**
+- 陷入僵局时（获取全新视角）
+- 重构之前（建立基线检查）
+- 修复复杂 bug 之后
 
-**Executing a plan?** superpowers:subagent-driven-development reviews each task with its own task reviewer, and both it and superpowers:executing-plans end with one whole-branch review using [code-reviewer.md](code-reviewer.md). Follow their review steps; don't add a review of your own after each task.
+**正在执行实现计划？** `superpowers:subagent-driven-development` 会用各自的任务审查者对每个任务逐一审查，且它与 `superpowers:executing-plans` 都会在最后使用 [code-reviewer.md](code-reviewer.md) 进行一次覆盖全分支的终审。请遵循它们的审查步骤；不要在每个任务之后额外叠加你自己的审查。
 
-## How to Request
+## 如何发起请求
 
-**1. Get git SHAs:**
+**1. 获取 git 提交 SHA：**
 ```bash
-BASE_SHA=$(git rev-parse HEAD~1)  # or: git merge-base origin/main HEAD
+BASE_SHA=$(git rev-parse HEAD~1)  # 或: git merge-base origin/main HEAD
 HEAD_SHA=$(git rev-parse HEAD)
 ```
 
-**2. Dispatch code reviewer subagent:**
+**2. 分派代码审查者子智能体：**
 
-Dispatch a `general-purpose` subagent, filling the template at [code-reviewer.md](code-reviewer.md)
+填写 [code-reviewer.md](code-reviewer.md) 中的模板，分派一个 `general-purpose` 子智能体。
 
-**Placeholders:**
-- `[DESCRIPTION]` - Brief summary of what you built
-- `[PLAN_OR_REQUIREMENTS]` - What it should do
-- `[BASE_SHA]` - Starting commit
-- `[HEAD_SHA]` - Ending commit
+**占位符说明：**
+- `[DESCRIPTION]` - 对你构建内容的简明摘要
+- `[PLAN_OR_REQUIREMENTS]` - 应当达成什么目标
+- `[BASE_SHA]` - 起始提交
+- `[HEAD_SHA]` - 结束提交
 
-**3. Act on feedback:**
-- Fix Critical issues immediately
-- Fix Important issues before proceeding
-- Note Minor issues for later
-- Push back if reviewer is wrong (with reasoning)
+**3. 依据反馈采取行动：**
+- 立即修复 Critical 问题
+- 在继续推进前修复 Important 问题
+- 记录 Minor 问题留待后续处理
+- 如果审查者判断有误，以技术推理据理力争
 
-## Common Rationalizations
+## 常见合理化借口
 
-| Excuse | Reality |
-|--------|---------|
-| "I'll just review the diff myself instead of dispatching a reviewer" | You're the coordinator — reviewing the diff inline burns the context window you need to keep driving the work. Dispatch a reviewer subagent: the diff and the evaluation live in its context, and only the findings come back to you. |
-| "The reviewer needs my whole session history to understand the change" | Hand it precisely crafted context, never your session's history. That keeps the reviewer on the work product, not your thought process. |
+| 借口 | 事实 |
+|------|------|
+| “我自己顺手把 diff 看了就行，不用再派审查者” | 你是协调者——在当前上下文里直接看 diff 会烧掉你用来持续推进工作所需的上下文窗口。分派一位审查者子智能体：diff 和评估过程都在它的上下文中完成，只有最终发现会回到你这里。 |
+| “审查者需要我整个会话的历史才能理解改动” | 只交给它精确构造的上下文，绝不要给它你的会话历史。这样能让审查者专注于工作产物本身，而不是你的思考过程。 |
 
-## Red Flags
+## 红旗警告
 
-**Never:**
-- Skip review because "it's simple"
-- Ignore Critical issues
-- Proceed with unfixed Important issues
-- Argue with valid technical feedback
+**绝不：**
+- 以“改动很简单”为由跳过审查
+- 忽略 Critical 问题
+- 带着未修复的 Important 问题继续推进
+- 与合理的技术反馈争辩
 
-**If reviewer wrong:**
-- Push back with technical reasoning
-- Show code/tests that prove it works
-- Request clarification
+**如果审查者判断有误：**
+- 用技术理由据理力争
+- 出示证明其正常工作的代码或测试
+- 请求进一步澄清
 
-See template at: [code-reviewer.md](code-reviewer.md)
+模板见：[code-reviewer.md](code-reviewer.md)
 
-## ZeroFlow Workflow Integration
+## ZeroFlow 工作流集成
 
-- Review strictly read-only against the registered diff/patch (`zf artifact read --mode diff`) and upstream spec (`zf artifact read --mode summary|section`).
-- Stage the two-stage review report (Spec Compliance + Code Quality, every finding citing `file:line`) at `"$ZF_STAGE_DIR/review-report.md"` and register via `zf artifact register --name review-report --from "$ZF_STAGE_DIR/review-report.md"`.
-- Record deferred Minor findings via `zf ledger add --kind deferred_minor --summary "..."`. Route Critical/Important defects out via `zf node finish --output error --summary "..."`.
+- 严格基于已注册的 diff/补丁（`zf artifact read --mode diff`）和上游规范（`zf artifact read --mode summary|section`）执行只读审查。
+- 将两阶段审查报告（规范符合度 + 代码质量，每条发现均须引用 `file:line`）暂存于 `"$ZF_STAGE_DIR/review-report.md"`，并通过 `zf artifact register --name review-report --from "$ZF_STAGE_DIR/review-report.md"` 进行注册。
+- 通过 `zf ledger add --kind deferred_minor --summary "..."` 记录延后处理的 Minor 发现。通过 `zf node finish --output error --summary "..."` 将 Critical/Important 缺陷路由退回处理。

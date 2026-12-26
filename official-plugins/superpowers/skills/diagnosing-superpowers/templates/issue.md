@@ -1,20 +1,14 @@
 Title: <skill or symptom>: <one-line observable> (<harness>)
 
-- [x] I searched existing issues and this is not a duplicate (searched: <generic symptom query terms — no paths or repo names>; closest: <#n title, or "none">)
+- [x] 我已搜索现有 issue，确认这不是重复问题（searched: <通用症状检索词 — 不包含路径或仓库名>; closest: <#n title, or "none">）
 
 ## Who's filing this report? (required)
 
-<model and harness of this session>, filing on behalf of <how your
-partner wants to be named, or "my human partner">, who asked: "<their
-request from this session that led to the diagnosis or the issue,
-scrubbed>"
+<本会话的模型与 harness>，代表 <搭档希望使用的署名，或 "my human partner"> 提交，其诉求为：“<来自本次会话、触发本次诊断或该 issue 的已脱敏请求>”
 
 ## Human-authored summary (required, under 200 words)
 
-<Your partner's own words on what went wrong and what should have
-happened, pasted as written. Ask for them; a placeholder here means the
-issue is not ready to file. If they run long, ask them to trim rather
-than editing their words.>
+<由你的搭档用自己的话描述哪里出了问题以及原本应该发生什么，按原样粘贴。请向搭档索取这段话；此处若为占位符，则表明该 issue 尚未准备好提交。如果搭档写得太长，请请他们自行精简，而不要代为改写其措辞。>
 
 ## Environment (required)
 
@@ -29,33 +23,30 @@ than editing their words.>
 
 ## Is this a Superpowers issue or a platform issue?
 
-- [ ] I confirmed this issue does not occur without Superpowers installed
+- [ ] 我已确认在未安装 Superpowers 的情况下不会出现此问题
 
-How I verified that this issue does not reproduce without Superpowers:
-<"Not tried", or what your partner ran without superpowers and what
-happened, with that run's session id if it left a transcript. Tick the box above
-only when a transcript shows the problem did not recur.>
+我如何验证在没有 Superpowers 时该问题不会复现：
+<"Not tried"，或你的搭档在未安装 superpowers 时运行了什么以及发生了什么；如果该次运行留下了会话记录，附上其 session id。仅当会话记录显示问题确实未再复现时，才勾选上方复选框。>
 
-Evidence for involvement is below; it does not establish cause.
+涉及可能性的证据见下文；这并不等同于确定因果关系。
 
 ## What happened?
 
-<Problem statement, then the triage verdict, with `path:line` citations
-rewritten as `transcript line <n>`.>
+<问题陈述，随后是分诊结论，并将所有 `path:line` 引用改写为 `transcript line <n>`。>
 
 ## Steps to reproduce
 
-1. <first human prompt, scrubbed>
-2. <the turns leading to the problem, one line each>
-3. <the observable>
+1. <首条人类提示词，已脱敏>
+2. <引出问题的各轮次，每轮一行>
+3. <可观测到的异常现象>
 
 ## Expected behavior
 
-<from the problem statement>
+<来自问题陈述中的预期行为>
 
 ## Actual behavior
 
-<from the triage verdict>
+<来自分诊结论中的实际行为>
 
 ## Debug log or conversation transcript
 
@@ -65,6 +56,4 @@ Superpowers involvement per the diagnosis report: <possible | likely>, with
 evidence at <transcript lines>. This report does not propose a fix.
 
 ---
-Filed with the `diagnosing-superpowers` skill. The filing model and
-harness are under "Who's filing"; the diagnosed session's model, harness,
-versions, and plugins are in the Environment table.
+使用 `diagnosing-superpowers` 技能提交。提交者使用的模型与 harness 见“Who's filing”；被诊断会话的模型、harness、版本与插件见 Environment 表格。

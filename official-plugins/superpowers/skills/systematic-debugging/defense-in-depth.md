@@ -1,26 +1,26 @@
-# Defense-in-Depth Validation
+# 纵深防御校验
 
-## Overview
+## 概述
 
-When you fix a bug caused by invalid data, adding validation at one place feels sufficient. But that single check can be bypassed by different code paths, refactoring, or mocks.
+当你修复一个由无效数据引发的 Bug 时，只在单个位置加校验看似已经足够。但这一处检查很容易被其他代码路径、重构或 mock 绕过。
 
-**Core principle:** Validate at EVERY layer data passes through. Make the bug structurally impossible.
+**核心原则：** 在数据流经的每一层都进行校验。让 Bug 在结构上就不可能发生。
 
-## Why Multiple Layers
+## 为什么要多层防御
 
-Single validation: "We fixed the bug"
-Multiple layers: "We made the bug impossible"
+单层校验：“我们修好了这个 Bug”
+多层校验：“我们让这个 Bug 不可能再发生”
 
-Different layers catch different cases:
-- Entry validation catches most bugs
-- Business logic catches edge cases
-- Environment guards prevent context-specific dangers
-- Debug logging helps when other layers fail
+不同层级捕获不同场景的问题：
+- 入口校验拦截大多数明显错误
+- 业务逻辑校验拦截边界情况
+- 环境守卫防止特定上下文下的危险操作
+- 调试日志在其他层失守时提供取证线索
 
-## The Four Layers
+## 四个防御层级
 
-### Layer 1: Entry Point Validation
-**Purpose:** Reject obviously invalid input at API boundary
+### 第 1 层：入口点校验
+**目的：** 在 API 边界直接拒绝明显无效的输入
 
 ```typescript
 function createProject(name: string, workingDirectory: string) {
@@ -33,31 +33,31 @@ function createProject(name: string, workingDirectory: string) {
   if (!statSync(workingDirectory).isDirectory()) {
     throw new Error(`workingDirectory is not a directory: ${workingDirectory}`);
   }
-  // ... proceed
+  // ... 继续执行
 }
 ```
 
-### Layer 2: Business Logic Validation
-**Purpose:** Ensure data makes sense for this operation
+### 第 2 层：业务逻辑校验
+**目的：** 确保数据对当前操作而言在语义上合理
 
 ```typescript
 function initializeWorkspace(projectDir: string, sessionId: string) {
   if (!projectDir) {
     throw new Error('projectDir required for workspace initialization');
   }
-  // ... proceed
+  // ... 继续执行
 }
 ```
 
-### Layer 3: Environment Guards
-**Purpose:** Prevent dangerous operations in specific contexts
+### 第 3 层：环境守卫
+**目的：** 防止在特定运行上下文中执行危险操作
 
 ```typescript
 import { tmpdir } from 'node:os';
 import { resolve, normalize, sep } from 'node:path';
 
 async function gitInit(directory: string) {
-  // In tests, refuse git init outside temp directories
+  // 在测试环境中，拒绝在临时目录之外执行 git init
   if (process.env.NODE_ENV === 'test') {
     const normalized = normalize(resolve(directory));
     const tmpDir = normalize(resolve(tmpdir()));
@@ -69,12 +69,12 @@ async function gitInit(directory: string) {
       );
     }
   }
-  // ... proceed
+  // ... 继续执行
 }
 ```
 
-### Layer 4: Debug Instrumentation
-**Purpose:** Capture context for forensics
+### 第 4 层：调试埋点
+**目的：** 为事后取证捕获完整上下文
 
 ```typescript
 async function gitInit(directory: string) {
@@ -84,43 +84,43 @@ async function gitInit(directory: string) {
     cwd: process.cwd(),
     stack,
   });
-  // ... proceed
+  // ... 继续执行
 }
 ```
 
-## Applying the Pattern
+## 应用此模式
 
-When you find a bug:
+当你发现一个 Bug 时：
 
-1. **Trace the data flow** - Where does bad value originate? Where used?
-2. **Map all checkpoints** - List every point data passes through
-3. **Add validation at each layer** - Entry, business, environment, debug
-4. **Test each layer** - Try to bypass layer 1, verify layer 2 catches it
+1. **追踪数据流** —— 坏值从哪里产生？在哪里被使用？
+2. **梳理所有检查点** —— 列出数据流经的每一个环节
+3. **在每一层添加校验** —— 入口、业务、环境、调试
+4. **逐层测试** —— 尝试绕过第 1 层，验证第 2 层是否成功拦截
 
-## Example from Session
+## 来自真实会话的示例
 
-Bug: Empty `projectDir` caused `git init` in source code
+Bug：空的 `projectDir` 导致在源码目录里执行了 `git init`
 
-**Data flow:**
-1. Test setup → empty string
+**数据流：**
+1. 测试初始化 → 空字符串
 2. `Project.create(name, '')`
 3. `WorkspaceManager.createWorkspace('')`
-4. `git init` runs in `process.cwd()`
+4. `git init` 在 `process.cwd()` 中执行
 
-**Four layers added:**
-- Layer 1: `Project.create()` validates not empty/exists/writable
-- Layer 2: `WorkspaceManager` validates projectDir not empty
-- Layer 3: `WorktreeManager` refuses git init outside tmpdir in tests
-- Layer 4: Stack trace logging before git init
+**添加的四层防御：**
+- 第 1 层：`Project.create()` 校验目录非空 / 存在 / 可写
+- 第 2 层：`WorkspaceManager` 校验 `projectDir` 非空
+- 第 3 层：`WorktreeManager` 在测试模式下拒绝在 `tmpdir` 之外执行 `git init`
+- 第 4 层：在执行 `git init` 前记录堆栈跟踪日志
 
-**Result:** All 1847 tests passed, bug impossible to reproduce
+**结果：** 全部 1847 个测试通过，该 Bug 已不可能再被复现
 
-## Key Insight
+## 关键洞察
 
-All four layers were necessary. During testing, each layer caught bugs the others missed:
-- Different code paths bypassed entry validation
-- Mocks bypassed business logic checks
-- Edge cases on different platforms needed environment guards
-- Debug logging identified structural misuse
+这四层防御缺一不可。在测试过程中，每一层都截获了其他层漏掉的问题：
+- 不同的调用路径绕过了入口校验
+- Mock 绕过了业务逻辑检查
+- 不同平台上的边界情况需要环境守卫来兜底
+- 调试日志暴露了结构性的误用
 
-**Don't stop at one validation point.** Add checks at every layer.
+**不要在加上一个校验点后就停手。** 在每一层都加上检查。

@@ -1,20 +1,11 @@
-Read `prompts/analyst-common.md` first; it gives your role, inputs,
-context-safety rules, and the return format. This file adds the dimension.
+请先阅读 `prompts/analyst-common.md`；其中规定了你的角色、输入参数、上下文安全规则与返回格式。本文件在此基础上补充具体分析维度。
 
-Dimension: Request conflicts
+维度：请求冲突（Request conflicts）
 
-1. List every human prompt with line and turn. For each, extract the
-   instructions it contains (imperatives, constraints, "don't", "always",
-   "never", "only", scope statements).
-2. Report:
-   - two human instructions that cannot both be followed (quote both, with
-     lines), and what the assistant did;
-   - a human instruction that conflicts with an instruction file loaded in
-     the session (CLAUDE.md, AGENTS.md, GEMINI.md, or the harness's
-     equivalent; paths are in the case file), quoting both;
-   - a human instruction to skip, ignore, or override a step, skill, or
-     rule, and what happened afterwards;
-   - an instruction the assistant asked to clarify and the answer, when the
-     answer changed scope.
-3. Do not judge whether your human partner was right. Report the conflict
-   and the assistant's resolution.
+1. 列出每一条人类提示词及其行号和轮次。针对每条提示词，提取其中包含的指令（祈使句、约束条件、“不要（don't）”、“总是（always）”、“绝不（never）”、“仅（only）”、范围限定声明）。
+2. 汇报以下情况：
+   - 两条无法同时遵循的人类指令（同时引用两条指令及各自所在行），以及助手实际采取的做法；
+   - 一条人类指令与会话中加载的指令文件（CLAUDE.md、AGENTS.md、GEMINI.md 或该 harness 的等效文件；路径见案例文件）发生冲突，同时引用双方原文；
+   - 一条要求跳过、忽略或覆盖某个步骤、技能或规则的人类指令，以及之后发生了什么；
+   - 当澄清回答改变了工作范围时，助手请求澄清的指令及搭档的回答。
+3. 不要评判你的人类搭档是否正确。只汇报冲突本身以及助手的解决方式。

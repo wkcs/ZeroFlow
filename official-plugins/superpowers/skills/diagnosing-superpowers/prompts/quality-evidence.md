@@ -1,26 +1,11 @@
-Read `prompts/analyst-common.md` first; it gives your role, inputs,
-context-safety rules, and the return format. This file adds the dimension.
+请先阅读 `prompts/analyst-common.md`；其中规定了你的角色、输入参数、上下文安全规则与返回格式。本文件在此基础上补充具体分析维度。
 
-Dimension: Quality evidence
+维度：质量证据（Quality evidence）
 
-Judge the process against its own claims. This is not a code review; do
-not evaluate the code the session produced.
+对照会话自身的宣称来评判其过程。这不是代码审查；不要评价会话产出的代码质量。
 
-1. Tests: every test run (commands containing `test`, `pytest`, `npm test`,
-   `cargo test`, `go test`, `bats`, `bash tests/…`, or the project's runner
-   named in instruction files) with its result line. Report runs that
-   failed and what the assistant did next.
-2. Verification behind claims: find assistant text claiming done, fixed,
-   passing, verified, works, complete. For each, look backward in the same
-   turn for a tool result that shows it (a test run, a command output, a
-   diff). Report claims with no supporting result in that turn.
-3. Commits: every `git commit` with its message; compare each message to
-   the tool calls in the preceding turn(s). Report commits whose message
-   claims work that no tool call performed, and work performed that was
-   never committed when the agreed plan said it would be.
-4. Review feedback: where a reviewer (human or subagent) raised points,
-   find the response. Report points acknowledged but not acted on, and
-   points dismissed without a stated reason.
-5. Acceptance criteria: if the case file's problem statement or the
-   agreed plan states criteria, report each as met / not met /
-   not checked with the evidence line.
+1. 测试运行：列出每一次测试运行（包含 `test`、`pytest`、`npm test`、`cargo test`、`go test`、`bats`、`bash tests/…` 或指令文件中指定的项目测试运行器的命令）及其结果行。汇报失败的测试运行以及助手随后做了什么。
+2. 宣称背后的验证依据：找出助手文本中宣称已完成（done）、已修复（fixed）、已通过（passing）、已验证（verified）、可运行（works）、全部完成（complete）的表述。对于每一处宣称，在同一轮次内向前回溯，查找能够证明该宣称的工具结果（测试运行、命令输出、diff）。汇报在同一轮次内没有支撑结果的宣称。
+3. 提交记录（Commits）：列出每一次 `git commit` 及其提交信息；将每条提交信息与前面轮次中的工具调用进行比对。汇报提交信息声称完成了某项工作但没有任何工具调用执行过该工作的情况，以及已执行工作但在已达成一致的计划要求提交时却从未提交的情况。
+4. 审查反馈：当审查者（人类或子智能体）提出意见时，查找对应的回应。汇报已被口头确认但未付诸行动的意见，以及未说明理由就被驳回的意见。
+5. 验收标准：如果案例文件的问题陈述或已达成一致的计划中规定了验收标准，请结合证据行逐一汇报其状态为已满足（met）/ 未满足（not met）/ 未检查（not checked）。

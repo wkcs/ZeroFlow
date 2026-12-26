@@ -1,11 +1,5 @@
-# Batching Small Same-Shape Work
+# 批量处理同形小改动
 
-Part of superpowers:subagent-driven-development.
+属于 `superpowers:subagent-driven-development`。
 
-**Batch small same-shape work.** When the plan lists several tasks that are
-each a small, independent edit of the same kind — the same one-line fix,
-constant change, or field addition repeated across files — do not dispatch
-one subagent per task. Compose ONE dispatch brief listing every file and
-its change, send the whole batch to a single subagent, and review its diff
-as one unit. Reserve one-dispatch-per-task for work that needs its own
-judgment, its own tests, or its own review surface.
+**将同形小改动批量合并处理。** 当计划中列出若干个彼此独立、属于同一类型的小型修改任务时——例如重复跨多个文件执行的同款单行修复、常量修改或字段添加——不要为每个任务单独分派一个子智能体。请编写**一份**分派简报，逐一列出每个文件及其对应修改，将整批任务交给单个子智能体处理，并将其 diff 作为一个整体进行审查。把“每个任务单独分派”留给那些需要独立判断、独立测试或独立审查面的工作。

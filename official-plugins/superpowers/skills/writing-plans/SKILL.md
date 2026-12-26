@@ -1,112 +1,93 @@
 ---
 name: writing-plans
-description: Use when you have a spec or requirements for a multi-step task, before touching code
+description: "当你已有针对多步骤任务的规格说明或需求、且尚未动手编写代码时使用"
 ---
 
-# Writing Plans
+# 编写实施计划（Writing Plans）
 
-## Overview
+## 概述
 
-Write implementation plans for an engineer who has not seen this codebase or this spec. Assume they write idiomatic code in the project's language once they know the exact interface and the exact test, and that they will make a reasonable choice wherever the plan leaves one open. What they cannot know is what you decided: which files, which names and signatures, which values from the spec, which tests prove each task. Document those. Give them the whole plan as bite-sized tasks. DRY. YAGNI. TDD. Frequent commits.
+为一位既没见过这个代码库、也没见过这份规格说明的工程师编写实施计划。假设只要他们知道了确切的接口定义和确切的测试用例，就能用项目所用的语言写出地道的代码；而且只要计划里留有自由裁量的余地，他们也能做出合理选择。他们不可能凭空知道的，是你已经做出的决定：具体改哪些文件、用什么名称与函数签名、规格说明中的哪些具体数值、以及用哪些测试来证明每个任务已完成。把这些决定明确写进文档。把整份计划拆解成一口一个的小任务（bite-sized tasks）。贯彻 DRY、YAGNI、TDD 与高频小步提交的原则。
 
-**Announce at start:** "I'm using the writing-plans skill to create the implementation plan."
+**开始时宣告：** “我正在使用 `writing-plans` 技能来创建实施计划。”
 
-**Context:** If working in an isolated worktree, it should have been created via the `superpowers:using-git-worktrees` skill at execution time.
+**上下文：** 如果工作在隔离的 Git worktree 中，它应当已在执行阶段通过 `superpowers:using-git-worktrees` 技能创建好。
 
-**Save plans to:**
-- **Under ZeroFlow (required):** stage at `"$ZF_STAGE_DIR/impl-plan.md"` (include a valid `zeroflow-plan/v1` YAML fenced block so `sdd-execute` can dynamically expand parallel subtasks), register it via `zf artifact register --name impl-plan --from "$ZF_STAGE_DIR/impl-plan.md"` (read-only mirror at `.zeroflow/flows/<flow_id>/03-write-plan/plan/tasks.md`), and request approval via `zf_review_request`. Do NOT create `docs/superpowers/plans/` in the user's business repo and do NOT write directly into `.zeroflow/`.
-- **Outside ZeroFlow:** `docs/superpowers/plans/YYYY-MM-DD-<feature-name>.md` (user preferences override this default).
+**将计划保存至：**
+- **在 ZeroFlow 环境下（必需）：** 暂存至 `"$ZF_STAGE_DIR/impl-plan.md"`（需包含一个合法的 `zeroflow-plan/v1` YAML 围栏代码块，以便 `sdd-execute` 动态展开并行子任务），通过 `zf artifact register --name impl-plan --from "$ZF_STAGE_DIR/impl-plan.md"` 注册（只读镜像位于 `.zeroflow/flows/<flow_id>/03-write-plan/plan/tasks.md`），并通过 `zf_review_request` 请求审批。严禁在用户的业务仓库中创建 `docs/superpowers/plans/`，也严禁直接写入 `.zeroflow/`。
+- **在 ZeroFlow 之外：** `docs/superpowers/plans/YYYY-MM-DD-<feature-name>.md`（人类伙伴的偏好优先级高于此默认路径）。
 
-## Scope Check
+## 范围检查
 
-If the spec covers multiple independent subsystems, it should have been broken into sub-project specs during brainstorming. If it wasn't, suggest breaking this into separate plans — one per subsystem. Each plan should produce working, testable software on its own.
+如果规格说明涵盖了多个相互独立的子系统，它在头脑风暴阶段就应当已经被拆分为多个子项目规格说明。如果当时没有拆，请建议将其拆分为多份独立的计划——每个子系统一份计划。每份计划都应当能独立产出可运行、可测试的软件模块。
 
-## File Structure
+## 文件结构
 
-Before defining tasks, map out which files will be created or modified and what each one is responsible for. This is where decomposition decisions get locked in.
+在定义具体任务之前，先规划好要创建或修改哪些文件，以及每个文件各自承担什么职责。正是在这一步，模块分解决策被真正敲定。
 
-- Design units with clear boundaries and well-defined interfaces. Each file should have one clear responsibility.
-- You reason best about code you can hold in context at once, and your edits are more reliable when files are focused. Prefer smaller, focused files over large ones that do too much.
-- Files that change together should live together. Split by responsibility, not by technical layer.
-- In existing codebases, follow established patterns. If the codebase uses large files, don't unilaterally restructure - but if a file you're modifying has grown unwieldy, including a split in the plan is reasonable.
+- 设计边界清晰、接口明确的单元。每个文件应当只承担一项清晰的职责。
+- 当你能把全部代码同时装进脑海上下文中时，推理效果最好；当文件职责聚焦时，修改也更可靠。优先选择小而专注的文件，而不是大而全的文件。
+- 会一起变动的文件应当放在一起。按业务/职责边界拆分，而不是按技术层级硬切。
+- 在现有代码库中，遵循已建立的组织模式。如果现有代码库本身就使用大文件，不要擅自大规模重构——但如果你正在修改的文件已经变得臃肿难护，在计划中包含一次合理拆分是恰当的。
 
-This structure informs the task decomposition. Each task should produce self-contained changes that make sense independently.
+这份文件结构将直接指导后续的任务拆解。每个任务都应当产出彼此独立、自洽且言之有物的改动。
 
-## Task Right-Sizing
+## 任务粒度划分
 
-A task is the smallest unit that carries its own test cycle and is worth a
-fresh reviewer's gate. When drawing task boundaries: fold setup,
-configuration, scaffolding, and documentation steps into the task whose
-deliverable needs them; split only where a reviewer could meaningfully
-reject one task while approving its neighbor. Each task ends with an
-independently testable deliverable.
+一个任务是“自带完整测试闭环、且值得由一位全新审查者把关”的最小交付单元。在划定任务边界时：将环境准备、配置、脚手架和文档步骤折入真正需要它们的那个交付物任务中；只有当审查者有可能“驳回其中一个任务、同时批准相邻另一个任务”时，才把它们拆开。每个任务结束时都必须产出一个可独立测试的交付物。
 
-## Step Granularity
+## 步骤颗粒度
 
-**Each step is one action with a checkable result:**
-- "Write the failing test" - step
-- "Run it to make sure it fails" - step
-- "Implement the minimal code to make the test pass" - step
-- "Run the tests and make sure they pass" - step
-- "Commit" - step
+**每个步骤只做一件具有可核查结果的动作：**
+- “编写失败测试” —— 一个步骤
+- “运行测试确认其按预期失败” —— 一个步骤
+- “编写让测试通过的最简实现代码” —— 一个步骤
+- “运行测试确认全部通过” —— 一个步骤
+- “提交代码” —— 一个步骤
 
-## Plan Document Header
+## 计划文档头部模板
 
-**Every plan MUST start with this header:**
+**每份计划必须以如下头部开头：**
 
 ```markdown
-# [Feature Name] Implementation Plan
+# [功能名称] 实施计划
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **给智能体执行者的说明：** 必需配套子技能：使用 `superpowers:subagent-driven-development` 或 `superpowers:executing-plans` 逐个任务实施本计划。步骤使用复选框（`- [ ]`）语法追踪进度。
 
-**Goal:** [One sentence describing what this builds]
+**目标（Goal）：** [用一句话描述本计划要构建什么]
 
-**Architecture:** [2-3 sentences about approach]
+**架构（Architecture）：** [用 2–3 句话说明实现思路]
 
-**Tech Stack:** [Key technologies/libraries]
+**技术栈（Tech Stack）：** [关键技术与依赖库]
 
-**Spec:** [path to the spec/design doc this plan implements — the plan
-argues from the spec, so the spec travels with it; executors read both]
+**规格说明（Spec）：** [本计划所对应的规格/设计文档路径——计划的依据源于规格说明，因此两者必须随行，执行者需同时阅读]
 
-## Global Constraints
+## 全局约束（Global Constraints）
 
-[The spec's project-wide requirements — version floors, dependency limits,
-naming and copy rules, platform requirements — one line each, with exact
-values copied verbatim from the spec. Every task's requirements implicitly
-include this section.]
+[源自规格说明的项目级要求——版本号下限、依赖限制、命名与文案规则、平台要求——每条占一行，并从规格说明中一字不差地复制精确数值。每个任务的需求都隐式包含本节全部约束。]
 
-## Review Focus
+## 审查重点（Review Focus）
 
-[The five input classes or failure modes the spec implies but no task's
-tests exercise that are most likely to bite a person using this software
-— one line each, naming the input or condition and the behavior a
-reasonable person would expect, most likely first. The spec is a vision
-document: it says what the software must do, not everything it will
-meet, and its silence on an input is not permission for that input to
-break the program. Write the list here, once, with the spec in front of
-you. Then, for each line, add the test that pins it to the task that
-owns the code, in that task's own step style.]
+[列出规格说明隐含了、但当前没有任何任务的测试覆盖到的、最容易在实际使用中绊倒用户的 5 类输入或失败模式——每条占一行，写明触发条件与正常人预期的行为，按最可能发生排序。规格说明是一份愿景文档：它说明软件必须做什么，但不可能穷尽软件会遇到的所有输入；它对某种输入保持沉默，绝不意味着程序可以因该输入而崩溃。在手边摆着规格说明的情况下，在这里一次性列出清单。然后，针对清单中的每一行，把锁定该行为的测试补充到拥有对应代码的任务中，并遵循该任务的步骤风格。]
 
 ---
 ```
 
-## Task Structure
+## 任务结构模板
 
 ````markdown
-### Task N: [Component Name]
+### Task N: [组件名称]
 
-**Files:**
+**文件：**
 - Create: `exact/path/to/file.py`
 - Modify: `exact/path/to/existing.py`
 - Test: `tests/exact/path/to/test.py`
 
-**Interfaces:**
-- Consumes: [what this task uses from earlier tasks — exact signatures]
-- Produces: [what later tasks rely on — exact function names, parameter
-  and return types. A task's implementer sees only their own task; this
-  block is how they learn the names and types neighboring tasks use.]
+**接口约定：**
+- Consumes: [本任务依赖前置任务的哪些接口——写出精确的函数签名]
+- Produces: [后续任务会依赖本任务的哪些接口——写出精确的函数名、参数类型与返回类型。每个任务的执行者只能看到自己的任务；这个区块正是他们了解相邻任务所用名称与类型的唯一渠道。]
 
-- [ ] **Step 1: Write the failing test**
+- [ ] **Step 1: 编写失败测试**
 
 ```python
 def test_specific_behavior():
@@ -114,23 +95,21 @@ def test_specific_behavior():
     assert result == expected
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [ ] **Step 2: 运行测试以确认其失败**
 
 Run: `pytest tests/path/test.py::test_name -v`
 Expected: FAIL with "function not defined"
 
-- [ ] **Step 3: Implement `function(input: InputType) -> ResultType` in `exact/path/to/file.py`**
+- [ ] **Step 3: 在 `exact/path/to/file.py` 中实现 `function(input: InputType) -> ResultType`**
 
-One line on the approach when the signature and the test leave a choice
-(which library call, which data structure); a code block only for an
-algorithm they do not determine.
+当签名和测试已经框定了范围、但仍留有选择空间时（例如选用哪个库调用、哪种数据结构），用一句话说明实现思路；只有在签名和测试都无法唯一决定算法细节时，才贴出代码块。
 
-- [ ] **Step 4: Run test to verify it passes**
+- [ ] **Step 4: 运行测试以确认通过**
 
 Run: `pytest tests/path/test.py::test_name -v`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 5: 提交代码**
 
 ```bash
 git add tests/path/test.py src/path/file.py
@@ -138,73 +117,57 @@ git commit -m "add specific feature"
 ```
 ````
 
-## What a Step Contains
+## 每个步骤应包含的内容
 
-A step is done when the implementer can write exactly one reasonable thing
-from it. That is the whole requirement: unambiguous, not complete. Each kind
-of step carries what makes it unambiguous and nothing more:
+当执行者阅读某一步骤时，只能合理地写出唯一一种实现，这个步骤就算写到位了。这就是全部要求：无歧义，但不必替代写完所有代码。各类步骤各自承载使其“无歧义”所需的信息，不多也不少：
 
-- **A test step:** the test's name and its assertions, as code, with the
-  spec's exact values in them.
-- **A code step:** the exact signature (name, parameters, return type), the
-  file it lives in, and the specific values the spec pins. The implementer
-  writes the body. A body appears only for an algorithm the signature and
-  tests do not determine, or for exact copy the spec fixes.
-- **A verification step:** the command to run and the output that means it
-  passed.
-- **A reference to another task:** that task's Interfaces block says what
-  to use; the plan does not repeat that task's code.
+- **测试步骤：** 以代码形式给出测试名称及其断言，并在其中填入规格说明里的精确数值。
+- **编码步骤：** 给出精确的函数签名（名称、参数、返回类型）、所在文件路径，以及规格说明锁定的具体值。函数体由执行者自行编写。只有当签名与测试无法确定某个算法逻辑，或规格说明固定了精确的文案/文本时，才直接给出代码体。
+- **验证步骤：** 给出要运行的命令，以及代表通过的输出结果。
+- **引用其他任务：** 前置任务的「接口约定（Interfaces）」区块已经写明了可调用的内容；本计划不要重复粘贴那个任务的代码。
 
-A plan is the set of decisions the implementer cannot make alone. A plan
-longer than the code it describes has written the code instead. Lines that
-decide nothing ("TBD", "handle edge cases", "add appropriate validation",
-"write tests for the above", a type or function no task defines) are the
-opposite failure, and the self-review catches both.
+计划是“执行者无法独自做出的那些决定”的集合。一篇比它所描述的代码还要长的计划，实质上是在替人把代码写完。反之，那些什么决定也没做的空话（“待定（TBD）”、“处理边界情况”、“添加适当校验”、“为上述逻辑编写测试”，或者引用了任何任务都未定义的类型或函数）则是另一个极端错误——自检清单会把这两种毛病一并揪出来。
 
-## Self-Review
+## 自检清单
 
-After writing the complete plan, look at the spec with fresh eyes and check the plan against it. This is a checklist you run yourself — not a subagent dispatch.
+写完完整计划后，用全新的视角重新审视规格说明，并对照核查整份计划。这是一份由你亲自执行的自检清单——不要分派子智能体去做。
 
-**1. Spec coverage:** Skim each section/requirement in the spec. Can you point to a task that implements it? List any gaps.
+**1. 规格覆盖度：** 快速浏览规格说明中的每一节/每一项需求。你能明确指出是哪个任务实现了它吗？列出所有遗漏。
 
-**2. Step scan:** Every step must let the implementer write exactly one reasonable thing, and no step may carry more than that: a line that decides nothing is a gap, a function body the signature and tests already determine is a transcript. Fix both.
+**2. 步骤扫描：** 必须让执行者对每一步都能写出唯一合理的实现，且任何一步都不能承载过多信息：什么也没决定的句子属于缺口，而签名和测试已经能推导出来的函数体则是多余的抄录。把这两类问题都修掉。
 
-**3. Type consistency:** Do the types, method signatures, and property names you used in later tasks match what you defined in earlier tasks? A function called `clearLayers()` in Task 3 but `clearFullLayers()` in Task 7 is a bug.
+**3. 类型一致性：** 你在后面任务中使用的类型、方法签名和属性名称，是否与前面任务中定义的完全一致？在 Task 3 里叫 `clearLayers()`，到了 Task 7 变成 `clearFullLayers()`，这就是 Bug。
 
-**4. Review Focus:** For each input class or failure mode the spec implies, is there a task whose tests exercise it? The five uncovered ones most likely to bite a person go in the Review Focus section, and each line there gets its test added to the owning task. An empty section means you checked and found none, not that you skipped the check.
+**4. 审查重点核查：** 对于规格说明隐含的每一类输入或失败模式，是否都有某个任务的测试覆盖了它？把最容易在实际使用中绊倒用户的 5 个未覆盖项写入「审查重点（Review Focus）」章节，并把对应测试逐条补充到拥有相关代码的任务里。如果该章节为空，必须意味着你核查过且确实没有遗漏，而不是跳过了这项检查。
 
-**5. Proportion:** Compare the plan's length to the spec's. A plan several times longer than the spec it implements is a transcript of the program, not a plan. If code blocks are most of the document, replace bodies with signatures, test names and assertions, and check that each step is still unambiguous.
+**5. 篇幅比例：** 对比计划篇幅与规格说明篇幅。如果一份计划的长度达到它所实现规格说明的好几倍，那它就是一份程序抄录本，而不是计划。如果文档大部分被代码块占满，请把函数体替换为签名、测试名和断言，同时确认每一步依然毫无歧义。
 
-If you find issues, fix them inline. No need to re-review — just fix and move on. If you find a spec requirement with no task, add the task.
+如果发现问题，当场直接修改。不需要重新走一遍完整审查——修完继续即可。如果发现规格说明里的某项需求没有任何任务对应，就补上这个任务。
 
-## Execution Handoff
+## 执行交接
 
-After saving and self-reviewing the plan, link it for your human partner
-to read. If they have already explicitly supplied an execution method, ask
-them to review the plan and confirm it captures what they want; wait for that
-review before implementation, then use the preserved method. Otherwise, ask
-them to review the plan and choose an execution method before implementation.
+保存并完成计划自检后，附上链接请人类伙伴审阅。如果对方此前已经明确指定了执行方式，请请求他们审阅计划并确认是否准确传达了他们的意图；等待对方审阅确认后再开始实施，并沿用他们指定的执行方式。否则，请他们审阅计划并在开始实施前选择一种执行方式。
 
-**When no execution method has already been supplied:**
+**当尚未指定执行方式时：**
 
-**"Plan complete and saved to `docs/superpowers/plans/<filename>.md`. Please review the plan. Which execution approach would you prefer?**
+**“计划已完成并保存至 `docs/superpowers/plans/<filename>.md`。请审阅这份计划。你更倾向于哪种执行方式？**
 
-- **Subagent-driven** - A fresh subagent implements each task and a fresh reviewer checks it before the next one starts, then a whole-branch review at the end. Most thorough; costs a fresh context per task and per review.
-- **Native** - I implement every task myself in this session, the way this harness runs work, then one fresh reviewer on the most capable model checks the whole branch. Cheapest and fastest; no independent review until the end. Runs well with a mid-tier session model, since the plan carries the design.
+- **子智能体驱动（Subagent-driven）** - 由全新的子智能体逐个实现每个任务，并在下一个任务开始前由全新的审查者进行核查，最后再做一次全分支审查。最为严谨彻底；每个任务和每次审查都会消耗一个全新上下文。
+- **本地原生（Native）** - 由我在当前会话中按常规工作流亲自实现每个任务，最后再由使用最强模型的一位全新审查者检查整个分支。成本最低、速度最快；但在收尾前没有独立审查。由于计划本身已经承载了完整设计，即使用中等档位模型运行会话也能表现良好。
 
-**For this plan I recommend <one of the two>, because <one sentence from the plan: how much the tasks depend on each other's interfaces, how many there are, what a shipped mistake would cost>. Does the plan capture what you want, and which approach should we use?"**
+**针对这份计划，我推荐 <二者之一>，因为 <结合本计划给出的一句话理由：任务间对彼此接口的依赖程度、任务总数、以及线上出错的代价>。这份计划是否准确体现了你的意图？我们应该采用哪种执行方式？”**
 
-**When an execution method has already been supplied:**
+**当已经指定了执行方式时：**
 
-**"Plan complete and saved to `docs/superpowers/plans/<filename>.md`. Please review the plan. Does it capture what you want?"**
+**“计划已完成并保存至 `docs/superpowers/plans/<filename>.md`。请审阅这份计划。它是否准确体现了你的意图？”**
 
-**If Subagent-driven chosen:**
-- **REQUIRED SUB-SKILL:** Use superpowers:subagent-driven-development
+**如果选择了子智能体驱动（Subagent-driven）：**
+- **必需子技能：** 使用 `superpowers:subagent-driven-development`
 
-**If Native chosen:**
-- **REQUIRED SUB-SKILL:** Use superpowers:executing-plans
+**如果选择了本地原生（Native）：**
+- **必需子技能：** 使用 `superpowers:executing-plans`
 
-## ZeroFlow Workflow Integration
+## ZeroFlow 工作流集成
 
-- **Dynamic DAG block:** end the plan with a `zeroflow-plan` fenced block (`schema: zeroflow/v1`, `tasks:` with unique `id`, acyclic `depends_on`, and `inputs.scope` / `inputs.acceptance` / `inputs.verify_cmd`) so `sdd-execute` can expand independent tasks into isolated Git worktrees.
-- **Approval & handoff:** call `zf_review_request` (or `zf review request --artifact impl-plan`). On exit code `5`, end your turn and wait for human approval. Once approved, call `zf node finish --output next --summary "..."` — ZeroFlow automatically advances into `sdd-execute`.
+- **动态 DAG 代码块：** 在计划末尾附带一个 `zeroflow-plan` 围栏代码块（`schema: zeroflow/v1`，`tasks:` 列表中包含唯一的 `id`、无环的 `depends_on`，以及 `inputs.scope` / `inputs.acceptance` / `inputs.verify_cmd`），以便 `sdd-execute` 能够将相互独立的任务展开到隔离的 Git worktree 中并行执行。
+- **审批与交接：** 调用 `zf_review_request`（或 `zf review request --artifact impl-plan`）。遇到退出码 `5` 时，结束当前轮次并等待人类审批。一旦获得批准，调用 `zf node finish --output next --summary "..."` —— ZeroFlow 会自动推进到 `sdd-execute`。

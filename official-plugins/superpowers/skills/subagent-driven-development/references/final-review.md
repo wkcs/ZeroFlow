@@ -1,59 +1,17 @@
-# Final Review and Finish
+# 终审与收尾
 
-Part of superpowers:subagent-driven-development. Every task in the plan is
-complete.
+属于 `superpowers:subagent-driven-development`。计划中的每个任务均已完成。
 
-Before building the review package, finish the plan's own closing sections.
-The last task's brief ends at the first plan-level heading after that task
-(`task-brief` names it on stderr when it stops), so nothing from that heading
-to the end of the plan was in any task brief. Read those sections in the plan
-and run every check they name, comparing each `Expected:` line (dispatching a
-fix subagent if a check fails) before starting the final review. Notes the
-author wrote about writing or handing off the plan (self-review, execution
-handoff) are not steps.
+在构建终审审查包之前，先完成计划自身的收尾章节。最后一个任务的简报会在该任务之后出现的第一个计划级标题处截断（`task-brief` 在停止时会在 stderr 中打印该标题名称），因此从该标题到计划文件末尾之间的内容从未进入过任何任务简报。在开始终审之前，阅读计划中的这些后续章节并运行其中点名的每一项检查，逐行比对每个 `Expected:` 输出（若某项检查失败，分派一个修复子智能体处理）。计划作者所写的关于编写或交接计划的说明（如自审注记、执行交接说明）不属于执行步骤。
 
-The final whole-branch review gets a package too: run
-`bash scripts/review-package PLAN_FILE MERGE_BASE HEAD` by its absolute path,
-from the working tree you're executing in (MERGE_BASE = the commit the
-branch started from, e.g. `git merge-base main HEAD`) and include the
-printed path in the final review dispatch, so the final reviewer reads
-one file instead of re-deriving the branch diff with git commands. Dispatch
-on the most capable available model (see SKILL.md's Model Selection), using
-superpowers:requesting-code-review's
-[code-reviewer.md](../../requesting-code-review/code-reviewer.md). Point it at
-the ledger's deferred-minor and parked lines so it can triage which must be
-fixed before merge.
+覆盖整个分支的终审同样需要生成审查包：在当前执行的工作树目录通过绝对路径运行 `bash scripts/review-package PLAN_FILE MERGE_BASE HEAD`（其中 MERGE_BASE 为本分支分叉起点的提交，例如 `git merge-base main HEAD`），并将打印出的路径附在终审分派提示词中，以便终审者一次读取文件，而不必自己用 git 命令重新推导分支 diff。务必使用当前可用的最强模型分派终审（见 SKILL.md「模型选择」章节），模板使用 `superpowers:requesting-code-review` 的 [code-reviewer.md](../../requesting-code-review/code-reviewer.md)。同时将账本中记录的延后 Minor 项（deferred-minor）与挂起项（parked）指给终审者，使其能够分拣出哪些必须在合并前修复。
 
-If the final whole-branch review returns findings, dispatch ONE fix subagent
-with the complete findings list — not one fixer per finding.
-Per-finding fixers each rebuild context and re-run suites; a real
-session's final-review fix wave cost more than all its tasks combined.
-Then run exactly one scoped re-review of the fix wave
-(`bash scripts/review-package PLAN_FILE FIX_BASE HEAD` by its absolute path,
-from the working tree you're executing in, over the fix range,
-[re-review-prompt.md](../re-review-prompt.md)).
-Adjudicate any residual findings as in the fix loop's breaker
-(references/fix-loop.md): park with rulings, or rule on the load-bearing
-ones and ledger what you decided. Only the four things that stop a running
-plan (top of SKILL.md) stop you here. There is no second fix wave —
-residual load-bearing findings surface to your human partner when
-finishing-a-development-branch presents the options.
+如果整个分支的终审返回了发现，分派**一名**修复子智能体并附上完整的发现列表——切勿为每条发现单独派一个修复者。按条分派修复者会导致每个子智能体各自重建上下文并重跑测试套件；曾有真实会话的终审修复波次，开销超过了前面所有任务的总和。随后针对该次修复波次运行**恰好一次**局部复审（在当前执行的工作树目录通过绝对路径对修复提交范围运行 `bash scripts/review-package PLAN_FILE FIX_BASE HEAD`，使用 [re-review-prompt.md](../re-review-prompt.md)）。若复审后仍有残留发现，按修复循环中的熔断器规则（`references/fix-loop.md`）处理：附带裁决挂起，或对承重（load-bearing）问题做出裁决并将决定记入账本。此处能让你停下来的依然只有 SKILL.md 开头规定的那四件事。没有第二轮终审修复波次——残留的承重发现将在 `finishing-a-development-branch` 呈现合并/收尾选项时一并呈报给你的人类协作者。
 
-### Finish
+### 收尾
 
-Before you delete anything, collect every ledger line containing `Ruling:` —
-preflight rulings, parked findings, breaker adjudications, all of them — into
-your final message under "Rulings I made", in the order you made them, each
-with what it costs if wrong, and every `minor (deferred)` line under
-"Deferred minors". Both lists are exhaustive: if the ledger holds a
-ruling, the list holds it. That list is the only place the decisions you
-took on your human partner's behalf reach them — they read it and rework
-whatever you got wrong. A ruling that dies with the workspace was a decision
-made in secret.
+在删除任何东西之前，收集账本中所有包含 `Ruling:` 的条目——包括起飞前扫描（preflight）裁决、挂起发现、熔断器裁决，无一遗漏——按你做出决定的时间顺序整理到你最终回复消息的「我做出的裁决（Rulings I made）」一节中，每条都附带“若判错的代价”；同时将所有 `minor (deferred)` 行整理到「延后处理的 Minor 项（Deferred minors）」一节中。两份清单都必须穷尽无遗：只要账本里有的裁决，清单里就必须有。这份清单是你代人类协作者所做决策能传达到对方手中的唯一途径——对方会审阅它，并对你判断失误之处返工修正。随工作区一起被删掉的裁决，等同于背着协作者偷偷做决定。
 
-When the final whole-branch review is clean and its fixes are merged,
-delete this plan's workspace (`rm -rf <workspace>`) — the git history is
-the record now. Sibling directories belong to other plans; leave them
-alone.
+当整个分支的终审干净通过且修复已合并后，删除当前计划的工作区（`rm -rf <workspace>`）——此时 git 提交历史已经是正式记录。相邻的同级目录属于其他计划；不要碰它们。
 
-Use superpowers:finishing-a-development-branch.
+使用 `superpowers:finishing-a-development-branch`。

@@ -1,67 +1,25 @@
-## Subagent dispatch requires multi-agent support
+## 子智能体派发需要多智能体支持
 
-Which tools you get depends on the multi-agent version your model
-preset selects (current presets run V2; older ones run V1). Trust your
-actual tool list over any table — including this one — when they
-disagree.
+你能获取哪些工具取决于所选模型预设对应的多智能体版本（当前预设运行 V2；较旧的预设运行 V1）。当实际工具列表与任何文档表格（包括本表）不一致时，一律以你的实际工具列表为准。
 
-- **Spawning:** give children a clean context with
-  `spawn_agent {fork_turns: "none"}`; the default `"all"` copies your
-  entire transcript into the child. On Codex 0.145+, role files under
-  `~/.codex/agents/` attach to isolated forks via `agent_type`.
-  Full-history forks (`fork_turns: "all"`) reject `model`,
-  `reasoning_effort`, and `agent_type` overrides — use
-  `fork_turns: "none"`.
-- **Fix rounds:** resume the implementer with `followup_task` — it
-  delivers your message, triggers a turn, and transparently reloads a
-  child the harness evicted. Never dispatch a fresh implementer on the
-  theory that a spawned agent cannot be messaged again; on V2 it
-  always can.
-- **Lifecycle:** V2 has no `close_agent`. Finished children are
-  evicted automatically when slots are needed; leaving them unclosed
-  costs nothing. Only V1 sessions have `close_agent` — there, close
-  reviewers when their review returns, and close each implementer
-  after its task's review passes.
-- **Model names:** never copy a model name from a skill, table, or old
-  session into `spawn_agent` without checking it against your current
-  spawn allowlist — V2 accepts only V2-capable presets and hard-errors
-  on the rest.
+- **创建子智能体（Spawning）：** 使用 `spawn_agent {fork_turns: "none"}` 为子智能体提供干净的上下文；默认值 `"all"` 会把你完整的对话记录都复制进子智能体。在 Codex 0.145+ 上，位于 `~/.codex/agents/` 下的角色文件可通过 `agent_type` 挂载到隔离分支上。完整历史分叉（`fork_turns: "all"`）会拒绝 `model`、`reasoning_effort` 和 `agent_type` 覆盖参数——请使用 `fork_turns: "none"`。
+- **修复轮次（Fix rounds）：** 使用 `followup_task` 恢复原有的实现者——它会投递你的消息、触发新回合，并透明地重新加载已被运行环境回收的子智能体。切勿以“已创建的智能体无法再次接收消息”为由重新派发一个全新的实现者；在 V2 中总是可以继续发送消息的。
+- **生命周期：** V2 没有 `close_agent`。已完成的子智能体会在需要槽位时自动被回收；不关闭它们不会产生任何额外成本。只有 V1 会话才拥有 `close_agent`——在 V1 中，评审者返回评审结果后应关闭评审者，而在每个任务评审通过后再关闭对应的实现者。
+- **模型名称：** 切勿未经核对当前派发允许列表（spawn allowlist），就直接从技能、表格或旧会话中复制模型名称填入 `spawn_agent` —— V2 仅接受支持 V2 的预设，遇到其他名称会直接报硬错误。
 
-## Waiting on children
+## 等待子智能体
 
-`wait_agent` is an event subscription, not a poll: a long wait wakes
-the moment a child produces mailbox activity, with the same latency as
-a short one. Short-timeout polling buys nothing and costs a tool call —
-and a context rebill — per poll. In measured sessions, roughly
-two-thirds of all wait calls were short polls that timed out.
+`wait_agent` 是事件订阅，而不是轮询：只要子智能体在邮箱中产生任何活动，长时等待会立即唤醒，其延迟与短时等待完全一致。短超时轮询没有任何收益，反而每次轮询都会浪费一次工具调用并触发一次上下文重计费。在实测会话中，大约三分之二的等待调用都是最终超时的短轮询。
 
-- While you still have local work, do not wait at all. A completed
-  child's final answer is pushed into your mailbox and arrives with
-  your next turn.
-- When you are genuinely idle with children outstanding, wait in
-  bounded stretches: `wait_agent` with `timeout_ms` 300000-600000
-  (5-10 minutes). After each stretch — wake or timeout — post one
-  status line, run `list_agents`, and chase any child that finished
-  without reporting. Never stack polls shorter than five minutes; the
-  event subscription wakes a bounded stretch just as fast as a short
-  one.
-- Completion mail cannot wake an idle controller (it is delivered
-  without triggering a turn); covering that idle window is
-  `wait_agent`'s only job. A stretch that times out with no activity
-  is your cue to reconcile, not to shorten the next stretch.
+- 当你手头仍有本地工作可做时，完全不需要等待。已完成子智能体的最终答复会被推入你的邮箱，并在你的下一回合自动送达。
+- 当你确实处于空闲状态且仍有子智能体未完成时，请采用**有界长等待**：调用 `wait_agent` 并设置 `timeout_ms` 为 `300000-600000`（5–10 分钟）。每次等待结束（无论是被唤醒还是超时）后，输出一行状态说明，运行 `list_agents`，并对已完成却未汇报的子智能体进行追问。切勿连续堆叠短于 5 分钟的轮询；事件订阅机制对有界长等待的唤醒速度与短等待一样快。
+- 子智能体的完成邮件无法唤醒处于完全空闲状态的控制器（邮件投递不会自动触发回合）；覆盖这段空闲窗口正是 `wait_agent` 存在的唯一目的。如果一段等待超时且没有任何活动，这是提醒你去对账核查状态，而不是让你缩短下一段等待时间。
 
-## Model routing on spawns
+## 派发时的模型路由
 
-Every `spawn_agent` you issue — including when you are yourself a
-spawned child running a fan-out — sets `model` AND `reasoning_effort`
-explicitly, per the Model Selection rules of the skill you are
-executing. Setting `model` alone is a trap: the child's effort
-silently resets to that model's default, not to yours.
+你发起的每一次 `spawn_agent` —— 包括当你自己也是一个正在执行扇出（fan-out）的子智能体时 —— 都必须按照正在执行的技能中的“模型选择（Model Selection）”规则，显式同时设置 `model` 和 `reasoning_effort`。只设置 `model` 是一个常见陷阱：子智能体的推理强度会静默重置为该模型的默认值，而不是沿用你的设定。
 
-Ask your human partner to add a machine-level backstop to
-`~/.codex/config.toml` so any spawn that slips through still routes to
-a deliberate tier instead of silently inheriting the session's most
-expensive model:
+请请求你的人类协作者在 `~/.codex/config.toml` 中配置机器级兜底策略，确保任何漏设参数的派发仍能路由到预设的合理层级，而不是静默继承主会话最昂贵的模型：
 
 ```toml
 [agents]
@@ -69,10 +27,9 @@ default_subagent_model = "<a mid-tier model from your spawn allowlist>"
 default_subagent_reasoning_effort = "medium"
 ```
 
-## Environment Detection
+## 环境探测
 
-Skills that create worktrees or finish branches should detect their
-environment with read-only git commands before proceeding:
+会创建工作树（worktree）或收尾分支的技能，在继续执行前应先使用只读 git 命令探测当前环境：
 
 ```bash
 GIT_DIR=$(cd "$(git rev-parse --git-dir)" 2>/dev/null && pwd -P)
@@ -80,30 +37,18 @@ GIT_COMMON=$(cd "$(git rev-parse --git-common-dir)" 2>/dev/null && pwd -P)
 BRANCH=$(git branch --show-current)
 ```
 
-- `GIT_DIR != GIT_COMMON` → already in a linked worktree (skip creation)
-- `BRANCH` empty → detached HEAD (cannot branch/push/PR from sandbox)
+- `GIT_DIR != GIT_COMMON` → 已处于关联工作树（linked worktree）中（跳过创建步骤）
+- `BRANCH` 为空 → 处于游离 HEAD（detached HEAD）状态（在沙盒中无法直接建分支/推送/创建 PR）
 
-See `using-git-worktrees` Step 0 and `finishing-a-development-branch`
-Step 2 for how each skill uses these signals.
+具体如何利用这些信号，请参见 `using-git-worktrees` 第 0 步与 `finishing-a-development-branch` 第 2 步。
 
-In Codex App, a manual `git worktree add` leaves the App task bound to
-the parent checkout: its diff view, branch, and PR controls keep
-showing the parent while your commands write elsewhere. Native
-task/worktree tools may be deferred — search your tool catalog before
-deciding Step 1a does not apply. If you fall back to `git worktree add`
-anyway, tell your human partner before the first write. Codex CLI's
-`create_worktree` does not move the task either: run everything in the
-`workspaceRoot` it returns, and pass `ref` when you need a base other
-than the remote default branch.
+在 Codex App 中，手动执行 `git worktree add` 会导致 App 任务依然绑定在父级检出目录上：它的 Diff 视图、分支和 PR 控件会继续显示父级目录，而你的命令却写入了别处。原生的任务/工作树工具可能是延迟加载的——在断定第 1a 步不适用之前，请先搜索你的工具目录。如果你最终仍然回退到 `git worktree add`，请在第一次写入文件之前先告知你的人类协作者。Codex CLI 的 `create_worktree` 也不会自动切换当前任务的所在目录：所有操作都应在其返回的 `workspaceRoot` 中运行，当你需要基于非远端默认分支的基线创建时，请传入 `ref` 参数。
 
-## Codex App Finishing
+## Codex App 收尾流程
 
-When the sandbox blocks branch/push operations (detached HEAD in an
-externally managed worktree), the agent commits all work and informs
-the user to use the App's native controls:
+当沙盒阻止创建分支或推送操作时（例如在外部托管工作树中处于游离 HEAD 状态），智能体应提交所有工作并告知用户使用 App 的原生控件完成收尾：
 
-- **"Create branch"** — names the branch, then commit/push/PR via App UI
-- **"Hand off to local"** — transfers work to the user's local checkout
+- **“Create branch”** — 为分支命名，然后通过 App 界面完成提交/推送/PR
+- **“Hand off to local”** — 将工作成果移交至用户的本地检出目录
 
-The agent can still run tests, stage files, and output suggested branch
-names, commit messages, and PR descriptions for the user to copy.
+智能体仍然可以运行测试、暂存文件，并输出建议的分支名称、提交信息以及 PR 描述供用户复制使用。

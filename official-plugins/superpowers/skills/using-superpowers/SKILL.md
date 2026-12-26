@@ -1,66 +1,66 @@
 ---
 name: using-superpowers
-description: Use when starting any conversation - establishes how to find and use skills, requiring skill invocation before ANY response including clarifying questions
+description: 当开始任何对话时使用 — 确立如何查找与使用技能的规范，要求在作出任何响应（包括提出澄清问题）之前先调用适用技能
 ---
 
 <SUBAGENT-STOP>
-If you were dispatched as a subagent to execute a specific task, ignore this skill.
+如果你是作为子智能体被派发去执行特定任务的，请忽略本技能。
 </SUBAGENT-STOP>
 
 <EXTREMELY-IMPORTANT>
-If you think there is even a 1% chance a skill might apply to what you are doing, you ABSOLUTELY MUST invoke the skill.
+只要你觉得某个技能哪怕只有 1% 的可能性适用于你正在做的事情，你都**绝对必须**调用该技能。
 
-IF A SKILL APPLIES TO YOUR TASK, YOU DO NOT HAVE A CHOICE. YOU MUST USE IT.
+如果某项技能适用于你的任务，你没有选择的余地——你必须使用它。
 
-This is not negotiable. You cannot rationalize your way out of this.
+这一点没有商量余地，你不能用任何借口为自己开脱而不去使用它。
 </EXTREMELY-IMPORTANT>
 
-## The Rule
+## 核心规则
 
-**Invoke relevant or requested skills BEFORE any response or action** — including clarifying questions, exploring the codebase, or checking files. If it turns out wrong for the situation, you don't have to use it.
+**在作出任何响应或采取任何行动之前，先调用相关或被请求的技能** —— 包括提出澄清问题、探索代码库或检查文件。如果读完后发现它不适合当前情况，你无需硬套使用。
 
-**Before entering plan mode:** if you haven't already brainstormed, invoke the brainstorming skill first.
+**进入规划模式（plan mode）之前：** 如果尚未进行过头脑风暴，必须先调用 `brainstorming` 技能。
 
-Then announce "Using [skill] to [purpose]" and follow the skill exactly. If it has a checklist, create a todo per item.
+随后声明“正在使用 [技能名] 来 [目的]”，并严格按该技能要求执行。如果技能中包含检查清单，请为每一项创建一个待办事项（todo）。
 
-## Skill Priority
+## 技能优先级
 
-When multiple skills apply, process skills come first — they set the approach, then implementation skills (frontend-design, etc.) carry it out. Brainstorming and systematic-debugging are Superpowers' most common process skills, but the rule holds for any of them.
+当多个技能同时适用时，流程类技能（process skills）优先——它们决定推进方法；随后再由实现类技能（如 `frontend-design` 等）负责具体落地。`brainstorming` 和 `systematic-debugging` 是 Superpowers 中最常用的流程类技能，但这一优先级规则适用于所有流程类技能。
 
-- "Let's build X" → superpowers:brainstorming first, then implementation skills.
-- "Fix this bug" → superpowers:systematic-debugging first, then domain skills.
+- “我们来构建 X” → 先使用 `superpowers:brainstorming`，再使用实现类技能。
+- “修复这个 bug” → 先使用 `superpowers:systematic-debugging`，再使用领域技能。
 
-## Red Flags
+## 红旗警告
 
-These thoughts mean STOP—you're rationalizing:
+当你脑中浮现以下念头时，立即停下——你正在寻找借口合理化：
 
-| Thought | Reality |
-|---------|---------|
-| "This is just a simple question" | Questions are tasks. Check for skills. |
-| "I need more context first" | Skill check comes BEFORE clarifying questions. |
-| "Let me explore the codebase first" | Skills tell you HOW to explore. Check first. |
-| "I can check git/files quickly" | Files lack conversation context. Check for skills. |
-| "Let me gather information first" | Skills tell you HOW to gather information. |
-| "This doesn't need a formal skill" | If a skill exists, use it. |
-| "I remember this skill" | Skills evolve. Read current version. |
-| "This doesn't count as a task" | Action = task. Check for skills. |
-| "The skill is overkill" | Simple things become complex. Use it. |
-| "I'll just do this one thing first" | Check BEFORE doing anything. |
-| "This feels productive" | Undisciplined action wastes time. Skills prevent this. |
-| "I know what that means" | Knowing the concept ≠ using the skill. Invoke it. |
+| 念头 | 事实 |
+|------|------|
+| “这只是一个简单的问题” | 问题也是任务。先检查是否有适用技能。 |
+| “我需要先了解更多上下文” | 检查技能必须在提出澄清问题**之前**进行。 |
+| “让我先探索一下代码库” | 技能会告诉你**如何**探索。先检查技能。 |
+| “我可以先快速看一眼 git 或文件” | 文件里没有对话上下文。先检查技能。 |
+| “让我先收集一些信息” | 技能会告诉你**如何**收集信息。 |
+| “这不需要动用正式技能” | 只要存在对应技能，就必须使用。 |
+| “我记得这个技能怎么写的” | 技能会持续演进。请阅读当前版本。 |
+| “这不算是一个任务” | 只要有行动就算任务。先检查技能。 |
+| “用这个技能太小题大做了” | 看似简单的事往往会变复杂。请使用它。 |
+| “我先做完这件小事再说” | 在做**任何事之前**先检查技能。 |
+| “这样做感觉很高效” | 缺乏纪律的行动只会浪费时间。技能正是为了防止这一点。 |
+| “我知道那个概念是什么意思” | 知道概念 ≠ 使用技能。请实际调用它。 |
 
-## Platform Adaptation
+## 平台适配
 
-If your harness appears here, read its reference file for special instructions:
+如果你的运行环境出现在下方列表中，请阅读对应的参考文件以获取专门说明：
 
-- Claude Code: `references/claude-code-tools.md`
-- Codex: `references/codex-tools.md`
-- Pi: `references/pi-tools.md`
-- Antigravity: `references/antigravity-tools.md`
-- Hermes Agent: `references/hermes-tools.md`
-- Muse: `references/muse-tools.md`
-- ZeroFlow: `references/zeroflow-tools.md`
+- Claude Code：`references/claude-code-tools.md`
+- Codex：`references/codex-tools.md`
+- Pi：`references/pi-tools.md`
+- Antigravity：`references/antigravity-tools.md`
+- Hermes Agent：`references/hermes-tools.md`
+- Muse：`references/muse-tools.md`
+- ZeroFlow：`references/zeroflow-tools.md`
 
-## User Instructions
+## 用户指令
 
-User instructions (CLAUDE.md, AGENTS.md, GEMINI.md, etc, direct requests) take precedence over skills, which in turn override default behavior. Only skip skill workflows or instructions when your human partner has explicitly told you to.
+用户指令（`CLAUDE.md`、`AGENTS.md`、`GEMINI.md` 等以及直接提出的要求）优先级高于技能，而技能优先级高于默认行为。只有当你的人类协作者明确告诉你可以跳过时，才能跳过技能工作流或相关指令。

@@ -1,18 +1,9 @@
-# The Branch Guard
+# 分支守卫（Branch Guard）
 
-Part of superpowers:subagent-driven-development. Follow it in Setup,
-before you dispatch Task 1: implementers commit on the branch you are on.
+属于 `superpowers:subagent-driven-development`。在「准备工作」阶段、分派 Task 1 之前必须严格遵守：实现者会在你当前所处的分支上创建提交。
 
-**Branch before your first edit.** Run `git branch --show-current`. If it
-prints `main` or `master`, create a branch for this plan before touching
-any file (a worktree via superpowers:using-git-worktrees, or at least
-`git switch -c <plan-file-basename>`), and make every commit there. This
-is not a stop: it needs no permission, so do it and keep going. Commit on
-main only when your human partner has said in so many words to work on
-main. "Execute the plan", "implement it" and "go ahead" are requests to do
-the work, not consent to put it on main. Name the branch in your final
-message.
+**首次编辑前先切分支。** 运行 `git branch --show-current`。如果输出为 `main` 或 `master`，在触及任何文件之前先为当前计划创建一条新分支（通过 `superpowers:using-git-worktrees` 创建工作树，或者至少执行 `git switch -c <plan-file-basename>`），之后的所有提交都落在该分支上。这不是需要停下来请示的阻塞点：不需要征求许可，直接执行并继续推进。只有当你的人类协作者用明确无误的字眼要求在 `main` 上工作时，才直接在 `main` 上提交。“执行这个计划”、“实现它”和“继续做”只是要求你干活，并不是同意把提交直接放到 `main` 上。在你的最终回复消息中写明所用的分支名称。
 
-| Excuse | Reality |
-|--------|---------|
-| "They said implement it, and the repo is on main, so main is fine" | The request is to do the work, not where to put it. Branch first; they merge when they're ready. |
+| 借口 | 事实 |
+|------|------|
+| “对方说直接实现，而且仓库当前就在 `main` 上，所以在 `main` 上改就行” | 对方要求的是“完成这项工作”，而不是“把提交放进 `main`”。先切分支；等对方准备好时再合并。 |

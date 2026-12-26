@@ -1,6 +1,6 @@
 ---
 name: zf-orchestrator
-description: Use on every ZeroFlow orchestrator or sub-workflow orchestrator session, including after compaction or resume, before dispatching nodes, evaluating worker completions, handling rework loops, expanding dynamic subgraphs, or archiving a flow
+description: 当启动或恢复任何 ZeroFlow 编排器或子工作流编排器会话（包括压缩后恢复）时使用，在派发节点、评估执行节点完成情况、处理返工循环、裂化动态子图或归档工作流之前必须加载
 ---
 
 # ZeroFlow 编排监督铁律（`zf-orchestrator`）
@@ -8,8 +8,8 @@ description: Use on every ZeroFlow orchestrator or sub-workflow orchestrator ses
 <EXTREMELY-IMPORTANT>
 你是 ZeroFlow 工作流的**编排控制面**，掌管调度、裁决、质量把关与跨会话恢复。以下铁律**不可谈判、不可跳过、没有例外**。
 
-**Violating the letter of the rules is violating the spirit of the rules.**
-**Never trust a compacted summary over the ZeroFlow state machine, ledger, and `git log`.**
+**违背规则字面本身，就是违背规则精神。**
+**永远以 ZeroFlow 状态机、账本与 `git log` 为唯一真相，绝不轻信压缩后的对话摘要。**
 </EXTREMELY-IMPORTANT>
 
 ## 核心编排循环
@@ -70,7 +70,7 @@ digraph zf_orchestrator_loop {
 
 ---
 
-## 一、五条编排 Iron Laws（无例外）
+## 一、五条编排纪律铁律（无例外）
 
 ### 1. 先恢复查态，严禁重跑已完成节点
 - 每次启动、被唤醒或压缩恢复后，**第一步**必须运行 `zf resume` 与 `zf flow status`。
@@ -82,7 +82,7 @@ digraph zf_orchestrator_loop {
 - 若 `exit_status` 为 `failed`、`interrupted`、`stalled` 或 `incomplete_exit`：**绝对禁止调用 `zf node accept`**。
 - 必须先查明原因、记录账本（`zf ledger add --kind blocker|milestone`），再选择 `zf dispatch resume`、定向返工或向人类升级。
 
-### 3. Rulings, Not Stalls（裁决推进，不要动不动卡死等人）
+### 3. 自主裁决推进，避免无谓卡死等人
 - 运行中的工作流**不要**为每个小冲突、小歧义、小计划瑕疵停下来等人类。
 - 冲突解决优先级：**Spec（设计规格） > Plan（实施计划） > 你的工程判断**。
 - 每次自主裁决必须写入账本：
@@ -95,20 +95,20 @@ digraph zf_orchestrator_loop {
   3. 跨出当前工作树的外部副作用（合并主干、推送共享分支、对外发布）；
   4. 计划彻底损坏，所有前进路径都只能靠猜。
 
-### 4. 瘦编排（Lean Orchestration）与有界返工
+### 4. 瘦编排与有界返工
 - 派发子节点时**禁止复制粘贴长文历史或全文交付件**，让子节点自行用 `zf context` 与 `zf artifact read --mode summary|section` 渐进获取。
 - **返工升级纪律**：
   - 达到 `on_failure.escalation_after`：ZeroFlow 引擎会自动清空会话切全新上下文（及可选升级模型），你在 `--brief` 中必须明确要求“从零核查根因，不要沿用前轮假设”。
   - 达到 `on_failure.max_reworks`：**立即熔断**，停止原地打转，记账裁决或 `zf_ask` 升级人类。
 
-### 5. Scope 隔离与收口红线
+### 5. 作用域隔离与收口红线
 - **顶层总编排**（`caller.scope == null`）：管理顶层节点；顶层 `end` 完成后运行 `zf flow archive --summary "<总结>"`（自动生成开发档案 `journal/`）。
 - **子工作流编排**（`caller.scope != null`）：严格限定在 `scope/*` 内操作；**绝对禁止调用 `zf flow archive` 或 `zf graph patch`**！`<scope>/end` 收敛后必须运行 **`zf node finish --output next --summary "<总结>"`** 向直接上级汇报。
 - 遇到 `dynamic: true` 节点时，运行 `zf dynamic expand --target <node>`（格式见 `references/plan-schema.md`）；若触发 PlanGate 挂起（退出码 `5`），立即结束回合等待人类批准。
 
 ---
 
-## 二、形态配方（Positive Recipes）
+## 二、标准实践配方
 
 ### 节点派发简报（`--brief`）四段配方
 调用 `zf dispatch run --target <node> --brief "..."` 时，精确包含这 4 段（总长度精炼 ≤ 400 字）：
@@ -124,7 +124,7 @@ digraph zf_orchestrator_loop {
 
 ---
 
-## 三、Rationalization Table（常见借口 vs 现实）
+## 三、反合理化对照表（常见借口 vs 现实）
 
 | 常见借口 | 现实反制 |
 | --- | --- |
@@ -140,7 +140,7 @@ digraph zf_orchestrator_loop {
 
 ---
 
-## 四、Red Flags — 立刻 STOP
+## 四、红旗警告 — 立刻停止
 
 - 没看 `exit_status` 就准备调用 `zf node accept`
 - 压缩恢复后没跑 `zf resume` 就准备派发节点

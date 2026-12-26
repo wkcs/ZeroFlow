@@ -1,80 +1,79 @@
-# Bulletproofing Skills Against Rationalization
+# 针对合理化借口加固技能（Bulletproofing Skills Against Rationalization）
 
-Part of superpowers:writing-skills. Use it when the baseline failure is a
-discipline failure: the agent knows the rule and skips it under pressure.
+本参考文档隶属于 `superpowers:writing-skills`。当基线测试暴露出的是**纪律型失败**——即智能体明知规则却在压力下选择跳过——请使用本指南。
 
-## Bulletproofing Skills Against Rationalization
+## 针对合理化借口加固技能
 
-Skills that enforce discipline (like TDD) need to resist rationalization. Agents are smart and will find loopholes when under pressure.
+强制执行纪律的技能（如 TDD）必须能够抵御合理化借口的侵蚀。智能体非常聪明，一旦处于压力之下，就会千方百计寻找规则漏洞。
 
-**Scope:** this toolkit is for discipline failures — an agent that knows the rule and skips it under pressure. For wrong-shaped output or omitted elements, prohibition-based bulletproofing backfires; use the forms in Match the Form to the Failure instead.
+**适用范围：** 本工具箱专门针对纪律型失败——即智能体知道规则但会在压力下绕过它。如果是输出形态错误或遗漏必填要素的问题，基于禁令的加固方式反而会适得其反；请改用主文档中“使指导形式与失败类型相匹配”给出的对应形式。
 
-**Psychology note:** Understanding WHY persuasion techniques work helps you apply them systematically. See persuasion-principles.md in this directory for research foundation (Cialdini, 2021; Meincke et al., 2025) on authority, commitment, scarcity, social proof, and unity principles.
+**心理学注解：** 理解说服技巧**为什么**有效，有助于你系统性地运用它们。关于权威、承诺、稀缺性、社会认同和统一感原则的研究基础（Cialdini, 2021；Meincke 等, 2025），请参见同目录下的 `persuasion-principles.md`。
 
-### Close Every Loophole Explicitly
+### 明确堵住每一个漏洞
 
-Don't just state the rule - forbid specific workarounds:
+不要只陈述规则本身——还要明确禁止具体的变通做法：
 
 <Bad>
 ```markdown
-Write code before test? Delete it.
+先写代码后写测试？删掉它。
 ```
 </Bad>
 
 <Good>
 ```markdown
-Write code before test? Delete it. Start over.
+先写代码后写测试？删掉它，从头再来。
 
-**No exceptions:**
-- Don't keep it as "reference"
-- Don't "adapt" it while writing tests
-- Don't look at it
-- Delete means delete
+**没有任何例外：**
+- 不要把它留作“参考”
+- 不要在写测试时“借鉴修改”它
+- 连看都不要看它
+- 删除就是彻底删除
 ```
 </Good>
 
-### Address "Spirit vs Letter" Arguments
+### 应对“精神 vs 字面”之争
 
-Add foundational principle early:
-
-```markdown
-**Violating the letter of the rules is violating the spirit of the rules.**
-```
-
-This cuts off entire class of "I'm following the spirit" rationalizations.
-
-### Build Rationalization Table
-
-Capture rationalizations from baseline testing (see [testing-skills-with-subagents.md](testing-skills-with-subagents.md)). Every excuse agents make goes in the table:
+尽早写入以下基础性原则：
 
 ```markdown
-| Excuse | Reality |
-|--------|---------|
-| "Too simple to test" | Simple code breaks. Test takes 30 seconds. |
-| "I'll test after" | Tests passing immediately prove nothing. |
-| "Tests after achieve same goals" | Tests-after = "what does this do?" Tests-first = "what should this do?" |
+**违反规则的字面要求，就是违反规则的精神实质。**
 ```
 
-### Create Red Flags List
+这句话能够直接堵死一整类诸如“我只是在遵循规则的精神”之类的合理化借口。
 
-Make it easy for agents to self-check when rationalizing:
+### 建立合理化借口对照表
+
+从基线测试中收集所有合理化借口（参见 [testing-skills-with-subagents.md](testing-skills-with-subagents.md)）。把智能体找出的每一个借口都列入对照表：
 
 ```markdown
-## Red Flags - STOP and Start Over
-
-- Code before test
-- "I already manually tested it"
-- "Tests after achieve the same purpose"
-- "It's about spirit not ritual"
-- "This is different because..."
-
-**All of these mean: Delete code. Start over with TDD.**
+| 借口 | 事实 |
+|------|------|
+| “太简单了，没必要写测试” | 简单的代码一样会出错。写个测试只需要 30 秒。 |
+| “我待会儿再补测试” | 写完代码后一跑就绿的测试什么也证明不了。 |
+| “先写代码后补测试能达到同样目的” | 后补测试问的是“这段代码做了什么？”；测试先行问的是“这段代码应该做什么？” |
 ```
 
-### Update SDO for Violation Symptoms
+### 创建危险信号清单
 
-Add to description: symptoms of when you're ABOUT to violate the rule:
+让智能体在开始找借口时能够轻松进行自我检视：
+
+```markdown
+## 危险信号 —— 立刻停下并从头再来
+
+- 先写实现代码、后写测试
+- “我已经手动测过了”
+- “后补测试也能达到同样的目的”
+- “重点在于原则精神，而不是死守仪式”
+- “这次情况比较特殊，因为……”
+
+**以上任何一条出现，都意味着：删除代码，使用 TDD 从头开始。**
+```
+
+### 针对违规征兆更新触发描述（SDO/CSO）
+
+在 `description` 中补充智能体**即将**违反规则时的具体征兆：
 
 ```yaml
-description: use when implementing any feature or bugfix, before writing implementation code
+description: 当实现任何新功能或修复缺陷、准备动手编写实现代码之前，或刚在无测试状态下写完代码而想直接保留时使用
 ```

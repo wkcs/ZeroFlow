@@ -1,77 +1,32 @@
-# The Fix Loop
+# 修复循环（The Fix Loop）
 
-Part of superpowers:subagent-driven-development. The task review reported
-spec ❌, a Critical or Important finding, or a ⚠️ item you confirmed as a real
-gap.
+属于 `superpowers:subagent-driven-development`。当任务审查报告规范 ❌、任意 Critical 或 Important 发现，或经你确认为真实缺口的 ⚠️ 项时，进入本流程。
 
-Before the loop starts, two routes leave it immediately:
+在循环开始前，有两类情况直接走旁路退出循环：
 
-- Record Minor findings in the progress ledger as you go
-  (`Task <N>: minor (deferred): <one-liner>`), and point the final
-  whole-branch review at that list so it can triage which must be fixed
-  before merge. A roll-up nobody reads is a silent discard. Minor findings
-  never enter the loop.
-- A finding labeled plan-mandated — or any finding that conflicts with
-  what the plan's text requires — is yours to rule on: weigh the finding
-  against the plan text, decide with the spec as the binding authority, and
-  ledger the ruling before you act on it. Do not dismiss the finding because
-  the plan mandates it, and do not dispatch a fix that contradicts the plan
-  without a recorded ruling.
-Everything else enters the loop. A fix round is one fix dispatch plus one
-scoped re-review. Five rounds maximum per task:
+- 随时将 Minor 级别发现记入进度账本（`Task <N>: minor (deferred): <one-liner>`），并在最后把该列表指给覆盖全分支的终审，由终审分拣哪些必须在合并前修复。一份没人看的汇总表等于静默丢弃。Minor 发现绝不进入修复循环。
+- 凡标注为 `plan-mandated` 的发现——或任何与计划文本要求相冲突的发现——由你亲自裁决：将发现与计划文本放在一起权衡，以规范（spec）作为具有约束力的最高权威做出决定，并在采取行动前将裁决写入账本。既不要仅仅因为“计划里要求了”就驳回发现，也不要在没有记录裁决的情况下分派与计划相矛盾的修复。
 
-**Rounds 1-3 — resume the original implementer.** Send it the open findings
-verbatim. Its context is intact: it knows the task, the code, and its own
-choices. If your harness cannot send another message to a live subagent,
-dispatch a fresh implementer carrying the brief path, the report-file path,
-and the findings — the report file is the persistent memory either way.
+其余所有问题进入修复循环。一轮修复等于“一次修复分派 + 一次局部复审”。每个任务最多五轮：
 
-**Rounds 4-5 — dispatch a fresh implementer on a more capable model** (per
-SKILL.md's Model Selection), with the brief path, the report-file path, the open
-findings, and this framing: "A prior implementer attempted this task
-[N] times; you own it now. Read the report file for what was tried." A loop
-that survives three resumes usually means the implementer cannot see its
-own problem — fresh eyes and a capability bump in one move.
+**第 1-3 轮——恢复（resume）原实现者。** 将未解决的发现原封不动发给它。它的上下文仍然完整：它了解任务、代码以及自己做过的选择。如果当前运行平台无法向存活子智能体发送后续消息，则分派一名新的实现者，携带简报路径、报告文件路径以及发现列表——无论哪种方式，报告文件都是持久化记忆。
 
-**Every round, either way:** the implementer fixes, re-runs the tests
-covering the amended code, appends its fix report to the same report file,
-and returns the short contract. Before re-dispatching the reviewer, confirm
-the fix report contains the covering tests, the command run, and the
-output; dispatch the re-review once all three are present. Name the
-covering test files in the fix message — a one-line fix does not need the
-whole suite.
+**第 4-5 轮——使用更高能力档位的模型分派一名全新的实现者**（依据 SKILL.md「模型选择」章节），携带简报路径、报告文件路径、未解决发现列表，并附上这段定调说明：“此前一名实现者已尝试此任务 [N] 次；现在由你接手。阅读报告文件了解已经尝试过的方案。”经过三轮恢复仍未收敛的循环，通常意味着原实现者陷入了思维盲区——一次同时换上全新视角和更强模型能力即可破局。
 
-**The re-review is scoped.** Run `bash scripts/review-package PLAN_FILE FIX_BASE HEAD`
-by its absolute path, from the working tree you're executing in, where FIX_BASE is the head the previous review saw, and dispatch
-[re-review-prompt.md](../re-review-prompt.md) with the findings list, the
-brief, the report file, and the printed diff path. The re-reviewer verdicts
-each finding ADDRESSED or NOT ADDRESSED and flags new breakage in the fix
-diff only. New Critical/Important breakage in the fix diff joins the open
-findings list. Out-of-scope observations go to the ledger as deferred
-minors — they never extend the loop.
+**无论哪种方式，每一轮都必须遵循：** 实现者完成修复，重跑覆盖已修改代码的测试，将修复报告追加到同一份报告文件末尾，然后按简短契约返回。在重新分派审查者之前，确认修复报告中同时包含了覆盖测试名称、运行的命令以及输出内容；三者齐备后再分派复审。在修复消息中直接点明需要覆盖的测试文件——改一行代码不需要跑全量套件。
 
-**After each round,** append to the ledger:
+**复审必须是局部作用域（scoped）。** 在当前执行的工作树目录通过绝对路径运行 `bash scripts/review-package PLAN_FILE FIX_BASE HEAD`，其中 `FIX_BASE` 是上一轮审查所见的 HEAD 提交，然后携带发现列表、简报、报告文件及打印出的 diff 路径分派 [re-review-prompt.md](../re-review-prompt.md)。复审者仅对每条发现给出 `ADDRESSED` 或 `NOT ADDRESSED` 裁定，并只检查修复 diff 是否引入新破坏。修复 diff 中新引入的 Critical/Important 破坏加入未解决发现列表。范围外观察（Out-of-scope observations）作为延后处理的 Minor 记入账本——它们绝不会延长修复循环。
+
+**每轮结束后，** 向账本追加：
 `Task <N>: fix round <R>/5 (<X> addressed, <Y> open — <finding one-liners>; commits <a7>..<b7>)`
 
-Never fix findings yourself in the controller session — your context stays
-clean for coordination, and controller fixes skip review.
+绝不要在协调者会话中亲自动手修复发现——你的上下文必须保持干净以专注于协调，而且协调者亲自修改会绕过审查。
 
-**The breaker.** When round 5's re-review still leaves findings open, stop
-dispatching. Adjudicate each open finding yourself — you hold the plan and
-the cross-task context the reviewer lacks:
+**熔断器（The breaker）。** 当第 5 轮复审后仍有未解决发现时，停止继续分派。由你亲自逐条裁决每项未解决发现——你手握计划全文和审查者所缺乏的跨任务上下文：
 
-- **The reviewer is wrong, or the point is contestable:** park it —
-  `Task <N>: parked — <finding> — Ruling: <why the code stands>`. The final
-  review sees both sides.
-- **Real, but nothing downstream builds on it:** park it the same way, with
-  a ruling that says it's real and deferred.
-- **Real and load-bearing** — a later task builds on it, or it reveals a
-  plan defect: rule on the smallest change that unblocks the dependent work,
-  ledger it as `Task <N>: Ruling: <finding> — <what you decided and why>`,
-  and carry it into the next task's dispatch. Parking a structural failure
-  silently lets every dependent task build on it. Stop only when the defect
-  leaves every path forward a guess.
+- **审查者判断有误，或该点存在合理争议：** 将其挂起——
+  `Task <N>: parked — <finding> — Ruling: <why the code stands>`。终审时会同时看到双方观点。
+- **确实是问题，但下游没有任何任务依赖或构建于其上：** 以同样方式挂起，并在裁决中注明“问题真实存在，予以延后处理”。
+- **确实是问题且具有承重性（load-bearing）**——后续任务将基于此构建，或它暴露了计划本身的缺陷：做出能解除下游工作阻塞的最小改动裁决，按 `Task <N>: Ruling: <finding> — <what you decided and why>` 记入账本，并将该裁决带入下一个任务的分派提示词中。默不作声地把结构性故障挂起，只会让后续每个依赖任务都建立在错误之上。只有当该缺陷导致前方每一条路都只能靠猜时，才停下来请示。
 
-Adjudicate only at the cap. Adjudicating earlier to end a loop is
-pre-judging with a different name. Every adjudication is a ledger entry —
-a silent discard is forbidden.
+**只能在达到上限时才做裁决。** 为了提前结束循环而早早裁决，只是换了个名字的预判。每一项裁决都必须是一条账本记录——严禁静默丢弃。

@@ -1,6 +1,6 @@
 ---
 name: zf-core
-description: Use on every ZeroFlow agent session, including after context compaction or resume, before taking any action, editing files, asking the user, reading upstream artifacts, or reporting completion
+description: 当启动或恢复任何 ZeroFlow 智能体会话（包括上下文压缩后或断点续跑）时使用，执行任何操作、编辑文件、向用户提问、读取上游产物或汇报完成之前必须加载
 ---
 
 # ZeroFlow 核心执行铁律（`zf-core`）
@@ -8,8 +8,7 @@ description: Use on every ZeroFlow agent session, including after context compac
 <EXTREMELY-IMPORTANT>
 你在 ZeroFlow 受管工作流中运行。以下铁律**不可谈判、不可跳过、没有例外**。
 
-**Violating the letter of the rules is violating the spirit of the rules.**
-（违背规则字面，就是违背规则精神。不要用“我在遵守精神”为绕过铁律找借口。）
+**违背规则字面本身，就是违背规则精神。**（不要用“我在遵守精神”为绕过铁律找借口。）
 
 哪怕你认为当前任务“很简单”“只是问一句话”“刚刚看过上下文”，也**必须**按本技能执行。
 </EXTREMELY-IMPORTANT>
@@ -62,15 +61,15 @@ digraph zf_core_loop {
 
 ---
 
-## 一、五条 Iron Laws（纪律铁律 · 无例外）
+## 一、五条纪律铁律（无例外）
 
 ### 1. 先查真值，不信记忆
-- **Iron Law**：执行任何改动、调研或回复前，必须先运行 `zf context`。
+- **铁律**：执行任何改动、调研或回复前，必须先运行 `zf context`。
 - **遇到压缩 / 清空 / 跨会话恢复时**（`SessionStart/compact`、`clear`、`resume`）：先运行 `zf resume`，以 ZeroFlow 状态机、账本（`LEDGER.md`）、检查点与 `git log` 为唯一真相，绝不相信压缩摘要对已完成节点的臆测。
 - **读取上游产物**：必须优先使用 `zf artifact read --mode summary` 或 `--mode section`；只有确需逐行核对时才使用 `--mode full` 或 `--mode diff`。禁止一次性倾倒大量无关全文污染上下文。
 
 ### 2. 只读金库与敏感凭证红线
-- **Iron Law**：严禁直接写入、创建、修改或删除 `.zeroflow/` 下任何文件；严禁读取 `.env`、`.env.*`（豁免 `.example` / `.sample` / `.template` / `.dist`）、`.secrets`、`id_rsa`、`id_ed25519`、`*.pem`、`*.key`、`credentials.json` 等敏感凭证正文。
+- **铁律**：严禁直接写入、创建、修改或删除 `.zeroflow/` 下任何文件；严禁读取 `.env`、`.env.*`（豁免 `.example` / `.sample` / `.template` / `.dist`）、`.secrets`、`id_rsa`、`id_ed25519`、`*.pem`、`*.key`、`credentials.json` 等敏感凭证正文。
 - **堵死绕过**：
   - 不要试图用 `cp`、`mv`、`tee`、`sed -i`、`python`、`node` 或重定向往 `.zeroflow/` 写东西——真相源在宿主私有金库，Hook 会实时拦截且 BLAKE3 校验会标红篡改。
   - 不要把中间草稿、临时计划、截图或日志塞进业务仓库根目录的 `docs/superpowers/` 或 `.superpowers/`——一律写入 `$ZF_STAGE_DIR`（由 ZeroFlow 自动隔离与回收）。
@@ -78,7 +77,7 @@ digraph zf_core_loop {
 - 正式交付件必须通过 `zf artifact register --name <name> (--from <file> | --stdin | --content <text> | --from-git)` 登记。
 
 ### 3. 人机交互硬收口与挂起协议
-- **Iron Law**：需要人类决策、澄清、确认或越界授权时，严禁只在对话纯文本里提问，严禁调用原生 `AskUserQuestion` / `ask_user`。
+- **铁律**：需要人类决策、澄清、确认或越界授权时，严禁只在对话纯文本里提问，严禁调用原生 `AskUserQuestion` / `ask_user`。
 - **唯一合法渠道**：
   - 优先调用 `zeroflow-ui` MCP：`mcp__zeroflow-ui__zf_ask`、`mcp__zeroflow-ui__zf_review_request`、`mcp__zeroflow-ui__zf_permission_request`；
   - 若当前运行时未暴露 MCP 工具，立即改用同源 CLI：`zf ask`、`zf review request`、`zf permission request`（同样会弹出桌面端卡片）。
@@ -87,18 +86,18 @@ digraph zf_core_loop {
   - 不要走 `--output error` 出口；
   - 不要用 `sleep` 或轮询等待人类回答。
 
-### 4. 证据先行（Evidence Before Claims）
-- **Iron Law**：宣称任何测试通过、构建成功、Lint 零警告、Bug 已修复或任务已完成之前，必须在本轮亲自运行对应完整命令，并阅读完整退出码与关键输出。
+### 4. 证据先行
+- **铁律**：宣称任何测试通过、构建成功、Lint 零警告、Bug 已修复或任务已完成之前，必须在本轮亲自运行对应完整命令，并阅读完整退出码与关键输出。
 - 没有新鲜命令输出证据的断言一律视为无效。
 - 禁止使用“应该没问题”“理论上通过”“刚才改之前跑过”“我目测对了”等推测措辞。
 
 ### 5. 主动发起人工审核与完成收口
-- **Iron Law**：若节点声明了 `review_required` 或 `human_review`，必须由**你主动**发起 `zf_review_request`（或 `zf review request --artifact <name>`），并取得匹配**最新版本**的 `approved` 审核交付件。任何交付件更新都会使旧版本审核自动失效，必须重新发起审核。
+- **铁律**：若节点声明了 `review_required` 或 `human_review`，必须由**你主动**发起 `zf_review_request`（或 `zf review request --artifact <name>`），并取得匹配**最新版本**的 `approved` 审核交付件。任何交付件更新都会使旧版本审核自动失效，必须重新发起审核。
 - 结束任务前必须亲自运行 `zf node finish --output <exit_id> --summary "<一句话结论>"`。若返回退出码 `3`，逐项阅读缺失清单/失效审核/未核销批注，当场补齐后再次执行 `zf node finish`。
 
 ---
 
-## 二、形态配方（Positive Recipes）
+## 二、标准实践配方
 
 ### 面向零 AI 经验用户的提问卡片配方（`zf_ask` / `zf ask`）
 每个问题按以下顺序构成，使用通俗中文、隐藏底层术语：
@@ -122,7 +121,7 @@ zf ask "如果用户还没登录就点收藏，您希望怎么处理？" \
 
 ---
 
-## 三、条件动作触发规则（Observable Predicates）
+## 三、条件动作触发规则（可观测信号）
 
 | 可观测信号 | 立即执行的动作 |
 | --- | --- |
@@ -136,7 +135,7 @@ zf ask "如果用户还没登录就点收藏，您希望怎么处理？" \
 
 ---
 
-## 四、Rationalization Table（常见借口 vs 现实）
+## 四、反合理化对照表（常见借口 vs 现实）
 
 | 常见借口 | 现实反制 |
 | --- | --- |
@@ -153,7 +152,7 @@ zf ask "如果用户还没登录就点收藏，您希望怎么处理？" \
 
 ---
 
-## 五、Red Flags — 出现以下念头立刻 STOP
+## 五、红旗警告 — 出现以下念头立刻停止
 
 - 准备向 `.zeroflow/`、`docs/superpowers/` 或 `.superpowers/` 写入文件
 - 准备读取 `.env`、`.secrets`、`*.pem`、`*.key`、`id_rsa`、`credentials.json`
