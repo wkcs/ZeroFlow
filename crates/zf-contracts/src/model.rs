@@ -789,3 +789,210 @@ pub struct StudioCopilotResult {
     #[serde(default)]
     pub warnings: Vec<String>,
 }
+
+// ============================================================================
+// v6.0: 上下文工程账本、跨会话检查点、全过程开发轨迹与 RSI 自进化契约
+// ============================================================================
+
+/// 工作流结构化账本条目类别（支撑跨会话恢复与裁决可追溯）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LedgerEntryKind {
+    /// 自主裁决（替代无谓卡住等待人类）
+    Ruling,
+    /// 阶段性里程碑完成
+    Milestone,
+    /// 延后处理的次要发现（留待终审统一分诊）
+    DeferredMinor,
+    /// 当前阻塞点
+    Blocker,
+    /// 经验教训或避坑记录
+    Lesson,
+    /// 跨会话交接摘要
+    Handoff,
+    /// 上下文窗口压力事件
+    ContextPressure,
+    /// 连续返工升级/架构反思事件
+    Escalation,
+}
+
+impl LedgerEntryKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ruling => "ruling",
+            Self::Milestone => "milestone",
+            Self::DeferredMinor => "deferred_minor",
+            Self::Blocker => "blocker",
+            Self::Lesson => "lesson",
+            Self::Handoff => "handoff",
+            Self::ContextPressure => "context_pressure",
+            Self::Escalation => "escalation",
+        }
+    }
+
+    pub fn parse_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ruling" => Self::Ruling,
+            "milestone" => Self::Milestone,
+            "deferred_minor" | "minor" => Self::DeferredMinor,
+            "blocker" => Self::Blocker,
+            "lesson" => Self::Lesson,
+            "handoff" => Self::Handoff,
+            "context_pressure" | "pressure" => Self::ContextPressure,
+            "escalation" => Self::Escalation,
+            _ => Self::Milestone,
+        }
+    }
+}
+
+/// 单条工作流结构化账本记录（物化至 `LEDGER.md`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlowLedgerEntry {
+    pub id: i64,
+    pub flow_id: String,
+    #[serde(default)]
+    pub node_key: Option<String>,
+    #[serde(default = "default_attempt_one")]
+    pub attempt: u32,
+    pub kind: LedgerEntryKind,
+    pub actor: String,
+    pub summary: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub evidence_ref: Option<String>,
+    pub created_at: String,
+}
+
+fn default_attempt_one() -> u32 {
+    1
+}
+
+/// 跨会话恢复推荐下一步动作（单一确定性路由引擎产出）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NextRecommendedAction {
+    /// 当前局面标识（如 `waiting_approval` / `interrupted` / `reworking` / `ready` / `ready_to_archive` / `archived`）
+    pub situation: String,
+    /// 面向人话的动作说明
+    pub action: String,
+    /// 推荐执行的精确 `zf` CLI 命令
+    pub command: String,
+    /// 做出该推荐的依据
+    pub reason: String,
+    #[serde(default)]
+    pub target_node: Option<String>,
+}
+
+/// 跨会话无损恢复检查点记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextCheckpointRecord {
+    pub checkpoint_id: String,
+    pub flow_id: String,
+    #[serde(default)]
+    pub node_key: Option<String>,
+    pub trigger: String,
+    pub summary: String,
+    pub next_action: NextRecommendedAction,
+    pub snapshot_json: serde_json::Value,
+    pub handoff_md: String,
+    pub created_at: String,
+}
+
+/// 全过程开发追踪 Span（用于完整回放与 RSI 证据溯源）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DevTraceSpan {
+    pub span_id: String,
+    pub flow_id: String,
+    #[serde(default)]
+    pub node_key: Option<String>,
+    #[serde(default)]
+    pub agent_run_id: Option<String>,
+    #[serde(default = "default_attempt_one")]
+    pub attempt: u32,
+    /// `agent_turn` | `tool_call` | `hook_decision` | `approval` | `rework` | `checkpoint` | `system`
+    pub span_kind: String,
+    pub name: String,
+    /// `ok` | `error` | `blocked` | `interrupted` | `warning`
+    pub status: String,
+    #[serde(default)]
+    pub runtime_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub prompt_hash: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub estimated_cost_usd: f64,
+    #[serde(default)]
+    pub input_summary: Option<String>,
+    #[serde(default)]
+    pub output_summary: Option<String>,
+    #[serde(default)]
+    pub error_message: Option<String>,
+    #[serde(default)]
+    pub evidence_json: serde_json::Value,
+    pub started_at: String,
+    pub ended_at: String,
+}
+
+/// RSI 自我改进提案记录（必须携带真实证据引用并通过 Critic/Pruner 与静态验证门禁）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RsiProposalRecord {
+    pub proposal_id: String,
+    pub flow_id: String,
+    pub workspace_id: String,
+    /// 7 维度之一：`skill_adherence` | `plan_adherence` | `repeated_work` | `stumbles_and_hooks` | `quality_and_verification` | `context_efficiency` | `cost_and_latency`
+    pub dimension: String,
+    /// 改进靶点：`prompt` | `skill` | `workflow_dsl` | `hook_rule` | `memory_playbook` | `tool_cli`
+    pub patch_target: String,
+    pub target_ref: String,
+    /// 根因归属：`context_pollution` | `under_specified_prompt` | `tool_schema_mismatch` | `missing_guardrail` | `loop_bound_issue` | `model_limitation`
+    pub root_cause: String,
+    pub title: String,
+    pub diagnosis: String,
+    pub proposed_patch: String,
+    pub expected_gain: String,
+    #[serde(default)]
+    pub regression_risk: String,
+    #[serde(default)]
+    pub evidence_citations: Vec<String>,
+    /// `pending` | `pass` | `pruned_ungrounded` | `pruned_bloat` | `pruned_overfit` | `pruned_duplicate`
+    pub critic_verdict: String,
+    #[serde(default)]
+    pub critic_notes: Option<String>,
+    /// `pending` | `verified` | `failed`
+    pub eval_status: String,
+    /// `proposed` | `verified` | `approved` | `rejected` | `applied` | `rolled_back`
+    pub status: String,
+    #[serde(default)]
+    pub parent_proposal_id: Option<String>,
+    #[serde(default)]
+    pub rollback_snapshot: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// ACE Curator 增量沉淀的实战经验条目（持久化于 `$ZEROFLOW_HOME/rsi/playbook.json`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybookLesson {
+    pub lesson_id: String,
+    pub proposal_id: String,
+    #[serde(default)]
+    pub scope_tags: Vec<String>,
+    pub rule_title: String,
+    pub rule_body: String,
+    #[serde(default)]
+    pub evidence_citations: Vec<String>,
+    #[serde(default)]
+    pub hit_count: u64,
+    #[serde(default = "default_true_m4")]
+    pub active: bool,
+    pub created_at: String,
+}

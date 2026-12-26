@@ -189,8 +189,7 @@ export function isBuiltinWorkflowEntry(entry: MarketEntry): boolean {
     entry.tags.includes("builtin") ||
     entry.tags.includes("official") ||
     entry.archive_rel_path.startsWith("builtins/") ||
-    entry.id === "feature-delivery" ||
-    entry.id === "hotfix-triage" ||
+    entry.id === "superpowers" ||
     entry.id.includes(":") ||
     entry.source_kind === "official" ||
     entry.source_kind === "official_plugin" ||
@@ -204,7 +203,7 @@ export function isBuiltinWorkflowId(
 ): boolean {
   const clean = (id ?? "").trim();
   if (!clean) return false;
-  if (clean === "feature-delivery" || clean === "hotfix-triage" || clean.includes(":")) {
+  if (clean === "superpowers" || clean.includes(":")) {
     return true;
   }
   return marketEntries.some(

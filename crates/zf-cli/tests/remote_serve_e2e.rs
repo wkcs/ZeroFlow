@@ -147,7 +147,9 @@ async fn zf_serve_info_and_stdio_real_process_e2e() {
             ..
         } => {
             let list = val.as_array().unwrap();
-            assert!(list.iter().any(|m| m["id"] == "feature-delivery"));
+            assert!(list.iter().any(|m| m["id"] == "superpowers"));
+            assert!(!list.iter().any(|m| m["id"] == "feature-delivery"));
+            assert!(!list.iter().any(|m| m["id"] == "hotfix-triage"));
         }
         other => panic!("unexpected market_search: {other:?}"),
     }

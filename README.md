@@ -9,8 +9,11 @@
 ## 核心特性
 
 - **极简内置核心 + 全领域工作流插件化（[ADR-009](docs/adr/ADR-009-极简内置核心与工作流插件资产边界.md)）**
-  - ZeroFlow Core **只内置支撑运行与编排的最基础能力**：`zeroflow-core` MCP（按角色裁剪的 14 个正交工具）、`zf hook` 原生实时钩子（`pre-tool` / `session-start` / `stop`）、2 个极简核心 Skill（`zf-core` / `zf-orchestrator`）与 2 个基础 Agent（`zf.core/orchestrator` / `zf.core/worker`），且核心 MCP/Skill/Hook 对**所有 Agent 自动默认启用**。
-  - 所有领域工作流（如官方软件研发流 `feature-delivery`、`hotfix-triage`）、领域 Agent、工程方法论 Skill（参考 `obra/superpowers` 的渐进披露体系）与模板，均随自包含签名 **`.zfw` 工作流插件包** 提供，持久化安装并按实例锁定快照。
+  - ZeroFlow Core **只内置支撑运行与编排的最基础能力**：`zeroflow-core` MCP（按角色裁剪的正交工具）、`zf hook` 原生实时钩子（`pre-tool` / `post-tool` / `session-start` / `stop`）、3 个极简核心 Skill（`zf-core` / `zf-orchestrator` / `zf-workflow-studio`）与 3 个基础 Agent（`zf.core/orchestrator` / `zf.core/worker` / `zf.core/studio-copilot`），且核心 MCP/Skill/Hook 对**所有 Agent 自动默认启用**。
+  - 官方内置工作流插件全面升级为 **`official-plugins/superpowers/`（v6.0.0）**（已替代旧版 `feature-delivery` 与 `hotfix-triage`），完整覆盖 15 项 Superpowers 工程方法论 Skill、8 个专业 Agent 与 7 个文档模板，结合零门槛智能分诊、三分支收敛、快车道动态升级、Worktree 物理隔离与四维工程（提示词 / 上下文 / Harness / Loop）全托管能力，随自包含 `.zfw` 插件包持久化安装并按实例锁定快照。
+- **跨会话无损恢复与 RSI 递归自我改进（[设计文档 12](docs/design/12-v6-四维工程优化-Superpowers工作流与RSI自进化架构.md)）**
+  - 自动维护结构化账本（`LEDGER.md`）、恢复检查点（`RESUME.md` / `STATE.json`）与全过程开发追踪档案（`journal/DEVELOPMENT_JOURNAL.md` / `trajectory.jsonl`），支持 `zf resume` 与 `SessionStart` 自动恢复注入，杜绝长会话失忆与重复返工。
+  - 借鉴业界 DGM / SICA / ACE / RRSI 实现 7 维度轨迹分析、证据化改进提案、Critic/Pruner 正则化门禁、人类审批应用与可回滚增量 Playbook（`zf rsi`），持续提升工作流交付质量。
 - **递归 `Workflow / Node` 动态编排 DSL（`.zf.yaml`）**
   - 统一 `start` / `task` / `workflow` / `end` 四类节点，无冗余 `Step` 层；`task` 与嵌套 `workflow` 均支持 `dynamic: true` 裂化，依据受 `zeroflow-plan/v1` 校验的上游计划安全展开并发子 DAG（支持 `approve_plan_before_expand` 展开前门禁与 `worktree: isolated` 真实 Git Worktree 隔离）。
   - 支持显式多出口路由（`next` / `error` / `branch`）、有界返工环（`on_failure.rework_to`）及 opt-in 受控图补丁（`zf_graph_patch`）。
@@ -82,6 +85,7 @@ flowchart TB
 | 07 | [ZeroPluginFW 插件扩展与契约集](docs/design/07-ZeroPluginFW插件扩展与契约集.md) | 6 组 WIT 契约、`zf hook` 实时调用链与 ZPF 安全原语 |
 | 08 | [工作台 UI 与工作流插件市场设计](docs/design/08-工作台UI与工作流市场设计.md) | Tauri 通信契约、四大视图交互、自包含 `.zfw` 插件包与持久化快照 |
 | 09 | [安全模型、工程结构与演进路线图](docs/design/09-安全模型与工程路线图.md) | 威胁防御矩阵、目录结构、v3.0 P0→P2 重构路线图与测试金字塔 |
+| 12 | [v6.0 四维工程优化、Superpowers 工作流与 RSI 自进化架构](docs/design/12-v6-四维工程优化-Superpowers工作流与RSI自进化架构.md) | 借鉴 `superpowers`/`gsd-core`/`OpenSpec` 的四维工程托管、跨会话恢复、超越原版 Superpowers 插件与 DGM/ACE/RRSI 自进化闭环 |
 
 ### 架构决策记录（[`docs/adr/`](docs/adr/README.md)）
 

@@ -3847,7 +3847,7 @@ impl WorkbenchBackend {
         if clean.is_empty() {
             return Ok(false);
         }
-        if clean == "feature-delivery" || clean == "hotfix-triage" {
+        if clean == "superpowers" {
             return Ok(true);
         }
         if self
@@ -5704,8 +5704,7 @@ impl WorkbenchBackend {
             || ns_opt.is_some()
             || self.is_builtin_workflow_id(&manifest.id)?
             || manifest.tags.iter().any(|t| t == "builtin" || t == "official")
-            || manifest.id == "feature-delivery"
-            || manifest.id == "hotfix-triage";
+            || manifest.id == "superpowers";
         Ok((manifest, pkg_dir, readonly))
     }
 
@@ -6256,8 +6255,7 @@ fn rewrite_workflow_refs_for_export(
 fn is_builtin_catalog_entry(entry: &CatalogEntry) -> bool {
     entry.tags.iter().any(|t| t == "builtin" || t == "official")
         || entry.archive_rel_path.starts_with("builtins/")
-        || entry.id == "feature-delivery"
-        || entry.id == "hotfix-triage"
+        || entry.id == "superpowers"
 }
 
 fn is_safe_rel_path(raw: &str) -> bool {
@@ -6736,12 +6734,12 @@ mod tests {
 
         // 1. 内置工作流包为只读，修改必须被拒绝
         let builtin_files = backend
-            .svc_market_list_package_files("feature-delivery", "")
+            .svc_market_list_package_files("superpowers", "")
             .unwrap();
         assert!(builtin_files.iter().any(|f| f.rel_path == "workflow.zf.yaml"));
         assert!(builtin_files.iter().all(|f| !f.editable));
         assert!(backend
-            .svc_market_save_package_file("feature-delivery", "", "templates/hack.md", "# no")
+            .svc_market_save_package_file("superpowers", "", "templates/hack.md", "# no")
             .is_err());
 
         // 2. 通过 Studio Copilot 生成工作流并发布为自定义包，再执行 .zfw 多文件增删改与原子回滚

@@ -12,11 +12,15 @@ use zf_contracts::agent::{AgentHookConfig, ToolsPolicy};
 use zf_contracts::dsl::OutputPortSpec;
 use zf_contracts::model::{
     ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict, ArtifactType,
-    ArtifactVersionMeta, CommentSeverity, DiffSide, FlowEvent, InlineComment, InlineCommentThread,
-    NodeMetricRecord, NotificationChannelKind, NotificationChannelRecord, ThreadStatus,
+    ArtifactVersionMeta, CommentSeverity, ContextCheckpointRecord, DevTraceSpan, DiffSide,
+    FlowEvent, FlowLedgerEntry, InlineComment, InlineCommentThread, LedgerEntryKind,
+    NextRecommendedAction, NodeMetricRecord, NotificationChannelKind, NotificationChannelRecord,
+    RsiProposalRecord, ThreadStatus,
 };
 
-use crate::render::{render_readme, render_resume};
+use crate::render::{
+    render_ledger_md, render_readme, render_resume_with_context, render_state_json,
+};
 use crate::schema::INIT_SQL;
 
 #[derive(Debug, Error)]
@@ -27,6 +31,14 @@ pub enum StoreError {
     Serde(#[from] serde_json::Error),
     #[error("记录不存在: {0}")]
     NotFound(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlowDocsBundle {
+    pub readme_md: String,
+    pub resume_md: String,
+    pub ledger_md: String,
+    pub state_json_pretty: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2898,17 +2910,474 @@ impl Store {
         Ok((sessions_updated, nodes_updated))
     }
 
-    /// 确定性渲染该工作流的 `README.md` 与 `RESUME.md`。
-    pub fn render_flow_docs(&self, flow_id: &str) -> Result<(String, String), StoreError> {
+    /// 确定性渲染该工作流的完整文档包（`README.md` / `RESUME.md` / `LEDGER.md` / `STATE.json`）。
+    pub fn render_flow_docs_bundle(&self, flow_id: &str) -> Result<FlowDocsBundle, StoreError> {
         let flow = self.get_flow(flow_id)?;
         let nodes = self.list_nodes(flow_id)?;
         let artifacts = self.list_artifact_versions(flow_id)?;
         let approvals = self.list_approvals(flow_id)?;
         let notes = self.list_orchestrator_notes(flow_id)?;
         let sessions = self.list_agent_sessions(flow_id).unwrap_or_default();
-        let readme = render_readme(&flow, &nodes, &artifacts, &approvals, &notes);
-        let resume = render_resume(&flow, &nodes, &artifacts, &approvals, &sessions);
-        Ok((readme, resume))
+        let ledger = self.list_ledger_entries(flow_id, None, None, None).unwrap_or_default();
+        let latest_cp = self.latest_context_checkpoint(flow_id).ok().flatten();
+        let readme_md = render_readme(&flow, &nodes, &artifacts, &approvals, &notes);
+        let resume_md = render_resume_with_context(
+            &flow,
+            &nodes,
+            &artifacts,
+            &approvals,
+            &sessions,
+            &ledger,
+            latest_cp.as_ref(),
+        );
+        let ledger_md = render_ledger_md(&flow, &ledger);
+        let state_val = render_state_json(
+            &flow,
+            &nodes,
+            &artifacts,
+            &approvals,
+            &ledger,
+            latest_cp.as_ref(),
+            &sessions,
+        );
+        let state_json_pretty = serde_json::to_string_pretty(&state_val)?;
+        Ok(FlowDocsBundle {
+            readme_md,
+            resume_md,
+            ledger_md,
+            state_json_pretty,
+        })
+    }
+
+    /// 确定性渲染该工作流的 `README.md` 与 `RESUME.md`（向后兼容接口）。
+    pub fn render_flow_docs(&self, flow_id: &str) -> Result<(String, String), StoreError> {
+        let b = self.render_flow_docs_bundle(flow_id)?;
+        Ok((b.readme_md, b.resume_md))
+    }
+
+    // ========================================================================
+    // v6.0: 结构化账本、跨会话检查点、开发轨迹 Span 与 RSI 提案 CRUD
+    // ========================================================================
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_ledger_entry(
+        &self,
+        flow_id: &str,
+        node_key: Option<&str>,
+        attempt: u32,
+        kind: LedgerEntryKind,
+        actor: &str,
+        summary: &str,
+        detail: Option<&str>,
+        evidence_ref: Option<&str>,
+    ) -> Result<FlowLedgerEntry, StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO flow_ledger_entries (flow_id, node_key, attempt, kind, actor, summary, detail, evidence_ref, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                flow_id,
+                node_key,
+                attempt as i64,
+                kind.as_str(),
+                actor,
+                summary,
+                detail,
+                evidence_ref,
+                now,
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(FlowLedgerEntry {
+            id,
+            flow_id: flow_id.to_string(),
+            node_key: node_key.map(ToString::to_string),
+            attempt,
+            kind,
+            actor: actor.to_string(),
+            summary: summary.to_string(),
+            detail: detail.map(ToString::to_string),
+            evidence_ref: evidence_ref.map(ToString::to_string),
+            created_at: now,
+        })
+    }
+
+    pub fn list_ledger_entries(
+        &self,
+        flow_id: &str,
+        kind: Option<LedgerEntryKind>,
+        node_key: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<FlowLedgerEntry>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, flow_id, node_key, attempt, kind, actor, summary, detail, evidence_ref, created_at
+             FROM flow_ledger_entries WHERE flow_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![flow_id], |row| {
+            let kind_str: String = row.get(4)?;
+            Ok(FlowLedgerEntry {
+                id: row.get(0)?,
+                flow_id: row.get(1)?,
+                node_key: row.get(2)?,
+                attempt: row.get::<_, i64>(3)?.max(1) as u32,
+                kind: LedgerEntryKind::parse_lossy(&kind_str),
+                actor: row.get(5)?,
+                summary: row.get(6)?,
+                detail: row.get(7)?,
+                evidence_ref: row.get(8)?,
+                created_at: row.get(9)?,
+            })
+        })?;
+        let mut items: Vec<FlowLedgerEntry> = Vec::new();
+        for r in rows {
+            let item = r?;
+            if let Some(k) = kind {
+                if item.kind != k {
+                    continue;
+                }
+            }
+            if let Some(nk) = node_key {
+                if item.node_key.as_deref() != Some(nk) {
+                    continue;
+                }
+            }
+            items.push(item);
+        }
+        if let Some(lim) = limit {
+            if items.len() > lim {
+                let start = items.len() - lim;
+                items = items.split_off(start);
+            }
+        }
+        Ok(items)
+    }
+
+    pub fn insert_context_checkpoint(
+        &self,
+        cp: &ContextCheckpointRecord,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO context_checkpoints (
+                checkpoint_id, flow_id, node_key, trigger, summary, next_action_json, snapshot_json, handoff_md, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                cp.checkpoint_id,
+                cp.flow_id,
+                cp.node_key,
+                cp.trigger,
+                cp.summary,
+                serde_json::to_string(&cp.next_action)?,
+                serde_json::to_string(&cp.snapshot_json)?,
+                cp.handoff_md,
+                cp.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn latest_context_checkpoint(
+        &self,
+        flow_id: &str,
+    ) -> Result<Option<ContextCheckpointRecord>, StoreError> {
+        let mut list = self.list_context_checkpoints(flow_id, Some(1))?;
+        Ok(list.pop())
+    }
+
+    pub fn list_context_checkpoints(
+        &self,
+        flow_id: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<ContextCheckpointRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT checkpoint_id, flow_id, node_key, trigger, summary, next_action_json, snapshot_json, handoff_md, created_at
+             FROM context_checkpoints WHERE flow_id = ?1 ORDER BY rowid DESC",
+        )?;
+        let rows = stmt.query_map(params![flow_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, fid, nk, trig, sum, na_j, snap_j, hmd, cat) = r?;
+            let next_action: NextRecommendedAction = serde_json::from_str(&na_j)?;
+            let snapshot_json: serde_json::Value = serde_json::from_str(&snap_j)?;
+            out.push(ContextCheckpointRecord {
+                checkpoint_id: id,
+                flow_id: fid,
+                node_key: nk,
+                trigger: trig,
+                summary: sum,
+                next_action,
+                snapshot_json,
+                handoff_md: hmd,
+                created_at: cat,
+            });
+            if let Some(lim) = limit {
+                if out.len() >= lim {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn insert_dev_trace_span(&self, span: &DevTraceSpan) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO dev_trace_spans (
+                span_id, flow_id, node_key, agent_run_id, attempt, span_kind, name, status,
+                runtime_id, model_id, prompt_hash, skills_json, duration_ms, input_tokens, output_tokens,
+                estimated_cost_usd, input_summary, output_summary, error_message, evidence_json, started_at, ended_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+            params![
+                span.span_id,
+                span.flow_id,
+                span.node_key,
+                span.agent_run_id,
+                span.attempt as i64,
+                span.span_kind,
+                span.name,
+                span.status,
+                span.runtime_id,
+                span.model_id,
+                span.prompt_hash,
+                serde_json::to_string(&span.skills)?,
+                span.duration_ms as i64,
+                span.input_tokens as i64,
+                span.output_tokens as i64,
+                span.estimated_cost_usd,
+                span.input_summary,
+                span.output_summary,
+                span.error_message,
+                serde_json::to_string(&span.evidence_json)?,
+                span.started_at,
+                span.ended_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_dev_trace_spans(
+        &self,
+        flow_id: &str,
+        node_key: Option<&str>,
+        span_kind: Option<&str>,
+        errors_only: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DevTraceSpan>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT span_id, flow_id, node_key, agent_run_id, attempt, span_kind, name, status,
+                    runtime_id, model_id, prompt_hash, skills_json, duration_ms, input_tokens, output_tokens,
+                    estimated_cost_usd, input_summary, output_summary, error_message, evidence_json, started_at, ended_at
+             FROM dev_trace_spans WHERE flow_id = ?1 ORDER BY started_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![flow_id], |row| {
+            let skills_s: String = row.get(11)?;
+            let ev_s: String = row.get(19)?;
+            Ok((
+                DevTraceSpan {
+                    span_id: row.get(0)?,
+                    flow_id: row.get(1)?,
+                    node_key: row.get(2)?,
+                    agent_run_id: row.get(3)?,
+                    attempt: row.get::<_, i64>(4)?.max(1) as u32,
+                    span_kind: row.get(5)?,
+                    name: row.get(6)?,
+                    status: row.get(7)?,
+                    runtime_id: row.get(8)?,
+                    model_id: row.get(9)?,
+                    prompt_hash: row.get(10)?,
+                    skills: Vec::new(),
+                    duration_ms: row.get::<_, i64>(12)?.max(0) as u64,
+                    input_tokens: row.get::<_, i64>(13)?.max(0) as u64,
+                    output_tokens: row.get::<_, i64>(14)?.max(0) as u64,
+                    estimated_cost_usd: row.get(15)?,
+                    input_summary: row.get(16)?,
+                    output_summary: row.get(17)?,
+                    error_message: row.get(18)?,
+                    evidence_json: serde_json::Value::Null,
+                    started_at: row.get(20)?,
+                    ended_at: row.get(21)?,
+                },
+                skills_s,
+                ev_s,
+            ))
+        })?;
+        let mut filtered = Vec::new();
+        for r in rows {
+            let (mut span, skills_s, ev_s) = r?;
+            if let Some(nk) = node_key {
+                if span.node_key.as_deref() != Some(nk) {
+                    continue;
+                }
+            }
+            if let Some(sk) = span_kind {
+                if span.span_kind != sk {
+                    continue;
+                }
+            }
+            if errors_only
+                && !matches!(span.status.as_str(), "error" | "blocked" | "warning" | "interrupted")
+            {
+                continue;
+            }
+            span.skills = serde_json::from_str(&skills_s).unwrap_or_default();
+            span.evidence_json = serde_json::from_str(&ev_s).unwrap_or_else(|_| serde_json::json!({}));
+            filtered.push(span);
+        }
+        let start = offset.min(filtered.len());
+        let end = (start + limit.max(1)).min(filtered.len());
+        Ok(filtered[start..end].to_vec())
+    }
+
+    pub fn upsert_rsi_proposal(&self, p: &RsiProposalRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO rsi_proposals (
+                proposal_id, flow_id, workspace_id, dimension, patch_target, target_ref, root_cause,
+                title, diagnosis, proposed_patch, expected_gain, regression_risk, evidence_citations_json,
+                critic_verdict, critic_notes, eval_status, status, parent_proposal_id, rollback_snapshot,
+                created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+             ON CONFLICT(proposal_id) DO UPDATE SET
+               critic_verdict = excluded.critic_verdict,
+               critic_notes = excluded.critic_notes,
+               eval_status = excluded.eval_status,
+               status = excluded.status,
+               rollback_snapshot = excluded.rollback_snapshot,
+               updated_at = excluded.updated_at",
+            params![
+                p.proposal_id,
+                p.flow_id,
+                p.workspace_id,
+                p.dimension,
+                p.patch_target,
+                p.target_ref,
+                p.root_cause,
+                p.title,
+                p.diagnosis,
+                p.proposed_patch,
+                p.expected_gain,
+                p.regression_risk,
+                serde_json::to_string(&p.evidence_citations)?,
+                p.critic_verdict,
+                p.critic_notes,
+                p.eval_status,
+                p.status,
+                p.parent_proposal_id,
+                p.rollback_snapshot,
+                p.created_at,
+                p.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_rsi_proposal(&self, proposal_id: &str) -> Result<RsiProposalRecord, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row_opt = conn
+            .query_row(
+                "SELECT proposal_id, flow_id, workspace_id, dimension, patch_target, target_ref, root_cause,
+                        title, diagnosis, proposed_patch, expected_gain, regression_risk, evidence_citations_json,
+                        critic_verdict, critic_notes, eval_status, status, parent_proposal_id, rollback_snapshot,
+                        created_at, updated_at
+                 FROM rsi_proposals WHERE proposal_id = ?1",
+                params![proposal_id],
+                Self::map_rsi_row,
+            )
+            .optional()?;
+        let Some((mut rec, cites_j)) = row_opt else {
+            return Err(StoreError::NotFound(format!("rsi_proposal:{proposal_id}")));
+        };
+        rec.evidence_citations = serde_json::from_str(&cites_j).unwrap_or_default();
+        Ok(rec)
+    }
+
+    pub fn list_rsi_proposals(
+        &self,
+        flow_id: Option<&str>,
+        status: Option<&str>,
+        patch_target: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RsiProposalRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT proposal_id, flow_id, workspace_id, dimension, patch_target, target_ref, root_cause,
+                    title, diagnosis, proposed_patch, expected_gain, regression_risk, evidence_citations_json,
+                    critic_verdict, critic_notes, eval_status, status, parent_proposal_id, rollback_snapshot,
+                    created_at, updated_at
+             FROM rsi_proposals ORDER BY updated_at DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map([], Self::map_rsi_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (mut rec, cites_j) = r?;
+            if let Some(fid) = flow_id {
+                if rec.flow_id != fid {
+                    continue;
+                }
+            }
+            if let Some(st) = status {
+                if rec.status != st {
+                    continue;
+                }
+            }
+            if let Some(pt) = patch_target {
+                if rec.patch_target != pt {
+                    continue;
+                }
+            }
+            rec.evidence_citations = serde_json::from_str(&cites_j).unwrap_or_default();
+            out.push(rec);
+            if out.len() >= limit.max(1) {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn map_rsi_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(RsiProposalRecord, String)> {
+        Ok((
+            RsiProposalRecord {
+                proposal_id: row.get(0)?,
+                flow_id: row.get(1)?,
+                workspace_id: row.get(2)?,
+                dimension: row.get(3)?,
+                patch_target: row.get(4)?,
+                target_ref: row.get(5)?,
+                root_cause: row.get(6)?,
+                title: row.get(7)?,
+                diagnosis: row.get(8)?,
+                proposed_patch: row.get(9)?,
+                expected_gain: row.get(10)?,
+                regression_risk: row.get(11)?,
+                evidence_citations: Vec::new(),
+                critic_verdict: row.get(13)?,
+                critic_notes: row.get(14)?,
+                eval_status: row.get(15)?,
+                status: row.get(16)?,
+                parent_proposal_id: row.get(17)?,
+                rollback_snapshot: row.get(18)?,
+                created_at: row.get(19)?,
+                updated_at: row.get(20)?,
+            },
+            row.get::<_, String>(12)?,
+        ))
     }
 
     // ========================================================================

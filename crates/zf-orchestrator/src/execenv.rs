@@ -100,6 +100,8 @@ pub struct ExecEnvSpec<'a> {
     pub attachments: Vec<AttachmentItem>,
     pub upstream_recall_hints: &'a [String],
     pub rework_context: Option<&'a str>,
+    /// RSI Playbook 中经验证生效的历史实战经验（预算 ≤1500 字节）
+    pub playbook_lessons: &'a [zf_contracts::model::PlaybookLesson],
     pub node_contract: Option<&'a NodeContractContext>,
     pub resume_session_id: Option<String>,
     pub timeout_ms: u64,
@@ -278,8 +280,14 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         ("PreToolUse", "*", format_hook_command(&zf_bin, "pre-tool"), 5u64),
         (
             "SessionStart",
-            "startup|resume|compact",
+            "startup|clear|resume|compact",
             format_hook_command(&zf_bin, "session-start"),
+            5u64,
+        ),
+        (
+            "PreCompact",
+            "*",
+            format_hook_command(&zf_bin, "pre-compact"),
             5u64,
         ),
         ("Stop", "*", format_hook_command(&zf_bin, "stop"), 5u64),
@@ -385,7 +393,19 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
             }
             fs::write(dest_dir.join("SKILL.md"), &content)?;
             skills_dirs.push(dest_dir.display().to_string());
-            let section = format!("\n### Skill: {sk}\n{content}\n");
+            let bundled = collect_bundled_skill_resources(&dest_dir, 20);
+            let resources_line = if bundled.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "- Bundled Resources (read via absolute path or run scripts via `bash \"<Skill Directory>/<rel>\"`): {}\n",
+                    bundled.join(", ")
+                )
+            };
+            let section = format!(
+                "\n### Skill: {sk}\n- Skill Directory: `{}`\n{resources_line}{content}\n",
+                dest_dir.display()
+            );
             if matches!(sk.as_str(), "zf-core" | "zf-orchestrator") {
                 l0_skill_prompts.push_str(&section);
             } else {
@@ -510,6 +530,11 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         merged_env.insert("ZF_PARENT_RUN_ID".into(), pid.to_string());
     }
     merged_env.insert("ZF_STAGE_DIR".into(), stage_dir.display().to_string());
+    merged_env.insert("ZF_SKILLS_DIR".into(), skills_root.display().to_string());
+    merged_env.insert("ZF_EXECENV_DIR".into(), root_dir.display().to_string());
+    if let Some(pkg_root) = spec.package_root {
+        merged_env.insert("ZF_PACKAGE_ROOT".into(), pkg_root.display().to_string());
+    }
     merged_env.insert(
         "ZF_WORKSPACE".into(),
         spec.workspace_root.display().to_string(),
@@ -525,6 +550,10 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
     merged_env.insert(
         "ZF_DISALLOW_NATIVE_SUBAGENT".into(),
         if spec.security_floor.disallow_native_subagent { "1" } else { "0" }.into(),
+    );
+    merged_env.insert(
+        "ZF_PROTECT_SECRETS".into(),
+        if spec.security_floor.protect_secrets { "1" } else { "0" }.into(),
     );
     let env: Vec<EnvPair> = merged_env
         .into_iter()
@@ -665,6 +694,27 @@ fn render_node_contract_section(spec: &ExecEnvSpec<'_>, l0_skill_prompts: &str) 
         out.push('\n');
     }
 
+    // 上下文工程与跨会话恢复纪律
+    out.push_str("\n## 上下文与恢复纪律\n");
+    out.push_str("- 跨会话恢复或上下文压缩后，先执行 `zf resume` 核对已完成禁重跑清单、最近裁决与推荐下一步；\n");
+    out.push_str("- 按需通过 `zf artifact read --mode summary|section` 渐进读取上游产物，禁止全文倾倒污染上下文；\n");
+    out.push_str("- 重要自主裁决与延后次要项请用 `zf ledger add --kind ruling|deferred_minor --summary \"...\"` 记账；上下文偏满或暂停前执行 `zf checkpoint create --trigger context_pressure --summary \"...\"`。\n");
+
+    // 注入经验证生效的 RSI Playbook 历史实战经验（严格 ≤1500 字节防上下文膨胀）
+    if !spec.playbook_lessons.is_empty() {
+        let mut pb_buf = String::from("\n## 历史实战经验（RSI Playbook）\n");
+        let mut used = 0usize;
+        for lesson in spec.playbook_lessons {
+            let entry = format!("- **{}**：{}\n", lesson.rule_title.trim(), lesson.rule_body.trim());
+            if used + entry.len() > 1500 && used > 0 {
+                break;
+            }
+            used += entry.len();
+            pb_buf.push_str(&entry);
+        }
+        out.push_str(&pb_buf);
+    }
+
     if !l0_skill_prompts.trim().is_empty() {
         out.push_str(l0_skill_prompts);
     }
@@ -739,9 +789,72 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
             copy_dir_recursive(&from, &to)?;
         } else if from.is_file() {
             fs::copy(&from, &to)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if is_executable_skill_file(&to) {
+                    if let Ok(meta) = fs::metadata(&to) {
+                        let mut perms = meta.permissions();
+                        perms.set_mode(0o755);
+                        let _ = fs::set_permissions(&to, perms);
+                    }
+                }
+            }
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn is_executable_skill_file(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('\\', "/");
+    if norm.contains("/scripts/") || norm.ends_with(".sh") {
+        return true;
+    }
+    if let Ok(mut f) = fs::File::open(path) {
+        use std::io::Read;
+        let mut head = [0u8; 2];
+        if f.read(&mut head).ok() == Some(2) && head == *b"#!" {
+            return true;
+        }
+    }
+    false
+}
+
+/// 收集 Skill 目录下除 `SKILL.md` 外的附属资源相对路径（scripts/、references/、prompts/、templates/ 等）。
+fn collect_bundled_skill_resources(skill_dir: &Path, limit: usize) -> Vec<String> {
+    fn walk(root: &Path, cur: &Path, out: &mut Vec<String>, limit: usize) {
+        if out.len() >= limit {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(cur) else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        paths.sort();
+        for p in paths {
+            if out.len() >= limit {
+                return;
+            }
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if name.starts_with('.') || name == "node_modules" {
+                continue;
+            }
+            if p.is_dir() {
+                walk(root, &p, out, limit);
+            } else if p.is_file() {
+                if let Ok(rel) = p.strip_prefix(root) {
+                    let rel_posix = rel.to_string_lossy().replace('\\', "/");
+                    if rel_posix != "SKILL.md" {
+                        out.push(rel_posix);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(skill_dir, skill_dir, &mut out, limit);
+    out
 }
 
 fn format_hook_command(zf_bin: &str, event_subcmd: &str) -> String {
@@ -894,6 +1007,7 @@ mod tests {
             attachments: Vec::new(),
             upstream_recall_hints: &[],
             rework_context: None,
+            playbook_lessons: &[],
             node_contract: Some(&contract),
             resume_session_id: None,
             timeout_ms: 60_000,
@@ -924,6 +1038,9 @@ mod tests {
         assert!(prep.request.system_prompt.contains("zf node finish"));
         assert!(prep.request.system_prompt.contains("<available_skills>"));
         assert!(prep.request.system_prompt.contains("sp-systematic-debugging"));
+        assert!(prep.request.system_prompt.contains("Skill Directory:"));
+        assert!(prep.request.env.iter().any(|e| e.key == "ZF_SKILLS_DIR"));
+        assert!(prep.request.env.iter().any(|e| e.key == "ZF_EXECENV_DIR"));
         assert!(prep.request.env.iter().any(|e| e.key == "CUSTOM_ENV" && e.value == "ok"));
         assert!(prep.request.env.iter().any(|e| e.key == "ZF_ALLOW_SHELL" && e.value == "0"));
         assert!(prep
@@ -942,10 +1059,13 @@ mod tests {
         let hooks_raw = fs::read_to_string(&prep.hooks_config_path).unwrap();
         assert!(hooks_raw.contains("PreToolUse"));
         assert!(hooks_raw.contains("SessionStart"));
+        assert!(hooks_raw.contains("startup|clear|resume|compact"));
+        assert!(hooks_raw.contains("PreCompact"));
         assert!(hooks_raw.contains("Stop"));
         assert!(hooks_raw.contains("PostToolUse"));
         assert!(hooks_raw.contains("hook pre-tool"));
         assert!(hooks_raw.contains("hook session-start"));
+        assert!(hooks_raw.contains("hook pre-compact"));
         assert!(hooks_raw.contains("hook stop"));
         assert!(hooks_raw.contains("hook post-tool"));
         assert!(!prep.root_dir.join("zeroflow-guard.json").exists());

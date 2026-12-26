@@ -36,7 +36,7 @@ async fn e2e_five_stage_nested_workflow_dynamic_split_and_rework() {
     )
     .unwrap();
 
-    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let pkg_dir = root.join("crates/zf-engine/tests/fixtures/feature-delivery");
     let wf_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
     let flow_id = "20261205-001";
     let flow = engine
@@ -702,7 +702,7 @@ fn update_node_agent_covers_static_workflow_template_dynamic_and_guards() {
     )
     .unwrap();
 
-    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let pkg_dir = root.join("crates/zf-engine/tests/fixtures/feature-delivery");
     let wf_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
     let flow_id = "20261206-agent";
     engine
@@ -893,7 +893,7 @@ fn feature_delivery_dynamic_split_preserves_workflow_agents_and_inner_graph() {
     let engine =
         WorkflowEngine::new("ws-fd-dyn", "FdDyn", dir.path(), &root, store.clone()).unwrap();
 
-    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let pkg_dir = root.join("crates/zf-engine/tests/fixtures/feature-delivery");
     let raw_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
     let flow_id = "flow-fd-dyn-1";
     engine
@@ -1064,7 +1064,7 @@ fn dynamic_expand_recovers_from_running_failed_interrupted_and_reworking_and_gua
     let engine =
         WorkflowEngine::new("ws-fd-exp", "FdExp", dir.path(), &root, store.clone()).unwrap();
 
-    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let pkg_dir = root.join("crates/zf-engine/tests/fixtures/feature-delivery");
     let raw_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
     let flow_id = "flow-fd-exp-recover";
     engine
@@ -1252,7 +1252,7 @@ fn node_in_place_override_persists_runtime_model_brief_and_skills() {
     )
     .unwrap();
 
-    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let pkg_dir = root.join("crates/zf-engine/tests/fixtures/feature-delivery");
     let raw_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
     let flow_id = "flow-override-test";
     engine
@@ -1320,7 +1320,7 @@ fn ghost_plan_gate_approve_plan_applies_edited_dag_per_task_models_and_concurren
     )
     .unwrap();
 
-    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let pkg_dir = root.join("crates/zf-engine/tests/fixtures/feature-delivery");
     let raw_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
     let flow_id = "flow-ghost-plan-gate";
     engine
@@ -1497,7 +1497,7 @@ fn transactional_runtime_graph_patch_insert_skip_rerun_cycle_guard_and_ai_approv
     )
     .unwrap();
 
-    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let pkg_dir = root.join("crates/zf-engine/tests/fixtures/feature-delivery");
     let raw_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
     let flow_id = "flow-graph-patch-tx";
     engine
@@ -1640,7 +1640,7 @@ fn autonomy_profile_unattended_overnight_auto_expands_and_persists_resilience() 
     )
     .unwrap();
 
-    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let pkg_dir = root.join("crates/zf-engine/tests/fixtures/feature-delivery");
     let raw_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
     let flow_id = "flow-overnight-autonomy";
     engine
@@ -1737,7 +1737,7 @@ fn time_travel_fork_from_node_preserves_upstream_artifacts_and_resets_downstream
     )
     .unwrap();
 
-    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let pkg_dir = root.join("crates/zf-engine/tests/fixtures/feature-delivery");
     let raw_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
     let src_flow_id = "flow-tt-src";
     engine
@@ -1873,7 +1873,7 @@ async fn v5_node_finish_review_deliverable_stale_invalidation_and_recursive_chil
     let store = Store::open(&dir.path().join("v5_gate.db")).unwrap();
     let engine = WorkflowEngine::new("ws-v5", "V5Gate", dir.path(), &root, store.clone()).unwrap();
 
-    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let pkg_dir = root.join("crates/zf-engine/tests/fixtures/feature-delivery");
     let raw_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
     let flow_id = "flow-v5-gate";
     engine
@@ -2139,7 +2139,7 @@ async fn v5_node_finish_review_deliverable_stale_invalidation_and_recursive_chil
     assert!(flow_dir.join(&err_comp.completion_md_path).is_file());
 
     // 7. 工作流节点递归检查未完成子节点 -> CheckFailed 打回
-    let hotfix_pkg = root.join("official-plugins/hotfix-triage");
+    let hotfix_pkg = root.join("crates/zf-engine/tests/fixtures/hotfix-triage");
     let raw_hotfix = fs::read_to_string(hotfix_pkg.join("workflow.zf.yaml")).unwrap();
     let hf_flow = "flow-v5-recursive";
     engine

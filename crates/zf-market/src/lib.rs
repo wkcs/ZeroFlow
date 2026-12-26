@@ -1178,6 +1178,11 @@ pub fn verify_and_extract_zfw_with_trust(
         }
         let mut f = File::create(&target)?;
         f.write_all(bytes)?;
+        #[cfg(unix)]
+        if is_executable_package_file(rel, bytes) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
+        }
     }
 
     // 兼容旧版省略 entry 字段的单工作流包：存在默认入口文件时自动回填
@@ -1495,6 +1500,14 @@ fn collect_files_sorted(
     Ok(())
 }
 
+fn is_executable_package_file(rel_path: &str, bytes: &[u8]) -> bool {
+    let norm = rel_path.replace('\\', "/");
+    norm.contains("/scripts/")
+        || norm.starts_with("scripts/")
+        || norm.ends_with(".sh")
+        || bytes.starts_with(b"#!")
+}
+
 fn append_bytes_deterministic<W: Write>(
     builder: &mut Builder<W>,
     rel_path: &str,
@@ -1502,7 +1515,11 @@ fn append_bytes_deterministic<W: Write>(
 ) -> Result<(), MarketError> {
     let mut header = Header::new_ustar();
     header.set_size(bytes.len() as u64);
-    header.set_mode(0o644);
+    header.set_mode(if is_executable_package_file(rel_path, bytes) {
+        0o755
+    } else {
+        0o644
+    });
     header.set_mtime(0);
     header.set_uid(0);
     header.set_gid(0);
@@ -1701,25 +1718,24 @@ nodes:
         let market = LocalMarketCatalog::open(tmp.path().join("market")).unwrap();
         let workflows_dir = tmp.path().join("workflows");
 
-        for id in ["feature-delivery", "hotfix-triage"] {
-            let pkg_src = root.join("official-plugins").join(id);
-            let (man, wf) = validate_workflow_package_dir(&pkg_src).unwrap();
-            assert_eq!(man.id, id);
-            assert_eq!(wf.id, id);
+        let id = "superpowers";
+        let pkg_src = root.join("official-plugins").join(id);
+        let (man, wf) = validate_workflow_package_dir(&pkg_src).unwrap();
+        assert_eq!(man.id, id);
+        assert_eq!(wf.id, id);
 
-            let out_zfw = tmp.path().join(format!("{id}.zfw"));
-            pack_workflow_dir(&pkg_src, &out_zfw).unwrap();
-            market.publish_archive(&out_zfw).unwrap();
+        let out_zfw = tmp.path().join(format!("{id}.zfw"));
+        pack_workflow_dir(&pkg_src, &out_zfw).unwrap();
+        market.publish_archive(&out_zfw).unwrap();
 
-            let (inst_man, inst_dir) = market
-                .ensure_installed_persistent(id, Some(&man.version), &workflows_dir)
-                .unwrap();
-            assert_eq!(inst_man.id, id);
-            assert!(inst_dir.join("workflow.zf.yaml").is_file());
-            assert!(inst_dir.join("agents").is_dir());
-            assert!(inst_dir.join("skills").is_dir());
-            assert!(inst_dir.join("templates").is_dir());
-        }
+        let (inst_man, inst_dir) = market
+            .ensure_installed_persistent(id, Some(&man.version), &workflows_dir)
+            .unwrap();
+        assert_eq!(inst_man.id, id);
+        assert!(inst_dir.join("workflow.zf.yaml").is_file());
+        assert!(inst_dir.join("agents").is_dir());
+        assert!(inst_dir.join("skills").is_dir());
+        assert!(inst_dir.join("templates").is_dir());
     }
 
     #[test]

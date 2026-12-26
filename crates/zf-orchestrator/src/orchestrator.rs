@@ -1953,6 +1953,55 @@ impl OrchestratorService {
                         }
                     }
                 }
+                // 跨会话冷启动无缝接管：无 vendor_session_id 且工作流已有进展时，自动注入精简恢复包
+                if existing_session_id.is_none() {
+                    if let Ok(bundle) = self.engine.build_resume_bundle(flow_id, None) {
+                        let done_cnt = bundle["completed_nodes_do_not_rerun"]
+                            .as_array()
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        let has_cp = bundle.get("latest_checkpoint").is_some_and(|v| !v.is_null());
+                        let rulings_cnt = bundle["recent_rulings"]
+                            .as_array()
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        if done_cnt > 0 || has_cp || rulings_cnt > 0 {
+                            history_block.push_str("\n\n[跨会话恢复包]\n");
+                            if done_cnt > 0 {
+                                let list: Vec<&str> = bundle["completed_nodes_do_not_rerun"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|v| v.as_str())
+                                    .collect();
+                                history_block.push_str(&format!(
+                                    "- 严禁重跑已完成节点：{}\n",
+                                    list.join(", ")
+                                ));
+                            }
+                            if let Some(cp) = bundle.get("latest_checkpoint").filter(|v| !v.is_null()) {
+                                if let (Some(id), Some(sum)) = (
+                                    cp["checkpoint_id"].as_str(),
+                                    cp["summary"].as_str(),
+                                ) {
+                                    history_block.push_str(&format!(
+                                        "- 最新检查点 `{id}`：{sum}\n"
+                                    ));
+                                }
+                            }
+                            if let Some(rulings) = bundle["recent_rulings"].as_array() {
+                                for r in rulings.iter().take(3) {
+                                    if let Some(s) = r["summary"].as_str() {
+                                        history_block.push_str(&format!("- 既有裁决：{s}\n"));
+                                    }
+                                }
+                            }
+                            if let Some(cmd) = bundle["next_recommended_action"]["command"].as_str() {
+                                history_block.push_str(&format!("- 推荐下一步：`{cmd}`\n"));
+                            }
+                        }
+                    }
+                }
                 let user_section = match (trimmed_msg.is_empty(), att_prompt_block.is_empty()) {
                     (false, true) => trimmed_msg.to_string(),
                     (true, false) => format!("请查看并分析用户上传的附件。\n\n{att_prompt_block}"),
@@ -2738,6 +2787,37 @@ impl OrchestratorService {
         let mut pending_pre_registered = pre_registered;
         let mut retries_used: u32 = 0;
         let mut fallback_used = false;
+        // Loop 工程升级策略（借鉴 Superpowers fix-loop Rounds 4-5）：
+        // 达到 escalation_after 返工轮次时自动切换新鲜会话上下文打破思维定势，并优先切换升级模型
+        let escalation_after = nspec
+            .on_failure
+            .as_ref()
+            .and_then(|f| f.escalation_after)
+            .unwrap_or(3);
+        if node_rec.rework_count >= escalation_after {
+            cur_resume_session_id = None;
+            if let Some(esc_model) = nspec
+                .on_failure
+                .as_ref()
+                .and_then(|f| f.escalation_model.as_deref())
+                .filter(|s| !s.trim().is_empty())
+            {
+                cur_eff.model = Some(esc_model.trim().to_string());
+                fallback_used = true;
+            }
+            let _ = self.engine.add_ledger_entry(
+                flow_id,
+                Some(&node_key),
+                zf_contracts::model::LedgerEntryKind::Escalation,
+                "loop_guard",
+                &format!(
+                    "节点 `{node_key}` 已连续返工第 {} 轮（≥ 升级阈值 {escalation_after}），已切换全新会话上下文",
+                    node_rec.rework_count
+                ),
+                None,
+                None,
+            );
+        }
         let mut last_err: Option<OrchestratorError> = None;
         let mut outcome_opt = None;
 
@@ -2884,8 +2964,17 @@ impl OrchestratorService {
                     .as_deref()
                     .map(|s| s.chars().count() as u64)
                     .unwrap_or(0);
-                let in_tok = (prompt_chars / 3).max(64);
-                let out_tok = (out_chars / 3).max(32);
+                // 优先采用 Runtime 回传的真实 Token 用量，缺失时才回退估算
+                let in_tok = if out.input_tokens > 0 {
+                    out.input_tokens
+                } else {
+                    (prompt_chars / 3).max(64)
+                };
+                let out_tok = if out.output_tokens > 0 {
+                    out.output_tokens
+                } else {
+                    (out_chars / 3).max(32)
+                };
                 let cost = estimate_run_cost_usd(model_name.as_deref(), in_tok, out_tok);
                 let _ = store.record_node_metric(&zf_contracts::model::NodeMetricRecord {
                     id: 0,
@@ -6424,47 +6513,33 @@ impl OrchestratorService {
             .map(|a| format!("{}@v{} ({})", a.artifact_key, a.version, a.relative_path))
             .collect();
 
+        let flow_spec = store
+            .get_flow(target.flow_id)
+            .ok()
+            .and_then(|f| parse_workflow_yaml(&f.workflow_yaml).ok());
+        let target_nspec = flow_spec
+            .as_ref()
+            .and_then(|wf| find_node_spec(wf, target.node_key));
         let rework_ctx = build_rework_context(
             store,
             target.flow_id,
             target.node_key,
             target.rework_count,
+            target_nspec,
         )?;
-
-        let flow_pkg_root = self.engine.flow_package_root(target.flow_id);
-        let (_, agent_pkg_root) = load_agent_layer(
-            store,
-            self.engine.template_root(),
-            flow_pkg_root.as_deref(),
-            target.eff.agent.as_deref(),
-        );
-        // 合并当前 Flow 插件包与目标 Agent 所属插件包的全局 Hooks（自动展开 ${ZF_PLUGIN_ROOT}）
-        for pkg_dir in [flow_pkg_root.as_deref(), agent_pkg_root.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            if let Ok(hooks_cfg) = zf_market::load_plugin_hooks_from_dir(pkg_dir, None) {
-                for h in hooks_cfg.plugin_hooks {
-                    if !target.eff.custom_hooks.iter().any(|x| x.id == h.id) {
-                        target.eff.custom_hooks.push(h);
-                    }
-                }
-            }
-        }
-        let shared_assets = resolve_shared_assets(
-            store,
-            flow_pkg_root.as_deref(),
-            agent_pkg_root.as_deref(),
-            &target.eff,
-        )?;
-        let effective_pkg_root = agent_pkg_root.as_deref().or(flow_pkg_root.as_deref());
-        let flow_spec = store
-            .get_flow(target.flow_id)
-            .ok()
-            .and_then(|f| parse_workflow_yaml(&f.workflow_yaml).ok());
         let security_floor = flow_spec
             .as_ref()
             .map(|wf| wf.security_floor.clone())
+            .unwrap_or_default();
+        let playbook_lessons = flow_spec
+            .as_ref()
+            .map(|wf| {
+                self.engine.load_playbook_lessons_for_node(
+                    &wf.id,
+                    target.node_key,
+                    &target.eff.skills,
+                )
+            })
             .unwrap_or_default();
         let node_contract = flow_spec.as_ref().map(|wf| {
             let role_label = match target.role {
@@ -6570,6 +6645,33 @@ impl OrchestratorService {
             return early_cancelled_result(t0.elapsed().as_millis() as u64, target.channel);
         }
 
+        let flow_pkg_root = self.engine.flow_package_root(target.flow_id);
+        let (_, agent_pkg_root) = load_agent_layer(
+            store,
+            self.engine.template_root(),
+            flow_pkg_root.as_deref(),
+            target.eff.agent.as_deref(),
+        );
+        // 合并当前 Flow 插件包与目标 Agent 所属插件包的全局 Hooks（自动展开 ${ZF_PLUGIN_ROOT}）
+        for pkg_dir in [flow_pkg_root.as_deref(), agent_pkg_root.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(hooks_cfg) = zf_market::load_plugin_hooks_from_dir(pkg_dir, None) {
+                for h in hooks_cfg.plugin_hooks {
+                    if !target.eff.custom_hooks.iter().any(|x| x.id == h.id) {
+                        target.eff.custom_hooks.push(h);
+                    }
+                }
+            }
+        }
+        let shared_assets = resolve_shared_assets(
+            store,
+            flow_pkg_root.as_deref(),
+            agent_pkg_root.as_deref(),
+            &target.eff,
+        )?;
+        let effective_pkg_root = agent_pkg_root.as_deref().or(flow_pkg_root.as_deref());
         let prepared = prepare_exec_env(ExecEnvSpec {
             workspace_root: &effective_ws_dir,
             templates_and_builtins_root: self.engine.template_root(),
@@ -6589,6 +6691,7 @@ impl OrchestratorService {
             attachments: target.attachments,
             upstream_recall_hints: &upstream_hints,
             rework_context: rework_ctx.as_deref(),
+            playbook_lessons: &playbook_lessons,
             node_contract: node_contract.as_ref(),
             resume_session_id: target.resume_session_id,
             timeout_ms: 1_800_000,
@@ -6921,6 +7024,94 @@ impl OrchestratorService {
         }
         outcome.tool_calls = recorded_tools;
         outcome.work_entries = recorded_work;
+
+        // 全过程开发轨迹自动记录：记录本回合 agent_turn Span 与每个细粒度 tool_call Span
+        {
+            let span_end_iso = Utc::now().to_rfc3339();
+            let span_start_iso = (Utc::now()
+                - chrono::Duration::milliseconds(outcome.duration_ms as i64))
+            .to_rfc3339();
+            let prompt_hash_hex = blake3::hash(prepared.request.system_prompt.as_bytes())
+                .to_hex()
+                .to_string();
+            let turn_status = if cancelled {
+                "interrupted"
+            } else if drain_err.is_some() || runtime_failure.is_some() || !saw_completed {
+                "error"
+            } else {
+                "ok"
+            };
+            let turn_err = drain_err
+                .as_ref()
+                .map(|e| e.to_string())
+                .or_else(|| runtime_failure.clone());
+            let turn_cost = estimate_run_cost_usd(
+                target.eff.model.as_deref(),
+                outcome.input_tokens,
+                outcome.output_tokens,
+            );
+            let _ = self.engine.record_dev_trace_span(&zf_contracts::model::DevTraceSpan {
+                span_id: format!("sp-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+                flow_id: target.flow_id.to_string(),
+                node_key: Some(target.node_key.to_string()),
+                agent_run_id: target.agent_run_id.map(ToString::to_string),
+                attempt: target.attempt.max(1),
+                span_kind: "agent_turn".into(),
+                name: format!("{}:{}", target.channel, target.node_key),
+                status: turn_status.into(),
+                runtime_id: Some(target.eff.runtime.clone()),
+                model_id: target.eff.model.clone(),
+                prompt_hash: Some(prompt_hash_hex[..16.min(prompt_hash_hex.len())].to_string()),
+                skills: target.eff.skills.clone(),
+                duration_ms: outcome.duration_ms,
+                input_tokens: outcome.input_tokens,
+                output_tokens: outcome.output_tokens,
+                estimated_cost_usd: turn_cost,
+                input_summary: Some(prepared.request.prompt.chars().take(500).collect()),
+                output_summary: outcome
+                    .final_summary
+                    .as_deref()
+                    .map(|s| s.chars().take(500).collect()),
+                error_message: turn_err,
+                evidence_json: serde_json::json!({
+                    "session_id": outcome.session_id,
+                    "tool_calls_count": outcome.tool_calls.len(),
+                }),
+                started_at: span_start_iso.clone(),
+                ended_at: span_end_iso.clone(),
+            });
+            for tc in outcome.tool_calls.iter().take(120) {
+                let tc_status = if tc.status == "error" { "error" } else { "ok" };
+                let _ = self.engine.record_dev_trace_span(&zf_contracts::model::DevTraceSpan {
+                    span_id: format!("sp-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+                    flow_id: target.flow_id.to_string(),
+                    node_key: Some(target.node_key.to_string()),
+                    agent_run_id: target.agent_run_id.map(ToString::to_string),
+                    attempt: target.attempt.max(1),
+                    span_kind: "tool_call".into(),
+                    name: tc.title.clone(),
+                    status: tc_status.into(),
+                    runtime_id: Some(target.eff.runtime.clone()),
+                    model_id: target.eff.model.clone(),
+                    prompt_hash: None,
+                    skills: Vec::new(),
+                    duration_ms: tc.duration_ms.unwrap_or(0),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    estimated_cost_usd: 0.0,
+                    input_summary: tc.target.as_deref().map(|s| s.chars().take(500).collect()),
+                    output_summary: tc.output.as_deref().map(|s| s.chars().take(500).collect()),
+                    error_message: if tc_status == "error" {
+                        tc.output.as_deref().map(|s| s.chars().take(500).collect())
+                    } else {
+                        None
+                    },
+                    evidence_json: serde_json::json!({ "tool_id": tc.id, "kind": tc.kind }),
+                    started_at: span_start_iso.clone(),
+                    ended_at: span_end_iso.clone(),
+                });
+            }
+        }
 
         let hctx = HookContext {
             flow_id: target.flow_id.to_string(),
@@ -7615,6 +7806,7 @@ fn build_rework_context(
     flow_id: &str,
     node_key: &str,
     rework_count: u32,
+    nspec: Option<&NodeSpec>,
 ) -> Result<Option<String>, StoreError> {
     let node_prefix = format!("{node_key}.");
     let open_threads: Vec<_> = store
@@ -7629,9 +7821,27 @@ fn build_rework_context(
 
     let mut sections = Vec::new();
     if rework_count > 0 {
+        let escalation_after = nspec
+            .and_then(|s| s.on_failure.as_ref())
+            .and_then(|f| f.escalation_after)
+            .unwrap_or(3);
+        let max_reworks = nspec
+            .and_then(|s| s.on_failure.as_ref())
+            .map(|f| f.max_reworks)
+            .unwrap_or(5);
         sections.push(format!(
-            "注意：目标 `{node_key}` 当前处于第 {rework_count} 次定向返工，请务必修复以下问题后重新登记新版本交付件。"
+            "注意：目标 `{node_key}` 当前处于第 {rework_count}/{max_reworks} 次定向返工，请务必修复以下问题后重新登记新版本交付件。"
         ));
+        if rework_count >= escalation_after {
+            sections.push(format!(
+                "**[连续返工升级警示]** 已连续返工达到升级阈值（{escalation_after} 轮），严禁继续在原假设上打补丁！请从第一性原理重新核查根因与架构/接口契约，并记录 `zf ledger add --kind escalation --summary \"...\"`。"
+            ));
+        }
+        if rework_count.saturating_add(1) >= max_reworks {
+            sections.push(
+                "**[熔断预警]** 下一轮将触达返工上限；若仍无法根治，严禁强行宣称通过，请通过 `error` 出口或 `zf_ask` 上报裁决。".into(),
+            );
+        }
     }
     if !open_threads.is_empty() {
         let art_key = open_threads[0].artifact_key.clone();

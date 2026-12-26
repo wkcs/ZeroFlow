@@ -179,6 +179,31 @@ enum TopCmd {
         #[command(subcommand)]
         sub: HookCmd,
     },
+    /// 跨会话一键恢复：输出推荐下一步、禁重跑已完成节点清单、最近裁决与最新检查点
+    Resume {
+        #[arg(long)]
+        node: Option<String>,
+    },
+    /// 工作流结构化账本（记录与查阅 Rulings / 里程碑 / 延后项 / 阻塞 / 升级）
+    Ledger {
+        #[command(subcommand)]
+        sub: LedgerCmd,
+    },
+    /// 跨会话上下文检查点（创建 / 列表 / 最新快照）
+    Checkpoint {
+        #[command(subcommand)]
+        sub: CheckpointCmd,
+    },
+    /// 全过程开发档案与追踪 Span 查询导出
+    Journal {
+        #[command(subcommand)]
+        sub: JournalCmd,
+    },
+    /// RSI 正则化自我进化闭环（7 维度分析 / 提案 / 门禁验证 / 审批 / 应用 / 回滚）
+    Rsi {
+        #[command(subcommand)]
+        sub: RsiCmd,
+    },
     /// 启动 ZeroFlow 远端无头工作台服务（供桌面端 SSH / WSL 远程窗口直连，零开放端口）
     Serve {
         /// 以标准输入输出多路复用 JSON-RPC + 事件流模式运行（默认模式）
@@ -439,14 +464,176 @@ enum WfEdgeCmd {
 
 #[derive(Debug, Subcommand)]
 enum HookCmd {
-    /// 工具执行前实时安全拦截（禁原生 Ask + 精准保护 .zeroflow 只读 + 转发 ZPF Hook）
+    /// 工具执行前实时安全拦截（禁原生 Ask + 精准保护 .zeroflow 只读 + 敏感凭证读保护 + 转发 ZPF Hook）
     PreTool,
-    /// 会话启动 / 恢复 / 压缩后注入极简节点状态与核心铁律
+    /// 会话启动 / 恢复 / 压缩后注入极简节点状态、禁重跑清单、裁决与推荐下一步
     SessionStart,
+    /// 上下文压缩前自动创建无损检查点并返回必须保留的状态锚点
+    PreCompact,
     /// 执行节点退出前检查必填交付件与上报状态
     Stop,
-    /// 工具执行后旁路审计上报
+    /// 工具执行后旁路审计上报、Prompt Injection 扫描与上下文压力监控
     PostTool,
+}
+
+#[derive(Debug, Subcommand)]
+enum LedgerCmd {
+    /// 向工作流账本追加一条结构化记录
+    Add {
+        /// 记录类别：ruling / milestone / deferred_minor / blocker / lesson / handoff / context_pressure / escalation
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        summary: String,
+        #[arg(long)]
+        detail: Option<String>,
+        #[arg(long)]
+        evidence_ref: Option<String>,
+        #[arg(long)]
+        node: Option<String>,
+    },
+    /// 列出工作流账本记录
+    List {
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CheckpointCmd {
+    /// 创建一个跨会话上下文恢复检查点
+    Create {
+        #[arg(long, default_value = "manual")]
+        trigger: String,
+        #[arg(long)]
+        summary: Option<String>,
+        #[arg(long)]
+        next_steps: Option<String>,
+        #[arg(long)]
+        node: Option<String>,
+    },
+    /// 列出全部检查点
+    List {
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// 查看最新检查点
+    Latest,
+}
+
+#[derive(Debug, Subcommand)]
+enum JournalCmd {
+    /// 查看本次开发过程指标与轨迹摘要
+    Summary {
+        #[arg(long)]
+        node: Option<String>,
+    },
+    /// 分页查看细粒度 Trace Span（含工具调用、报错与 Hook 拦截）
+    Spans {
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        errors_only: bool,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        offset: Option<usize>,
+    },
+    /// 物化并导出完整开发过程档案 `DEVELOPMENT_JOURNAL.md`
+    Export {
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
+enum RsiCmd {
+    /// 基于真实轨迹运行 7 维度 RSI 确定性分析
+    Analyze {
+        #[arg(long)]
+        include_spans: bool,
+    },
+    /// 提交带证据引用的 RSI 改进提案（支持 --from-file / --json 或扁平参数）
+    Propose {
+        #[arg(long)]
+        dimension: Option<String>,
+        #[arg(long)]
+        patch_target: Option<String>,
+        #[arg(long)]
+        target_ref: Option<String>,
+        #[arg(long)]
+        root_cause: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        diagnosis: Option<String>,
+        #[arg(long)]
+        proposed_patch: Option<String>,
+        #[arg(long)]
+        expected_gain: Option<String>,
+        #[arg(long)]
+        regression_risk: Option<String>,
+        #[arg(long = "evidence", value_delimiter = ',')]
+        evidence_citations: Vec<String>,
+        #[arg(long)]
+        parent_proposal_id: Option<String>,
+        #[arg(long)]
+        json: Option<String>,
+        #[arg(long)]
+        from_file: Option<PathBuf>,
+    },
+    /// 列出 RSI 提案
+    List {
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        patch_target: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// 查看指定 RSI 提案详情
+    Inspect {
+        #[arg(long)]
+        id: String,
+    },
+    /// 运行 Critic/Pruner 与静态验证门禁校验
+    Verify {
+        #[arg(long)]
+        id: String,
+    },
+    /// 人类批准已通过校验的提案
+    Approve {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// 拒绝提案
+    Reject {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// 将已批准提案应用至 Playbook 或补丁目录
+    Apply {
+        #[arg(long)]
+        id: String,
+    },
+    /// 一键回滚已应用的提案
+    Rollback {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1092,6 +1279,31 @@ fn run_offline_doctor() {
             c.id, c.tier, status, c.mcp, c.hooks, c.blacklist, detail
         );
     }
+
+    let zf_home = std::env::var_os("ZEROFLOW_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join(".zeroflow"))
+        });
+    println!();
+    if let Some(home) = zf_home {
+        let pb = home.join("rsi").join("playbook.json");
+        let pb_status = if pb.is_file() {
+            let count = std::fs::read_to_string(&pb)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok())
+                .map(|v| v.len())
+                .unwrap_or(0);
+            format!("ACTIVE ({count} lessons at {})", pb.display())
+        } else {
+            "EMPTY (尚未沉淀经验，运行 `zf rsi analyze` 开启复盘进化)".into()
+        };
+        println!("[OK] ZEROFLOW_HOME: {}", home.display());
+        println!("[OK] RSI Playbook : {pb_status}");
+    }
 }
 
 /// 根据 IPC 响应计算 v5 规范退出码（对齐 ADR-010 §2.2）：
@@ -1428,20 +1640,20 @@ fn role_aware_help_banner() -> Option<String> {
         RunRole::Executor => {
             let node = claims.node_key.as_deref().unwrap_or("<node>");
             format!(
-                "当前角色：执行节点（executor · {node}）常用命令速查：\n  zf context                                  获取节点目标、交付件、模板与出口\n  zf artifact register --name <n> --from <p>  登记交付件至真相金库\n  zf artifact read --mode list|summary|full   只读查阅上游交付件\n  zf review status / request                  查询或主动发起人工审核\n  zf node check / finish --output <exit>      预检或主动完成节点并生成完成交付件\n  zf ask / zf permission request              向人类提问或申请权限（超窗退出码 5）"
+                "当前角色：执行节点（executor · {node}）常用命令速查：\n  zf context / zf resume                      获取节点目标、模板与跨会话恢复包\n  zf artifact register --name <n> --from <p>  登记交付件至真相金库\n  zf artifact read --mode list|summary|full   只读渐进查阅上游交付件\n  zf ledger add --kind ruling|deferred_minor  记录裁决或延后次要项\n  zf checkpoint create --trigger <t>          保存跨会话上下文检查点\n  zf review status / request                  查询或主动发起人工审核\n  zf node check / finish --output <exit>      预检或主动完成节点并生成完成交付件\n  zf ask / zf permission request              向人类提问或申请权限（超窗退出码 5）"
             )
         }
         RunRole::Orchestrator => {
             if let Some(scope) = claims.orchestrator_scope() {
                 format!(
-                    "当前角色：子工作流编排（sub-orchestrator · {scope}）常用命令速查：\n  zf flow status --scope {scope}              查看子工作流状态与就绪子节点\n  zf dispatch run|resume|cancel --target <n>  异步调度作用域内子节点\n  zf dynamic expand --target <n>              展开 dynamic 节点\n  zf node accept|rework --target <n>          验收或打回子节点\n  zf node finish --output <exit>              递归检查子节点并向直接上级提交完成交付件\n  zf artifact read|register / review status   查阅交付件与审核状态"
+                    "当前角色：子工作流编排（sub-orchestrator · {scope}）常用命令速查：\n  zf resume / zf flow status --scope {scope}  一键恢复或查看子工作流状态\n  zf dispatch run|resume|cancel --target <n>  异步调度作用域内子节点\n  zf dynamic expand --target <n>              展开 dynamic 节点\n  zf node accept|rework --target <n>          验收或打回子节点\n  zf ledger add / checkpoint create           记录裁决与跨会话检查点\n  zf node finish --output <exit>              递归检查子节点并向直接上级提交完成交付件"
                 )
             } else {
-                "当前角色：顶层总编排（root orchestrator）常用命令速查：\n  zf flow status / note / archive             查询状态、追加决策备注或终态归档\n  zf dispatch run|resume|cancel --target <n>  异步调度节点或子工作流\n  zf dynamic expand --target <n>              展开 dynamic 节点\n  zf node accept|rework --target <n>          审阅完成交付件后推进或返工\n  zf graph patch / zf ask                     受控运行期改图或向人类提问".to_string()
+                "当前角色：顶层总编排（root orchestrator）常用命令速查：\n  zf resume / zf flow status / note / archive 恢复接管、状态查询、备注或终态归档\n  zf dispatch run|resume|cancel --target <n>  异步调度节点或子工作流\n  zf dynamic expand --target <n>              展开 dynamic 节点\n  zf node accept|rework --target <n>          审阅完成交付件后推进或返工\n  zf ledger / checkpoint / journal / rsi      账本、检查点、全过程日志与 7 维 RSI 分析\n  zf graph patch / zf ask                     受控运行期改图或向人类提问".to_string()
             }
         }
         RunRole::Human => {
-            "当前角色：人类运维/全权模式（human）— 可调用全部离线 `zf wf *` 与运行期命令。".to_string()
+            "当前角色：人类运维/全权模式（human）— 可调用全部离线 `zf wf *` 与运行期命令（含 `zf rsi approve/apply/rollback`）。".to_string()
         }
     };
     Some(banner)
@@ -1576,6 +1788,7 @@ async fn main() -> Result<()> {
         let ev = match sub {
             HookCmd::PreTool => zf_cli::hook::HookEventKind::PreTool,
             HookCmd::SessionStart => zf_cli::hook::HookEventKind::SessionStart,
+            HookCmd::PreCompact => zf_cli::hook::HookEventKind::PreCompact,
             HookCmd::Stop => zf_cli::hook::HookEventKind::Stop,
             HookCmd::PostTool => zf_cli::hook::HookEventKind::PostTool,
         };
@@ -2105,6 +2318,162 @@ async fn main() -> Result<()> {
                 output,
                 summary,
                 wait_for_review: !no_wait,
+            },
+        },
+        TopCmd::Resume { node } => IpcCommand::FlowResume { node_key: node },
+        TopCmd::Ledger { sub } => match sub {
+            LedgerCmd::Add {
+                kind,
+                summary,
+                detail,
+                evidence_ref,
+                node,
+            } => IpcCommand::LedgerAdd {
+                kind,
+                summary,
+                detail,
+                evidence_ref,
+                node_key: node,
+            },
+            LedgerCmd::List { kind, node, limit } => IpcCommand::LedgerList {
+                kind,
+                node_key: node,
+                limit,
+            },
+        },
+        TopCmd::Checkpoint { sub } => match sub {
+            CheckpointCmd::Create {
+                trigger,
+                summary,
+                next_steps,
+                node,
+            } => IpcCommand::CheckpointCreate {
+                trigger,
+                summary,
+                next_steps,
+                node_key: node,
+            },
+            CheckpointCmd::List { limit } => IpcCommand::CheckpointList {
+                limit,
+                latest_only: false,
+            },
+            CheckpointCmd::Latest => IpcCommand::CheckpointList {
+                limit: Some(1),
+                latest_only: true,
+            },
+        },
+        TopCmd::Journal { sub } => match sub {
+            JournalCmd::Summary { node } => IpcCommand::JournalSummary { node_key: node },
+            JournalCmd::Spans {
+                node,
+                kind,
+                errors_only,
+                limit,
+                offset,
+            } => IpcCommand::JournalSpans {
+                node_key: node,
+                kind,
+                errors_only,
+                limit,
+                offset,
+            },
+            JournalCmd::Export { out } => IpcCommand::JournalExport {
+                out_path: out.map(|p| p.display().to_string()),
+            },
+        },
+        TopCmd::Rsi { sub } => match sub {
+            RsiCmd::Analyze { include_spans } => IpcCommand::RsiAnalyze { include_spans },
+            RsiCmd::Propose {
+                dimension,
+                patch_target,
+                target_ref,
+                root_cause,
+                title,
+                diagnosis,
+                proposed_patch,
+                expected_gain,
+                regression_risk,
+                evidence_citations,
+                parent_proposal_id,
+                json,
+                from_file,
+            } => {
+                if let Some(val) = read_json_value_from_args(json.as_deref(), from_file.as_deref())?
+                {
+                    let cites: Vec<String> = val
+                        .get("evidence_citations")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(ToString::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    IpcCommand::RsiPropose {
+                        dimension: val["dimension"].as_str().unwrap_or("").to_string(),
+                        patch_target: val["patch_target"].as_str().unwrap_or("").to_string(),
+                        target_ref: val["target_ref"].as_str().unwrap_or("").to_string(),
+                        root_cause: val["root_cause"].as_str().unwrap_or("").to_string(),
+                        title: val["title"].as_str().unwrap_or("").to_string(),
+                        diagnosis: val["diagnosis"].as_str().unwrap_or("").to_string(),
+                        proposed_patch: val["proposed_patch"].as_str().unwrap_or("").to_string(),
+                        expected_gain: val["expected_gain"].as_str().unwrap_or("").to_string(),
+                        regression_risk: val
+                            .get("regression_risk")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string),
+                        evidence_citations: cites,
+                        parent_proposal_id: val
+                            .get("parent_proposal_id")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string),
+                    }
+                } else {
+                    IpcCommand::RsiPropose {
+                        dimension: dimension.context("缺少 --dimension")?,
+                        patch_target: patch_target.context("缺少 --patch-target")?,
+                        target_ref: target_ref.context("缺少 --target-ref")?,
+                        root_cause: root_cause.context("缺少 --root-cause")?,
+                        title: title.context("缺少 --title")?,
+                        diagnosis: diagnosis.context("缺少 --diagnosis")?,
+                        proposed_patch: proposed_patch.context("缺少 --proposed-patch")?,
+                        expected_gain: expected_gain.context("缺少 --expected-gain")?,
+                        regression_risk,
+                        evidence_citations,
+                        parent_proposal_id,
+                    }
+                }
+            }
+            RsiCmd::List {
+                status,
+                patch_target,
+                limit,
+            } => IpcCommand::RsiList {
+                status,
+                patch_target,
+                limit,
+            },
+            RsiCmd::Inspect { id } => IpcCommand::RsiInspect { proposal_id: id },
+            RsiCmd::Verify { id } => IpcCommand::RsiVerify { proposal_id: id },
+            RsiCmd::Approve { id, reason } => IpcCommand::RsiTransition {
+                proposal_id: id,
+                action: "approve".into(),
+                reason,
+            },
+            RsiCmd::Reject { id, reason } => IpcCommand::RsiTransition {
+                proposal_id: id,
+                action: "reject".into(),
+                reason,
+            },
+            RsiCmd::Apply { id } => IpcCommand::RsiTransition {
+                proposal_id: id,
+                action: "apply".into(),
+                reason: None,
+            },
+            RsiCmd::Rollback { id, reason } => IpcCommand::RsiTransition {
+                proposal_id: id,
+                action: "rollback".into(),
+                reason,
             },
         },
         TopCmd::Wf { .. }

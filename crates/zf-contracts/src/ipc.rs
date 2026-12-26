@@ -317,6 +317,13 @@ pub enum IpcCommand {
         #[serde(default)]
         source: Option<String>,
     },
+    /// 原生实时钩子：上下文压缩前自动创建无损恢复检查点并返回状态锚点
+    HookPreCompact {
+        #[serde(default)]
+        trigger: Option<String>,
+        #[serde(default)]
+        custom_instructions: Option<String>,
+    },
     /// 原生实时钩子：执行节点退出前检查必填交付件与上报状态
     HookStop {
         #[serde(default)]
@@ -331,6 +338,116 @@ pub enum IpcCommand {
         is_error: bool,
         #[serde(default)]
         output_preview: String,
+    },
+    /// 跨会话一键恢复：返回推荐下一步、禁重跑已完成节点清单、最近裁决与最新检查点
+    FlowResume {
+        #[serde(default)]
+        node_key: Option<String>,
+    },
+    /// 向工作流结构化账本追加一条记录（ruling / milestone / deferred_minor / blocker / lesson / handoff / context_pressure / escalation）
+    LedgerAdd {
+        kind: String,
+        summary: String,
+        #[serde(default)]
+        detail: Option<String>,
+        #[serde(default)]
+        evidence_ref: Option<String>,
+        #[serde(default)]
+        node_key: Option<String>,
+    },
+    /// 查询工作流结构化账本记录
+    LedgerList {
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        node_key: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// 创建跨会话上下文检查点
+    CheckpointCreate {
+        trigger: String,
+        #[serde(default)]
+        summary: Option<String>,
+        #[serde(default)]
+        next_steps: Option<String>,
+        #[serde(default)]
+        node_key: Option<String>,
+    },
+    /// 查询跨会话上下文检查点列表
+    CheckpointList {
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        latest_only: bool,
+    },
+    /// 查询全过程开发日志摘要
+    JournalSummary {
+        #[serde(default)]
+        node_key: Option<String>,
+    },
+    /// 分页查询全过程开发追踪 Span
+    JournalSpans {
+        #[serde(default)]
+        node_key: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        errors_only: bool,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        offset: Option<usize>,
+    },
+    /// 物化并导出完整开发过程日志档案（`DEVELOPMENT_JOURNAL.md` + `summary.json`）
+    JournalExport {
+        #[serde(default)]
+        out_path: Option<String>,
+    },
+    /// 基于真实轨迹与事件运行 7 维度 RSI 确定性分析
+    RsiAnalyze {
+        #[serde(default)]
+        include_spans: bool,
+    },
+    /// 提交带证据引用的 RSI 改进提案
+    RsiPropose {
+        dimension: String,
+        patch_target: String,
+        target_ref: String,
+        root_cause: String,
+        title: String,
+        diagnosis: String,
+        proposed_patch: String,
+        expected_gain: String,
+        #[serde(default)]
+        regression_risk: Option<String>,
+        evidence_citations: Vec<String>,
+        #[serde(default)]
+        parent_proposal_id: Option<String>,
+    },
+    /// 查询 RSI 提案列表
+    RsiList {
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        patch_target: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// 查看单个 RSI 提案详情
+    RsiInspect {
+        proposal_id: String,
+    },
+    /// 对 RSI 提案执行 Critic/Pruner 与静态验证门禁校验
+    RsiVerify {
+        proposal_id: String,
+    },
+    /// RSI 提案状态流转（approve / reject / apply / rollback）
+    RsiTransition {
+        proposal_id: String,
+        action: String,
+        #[serde(default)]
+        reason: Option<String>,
     },
 }
 
@@ -375,7 +492,15 @@ pub fn check_rbac(claims: &RunTokenClaims, cmd: &IpcCommand) -> Result<(), Strin
         RunRole::Human => Ok(()),
         RunRole::Orchestrator => {
             let Some(scope) = claims.orchestrator_scope() else {
-                // 顶层总编排 Agent 拥有完整根工作流管理权限
+                // 顶层总编排 Agent 拥有完整根工作流管理权限，但 RSI 的 approve/apply/rollback 须由人类把关
+                if let IpcCommand::RsiTransition { action, .. } = cmd {
+                    let act = action.trim().to_ascii_lowercase();
+                    if matches!(act.as_str(), "approve" | "apply" | "rollback") {
+                        return Err(format!(
+                            "权限拒绝: RSI 提案 `{act}` 必须经人类确认执行，请先通过 `zf_ask` 请求人类审阅，再由人类执行 `zf rsi {act}`"
+                        ));
+                    }
+                }
                 return Ok(());
             };
             // 工作流节点专属编排 Agent：严格隔离在自身子工作流作用域 `scope/*` 内，且只向直接上级回报
@@ -386,6 +511,15 @@ pub fn check_rbac(claims: &RunTokenClaims, cmd: &IpcCommand) -> Result<(), Strin
                     "权限拒绝: 子工作流编排 Agent (`{scope}`) 无权调用顶层命令 `{}`，仅顶层总编排 Agent 可执行",
                     cmd_name(cmd)
                 )),
+                IpcCommand::RsiTransition { action, .. } => {
+                    let act = action.trim().to_ascii_lowercase();
+                    if matches!(act.as_str(), "approve" | "apply" | "rollback") {
+                        return Err(format!(
+                            "权限拒绝: RSI 提案状态变更 `{act}` 须经人类批准执行，子工作流编排 Agent 仅可执行 analyze/propose/verify/reject"
+                        ));
+                    }
+                    Ok(())
+                }
                 IpcCommand::Dispatch { target, .. }
                 | IpcCommand::DispatchRun { target, .. }
                 | IpcCommand::DispatchResume { target, .. }
@@ -444,10 +578,25 @@ pub fn check_rbac(claims: &RunTokenClaims, cmd: &IpcCommand) -> Result<(), Strin
             | IpcCommand::DynamicExpand { .. }
             | IpcCommand::NodeComplete { .. }
             | IpcCommand::DispatchCancel { .. }
-            | IpcCommand::GraphPatch { .. } => Err(format!(
+            | IpcCommand::GraphPatch { .. }
+            | IpcCommand::RsiTransition { .. } => Err(format!(
                 "权限拒绝: executor 角色无权调用 `{}`，仅编排 Agent 或人类可执行此操作",
                 cmd_name(cmd)
             )),
+            IpcCommand::LedgerAdd {
+                node_key: Some(nk), ..
+            }
+            | IpcCommand::CheckpointCreate {
+                node_key: Some(nk), ..
+            } => {
+                if claims.node_key.as_deref() != Some(nk.as_str()) {
+                    return Err(format!(
+                        "权限拒绝: executor 仅可为自身节点 `{}` 记录账本或检查点，不能越权操作 `{nk}`",
+                        claims.node_key.as_deref().unwrap_or("")
+                    ));
+                }
+                Ok(())
+            }
             IpcCommand::Context { target: Some(t) }
             | IpcCommand::NodeInfo { target: Some(t) } => {
                 if claims.node_key.as_deref() != Some(t.as_str()) {
@@ -563,7 +712,22 @@ pub fn cmd_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::GraphPatch { .. } => "graph.patch",
         IpcCommand::HookPreTool { .. } => "hook.pre_tool",
         IpcCommand::HookSessionStart { .. } => "hook.session_start",
+        IpcCommand::HookPreCompact { .. } => "hook.pre_compact",
         IpcCommand::HookStop { .. } => "hook.stop",
         IpcCommand::HookPostTool { .. } => "hook.post_tool",
+        IpcCommand::FlowResume { .. } => "flow.resume",
+        IpcCommand::LedgerAdd { .. } => "ledger.add",
+        IpcCommand::LedgerList { .. } => "ledger.list",
+        IpcCommand::CheckpointCreate { .. } => "checkpoint.create",
+        IpcCommand::CheckpointList { .. } => "checkpoint.list",
+        IpcCommand::JournalSummary { .. } => "journal.summary",
+        IpcCommand::JournalSpans { .. } => "journal.spans",
+        IpcCommand::JournalExport { .. } => "journal.export",
+        IpcCommand::RsiAnalyze { .. } => "rsi.analyze",
+        IpcCommand::RsiPropose { .. } => "rsi.propose",
+        IpcCommand::RsiList { .. } => "rsi.list",
+        IpcCommand::RsiInspect { .. } => "rsi.inspect",
+        IpcCommand::RsiVerify { .. } => "rsi.verify",
+        IpcCommand::RsiTransition { .. } => "rsi.transition",
     }
 }

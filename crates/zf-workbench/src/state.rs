@@ -1,7 +1,7 @@
 //! ZeroFlow 无头工作台状态管理器：持有 SQLite WAL Store、ZeroPluginFW 宿主、
 //! 本地工作流市场、引擎/编排缓存与广播事件总线（纯 Rust，不依赖 Tauri）。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -427,9 +427,11 @@ fn seed_builtin_market(
     pkg_dirs.sort();
 
     let now = Utc::now().to_rfc3339();
+    let mut active_official_ids = HashSet::new();
     for pkg_dir in pkg_dirs {
         let man_raw = fs::read_to_string(pkg_dir.join("zfw.toml"))?;
         let man: zf_market::WorkflowPackageManifest = toml::from_str(&man_raw)?;
+        active_official_ids.insert(man.id.clone());
         let zfw_path = std::env::temp_dir().join(format!(
             "zf-seed-{}-{}-{}-{}.zfw",
             man.id,
@@ -504,6 +506,23 @@ fn seed_builtin_market(
             installed_at,
             updated_at: now.clone(),
         })?;
+    }
+
+    // 清理已下线的旧版官方预置插件（例如已移除的 feature-delivery / hotfix-triage），
+    // 严格仅针对 origin == "official"，绝不触碰用户导入插件或历史 Flow 快照（vaults/）。
+    for plugin in store.list_asset_plugins()? {
+        if plugin.origin == "official" && !active_official_ids.contains(&plugin.plugin_id) {
+            let pid = &plugin.plugin_id;
+            let _ = store.delete_agents_by_plugin(pid);
+            let _ = store.delete_shared_skills_by_plugin(pid);
+            let _ = store.delete_shared_mcps_by_plugin(pid);
+            let _ = store.delete_asset_plugin(pid);
+            let _ = market.prune_other_versions(pid, "");
+            let id_dir = workflows_dir.join(pid);
+            if id_dir.is_dir() {
+                let _ = fs::remove_dir_all(&id_dir);
+            }
+        }
     }
     Ok(())
 }

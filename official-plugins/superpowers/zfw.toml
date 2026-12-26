@@ -1,0 +1,8 @@
+schema = 1
+id = "superpowers"
+name = "Superpowers 工程研发交付流"
+version = "6.0.0"
+publisher = "zeroflow:official"
+description = "超越原版 Superpowers 插件的全链路工程研发流：零门槛智能分诊 -> 特性开发(头脑风暴/规格/计划/动态并发隔离TDD+两阶段盲审) / 系统化调试修复 / 清晰小改动快车道 -> 整分支终审与安全分支交付 -> 7维度开发复盘与RSI自我进化"
+tags = ["official", "builtin", "superpowers", "sdlc", "rsi"]
+entry = "workflow.zf.yaml"

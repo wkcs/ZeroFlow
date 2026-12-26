@@ -220,6 +220,9 @@ pub struct SecurityFloor {
     pub allow_orchestrator_patch: bool,
     #[serde(default = "default_true")]
     pub require_approval_for_patch: bool,
+    /// 是否启用敏感凭证文件（`.env`、私钥等）读取保护，默认开启
+    #[serde(default = "default_true")]
+    pub protect_secrets: bool,
 }
 
 impl Default for SecurityFloor {
@@ -230,6 +233,7 @@ impl Default for SecurityFloor {
             disallow_native_ask: true,
             allow_orchestrator_patch: false,
             require_approval_for_patch: true,
+            protect_secrets: true,
         }
     }
 }
@@ -440,6 +444,12 @@ pub struct FailurePolicy {
     pub max_reworks: u32,
     #[serde(default)]
     pub strategy: Option<String>,
+    /// 达到该返工轮次后自动切换全新会话上下文并注入「质疑架构/第一性原理排查」升级提示
+    #[serde(default)]
+    pub escalation_after: Option<u32>,
+    /// 可选升级模型名（触发升级轮次时优先切换）
+    #[serde(default)]
+    pub escalation_model: Option<String>,
 }
 
 fn default_max_reworks() -> u32 {

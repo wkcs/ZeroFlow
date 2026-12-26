@@ -2040,6 +2040,13 @@ impl WorkflowEngine {
                     "resume_session_id": resume_session_id,
                 }),
             )?;
+            let _ = self.create_context_checkpoint(
+                flow_id,
+                Some(node_key),
+                "approval_suspended",
+                Some(&format!("审批单 `{}` 等待人工处理，会话已挂起", apr.approval_id)),
+                None,
+            );
         }
         Ok(outcome)
     }
@@ -2576,6 +2583,13 @@ impl WorkflowEngine {
             Some(target_node_key),
             &serde_json::json!({ "reason": reason, "rework_count": node.rework_count }),
         )?;
+        let _ = self.create_context_checkpoint(
+            flow_id,
+            Some(target_node_key),
+            "rework_triggered",
+            Some(&format!("节点 `{target_node_key}` 触发第 {} 次返工：{reason}", node.rework_count)),
+            None,
+        );
         Ok(node)
     }
 
@@ -3392,6 +3406,13 @@ impl WorkflowEngine {
             .map(|a| a.approval_id)
             .collect();
         self.vault.refresh_flow_docs(flow_id)?;
+        let _ = self.create_context_checkpoint(
+            flow_id,
+            None,
+            "recover_flow",
+            Some(&format!("断点恢复扫描完成，发现 {} 个中断节点", interrupted.len())),
+            None,
+        );
         Ok(RecoveryPlan {
             flow_id: flow_id.to_string(),
             status: flow.status,
@@ -3502,25 +3523,65 @@ impl WorkflowEngine {
             return Ok(());
         }
 
-        // 若输出端口为 error，激活匹配 error 边指向的节点（返工或解锁）
+        // 若输出端口为 error，激活匹配 error 边指向的节点（返工、解锁或从 skipped 重新激活升级）
         let is_error_out = chosen_output == "error"
             || node
                 .outputs
                 .iter()
                 .any(|o| o.id == chosen_output && o.kind == OutputKind::Error);
         if is_error_out {
-            let edges = self.store.list_edges(flow_id)?;
-            for e in edges.into_iter().filter(|e| {
-                e.scope_node_key == node.parent_node_key
-                    && e.source_key == node.node_key
-                    && e.source_output == chosen_output
-            }) {
+            let all_edges = self.store.list_edges(flow_id)?;
+            let edges: Vec<_> = all_edges
+                .iter()
+                .filter(|e| {
+                    e.scope_node_key == node.parent_node_key
+                        && e.source_key == node.node_key
+                        && e.source_output == chosen_output
+                })
+                .collect();
+            for e in edges {
                 if let Ok(mut tgt) = self.store.get_node(flow_id, &e.target_key) {
                     let t_cur = parse_node_status(&tgt.status);
-                    if matches!(t_cur, NodeStatus::Pending) {
+                    if matches!(t_cur, NodeStatus::Pending | NodeStatus::Skipped) {
                         ensure_node_transition(&tgt.node_key, t_cur, NodeStatus::Ready)?;
                         tgt.status = node_status_str(NodeStatus::Ready).to_string();
                         self.store.upsert_node(&tgt)?;
+
+                        // 若是从 Skipped 升级重激活（如 quick-execute:error -> brainstorm），
+                        // 将同作用域内沿非 error 出边可达的 Skipped 后继节点 BFS 复位为 Pending，
+                        // 确保后续节点能正常解锁且收敛节点不会被误剪枝。
+                        if t_cur == NodeStatus::Skipped {
+                            let mut queue = std::collections::VecDeque::new();
+                            let mut visited = std::collections::HashSet::new();
+                            queue.push_back(tgt.node_key.clone());
+                            visited.insert(tgt.node_key.clone());
+                            while let Some(cur_key) = queue.pop_front() {
+                                for out_edge in all_edges.iter().filter(|oe| {
+                                    oe.scope_node_key == node.parent_node_key
+                                        && oe.source_key == cur_key
+                                        && oe.source_output != "error"
+                                }) {
+                                    if !visited.insert(out_edge.target_key.clone()) {
+                                        continue;
+                                    }
+                                    if let Ok(mut succ) =
+                                        self.store.get_node(flow_id, &out_edge.target_key)
+                                    {
+                                        if parse_node_status(&succ.status) == NodeStatus::Skipped {
+                                            ensure_node_transition(
+                                                &succ.node_key,
+                                                NodeStatus::Skipped,
+                                                NodeStatus::Pending,
+                                            )?;
+                                            succ.status =
+                                                node_status_str(NodeStatus::Pending).to_string();
+                                            self.store.upsert_node(&succ)?;
+                                            queue.push_back(succ.node_key);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     } else if matches!(t_cur, NodeStatus::Completed | NodeStatus::Failed) {
                         self.trigger_rework(
                             flow_id,
@@ -3540,6 +3601,13 @@ impl WorkflowEngine {
         self.unlock_ready_nodes_in_scope(flow_id, node.parent_node_key.as_deref())?;
         self.store
             .update_flow_status(flow_id, flow_status_str(FlowStatus::Running), None)?;
+        let _ = self.create_context_checkpoint(
+            flow_id,
+            Some(&node.node_key),
+            "node_completed",
+            Some(&format!("节点 `{}` 已完成（出口 `{chosen_output}`）", node.node_key)),
+            None,
+        );
         Ok(())
     }
 
@@ -3557,12 +3625,13 @@ impl WorkflowEngine {
             "rework_count": flow.total_reworks,
         });
 
-        let nodes = self.store.list_nodes(flow_id)?;
-        let scoped: Vec<NodeRecord> = nodes
+        let mut scoped: Vec<NodeRecord> = self
+            .store
+            .list_nodes(flow_id)?
             .into_iter()
             .filter(|n| n.parent_node_key.as_deref() == scope_key)
             .collect();
-        let by_key: HashMap<String, NodeRecord> = scoped
+        let mut by_key: HashMap<String, NodeRecord> = scoped
             .iter()
             .map(|n| (n.node_key.clone(), n.clone()))
             .collect();
@@ -3589,67 +3658,153 @@ impl WorkflowEngine {
             })
             .count();
 
-        for mut node in scoped {
-            if parse_node_status(&node.status) != NodeStatus::Pending {
-                continue;
+        // 固定点循环：支持独占多分支路由的级联 Skipped 裁剪与汇聚节点自动解锁；
+        // 同时区分「分支未选中导致的裁剪跳过」与「人工 SkipNode 透传跳过」（后者应放行下游解锁）。
+        let is_branch_pruned = |start_key: &str,
+                                map: &HashMap<String, NodeRecord>,
+                                edges: &[EdgeRecord]|
+         -> bool {
+            fn check(
+                key: &str,
+                map: &HashMap<String, NodeRecord>,
+                edges: &[EdgeRecord],
+                visiting: &mut std::collections::HashSet<String>,
+            ) -> bool {
+                if !visiting.insert(key.to_string()) {
+                    return false;
+                }
+                let inc: Vec<&EdgeRecord> = edges
+                    .iter()
+                    .filter(|e| e.target_key == key && e.source_output != "error")
+                    .collect();
+                let res = if inc.is_empty() {
+                    false
+                } else {
+                    inc.iter().all(|e| match map.get(&e.source_key) {
+                        Some(src) => {
+                            let st = parse_node_status(&src.status);
+                            if st == NodeStatus::Completed {
+                                src.active_output.as_deref().unwrap_or("next") != e.source_output
+                            } else if st == NodeStatus::Skipped {
+                                check(&src.node_key, map, edges, visiting)
+                            } else {
+                                false
+                            }
+                        }
+                        None => false,
+                    })
+                };
+                visiting.remove(key);
+                res
             }
-            if node.kind != "end" {
-                if let Some(limit) = max_conc {
-                    if active_slots >= limit {
-                        break;
+            let mut visiting = std::collections::HashSet::new();
+            check(start_key, map, edges, &mut visiting)
+        };
+
+        let max_passes = scoped.len().saturating_add(1);
+        for _ in 0..max_passes {
+            let mut changed = false;
+            for node in scoped.iter_mut() {
+                if parse_node_status(&node.status) != NodeStatus::Pending {
+                    continue;
+                }
+
+                let incoming: Vec<&EdgeRecord> = scope_edges
+                    .iter()
+                    .filter(|e| e.target_key == node.node_key && e.source_output != "error")
+                    .collect();
+
+                if !incoming.is_empty() {
+                    let mut active_taken = 0usize;
+                    let mut pruned = 0usize;
+                    let mut waiting = 0usize;
+                    for e in &incoming {
+                        match by_key.get(&e.source_key) {
+                            Some(src) => {
+                                let st = parse_node_status(&src.status);
+                                if src.kind == "start" && src.status == "running" {
+                                    active_taken += 1;
+                                } else if st == NodeStatus::Skipped {
+                                    if is_branch_pruned(&src.node_key, &by_key, &scope_edges) {
+                                        pruned += 1;
+                                    } else {
+                                        // 人工 SkipNode 跳过（上游入边活跃或无分支未命中），按透传解锁下游
+                                        active_taken += 1;
+                                    }
+                                } else if st == NodeStatus::Completed {
+                                    if src.active_output.as_deref().unwrap_or("next")
+                                        == e.source_output
+                                    {
+                                        active_taken += 1;
+                                    } else {
+                                        pruned += 1;
+                                    }
+                                } else {
+                                    waiting += 1;
+                                }
+                            }
+                            None => waiting += 1,
+                        }
+                    }
+
+                    // 所有非 error 入边均被裁剪：当前节点在本次路径不可达，级联标记 Skipped
+                    if waiting == 0 && active_taken == 0 && pruned > 0 {
+                        ensure_node_transition(&node.node_key, NodeStatus::Pending, NodeStatus::Skipped)?;
+                        node.status = node_status_str(NodeStatus::Skipped).to_string();
+                        self.store.upsert_node(node)?;
+                        by_key.insert(node.node_key.clone(), node.clone());
+                        changed = true;
+                        continue;
+                    }
+
+                    // 还有未决上游分支或尚未命中任何有效入边
+                    if waiting > 0 || active_taken == 0 {
+                        continue;
+                    }
+                } else {
+                    let deps_done = node.depends_on.iter().all(|d| {
+                        by_key.get(d).is_some_and(|src| {
+                            matches!(
+                                parse_node_status(&src.status),
+                                NodeStatus::Completed | NodeStatus::Skipped
+                            ) || (src.kind == "start" && src.status == "running")
+                        })
+                    });
+                    if !deps_done {
+                        continue;
                     }
                 }
+
+                if node.kind != "end" {
+                    if let Some(limit) = max_conc {
+                        if active_slots >= limit {
+                            continue;
+                        }
+                    }
+                }
+
+                let when_ok = find_node_spec(&wf, &node.node_key)
+                    .and_then(|s| s.when.as_deref())
+                    .map(|w| eval_bool(w, &expr_ctx))
+                    .transpose()?
+                    .unwrap_or(true);
+
+                let next = if when_ok {
+                    NodeStatus::Ready
+                } else {
+                    NodeStatus::Skipped
+                };
+                ensure_node_transition(&node.node_key, NodeStatus::Pending, next)?;
+                node.status = node_status_str(next).to_string();
+                self.store.upsert_node(node)?;
+                by_key.insert(node.node_key.clone(), node.clone());
+                if node.kind != "end" && next == NodeStatus::Ready {
+                    active_slots += 1;
+                }
+                changed = true;
             }
-
-            // 查找指向本节点的非 error 入边
-            let incoming: Vec<&EdgeRecord> = scope_edges
-                .iter()
-                .filter(|e| e.target_key == node.node_key && e.source_output != "error")
-                .collect();
-
-            let deps_done = if incoming.is_empty() {
-                node.depends_on.iter().all(|d| {
-                    by_key.get(d).is_some_and(|src| {
-                        matches!(
-                            parse_node_status(&src.status),
-                            NodeStatus::Completed | NodeStatus::Skipped
-                        ) || (src.kind == "start" && src.status == "running")
-                    })
-                })
-            } else {
-                incoming.iter().all(|e| {
-                    by_key.get(&e.source_key).is_some_and(|src| {
-                        let st = parse_node_status(&src.status);
-                        (matches!(st, NodeStatus::Completed | NodeStatus::Skipped)
-                            && src
-                                .active_output
-                                .as_deref()
-                                .unwrap_or("next")
-                                == e.source_output)
-                            || (src.kind == "start" && src.status == "running")
-                    })
-                })
-            };
-            if !deps_done {
-                continue;
-            }
-
-            let when_ok = find_node_spec(&wf, &node.node_key)
-                .and_then(|s| s.when.as_deref())
-                .map(|w| eval_bool(w, &expr_ctx))
-                .transpose()?
-                .unwrap_or(true);
-
-            let next = if when_ok {
-                NodeStatus::Ready
-            } else {
-                NodeStatus::Skipped
-            };
-            ensure_node_transition(&node.node_key, NodeStatus::Pending, next)?;
-            node.status = node_status_str(next).to_string();
-            self.store.upsert_node(&node)?;
-            if node.kind != "end" && next == NodeStatus::Ready {
-                active_slots += 1;
+            if !changed {
+                break;
             }
         }
         self.vault.refresh_flow_docs(flow_id)?;
@@ -3703,6 +3858,35 @@ impl WorkflowEngine {
         let _ = self
             .store
             .append_event(flow_id, ev_kind, "hook", node_key, &payload);
+        let now = Utc::now().to_rfc3339();
+        let _ = self.record_dev_trace_span(&zf_contracts::model::DevTraceSpan {
+            span_id: format!("sp-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+            flow_id: flow_id.to_string(),
+            node_key: node_key.map(ToString::to_string),
+            agent_run_id: None,
+            attempt: 1,
+            span_kind: if is_error { "tool_call" } else { "hook_decision" }.into(),
+            name: tool_name.to_string(),
+            status: if is_error { "error" } else { "ok" }.into(),
+            runtime_id: None,
+            model_id: None,
+            prompt_hash: None,
+            skills: Vec::new(),
+            duration_ms: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            estimated_cost_usd: 0.0,
+            input_summary: None,
+            output_summary: Some(preview.chars().take(1000).collect()),
+            error_message: if is_error {
+                Some(preview.chars().take(1000).collect())
+            } else {
+                None
+            },
+            evidence_json: payload,
+            started_at: now.clone(),
+            ended_at: now,
+        });
         Ok(())
     }
 
@@ -4089,6 +4273,13 @@ impl WorkflowEngine {
             }),
         )?;
 
+        let _ = self.create_context_checkpoint(
+            flow_id,
+            None,
+            "flow_archived",
+            summary.or(Some("工作流已归档打包")),
+            None,
+        );
         let archive = self
             .vault
             .package_flow_archive(flow_id, summary, out_path.as_deref())?;

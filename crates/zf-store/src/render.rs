@@ -2,7 +2,11 @@
 
 use std::collections::HashMap;
 
-use zf_contracts::model::{ApprovalPayload, ApprovalStatus, ApprovalVerdict};
+use zf_contracts::model::{
+    ApprovalPayload, ApprovalStatus, ApprovalVerdict, ContextCheckpointRecord, DevTraceSpan,
+    FlowLedgerEntry, InlineCommentThread, LedgerEntryKind, NextRecommendedAction,
+    NodeMetricRecord,
+};
 
 use crate::store::{
     AgentSessionRecord, ApprovalRecord, ArtifactVersionRecord, FlowRecord, NodeRecord,
@@ -180,11 +184,157 @@ pub fn render_resume(
     approvals: &[ApprovalRecord],
     agent_sessions: &[AgentSessionRecord],
 ) -> String {
+    render_resume_with_context(flow, nodes, artifacts, approvals, agent_sessions, &[], None)
+}
+
+/// 单一确定性恢复路由引擎：依据工作流真实状态计算唯一下一步推荐动作（借鉴 GSD smart-entry 与 OpenSpec nextSteps）。
+pub fn compute_next_recommended_action(
+    flow: &FlowRecord,
+    nodes: &[NodeRecord],
+    approvals: &[ApprovalRecord],
+    _agent_sessions: &[AgentSessionRecord],
+) -> NextRecommendedAction {
+    if let Some(pending) = approvals.iter().find(|a| a.status == ApprovalStatus::Pending) {
+        return NextRecommendedAction {
+            situation: "waiting_approval".into(),
+            action: format!(
+                "等待人工处理审批单 `{}`（节点 `{}`）",
+                pending.approval_id, pending.node_key
+            ),
+            command: format!("zf approval status --id {}", pending.approval_id),
+            reason: "存在阻塞中的提问、审核或权限审批单，请勿跳过或误判失败".into(),
+            target_node: Some(pending.node_key.clone()),
+        };
+    }
+
+    if let Some(bad) = nodes
+        .iter()
+        .find(|n| matches!(n.status.as_str(), "interrupted" | "failed"))
+    {
+        return NextRecommendedAction {
+            situation: bad.status.clone(),
+            action: format!("恢复中断或失败的节点 `{}` ({})", bad.node_key, bad.title),
+            command: format!("zf dispatch resume --target {}", bad.node_key),
+            reason: "存在中断或失败节点，须先恢复或排查，严禁直接 accept 放行".into(),
+            target_node: Some(bad.node_key.clone()),
+        };
+    }
+
+    if let Some(rw) = nodes.iter().find(|n| n.status == "reworking") {
+        return NextRecommendedAction {
+            situation: "reworking".into(),
+            action: format!("继续执行返工节点 `{}` ({})", rw.node_key, rw.title),
+            command: format!("zf dispatch run --target {}", rw.node_key),
+            reason: "节点正处于返工队列，优先完成定向修复与复验".into(),
+            target_node: Some(rw.node_key.clone()),
+        };
+    }
+
+    if let Some(running) = nodes
+        .iter()
+        .find(|n| n.status == "running" && n.kind != "start" && n.kind != "end")
+    {
+        return NextRecommendedAction {
+            situation: "running".into(),
+            action: format!("等待或检查运行中节点 `{}` ({})", running.node_key, running.title),
+            command: format!("zf node info --target {}", running.node_key),
+            reason: "当前已有活跃执行节点，可等待回报或查看其会话进展".into(),
+            target_node: Some(running.node_key.clone()),
+        };
+    }
+
+    if let Some(ready) = nodes
+        .iter()
+        .find(|n| n.status == "ready" && n.kind != "start" && n.kind != "end")
+    {
+        let has_children = nodes
+            .iter()
+            .any(|c| c.parent_node_key.as_deref() == Some(ready.node_key.as_str()));
+        if ready.is_dynamic && !has_children {
+            return NextRecommendedAction {
+                situation: "ready_dynamic".into(),
+                action: format!("展开动态节点 `{}` ({})", ready.node_key, ready.title),
+                command: format!("zf dynamic expand --target {}", ready.node_key),
+                reason: "该节点为待裂化动态容器，请先根据上游计划展开子任务".into(),
+                target_node: Some(ready.node_key.clone()),
+            };
+        }
+        return NextRecommendedAction {
+            situation: "ready".into(),
+            action: format!("派发就绪节点 `{}` ({})", ready.node_key, ready.title),
+            command: format!("zf dispatch run --target {}", ready.node_key),
+            reason: "上游前置条件已满足，可立即异步派发执行".into(),
+            target_node: Some(ready.node_key.clone()),
+        };
+    }
+
+    let root_end_ready = nodes.iter().any(|n| {
+        n.parent_node_key.is_none()
+            && n.kind == "end"
+            && matches!(n.status.as_str(), "ready" | "completed")
+    });
+    if flow.status == "archived" {
+        return NextRecommendedAction {
+            situation: "archived".into(),
+            action: "工作流已归档，可执行 7 维度开发复盘与 RSI 改进分析".into(),
+            command: "zf rsi analyze".into(),
+            reason: "复盘完整开发轨迹可沉淀改进经验，反哺后续工作流".into(),
+            target_node: None,
+        };
+    }
+    if flow.status == "completed" || root_end_ready {
+        return NextRecommendedAction {
+            situation: "ready_to_archive".into(),
+            action: "工作流全部阶段已收敛，执行归档打包".into(),
+            command: "zf flow archive --summary \"已完成全部阶段并通过验收\"".into(),
+            reason: "顶层结束节点已就绪或完成，归档时将自动导出完整开发档案".into(),
+            target_node: Some("end".into()),
+        };
+    }
+
+    NextRecommendedAction {
+        situation: flow.status.clone(),
+        action: "检查工作流实时状态与事件时间线".into(),
+        command: "zf flow status --include-events".into(),
+        reason: "未检测到明确的阻塞或就绪节点，请先确认拓扑状态".into(),
+        target_node: flow.active_node_key.clone(),
+    }
+}
+
+/// 增强版跨会话恢复指南渲染器（含一键推荐下一步、已完成禁重跑清单、裁决账本与最新检查点）。
+pub fn render_resume_with_context(
+    flow: &FlowRecord,
+    nodes: &[NodeRecord],
+    artifacts: &[ArtifactVersionRecord],
+    approvals: &[ApprovalRecord],
+    agent_sessions: &[AgentSessionRecord],
+    ledger: &[FlowLedgerEntry],
+    latest_checkpoint: Option<&ContextCheckpointRecord>,
+) -> String {
+    let next_action = compute_next_recommended_action(flow, nodes, approvals, agent_sessions);
+    let completed_nodes: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.status == "completed" && n.kind != "start" && n.kind != "end")
+        .map(|n| n.node_key.as_str())
+        .collect();
+
     let mut out = String::new();
     out.push_str(&format!("# ZeroFlow 会话恢复指南 (`{}`)\n\n", flow.flow_id));
-    out.push_str("> 新会话接管本工作流时，请优先读取本文件与 `README.md`，并通过 `zf flow status` 核对实时状态。\n\n");
+    out.push_str("> 任何新会话或上下文压缩后接管本工作流时，请优先读取本文件、`STATE.json` 与 `LEDGER.md`，或直接执行 `zf resume`。\n\n");
 
-    out.push_str("## 1. 当前执行快照\n");
+    out.push_str("## 0. 一键恢复建议（Next Recommended Action）\n");
+    out.push_str(&format!("- **当前局面**：`{}`\n", next_action.situation));
+    out.push_str(&format!("- **推荐动作**：{}\n", next_action.action));
+    out.push_str(&format!("- **推荐命令**：`{}`\n", next_action.command));
+    out.push_str(&format!("- **判断依据**：{}\n", next_action.reason));
+    if !completed_nodes.is_empty() {
+        out.push_str(&format!(
+            "- **严禁重跑（已完成节点）**：`{}`\n",
+            completed_nodes.join("`, `")
+        ));
+    }
+
+    out.push_str("\n## 1. 当前执行快照\n");
     out.push_str(&format!("- **Flow 状态**：`{}`\n", flow.status));
     out.push_str(&format!(
         "- **恢复指针**：`{}`\n",
@@ -278,15 +428,9 @@ pub fn render_resume(
         }
     }
 
-    let completed_nodes: Vec<&str> = nodes
-        .iter()
-        .filter(|n| n.status == "completed" && n.kind != "start" && n.kind != "end")
-        .map(|n| n.node_key.as_str())
-        .collect();
-
     out.push_str("\n## 4. 新会话恢复引导指令\n");
     out.push_str(
-        "1. 执行 `zf flow status --include-events` 与 `zf agent list` 核对实时节点状态与派发会话记录；\n",
+        "1. 执行 `zf resume` 与 `zf flow status --include-events` 核对实时节点状态与下一步推荐动作；\n",
     );
     if !completed_nodes.is_empty() {
         out.push_str(&format!(
@@ -299,6 +443,332 @@ pub fn render_resume(
     out.push_str(
         "3. 若需唤醒既有会话或向指定 Agent 发消息，可使用 `zf agent send --to <run_id|vendor_session_id> --message \"...\"` 或 `zf dispatch resume --target <node_key> --session <run_id>`。\n",
     );
+
+    out.push_str("\n## 5. 关键裁决与延后项（Rulings & Deferred Minors）\n");
+    let rulings: Vec<&FlowLedgerEntry> = ledger
+        .iter()
+        .filter(|e| e.kind == LedgerEntryKind::Ruling)
+        .rev()
+        .take(5)
+        .collect();
+    let minors: Vec<&FlowLedgerEntry> = ledger
+        .iter()
+        .filter(|e| e.kind == LedgerEntryKind::DeferredMinor)
+        .rev()
+        .take(5)
+        .collect();
+    if rulings.is_empty() && minors.is_empty() {
+        out.push_str("- 暂无关键裁决或延后项。\n");
+    } else {
+        for r in rulings {
+            out.push_str(&format!(
+                "- **[裁决]** `{}` {}: {}\n",
+                r.node_key.as_deref().unwrap_or("flow"),
+                r.created_at,
+                r.summary
+            ));
+        }
+        for m in minors {
+            out.push_str(&format!(
+                "- **[延后次要项]** `{}` {}: {}\n",
+                m.node_key.as_deref().unwrap_or("flow"),
+                m.created_at,
+                m.summary
+            ));
+        }
+    }
+
+    out.push_str("\n## 6. 最新跨会话检查点（Latest Checkpoint）\n");
+    if let Some(cp) = latest_checkpoint {
+        out.push_str(&format!(
+            "- **检查点 ID**：`{}`（触发：`{}`，时间：`{}`）\n",
+            cp.checkpoint_id, cp.trigger, cp.created_at
+        ));
+        out.push_str(&format!("- **交接摘要**：{}\n", cp.summary));
+        out.push_str(&format!("- **下一步命令**：`{}`\n", cp.next_action.command));
+    } else {
+        out.push_str("- 暂未生成跨会话检查点。\n");
+    }
+    out
+}
+
+/// 渲染结构化工作流账本 `LEDGER.md`。
+pub fn render_ledger_md(flow: &FlowRecord, entries: &[FlowLedgerEntry]) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# 工作流决策与恢复账本：`{}` (`{}`)\n\n",
+        flow.workflow_name, flow.flow_id
+    ));
+    out.push_str("> 本文件由 ZeroFlow Core 自动物化，记录所有自主裁决（Rulings）、里程碑、延后次要项与升级记录，确保跨会话与压缩后零遗忘。\n\n");
+    if entries.is_empty() {
+        out.push_str("暂无账本记录。可使用 `zf ledger add --kind ruling --summary \"...\"` 记录。\n");
+        return out;
+    }
+
+    let groups: &[(LedgerEntryKind, &str)] = &[
+        (LedgerEntryKind::Ruling, "自主裁决（Rulings）"),
+        (LedgerEntryKind::Blocker, "当前阻塞（Blockers）"),
+        (LedgerEntryKind::Escalation, "连续返工升级（Escalations）"),
+        (LedgerEntryKind::DeferredMinor, "延后次要项（Deferred Minors）"),
+        (LedgerEntryKind::Milestone, "阶段里程碑（Milestones）"),
+        (LedgerEntryKind::Lesson, "经验教训（Lessons）"),
+        (LedgerEntryKind::Handoff, "跨会话交接（Handoffs）"),
+        (LedgerEntryKind::ContextPressure, "上下文压力事件（Context Pressure）"),
+    ];
+    for (kind, heading) in groups {
+        let items: Vec<&FlowLedgerEntry> = entries.iter().filter(|e| &e.kind == kind).collect();
+        if items.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("## {heading} ({})\n\n", items.len()));
+        for e in items {
+            let loc = e.node_key.as_deref().unwrap_or("flow");
+            let ev = e
+                .evidence_ref
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!(" · 证据：`{s}`"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- `#{}` `[{}]` `{}` (by `{}`){ev}：{}\n",
+                e.id, e.created_at, loc, e.actor, e.summary
+            ));
+            if let Some(d) = e.detail.as_deref().filter(|s| !s.trim().is_empty()) {
+                out.push_str(&format!("  > {}\n", d.replace('\n', "\n  > ")));
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// 渲染机器可读状态契约 `STATE.json`（`schema: "zeroflow-state/v1"`）。
+pub fn render_state_json(
+    flow: &FlowRecord,
+    nodes: &[NodeRecord],
+    artifacts: &[ArtifactVersionRecord],
+    approvals: &[ApprovalRecord],
+    ledger: &[FlowLedgerEntry],
+    latest_checkpoint: Option<&ContextCheckpointRecord>,
+    agent_sessions: &[AgentSessionRecord],
+) -> serde_json::Value {
+    let completed_nodes: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.status == "completed" && n.kind != "start" && n.kind != "end")
+        .map(|n| n.node_key.as_str())
+        .collect();
+    let skipped_nodes: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.status == "skipped")
+        .map(|n| n.node_key.as_str())
+        .collect();
+    let ready_nodes: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.status == "ready" && n.kind != "start" && n.kind != "end")
+        .map(|n| n.node_key.as_str())
+        .collect();
+    let interrupted_nodes: Vec<&str> = nodes
+        .iter()
+        .filter(|n| matches!(n.status.as_str(), "interrupted" | "failed"))
+        .map(|n| n.node_key.as_str())
+        .collect();
+    let pending_approvals: Vec<&str> = approvals
+        .iter()
+        .filter(|a| a.status == ApprovalStatus::Pending)
+        .map(|a| a.approval_id.as_str())
+        .collect();
+    let rulings_count = ledger
+        .iter()
+        .filter(|e| e.kind == LedgerEntryKind::Ruling)
+        .count();
+    let deferred_minors_count = ledger
+        .iter()
+        .filter(|e| e.kind == LedgerEntryKind::DeferredMinor)
+        .count();
+    let next_action = compute_next_recommended_action(flow, nodes, approvals, agent_sessions);
+
+    let mut latest_art_keys = std::collections::BTreeSet::new();
+    for a in artifacts {
+        latest_art_keys.insert(a.artifact_key.as_str());
+    }
+
+    serde_json::json!({
+        "schema": "zeroflow-state/v1",
+        "flow_id": flow.flow_id,
+        "workspace_id": flow.workspace_id,
+        "workflow_id": flow.workflow_id,
+        "workflow_version": flow.workflow_version,
+        "status": flow.status,
+        "active_node_key": flow.active_node_key,
+        "completed_nodes": completed_nodes,
+        "skipped_nodes": skipped_nodes,
+        "ready_nodes": ready_nodes,
+        "interrupted_nodes": interrupted_nodes,
+        "pending_approvals": pending_approvals,
+        "artifacts_count": latest_art_keys.len(),
+        "rulings_count": rulings_count,
+        "deferred_minors_count": deferred_minors_count,
+        "latest_checkpoint_id": latest_checkpoint.map(|c| c.checkpoint_id.as_str()),
+        "total_reworks": flow.total_reworks,
+        "total_human_turns": flow.total_human_turns,
+        "next_recommended_action": next_action,
+        "updated_at": flow.updated_at,
+    })
+}
+
+/// 渲染完整全过程开发档案 `journal/DEVELOPMENT_JOURNAL.md`，供 AI 回顾与 RSI 证据溯源。
+#[allow(clippy::too_many_arguments)]
+pub fn render_development_journal_md(
+    flow: &FlowRecord,
+    nodes: &[NodeRecord],
+    spans: &[DevTraceSpan],
+    artifacts: &[ArtifactVersionRecord],
+    approvals: &[ApprovalRecord],
+    threads: &[InlineCommentThread],
+    ledger: &[FlowLedgerEntry],
+    metrics: &[NodeMetricRecord],
+) -> String {
+    let total_duration_ms: u64 = metrics.iter().map(|m| m.duration_ms).sum();
+    let total_in_tok: u64 = metrics.iter().map(|m| m.input_tokens).sum();
+    let total_out_tok: u64 = metrics.iter().map(|m| m.output_tokens).sum();
+    let total_cost: f64 = metrics.iter().map(|m| m.estimated_cost_usd).sum();
+    let hook_blocks = spans
+        .iter()
+        .filter(|s| s.span_kind == "hook_decision" && matches!(s.status.as_str(), "blocked" | "warning"))
+        .count();
+    let tool_errors = spans
+        .iter()
+        .filter(|s| s.span_kind == "tool_call" && s.status == "error")
+        .count();
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# 全过程开发档案：`{}` (`{}`)\n\n",
+        flow.workflow_name, flow.flow_id
+    ));
+    out.push_str("> 本档案完整记录本次开发执行的每一步 Trace Span、工具耗时与报错、Hook 安全拦截、评审打回、交付件演进与关键裁决，供复盘与 RSI 自我进化引用。\n\n");
+
+    out.push_str("## 1. 执行指标总览\n\n");
+    out.push_str(&format!("- **工作流模板**：`{}@{}` | **最终状态**：`{}`\n", flow.workflow_id, flow.workflow_version, flow.status));
+    out.push_str(&format!("- **累计耗时**：`{} ms` | **总 Token**：输入 `{total_in_tok}` / 输出 `{total_out_tok}` | **估算成本**：`${total_cost:.4}`\n", total_duration_ms));
+    out.push_str(&format!("- **节点返工次数**：`{}` | **人工参与次数**：`{}` | **批注线程**：`{}`\n", flow.total_reworks, flow.total_human_turns, threads.len()));
+    out.push_str(&format!("- **Trace Span 总数**：`{}` | **工具报错数**：`{tool_errors}` | **Hook 拦截/告警数**：`{hook_blocks}`\n\n", spans.len()));
+
+    out.push_str("## 2. 节点执行摘要\n\n");
+    out.push_str("| 节点 | 状态 | 尝试 | 返工 | Runtime / Model | 摘要 |\n");
+    out.push_str("| --- | --- | --- | --- | --- | --- |\n");
+    for n in nodes {
+        let sum = n.last_summary.as_deref().unwrap_or("-").replace('\n', " ");
+        let short_sum: String = sum.chars().take(80).collect();
+        out.push_str(&format!(
+            "| `{}` ({}) | `{}` | {} | {} | `{}` / `{}` | {} |\n",
+            n.node_key,
+            n.title,
+            n.status,
+            n.attempts,
+            n.rework_count,
+            n.runtime_id.as_deref().unwrap_or("-"),
+            n.model_id.as_deref().unwrap_or("-"),
+            short_sum
+        ));
+    }
+
+    out.push_str("\n## 3. 执行轨迹时间线（Trace Spans）\n\n");
+    if spans.is_empty() {
+        out.push_str("暂无追踪 Span。\n");
+    } else {
+        out.push_str("| Span ID | 节点 | 类型 | 名称 | 状态 | 耗时(ms) | Tokens(In/Out) | 摘要/错误 |\n");
+        out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
+        for s in spans.iter().take(200) {
+            let note = s
+                .error_message
+                .as_deref()
+                .or(s.output_summary.as_deref())
+                .unwrap_or("-")
+                .replace(['\n', '|'], " ");
+            let short_note: String = note.chars().take(60).collect();
+            out.push_str(&format!(
+                "| `span:{}` | `{}` | `{}` | `{}` | `{}` | {} | {}/{} | {} |\n",
+                s.span_id,
+                s.node_key.as_deref().unwrap_or("-"),
+                s.span_kind,
+                s.name,
+                s.status,
+                s.duration_ms,
+                s.input_tokens,
+                s.output_tokens,
+                short_note
+            ));
+        }
+        if spans.len() > 200 {
+            out.push_str(&format!(
+                "\n> 共 {} 条 Span，完整记录见 `journal/trajectory.jsonl`。\n",
+                spans.len()
+            ));
+        }
+    }
+
+    out.push_str("\n## 4. 错误与 Hook 审计热点\n\n");
+    let hotspots: Vec<&DevTraceSpan> = spans
+        .iter()
+        .filter(|s| matches!(s.status.as_str(), "error" | "blocked" | "warning" | "interrupted"))
+        .collect();
+    if hotspots.is_empty() {
+        out.push_str("- 无错误或 Hook 拦截记录。\n");
+    } else {
+        for h in hotspots.iter().take(50) {
+            out.push_str(&format!(
+                "- `span:{}` `[{}]` `{}` `{}`: {}\n",
+                h.span_id,
+                h.status,
+                h.span_kind,
+                h.name,
+                h.error_message
+                    .as_deref()
+                    .or(h.output_summary.as_deref())
+                    .unwrap_or("-")
+            ));
+        }
+    }
+
+    out.push_str("\n## 5. 评审与批注线程\n\n");
+    if threads.is_empty() && approvals.is_empty() {
+        out.push_str("- 暂无评审或审批记录。\n");
+    } else {
+        for t in threads {
+            out.push_str(&format!(
+                "- `thread:{}` `{}`@v{} `{}` L{}-{} ({:?}): {:?}\n",
+                t.thread_id, t.artifact_key, t.patchset_version, t.file_path, t.line_start, t.line_end, t.severity, t.status
+            ));
+        }
+    }
+
+    out.push_str("\n## 6. 交付件版本演进\n\n");
+    for a in artifacts {
+        out.push_str(&format!(
+            "- `{}`@v{} (`{:?}`) -> `{}` ({} B, blake3 `{}`)\n",
+            a.artifact_key,
+            a.version,
+            a.artifact_type,
+            a.relative_path,
+            a.size_bytes,
+            &a.blake3[..12.min(a.blake3.len())]
+        ));
+    }
+
+    out.push_str("\n## 7. 关键裁决与延后项\n\n");
+    if ledger.is_empty() {
+        out.push_str("- 暂无账本记录。\n");
+    } else {
+        for e in ledger {
+            out.push_str(&format!(
+                "- `[{}]` `{}`: {}\n",
+                e.kind.as_str(),
+                e.node_key.as_deref().unwrap_or("flow"),
+                e.summary
+            ));
+        }
+    }
     out
 }
 

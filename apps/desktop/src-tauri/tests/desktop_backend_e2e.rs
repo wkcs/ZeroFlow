@@ -55,10 +55,11 @@ async fn desktop_backend_full_workbench_lifecycle() {
     .await
     .unwrap();
 
-    // 1. 内置市场已自动发布两个预定义工作流：feature-delivery 与 hotfix-triage
+    // 1. 内置市场已自动发布官方预置工作流 superpowers（且不含已下线的 feature-delivery / hotfix-triage）
     let catalog = state.svc_market_search("").unwrap();
-    assert!(catalog.iter().any(|c| c.id == "feature-delivery"));
-    assert!(catalog.iter().any(|c| c.id == "hotfix-triage"));
+    assert!(catalog.iter().any(|c| c.id == "superpowers"));
+    assert!(!catalog.iter().any(|c| c.id == "feature-delivery"));
+    assert!(!catalog.iter().any(|c| c.id == "hotfix-triage"));
 
     // 校验 Core 内置 3 个基础 Agents（orchestrator / studio-copilot / worker）与 3 个核心 Skills（zf-core / zf-orchestrator / zf-workflow-studio），
     // 且官方插件包持久化安装在 workflows/<id>/<version>/（含配套 agents/skills/templates）
@@ -84,11 +85,31 @@ async fn desktop_backend_full_workbench_lifecycle() {
     assert!(builtin_skill_ids.iter().any(|id| id == "zf-orchestrator"));
     assert!(builtin_skill_ids.iter().any(|id| id == "zf-workflow-studio"));
 
-    // 官方工作流插件持久化安装目录保留完整领域资产（不删除）
-    let fd_installed = state.workflows_dir().join("feature-delivery").join("5.0.0");
-    assert!(fd_installed.join("agents/developer.md").is_file());
-    assert!(fd_installed.join("skills/sp-brainstorming/SKILL.md").is_file());
-    assert!(fd_installed.join("templates/prd.md").is_file());
+    // 官方工作流插件持久化安装目录保留完整领域资产与配套脚本（含 Unix 可执行位）
+    let sp_installed = state.workflows_dir().join("superpowers").join("6.0.0");
+    assert!(sp_installed.join("agents/tdd-implementer.md").is_file());
+    assert!(sp_installed.join("skills/brainstorming/SKILL.md").is_file());
+    assert!(sp_installed.join("skills/brainstorming/scripts/start-server.sh").is_file());
+    assert!(sp_installed
+        .join("skills/subagent-driven-development/scripts/sdd-workspace")
+        .is_file());
+    assert!(sp_installed.join("templates/design-spec.md").is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(sp_installed.join("skills/brainstorming/scripts/start-server.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "start-server.sh 应保留可执行位");
+        let sdd_mode = std::fs::metadata(
+            sp_installed.join("skills/subagent-driven-development/scripts/sdd-workspace"),
+        )
+        .unwrap()
+        .permissions()
+        .mode();
+        assert_ne!(sdd_mode & 0o111, 0, "sdd-workspace 应保留可执行位");
+    }
 
     // 2. 探测运行时：包含 4 个真实运行时适配器与测试桩运行时
     let rts = state.svc_probe_runtimes().await.unwrap();
@@ -526,12 +547,12 @@ async fn builtin_workflow_cannot_be_overwritten_but_can_be_forked_and_renamed() 
     let state = DesktopAppState::boot(app_data, repo_root()).await.unwrap();
 
     // 1. 尝试直接覆盖发布内置工作流 ID 必须被拒绝
-    let builtin_yaml = state.svc_market_get_yaml("feature-delivery", None).unwrap();
+    let builtin_yaml = state.svc_market_get_yaml("superpowers", None).unwrap();
     let err = state
         .svc_market_publish_from_yaml(MarketPublishParams {
-            id: "feature-delivery",
+            id: "superpowers",
             name: "篡改后的内置流",
-            version: "5.0.0",
+            version: "6.0.0",
             description: "不应允许覆盖",
             tags: vec!["studio".into()],
             workflow_yaml: &builtin_yaml,
@@ -545,20 +566,22 @@ async fn builtin_workflow_cannot_be_overwritten_but_can_be_forked_and_renamed() 
 
     // 2. 重命名内置工作流并按编排器规范化 agent 标识后，可自动打包配套 agents 与 templates 发布为自定义工作流
     let forked_yaml = builtin_yaml
-        .replace("id: feature-delivery", "id: feature-delivery-custom")
-        .replace("name: 标准特性研发交付流", "name: 标准特性研发交付流 (自定义)")
-        .replace("version: 5.0.0", "version: 1.0.0")
-        .replace("agent: agents/analyst.md", "agent: analyst")
-        .replace("agent: agents/architect.md", "agent: architect")
-        .replace("agent: agents/planner.md", "agent: planner")
-        .replace("agent: agents/developer.md", "agent: developer")
-        .replace("agent: agents/reviewer.md", "agent: reviewer")
-        .replace("agent: agents/tester.md", "agent: tester");
+        .replace("id: superpowers", "id: superpowers-custom")
+        .replace("name: Superpowers 工程研发交付流", "name: Superpowers 工程研发交付流 (自定义)")
+        .replace("version: 6.0.0", "version: 1.0.0")
+        .replace("agent: agents/triage-guide.md", "agent: triage-guide")
+        .replace("agent: agents/architect-designer.md", "agent: architect-designer")
+        .replace("agent: agents/plan-architect.md", "agent: plan-architect")
+        .replace("agent: agents/tdd-implementer.md", "agent: tdd-implementer")
+        .replace("agent: agents/code-reviewer.md", "agent: code-reviewer")
+        .replace("agent: agents/root-cause-debugger.md", "agent: root-cause-debugger")
+        .replace("agent: agents/release-finisher.md", "agent: release-finisher")
+        .replace("agent: agents/rsi-analyst.md", "agent: rsi-analyst");
 
     let published = state
         .svc_market_publish_from_yaml(MarketPublishParams {
-            id: "feature-delivery-custom",
-            name: "标准特性研发交付流 (自定义)",
+            id: "superpowers-custom",
+            name: "Superpowers 工程研发交付流 (自定义)",
             version: "1.0.0",
             description: "基于内置模板派生",
             tags: vec!["studio".into()],
@@ -566,20 +589,23 @@ async fn builtin_workflow_cannot_be_overwritten_but_can_be_forked_and_renamed() 
             layout_json: None,
         })
         .unwrap();
-    assert_eq!(published.id, "feature-delivery-custom");
+    assert_eq!(published.id, "superpowers-custom");
     assert!(!published.tags.iter().any(|t| t == "builtin" || t == "official"));
 
     let loaded_v1 = state
-        .svc_market_get_yaml("feature-delivery-custom", Some("1.0.0"))
+        .svc_market_get_yaml("superpowers-custom", Some("1.0.0"))
         .unwrap();
-    assert!(loaded_v1.contains("标准特性研发交付流 (自定义)"));
+    assert!(loaded_v1.contains("Superpowers 工程研发交付流 (自定义)"));
 
     // 3. 同版本再次发布应立即刷新本地持久化缓存，不能返回旧 YAML
-    let updated_yaml = forked_yaml.replace("标准特性研发交付流 (自定义)", "标准特性研发交付流 v2");
+    let updated_yaml = forked_yaml.replace(
+        "Superpowers 工程研发交付流 (自定义)",
+        "Superpowers 工程研发交付流 v2",
+    );
     state
         .svc_market_publish_from_yaml(MarketPublishParams {
-            id: "feature-delivery-custom",
-            name: "标准特性研发交付流 v2",
+            id: "superpowers-custom",
+            name: "Superpowers 工程研发交付流 v2",
             version: "1.0.0",
             description: "更新后的版本",
             tags: vec!["studio".into()],
@@ -588,9 +614,9 @@ async fn builtin_workflow_cannot_be_overwritten_but_can_be_forked_and_renamed() 
         })
         .unwrap();
     let loaded_v2 = state
-        .svc_market_get_yaml("feature-delivery-custom", Some("1.0.0"))
+        .svc_market_get_yaml("superpowers-custom", Some("1.0.0"))
         .unwrap();
-    assert!(loaded_v2.contains("标准特性研发交付流 v2"));
+    assert!(loaded_v2.contains("Superpowers 工程研发交付流 v2"));
 
     state.shutdown().await;
 }
@@ -878,40 +904,33 @@ async fn asset_market_namespace_isolation_import_export_and_readonly_lifecycle()
     let data_b = dir.path().join("instance_b");
     let state_a = DesktopAppState::boot(data_a, repo_root()).await.unwrap();
 
-    // 1. 官方资产插件出现在 plugins (category = "asset")，且同名 developer 在不同命名空间下完全隔离
+    // 1. 官方资产插件出现在 plugins (category = "asset")，且仅包含 superpowers（旧版官方插件已下线）
     let plugins_a = state_a.svc_list_plugins();
     let asset_plugins: Vec<_> = plugins_a.iter().filter(|p| p.category == "asset").collect();
-    assert!(asset_plugins.iter().any(|p| p.name == "feature-delivery"));
-    assert!(asset_plugins.iter().any(|p| p.name == "hotfix-triage"));
+    assert!(asset_plugins.iter().any(|p| p.name == "superpowers"));
+    assert!(!asset_plugins.iter().any(|p| p.name == "feature-delivery"));
+    assert!(!asset_plugins.iter().any(|p| p.name == "hotfix-triage"));
 
     let catalog_a = state_a.svc_asset_market_catalog("").unwrap();
     assert!(catalog_a
         .workflows
         .iter()
-        .any(|w| w.id == "feature-delivery:feature-delivery" && w.readonly));
-    assert!(catalog_a
-        .workflows
-        .iter()
-        .any(|w| w.id == "hotfix-triage:hotfix-triage" && w.readonly));
+        .any(|w| w.id == "superpowers:superpowers" && w.readonly));
     assert!(catalog_a
         .agents
         .iter()
-        .any(|a| a.id == "feature-delivery:developer" && a.readonly));
-    assert!(catalog_a
-        .agents
-        .iter()
-        .any(|a| a.id == "hotfix-triage:developer" && a.readonly));
+        .any(|a| a.id == "superpowers:tdd-implementer" && a.readonly));
 
     // 2. 官方插件资产严格只读：禁止修改/删除插件 Agent、禁止覆写/单删插件工作流、禁止自定义 ID 含 `:`
-    let fd_dev = state_a
+    let sp_dev = state_a
         .svc_list_agents()
         .unwrap()
         .into_iter()
-        .find(|a| a.id == "feature-delivery:developer")
+        .find(|a| a.id == "superpowers:tdd-implementer")
         .unwrap();
     assert!(state_a
         .svc_save_agent(AgentProfileInput {
-            id: fd_dev.id.clone(),
+            id: sp_dev.id.clone(),
             name: "被篡改".into(),
             description: String::new(),
             role_kind: "executor".into(),
@@ -927,7 +946,7 @@ async fn asset_market_namespace_isolation_import_export_and_readonly_lifecycle()
             system_prompt: "hack".into(),
         })
         .is_err());
-    assert!(state_a.svc_delete_agent(&fd_dev.id).is_err());
+    assert!(state_a.svc_delete_agent(&sp_dev.id).is_err());
     assert!(state_a
         .svc_save_agent(AgentProfileInput {
             id: "bad:name".into(),
@@ -947,10 +966,10 @@ async fn asset_market_namespace_isolation_import_export_and_readonly_lifecycle()
         })
         .is_err());
     assert!(state_a
-        .svc_market_delete_workflow("feature-delivery:feature-delivery", "5.0.0")
+        .svc_market_delete_workflow("superpowers:superpowers", "6.0.0")
         .is_err());
     assert!(state_a
-        .svc_market_save_package_file("feature-delivery", "5.0.0", "agents/hack.md", "# no")
+        .svc_market_save_package_file("superpowers", "6.0.0", "agents/hack.md", "# no")
         .is_err());
 
     // 3. 创建本地自定义 Skill + MCP + Agent (含 Command Hook) + Workflow，打包导出为自包含 `.zfw`
@@ -1138,6 +1157,7 @@ nodes:
         prompt: "scan".into(),
         attachments: vec![],
         upstream_recall_hints: &[],
+        playbook_lessons: &[],
         rework_context: None,
         resume_session_id: None,
         timeout_ms: 60_000,
@@ -1198,4 +1218,138 @@ nodes:
 
     state_a.shutdown().await;
     state_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn boot_cleans_retired_official_plugins_and_preserves_imported_and_vaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let app_data = dir.path().join("app_data");
+    std::fs::create_dir_all(&app_data).unwrap();
+
+    // 预先模拟旧版本遗留数据库、安装目录与历史 vault 快照
+    let db_path = app_data.join("desktop.db");
+    let store = zf_store::Store::open(&db_path).unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    for legacy_id in ["feature-delivery", "hotfix-triage"] {
+        let legacy_dir = app_data.join("workflows").join(legacy_id).join("5.0.0");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(legacy_dir.join("zfw.toml"), "id = \"legacy\"\n").unwrap();
+        store
+            .upsert_asset_plugin(&zf_store::AssetPluginRecord {
+                plugin_id: legacy_id.into(),
+                name: legacy_id.into(),
+                version: "5.0.0".into(),
+                publisher: "zeroflow:official".into(),
+                description: "已下线官方插件".into(),
+                tags: vec!["official".into()],
+                origin: "official".into(),
+                enabled: true,
+                install_dir: legacy_dir.display().to_string(),
+                archive_path: None,
+                blake3: "legacy-hash".into(),
+                signed: false,
+                manifest_json: "{}".into(),
+                installed_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+        store
+            .upsert_agent(&zf_store::AgentProfileRecord {
+                id: format!("{legacy_id}:developer"),
+                name: "旧开发智能体".into(),
+                description: String::new(),
+                role_kind: "executor".into(),
+                source: "plugin".into(),
+                plugin_id: Some(legacy_id.into()),
+                readonly: true,
+                runtime_id: None,
+                model_id: None,
+                reasoning_effort: None,
+                skills: vec![],
+                mcps: vec![],
+                hooks: vec![],
+                cli_tools: vec![],
+                tools_policy: zf_contracts::agent::ToolsPolicy::default(),
+                env: BTreeMap::new(),
+                system_prompt: "legacy".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+        store
+            .upsert_shared_skill(&zf_store::SharedSkillRecord {
+                id: format!("{legacy_id}:sp-old"),
+                name: "旧技能".into(),
+                description: String::new(),
+                source: "plugin".into(),
+                plugin_id: Some(legacy_id.into()),
+                source_path: None,
+                content_md: "# old".into(),
+                tags: vec!["official".into()],
+                enabled: true,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+    }
+
+    // 同时写入一个用户 imported 插件和一个历史 vault 文件，确保不被误删
+    let imported_dir = app_data.join("workflows").join("user-pack").join("1.0.0");
+    std::fs::create_dir_all(&imported_dir).unwrap();
+    std::fs::write(
+        imported_dir.join("zfw.toml"),
+        "schema = 1\nid = \"user-pack\"\nname = \"用户导入包\"\nversion = \"1.0.0\"\npublisher = \"user\"\n",
+    )
+    .unwrap();
+    store
+        .upsert_asset_plugin(&zf_store::AssetPluginRecord {
+            plugin_id: "user-pack".into(),
+            name: "用户导入包".into(),
+            version: "1.0.0".into(),
+            publisher: "user".into(),
+            description: "不应清理的用户插件".into(),
+            tags: vec!["imported".into()],
+            origin: "imported".into(),
+            enabled: true,
+            install_dir: imported_dir.display().to_string(),
+            archive_path: None,
+            blake3: "user-hash".into(),
+            signed: false,
+            manifest_json: "{}".into(),
+            installed_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+
+    let legacy_vault_readme = app_data.join("vaults").join("legacy").join("README.md");
+    std::fs::create_dir_all(legacy_vault_readme.parent().unwrap()).unwrap();
+    std::fs::write(&legacy_vault_readme, "# legacy flow snapshot").unwrap();
+    drop(store);
+
+    // 启动桌面后端，触发 seed_builtin_market 自动同步与下线清理
+    let state = DesktopAppState::boot(app_data.clone(), repo_root())
+        .await
+        .unwrap();
+
+    let plugins = state.store.list_asset_plugins().unwrap();
+    assert!(plugins.iter().any(|p| p.plugin_id == "superpowers"));
+    assert!(plugins.iter().any(|p| p.plugin_id == "user-pack"));
+    assert!(!plugins.iter().any(|p| p.plugin_id == "feature-delivery"));
+    assert!(!plugins.iter().any(|p| p.plugin_id == "hotfix-triage"));
+
+    assert!(!app_data.join("workflows/feature-delivery").exists());
+    assert!(!app_data.join("workflows/hotfix-triage").exists());
+    assert!(imported_dir.is_dir());
+    assert!(legacy_vault_readme.is_file());
+
+    let agents = state.svc_list_agents().unwrap();
+    assert!(!agents.iter().any(|a| a.id.starts_with("feature-delivery:")));
+    assert!(!agents.iter().any(|a| a.id.starts_with("hotfix-triage:")));
+    assert!(agents.iter().any(|a| a.id == "superpowers:tdd-implementer"));
+
+    let skills = state.svc_list_shared_skills().unwrap();
+    assert!(!skills.iter().any(|s| s.id.starts_with("feature-delivery:")));
+    assert!(!skills.iter().any(|s| s.id.starts_with("hotfix-triage:")));
+
+    state.shutdown().await;
 }

@@ -10,7 +10,9 @@ use similar::TextDiff;
 use thiserror::Error;
 use zf_contracts::dsl::{find_node_spec, ArtifactSpec, NodeKind, NodeSpec, WorkflowSpec};
 use zf_contracts::ipc::RecallLevel;
-use zf_contracts::model::{ArtifactType, CommentSeverity, InlineCommentThread, ThreadStatus};
+use zf_contracts::model::{
+    ArtifactType, CommentSeverity, DevTraceSpan, InlineCommentThread, ThreadStatus,
+};
 use zf_contracts::plan::extract_plan_from_markdown;
 use zf_store::{ArtifactVersionRecord, Store, StoreError};
 
@@ -241,6 +243,16 @@ pub struct DeliverableCompleteness {
     pub child_node_checks: Vec<ChildNodeCheckItem>,
     #[serde(default)]
     pub inherited_from_nodes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JournalMaterializeResult {
+    pub flow_id: String,
+    pub journal_md_path: String,
+    pub summary_json_path: String,
+    pub trajectory_jsonl_path: String,
+    pub spans_count: usize,
+    pub summary: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -785,10 +797,123 @@ impl ArtifactVault {
     }
 
     pub fn refresh_flow_docs(&self, flow_id: &str) -> Result<(), VaultError> {
-        let (readme, resume) = self.store.render_flow_docs(flow_id)?;
-        self.write_managed_file(flow_id, "README.md", readme.as_bytes())?;
-        self.write_managed_file(flow_id, "RESUME.md", resume.as_bytes())?;
+        let bundle = self.store.render_flow_docs_bundle(flow_id)?;
+        self.write_managed_file(flow_id, "README.md", bundle.readme_md.as_bytes())?;
+        self.write_managed_file(flow_id, "RESUME.md", bundle.resume_md.as_bytes())?;
+        self.write_managed_file(flow_id, "LEDGER.md", bundle.ledger_md.as_bytes())?;
+        self.write_managed_file(flow_id, "STATE.json", bundle.state_json_pretty.as_bytes())?;
         Ok(())
+    }
+
+    /// 追加单条全过程开发追踪 Span 至 `journal/trajectory.jsonl`（字段强截断防止单行超大撑爆上下文）。
+    pub fn append_trace_span_jsonl(
+        &self,
+        flow_id: &str,
+        span: &DevTraceSpan,
+    ) -> Result<(), VaultError> {
+        let mut bounded = span.clone();
+        bounded.input_summary = bounded
+            .input_summary
+            .map(|s| s.chars().take(2000).collect());
+        bounded.output_summary = bounded
+            .output_summary
+            .map(|s| s.chars().take(2000).collect());
+        bounded.error_message = bounded
+            .error_message
+            .map(|s| s.chars().take(2000).collect());
+        let line = serde_json::to_string(&bounded)
+            .map_err(|e| VaultError::Validation(e.to_string()))?;
+        let rel = "journal/trajectory.jsonl";
+        let truth_full = self.truth_flow_dir(flow_id).join(rel);
+        let mut existing = if truth_full.exists() {
+            fs::read_to_string(&truth_full).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        existing.push_str(&line);
+        existing.push('\n');
+        self.write_managed_file(flow_id, rel, existing.as_bytes())?;
+        Ok(())
+    }
+
+    /// 物化完整开发过程档案（`journal/DEVELOPMENT_JOURNAL.md` 与 `journal/summary.json`）。
+    pub fn materialize_development_journal(
+        &self,
+        flow_id: &str,
+    ) -> Result<JournalMaterializeResult, VaultError> {
+        let flow = self.store.get_flow(flow_id)?;
+        let nodes = self.store.list_nodes(flow_id)?;
+        let spans = self
+            .store
+            .list_dev_trace_spans(flow_id, None, None, false, 0, 5000)
+            .unwrap_or_default();
+        let artifacts = self.store.list_artifact_versions(flow_id)?;
+        let approvals = self.store.list_approvals(flow_id)?;
+        let threads = self.store.list_review_threads(flow_id, None)?;
+        let ledger = self
+            .store
+            .list_ledger_entries(flow_id, None, None, None)
+            .unwrap_or_default();
+        let metrics = self
+            .store
+            .list_node_metrics(Some(flow_id), 2000)
+            .unwrap_or_default();
+
+        let md = zf_store::render::render_development_journal_md(
+            &flow, &nodes, &spans, &artifacts, &approvals, &threads, &ledger, &metrics,
+        );
+        let total_duration_ms: u64 = metrics.iter().map(|m| m.duration_ms).sum();
+        let total_input_tokens: u64 = metrics.iter().map(|m| m.input_tokens).sum();
+        let total_output_tokens: u64 = metrics.iter().map(|m| m.output_tokens).sum();
+        let total_cost_usd: f64 = metrics.iter().map(|m| m.estimated_cost_usd).sum();
+        let tool_errors = spans
+            .iter()
+            .filter(|s| s.span_kind == "tool_call" && s.status == "error")
+            .count();
+        let hook_blocks = spans
+            .iter()
+            .filter(|s| s.span_kind == "hook_decision" && matches!(s.status.as_str(), "blocked" | "warning"))
+            .count();
+        let summary_json = serde_json::json!({
+            "schema": "zeroflow-journal-summary/v1",
+            "flow_id": flow.flow_id,
+            "workflow_id": flow.workflow_id,
+            "status": flow.status,
+            "spans_count": spans.len(),
+            "artifacts_count": artifacts.len(),
+            "approvals_count": approvals.len(),
+            "threads_count": threads.len(),
+            "ledger_entries_count": ledger.len(),
+            "total_reworks": flow.total_reworks,
+            "total_human_turns": flow.total_human_turns,
+            "total_duration_ms": total_duration_ms,
+            "total_input_tokens": total_input_tokens,
+            "total_output_tokens": total_output_tokens,
+            "total_estimated_cost_usd": total_cost_usd,
+            "tool_errors": tool_errors,
+            "hook_blocks_or_warnings": hook_blocks,
+            "generated_at": Utc::now().to_rfc3339(),
+        });
+        let summary_str = serde_json::to_string_pretty(&summary_json)
+            .map_err(|e| VaultError::Validation(e.to_string()))?;
+
+        let md_rel = "journal/DEVELOPMENT_JOURNAL.md";
+        let sum_rel = "journal/summary.json";
+        self.write_managed_file(flow_id, md_rel, md.as_bytes())?;
+        self.write_managed_file(flow_id, sum_rel, summary_str.as_bytes())?;
+
+        Ok(JournalMaterializeResult {
+            flow_id: flow_id.to_string(),
+            journal_md_path: self.flow_dir(flow_id).join(md_rel).display().to_string(),
+            summary_json_path: self.flow_dir(flow_id).join(sum_rel).display().to_string(),
+            trajectory_jsonl_path: self
+                .flow_dir(flow_id)
+                .join("journal/trajectory.jsonl")
+                .display()
+                .to_string(),
+            spans_count: spans.len(),
+            summary: summary_json,
+        })
     }
 
     /// 核查工作流或特定节点的交付产物完备性与完整性（工作流节点自动继承其下全部子节点需交付的产物，不拷贝副本）。
@@ -1498,6 +1623,7 @@ impl ArtifactVault {
         summary: Option<&str>,
         out_path_opt: Option<&Path>,
     ) -> Result<FlowArchiveBundle, VaultError> {
+        let _ = self.materialize_development_journal(flow_id);
         self.refresh_flow_docs(flow_id)?;
         let fdir = self.truth_flow_dir(flow_id);
         if !fdir.is_dir() {

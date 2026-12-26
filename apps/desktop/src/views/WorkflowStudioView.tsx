@@ -2286,7 +2286,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             <Input
               autoFocus
               value={renameWfName}
-              placeholder="例如：标准特性研发交付流 (自定义)"
+              placeholder="例如：Superpowers 工程研发交付流 (自定义)"
               onChange={(e) => setRenameWfName(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && renameWfIdValid && !publishing) {

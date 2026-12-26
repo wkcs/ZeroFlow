@@ -361,4 +361,91 @@ CREATE TABLE IF NOT EXISTS notification_channels (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS flow_ledger_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    flow_id TEXT NOT NULL,
+    node_key TEXT,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    kind TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    detail TEXT,
+    evidence_ref TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_flow_ledger_flow ON flow_ledger_entries(flow_id, id);
+
+CREATE TABLE IF NOT EXISTS context_checkpoints (
+    checkpoint_id TEXT PRIMARY KEY,
+    flow_id TEXT NOT NULL,
+    node_key TEXT,
+    trigger TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    next_action_json TEXT NOT NULL,
+    snapshot_json TEXT NOT NULL,
+    handoff_md TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_context_checkpoints_flow ON context_checkpoints(flow_id, created_at);
+
+CREATE TABLE IF NOT EXISTS dev_trace_spans (
+    span_id TEXT PRIMARY KEY,
+    flow_id TEXT NOT NULL,
+    node_key TEXT,
+    agent_run_id TEXT,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    span_kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    runtime_id TEXT,
+    model_id TEXT,
+    prompt_hash TEXT,
+    skills_json TEXT NOT NULL DEFAULT '[]',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+    input_summary TEXT,
+    output_summary TEXT,
+    error_message TEXT,
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    started_at TEXT NOT NULL,
+    ended_at TEXT NOT NULL,
+    FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_dev_trace_spans_flow ON dev_trace_spans(flow_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_dev_trace_spans_node ON dev_trace_spans(flow_id, node_key, span_kind);
+
+CREATE TABLE IF NOT EXISTS rsi_proposals (
+    proposal_id TEXT PRIMARY KEY,
+    flow_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    dimension TEXT NOT NULL,
+    patch_target TEXT NOT NULL,
+    target_ref TEXT NOT NULL,
+    root_cause TEXT NOT NULL,
+    title TEXT NOT NULL,
+    diagnosis TEXT NOT NULL,
+    proposed_patch TEXT NOT NULL,
+    expected_gain TEXT NOT NULL,
+    regression_risk TEXT NOT NULL DEFAULT '',
+    evidence_citations_json TEXT NOT NULL DEFAULT '[]',
+    critic_verdict TEXT NOT NULL DEFAULT 'pending',
+    critic_notes TEXT,
+    eval_status TEXT NOT NULL DEFAULT 'pending',
+    status TEXT NOT NULL DEFAULT 'proposed',
+    parent_proposal_id TEXT,
+    rollback_snapshot TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_rsi_proposals_flow ON rsi_proposals(flow_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_rsi_proposals_status ON rsi_proposals(status, updated_at);
 "#;

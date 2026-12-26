@@ -1,0 +1,607 @@
+schema: zeroflow/v1
+id: superpowers
+name: Superpowers 工程研发交付流
+version: 6.0.0
+description: "超越原版 Superpowers 插件的全链路工程研发工作流：零门槛智能分诊 -> 特性开发/系统化调试/小改动快车道三分支 -> 统一终审与安全分支交付 -> 7 维度开发复盘与 RSI 自我进化"
+goal: "让零 AI 经验用户也能用大白话完成高质量软件工程交付：先分诊、再按规范设计与验证、并行隔离执行 TDD 与两阶段审查，并在结束后完整复盘沉淀可验证的改进经验"
+acceptance_criteria:
+  - "入口分诊准确识别任务类型（feature / bugfix / quick），无明显歧义"
+  - "特性路径的设计规格与实施计划、以及最终整分支交付报告均已获得匹配最新版本的人工审核交付件（approved）"
+  - "所有实现均遵循 TDD 红-绿-重构与独立代码审查，并附带真实命令验证输出"
+  - "全过程开发档案与 7 维度复盘报告已生成并归档"
+
+inputs:
+  user_request:
+    type: markdown
+    required: true
+    label: 请用大白话描述你想做什么、想改什么或遇到了什么问题
+  target_branch:
+    type: string
+    default: main
+
+orchestrator:
+  agent: zf.core/orchestrator
+
+security_floor:
+  readonly_zeroflow: true
+  disallow_native_subagent: false
+  disallow_native_ask: true
+  allow_orchestrator_patch: false
+  protect_secrets: true
+
+nodes:
+  - id: start
+    order: 0
+    name: 开始
+    kind: start
+    outputs:
+      - id: next
+        label: 开始分诊
+        kind: next
+
+  - id: intake
+    order: 1
+    name: 智能分诊与引导
+    kind: task
+    goal: "用通俗中文理解用户目标、勘查项目现状，并将请求准确路由到特性开发、缺陷排查或小改动快车道"
+    acceptance_criteria:
+      - "已完成必要的代码库勘查，未向用户重复询问仓库内已有答案"
+      - "已登记分诊简报并选择唯一匹配的分支出口（feature / bugfix / quick）"
+    agent: agents/triage-guide.md
+    skills:
+      - using-superpowers
+    prompt_brief: "使用大白话快速理解用户需求并勘查相关代码。仅在意图确实影响路径时通过 zf_ask 给 2–3 个推荐选项；随后登记分诊简报并选择 feature、bugfix 或 quick 出口。"
+    artifacts:
+      - name: triage-brief
+        type: markdown
+        description: "任务类型分诊结论、勘查事实与用户确认要点"
+        template: templates/triage.md
+        path: triage/brief.md
+        required: true
+    outputs:
+      - id: feature
+        label: 特性开发与架构设计
+        kind: branch
+      - id: bugfix
+        label: 缺陷排查与系统化调试
+        kind: branch
+      - id: quick
+        label: 清晰小改动快车道
+        kind: branch
+      - id: error
+        label: 需求阻塞待补充
+        kind: error
+
+  - id: brainstorm
+    order: 2
+    name: 头脑风暴与设计规格
+    kind: task
+    goal: "与用户对齐为什么做、做什么与边界条件，经多方案权衡产出可落地的规格与技术设计文档"
+    acceptance_criteria:
+      - "已对比 2–3 种可行方案并说明权衡与推荐理由"
+      - "规格满足清晰 WHEN/THEN 行为契约与目标/非目标边界"
+      - "设计规格已获得绑定最新版本的人工审核交付件（approved）"
+    agent: agents/architect-designer.md
+    skills:
+      - brainstorming
+    artifacts:
+      - name: design-spec
+        type: markdown
+        description: "经方案对比与人类确认的设计规格说明书（含行为契约）"
+        template: templates/design-spec.md
+        path: design/spec.md
+        required: true
+        review_required: true
+    human_review:
+      required: true
+      artifacts:
+        - design-spec
+      title: 请审阅设计规格文档
+      checklist:
+        - "目标、非目标与反目标边界是否清晰"
+        - "推荐方案的权衡与潜在风险是否可接受"
+        - "关键行为场景（WHEN/THEN）是否可验证"
+    on_failure:
+      rework_to: intake
+      max_reworks: 3
+    outputs:
+      - id: next
+        label: 进入实施计划
+        kind: next
+      - id: error
+        label: 阻塞退回分诊
+        kind: error
+
+  - id: write-plan
+    order: 3
+    name: 可执行计划与依赖拆分
+    kind: task
+    goal: "将已确认设计规格拆解为低耦合、可并行、带精确测试与验证命令的工程子任务 DAG 计划"
+    acceptance_criteria:
+      - "计划内嵌合法 zeroflow-plan/v1 无环任务图，并行任务无核心文件冲突"
+      - "每个任务包含精确改动文件、接口契约与 TDD 验证命令"
+      - "实施计划已获得绑定最新版本的人工审核交付件（approved）"
+    agent: agents/plan-architect.md
+    skills:
+      - writing-plans
+    artifacts:
+      - name: impl-plan
+        type: markdown
+        description: "可执行实施计划（含 zeroflow-plan/v1 依赖 DAG 与 Review Focus）"
+        template: templates/impl-plan.md
+        path: plan/tasks.md
+        required: true
+        review_required: true
+    human_review:
+      required: true
+      artifacts:
+        - impl-plan
+      title: 请审阅实施任务计划
+      checklist:
+        - "子任务粒度是否适中、覆盖全部设计规格要求"
+        - "并行任务依赖无环且不会同时改写同一关键文件"
+        - "每项任务是否都有清晰的测试与验收口径"
+    on_failure:
+      rework_to: brainstorm
+      max_reworks: 3
+      escalation_after: 2
+    outputs:
+      - id: next
+        label: 进入并发研发
+        kind: next
+      - id: error
+        label: 退回修改设计
+        kind: error
+
+  - id: sdd-execute
+    order: 4
+    name: 并发隔离研发子工作流
+    kind: workflow
+    goal: "在独立 Git Worktree 中按依赖并发调度所有研发子任务，每个任务均完成 TDD 红-绿-重构与独立两阶段审查"
+    acceptance_criteria:
+      - "所有非跳过子任务均完成 TDD 实现与审查并生成 .zf-completion.md"
+    dynamic: true
+    plan_source: write-plan.impl-plan
+    worktree: isolated
+    skills:
+      - subagent-driven-development
+      - dispatching-parallel-agents
+      - using-git-worktrees
+    constraints:
+      max_nodes: 30
+      max_concurrency: 3
+      require_acyclic: true
+      approve_plan_before_expand: true
+    join_policy: all_success
+    on_failure:
+      rework_to: write-plan
+      max_reworks: 3
+      escalation_after: 2
+      strategy: targeted_subtasks
+    outputs:
+      - id: next
+        label: 进入整分支终审
+        kind: next
+      - id: error
+        label: 退回修订计划
+        kind: error
+    workflow:
+      orchestrator:
+        agent: zf.core/orchestrator
+      nodes:
+        - id: start
+          order: 0
+          name: 开始
+          kind: start
+          outputs:
+            - id: next
+              label: 开始子任务
+              kind: next
+        - id: implement
+          order: 1
+          name: TDD 编码实现
+          kind: task
+          goal: "先写失败测试并观察红灯，再做最小实现达成绿灯与干净重构，登记代码补丁交付件"
+          acceptance_criteria:
+            - "严格遵循先红后绿 TDD 并亲自运行完整验证命令"
+            - "已登记完整代码变更补丁（code-changes）"
+          agent: agents/tdd-implementer.md
+          skills:
+            - test-driven-development
+            - receiving-code-review
+            - verification-before-completion
+            - using-git-worktrees
+          prompt_brief: "遵循 TDD（先红后绿再重构）在隔离工作树中实现子任务 {{task.id}} ({{task.title}})，作用范围：{{task.inputs.scope}}。若为评审打回返工，逐条技术核实后修复并附带测试输出。"
+          artifacts:
+            - name: code-changes
+              type: code
+              description: "本子任务的代码变更补丁（unified diff）"
+              path: impl/changes.patch
+              required: true
+          outputs:
+            - id: next
+              label: 提交独立审查
+              kind: next
+            - id: error
+              label: 实现阻塞
+              kind: error
+        - id: task-review
+          order: 2
+          name: 两阶段独立审查
+          kind: task
+          goal: "只读核验规格符合度（Spec Compliance）与代码质量（Code Quality），拦截遗漏、越界改动与脆弱实现"
+          acceptance_criteria:
+            - "逐项给出规格符合度与代码质量结论（均含 file:line 证据）"
+            - "无未解决的 Critical 或 Important 缺陷"
+          agent: agents/code-reviewer.md
+          skills:
+            - requesting-code-review
+            - verification-before-completion
+          artifacts:
+            - name: review-report
+              type: markdown
+              description: "两阶段任务代码审查报告（含规格与质量双结论）"
+              template: templates/review-report.md
+              path: verify/review.md
+              required: true
+          on_failure:
+            rework_to: implement
+            max_reworks: 5
+            escalation_after: 3
+          outputs:
+            - id: next
+              label: 审查通过
+              kind: next
+            - id: error
+              label: 退回修复
+              kind: error
+        - id: end
+          order: 3
+          name: 结束
+          kind: end
+      edges:
+        - id: sdd-e1
+          source: start
+          source_output: next
+          target: implement
+        - id: sdd-e2
+          source: implement
+          source_output: next
+          target: task-review
+        - id: sdd-e3
+          source: task-review
+          source_output: error
+          target: implement
+          label: 退回修复
+        - id: sdd-e4
+          source: task-review
+          source_output: next
+          target: end
+
+  - id: debug-diagnose
+    order: 5
+    name: 四阶段系统化调试诊断
+    kind: task
+    goal: "稳定复现问题并完成根因调查、模式比对与最小假设验证，锁定唯一有证据的根因"
+    acceptance_criteria:
+      - "根因报告完整覆盖复现步骤、日志/追踪证据、数据流回溯与最小修复方案"
+      - "未完成根因调查前不得提交猜测性修复代码"
+    agent: agents/root-cause-debugger.md
+    skills:
+      - systematic-debugging
+      - verification-before-completion
+    artifacts:
+      - name: root-cause
+        type: markdown
+        description: "四阶段系统化根因复现与诊断报告"
+        template: templates/root-cause.md
+        path: triage/root-cause.md
+        required: true
+    outputs:
+      - id: next
+        label: 进入回归修复
+        kind: next
+      - id: error
+        label: 无法复现或架构争议
+        kind: error
+
+  - id: bugfix-cycle
+    order: 6
+    name: 隔离回归修复子工作流
+    kind: workflow
+    goal: "在独立 Git Worktree 中先编写可复现缺陷的失败回归测试，再提交最小化修复并通过独立代码审查"
+    acceptance_criteria:
+      - "新增回归测试红-绿闭环已验证"
+      - "修复补丁与审查报告子节点均产出 .zf-completion.md"
+    dynamic: false
+    worktree: isolated
+    skills:
+      - systematic-debugging
+      - using-git-worktrees
+    on_failure:
+      rework_to: debug-diagnose
+      max_reworks: 3
+      escalation_after: 2
+    outputs:
+      - id: next
+        label: 进入整分支终审
+        kind: next
+      - id: error
+        label: 退回重查根因
+        kind: error
+    workflow:
+      orchestrator:
+        agent: zf.core/orchestrator
+      nodes:
+        - id: start
+          order: 0
+          name: 开始
+          kind: start
+          outputs:
+            - id: next
+              label: 开始修复
+              kind: next
+        - id: fix-implement
+          order: 1
+          name: TDD 最小化修复
+          kind: task
+          goal: "依据上游 root-cause 报告先写失败回归测试，再实施最小化安全修复并确认测试全绿"
+          acceptance_criteria:
+            - "回归测试稳定复现原缺陷并在修复后通过"
+            - "已登记最小化代码补丁（fix-patch）"
+          agent: agents/tdd-implementer.md
+          skills:
+            - test-driven-development
+            - systematic-debugging
+            - receiving-code-review
+            - verification-before-completion
+          prompt_brief: "严格依据上游 root-cause 诊断报告，先编写稳定复现原缺陷的失败回归测试，再实施最小化安全修复并验证单测全绿。"
+          artifacts:
+            - name: fix-patch
+              type: code
+              description: "最小化缺陷修复补丁（unified diff）"
+              path: fix/changes.patch
+              required: true
+          outputs:
+            - id: next
+              label: 提交审查
+              kind: next
+            - id: error
+              label: 根因存疑退回
+              kind: error
+        - id: fix-review
+          order: 2
+          name: 修复审查与验证
+          kind: task
+          goal: "独立核查修复精准命中根因、范围克制无副作用并通过验证命令"
+          acceptance_criteria:
+            - "审查报告给出明确结论与新鲜验证证据"
+          agent: agents/code-reviewer.md
+          skills:
+            - requesting-code-review
+            - verification-before-completion
+          artifacts:
+            - name: review-report
+              type: markdown
+              description: "修复补丁两阶段审查报告"
+              template: templates/review-report.md
+              path: verify/review.md
+              required: true
+          on_failure:
+            rework_to: fix-implement
+            max_reworks: 5
+            escalation_after: 3
+          outputs:
+            - id: next
+              label: 审查通过
+              kind: next
+            - id: error
+              label: 退回修复
+              kind: error
+        - id: end
+          order: 3
+          name: 结束
+          kind: end
+      edges:
+        - id: bf-e1
+          source: start
+          source_output: next
+          target: fix-implement
+        - id: bf-e2
+          source: fix-implement
+          source_output: next
+          target: fix-review
+        - id: bf-e3
+          source: fix-review
+          source_output: error
+          target: fix-implement
+          label: 退回修复
+        - id: bf-e4
+          source: fix-review
+          source_output: next
+          target: end
+
+  - id: quick-execute
+    order: 7
+    name: 清晰小改动快车道
+    kind: task
+    goal: "对范围清晰、风险极低的小改动在独立工作树中直接完成 TDD 实现与验证；若发现范围膨胀立刻走 error 升级回头脑风暴"
+    acceptance_criteria:
+      - "小改动伴随测试且新鲜验证通过"
+      - "若涉及跨模块架构调整或超出小改动边界，已主动走 error 升级回 brainstorm"
+    agent: agents/tdd-implementer.md
+    skills:
+      - executing-plans
+      - test-driven-development
+      - verification-before-completion
+    worktree: isolated
+    artifacts:
+      - name: quick-changes
+        type: code
+        description: "小改动代码补丁（unified diff）"
+        path: impl/changes.patch
+        required: true
+      - name: quick-report
+        type: markdown
+        description: "小改动说明与验证输出"
+        path: impl/report.md
+        required: true
+    on_failure:
+      rework_to: brainstorm
+      max_reworks: 2
+    outputs:
+      - id: next
+        label: 进入整分支终审
+        kind: next
+      - id: error
+        label: 范围膨胀升级头脑风暴
+        kind: error
+
+  - id: verify-and-finish
+    order: 8
+    name: 整分支终审与安全交付
+    kind: task
+    goal: "对全部变更执行最终全量测试验证、整分支代码回顾、整理延后项并给出安全分支交付方案（合入/PR/保留）"
+    acceptance_criteria:
+      - "已执行新鲜全量验证命令并记录真实退出码与通过数"
+      - "已汇总账本中的自主裁决（Rulings）与延后次要项（Deferred Minors）"
+      - "终审交付报告已获得绑定最新版本的人工审核交付件（approved）"
+    agent: agents/release-finisher.md
+    skills:
+      - verification-before-completion
+      - requesting-code-review
+      - finishing-a-development-branch
+    artifacts:
+      - name: finish-report
+        type: markdown
+        description: "整分支终审、全量验证证据、裁决汇总与安全交付报告"
+        template: templates/verify-finish.md
+        path: report/verify-and-finish.md
+        required: true
+        review_required: true
+    human_review:
+      required: true
+      artifacts:
+        - finish-report
+      title: 请审阅整分支终审与交付报告
+      checklist:
+        - "全量测试与构建是否均为新鲜通过结果"
+        - "延后项与自主裁决是否清晰透明、可接受"
+        - "分支交付方式（合入 / PR / 保留）是否符合预期"
+    outputs:
+      - id: next
+        label: 进入复盘进化
+        kind: next
+      - id: error
+        label: 验收未过退回
+        kind: error
+
+  - id: retrospect
+    order: 9
+    name: 开发复盘与 RSI 改进提案
+    kind: task
+    goal: "基于完整开发档案与轨迹执行 7 维度复盘，沉淀有真实证据引用的 RSI 改进提案并完成门禁校验"
+    acceptance_criteria:
+      - "已读取开发档案摘要与 7 维度 RSI 分析报告"
+      - "若发现高价值改进点，已提交带真实证据引用的 RSI 提案并通过 verify 门禁（等待人类决定是否批准应用）"
+    agent: agents/rsi-analyst.md
+    skills:
+      - diagnosing-superpowers
+      - writing-skills
+    artifacts:
+      - name: retrospect-report
+        type: markdown
+        description: "7 维度开发全过程复盘与 RSI 提案汇总报告"
+        template: templates/rsi-retrospect.md
+        path: report/rsi-retrospect.md
+        required: true
+    outputs:
+      - id: next
+        label: 完成并归档
+        kind: next
+      - id: error
+        label: 复盘异常记录
+        kind: error
+
+  - id: end
+    order: 10
+    name: 结束
+    kind: end
+
+edges:
+  - id: sp-e1
+    source: start
+    source_output: next
+    target: intake
+  - id: sp-e2
+    source: intake
+    source_output: feature
+    target: brainstorm
+    label: 特性开发
+  - id: sp-e3
+    source: intake
+    source_output: bugfix
+    target: debug-diagnose
+    label: 缺陷调试
+  - id: sp-e4
+    source: intake
+    source_output: quick
+    target: quick-execute
+    label: 小改动快车道
+  - id: sp-e5
+    source: brainstorm
+    source_output: next
+    target: write-plan
+  - id: sp-e6
+    source: brainstorm
+    source_output: error
+    target: intake
+    label: 退回分诊
+  - id: sp-e7
+    source: write-plan
+    source_output: next
+    target: sdd-execute
+  - id: sp-e8
+    source: write-plan
+    source_output: error
+    target: brainstorm
+    label: 退回设计
+  - id: sp-e9
+    source: sdd-execute
+    source_output: next
+    target: verify-and-finish
+  - id: sp-e10
+    source: sdd-execute
+    source_output: error
+    target: write-plan
+    label: 退回修订计划
+  - id: sp-e11
+    source: debug-diagnose
+    source_output: next
+    target: bugfix-cycle
+  - id: sp-e12
+    source: bugfix-cycle
+    source_output: next
+    target: verify-and-finish
+  - id: sp-e13
+    source: bugfix-cycle
+    source_output: error
+    target: debug-diagnose
+    label: 退回重查根因
+  - id: sp-e14
+    source: quick-execute
+    source_output: next
+    target: verify-and-finish
+  - id: sp-e15
+    source: quick-execute
+    source_output: error
+    target: brainstorm
+    label: 升级头脑风暴
+  - id: sp-e16
+    source: verify-and-finish
+    source_output: next
+    target: retrospect
+  - id: sp-e17
+    source: retrospect
+    source_output: next
+    target: end

@@ -28,6 +28,7 @@ impl Interceptor for BuiltinHookImpl {
             disallow_native_ask: true,
             disallow_native_subagent: false,
             readonly_zeroflow: true,
+            protect_secrets: true,
             allow_shell: true,
             zf_bin: None,
         };

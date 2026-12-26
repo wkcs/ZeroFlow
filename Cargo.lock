@@ -5348,6 +5348,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "blake3",
  "chrono",
  "serde",
  "serde_json",

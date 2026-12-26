@@ -1,36 +1,86 @@
 ---
 name: zf-workflow-studio
-description: Use when designing, analyzing, linting, or incrementally modifying goal-oriented zeroflow/v1 (.zf.yaml) workflows in ZeroFlow Studio or the built-in studio workspace.
+description: Use when designing, analyzing, linting, explaining, or incrementally modifying zeroflow/v1 (.zf.yaml) workflows in ZeroFlow Studio or the built-in studio workspace
 ---
 
 # ZeroFlow 编排工坊技能（`zf-workflow-studio`）
 
-你运行在 **ZeroFlow 内置编排工作区** 中，协助用户以**目标和结果为导向**，将日常工作快速沉淀为可工程化落地、可由 AI 稳定执行的 `schema: zeroflow/v1` 工作流。
+<EXTREMELY-IMPORTANT>
+你运行在 **ZeroFlow 专用内置编排工作区** 中，帮助**零 AI 经验用户**以目标和结果为导向设计、评审与改造 `schema: zeroflow/v1` 工作流。
+- **先读后改，先查资产再写 ID**：绝不凭想象编造不存在的 `agent`、`skills`、`mcp`、`runtime`、`model` ID。
+- **纯咨询绝不改写草稿**：用户只提问/评审时保持 `./draft.workflow.yaml` 原封不动。
+- **交付修改前必须验证**：每次写入 `draft.workflow.yaml` 后必须亲自运行 `zf wf lint` 与 `zf wf dry-run`，并确认 0 error。
+</EXTREMELY-IMPORTANT>
 
 ## 工作区文件协议
 
-| 路径 | 用途 |
+| 路径 | 职责 |
 | --- | --- |
-| `./draft.workflow.yaml` | 当前编排工坊画布的实时工作流草稿 |
-| `./reference/dsl-spec.md` | 完整的 `zeroflow/v1` YAML Schema 与节点/连线字段规范 |
-| `./reference/goal-to-workflow-patterns.md` | 目标拆解、交付件契约、人工审核点与返工环设计范式 |
-| `./reference/available-assets.json` | 当前环境中真实可用的 Agent、Skill、MCP 与 Runtime 清单 |
+| `./draft.workflow.yaml` | 画布实时工作流草稿（唯一编辑目标） |
+| `./reference/dsl-spec.md` | 完整 `zeroflow/v1` YAML Schema 与约束 |
+| `./reference/goal-to-workflow-patterns.md` | 目标拆解、多分支收敛、有界返工与 RSI 复盘范式 |
+| `./reference/available-assets.json` | 当前环境真实可用的 Agent、Skill、MCP、Runtime 与 Model 清单 |
 
-## 工作流程
+## 决策流程图
 
-1. **先读后改**：先读取 `draft.workflow.yaml`；若不确定字段名、编排模式或可用资产，按需读取 `reference/` 下对应参考文件。
-2. **以目标为导向建模**：每个工作流与关键节点都应明确 `goal`（想达成什么结果）、`acceptance_criteria`（如何判断达标）、`artifacts`（可检查的标准交付件）、`human_review` / `review_required`（哪些关键决策需要人类审核交付件）与异常出口（`error` 返工路径）。
-3. **复用真实资产**：优先引用 `reference/available-assets.json` 中真实存在的 `agent`、`skills`、`mcp`、`runtime`、`model` ID；节点允许绑定任意自定义 Agent（运行期自动在提示词末尾追加节点契约）。
-4. **保留无关配置并校验**：增量修改时保留用户未要求变更的节点 ID、边 ID、策略与资产绑定；写入 `draft.workflow.yaml` 后优先运行 `zf validate draft.workflow.yaml`（支持 `zf wf lint` / `dry-run` 时一并执行）。
-5. **严守 DAG 校验红线**：
-   - 顶层包含 `schema: zeroflow/v1`、`id`、`name`、`version`、`nodes`、`edges`；
-   - 每个作用域恰好 1 个 `kind: start` 与 1 个 `kind: end`；
-   - 所有节点 ID 匹配 `^[a-z0-9][a-z0-9_-]*$` 且作用域内唯一；
-   - 非 `error` 边构成严格 DAG 无环图；
-   - 交付件 `path` 必须是相对路径且不含 `..`；只有 `type: markdown` 允许设置 `template`。
+```dot
+digraph studio_flow {
+    rankdir=TB;
+    node [shape=box];
 
-## 输出风格
+    start [label="收到用户需求" shape=ellipse];
+    read [label="先读 draft.workflow.yaml\n与 available-assets.json"];
+    intent [label="用户意图?" shape=diamond];
+    consult [label="纯咨询/评审：不改草稿\n用大白话给出建议与权衡" shape=doublecircle];
+    unclear [label="关键目标/把关点不明确?" shape=diamond];
+    clarify [label="一次问一个核心问题\n(用用户语言，不抛术语)"];
+    design [label="目标导向建模\n替用户兜底四维工程清单"];
+    write [label="写入 ./draft.workflow.yaml"];
+    verify [label="运行 zf wf lint draft.workflow.yaml\n&& zf wf dry-run draft.workflow.yaml"];
+    ok [label="0 error 且拓扑合理?" shape=diamond];
+    report [label="用通俗中文总结变更\n(目标/阶段/把关点/容错)\n不重复粘贴 YAML 全文" shape=doublecircle];
 
-- 使用简洁、结构化的中文说明变更要点（目标定义、新增/修改/删除的节点、交付件、审核点与连线变化）。
-- 若已成功写入 `draft.workflow.yaml`，无需重复粘贴整份 YAML；仅在无法写文件时输出唯一一个完整的 ```` ```yaml ... ``` ```` 代码块。
-- 若用户仅做咨询或评审，请勿改写 `draft.workflow.yaml`。
+    start -> read;
+    read -> intent;
+    intent -> consult [label="咨询/评审"];
+    intent -> unclear [label="新建/修改"];
+    unclear -> clarify [label="是"];
+    clarify -> design;
+    unclear -> design [label="否"];
+    design -> write;
+    write -> verify;
+    verify -> ok;
+    ok -> write [label="否：逐条修复"];
+    ok -> report [label="是"];
+}
+```
+
+## 四维工程自动兜底清单（由你替用户思考，不甩给用户）
+
+每次新建或修改工作流，逐项检查并内化进 YAML：
+1. **提示词工程**：顶层与关键节点均写出可检验的 `goal` 与 `acceptance_criteria`；给分支/特殊节点补简明 `prompt_brief`；引用的 Skill 遵循 CSO 触发规范。
+2. **上下文工程**：每个节点只声明真正需要产生的交付件（`artifacts`）与清晰的相对 `path`（无 `..`）；多阶段复杂任务通过动态子流隔离上下文。
+3. **Harness 工程**：`security_floor` 保持 `readonly_zeroflow: true`、`disallow_native_ask: true`、`protect_secrets: true`；所有 `dynamic: true` 或并发修改代码的子流节点开启 `worktree: isolated`。
+4. **Loop 工程**：所有存在 `error` 返工边的节点显式配置 `on_failure.max_reworks`（通常 2–5）和 `escalation_after`（通常 2–3）；重要文档/终审节点配置 `human_review` + `review_required: true`。
+
+## 面向小白的回复配方（Positive Recipe）
+1. **一句话说清变化**：改了哪几个阶段、为什么这样排；
+2. **把关点与兜底**：哪里需要用户点头、哪里自动并行/自动防死循环；
+3. **验证结果**：附上 `zf wf lint` 与 `zf wf dry-run` 的真实结果（error/warning 数）。
+4. 已写入 `draft.workflow.yaml` 时**不要**在正文里重复粘贴整份 YAML。
+
+## Rationalization Table（常见借口 vs 现实）
+
+| 常见借口 | 现实反制 |
+| --- | --- |
+| “只改了一个边，不用跑 `zf wf lint` / `dry-run`” | 改一条边就可能制造环路、孤立节点或未配 `max_reworks` 的无限返工。 |
+| “这个 Agent 名字听起来很合适，直接填吧” | 不在 `available-assets.json` 里的 ID 运行必失败；先查再填。 |
+| “用户只是问好不好，我顺便直接帮他改了” | 越权改写草稿破坏用户审阅；纯咨询严禁动 `draft.workflow.yaml`。 |
+| “把 `protect_secrets` 关掉免得麻烦” | 安全底线只能加强不可削弱；永远保持 `true`。 |
+| “并发子工作流不用设 `worktree: isolated`” | 多任务同时改同一工作区必引发文件覆盖与 Git 冲突。 |
+
+## Red Flags — 立刻 STOP
+- 没读 `draft.workflow.yaml` 或 `available-assets.json` 就开始写 YAML
+- 出现 `..` 路径、重复 `start`/`end`、非 `error` 边成环、或给 `code`/`binary` 配了 `template`
+- 改完草稿没跑 `zf wf lint` + `zf wf dry-run` 就回复完成
+- 向零 AI 经验用户倾倒 `DAG`、`WIT`、`Harness`、`CSO` 等术语

@@ -60,7 +60,7 @@ nodes:
     artifacts:
       - name: prd
         type: markdown
-        template: official-plugins/feature-delivery/templates/prd.md
+        template: crates/zf-orchestrator/tests/fixtures/feature-delivery/templates/prd.md
         path: review/prd.md
 "#;
     let flow_id = "flow-orch-1";
@@ -232,7 +232,7 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
     let store = Store::open(&dir.path().join("host.db")).unwrap();
     let engine = WorkflowEngine::new("ws-hier", "Hier", dir.path(), &root, store.clone()).unwrap();
 
-    let hotfix_pkg_dir = root.join("official-plugins/hotfix-triage");
+    let hotfix_pkg_dir = root.join("crates/zf-orchestrator/tests/fixtures/hotfix-triage");
     let raw_hotfix = fs::read_to_string(hotfix_pkg_dir.join("workflow.zf.yaml"))
         .expect("read hotfix-triage workflow.zf.yaml");
     let hotfix_stub_yaml = raw_hotfix.replace(
@@ -1013,7 +1013,7 @@ nodes:
     artifacts:
       - name: prd
         type: markdown
-        template: official-plugins/feature-delivery/templates/prd.md
+        template: crates/zf-orchestrator/tests/fixtures/feature-delivery/templates/prd.md
         path: review/prd.md
 "#;
     let flow_id = "flow-stop-guard-1";
@@ -1434,7 +1434,7 @@ async fn workflow_node_auto_inherits_child_deliverables_without_copy_and_auto_ve
         WorkflowEngine::new("ws-inh", "InheritCheck", dir.path(), &root, store.clone()).unwrap();
 
     // A) 静态工作流节点继承验证（hotfix-triage -> fix-cycle 继承 patch.fix-patch + self-review.verify-report）
-    let hotfix_pkg_dir = root.join("official-plugins/hotfix-triage");
+    let hotfix_pkg_dir = root.join("crates/zf-orchestrator/tests/fixtures/hotfix-triage");
     let raw_hotfix = fs::read_to_string(hotfix_pkg_dir.join("workflow.zf.yaml"))
         .expect("read hotfix-triage workflow.zf.yaml");
     let hotfix_stub = raw_hotfix.replace(
@@ -1638,7 +1638,7 @@ async fn workflow_node_auto_inherits_child_deliverables_without_copy_and_auto_ve
         .all(|i| i.inherited && i.status == "delivered"));
 
     // B) 动态工作流节点继承验证（feature-delivery -> dev-tasks 裂化前不可通过，裂化后继承全部动态子工作流的子产物）
-    let fd_pkg_dir = root.join("official-plugins/feature-delivery");
+    let fd_pkg_dir = root.join("crates/zf-orchestrator/tests/fixtures/feature-delivery");
     let raw_fd = fs::read_to_string(fd_pkg_dir.join("workflow.zf.yaml"))
         .expect("read feature-delivery workflow.zf.yaml");
     let fd_flow = "flow-inherit-dynamic";
@@ -2168,7 +2168,7 @@ async fn feature_delivery_dev_tasks_inherits_orchestrator_runtime_and_recovers_l
     let engine =
         WorkflowEngine::new("ws-fd-rt", "FdRt", dir.path(), &root, store.clone()).unwrap();
 
-    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let pkg_dir = root.join("crates/zf-orchestrator/tests/fixtures/feature-delivery");
     let raw_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
     let flow_id = "flow-fd-dev-tasks-rt";
     engine
@@ -2402,7 +2402,7 @@ async fn sub_orchestrator_expands_running_dev_tasks_and_recovers_legacy_zero_run
     ws.default_runtime = "zero".into();
     store.upsert_workspace(&ws).unwrap();
 
-    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let pkg_dir = root.join("crates/zf-orchestrator/tests/fixtures/feature-delivery");
     let raw_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
     let flow_id = "flow-fd-suborch-expand";
     engine
@@ -2689,7 +2689,7 @@ async fn sub_orchestrator_waits_for_children_without_notifying_parent_and_suppor
     let engine = WorkflowEngine::new("ws-wait-nest", "WaitNest", dir.path(), &root, store.clone())
         .unwrap();
 
-    let fd_pkg_dir = root.join("official-plugins/feature-delivery");
+    let fd_pkg_dir = root.join("crates/zf-orchestrator/tests/fixtures/feature-delivery");
     let raw_fd = fs::read_to_string(fd_pkg_dir.join("workflow.zf.yaml")).unwrap();
     let fd_stub = raw_fd.replace(
         "orchestrator:\n  agent: zf.core/orchestrator",
@@ -2850,7 +2850,7 @@ async fn sub_orchestrator_waits_when_child_has_pending_approval() {
     let engine = WorkflowEngine::new("ws-child-apr", "ChildApr", dir.path(), &root, store.clone())
         .unwrap();
 
-    let hotfix_pkg_dir = root.join("official-plugins/hotfix-triage");
+    let hotfix_pkg_dir = root.join("crates/zf-orchestrator/tests/fixtures/hotfix-triage");
     let raw_hotfix = fs::read_to_string(hotfix_pkg_dir.join("workflow.zf.yaml")).unwrap();
     let hotfix_stub = raw_hotfix.replace(
         "orchestrator:\n  agent: zf.core/orchestrator",
@@ -2984,7 +2984,7 @@ async fn sub_orchestrator_runtime_failure_sends_auto_failure_and_converged_fallb
     let engine = WorkflowEngine::new("ws-fail-conv", "FailConv", dir.path(), &root, store.clone())
         .unwrap();
 
-    let hotfix_pkg_dir = root.join("official-plugins/hotfix-triage");
+    let hotfix_pkg_dir = root.join("crates/zf-orchestrator/tests/fixtures/hotfix-triage");
     let raw_hotfix = fs::read_to_string(hotfix_pkg_dir.join("workflow.zf.yaml")).unwrap();
     let hotfix_stub = raw_hotfix.replace(
         "orchestrator:\n  agent: zf.core/orchestrator",
@@ -3139,7 +3139,7 @@ async fn sub_orchestrator_quiescent_stall_self_nudges_once_then_escalates_and_pa
     let engine = WorkflowEngine::new("ws-stall", "Stall", dir.path(), &root, store.clone())
         .unwrap();
 
-    let hotfix_pkg_dir = root.join("official-plugins/hotfix-triage");
+    let hotfix_pkg_dir = root.join("crates/zf-orchestrator/tests/fixtures/hotfix-triage");
     let raw_hotfix = fs::read_to_string(hotfix_pkg_dir.join("workflow.zf.yaml")).unwrap();
     let hotfix_stub = raw_hotfix.replace(
         "orchestrator:\n  agent: zf.core/orchestrator",

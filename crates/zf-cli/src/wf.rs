@@ -1311,6 +1311,78 @@ pub fn wf_lint(
         .filter(|a| a.kind == "skill")
         .map(|a| a.id.as_str())
         .collect();
+
+    // 维度 6（Harness & Loop 工程检查）：有界返工环、动态并发 Worktree 隔离与 Skill 字节预算/CSO 规范
+    let known_node_ids: HashSet<&str> = wf.nodes.iter().map(|n| n.id.as_str()).collect();
+    for e in &wf.edges {
+        if e.source_output == "error" && known_node_ids.contains(e.target.as_str()) {
+            if let Some(src_node) = wf.nodes.iter().find(|n| n.id == e.source) {
+                if src_node.on_failure.is_none() {
+                    issues.push(LintIssue {
+                        severity: "warning".into(),
+                        dimension: "loop_boundedness".into(),
+                        node_id: Some(src_node.id.clone()),
+                        message: format!(
+                            "节点 `{}` 存在 `error` 返工边指向 `{}`，但未显式配置 `on_failure.max_reworks`（建议设定有界上限与 `escalation_after`）",
+                            src_node.id, e.target
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    for n in &wf.nodes {
+        if n.dynamic && n.worktree != WorktreeMode::Isolated {
+            issues.push(LintIssue {
+                severity: "warning".into(),
+                dimension: "harness_isolation".into(),
+                node_id: Some(n.id.clone()),
+                message: format!(
+                    "动态并发节点 `{}` 未开启 `worktree: isolated`，并发修改同一工作区易发生文件冲突",
+                    n.id
+                ),
+            });
+        }
+    }
+    if let Some(pkg) = pkg_dir.as_deref() {
+        let sk_root = pkg.join("skills");
+        if sk_root.is_dir() {
+            if let Ok(rd) = fs::read_dir(&sk_root) {
+                for ent in rd.flatten() {
+                    let sk_md = ent.path().join("SKILL.md");
+                    if sk_md.is_file() {
+                        if let Ok(meta) = fs::metadata(&sk_md) {
+                            if meta.len() > 32_768 {
+                                issues.push(LintIssue {
+                                    severity: "warning".into(),
+                                    dimension: "context_budget".into(),
+                                    node_id: None,
+                                    message: format!(
+                                        "Skill `{}` 体积 {} 字节超过 32,768 字节上限，建议按渐进披露拆至 `references/`",
+                                        ent.file_name().to_string_lossy(),
+                                        meta.len()
+                                    ),
+                                });
+                            }
+                        }
+                        if let Ok(content) = fs::read_to_string(&sk_md) {
+                            if !has_cso_trigger_description(&content) {
+                                issues.push(LintIssue {
+                                    severity: "warning".into(),
+                                    dimension: "skill_cso".into(),
+                                    node_id: None,
+                                    message: format!(
+                                        "Skill `{}` 的 frontmatter 缺少 CSO 触发规范（`description:` 须包含 `Use when` / `Use on` / `Use before` / `You MUST use`）",
+                                        ent.file_name().to_string_lossy()
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     for n in &wf.nodes {
         if let Some(agent_ref) = &n.agent {
             let norm = zf_contracts::agent::normalize_agent_id(agent_ref);
@@ -1367,6 +1439,32 @@ pub fn wf_lint(
         info_count,
         issues,
     })
+}
+
+/// 检查 Skill frontmatter 的 `description` 是否遵循 CSO 触发规范
+/// （兼容标准 `Use when` / `Use on` / `Use before` 与原版 brainstorming 的 `You MUST use`）。
+fn has_cso_trigger_description(content: &str) -> bool {
+    let Some(rest) = content.strip_prefix("---") else {
+        return false;
+    };
+    let Some(end) = rest.find("\n---") else {
+        return false;
+    };
+    let fm = &rest[..end];
+    for line in fm.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("description:") {
+            let lower = val
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_ascii_lowercase();
+            return ["use when", "use on", "use before", "you must use"]
+                .iter()
+                .any(|prefix| lower.contains(prefix));
+        }
+    }
+    false
 }
 
 /// 静态模拟推演工作流的分层并发阶段、交付件传递与人工审核卡点。

@@ -882,6 +882,14 @@ impl EngineIpcHandler {
             IpcCommand::HookSessionStart { source } => {
                 self.handle_hook_session_start(claims, source.as_deref())
             }
+            IpcCommand::HookPreCompact {
+                trigger,
+                custom_instructions,
+            } => self.handle_hook_pre_compact(
+                claims,
+                trigger.as_deref(),
+                custom_instructions.as_deref(),
+            ),
             IpcCommand::HookStop { stop_hook_active } => {
                 self.handle_hook_stop(claims, stop_hook_active)
             }
@@ -891,6 +899,275 @@ impl EngineIpcHandler {
                 output_preview,
                 ..
             } => self.handle_hook_post_tool(claims, &tool_name, is_error, &output_preview),
+            IpcCommand::FlowResume { node_key } => {
+                let target = node_key.as_deref().or(claims.node_key.as_deref());
+                match self.engine.build_resume_bundle(flow_id, target) {
+                    Ok(bundle) => IpcResponse::Ok { data: bundle },
+                    Err(e) => IpcResponse::Err {
+                        code: "RESUME_BUNDLE_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcCommand::LedgerAdd {
+                kind,
+                summary,
+                detail,
+                evidence_ref,
+                node_key,
+            } => {
+                let actor = claims
+                    .node_key
+                    .clone()
+                    .unwrap_or_else(|| format!("{:?}", claims.role).to_lowercase());
+                let eff_node = node_key.as_deref().or(claims.node_key.as_deref());
+                let parsed_kind = zf_contracts::model::LedgerEntryKind::parse_lossy(&kind);
+                match self.engine.add_ledger_entry(
+                    flow_id,
+                    eff_node,
+                    parsed_kind,
+                    &actor,
+                    &summary,
+                    detail.as_deref(),
+                    evidence_ref.as_deref(),
+                ) {
+                    Ok(entry) => IpcResponse::Ok {
+                        data: serde_json::to_value(entry).unwrap_or_default(),
+                    },
+                    Err(e) => IpcResponse::Err {
+                        code: "LEDGER_ADD_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcCommand::LedgerList {
+                kind,
+                node_key,
+                limit,
+            } => {
+                let parsed_kind = kind
+                    .as_deref()
+                    .map(zf_contracts::model::LedgerEntryKind::parse_lossy);
+                match self.engine.store().list_ledger_entries(
+                    flow_id,
+                    parsed_kind,
+                    node_key.as_deref(),
+                    limit,
+                ) {
+                    Ok(entries) => IpcResponse::Ok {
+                        data: serde_json::json!({
+                            "flow_id": flow_id,
+                            "count": entries.len(),
+                            "entries": entries,
+                        }),
+                    },
+                    Err(e) => IpcResponse::Err {
+                        code: "STORE_ERROR".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcCommand::CheckpointCreate {
+                trigger,
+                summary,
+                next_steps,
+                node_key,
+            } => {
+                let eff_node = node_key.as_deref().or(claims.node_key.as_deref());
+                match self.engine.create_context_checkpoint(
+                    flow_id,
+                    eff_node,
+                    &trigger,
+                    summary.as_deref(),
+                    next_steps.as_deref(),
+                ) {
+                    Ok(cp) => IpcResponse::Ok {
+                        data: serde_json::to_value(cp).unwrap_or_default(),
+                    },
+                    Err(e) => IpcResponse::Err {
+                        code: "CHECKPOINT_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcCommand::CheckpointList { limit, latest_only } => {
+                let eff_limit = if latest_only { Some(1) } else { limit };
+                match self
+                    .engine
+                    .store()
+                    .list_context_checkpoints(flow_id, eff_limit)
+                {
+                    Ok(cps) => IpcResponse::Ok {
+                        data: serde_json::json!({
+                            "flow_id": flow_id,
+                            "count": cps.len(),
+                            "checkpoints": cps,
+                        }),
+                    },
+                    Err(e) => IpcResponse::Err {
+                        code: "STORE_ERROR".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcCommand::JournalSummary { node_key } => {
+                match self
+                    .engine
+                    .build_journal_summary(flow_id, node_key.as_deref())
+                {
+                    Ok(data) => IpcResponse::Ok { data },
+                    Err(e) => IpcResponse::Err {
+                        code: "JOURNAL_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcCommand::JournalSpans {
+                node_key,
+                kind,
+                errors_only,
+                limit,
+                offset,
+            } => match self.engine.store().list_dev_trace_spans(
+                flow_id,
+                node_key.as_deref(),
+                kind.as_deref(),
+                errors_only,
+                offset.unwrap_or(0),
+                limit.unwrap_or(100),
+            ) {
+                Ok(spans) => IpcResponse::Ok {
+                    data: serde_json::json!({
+                        "flow_id": flow_id,
+                        "count": spans.len(),
+                        "spans": spans,
+                    }),
+                },
+                Err(e) => IpcResponse::Err {
+                    code: "STORE_ERROR".into(),
+                    message: e.to_string(),
+                },
+            },
+            IpcCommand::JournalExport { out_path } => {
+                match self
+                    .engine
+                    .export_development_journal(flow_id, out_path.as_deref().map(std::path::Path::new))
+                {
+                    Ok(data) => IpcResponse::Ok { data },
+                    Err(e) => IpcResponse::Err {
+                        code: "JOURNAL_EXPORT_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcCommand::RsiAnalyze { include_spans } => {
+                match self.engine.run_rsi_analysis(flow_id, include_spans) {
+                    Ok(data) => IpcResponse::Ok { data },
+                    Err(e) => IpcResponse::Err {
+                        code: "RSI_ANALYZE_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcCommand::RsiPropose {
+                dimension,
+                patch_target,
+                target_ref,
+                root_cause,
+                title,
+                diagnosis,
+                proposed_patch,
+                expected_gain,
+                regression_risk,
+                evidence_citations,
+                parent_proposal_id,
+            } => match self.engine.propose_rsi(crate::RsiProposeParams {
+                flow_id: flow_id.to_string(),
+                dimension,
+                patch_target,
+                target_ref,
+                root_cause,
+                title,
+                diagnosis,
+                proposed_patch,
+                expected_gain,
+                regression_risk,
+                evidence_citations,
+                parent_proposal_id,
+            }) {
+                Ok(rec) => IpcResponse::Ok {
+                    data: serde_json::to_value(rec).unwrap_or_default(),
+                },
+                Err(e) => IpcResponse::Err {
+                    code: "RSI_PROPOSE_FAILED".into(),
+                    message: e.to_string(),
+                },
+            },
+            IpcCommand::RsiList {
+                status,
+                patch_target,
+                limit,
+            } => match self.engine.store().list_rsi_proposals(
+                Some(flow_id),
+                status.as_deref(),
+                patch_target.as_deref(),
+                limit.unwrap_or(50),
+            ) {
+                Ok(items) => IpcResponse::Ok {
+                    data: serde_json::json!({
+                        "flow_id": flow_id,
+                        "count": items.len(),
+                        "proposals": items,
+                    }),
+                },
+                Err(e) => IpcResponse::Err {
+                    code: "STORE_ERROR".into(),
+                    message: e.to_string(),
+                },
+            },
+            IpcCommand::RsiInspect { proposal_id } => {
+                match self.engine.store().get_rsi_proposal(&proposal_id) {
+                    Ok(rec) => IpcResponse::Ok {
+                        data: serde_json::to_value(rec).unwrap_or_default(),
+                    },
+                    Err(e) => IpcResponse::Err {
+                        code: "NOT_FOUND".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcCommand::RsiVerify { proposal_id } => {
+                match self.engine.verify_rsi_proposal(&proposal_id) {
+                    Ok(rec) => IpcResponse::Ok {
+                        data: serde_json::to_value(rec).unwrap_or_default(),
+                    },
+                    Err(e) => IpcResponse::Err {
+                        code: "RSI_VERIFY_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcCommand::RsiTransition {
+                proposal_id,
+                action,
+                reason,
+            } => {
+                let actor = format!("{:?}", claims.role).to_lowercase();
+                match self.engine.transition_rsi_proposal(
+                    &proposal_id,
+                    &action,
+                    reason.as_deref(),
+                    &actor,
+                ) {
+                    Ok(rec) => IpcResponse::Ok {
+                        data: serde_json::to_value(rec).unwrap_or_default(),
+                    },
+                    Err(e) => IpcResponse::Err {
+                        code: "RSI_TRANSITION_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
             other => IpcResponse::Err {
                 code: "UNSUPPORTED".into(),
                 message: format!("暂未实现的引擎命令: {other:?}"),
@@ -1281,17 +1558,137 @@ impl EngineIpcHandler {
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            protect_secrets: floor.protect_secrets,
         };
         match zf_contracts::hook_rules::evaluate_pre_tool(tool_name, arguments_json, &opts) {
             zf_contracts::hook_rules::PreToolVerdict::Allow => IpcResponse::Ok {
                 data: serde_json::json!({ "decision": "allow" }),
             },
-            zf_contracts::hook_rules::PreToolVerdict::Deny(reason) => IpcResponse::Ok {
-                data: serde_json::json!({
-                    "decision": "deny",
-                    "reason": reason,
-                }),
-            },
+            zf_contracts::hook_rules::PreToolVerdict::Deny(reason) => {
+                let now = chrono::Utc::now().to_rfc3339();
+                let _ = self.engine.record_dev_trace_span(&zf_contracts::model::DevTraceSpan {
+                    span_id: format!("sp-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+                    flow_id: claims.flow_id.clone(),
+                    node_key: claims.node_key.clone(),
+                    agent_run_id: claims.agent_run_id.clone(),
+                    attempt: 1,
+                    span_kind: "hook_decision".into(),
+                    name: format!("pre_tool:{tool_name}"),
+                    status: "blocked".into(),
+                    runtime_id: None,
+                    model_id: None,
+                    prompt_hash: None,
+                    skills: Vec::new(),
+                    duration_ms: 0,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    estimated_cost_usd: 0.0,
+                    input_summary: Some(arguments_json.chars().take(300).collect()),
+                    output_summary: Some(reason.chars().take(500).collect()),
+                    error_message: Some(reason.chars().take(500).collect()),
+                    evidence_json: serde_json::json!({ "tool_name": tool_name, "event": "pre_tool" }),
+                    started_at: now.clone(),
+                    ended_at: now,
+                });
+                IpcResponse::Ok {
+                    data: serde_json::json!({
+                        "decision": "deny",
+                        "reason": reason,
+                    }),
+                }
+            }
+        }
+    }
+
+    fn handle_hook_pre_compact(
+        &self,
+        claims: &RunTokenClaims,
+        trigger: Option<&str>,
+        custom_instructions: Option<&str>,
+    ) -> IpcResponse {
+        let flow_id = &claims.flow_id;
+        let node_key = claims.node_key.as_deref();
+        let trig = trigger.unwrap_or("auto");
+        let summary = match custom_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ci) => format!("上下文压缩前自动检查点（trigger={trig}）：{}", ci.chars().take(180).collect::<String>()),
+            None => format!("上下文压缩前自动检查点（trigger={trig}）"),
+        };
+
+        let mut cp_id_opt = None;
+        if let Ok(cp) = self
+            .engine
+            .create_context_checkpoint(flow_id, node_key, "pre_compact", Some(&summary), None)
+        {
+            cp_id_opt = Some(cp.checkpoint_id);
+        }
+
+        let now = chrono::Utc::now().to_rfc3339();
+        let _ = self.engine.record_dev_trace_span(&zf_contracts::model::DevTraceSpan {
+            span_id: format!("sp-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+            flow_id: flow_id.to_string(),
+            node_key: node_key.map(ToString::to_string),
+            agent_run_id: claims.agent_run_id.clone(),
+            attempt: 1,
+            span_kind: "checkpoint".into(),
+            name: "pre_compact".into(),
+            status: "ok".into(),
+            runtime_id: None,
+            model_id: None,
+            prompt_hash: None,
+            skills: vec![],
+            duration_ms: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            estimated_cost_usd: 0.0,
+            input_summary: Some(format!("trigger={trig}")),
+            output_summary: cp_id_opt.clone(),
+            error_message: None,
+            evidence_json: serde_json::json!({
+                "event": "pre_compact",
+                "trigger": trig,
+                "checkpoint_id": cp_id_opt,
+            }),
+            started_at: now.clone(),
+            ended_at: now,
+        });
+
+        let mut lines = vec![format!(
+            "[ZeroFlow PreCompact 锚点保留提示] flow=`{flow_id}` node=`{}` trigger=`{trig}`",
+            node_key.unwrap_or("_orchestrator")
+        )];
+        if let Some(cp_id) = &cp_id_opt {
+            lines.push(format!("已自动保存压缩前无损检查点: `{cp_id}`（压缩后务必保留该 ID 并执行 `zf resume`）"));
+        }
+        if let Ok(bundle) = self.engine.build_resume_bundle(flow_id, node_key) {
+            if let Some(done) = bundle["completed_nodes_do_not_rerun"].as_array() {
+                if !done.is_empty() {
+                    let list: Vec<&str> = done.iter().filter_map(|v| v.as_str()).collect();
+                    lines.push(format!("必须保留的已完成禁重跑节点: {}", list.join(", ")));
+                }
+            }
+            if let Some(rulings) = bundle["recent_rulings"].as_array() {
+                for r in rulings.iter().take(5) {
+                    if let Some(sum) = r["summary"].as_str() {
+                        lines.push(format!("必须保留的裁决: {sum}"));
+                    }
+                }
+            }
+        }
+        if let Some(nk) = node_key {
+            if let Ok(check) = self.engine.check_node_deliverables(flow_id, Some(nk), false) {
+                if !check.missing.is_empty() {
+                    lines.push(format!("未登记必填交付件: {}", check.missing.join(", ")));
+                }
+            }
+        }
+        lines.push("压缩摘要请完整保留当前节点目标、分支状态、已登记产物 Key、未关闭评审问题、检查点 ID 与下一步命令。".into());
+        let additional_context: String = lines.join("\n").chars().take(2400).collect();
+
+        IpcResponse::Ok {
+            data: serde_json::json!({
+                "checkpoint_id": cp_id_opt,
+                "additional_context": additional_context,
+            }),
         }
     }
 
@@ -1303,17 +1700,51 @@ impl EngineIpcHandler {
         let flow_id = &claims.flow_id;
         let node_key = claims.node_key.as_deref().unwrap_or("_orchestrator");
         let src_label = source.unwrap_or("startup");
-        let mut lines = Vec::new();
+        let is_recovery = matches!(src_label, "compact" | "clear" | "resume");
+        let char_budget = if is_recovery { 6000 } else { 3200 };
 
+        let flow_opt = self.engine.store().get_flow(flow_id).ok();
+        let wf_opt = flow_opt
+            .as_ref()
+            .and_then(|f| parse_workflow_yaml(&f.workflow_yaml).ok());
+        let is_superpowers = flow_opt
+            .as_ref()
+            .is_some_and(|f| f.workflow_id == "superpowers")
+            || wf_opt.as_ref().is_some_and(|w| {
+                w.shared.skills.iter().any(|s| s == "using-superpowers")
+                    || find_node_spec(w, node_key)
+                        .is_some_and(|n| n.skills.iter().any(|s| s == "using-superpowers"))
+            });
+
+        let mut lines = Vec::new();
+        lines.push("<EXTREMELY_IMPORTANT>".to_string());
+        if is_recovery {
+            lines.push(format!(
+                "[ZeroFlow SessionStart/{src_label} · 强恢复重注入] flow=`{flow_id}` node=`{node_key}`"
+            ));
+            lines.push(
+                "你刚经历上下文压缩 / 清空 / 跨会话恢复。**压缩摘要不是真相源——相信 ZeroFlow 状态机、账本（LEDGER.md）、检查点与 `git log` 胜过你自己的记忆！**"
+                    .into(),
+            );
+        } else {
+            lines.push(format!(
+                "[ZeroFlow SessionStart/{src_label}] flow=`{flow_id}` node=`{node_key}`"
+            ));
+        }
+
+        // 1. 角色元技能核心铁律强重注入
         match claims.role {
             zf_contracts::model::RunRole::Orchestrator => {
                 let scope_desc = claims
                     .orchestrator_scope()
                     .map(|s| format!("子工作流编排 (scope=`{s}`)"))
                     .unwrap_or_else(|| "顶层总编排 (root)".to_string());
-                lines.push(format!(
-                    "[ZeroFlow SessionStart/{src_label}] flow=`{flow_id}` role={scope_desc}"
-                ));
+                lines.push(format!("\n## 角色铁律（{scope_desc}）"));
+                lines.push("1. 启动/恢复第一步执行 `zf resume` 与 `zf flow status`；严禁重跑已完成节点。".into());
+                lines.push("2. 瘦编排异步派发：`zf dispatch run --target <node> --brief \"<目标+产物Key+验收标准>\"`（禁贴长文历史）。".into());
+                lines.push("3. **先核 `exit_status`**：子节点返回 `failed` / `interrupted` / `stalled` / `incomplete_exit` 时**绝对禁止调用 `zf node accept`**！".into());
+                lines.push("4. **Rulings, not stalls**：遇冲突/歧义先依 spec 自主裁决并 `zf ledger add --kind ruling` 记账推进；仅在不可逆破坏、安全敏感、跨工作树副作用或计划彻底失效时向人类 `zf_ask` 拍板。".into());
+                lines.push("5. 子编排 `<scope>/end` 收敛后严禁调用 `zf flow archive`，必须执行 `zf node finish` 向上级汇报；顶层 `end` 完成后执行 `zf flow archive`。".into());
                 if let Ok(nodes) = self.engine.store().list_nodes(flow_id) {
                     let ready: Vec<String> = nodes
                         .iter()
@@ -1327,54 +1758,146 @@ impl EngineIpcHandler {
                         lines.push(format!("待派发 ready_nodes: {}", ready.join(", ")));
                     }
                 }
-                lines.push(
-                    "核心铁律：先运行 `zf flow status`；子节点 failed/interrupted 严禁调用 `zf node accept`；仅按交付件检查与完成件决定 resume 或 accept；严禁直接改写 .zeroflow/ 或调原生 Ask。".into(),
-                );
             }
             _ => {
-                lines.push(format!(
-                    "[ZeroFlow SessionStart/{src_label}] flow=`{flow_id}` node=`{node_key}`"
-                ));
-                if let Ok(check) = self.engine.check_node_deliverables(flow_id, Some(node_key), false) {
-                    if !check.missing.is_empty() {
-                        lines.push(format!("当前未登记必填交付件: {}", check.missing.join(", ")));
-                    } else if !check.required.is_empty() {
-                        lines.push(format!("必填交付件已齐全 ({} 项)", check.required.len()));
-                    }
-                    if !check.stale_reviews.is_empty() {
-                        lines.push(format!(
-                            "已失效人工审核（交付件更新后需重审）: {}",
-                            check.stale_reviews.join(", ")
-                        ));
-                    }
-                    if !check.missing_reviews.is_empty() {
-                        lines.push(format!(
-                            "待主动发起人工审核交付件: {}",
-                            check.missing_reviews.join(", ")
-                        ));
-                    }
-                }
-                if let Ok(threads) = self.engine.store().list_review_threads(flow_id, None) {
-                    let open_cnt = threads
-                        .iter()
-                        .filter(|t| {
-                            t.artifact_key.starts_with(&format!("{node_key}."))
-                                && format!("{:?}", t.status).eq_ignore_ascii_case("Open")
-                        })
-                        .count();
-                    if open_cnt > 0 {
-                        lines.push(format!("存在 {open_cnt} 条未关闭的返工评审批注，请优先通过 `zf context` 查看并修复。"));
-                    }
-                }
-                lines.push(
-                    "核心铁律：1) 先运行 `zf context` 确认目标与出口；2) 严禁直写 .zeroflow/，交付件经 `zf artifact register` 登记；3) 人工确认/审核必须走 `zf_ask` / `zf_review_request`（或同源 CLI；收到 suspended_waiting_human 立即正常结束等待唤醒，严禁走 error）；4) 完成后务必执行 `zf node finish` 收口。".into(),
-                );
+                lines.push("\n## 角色铁律（Executor）".into());
+                lines.push("1. 启动/恢复先运行 `zf context`（恢复模式先运行 `zf resume`）；按需用 `zf artifact read --mode summary|section` 渐进读取上游产物。".into());
+                lines.push("2. **只读金库与密钥护栏**：严禁直写 `.zeroflow/`（统一走 `zf artifact register`）；严禁读取 `.env` / 私钥 / 证书 / `credentials.json`（仅允许查 `.env.example`）。".into());
+                lines.push("3. **人工交互硬收口**：严禁纯文本提问或调用原生 `AskUserQuestion`，统一走 `zf_ask` / `zf_review_request` / `zf_permission_request`（或同源 CLI）；**收到 `suspended_waiting_human`（退出码 `5`）立即正常结束本回合等待唤醒，严禁走 `error`！**".into());
+                lines.push("4. **证据先行**：宣称通过/完成前必须亲自运行新鲜验证命令并读全输出；重要裁决与延后次要项用 `zf ledger add` 记账。".into());
+                lines.push("5. **主动审核与完成收口**：需人工审核的交付件须由你主动发起 `zf_review_request` 获得匹配最新版本的 `approved` 审核件；完成后务必执行 `zf node finish --output <exit> --summary \"<总结>\"` 收口（退出码 `3` 当场按缺失清单补齐）。".into());
             }
         }
 
+        // 2. Superpowers 触发纪律重申（避免压缩后忘调用技能或凭印象跳步）
+        if is_superpowers {
+            lines.push("\n## Superpowers 技能触发纪律（using-superpowers）".into());
+            lines.push(
+                "只要某个 Skill 有 **1% 的可能** 适用当前任务，你**必须**先读取并遵循其完整 `SKILL.md`（压缩后绝不允许凭印象“我记得流程”而跳步或省略脚本/审查/验证）。所有中间产物写入 `$ZF_STAGE_DIR`，正式交付件通过 `zf artifact register` 登记；禁止在业务仓库新建 `docs/superpowers/` 或 `.superpowers/`。"
+                    .into(),
+            );
+        }
+
+        // 3. 当前节点契约锚点（Goal / 验收 / 交付件 / 审核 / 评审批注 / 合法出口）
+        if let (Some(wf), true) = (wf_opt.as_ref(), node_key != "_orchestrator") {
+            if let Some(nspec) = find_node_spec(wf, node_key) {
+                lines.push(format!("\n## 当前节点契约锚点（`{node_key}`）"));
+                if let Some(g) = nspec.goal.as_deref().filter(|s| !s.trim().is_empty()) {
+                    lines.push(format!("- 目标：{g}"));
+                }
+                if !nspec.acceptance_criteria.is_empty() {
+                    lines.push(format!(
+                        "- 验收标准：{}",
+                        nspec
+                            .acceptance_criteria
+                            .iter()
+                            .take(4)
+                            .map(|s| s.trim())
+                            .collect::<Vec<_>>()
+                            .join("；")
+                    ));
+                }
+                if !nspec.outputs.is_empty() {
+                    let outs: Vec<String> = nspec
+                        .outputs
+                        .iter()
+                        .map(|o| format!("`{}`({})", o.id, o.label))
+                        .collect();
+                    lines.push(format!("- 合法出口：{}", outs.join(" / ")));
+                }
+            }
+        }
+        if node_key != "_orchestrator" {
+            if let Ok(check) = self.engine.check_node_deliverables(flow_id, Some(node_key), false) {
+                if !check.missing.is_empty() {
+                    lines.push(format!("- 当前未登记必填交付件: {}", check.missing.join(", ")));
+                } else if !check.required.is_empty() {
+                    lines.push(format!("- 必填交付件已齐全 ({} 项)", check.required.len()));
+                }
+                if !check.stale_reviews.is_empty() {
+                    lines.push(format!(
+                        "- 已失效人工审核（需重新发起审核）: {}",
+                        check.stale_reviews.join(", ")
+                    ));
+                }
+                if !check.missing_reviews.is_empty() {
+                    lines.push(format!(
+                        "- 待主动发起人工审核: {}",
+                        check.missing_reviews.join(", ")
+                    ));
+                }
+            }
+            if let Ok(threads) = self.engine.store().list_review_threads(flow_id, None) {
+                let open_cnt = threads
+                    .iter()
+                    .filter(|t| {
+                        t.artifact_key.starts_with(&format!("{node_key}."))
+                            && format!("{:?}", t.status).eq_ignore_ascii_case("Open")
+                    })
+                    .count();
+                if open_cnt > 0 {
+                    lines.push(format!(
+                        "- 存在 {open_cnt} 条未关闭的返工评审批注，请优先通过 `zf context` 查看并核销。"
+                    ));
+                }
+            }
+        }
+
+        // 4. 跨会话恢复真相包（禁重跑清单 / 最近裁决 / 延后次要项 / 最新检查点 / 下一步命令）
+        if let Ok(bundle) = self
+            .engine
+            .build_resume_bundle(flow_id, (node_key != "_orchestrator").then_some(node_key))
+        {
+            lines.push("\n## 跨会话恢复真相包".into());
+            if let Some(done) = bundle["completed_nodes_do_not_rerun"].as_array() {
+                if !done.is_empty() {
+                    let list: Vec<&str> = done.iter().filter_map(|v| v.as_str()).collect();
+                    lines.push(format!(
+                        "- 禁重跑已完成节点（以状态机与 git log 为准）: {}",
+                        list.join(", ")
+                    ));
+                }
+            }
+            let ruling_limit = if is_recovery { 5 } else { 3 };
+            if let Some(rulings) = bundle["recent_rulings"].as_array() {
+                for r in rulings.iter().take(ruling_limit) {
+                    if let Some(sum) = r["summary"].as_str() {
+                        lines.push(format!("- 最近裁决: {sum}"));
+                    }
+                }
+            }
+            if is_recovery {
+                if let Some(minors) = bundle["deferred_minors"].as_array() {
+                    for m in minors.iter().take(5) {
+                        if let Some(sum) = m["summary"].as_str() {
+                            lines.push(format!("- 未处理延后次要项: {sum}"));
+                        }
+                    }
+                }
+            }
+            if let Some(cp) = bundle.get("latest_checkpoint").filter(|v| !v.is_null()) {
+                if let (Some(id), Some(sum)) = (cp["checkpoint_id"].as_str(), cp["summary"].as_str())
+                {
+                    lines.push(format!("- 最新检查点 `{id}`: {sum}"));
+                }
+            }
+            if let Some(cmd) = bundle["next_recommended_action"]["command"].as_str() {
+                lines.push(format!("- 推荐下一步: `{cmd}`"));
+            }
+        }
+        lines.push("</EXTREMELY_IMPORTANT>".to_string());
+
+        let joined = lines.join("\n");
+        let capped: String = if joined.chars().count() > char_budget {
+            let mut body: String = joined.chars().take(char_budget.saturating_sub(28)).collect();
+            body.push_str("\n</EXTREMELY_IMPORTANT>");
+            body
+        } else {
+            joined
+        };
         IpcResponse::Ok {
             data: serde_json::json!({
-                "additional_context": lines.join("\n"),
+                "additional_context": capped,
             }),
         }
     }
@@ -1526,6 +2049,35 @@ impl EngineIpcHandler {
                     hints.join("；")
                 )
             };
+            let now = chrono::Utc::now().to_rfc3339();
+            let _ = self.engine.record_dev_trace_span(&zf_contracts::model::DevTraceSpan {
+                span_id: format!("sp-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+                flow_id: flow_id.to_string(),
+                node_key: Some(node_key.to_string()),
+                agent_run_id: claims.agent_run_id.clone(),
+                attempt: 1,
+                span_kind: "hook_decision".into(),
+                name: "stop_guard".into(),
+                status: "blocked".into(),
+                runtime_id: None,
+                model_id: None,
+                prompt_hash: None,
+                skills: Vec::new(),
+                duration_ms: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                estimated_cost_usd: 0.0,
+                input_summary: None,
+                output_summary: Some(detail.chars().take(500).collect()),
+                error_message: Some(detail.chars().take(500).collect()),
+                evidence_json: serde_json::json!({
+                    "event": "stop",
+                    "missing_artifacts": missing,
+                    "missing_reviews": missing_reviews,
+                }),
+                started_at: now.clone(),
+                ended_at: now,
+            });
             return IpcResponse::Ok {
                 data: serde_json::json!({
                     "decision": "block",
@@ -2051,6 +2603,11 @@ impl EngineIpcHandler {
             None
         };
 
+        let resume_bundle = self
+            .engine
+            .build_resume_bundle(flow_id, (node_key != "_orchestrator").then_some(node_key.as_str()))
+            .ok();
+
         IpcResponse::Ok {
             data: serde_json::json!({
                 "flow_id": flow.flow_id,
@@ -2080,6 +2637,12 @@ impl EngineIpcHandler {
                 "upstream_artifacts": upstream_artifacts,
                 "open_review_threads": open_review_threads,
                 "worktree_dir": worktree_dir,
+                "completed_nodes_do_not_rerun": resume_bundle.as_ref().map(|b| b["completed_nodes_do_not_rerun"].clone()),
+                "recent_rulings": resume_bundle.as_ref().map(|b| b["recent_rulings"].clone()),
+                "deferred_minors": resume_bundle.as_ref().map(|b| b["deferred_minors"].clone()),
+                "latest_checkpoint": resume_bundle.as_ref().map(|b| b["latest_checkpoint"].clone()),
+                "next_recommended_action": resume_bundle.as_ref().map(|b| b["next_recommended_action"].clone()),
+                "context_budget_hint": "请优先使用 `zf artifact read --mode summary|section` 渐进读取上游产物，避免全文塞爆上下文；关键裁决请用 `zf ledger add --kind ruling` 记账，上下文偏满前用 `zf checkpoint create` 留存快照。",
             }),
         }
     }

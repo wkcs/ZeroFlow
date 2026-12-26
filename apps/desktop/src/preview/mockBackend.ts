@@ -134,21 +134,21 @@ owner: analyst
 
 \`\`\`yaml
 schema: zeroflow/v1
-id: feature-delivery
+id: superpowers
 verify_gate: required
 \`\`\`
 `;
 
 const SAMPLE_YAML_FEATURE = `schema: zeroflow/v1
-id: feature-delivery
-name: 标准特性研发交付流
-version: 5.0.0
-description: start -> 需求澄清 -> 方案设计 -> 任务拆分 -> 并行研发子工作流(dynamic) -> 动态验收(dynamic) -> end
-goal: "将原始业务需求端到端交付为通过架构评审、TDD 实现、代码审查与集成验收的可合入成果"
+id: superpowers
+name: Superpowers 工程研发交付流
+version: 6.0.0
+description: 智能分诊 -> 特性开发/系统化调试/小改动快车道三分支 -> 整分支终审与安全交付 -> 7 维度开发复盘与 RSI 进化
+goal: "让零 AI 经验用户也能用大白话完成高质量软件工程交付，并持续沉淀可验证的改进经验"
 acceptance_criteria:
-  - "PRD、技术方案与任务拆分计划均已获得绑定最新版本的人工审核交付件（approved）"
-  - "所有动态研发子任务均通过 TDD 编码与两阶段代码审查并产出完成交付件"
-  - "端到端集成测试报告与测试产物已登记且验收通过"
+  - "入口分诊准确识别任务类型（feature / bugfix / quick），无明显歧义"
+  - "特性路径的设计规格与实施计划、以及整分支终审报告均已获得绑定最新版本的人工审核交付件（approved）"
+  - "全过程开发档案与 7 维度复盘报告已生成并归档"
 orchestrator:
   agent: zf.core/orchestrator
   runtime: claude-code
@@ -164,12 +164,12 @@ nodes:
     outputs:
       - id: next
         kind: next
-        label: 下一步
+        label: 开始分诊
   - id: clarify
     order: 1
-    name: 需求澄清
+    name: 智能分诊与引导
     kind: task
-    agent: agents/analyst.md
+    agent: agents/triage-guide.md
     outputs:
       - id: next
         kind: next
@@ -180,24 +180,24 @@ nodes:
     artifacts:
       - name: prd
         type: markdown
-        template: templates/prd.md
-        path: review/prd.md
+        template: templates/triage.md
+        path: triage/brief.md
     review_gate:
       artifacts: [prd]
       required: true
   - id: design
     order: 2
-    name: 架构与方案设计
+    name: 头脑风暴与设计规格
     kind: task
-    agent: agents/architect.md
+    agent: agents/architect-designer.md
   - id: task-split
     order: 3
-    name: 开发任务拆分
+    name: 可执行计划拆分
     kind: task
-    agent: agents/planner.md
+    agent: agents/plan-architect.md
   - id: dev-tasks
     order: 4
-    name: 并行研发子工作流
+    name: 并发隔离研发子工作流
     kind: workflow
     dynamic: true
     outputs:
@@ -218,15 +218,15 @@ nodes:
           kind: start
         - id: implement
           order: 1
-          name: 编码实现
+          name: TDD 编码实现
           kind: task
-          agent: agents/developer.md
+          agent: agents/tdd-implementer.md
           runtime: codex
         - id: verify
           order: 2
-          name: 单测与校验
+          name: 两阶段独立审查
           kind: task
-          agent: builtins/agents/tester.md
+          agent: agents/code-reviewer.md
           runtime: claude-code
           outputs:
             - id: next
@@ -295,9 +295,9 @@ edges:
 `;
 
 const SAMPLE_YAML_BUGFIX = `schema: zeroflow/v1
-id: hotfix-triage
-name: 缺陷定位与回归修复流
-version: 5.0.0
+id: superpowers
+name: Superpowers 工程研发交付流（调试分支）
+version: 6.0.0
 description: 四阶段根因复现诊断 -> 修复与两阶段审查子工作流 -> 全量回归验收评审并归档
 goal: "精准定位缺陷根因，以最小化安全补丁完成修复并通过回归测试与人工验收"
 acceptance_criteria:
@@ -494,9 +494,9 @@ const state: {
     {
       flow_id: "20261205-001",
       workspace_id: "ws-zeroflow",
-      workflow_id: "feature-delivery",
-      workflow_name: "全栈特性端到端交付流",
-      workflow_version: "1.2.0",
+      workflow_id: "superpowers",
+      workflow_name: "Superpowers 工程研发交付流",
+      workflow_version: "6.0.0",
       status: "running",
       workflow_yaml: SAMPLE_YAML_FEATURE,
       inputs_json: JSON.stringify({ requirement: "重构桌面端主题引擎与工作台 UI 组件库" }),
@@ -510,9 +510,9 @@ const state: {
     {
       flow_id: "20261205-002",
       workspace_id: "ws-zeroflow",
-      workflow_id: "hotfix-triage",
-      workflow_name: "缺陷定位与回归修复流",
-      workflow_version: "1.0.4",
+      workflow_id: "superpowers",
+      workflow_name: "Superpowers 工程研发交付流",
+      workflow_version: "6.0.0",
       status: "waiting_approval",
       workflow_yaml: SAMPLE_YAML_BUGFIX,
       inputs_json: JSON.stringify({ requirement: "修复 Windows 命名管道并发读写超时" }),
@@ -542,9 +542,9 @@ const state: {
     {
       flow_id: "20261204-008",
       workspace_id: "ws-zeroflow",
-      workflow_id: "feature-delivery",
+      workflow_id: "superpowers",
       workflow_name: "Gerrit 行级评审台",
-      workflow_version: "1.2.0",
+      workflow_version: "6.0.0",
       status: "reworking",
       workflow_yaml: SAMPLE_YAML_FEATURE,
       inputs_json: JSON.stringify({ requirement: "补齐 Split Diff 模式行号同步与批注高亮" }),
@@ -558,9 +558,9 @@ const state: {
     {
       flow_id: "20261203-012",
       workspace_id: "ws-zeroflow",
-      workflow_id: "hotfix-triage",
+      workflow_id: "superpowers",
       workflow_name: "Delta Coalescer 120Hz 节流",
-      workflow_version: "1.0.4",
+      workflow_version: "6.0.0",
       status: "completed",
       workflow_yaml: SAMPLE_YAML_BUGFIX,
       inputs_json: JSON.stringify({ requirement: "优化 Rust Core 到 WebView 的流式合并泵" }),
@@ -1400,24 +1400,14 @@ const state: {
   ],
   market: [
     {
-      id: "feature-delivery",
-      name: "标准特性研发交付流",
-      version: "5.0.0",
-      publisher: "zeroflow.official",
-      description: "包含目标导向 PRD、架构设计、动态任务拆分与自主人工审核闭环的完整工程交付流。",
-      tags: ["official", "engineering", "dynamic-dag", "gerrit"],
-      archive_rel_path: "builtins/workflows/feature-delivery.zfw",
+      id: "superpowers",
+      name: "Superpowers 工程研发交付流",
+      version: "6.0.0",
+      publisher: "zeroflow:official",
+      description: "超越原版 Superpowers 插件的完整工程研发交付流：智能分诊、三分支、并发隔离 TDD/两阶段审查、终审交付与 RSI 自我进化。",
+      tags: ["official", "builtin", "superpowers", "sdlc", "rsi"],
+      archive_rel_path: "builtins/workflows/superpowers.zfw",
       blake3: "8b31e9f0c4128a7d6f552194a0bcde8177204f9a",
-    },
-    {
-      id: "hotfix-triage",
-      name: "缺陷定位与回归修复流",
-      version: "5.0.0",
-      publisher: "zeroflow.official",
-      description: "面向线上缺陷的快速三段式工作流：根因复现 -> 最小化补丁 -> 回归测试审核闭环。",
-      tags: ["official", "hotfix", "triage", "fast-track"],
-      archive_rel_path: "builtins/workflows/hotfix-triage.zfw",
-      blake3: "3e72a4b90118df62c5048a1e72d44f0829c5a117",
     },
     {
       id: "security-audit",
@@ -1431,8 +1421,7 @@ const state: {
     },
   ],
   marketYamls: {
-    "feature-delivery": SAMPLE_YAML_FEATURE,
-    "hotfix-triage": SAMPLE_YAML_BUGFIX,
+    superpowers: SAMPLE_YAML_FEATURE,
     "security-audit": SAMPLE_YAML_AUDIT,
   },
   marketLayouts: {},
@@ -2864,8 +2853,7 @@ export const mockBackend = {
     layoutJson?: string
   ): Promise<MarketEntry> => {
     const isBuiltin =
-      id === "feature-delivery" ||
-      id === "hotfix-triage" ||
+      id === "superpowers" ||
       state.market.some(
         (m) =>
           m.id === id &&
@@ -2900,8 +2888,7 @@ export const mockBackend = {
   marketDeleteWorkflow: async (id: string, version: string): Promise<void> => {
     const target = state.market.find((m) => m.id === id && m.version === version);
     if (
-      id === "feature-delivery" ||
-      id === "hotfix-triage" ||
+      id === "superpowers" ||
       (target &&
         (target.tags.includes("builtin") ||
           target.tags.includes("official") ||
@@ -3613,9 +3600,9 @@ export const mockBackend = {
     const forkedFlow: FlowRecord = {
       flow_id: newFlowId,
       workspace_id: workspaceId,
-      workflow_id: "feature-delivery",
-      workflow_name: `功能全生命周期交付 (时光分叉@${request.from_node_key})`,
-      workflow_version: "1.0.0",
+      workflow_id: "superpowers",
+      workflow_name: `Superpowers 工程研发交付流 (时光分叉@${request.from_node_key})`,
+      workflow_version: "6.0.0",
       status: "paused",
       workflow_yaml: "",
       inputs_json: JSON.stringify({
@@ -3656,12 +3643,12 @@ export const mockBackend = {
   },
 
   marketListPackageFiles: async (id: string, _version: string): Promise<PackageFileEntry[]> => {
-    const ro = id === "feature-delivery" || id === "hotfix-triage";
+    const ro = id === "superpowers";
     return [
       { rel_path: "workflow.zf.yaml", category: "workflow", size_bytes: 2048, editable: !ro },
       { rel_path: "zfw.toml", category: "manifest", size_bytes: 256, editable: !ro },
-      { rel_path: "agents/developer.md", category: "agent", size_bytes: 640, editable: !ro },
-      { rel_path: "templates/prd.md", category: "template", size_bytes: 512, editable: !ro },
+      { rel_path: "agents/tdd-implementer.md", category: "agent", size_bytes: 640, editable: !ro },
+      { rel_path: "templates/design-spec.md", category: "template", size_bytes: 512, editable: !ro },
     ];
   },
 
@@ -3671,10 +3658,10 @@ export const mockBackend = {
     relPath: string
   ): Promise<PackageFileContent> => ({
     id,
-    version: version || "1.0.0",
+    version: version || "6.0.0",
     rel_path: relPath,
     content: `# ${relPath}\n\n预览模式示例资产内容。`,
-    readonly: id === "feature-delivery" || id === "hotfix-triage",
+    readonly: id === "superpowers",
   }),
 
   marketSavePackageFile: async (
@@ -3888,75 +3875,41 @@ export const mockBackend = {
     const q = query.trim().toLowerCase();
     const plugins: AssetPluginSummary[] = [
       {
-        plugin_id: "feature-delivery",
-        name: "标准特性研发交付流",
-        version: "5.0.0",
-        publisher: "ed25519:official",
-        description: "官方自包含研发交付资产插件（v5.0 目标导向与交付件闭环）",
-        tags: ["official", "sdlc"],
+        plugin_id: "superpowers",
+        name: "Superpowers 工程研发交付流",
+        version: "6.0.0",
+        publisher: "zeroflow:official",
+        description: "超越原版 Superpowers 插件的完整工程研发交付资产插件（v6.0 四维工程优化与 RSI 进化）",
+        tags: ["official", "builtin", "superpowers", "sdlc", "rsi"],
         origin: "official",
         enabled: true,
         signed: false,
-        blake3: "preview-fd-v5",
-        install_dir: "~/.zeroflow/workflows/feature-delivery/5.0.0",
+        blake3: "preview-sp-v6",
+        install_dir: "~/.zeroflow/workflows/superpowers/6.0.0",
         workflow_count: 1,
-        agent_count: 6,
-        skill_count: 6,
+        agent_count: 8,
+        skill_count: 15,
         mcp_count: 0,
         hook_count: 0,
-        template_count: 5,
-        installed_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      },
-      {
-        plugin_id: "hotfix-triage",
-        name: "缺陷定位与回归修复流",
-        version: "5.0.0",
-        publisher: "ed25519:official",
-        description: "官方自包含缺陷修复资产插件（v5.0 目标导向与交付件闭环）",
-        tags: ["official", "hotfix"],
-        origin: "official",
-        enabled: true,
-        signed: false,
-        blake3: "preview-hf-v5",
-        install_dir: "~/.zeroflow/workflows/hotfix-triage/5.0.0",
-        workflow_count: 1,
-        agent_count: 4,
-        skill_count: 4,
-        mcp_count: 0,
-        hook_count: 0,
-        template_count: 3,
+        template_count: 7,
         installed_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       },
     ];
     const agents = await mockBackend.listAgents();
     const workflows = (await mockBackend.marketSearch(q)).map((m) => ({
-      id:
-        m.id === "feature-delivery" || m.id === "hotfix-triage"
-          ? `${m.id}:${m.id}`
-          : m.id,
+      id: m.id === "superpowers" ? `${m.id}:${m.id}` : m.id,
       local_id: m.id,
       name: m.name,
       version: m.version,
       publisher: m.publisher,
       description: m.description,
       tags: m.tags,
-      source_kind:
-        m.id === "feature-delivery" || m.id === "hotfix-triage"
-          ? "official_plugin"
-          : "custom",
-      plugin_id:
-        m.id === "feature-delivery" || m.id === "hotfix-triage" ? m.id : null,
-      plugin_name:
-        m.id === "feature-delivery"
-          ? "标准特性研发交付流"
-          : m.id === "hotfix-triage"
-          ? "缺陷定位与回归修复流"
-          : null,
-      namespace:
-        m.id === "feature-delivery" || m.id === "hotfix-triage" ? m.id : null,
-      readonly: m.id === "feature-delivery" || m.id === "hotfix-triage",
+      source_kind: m.id === "superpowers" ? "official_plugin" : "custom",
+      plugin_id: m.id === "superpowers" ? m.id : null,
+      plugin_name: m.id === "superpowers" ? "Superpowers 工程研发交付流" : null,
+      namespace: m.id === "superpowers" ? m.id : null,
+      readonly: m.id === "superpowers",
       archive_rel_path: m.archive_rel_path,
       blake3: m.blake3,
       signed: false,
