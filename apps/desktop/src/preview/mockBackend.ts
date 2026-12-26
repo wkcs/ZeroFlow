@@ -156,6 +156,28 @@ orchestrator:
 shared:
   runtime: codex
   skills: [zf-core]
+security_floor:
+  readonly_zeroflow: true
+  disallow_native_subagent: false
+  disallow_native_ask: true
+  allow_orchestrator_patch: false
+  protect_secrets: true
+  forbidden_write_paths:
+    - docs/superpowers
+    - .superpowers
+session_reminders:
+  - title: Superpowers 技能触发纪律（using-superpowers）
+    when: always
+    content: >-
+      只要某个 Skill 有 **1% 的可能** 适用当前任务，你**必须**先读取并遵循其完整 \`SKILL.md\`（压缩后绝不允许凭印象“我记得流程”而跳步或省略脚本/审查/验证）。所有中间产物写入 \`$ZF_STAGE_DIR\`，正式交付件通过 \`zf artifact register\` 登记；禁止在业务仓库新建 \`docs/superpowers/\` 或 \`.superpowers/\`。
+  - title: 头脑风暴强交互门禁（brainstorm）
+    when: always
+    roles:
+      - executor
+    nodes:
+      - brainstorm
+    content: >-
+      当前任务已由工作流显式路由至 \`brainstorm\` 节点，即视为人类明确要求开展头脑风暴。严禁触发原版技能中「信息看似完整或用户未主动要求可直接出设计」的捷径！在起草 \`design-spec\` 并调用 \`zf_review_request\` 之前，必须先通过 \`zf_ask\` 与用户完成至少一轮意图澄清及 2–3 套备选方案选型确认（除非用户在原始需求中显式声明「跳过头脑风暴直接出设计」）。
 nodes:
   - id: start
     order: 0
@@ -432,6 +454,148 @@ edges:
     source: sandbox-probe
     source_output: next
     target: end
+`;
+
+/** 可编辑自定义工作流样例：覆盖共享 Skills/MCP/自定义 Hook、安全底线禁止写路径与会话提醒配置。 */
+const SAMPLE_YAML_STANDARD_DELIVERY = `schema: zeroflow/v1
+id: standard-delivery
+name: 标准特性交付流
+version: 1.0.0
+description: 可编辑的自定义多阶段交付流样例，演示共享技能/MCP/自定义 Hook、禁止写入路径与会话提醒配置
+goal: "通过方案规划、隔离 TDD 实现与回归验证三阶段完成高质量特性交付"
+acceptance_criteria:
+  - "实施方案已获得人工审核通过"
+  - "核心改动遵循 TDD 并通过全量验证测试"
+orchestrator:
+  agent: zf.core/orchestrator
+shared:
+  runtime: codex
+  skills:
+    - zf-core
+  mcp:
+    - zeroflow-ui
+  custom_hooks:
+    - id: wf-post-write-check
+      kind: command
+      event: PostToolUse
+      matcher: Write|Edit
+      command: "echo '[hook] post-write check ok'"
+      timeout_ms: 5000
+      enabled: true
+security_floor:
+  readonly_zeroflow: true
+  disallow_native_subagent: false
+  disallow_native_ask: true
+  allow_orchestrator_patch: false
+  require_approval_for_patch: true
+  protect_secrets: true
+  forbidden_write_paths:
+    - docs/tmp-drafts
+    - .scratch
+session_reminders:
+  - title: 交付件归档规范
+    when: always
+    content: "正式交付文档须先写入 $ZF_STAGE_DIR 并通过 zf artifact register 登记；禁止在 docs/tmp-drafts 或 .scratch 遗留草稿。"
+  - title: 压缩恢复核查
+    when: recovery_only
+    roles:
+      - executor
+    nodes:
+      - implement
+    content: "恢复会话后请先运行 zf context 核对当前节点验收标准与未提交改动，再继续编码。"
+nodes:
+  - id: start
+    order: 0
+    name: 开始
+    kind: start
+    outputs:
+      - id: next
+        kind: next
+        label: 开始交付
+  - id: plan
+    order: 1
+    name: 方案规划
+    kind: task
+    agent: worker
+    goal: "梳理目标边界与实施步骤并产出可执行计划文档"
+    artifacts:
+      - name: delivery-plan
+        type: markdown
+        path: plan/delivery.md
+        required: true
+        review_required: true
+    review_gate:
+      artifacts:
+        - delivery-plan
+      required: true
+      title: 请审阅交付方案
+    outputs:
+      - id: next
+        kind: next
+        label: 进入实现
+  - id: implement
+    order: 2
+    name: 隔离编码与单测
+    kind: task
+    agent: worker
+    worktree: isolated
+    goal: "在独立 Worktree 内完成功能实现与单元测试"
+    custom_hooks:
+      - id: node-pre-bash-audit
+        kind: command
+        event: PreToolUse
+        matcher: Bash
+        command: "echo '[hook] implement pre-bash check'"
+        timeout_ms: 3000
+        enabled: true
+    outputs:
+      - id: next
+        kind: next
+        label: 提交验证
+  - id: verify
+    order: 3
+    name: 回归验证与交付
+    kind: task
+    agent: worker
+    goal: "执行构建、类型检查与集成验证，并生成验证报告"
+    artifacts:
+      - name: verify-report
+        type: markdown
+        path: verify/report.md
+        required: true
+    outputs:
+      - id: next
+        kind: next
+        label: 验证通过
+      - id: error
+        kind: error
+        label: 退回修复
+  - id: end
+    order: 99
+    name: 结束
+    kind: end
+edges:
+  - id: e1
+    source: start
+    source_output: next
+    target: plan
+  - id: e2
+    source: plan
+    source_output: next
+    target: implement
+  - id: e3
+    source: implement
+    source_output: next
+    target: verify
+  - id: e4
+    source: verify
+    source_output: next
+    target: end
+  - id: e5
+    source: verify
+    source_output: error
+    target: implement
+    label: 验证未通过返工
 `;
 
 const SAMPLE_OS = getPlatformOS();
@@ -1419,10 +1583,21 @@ const state: {
       archive_rel_path: "builtins/workflows/security-audit.zfw",
       blake3: "c7910f2e84d3b661a904e552c871904b331fa20e",
     },
+    {
+      id: "standard-delivery",
+      name: "标准特性交付流",
+      version: "1.0.0",
+      publisher: "local.studio",
+      description: "可编辑的自定义多阶段交付流样例：演示工作流级共享 Skills/MCP/Hook、禁止写入路径与会话提醒配置。",
+      tags: ["custom", "sdlc"],
+      archive_rel_path: "local/standard-delivery-1.0.0.zfw",
+      blake3: "d42a7e19b0c53f8a6e14290b7c3d8e5f1a209c41",
+    },
   ],
   marketYamls: {
     superpowers: SAMPLE_YAML_FEATURE,
     "security-audit": SAMPLE_YAML_AUDIT,
+    "standard-delivery": SAMPLE_YAML_STANDARD_DELIVERY,
   },
   marketLayouts: {},
   runtimes: [
@@ -1794,6 +1969,28 @@ const state: {
     },
   ],
 };
+
+/** 基于市场元数据与命名空间判断工作流是否为只读内置/官方/插件工作流。 */
+function isMockReadonlyWorkflow(id: string): boolean {
+  const clean = id.trim();
+  if (!clean) return false;
+  if (clean.includes(":")) return true;
+  if (
+    state.market.some(
+      (m) =>
+        m.id === clean &&
+        (m.tags.includes("builtin") ||
+          m.tags.includes("official") ||
+          m.archive_rel_path.startsWith("builtins/") ||
+          m.source_kind === "official" ||
+          m.source_kind === "official_plugin" ||
+          m.source_kind === "imported_plugin")
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
 
 function ensureNodesForFlow(flowId: string): NodeRecord[] {
   if (state.nodesByFlow[flowId]) return state.nodesByFlow[flowId];
@@ -2894,16 +3091,7 @@ export const mockBackend = {
     workflowYaml: string,
     layoutJson?: string
   ): Promise<MarketEntry> => {
-    const isBuiltin =
-      id === "superpowers" ||
-      state.market.some(
-        (m) =>
-          m.id === id &&
-          (m.tags.includes("builtin") ||
-            m.tags.includes("official") ||
-            m.archive_rel_path.startsWith("builtins/"))
-      );
-    if (isBuiltin) {
+    if (isMockReadonlyWorkflow(id)) {
       throw new Error(`内置工作流 \`${id}\` 不可直接修改，请重命名 ID 后再发布`);
     }
     const safeTags = tags.filter((t) => t !== "builtin" && t !== "official");
@@ -2928,14 +3116,7 @@ export const mockBackend = {
   },
 
   marketDeleteWorkflow: async (id: string, version: string): Promise<void> => {
-    const target = state.market.find((m) => m.id === id && m.version === version);
-    if (
-      id === "superpowers" ||
-      (target &&
-        (target.tags.includes("builtin") ||
-          target.tags.includes("official") ||
-          target.archive_rel_path.startsWith("builtins/")))
-    ) {
+    if (isMockReadonlyWorkflow(id)) {
       throw new Error(`内置工作流 \`${id}\` 不可删除`);
     }
     state.market = state.market.filter((m) => !(m.id === id && m.version === version));
@@ -3687,7 +3868,7 @@ export const mockBackend = {
   },
 
   marketListPackageFiles: async (id: string, _version: string): Promise<PackageFileEntry[]> => {
-    const ro = id === "superpowers";
+    const ro = isMockReadonlyWorkflow(id);
     return [
       { rel_path: "workflow.zf.yaml", category: "workflow", size_bytes: 2048, editable: !ro },
       { rel_path: "zfw.toml", category: "manifest", size_bytes: 256, editable: !ro },
@@ -3705,7 +3886,7 @@ export const mockBackend = {
     version: version || "6.0.0",
     rel_path: relPath,
     content: `# ${relPath}\n\n预览模式示例资产内容。`,
-    readonly: id === "superpowers",
+    readonly: isMockReadonlyWorkflow(id),
   }),
 
   marketSavePackageFile: async (
@@ -3941,25 +4122,36 @@ export const mockBackend = {
       },
     ];
     const agents = await mockBackend.listAgents();
-    const workflows = (await mockBackend.marketSearch(q)).map((m) => ({
-      id: m.id === "superpowers" ? `${m.id}:${m.id}` : m.id,
-      local_id: m.id,
-      name: m.name,
-      version: m.version,
-      publisher: m.publisher,
-      description: m.description,
-      tags: m.tags,
-      source_kind: m.id === "superpowers" ? "official_plugin" : "custom",
-      plugin_id: m.id === "superpowers" ? m.id : null,
-      plugin_name: m.id === "superpowers" ? "Superpowers 工程研发交付流" : null,
-      namespace: m.id === "superpowers" ? m.id : null,
-      readonly: m.id === "superpowers",
-      archive_rel_path: m.archive_rel_path,
-      blake3: m.blake3,
-      signed: false,
-      entry_key: `${m.id}@${m.version}`,
-      workflow_rel_path: "workflow.zf.yaml",
-    }));
+    const workflows = (await mockBackend.marketSearch(q)).map((m) => {
+      const plugin = plugins.find((p) => p.plugin_id === m.id) ?? null;
+      const readonly = Boolean(plugin) || isMockReadonlyWorkflow(m.id);
+      const sourceKind = plugin
+        ? plugin.origin === "official"
+          ? "official_plugin"
+          : "imported_plugin"
+        : readonly
+        ? "official"
+        : "custom";
+      return {
+        id: plugin ? `${plugin.plugin_id}:${m.id}` : m.id,
+        local_id: m.id,
+        name: m.name,
+        version: m.version,
+        publisher: m.publisher,
+        description: m.description,
+        tags: m.tags,
+        source_kind: sourceKind,
+        plugin_id: plugin ? plugin.plugin_id : null,
+        plugin_name: plugin ? plugin.name : null,
+        namespace: plugin ? plugin.plugin_id : null,
+        readonly,
+        archive_rel_path: m.archive_rel_path,
+        blake3: m.blake3,
+        signed: Boolean(plugin?.signed ?? m.signed),
+        entry_key: `${m.id}@${m.version}`,
+        workflow_rel_path: "workflow.zf.yaml",
+      };
+    });
     const assetAgents = agents
       .filter((a) => !q || a.id.toLowerCase().includes(q) || a.name.toLowerCase().includes(q))
       .map((a) => ({

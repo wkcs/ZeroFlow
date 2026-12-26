@@ -1,5 +1,6 @@
 import yaml from "js-yaml";
 import type {
+  AgentHookConfig,
   AgentProfile,
   MarketEntry,
   NodeKind,
@@ -19,12 +20,37 @@ export interface StudioInputSpec {
   default?: unknown;
 }
 
+export type StudioReminderTrigger = "always" | "recovery_only";
+
+export interface StudioSessionReminder {
+  title?: string;
+  content: string;
+  when?: StudioReminderTrigger;
+  roles?: string[];
+  nodes?: string[];
+}
+
+export interface StudioSharedConfig {
+  runtime?: string;
+  model?: string;
+  reasoning_effort?: string;
+  skills?: string[];
+  mcp?: string[];
+  hooks?: string[];
+  custom_hooks?: AgentHookConfig[];
+  env?: Record<string, string>;
+  // 历史废弃字段（仅用于加载后清理剥离）
+  cli?: string[];
+}
+
 export interface StudioSecurityFloor {
   readonly_zeroflow?: boolean;
   disallow_native_subagent?: boolean;
   disallow_native_ask?: boolean;
   allow_orchestrator_patch?: boolean;
   require_approval_for_patch?: boolean;
+  protect_secrets?: boolean;
+  forbidden_write_paths?: string[];
 }
 
 export interface StudioOrchestratorSpec {
@@ -105,12 +131,13 @@ export interface StudioNodeData {
   plan_source?: string;
   constraints?: StudioDynamicConstraints;
   join_policy?: JoinPolicy;
-  // Legacy / forbidden agent-owned fields (never editable in Studio, stripped on edit/publish)
+  // 节点级执行覆写与自定义 Hook（仅 cli 属于历史废弃字段，编辑/发布时自动剥离）
   runtime?: string;
   model?: string;
   reasoning_effort?: string;
   skills?: string[];
   hooks?: string[];
+  custom_hooks?: AgentHookConfig[];
   mcp?: string[];
   cli?: string[];
   env?: Record<string, string>;
@@ -127,9 +154,11 @@ export interface StudioWorkflowDoc {
   acceptance_criteria?: string[];
   inputs?: Record<string, StudioInputSpec>;
   orchestrator: StudioOrchestratorSpec;
-  // Legacy / forbidden shared overrides (stripped on edit/publish)
-  shared?: Record<string, unknown>;
+  /** 工作流共享层配置（默认注入至全部执行节点） */
+  shared?: StudioSharedConfig;
   security_floor?: StudioSecurityFloor;
+  /** 工作流级声明式会话提醒（由 SessionStart Hook 按时机/角色/节点过滤注入） */
+  session_reminders?: StudioSessionReminder[];
   nodes: StudioNodeData[];
   edges?: StudioEdgeData[];
 }
@@ -184,12 +213,26 @@ export function isValidSafeRelPath(raw: string): boolean {
   return !parts.some((p) => p === "..");
 }
 
+/** 校验工作流声明的禁止写入路径（与后端 validate_forbidden_write_path 对齐：安全相对路径，禁止空值、绝对路径、盘符、空路径段、. 与 ..）。 */
+export function isValidForbiddenWritePath(raw: string): boolean {
+  const trimmed = (raw ?? "").trim();
+  if (!isValidSafeRelPath(trimmed)) return false;
+  const normalized = trimmed.replace(/\\/g, "/");
+  // 拒绝连续斜杠造成的空路径段
+  if (normalized.includes("//")) return false;
+  const withoutTrailing = normalized.endsWith("/") ? normalized.slice(0, -1) : normalized;
+  if (!withoutTrailing) return false;
+  const segments = withoutTrailing.split("/");
+  if (segments.some((seg) => !seg || seg === "..")) return false;
+  // 至少包含一个非 "." 的有效普通路径段（防止 "." 或 "./" 误锁整个工作区）
+  return segments.some((seg) => seg !== ".");
+}
+
 export function isBuiltinWorkflowEntry(entry: MarketEntry): boolean {
   return (
     entry.tags.includes("builtin") ||
     entry.tags.includes("official") ||
     entry.archive_rel_path.startsWith("builtins/") ||
-    entry.id === "superpowers" ||
     entry.id.includes(":") ||
     entry.source_kind === "official" ||
     entry.source_kind === "official_plugin" ||
@@ -203,7 +246,7 @@ export function isBuiltinWorkflowId(
 ): boolean {
   const clean = (id ?? "").trim();
   if (!clean) return false;
-  if (clean === "superpowers" || clean.includes(":")) {
+  if (clean.includes(":")) {
     return true;
   }
   return marketEntries.some(
@@ -355,12 +398,97 @@ function preserveAgentRef(raw?: string | null): string | undefined {
   return trimmed;
 }
 
+const VALID_HOOK_EVENTS = new Set([
+  "PreToolUse",
+  "PostToolUse",
+  "SessionStart",
+  "PreCompact",
+  "Stop",
+]);
+
+/** 规范化自定义 Hook 列表，完整保留 AgentHookConfig 的全部合法字段。 */
+export function sanitizeCustomHooks(items?: AgentHookConfig[]): AgentHookConfig[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const out: AgentHookConfig[] = [];
+  for (const raw of items) {
+    if (!raw || typeof raw !== "object") continue;
+    const entry: AgentHookConfig = {
+      id: typeof raw.id === "string" ? raw.id.trim() : "",
+      kind: raw.kind === "builtin" ? "builtin" : "command",
+      event: typeof raw.event === "string" ? raw.event.trim() : "",
+      matcher: typeof raw.matcher === "string" ? raw.matcher.trim() : "",
+      command: typeof raw.command === "string" ? raw.command.trim() : "",
+      enabled: raw.enabled !== false,
+    };
+    if (typeof raw.timeout_ms === "number" && Number.isFinite(raw.timeout_ms) && raw.timeout_ms > 0) {
+      entry.timeout_ms = Math.round(raw.timeout_ms);
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+/** 规范化工作流共享层配置：去重列表、保留 custom_hooks 与运行时/环境变量配置，并剥离历史废弃字段 cli。 */
+export function sanitizeSharedConfig(shared?: StudioSharedConfig): {
+  shared?: StudioSharedConfig;
+  strippedCount: number;
+} {
+  if (!shared || typeof shared !== "object" || Array.isArray(shared)) {
+    return { shared: undefined, strippedCount: 0 };
+  }
+  let strippedCount = 0;
+  if ("cli" in shared) {
+    strippedCount += 1;
+  }
+  const clean: StudioSharedConfig = {};
+  if (typeof shared.runtime === "string" && shared.runtime.trim()) {
+    clean.runtime = shared.runtime.trim();
+  }
+  if (typeof shared.model === "string" && shared.model.trim()) {
+    clean.model = shared.model.trim();
+  }
+  if (typeof shared.reasoning_effort === "string" && shared.reasoning_effort.trim()) {
+    clean.reasoning_effort = shared.reasoning_effort.trim();
+  }
+  if (Array.isArray(shared.skills) && shared.skills.length > 0) {
+    const list = Array.from(new Set(shared.skills.map((s) => String(s).trim()).filter(Boolean)));
+    if (list.length > 0) clean.skills = list;
+  }
+  if (Array.isArray(shared.mcp) && shared.mcp.length > 0) {
+    const list = Array.from(new Set(shared.mcp.map((s) => String(s).trim()).filter(Boolean)));
+    if (list.length > 0) clean.mcp = list;
+  }
+  if (Array.isArray(shared.hooks) && shared.hooks.length > 0) {
+    const list = Array.from(new Set(shared.hooks.map((s) => String(s).trim()).filter(Boolean)));
+    if (list.length > 0) clean.hooks = list;
+  }
+  const customHooks = sanitizeCustomHooks(shared.custom_hooks);
+  if (customHooks.length > 0) {
+    clean.custom_hooks = customHooks;
+  }
+  if (isNonEmptyObject(shared.env)) {
+    const cleanEnv: Record<string, string> = {};
+    for (const [k, v] of Object.entries(shared.env)) {
+      const key = k.trim();
+      if (!key) continue;
+      cleanEnv[key] = typeof v === "string" ? v : String(v ?? "");
+    }
+    if (Object.keys(cleanEnv).length > 0) {
+      clean.env = cleanEnv;
+    }
+  }
+  return {
+    shared: Object.keys(clean).length > 0 ? clean : undefined,
+    strippedCount,
+  };
+}
+
 function sanitizeNodeRecursive(node: StudioNodeData): {
   node: StudioNodeData;
   strippedCount: number;
 } {
   let stripped = 0;
-  // v4.0: 仅剥离已废弃的 `cli` 字段，完整保留节点级 `prompt_brief` / `runtime` / `model` / `skills` / `mcp` 与 `.zfw` 相对 Agent 路径
+  // 仅剥离已废弃的 `cli` 字段，完整保留节点级 `prompt_brief` / `runtime` / `model` / `skills` / `mcp` / `hooks` / `custom_hooks` 与 `.zfw` 相对 Agent 路径
   if (node.cli && node.cli.length > 0) stripped += 1;
 
   const kind = inferNodeKind(node);
@@ -404,6 +532,10 @@ function sanitizeNodeRecursive(node: StudioNodeData): {
     if (node.hooks && node.hooks.length > 0) {
       const list = Array.from(new Set(node.hooks.map((s) => s.trim()).filter(Boolean)));
       if (list.length > 0) clean.hooks = list;
+    }
+    const customHooks = sanitizeCustomHooks(node.custom_hooks);
+    if (customHooks.length > 0) {
+      clean.custom_hooks = customHooks;
     }
     if (isNonEmptyObject(node.env)) {
       clean.env = { ...node.env };
@@ -636,15 +768,10 @@ export function sanitizeWorkflowDoc(doc: StudioWorkflowDoc): {
     orchestrator: cleanOrch,
     nodes: cleanNodes,
   };
-  if (isNonEmptyObject(doc.shared)) {
-    const nextShared = { ...doc.shared };
-    if ("cli" in nextShared) {
-      delete nextShared.cli;
-      stripped += 1;
-    }
-    if (Object.keys(nextShared).length > 0) {
-      clean.shared = nextShared;
-    }
+  const sharedRes = sanitizeSharedConfig(doc.shared);
+  stripped += sharedRes.strippedCount;
+  if (sharedRes.shared) {
+    clean.shared = sharedRes.shared;
   }
 
   if (doc.description && doc.description.trim()) {
@@ -682,19 +809,67 @@ export function sanitizeWorkflowDoc(doc: StudioWorkflowDoc): {
   }
 
   if (doc.security_floor) {
+    const forbiddenWritePaths = Array.isArray(doc.security_floor.forbidden_write_paths)
+      ? Array.from(
+          new Set(
+            doc.security_floor.forbidden_write_paths
+              .map((p) => String(p ?? "").trim())
+              .filter(Boolean)
+          )
+        )
+      : [];
+    const protectSecrets = doc.security_floor.protect_secrets ?? true;
     const sf: StudioSecurityFloor = {
       readonly_zeroflow: true,
       disallow_native_subagent: Boolean(doc.security_floor.disallow_native_subagent),
       disallow_native_ask: true,
       allow_orchestrator_patch: Boolean(doc.security_floor.allow_orchestrator_patch),
       require_approval_for_patch: doc.security_floor.require_approval_for_patch ?? true,
+      protect_secrets: protectSecrets,
     };
+    if (forbiddenWritePaths.length > 0) {
+      sf.forbidden_write_paths = forbiddenWritePaths;
+    }
     const isDefault =
       !sf.disallow_native_subagent &&
       !sf.allow_orchestrator_patch &&
-      sf.require_approval_for_patch === true;
+      sf.require_approval_for_patch === true &&
+      sf.protect_secrets === true &&
+      forbiddenWritePaths.length === 0;
     if (!isDefault) {
       clean.security_floor = sf;
+    }
+  }
+
+  if (Array.isArray(doc.session_reminders) && doc.session_reminders.length > 0) {
+    const cleanReminders: StudioSessionReminder[] = [];
+    for (const rawRem of doc.session_reminders) {
+      if (!rawRem || typeof rawRem !== "object") continue;
+      const content = typeof rawRem.content === "string" ? rawRem.content.trim() : "";
+      if (!content) continue;
+      const entry: StudioSessionReminder = {
+        content,
+        when: rawRem.when === "recovery_only" ? "recovery_only" : "always",
+      };
+      if (typeof rawRem.title === "string" && rawRem.title.trim()) {
+        entry.title = rawRem.title.trim();
+      }
+      if (Array.isArray(rawRem.roles) && rawRem.roles.length > 0) {
+        const roles = Array.from(
+          new Set(rawRem.roles.map((r) => String(r ?? "").trim().toLowerCase()).filter(Boolean))
+        );
+        if (roles.length > 0) entry.roles = roles;
+      }
+      if (Array.isArray(rawRem.nodes) && rawRem.nodes.length > 0) {
+        const nodes = Array.from(
+          new Set(rawRem.nodes.map((n) => String(n ?? "").trim()).filter(Boolean))
+        );
+        if (nodes.length > 0) entry.nodes = nodes;
+      }
+      cleanReminders.push(entry);
+    }
+    if (cleanReminders.length > 0) {
+      clean.session_reminders = cleanReminders;
     }
   }
 
@@ -750,6 +925,106 @@ export function lintWorkflowDoc(
       message: `工作流 ID "${doc.id || "(空)"}" 需以小写字母开头，仅含小写字母/数字/-/_（插件只读工作流可含命名空间前缀 :）`,
     });
   }
+
+  // 校验安全底线禁止写入路径（与后端 validate_forbidden_write_path 对齐）
+  for (const [idx, rawPath] of (doc.security_floor?.forbidden_write_paths ?? []).entries()) {
+    const pathStr = typeof rawPath === "string" ? rawPath : String(rawPath ?? "");
+    if (!isValidForbiddenWritePath(pathStr)) {
+      diags.push({
+        id: `wf-forbidden-path:${idx}`,
+        severity: "error",
+        scopePath: [],
+        field: "security_floor.forbidden_write_paths",
+        message: `禁止写入路径 "${pathStr || "(空)"}" 不合法（须为安全相对路径，禁止空值、绝对路径、盘符、空路径段、. 或 ..）`,
+      });
+    }
+  }
+
+  // 校验工作流级声明式会话提醒（与后端 validate_session_reminders 对齐）
+  for (const [idx, rem] of (doc.session_reminders ?? []).entries()) {
+    if (!rem || typeof rem !== "object" || !String(rem.content ?? "").trim()) {
+      diags.push({
+        id: `wf-reminder:${idx}:content`,
+        severity: "error",
+        scopePath: [],
+        field: "session_reminders",
+        message: `第 ${idx + 1} 条会话提醒的正文 content 不能为空`,
+      });
+      continue;
+    }
+    for (const [rIdx, role] of (rem.roles ?? []).entries()) {
+      const norm = String(role ?? "").trim().toLowerCase();
+      if (norm !== "executor" && norm !== "orchestrator") {
+        diags.push({
+          id: `wf-reminder:${idx}:role:${rIdx}`,
+          severity: "error",
+          scopePath: [],
+          field: "session_reminders",
+          message: `第 ${idx + 1} 条会话提醒的 roles 仅允许 executor 或 orchestrator，实际为 "${role}"`,
+        });
+      }
+    }
+    for (const [nIdx, nodeRef] of (rem.nodes ?? []).entries()) {
+      if (!String(nodeRef ?? "").trim()) {
+        diags.push({
+          id: `wf-reminder:${idx}:node:${nIdx}`,
+          severity: "error",
+          scopePath: [],
+          field: "session_reminders",
+          message: `第 ${idx + 1} 条会话提醒的 nodes 中不可包含空节点 ID`,
+        });
+      }
+    }
+  }
+
+  // 校验共享层与节点级自定义命令 Hook（与后端 validate_custom_hooks 对齐）
+  const lintCustomHooks = (
+    hooks: AgentHookConfig[] | undefined,
+    scopePath: string[],
+    nodeId?: string,
+    nodeName?: string
+  ) => {
+    const prefix = nodeId ? `${scopePath.join("/")}/${nodeId}:custom-hook` : "wf-shared-hook";
+    const label = nodeId ? `节点「${nodeName || nodeId}」的` : "工作流共享层";
+    const field = nodeId ? "custom_hooks" : "shared.custom_hooks";
+    for (const [idx, h] of (hooks ?? []).entries()) {
+      if (!h || h.enabled === false || h.kind !== "command") continue;
+      const hid = typeof h.id === "string" ? h.id.trim() : "";
+      if (!hid) {
+        diags.push({
+          id: `${prefix}:${idx}:id`,
+          severity: "error",
+          scopePath,
+          nodeId,
+          field,
+          message: `${label}第 ${idx + 1} 条自定义 Hook 的 id 不能为空`,
+        });
+      }
+      if (!(typeof h.command === "string" ? h.command.trim() : "")) {
+        diags.push({
+          id: `${prefix}:${idx}:command`,
+          severity: "error",
+          scopePath,
+          nodeId,
+          field,
+          message: `${label}自定义 Hook "${hid || `#${idx + 1}`}" 的 command 不能为空`,
+        });
+      }
+      const ev = typeof h.event === "string" ? h.event.trim() : "";
+      if (ev && !VALID_HOOK_EVENTS.has(ev)) {
+        diags.push({
+          id: `${prefix}:${idx}:event`,
+          severity: "error",
+          scopePath,
+          nodeId,
+          field,
+          message: `${label}自定义 Hook "${hid || `#${idx + 1}`}" 的事件 "${ev}" 非法`,
+        });
+      }
+    }
+  };
+
+  lintCustomHooks(doc.shared?.custom_hooks, []);
 
   const allArtRefs = new Set(collectAllArtifactRefs(doc).map((r) => r.ref));
 
@@ -854,6 +1129,8 @@ export function lintWorkflowDoc(
             });
           }
         }
+
+        lintCustomHooks(n.custom_hooks, scopePath, n.id, n.name);
 
         if (kind === "workflow") {
           const subNodes = n.workflow?.nodes ?? [];
