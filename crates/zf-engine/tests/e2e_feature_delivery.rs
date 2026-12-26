@@ -642,6 +642,7 @@ nodes:
             &hot_id,
             ApprovalVerdict::Answered {
                 answers: serde_json::json!({ "alg": "Ed25519" }),
+                notes: Default::default(),
             },
         )
         .unwrap();

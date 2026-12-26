@@ -811,6 +811,7 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
             &q_apr.approval_id,
             ApprovalVerdict::Answered {
                 answers: serde_json::json!({ "merge_release": "同步合并" }),
+                notes: Default::default(),
             },
         )
         .unwrap();
@@ -1093,6 +1094,7 @@ nodes:
                     &approval_id,
                     ApprovalVerdict::Answered {
                         answers: serde_json::json!({ "plan": "方案 B" }),
+                        notes: Default::default(),
                     },
                 )
                 .unwrap();
@@ -1157,6 +1159,7 @@ nodes:
             &apr.approval_id,
             ApprovalVerdict::Answered {
                 answers: serde_json::json!({ "plan": "方案 A" }),
+                notes: Default::default(),
             },
         )
         .unwrap();

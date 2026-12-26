@@ -95,30 +95,43 @@ interface AskQuestionPanelProps {
   readOnly?: boolean;
   /** 已保存的回答对象（只读回放时展示） */
   savedAnswers?: Record<string, unknown> | null;
+  /** 已保存的单题补充备注（只读回放时展示） */
+  savedNotes?: Record<string, string> | null;
   /** 外部提交中状态 */
   submitting?: boolean;
-  /** 当用户点击提交时触发，传入完整 answers 对象 */
-  onSubmit?: (answers: Record<string, unknown>) => void | Promise<void>;
+  /** 当用户点击提交时触发，传入完整 answers 与可选 notes 对象 */
+  onSubmit?: (
+    answers: Record<string, unknown>,
+    notes?: Record<string, string>
+  ) => void | Promise<void>;
   /** 可选跳过/驳回按钮回调 */
   onDismiss?: () => void | Promise<void>;
   /** 若由外层 Footer 统一渲染提交按钮，可隐藏内置底部动作栏并通过 onAnswersChange 同步答案 */
   hideActions?: boolean;
-  onAnswersChange?: (answers: Record<string, unknown>, isComplete: boolean) => void;
+  onAnswersChange?: (
+    answers: Record<string, unknown>,
+    isComplete: boolean,
+    notes?: Record<string, string>
+  ) => void;
 }
 
 interface QuestionDraft {
   selectedLabels: string[];
   customText: string;
   useCustom: boolean;
+  /** 选中预设选项后附加的可选补充备注 */
+  note: string;
 }
 
 function buildInitialDrafts(
   items: NormalizedAskQuestion[],
-  saved?: Record<string, unknown> | null
+  saved?: Record<string, unknown> | null,
+  savedNotes?: Record<string, string> | null
 ): Record<string, QuestionDraft> {
   const out: Record<string, QuestionDraft> = {};
   for (const item of items) {
     const raw = saved?.[item.answerKey];
+    const note = savedNotes?.[item.answerKey] ?? savedNotes?.[item.header] ?? "";
     if (item.multiSelect) {
       const arr = Array.isArray(raw) ? raw.map(String) : [];
       const optLabels = new Set(item.options.map((o) => o.label));
@@ -128,12 +141,14 @@ function buildInitialDrafts(
         selectedLabels: matched,
         customText: extras.join(", "),
         useCustom: extras.length > 0,
+        note,
       };
     } else if (item.isConfirmLegacy && typeof raw === "boolean") {
       out[item.answerKey] = {
         selectedLabels: [raw ? "是 / 确认" : "否 / 取消"],
         customText: "",
         useCustom: false,
+        note,
       };
     } else if (typeof raw === "string" && raw.trim()) {
       const hasOpt = item.options.some((o) => o.label === raw);
@@ -141,12 +156,14 @@ function buildInitialDrafts(
         selectedLabels: hasOpt ? [raw] : [],
         customText: hasOpt ? "" : raw,
         useCustom: !hasOpt,
+        note,
       };
     } else {
       out[item.answerKey] = {
         selectedLabels: [],
         customText: "",
         useCustom: item.options.length === 0,
+        note,
       };
     }
   }
@@ -156,8 +173,9 @@ function buildInitialDrafts(
 function serializeDrafts(
   items: NormalizedAskQuestion[],
   drafts: Record<string, QuestionDraft>
-): { answers: Record<string, unknown>; answeredCount: number } {
+): { answers: Record<string, unknown>; notes: Record<string, string>; answeredCount: number } {
   const answers: Record<string, unknown> = {};
+  const notes: Record<string, string> = {};
   let answeredCount = 0;
 
   for (const item of items) {
@@ -165,7 +183,12 @@ function serializeDrafts(
       selectedLabels: [],
       customText: "",
       useCustom: item.options.length === 0,
+      note: "",
     };
+    const trimmedNote = d.note.trim();
+    if (trimmedNote) {
+      notes[item.answerKey] = trimmedNote;
+    }
     if (item.multiSelect) {
       const vals = [...d.selectedLabels];
       if (d.useCustom && d.customText.trim()) {
@@ -191,7 +214,7 @@ function serializeDrafts(
     }
   }
 
-  return { answers, answeredCount };
+  return { answers, notes, answeredCount };
 }
 
 /**
@@ -204,6 +227,7 @@ export function AskQuestionPanel({
   compact = false,
   readOnly = false,
   savedAnswers = null,
+  savedNotes = null,
   submitting = false,
   onSubmit,
   onDismiss,
@@ -213,7 +237,7 @@ export function AskQuestionPanel({
   const items = useMemo(() => normalizeAskQuestions(payload), [payload]);
   const [activeIdx, setActiveIdx] = useState(0);
   const [drafts, setDrafts] = useState<Record<string, QuestionDraft>>(() =>
-    buildInitialDrafts(items, savedAnswers)
+    buildInitialDrafts(items, savedAnswers, savedNotes)
   );
   const [hoveredOptIdx, setHoveredOptIdx] = useState<number | null>(null);
   const customInputRef = useRef<HTMLInputElement | null>(null);
@@ -221,18 +245,19 @@ export function AskQuestionPanel({
   useEffect(() => {
     setActiveIdx(0);
     setHoveredOptIdx(null);
-    setDrafts(buildInitialDrafts(items, savedAnswers));
-  }, [approvalId, items, savedAnswers]);
+    setDrafts(buildInitialDrafts(items, savedAnswers, savedNotes));
+  }, [approvalId, items, savedAnswers, savedNotes]);
 
-  const { answers, answeredCount } = useMemo(
+  const { answers, notes, answeredCount } = useMemo(
     () => serializeDrafts(items, drafts),
     [items, drafts]
   );
+  const hasNotes = Object.keys(notes).length > 0;
   const allAnswered = items.length > 0 && answeredCount === items.length;
 
   useEffect(() => {
-    onAnswersChange?.(answers, allAnswered);
-  }, [answers, allAnswered, onAnswersChange]);
+    onAnswersChange?.(answers, allAnswered, hasNotes ? notes : undefined);
+  }, [answers, allAnswered, hasNotes, notes, onAnswersChange]);
 
   const safeIdx = Math.min(activeIdx, Math.max(0, items.length - 1));
   const current = items[safeIdx];
@@ -241,8 +266,9 @@ export function AskQuestionPanel({
         selectedLabels: [],
         customText: "",
         useCustom: current.options.length === 0,
+        note: "",
       }
-    : { selectedLabels: [], customText: "", useCustom: false };
+    : { selectedLabels: [], customText: "", useCustom: false, note: "" };
 
   const selectOption = useCallback(
     (item: NormalizedAskQuestion, label: string) => {
@@ -252,6 +278,7 @@ export function AskQuestionPanel({
           selectedLabels: [],
           customText: "",
           useCustom: false,
+          note: "",
         };
         if (item.multiSelect) {
           const exists = cur.selectedLabels.includes(label);
@@ -269,6 +296,7 @@ export function AskQuestionPanel({
             selectedLabels: [label],
             customText: cur.customText,
             useCustom: false,
+            note: cur.note,
           },
         };
       });
@@ -288,6 +316,7 @@ export function AskQuestionPanel({
           selectedLabels: [],
           customText: "",
           useCustom: false,
+          note: "",
         };
         return {
           ...prev,
@@ -295,6 +324,7 @@ export function AskQuestionPanel({
             selectedLabels: item.multiSelect ? cur.selectedLabels : [],
             customText: cur.customText,
             useCustom: true,
+            note: cur.note,
           },
         };
       });
@@ -311,6 +341,7 @@ export function AskQuestionPanel({
           selectedLabels: [],
           customText: "",
           useCustom: true,
+          note: "",
         };
         return {
           ...prev,
@@ -318,6 +349,29 @@ export function AskQuestionPanel({
             selectedLabels: item.multiSelect ? cur.selectedLabels : [],
             customText: value,
             useCustom: true,
+            note: cur.note,
+          },
+        };
+      });
+    },
+    [readOnly]
+  );
+
+  const updateNoteText = useCallback(
+    (item: NormalizedAskQuestion, value: string) => {
+      if (readOnly) return;
+      setDrafts((prev) => {
+        const cur = prev[item.answerKey] ?? {
+          selectedLabels: [],
+          customText: "",
+          useCustom: item.options.length === 0,
+          note: "",
+        };
+        return {
+          ...prev,
+          [item.answerKey]: {
+            ...cur,
+            note: value,
           },
         };
       });
@@ -329,7 +383,7 @@ export function AskQuestionPanel({
     if (readOnly || !current) return;
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && onSubmit && answeredCount > 0) {
       e.preventDefault();
-      void onSubmit(answers);
+      void onSubmit(answers, hasNotes ? notes : undefined);
       return;
     }
     const target = e.target as HTMLElement | null;
@@ -489,6 +543,21 @@ export function AskQuestionPanel({
               onChange={(e) => updateCustomText(current, e.target.value)}
             />
           </div>
+
+          {/* 选中预设选项时的可选补充备注（例如：选 JWT，但有效期设为 2 小时） */}
+          {current.options.length > 0 && (!readOnly || Boolean(currentDraft.note.trim())) && (
+            <div className="zf-ask-note-row">
+              <span className="zf-ask-note-label">备注</span>
+              <input
+                type="text"
+                className="zf-ask-note-input"
+                disabled={readOnly}
+                placeholder="补充说明或约束条件（可选），随选项一并回传给 AI…"
+                value={currentDraft.note}
+                onChange={(e) => updateNoteText(current, e.target.value)}
+              />
+            </div>
+          )}
         </div>
 
         {previewOption?.preview && (
@@ -546,7 +615,7 @@ export function AskQuestionPanel({
                 type="button"
                 className="zf-inline-act-btn is-primary"
                 disabled={submitting || answeredCount === 0}
-                onClick={() => void onSubmit(answers)}
+                onClick={() => void onSubmit(answers, hasNotes ? notes : undefined)}
               >
                 <CheckCircle2 size={13} strokeWidth={1.5} />
                 {submitting ? "提交中…" : "提交回答"}

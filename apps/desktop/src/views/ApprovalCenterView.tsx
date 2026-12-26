@@ -104,6 +104,7 @@ export function ApprovalCenterView({
   const [wsFilter, setWsFilter] = useState<string>("all");
   const [selectedId, setSelectedId] = useState<string | null>(approvals[0]?.approval_id ?? null);
   const [answers, setAnswers] = useState<Record<string, unknown>>({});
+  const [questionNotes, setQuestionNotes] = useState<Record<string, string> | undefined>(undefined);
   const [questionCanSubmit, setQuestionCanSubmit] = useState(false);
   const [summary, setSummary] = useState("");
   const [fromVer, setFromVer] = useState<number>(0);
@@ -419,9 +420,18 @@ export function ApprovalCenterView({
                         ? (selected.verdict.answers as Record<string, unknown>)
                         : null
                     }
+                    savedNotes={
+                      selected.verdict &&
+                      selected.verdict.verdict === "answered" &&
+                      selected.verdict.notes &&
+                      typeof selected.verdict.notes === "object"
+                        ? selected.verdict.notes
+                        : null
+                    }
                     hideActions
-                    onAnswersChange={(nextAns) => {
+                    onAnswersChange={(nextAns, _isComplete, nextNotes) => {
                       setAnswers(nextAns);
+                      setQuestionNotes(nextNotes);
                       setQuestionCanSubmit(Object.keys(nextAns).some((k) => {
                         const v = nextAns[k];
                         if (Array.isArray(v)) return v.length > 0;
@@ -429,11 +439,14 @@ export function ApprovalCenterView({
                         return v !== undefined && v !== null;
                       }));
                     }}
-                    onSubmit={async (ans) => {
+                    onSubmit={async (ans, nextNotes) => {
                       if (!activeWsId) return;
                       await api.submitApproval(activeWsId, selected.approval_id, {
                         verdict: "answered",
                         answers: ans,
+                        ...(nextNotes && Object.keys(nextNotes).length > 0
+                          ? { notes: nextNotes }
+                          : {}),
                       });
                       await onRefresh();
                     }}
@@ -696,6 +709,9 @@ export function ApprovalCenterView({
                         await api.submitApproval(activeWsId, selected.approval_id, {
                           verdict: "answered",
                           answers,
+                          ...(questionNotes && Object.keys(questionNotes).length > 0
+                            ? { notes: questionNotes }
+                            : {}),
                         });
                         await onRefresh();
                       }}

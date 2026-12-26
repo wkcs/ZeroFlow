@@ -261,7 +261,13 @@ export function InlineApprovalDock({
             payload={active.payload}
             compact
             submitting={submitting}
-            onSubmit={(ans) => submit({ verdict: "answered", answers: ans })}
+            onSubmit={(ans, notes) =>
+              submit({
+                verdict: "answered",
+                answers: ans,
+                ...(notes && Object.keys(notes).length > 0 ? { notes } : {}),
+              })
+            }
             onDismiss={() => submit({ verdict: "dismissed", reason: "用户跳过" })}
           />
         )}

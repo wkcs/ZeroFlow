@@ -843,6 +843,7 @@ nodes:
                 answers: serde_json::json!({
                     "recovery": "暂停工作流，等待运行时维护"
                 }),
+                notes: Default::default(),
             },
         )
         .await

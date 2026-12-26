@@ -369,6 +369,9 @@ pub enum QuestionFieldType {
 pub enum ApprovalVerdict {
     Answered {
         answers: serde_json::Value,
+        /// 可选的单题补充备注（键名同 answers，如选中预设选项后附加约束说明）
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        notes: std::collections::BTreeMap<String, String>,
     },
     Dismissed {
         reason: Option<String>,

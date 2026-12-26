@@ -259,7 +259,7 @@ export interface DraftInlineComment {
 }
 
 export type ApprovalVerdict =
-  | { verdict: "answered"; answers: Record<string, unknown> }
+  | { verdict: "answered"; answers: Record<string, unknown>; notes?: Record<string, string> }
   | { verdict: "dismissed"; reason?: string }
   | { verdict: "allow_once" }
   | { verdict: "allow_for_node" }

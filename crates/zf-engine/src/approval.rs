@@ -716,6 +716,7 @@ mod tests {
             &apr2.approval_id,
             ApprovalVerdict::Answered {
                 answers: serde_json::json!({ "ok": true }),
+                notes: Default::default(),
             },
         )
         .unwrap();

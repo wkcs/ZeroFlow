@@ -616,6 +616,7 @@ nodes:
                         &latest.approval_id,
                         ApprovalVerdict::Answered {
                             answers: serde_json::json!({ "auth_mode": "JWT (推荐)" }),
+                            notes: Default::default(),
                         },
                     )
                     .unwrap();
@@ -979,4 +980,35 @@ fn ui_mcp_ask_claude_code_minimal_schema_and_legacy_compat() {
     assert_eq!(legacy_items.len(), 1);
     assert_eq!(legacy_items[0].header, "db");
     assert_eq!(legacy_items[0].options.len(), 2);
+
+    // 3. 验证 ApprovalVerdict::Answered 支持可选 notes 往返，且兼容无 notes 的历史 JSON
+    let mut notes = std::collections::BTreeMap::new();
+    notes.insert("鉴权方式".to_string(), "Access Token 有效期 2 小时".to_string());
+    let verdict_with_notes = ApprovalVerdict::Answered {
+        answers: serde_json::json!({ "鉴权方式": "JWT 无状态 (推荐)" }),
+        notes,
+    };
+    let encoded = serde_json::to_value(&verdict_with_notes).expect("序列化带 notes 裁决失败");
+    assert_eq!(encoded["notes"]["鉴权方式"], "Access Token 有效期 2 小时");
+    let decoded: ApprovalVerdict =
+        serde_json::from_value(encoded).expect("反序列化带 notes 裁决失败");
+    match decoded {
+        ApprovalVerdict::Answered { notes, .. } => {
+            assert_eq!(
+                notes.get("鉴权方式").map(String::as_str),
+                Some("Access Token 有效期 2 小时")
+            );
+        }
+        other => panic!("期望 Answered，实际: {other:?}"),
+    }
+
+    let legacy_verdict: ApprovalVerdict = serde_json::from_value(serde_json::json!({
+        "verdict": "answered",
+        "answers": { "db": "PostgreSQL" }
+    }))
+    .expect("无 notes 的历史 Answered JSON 必须兼容反序列化");
+    match legacy_verdict {
+        ApprovalVerdict::Answered { notes, .. } => assert!(notes.is_empty()),
+        other => panic!("期望 Answered，实际: {other:?}"),
+    }
 }

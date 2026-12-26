@@ -8783,6 +8783,7 @@ nodes:
             .unwrap();
         let verdict = ApprovalVerdict::Answered {
             answers: serde_json::json!({ "recovery": "暂停工作流，等待运行时维护" }),
+            notes: Default::default(),
         };
         let out = engine
             .submit_approval(&apr.approval_id, verdict.clone())
