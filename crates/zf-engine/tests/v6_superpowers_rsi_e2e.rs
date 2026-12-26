@@ -761,7 +761,50 @@ nodes:
         other => panic!("unexpected compact response: {other:?}"),
     }
 
-    // 2b. node_key 为 None 或空串时，非空 rem.nodes 绝不能被意外匹配
+    // 2a. Orchestrator 角色在 compact 下应被 roles: [executor] 拦截，不注入 `仅压缩恢复核对`
+    let mut orch_compact_claims = design_claims.clone();
+    orch_compact_claims.role = RunRole::Orchestrator;
+    orch_compact_claims.node_key = Some("build".into());
+    match handler
+        .handle(
+            &orch_compact_claims,
+            IpcCommand::HookSessionStart {
+                source: Some("compact".into()),
+            },
+        )
+        .await
+    {
+        IpcResponse::Ok { data } => {
+            let text = data["additional_context"].as_str().unwrap();
+            assert!(text.contains("全局工程纪律"));
+            assert!(!text.contains("仅压缩恢复核对"));
+            assert!(!text.contains("设计节点专属提醒"));
+        }
+        other => panic!("unexpected orchestrator compact response: {other:?}"),
+    }
+
+    // 2b. 子工作流路径 `subflow/design` 应通过 node_tail 末段匹配命中 `nodes: [design]`
+    let mut nested_design_claims = design_claims.clone();
+    nested_design_claims.node_key = Some("subflow/design".into());
+    match handler
+        .handle(
+            &nested_design_claims,
+            IpcCommand::HookSessionStart {
+                source: Some("startup".into()),
+            },
+        )
+        .await
+    {
+        IpcResponse::Ok { data } => {
+            let text = data["additional_context"].as_str().unwrap();
+            assert!(text.contains("全局工程纪律"));
+            assert!(text.contains("设计节点专属提醒"));
+            assert!(!text.contains("仅压缩恢复核对"));
+        }
+        other => panic!("unexpected nested design startup response: {other:?}"),
+    }
+
+    // 2c. node_key 为 None 或空串时，非空 rem.nodes 绝不能被意外匹配
     for bad_node in [None, Some(String::new()), Some("   ".to_string())] {
         let mut orch_claims = design_claims.clone();
         orch_claims.role = RunRole::Orchestrator;
@@ -857,6 +900,203 @@ nodes:
             assert_eq!(data["decision"], "allow");
         }
         other => panic!("unexpected pre-tool allow response: {other:?}"),
+    }
+
+    // 3b. 隔离 Worktree 场景：绝对路径写入 <wt_dir>/<forbidden_prefix>（Write & Shell）须拦截，
+    //     前缀边界、<wt_dir>/src/main.rs 与 $ZF_STAGE_DIR 须放行，且祖先含 `.zeroflow/worktrees/` 时第二次评估不误伤
+    let wt_dir = dir.path().join("wt-isolated-design");
+    fs::create_dir_all(&wt_dir).unwrap();
+    handler
+        .engine
+        .set_node_worktree_dir(flow_id, "design", wt_dir.clone());
+
+    let wt_forbidden = wt_dir.join("docs/scratch/temp.md");
+    match handler
+        .handle(
+            &design_claims,
+            IpcCommand::HookPreTool {
+                tool_name: "Write".into(),
+                arguments_json: serde_json::json!({
+                    "file_path": wt_forbidden.display().to_string(),
+                    "content": "x"
+                })
+                .to_string(),
+                call_id: None,
+            },
+        )
+        .await
+    {
+        IpcResponse::Ok { data } => {
+            assert_eq!(
+                data["decision"], "deny",
+                "隔离 Worktree 下绝对路径写入 docs/scratch 应被拦截"
+            );
+            assert!(data["reason"].as_str().unwrap().contains("docs/scratch"));
+        }
+        other => panic!("unexpected wt write deny response: {other:?}"),
+    }
+
+    let wt_shell_forbidden = wt_dir.join("docs/scratch/a.md");
+    match handler
+        .handle(
+            &design_claims,
+            IpcCommand::HookPreTool {
+                tool_name: "Bash".into(),
+                arguments_json: serde_json::json!({
+                    "command": format!("echo x > \"{}\"", wt_shell_forbidden.display())
+                })
+                .to_string(),
+                call_id: None,
+            },
+        )
+        .await
+    {
+        IpcResponse::Ok { data } => {
+            assert_eq!(
+                data["decision"], "deny",
+                "隔离 Worktree 下 Shell 重定向写入 docs/scratch 应被拦截"
+            );
+            assert!(data["reason"].as_str().unwrap().contains("docs/scratch"));
+        }
+        other => panic!("unexpected wt shell deny response: {other:?}"),
+    }
+
+    // 子工作流子节点继承父节点隔离 Worktree 时同样拦截绝对路径写入
+    let mut nested_wt_claims = design_claims.clone();
+    nested_wt_claims.node_key = Some("design/sub-task".into());
+    match handler
+        .handle(
+            &nested_wt_claims,
+            IpcCommand::HookPreTool {
+                tool_name: "Write".into(),
+                arguments_json: serde_json::json!({
+                    "file_path": wt_forbidden.display().to_string(),
+                    "content": "x"
+                })
+                .to_string(),
+                call_id: None,
+            },
+        )
+        .await
+    {
+        IpcResponse::Ok { data } => {
+            assert_eq!(data["decision"], "deny");
+            assert!(data["reason"].as_str().unwrap().contains("docs/scratch"));
+        }
+        other => panic!("unexpected nested wt deny response: {other:?}"),
+    }
+
+    // Worktree 下常规源码文件与前缀边界（docs/scratchpad.md）放行
+    let wt_src_ok = wt_dir.join("src/main.rs");
+    match handler
+        .handle(
+            &design_claims,
+            IpcCommand::HookPreTool {
+                tool_name: "Write".into(),
+                arguments_json: serde_json::json!({
+                    "file_path": wt_src_ok.display().to_string(),
+                    "content": "fn main() {}"
+                })
+                .to_string(),
+                call_id: None,
+            },
+        )
+        .await
+    {
+        IpcResponse::Ok { data } => {
+            assert_eq!(data["decision"], "allow");
+        }
+        other => panic!("unexpected wt src allow response: {other:?}"),
+    }
+    let wt_boundary_ok = wt_dir.join("docs/scratchpad.md");
+    match handler
+        .handle(
+            &design_claims,
+            IpcCommand::HookPreTool {
+                tool_name: "Write".into(),
+                arguments_json: serde_json::json!({
+                    "file_path": wt_boundary_ok.display().to_string(),
+                    "content": "ok"
+                })
+                .to_string(),
+                call_id: None,
+            },
+        )
+        .await
+    {
+        IpcResponse::Ok { data } => {
+            assert_eq!(data["decision"], "allow");
+        }
+        other => panic!("unexpected wt boundary allow response: {other:?}"),
+    }
+
+    // $ZF_STAGE_DIR/docs/scratch/temp.md（字面变量与外部绝对暂存路径）均正常放行
+    let stage_dir = dir.path().join("zf-stage-tmp");
+    fs::create_dir_all(&stage_dir).unwrap();
+    let stage_file = stage_dir.join("docs/scratch/temp.md");
+    match handler
+        .handle(
+            &design_claims,
+            IpcCommand::HookPreTool {
+                tool_name: "Write".into(),
+                arguments_json: serde_json::json!({
+                    "file_path": stage_file.display().to_string(),
+                    "content": "stage ok"
+                })
+                .to_string(),
+                call_id: None,
+            },
+        )
+        .await
+    {
+        IpcResponse::Ok { data } => {
+            assert_eq!(data["decision"], "allow");
+        }
+        other => panic!("unexpected stage dir write allow response: {other:?}"),
+    }
+    match handler
+        .handle(
+            &design_claims,
+            IpcCommand::HookPreTool {
+                tool_name: "Bash".into(),
+                arguments_json: r#"{"command":"echo ok > \"$ZF_STAGE_DIR/docs/scratch/temp.md\""}"#
+                    .into(),
+                call_id: None,
+            },
+        )
+        .await
+    {
+        IpcResponse::Ok { data } => {
+            assert_eq!(data["decision"], "allow");
+        }
+        other => panic!("unexpected stage dir shell allow response: {other:?}"),
+    }
+
+    // 当 worktree 位于含 `.zeroflow/worktrees/...` 的祖先路径下时，第二次评估仅检查 forbidden_write_paths，
+    // 不会因 worktree 祖先含 `.zeroflow` 而误触发 `readonly_zeroflow` 拦截正常业务文件写入
+    let zf_ancestor_wt = dir.path().join(".zeroflow/worktrees/wt-build");
+    fs::create_dir_all(&zf_ancestor_wt).unwrap();
+    handler
+        .engine
+        .set_node_worktree_dir(flow_id, "build", zf_ancestor_wt.clone());
+    match handler
+        .handle(
+            &build_claims,
+            IpcCommand::HookPreTool {
+                tool_name: "Write".into(),
+                arguments_json: r#"{"file_path":"src/main.rs","content":"fn main() {}"}"#.into(),
+                call_id: None,
+            },
+        )
+        .await
+    {
+        IpcResponse::Ok { data } => {
+            assert_eq!(
+                data["decision"], "allow",
+                "worktree 位于 .zeroflow/worktrees/ 下时，第二次评估不应误触发 readonly_zeroflow"
+            );
+        }
+        other => panic!("unexpected zf-ancestor wt allow response: {other:?}"),
     }
 
     // 4. 验证官方 superpowers 工作流声明式迁回：brainstorm 门禁仅在 brainstorm 注入，且禁止向 docs/superpowers 与 .superpowers 写入

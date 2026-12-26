@@ -1561,7 +1561,37 @@ impl EngineIpcHandler {
             protect_secrets: floor.protect_secrets,
             forbidden_write_paths: floor.forbidden_write_paths,
         };
-        match zf_contracts::hook_rules::evaluate_pre_tool(tool_name, arguments_json, &opts) {
+        let mut verdict =
+            zf_contracts::hook_rules::evaluate_pre_tool(tool_name, arguments_json, &opts);
+        // 节点运行于独立隔离 Worktree 时，以 Worktree 根补充评估 forbidden_write_paths，
+        // 拦截 `<worktree_dir>/<forbidden_prefix>/...` 绝对路径写入；其余开关保持关闭，
+        // 避免当 worktree 位于 `.zeroflow/worktrees/...` 祖先路径下时误触发 readonly_zeroflow。
+        if matches!(verdict, zf_contracts::hook_rules::PreToolVerdict::Allow)
+            && !opts.forbidden_write_paths.is_empty()
+        {
+            if let Some(wt_dir) = claims
+                .node_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "_orchestrator")
+                .and_then(|nk| self.engine.get_node_worktree_dir(&claims.flow_id, nk))
+                .filter(|wt| wt.as_path() != self.engine.workspace_root().as_path())
+            {
+                let wt_opts = zf_contracts::hook_rules::PreToolRuleOptions {
+                    workspace_root: Some(wt_dir),
+                    disallow_native_ask: false,
+                    disallow_native_subagent: false,
+                    readonly_zeroflow: false,
+                    allow_shell: true,
+                    zf_bin: opts.zf_bin.clone(),
+                    protect_secrets: false,
+                    forbidden_write_paths: opts.forbidden_write_paths.clone(),
+                };
+                verdict =
+                    zf_contracts::hook_rules::evaluate_pre_tool(tool_name, arguments_json, &wt_opts);
+            }
+        }
+        match verdict {
             zf_contracts::hook_rules::PreToolVerdict::Allow => IpcResponse::Ok {
                 data: serde_json::json!({ "decision": "allow" }),
             },
