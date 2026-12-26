@@ -2031,7 +2031,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           </div>
 
           <div
-            className={`zf-codex-resizer ${resizingInspector ? "is-dragging" : ""}`.trim()}
+            className={`zf-split-resizer ${resizingInspector ? "is-dragging" : ""}`.trim()}
             role="separator"
             aria-orientation="vertical"
             title="拖拽调整属性看板宽度（双击重置）"

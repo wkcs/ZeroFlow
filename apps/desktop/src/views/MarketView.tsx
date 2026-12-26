@@ -788,7 +788,7 @@ export function MarketView({
           </Panel>
 
           <div
-            className={`zf-codex-resizer ${resizingSplit ? "is-dragging" : ""}`.trim()}
+            className={`zf-split-resizer ${resizingSplit ? "is-dragging" : ""}`.trim()}
             role="separator"
             aria-orientation="vertical"
             title="拖拽调整宽度（双击重置）"
@@ -1011,7 +1011,7 @@ export function MarketView({
           </Panel>
 
           <div
-            className={`zf-codex-resizer ${resizingSplit ? "is-dragging" : ""}`.trim()}
+            className={`zf-split-resizer ${resizingSplit ? "is-dragging" : ""}`.trim()}
             role="separator"
             aria-orientation="vertical"
             title="拖拽调整宽度（双击重置）"

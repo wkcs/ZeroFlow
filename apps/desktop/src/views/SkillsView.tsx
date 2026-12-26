@@ -106,7 +106,7 @@ function sourceBadgeMeta(source: string, pluginId?: string | null): {
   }
 }
 
-/** 借鉴 Qoder / Codex 的 Skills 库：分组浏览 + 模板骨架新建 + 纯净阅读器优先视图。 */
+/** Skills 库：分组浏览 + 模板骨架新建 + 纯净阅读器优先视图。 */
 export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }: Props) {
   const { t } = useI18n();
   const [query, setQuery] = useState("");

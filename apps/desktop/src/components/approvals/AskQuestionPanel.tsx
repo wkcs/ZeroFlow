@@ -396,7 +396,7 @@ export function AskQuestionPanel({
     if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) {
       return;
     }
-    // 借鉴 Codex 多题卡片：非输入焦点下支持左右方向键切换题目
+    // 多题卡片：非输入焦点下支持左右方向键切换题目
     if (items.length > 1 && e.key === "ArrowLeft") {
       e.preventDefault();
       setActiveIdx((i) => Math.max(0, i - 1));

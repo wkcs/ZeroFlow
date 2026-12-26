@@ -1,6 +1,6 @@
 export type AppearanceMode = "dark" | "light" | "system";
 export type ResolvedMode = "dark" | "light";
-export type ThemeId = "codex" | "t3-violet" | "zero-emerald" | "amber-studio" | "ocean-nord";
+export type ThemeId = "graphite" | "indigo" | "zero-emerald" | "amber-studio" | "ocean-nord";
 export type DensityMode = "comfortable" | "compact";
 
 export interface ThemePresetMeta {
@@ -35,14 +35,14 @@ export const STORAGE_KEYS = {
 } as const;
 
 export const DEFAULT_APPEARANCE: AppearanceMode = "dark";
-export const DEFAULT_THEME: ThemeId = "codex";
+export const DEFAULT_THEME: ThemeId = "graphite";
 export const DEFAULT_DENSITY: DensityMode = "comfortable";
 
 export const THEME_PRESETS: ThemePresetMeta[] = [
   {
-    id: "codex",
-    name: "Codex 石墨",
-    subtitle: "Codex Graphite",
+    id: "graphite",
+    name: "石墨",
+    subtitle: "Graphite",
     description: "冷峻极简石墨灰阶与高对比单色主行动键",
     preview: {
       dark: {
@@ -64,9 +64,9 @@ export const THEME_PRESETS: ThemePresetMeta[] = [
     },
   },
   {
-    id: "t3-violet",
-    name: "T3 靛紫",
-    subtitle: "T3 Indigo",
+    id: "indigo",
+    name: "靛紫",
+    subtitle: "Indigo",
     description: "冷灰控制台搭配克制的靛紫强调色",
     preview: {
       dark: {

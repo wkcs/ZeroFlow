@@ -49,7 +49,7 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-/** 工作区文件内容阅读器：参考 Codex 文档阅读布局，支持 Markdown 渲染/源码切换、代码预览与图片预览 */
+/** 工作区文件内容阅读器：支持 Markdown 渲染/源码切换、代码预览与图片预览 */
 export function WorkspaceFileViewerPane({ filePath, relPath, workspaceName }: Props) {
   const [data, setData] = useState<FsFileContent | null>(null);
   const [loading, setLoading] = useState(true);

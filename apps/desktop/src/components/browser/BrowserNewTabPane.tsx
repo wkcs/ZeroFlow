@@ -19,7 +19,7 @@ interface Props {
   onOpenFile: (filePath: string, relPath: string) => void;
 }
 
-/** 类 Codex 内容浏览器新标签页启动器：居中文件搜索 + 快捷入口卡片 */
+/** 内容浏览器新标签页启动器：居中文件搜索 + 快捷入口卡片 */
 export function BrowserNewTabPane({
   rootPath,
   artifactCount,

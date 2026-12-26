@@ -1006,7 +1006,7 @@ const state: {
               },
               {
                 label: "亮暗双模式对比度审计",
-                description: "在 Codex Graphite / T3 Pulse 的亮暗模式下检查可读性",
+                description: "在 石墨 (Graphite) / 靛紫 (Indigo) 的亮暗模式下检查可读性",
               },
             ],
           },
@@ -1091,8 +1091,8 @@ const state: {
             label: "默认主风格预设",
             field_type: "single_select",
             required: true,
-            options: ["Codex 石墨 (Codex Graphite)", "T3 幻紫 (T3 Pulse)", "Zero 信号绿"],
-            default_value: "Codex 石墨 (Codex Graphite)",
+            options: ["石墨 (Graphite)", "靛紫 (Indigo)", "Zero 信号绿"],
+            default_value: "石墨 (Graphite)",
           },
           {
             key: "notes",
@@ -1106,8 +1106,8 @@ const state: {
       verdict: {
         verdict: "answered",
         answers: {
-          default_style: "Codex 石墨 (Codex Graphite)",
-          notes: "参考 Codex 与 T3 Code，支持亮暗切换与多主题预设",
+          default_style: "石墨 (Graphite)",
+          notes: "支持亮暗切换与多主题预设",
         },
       },
       resume_session_id: "claude-sess-101",
@@ -1209,12 +1209,12 @@ const state: {
       role: "human",
       runtime_id: null,
       model_id: null,
-      content: "把拓扑图改成带流动箭头的流程图，对话区域按照 T3 Code 样式重构并支持打断、退回和追加。",
+      content: "把拓扑图改成带流动箭头的流程图，对话区域重构并支持打断、退回和追加。",
       metadata_json: JSON.stringify({
         attachments: [
           {
             id: "att-seed-1",
-            name: "t3code-ui-spec.md",
+            name: "chat-ui-spec.md",
             size: 3840,
             mime: "text/markdown",
           },
@@ -1232,14 +1232,14 @@ const state: {
       runtime_id: "codex",
       model_id: "gpt-5-codex",
       content:
-        "已将需求同步到当前执行上下文：\n\n1. **统一节点拓扑**：移除 Step 层，子工作流进入即展开、退出自动折叠。\n2. **T3 Code 对话流**：工作过程收敛为 `Worked for` 可折叠工作区，支持流式 Markdown 渲染。\n3. **会话管控**：支持停止/打断（级联停止子节点）、轮次退回及队列追加/即时插入。",
+        "已将需求同步到当前执行上下文：\n\n1. **统一节点拓扑**：移除 Step 层，子工作流进入即展开、退出自动折叠。\n2. **对话流**：工作过程收敛为 `Worked for` 可折叠工作区，支持流式 Markdown 渲染。\n3. **会话管控**：支持停止/打断（级联停止子节点）、轮次退回及队列追加/即时插入。",
       metadata_json: JSON.stringify({
         model_id: "gpt-5-codex",
         duration_ms: 6150,
         thinking: {
           duration_s: 2.3,
           content:
-            "对比 `t3code` MessagesTimeline 工作折叠逻辑：将 thinking、tool_call、child_node 收敛进可折叠工作轨迹，默认已完成轮次折叠、运行中及最近打断轮次展开。",
+            "优化 MessagesTimeline 工作折叠逻辑：将 thinking、tool_call、child_node 收敛进可折叠工作轨迹，默认已完成轮次折叠、运行中及最近打断轮次展开。",
         },
         tool_calls: [
           {

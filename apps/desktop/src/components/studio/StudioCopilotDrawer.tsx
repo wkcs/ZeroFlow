@@ -29,7 +29,7 @@ import type {
   TranscriptItemRecord,
 } from "../../types";
 import { ChatComposer } from "../chat/ChatComposer";
-import { T3MessagesTimeline } from "../chat/T3MessagesTimeline";
+import { MessagesTimeline } from "../chat/MessagesTimeline";
 import {
   inferToolKind,
   type ChatAttachment,
@@ -350,7 +350,7 @@ function applyStudioDelta(
   return next;
 }
 
-/** 将后端返回的 work_entries 归一化为 T3MessagesTimeline 支持的 entry_kind 结构 */
+/** 将后端返回的 work_entries 归一化为 MessagesTimeline 支持的 entry_kind 结构 */
 function normalizeRawWorkEntries(raw: unknown[]): unknown[] {
   return raw
     .map((item, idx) => {
@@ -681,7 +681,7 @@ export function StudioCopilotDrawer({
             </div>
           </div>
 
-          {/* 对话时间线（与项目会话共用 T3MessagesTimeline） */}
+          {/* 对话时间线（与项目会话共用 MessagesTimeline） */}
           <div className="zf-studio-copilot-timeline">
             {messages.length === 0 && !liveTurn ? (
               <div className="zf-studio-copilot-empty">
@@ -708,7 +708,7 @@ export function StudioCopilotDrawer({
                 </div>
               </div>
             ) : (
-              <T3MessagesTimeline
+              <MessagesTimeline
                 items={messages}
                 liveTurn={liveTurn}
                 emptyTitle="开始编排对话"

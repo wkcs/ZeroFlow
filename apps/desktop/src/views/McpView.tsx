@@ -124,7 +124,7 @@ function serializeSingleServerJson(input: SharedMcpInput): string {
   return JSON.stringify({ mcpServers: { [key]: entry } }, null, 2);
 }
 
-/** 借鉴 Codex / Cursor / Qoder 的 MCP 配置中心：列表即时启停开关 + 表单/JSON 双向编辑 + 工具探测清单。 */
+/** MCP 配置中心：列表即时启停开关 + 表单/JSON 双向编辑 + 工具探测清单。 */
 export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
   const { t } = useI18n();
   const [query, setQuery] = useState("");

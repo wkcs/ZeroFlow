@@ -28,15 +28,15 @@ import { HumanMessageAttachments } from "./ChatAttachmentChips";
 import { ChatAttachmentPreviewModal } from "./ChatAttachmentPreviewModal";
 import { MarkdownContent } from "./MarkdownContent";
 import {
-  buildT3TimelineTurns,
+  buildTimelineTurns,
   extractThinkingPreview,
-  formatT3ActionRow,
+  formatActionRow,
   formatWorkDurationZh,
   formatWorkSummaryZh,
   normalizeThinkingMarkdown,
-  type T3ActionIconKind,
-  type T3TimelineTurn,
-} from "./t3TimelineLogic";
+  type ActionIconKind,
+  type TimelineTurn,
+} from "./timelineLogic";
 import type { ChatAttachment, LiveStreamingTurn, ToolCallItem, WorkEntryItem } from "./chatTypes";
 
 export interface UndoAssistantPayload {
@@ -114,7 +114,7 @@ function buildMessagePermalink(flowId: string | undefined, turnId: number): stri
   return flowId ? `zeroflow://flow/${flowId}#msg-${turnId}` : `zeroflow://msg/${turnId}`;
 }
 
-function ActionIcon({ kind, status }: { kind: T3ActionIconKind; status?: string }) {
+function ActionIcon({ kind, status }: { kind: ActionIconKind; status?: string }) {
   if (status === "running") {
     return <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />;
   }
@@ -155,36 +155,36 @@ function ThinkingTimelineRow({
   const normalizedMd = useMemo(() => normalizeThinkingMarkdown(content), [content]);
 
   return (
-    <div className="zf-t3-entry">
+    <div className="zf-tl-entry">
       <button
         type="button"
-        className="zf-t3-entry-row"
+        className="zf-tl-entry-row"
         onClick={() => {
           userToggledRef.current = true;
           setExpanded((prev) => !prev);
         }}
       >
-        <span className="zf-t3-entry-icon">
+        <span className="zf-tl-entry-icon">
           {isActiveStreaming ? (
             <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
           ) : (
             <Brain size={13} />
           )}
         </span>
-        <span className="zf-t3-entry-text">
+        <span className="zf-tl-entry-text">
           {isActiveStreaming
             ? "思考中..."
             : expanded
             ? "已思考"
             : preview || "已思考"}
         </span>
-        <span className="zf-t3-entry-chevron">
+        <span className="zf-tl-entry-chevron">
           {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
         </span>
       </button>
 
       {expanded && normalizedMd && (
-        <div className="zf-t3-thinking-expanded">
+        <div className="zf-tl-thinking-expanded">
           <MarkdownContent content={normalizedMd} compact />
         </div>
       )}
@@ -200,34 +200,34 @@ function ToolActionRow({
   childStatus?: string;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const fmt = useMemo(() => formatT3ActionRow(tool, childStatus), [tool, childStatus]);
+  const fmt = useMemo(() => formatActionRow(tool, childStatus), [tool, childStatus]);
   const hasDetail = Boolean(
     (fmt.detail && fmt.detail.trim()) || (tool.output && tool.output.trim())
   );
 
   return (
-    <div className="zf-t3-entry">
+    <div className="zf-tl-entry">
       <button
         type="button"
-        className={`zf-t3-entry-row ${tool.status === "error" ? "is-error" : ""}`.trim()}
+        className={`zf-tl-entry-row ${tool.status === "error" ? "is-error" : ""}`.trim()}
         disabled={!hasDetail}
         onClick={() => hasDetail && setExpanded((prev) => !prev)}
       >
-        <span className="zf-t3-entry-icon">
+        <span className="zf-tl-entry-icon">
           <ActionIcon kind={fmt.iconKind} status={tool.status} />
         </span>
-        <span className="zf-t3-entry-text" title={fmt.label}>
+        <span className="zf-tl-entry-text" title={fmt.label}>
           {fmt.label}
         </span>
         {hasDetail && (
-          <span className="zf-t3-entry-chevron">
+          <span className="zf-tl-entry-chevron">
             {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           </span>
         )}
       </button>
 
       {expanded && hasDetail && (
-        <pre className="zf-t3-entry-detail">
+        <pre className="zf-tl-entry-detail">
           {[fmt.detail?.trim(), tool.output?.trim()].filter(Boolean).join("\n\n")}
         </pre>
       )}
@@ -237,9 +237,9 @@ function ToolActionRow({
 
 function ChildNodeTimelineRow({ entry }: { entry: Extract<WorkEntryItem, { kind: "child_node" }> }) {
   return (
-    <div className="zf-t3-entry">
-      <div className={`zf-t3-entry-row ${entry.status === "error" ? "is-error" : ""}`.trim()}>
-        <span className="zf-t3-entry-icon">
+    <div className="zf-tl-entry">
+      <div className={`zf-tl-entry-row ${entry.status === "error" ? "is-error" : ""}`.trim()}>
+        <span className="zf-tl-entry-icon">
           {entry.status === "running" ? (
             <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
           ) : entry.status === "error" ? (
@@ -248,7 +248,7 @@ function ChildNodeTimelineRow({ entry }: { entry: Extract<WorkEntryItem, { kind:
             <GitBranch size={13} />
           )}
         </span>
-        <span className="zf-t3-entry-text">
+        <span className="zf-tl-entry-text">
           {entry.node_key} · {entry.message}
         </span>
       </div>
@@ -266,7 +266,7 @@ function HumanMessageCard({
   onCopyLink,
   onPreviewAttachment,
 }: {
-  turn: T3TimelineTurn;
+  turn: TimelineTurn;
   readOnly: boolean;
   workspaceId?: string;
   flowId?: string;
@@ -333,9 +333,9 @@ function HumanMessageCard({
   return (
     <div
       id={turn.id > 0 ? `msg-${turn.id}` : undefined}
-      className={`zf-t3-user-row ${highlighted ? "is-highlighted" : ""}`.trim()}
+      className={`zf-tl-user-row ${highlighted ? "is-highlighted" : ""}`.trim()}
     >
-      <div className="zf-t3-user-stack">
+      <div className="zf-tl-user-stack">
         {turn.attachments.length > 0 && (
           <HumanMessageAttachments
             attachments={turn.attachments}
@@ -389,9 +389,9 @@ function HumanMessageCard({
           </div>
         ) : (
           (hasText || turn.steered) && (
-            <div className="zf-t3-user-bubble">
+            <div className="zf-tl-user-bubble">
               {hasText && <div className="zf-human-text">{turn.content}</div>}
-              {turn.steered && <span className="zf-t3-steered-tag">已插入当前轮次</span>}
+              {turn.steered && <span className="zf-tl-steered-tag">已插入当前轮次</span>}
             </div>
           )
         )}
@@ -445,11 +445,11 @@ function SystemTimelineRow({
   isError?: boolean;
 }) {
   return (
-    <div className={`zf-t3-system-entry ${isError ? "is-error" : ""}`.trim()}>
-      <span className="zf-t3-system-icon">
+    <div className={`zf-tl-system-entry ${isError ? "is-error" : ""}`.trim()}>
+      <span className="zf-tl-system-icon">
         {isError ? <AlertTriangle size={13} /> : <Bell size={13} />}
       </span>
-      <div className="zf-t3-system-body">
+      <div className="zf-tl-system-body">
         <MarkdownContent content={content} compact />
       </div>
     </div>
@@ -460,7 +460,7 @@ function ToolMessageCard({
   turn,
   highlighted,
 }: {
-  turn: T3TimelineTurn;
+  turn: TimelineTurn;
   highlighted?: boolean;
 }) {
   const toolEntries = turn.work.entries.filter(
@@ -471,10 +471,10 @@ function ToolMessageCard({
   return (
     <div
       id={turn.id > 0 ? `msg-${turn.id}` : undefined}
-      className={`zf-t3-assistant-turn zf-t3-tool-turn ${highlighted ? "is-highlighted" : ""}`.trim()}
+      className={`zf-tl-assistant-turn zf-tl-tool-turn ${highlighted ? "is-highlighted" : ""}`.trim()}
     >
-      <div className="zf-t3-step-block">
-        <div className="zf-t3-step-group">
+      <div className="zf-tl-step-block">
+        <div className="zf-tl-step-group">
           {toolEntries.map((entry) => (
             <ToolActionRow key={entry.id} tool={entry.tool} childStatus={entry.childStatus} />
           ))}
@@ -597,32 +597,32 @@ function StepGroupBlock({
     : "";
 
   return (
-    <div className="zf-t3-step-block">
+    <div className="zf-tl-step-block">
       <button
         type="button"
-        className="zf-t3-step-header"
+        className="zf-tl-step-header"
         onClick={() => setOpen((prev) => !prev)}
       >
-        <span className="zf-t3-step-header-left">
+        <span className="zf-tl-step-header-left">
           {isStreamingSegment ? (
             <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
           ) : (
             <Hammer size={12} />
           )}
-          {primaryLabel && <span className="zf-t3-turn-meta-label">{primaryLabel}</span>}
+          {primaryLabel && <span className="zf-tl-turn-meta-label">{primaryLabel}</span>}
           {primaryLabel && summaryText && (
-            <span className="zf-t3-turn-meta-summary">· {summaryText}</span>
+            <span className="zf-tl-turn-meta-summary">· {summaryText}</span>
           )}
-          {!primaryLabel && <span className="zf-t3-turn-meta-summary">{summaryText}</span>}
+          {!primaryLabel && <span className="zf-tl-turn-meta-summary">{summaryText}</span>}
         </span>
-        <span className="zf-t3-step-header-toggle">
+        <span className="zf-tl-step-header-toggle">
           <span>{open ? "隐藏过程" : "显示过程"}</span>
           {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
         </span>
       </button>
 
       {open && (
-        <div className="zf-t3-step-group">
+        <div className="zf-tl-step-group">
           {items.map(({ entry, index }) => {
             if (entry.kind === "thinking") {
               const isActiveStreaming = turnStreaming && index === lastEntryIdx;
@@ -660,7 +660,7 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
   onFork,
   onUndo,
 }: {
-  turn: T3TimelineTurn;
+  turn: TimelineTurn;
   readOnly: boolean;
   highlighted?: boolean;
   nextTurnId: number | null;
@@ -730,18 +730,18 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
   return (
     <div
       id={turn.id > 0 ? `msg-${turn.id}` : undefined}
-      className={`zf-t3-assistant-turn ${highlighted ? "is-highlighted" : ""}`.trim()}
+      className={`zf-tl-assistant-turn ${highlighted ? "is-highlighted" : ""}`.trim()}
     >
-      <div className="zf-t3-timeline-flow">
+      <div className="zf-tl-timeline-flow">
         {turn.streaming && segments.length === 0 && (
-          <div className="zf-t3-step-block">
-            <div className="zf-t3-step-header is-static">
-              <span className="zf-t3-step-header-left">
+          <div className="zf-tl-step-block">
+            <div className="zf-tl-step-header is-static">
+              <span className="zf-tl-step-header-left">
                 <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
-                <span className="zf-t3-turn-meta-label">
+                <span className="zf-tl-turn-meta-label">
                   正在工作{liveDurLabel ? ` ${liveDurLabel}` : ""}
                 </span>
-                <span className="zf-t3-turn-meta-summary">
+                <span className="zf-tl-turn-meta-summary">
                   · {turn.statusText || "正在准备执行上下文..."}
                 </span>
               </span>
@@ -752,7 +752,7 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
         {segments.map((seg, segIdx) => {
           if (seg.kind === "text") {
             return (
-              <div key={seg.key} className="zf-assistant-body zf-t3-prose zf-t3-inline-prose">
+              <div key={seg.key} className="zf-assistant-body zf-tl-prose zf-tl-inline-prose">
                 <MarkdownContent content={seg.entry.content} />
               </div>
             );
@@ -782,9 +782,9 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
         })}
 
         {turn.work.warnings.length > 0 && (
-          <div className="zf-t3-warnings">
+          <div className="zf-tl-warnings">
             {turn.work.warnings.map((w, i) => (
-              <div key={i} className="zf-t3-warning-item">
+              <div key={i} className="zf-tl-warning-item">
                 {w}
               </div>
             ))}
@@ -834,7 +834,7 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
             </button>
           )}
           <MessageTimestamp iso={turn.created_at} align="left" />
-          {turn.interrupted && <span className="zf-t3-interrupted-pill">已打断</span>}
+          {turn.interrupted && <span className="zf-tl-interrupted-pill">已打断</span>}
         </div>
       )}
     </div>
@@ -843,7 +843,7 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
 
 const BOTTOM_THRESHOLD_PX = 24;
 
-export const T3MessagesTimeline = memo(function T3MessagesTimeline({
+export const MessagesTimeline = memo(function MessagesTimeline({
   items,
   liveTurn = null,
   emptyTitle = "开始工作流编排对话",
@@ -869,7 +869,7 @@ export const T3MessagesTimeline = memo(function T3MessagesTimeline({
   const [previewAtt, setPreviewAtt] = useState<ChatAttachment | null>(null);
   const [highlightedId, setHighlightedId] = useState<number | null>(null);
 
-  const turns = useMemo(() => buildT3TimelineTurns(items, liveTurn), [items, liveTurn]);
+  const turns = useMemo(() => buildTimelineTurns(items, liveTurn), [items, liveTurn]);
   const hasTurns = turns.length > 0;
 
   // 立即将滚动容器贴至最底部并同步最新几何快照
@@ -1091,8 +1091,8 @@ export const T3MessagesTimeline = memo(function T3MessagesTimeline({
 
   if (!hasTurns) {
     return (
-      <div ref={scrollRef} className="zf-t3-viewport">
-        <div ref={contentRef} className="zf-t3-column">
+      <div ref={scrollRef} className="zf-tl-viewport">
+        <div ref={contentRef} className="zf-tl-column">
           <EmptyState icon={<Bot size={18} />} title={emptyTitle} />
         </div>
       </div>
@@ -1100,20 +1100,20 @@ export const T3MessagesTimeline = memo(function T3MessagesTimeline({
   }
 
   return (
-    <div className="zf-t3-viewport-shell">
+    <div className="zf-tl-viewport-shell">
       <div
         ref={scrollRef}
-        className="zf-t3-viewport"
+        className="zf-tl-viewport"
         onWheel={handleWheel}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onScroll={handleScroll}
       >
-        <div ref={contentRef} className="zf-t3-column">
+        <div ref={contentRef} className="zf-tl-column">
           {turns.map((t, idx) => {
             if (t.session_boundary) {
               return (
-                <div key={t.key} className="zf-t3-session-divider" role="separator">
+                <div key={t.key} className="zf-tl-session-divider" role="separator">
                   <span>{t.content || "新会话"}</span>
                 </div>
               );
@@ -1173,7 +1173,7 @@ export const T3MessagesTimeline = memo(function T3MessagesTimeline({
       {showScrollBottom && (
         <button
           type="button"
-          className="zf-t3-scroll-bottom"
+          className="zf-tl-scroll-bottom"
           onClick={scrollToBottom}
         >
           <ChevronDown size={13} />

@@ -244,7 +244,7 @@ export function buildSlashMenuItems(params: {
     });
   }
 
-  // Deduplicate provider slash commands that duplicate a skill name (matching t3code)
+  // 对与技能同名的 Provider 斜杠命令去重
   const skillKeys = new Set(skillItemsMap.keys());
   const providerItems: SlashMenuItem[] = [];
   const seenProviderCmds = new Set<string>();

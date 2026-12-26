@@ -184,9 +184,9 @@
 }
 
 /* ==========================================================================
-   Theme 1: Codex 石墨 (Codex Graphite) — 默认
+   Theme 1: 石墨 (Graphite) — 默认
    ========================================================================== */
-[data-theme="codex"][data-mode="dark"] {
+[data-theme="graphite"][data-mode="dark"] {
   --zf-bg-app: #0f0f10;
   --zf-bg-canvas: #141415;
   --zf-bg-surface: #19191b;
@@ -215,7 +215,7 @@
   --zf-user-bubble-border: rgba(255, 255, 255, 0.1);
 }
 
-[data-theme="codex"][data-mode="light"] {
+[data-theme="graphite"][data-mode="light"] {
   --zf-bg-app: #f3f3f4;
   --zf-bg-canvas: #fafafa;
   --zf-bg-surface: #ffffff;
@@ -245,9 +245,9 @@
 }
 
 /* ==========================================================================
-   Theme 2: T3 靛紫 (T3 Indigo) — 表面保持低饱和中性，仅强调色带靛紫
+   Theme 2: 靛紫 (Indigo) — 表面保持低饱和中性，仅强调色带靛紫
    ========================================================================== */
-[data-theme="t3-violet"][data-mode="dark"] {
+[data-theme="indigo"][data-mode="dark"] {
   --zf-bg-app: #0f0f11;
   --zf-bg-canvas: #141417;
   --zf-bg-surface: #19191d;
@@ -276,7 +276,7 @@
   --zf-user-bubble-border: rgba(238, 238, 242, 0.1);
 }
 
-[data-theme="t3-violet"][data-mode="light"] {
+[data-theme="indigo"][data-mode="light"] {
   --zf-bg-app: #f3f3f6;
   --zf-bg-canvas: #fafafc;
   --zf-bg-surface: #ffffff;

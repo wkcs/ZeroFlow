@@ -8,7 +8,7 @@ import {
 } from "./chatTypes";
 import type { TranscriptItemRecord } from "../../types";
 
-export interface T3WorkSummary {
+export interface WorkSummary {
   entries: WorkEntryItem[];
   warnings: string[];
   totalEntries: number;
@@ -17,7 +17,7 @@ export interface T3WorkSummary {
   isSystemOnly: boolean;
 }
 
-export interface T3TimelineTurn {
+export interface TimelineTurn {
   key: string;
   id: number;
   role: "human" | "assistant" | "tool";
@@ -31,13 +31,13 @@ export interface T3TimelineTurn {
   startedAt?: number;
   statusText?: string | null;
   attachments: ChatAttachment[];
-  work: T3WorkSummary;
+  work: WorkSummary;
 }
 
-export type T3ActionIconKind = "search" | "read" | "command" | "edit" | "dispatch" | "tool";
+export type ActionIconKind = "search" | "read" | "command" | "edit" | "dispatch" | "tool";
 
-export interface T3FormattedAction {
-  iconKind: T3ActionIconKind;
+export interface FormattedAction {
+  iconKind: ActionIconKind;
   label: string;
   detail?: string;
 }
@@ -201,7 +201,7 @@ export function extractThinkingPreview(raw: string): string {
   return `${cleaned.slice(0, 96)}...`;
 }
 
-export function formatT3ActionRow(tool: ToolCallItem, childStatus?: string): T3FormattedAction {
+export function formatActionRow(tool: ToolCallItem, childStatus?: string): FormattedAction {
   const title = (tool.title || "").trim();
   const lower = title.toLowerCase();
   const rawTarget = (tool.target || "").trim();
@@ -509,7 +509,7 @@ export function formatWorkSummaryZh(entries: WorkEntryItem[]): string {
       dispatches += 1;
       continue;
     }
-    const fmt = formatT3ActionRow(e.tool, e.childStatus);
+    const fmt = formatActionRow(e.tool, e.childStatus);
     switch (fmt.iconKind) {
       case "search":
         searches += 1;
@@ -546,7 +546,7 @@ export function formatWorkSummaryZh(entries: WorkEntryItem[]): string {
   return `${parts.slice(0, -1).join("、")} 和 ${parts[parts.length - 1]}`;
 }
 
-function summarizeWork(entries: WorkEntryItem[], warnings: string[]): T3WorkSummary {
+function summarizeWork(entries: WorkEntryItem[], warnings: string[]): WorkSummary {
   const meaningful = entries.filter((e) => {
     if (e.kind === "thinking" || e.kind === "text" || e.kind === "system") {
       return e.content.trim().length > 0;
@@ -569,7 +569,7 @@ function summarizeWork(entries: WorkEntryItem[], warnings: string[]): T3WorkSumm
   };
 }
 
-function parsedToT3Turn(turn: ParsedTurn): T3TimelineTurn {
+function parsedToTimelineTurn(turn: ParsedTurn): TimelineTurn {
   const entries = [...turn.work_entries];
   if (
     turn.role !== "human" &&
@@ -600,12 +600,12 @@ function parsedToT3Turn(turn: ParsedTurn): T3TimelineTurn {
   };
 }
 
-export function buildT3TimelineTurns(
+export function buildTimelineTurns(
   items: TranscriptItemRecord[],
   liveTurn: LiveStreamingTurn | null
-): T3TimelineTurn[] {
+): TimelineTurn[] {
   const grouped = groupTranscriptItems(items);
-  const turns: T3TimelineTurn[] = grouped.map(parsedToT3Turn);
+  const turns: TimelineTurn[] = grouped.map(parsedToTimelineTurn);
 
   if (liveTurn) {
     const entries: WorkEntryItem[] =
@@ -668,7 +668,7 @@ export function buildT3TimelineTurns(
 }
 
 export function deriveDefaultWorkOpen(
-  turn: T3TimelineTurn,
+  turn: TimelineTurn,
   isLatestAssistantTurn: boolean
 ): boolean {
   if (turn.streaming) return true;

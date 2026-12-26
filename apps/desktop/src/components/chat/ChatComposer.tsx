@@ -764,7 +764,7 @@ export function ChatComposer({
   const handleSteerCurrent = async () => {
     const combinedText = buildCombinedDraftText();
     if ((!combinedText && attachments.length === 0) || !onSteerMessage) return;
-    // Slash commands wait for the active turn to finish rather than steering mid-turn (t3code)
+    // 斜杠命令等待当前轮次完成后发送，而非在轮次中途插入
     if (Boolean(selectedCommand) || isSlashCommandText(combinedText, attachments.length)) {
       if (onQueueMessage) {
         handleQueueCurrent();
@@ -1024,54 +1024,54 @@ export function ChatComposer({
   };
 
   return (
-    <div ref={composerRef} className="zf-t3-composer-shell">
+    <div ref={composerRef} className="zf-tl-composer-shell">
       {isBusy && activeNodes.length > 0 && (
-        <div className="zf-t3-active-nodes-pill">
+        <div className="zf-tl-active-nodes-pill">
           <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
           <span>等待子节点返回：{activeNodes.join(", ")}</span>
         </div>
       )}
 
       {queuedMessages.length > 0 && (
-        <div className="zf-t3-queue-tray">
+        <div className="zf-tl-queue-tray">
           <button
             type="button"
-            className="zf-t3-queue-head"
+            className="zf-tl-queue-head"
             onClick={() => setQueueExpanded((v) => !v)}
             aria-expanded={queueExpanded}
           >
-            <span className="zf-t3-queue-head-left">
-              <span className="zf-t3-queue-title">待发送队列</span>
-              <span className="zf-t3-queue-count zf-tabular">{queuedMessages.length}</span>
-              <span className="zf-t3-queue-hint">当前轮次完成后自动发送</span>
+            <span className="zf-tl-queue-head-left">
+              <span className="zf-tl-queue-title">待发送队列</span>
+              <span className="zf-tl-queue-count zf-tabular">{queuedMessages.length}</span>
+              <span className="zf-tl-queue-hint">当前轮次完成后自动发送</span>
             </span>
-            <span className="zf-t3-queue-chevron">
+            <span className="zf-tl-queue-chevron">
               {queueExpanded ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
             </span>
           </button>
 
           {queueExpanded && (
-            <div className="zf-t3-queue-list">
+            <div className="zf-tl-queue-list">
               {queuedMessages.map((q) => {
                 const qImages = q.attachments.filter((a) => isImageAttachment(a));
                 const qFiles = q.attachments.filter((a) => !isImageAttachment(a));
                 return (
-                  <div key={q.id} className="zf-t3-queue-item">
-                    <div className="zf-t3-queue-main">
+                  <div key={q.id} className="zf-tl-queue-item">
+                    <div className="zf-tl-queue-main">
                       {qImages.length > 0 && (
-                        <div className="zf-t3-queue-thumbs">
+                        <div className="zf-tl-queue-thumbs">
                           {qImages.slice(0, 2).map((img) => {
                             const src = img.previewUrl || img.thumbnail_data_url;
                             return (
                               <button
                                 key={img.id}
                                 type="button"
-                                className="zf-t3-queue-thumb-btn"
+                                className="zf-tl-queue-thumb-btn"
                                 title={img.name}
                                 onClick={() => setPreviewAtt(img)}
                               >
                                 {src ? (
-                                  <img src={src} alt={img.name} className="zf-t3-queue-thumb" />
+                                  <img src={src} alt={img.name} className="zf-tl-queue-thumb" />
                                 ) : (
                                   <ImageIcon size={12} />
                                 )}
@@ -1079,28 +1079,28 @@ export function ChatComposer({
                             );
                           })}
                           {qImages.length > 2 && (
-                            <span className="zf-t3-queue-more">+{qImages.length - 2}</span>
+                            <span className="zf-tl-queue-more">+{qImages.length - 2}</span>
                           )}
                         </div>
                       )}
                       {qFiles.length > 0 && (
-                        <span className="zf-t3-queue-file-pill" title={qFiles.map((f) => f.name).join(", ")}>
+                        <span className="zf-tl-queue-file-pill" title={qFiles.map((f) => f.name).join(", ")}>
                           <AttachmentFileIcon att={qFiles[0]} size={11} />
                           <span>
                             {qFiles.length === 1 ? qFiles[0].name : `${qFiles.length} 个文件`}
                           </span>
                         </span>
                       )}
-                      <span className="zf-t3-queue-text" title={q.text}>
+                      <span className="zf-tl-queue-text" title={q.text}>
                         {q.text || (q.attachments.length > 0 ? `附带 ${q.attachments.length} 个附件` : "")}
                       </span>
                     </div>
 
-                    <div className="zf-t3-queue-actions">
+                    <div className="zf-tl-queue-actions">
                       {isBusy && onPromoteQueuedToSteer && (
                         <button
                           type="button"
-                          className="zf-t3-queue-icon-btn"
+                          className="zf-tl-queue-icon-btn"
                           title="立即插入当前运行中的编排会话"
                           aria-label="立即插入"
                           onClick={() => onPromoteQueuedToSteer(q)}
@@ -1110,7 +1110,7 @@ export function ChatComposer({
                       )}
                       <button
                         type="button"
-                        className="zf-t3-queue-icon-btn"
+                        className="zf-tl-queue-icon-btn"
                         title="放回输入框编辑"
                         aria-label="编辑队列消息"
                         onClick={() => editQueuedItem(q)}
@@ -1120,7 +1120,7 @@ export function ChatComposer({
                       {onRemoveQueued && (
                         <button
                           type="button"
-                          className="zf-t3-queue-icon-btn is-danger"
+                          className="zf-tl-queue-icon-btn is-danger"
                           title="移出队列"
                           aria-label="移出队列"
                           onClick={() => onRemoveQueued(q.id)}
@@ -1138,7 +1138,7 @@ export function ChatComposer({
       )}
 
       <div
-        className={`zf-t3-composer-card ${dragging ? "is-dragging" : ""} ${
+        className={`zf-tl-composer-card ${dragging ? "is-dragging" : ""} ${
           isBusy ? "is-busy" : ""
         }`.trim()}
         onDragEnter={handleDragEnter}
@@ -1289,7 +1289,7 @@ export function ChatComposer({
         )}
 
         <div
-          className="zf-t3-composer-input-row"
+          className="zf-tl-composer-input-row"
           onClick={(e) => {
             if (e.target === e.currentTarget) {
               textareaRef.current?.focus();
@@ -1326,7 +1326,7 @@ export function ChatComposer({
 
           <textarea
             ref={textareaRef}
-            className="zf-t3-composer-input"
+            className="zf-tl-composer-input"
             rows={1}
             disabled={disabled}
             placeholder={
@@ -1373,7 +1373,7 @@ export function ChatComposer({
 
             <button
               type="button"
-              className="zf-t3-ghost-icon"
+              className="zf-tl-ghost-icon"
               title={`添加文件或图片（支持拖拽 / ${formatShortcut("composerPaste")} 粘贴截图）`}
               aria-label="添加文件或图片"
               onClick={() => fileInputRef.current?.click()}
@@ -1664,7 +1664,7 @@ export function ChatComposer({
               <>
                 <button
                   type="button"
-                  className="zf-t3-ghost-text"
+                  className="zf-tl-ghost-text"
                   title="加入待发送队列 (Enter)"
                   onClick={handleQueueCurrent}
                 >
@@ -1673,7 +1673,7 @@ export function ChatComposer({
                 {onSteerMessage && (
                   <button
                     type="button"
-                    className="zf-t3-ghost-text is-accent"
+                    className="zf-tl-ghost-text is-accent"
                     title={`立即插入当前轮次 (${formatShortcut("composerSteer")})`}
                     onClick={() => void handleSteerCurrent()}
                   >
@@ -1686,7 +1686,7 @@ export function ChatComposer({
             {isBusy && onInterrupt ? (
               <button
                 type="button"
-                className="zf-t3-stop-circle"
+                className="zf-tl-stop-circle"
                 title="停止编排与所有运行中的子节点 Agent"
                 aria-label="停止"
                 onClick={onInterrupt}
@@ -1696,7 +1696,7 @@ export function ChatComposer({
             ) : (
               <button
                 type="button"
-                className="zf-t3-send-circle"
+                className="zf-tl-send-circle"
                 aria-label="发送"
                 disabled={sending || disabled || !hasDraft}
                 onClick={() => void handleSubmit()}

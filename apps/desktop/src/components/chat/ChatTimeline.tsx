@@ -162,7 +162,7 @@ function CopyTurnButton({ text }: { text: string }) {
   );
 }
 
-export function CodexChatTimeline({
+export function ChatTimeline({
   items,
   liveTurn = null,
   emptyTitle = "输入指令或 / 命令开始对话",
@@ -200,7 +200,7 @@ export function CodexChatTimeline({
 
   if (turns.length === 0 && !liveTurn) {
     return (
-      <div className="zf-codex-stream" style={{ justifyContent: "center" }}>
+      <div className="zf-flow-stream" style={{ justifyContent: "center" }}>
         <EmptyState title={emptyTitle} />
       </div>
     );
@@ -220,13 +220,13 @@ export function CodexChatTimeline({
   );
 
   return (
-    <div ref={streamRef} className="zf-codex-stream">
+    <div ref={streamRef} className="zf-flow-stream">
       {turns.map((turn) => {
 
         if (turn.role === "human") {
           return (
             <div key={turn.id} className="zf-turn-human">
-              <div className="zf-t3-user-stack">
+              <div className="zf-tl-user-stack">
                 {turn.attachments.length > 0 && (
                   <HumanMessageAttachments
                     attachments={turn.attachments}

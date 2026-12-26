@@ -151,7 +151,7 @@ export const zhHans = {
   "runtimes.emptyDesc": "支持 Claude Code、Codex、OpenCode 与 Cursor。",
   "runtimes.selectHint": "选择运行时",
 
-  // 智能体配置（借鉴 Codex / Qoder）
+  // 智能体配置
   "agents.listTitle": "角色列表",
   "agents.new": "新建",
   "agents.newTitle": "新建智能体",
@@ -202,7 +202,7 @@ export const zhHans = {
   "agents.filterBuiltin": "内置",
   "agents.filterCustom": "自定义",
 
-  // Skills 配置（借鉴 Qoder / Codex）
+  // Skills 配置
   "skills.listTitle": "技能库",
   "skills.groupCustom": "自定义与本机",
   "skills.groupBuiltin": "内置与插件",
@@ -225,7 +225,7 @@ export const zhHans = {
   "skills.readonlyBuiltin": "内置 · 只读",
   "skills.draftBadge": "新建草稿",
 
-  // MCP 配置（借鉴 Codex / Cursor / Qoder）
+  // MCP 配置
   "mcp.listTitle": "MCP 服务",
   "mcp.searchPlaceholder": "搜索 MCP",
   "mcp.new": "新建",

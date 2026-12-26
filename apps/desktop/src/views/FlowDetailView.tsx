@@ -45,9 +45,9 @@ import { InlineAgentDrawer } from "../components/config/InlineAgentDrawer";
 import { ChatComposer } from "../components/chat/ChatComposer";
 import { InlineApprovalDock } from "../components/chat/InlineApprovalDock";
 import {
-  T3MessagesTimeline,
+  MessagesTimeline,
   type UndoAssistantPayload,
-} from "../components/chat/T3MessagesTimeline";
+} from "../components/chat/MessagesTimeline";
 import {
   inferToolKind,
   type AgentStreamDeltaPayload,
@@ -1947,7 +1947,7 @@ export function FlowDetailView({
             </div>
           </div>
 
-          <T3MessagesTimeline
+          <MessagesTimeline
             items={centerOrchMessages}
             liveTurn={centerOrchLiveTurn}
             emptyTitle="该工作流节点的编排 Agent 暂未产生会话轨迹"
@@ -1965,7 +1965,7 @@ export function FlowDetailView({
         </>
       ) : (
         <>
-          <T3MessagesTimeline
+          <MessagesTimeline
             items={displayedOrchMessages}
             liveTurn={liveTurn}
             workspaceId={workspaceId}
@@ -2269,7 +2269,7 @@ export function FlowDetailView({
               </div>
             </div>
 
-            <T3MessagesTimeline
+            <MessagesTimeline
               items={subMessages}
               liveTurn={activeRightSubTurn}
               emptyTitle={
@@ -2388,7 +2388,7 @@ export function FlowDetailView({
   return (
     <div
       ref={splitContainerRef}
-      className={`zf-codex-shell ${isResizingRight ? "is-resizing" : ""}`.trim()}
+      className={`zf-flow-shell ${isResizingRight ? "is-resizing" : ""}`.trim()}
     >
       {/* 将原双层顶栏（会话信息 + 内容浏览器标签栏）统一上移融入窗口顶栏 */}
       <TitlebarPortal active={isVisible}>
@@ -2400,21 +2400,21 @@ export function FlowDetailView({
                 trackClassName="zf-titlebar-flow-chat-track"
                 ariaLabel="会话顶栏状态栏"
               >
-                <div className="zf-codex-chat-header-left" data-tauri-drag-region>
+                <div className="zf-flow-chat-header-left" data-tauri-drag-region>
                   <Workflow
                     size={15}
                     strokeWidth={1.5}
                     style={{ flexShrink: 0, color: "var(--zf-text-secondary)" }}
                   />
                   <strong
-                    className="zf-truncate zf-codex-chat-title"
+                    className="zf-truncate zf-flow-chat-title"
                     title={`${detail.flow.workflow_name} (${detail.flow.flow_id})`}
                   >
                     {detail.flow.workflow_name}
                   </strong>
                   <StatusBadge status={detail.flow.status} />
                   {workflowNodes.length > 0 && (
-                    <div className="zf-codex-orch-select">
+                    <div className="zf-flow-orch-select">
                       <Select
                         size="sm"
                         aria-label="切换编排 Agent 会话"
@@ -2476,7 +2476,7 @@ export function FlowDetailView({
                 </div>
               </HorizontalScrollStrip>
 
-              <div className="zf-codex-chat-header-right" data-tauri-drag-region>
+              <div className="zf-flow-chat-header-right" data-tauri-drag-region>
                 <Button
                   variant="ghost"
                   size="xs"
@@ -2545,10 +2545,10 @@ export function FlowDetailView({
         </div>
       </TitlebarPortal>
 
-      {/* 中栏：类 Codex 编排对话主区域（顶部信息已融入窗口顶栏） */}
+      {/* 中栏：编排对话主区域（顶部信息已融入窗口顶栏） */}
       {showChatPane && (
-        <section className="zf-codex-chat-pane" aria-label="编排对话">
-          <div className="zf-codex-chat-body">{renderChatPaneBody()}</div>
+        <section className="zf-flow-chat-pane" aria-label="编排对话">
+          <div className="zf-flow-chat-body">{renderChatPaneBody()}</div>
         </section>
       )}
 
@@ -2562,7 +2562,7 @@ export function FlowDetailView({
           aria-valuemin={MIN_RIGHT_PANE_WIDTH}
           tabIndex={0}
           title="拖拽调整宽度（双击重置）"
-          className={`zf-codex-resizer ${isResizingRight ? "is-dragging" : ""}`.trim()}
+          className={`zf-split-resizer ${isResizingRight ? "is-dragging" : ""}`.trim()}
           onPointerDown={handleStartRightResize}
           onDoubleClick={() => setRightPaneWidth(DEFAULT_RIGHT_PANE_WIDTH)}
           onKeyDown={handleRightResizerKeyDown}
@@ -2572,7 +2572,7 @@ export function FlowDetailView({
       {/* 右栏：内容浏览器主体（标签栏已融入窗口顶栏） */}
       {browserOpen && (
         <div
-          className="zf-codex-browser-wrap"
+          className="zf-flow-browser-wrap"
           style={
             browserMaximized
               ? { flex: "1 1 0", width: "100%" }
