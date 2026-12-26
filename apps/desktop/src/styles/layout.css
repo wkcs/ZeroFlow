@@ -244,12 +244,22 @@
 }
 
 .zf-page-header-strip {
+  flex: 0 0 auto;
   height: auto;
   min-height: 32px;
   width: 100%;
 }
 
+.zf-page-header-strip .zf-hscroll-track {
+  height: auto;
+}
+
 .zf-titlebar-page-bar .zf-page-header-strip {
+  flex: 1 1 0;
+  height: 100%;
+}
+
+.zf-titlebar-page-bar .zf-page-header-strip .zf-hscroll-track {
   height: 100%;
 }
 
