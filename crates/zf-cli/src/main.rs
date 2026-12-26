@@ -13,7 +13,7 @@ use zf_contracts::ipc::{
 use zf_contracts::model::{ApprovalPayload, QuestionField, QuestionFieldType};
 use zf_host::send_ipc_request;
 use zf_market::{
-    pack_signed_workflow_dir, validate_workflow_package_dir, verify_and_extract_zfw_with_trust,
+    inspect_asset_plugin_dir, pack_signed_workflow_dir, verify_and_extract_zfw_with_trust,
     LocalMarketCatalog, SigningKeyPair, TrustPolicy,
 };
 
@@ -652,17 +652,19 @@ fn run_offline_validate(path: &Path) -> Result<()> {
     };
 
     if let Some(dir) = pkg_dir {
-        let (manifest, wf) = validate_workflow_package_dir(&dir)
-            .with_context(|| format!("工作流插件包 {} 校验失败", dir.display()))?;
+        let loaded = inspect_asset_plugin_dir(&dir)
+            .with_context(|| format!("资产插件包 {} 校验失败", dir.display()))?;
         println!(
-            "插件包校验通过: {}@{} (workflow={}, 顶层节点 {} 个, agents={}, skills={}, templates={})",
-            manifest.id,
-            manifest.version,
-            wf.id,
-            wf.nodes.len(),
-            manifest.assets.agents_dir.as_deref().unwrap_or("agents"),
-            manifest.assets.skills_dir.as_deref().unwrap_or("skills"),
-            manifest.assets.templates_dir.as_deref().unwrap_or("templates"),
+            "资产插件包校验通过: {}@{} (namespace={}:, workflows={}, agents={}, skills={}, mcps={}, hooks={}, templates={})",
+            loaded.manifest.id,
+            loaded.manifest.version,
+            loaded.manifest.id,
+            loaded.workflows.len(),
+            loaded.agents.len(),
+            loaded.skills.len(),
+            loaded.mcps.len(),
+            loaded.hooks.total_count(),
+            loaded.templates.len(),
         );
         return Ok(());
     }

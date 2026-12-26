@@ -21,8 +21,8 @@ use zf_orchestrator::{
     default_mandatory_agent_hooks, AgentDeltaCallback, OrchestratorIpcHandler, OrchestratorService,
 };
 use zf_store::{
-    AgentProfileRecord, RuntimeConfigRecord, SharedMcpRecord, SharedSkillRecord, Store,
-    WorkspaceRecord,
+    AgentProfileRecord, AssetPluginRecord, RuntimeConfigRecord, SharedMcpRecord, SharedSkillRecord,
+    Store, WorkspaceRecord,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,12 +102,14 @@ impl WorkbenchBackend {
         let _ = store.reconcile_orphaned_running_state();
         let market = LocalMarketCatalog::open(&market_dir)?;
 
-        // 自动将 official-plugins/ 中的官方自包含工作流插件打包发布至本地市场并持久化安装到 workflows/
-        seed_builtin_market(&builtins_root, &workflows_dir, &market)?;
+        // 自动将 official-plugins/ 中的官方自包含资产插件打包发布至本地市场、持久化安装到 workflows/ 并投影命名空间资产
+        seed_builtin_market(&builtins_root, &workflows_dir, &market, &store)?;
         // 幂等灌入并双向同步 ~/.zeroflow/{skills,agents,mcp,hooks} 及 ~/.agents/skills
         seed_builtin_shared_assets(&builtins_root, &data_dir, &store)?;
         seed_builtin_agents(&builtins_root, &data_dir, &store)?;
         seed_default_runtime_configs(&store)?;
+        // 将所有已安装资产插件（官方 + 外部导入）的命名空间 Agent/Skill/MCP 同步至 Store 投影
+        sync_all_asset_plugins_into_store(&store)?;
 
         let zpf_host = Arc::new(
             ZeroFlowZpfHost::boot_with_extra_plugins(
@@ -407,6 +409,7 @@ fn seed_builtin_market(
     builtins_root: &Path,
     workflows_dir: &Path,
     market: &LocalMarketCatalog,
+    store: &Store,
 ) -> Result<()> {
     let plugins_dir = builtins_root.join("official-plugins");
     if !plugins_dir.is_dir() {
@@ -418,14 +421,15 @@ fn seed_builtin_market(
         .collect();
     pkg_dirs.sort();
 
+    let now = Utc::now().to_rfc3339();
     for pkg_dir in pkg_dirs {
         let man_raw = fs::read_to_string(pkg_dir.join("zfw.toml"))?;
         let man: zf_market::WorkflowPackageManifest = toml::from_str(&man_raw)?;
         let existing = market.search(&man.id)?;
-        let already_published = existing
-            .iter()
-            .any(|e| e.id == man.id && e.version == man.version);
-        if !already_published {
+        let mut entry_opt = existing
+            .into_iter()
+            .find(|e| e.id == man.id && e.version == man.version);
+        if entry_opt.is_none() {
             let zfw_path = std::env::temp_dir().join(format!(
                 "zf-seed-{}-{}-{}-{}.zfw",
                 man.id,
@@ -434,12 +438,244 @@ fn seed_builtin_market(
                 uuid::Uuid::new_v4().simple()
             ));
             pack_workflow_dir(&pkg_dir, &zfw_path)?;
-            market.publish_archive(&zfw_path)?;
+            entry_opt = Some(market.publish_archive(&zfw_path)?);
             let _ = fs::remove_file(&zfw_path);
         }
-        // 确保官方插件持久化安装在 `$ZF_HOME/workflows/<id>/<version>/`，保留配套 agents/skills/templates
-        let _ = market.ensure_installed_persistent(&man.id, Some(&man.version), workflows_dir);
+        // 确保官方插件持久化安装在 `$ZF_HOME/workflows/<id>/<version>/`，保留配套全部资产
+        let (installed_man, install_dir) =
+            market.ensure_installed_persistent(&man.id, Some(&man.version), workflows_dir)?;
+        let prev = store.get_asset_plugin(&installed_man.id)?;
+        let (enabled, installed_at) = match prev {
+            Some(p) => (p.enabled, p.installed_at),
+            None => (true, now.clone()),
+        };
+        let manifest_json = serde_json::to_string(&installed_man).unwrap_or_else(|_| "{}".into());
+        let blake3 = entry_opt
+            .as_ref()
+            .map(|e| e.blake3.clone())
+            .unwrap_or_default();
+        let archive_path = entry_opt.as_ref().map(|e| e.archive_rel_path.clone());
+        let signed = entry_opt.as_ref().is_some_and(|e| e.signed);
+        store.upsert_asset_plugin(&AssetPluginRecord {
+            plugin_id: installed_man.id,
+            name: installed_man.name,
+            version: installed_man.version,
+            publisher: installed_man.publisher,
+            description: installed_man.description,
+            tags: installed_man.tags,
+            origin: "official".into(),
+            enabled,
+            install_dir: install_dir.display().to_string(),
+            archive_path,
+            blake3,
+            signed,
+            manifest_json,
+            installed_at,
+            updated_at: now.clone(),
+        })?;
     }
+    Ok(())
+}
+
+/// 将所有已登记的资产插件同步投影到 SQLite（带 `<plugin_id>:` 命名空间隔离，标记为只读）。
+pub fn sync_all_asset_plugins_into_store(store: &Store) -> Result<()> {
+    let plugins = store.list_asset_plugins()?;
+    for plugin in plugins {
+        let _ = sync_asset_plugin_into_store(store, &plugin);
+    }
+    Ok(())
+}
+
+/// 将单个资产插件的 Agent / Skill / MCP 投影到 SQLite（绝不向 `~/.zeroflow/agents/` 写带冒号的文件）。
+pub fn sync_asset_plugin_into_store(store: &Store, plugin: &AssetPluginRecord) -> Result<()> {
+    // 先清理该插件的旧投影记录（保证停用/升级/删减资产时零残留）
+    let _ = store.delete_agents_by_plugin(&plugin.plugin_id);
+    let _ = store.delete_shared_skills_by_plugin(&plugin.plugin_id);
+    let _ = store.delete_shared_mcps_by_plugin(&plugin.plugin_id);
+
+    if !plugin.enabled {
+        return Ok(());
+    }
+
+    let pkg_dir = Path::new(&plugin.install_dir);
+    if !pkg_dir.is_dir() {
+        return Ok(());
+    }
+
+    let loaded = zf_market::inspect_asset_plugin_dir(pkg_dir)?;
+    let now = Utc::now().to_rfc3339();
+    let pid = &plugin.plugin_id;
+
+    // 1. 同步插件 Skills（命名空间 `<plugin_id>:<skill_id>`）
+    for sk in &loaded.skills {
+        let qid = zf_contracts::qualify_id(pid, &sk.local_id);
+        let (name, description) = parse_skill_title_and_desc(&sk.local_id, &sk.content_md);
+        let mut tags = vec!["plugin".into(), pid.clone()];
+        if plugin.origin == "official" {
+            tags.push("official".into());
+        }
+        store.upsert_shared_skill(&SharedSkillRecord {
+            id: qid,
+            name,
+            description,
+            source: "plugin".into(),
+            plugin_id: Some(pid.clone()),
+            source_path: Some(sk.skill_md_path.display().to_string()),
+            content_md: sk.content_md.clone(),
+            tags,
+            enabled: true,
+            created_at: plugin.installed_at.clone(),
+            updated_at: now.clone(),
+        })?;
+    }
+
+    // 2. 同步插件 MCP Servers（命名空间 `<plugin_id>:<mcp_id>`）
+    for mcp in &loaded.mcps {
+        let qid = zf_contracts::qualify_id(pid, &mcp.local_id);
+        let mut tags = mcp.tags.clone();
+        if !tags.iter().any(|t| t == "plugin") {
+            tags.push("plugin".into());
+        }
+        if !tags.iter().any(|t| t == pid) {
+            tags.push(pid.clone());
+        }
+        store.upsert_shared_mcp(&SharedMcpRecord {
+            id: qid,
+            name: mcp.name.clone(),
+            description: mcp.description.clone(),
+            transport: mcp.transport.clone(),
+            command: mcp.command.clone(),
+            args: mcp.args.clone(),
+            url: mcp.url.clone(),
+            headers: mcp.headers.clone(),
+            env: mcp.env.clone(),
+            source: "plugin".into(),
+            plugin_id: Some(pid.clone()),
+            enabled: mcp.enabled,
+            tags,
+            created_at: plugin.installed_at.clone(),
+            updated_at: now.clone(),
+        })?;
+    }
+
+    // 3. 同步插件 Agents（命名空间 `<plugin_id>:<agent_id>`，强制 `source = "plugin"` 且 `readonly = true`）
+    for ag in &loaded.agents {
+        let qid = zf_contracts::qualify_id(pid, &ag.local_id);
+        let def = &ag.definition;
+        let role_kind = match def.manifest.role_kind {
+            zf_contracts::model::RunRole::Orchestrator => "orchestrator",
+            _ => "executor",
+        }
+        .to_string();
+
+        let skills: Vec<String> = def
+            .manifest
+            .skills
+            .iter()
+            .map(|s| {
+                if zf_contracts::is_core_skill_id(s) {
+                    s.clone()
+                } else {
+                    zf_contracts::qualify_id(pid, s)
+                }
+            })
+            .collect();
+
+        let mut mcps = vec!["zeroflow-core".to_string()];
+        for m in &def.manifest.mcp {
+            let qm = if zf_contracts::is_core_mcp_id(m) {
+                m.clone()
+            } else {
+                zf_contracts::qualify_id(pid, m)
+            };
+            if !mcps.contains(&qm) {
+                mcps.push(qm);
+            }
+        }
+        // 将插件中启用的自包含 MCP 也体现在 Agent 元信息中，方便前端直观展示
+        for m in &loaded.mcps {
+            if m.enabled {
+                let qm = zf_contracts::qualify_id(pid, &m.local_id);
+                if !mcps.contains(&qm) {
+                    mcps.push(qm);
+                }
+            }
+        }
+
+        let mut hooks = default_mandatory_agent_hooks();
+        for hid in &def.manifest.hooks {
+            if !hooks.iter().any(|h| h.id == *hid) {
+                hooks.push(AgentHookConfig {
+                    id: hid.clone(),
+                    kind: AgentHookKind::Builtin,
+                    event: "PreToolUse".into(),
+                    matcher: "*".into(),
+                    command: String::new(),
+                    timeout_ms: None,
+                    enabled: true,
+                });
+            }
+        }
+        for ch in &def.manifest.custom_hooks {
+            if !hooks.iter().any(|h| h.id == ch.id) {
+                hooks.push(ch.clone());
+            }
+        }
+        for ph in &loaded.hooks.plugin_hooks {
+            if !hooks.iter().any(|h| h.id == ph.id) {
+                hooks.push(ph.clone());
+            }
+        }
+        for (hk, list) in &loaded.hooks.agent_hooks {
+            let (_, bare) = zf_contracts::split_namespaced_id(hk);
+            if hk == &ag.local_id || bare == ag.local_id {
+                for ch in list {
+                    if !hooks.iter().any(|h| h.id == ch.id) {
+                        hooks.push(ch.clone());
+                    }
+                }
+            }
+        }
+
+        let mut cli_tools = vec!["zf".to_string()];
+        for c in &def.manifest.cli {
+            if !cli_tools.contains(c) {
+                cli_tools.push(c.clone());
+            }
+        }
+
+        let desc = def.manifest.description.clone().unwrap_or_else(|| {
+            def.system_prompt
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("")
+                .to_string()
+        });
+
+        store.upsert_agent(&AgentProfileRecord {
+            id: qid,
+            name: def.manifest.name.clone(),
+            description: desc,
+            role_kind,
+            source: "plugin".into(),
+            plugin_id: Some(pid.clone()),
+            readonly: true,
+            runtime_id: def.manifest.default_runtime.clone(),
+            model_id: def.manifest.default_model.clone(),
+            reasoning_effort: def.manifest.default_reasoning_effort.clone(),
+            skills,
+            mcps,
+            hooks,
+            cli_tools,
+            tools_policy: def.manifest.tools_policy.clone(),
+            env: def.manifest.env.clone(),
+            system_prompt: def.system_prompt.clone(),
+            created_at: plugin.installed_at.clone(),
+            updated_at: now.clone(),
+        })?;
+    }
+
     Ok(())
 }
 
@@ -507,6 +743,7 @@ pub fn seed_builtin_shared_assets(
             headers: BTreeMap::new(),
             env: BTreeMap::new(),
             source: "builtin".into(),
+            plugin_id: None,
             enabled: true,
             tags: vec!["builtin".into(), "protocol".into()],
             created_at: now.clone(),
@@ -562,6 +799,7 @@ pub fn seed_builtin_shared_assets(
                 name,
                 description,
                 source: "builtin".into(),
+                plugin_id: None,
                 source_path: Some(effective_path.display().to_string()),
                 content_md: effective_content,
                 tags,
@@ -634,6 +872,7 @@ pub fn sync_disk_skills_into_store(
                 } else {
                     "zeroflow".into()
                 },
+                plugin_id: None,
                 source_path: Some(skill_md.display().to_string()),
                 content_md: content,
                 tags,
@@ -676,6 +915,7 @@ pub fn sync_disk_skills_into_store(
                     name,
                     description,
                     source: "agents_home".into(),
+                    plugin_id: None,
                     source_path: Some(skill_md.display().to_string()),
                     content_md: content,
                     tags: vec!["agents".into()],
@@ -689,10 +929,10 @@ pub fn sync_disk_skills_into_store(
         }
     }
 
-    // 3. 清理已从磁盘删除的非内置 Skill 记录
+    // 3. 清理已从磁盘删除的非内置/非插件 Skill 记录
     if let Ok(all) = store.list_shared_skills() {
         for rec in all {
-            if rec.source == "builtin" {
+            if rec.source == "builtin" || rec.source == "plugin" {
                 continue;
             }
             if !active_disk_ids.contains(&rec.id) {
@@ -797,6 +1037,7 @@ pub fn load_mcps_from_disk(mcp_dir: &Path, store: &Store) -> Result<()> {
             headers,
             env,
             source: "custom".into(),
+            plugin_id: None,
             enabled,
             tags: vec!["zeroflow".into()],
             created_at: now.clone(),
@@ -811,6 +1052,10 @@ pub fn sync_mcps_to_disk(mcp_dir: &Path, store: &Store) -> Result<()> {
     let list = store.list_shared_mcps()?;
     let mut servers = serde_json::Map::new();
     for m in list {
+        // 插件自带 MCP 的真相源位于插件目录，绝不污染用户全局 ~/.zeroflow/mcp/servers.json
+        if m.source == "plugin" || m.plugin_id.is_some() {
+            continue;
+        }
         servers.insert(
             m.id.clone(),
             serde_json::json!({
@@ -909,6 +1154,10 @@ pub fn sync_hooks_to_disk(hooks_dir: &Path, store: &Store) -> Result<()> {
     let agents = store.list_agents()?;
     let mut by_agent = serde_json::Map::new();
     for ag in agents {
+        // 插件自带 Agent Hooks 的真相源位于插件目录，不写入全局 hooks.json
+        if ag.source == "plugin" || ag.plugin_id.is_some() {
+            continue;
+        }
         let custom: Vec<_> = ag
             .hooks
             .iter()
@@ -1106,6 +1355,8 @@ fn agent_profile_from_builtin_def(
         description: desc,
         role_kind,
         source: "builtin".into(),
+        plugin_id: None,
+        readonly: false,
         runtime_id: def.manifest.default_runtime.clone(),
         // 内置 Agent 默认继承目标运行时真实选择的模型，避免硬编码假模型
         model_id: None,

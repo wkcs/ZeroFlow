@@ -6,8 +6,11 @@ pub mod expr;
 pub mod hook_rules;
 pub mod ipc;
 pub mod model;
+pub mod namespace;
 pub mod plan;
 pub mod yaml;
+
+pub use namespace::*;
 
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 

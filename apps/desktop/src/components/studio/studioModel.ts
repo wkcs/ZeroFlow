@@ -126,11 +126,43 @@ export interface StudioWorkflowDoc {
 }
 
 export const SLUG_REGEX = /^[a-z][a-z0-9_-]{0,63}$/;
+export const NAMESPACED_ID_REGEX = /^[a-z][a-z0-9_-]{0,63}:[a-z][a-z0-9_-]{0,63}$/;
 export const DEFAULT_ORCHESTRATOR_AGENT = "orchestrator";
 export const DEFAULT_WORKER_AGENT = "worker";
 
 export function isValidSlug(value: string): boolean {
   return SLUG_REGEX.test(value.trim());
+}
+
+/** 拆分 `<plugin_id>:<local_id>` 命名空间标识。 */
+export function splitNamespacedId(raw?: string | null): {
+  namespace: string | null;
+  localId: string;
+} {
+  const clean = (raw ?? "").trim();
+  const idx = clean.indexOf(":");
+  if (idx > 0 && idx === clean.lastIndexOf(":") && idx < clean.length - 1) {
+    return {
+      namespace: clean.slice(0, idx),
+      localId: clean.slice(idx + 1),
+    };
+  }
+  return { namespace: null, localId: clean };
+}
+
+export function isNamespacedId(raw?: string | null): boolean {
+  return splitNamespacedId(raw).namespace !== null;
+}
+
+export function isValidNamespacedId(value: string): boolean {
+  const trimmed = value.trim();
+  return SLUG_REGEX.test(trimmed) || NAMESPACED_ID_REGEX.test(trimmed);
+}
+
+/** 判断 Agent 是否来自资产插件（只读不可直接编辑）。 */
+export function isReadonlyPluginAgent(agent?: AgentProfile | null): boolean {
+  if (!agent) return false;
+  return Boolean(agent.readonly || agent.source === "plugin" || agent.plugin_id);
 }
 
 export function isValidSafeRelPath(raw: string): boolean {
@@ -149,7 +181,11 @@ export function isBuiltinWorkflowEntry(entry: MarketEntry): boolean {
     entry.tags.includes("official") ||
     entry.archive_rel_path.startsWith("builtins/") ||
     entry.id === "feature-delivery" ||
-    entry.id === "hotfix-triage"
+    entry.id === "hotfix-triage" ||
+    entry.id.includes(":") ||
+    entry.source_kind === "official" ||
+    entry.source_kind === "official_plugin" ||
+    entry.source_kind === "imported_plugin"
   );
 }
 
@@ -159,8 +195,32 @@ export function isBuiltinWorkflowId(
 ): boolean {
   const clean = (id ?? "").trim();
   if (!clean) return false;
-  if (clean === "feature-delivery" || clean === "hotfix-triage") return true;
-  return marketEntries.some((m) => m.id === clean && isBuiltinWorkflowEntry(m));
+  if (clean === "feature-delivery" || clean === "hotfix-triage" || clean.includes(":")) {
+    return true;
+  }
+  return marketEntries.some(
+    (m) =>
+      (m.id === clean || (m.workflow_ids ?? []).includes(clean)) &&
+      isBuiltinWorkflowEntry(m)
+  );
+}
+
+/** 判断工作流是否属于任何资产插件（官方预置或外部导入），只读不可直接编辑。 */
+export function isReadonlyPluginWorkflowId(
+  id: string | undefined | null,
+  marketEntries: MarketEntry[],
+  pluginIds?: Set<string>
+): boolean {
+  const clean = (id ?? "").trim();
+  if (!clean) return false;
+  if (clean.includes(":")) return true;
+  if (pluginIds?.has(clean)) return true;
+  if (isBuiltinWorkflowId(clean, marketEntries)) return true;
+  return marketEntries.some(
+    (m) =>
+      m.source_kind === "imported_plugin" &&
+      (m.id === clean || (m.workflow_ids ?? []).includes(clean))
+  );
 }
 
 export function suggestForkWorkflowIdentity(
@@ -168,7 +228,8 @@ export function suggestForkWorkflowIdentity(
   marketEntries: MarketEntry[]
 ): { id: string; name: string; version: string } {
   const existingIds = new Set(marketEntries.map((m) => m.id));
-  const rawBase = (doc?.id ?? "custom-workflow")
+  const { localId } = splitNamespacedId(doc?.id);
+  const rawBase = (localId || "custom-workflow")
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, "-")
@@ -207,6 +268,10 @@ export function normalizeAgentId(raw?: string | null): string {
   if (!raw) return "";
   const trimmed = raw.trim().replace(/\\/g, "/");
   if (!trimmed) return "";
+  // 保留插件命名空间 `<plugin_id>:<local_id>`
+  if (trimmed.includes(":") && !trimmed.includes("/")) {
+    return trimmed.endsWith(".md") ? trimmed.slice(0, -3) : trimmed;
+  }
   let noPrefix = trimmed;
   if (noPrefix.startsWith("zf.core/")) {
     noPrefix = noPrefix.slice("zf.core/".length);
@@ -635,13 +700,13 @@ export function lintWorkflowDoc(
     return diags;
   }
 
-  if (!isValidSlug(doc.id ?? "")) {
+  if (!isValidNamespacedId(doc.id ?? "")) {
     diags.push({
       id: "wf-id",
       severity: "error",
       scopePath: [],
       field: "id",
-      message: `工作流 ID "${doc.id || "(空)"}" 需以小写字母开头，仅含小写字母/数字/-/_`,
+      message: `工作流 ID "${doc.id || "(空)"}" 需以小写字母开头，仅含小写字母/数字/-/_（插件只读工作流可含命名空间前缀 :）`,
     });
   }
 

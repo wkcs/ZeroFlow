@@ -77,6 +77,27 @@ pub struct RuntimeConfigRecord {
     pub updated_at: String,
 }
 
+/// 已安装的资产插件持久化记录（`category = "asset"`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetPluginRecord {
+    pub plugin_id: String,
+    pub name: String,
+    pub version: String,
+    pub publisher: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    /// `"official"`（内置官方预置）| `"imported"`（用户导入）
+    pub origin: String,
+    pub enabled: bool,
+    pub install_dir: String,
+    pub archive_path: Option<String>,
+    pub blake3: String,
+    pub signed: bool,
+    pub manifest_json: String,
+    pub installed_at: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentProfileRecord {
     pub id: String,
@@ -84,6 +105,10 @@ pub struct AgentProfileRecord {
     pub description: String,
     pub role_kind: String,
     pub source: String,
+    #[serde(default)]
+    pub plugin_id: Option<String>,
+    #[serde(default)]
+    pub readonly: bool,
     pub runtime_id: Option<String>,
     pub model_id: Option<String>,
     pub reasoning_effort: Option<String>,
@@ -104,6 +129,8 @@ pub struct SharedSkillRecord {
     pub name: String,
     pub description: String,
     pub source: String,
+    #[serde(default)]
+    pub plugin_id: Option<String>,
     pub source_path: Option<String>,
     pub content_md: String,
     pub tags: Vec<String>,
@@ -124,6 +151,8 @@ pub struct SharedMcpRecord {
     pub headers: BTreeMap<String, String>,
     pub env: BTreeMap<String, String>,
     pub source: String,
+    #[serde(default)]
+    pub plugin_id: Option<String>,
     pub enabled: bool,
     pub tags: Vec<String>,
     pub created_at: String,
@@ -347,6 +376,7 @@ impl Store {
         conn.execute_batch(INIT_SQL)?;
         ensure_workspace_columns(&conn)?;
         ensure_node_columns(&conn)?;
+        ensure_asset_plugin_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -357,6 +387,7 @@ impl Store {
         conn.execute_batch(INIT_SQL)?;
         ensure_workspace_columns(&conn)?;
         ensure_node_columns(&conn)?;
+        ensure_asset_plugin_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -681,6 +712,203 @@ impl Store {
         Ok(())
     }
 
+    // ---- Asset Plugins CRUD ----
+
+    pub fn upsert_asset_plugin(&self, plugin: &AssetPluginRecord) -> Result<(), StoreError> {
+        let tags_json = serde_json::to_string(&plugin.tags)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO asset_plugins (plugin_id, name, version, publisher, description, tags_json, origin, enabled, install_dir, archive_path, blake3, signed, manifest_json, installed_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(plugin_id) DO UPDATE SET
+               name = excluded.name,
+               version = excluded.version,
+               publisher = excluded.publisher,
+               description = excluded.description,
+               tags_json = excluded.tags_json,
+               origin = excluded.origin,
+               enabled = excluded.enabled,
+               install_dir = excluded.install_dir,
+               archive_path = excluded.archive_path,
+               blake3 = excluded.blake3,
+               signed = excluded.signed,
+               manifest_json = excluded.manifest_json,
+               updated_at = excluded.updated_at",
+            params![
+                plugin.plugin_id,
+                plugin.name,
+                plugin.version,
+                plugin.publisher,
+                plugin.description,
+                tags_json,
+                plugin.origin,
+                if plugin.enabled { 1i64 } else { 0i64 },
+                plugin.install_dir,
+                plugin.archive_path,
+                plugin.blake3,
+                if plugin.signed { 1i64 } else { 0i64 },
+                plugin.manifest_json,
+                plugin.installed_at,
+                plugin.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_asset_plugin(&self, plugin_id: &str) -> Result<Option<AssetPluginRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row_opt = conn
+            .query_row(
+                "SELECT plugin_id, name, version, publisher, description, tags_json, origin, enabled, install_dir, archive_path, blake3, signed, manifest_json, installed_at, updated_at
+                 FROM asset_plugins WHERE plugin_id = ?1",
+                params![plugin_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, Option<String>>(9)?,
+                        row.get::<_, String>(10)?,
+                        row.get::<_, i64>(11)?,
+                        row.get::<_, String>(12)?,
+                        row.get::<_, String>(13)?,
+                        row.get::<_, String>(14)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            plugin_id,
+            name,
+            version,
+            publisher,
+            description,
+            tags_json,
+            origin,
+            enabled,
+            install_dir,
+            archive_path,
+            blake3,
+            signed,
+            manifest_json,
+            installed_at,
+            updated_at,
+        )) = row_opt
+        else {
+            return Ok(None);
+        };
+        Ok(Some(AssetPluginRecord {
+            plugin_id,
+            name,
+            version,
+            publisher,
+            description,
+            tags: serde_json::from_str(&tags_json)?,
+            origin,
+            enabled: enabled != 0,
+            install_dir,
+            archive_path,
+            blake3,
+            signed: signed != 0,
+            manifest_json,
+            installed_at,
+            updated_at,
+        }))
+    }
+
+    pub fn list_asset_plugins(&self) -> Result<Vec<AssetPluginRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT plugin_id, name, version, publisher, description, tags_json, origin, enabled, install_dir, archive_path, blake3, signed, manifest_json, installed_at, updated_at
+             FROM asset_plugins ORDER BY origin DESC, plugin_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, String>(10)?,
+                row.get::<_, i64>(11)?,
+                row.get::<_, String>(12)?,
+                row.get::<_, String>(13)?,
+                row.get::<_, String>(14)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (
+                plugin_id,
+                name,
+                version,
+                publisher,
+                description,
+                tags_json,
+                origin,
+                enabled,
+                install_dir,
+                archive_path,
+                blake3,
+                signed,
+                manifest_json,
+                installed_at,
+                updated_at,
+            ) = r?;
+            out.push(AssetPluginRecord {
+                plugin_id,
+                name,
+                version,
+                publisher,
+                description,
+                tags: serde_json::from_str(&tags_json)?,
+                origin,
+                enabled: enabled != 0,
+                install_dir,
+                archive_path,
+                blake3,
+                signed: signed != 0,
+                manifest_json,
+                installed_at,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn set_asset_plugin_enabled(&self, plugin_id: &str, enabled: bool) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE asset_plugins SET enabled = ?2, updated_at = ?3 WHERE plugin_id = ?1",
+            params![plugin_id, if enabled { 1i64 } else { 0i64 }, now],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::NotFound(format!("资产插件 `{plugin_id}`")));
+        }
+        Ok(())
+    }
+
+    pub fn delete_asset_plugin(&self, plugin_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM asset_plugins WHERE plugin_id = ?1",
+            params![plugin_id],
+        )?;
+        Ok(())
+    }
+
     // ---- Agents CRUD ----
 
     pub fn upsert_agent(&self, agent: &AgentProfileRecord) -> Result<(), StoreError> {
@@ -692,13 +920,15 @@ impl Store {
         let env_json = serde_json::to_string(&agent.env)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO agents (id, name, description, role_kind, source, runtime_id, model_id, reasoning_effort, skills_json, mcps_json, hooks_json, cli_tools_json, tools_policy_json, env_json, system_prompt, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+            "INSERT INTO agents (id, name, description, role_kind, source, plugin_id, readonly, runtime_id, model_id, reasoning_effort, skills_json, mcps_json, hooks_json, cli_tools_json, tools_policy_json, env_json, system_prompt, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(id) DO UPDATE SET
                name = excluded.name,
                description = excluded.description,
                role_kind = excluded.role_kind,
                source = excluded.source,
+               plugin_id = excluded.plugin_id,
+               readonly = excluded.readonly,
                runtime_id = excluded.runtime_id,
                model_id = excluded.model_id,
                reasoning_effort = excluded.reasoning_effort,
@@ -716,6 +946,8 @@ impl Store {
                 agent.description,
                 agent.role_kind,
                 agent.source,
+                agent.plugin_id,
+                if agent.readonly { 1i64 } else { 0i64 },
                 agent.runtime_id,
                 agent.model_id,
                 agent.reasoning_effort,
@@ -738,7 +970,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let row_opt = conn
             .query_row(
-                "SELECT id, name, description, role_kind, source, runtime_id, model_id, reasoning_effort, skills_json, mcps_json, hooks_json, cli_tools_json, tools_policy_json, env_json, system_prompt, created_at, updated_at
+                "SELECT id, name, description, role_kind, source, plugin_id, readonly, runtime_id, model_id, reasoning_effort, skills_json, mcps_json, hooks_json, cli_tools_json, tools_policy_json, env_json, system_prompt, created_at, updated_at
                  FROM agents WHERE id = ?1 OR id = ?2",
                 params![id, norm],
                 |row| {
@@ -749,10 +981,10 @@ impl Store {
                         row.get::<_, String>(3)?,
                         row.get::<_, String>(4)?,
                         row.get::<_, Option<String>>(5)?,
-                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, i64>(6)?,
                         row.get::<_, Option<String>>(7)?,
-                        row.get::<_, String>(8)?,
-                        row.get::<_, String>(9)?,
+                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, Option<String>>(9)?,
                         row.get::<_, String>(10)?,
                         row.get::<_, String>(11)?,
                         row.get::<_, String>(12)?,
@@ -760,6 +992,8 @@ impl Store {
                         row.get::<_, String>(14)?,
                         row.get::<_, String>(15)?,
                         row.get::<_, String>(16)?,
+                        row.get::<_, String>(17)?,
+                        row.get::<_, String>(18)?,
                     ))
                 },
             )
@@ -770,6 +1004,8 @@ impl Store {
             description,
             role_kind,
             source,
+            plugin_id,
+            readonly,
             runtime_id,
             model_id,
             reasoning_effort,
@@ -792,6 +1028,8 @@ impl Store {
             description,
             role_kind,
             source,
+            plugin_id,
+            readonly: readonly != 0,
             runtime_id,
             model_id,
             reasoning_effort,
@@ -810,7 +1048,7 @@ impl Store {
     pub fn list_agents(&self) -> Result<Vec<AgentProfileRecord>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, description, role_kind, source, runtime_id, model_id, reasoning_effort, skills_json, mcps_json, hooks_json, cli_tools_json, tools_policy_json, env_json, system_prompt, created_at, updated_at
+            "SELECT id, name, description, role_kind, source, plugin_id, readonly, runtime_id, model_id, reasoning_effort, skills_json, mcps_json, hooks_json, cli_tools_json, tools_policy_json, env_json, system_prompt, created_at, updated_at
              FROM agents ORDER BY source ASC, id ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -821,10 +1059,10 @@ impl Store {
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
                 row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
+                row.get::<_, i64>(6)?,
                 row.get::<_, Option<String>>(7)?,
-                row.get::<_, String>(8)?,
-                row.get::<_, String>(9)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
                 row.get::<_, String>(10)?,
                 row.get::<_, String>(11)?,
                 row.get::<_, String>(12)?,
@@ -832,6 +1070,8 @@ impl Store {
                 row.get::<_, String>(14)?,
                 row.get::<_, String>(15)?,
                 row.get::<_, String>(16)?,
+                row.get::<_, String>(17)?,
+                row.get::<_, String>(18)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -842,6 +1082,8 @@ impl Store {
                 description,
                 role_kind,
                 source,
+                plugin_id,
+                readonly,
                 runtime_id,
                 model_id,
                 reasoning_effort,
@@ -861,6 +1103,8 @@ impl Store {
                 description,
                 role_kind,
                 source,
+                plugin_id,
+                readonly: readonly != 0,
                 runtime_id,
                 model_id,
                 reasoning_effort,
@@ -884,18 +1128,25 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_agents_by_plugin(&self, plugin_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM agents WHERE plugin_id = ?1", params![plugin_id])?;
+        Ok(())
+    }
+
     // ---- Shared Skills CRUD ----
 
     pub fn upsert_shared_skill(&self, skill: &SharedSkillRecord) -> Result<(), StoreError> {
         let tags_json = serde_json::to_string(&skill.tags)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO shared_skills (id, name, description, source, source_path, content_md, tags_json, enabled, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO shared_skills (id, name, description, source, plugin_id, source_path, content_md, tags_json, enabled, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
                name = excluded.name,
                description = excluded.description,
                source = excluded.source,
+               plugin_id = excluded.plugin_id,
                source_path = excluded.source_path,
                content_md = excluded.content_md,
                tags_json = excluded.tags_json,
@@ -906,6 +1157,7 @@ impl Store {
                 skill.name,
                 skill.description,
                 skill.source,
+                skill.plugin_id,
                 skill.source_path,
                 skill.content_md,
                 tags_json,
@@ -921,7 +1173,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let row_opt = conn
             .query_row(
-                "SELECT id, name, description, source, source_path, content_md, tags_json, enabled, created_at, updated_at
+                "SELECT id, name, description, source, plugin_id, source_path, content_md, tags_json, enabled, created_at, updated_at
                  FROM shared_skills WHERE id = ?1",
                 params![id],
                 |row| {
@@ -931,11 +1183,12 @@ impl Store {
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
                         row.get::<_, Option<String>>(4)?,
-                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(5)?,
                         row.get::<_, String>(6)?,
-                        row.get::<_, i64>(7)?,
-                        row.get::<_, String>(8)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, i64>(8)?,
                         row.get::<_, String>(9)?,
+                        row.get::<_, String>(10)?,
                     ))
                 },
             )
@@ -945,6 +1198,7 @@ impl Store {
             name,
             description,
             source,
+            plugin_id,
             source_path,
             content_md,
             tags_json,
@@ -960,6 +1214,7 @@ impl Store {
             name,
             description,
             source,
+            plugin_id,
             source_path,
             content_md,
             tags: serde_json::from_str(&tags_json)?,
@@ -972,7 +1227,7 @@ impl Store {
     pub fn list_shared_skills(&self) -> Result<Vec<SharedSkillRecord>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, description, source, source_path, content_md, tags_json, enabled, created_at, updated_at
+            "SELECT id, name, description, source, plugin_id, source_path, content_md, tags_json, enabled, created_at, updated_at
              FROM shared_skills ORDER BY source ASC, id ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -982,11 +1237,12 @@ impl Store {
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, Option<String>>(4)?,
-                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(5)?,
                 row.get::<_, String>(6)?,
-                row.get::<_, i64>(7)?,
-                row.get::<_, String>(8)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, i64>(8)?,
                 row.get::<_, String>(9)?,
+                row.get::<_, String>(10)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -996,6 +1252,7 @@ impl Store {
                 name,
                 description,
                 source,
+                plugin_id,
                 source_path,
                 content_md,
                 tags_json,
@@ -1008,6 +1265,7 @@ impl Store {
                 name,
                 description,
                 source,
+                plugin_id,
                 source_path,
                 content_md,
                 tags: serde_json::from_str(&tags_json)?,
@@ -1025,6 +1283,15 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_shared_skills_by_plugin(&self, plugin_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM shared_skills WHERE plugin_id = ?1",
+            params![plugin_id],
+        )?;
+        Ok(())
+    }
+
     // ---- Shared MCPs CRUD ----
 
     pub fn upsert_shared_mcp(&self, mcp: &SharedMcpRecord) -> Result<(), StoreError> {
@@ -1034,8 +1301,8 @@ impl Store {
         let tags_json = serde_json::to_string(&mcp.tags)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO shared_mcps (id, name, description, transport, command, args_json, url, headers_json, env_json, source, enabled, tags_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            "INSERT INTO shared_mcps (id, name, description, transport, command, args_json, url, headers_json, env_json, source, plugin_id, enabled, tags_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
                name = excluded.name,
                description = excluded.description,
@@ -1046,6 +1313,7 @@ impl Store {
                headers_json = excluded.headers_json,
                env_json = excluded.env_json,
                source = excluded.source,
+               plugin_id = excluded.plugin_id,
                enabled = excluded.enabled,
                tags_json = excluded.tags_json,
                updated_at = excluded.updated_at",
@@ -1060,6 +1328,7 @@ impl Store {
                 headers_json,
                 env_json,
                 mcp.source,
+                mcp.plugin_id,
                 if mcp.enabled { 1i64 } else { 0i64 },
                 tags_json,
                 mcp.created_at,
@@ -1073,7 +1342,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let row_opt = conn
             .query_row(
-                "SELECT id, name, description, transport, command, args_json, url, headers_json, env_json, source, enabled, tags_json, created_at, updated_at
+                "SELECT id, name, description, transport, command, args_json, url, headers_json, env_json, source, plugin_id, enabled, tags_json, created_at, updated_at
                  FROM shared_mcps WHERE id = ?1",
                 params![id],
                 |row| {
@@ -1088,10 +1357,11 @@ impl Store {
                         row.get::<_, String>(7)?,
                         row.get::<_, String>(8)?,
                         row.get::<_, String>(9)?,
-                        row.get::<_, i64>(10)?,
-                        row.get::<_, String>(11)?,
+                        row.get::<_, Option<String>>(10)?,
+                        row.get::<_, i64>(11)?,
                         row.get::<_, String>(12)?,
                         row.get::<_, String>(13)?,
+                        row.get::<_, String>(14)?,
                     ))
                 },
             )
@@ -1107,6 +1377,7 @@ impl Store {
             headers_json,
             env_json,
             source,
+            plugin_id,
             enabled,
             tags_json,
             created_at,
@@ -1126,6 +1397,7 @@ impl Store {
             headers: serde_json::from_str(&headers_json)?,
             env: serde_json::from_str(&env_json)?,
             source,
+            plugin_id,
             enabled: enabled != 0,
             tags: serde_json::from_str(&tags_json)?,
             created_at,
@@ -1136,7 +1408,7 @@ impl Store {
     pub fn list_shared_mcps(&self) -> Result<Vec<SharedMcpRecord>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, description, transport, command, args_json, url, headers_json, env_json, source, enabled, tags_json, created_at, updated_at
+            "SELECT id, name, description, transport, command, args_json, url, headers_json, env_json, source, plugin_id, enabled, tags_json, created_at, updated_at
              FROM shared_mcps ORDER BY source ASC, id ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -1151,10 +1423,11 @@ impl Store {
                 row.get::<_, String>(7)?,
                 row.get::<_, String>(8)?,
                 row.get::<_, String>(9)?,
-                row.get::<_, i64>(10)?,
-                row.get::<_, String>(11)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, i64>(11)?,
                 row.get::<_, String>(12)?,
                 row.get::<_, String>(13)?,
+                row.get::<_, String>(14)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -1170,6 +1443,7 @@ impl Store {
                 headers_json,
                 env_json,
                 source,
+                plugin_id,
                 enabled,
                 tags_json,
                 created_at,
@@ -1186,6 +1460,7 @@ impl Store {
                 headers: serde_json::from_str(&headers_json)?,
                 env: serde_json::from_str(&env_json)?,
                 source,
+                plugin_id,
                 enabled: enabled != 0,
                 tags: serde_json::from_str(&tags_json)?,
                 created_at,
@@ -1198,6 +1473,15 @@ impl Store {
     pub fn delete_shared_mcp(&self, id: &str) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM shared_mcps WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn delete_shared_mcps_by_plugin(&self, plugin_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM shared_mcps WHERE plugin_id = ?1",
+            params![plugin_id],
+        )?;
         Ok(())
     }
 
@@ -2863,6 +3147,40 @@ fn ensure_node_columns(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn ensure_asset_plugin_columns(conn: &Connection) -> Result<(), StoreError> {
+    let ensure = |table: &str, migrations: &[(&str, &str)]| -> Result<(), StoreError> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (col_name, sql) in migrations {
+            if !cols.iter().any(|c| c == col_name) {
+                conn.execute(sql, [])?;
+            }
+        }
+        Ok(())
+    };
+    ensure(
+        "agents",
+        &[
+            ("plugin_id", "ALTER TABLE agents ADD COLUMN plugin_id TEXT"),
+            (
+                "readonly",
+                "ALTER TABLE agents ADD COLUMN readonly INTEGER NOT NULL DEFAULT 0",
+            ),
+        ],
+    )?;
+    ensure(
+        "shared_skills",
+        &[("plugin_id", "ALTER TABLE shared_skills ADD COLUMN plugin_id TEXT")],
+    )?;
+    ensure(
+        "shared_mcps",
+        &[("plugin_id", "ALTER TABLE shared_mcps ADD COLUMN plugin_id TEXT")],
+    )?;
+    Ok(())
+}
+
 fn ensure_workspace_columns(conn: &Connection) -> Result<(), StoreError> {
     let mut stmt = conn.prepare("PRAGMA table_info(workspaces)")?;
     let cols: Vec<String> = stmt
@@ -3061,6 +3379,7 @@ mod tests {
                 name: "Rust Pro".into(),
                 description: "Rust skill".into(),
                 source: "custom".into(),
+                plugin_id: None,
                 source_path: None,
                 content_md: "# Rust".into(),
                 tags: vec!["rust".into()],
@@ -3083,6 +3402,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 env: BTreeMap::new(),
                 source: "custom".into(),
+                plugin_id: None,
                 enabled: true,
                 tags: vec![],
                 created_at: now.clone(),
@@ -3098,6 +3418,8 @@ mod tests {
                 description: "Coder".into(),
                 role_kind: "executor".into(),
                 source: "custom".into(),
+                plugin_id: None,
+                readonly: false,
                 runtime_id: Some("codex".into()),
                 model_id: Some("gpt-6.2-sol".into()),
                 reasoning_effort: Some("high".into()),

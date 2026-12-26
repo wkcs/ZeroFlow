@@ -26,6 +26,7 @@ import {
   defaultOutputsForKind,
   deriveIncomingDependencies,
   inferNodeKind,
+  isReadonlyPluginAgent,
   isValidSafeRelPath,
   isValidSlug,
   resolveAgentProfile,
@@ -48,6 +49,7 @@ interface Props {
   runtimeConfigs: RuntimeView[];
   sharedSkills?: SharedSkill[];
   activeWorkspaceId?: string | null;
+  readOnly?: boolean;
   onMutateNode: (
     fn: (node: StudioNodeData, edges: StudioEdgeData[]) => StudioEdgeData[] | void
   ) => void;
@@ -75,6 +77,7 @@ export function NodeInspectorPanel({
   runtimeConfigs,
   sharedSkills = [],
   activeWorkspaceId = null,
+  readOnly = false,
   onMutateNode,
   onRenameNode,
   onDeleteNode,
@@ -308,6 +311,10 @@ export function NodeInspectorPanel({
       </div>
 
       {/* 黄金第 1 项：做什么（名称 + 节点任务简报 prompt_brief） */}
+      <fieldset
+        disabled={readOnly}
+        style={{ border: "none", padding: 0, margin: 0, minWidth: 0, display: "flex", flexDirection: "column", gap: 10 }}
+      >
       <StudioSection title="1. 做什么" icon={<FileText size={12} />} defaultOpen>
         <Field label="节点名称">
           <Input
@@ -386,23 +393,29 @@ export function NodeInspectorPanel({
                 <Button
                   variant="ghost"
                   size="xs"
-                  title="侧滑就地编辑该 Agent 预设（无需离开编排器）"
+                  title={
+                    isReadonlyPluginAgent(resolvedAgent)
+                      ? "只读查看插件智能体详情（不可直接编辑）"
+                      : "侧滑就地编辑该 Agent 预设（无需离开编排器）"
+                  }
                   onClick={() => onEditAgent(resolvedAgent, "edit")}
                 >
-                  <Pencil size={11} /> 编辑
+                  <Pencil size={11} /> {isReadonlyPluginAgent(resolvedAgent) ? "查看" : "编辑"}
                 </Button>
               )}
-              <Button
-                variant="ghost"
-                size="xs"
-                title={resolvedAgent ? "基于当前 Agent 派生新角色" : "就地新建 Agent 预设"}
-                onClick={() =>
-                  onEditAgent(resolvedAgent ?? null, resolvedAgent ? "clone" : "create")
-                }
-              >
-                {resolvedAgent ? <Copy size={11} /> : <Plus size={11} />}
-                {resolvedAgent ? "派生" : "新建"}
-              </Button>
+              {!readOnly && (
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  title={resolvedAgent ? "基于当前 Agent 派生新角色" : "就地新建 Agent 预设"}
+                  onClick={() =>
+                    onEditAgent(resolvedAgent ?? null, resolvedAgent ? "clone" : "create")
+                  }
+                >
+                  {resolvedAgent ? <Copy size={11} /> : <Plus size={11} />}
+                  {resolvedAgent ? "派生" : "新建"}
+                </Button>
+              )}
             </div>
           ) : undefined
         }
@@ -1402,12 +1415,15 @@ export function NodeInspectorPanel({
           </>
         )}
       </StudioSection>
+      </fieldset>
 
-      <div className="zf-studio-danger-bar">
-        <Button variant="danger" size="sm" onClick={() => onDeleteNode(node.id)}>
-          <Trash2 size={13} /> 删除节点
-        </Button>
-      </div>
+      {!readOnly && (
+        <div className="zf-studio-danger-bar">
+          <Button variant="danger" size="sm" onClick={() => onDeleteNode(node.id)}>
+            <Trash2 size={13} /> 删除节点
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

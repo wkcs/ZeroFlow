@@ -2955,6 +2955,81 @@
   color: var(--zf-text-muted);
 }
 
+/* 资产集市：命名空间徽章、只读提示条、自包含统计与导出勾选列表 */
+.zf-market-layout {
+  display: flex;
+  flex-direction: column;
+  gap: var(--zf-gap);
+  flex: 1;
+  min-height: 0;
+}
+
+.zf-ns-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--zf-radius-sm);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-subtle);
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-secondary);
+  line-height: 1.5;
+}
+
+.zf-ns-prefix {
+  color: var(--zf-accent);
+  font-weight: 600;
+}
+
+.zf-asset-readonly-banner {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-info-border, var(--zf-border-default));
+  background: var(--zf-info-bg, var(--zf-bg-subtle));
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-xs);
+  line-height: 1.5;
+}
+
+.zf-asset-counts-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.zf-plugin-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--zf-border-subtle);
+}
+
+.zf-export-check-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 140px;
+  overflow-y: auto;
+  padding: 6px 8px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-subtle);
+}
+
+.zf-export-check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-primary);
+  cursor: pointer;
+}
+
 @media (max-width: 900px) {
   .zf-approval-grid,
   .zf-studio-grid,

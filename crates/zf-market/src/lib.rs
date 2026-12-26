@@ -1,5 +1,5 @@
-//! ZeroFlow 工作流市场打包（`.zfw` = `tar + zstd + CHECKSUMS.blake3 + SIGNATURE.toml`）、
-//! Ed25519 签名/信任策略校验与本地目录索引。
+//! ZeroFlow 资产集市与自包含资产插件打包（`.zfw` = `tar + zstd + CHECKSUMS.blake3 + SIGNATURE.toml`）、
+//! Ed25519 签名/信任策略校验、跨资产（Workflow / Agent / Skill / MCP / Hook / Template）交叉校验与本地目录索引。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -11,8 +11,14 @@ use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use tar::{Archive, Builder, EntryType, Header};
 use thiserror::Error;
-use zf_contracts::agent::{normalize_agent_id, parse_agent_markdown};
+use zf_contracts::agent::{
+    normalize_agent_id, parse_agent_markdown, AgentDefinition, AgentHookConfig, AgentHookKind,
+};
 use zf_contracts::dsl::{parse_workflow_yaml, NodeSpec, WorkflowSpec};
+use zf_contracts::namespace::{
+    is_core_agent_ref, is_core_mcp_id, is_core_skill_id, qualify_id, split_namespaced_id,
+};
+use zf_contracts::plan::is_valid_slug;
 
 #[derive(Debug, Error)]
 pub enum MarketError {
@@ -20,7 +26,7 @@ pub enum MarketError {
     Io(#[from] std::io::Error),
     #[error("TOML 解析或序列化失败: {0}")]
     Toml(String),
-    #[error("工作流包校验失败: {0}")]
+    #[error("资产插件包校验失败: {0}")]
     Validation(String),
     #[error("安全告警: `.zfw` 归档包含非法路径 `{0}`")]
     UnsafePath(String),
@@ -36,14 +42,16 @@ pub enum MarketError {
     SignatureInvalid(String),
     #[error("发布者 `{0}` 不在信任策略允许名单中")]
     UntrustedPublisher(String),
-    #[error("工作流归档未包含 SIGNATURE.toml 签名，严格模式拒绝加载")]
+    #[error("资产插件归档未包含 SIGNATURE.toml 签名，严格模式拒绝加载")]
     UnsignedArchive,
-    #[error("工作流包 `{0}` 未在市场中找到")]
+    #[error("资产插件包 `{0}` 未在市场中找到")]
     NotFound(String),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkflowPackageAssets {
+    #[serde(default)]
+    pub workflows_dir: Option<String>,
     #[serde(default)]
     pub agents_dir: Option<String>,
     #[serde(default)]
@@ -56,6 +64,16 @@ pub struct WorkflowPackageAssets {
     pub hooks_file: Option<String>,
 }
 
+/// 资产插件清单中显式声明的工作流条目（支持多工作流插件）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowEntryDecl {
+    pub id: String,
+    pub path: String,
+    #[serde(default)]
+    pub layout: Option<String>,
+}
+
+/// 资产插件包清单（`zfw.toml`，同时兼容单工作流包、多工作流包与纯智能体包）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowPackageManifest {
     pub schema: u32,
@@ -67,16 +85,310 @@ pub struct WorkflowPackageManifest {
     pub description: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default = "default_plugin_kind")]
+    pub kind: String,
     #[serde(default = "default_entry")]
     pub entry: String,
+    #[serde(default)]
+    pub workflows: Vec<WorkflowEntryDecl>,
     #[serde(default)]
     pub requires_plugins: Vec<String>,
     #[serde(default)]
     pub assets: WorkflowPackageAssets,
 }
 
+/// 资产插件清单语义别名。
+pub type AssetPluginManifest = WorkflowPackageManifest;
+
 fn default_entry() -> String {
-    "workflow.zf.yaml".to_string()
+    String::new()
+}
+
+fn default_plugin_kind() -> String {
+    "asset_plugin".to_string()
+}
+
+/// 插件内解析出的单个工作流内容。
+#[derive(Debug, Clone)]
+pub struct PluginWorkflowContent {
+    pub local_id: String,
+    pub rel_path: String,
+    pub layout_rel_path: Option<String>,
+    pub raw_yaml: String,
+    pub spec: WorkflowSpec,
+}
+
+/// 插件内解析出的单个智能体定义。
+#[derive(Debug, Clone)]
+pub struct PluginAgentContent {
+    pub local_id: String,
+    pub rel_path: String,
+    pub raw_md: String,
+    pub definition: AgentDefinition,
+}
+
+/// 插件内解析出的单个 Skill 定义。
+#[derive(Debug, Clone)]
+pub struct PluginSkillContent {
+    pub local_id: String,
+    pub rel_dir: String,
+    pub skill_md_path: PathBuf,
+    pub content_md: String,
+}
+
+/// 插件内解析出的单个 MCP Server 定义。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginMcpContent {
+    pub local_id: String,
+    pub name: String,
+    pub description: String,
+    pub transport: String,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub url: Option<String>,
+    pub headers: BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
+    pub enabled: bool,
+    pub tags: Vec<String>,
+}
+
+/// 插件内解析出的 Hooks 定义（同时支持插件全局钩子与按 Agent 绑定的钩子）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginHooksContent {
+    #[serde(default)]
+    pub plugin_hooks: Vec<AgentHookConfig>,
+    #[serde(default)]
+    pub agent_hooks: BTreeMap<String, Vec<AgentHookConfig>>,
+}
+
+impl PluginHooksContent {
+    pub fn total_count(&self) -> usize {
+        self.plugin_hooks.len() + self.agent_hooks.values().map(Vec::len).sum::<usize>()
+    }
+}
+
+/// 自包含资产插件的完整静态解析结果。
+#[derive(Debug, Clone)]
+pub struct LoadedAssetPlugin {
+    pub manifest: AssetPluginManifest,
+    pub workflows: Vec<PluginWorkflowContent>,
+    pub agents: Vec<PluginAgentContent>,
+    pub skills: Vec<PluginSkillContent>,
+    pub mcps: Vec<PluginMcpContent>,
+    pub hooks: PluginHooksContent,
+    pub templates: Vec<String>,
+}
+
+/// 轻量读取插件目录下的 `zfw.toml` 并返回清单 `id`（无需调用方额外依赖 `toml`）。
+pub fn read_manifest_id(pkg_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(pkg_dir.join("zfw.toml")).ok()?;
+    let val: toml::Value = toml::from_str(&raw).ok()?;
+    val.get("id").and_then(|v| v.as_str()).map(ToString::to_string)
+}
+
+/// 将字符串中的 `${ZF_PLUGIN_ROOT}` 占位符替换为插件安装根目录的规范路径。
+pub fn expand_plugin_root_placeholder(raw: &str, pkg_dir: &Path) -> String {
+    if !raw.contains("${ZF_PLUGIN_ROOT}") {
+        return raw.to_string();
+    }
+    let root = pkg_dir.display().to_string().replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    raw.replace("${ZF_PLUGIN_ROOT}", root)
+}
+
+/// 从资产插件目录读取并解析 `mcp/servers.json`（或清单显式指定的 `mcp_file`）。
+pub fn load_plugin_mcps_from_dir(
+    pkg_dir: &Path,
+    plugin_id: &str,
+    explicit_file: Option<&str>,
+) -> Result<Vec<PluginMcpContent>, MarketError> {
+    let rel = explicit_file
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mcp/servers.json");
+    let path = pkg_dir.join(rel);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(&path)?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| MarketError::Validation(format!("解析 `{rel}` 失败: {e}")))?;
+    let map = val
+        .get("mcpServers")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| {
+            MarketError::Validation(format!("插件 MCP 配置 `{rel}` 必须包含 `mcpServers` 对象"))
+        })?;
+
+    let mut out = Vec::new();
+    for (id, spec) in map {
+        if !is_valid_slug(id) {
+            return Err(MarketError::Validation(format!(
+                "插件 `{plugin_id}` 的 MCP ID `{id}` 格式非法（须为小写 slug）"
+            )));
+        }
+        let obj = spec.as_object().ok_or_else(|| {
+            MarketError::Validation(format!("MCP `{id}` 配置项必须为 JSON 对象"))
+        })?;
+        let command = obj
+            .get("command")
+            .and_then(|v| v.as_str())
+            .map(|s| expand_plugin_root_placeholder(s, pkg_dir))
+            .filter(|s| !s.trim().is_empty());
+        let url = obj
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(|s| expand_plugin_root_placeholder(s, pkg_dir))
+            .filter(|s| !s.trim().is_empty());
+        if command.is_none() && url.is_none() {
+            return Err(MarketError::Validation(format!(
+                "插件 `{plugin_id}` 的 MCP `{id}` 缺少 `command` 或 `url`"
+            )));
+        }
+        let transport = obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                if url.is_some() {
+                    "http".into()
+                } else {
+                    "stdio".into()
+                }
+            });
+        let args = obj
+            .get("args")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| expand_plugin_root_placeholder(s, pkg_dir)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let env = obj
+            .get("env")
+            .and_then(|v| v.as_object())
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| {
+                        v.as_str()
+                            .map(|s| (k.clone(), expand_plugin_root_placeholder(s, pkg_dir)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let headers = obj
+            .get("headers")
+            .and_then(|v| v.as_object())
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| {
+                        v.as_str()
+                            .map(|s| (k.clone(), expand_plugin_root_placeholder(s, pkg_dir)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let enabled = obj.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+        let name = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(id)
+            .to_string();
+        let description = obj
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let tags = obj
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(PluginMcpContent {
+            local_id: id.clone(),
+            name,
+            description,
+            transport,
+            command,
+            args,
+            url,
+            headers,
+            env,
+            enabled,
+            tags,
+        });
+    }
+    out.sort_by(|a, b| a.local_id.cmp(&b.local_id));
+    Ok(out)
+}
+
+/// 从资产插件目录读取并解析 `hooks/hooks.json`（或清单显式指定的 `hooks_file`）。
+/// 兼容 `plugin_hooks`（或顶层 `hooks` 数组）与 `agent_hooks: { "<agent_id>": [...] }`。
+pub fn load_plugin_hooks_from_dir(
+    pkg_dir: &Path,
+    explicit_file: Option<&str>,
+) -> Result<PluginHooksContent, MarketError> {
+    let rel = explicit_file
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("hooks/hooks.json");
+    let path = pkg_dir.join(rel);
+    if !path.is_file() {
+        return Ok(PluginHooksContent::default());
+    }
+    let raw = fs::read_to_string(&path)?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| MarketError::Validation(format!("解析 `{rel}` 失败: {e}")))?;
+
+    let expand_hook = |mut h: AgentHookConfig| -> Result<AgentHookConfig, MarketError> {
+        if h.id.trim().is_empty() {
+            return Err(MarketError::Validation(format!(
+                "插件 Hook 配置 `{rel}` 中存在空 id"
+            )));
+        }
+        h.command = expand_plugin_root_placeholder(&h.command, pkg_dir);
+        if h.kind == AgentHookKind::Command && h.command.trim().is_empty() {
+            return Err(MarketError::Validation(format!(
+                "插件命令型 Hook `{}` 缺少 command",
+                h.id
+            )));
+        }
+        Ok(h)
+    };
+
+    let mut plugin_hooks = Vec::new();
+    if let Some(arr) = val.get("plugin_hooks").or_else(|| val.get("hooks")) {
+        let parsed: Vec<AgentHookConfig> = serde_json::from_value(arr.clone())
+            .map_err(|e| MarketError::Validation(format!("解析 `{rel}` 的 plugin_hooks 失败: {e}")))?;
+        for h in parsed {
+            plugin_hooks.push(expand_hook(h)?);
+        }
+    }
+
+    let mut agent_hooks: BTreeMap<String, Vec<AgentHookConfig>> = BTreeMap::new();
+    if let Some(map_val) = val.get("agent_hooks") {
+        let parsed: BTreeMap<String, Vec<AgentHookConfig>> =
+            serde_json::from_value(map_val.clone()).map_err(|e| {
+                MarketError::Validation(format!("解析 `{rel}` 的 agent_hooks 失败: {e}"))
+            })?;
+        for (aid, hooks) in parsed {
+            let mut expanded = Vec::with_capacity(hooks.len());
+            for h in hooks {
+                expanded.push(expand_hook(h)?);
+            }
+            agent_hooks.insert(aid, expanded);
+        }
+    }
+
+    Ok(PluginHooksContent {
+        plugin_hooks,
+        agent_hooks,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,9 +512,23 @@ pub struct CatalogEntry {
     pub blake3: String,
     #[serde(default)]
     pub signed: bool,
+    #[serde(default = "default_plugin_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub source_kind: String,
+    #[serde(default)]
+    pub workflow_ids: Vec<String>,
+    #[serde(default)]
+    pub agent_ids: Vec<String>,
+    #[serde(default)]
+    pub skill_ids: Vec<String>,
+    #[serde(default)]
+    pub mcp_ids: Vec<String>,
+    #[serde(default)]
+    pub hook_count: usize,
 }
 
-/// 将源工作流目录打包为确定性 `.zfw` 归档（`tar + zstd` + `CHECKSUMS.blake3`，未签名）。
+/// 将源资产插件或工作流目录打包为确定性 `.zfw` 归档（`tar + zstd` + `CHECKSUMS.blake3`，未签名）。
 pub fn pack_workflow_dir(
     src_dir: &Path,
     out_zfw_path: &Path,
@@ -210,15 +536,22 @@ pub fn pack_workflow_dir(
     pack_signed_workflow_dir(src_dir, out_zfw_path, None)
 }
 
-/// 静态校验一个工作流插件包目录的完整性：
-/// - `zfw.toml` 清单与入口 `workflow.zf.yaml` DSL/DAG 合法；
-/// - 包内 `agents/` 与 `skills/` 格式合法；
-/// - 工作流引用的所有 `agent`（除 Core 内置）、`template` 均在包内真实存在。
-pub fn validate_workflow_package_dir(
+/// 语义别名：打包自包含资产插件目录为 `.zfw`。
+pub fn pack_asset_plugin_dir(
     src_dir: &Path,
-) -> Result<(WorkflowPackageManifest, WorkflowSpec), MarketError> {
+    out_zfw_path: &Path,
+) -> Result<AssetPluginManifest, MarketError> {
+    pack_signed_workflow_dir(src_dir, out_zfw_path, None)
+}
+
+/// 完整解析并静态校验一个自包含资产插件包目录：
+/// - `zfw.toml` 清单合法（支持单工作流、多工作流与纯智能体插件）；
+/// - 至少包含 1 个工作流或 1 个智能体；
+/// - 校验所有工作流 DSL/DAG、所有 `agents/*.md`、所有 `skills/*/SKILL.md`、`mcp/servers.json`、`hooks/hooks.json`；
+/// - 交叉校验自包含性：工作流引用的非 Core Agent / Template / Skill / MCP 以及 Agent 引用的 Skill / MCP 均在包内存在（或显式跨插件命名空间引用）。
+pub fn inspect_asset_plugin_dir(src_dir: &Path) -> Result<LoadedAssetPlugin, MarketError> {
     let manifest_raw = fs::read_to_string(src_dir.join("zfw.toml"))?;
-    let manifest: WorkflowPackageManifest =
+    let manifest: AssetPluginManifest =
         toml::from_str(&manifest_raw).map_err(|e| MarketError::Toml(e.to_string()))?;
     if manifest.schema != 1 {
         return Err(MarketError::Validation(format!(
@@ -226,76 +559,408 @@ pub fn validate_workflow_package_dir(
             manifest.schema
         )));
     }
+    if !is_valid_slug(&manifest.id) {
+        return Err(MarketError::Validation(format!(
+            "zfw.toml id `{}` 格式非法（须为小写字母开头的 slug）",
+            manifest.id
+        )));
+    }
+    if manifest.name.trim().is_empty() {
+        return Err(MarketError::Validation("zfw.toml name 不能为空".into()));
+    }
+    if manifest.version.trim().is_empty() {
+        return Err(MarketError::Validation("zfw.toml version 不能为空".into()));
+    }
 
-    let entry_path = src_dir.join(&manifest.entry);
-    let wf_raw = fs::read_to_string(&entry_path).map_err(|e| {
-        MarketError::Validation(format!("读取入口工作流 `{}` 失败: {e}", manifest.entry))
-    })?;
-    let wf = parse_workflow_yaml(&wf_raw)
-        .map_err(|e| MarketError::Validation(format!("工作流 DSL 校验失败: {e}")))?;
+    // 1. 收集并校验包内全部工作流
+    let mut workflows: Vec<PluginWorkflowContent> = Vec::new();
+    let mut seen_wf_paths: BTreeSet<String> = BTreeSet::new();
+    let mut seen_wf_ids: BTreeSet<String> = BTreeSet::new();
 
-    let agents_rel = manifest.assets.agents_dir.as_deref().unwrap_or("agents");
-    let agents_dir = src_dir.join(agents_rel);
-    if agents_dir.is_dir() {
-        for entry in fs::read_dir(&agents_dir)? {
-            let entry = entry?;
-            if entry.path().extension().and_then(|e| e.to_str()) == Some("md") {
-                let raw = fs::read_to_string(entry.path())?;
-                parse_agent_markdown(&raw).map_err(|e| {
-                    MarketError::Validation(format!("配套 {:?} 校验失败: {e}", entry.file_name()))
-                })?;
-            }
+    let mut candidate_wfs: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    let entry_trimmed = manifest.entry.trim();
+    if !entry_trimmed.is_empty() {
+        let entry_path = src_dir.join(entry_trimmed);
+        if entry_path.is_file() {
+            candidate_wfs.push((entry_trimmed.replace('\\', "/"), None, None));
+        } else {
+            return Err(MarketError::Validation(format!(
+                "入口工作流 `{entry_trimmed}` 不存在"
+            )));
+        }
+    } else if src_dir.join("workflow.zf.yaml").is_file() {
+        candidate_wfs.push(("workflow.zf.yaml".to_string(), None, None));
+    }
+
+    for decl in &manifest.workflows {
+        let norm_path = decl.path.trim().replace('\\', "/");
+        if norm_path.is_empty() {
+            return Err(MarketError::Validation(
+                "zfw.toml [[workflows]] 条目 path 不能为空".into(),
+            ));
+        }
+        if !src_dir.join(&norm_path).is_file() {
+            return Err(MarketError::Validation(format!(
+                "zfw.toml 声明的工作流 `{norm_path}` 不存在"
+            )));
+        }
+        candidate_wfs.push((
+            norm_path,
+            Some(decl.id.trim().to_string()).filter(|s| !s.is_empty()),
+            decl.layout.clone().filter(|s| !s.trim().is_empty()),
+        ));
+    }
+
+    let workflows_rel = manifest.assets.workflows_dir.as_deref().unwrap_or("workflows");
+    let workflows_dir = src_dir.join(workflows_rel);
+    if workflows_dir.is_dir() {
+        let mut wf_files: Vec<PathBuf> = fs::read_dir(&workflows_dir)?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with(".zf.yaml") || n.ends_with(".zf.yml"))
+            })
+            .collect();
+        wf_files.sort();
+        for p in wf_files {
+            let rel = p
+                .strip_prefix(src_dir)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            candidate_wfs.push((rel, None, None));
         }
     }
 
+    for (rel_path, decl_id, decl_layout) in candidate_wfs {
+        let safe_rel = normalize_safe_rel(Path::new(&rel_path))?;
+        if !seen_wf_paths.insert(safe_rel.clone()) {
+            continue;
+        }
+        let wf_raw = fs::read_to_string(src_dir.join(&safe_rel)).map_err(|e| {
+            MarketError::Validation(format!("读取工作流 `{safe_rel}` 失败: {e}"))
+        })?;
+        let spec = parse_workflow_yaml(&wf_raw)
+            .map_err(|e| MarketError::Validation(format!("工作流 `{safe_rel}` DSL 校验失败: {e}")))?;
+        let (_, bare_wf_id) = split_namespaced_id(&spec.id);
+        let local_id = decl_id.unwrap_or_else(|| bare_wf_id.to_string());
+        if !is_valid_slug(&local_id) {
+            return Err(MarketError::Validation(format!(
+                "工作流 `{safe_rel}` 本地 ID `{local_id}` 格式非法（须为小写 slug）"
+            )));
+        }
+        if !seen_wf_ids.insert(local_id.clone()) {
+            return Err(MarketError::Validation(format!(
+                "插件 `{}` 内存在重复工作流 ID `{local_id}`",
+                manifest.id
+            )));
+        }
+        let layout_rel_path = resolve_layout_rel_for_workflow(src_dir, &safe_rel, decl_layout.as_deref());
+        workflows.push(PluginWorkflowContent {
+            local_id,
+            rel_path: safe_rel,
+            layout_rel_path,
+            raw_yaml: wf_raw,
+            spec,
+        });
+    }
+
+    // 2. 收集并校验包内全部 Agent
+    let agents_rel = manifest.assets.agents_dir.as_deref().unwrap_or("agents");
+    let agents_dir = src_dir.join(agents_rel);
+    let mut agents: Vec<PluginAgentContent> = Vec::new();
+    let mut seen_agent_ids: BTreeSet<String> = BTreeSet::new();
+    if agents_dir.is_dir() {
+        let mut md_paths: Vec<PathBuf> = fs::read_dir(&agents_dir)?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md"))
+            .collect();
+        md_paths.sort();
+        for p in md_paths {
+            let rel_path = p
+                .strip_prefix(src_dir)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let raw_md = fs::read_to_string(&p)?;
+            let definition = parse_agent_markdown(&raw_md).map_err(|e| {
+                MarketError::Validation(format!("配套 `{rel_path}` 校验失败: {e}"))
+            })?;
+            let (_, bare_id) = split_namespaced_id(&definition.manifest.id);
+            let local_id = bare_id.to_string();
+            if !is_valid_slug(&local_id) {
+                return Err(MarketError::Validation(format!(
+                    "配套 Agent `{rel_path}` ID `{local_id}` 格式非法（须为小写 slug）"
+                )));
+            }
+            if !seen_agent_ids.insert(local_id.clone()) {
+                return Err(MarketError::Validation(format!(
+                    "插件 `{}` 内存在重复 Agent ID `{local_id}`",
+                    manifest.id
+                )));
+            }
+            agents.push(PluginAgentContent {
+                local_id,
+                rel_path,
+                raw_md,
+                definition,
+            });
+        }
+    }
+
+    // 至少包含一个工作流或一个智能体
+    if workflows.is_empty() && agents.is_empty() {
+        return Err(MarketError::Validation(
+            "资产插件至少需要包含 1 个工作流或 1 个智能体".into(),
+        ));
+    }
+
+    // 3. 收集并校验包内全部 Skills
     let skills_rel = manifest.assets.skills_dir.as_deref().unwrap_or("skills");
     let skills_dir = src_dir.join(skills_rel);
+    let mut skills: Vec<PluginSkillContent> = Vec::new();
+    let mut seen_skill_ids: BTreeSet<String> = BTreeSet::new();
     if skills_dir.is_dir() {
-        for entry in fs::read_dir(&skills_dir)? {
-            let entry = entry?;
-            if entry.path().is_dir() && !entry.path().join("SKILL.md").is_file() {
+        let mut dir_paths: Vec<PathBuf> = fs::read_dir(&skills_dir)?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        dir_paths.sort();
+        for dir in dir_paths {
+            let local_id = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string();
+            if local_id.starts_with('.') {
+                continue;
+            }
+            let skill_md_path = dir.join("SKILL.md");
+            if !skill_md_path.is_file() {
                 return Err(MarketError::Validation(format!(
-                    "配套 Skill 目录 `{}` 缺少 SKILL.md",
-                    entry.file_name().to_string_lossy()
+                    "配套 Skill 目录 `{local_id}` 缺少 SKILL.md"
+                )));
+            }
+            let content_md = fs::read_to_string(&skill_md_path)?;
+            let rel_dir = dir
+                .strip_prefix(src_dir)
+                .unwrap_or(&dir)
+                .to_string_lossy()
+                .replace('\\', "/");
+            seen_skill_ids.insert(local_id.clone());
+            skills.push(PluginSkillContent {
+                local_id,
+                rel_dir,
+                skill_md_path,
+                content_md,
+            });
+        }
+    }
+
+    // 4. 校验并解析包内 MCP 与 Hooks
+    let mcps = load_plugin_mcps_from_dir(
+        src_dir,
+        &manifest.id,
+        manifest.assets.mcp_file.as_deref(),
+    )?;
+    let seen_mcp_ids: BTreeSet<String> = mcps.iter().map(|m| m.local_id.clone()).collect();
+    let hooks = load_plugin_hooks_from_dir(src_dir, manifest.assets.hooks_file.as_deref())?;
+
+    // 5. 收集包内 Templates 相对路径
+    let templates_rel = manifest.assets.templates_dir.as_deref().unwrap_or("templates");
+    let templates_dir = src_dir.join(templates_rel);
+    let mut templates = Vec::new();
+    if templates_dir.is_dir() {
+        let mut tpl_map = BTreeMap::new();
+        collect_files_sorted(src_dir, &templates_dir, &mut tpl_map)?;
+        templates = tpl_map.into_keys().collect();
+    }
+
+    // 6. 自包含交叉引用校验
+    let check_skill_ref = |skill_ref: &str, owner: &str| -> Result<(), MarketError> {
+        let clean = skill_ref.trim();
+        if clean.is_empty() || is_core_skill_id(clean) {
+            return Ok(());
+        }
+        let (ns, local) = split_namespaced_id(clean);
+        match ns {
+            Some(ns_id) if ns_id != manifest.id => Ok(()),
+            _ => {
+                if !seen_skill_ids.contains(local) {
+                    return Err(MarketError::Validation(format!(
+                        "{owner} 引用的 Skill `{clean}` 在插件包 `{}` 中不存在",
+                        manifest.id
+                    )));
+                }
+                Ok(())
+            }
+        }
+    };
+
+    let check_mcp_ref = |mcp_ref: &str, owner: &str| -> Result<(), MarketError> {
+        let clean = mcp_ref.trim();
+        if clean.is_empty() || is_core_mcp_id(clean) {
+            return Ok(());
+        }
+        let (ns, local) = split_namespaced_id(clean);
+        match ns {
+            Some(ns_id) if ns_id != manifest.id => Ok(()),
+            _ => {
+                if !seen_mcp_ids.contains(local) {
+                    return Err(MarketError::Validation(format!(
+                        "{owner} 引用的 MCP `{clean}` 在插件包 `{}` 的 mcp/servers.json 中不存在",
+                        manifest.id
+                    )));
+                }
+                Ok(())
+            }
+        }
+    };
+
+    for ag in &agents {
+        let owner = format!("Agent `{}`", ag.local_id);
+        for sk in &ag.definition.manifest.skills {
+            check_skill_ref(sk, &owner)?;
+        }
+        for m in &ag.definition.manifest.mcp {
+            check_mcp_ref(m, &owner)?;
+        }
+    }
+
+    for wf in &workflows {
+        let owner = format!("工作流 `{}`", wf.local_id);
+        let mut ref_agents = vec![wf.spec.orchestrator.agent.clone()];
+        let mut ref_templates = Vec::new();
+        let mut ref_skills = wf.spec.shared.skills.clone();
+        let mut ref_mcps = wf.spec.shared.mcp.clone();
+        collect_wf_asset_refs(
+            &wf.spec.nodes,
+            &mut ref_agents,
+            &mut ref_templates,
+            &mut ref_skills,
+            &mut ref_mcps,
+        );
+
+        for a in ref_agents {
+            if is_core_agent_ref(&a) || src_dir.join(&a).is_file() {
+                continue;
+            }
+            let (ns, local) = split_namespaced_id(&a);
+            if let Some(ns_id) = ns {
+                if ns_id != manifest.id {
+                    continue;
+                }
+                if seen_agent_ids.contains(local) {
+                    continue;
+                }
+            }
+            let by_id = agents_dir.join(format!("{}.md", normalize_agent_id(&a)));
+            if !by_id.is_file() && !seen_agent_ids.contains(&normalize_agent_id(&a)) {
+                return Err(MarketError::Validation(format!(
+                    "{owner} 引用的 Agent `{a}` 在插件包 `{}` 中不存在",
+                    manifest.id
                 )));
             }
         }
-    }
-
-    let mut ref_agents = vec![wf.orchestrator.agent.clone()];
-    let mut ref_templates = Vec::new();
-    collect_wf_asset_refs(&wf.nodes, &mut ref_agents, &mut ref_templates);
-    for a in ref_agents {
-        if is_core_builtin_agent_ref(&a) || src_dir.join(&a).is_file() {
-            continue;
+        for tpl in ref_templates {
+            if !src_dir.join(&tpl).is_file() {
+                return Err(MarketError::Validation(format!(
+                    "{owner} 引用的模板 `{tpl}` 在插件包 `{}` 中不存在",
+                    manifest.id
+                )));
+            }
         }
-        let by_id = agents_dir.join(format!("{}.md", normalize_agent_id(&a)));
-        if !by_id.is_file() {
-            return Err(MarketError::Validation(format!(
-                "工作流引用的 Agent `{a}` 在插件包中不存在"
-            )));
+        for sk in ref_skills {
+            check_skill_ref(&sk, &owner)?;
         }
-    }
-    for tpl in ref_templates {
-        if !src_dir.join(&tpl).is_file() {
-            return Err(MarketError::Validation(format!(
-                "工作流引用的模板 `{tpl}` 在插件包中不存在"
-            )));
+        for m in ref_mcps {
+            check_mcp_ref(&m, &owner)?;
         }
     }
 
-    Ok((manifest, wf))
+    for aid in hooks.agent_hooks.keys() {
+        let (_, bare) = split_namespaced_id(aid);
+        if !is_valid_slug(bare) {
+            return Err(MarketError::Validation(format!(
+                "hooks.json 中 agent_hooks 键名 `{aid}` 格式非法"
+            )));
+        }
+    }
+
+    Ok(LoadedAssetPlugin {
+        manifest,
+        workflows,
+        agents,
+        skills,
+        mcps,
+        hooks,
+        templates,
+    })
+}
+
+/// 静态校验一个工作流插件包目录的完整性（兼容旧 API；要求至少包含 1 个工作流）。
+pub fn validate_workflow_package_dir(
+    src_dir: &Path,
+) -> Result<(WorkflowPackageManifest, WorkflowSpec), MarketError> {
+    let loaded = inspect_asset_plugin_dir(src_dir)?;
+    let first_wf = loaded.workflows.into_iter().next().ok_or_else(|| {
+        MarketError::Validation(format!(
+            "插件包 `{}` 为纯智能体资产包，不包含工作流定义",
+            loaded.manifest.id
+        ))
+    })?;
+    Ok((loaded.manifest, first_wf.spec))
+}
+
+fn resolve_layout_rel_for_workflow(
+    src_dir: &Path,
+    wf_rel: &str,
+    explicit_layout: Option<&str>,
+) -> Option<String> {
+    if let Some(exp) = explicit_layout.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm = exp.replace('\\', "/");
+        if src_dir.join(&norm).is_file() {
+            return Some(norm);
+        }
+    }
+    let wf_path = Path::new(wf_rel);
+    let parent = wf_path.parent().unwrap_or_else(|| Path::new(""));
+    let stem = wf_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(".zf.yaml").or_else(|| n.strip_suffix(".zf.yml")));
+    let mut candidates = Vec::new();
+    if let Some(st) = stem {
+        candidates.push(parent.join(format!("{st}.zf.layout.json")));
+    }
+    if wf_rel == "workflow.zf.yaml" || wf_rel == "workflow.zf.yml" {
+        candidates.push(PathBuf::from(".zf.layout.json"));
+        candidates.push(PathBuf::from("layout.zf.layout.json"));
+        candidates.push(PathBuf::from("workflow.zf.layout.json"));
+    }
+    for cand in candidates {
+        if src_dir.join(&cand).is_file() {
+            return Some(cand.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    None
 }
 
 fn collect_wf_asset_refs(
     nodes: &[NodeSpec],
     agents: &mut Vec<String>,
     templates: &mut Vec<String>,
+    skills: &mut Vec<String>,
+    mcps: &mut Vec<String>,
 ) {
     for n in nodes {
         if let Some(a) = &n.agent {
             agents.push(a.clone());
         }
+        skills.extend(n.skills.iter().cloned());
+        mcps.extend(n.mcp.iter().cloned());
         for art in &n.artifacts {
             if let Some(t) = &art.template {
                 templates.push(t.clone());
@@ -305,23 +970,19 @@ fn collect_wf_asset_refs(
             if let Some(o) = &sub.orchestrator {
                 agents.push(o.agent.clone());
             }
-            collect_wf_asset_refs(&sub.nodes, agents, templates);
+            collect_wf_asset_refs(&sub.nodes, agents, templates, skills, mcps);
         }
     }
 }
 
-fn is_core_builtin_agent_ref(raw: &str) -> bool {
-    let norm = normalize_agent_id(raw);
-    matches!(norm.as_str(), "orchestrator" | "sub-orchestrator" | "worker")
-}
-
-/// 将源工作流目录打包为确定性 `.zfw` 归档；若传入 `signer`，校验 publisher 一致并写入 `SIGNATURE.toml`。
+/// 将源资产插件目录打包为确定性 `.zfw` 归档；若传入 `signer`，校验 publisher 一致并写入 `SIGNATURE.toml`。
 pub fn pack_signed_workflow_dir(
     src_dir: &Path,
     out_zfw_path: &Path,
     signer: Option<&SigningKeyPair>,
 ) -> Result<WorkflowPackageManifest, MarketError> {
-    let (manifest, _wf) = validate_workflow_package_dir(src_dir)?;
+    let loaded = inspect_asset_plugin_dir(src_dir)?;
+    let manifest = loaded.manifest;
     if let Some(kp) = signer {
         let expected_pub = kp.publisher_id();
         if manifest.publisher != expected_pub {
@@ -460,7 +1121,7 @@ pub fn verify_and_extract_zfw_with_trust(
         .ok_or_else(|| MarketError::Validation("归档缺少 zfw.toml".into()))?;
     let manifest_raw = String::from_utf8(manifest_bytes.clone())
         .map_err(|_| MarketError::Validation("zfw.toml 非 UTF-8".into()))?;
-    let manifest: WorkflowPackageManifest =
+    let mut manifest: WorkflowPackageManifest =
         toml::from_str(&manifest_raw).map_err(|e| MarketError::Toml(e.to_string()))?;
 
     let is_signed = if let Some(sig_bytes) = sig_bytes_opt {
@@ -519,6 +1180,11 @@ pub fn verify_and_extract_zfw_with_trust(
         f.write_all(bytes)?;
     }
 
+    // 兼容旧版省略 entry 字段的单工作流包：存在默认入口文件时自动回填
+    if manifest.entry.trim().is_empty() && dest_dir.join("workflow.zf.yaml").is_file() {
+        manifest.entry = "workflow.zf.yaml".to_string();
+    }
+
     Ok((manifest, is_signed))
 }
 
@@ -558,14 +1224,48 @@ impl LocalMarketCatalog {
     ) -> Result<CatalogEntry, MarketError> {
         let tmp = tempfile_dir("zfw-pub");
         let res = verify_and_extract_zfw_with_trust(zfw_path, &tmp, policy);
+        let (manifest, signed) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(e);
+            }
+        };
+        let inspected = inspect_asset_plugin_dir(&tmp).ok();
         let _ = fs::remove_dir_all(&tmp);
-        let (manifest, signed) = res?;
 
         let bytes = fs::read(zfw_path)?;
         let digest = blake3::hash(&bytes).to_hex().to_string();
         let file_name = format!("{}-{}.zfw", manifest.id, manifest.version);
         let rel = format!("packages/{file_name}");
         fs::write(self.root.join(&rel), &bytes)?;
+
+        let (workflow_ids, agent_ids, skill_ids, mcp_ids, hook_count) = match inspected {
+            Some(loaded) => (
+                loaded
+                    .workflows
+                    .iter()
+                    .map(|w| qualify_id(&manifest.id, &w.local_id))
+                    .collect(),
+                loaded
+                    .agents
+                    .iter()
+                    .map(|a| qualify_id(&manifest.id, &a.local_id))
+                    .collect(),
+                loaded
+                    .skills
+                    .iter()
+                    .map(|s| qualify_id(&manifest.id, &s.local_id))
+                    .collect(),
+                loaded
+                    .mcps
+                    .iter()
+                    .map(|m| qualify_id(&manifest.id, &m.local_id))
+                    .collect(),
+                loaded.hooks.total_count(),
+            ),
+            None => (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0),
+        };
 
         let entry = CatalogEntry {
             id: manifest.id.clone(),
@@ -577,6 +1277,17 @@ impl LocalMarketCatalog {
             archive_rel_path: rel,
             blake3: digest,
             signed,
+            kind: manifest.kind.clone(),
+            source_kind: if manifest.tags.iter().any(|t| t == "official" || t == "builtin") {
+                "official".into()
+            } else {
+                "custom".into()
+            },
+            workflow_ids,
+            agent_ids,
+            skill_ids,
+            mcp_ids,
+            hook_count,
         };
 
         let mut cat = self.load_catalog()?;
@@ -978,5 +1689,141 @@ nodes:
             assert!(inst_dir.join("skills").is_dir());
             assert!(inst_dir.join("templates").is_dir());
         }
+    }
+
+    #[test]
+    fn self_contained_full_asset_plugin_and_agent_only_and_multi_workflow() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. 全量自包含资产插件：workflow + agent + skill + mcp + hook + template
+        let full_dir = tmp.path().join("full-suite");
+        fs::create_dir_all(full_dir.join("agents")).unwrap();
+        fs::create_dir_all(full_dir.join("skills/sec-check")).unwrap();
+        fs::create_dir_all(full_dir.join("mcp")).unwrap();
+        fs::create_dir_all(full_dir.join("hooks")).unwrap();
+        fs::create_dir_all(full_dir.join("templates")).unwrap();
+        fs::write(
+            full_dir.join("zfw.toml"),
+            r#"
+schema = 1
+id = "full-suite"
+name = "全量安全研发套件"
+version = "1.0.0"
+publisher = "ed25519:7q3kx2ab"
+description = "含工作流、智能体、Skill、MCP 与 Hook"
+entry = "workflow.zf.yaml"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            full_dir.join("skills/sec-check/SKILL.md"),
+            "---\nname: Security Check\ndescription: 安全扫描规范\n---\n# Security\n",
+        )
+        .unwrap();
+        fs::write(
+            full_dir.join("mcp/servers.json"),
+            r#"{"mcpServers":{"scanner":{"command":"node","args":["${ZF_PLUGIN_ROOT}/bin/scan.js"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            full_dir.join("hooks/hooks.json"),
+            r#"{"plugin_hooks":[{"id":"audit","kind":"command","event":"PostToolUse","matcher":"*","command":"echo ${ZF_PLUGIN_ROOT}","enabled":true}],"agent_hooks":{"auditor":[{"id":"ag-check","kind":"command","event":"PreToolUse","matcher":"Bash","command":"echo pre","enabled":true}]}}"#,
+        )
+        .unwrap();
+        fs::write(full_dir.join("templates/report.md"), "# 安全报告\n").unwrap();
+        fs::write(
+            full_dir.join("agents/auditor.md"),
+            "---\nschema: zeroflow-agent/v1\nid: auditor\nname: 安全审计师\nrole_kind: executor\nskills:\n  - sec-check\nmcp:\n  - scanner\n---\n执行安全审计。\n",
+        )
+        .unwrap();
+        fs::write(
+            full_dir.join("workflow.zf.yaml"),
+            "schema: zeroflow/v1\nid: audit-flow\nname: 安全审计流\nversion: 1.0.0\norchestrator:\n  agent: zf.core/orchestrator\nnodes:\n  - id: audit\n    order: 1\n    name: 安全审计\n    agent: agents/auditor.md\n    skills:\n      - sec-check\n    mcp:\n      - scanner\n    artifacts:\n      - name: report\n        type: markdown\n        template: templates/report.md\n        path: report/sec.md\n",
+        )
+        .unwrap();
+
+        let loaded = inspect_asset_plugin_dir(&full_dir).unwrap();
+        assert_eq!(loaded.workflows.len(), 1);
+        assert_eq!(loaded.agents.len(), 1);
+        assert_eq!(loaded.skills.len(), 1);
+        assert_eq!(loaded.mcps.len(), 1);
+        assert_eq!(loaded.hooks.total_count(), 2);
+        assert!(loaded.mcps[0].args[0].contains("full-suite"));
+        assert!(!loaded.mcps[0].args[0].contains("${ZF_PLUGIN_ROOT}"));
+
+        let full_zfw = tmp.path().join("full-suite.zfw");
+        pack_asset_plugin_dir(&full_dir, &full_zfw).unwrap();
+        let market = LocalMarketCatalog::open(tmp.path().join("market")).unwrap();
+        let cat = market.publish_archive(&full_zfw).unwrap();
+        assert_eq!(cat.workflow_ids, vec!["full-suite:audit-flow"]);
+        assert_eq!(cat.agent_ids, vec!["full-suite:auditor"]);
+        assert_eq!(cat.skill_ids, vec!["full-suite:sec-check"]);
+        assert_eq!(cat.mcp_ids, vec!["full-suite:scanner"]);
+        assert_eq!(cat.hook_count, 2);
+
+        // 2. 纯智能体资产插件（无工作流）
+        let agent_only = tmp.path().join("agent-pack");
+        fs::create_dir_all(agent_only.join("agents")).unwrap();
+        fs::write(
+            agent_only.join("zfw.toml"),
+            "schema = 1\nid = \"agent-pack\"\nname = \"专家智能体包\"\nversion = \"1.0.0\"\npublisher = \"ed25519:7q3kx2ab\"\n",
+        )
+        .unwrap();
+        fs::write(
+            agent_only.join("agents/mentor.md"),
+            "---\nschema: zeroflow-agent/v1\nid: mentor\nname: 导师\n---\n提供架构评审意见。\n",
+        )
+        .unwrap();
+        let loaded_ao = inspect_asset_plugin_dir(&agent_only).unwrap();
+        assert!(loaded_ao.workflows.is_empty());
+        assert_eq!(loaded_ao.agents.len(), 1);
+        let ao_zfw = tmp.path().join("agent-pack.zfw");
+        pack_asset_plugin_dir(&agent_only, &ao_zfw).unwrap();
+        let ao_cat = market.publish_archive(&ao_zfw).unwrap();
+        assert!(ao_cat.workflow_ids.is_empty());
+        assert_eq!(ao_cat.agent_ids, vec!["agent-pack:mentor"]);
+
+        // 3. 多工作流资产插件
+        let multi = tmp.path().join("multi-wf");
+        fs::create_dir_all(multi.join("workflows")).unwrap();
+        fs::write(
+            multi.join("zfw.toml"),
+            "schema = 1\nid = \"multi-wf\"\nname = \"多流程包\"\nversion = \"1.0.0\"\npublisher = \"ed25519:7q3kx2ab\"\n",
+        )
+        .unwrap();
+        fs::write(
+            multi.join("workflows/flow-a.zf.yaml"),
+            "schema: zeroflow/v1\nid: flow-a\nname: 流程A\nversion: 1.0.0\nnodes:\n  - id: s1\n    order: 1\n    name: S1\n",
+        )
+        .unwrap();
+        fs::write(
+            multi.join("workflows/flow-b.zf.yaml"),
+            "schema: zeroflow/v1\nid: flow-b\nname: 流程B\nversion: 1.0.0\nnodes:\n  - id: s2\n    order: 1\n    name: S2\n",
+        )
+        .unwrap();
+        let loaded_m = inspect_asset_plugin_dir(&multi).unwrap();
+        assert_eq!(loaded_m.workflows.len(), 2);
+
+        // 4. 缺失引用 Skill / MCP 必须拒绝
+        let broken = tmp.path().join("broken-pkg");
+        fs::create_dir_all(broken.join("agents")).unwrap();
+        fs::write(
+            broken.join("zfw.toml"),
+            "schema = 1\nid = \"broken-pkg\"\nname = \"残缺包\"\nversion = \"1.0.0\"\npublisher = \"ed25519:7q3kx2ab\"\n",
+        )
+        .unwrap();
+        fs::write(
+            broken.join("agents/bad.md"),
+            "---\nschema: zeroflow-agent/v1\nid: bad\nname: Bad\nskills:\n  - missing-skill\n---\nPrompt\n",
+        )
+        .unwrap();
+        assert!(inspect_asset_plugin_dir(&broken).is_err());
+
+        fs::write(
+            broken.join("agents/bad.md"),
+            "---\nschema: zeroflow-agent/v1\nid: bad\nname: Bad\nmcp:\n  - missing-mcp\n---\nPrompt\n",
+        )
+        .unwrap();
+        assert!(inspect_asset_plugin_dir(&broken).is_err());
     }
 }

@@ -450,7 +450,9 @@ export interface AgentProfile {
   name: string;
   description: string;
   role_kind: "orchestrator" | "executor" | string;
-  source: "builtin" | "custom" | string;
+  source: "builtin" | "plugin" | "custom" | string;
+  plugin_id?: string | null;
+  readonly?: boolean;
   runtime_id: string | null;
   model_id: string | null;
   reasoning_effort: string | null;
@@ -487,6 +489,7 @@ export interface SharedSkill {
   name: string;
   description: string;
   source: string;
+  plugin_id?: string | null;
   source_path: string | null;
   content_md: string;
   tags: string[];
@@ -506,6 +509,7 @@ export interface SharedMcpServer {
   headers: Record<string, string>;
   env: Record<string, string>;
   source: string;
+  plugin_id?: string | null;
   enabled: boolean;
   tags: string[];
   created_at: string;
@@ -550,6 +554,108 @@ export interface MarketEntry {
   tags: string[];
   archive_rel_path: string;
   blake3: string;
+  signed?: boolean;
+  kind?: string;
+  source_kind?: string;
+  workflow_ids?: string[];
+  agent_ids?: string[];
+  skill_ids?: string[];
+  mcp_ids?: string[];
+  hook_count?: number;
+}
+
+export interface AssetPluginSummary {
+  plugin_id: string;
+  name: string;
+  version: string;
+  publisher: string;
+  description: string;
+  tags: string[];
+  origin: "official" | "imported" | string;
+  enabled: boolean;
+  signed: boolean;
+  blake3: string;
+  install_dir: string;
+  workflow_count: number;
+  agent_count: number;
+  skill_count: number;
+  mcp_count: number;
+  hook_count: number;
+  template_count: number;
+  installed_at: string;
+  updated_at: string;
+}
+
+export interface AssetWorkflow {
+  id: string;
+  local_id: string;
+  name: string;
+  version: string;
+  publisher: string;
+  description: string;
+  tags: string[];
+  source_kind: "official_plugin" | "imported_plugin" | "custom" | string;
+  plugin_id: string | null;
+  plugin_name: string | null;
+  namespace: string | null;
+  readonly: boolean;
+  archive_rel_path: string;
+  blake3: string;
+  signed: boolean;
+  entry_key: string;
+  workflow_rel_path: string;
+}
+
+export interface AssetAgent {
+  id: string;
+  local_id: string;
+  name: string;
+  description: string;
+  role_kind: "orchestrator" | "executor" | string;
+  source_kind: "official_plugin" | "imported_plugin" | "builtin" | "custom" | string;
+  plugin_id: string | null;
+  plugin_name: string | null;
+  namespace: string | null;
+  readonly: boolean;
+  runtime_id: string | null;
+  model_id: string | null;
+  reasoning_effort: string | null;
+  skills: string[];
+  mcps: string[];
+  hooks_count: number;
+  profile: AgentProfile;
+}
+
+export interface AssetMarketCatalog {
+  workflows: AssetWorkflow[];
+  agents: AssetAgent[];
+  plugins: AssetPluginSummary[];
+}
+
+export interface ExportCustomAssetPluginInput {
+  plugin_id: string;
+  name: string;
+  version: string;
+  description?: string;
+  tags?: string[];
+  workflow_ids: string[];
+  agent_ids: string[];
+  extra_skill_ids?: string[];
+  extra_mcp_ids?: string[];
+  output_path: string;
+}
+
+export interface AssetPluginExportResult {
+  plugin_id: string;
+  version: string;
+  output_path: string;
+  blake3: string;
+  workflow_count: number;
+  agent_count: number;
+  skill_count: number;
+  mcp_count: number;
+  hook_count: number;
+  template_count: number;
 }
 
 export interface WorkflowValidationResult {

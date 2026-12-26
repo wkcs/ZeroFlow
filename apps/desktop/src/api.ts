@@ -10,11 +10,15 @@ import type {
   ApprovalVerdict,
   ArtifactPreview,
   ArtifactVersionRecord,
+  AssetMarketCatalog,
+  AssetPluginExportResult,
+  AssetPluginSummary,
   AutonomyProfile,
   ChatAttachmentPreview,
   ChatAttachmentUpload,
   EffectiveNodeConfig,
   EffectiveNodeConfigInput,
+  ExportCustomAssetPluginInput,
   FlowDetail,
   FlowMetricsSummary,
   FlowOverview,
@@ -636,4 +640,39 @@ export const api = {
     isTauriEnv()
       ? call<StudioCopilotResult>("studio_copilot_generate", { request })
       : mockBackend.studioCopilotGenerate(request),
+
+  assetMarketCatalog: (query = "") =>
+    isTauriEnv()
+      ? call<AssetMarketCatalog>("asset_market_catalog", { query })
+      : mockBackend.assetMarketCatalog(query),
+
+  listAssetPlugins: () =>
+    isTauriEnv()
+      ? call<AssetPluginSummary[]>("list_asset_plugins")
+      : mockBackend.listAssetPlugins(),
+
+  importAssetPlugin: (sourcePath: string, overwrite = false) =>
+    isTauriEnv()
+      ? call<AssetPluginSummary>("import_asset_plugin", { sourcePath, overwrite })
+      : mockBackend.importAssetPlugin(sourcePath, overwrite),
+
+  exportAssetPlugin: (pluginId: string, outputPath: string) =>
+    isTauriEnv()
+      ? call<AssetPluginExportResult>("export_asset_plugin", { pluginId, outputPath })
+      : mockBackend.exportAssetPlugin(pluginId, outputPath),
+
+  exportCustomAssetPlugin: (input: ExportCustomAssetPluginInput) =>
+    isTauriEnv()
+      ? call<AssetPluginExportResult>("export_custom_asset_plugin", { input })
+      : mockBackend.exportCustomAssetPlugin(input),
+
+  toggleAssetPlugin: (pluginId: string, enabled: boolean) =>
+    isTauriEnv()
+      ? call<AssetPluginSummary>("toggle_asset_plugin", { pluginId, enabled })
+      : mockBackend.toggleAssetPlugin(pluginId, enabled),
+
+  uninstallAssetPlugin: (pluginId: string) =>
+    isTauriEnv()
+      ? call<void>("uninstall_asset_plugin", { pluginId })
+      : mockBackend.uninstallAssetPlugin(pluginId),
 };

@@ -11,6 +11,7 @@ import { StudioSection } from "./StudioSection";
 interface Props {
   edge: StudioEdgeData;
   scopeNodes: StudioNodeData[];
+  readOnly?: boolean;
   onMutateEdge: (fn: (edge: StudioEdgeData) => void) => void;
   onDeleteEdge: (edgeId: string) => void;
 }
@@ -18,6 +19,7 @@ interface Props {
 export function EdgeInspectorPanel({
   edge,
   scopeNodes,
+  readOnly = false,
   onMutateEdge,
   onDeleteEdge,
 }: Props) {
@@ -49,6 +51,10 @@ export function EdgeInspectorPanel({
         <code className="zf-mono zf-studio-id-chip">{edge.id}</code>
       </div>
 
+      <fieldset
+        disabled={readOnly}
+        style={{ border: "none", padding: 0, margin: 0, minWidth: 0, display: "flex", flexDirection: "column", gap: 10 }}
+      >
       <StudioSection title="连线属性" icon={<GitBranch size={12} />} defaultOpen>
         {sourceOutputs.length > 0 && (
           <Field label="起点出口 (source_output)">
@@ -101,12 +107,15 @@ export function EdgeInspectorPanel({
           />
         </Field>
       </StudioSection>
+      </fieldset>
 
-      <div className="zf-studio-danger-bar">
-        <Button variant="danger" size="sm" onClick={() => onDeleteEdge(edge.id)}>
-          <Trash2 size={13} /> 删除连线
-        </Button>
-      </div>
+      {!readOnly && (
+        <div className="zf-studio-danger-bar">
+          <Button variant="danger" size="sm" onClick={() => onDeleteEdge(edge.id)}>
+            <Trash2 size={13} /> 删除连线
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

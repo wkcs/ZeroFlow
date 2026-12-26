@@ -7,12 +7,16 @@ import type {
   ApprovalVerdict,
   ArtifactPreview,
   ArtifactVersionRecord,
+  AssetMarketCatalog,
+  AssetPluginExportResult,
+  AssetPluginSummary,
   AutonomyProfile,
   ChatAttachmentPreview,
   ChatAttachmentUpload,
   EdgeRecord,
   EffectiveNodeConfig,
   EffectiveNodeConfigInput,
+  ExportCustomAssetPluginInput,
   FlowDetail,
   FlowMetricsSummary,
   FlowOverview,
@@ -3592,4 +3596,137 @@ export const mockBackend = {
       warnings: [],
     };
   },
+
+  assetMarketCatalog: async (query = ""): Promise<AssetMarketCatalog> => {
+    const q = query.trim().toLowerCase();
+    const plugins: AssetPluginSummary[] = [
+      {
+        plugin_id: "feature-delivery",
+        name: "标准特性研发交付流",
+        version: "3.0.0",
+        publisher: "ed25519:official",
+        description: "官方自包含研发交付资产插件",
+        tags: ["official", "sdlc"],
+        origin: "official",
+        enabled: true,
+        signed: false,
+        blake3: "preview-fd",
+        install_dir: "~/.zeroflow/workflows/feature-delivery/3.0.0",
+        workflow_count: 1,
+        agent_count: 6,
+        skill_count: 6,
+        mcp_count: 0,
+        hook_count: 0,
+        template_count: 5,
+        installed_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ];
+    const agents = await mockBackend.listAgents();
+    const workflows = (await mockBackend.marketSearch(q)).map((m) => ({
+      id: m.id === "feature-delivery" ? "feature-delivery:feature-delivery" : m.id,
+      local_id: m.id,
+      name: m.name,
+      version: m.version,
+      publisher: m.publisher,
+      description: m.description,
+      tags: m.tags,
+      source_kind: m.id === "feature-delivery" ? "official_plugin" : "custom",
+      plugin_id: m.id === "feature-delivery" ? "feature-delivery" : null,
+      plugin_name: m.id === "feature-delivery" ? "标准特性研发交付流" : null,
+      namespace: m.id === "feature-delivery" ? "feature-delivery" : null,
+      readonly: m.id === "feature-delivery",
+      archive_rel_path: m.archive_rel_path,
+      blake3: m.blake3,
+      signed: false,
+      entry_key: `${m.id}@${m.version}`,
+      workflow_rel_path: "workflow.zf.yaml",
+    }));
+    const assetAgents = agents
+      .filter((a) => !q || a.id.toLowerCase().includes(q) || a.name.toLowerCase().includes(q))
+      .map((a) => ({
+        id: a.id,
+        local_id: a.id.includes(":") ? a.id.split(":")[1] : a.id,
+        name: a.name,
+        description: a.description,
+        role_kind: a.role_kind,
+        source_kind: a.source === "builtin" ? "builtin" : a.source === "plugin" ? "imported_plugin" : "custom",
+        plugin_id: a.plugin_id ?? null,
+        plugin_name: a.plugin_id ?? null,
+        namespace: a.plugin_id ?? null,
+        readonly: Boolean(a.readonly || a.source === "plugin"),
+        runtime_id: a.runtime_id,
+        model_id: a.model_id,
+        reasoning_effort: a.reasoning_effort,
+        skills: a.skills,
+        mcps: a.mcps,
+        hooks_count: a.hooks.length,
+        profile: a,
+      }));
+    return { workflows, agents: assetAgents, plugins };
+  },
+
+  listAssetPlugins: async (): Promise<AssetPluginSummary[]> =>
+    (await mockBackend.assetMarketCatalog("")).plugins,
+
+  importAssetPlugin: async (sourcePath: string, _overwrite = false): Promise<AssetPluginSummary> => ({
+    plugin_id: "preview-imported",
+    name: "预览导入插件",
+    version: "1.0.0",
+    publisher: "preview",
+    description: `模拟导入：${sourcePath}`,
+    tags: ["imported"],
+    origin: "imported",
+    enabled: true,
+    signed: false,
+    blake3: "preview-blake3",
+    install_dir: sourcePath,
+    workflow_count: 1,
+    agent_count: 1,
+    skill_count: 1,
+    mcp_count: 0,
+    hook_count: 0,
+    template_count: 0,
+    installed_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  }),
+
+  exportAssetPlugin: async (
+    pluginId: string,
+    outputPath: string
+  ): Promise<AssetPluginExportResult> => ({
+    plugin_id: pluginId,
+    version: "1.0.0",
+    output_path: outputPath,
+    blake3: "preview-blake3",
+    workflow_count: 1,
+    agent_count: 1,
+    skill_count: 1,
+    mcp_count: 0,
+    hook_count: 0,
+    template_count: 0,
+  }),
+
+  exportCustomAssetPlugin: async (
+    input: ExportCustomAssetPluginInput
+  ): Promise<AssetPluginExportResult> => ({
+    plugin_id: input.plugin_id,
+    version: input.version,
+    output_path: input.output_path,
+    blake3: "preview-blake3",
+    workflow_count: input.workflow_ids.length,
+    agent_count: input.agent_ids.length,
+    skill_count: input.extra_skill_ids?.length ?? 0,
+    mcp_count: input.extra_mcp_ids?.length ?? 0,
+    hook_count: 0,
+    template_count: 0,
+  }),
+
+  toggleAssetPlugin: async (pluginId: string, enabled: boolean): Promise<AssetPluginSummary> => ({
+    ...(await mockBackend.listAssetPlugins())[0],
+    plugin_id: pluginId,
+    enabled,
+  }),
+
+  uninstallAssetPlugin: async (_pluginId: string): Promise<void> => {},
 };

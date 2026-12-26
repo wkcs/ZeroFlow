@@ -103,9 +103,13 @@ pub struct AgentManifest {
     pub tools_policy: ToolsPolicy,
 }
 
-/// 将诸如 `builtins/agents/developer.md`、`zf.core/orchestrator`、`zf.builtin/developer`、`developer` 规范化为 Agent ID。
+/// 将诸如 `builtins/agents/developer.md`、`zf.core/orchestrator`、`zf.builtin/developer`、`developer` 规范化为 Agent ID；
+/// 若为带插件命名空间的 `<plugin_id>:<local_id>`（不含路径分隔符），保留完整命名空间。
 pub fn normalize_agent_id(raw: &str) -> String {
     let trimmed = raw.trim().replace('\\', "/");
+    if trimmed.contains(':') && !trimmed.contains('/') {
+        return trimmed.strip_suffix(".md").unwrap_or(&trimmed).to_string();
+    }
     let no_prefix = trimmed
         .strip_prefix("zf.core/")
         .or_else(|| trimmed.strip_prefix("zf.builtin/"))

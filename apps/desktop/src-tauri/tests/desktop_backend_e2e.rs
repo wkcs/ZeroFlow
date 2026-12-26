@@ -507,7 +507,7 @@ async fn builtin_workflow_cannot_be_overwritten_but_can_be_forked_and_renamed() 
         })
         .unwrap_err();
     assert!(
-        err.contains("内置工作流") && err.contains("重命名"),
+        err.contains("内置工作流") && err.contains("只读") && err.contains("派生"),
         "unexpected error: {err}"
     );
 
@@ -835,4 +835,332 @@ nodes:
     assert!(tool_msg.content.contains("暂停工作流，等待运行时维护"));
 
     state.shutdown().await;
+}
+
+#[tokio::test]
+async fn asset_market_namespace_isolation_import_export_and_readonly_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_a = dir.path().join("instance_a");
+    let data_b = dir.path().join("instance_b");
+    let state_a = DesktopAppState::boot(data_a, repo_root()).await.unwrap();
+
+    // 1. 官方资产插件出现在 plugins (category = "asset")，且同名 developer 在不同命名空间下完全隔离
+    let plugins_a = state_a.svc_list_plugins();
+    let asset_plugins: Vec<_> = plugins_a.iter().filter(|p| p.category == "asset").collect();
+    assert!(asset_plugins.iter().any(|p| p.name == "feature-delivery"));
+    assert!(asset_plugins.iter().any(|p| p.name == "hotfix-triage"));
+
+    let catalog_a = state_a.svc_asset_market_catalog("").unwrap();
+    assert!(catalog_a
+        .workflows
+        .iter()
+        .any(|w| w.id == "feature-delivery:feature-delivery" && w.readonly));
+    assert!(catalog_a
+        .workflows
+        .iter()
+        .any(|w| w.id == "hotfix-triage:hotfix-triage" && w.readonly));
+    assert!(catalog_a
+        .agents
+        .iter()
+        .any(|a| a.id == "feature-delivery:developer" && a.readonly));
+    assert!(catalog_a
+        .agents
+        .iter()
+        .any(|a| a.id == "hotfix-triage:developer" && a.readonly));
+
+    // 2. 官方插件资产严格只读：禁止修改/删除插件 Agent、禁止覆写/单删插件工作流、禁止自定义 ID 含 `:`
+    let fd_dev = state_a
+        .svc_list_agents()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == "feature-delivery:developer")
+        .unwrap();
+    assert!(state_a
+        .svc_save_agent(AgentProfileInput {
+            id: fd_dev.id.clone(),
+            name: "被篡改".into(),
+            description: String::new(),
+            role_kind: "executor".into(),
+            runtime_id: None,
+            model_id: None,
+            reasoning_effort: None,
+            skills: vec![],
+            mcps: vec![],
+            hooks: vec![],
+            cli_tools: vec![],
+            tools_policy: ToolsPolicy::default(),
+            env: BTreeMap::new(),
+            system_prompt: "hack".into(),
+        })
+        .is_err());
+    assert!(state_a.svc_delete_agent(&fd_dev.id).is_err());
+    assert!(state_a
+        .svc_save_agent(AgentProfileInput {
+            id: "bad:name".into(),
+            name: "Bad".into(),
+            description: String::new(),
+            role_kind: "executor".into(),
+            runtime_id: None,
+            model_id: None,
+            reasoning_effort: None,
+            skills: vec![],
+            mcps: vec![],
+            hooks: vec![],
+            cli_tools: vec![],
+            tools_policy: ToolsPolicy::default(),
+            env: BTreeMap::new(),
+            system_prompt: "bad".into(),
+        })
+        .is_err());
+    assert!(state_a
+        .svc_market_delete_workflow("feature-delivery:feature-delivery", "3.0.0")
+        .is_err());
+    assert!(state_a
+        .svc_market_save_package_file("feature-delivery", "3.0.0", "agents/hack.md", "# no")
+        .is_err());
+
+    // 3. 创建本地自定义 Skill + MCP + Agent (含 Command Hook) + Workflow，打包导出为自包含 `.zfw`
+    let sk_dir = dir.path().join("custom_sk").join("sec-audit");
+    std::fs::create_dir_all(&sk_dir).unwrap();
+    std::fs::write(
+        sk_dir.join("SKILL.md"),
+        "---\nname: Sec Audit\ndescription: 安全审计指南\n---\n# Security Audit\n",
+    )
+    .unwrap();
+    state_a
+        .svc_import_skill_from_path(&sk_dir.display().to_string())
+        .unwrap();
+    state_a
+        .svc_save_shared_mcp(SharedMcpInput {
+            id: "sec-mcp".into(),
+            name: "Sec MCP".into(),
+            description: "安全工具".into(),
+            transport: "stdio".into(),
+            command: Some("node".into()),
+            args: vec!["server.js".into()],
+            url: None,
+            headers: BTreeMap::new(),
+            env: BTreeMap::new(),
+            enabled: true,
+            tags: vec!["security".into()],
+        })
+        .unwrap();
+    state_a
+        .svc_save_agent(AgentProfileInput {
+            id: "sec-reviewer".into(),
+            name: "安全审查员".into(),
+            description: "执行安全审计".into(),
+            role_kind: "executor".into(),
+            runtime_id: None,
+            model_id: None,
+            reasoning_effort: None,
+            skills: vec!["sec-audit".into()],
+            mcps: vec!["sec-mcp".into()],
+            hooks: vec![AgentHookConfig {
+                id: "sec-hook".into(),
+                kind: AgentHookKind::Command,
+                event: "PreToolUse".into(),
+                matcher: "Bash".into(),
+                command: "echo sec-check".into(),
+                timeout_ms: Some(5000),
+                enabled: true,
+            }],
+            cli_tools: vec!["zf".into()],
+            tools_policy: ToolsPolicy::default(),
+            env: BTreeMap::new(),
+            system_prompt: "你负责执行安全审查。".into(),
+        })
+        .unwrap();
+    let custom_wf_yaml = r#"
+schema: zeroflow/v1
+id: sec-flow
+name: 安全检查流
+version: 1.0.0
+orchestrator:
+  agent: zf.core/orchestrator
+nodes:
+  - id: scan
+    order: 1
+    name: 安全扫描
+    agent: sec-reviewer
+"#;
+    state_a
+        .svc_market_publish_from_yaml(MarketPublishParams {
+            id: "sec-flow",
+            name: "安全检查流",
+            version: "1.0.0",
+            description: "自定义安全流",
+            tags: vec!["security".into()],
+            workflow_yaml: custom_wf_yaml,
+            layout_json: None,
+        })
+        .unwrap();
+
+    let exported_path = dir.path().join("sec-suite-1.0.0.zfw");
+    let export_res = state_a
+        .svc_export_custom_asset_plugin(zf_workbench::ExportCustomAssetPluginInput {
+            plugin_id: "sec-suite".into(),
+            name: "安全套件".into(),
+            version: "1.0.0".into(),
+            description: "自包含安全资产插件".into(),
+            tags: vec!["security".into()],
+            workflow_ids: vec!["sec-flow".into()],
+            agent_ids: vec!["sec-reviewer".into()],
+            extra_skill_ids: vec![],
+            extra_mcp_ids: vec![],
+            extra_hooks: vec![],
+            output_path: exported_path.display().to_string(),
+        })
+        .unwrap();
+    assert_eq!(export_res.workflow_count, 1);
+    assert_eq!(export_res.agent_count, 1);
+    assert_eq!(export_res.skill_count, 1);
+    assert_eq!(export_res.mcp_count, 1);
+    assert!(export_res.hook_count >= 1);
+    assert!(exported_path.is_file());
+
+    // 4. 在全新的空白实例 B 导入该 `.zfw`，验证完全自包含、命名空间隔离、只读保护与启停/卸载闭环
+    let state_b = DesktopAppState::boot(data_b, repo_root()).await.unwrap();
+    let imported = state_b
+        .svc_import_asset_plugin(&exported_path.display().to_string(), false)
+        .unwrap();
+    assert_eq!(imported.plugin_id, "sec-suite");
+    assert_eq!(imported.origin, "imported");
+    assert_eq!(imported.workflow_count, 1);
+    assert_eq!(imported.agent_count, 1);
+    assert_eq!(imported.skill_count, 1);
+    assert_eq!(imported.mcp_count, 1);
+    assert!(imported.hook_count >= 1);
+
+    // 确认在实例 B 插件列表中可见（category = "asset"）
+    assert!(state_b
+        .svc_list_plugins()
+        .iter()
+        .any(|p| p.category == "asset" && p.name == "sec-suite" && p.state == "Active"));
+
+    // 确认命名空间资产可见且不可直接编辑或单删
+    let cat_b = state_b.svc_asset_market_catalog("sec-suite").unwrap();
+    assert!(cat_b
+        .workflows
+        .iter()
+        .any(|w| w.id == "sec-suite:sec-flow" && w.readonly));
+    assert!(cat_b
+        .agents
+        .iter()
+        .any(|a| a.id == "sec-suite:sec-reviewer" && a.readonly));
+    assert!(state_b.svc_delete_agent("sec-suite:sec-reviewer").is_err());
+    assert!(state_b.svc_delete_shared_skill("sec-suite:sec-audit").is_err());
+    assert!(state_b.svc_delete_shared_mcp("sec-suite:sec-mcp").is_err());
+    assert!(state_b
+        .svc_market_save_package_file("sec-suite", "1.0.0", "agents/x.md", "# no")
+        .is_err());
+
+    // 确认停用后命名空间工作流与智能体暂时下线，重新启用后恢复
+    state_b.svc_toggle_asset_plugin("sec-suite", false).unwrap();
+    let cat_disabled = state_b.svc_asset_market_catalog("sec-suite").unwrap();
+    assert!(cat_disabled.workflows.is_empty());
+    assert!(cat_disabled.agents.is_empty());
+    state_b.svc_toggle_asset_plugin("sec-suite", true).unwrap();
+    let cat_reenabled = state_b.svc_asset_market_catalog("sec-suite").unwrap();
+    assert_eq!(cat_reenabled.workflows.len(), 1);
+    assert_eq!(cat_reenabled.agents.len(), 1);
+
+    // 确认 execenv 写入时将插件 MCP 的 `:` 转为 `__`，并注入插件 Hooks
+    let prep = zf_orchestrator::execenv::prepare_exec_env(zf_orchestrator::execenv::ExecEnvSpec {
+        workspace_root: dir.path(),
+        templates_and_builtins_root: &repo_root(),
+        package_root: Some(std::path::Path::new(&imported.install_dir)),
+        socket_endpoint: "pipe://test",
+        run_token: "tok",
+        flow_id: "f-sec",
+        node_key: "scan",
+        agent_run_id: None,
+        parent_run_id: None,
+        eff: &zf_contracts::dsl::EffectiveNodeConfig {
+            runtime: "claude-code".into(),
+            custom_hooks: vec![AgentHookConfig {
+                id: "sec-hook".into(),
+                kind: AgentHookKind::Command,
+                event: "PreToolUse".into(),
+                matcher: "Bash".into(),
+                command: "echo sec-check".into(),
+                timeout_ms: Some(5000),
+                enabled: true,
+            }],
+            ..Default::default()
+        },
+        security_floor: &zf_contracts::dsl::SecurityFloor::default(),
+        resolved_skills: &[],
+        available_extra_skills: &[],
+        resolved_mcps: &[zf_orchestrator::execenv::ResolvedMcpServer {
+            id: "sec-suite:sec-mcp".into(),
+            transport: "stdio".into(),
+            command: Some("node".into()),
+            args: vec!["server.js".into()],
+            url: None,
+            headers: BTreeMap::new(),
+            env: BTreeMap::new(),
+        }],
+        prompt: "scan".into(),
+        attachments: vec![],
+        upstream_recall_hints: &[],
+        rework_context: None,
+        resume_session_id: None,
+        timeout_ms: 60_000,
+        semantic_inactivity_ms: 10_000,
+    })
+    .unwrap();
+    let mcp_txt = std::fs::read_to_string(&prep.mcp_config_path).unwrap();
+    assert!(mcp_txt.contains("sec-suite__sec-mcp"));
+    assert!(!mcp_txt.contains("\"sec-suite:sec-mcp\""));
+    let hooks_txt = std::fs::read_to_string(&prep.hooks_config_path).unwrap();
+    assert!(hooks_txt.contains("echo sec-check"));
+
+    // 确认导出已安装插件与卸载清理闭环
+    let re_export = dir.path().join("sec-suite-reexport.zfw");
+    let re_res = state_b
+        .svc_export_asset_plugin("sec-suite", &re_export.display().to_string())
+        .unwrap();
+    assert!(re_export.is_file());
+    assert_eq!(re_res.agent_count, 1);
+
+    state_b.svc_uninstall_asset_plugin("sec-suite").unwrap();
+    assert!(!state_b
+        .svc_list_plugins()
+        .iter()
+        .any(|p| p.category == "asset" && p.name == "sec-suite"));
+    assert!(state_b
+        .svc_asset_market_catalog("sec-suite")
+        .unwrap()
+        .agents
+        .is_empty());
+
+    // 5. 纯智能体资产插件（无工作流）导入 -> 只读验证 -> 卸载闭环
+    let agent_only_dir = dir.path().join("mentor-pack");
+    std::fs::create_dir_all(agent_only_dir.join("agents")).unwrap();
+    std::fs::write(
+        agent_only_dir.join("zfw.toml"),
+        "schema = 1\nid = \"mentor-pack\"\nname = \"导师智能体包\"\nversion = \"1.0.0\"\npublisher = \"ed25519:7q3kx2ab\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        agent_only_dir.join("agents/mentor.md"),
+        "---\nschema: zeroflow-agent/v1\nid: mentor\nname: 架构导师\n---\n提供架构评审意见。\n",
+    )
+    .unwrap();
+    let ao_imp = state_b
+        .svc_import_asset_plugin(&agent_only_dir.display().to_string(), false)
+        .unwrap();
+    assert_eq!(ao_imp.workflow_count, 0);
+    assert_eq!(ao_imp.agent_count, 1);
+    assert!(state_b
+        .svc_asset_market_catalog("mentor-pack")
+        .unwrap()
+        .agents
+        .iter()
+        .any(|a| a.id == "mentor-pack:mentor" && a.readonly));
+    state_b.svc_uninstall_asset_plugin("mentor-pack").unwrap();
+
+    state_a.shutdown().await;
+    state_b.shutdown().await;
 }

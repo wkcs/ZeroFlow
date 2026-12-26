@@ -25,6 +25,9 @@ interface Props {
   agents: AgentProfile[];
   runtimeConfigs: RuntimeView[];
   isBuiltinWorkflow?: boolean;
+  readOnly?: boolean;
+  pluginLabel?: string | null;
+  onRequestFork?: () => void;
   onUpdateDoc: (mutator: (doc: StudioWorkflowDoc) => void) => void;
 }
 
@@ -239,6 +242,9 @@ export function WorkflowInspectorPanel({
   agents,
   runtimeConfigs,
   isBuiltinWorkflow = false,
+  readOnly = false,
+  pluginLabel,
+  onRequestFork,
   onUpdateDoc,
 }: Props) {
   const idValid = isValidSlug(doc.id ?? "");
@@ -280,15 +286,27 @@ export function WorkflowInspectorPanel({
 
   return (
     <div className="zf-studio-inspector-stack">
-      {isBuiltinWorkflow && (
-        <div className="zf-studio-builtin-notice">
-          <Lock size={13} className="zf-studio-builtin-notice-icon" />
-          <span>
-            当前为市场内置工作流（<code className="zf-inline-code">{doc.id}</code>
-            ），不可直接覆盖修改；编排完成后点击「发布」将提示重命名并另存为自定义工作流。
-          </span>
+      {(isBuiltinWorkflow || readOnly) && (
+        <div className="zf-studio-builtin-notice" style={{ flexDirection: "column", alignItems: "flex-start", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "flex-start", gap: 6 }}>
+            <Lock size={13} className="zf-studio-builtin-notice-icon" />
+            <span>
+              当前工作流来自资产插件{" "}
+              <code className="zf-inline-code">{pluginLabel || doc.id}</code>
+              ，为只读模式，不可直接编辑；如需定制，请先派生为自定义工作流副本。
+            </span>
+          </div>
+          {onRequestFork && (
+            <Button variant="secondary" size="xs" onClick={onRequestFork}>
+              派生为自定义副本
+            </Button>
+          )}
         </div>
       )}
+      <fieldset
+        disabled={readOnly}
+        style={{ border: "none", padding: 0, margin: 0, minWidth: 0, display: "flex", flexDirection: "column", gap: 10 }}
+      >
       <StudioSection title="基本信息" icon={<Info size={12} />} defaultOpen>
         <Field label="工作流名称 (name)">
           <Input
@@ -543,6 +561,7 @@ export function WorkflowInspectorPanel({
           </label>
         </div>
       </StudioSection>
+      </fieldset>
     </div>
   );
 }

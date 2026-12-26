@@ -170,7 +170,7 @@ export function StudioWorkflowSwitcher({
             )}
 
             <div className="zf-studio-switcher-menu-head is-section">
-              <span>市场内置工作流（只读保护）</span>
+              <span>资产插件工作流（只读）</span>
               <Badge variant="info" className="zf-tabular">
                 {builtinWorkflows.length}
               </Badge>

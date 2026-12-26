@@ -2847,7 +2847,7 @@ export function FlowDetailView({
               checked={pbPublishMarket}
               onChange={(e) => setPbPublishMarket(e.target.checked)}
             />
-            <span>同步打包发布到本地工作流市场（.zfw），便于全项目复用与多文件资产编辑</span>
+            <span>同步打包发布到本地资产集市（.zfw），便于全项目复用与自包含分发</span>
           </label>
         </div>
       </Modal>

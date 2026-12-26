@@ -255,6 +255,13 @@ pub fn run() {
             commands::market_save_package_file,
             commands::market_delete_package_file,
             commands::studio_copilot_generate,
+            commands::asset_market_catalog,
+            commands::list_asset_plugins,
+            commands::import_asset_plugin,
+            commands::export_asset_plugin,
+            commands::export_custom_asset_plugin,
+            commands::toggle_asset_plugin,
+            commands::uninstall_asset_plugin,
         ])
         .run(tauri::generate_context!())
         .expect("启动 ZeroFlow Tauri 桌面工作台失败");

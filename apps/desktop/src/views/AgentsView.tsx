@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   Lock,
   Plus,
   RotateCcw,
@@ -13,6 +14,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../api";
+import { isReadonlyPluginAgent, splitNamespacedId } from "../components/studio/studioModel";
 import {
   Badge,
   Button,
@@ -119,6 +121,7 @@ export function AgentsView({
   const [selectedId, setSelectedId] = useState<string>(agents[0]?.id ?? "");
   const [isNew, setIsNew] = useState(false);
   const [query, setQuery] = useState("");
+  const [sourceFilter, setSourceFilter] = useState<"all" | "custom" | "builtin" | "plugin">("all");
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -206,20 +209,61 @@ export function AgentsView({
   const effectiveModelObj = selectedModelObj ?? defaultModelObj;
   const supportedEfforts = effectiveModelObj?.supported_reasoning_efforts ?? [];
 
+  const isPluginReadonly = !isNew && isReadonlyPluginAgent(selected);
+
   const filteredAgents = agents.filter((a) => {
+    if (sourceFilter === "plugin" && !isReadonlyPluginAgent(a)) return false;
+    if (sourceFilter === "builtin" && a.source !== "builtin") return false;
+    if (sourceFilter === "custom" && (a.source === "builtin" || isReadonlyPluginAgent(a))) return false;
     const q = query.trim().toLowerCase();
     if (!q) return true;
     return (
       a.id.toLowerCase().includes(q) ||
       a.name.toLowerCase().includes(q) ||
-      a.description.toLowerCase().includes(q)
+      a.description.toLowerCase().includes(q) ||
+      (a.plugin_id ?? "").toLowerCase().includes(q)
     );
   });
 
+  const handleForkPluginAgent = () => {
+    if (!selected) return;
+    const { localId } = splitNamespacedId(selected.id);
+    const baseSlug = (localId || selected.id).replace(/[^a-z0-9_-]/gi, "-").toLowerCase();
+    setIsNew(true);
+    setId(`${baseSlug}-custom`);
+    setName(`${selected.name} (自定义)`);
+    setDescription(selected.description);
+    setRoleKind(selected.role_kind);
+    setRuntimeId(selected.runtime_id ?? "");
+    setModelId(selected.model_id ?? "");
+    setReasoningEffort(selected.reasoning_effort ?? "");
+    setAllowShell(selected.tools_policy.allow_shell);
+    setAllowFileWrite(selected.tools_policy.allow_file_write);
+    setWorktreeIsolation(selected.tools_policy.worktree_isolation ?? "");
+    setDisallowedText(selected.tools_policy.disallowed_tools.join(", "));
+    setSkills(selected.skills.filter((s) => !s.includes(":")));
+    setMcps(Array.from(new Set(["zeroflow-core", ...selected.mcps.filter((m) => !m.includes(":"))])));
+    setAuditEnabled(true);
+    setCustomHooks(
+      selected.hooks.filter((h) => h.kind === "command").map((h) => ({ ...h }))
+    );
+    setEnvPairs(Object.entries(selected.env).map(([key, value]) => ({ key, value })));
+    setSystemPrompt(selected.system_prompt);
+    toast.info(`已基于「${selected.id}」创建自定义草稿，请确认 ID 后保存`);
+  };
+
   const handleSave = async () => {
+    if (isPluginReadonly) {
+      toast.err("插件导入的智能体为只读，请先派生为自定义角色");
+      return;
+    }
     const cleanId = id.trim();
     if (!cleanId) {
       toast.err("请填写 Agent ID");
+      return;
+    }
+    if (isNew && cleanId.includes(":")) {
+      toast.err("自定义智能体 ID 不能包含 `:`（保留给资产插件命名空间）");
       return;
     }
     setSaving(true);
@@ -285,7 +329,7 @@ export function AgentsView({
   };
 
   const handleDelete = async () => {
-    if (!selected || selected.source === "builtin") return;
+    if (!selected || selected.source === "builtin" || isReadonlyPluginAgent(selected)) return;
     setSaving(true);
     try {
       await api.deleteAgent(selected.id);
@@ -322,10 +366,29 @@ export function AgentsView({
           <PanelBody>
             <Input
               leftIcon={<Search size={13} />}
-              placeholder="搜索角色名称或 ID..."
+              placeholder="搜索角色名称、ID 或插件命名空间..."
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
+            <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+              {(
+                [
+                  { id: "all", label: "全部" },
+                  { id: "plugin", label: "插件导入" },
+                  { id: "builtin", label: "核心内置" },
+                  { id: "custom", label: "自定义" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={`zf-studio-toggle-chip ${sourceFilter === opt.id ? "is-active" : ""}`.trim()}
+                  onClick={() => setSourceFilter(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
 
             {filteredAgents.length === 0 ? (
               <EmptyState icon={<Bot size={16} />} title="暂无匹配 Agent" />
@@ -333,6 +396,7 @@ export function AgentsView({
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 {filteredAgents.map((a) => {
                   const isSelected = !isNew && selected?.id === a.id;
+                  const isPlugin = isReadonlyPluginAgent(a);
                   return (
                     <Card
                       key={a.id}
@@ -351,9 +415,15 @@ export function AgentsView({
                           <Badge variant={a.role_kind === "orchestrator" ? "accent" : "neutral"}>
                             {a.role_kind === "orchestrator" ? "编排" : "执行"}
                           </Badge>
-                          <Badge variant={a.source === "builtin" ? "ok" : "warn"}>
-                            {a.source === "builtin" ? "内置" : "自定义"}
-                          </Badge>
+                          {isPlugin ? (
+                            <Badge variant="info">
+                              <Lock size={9} /> {a.plugin_id ?? "插件"}
+                            </Badge>
+                          ) : (
+                            <Badge variant={a.source === "builtin" ? "ok" : "warn"}>
+                              {a.source === "builtin" ? "内置" : "自定义"}
+                            </Badge>
+                          )}
                         </div>
                       </div>
 
@@ -407,8 +477,26 @@ export function AgentsView({
                 }
               />
 
-              {/* v4.0 单页渐进式表单（废除 6 个割裂子 Tab 与废弃 CLI 字段） */}
+              {/* v4.0 单页渐进式表单（插件导入智能体全只读锁定） */}
               <PanelBody style={{ gap: 16 }}>
+                {isPluginReadonly && selected && (
+                  <div className="zf-asset-readonly-banner">
+                    <div style={{ display: "flex", alignItems: "flex-start", gap: 6 }}>
+                      <Lock size={13} style={{ flexShrink: 0, marginTop: 2 }} />
+                      <span>
+                        此智能体来自资产插件 <code className="zf-inline-code">{selected.plugin_id ?? "plugin"}</code>
+                        （命名空间 <code className="zf-inline-code">{selected.id}</code>），不可直接编辑或单独删除。如需定制，请点击「派生为自定义智能体」。
+                      </span>
+                    </div>
+                    <Button variant="secondary" size="xs" onClick={handleForkPluginAgent}>
+                      <Copy size={12} /> 派生为自定义智能体
+                    </Button>
+                  </div>
+                )}
+                <fieldset
+                  disabled={isPluginReadonly}
+                  style={{ border: "none", padding: 0, margin: 0, minWidth: 0, display: "flex", flexDirection: "column", gap: 16 }}
+                >
                 <section className="zf-agent-form-block">
                   <div className="zf-agent-form-block-title">身份与执行模型</div>
                   <div className="zf-form-grid-2">
@@ -774,6 +862,7 @@ export function AgentsView({
                     </div>
                   )}
                 </section>
+                </fieldset>
               </PanelBody>
 
               <PanelFooter>
@@ -788,7 +877,7 @@ export function AgentsView({
                       <RotateCcw size={13} /> 重置为内置默认
                     </Button>
                   )}
-                  {!isNew && selected && selected.source !== "builtin" && (
+                  {!isNew && selected && selected.source !== "builtin" && !isPluginReadonly && (
                     <Button
                       variant="danger"
                       size="sm"
@@ -798,15 +887,26 @@ export function AgentsView({
                       <Trash2 size={13} /> 删除
                     </Button>
                   )}
+                  {isPluginReadonly && (
+                    <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
+                      如需移除此智能体，请前往「设置 → 插件」卸载所属资产插件
+                    </span>
+                  )}
                 </div>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={saving || !id.trim()}
-                  onClick={() => void handleSave()}
-                >
-                  <Save size={14} /> {saving ? "保存中..." : "保存角色"}
-                </Button>
+                {isPluginReadonly ? (
+                  <Button variant="primary" size="sm" onClick={handleForkPluginAgent}>
+                    <Copy size={14} /> 派生为自定义智能体
+                  </Button>
+                ) : (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={saving || !id.trim()}
+                    onClick={() => void handleSave()}
+                  >
+                    <Save size={14} /> {saving ? "保存中..." : "保存角色"}
+                  </Button>
+                )}
               </PanelFooter>
             </>
           )}

@@ -39,8 +39,9 @@ use zf_vault::{ArtifactVault, WorkspaceToml};
 
 use crate::state::{
     copy_dir_recursive, expand_tilde, parse_skill_title_and_desc, remove_agent_from_disk,
-    reset_builtin_agent_from_md, sync_agent_to_disk, sync_disk_skills_into_store,
-    sync_hooks_to_disk, sync_mcps_to_disk, user_home_dir, WorkbenchBackend,
+    reset_builtin_agent_from_md, sync_agent_to_disk, sync_asset_plugin_into_store,
+    sync_disk_skills_into_store, sync_hooks_to_disk, sync_mcps_to_disk, user_home_dir,
+    WorkbenchBackend,
 };
 
 #[derive(Debug, Clone)]
@@ -52,6 +53,124 @@ pub struct MarketPublishParams<'a> {
     pub tags: Vec<String>,
     pub workflow_yaml: &'a str,
     pub layout_json: Option<String>,
+}
+
+/// 资产插件摘要 DTO（用于资产集市与插件管理视图）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetPluginSummaryDto {
+    pub plugin_id: String,
+    pub name: String,
+    pub version: String,
+    pub publisher: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    /// `"official"` | `"imported"`
+    pub origin: String,
+    pub enabled: bool,
+    pub signed: bool,
+    pub blake3: String,
+    pub install_dir: String,
+    pub workflow_count: usize,
+    pub agent_count: usize,
+    pub skill_count: usize,
+    pub mcp_count: usize,
+    pub hook_count: usize,
+    pub template_count: usize,
+    pub installed_at: String,
+    pub updated_at: String,
+}
+
+/// 资产集市中的工作流条目 DTO（支持插件命名空间 `<plugin_id>:<local_id>` 与本地自定义工作流）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetWorkflowDto {
+    /// 唯一标识（插件工作流为 `<plugin_id>:<local_id>`；自定义工作流为 `<id>`）
+    pub id: String,
+    pub local_id: String,
+    pub name: String,
+    pub version: String,
+    pub publisher: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    /// `"official_plugin"` | `"imported_plugin"` | `"custom"`
+    pub source_kind: String,
+    pub plugin_id: Option<String>,
+    pub plugin_name: Option<String>,
+    pub namespace: Option<String>,
+    pub readonly: bool,
+    pub archive_rel_path: String,
+    pub blake3: String,
+    pub signed: bool,
+    pub entry_key: String,
+    pub workflow_rel_path: String,
+}
+
+/// 资产集市中的智能体条目 DTO（支持插件命名空间 `<plugin_id>:<local_id>`、核心内置与自定义）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetAgentDto {
+    pub id: String,
+    pub local_id: String,
+    pub name: String,
+    pub description: String,
+    pub role_kind: String,
+    /// `"official_plugin"` | `"imported_plugin"` | `"builtin"` | `"custom"`
+    pub source_kind: String,
+    pub plugin_id: Option<String>,
+    pub plugin_name: Option<String>,
+    pub namespace: Option<String>,
+    pub readonly: bool,
+    pub runtime_id: Option<String>,
+    pub model_id: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub skills: Vec<String>,
+    pub mcps: Vec<String>,
+    pub hooks_count: usize,
+    pub profile: AgentProfileRecord,
+}
+
+/// 资产集市统一检索响应。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetMarketCatalogDto {
+    pub workflows: Vec<AssetWorkflowDto>,
+    pub agents: Vec<AssetAgentDto>,
+    pub plugins: Vec<AssetPluginSummaryDto>,
+}
+
+/// 将用户本地自定义资产勾选打包导出为自包含资产插件的请求参数。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportCustomAssetPluginInput {
+    pub plugin_id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub workflow_ids: Vec<String>,
+    #[serde(default)]
+    pub agent_ids: Vec<String>,
+    #[serde(default)]
+    pub extra_skill_ids: Vec<String>,
+    #[serde(default)]
+    pub extra_mcp_ids: Vec<String>,
+    #[serde(default)]
+    pub extra_hooks: Vec<AgentHookConfig>,
+    pub output_path: String,
+}
+
+/// 资产插件导出结果 DTO。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetPluginExportResultDto {
+    pub plugin_id: String,
+    pub version: String,
+    pub output_path: String,
+    pub blake3: String,
+    pub workflow_count: usize,
+    pub agent_count: usize,
+    pub skill_count: usize,
+    pub mcp_count: usize,
+    pub hook_count: usize,
+    pub template_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -773,13 +892,26 @@ impl WorkbenchBackend {
         let flow = engine
             .create_flow(&fid, workflow_yaml, inputs)
             .map_err(|e| e.to_string())?;
-        // 若该工作流对应本地市场/已安装的 `.zfw` 插件包，立即将插件资产快照绑定到当前 Flow 实例
-        if let Ok((_, pkg_dir)) = self.market.ensure_installed_persistent(
-            &flow.workflow_id,
-            Some(&flow.workflow_version),
-            &self.workflows_dir(),
-        ) {
-            let _ = engine.attach_flow_package(&flow.flow_id, &pkg_dir);
+        // 绑定 Flow 实例对应的资产插件快照（优先命名空间匹配，其次直接匹配 plugin_id，最后回退本地市场）
+        let (ns_opt, _) = zf_contracts::split_namespaced_id(&flow.workflow_id);
+        let mut attached = false;
+        for candidate_pid in [ns_opt, Some(flow.workflow_id.as_str())].into_iter().flatten() {
+            if let Ok(Some(plugin)) = self.store.get_asset_plugin(candidate_pid) {
+                let pdir = PathBuf::from(&plugin.install_dir);
+                if pdir.is_dir() && engine.attach_flow_package(&flow.flow_id, &pdir).is_ok() {
+                    attached = true;
+                    break;
+                }
+            }
+        }
+        if !attached {
+            if let Ok((_, pkg_dir)) = self.market.ensure_installed_persistent(
+                &flow.workflow_id,
+                Some(&flow.workflow_version),
+                &self.workflows_dir(),
+            ) {
+                let _ = engine.attach_flow_package(&flow.flow_id, &pkg_dir);
+            }
         }
         self.emit_event("zeroflow://flow-updated", flow.flow_id.clone());
         Ok(flow)
@@ -2543,12 +2675,75 @@ impl WorkbenchBackend {
         self.market.search(query).map_err(|e| e.to_string())
     }
 
-    pub fn svc_market_get_yaml(&self, id: &str, version: Option<&str>) -> Result<String, String> {
+    /// 定位某个工作流标识（支持 `<plugin_id>:<local_id>` 命名空间或多/单工作流插件 ID 及自定义工作流 ID）。
+    fn locate_workflow_file(
+        &self,
+        id: &str,
+        version: Option<&str>,
+    ) -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
+        let clean_id = id.trim();
+        let (ns_opt, local_id) = zf_contracts::split_namespaced_id(clean_id);
+        let candidate_plugin_ids: Vec<&str> = match ns_opt {
+            Some(ns) => vec![ns],
+            None => vec![clean_id],
+        };
+        for pid in candidate_plugin_ids {
+            if let Ok(Some(plugin)) = self.store.get_asset_plugin(pid) {
+                let pkg_dir = PathBuf::from(&plugin.install_dir);
+                if pkg_dir.is_dir() {
+                    if let Ok(loaded) = zf_market::inspect_asset_plugin_dir(&pkg_dir) {
+                        let matched = loaded
+                            .workflows
+                            .iter()
+                            .find(|w| w.local_id == local_id)
+                            .or_else(|| {
+                                if ns_opt.is_none() {
+                                    loaded.workflows.first()
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(wf) = matched {
+                            let wf_path = pkg_dir.join(&wf.rel_path);
+                            let layout_path = wf.layout_rel_path.as_ref().map(|lp| pkg_dir.join(lp));
+                            return Ok((pkg_dir, wf_path, layout_path));
+                        }
+                    }
+                }
+            }
+        }
+        let target_pkg_id = ns_opt.unwrap_or(clean_id);
         let (man, pkg_dir) = self
             .market
-            .ensure_installed_persistent(id, version, &self.workflows_dir())
+            .ensure_installed_persistent(target_pkg_id, version, &self.workflows_dir())
             .map_err(|e| e.to_string())?;
-        fs::read_to_string(pkg_dir.join(&man.entry)).map_err(|e| e.to_string())
+        if let Ok(loaded) = zf_market::inspect_asset_plugin_dir(&pkg_dir) {
+            if let Some(wf) = loaded
+                .workflows
+                .iter()
+                .find(|w| w.local_id == local_id)
+                .or_else(|| loaded.workflows.first())
+            {
+                let wf_path = pkg_dir.join(&wf.rel_path);
+                let layout_path = wf.layout_rel_path.as_ref().map(|lp| pkg_dir.join(lp));
+                return Ok((pkg_dir, wf_path, layout_path));
+            }
+        }
+        let fallback_entry = if man.entry.trim().is_empty() {
+            "workflow.zf.yaml"
+        } else {
+            man.entry.trim()
+        };
+        let fallback_layout = [".zf.layout.json", "layout.zf.layout.json", "workflow.zf.layout.json"]
+            .iter()
+            .map(|c| pkg_dir.join(c))
+            .find(|p| p.is_file());
+        Ok((pkg_dir.clone(), pkg_dir.join(fallback_entry), fallback_layout))
+    }
+
+    pub fn svc_market_get_yaml(&self, id: &str, version: Option<&str>) -> Result<String, String> {
+        let (_, wf_path, _) = self.locate_workflow_file(id, version)?;
+        fs::read_to_string(&wf_path).map_err(|e| format!("读取工作流 `{id}` 失败: {e}"))
     }
 
     pub fn svc_market_get_layout(
@@ -2556,9 +2751,823 @@ impl WorkbenchBackend {
         id: &str,
         version: Option<&str>,
     ) -> Result<Option<String>, String> {
+        let (_, _, layout_opt) = self.locate_workflow_file(id, version)?;
+        if let Some(layout_path) = layout_opt {
+            if layout_path.is_file() {
+                return fs::read_to_string(layout_path)
+                    .map(Some)
+                    .map_err(|e| e.to_string());
+            }
+        }
+        let (ns_opt, _) = zf_contracts::split_namespaced_id(id);
+        let target_pkg_id = ns_opt.unwrap_or(id);
         self.market
-            .read_layout_json(id, version.unwrap_or("latest"))
+            .read_layout_json(target_pkg_id, version.unwrap_or("latest"))
             .map_err(|e| e.to_string())
+    }
+
+    fn is_readonly_plugin_workflow_id(&self, id: &str) -> Result<bool, String> {
+        let clean = id.trim();
+        if clean.is_empty() {
+            return Ok(false);
+        }
+        if clean.contains(':') || self.is_builtin_workflow_id(clean)? {
+            return Ok(true);
+        }
+        if self
+            .store
+            .get_asset_plugin(clean)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        // 检查是否命中任一已安装资产插件内的工作流本地 ID
+        for plugin in self.store.list_asset_plugins().map_err(|e| e.to_string())? {
+            let pdir = PathBuf::from(&plugin.install_dir);
+            if pdir.is_dir() {
+                if let Ok(loaded) = zf_market::inspect_asset_plugin_dir(&pdir) {
+                    if loaded
+                        .workflows
+                        .iter()
+                        .any(|w| w.local_id == clean || zf_contracts::qualify_id(&plugin.plugin_id, &w.local_id) == clean)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// 资产集市统一检索：聚合「工作流」（含插件命名空间工作流与自定义工作流）和「智能体」（含插件命名空间智能体、Core 内置与自定义）。
+    pub fn svc_asset_market_catalog(&self, query: &str) -> Result<AssetMarketCatalogDto, String> {
+        let q = query.trim().to_ascii_lowercase();
+        let plugins_raw = self.store.list_asset_plugins().map_err(|e| e.to_string())?;
+        let plugin_summaries: Vec<AssetPluginSummaryDto> = plugins_raw
+            .iter()
+            .map(build_asset_plugin_summary)
+            .collect();
+        let plugin_map: BTreeMap<&str, &zf_store::AssetPluginRecord> = plugins_raw
+            .iter()
+            .map(|p| (p.plugin_id.as_str(), p))
+            .collect();
+
+        let mut workflows: Vec<AssetWorkflowDto> = Vec::new();
+        let mut covered_plugin_ids: BTreeSet<String> = BTreeSet::new();
+
+        // 1. 从所有已启用的资产插件提取带 `<plugin_id>:` 命名空间的工作流（严格只读）
+        for plugin in &plugins_raw {
+            covered_plugin_ids.insert(plugin.plugin_id.clone());
+            if !plugin.enabled {
+                continue;
+            }
+            let pdir = PathBuf::from(&plugin.install_dir);
+            let Ok(loaded) = zf_market::inspect_asset_plugin_dir(&pdir) else {
+                continue;
+            };
+            let source_kind = if plugin.origin == "official" {
+                "official_plugin"
+            } else {
+                "imported_plugin"
+            };
+            for wf in loaded.workflows {
+                let qid = zf_contracts::qualify_id(&plugin.plugin_id, &wf.local_id);
+                let wf_desc = wf
+                    .spec
+                    .description
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| plugin.description.clone());
+                let matched = q.is_empty()
+                    || qid.to_ascii_lowercase().contains(&q)
+                    || wf.spec.name.to_ascii_lowercase().contains(&q)
+                    || wf_desc.to_ascii_lowercase().contains(&q)
+                    || plugin.plugin_id.to_ascii_lowercase().contains(&q)
+                    || plugin.name.to_ascii_lowercase().contains(&q)
+                    || plugin.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q));
+                if !matched {
+                    continue;
+                }
+                workflows.push(AssetWorkflowDto {
+                    id: qid.clone(),
+                    local_id: wf.local_id,
+                    name: wf.spec.name,
+                    version: wf.spec.version,
+                    publisher: plugin.publisher.clone(),
+                    description: wf_desc,
+                    tags: plugin.tags.clone(),
+                    source_kind: source_kind.into(),
+                    plugin_id: Some(plugin.plugin_id.clone()),
+                    plugin_name: Some(plugin.name.clone()),
+                    namespace: Some(plugin.plugin_id.clone()),
+                    readonly: true,
+                    archive_rel_path: plugin.archive_path.clone().unwrap_or_default(),
+                    blake3: plugin.blake3.clone(),
+                    signed: plugin.signed,
+                    entry_key: format!("{}@{}", qid, plugin.version),
+                    workflow_rel_path: wf.rel_path,
+                });
+            }
+        }
+
+        // 2. 补充本地市场中非资产插件的自定义工作流（可编辑、可删除）
+        for entry in self.market.search("").map_err(|e| e.to_string())? {
+            if covered_plugin_ids.contains(&entry.id) {
+                continue;
+            }
+            let matched = q.is_empty()
+                || entry.id.to_ascii_lowercase().contains(&q)
+                || entry.name.to_ascii_lowercase().contains(&q)
+                || entry.description.to_ascii_lowercase().contains(&q)
+                || entry.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q));
+            if !matched {
+                continue;
+            }
+            workflows.push(AssetWorkflowDto {
+                id: entry.id.clone(),
+                local_id: entry.id.clone(),
+                name: entry.name,
+                version: entry.version.clone(),
+                publisher: entry.publisher,
+                description: entry.description,
+                tags: entry.tags,
+                source_kind: "custom".into(),
+                plugin_id: None,
+                plugin_name: None,
+                namespace: None,
+                readonly: false,
+                archive_rel_path: entry.archive_rel_path,
+                blake3: entry.blake3,
+                signed: entry.signed,
+                entry_key: format!("{}@{}", entry.id, entry.version),
+                workflow_rel_path: "workflow.zf.yaml".into(),
+            });
+        }
+
+        // 3. 聚合智能体（插件命名空间只读智能体 + Core 内置 + 本地自定义）
+        let mut agents: Vec<AssetAgentDto> = Vec::new();
+        for ag in self.store.list_agents().map_err(|e| e.to_string())? {
+            let (ns, local_id) = zf_contracts::split_namespaced_id(&ag.id);
+            let plugin_rec = ag
+                .plugin_id
+                .as_deref()
+                .and_then(|pid| plugin_map.get(pid).copied());
+            let source_kind = if let Some(pr) = plugin_rec {
+                if pr.origin == "official" {
+                    "official_plugin"
+                } else {
+                    "imported_plugin"
+                }
+            } else if ag.source == "plugin" {
+                "imported_plugin"
+            } else if ag.source == "builtin" {
+                "builtin"
+            } else {
+                "custom"
+            };
+            let matched = q.is_empty()
+                || ag.id.to_ascii_lowercase().contains(&q)
+                || ag.name.to_ascii_lowercase().contains(&q)
+                || ag.description.to_ascii_lowercase().contains(&q)
+                || ag.role_kind.to_ascii_lowercase().contains(&q)
+                || ag
+                    .plugin_id
+                    .as_deref()
+                    .is_some_and(|p| p.to_ascii_lowercase().contains(&q));
+            if !matched {
+                continue;
+            }
+            let readonly = ag.readonly || ag.source == "plugin" || ag.plugin_id.is_some();
+            agents.push(AssetAgentDto {
+                id: ag.id.clone(),
+                local_id: local_id.to_string(),
+                name: ag.name.clone(),
+                description: ag.description.clone(),
+                role_kind: ag.role_kind.clone(),
+                source_kind: source_kind.into(),
+                plugin_id: ag.plugin_id.clone(),
+                plugin_name: plugin_rec.map(|p| p.name.clone()),
+                namespace: ag.plugin_id.clone().or_else(|| ns.map(ToString::to_string)),
+                readonly,
+                runtime_id: ag.runtime_id.clone(),
+                model_id: ag.model_id.clone(),
+                reasoning_effort: ag.reasoning_effort.clone(),
+                skills: ag.skills.clone(),
+                mcps: ag.mcps.clone(),
+                hooks_count: ag.hooks.len(),
+                profile: ag,
+            });
+        }
+
+        workflows.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| b.version.cmp(&a.version)));
+        agents.sort_by(|a, b| a.source_kind.cmp(&b.source_kind).then_with(|| a.id.cmp(&b.id)));
+
+        Ok(AssetMarketCatalogDto {
+            workflows,
+            agents,
+            plugins: plugin_summaries,
+        })
+    }
+
+    pub fn svc_list_asset_plugins(&self) -> Result<Vec<AssetPluginSummaryDto>, String> {
+        Ok(self
+            .store
+            .list_asset_plugins()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .map(build_asset_plugin_summary)
+            .collect())
+    }
+
+    /// 导入自包含资产插件（支持 `.zfw` / `.zfa` 归档文件或未打包的插件目录）。
+    pub fn svc_import_asset_plugin(
+        &self,
+        source_path: &str,
+        overwrite: bool,
+    ) -> Result<AssetPluginSummaryDto, String> {
+        let src = expand_tilde(source_path.trim());
+        if !src.exists() {
+            return Err(format!("所选路径不存在：{}", src.display()));
+        }
+
+        let tmp_archive = if src.is_dir() {
+            let loaded = zf_market::inspect_asset_plugin_dir(&src)
+                .map_err(|e| format!("资产插件目录校验失败：{e}"))?;
+            let out = std::env::temp_dir().join(format!(
+                "zf-import-{}-{}-{}.zfw",
+                loaded.manifest.id,
+                loaded.manifest.version,
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ));
+            zf_market::pack_asset_plugin_dir(&src, &out)
+                .map_err(|e| format!("打包资产插件目录失败：{e}"))?;
+            Some(out)
+        } else {
+            None
+        };
+        let archive_path = tmp_archive.as_deref().unwrap_or(&src);
+
+        let result = (|| -> Result<AssetPluginSummaryDto, String> {
+            // 先预解包校验完整自包含性
+            let tmp_check = std::env::temp_dir().join(format!(
+                "zf-import-check-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ));
+            let verify_res = zf_market::verify_and_extract_zfw(archive_path, &tmp_check);
+            let manifest = match verify_res {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&tmp_check);
+                    return Err(format!("归档校验失败：{e}"));
+                }
+            };
+            let inspect_res = zf_market::inspect_asset_plugin_dir(&tmp_check);
+            let _ = fs::remove_dir_all(&tmp_check);
+            inspect_res.map_err(|e| format!("资产插件自包含校验失败：{e}"))?;
+
+            // 防御官方插件覆盖与未确认的同名导入覆盖
+            let existing = self
+                .store
+                .get_asset_plugin(&manifest.id)
+                .map_err(|e| e.to_string())?;
+            if let Some(ref ex) = existing {
+                if ex.origin == "official" {
+                    return Err(format!(
+                        "官方内置资产插件 `{}` 不可覆盖导入，请使用不同的插件 ID 作为命名空间",
+                        manifest.id
+                    ));
+                }
+                if !overwrite {
+                    return Err(format!(
+                        "PLUGIN_EXISTS:资产插件 `{}`（当前 v{}）已安装，是否覆盖为 v{}？",
+                        manifest.id, ex.version, manifest.version
+                    ));
+                }
+            }
+
+            let entry = self
+                .market
+                .publish_archive(archive_path)
+                .map_err(|e| format!("发布资产插件至本地仓库失败：{e}"))?;
+            let (installed_man, install_dir) = self
+                .market
+                .install_persistent(&entry.id, &entry.version, &self.workflows_dir())
+                .map_err(|e| format!("安装资产插件失败：{e}"))?;
+
+            let now = Utc::now().to_rfc3339();
+            let rec = zf_store::AssetPluginRecord {
+                plugin_id: installed_man.id.clone(),
+                name: installed_man.name.clone(),
+                version: installed_man.version.clone(),
+                publisher: installed_man.publisher.clone(),
+                description: installed_man.description.clone(),
+                tags: installed_man.tags.clone(),
+                origin: "imported".into(),
+                enabled: existing.as_ref().map(|e| e.enabled).unwrap_or(true),
+                install_dir: install_dir.display().to_string(),
+                archive_path: Some(entry.archive_rel_path),
+                blake3: entry.blake3,
+                signed: entry.signed,
+                manifest_json: serde_json::to_string(&installed_man)
+                    .unwrap_or_else(|_| "{}".into()),
+                installed_at: existing
+                    .map(|e| e.installed_at)
+                    .unwrap_or_else(|| now.clone()),
+                updated_at: now,
+            };
+            self.store
+                .upsert_asset_plugin(&rec)
+                .map_err(|e| e.to_string())?;
+            sync_asset_plugin_into_store(&self.store, &rec).map_err(|e| e.to_string())?;
+            self.emit_event("zeroflow://flow-updated", format!("plugin:{}", rec.plugin_id));
+            Ok(build_asset_plugin_summary(&rec))
+        })();
+
+        if let Some(tmp) = tmp_archive {
+            let _ = fs::remove_file(tmp);
+        }
+        result
+    }
+
+    /// 导出已安装资产插件为自包含 `.zfw` 归档文件。
+    pub fn svc_export_asset_plugin(
+        &self,
+        plugin_id: &str,
+        output_path: &str,
+    ) -> Result<AssetPluginExportResultDto, String> {
+        let plugin = self
+            .store
+            .get_asset_plugin(plugin_id.trim())
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到已安装的资产插件 `{plugin_id}`"))?;
+        let pkg_dir = PathBuf::from(&plugin.install_dir);
+        if !pkg_dir.is_dir() {
+            return Err(format!("资产插件目录不存在：{}", pkg_dir.display()));
+        }
+        let loaded = zf_market::inspect_asset_plugin_dir(&pkg_dir)
+            .map_err(|e| format!("资产插件校验失败：{e}"))?;
+
+        let mut out_path = expand_tilde(output_path.trim());
+        if out_path.is_dir() {
+            out_path = out_path.join(format!("{}-{}.zfw", plugin.plugin_id, plugin.version));
+        } else if out_path.extension().is_none() {
+            out_path.set_extension("zfw");
+        }
+        zf_market::pack_asset_plugin_dir(&pkg_dir, &out_path)
+            .map_err(|e| format!("打包导出 `.zfw` 失败：{e}"))?;
+        let bytes = fs::read(&out_path).map_err(|e| e.to_string())?;
+        let blake3 = blake3::hash(&bytes).to_hex().to_string();
+
+        Ok(AssetPluginExportResultDto {
+            plugin_id: plugin.plugin_id,
+            version: plugin.version,
+            output_path: out_path.display().to_string(),
+            blake3,
+            workflow_count: loaded.workflows.len(),
+            agent_count: loaded.agents.len(),
+            skill_count: loaded.skills.len(),
+            mcp_count: loaded.mcps.len(),
+            hook_count: loaded.hooks.total_count(),
+            template_count: loaded.templates.len(),
+        })
+    }
+
+    /// 将用户勾选的自定义工作流、智能体（及可选 Skill/MCP）自动补齐全部依赖并导出为自包含 `.zfw` 资产插件。
+    pub fn svc_export_custom_asset_plugin(
+        &self,
+        input: ExportCustomAssetPluginInput,
+    ) -> Result<AssetPluginExportResultDto, String> {
+        let plugin_id = input.plugin_id.trim();
+        if !is_valid_slug(plugin_id) {
+            return Err(format!(
+                "插件 ID `{plugin_id}` 格式非法，请使用小写字母开头、仅含小写字母/数字/-/_"
+            ));
+        }
+        if input.workflow_ids.is_empty() && input.agent_ids.is_empty() {
+            return Err("请至少选择 1 个工作流或 1 个智能体进行导出".into());
+        }
+        let plugin_name = if input.name.trim().is_empty() {
+            plugin_id.to_string()
+        } else {
+            input.name.trim().to_string()
+        };
+        let plugin_version = if input.version.trim().is_empty() {
+            "1.0.0".to_string()
+        } else {
+            input.version.trim().to_string()
+        };
+
+        let stage = std::env::temp_dir().join(format!(
+            "zf-export-custom-{}-{}",
+            plugin_id,
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+
+        let result = (|| -> Result<AssetPluginExportResultDto, String> {
+            let mut agent_ids_needed: BTreeSet<String> = input
+                .agent_ids
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !zf_contracts::is_core_agent_ref(s))
+                .collect();
+            let mut skill_ids_needed: BTreeSet<String> = input
+                .extra_skill_ids
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !zf_contracts::is_core_skill_id(s))
+                .collect();
+            let mut mcp_ids_needed: BTreeSet<String> = input
+                .extra_mcp_ids
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !zf_contracts::is_core_mcp_id(s))
+                .collect();
+            let plugin_hooks_collected: Vec<AgentHookConfig> = input
+                .extra_hooks
+                .into_iter()
+                .filter(|h| !h.id.trim().is_empty())
+                .collect();
+            let mut agent_hooks_collected: BTreeMap<String, Vec<AgentHookConfig>> = BTreeMap::new();
+
+            // 1. 物化所选工作流（单工作流写 workflow.zf.yaml，多工作流写 workflows/<local_id>.zf.yaml）
+            let multi_wf = input.workflow_ids.len() > 1;
+            let mut wf_decls: Vec<zf_market::WorkflowEntryDecl> = Vec::new();
+            let mut single_entry = String::new();
+            for wf_id in &input.workflow_ids {
+                let raw_yaml = self.svc_market_get_yaml(wf_id, None)?;
+                let mut wf = parse_workflow_yaml(&raw_yaml).map_err(|e| e.to_string())?;
+                let (_, bare_wf_id) = zf_contracts::split_namespaced_id(&wf.id);
+                let wf_local_id = bare_wf_id.to_string();
+                wf.id = wf_local_id.clone();
+
+                // 收集依赖并在导出副本内规范化为自包含引用
+                let mut wf_agents = BTreeSet::new();
+                let mut wf_templates = BTreeSet::new();
+                wf_agents.insert(wf.orchestrator.agent.clone());
+                if !zf_contracts::is_core_agent_ref(&wf.orchestrator.agent) {
+                    let norm_orch = normalize_agent_id(&wf.orchestrator.agent);
+                    let (_, bare_orch) = zf_contracts::split_namespaced_id(&norm_orch);
+                    wf.orchestrator.agent = format!("agents/{bare_orch}.md");
+                }
+                collect_publish_asset_refs(&wf.nodes, &mut wf_agents, &mut wf_templates);
+                for sk in &wf.shared.skills {
+                    if !zf_contracts::is_core_skill_id(sk) {
+                        skill_ids_needed.insert(sk.clone());
+                    }
+                }
+                for m in &wf.shared.mcp {
+                    if !zf_contracts::is_core_mcp_id(m) {
+                        mcp_ids_needed.insert(m.clone());
+                    }
+                }
+                rewrite_workflow_refs_for_export(
+                    &mut wf.nodes,
+                    &mut skill_ids_needed,
+                    &mut mcp_ids_needed,
+                    &mut agent_ids_needed,
+                );
+                // 同步顶层工作流共享 skill/mcp 为本地短名
+                wf.shared.skills = wf
+                    .shared
+                    .skills
+                    .into_iter()
+                    .map(|s| zf_contracts::split_namespaced_id(&s).1.to_string())
+                    .collect();
+                wf.shared.mcp = wf
+                    .shared
+                    .mcp
+                    .into_iter()
+                    .map(|m| zf_contracts::split_namespaced_id(&m).1.to_string())
+                    .collect();
+
+                for tpl_rel in wf_templates {
+                    if let Some(src_tpl) = self.resolve_template_file_for_publish(&tpl_rel) {
+                        let dst_tpl = stage.join(&tpl_rel);
+                        if let Some(parent) = dst_tpl.parent() {
+                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        }
+                        fs::copy(&src_tpl, &dst_tpl).map_err(|e| e.to_string())?;
+                    }
+                }
+                for a_ref in wf_agents {
+                    if !zf_contracts::is_core_agent_ref(&a_ref) {
+                        agent_ids_needed.insert(a_ref);
+                    }
+                }
+
+                let wf_rel = if multi_wf {
+                    format!("workflows/{wf_local_id}.zf.yaml")
+                } else {
+                    "workflow.zf.yaml".to_string()
+                };
+                let dst_wf = stage.join(&wf_rel);
+                if let Some(parent) = dst_wf.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let final_yaml = serialize_workflow_yaml(&wf).map_err(|e| e.to_string())?;
+                fs::write(&dst_wf, final_yaml).map_err(|e| e.to_string())?;
+
+                let mut layout_rel_opt = None;
+                if let Ok(Some(layout_json)) = self.svc_market_get_layout(wf_id, None) {
+                    let lr = if multi_wf {
+                        format!("workflows/{wf_local_id}.zf.layout.json")
+                    } else {
+                        ".zf.layout.json".to_string()
+                    };
+                    fs::write(stage.join(&lr), layout_json).map_err(|e| e.to_string())?;
+                    layout_rel_opt = Some(lr);
+                }
+
+                if multi_wf {
+                    wf_decls.push(zf_market::WorkflowEntryDecl {
+                        id: wf_local_id,
+                        path: wf_rel,
+                        layout: layout_rel_opt,
+                    });
+                } else {
+                    single_entry = wf_rel;
+                }
+            }
+
+            // 2. 物化全部所需的 Agents（同时递归收集其依赖的 Skills / MCPs / Hooks）
+            let mut written_agent_ids: BTreeSet<String> = BTreeSet::new();
+            let all_agents = self.store.list_agents().map_err(|e| e.to_string())?;
+            for raw_ag in agent_ids_needed {
+                let norm = normalize_agent_id(&raw_ag);
+                if zf_contracts::is_core_agent_ref(&norm) {
+                    continue;
+                }
+                let (_, bare_id) = zf_contracts::split_namespaced_id(&norm);
+                let local_id = bare_id.to_string();
+                if !written_agent_ids.insert(local_id.clone()) {
+                    continue;
+                }
+                let dst_md = stage.join("agents").join(format!("{local_id}.md"));
+                fs::create_dir_all(stage.join("agents")).map_err(|e| e.to_string())?;
+
+                if let Some(rec) = all_agents
+                    .iter()
+                    .find(|a| a.id == raw_ag || a.id == norm || zf_contracts::split_namespaced_id(&a.id).1 == local_id)
+                {
+                    let mut export_skills = Vec::new();
+                    for sk in &rec.skills {
+                        if zf_contracts::is_core_skill_id(sk) {
+                            export_skills.push(sk.clone());
+                        } else {
+                            skill_ids_needed.insert(sk.clone());
+                            export_skills.push(zf_contracts::split_namespaced_id(sk).1.to_string());
+                        }
+                    }
+                    let mut export_mcps = Vec::new();
+                    for m in &rec.mcps {
+                        if zf_contracts::is_core_mcp_id(m) {
+                            continue;
+                        }
+                        mcp_ids_needed.insert(m.clone());
+                        export_mcps.push(zf_contracts::split_namespaced_id(m).1.to_string());
+                    }
+                    let mut custom_hooks = Vec::new();
+                    for h in &rec.hooks {
+                        if !h.enabled || zf_contracts::dsl::MANDATORY_SECURITY_HOOKS.contains(&h.id.as_str()) {
+                            continue;
+                        }
+                        if h.kind == AgentHookKind::Command {
+                            custom_hooks.push(h.clone());
+                        }
+                    }
+                    if !custom_hooks.is_empty() {
+                        agent_hooks_collected.insert(local_id.clone(), custom_hooks);
+                    }
+                    let mut export_rec = rec.clone();
+                    export_rec.id = local_id.clone();
+                    export_rec.skills = export_skills;
+                    export_rec.mcps = export_mcps;
+                    export_rec.hooks = rec
+                        .hooks
+                        .iter()
+                        .filter(|h| !zf_contracts::dsl::MANDATORY_SECURITY_HOOKS.contains(&h.id.as_str()))
+                        .cloned()
+                        .collect();
+                    // 仅写入暂存包目录（带 `local_id` 无冒号）
+                    let tmp_ag_dir = stage.join("agents");
+                    crate::state::sync_agent_to_disk(&tmp_ag_dir, &export_rec)
+                        .map_err(|e| e.to_string())?;
+                } else if let Some(src_md) = self.resolve_agent_file_for_publish(&raw_ag, &local_id) {
+                    let raw_content = fs::read_to_string(&src_md).map_err(|e| e.to_string())?;
+                    if let Ok(def) = parse_agent_markdown(&raw_content) {
+                        for sk in &def.manifest.skills {
+                            if !zf_contracts::is_core_skill_id(sk) {
+                                skill_ids_needed.insert(sk.clone());
+                            }
+                        }
+                        for m in &def.manifest.mcp {
+                            if !zf_contracts::is_core_mcp_id(m) {
+                                mcp_ids_needed.insert(m.clone());
+                            }
+                        }
+                        if !def.manifest.custom_hooks.is_empty() {
+                            agent_hooks_collected.insert(local_id.clone(), def.manifest.custom_hooks);
+                        }
+                    }
+                    fs::copy(&src_md, &dst_md).map_err(|e| e.to_string())?;
+                }
+            }
+
+            // 3. 物化全部所需的 Skills
+            let all_skills = self.store.list_shared_skills().map_err(|e| e.to_string())?;
+            let mut written_skills: BTreeSet<String> = BTreeSet::new();
+            for sk_id in skill_ids_needed {
+                if zf_contracts::is_core_skill_id(&sk_id) {
+                    continue;
+                }
+                let (_, bare_sk) = zf_contracts::split_namespaced_id(&sk_id);
+                let local_sk = bare_sk.to_string();
+                if !written_skills.insert(local_sk.clone()) {
+                    continue;
+                }
+                if let Some(rec) = all_skills
+                    .iter()
+                    .find(|s| s.id == sk_id || zf_contracts::split_namespaced_id(&s.id).1 == local_sk)
+                {
+                    let dst_dir = stage.join("skills").join(&local_sk);
+                    let src_dir = rec
+                        .source_path
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .and_then(|p| if p.is_dir() { Some(p) } else { p.parent().map(Path::to_path_buf) })
+                        .filter(|p| p.is_dir());
+                    if let Some(sd) = src_dir {
+                        copy_dir_recursive(&sd, &dst_dir).map_err(|e| e.to_string())?;
+                    } else {
+                        fs::create_dir_all(&dst_dir).map_err(|e| e.to_string())?;
+                        fs::write(dst_dir.join("SKILL.md"), &rec.content_md)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+
+            // 4. 物化全部所需的 MCP Servers -> mcp/servers.json
+            let all_mcps = self.store.list_shared_mcps().map_err(|e| e.to_string())?;
+            let mut mcp_servers_map = serde_json::Map::new();
+            for m_id in mcp_ids_needed {
+                if zf_contracts::is_core_mcp_id(&m_id) {
+                    continue;
+                }
+                let (_, bare_m) = zf_contracts::split_namespaced_id(&m_id);
+                let local_m = bare_m.to_string();
+                if mcp_servers_map.contains_key(&local_m) {
+                    continue;
+                }
+                if let Some(rec) = all_mcps
+                    .iter()
+                    .find(|m| m.id == m_id || zf_contracts::split_namespaced_id(&m.id).1 == local_m)
+                {
+                    mcp_servers_map.insert(
+                        local_m,
+                        serde_json::json!({
+                            "name": rec.name,
+                            "description": rec.description,
+                            "type": rec.transport,
+                            "command": rec.command,
+                            "args": rec.args,
+                            "url": rec.url,
+                            "headers": rec.headers,
+                            "env": rec.env,
+                            "enabled": rec.enabled,
+                            "tags": rec.tags,
+                        }),
+                    );
+                }
+            }
+            if !mcp_servers_map.is_empty() {
+                fs::create_dir_all(stage.join("mcp")).map_err(|e| e.to_string())?;
+                fs::write(
+                    stage.join("mcp/servers.json"),
+                    serde_json::to_string_pretty(&serde_json::json!({ "mcpServers": mcp_servers_map }))
+                        .map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+
+            // 5. 物化 Hooks -> hooks/hooks.json
+            let has_hooks = !plugin_hooks_collected.is_empty() || !agent_hooks_collected.is_empty();
+            if has_hooks {
+                fs::create_dir_all(stage.join("hooks")).map_err(|e| e.to_string())?;
+                fs::write(
+                    stage.join("hooks/hooks.json"),
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "schema": "zeroflow-hooks/v1",
+                        "plugin_hooks": plugin_hooks_collected,
+                        "agent_hooks": agent_hooks_collected,
+                    }))
+                    .map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+
+            // 6. 写入 zfw.toml 清单
+            let manifest = zf_market::AssetPluginManifest {
+                schema: 1,
+                id: plugin_id.to_string(),
+                name: plugin_name,
+                version: plugin_version.clone(),
+                publisher: ZF_PUBLISHER.to_string(),
+                description: input.description,
+                tags: input.tags,
+                kind: "asset_plugin".into(),
+                entry: single_entry,
+                workflows: wf_decls,
+                requires_plugins: Vec::new(),
+                assets: zf_market::WorkflowPackageAssets {
+                    workflows_dir: multi_wf.then(|| "workflows".into()),
+                    agents_dir: Some("agents".into()),
+                    skills_dir: Some("skills".into()),
+                    templates_dir: Some("templates".into()),
+                    mcp_file: (!mcp_servers_map.is_empty()).then(|| "mcp/servers.json".into()),
+                    hooks_file: has_hooks.then(|| "hooks/hooks.json".into()),
+                },
+            };
+            let manifest_toml =
+                toml::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+            fs::write(stage.join("zfw.toml"), manifest_toml).map_err(|e| e.to_string())?;
+
+            // 7. 自包含校验并打包导出
+            let loaded = zf_market::inspect_asset_plugin_dir(&stage)
+                .map_err(|e| format!("导出的资产插件未通过自包含校验：{e}"))?;
+            let mut out_path = expand_tilde(input.output_path.trim());
+            if out_path.is_dir() {
+                out_path = out_path.join(format!("{plugin_id}-{plugin_version}.zfw"));
+            } else if out_path.extension().is_none() {
+                out_path.set_extension("zfw");
+            }
+            zf_market::pack_asset_plugin_dir(&stage, &out_path)
+                .map_err(|e| format!("打包导出 `.zfw` 失败：{e}"))?;
+            let bytes = fs::read(&out_path).map_err(|e| e.to_string())?;
+            let blake3 = blake3::hash(&bytes).to_hex().to_string();
+
+            Ok(AssetPluginExportResultDto {
+                plugin_id: plugin_id.to_string(),
+                version: plugin_version,
+                output_path: out_path.display().to_string(),
+                blake3,
+                workflow_count: loaded.workflows.len(),
+                agent_count: loaded.agents.len(),
+                skill_count: loaded.skills.len(),
+                mcp_count: loaded.mcps.len(),
+                hook_count: loaded.hooks.total_count(),
+                template_count: loaded.templates.len(),
+            })
+        })();
+
+        let _ = fs::remove_dir_all(&stage);
+        result
+    }
+
+    /// 启用或停用已安装的资产插件（同步更新 SQLite 中命名空间投影）。
+    pub fn svc_toggle_asset_plugin(
+        &self,
+        plugin_id: &str,
+        enabled: bool,
+    ) -> Result<AssetPluginSummaryDto, String> {
+        self.store
+            .set_asset_plugin_enabled(plugin_id.trim(), enabled)
+            .map_err(|e| e.to_string())?;
+        let rec = self
+            .store
+            .get_asset_plugin(plugin_id.trim())
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("资产插件 `{plugin_id}` 不存在"))?;
+        sync_asset_plugin_into_store(&self.store, &rec).map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", format!("plugin:{}", rec.plugin_id));
+        Ok(build_asset_plugin_summary(&rec))
+    }
+
+    /// 卸载外部导入的资产插件，同步清理其命名空间下的 Agent / Skill / MCP、市场归档与安装目录。
+    pub fn svc_uninstall_asset_plugin(&self, plugin_id: &str) -> Result<(), String> {
+        let pid = plugin_id.trim();
+        let rec = self
+            .store
+            .get_asset_plugin(pid)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("资产插件 `{pid}` 不存在"))?;
+        if rec.origin == "official" {
+            return Err(format!("官方内置资产插件 `{pid}` 不可卸载，可选择停用"));
+        }
+        let _ = self.store.delete_agents_by_plugin(pid);
+        let _ = self.store.delete_shared_skills_by_plugin(pid);
+        let _ = self.store.delete_shared_mcps_by_plugin(pid);
+        self.store
+            .delete_asset_plugin(pid)
+            .map_err(|e| e.to_string())?;
+        let _ = self.market.delete_package(pid, &rec.version);
+        let install_dir = PathBuf::from(&rec.install_dir);
+        if install_dir.is_dir() {
+            let _ = fs::remove_dir_all(&install_dir);
+        }
+        self.emit_event("zeroflow://flow-updated", format!("plugin:{pid}:removed"));
+        Ok(())
     }
 
     fn is_builtin_workflow_id(&self, id: &str) -> Result<bool, String> {
@@ -2708,26 +3717,91 @@ impl WorkbenchBackend {
     }
 
     fn stage_publish_assets(&self, stage: &Path, workflow_yaml: &str) -> Result<(), String> {
-        let wf = parse_workflow_yaml(workflow_yaml).map_err(|e| e.to_string())?;
+        let mut wf = parse_workflow_yaml(workflow_yaml).map_err(|e| e.to_string())?;
         let mut agent_refs = BTreeSet::new();
         let mut template_refs = BTreeSet::new();
+        let mut skill_refs: BTreeSet<String> = wf
+            .shared
+            .skills
+            .iter()
+            .filter(|s| !zf_contracts::is_core_skill_id(s))
+            .cloned()
+            .collect();
+        let mut mcp_refs: BTreeSet<String> = wf
+            .shared
+            .mcp
+            .iter()
+            .filter(|m| !zf_contracts::is_core_mcp_id(m))
+            .cloned()
+            .collect();
         agent_refs.insert(wf.orchestrator.agent.clone());
         collect_publish_asset_refs(&wf.nodes, &mut agent_refs, &mut template_refs);
+        rewrite_workflow_refs_for_export(
+            &mut wf.nodes,
+            &mut skill_refs,
+            &mut mcp_refs,
+            &mut agent_refs,
+        );
 
+        let all_agents = self.store.list_agents().unwrap_or_default();
         for raw_agent in agent_refs {
             let norm = normalize_agent_id(&raw_agent);
-            if norm.is_empty()
-                || matches!(norm.as_str(), "orchestrator" | "sub-orchestrator" | "worker")
-            {
+            if norm.is_empty() || zf_contracts::is_core_agent_ref(&norm) {
                 continue;
             }
-            if let Some(src) = self.resolve_agent_file_for_publish(&raw_agent, &norm) {
-                let dst = stage.join("agents").join(format!("{norm}.md"));
-                if !dst.is_file() {
+            let (_, bare_id) = zf_contracts::split_namespaced_id(&norm);
+            let local_id = bare_id.to_string();
+            let dst = stage.join("agents").join(format!("{local_id}.md"));
+            if !dst.is_file() {
+                if let Some(src) = self.resolve_agent_file_for_publish(&raw_agent, &local_id) {
+                    if let Ok(raw_md) = fs::read_to_string(&src) {
+                        if let Ok(def) = parse_agent_markdown(&raw_md) {
+                            for sk in def.manifest.skills {
+                                if !zf_contracts::is_core_skill_id(&sk) {
+                                    skill_refs.insert(sk);
+                                }
+                            }
+                            for m in def.manifest.mcp {
+                                if !zf_contracts::is_core_mcp_id(&m) {
+                                    mcp_refs.insert(m);
+                                }
+                            }
+                        }
+                    }
                     if let Some(parent) = dst.parent() {
                         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                     }
                     fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+                } else if let Some(rec) = all_agents.iter().find(|a| {
+                    a.id == raw_agent
+                        || a.id == norm
+                        || zf_contracts::split_namespaced_id(&a.id).1 == local_id
+                }) {
+                    for sk in &rec.skills {
+                        if !zf_contracts::is_core_skill_id(sk) {
+                            skill_refs.insert(sk.clone());
+                        }
+                    }
+                    for m in &rec.mcps {
+                        if !zf_contracts::is_core_mcp_id(m) {
+                            mcp_refs.insert(m.clone());
+                        }
+                    }
+                    let mut exp = rec.clone();
+                    exp.id = local_id;
+                    exp.skills = exp
+                        .skills
+                        .into_iter()
+                        .map(|s| zf_contracts::split_namespaced_id(&s).1.to_string())
+                        .collect();
+                    exp.mcps = exp
+                        .mcps
+                        .into_iter()
+                        .filter(|m| !zf_contracts::is_core_mcp_id(m))
+                        .map(|m| zf_contracts::split_namespaced_id(&m).1.to_string())
+                        .collect();
+                    crate::state::sync_agent_to_disk(&stage.join("agents"), &exp)
+                        .map_err(|e| e.to_string())?;
                 }
             }
         }
@@ -2744,6 +3818,103 @@ impl WorkbenchBackend {
             }
         }
 
+        // 将工作流与配套 Agent 引用的非 Core Skills 一并打包，确保自包含校验通过
+        let all_skills = self.store.list_shared_skills().unwrap_or_default();
+        for sk_ref in skill_refs {
+            if zf_contracts::is_core_skill_id(&sk_ref) {
+                continue;
+            }
+            let (ns_opt, bare_sk) = zf_contracts::split_namespaced_id(&sk_ref);
+            // 显式跨插件命名空间引用允许外部解析
+            if ns_opt.is_some() {
+                continue;
+            }
+            let local_sk = bare_sk.to_string();
+            let dst_dir = stage.join("skills").join(&local_sk);
+            if dst_dir.join("SKILL.md").is_file() {
+                continue;
+            }
+            if let Some(rec) = all_skills.iter().find(|s| {
+                s.id == sk_ref || zf_contracts::split_namespaced_id(&s.id).1 == local_sk
+            }) {
+                let src_dir = rec
+                    .source_path
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .and_then(|p| {
+                        if p.is_dir() {
+                            Some(p)
+                        } else {
+                            p.parent().map(Path::to_path_buf)
+                        }
+                    })
+                    .filter(|p| p.is_dir());
+                if let Some(sd) = src_dir {
+                    let _ = copy_dir_recursive(&sd, &dst_dir);
+                } else {
+                    fs::create_dir_all(&dst_dir).map_err(|e| e.to_string())?;
+                    fs::write(dst_dir.join("SKILL.md"), &rec.content_md)
+                        .map_err(|e| e.to_string())?;
+                }
+            } else {
+                // 回退官方插件目录或已安装插件目录中同名技能（如 sp-*）
+                let mut found_src: Option<PathBuf> = None;
+                let official_root = self.builtins_root.join("official-plugins");
+                if let Ok(rd) = fs::read_dir(&official_root) {
+                    for entry in rd.flatten() {
+                        let cand = entry.path().join("skills").join(&local_sk);
+                        if cand.join("SKILL.md").is_file() {
+                            found_src = Some(cand);
+                            break;
+                        }
+                    }
+                }
+                if let Some(sd) = found_src {
+                    let _ = copy_dir_recursive(&sd, &dst_dir);
+                }
+            }
+        }
+
+        // 将工作流与配套 Agent 引用的本地非 Core MCP 一并写入 mcp/servers.json
+        let all_mcps = self.store.list_shared_mcps().unwrap_or_default();
+        let mut mcp_servers_map = serde_json::Map::new();
+        for m_ref in mcp_refs {
+            if zf_contracts::is_core_mcp_id(&m_ref) {
+                continue;
+            }
+            let (ns_opt, bare_m) = zf_contracts::split_namespaced_id(&m_ref);
+            if ns_opt.is_some() {
+                continue;
+            }
+            let local_m = bare_m.to_string();
+            if let Some(rec) = all_mcps.iter().find(|m| m.id == local_m) {
+                mcp_servers_map.insert(
+                    local_m,
+                    serde_json::json!({
+                        "name": rec.name,
+                        "description": rec.description,
+                        "type": rec.transport,
+                        "command": rec.command,
+                        "args": rec.args,
+                        "url": rec.url,
+                        "headers": rec.headers,
+                        "env": rec.env,
+                        "enabled": rec.enabled,
+                        "tags": rec.tags,
+                    }),
+                );
+            }
+        }
+        if !mcp_servers_map.is_empty() {
+            fs::create_dir_all(stage.join("mcp")).map_err(|e| e.to_string())?;
+            fs::write(
+                stage.join("mcp/servers.json"),
+                serde_json::to_string_pretty(&serde_json::json!({ "mcpServers": mcp_servers_map }))
+                    .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
         Ok(())
     }
 
@@ -2751,9 +3922,9 @@ impl WorkbenchBackend {
         &self,
         params: MarketPublishParams<'_>,
     ) -> Result<CatalogEntry, String> {
-        if self.is_builtin_workflow_id(params.id)? {
+        if self.is_readonly_plugin_workflow_id(params.id)? {
             return Err(format!(
-                "内置工作流 `{}` 不可直接修改，请重命名 ID 后再发布",
+                "资产插件或内置工作流 `{}` 为只读，不可直接覆盖修改；请派生为自定义 ID 后再发布",
                 params.id
             ));
         }
@@ -2822,8 +3993,10 @@ impl WorkbenchBackend {
     }
 
     pub fn svc_market_delete_workflow(&self, id: &str, version: &str) -> Result<(), String> {
-        if self.is_builtin_workflow_id(id)? {
-            return Err(format!("内置工作流 `{id}` 不可删除"));
+        if self.is_readonly_plugin_workflow_id(id)? {
+            return Err(format!(
+                "工作流 `{id}` 属于只读资产插件，不可单独删除；请前往「设置 -> 插件」管理或卸载所属插件"
+            ));
         }
         let matches = self.market.search(id).map_err(|e| e.to_string())?;
         if let Some(entry) = matches.iter().find(|e| {
@@ -2950,7 +4123,63 @@ impl WorkbenchBackend {
     }
 
     pub fn svc_list_plugins(&self) -> Vec<PluginDescriptor> {
-        self.zpf_host.list_plugins()
+        let mut out = self.zpf_host.list_plugins();
+        if let Ok(asset_plugins) = self.store.list_asset_plugins() {
+            for ap in asset_plugins {
+                let summary = build_asset_plugin_summary(&ap);
+                let mut interfaces = Vec::new();
+                if summary.workflow_count > 0 {
+                    interfaces.push(format!("workflows:{}", summary.workflow_count));
+                }
+                if summary.agent_count > 0 {
+                    interfaces.push(format!("agents:{}", summary.agent_count));
+                }
+                if summary.skill_count > 0 {
+                    interfaces.push(format!("skills:{}", summary.skill_count));
+                }
+                if summary.mcp_count > 0 {
+                    interfaces.push(format!("mcp:{}", summary.mcp_count));
+                }
+                if summary.hook_count > 0 {
+                    interfaces.push(format!("hooks:{}", summary.hook_count));
+                }
+                if summary.template_count > 0 {
+                    interfaces.push(format!("templates:{}", summary.template_count));
+                }
+                let mut attributes = BTreeMap::new();
+                attributes.insert("display_name".into(), summary.name.clone());
+                attributes.insert("origin".into(), summary.origin.clone());
+                attributes.insert("namespace".into(), summary.plugin_id.clone());
+                attributes.insert("workflows_count".into(), summary.workflow_count.to_string());
+                attributes.insert("agents_count".into(), summary.agent_count.to_string());
+                attributes.insert("skills_count".into(), summary.skill_count.to_string());
+                attributes.insert("mcps_count".into(), summary.mcp_count.to_string());
+                attributes.insert("hooks_count".into(), summary.hook_count.to_string());
+                attributes.insert("templates_count".into(), summary.template_count.to_string());
+                attributes.insert("signed".into(), summary.signed.to_string());
+                attributes.insert("blake3".into(), summary.blake3.clone());
+                attributes.insert("install_dir".into(), summary.install_dir.clone());
+                out.push(PluginDescriptor {
+                    name: summary.plugin_id,
+                    version: summary.version,
+                    state: if summary.enabled {
+                        "Active".into()
+                    } else {
+                        "Disabled".into()
+                    },
+                    category: "asset".into(),
+                    description: if summary.description.is_empty() {
+                        format!("资产插件（命名空间前缀：{}:）", ap.plugin_id)
+                    } else {
+                        summary.description
+                    },
+                    interfaces,
+                    attributes,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.name.cmp(&b.name)));
+        out
     }
 
     pub fn svc_list_runtime_configs(&self) -> Result<Vec<RuntimeViewDto>, String> {
@@ -3130,6 +4359,16 @@ impl WorkbenchBackend {
             return Err("Agent ID 不能为空".into());
         }
         let existing = self.store.get_agent(&id).map_err(|e| e.to_string())?;
+        if let Some(ref ex) = existing {
+            if ex.readonly || ex.source == "plugin" || ex.plugin_id.is_some() {
+                return Err(format!(
+                    "插件导入的智能体 `{}` 为只读，不可直接编辑；请派生为本地自定义智能体",
+                    ex.id
+                ));
+            }
+        } else if id.contains(':') {
+            return Err("自定义智能体 ID 不能包含命名空间分隔符 `:`（该符号为资产插件保留）".into());
+        }
         let now = Utc::now().to_rfc3339();
         let source = existing
             .as_ref()
@@ -3171,6 +4410,8 @@ impl WorkbenchBackend {
                 "executor".into()
             },
             source,
+            plugin_id: None,
+            readonly: false,
             runtime_id: input.runtime_id.filter(|s| !s.trim().is_empty()),
             model_id: input.model_id.filter(|s| !s.trim().is_empty()),
             reasoning_effort: input.reasoning_effort.filter(|s| !s.trim().is_empty()),
@@ -3194,6 +4435,12 @@ impl WorkbenchBackend {
         if let Some(existing) = self.store.get_agent(id).map_err(|e| e.to_string())? {
             if existing.source == "builtin" {
                 return Err("内置 Agent 不可删除，请使用「恢复默认」".into());
+            }
+            if existing.readonly || existing.source == "plugin" || existing.plugin_id.is_some() {
+                return Err(format!(
+                    "插件导入的智能体 `{}` 不可单独删除，请前往「设置 -> 插件」管理所属资产插件",
+                    existing.id
+                ));
             }
         }
         self.store.delete_agent(id).map_err(|e| e.to_string())?;
@@ -3453,6 +4700,9 @@ impl WorkbenchBackend {
             if existing.source == "builtin" {
                 return Err(format!("`{skill_id}` 为内置核心 Skill，不可直接修改"));
             }
+            if existing.source == "plugin" || existing.plugin_id.is_some() {
+                return Err(format!("`{skill_id}` 来自资产插件，不可直接修改"));
+            }
         }
 
         let trimmed_body = input.content_md.trim();
@@ -3502,6 +4752,7 @@ impl WorkbenchBackend {
             name: final_name,
             description: final_desc,
             source: "zeroflow".into(),
+            plugin_id: None,
             source_path: Some(dest_md.display().to_string()),
             content_md: final_content,
             tags,
@@ -3748,6 +4999,7 @@ impl WorkbenchBackend {
             name,
             description,
             source: "zeroflow".into(),
+            plugin_id: None,
             source_path: Some(dest_md.display().to_string()),
             content_md: content,
             tags: vec!["zeroflow".into()],
@@ -3769,6 +5021,11 @@ impl WorkbenchBackend {
         if let Some(ref rec) = existing {
             if rec.source == "builtin" {
                 return Err("内置协议 Skill 不可删除".into());
+            }
+            if rec.source == "plugin" || rec.plugin_id.is_some() {
+                return Err(format!(
+                    "插件自带 Skill `{id}` 不可单独删除，请前往「设置 -> 插件」管理所属资产插件"
+                ));
             }
             // 安全移除 ~/.zeroflow/skills/<id> 或 ~/.agents/skills/<id> 对应磁盘目录
             let mut allowed_roots = vec![self.skills_dir()];
@@ -3861,6 +5118,13 @@ impl WorkbenchBackend {
             return Err("MCP ID 不能为空".into());
         }
         let existing = self.store.get_shared_mcp(&id).map_err(|e| e.to_string())?;
+        if let Some(ref ex) = existing {
+            if ex.source == "plugin" || ex.plugin_id.is_some() {
+                return Err(format!("插件自带 MCP `{id}` 为只读，不可直接编辑"));
+            }
+        } else if id.contains(':') {
+            return Err("自定义 MCP ID 不能包含命名空间分隔符 `:`（该符号为资产插件保留）".into());
+        }
         let now = Utc::now().to_rfc3339();
         let is_builtin = existing
             .as_ref()
@@ -3883,6 +5147,7 @@ impl WorkbenchBackend {
                 .as_ref()
                 .map(|m| m.source.clone())
                 .unwrap_or_else(|| "custom".into()),
+            plugin_id: None,
             enabled: if is_builtin { true } else { input.enabled },
             tags: dedup_vec(input.tags),
             created_at: existing
@@ -3900,6 +5165,13 @@ impl WorkbenchBackend {
     pub fn svc_delete_shared_mcp(&self, id: &str) -> Result<(), String> {
         if id == "zeroflow-core" {
             return Err("`zeroflow-core` 为核心内置 MCP，不可删除".into());
+        }
+        if let Some(ex) = self.store.get_shared_mcp(id).map_err(|e| e.to_string())? {
+            if ex.source == "plugin" || ex.plugin_id.is_some() {
+                return Err(format!(
+                    "插件自带 MCP `{id}` 不可单独删除，请前往「设置 -> 插件」管理所属资产插件"
+                ));
+            }
         }
         self.store.delete_shared_mcp(id).map_err(|e| e.to_string())?;
         let _ = sync_mcps_to_disk(&self.mcp_dir(), &self.store);
@@ -4139,6 +5411,8 @@ impl WorkbenchBackend {
         id: &str,
         version: &str,
     ) -> Result<(zf_market::WorkflowPackageManifest, PathBuf, bool), String> {
+        let (ns_opt, _) = zf_contracts::split_namespaced_id(id.trim());
+        let pkg_lookup_id = ns_opt.unwrap_or(id.trim());
         let ver_opt = if version.is_empty() || version == "latest" {
             None
         } else {
@@ -4146,9 +5420,17 @@ impl WorkbenchBackend {
         };
         let (manifest, pkg_dir) = self
             .market
-            .ensure_installed_persistent(id, ver_opt, &self.workflows_dir())
+            .ensure_installed_persistent(pkg_lookup_id, ver_opt, &self.workflows_dir())
             .map_err(|e| e.to_string())?;
-        let readonly = self.is_builtin_workflow_id(&manifest.id)?
+        let is_registered_plugin = self
+            .store
+            .get_asset_plugin(&manifest.id)
+            .ok()
+            .flatten()
+            .is_some();
+        let readonly = is_registered_plugin
+            || ns_opt.is_some()
+            || self.is_builtin_workflow_id(&manifest.id)?
             || manifest.tags.iter().any(|t| t == "builtin" || t == "official")
             || manifest.id == "feature-delivery"
             || manifest.id == "hotfix-triage";
@@ -4502,6 +5784,7 @@ fn mcp_from_json_spec(
         headers,
         env,
         source: source.to_string(),
+        plugin_id: None,
         enabled: true,
         tags: vec![source.to_string()],
         created_at: now.to_string(),
@@ -4536,6 +5819,105 @@ fn toml_string_from_fields(val: &impl Serialize) -> String {
     format!(
         "schema = 1\nid = {id:?}\nname = {name:?}\nversion = {version:?}\npublisher = {publisher:?}\ndescription = {description:?}\ntags = [{tags}]\n"
     )
+}
+
+fn build_asset_plugin_summary(rec: &zf_store::AssetPluginRecord) -> AssetPluginSummaryDto {
+    let pdir = PathBuf::from(&rec.install_dir);
+    let (workflow_count, agent_count, skill_count, mcp_count, hook_count, template_count) =
+        if pdir.is_dir() {
+            match zf_market::inspect_asset_plugin_dir(&pdir) {
+                Ok(loaded) => (
+                    loaded.workflows.len(),
+                    loaded.agents.len(),
+                    loaded.skills.len(),
+                    loaded.mcps.len(),
+                    loaded.hooks.total_count(),
+                    loaded.templates.len(),
+                ),
+                Err(_) => (0, 0, 0, 0, 0, 0),
+            }
+        } else {
+            (0, 0, 0, 0, 0, 0)
+        };
+    AssetPluginSummaryDto {
+        plugin_id: rec.plugin_id.clone(),
+        name: rec.name.clone(),
+        version: rec.version.clone(),
+        publisher: rec.publisher.clone(),
+        description: rec.description.clone(),
+        tags: rec.tags.clone(),
+        origin: rec.origin.clone(),
+        enabled: rec.enabled,
+        signed: rec.signed,
+        blake3: rec.blake3.clone(),
+        install_dir: rec.install_dir.clone(),
+        workflow_count,
+        agent_count,
+        skill_count,
+        mcp_count,
+        hook_count,
+        template_count,
+        installed_at: rec.installed_at.clone(),
+        updated_at: rec.updated_at.clone(),
+    }
+}
+
+fn rewrite_workflow_refs_for_export(
+    nodes: &mut [NodeSpec],
+    skill_ids_needed: &mut BTreeSet<String>,
+    mcp_ids_needed: &mut BTreeSet<String>,
+    agent_ids_needed: &mut BTreeSet<String>,
+) {
+    for n in nodes.iter_mut() {
+        if let Some(ref a) = n.agent {
+            if !zf_contracts::is_core_agent_ref(a) {
+                agent_ids_needed.insert(a.clone());
+                let norm = normalize_agent_id(a);
+                let (_, bare) = zf_contracts::split_namespaced_id(&norm);
+                n.agent = Some(format!("agents/{bare}.md"));
+            }
+        }
+        n.skills = n
+            .skills
+            .iter()
+            .map(|sk| {
+                if zf_contracts::is_core_skill_id(sk) {
+                    sk.clone()
+                } else {
+                    skill_ids_needed.insert(sk.clone());
+                    zf_contracts::split_namespaced_id(sk).1.to_string()
+                }
+            })
+            .collect();
+        n.mcp = n
+            .mcp
+            .iter()
+            .map(|m| {
+                if zf_contracts::is_core_mcp_id(m) {
+                    m.clone()
+                } else {
+                    mcp_ids_needed.insert(m.clone());
+                    zf_contracts::split_namespaced_id(m).1.to_string()
+                }
+            })
+            .collect();
+        if let Some(ref mut sub) = n.workflow {
+            if let Some(ref mut orch) = sub.orchestrator {
+                if !zf_contracts::is_core_agent_ref(&orch.agent) {
+                    agent_ids_needed.insert(orch.agent.clone());
+                    let norm = normalize_agent_id(&orch.agent);
+                    let (_, bare) = zf_contracts::split_namespaced_id(&norm);
+                    orch.agent = format!("agents/{bare}.md");
+                }
+            }
+            rewrite_workflow_refs_for_export(
+                &mut sub.nodes,
+                skill_ids_needed,
+                mcp_ids_needed,
+                agent_ids_needed,
+            );
+        }
+    }
 }
 
 fn is_builtin_catalog_entry(entry: &CatalogEntry) -> bool {
@@ -4666,6 +6048,8 @@ fn load_flow_package_agents(pkg_root: Option<&Path>) -> Vec<AgentProfileRecord> 
             description: desc,
             role_kind,
             source: "package".into(),
+            plugin_id: None,
+            readonly: true,
             runtime_id: def.manifest.default_runtime,
             model_id: def.manifest.default_model,
             reasoning_effort: def.manifest.default_reasoning_effort,

@@ -61,6 +61,7 @@ interface Props {
   onSharedMcpsUpdated: (next: SharedMcpServer[]) => void;
   plugins: PluginDescriptor[];
   onPluginsUpdated: (next: PluginDescriptor[]) => void;
+  onAssetsChanged?: () => Promise<void>;
   isRemote?: boolean;
   remoteLabel?: string | null;
   onOpenOnboarding?: () => void;
@@ -78,6 +79,7 @@ export function SettingsView({
   onSharedMcpsUpdated,
   plugins,
   onPluginsUpdated,
+  onAssetsChanged,
   isRemote = false,
   remoteLabel,
   onOpenOnboarding,
@@ -370,7 +372,13 @@ export function SettingsView({
         )}
 
         {section === "plugins" && (
-          <PluginsView plugins={plugins} onUpdated={onPluginsUpdated} />
+          <PluginsView
+            plugins={plugins}
+            onUpdated={onPluginsUpdated}
+            onAssetsChanged={onAssetsChanged}
+            isRemote={isRemote}
+            remoteLabel={remoteLabel}
+          />
         )}
       </div>
     </div>

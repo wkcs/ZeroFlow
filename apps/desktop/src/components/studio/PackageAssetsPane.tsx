@@ -281,7 +281,7 @@ export function PackageAssetsPane({
             {parsedEntry.id}@{parsedEntry.version}
           </code>
           <Badge variant={isBuiltinCurrent ? "neutral" : "ok"}>
-            {isBuiltinCurrent ? "内置只读" : "可编辑 .zfw"}
+            {isBuiltinCurrent ? "资产插件只读" : "可编辑 .zfw"}
           </Badge>
         </div>
         <div className="zf-pkg-header-actions">
@@ -307,9 +307,9 @@ export function PackageAssetsPane({
       {isBuiltinCurrent && (
         <div className="zf-pkg-readonly-banner">
           <Lock size={13} style={{ flexShrink: 0 }} />
-          <span>内置工作流包受保护不可直接覆写。</span>
+          <span>资产插件包为只读，不可直接编辑包内文件。</span>
           <Button variant="secondary" size="xs" onClick={onRequestForkBuiltin}>
-            另存为自定义包解锁编辑
+            派生为自定义包解锁编辑
           </Button>
         </div>
       )}

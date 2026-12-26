@@ -5760,13 +5760,13 @@ impl OrchestratorService {
                 None
             }
         });
-        let agent_layer = load_agent_layer(
+        let (raw_agent_layer, _agent_pkg_root) = load_agent_layer(
             store,
             self.engine.template_root(),
             pkg_root.as_deref(),
             effective_agent_ref,
-        )
-        .map(|mut a| {
+        );
+        let agent_layer = raw_agent_layer.map(|mut a| {
             if let Some(ref rt) = a.runtime_id {
                 if !self.is_registered_runtime(rt) {
                     a.runtime_id = None;
@@ -5858,13 +5858,13 @@ impl OrchestratorService {
                 }
                 w
             });
-        let agent_layer = load_agent_layer(
+        let (raw_agent_layer, _agent_pkg_root) = load_agent_layer(
             store,
             self.engine.template_root(),
             pkg_root.as_deref(),
             Some(&wf.orchestrator.agent),
-        )
-        .map(|mut a| {
+        );
+        let agent_layer = raw_agent_layer.map(|mut a| {
             if let Some(ref rt) = a.runtime_id {
                 if !self.is_registered_runtime(rt) {
                     a.runtime_id = None;
@@ -6050,13 +6050,13 @@ impl OrchestratorService {
             .or_else(|| sub_orch.map(|o| o.agent.as_str()))
             .or(nspec.agent.as_deref())
             .unwrap_or("zf.core/orchestrator");
-        let agent_layer = load_agent_layer(
+        let (raw_agent_layer, _agent_pkg_root) = load_agent_layer(
             store,
             self.engine.template_root(),
             pkg_root.as_deref(),
             Some(agent_ref),
-        )
-        .map(|mut a| {
+        );
+        let agent_layer = raw_agent_layer.map(|mut a| {
             if let Some(ref rt) = a.runtime_id {
                 if !self.is_registered_runtime(rt) {
                     a.runtime_id = None;
@@ -6322,8 +6322,32 @@ impl OrchestratorService {
         )?;
 
         let flow_pkg_root = self.engine.flow_package_root(target.flow_id);
-        let shared_assets =
-            resolve_shared_assets(store, flow_pkg_root.as_deref(), &target.eff)?;
+        let (_, agent_pkg_root) = load_agent_layer(
+            store,
+            self.engine.template_root(),
+            flow_pkg_root.as_deref(),
+            target.eff.agent.as_deref(),
+        );
+        // 合并当前 Flow 插件包与目标 Agent 所属插件包的全局 Hooks（自动展开 ${ZF_PLUGIN_ROOT}）
+        for pkg_dir in [flow_pkg_root.as_deref(), agent_pkg_root.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(hooks_cfg) = zf_market::load_plugin_hooks_from_dir(pkg_dir, None) {
+                for h in hooks_cfg.plugin_hooks {
+                    if !target.eff.custom_hooks.iter().any(|x| x.id == h.id) {
+                        target.eff.custom_hooks.push(h);
+                    }
+                }
+            }
+        }
+        let shared_assets = resolve_shared_assets(
+            store,
+            flow_pkg_root.as_deref(),
+            agent_pkg_root.as_deref(),
+            &target.eff,
+        )?;
+        let effective_pkg_root = agent_pkg_root.as_deref().or(flow_pkg_root.as_deref());
         let security_floor = store
             .get_flow(target.flow_id)
             .ok()
@@ -6347,7 +6371,7 @@ impl OrchestratorService {
         let prepared = prepare_exec_env(ExecEnvSpec {
             workspace_root: &effective_ws_dir,
             templates_and_builtins_root: self.engine.template_root(),
-            package_root: flow_pkg_root.as_deref(),
+            package_root: effective_pkg_root,
             socket_endpoint: &self.socket_endpoint,
             run_token: &token,
             flow_id: target.flow_id,
@@ -7412,16 +7436,97 @@ fn load_runtime_defaults_layer(
     }))
 }
 
+fn read_plugin_manifest_id(pkg_dir: &Path) -> Option<String> {
+    zf_market::read_manifest_id(pkg_dir)
+}
+
+fn resolve_plugin_install_dir(store: &Store, plugin_id: &str) -> Option<PathBuf> {
+    let rec = store.get_asset_plugin(plugin_id).ok().flatten()?;
+    if !rec.enabled {
+        return None;
+    }
+    let dir = PathBuf::from(&rec.install_dir);
+    dir.is_dir().then_some(dir)
+}
+
+fn merge_plugin_hooks_into_layer(layer: &mut AgentConfigLayer, pkg_dir: &Path, agent_local_id: &str) {
+    let Ok(hooks_cfg) = zf_market::load_plugin_hooks_from_dir(pkg_dir, None) else {
+        return;
+    };
+    for h in hooks_cfg.plugin_hooks {
+        if !layer.custom_hooks.iter().any(|x| x.id == h.id) {
+            layer.custom_hooks.push(h);
+        }
+    }
+    for (key, list) in hooks_cfg.agent_hooks {
+        let (_, bare) = zf_contracts::split_namespaced_id(&key);
+        if key == agent_local_id || bare == agent_local_id {
+            for h in list {
+                if !layer.custom_hooks.iter().any(|x| x.id == h.id) {
+                    layer.custom_hooks.push(h);
+                }
+            }
+        }
+    }
+}
+
 fn load_agent_layer(
     store: &Store,
     template_root: &Path,
     package_root: Option<&Path>,
     agent_ref: Option<&str>,
-) -> Option<AgentConfigLayer> {
-    let raw_ref = agent_ref?;
+) -> (Option<AgentConfigLayer>, Option<PathBuf>) {
+    let Some(raw_ref) = agent_ref else {
+        return (None, None);
+    };
     let norm_id = normalize_agent_id(raw_ref);
 
-    // 1. 优先 Flow 实例绑定的 `.zfw` 插件包内显式路径（如 `agents/developer.md`）
+    // 1. 若带命名空间 `<plugin_id>:<local_id>`，精确从 Flow 冻结快照或对应已启用资产插件目录加载
+    if let (Some(ns), local_id) = zf_contracts::split_namespaced_id(&norm_id) {
+        let resolved_pkg = package_root
+            .filter(|p| read_plugin_manifest_id(p).as_deref() == Some(ns))
+            .map(Path::to_path_buf)
+            .or_else(|| resolve_plugin_install_dir(store, ns));
+        if let Some(pkg_dir) = resolved_pkg {
+            let md_path = pkg_dir.join("agents").join(format!("{local_id}.md"));
+            if md_path.is_file() {
+                if let Ok(content) = std::fs::read_to_string(&md_path) {
+                    if let Ok(def) = parse_agent_markdown(&content) {
+                        let mut layer = AgentConfigLayer::from(&def.manifest);
+                        layer.id = norm_id.clone();
+                        layer.system_prompt = Some(def.system_prompt);
+                        // 将插件内短名 Skill/MCP 限定到本插件命名空间（保留 Core 内置）
+                        layer.skills = layer
+                            .skills
+                            .into_iter()
+                            .map(|s| {
+                                if zf_contracts::is_core_skill_id(&s) {
+                                    s
+                                } else {
+                                    zf_contracts::qualify_id(ns, &s)
+                                }
+                            })
+                            .collect();
+                        layer.mcps = layer
+                            .mcps
+                            .into_iter()
+                            .map(|m| {
+                                if zf_contracts::is_core_mcp_id(&m) {
+                                    m
+                                } else {
+                                    zf_contracts::qualify_id(ns, &m)
+                                }
+                            })
+                            .collect();
+                        merge_plugin_hooks_into_layer(&mut layer, &pkg_dir, local_id);
+                        return (Some(layer), Some(pkg_dir));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 优先 Flow 实例绑定的 `.zfw` 插件包内显式路径（如 `agents/developer.md`）
     if let Some(pkg) = package_root {
         let pkg_direct = pkg.join(raw_ref);
         if pkg_direct.is_file() {
@@ -7429,13 +7534,15 @@ fn load_agent_layer(
                 if let Ok(def) = parse_agent_markdown(&content) {
                     let mut layer = AgentConfigLayer::from(&def.manifest);
                     layer.system_prompt = Some(def.system_prompt);
-                    return Some(layer);
+                    let (_, bare_local) = zf_contracts::split_namespaced_id(&def.manifest.id);
+                    merge_plugin_hooks_into_layer(&mut layer, pkg, bare_local);
+                    return (Some(layer), Some(pkg.to_path_buf()));
                 }
             }
         }
     }
 
-    // 2. 其次 SQLite 全局用户覆写（按规范化 ID 匹配，彻底解决路径引用不命中覆写的 Bug）
+    // 3. 其次 SQLite 全局用户覆写（或插件投影记录）
     let rec_opt = store
         .get_agent(raw_ref)
         .ok()
@@ -7460,23 +7567,30 @@ fn load_agent_layer(
                 AgentHookKind::Command => custom_hooks.push(h),
             }
         }
-        return Some(AgentConfigLayer {
-            id: rec.id,
-            runtime_id: rec.runtime_id,
-            model_id: rec.model_id,
-            reasoning_effort: rec.reasoning_effort,
-            skills: rec.skills,
-            mcps: rec.mcps,
-            hooks: builtin_hooks,
-            custom_hooks,
-            cli: rec.cli_tools,
-            env: rec.env,
-            tools_policy: rec.tools_policy,
-            system_prompt: Some(rec.system_prompt),
-        });
+        let rec_pkg_root = rec
+            .plugin_id
+            .as_deref()
+            .and_then(|pid| resolve_plugin_install_dir(store, pid));
+        return (
+            Some(AgentConfigLayer {
+                id: rec.id,
+                runtime_id: rec.runtime_id,
+                model_id: rec.model_id,
+                reasoning_effort: rec.reasoning_effort,
+                skills: rec.skills,
+                mcps: rec.mcps,
+                hooks: builtin_hooks,
+                custom_hooks,
+                cli: rec.cli_tools,
+                env: rec.env,
+                tools_policy: rec.tools_policy,
+                system_prompt: Some(rec.system_prompt),
+            }),
+            rec_pkg_root,
+        );
     }
 
-    // 3. 其次仓库显式路径或 ZeroFlow Core 内置 2 基础 Agent（orchestrator / worker）
+    // 4. 其次仓库显式路径或 ZeroFlow Core 内置 2 基础 Agent（orchestrator / worker）
     let direct = template_root.join(raw_ref);
     let fallback = template_root
         .join("builtins")
@@ -7497,13 +7611,20 @@ fn load_agent_layer(
     } else if fallback.is_file() {
         fallback
     } else {
-        unified_orch_fallback.filter(|p| p.is_file())?
+        let Some(p) = unified_orch_fallback.filter(|p| p.is_file()) else {
+            return (None, None);
+        };
+        p
     };
-    let content = std::fs::read_to_string(path).ok()?;
-    let def = parse_agent_markdown(&content).ok()?;
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return (None, None);
+    };
+    let Ok(def) = parse_agent_markdown(&content) else {
+        return (None, None);
+    };
     let mut layer = AgentConfigLayer::from(&def.manifest);
     layer.system_prompt = Some(def.system_prompt);
-    Some(layer)
+    (Some(layer), None)
 }
 
 struct TokenRevokeGuard {
@@ -7542,7 +7663,8 @@ struct ResolvedSharedAssets {
 
 fn resolve_shared_assets(
     store: &Store,
-    package_root: Option<&Path>,
+    flow_pkg_root: Option<&Path>,
+    agent_pkg_root: Option<&Path>,
     eff: &EffectiveNodeConfig,
 ) -> Result<ResolvedSharedAssets, OrchestratorError> {
     let all_skills = store.list_shared_skills()?;
@@ -7553,20 +7675,48 @@ fn resolve_shared_assets(
     loaded_ids.insert("zf-core".into());
     loaded_ids.insert("zf-orchestrator".into());
 
+    let resolve_skill_from_pkg = |pkg: &Path, local_id: &str| -> Option<(String, PathBuf)> {
+        let pkg_dir = pkg.join("skills").join(local_id);
+        let pkg_md = pkg_dir.join("SKILL.md");
+        if pkg_md.is_file() {
+            if let Ok(content) = std::fs::read_to_string(&pkg_md) {
+                return Some((content, pkg_dir));
+            }
+        }
+        None
+    };
+
     for sk_id in &eff.skills {
-        // 优先从当前 Flow 绑定的 `.zfw` 插件包 `skills/<id>/SKILL.md` 加载
-        if let Some(pkg) = package_root {
-            let pkg_dir = pkg.join("skills").join(sk_id);
-            let pkg_md = pkg_dir.join("SKILL.md");
-            if pkg_md.is_file() {
-                if let Ok(content) = std::fs::read_to_string(&pkg_md) {
+        let (ns, local_id) = zf_contracts::split_namespaced_id(sk_id);
+        // 1. 带命名空间的 Skill：优先精确从对应插件目录加载
+        if let Some(ns_id) = ns {
+            let pkg_dir = agent_pkg_root
+                .filter(|p| read_plugin_manifest_id(p).as_deref() == Some(ns_id))
+                .or_else(|| flow_pkg_root.filter(|p| read_plugin_manifest_id(p).as_deref() == Some(ns_id)))
+                .map(Path::to_path_buf)
+                .or_else(|| resolve_plugin_install_dir(store, ns_id));
+            if let Some(ref pd) = pkg_dir {
+                if let Some((content, source_dir)) = resolve_skill_from_pkg(pd, local_id) {
                     skills.push(ResolvedSkillContent {
                         id: sk_id.clone(),
                         content_md: content,
-                        source_dir: Some(pkg_dir),
+                        source_dir: Some(source_dir),
                     });
                     continue;
                 }
+            }
+        } else {
+            // 2. 包内短名 Skill：Agent 所属插件 -> Flow 绑定插件
+            let found = agent_pkg_root
+                .and_then(|p| resolve_skill_from_pkg(p, local_id))
+                .or_else(|| flow_pkg_root.and_then(|p| resolve_skill_from_pkg(p, local_id)));
+            if let Some((content, source_dir)) = found {
+                skills.push(ResolvedSkillContent {
+                    id: sk_id.clone(),
+                    content_md: content,
+                    source_dir: Some(source_dir),
+                });
+                continue;
             }
         }
         if let Some(rec) = all_skills.iter().find(|s| s.id == *sk_id && s.enabled) {
@@ -7592,7 +7742,7 @@ fn resolve_shared_assets(
 
     // Superpowers L1 渐进披露：收集插件包与共享池中未直接绑定到当前节点的扩展技能索引（仅 id + CSO description + 路径）
     let mut extra_hints = Vec::new();
-    if let Some(pkg) = package_root {
+    for pkg in [agent_pkg_root, flow_pkg_root].into_iter().flatten() {
         let pkg_skills_dir = pkg.join("skills");
         if let Ok(entries) = std::fs::read_dir(&pkg_skills_dir) {
             let mut dirs: Vec<_> = entries.flatten().collect();
@@ -7638,18 +7788,72 @@ fn resolve_shared_assets(
         });
     }
 
-    let mut mcps = Vec::new();
+    // 3. 解析 MCP Servers：自动包含插件包内 mcp/servers.json（展开 ${ZF_PLUGIN_ROOT}），再合并 eff.mcp 引用的跨插件/全局 MCP
+    let mut mcps: Vec<ResolvedMcpServer> = Vec::new();
+    let mut added_mcp_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut pkg_mcps: Vec<(String, zf_market::PluginMcpContent)> = Vec::new();
+    for pkg in [agent_pkg_root, flow_pkg_root].into_iter().flatten() {
+        let pid = read_plugin_manifest_id(pkg).unwrap_or_else(|| "plugin".into());
+        if let Ok(list) = zf_market::load_plugin_mcps_from_dir(pkg, &pid, None) {
+            for m in list {
+                let qid = zf_contracts::qualify_id(&pid, &m.local_id);
+                if m.enabled && added_mcp_ids.insert(qid.clone()) {
+                    mcps.push(ResolvedMcpServer {
+                        id: qid.clone(),
+                        transport: m.transport.clone(),
+                        command: m.command.clone(),
+                        args: m.args.clone(),
+                        url: m.url.clone(),
+                        headers: m.headers.clone(),
+                        env: m.env.clone(),
+                    });
+                }
+                pkg_mcps.push((qid, m));
+            }
+        }
+    }
+
     for mcp_id in &eff.mcp {
+        if mcp_id == "zeroflow-core" || added_mcp_ids.contains(mcp_id) {
+            continue;
+        }
+        if let Some((qid, m)) = pkg_mcps
+            .iter()
+            .find(|(q, m)| q == mcp_id || m.local_id == *mcp_id)
+        {
+            if m.enabled && added_mcp_ids.insert(qid.clone()) {
+                mcps.push(ResolvedMcpServer {
+                    id: qid.clone(),
+                    transport: m.transport.clone(),
+                    command: m.command.clone(),
+                    args: m.args.clone(),
+                    url: m.url.clone(),
+                    headers: m.headers.clone(),
+                    env: m.env.clone(),
+                });
+            }
+            continue;
+        }
         if let Some(rec) = all_mcps.iter().find(|m| m.id == *mcp_id && m.enabled) {
-            mcps.push(ResolvedMcpServer {
-                id: rec.id.clone(),
-                transport: rec.transport.clone(),
-                command: rec.command.clone(),
-                args: rec.args.clone(),
-                url: rec.url.clone(),
-                headers: rec.headers.clone(),
-                env: rec.env.clone(),
-            });
+            if added_mcp_ids.insert(rec.id.clone()) {
+                let expand = |s: &str| {
+                    if let Some(pid) = rec.plugin_id.as_deref() {
+                        if let Some(pd) = resolve_plugin_install_dir(store, pid) {
+                            return zf_market::expand_plugin_root_placeholder(s, &pd);
+                        }
+                    }
+                    s.to_string()
+                };
+                mcps.push(ResolvedMcpServer {
+                    id: rec.id.clone(),
+                    transport: rec.transport.clone(),
+                    command: rec.command.as_deref().map(expand),
+                    args: rec.args.iter().map(|a| expand(a)).collect(),
+                    url: rec.url.as_deref().map(expand),
+                    headers: rec.headers.iter().map(|(k, v)| (k.clone(), expand(v))).collect(),
+                    env: rec.env.iter().map(|(k, v)| (k.clone(), expand(v))).collect(),
+                });
+            }
         }
     }
     Ok(ResolvedSharedAssets {
@@ -7669,7 +7873,7 @@ pub fn preview_merged_agent_config(
     let ws_layer = store
         .get_workspace(workspace_id)?
         .map(workspace_to_merge_layer);
-    let agent_layer = load_agent_layer(store, template_root, None, Some(agent_id));
+    let (agent_layer, _) = load_agent_layer(store, template_root, None, Some(agent_id));
     let target_rt = agent_layer
         .as_ref()
         .and_then(|a| a.runtime_id.clone())

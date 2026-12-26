@@ -53,6 +53,7 @@ import {
 import type {
   AgentProfile,
   ApprovalRecord,
+  AssetMarketCatalog,
   FlowOverview,
   FlowRecord,
   MarketEntry,
@@ -203,6 +204,11 @@ export function App() {
   const [activeFlowId, setActiveFlowId] = useState<string | null>(null);
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
   const [marketEntries, setMarketEntries] = useState<MarketEntry[]>([]);
+  const [assetCatalog, setAssetCatalog] = useState<AssetMarketCatalog>({
+    workflows: [],
+    agents: [],
+    plugins: [],
+  });
   const [runtimeConfigs, setRuntimeConfigs] = useState<RuntimeView[]>([]);
   const [plugins, setPlugins] = useState<PluginDescriptor[]>([]);
   const [agents, setAgents] = useState<AgentProfile[]>([]);
@@ -319,11 +325,33 @@ export function App() {
     return sorted;
   }, []);
 
+  const refreshAllAssetsAndPlugins = useCallback(async () => {
+    try {
+      const [cat, mkts, plgs, ags, sks, mcps] = await Promise.all([
+        api.assetMarketCatalog(""),
+        api.marketSearch(""),
+        api.listPlugins(),
+        api.listAgents(),
+        api.listSharedSkills(),
+        api.listSharedMcps(),
+      ]);
+      setAssetCatalog(cat);
+      setMarketEntries(mkts);
+      setPlugins(plgs);
+      setAgents(ags);
+      setSharedSkills(sks);
+      setSharedMcps(mcps);
+    } catch (e) {
+      toast.err(String(e));
+    }
+  }, []);
+
   const loadBootstrap = useCallback(async () => {
     try {
-      const [wsList, aprs, mkts, rtConfigs, plgs, ags, sks, mcps] = await Promise.all([
+      const [wsList, aprs, cat, mkts, rtConfigs, plgs, ags, sks, mcps] = await Promise.all([
         api.listWorkspaces(),
         api.listApprovals(),
+        api.assetMarketCatalog(""),
         api.marketSearch(""),
         api.listRuntimeConfigs(),
         api.listPlugins(),
@@ -333,6 +361,7 @@ export function App() {
       ]);
       setWorkspaces(wsList);
       setApprovals(aprs);
+      setAssetCatalog(cat);
       setMarketEntries(mkts);
       setRuntimeConfigs(rtConfigs);
       setPlugins(plgs);
@@ -675,7 +704,7 @@ export function App() {
           title: studioDirty ? "编排工坊 · 有未发布修改" : "编排工坊",
         };
       case "market":
-        return { sub: null, title: "工作流市场" };
+        return { sub: null, title: "资产集市" };
       case "settings":
         return { sub: null, title: "设置" };
     }
@@ -810,13 +839,13 @@ export function App() {
 
             <button
               type="button"
-              title="工作流市场"
+              title="资产集市"
               className={`zf-nav-item ${tab === "market" ? "is-active" : ""}`.trim()}
               onClick={() => runWithStudioGuard(() => setTab("market"))}
             >
               <span className="zf-nav-item-main">
                 <Store size={15} style={{ flexShrink: 0 }} />
-                {!sidebarCollapsed && <span className="zf-nav-label">工作流市场</span>}
+                {!sidebarCollapsed && <span className="zf-nav-label">资产集市</span>}
               </span>
             </button>
           </div>
@@ -1335,6 +1364,7 @@ export function App() {
             <WorkflowStudioView
               ref={studioRef}
               marketEntries={marketEntries}
+              assetPlugins={assetCatalog.plugins}
               runtimeConfigs={runtimeConfigs}
               agents={agents}
               sharedSkills={sharedSkills}
@@ -1348,31 +1378,30 @@ export function App() {
               onDirtyChange={setStudioDirty}
               onAgentsUpdated={setAgents}
               onRunWorkflowYaml={handleStartFromYaml}
-              onPublished={async () => {
-                const mkts = await api.marketSearch("");
-                setMarketEntries(mkts);
-              }}
+              onPublished={refreshAllAssetsAndPlugins}
             />
           )}
 
           {tab === "market" && (
             <MarketView
-              entries={marketEntries}
+              catalog={assetCatalog}
               agents={agents}
+              runtimeConfigs={runtimeConfigs}
+              sharedSkills={sharedSkills}
+              sharedMcps={sharedMcps}
               hasWorkspace={activeWsId !== null}
-              onSearch={(q) => api.marketSearch(q)}
+              isRemote={isRemote}
+              remoteLabel={remoteLabel}
+              onRefreshAssets={refreshAllAssetsAndPlugins}
               onInstantiate={async (mid, ver) => {
                 if (!activeWsId) return;
                 await handleStartFromMarket(activeWsId, mid, ver, {});
               }}
-              onOpenInStudio={(entry) => {
-                setStudioTargetEntryKey(`${entry.id}@${entry.version}`);
+              onOpenInStudio={(entryKey) => {
+                setStudioTargetEntryKey(entryKey);
                 setTab("studio");
               }}
-              onDeleted={async () => {
-                const mkts = await api.marketSearch("");
-                setMarketEntries(mkts);
-              }}
+              onAgentsUpdated={setAgents}
             />
           )}
 
@@ -1388,6 +1417,7 @@ export function App() {
               onSharedMcpsUpdated={setSharedMcps}
               plugins={plugins}
               onPluginsUpdated={setPlugins}
+              onAssetsChanged={refreshAllAssetsAndPlugins}
               isRemote={isRemote}
               remoteLabel={remoteLabel}
               onOpenOnboarding={() => setOnboardingOpen(true)}
@@ -1475,16 +1505,22 @@ export function App() {
           </>
         }
       >
-        <Field label="工作流模板">
+        <Field label="工作流资产">
           <Select
             value={selectedMarketKey}
             onChange={(e) => setSelectedMarketKey(e.target.value)}
           >
-            {sortedMarketEntries.map((m) => (
-              <option key={marketOptionKey(m)} value={marketOptionKey(m)}>
-                {m.name} ({m.id}@{m.version})
-              </option>
-            ))}
+            {sortedMarketEntries.map((m) => {
+              const matchedWf = assetCatalog.workflows.find(
+                (w) => w.entry_key === marketOptionKey(m) || (w.plugin_id === m.id && w.version === m.version)
+              );
+              const labelId = matchedWf?.id ?? m.id;
+              return (
+                <option key={marketOptionKey(m)} value={marketOptionKey(m)}>
+                  {m.name} ({labelId}@{m.version})
+                </option>
+              );
+            })}
           </Select>
         </Field>
         <FlowLaunchForm

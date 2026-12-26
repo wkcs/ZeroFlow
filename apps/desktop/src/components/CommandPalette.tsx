@@ -116,10 +116,10 @@ export function CommandPalette({
       {
         id: "nav-market",
         group: "工作台视图",
-        title: "工作流市场 (Market)",
-        subtitle: "浏览、预览与实例化 .zfw 工作流模板",
+        title: "资产集市 (Assets)",
+        subtitle: "浏览工作流与智能体资产，导入或导出自包含 .zfw 资产插件",
         icon: <Store size={14} />,
-        keywords: "market template plugin 市场",
+        keywords: "market assets plugin workflow agent 资产集市 市场 插件",
         onSelect: () => onNavigateTab("market"),
       },
       {

@@ -752,7 +752,7 @@ pub fn validate_workflow(wf: &WorkflowSpec) -> Result<(), DslError> {
     if wf.schema != "zeroflow/v1" {
         return Err(DslError::InvalidSchema(wf.schema.clone()));
     }
-    if !is_valid_slug(&wf.id) {
+    if !crate::namespace::is_valid_namespaced_id(&wf.id) {
         return Err(DslError::InvalidId(wf.id.clone()));
     }
     if !wf.security_floor.readonly_zeroflow || !wf.security_floor.disallow_native_ask {

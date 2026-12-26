@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Code2,
   Download,
+  Lock,
   Plug,
   Plus,
   RefreshCw,
@@ -327,6 +328,8 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
   });
 
   const isCore = mcpId === "zeroflow-core";
+  const isPluginMcp = !isNew && Boolean(selected?.source === "plugin" || selected?.plugin_id);
+  const isReadonlyMcp = isCore || isPluginMcp;
   const kvPairs = mcpTransport === "stdio" ? mcpEnvPairs : mcpHeaderPairs;
   const setKvPairs = mcpTransport === "stdio" ? setMcpEnvPairs : setMcpHeaderPairs;
 
@@ -392,7 +395,9 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
                         <Badge variant="neutral" mono>
                           {m.transport}
                         </Badge>
-                        <Badge variant={m.enabled ? "ok" : "warn"}>{m.source}</Badge>
+                        <Badge variant={m.enabled ? "ok" : "warn"}>
+                          {m.source === "plugin" ? `插件 · ${m.plugin_id ?? ""}` : m.source}
+                        </Badge>
                       </div>
                     </div>
                     <code className="zf-model-id">{m.id}</code>
@@ -430,6 +435,17 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
                 }
               />
               <PanelBody style={{ gap: 12 }}>
+                {isPluginMcp && selected && (
+                  <div className="zf-asset-readonly-banner">
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <Lock size={13} style={{ flexShrink: 0 }} />
+                      <span>
+                        此 MCP 来自资产插件 <code className="zf-inline-code">{selected.plugin_id ?? "plugin"}</code>
+                        （命名空间 <code className="zf-inline-code">{selected.id}</code>），随所属插件只读提供。
+                      </span>
+                    </div>
+                  </div>
+                )}
                 {testResult && (
                   <Card
                     variant="subtle"
@@ -474,6 +490,10 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
                   </Card>
                 )}
 
+                <fieldset
+                  disabled={isPluginMcp}
+                  style={{ border: "none", padding: 0, margin: 0, minWidth: 0, display: "flex", flexDirection: "column", gap: 12 }}
+                >
                 <div className="zf-form-grid-2">
                   <Field label="ID">
                     <Input
@@ -596,23 +616,26 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
                     </div>
                   </div>
                 </Field>
+                </fieldset>
               </PanelBody>
               <PanelFooter>
                 <div>
-                  {!isNew && selected && !isCore && (
+                  {!isNew && selected && !isReadonlyMcp && (
                     <Button variant="danger" size="sm" onClick={() => void handleDelete()}>
                       <Trash2 size={14} /> 删除
                     </Button>
                   )}
                 </div>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={!mcpId.trim()}
-                  onClick={() => void handleSave()}
-                >
-                  <Save size={14} /> 保存
-                </Button>
+                {!isPluginMcp && (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={!mcpId.trim()}
+                    onClick={() => void handleSave()}
+                  >
+                    <Save size={14} /> 保存
+                  </Button>
+                )}
               </PanelFooter>
             </>
           )}

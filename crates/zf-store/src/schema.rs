@@ -36,12 +36,32 @@ CREATE TABLE IF NOT EXISTS runtime_configs (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS asset_plugins (
+    plugin_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    version TEXT NOT NULL,
+    publisher TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    origin TEXT NOT NULL DEFAULT 'imported',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    install_dir TEXT NOT NULL,
+    archive_path TEXT,
+    blake3 TEXT NOT NULL DEFAULT '',
+    signed INTEGER NOT NULL DEFAULT 0,
+    manifest_json TEXT NOT NULL DEFAULT '{}',
+    installed_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS agents (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     role_kind TEXT NOT NULL DEFAULT 'executor',
     source TEXT NOT NULL DEFAULT 'custom',
+    plugin_id TEXT,
+    readonly INTEGER NOT NULL DEFAULT 0,
     runtime_id TEXT,
     model_id TEXT,
     reasoning_effort TEXT,
@@ -61,6 +81,7 @@ CREATE TABLE IF NOT EXISTS shared_skills (
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT 'custom',
+    plugin_id TEXT,
     source_path TEXT,
     content_md TEXT NOT NULL DEFAULT '',
     tags_json TEXT NOT NULL DEFAULT '[]',
@@ -80,6 +101,7 @@ CREATE TABLE IF NOT EXISTS shared_mcps (
     headers_json TEXT NOT NULL DEFAULT '{}',
     env_json TEXT NOT NULL DEFAULT '{}',
     source TEXT NOT NULL DEFAULT 'custom',
+    plugin_id TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
     tags_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,

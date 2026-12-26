@@ -1002,6 +1002,61 @@ pub async fn dispatch_rpc(
             let p: P = parse_params(params)?;
             to_json(backend.svc_studio_copilot_generate(&p.request).await?)
         }
+        "asset_market_catalog" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(default)]
+                query: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_asset_market_catalog(&p.query)?)
+        }
+        "list_asset_plugins" => to_json(backend.svc_list_asset_plugins()?),
+        "import_asset_plugin" => {
+            #[derive(Deserialize)]
+            struct P {
+                source_path: String,
+                #[serde(default)]
+                overwrite: bool,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_import_asset_plugin(&p.source_path, p.overwrite)?)
+        }
+        "export_asset_plugin" => {
+            #[derive(Deserialize)]
+            struct P {
+                plugin_id: String,
+                output_path: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_export_asset_plugin(&p.plugin_id, &p.output_path)?)
+        }
+        "export_custom_asset_plugin" => {
+            #[derive(Deserialize)]
+            struct P {
+                input: crate::service::ExportCustomAssetPluginInput,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_export_custom_asset_plugin(p.input)?)
+        }
+        "toggle_asset_plugin" => {
+            #[derive(Deserialize)]
+            struct P {
+                plugin_id: String,
+                enabled: bool,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_toggle_asset_plugin(&p.plugin_id, p.enabled)?)
+        }
+        "uninstall_asset_plugin" => {
+            #[derive(Deserialize)]
+            struct P {
+                plugin_id: String,
+            }
+            let p: P = parse_params(params)?;
+            backend.svc_uninstall_asset_plugin(&p.plugin_id)?;
+            Ok(serde_json::Value::Null)
+        }
         other => Err(format!("未知远端 RPC 方法: `{other}`")),
     }
 }

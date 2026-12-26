@@ -42,13 +42,15 @@ interface Props {
   remoteLabel?: string | null;
 }
 
-function sourceBadgeMeta(source: string): {
+function sourceBadgeMeta(source: string, pluginId?: string | null): {
   label: string;
   variant: "info" | "ok" | "accent" | "neutral";
 } {
   switch (source) {
     case "builtin":
       return { label: "内置", variant: "info" };
+    case "plugin":
+      return { label: pluginId ? `插件 · ${pluginId}` : "插件", variant: "info" };
     case "agents_home":
       return { label: ".agents", variant: "accent" };
     case "zeroflow":
@@ -205,14 +207,16 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
   });
 
   const isBuiltin = !isNew && selected?.source === "builtin";
-  const canEdit = isNew || (selected !== null && !isBuiltin);
+  const isPlugin = !isNew && Boolean(selected?.source === "plugin" || selected?.plugin_id);
+  const isReadonlySkill = isBuiltin || isPlugin;
+  const canEdit = isNew || (selected !== null && !isReadonlySkill);
   const hasUnsaved =
     isNew ||
     (selected !== null &&
       (draftName !== selected.name ||
         draftDesc !== selected.description ||
         draftContent !== selected.content_md));
-  const selectedSourceMeta = selected ? sourceBadgeMeta(selected.source) : null;
+  const selectedSourceMeta = selected ? sourceBadgeMeta(selected.source, selected.plugin_id) : null;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
@@ -279,7 +283,7 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
             ) : (
               filtered.map((s) => {
                 const active = !isNew && selected?.id === s.id;
-                const meta = sourceBadgeMeta(s.source);
+                const meta = sourceBadgeMeta(s.source, s.plugin_id);
                 return (
                   <Card
                     key={s.id}
@@ -329,9 +333,9 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
                 title={isNew ? "新建工程 Skill" : selected?.name ?? draftId}
                 actions={
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                    {isBuiltin ? (
+                    {isReadonlySkill ? (
                       <Badge variant="info">
-                        <Lock size={10} /> 内置只读
+                        <Lock size={10} /> {isPlugin ? `插件只读 · ${selected?.plugin_id ?? ""}` : "内置只读"}
                       </Badge>
                     ) : selectedSourceMeta ? (
                       <Badge variant={selectedSourceMeta.variant}>{selectedSourceMeta.label}</Badge>
@@ -339,12 +343,12 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
                       <Badge variant="accent">新建草稿</Badge>
                     )}
                     <SegmentedControl<"rendered" | "split" | "source">
-                      value={isBuiltin && viewMode === "split" ? "rendered" : viewMode}
+                      value={isReadonlySkill && viewMode === "split" ? "rendered" : viewMode}
                       onChange={setViewMode}
                       options={[
                         { value: "rendered", label: "预览" },
-                        ...(!isBuiltin ? [{ value: "split" as const, label: "分屏编辑", icon: <Pencil size={11} /> }] : []),
-                        { value: "source", label: isBuiltin ? "源码" : "编辑源码" },
+                        ...(!isReadonlySkill ? [{ value: "split" as const, label: "分屏编辑", icon: <Pencil size={11} /> }] : []),
+                        { value: "source", label: isReadonlySkill ? "源码" : "编辑源码" },
                       ]}
                     />
                   </div>
@@ -441,7 +445,7 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
 
               <PanelFooter>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  {!isNew && selected && !isBuiltin && (
+                  {!isNew && selected && !isReadonlySkill && (
                     <Button
                       variant="danger"
                       size="sm"
@@ -451,9 +455,11 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
                       <Trash2 size={14} /> 删除
                     </Button>
                   )}
-                  {isBuiltin && (
+                  {isReadonlySkill && (
                     <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                      内置协议 Skill 受保护不可修改；可点击右上角「新建 Skill」创建自定义技能
+                      {isPlugin
+                        ? "此 Skill 随所属资产插件提供，不可单独编辑或删除；请前往「设置 → 插件」管理所属插件"
+                        : "内置协议 Skill 受保护不可修改；可点击右上角「新建 Skill」创建自定义技能"}
                     </span>
                   )}
                 </div>

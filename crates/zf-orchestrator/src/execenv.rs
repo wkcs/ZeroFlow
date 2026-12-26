@@ -130,10 +130,12 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         if srv.id == "zeroflow-core" {
             continue;
         }
+        // 运行时 mcp.json key 将命名空间中的 `:` 转为 `__`，避免 CLI 解析或工具白名单冲突
+        let server_key = zf_contracts::sanitize_mcp_runtime_key(&srv.id);
         if srv.transport == "stdio" {
             if let Some(cmd) = &srv.command {
                 mcp_servers.insert(
-                    srv.id.clone(),
+                    server_key,
                     serde_json::json!({
                         "command": cmd,
                         "args": srv.args,
@@ -143,7 +145,7 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
             }
         } else if let Some(url) = &srv.url {
             mcp_servers.insert(
-                srv.id.clone(),
+                server_key,
                 serde_json::json!({
                     "type": srv.transport,
                     "url": url,
@@ -331,7 +333,8 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
             });
 
         if let Some(content) = content_opt {
-            let dest_dir = skills_root.join(sk);
+            let safe_dir_name = sk.replace(':', "__");
+            let dest_dir = skills_root.join(&safe_dir_name);
             fs::create_dir_all(&dest_dir)?;
             if let Some(src_dir) = source_dir.as_ref().filter(|d| d.is_dir()) {
                 let _ = copy_dir_recursive(src_dir, &dest_dir);
@@ -522,23 +525,27 @@ fn find_skill_dir_on_disk(
     workspace_root: &Path,
     builtins_root: &Path,
 ) -> Option<PathBuf> {
+    let (_, local_skill_id) = zf_contracts::split_namespaced_id(skill_id);
     let mut candidates = Vec::new();
-    // 1. Flow 绑定插件包自带技能优先
+    // 1. Flow 绑定插件包自带技能优先（兼容命名空间 `<plugin>:<skill>` 与本地短名）
     if let Some(pkg) = package_root {
-        candidates.push(pkg.join("skills").join(skill_id));
+        candidates.push(pkg.join("skills").join(local_skill_id));
+        if local_skill_id != skill_id {
+            candidates.push(pkg.join("skills").join(skill_id));
+        }
     }
     // 2. 工作区级覆写技能
-    candidates.push(workspace_root.join(".agents").join("skills").join(skill_id));
+    candidates.push(workspace_root.join(".agents").join("skills").join(local_skill_id));
     // 3. 全局 $ZF_HOME / ~/.zeroflow / ~/.agents
     if let Some(zf_home) = std::env::var_os("ZEROFLOW_HOME").map(PathBuf::from) {
-        candidates.push(zf_home.join("skills").join(skill_id));
+        candidates.push(zf_home.join("skills").join(local_skill_id));
     }
     if let Some(home) = user_home_dir() {
-        candidates.push(home.join(".zeroflow").join("skills").join(skill_id));
-        candidates.push(home.join(".agents").join("skills").join(skill_id));
+        candidates.push(home.join(".zeroflow").join("skills").join(local_skill_id));
+        candidates.push(home.join(".agents").join("skills").join(local_skill_id));
     }
     // 4. ZeroFlow Core 内置核心技能（zf-core / zf-orchestrator）
-    candidates.push(builtins_root.join("builtins").join("skills").join(skill_id));
+    candidates.push(builtins_root.join("builtins").join("skills").join(local_skill_id));
     candidates
         .into_iter()
         .find(|dir| dir.is_dir() && dir.join("SKILL.md").is_file())

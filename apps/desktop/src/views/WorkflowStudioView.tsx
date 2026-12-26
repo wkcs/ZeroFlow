@@ -90,6 +90,7 @@ import {
   inferNodeKind,
   isBuiltinWorkflowEntry,
   isBuiltinWorkflowId,
+  isReadonlyPluginWorkflowId,
   isValidSlug,
   lintWorkflowDoc,
   normalizeAgentId,
@@ -99,6 +100,7 @@ import {
   sanitizeWorkflowDoc,
   sanitizeWorkflowYaml,
   serializeLayoutSignature,
+  splitNamespacedId,
   suggestForkWorkflowIdentity,
   type StudioDiagnostic,
   type StudioEdgeData,
@@ -125,6 +127,7 @@ import {
 import { useTheme } from "../theme/ThemeProvider";
 import type {
   AgentProfile,
+  AssetPluginSummary,
   MarketEntry,
   RuntimeView,
   SharedMcpServer,
@@ -139,6 +142,7 @@ export interface WorkflowStudioHandle {
 
 interface Props {
   marketEntries: MarketEntry[];
+  assetPlugins?: AssetPluginSummary[];
   runtimeConfigs: RuntimeView[];
   agents: AgentProfile[];
   sharedSkills?: SharedSkill[];
@@ -204,6 +208,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
   function WorkflowStudioView(
     {
       marketEntries,
+      assetPlugins = [],
       runtimeConfigs,
       agents,
       sharedSkills = [],
@@ -322,6 +327,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     const nodesRef = useRef<Node<StudioFlowNodeData>[]>([]);
     const autoLoadedInitialRef = useRef(false);
     const isDirtyRef = useRef(false);
+    const isReadonlyRef = useRef(false);
     const insertNodeOnEdgeRef = useRef<((edgeId: string) => void) | null>(null);
 
     selectedNodeIdRef.current = selectedNodeId;
@@ -722,6 +728,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
 
     const updateDoc = useCallback(
       (mutator: (doc: StudioWorkflowDoc) => void) => {
+        if (isReadonlyRef.current) return;
         const doc = parseDoc();
         if (!doc) return;
         mutator(doc);
@@ -838,14 +845,17 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         const currentNodes = nodesRef.current;
         const safeChanges = changes.filter((ch) => {
           if (ch.type !== "remove") return true;
+          if (isReadonlyRef.current) return false;
           const target = currentNodes.find((n) => n.id === ch.id);
           return target && target.data.kind !== "start" && target.data.kind !== "end";
         });
 
-        for (const rid of removedIds) {
-          const target = currentNodes.find((n) => n.id === rid);
-          if (target && target.data.kind !== "start" && target.data.kind !== "end") {
-            deleteNode(rid);
+        if (!isReadonlyRef.current) {
+          for (const rid of removedIds) {
+            const target = currentNodes.find((n) => n.id === rid);
+            if (target && target.data.kind !== "start" && target.data.kind !== "end") {
+              deleteNode(rid);
+            }
           }
         }
 
@@ -871,7 +881,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           selectEdge(newlySelectedEdge);
         }
 
-        if (removedIds.length > 0) {
+        if (removedIds.length > 0 && !isReadonlyRef.current) {
           if (selectedEdgeId && removedIds.includes(selectedEdgeId)) {
             setSelectedEdgeId(null);
           }
@@ -880,7 +890,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             edges: se.filter((e) => !removedIds.includes(e.id)),
           }));
         }
-        onEdgesChange(changes);
+        onEdgesChange(isReadonlyRef.current ? changes.filter((ch) => ch.type !== "remove") : changes);
       },
       [onEdgesChange, selectEdge, selectedEdgeId, updateScope]
     );
@@ -1018,6 +1028,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     };
 
     const onConnect = (conn: Connection) => {
+      if (isReadonlyRef.current) return;
       if (!conn.source || !conn.target || conn.source === conn.target) return;
       const doc = parseDoc();
       if (!doc) return;
@@ -1459,7 +1470,26 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     const activeEdge = activeScope?.edges.find((e) => e.id === selectedEdgeId) ?? null;
     const allArtifactRefs = useMemo(() => collectAllArtifactRefs(doc), [doc]);
 
-    const isCurrentBuiltin = isBuiltinWorkflowId(doc?.id, marketEntries);
+    const pluginIdSet = useMemo(
+      () => new Set(assetPlugins.map((p) => p.plugin_id)),
+      [assetPlugins]
+    );
+    const activeEntryNs = useMemo(
+      () => splitNamespacedId(activeEntryKey?.split("@")[0]).namespace,
+      [activeEntryKey]
+    );
+    const activeEntryIdOnly = activeEntryKey?.split("@")[0] ?? null;
+    const isCurrentBuiltin = useMemo(
+      () =>
+        Boolean(
+          activeEntryNs ||
+            isReadonlyPluginWorkflowId(activeEntryIdOnly, marketEntries, pluginIdSet) ||
+            isReadonlyPluginWorkflowId(doc?.id, marketEntries, pluginIdSet)
+        ),
+      [activeEntryNs, activeEntryIdOnly, doc?.id, marketEntries, pluginIdSet]
+    );
+    const currentPluginLabel = activeEntryNs ?? (doc?.id ? splitNamespacedId(doc.id).namespace || doc.id : null);
+    isReadonlyRef.current = isCurrentBuiltin;
 
     const newWfIdTrimmed = newWfId.trim();
     const newWfIdBuiltin = isBuiltinWorkflowId(newWfIdTrimmed, marketEntries);
@@ -1573,7 +1603,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             <Button
               variant="ghost"
               size="icon"
-              disabled={undoStack.length === 0}
+              disabled={isCurrentBuiltin || undoStack.length === 0}
               title="撤销 (Ctrl+Z)"
               aria-label="撤销"
               onClick={handleUndo}
@@ -1583,7 +1613,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             <Button
               variant="ghost"
               size="icon"
-              disabled={redoStack.length === 0}
+              disabled={isCurrentBuiltin || redoStack.length === 0}
               title="重做 (Ctrl+Shift+Z)"
               aria-label="重做"
               onClick={handleRedo}
@@ -1593,20 +1623,40 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
 
             <span className="zf-studio-toolbar-sep" aria-hidden="true" />
 
-            <Button variant="secondary" size="sm" onClick={() => addNode("task")}>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={isCurrentBuiltin}
+              onClick={() => addNode("task")}
+            >
               <Plus size={14} /> 节点
             </Button>
-            <Button variant="secondary" size="sm" onClick={() => addNode("workflow")}>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={isCurrentBuiltin}
+              onClick={() => addNode("workflow")}
+            >
               <FolderTree size={14} /> 子工作流
             </Button>
-            <Button variant="secondary" size="sm" onClick={autoTopologicalLayout}>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={isCurrentBuiltin}
+              onClick={autoTopologicalLayout}
+            >
               <LayoutGrid size={14} /> 自动布局
             </Button>
             <Button
               variant={copilotOpen ? "primary" : "secondary"}
               size="sm"
+              disabled={isCurrentBuiltin}
               className="zf-studio-copilot-btn"
-              title="自然语言编排助手与可视化图 Diff 预览"
+              title={
+                isCurrentBuiltin
+                  ? "资产插件工作流为只读，请先派生为自定义副本后再使用编排助手"
+                  : "自然语言编排助手与可视化图 Diff 预览"
+              }
               onClick={() => setCopilotOpen((prev) => !prev)}
             >
               <Bot size={14} /> 编排助手
@@ -1641,11 +1691,11 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               variant="primary"
               size="sm"
               disabled={publishing}
-              className={isDirty ? "zf-studio-publish-dirty-btn" : undefined}
+              className={!isCurrentBuiltin && isDirty ? "zf-studio-publish-dirty-btn" : undefined}
               title={
                 isCurrentBuiltin
-                  ? "内置工作流不可直接修改，发布时将提示重命名并另存为自定义工作流 (Ctrl+S)"
-                  : "发布工作流 (Ctrl+S)"
+                  ? "资产插件工作流为只读，不可直接编辑；点击可派生为自定义副本"
+                  : "发布工作流到资产集市 (Ctrl+S)"
               }
               onClick={() => void handlePublish()}
             >
@@ -1653,11 +1703,11 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               {publishing
                 ? "发布中..."
                 : isCurrentBuiltin
-                ? "重命名发布"
+                ? "派生为自定义副本"
                 : isDirty
                 ? "发布更改"
                 : "发布"}
-              {isDirty && !publishing && <span className="zf-studio-btn-dot" aria-hidden="true" />}
+              {!isCurrentBuiltin && isDirty && !publishing && <span className="zf-studio-btn-dot" aria-hidden="true" />}
             </Button>
           </div>
         </div>
@@ -1723,9 +1773,11 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 edges={edges}
                 nodeTypes={NODE_TYPES}
                 edgeTypes={EDGE_TYPES}
+                nodesDraggable={!isCurrentBuiltin}
+                nodesConnectable={!isCurrentBuiltin}
                 nodeDragThreshold={8}
                 nodeClickDistance={8}
-                selectNodesOnDrag
+                selectNodesOnDrag={!isCurrentBuiltin}
                 onNodesChange={handleNodesChange}
                 onEdgesChange={handleEdgesChange}
                 onConnect={onConnect}
@@ -1898,6 +1950,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   <EdgeInspectorPanel
                     edge={activeEdge}
                     scopeNodes={activeScope.nodes}
+                    readOnly={isCurrentBuiltin}
                     onMutateEdge={mutateSelectedEdge}
                     onDeleteEdge={deleteEdge}
                   />
@@ -1912,6 +1965,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                     runtimeConfigs={runtimeConfigs}
                     sharedSkills={sharedSkills}
                     activeWorkspaceId={activeWorkspaceId}
+                    readOnly={isCurrentBuiltin}
                     onMutateNode={mutateSelectedNode}
                     onRenameNode={renameNode}
                     onDeleteNode={deleteNode}
@@ -1921,7 +1975,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                         open: true,
                         mode,
                         agent: ag,
-                        bindToSelectedNode: true,
+                        bindToSelectedNode: !isCurrentBuiltin,
                       })
                     }
                   />
@@ -1948,6 +2002,11 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                     agents={agents}
                     runtimeConfigs={runtimeConfigs}
                     isBuiltinWorkflow={isCurrentBuiltin}
+                    readOnly={isCurrentBuiltin}
+                    pluginLabel={currentPluginLabel}
+                    onRequestFork={() => {
+                      if (doc) openRenamePublishModal(doc);
+                    }}
                     onUpdateDoc={updateDoc}
                   />
                 ) : (
@@ -1974,17 +2033,27 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 <div className="zf-studio-yaml-pane">
                   <div className="zf-studio-yaml-hint-bar">
                     <span>
-                      支持节点级 <code className="zf-inline-code">prompt_brief</code> / <code className="zf-inline-code">model</code> / <code className="zf-inline-code">skills</code> 就地覆写，与画布双向无损同步。
+                      {isCurrentBuiltin
+                        ? "当前为资产插件只读工作流，YAML 不可直接修改；请派生为自定义副本后编辑。"
+                        : "支持节点级 prompt_brief / model / skills 就地覆写，与画布双向无损同步。"}
                     </span>
-                    <Button variant="ghost" size="xs" onClick={handleFormatAndCleanYaml}>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      disabled={isCurrentBuiltin}
+                      onClick={handleFormatAndCleanYaml}
+                    >
                       <AlignLeft size={12} /> 格式化
                     </Button>
                   </div>
                   <Textarea
                     className="zf-mono zf-studio-yaml-editor"
+                    readOnly={isCurrentBuiltin}
                     value={yamlText}
                     onChange={(e) => {
-                      setYamlText(e.target.value);
+                      if (!isCurrentBuiltin) {
+                        setYamlText(e.target.value);
+                      }
                     }}
                   />
                 </div>
@@ -2079,7 +2148,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               renameAfterPublishRef.current = null;
             }
           }}
-          title="内置工作流不可修改 · 请重命名后发布"
+          title="资产插件工作流为只读 · 请派生为自定义副本"
           footer={
             <>
               <Button
@@ -2098,7 +2167,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 onClick={() => void handleConfirmRenamePublish()}
               >
                 <Upload size={13} />
-                {publishing ? "发布中..." : "重命名并发布"}
+                {publishing ? "发布中..." : "派生并发布"}
               </Button>
             </>
           }
@@ -2106,8 +2175,8 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           <div className="zf-studio-builtin-notice">
             <Lock size={15} className="zf-studio-builtin-notice-icon" />
             <span>
-              市场内置工作流 <strong>{renameSourceLabel}</strong>{" "}
-              受保护不可直接覆盖修改。请填写新的名称与工作流 ID，将其另存为新的自定义工作流发布到市场。
+              资产插件工作流 <strong>{renameSourceLabel}</strong>{" "}
+              为只读不可直接编辑。请填写新的名称与工作流 ID（不含命名空间分隔符 <code className="zf-inline-code">:</code>），将其派生为自定义工作流发布到资产集市。
             </span>
           </div>
 
@@ -2219,7 +2288,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               </div>
               <div className="zf-studio-leave-sub">
                 {pendingLeave?.kind === "close"
-                  ? "关闭应用前是否先将其发布到工作流市场？若直接关闭，未发布的改动将会丢失。"
+                  ? "关闭应用前是否先将其发布到资产集市？若直接关闭，未发布的改动将会丢失。"
                   : "离开编排器前是否先将其发布？若直接离开，未发布的改动将会丢失。"}
               </div>
             </div>

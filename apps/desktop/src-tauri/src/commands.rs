@@ -2253,3 +2253,129 @@ pub async fn studio_copilot_generate(
         }
     }
 }
+
+#[tauri::command]
+pub async fn asset_market_catalog(
+    window: Window,
+    router: State<'_, AppRouter>,
+    query: String,
+) -> Result<zf_workbench::AssetMarketCatalogDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_asset_market_catalog(&query),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("asset_market_catalog", serde_json::json!({ "query": query }))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn list_asset_plugins(
+    window: Window,
+    router: State<'_, AppRouter>,
+) -> Result<Vec<zf_workbench::AssetPluginSummaryDto>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_list_asset_plugins(),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("list_asset_plugins", serde_json::json!({}))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn import_asset_plugin(
+    window: Window,
+    router: State<'_, AppRouter>,
+    source_path: String,
+    overwrite: bool,
+) -> Result<zf_workbench::AssetPluginSummaryDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_import_asset_plugin(&source_path, overwrite),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "import_asset_plugin",
+                serde_json::json!({ "source_path": source_path, "overwrite": overwrite }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn export_asset_plugin(
+    window: Window,
+    router: State<'_, AppRouter>,
+    plugin_id: String,
+    output_path: String,
+) -> Result<zf_workbench::AssetPluginExportResultDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router
+            .local
+            .svc_export_asset_plugin(&plugin_id, &output_path),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "export_asset_plugin",
+                serde_json::json!({ "plugin_id": plugin_id, "output_path": output_path }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn export_custom_asset_plugin(
+    window: Window,
+    router: State<'_, AppRouter>,
+    input: zf_workbench::ExportCustomAssetPluginInput,
+) -> Result<zf_workbench::AssetPluginExportResultDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_export_custom_asset_plugin(input),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "export_custom_asset_plugin",
+                serde_json::json!({ "input": input }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn toggle_asset_plugin(
+    window: Window,
+    router: State<'_, AppRouter>,
+    plugin_id: String,
+    enabled: bool,
+) -> Result<zf_workbench::AssetPluginSummaryDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_toggle_asset_plugin(&plugin_id, enabled),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "toggle_asset_plugin",
+                serde_json::json!({ "plugin_id": plugin_id, "enabled": enabled }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn uninstall_asset_plugin(
+    window: Window,
+    router: State<'_, AppRouter>,
+    plugin_id: String,
+) -> Result<(), String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_uninstall_asset_plugin(&plugin_id),
+        WindowBackend::Remote(sess) => {
+            let _: serde_json::Value = sess
+                .call_typed(
+                    "uninstall_asset_plugin",
+                    serde_json::json!({ "plugin_id": plugin_id }),
+                )
+                .await?;
+            Ok(())
+        }
+    }
+}

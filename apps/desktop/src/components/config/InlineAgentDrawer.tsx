@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Bot, Check, Copy, Lock, Save, X } from "lucide-react";
 import { api } from "../../api";
+import { isReadonlyPluginAgent, splitNamespacedId } from "../studio/studioModel";
 import type {
   AgentHookConfig,
   AgentProfile,
@@ -65,11 +66,18 @@ export function InlineAgentDrawer({
   const [systemPrompt, setSystemPrompt] = useState("");
   const [saving, setSaving] = useState(false);
 
-  const isCreating = mode === "create" || mode === "clone" || !sourceAgent;
+  const [activeMode, setActiveMode] = useState<"edit" | "create" | "clone">(mode);
+
+  useEffect(() => {
+    setActiveMode(mode);
+  }, [mode, open, sourceAgent?.id]);
+
+  const isReadonlyView = activeMode === "edit" && isReadonlyPluginAgent(sourceAgent);
+  const isCreating = activeMode === "create" || activeMode === "clone" || !sourceAgent;
 
   useEffect(() => {
     if (!open) return;
-    if (mode === "edit" && sourceAgent) {
+    if (activeMode === "edit" && sourceAgent) {
       setId(sourceAgent.id);
       setName(sourceAgent.name);
       setDescription(sourceAgent.description);
@@ -82,8 +90,9 @@ export function InlineAgentDrawer({
       setAllowShell(sourceAgent.tools_policy.allow_shell);
       setAllowFileWrite(sourceAgent.tools_policy.allow_file_write);
       setSystemPrompt(sourceAgent.system_prompt);
-    } else if (mode === "clone" && sourceAgent) {
-      const baseSlug = sourceAgent.id.replace(/[^a-z0-9_-]/gi, "-").toLowerCase();
+    } else if (activeMode === "clone" && sourceAgent) {
+      const { localId } = splitNamespacedId(sourceAgent.id);
+      const baseSlug = (localId || sourceAgent.id).replace(/[^a-z0-9_-]/gi, "-").toLowerCase();
       setId(`${baseSlug}-custom`);
       setName(`${sourceAgent.name} (自定义)`);
       setDescription(sourceAgent.description);
@@ -91,8 +100,8 @@ export function InlineAgentDrawer({
       setRuntimeId(sourceAgent.runtime_id ?? "");
       setModelId(sourceAgent.model_id ?? "");
       setEffort(sourceAgent.reasoning_effort ?? "");
-      setSkills([...sourceAgent.skills]);
-      setMcps(Array.from(new Set(["zeroflow-core", ...sourceAgent.mcps])));
+      setSkills(sourceAgent.skills.filter((s) => !s.includes(":")));
+      setMcps(Array.from(new Set(["zeroflow-core", ...sourceAgent.mcps.filter((m) => !m.includes(":"))])));
       setAllowShell(sourceAgent.tools_policy.allow_shell);
       setAllowFileWrite(sourceAgent.tools_policy.allow_file_write);
       setSystemPrompt(sourceAgent.system_prompt);
@@ -110,7 +119,7 @@ export function InlineAgentDrawer({
       setAllowFileWrite(true);
       setSystemPrompt("# 角色职责\n\n");
     }
-  }, [open, mode, sourceAgent, defaultRoleKind]);
+  }, [open, activeMode, sourceAgent, defaultRoleKind]);
 
   if (!open) return null;
 
@@ -124,9 +133,17 @@ export function InlineAgentDrawer({
   const supportedEfforts = effectiveModelObj?.supported_reasoning_efforts ?? [];
 
   const handleSave = async () => {
+    if (isReadonlyView) {
+      toast.err("插件导入的智能体为只读，请先派生为自定义智能体");
+      return;
+    }
     const cleanId = id.trim();
     if (!cleanId) {
       toast.err("请填写 Agent ID");
+      return;
+    }
+    if (isCreating && cleanId.includes(":")) {
+      toast.err("自定义智能体 ID 不能包含 `:`（保留给资产插件命名空间）");
       return;
     }
     setSaving(true);
@@ -188,13 +205,20 @@ export function InlineAgentDrawer({
           <div className="zf-drawer-title-group">
             <Bot size={15} />
             <strong>
-              {mode === "edit"
+              {isReadonlyView
+                ? `查看插件 Agent · ${sourceAgent?.name ?? ""}`
+                : activeMode === "edit"
                 ? `编辑 Agent · ${sourceAgent?.name ?? ""}`
-                : mode === "clone"
+                : activeMode === "clone"
                 ? `派生新 Agent · 基于 ${sourceAgent?.name ?? ""}`
                 : "新建 Agent 预设"}
             </strong>
-            {mode === "edit" && sourceAgent?.source === "builtin" && (
+            {isReadonlyView && (
+              <Badge variant="info">
+                <Lock size={10} /> 只读 · {sourceAgent?.plugin_id ?? "插件"}
+              </Badge>
+            )}
+            {activeMode === "edit" && sourceAgent?.source === "builtin" && (
               <Badge variant="info">内置角色</Badge>
             )}
           </div>
@@ -204,6 +228,24 @@ export function InlineAgentDrawer({
         </div>
 
         <div className="zf-drawer-body">
+          {isReadonlyView && sourceAgent && (
+            <div className="zf-asset-readonly-banner">
+              <div style={{ display: "flex", alignItems: "flex-start", gap: 6 }}>
+                <Lock size={13} style={{ flexShrink: 0, marginTop: 2 }} />
+                <span>
+                  此智能体来自资产插件 <code className="zf-inline-code">{sourceAgent.plugin_id ?? "plugin"}</code>
+                  （命名空间 <code className="zf-inline-code">{sourceAgent.id}</code>），不可直接编辑。
+                </span>
+              </div>
+              <Button variant="secondary" size="xs" onClick={() => setActiveMode("clone")}>
+                <Copy size={12} /> 派生为自定义智能体
+              </Button>
+            </div>
+          )}
+          <fieldset
+            disabled={isReadonlyView}
+            style={{ border: "none", padding: 0, margin: 0, minWidth: 0, display: "flex", flexDirection: "column", gap: 14 }}
+          >
           <div className="zf-form-grid-2">
             <Field label="Agent ID">
               <Input
@@ -372,26 +414,34 @@ export function InlineAgentDrawer({
             <Textarea
               rows={8}
               className="zf-mono"
+              readOnly={isReadonlyView}
               value={systemPrompt}
               placeholder="定义该 Agent 的工程角色、方法论约束与交付标准..."
               onChange={(e) => setSystemPrompt(e.target.value)}
             />
           </Field>
+          </fieldset>
         </div>
 
         <div className="zf-drawer-footer">
           <Button variant="ghost" size="sm" onClick={onClose}>
-            取消
+            {isReadonlyView ? "关闭" : "取消"}
           </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={saving || !id.trim()}
-            onClick={() => void handleSave()}
-          >
-            {mode === "clone" ? <Copy size={13} /> : <Save size={13} />}
-            {saving ? "保存中..." : mode === "clone" ? "保存并绑定新 Agent" : "保存并生效"}
-          </Button>
+          {isReadonlyView ? (
+            <Button variant="primary" size="sm" onClick={() => setActiveMode("clone")}>
+              <Copy size={13} /> 派生为自定义智能体
+            </Button>
+          ) : (
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={saving || !id.trim()}
+              onClick={() => void handleSave()}
+            >
+              {activeMode === "clone" ? <Copy size={13} /> : <Save size={13} />}
+              {saving ? "保存中..." : activeMode === "clone" ? "保存并绑定新 Agent" : "保存并生效"}
+            </Button>
+          )}
         </div>
       </aside>
     </div>
