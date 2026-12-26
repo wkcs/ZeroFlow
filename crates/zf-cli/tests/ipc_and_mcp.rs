@@ -5,7 +5,9 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use zf_cli::mcp::run_mcp_loop;
 use zf_contracts::dsl::{default_outputs_for_kind, parse_workflow_yaml, NodeKind};
 use zf_contracts::ipc::{IpcCommand, IpcEnvelope, IpcResponse};
-use zf_contracts::model::{ApprovalKind, ApprovalStatus, ApprovalVerdict, RunRole, RunTokenClaims};
+use zf_contracts::model::{
+    ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict, RunRole, RunTokenClaims,
+};
 use zf_engine::{EngineIpcHandler, WorkflowEngine};
 use zf_host::{
     default_socket_endpoint, send_ipc_request, start_ipc_server, RunTokenSigner, VaultIpcHandler,
@@ -24,7 +26,7 @@ fn extract_tool_names(rpc_line: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn ipc_rbac_role_filtered_mcp_and_inline_register() {
+async fn ipc_rbac_minimal_ui_mcp_and_migrated_tool_errors() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("private.db")).unwrap();
     store
@@ -37,7 +39,7 @@ async fn ipc_rbac_role_filtered_mcp_and_inline_register() {
             default_reasoning_effort: None,
             max_concurrency: 2,
             skills: Vec::new(),
-            mcps: vec!["zeroflow-core".into()],
+            mcps: vec!["zeroflow-ui".into()],
             hooks: Vec::new(),
             cli_tools: vec!["zf".into()],
             env: Default::default(),
@@ -119,7 +121,7 @@ nodes:
             default_reasoning_effort: None,
             max_concurrency: 2,
             skills: Vec::new(),
-            mcps: vec!["zeroflow-core".into()],
+            mcps: vec!["zeroflow-ui".into()],
             hooks: Vec::new(),
             cli_tools: vec!["zf".into()],
         })
@@ -172,7 +174,48 @@ nodes:
     .unwrap();
     assert!(matches!(forbid_resp, IpcResponse::Err { code, .. } if code == "FORBIDDEN"));
 
-    // 2. MCP stdio：协议版本协商 + Executor 严格 6 工具裁剪 + 直接 content 内联登记 + zf_artifact_read + 废弃工具拦截
+    // 2. 通过 IPC 直接调用 CLI 对应命令：内容内联登记与全文读取正常
+    let reg_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: executor_token.clone(),
+            command: IpcCommand::ArtifactRegister {
+                name: "prd".into(),
+                target_node: None,
+                artifact_type: None,
+                from_path: None,
+                content: Some("# 需求文档\n## 1. 目标\n通过 CLI IPC 直接登记\n".into()),
+                from_git: false,
+                metadata: serde_json::json!({}),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(reg_resp, IpcResponse::Ok { .. }), "register failed: {reg_resp:?}");
+
+    let read_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: executor_token.clone(),
+            command: IpcCommand::ArtifactRead {
+                mode: "full".into(),
+                target: Some("clarify.prd".into()),
+                node_key: None,
+                section: None,
+                offset: None,
+                limit: None,
+                from_version: None,
+                to_version: None,
+                latest_only: true,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(serde_json::to_string(&read_resp).unwrap().contains("通过 CLI IPC 直接登记"));
+
+    // 3. zeroflow-ui MCP：协议版本协商 + 严格仅暴露 3 个工具 + 旧工具返回 MIGRATED_TO_CLI
     let mcp_input = format!(
         "{}\n{}\n{}\n{}\n{}\n",
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
@@ -183,10 +226,7 @@ nodes:
             "method": "tools/call",
             "params": {
                 "name": "zf_artifact_register",
-                "arguments": {
-                    "name": "prd",
-                    "content": "# 需求文档\n## 1. 目标\n通过 MCP content 直接登记，无需临时文件\n"
-                }
+                "arguments": { "name": "prd", "content": "should migrate" }
             }
         }),
         serde_json::json!({
@@ -194,11 +234,8 @@ nodes:
             "id": 4,
             "method": "tools/call",
             "params": {
-                "name": "zf_artifact_read",
-                "arguments": {
-                    "mode": "full",
-                    "target": "clarify.prd"
-                }
+                "name": "zf_flow_status",
+                "arguments": {}
             }
         }),
         serde_json::json!({
@@ -225,43 +262,36 @@ nodes:
     let out_str = String::from_utf8(out_buf).unwrap();
     let lines: Vec<&str> = out_str.lines().collect();
     assert_eq!(lines.len(), 5);
-    assert!(lines[0].contains("zeroflow-core"));
+    assert!(lines[0].contains("zeroflow-ui"));
     assert!(lines[0].contains("2025-06-18"));
 
-    let exec_tools = extract_tool_names(lines[1]);
+    let ui_tools = extract_tool_names(lines[1]);
     assert_eq!(
-        exec_tools,
-        vec![
-            "zf_context",
-            "zf_artifact_register",
-            "zf_artifact_read",
-            "zf_ask",
-            "zf_permission_request",
-            "zf_node_report",
-        ]
+        ui_tools,
+        vec!["zf_ask", "zf_review_request", "zf_permission_request"]
     );
-    assert!(lines[2].contains(r#""isError":false"#), "register failed: {}", lines[2]);
-    assert!(lines[3].contains("通过 MCP content 直接登记"));
-    assert!(lines[4].contains(r#""isError":true"#));
-    assert!(lines[4].contains("REMOVED_TOOL"));
+    for idx in [2, 3, 4] {
+        assert!(lines[idx].contains(r#""isError":true"#), "expected error: {}", lines[idx]);
+        assert!(lines[idx].contains("MIGRATED_TO_CLI"), "expected MIGRATED_TO_CLI: {}", lines[idx]);
+    }
 
     server.shutdown();
 }
 
 #[tokio::test]
-async fn mcp_role_matrix_and_full_v3_lifecycle() {
+async fn ui_mcp_uniform_three_tools_and_full_cli_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
     let tpl_dir = dir.path().join("templates");
     std::fs::create_dir_all(&tpl_dir).unwrap();
     std::fs::write(tpl_dir.join("prd_tpl.md"), "# PRD 模板\n## 背景\n").unwrap();
 
-    let store = Store::open(&dir.path().join("mcp_life.db")).unwrap();
+    let store = Store::open(&dir.path().join("ui_mcp_life.db")).unwrap();
     let engine = WorkflowEngine::new("ws-mcp", "MCP", dir.path(), dir.path(), store).unwrap();
 
     let wf_yaml = r#"
 schema: zeroflow/v1
 id: mcp-life-demo
-name: MCP v3 全生命周期验证流
+name: v5 CLI + UI-MCP 全生命周期验证流
 version: 1.0.0
 security_floor:
   allow_orchestrator_patch: true
@@ -360,165 +390,116 @@ edges:
     .await
     .unwrap();
 
-    // 1. 校验 Sub-Orchestrator 恰好暴露 12 工具，Root-Orchestrator (allow_orchestrator_patch=true) 恰好暴露 13 工具且无 zf_node_report
+    // 1. 校验 Executor / Sub-Orchestrator / Root-Orchestrator 三类角色均严格暴露相同的 3 个 UI 工具
     let list_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n";
-    let mut sub_out = Vec::new();
-    run_mcp_loop(
-        BufReader::new(list_req.as_bytes()),
-        &mut sub_out,
-        endpoint.clone(),
-        sub_orch_token,
-    )
-    .await
-    .unwrap();
-    let sub_tools = extract_tool_names(String::from_utf8(sub_out).unwrap().trim());
-    assert_eq!(sub_tools.len(), 12);
-    assert!(sub_tools.contains(&"zf_node_report".to_string()));
-    assert!(!sub_tools.contains(&"zf_flow_archive".to_string()));
-    assert!(!sub_tools.contains(&"zf_graph_patch".to_string()));
+    for tok in [exec_token.clone(), sub_orch_token, root_orch_token.clone()] {
+        let mut out = Vec::new();
+        run_mcp_loop(BufReader::new(list_req.as_bytes()), &mut out, endpoint.clone(), tok)
+            .await
+            .unwrap();
+        let tools = extract_tool_names(String::from_utf8(out).unwrap().trim());
+        assert_eq!(
+            tools,
+            vec!["zf_ask", "zf_review_request", "zf_permission_request"]
+        );
+    }
 
-    let mut root_out = Vec::new();
-    run_mcp_loop(
-        BufReader::new(list_req.as_bytes()),
-        &mut root_out,
-        endpoint.clone(),
-        root_orch_token.clone(),
-    )
-    .await
-    .unwrap();
-    let root_tools = extract_tool_names(String::from_utf8(root_out).unwrap().trim());
-    assert_eq!(root_tools.len(), 13);
-    assert!(root_tools.contains(&"zf_flow_archive".to_string()));
-    assert!(root_tools.contains(&"zf_graph_patch".to_string()));
-    assert!(!root_tools.contains(&"zf_node_report".to_string()));
-
-    // 2. 引擎派发 clarify 进入 running，执行端调用 zf_context -> zf_artifact_register (content) -> zf_artifact_read (list+summary) -> zf_node_report
+    // 2. 通过 CLI IPC 完成执行链路：context -> artifact register -> artifact read -> node finish
     engine.dispatch_node(flow_id, "clarify").unwrap();
-    let exec_calls = format!(
-        "{}\n{}\n{}\n{}\n{}\n",
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 10,
-            "method": "tools/call",
-            "params": { "name": "zf_context", "arguments": {} }
-        }),
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 11,
-            "method": "tools/call",
-            "params": {
-                "name": "zf_artifact_register",
-                "arguments": {
-                    "name": "prd",
-                    "content": "# 多租户配额网关 PRD\n## 1. 目标\n通过 v3 MCP 全流程验证\n"
-                }
-            }
-        }),
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 12,
-            "method": "tools/call",
-            "params": {
-                "name": "zf_artifact_read",
-                "arguments": { "mode": "list", "node_key": "clarify", "latest_only": true }
-            }
-        }),
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 13,
-            "method": "tools/call",
-            "params": {
-                "name": "zf_artifact_read",
-                "arguments": { "mode": "summary", "target": "clarify.prd" }
-            }
-        }),
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 14,
-            "method": "tools/call",
-            "params": {
-                "name": "zf_node_report",
-                "arguments": {
-                    "output": "next",
-                    "summary": "PRD 已就绪，请总编排推进至结束"
-                }
-            }
-        }),
-    );
-    let mut exec_out = Vec::new();
-    run_mcp_loop(
-        BufReader::new(exec_calls.as_bytes()),
-        &mut exec_out,
-        endpoint.clone(),
-        exec_token,
+    let ctx_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: exec_token.clone(),
+            command: IpcCommand::Context { target: None },
+        },
     )
     .await
     .unwrap();
-    let exec_lines: Vec<String> = String::from_utf8(exec_out)
-        .unwrap()
-        .lines()
-        .map(ToString::to_string)
-        .collect();
-    assert_eq!(exec_lines.len(), 5);
-    for line in &exec_lines {
-        assert!(line.contains(r#""isError":false"#), "exec call error: {line}");
-    }
-    assert!(exec_lines[0].contains("PRD 模板"));
-    assert!(exec_lines[2].contains("clarify.prd"));
-    assert!(exec_lines[3].contains("多租户配额网关"));
-    assert!(exec_lines[4].contains("_orchestrator"));
+    assert!(serde_json::to_string(&ctx_resp).unwrap().contains("PRD 模板"));
 
-    // 3. 顶层编排端完成节点并归档
-    let finish_calls = format!(
-        "{}\n{}\n{}\n",
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 20,
-            "method": "tools/call",
-            "params": {
-                "name": "zf_flow_status",
-                "arguments": { "include_events": true }
-            }
-        }),
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 21,
-            "method": "tools/call",
-            "params": {
-                "name": "zf_node_complete",
-                "arguments": { "target": "clarify", "output": "next", "summary": "齐全通过", "wait_for_review": false }
-            }
-        }),
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 22,
-            "method": "tools/call",
-            "params": {
-                "name": "zf_flow_archive",
-                "arguments": { "summary": "MCP v3 全链路归档完成" }
-            }
-        }),
-    );
-    let mut finish_out = Vec::new();
-    run_mcp_loop(
-        BufReader::new(finish_calls.as_bytes()),
-        &mut finish_out,
-        endpoint,
-        root_orch_token,
+    let reg_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: exec_token.clone(),
+            command: IpcCommand::ArtifactRegister {
+                name: "prd".into(),
+                target_node: None,
+                artifact_type: None,
+                from_path: None,
+                content: Some("# 多租户配额网关 PRD\n## 1. 目标\n通过 v5 CLI 全流程验证\n".into()),
+                from_git: false,
+                metadata: serde_json::json!({}),
+            },
+        },
     )
     .await
     .unwrap();
-    let finish_lines: Vec<String> = String::from_utf8(finish_out)
-        .unwrap()
-        .lines()
-        .map(ToString::to_string)
-        .collect();
-    assert_eq!(finish_lines.len(), 3);
-    for line in &finish_lines {
-        assert!(line.contains(r#""isError":false"#), "finish call error: {line}");
-    }
-    assert!(finish_lines[0].contains("node_reported"));
-    assert!(finish_lines[2].contains(".tar.zst"));
+    assert!(matches!(reg_resp, IpcResponse::Ok { .. }));
+
+    let rep_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: exec_token,
+            command: IpcCommand::NodeReport {
+                output: "next".into(),
+                summary: "PRD 已就绪，请总编排推进至结束".into(),
+                artifacts: vec![],
+                metadata: serde_json::json!({}),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(serde_json::to_string(&rep_resp).unwrap().contains("_orchestrator"));
+
+    // 4. 顶层编排端完成节点并归档
+    let status_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: root_orch_token.clone(),
+            command: IpcCommand::FlowStatus {
+                scope: None,
+                include_events: true,
+                events_limit: None,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(serde_json::to_string(&status_resp).unwrap().contains("node_reported"));
+
+    let complete_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: root_orch_token.clone(),
+            command: IpcCommand::NodeComplete {
+                target: "clarify".into(),
+                output: "next".into(),
+                summary: Some("齐全通过".into()),
+                wait_for_review: false,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(complete_resp, IpcResponse::Ok { .. }),
+        "complete_resp failed: {complete_resp:?}"
+    );
+
+    let archive_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: root_orch_token,
+            command: IpcCommand::FlowArchive {
+                summary: Some("v5 CLI + UI-MCP 全链路归档完成".into()),
+                out_path: None,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(serde_json::to_string(&archive_resp).unwrap().contains(".tar.zst"));
 
     server.shutdown();
 }
@@ -537,7 +518,7 @@ async fn mcp_ask_strict_schema_hot_wait_suspend_and_cancel() {
     let wf_yaml = r#"
 schema: zeroflow/v1
 id: mcp-ask-demo
-name: MCP Ask 严格 Schema 与挂起/取消验证
+name: UI-MCP Ask 严格 Schema 与挂起/取消验证
 version: 1.0.0
 orchestrator:
   agent: zf.core/orchestrator
@@ -580,7 +561,7 @@ nodes:
     .await
     .unwrap();
 
-    // 1. 测试无 `kind` 字段的 v3.0 `questions[]` Schema + 热等待超时优雅挂起（hot_wait_ms=60）
+    // 1. 测试热等待超时优雅挂起（hot_wait_ms=60）
     let suspend_req = format!(
         "{}\n",
         serde_json::json!({
@@ -679,7 +660,7 @@ nodes:
     assert!(resolve_str.contains(r#""isError":false"#), "{resolve_str}");
     assert!(resolve_str.contains("JWT (推荐)"), "{resolve_str}");
 
-    // 3. 测试 notifications/cancelled 立即中止正在阻塞等待的 zf_ask 并安全退出循环（绝不卡死）
+    // 3. 测试 notifications/cancelled 立即中止正在阻塞等待的 zf_ask 并安全退出循环
     let (mut client_w, server_r) = tokio::io::duplex(4096);
     let (server_w, _client_r) = tokio::io::duplex(4096);
     let loop_task = tokio::spawn(run_mcp_loop(
@@ -728,4 +709,274 @@ nodes:
     cancel_res.unwrap().unwrap().unwrap();
 
     server.shutdown();
+}
+
+#[tokio::test]
+async fn ui_mcp_review_request_auto_qualifies_and_permission_defaults_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let tpl_dir = dir.path().join("templates");
+    std::fs::create_dir_all(&tpl_dir).unwrap();
+    std::fs::write(tpl_dir.join("prd_tpl.md"), "# PRD 模板\n## 背景\n").unwrap();
+
+    let store = Store::open(&dir.path().join("ui_mcp_rev_perm.db")).unwrap();
+    let engine =
+        WorkflowEngine::new("ws-rev", "REV", dir.path(), dir.path(), store.clone()).unwrap();
+
+    let wf_yaml = r#"
+schema: zeroflow/v1
+id: mcp-rev-perm-demo
+name: v5 UI-MCP 权限默认标题与评审产物自动补齐测试
+version: 1.0.0
+orchestrator:
+  agent: zf.core/orchestrator
+  runtime: claude-code
+shared:
+  runtime: claude-code
+nodes:
+  - id: start
+    order: 0
+    name: 开始
+    kind: start
+  - id: clarify
+    order: 1
+    name: 需求澄清
+    kind: task
+    agent: zf.core/worker
+    artifacts:
+      - name: prd
+        type: markdown
+        path: review/prd.md
+        template: templates/prd_tpl.md
+  - id: end
+    order: 2
+    name: 结束
+    kind: end
+edges:
+  - id: e1
+    source: start
+    source_output: next
+    target: clarify
+  - id: e2
+    source: clarify
+    source_output: next
+    target: end
+"#;
+    let flow_id = "flow-mcp-rev-perm";
+    engine
+        .start_flow(
+            flow_id,
+            wf_yaml,
+            serde_json::json!({ "user_request": "验证 zf_permission_request 默认标题与 zf_review_request 自动限定名" }),
+        )
+        .unwrap();
+
+    let signer = RunTokenSigner::random();
+    let exec_token = signer
+        .sign(&RunTokenClaims {
+            token_id: "t-exec-rp".into(),
+            role: RunRole::Executor,
+            workspace_id: "ws-rev".into(),
+            flow_id: flow_id.into(),
+            node_key: Some("clarify".into()),
+            agent_run_id: None,
+            parent_run_id: None,
+            allowed_artifacts: vec!["prd".into()],
+            expires_at: Utc::now() + Duration::hours(1),
+        })
+        .unwrap();
+
+    let endpoint = default_socket_endpoint("mcp-rev-perm-test");
+    let mut server = start_ipc_server(
+        endpoint.clone(),
+        signer,
+        Arc::new(EngineIpcHandler {
+            engine: engine.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+
+    engine.dispatch_node(flow_id, "clarify").unwrap();
+    let reg_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: exec_token.clone(),
+            command: IpcCommand::ArtifactRegister {
+                name: "prd".into(),
+                target_node: None,
+                artifact_type: None,
+                from_path: None,
+                content: Some("# PRD\n内容\n".into()),
+                from_git: false,
+                metadata: serde_json::json!({}),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(reg_resp, IpcResponse::Ok { .. }));
+
+    // 1. 省略 title 调用 zf_permission_request，验证自动派生标题并在批准后回到 Running
+    let perm_req = format!(
+        "{}\n",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "zf_permission_request",
+                "arguments": {
+                    "action": "shell.exec",
+                    "resource": "cargo test",
+                    "reason": "运行测试",
+                    "hot_wait_ms": 20
+                }
+            }
+        })
+    );
+    let mut perm_out = Vec::new();
+    run_mcp_loop(
+        BufReader::new(perm_req.as_bytes()),
+        &mut perm_out,
+        endpoint.clone(),
+        exec_token.clone(),
+    )
+    .await
+    .unwrap();
+    let perm_str = String::from_utf8(perm_out).unwrap();
+    assert!(
+        perm_str.contains(r#""isError":false"#),
+        "permission_request failed: {perm_str}"
+    );
+    assert!(
+        perm_str.contains("suspended_waiting_human"),
+        "expected suspend status: {perm_str}"
+    );
+
+    let perm_apr = store
+        .list_approvals(flow_id)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.kind == ApprovalKind::Permission && a.status == ApprovalStatus::Pending)
+        .expect("应存在待处理的 Permission 审批单");
+    match &perm_apr.payload {
+        ApprovalPayload::Permission { title, .. } => {
+            assert_eq!(title, "权限申请: shell.exec");
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+    engine
+        .submit_approval(
+            &perm_apr.approval_id,
+            ApprovalVerdict::Approve { summary: None },
+        )
+        .unwrap();
+
+    // 2. 调用 zf_review_request (no_wait=true)，验证短名自动补齐 clarify.prd
+    let review_req = format!(
+        "{}\n",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "zf_review_request",
+                "arguments": {
+                    "artifact": "prd",
+                    "title": "请评审 PRD",
+                    "no_wait": true
+                }
+            }
+        })
+    );
+    let mut rev_out = Vec::new();
+    run_mcp_loop(
+        BufReader::new(review_req.as_bytes()),
+        &mut rev_out,
+        endpoint.clone(),
+        exec_token,
+    )
+    .await
+    .unwrap();
+    let rev_str = String::from_utf8(rev_out).unwrap();
+    assert!(
+        rev_str.contains(r#""isError":false"#),
+        "review_request failed: {rev_str}"
+    );
+    assert!(
+        rev_str.contains("clarify.prd"),
+        "artifact key not qualified: {rev_str}"
+    );
+
+    server.shutdown();
+}
+
+#[test]
+fn ui_mcp_ask_claude_code_minimal_schema_and_legacy_compat() {
+    use zf_cli::mcp::parse_question_payload;
+    use zf_contracts::model::ApprovalPayload;
+
+    // 1. 新版 Claude Code 极简 Schema（无 title/prompt/key/type，支持 description + preview + multiSelect）
+    let minimal = serde_json::json!({
+        "questions": [
+            {
+                "question": "希望采用哪种鉴权机制？",
+                "header": "鉴权方式",
+                "options": [
+                    {
+                        "label": "JWT 无状态令牌（推荐）",
+                        "description": "无服务端会话存储，支持多实例扩展",
+                        "preview": "Authorization: Bearer <jwt>"
+                    },
+                    {
+                        "label": "Cookie + Redis Session",
+                        "description": "支持随时强制踢下线"
+                    }
+                ],
+                "multiSelect": false
+            },
+            {
+                "question": "需要同时启用哪些安全特性？",
+                "header": "安全特性",
+                "options": [
+                    { "label": "CSRF 防护", "description": "校验双提交 Cookie" },
+                    { "label": "登录限流", "description": "防撞库与暴力破解" }
+                ],
+                "multiSelect": true
+            }
+        ]
+    });
+    let payload = parse_question_payload(&minimal).expect("新版 Claude Code Schema 必须解析成功");
+    assert_eq!(payload.display_title(), "鉴权方式");
+    let items = payload.question_items();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].options.len(), 2);
+    assert_eq!(
+        items[0].options[0].preview.as_deref(),
+        Some("Authorization: Bearer <jwt>")
+    );
+    assert!(!items[0].multi_select);
+    assert!(items[1].multi_select);
+
+    // 2. 历史旧版数据库 JSON 反序列化后同样可通过 question_items() 无损读取
+    let legacy_json = serde_json::json!({
+        "kind": "question",
+        "title": "旧版选型",
+        "prompt": "请选择数据库",
+        "fields": [
+            {
+                "key": "db",
+                "label": "数据库",
+                "field_type": "single_select",
+                "required": true,
+                "options": ["PostgreSQL", "SQLite"]
+            }
+        ]
+    });
+    let legacy_payload: ApprovalPayload =
+        serde_json::from_value(legacy_json).expect("旧版 JSON 反序列化必须保持兼容");
+    let legacy_items = legacy_payload.question_items();
+    assert_eq!(legacy_items.len(), 1);
+    assert_eq!(legacy_items[0].header, "db");
+    assert_eq!(legacy_items[0].options.len(), 2);
 }

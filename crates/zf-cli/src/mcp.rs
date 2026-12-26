@@ -1,4 +1,11 @@
-//! `zf mcp` 标准 stdio JSON-RPC 2.0 MCP Server（v3.0：14 个正交工具 + 按角色动态裁剪 + 协议协商 + 保活心跳 + 取消回收）。
+//! `zf ui-mcp` 标准 stdio JSON-RPC 2.0 极简 UI 交互 MCP Server（v5.0 方案 A）。
+//!
+//! 仅暴露 3 个全员通用、无角色差异的强 UI 人机阻塞交互工具：
+//! 1. `zf_ask`：结构化人类提问（热等待保活 + 超窗优雅挂起自动唤醒）
+//! 2. `zf_review_request`：节点 Agent 主动发起 Gerrit 产物人工审核
+//! 3. `zf_permission_request`：高风险或越界操作权限审批
+//!
+//! 所有编排、状态、交付件读写与节点收口工具已全部迁移至 `zf` CLI。
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -8,37 +15,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::task::AbortHandle;
-use zf_contracts::ipc::{
-    DynamicSplitEdge, DynamicSplitItem, IpcCommand, IpcEnvelope, IpcResponse,
-};
-use zf_contracts::model::{ApprovalPayload, QuestionField, QuestionFieldType, RunRole};
+use zf_contracts::ipc::{IpcCommand, IpcEnvelope, IpcResponse};
+use zf_contracts::model::{ApprovalPayload, AskOption, AskQuestionItem};
 use zf_host::{send_ipc_request, RunTokenSigner};
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 const PROGRESS_HEARTBEAT_SECS: u64 = 15;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum McpCallerRole {
-    Executor,
-    SubOrchestrator,
-    RootOrchestrator,
-    Human,
-}
-
-impl McpCallerRole {
-    fn from_token(run_token: &str) -> Self {
-        match RunTokenSigner::decode_claims_unverified(run_token) {
-            Some(claims) => match claims.role {
-                RunRole::Executor => Self::Executor,
-                RunRole::Orchestrator if claims.is_root_orchestrator() => Self::RootOrchestrator,
-                RunRole::Orchestrator => Self::SubOrchestrator,
-                RunRole::Human => Self::Human,
-            },
-            None => Self::Executor,
-        }
-    }
-}
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -84,12 +67,9 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let caller_role = McpCallerRole::from_token(&run_token);
-    let mut cached_allow_patch: Option<bool> = match caller_role {
-        McpCallerRole::Human => Some(true),
-        McpCallerRole::Executor | McpCallerRole::SubOrchestrator => Some(false),
-        McpCallerRole::RootOrchestrator => None,
-    };
+    let caller_node_key = RunTokenSigner::decode_claims_unverified(&run_token)
+        .and_then(|c| c.node_key)
+        .filter(|k| !k.trim().is_empty() && k != "_orchestrator");
 
     let mut lines = reader.lines();
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<OutboundMessage>();
@@ -168,7 +148,7 @@ where
                                     "tools": {}
                                 },
                                 "serverInfo": {
-                                    "name": "zeroflow-core",
+                                    "name": "zeroflow-ui",
                                     "version": env!("CARGO_PKG_VERSION")
                                 }
                             })),
@@ -186,17 +166,10 @@ where
                         write_json_line(&mut writer, &resp).await?;
                     }
                     "tools/list" => {
-                        let allow_patch = resolve_allow_patch(
-                            &mut cached_allow_patch,
-                            &socket_endpoint,
-                            &run_token,
-                        )
-                        .await;
-                        let tools = mcp_tools_for_role(caller_role, allow_patch);
                         let resp = JsonRpcResponse {
                             jsonrpc: "2.0",
                             id,
-                            result: Some(json!({ "tools": tools })),
+                            result: Some(json!({ "tools": ui_mcp_tools() })),
                             error: None,
                         };
                         write_json_line(&mut writer, &resp).await?;
@@ -217,49 +190,18 @@ where
                             .and_then(|m| m.get("progressToken"))
                             .cloned();
 
-                        if tool_name == "zf_flow_init" || tool_name == "zf_flow_update" {
+                        if let Some(cli_hint) = migrated_cli_hint(&tool_name) {
                             let resp = tool_error_response(
                                 id,
                                 format!(
-                                    "[REMOVED_TOOL] `{tool_name}` 已在 v3.0 移除：工作流初始化与状态机流转由引擎自动管理，请使用 `zf_flow_status` / `zf_dispatch` / `zf_node_complete`。"
+                                    "[MIGRATED_TO_CLI] `{tool_name}` 已从内置 MCP 移除；ZeroFlow v5.0 `zeroflow-ui` 仅保留强 UI 交互工具（zf_ask / zf_review_request / zf_permission_request）。请改用 CLI：`{cli_hint}`"
                                 ),
                             );
                             write_json_line(&mut writer, &resp).await?;
                             continue;
                         }
 
-                        let allow_patch = if tool_name == "zf_graph_patch" {
-                            resolve_allow_patch(
-                                &mut cached_allow_patch,
-                                &socket_endpoint,
-                                &run_token,
-                            )
-                            .await
-                        } else {
-                            cached_allow_patch.unwrap_or(false)
-                        };
-
-                        if !is_known_tool(&tool_name) {
-                            let resp = tool_error_response(
-                                id,
-                                format!("未知 ZeroFlow MCP 工具 `{tool_name}`"),
-                            );
-                            write_json_line(&mut writer, &resp).await?;
-                            continue;
-                        }
-
-                        if !is_tool_exposed(&tool_name, caller_role, allow_patch) {
-                            let resp = tool_error_response(
-                                id,
-                                format!(
-                                    "[FORBIDDEN] 当前角色无权调用 `{tool_name}`（仅可调用 `tools/list` 中暴露的工具）"
-                                ),
-                            );
-                            write_json_line(&mut writer, &resp).await?;
-                            continue;
-                        }
-
-                        match build_ipc_command_from_tool(&tool_name, args) {
+                        match build_ipc_command_from_tool(&tool_name, args, caller_node_key.as_deref()) {
                             Err(msg) => {
                                 let resp = tool_error_response(id, msg);
                                 write_json_line(&mut writer, &resp).await?;
@@ -347,27 +289,24 @@ fn negotiate_protocol_version(client_version: Option<&str>) -> &'static str {
     DEFAULT_PROTOCOL_VERSION
 }
 
-async fn resolve_allow_patch(
-    cache: &mut Option<bool>,
-    socket_endpoint: &str,
-    run_token: &str,
-) -> bool {
-    if let Some(v) = *cache {
-        return v;
+fn migrated_cli_hint(tool_name: &str) -> Option<&'static str> {
+    match tool_name {
+        "zf_context" => Some("zf context"),
+        "zf_artifact_register" => Some("zf artifact register --name <name> (--content <text> | --from <file> | --stdin | --from-git)"),
+        "zf_artifact_read" => Some("zf artifact read --mode list|summary|section|full|diff"),
+        "zf_node_report" => Some("zf node finish --output <exit> --summary <text>"),
+        "zf_flow_status" => Some("zf flow status"),
+        "zf_dispatch" => Some("zf dispatch run|resume|cancel --target <node>"),
+        "zf_node_complete" => Some("zf node accept --target <node> --output <exit>"),
+        "zf_node_rework" => Some("zf node rework --target <node> --reason <text>"),
+        "zf_dynamic_expand" => Some("zf dynamic expand --target <node>"),
+        "zf_flow_note" => Some("zf flow note --append <text>"),
+        "zf_flow_archive" => Some("zf flow archive"),
+        "zf_graph_patch" => Some("zf graph patch --from-file <path>"),
+        "zf_flow_init" => Some("引擎已自动初始化工作流 start 节点，请使用 `zf flow status`"),
+        "zf_flow_update" => Some("状态机由引擎确定性驱动，请使用 `zf dispatch` / `zf node accept`"),
+        _ => None,
     }
-    let env = IpcEnvelope {
-        token: run_token.to_string(),
-        command: IpcCommand::Context { target: None },
-    };
-    let allowed = match send_ipc_request(socket_endpoint, &env).await {
-        Ok(IpcResponse::Ok { data }) => data
-            .get("allow_orchestrator_patch")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        _ => false,
-    };
-    *cache = Some(allowed);
-    allowed
 }
 
 fn tool_error_response(id: Value, msg: String) -> JsonRpcResponse {
@@ -387,14 +326,7 @@ fn is_blocking_concurrent_cmd(cmd: &IpcCommand) -> bool {
         cmd,
         IpcCommand::Ask { .. }
             | IpcCommand::PermissionRequest { .. }
-            | IpcCommand::NodeComplete {
-                wait_for_review: true,
-                ..
-            }
-            | IpcCommand::DynamicExpand {
-                wait_for_approval: true,
-                ..
-            }
+            | IpcCommand::ReviewSubmit { wait: true, .. }
     )
 }
 
@@ -432,7 +364,7 @@ async fn execute_blocking_ipc_tool_call(
                     "params": {
                         "progressToken": token,
                         "progress": progress_count,
-                        "message": "等待人类审批/确认中..."
+                        "message": "等待人类审批/评审中..."
                     }
                 });
                 let _ = out_tx.send(OutboundMessage::Notification {
@@ -484,103 +416,164 @@ fn env_hot_wait_ms() -> Option<u64> {
         .filter(|&ms| ms > 0)
 }
 
-/// 解析结构化提问载荷：优先接受 v3.0 无 `kind` 的 `questions[]` Schema，兼容旧版 `fields[]` / `field_type`。
+/// 解析 Claude Code 风格结构化提问载荷（同时兼容旧版 `{title, prompt, fields}` 写法）：
+/// - 新版：`{ questions: [{ question, header, options: [{ label, description?, preview? }] | string[], multiSelect? }] }`
+/// - 简写：`{ question: "...", header?: "...", options?: [...], multiSelect?: false }`
 pub fn parse_question_payload(args: &Value) -> Result<ApprovalPayload, String> {
-    let title = args
+    // 1. 支持顶层单题简写 `{ question, header?, options?, multiSelect? }`
+    let raw_items: Vec<Value> = if let Some(arr) = args
+        .get("questions")
+        .or_else(|| args.get("fields"))
+        .and_then(|v| v.as_array())
+    {
+        arr.clone()
+    } else if args.get("question").and_then(|v| v.as_str()).is_some() {
+        vec![args.clone()]
+    } else {
+        return Err("缺少问题数组参数 `questions`（1-4 个问题）".into());
+    };
+
+    if raw_items.is_empty() {
+        return Err("questions 数组至少包含 1 个问题".into());
+    }
+    if raw_items.len() > 4 {
+        return Err("questions 数组单次最多包含 4 个问题，请聚焦关键决策点".into());
+    }
+
+    let mut items = Vec::with_capacity(raw_items.len());
+    for (idx, item) in raw_items.iter().enumerate() {
+        let question = item
+            .get("question")
+            .or_else(|| item.get("label"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("questions[{idx}] 缺少非空字段 `question`"))?
+            .to_string();
+        let header = item
+            .get("header")
+            .or_else(|| item.get("key"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| question.chars().take(12).collect());
+
+        let legacy_type = item
+            .get("type")
+            .or_else(|| item.get("field_type"))
+            .and_then(|v| v.as_str());
+        let multi_select = item
+            .get("multiSelect")
+            .or_else(|| item.get("multi_select"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| legacy_type == Some("multi_select"));
+
+        let mut options: Vec<AskOption> = Vec::new();
+        if let Some(arr) = item.get("options").and_then(|v| v.as_array()) {
+            for (oi, opt) in arr.iter().enumerate() {
+                if let Some(s) = opt.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        options.push(parse_inline_option_str(trimmed));
+                    }
+                } else if let Some(obj) = opt.as_object() {
+                    let label = obj
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            format!("questions[{idx}].options[{oi}] 缺少非空字段 `label`")
+                        })?
+                        .to_string();
+                    let description = obj
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string();
+                    let preview = obj
+                        .get("preview")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    options.push(AskOption {
+                        label,
+                        description,
+                        preview,
+                    });
+                } else {
+                    return Err(format!(
+                        "questions[{idx}].options[{oi}] 须为对象 {{label, description, preview?}} 或字符串"
+                    ));
+                }
+            }
+        } else if legacy_type == Some("confirm") {
+            options.push(AskOption {
+                label: "是 / 确认".into(),
+                description: String::new(),
+                preview: None,
+            });
+            options.push(AskOption {
+                label: "否 / 取消".into(),
+                description: String::new(),
+                preview: None,
+            });
+        }
+
+        items.push(AskQuestionItem {
+            header,
+            question,
+            options,
+            multi_select,
+        });
+    }
+
+    let explicit_title = args
         .get("title")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or("缺少非空参数 title")?
-        .to_string();
-    let prompt = args
+        .map(ToString::to_string);
+    let explicit_prompt = args
         .get("prompt")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or("缺少非空参数 prompt")?
-        .to_string();
-    let raw_items = args
-        .get("questions")
-        .or_else(|| args.get("fields"))
-        .and_then(|v| v.as_array())
-        .ok_or("缺少问题数组参数 questions")?;
-    if raw_items.is_empty() {
-        return Err("questions 数组至少包含 1 个问题".into());
-    }
+        .map(ToString::to_string)
+        .unwrap_or_default();
 
-    let mut fields = Vec::with_capacity(raw_items.len());
-    for (idx, item) in raw_items.iter().enumerate() {
-        let key = item
-            .get("key")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("questions[{idx}] 缺少字段 key"))?
-            .to_string();
-        let label = item
-            .get("label")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("questions[{idx}] 缺少字段 label"))?
-            .to_string();
-        let raw_type = item
-            .get("type")
-            .or_else(|| item.get("field_type"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| format!("questions[{idx}] 缺少字段 type"))?;
-        let field_type = match raw_type {
-            "single_select" => QuestionFieldType::SingleSelect,
-            "multi_select" => QuestionFieldType::MultiSelect,
-            "text" => QuestionFieldType::Text,
-            "confirm" => QuestionFieldType::Confirm,
-            other => {
-                return Err(format!(
-                    "questions[{idx}].type `{other}` 非法，仅支持 single_select | multi_select | text | confirm"
-                ));
-            }
-        };
-        let required = item
-            .get("required")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let options = item
-            .get("options")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|o| o.as_str().map(ToString::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let default_value = item.get("default_value").cloned();
-        fields.push(QuestionField {
-            key,
-            label,
-            field_type,
-            required,
-            options,
-            default_value,
-        });
+    let mut payload = ApprovalPayload::ask(items);
+    if let ApprovalPayload::Question { title, prompt, .. } = &mut payload {
+        if let Some(t) = explicit_title {
+            *title = t;
+        }
+        *prompt = explicit_prompt;
     }
-
-    Ok(ApprovalPayload::Question {
-        title,
-        prompt,
-        fields,
-    })
+    Ok(payload)
 }
 
-/// 解析高风险权限申请载荷（无需外部传入内部 `kind` 字段）。
+/// 解析 `"标签:说明"` 或 `"标签：说明"` 形式的紧凑选项字符串。
+pub fn parse_inline_option_str(raw: &str) -> AskOption {
+    if let Some((l, d)) = raw.split_once(':').or_else(|| raw.split_once('：')) {
+        AskOption {
+            label: l.trim().to_string(),
+            description: d.trim().to_string(),
+            preview: None,
+        }
+    } else {
+        AskOption {
+            label: raw.trim().to_string(),
+            description: String::new(),
+            preview: None,
+        }
+    }
+}
+
+/// 解析高风险权限申请载荷（缺少 `title` 时自动基于 `action` 推导）。
 pub fn parse_permission_payload(args: &Value) -> Result<ApprovalPayload, String> {
-    let title = args
-        .get("title")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or("缺少非空参数 title")?
-        .to_string();
     let action = args
         .get("action")
         .and_then(|v| v.as_str())
@@ -588,6 +581,13 @@ pub fn parse_permission_payload(args: &Value) -> Result<ApprovalPayload, String>
         .filter(|s| !s.is_empty())
         .ok_or("缺少非空参数 action")?
         .to_string();
+    let title = args
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("权限申请: {action}"));
     let resource = args
         .get("resource")
         .and_then(|v| v.as_str())
@@ -610,101 +610,24 @@ pub fn parse_permission_payload(args: &Value) -> Result<ApprovalPayload, String>
     })
 }
 
-fn build_ipc_command_from_tool(name: &str, args: Value) -> Result<IpcCommand, String> {
+fn qualify_artifact_key(raw: &str, caller_node_key: Option<&str>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains('.') {
+        return trimmed.to_string();
+    }
+    if let Some(nk) = caller_node_key.filter(|k| !k.trim().is_empty()) {
+        format!("{nk}.{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn build_ipc_command_from_tool(
+    name: &str,
+    args: Value,
+    caller_node_key: Option<&str>,
+) -> Result<IpcCommand, String> {
     match name {
-        "zf_context" => Ok(IpcCommand::Context {
-            target: args
-                .get("target")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string),
-        }),
-        "zf_artifact_register" => {
-            let art_name = args
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or("缺少参数 name")?
-                .to_string();
-            let target_node = args
-                .get("target_node")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string);
-            let content = args
-                .get("content")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string);
-            let from_path = args
-                .get("from_path")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string);
-            let from_git = args
-                .get("from_git")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if content.is_none() && from_path.is_none() && !from_git {
-                return Err("请至少提供 content、from_path 或 from_git=true 之一".into());
-            }
-            Ok(IpcCommand::ArtifactRegister {
-                name: art_name,
-                target_node,
-                artifact_type: None,
-                from_path,
-                content,
-                from_git,
-                metadata: args.get("metadata").cloned().unwrap_or_else(|| json!({})),
-            })
-        }
-        "zf_artifact_read" => {
-            let mode = args
-                .get("mode")
-                .and_then(|v| v.as_str())
-                .unwrap_or("list")
-                .to_string();
-            if !matches!(
-                mode.as_str(),
-                "list" | "summary" | "section" | "full" | "diff"
-            ) {
-                return Err(format!(
-                    "不支持的 mode `{mode}`，请使用 list | summary | section | full | diff"
-                ));
-            }
-            Ok(IpcCommand::ArtifactRead {
-                mode,
-                target: args
-                    .get("target")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string),
-                node_key: args
-                    .get("node_key")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string),
-                section: args
-                    .get("section")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string),
-                offset: args
-                    .get("offset")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as usize),
-                limit: args
-                    .get("limit")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as usize),
-                from_version: args
-                    .get("from_version")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as u32),
-                to_version: args
-                    .get("to_version")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as u32),
-                latest_only: args
-                    .get("latest_only")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true),
-            })
-        }
         "zf_ask" => {
             let payload = parse_question_payload(&args)?;
             let hot_wait_ms = args
@@ -718,6 +641,50 @@ fn build_ipc_command_from_tool(name: &str, args: Value) -> Result<IpcCommand, St
                     .get("resume_session_id")
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string),
+            })
+        }
+        "zf_review_request" => {
+            let raw_art = args
+                .get("artifact")
+                .or_else(|| args.get("target"))
+                .or_else(|| args.get("artifact_key"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("缺少非空参数 artifact（交付件名或 <node_key>.<artifact_name>）")?;
+            let artifact_key = qualify_artifact_key(raw_art, caller_node_key);
+            let patchset_version = args
+                .get("version")
+                .or_else(|| args.get("patchset_version"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32);
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    args.get("message")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                });
+            let hot_wait_ms = args
+                .get("hot_wait_ms")
+                .and_then(|v| v.as_u64())
+                .or_else(env_hot_wait_ms);
+            let no_wait = args
+                .get("no_wait")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            Ok(IpcCommand::ReviewSubmit {
+                artifact_key,
+                patchset_version,
+                title,
+                hot_wait_ms,
+                wait: !no_wait,
             })
         }
         "zf_permission_request" => {
@@ -735,411 +702,66 @@ fn build_ipc_command_from_tool(name: &str, args: Value) -> Result<IpcCommand, St
                     .map(ToString::to_string),
             })
         }
-        "zf_node_report" => {
-            let output = args
-                .get("output")
-                .and_then(|v| v.as_str())
-                .unwrap_or("next")
-                .to_string();
-            let summary = args
-                .get("summary")
-                .and_then(|v| v.as_str())
-                .ok_or("缺少参数 summary")?
-                .to_string();
-            let artifacts = args
-                .get("artifacts")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(ToString::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            Ok(IpcCommand::NodeReport {
-                output,
-                summary,
-                artifacts,
-                metadata: args.get("metadata").cloned().unwrap_or_else(|| json!({})),
-            })
-        }
-        "zf_flow_status" => Ok(IpcCommand::FlowStatus {
-            scope: args
-                .get("scope")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string),
-            include_events: args
-                .get("include_events")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            events_limit: args
-                .get("events_limit")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize),
-        }),
-        "zf_dispatch" => {
-            let action = args
-                .get("action")
-                .and_then(|v| v.as_str())
-                .ok_or("缺少参数 action (run | resume | cancel)")?
-                .to_string();
-            if !matches!(action.as_str(), "run" | "resume" | "cancel") {
-                return Err(format!(
-                    "不支持的 dispatch action `{action}`，仅支持 run | resume | cancel"
-                ));
-            }
-            let target = args
-                .get("target")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or("缺少参数 target")?
-                .to_string();
-            Ok(IpcCommand::Dispatch {
-                action,
-                target,
-                brief: args
-                    .get("brief")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string),
-                message: args
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string),
-                session_id: args
-                    .get("session_id")
-                    .or_else(|| args.get("session"))
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string),
-            })
-        }
-        "zf_node_complete" => {
-            let target = args
-                .get("target")
-                .and_then(|v| v.as_str())
-                .ok_or("缺少参数 target")?
-                .to_string();
-            let output = args
-                .get("output")
-                .and_then(|v| v.as_str())
-                .unwrap_or("next")
-                .to_string();
-            let summary = args
-                .get("summary")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string);
-            let wait_for_review = args
-                .get("wait_for_review")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            Ok(IpcCommand::NodeComplete {
-                target,
-                output,
-                summary,
-                wait_for_review,
-            })
-        }
-        "zf_node_rework" => {
-            let target = args
-                .get("target")
-                .and_then(|v| v.as_str())
-                .ok_or("缺少参数 target")?
-                .to_string();
-            let reason = args
-                .get("reason")
-                .and_then(|v| v.as_str())
-                .ok_or("缺少参数 reason")?
-                .to_string();
-            Ok(IpcCommand::FlowRework {
-                target,
-                reason,
-                max_reworks: args
-                    .get("max_reworks")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as u32),
-            })
-        }
-        "zf_dynamic_expand" => {
-            let target = args
-                .get("target")
-                .and_then(|v| v.as_str())
-                .ok_or("缺少参数 target")?
-                .to_string();
-            let wait_for_approval = args
-                .get("wait_for_approval")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let items: Option<Vec<DynamicSplitItem>> = match args.get("items") {
-                Some(v) if !v.is_null() => Some(
-                    serde_json::from_value(v.clone())
-                        .map_err(|e| format!("items 解析失败: {e}"))?,
-                ),
-                _ => None,
-            };
-            let edges: Option<Vec<DynamicSplitEdge>> = match args.get("edges") {
-                Some(v) if !v.is_null() => Some(
-                    serde_json::from_value(v.clone())
-                        .map_err(|e| format!("edges 解析失败: {e}"))?,
-                ),
-                _ => None,
-            };
-            Ok(IpcCommand::DynamicExpand {
-                target,
-                wait_for_approval,
-                items,
-                edges,
-            })
-        }
-        "zf_flow_note" => {
-            let append = args
-                .get("append")
-                .and_then(|v| v.as_str())
-                .ok_or("缺少参数 append")?
-                .to_string();
-            Ok(IpcCommand::FlowNote { append })
-        }
-        "zf_flow_archive" => Ok(IpcCommand::FlowArchive {
-            summary: args
-                .get("summary")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string),
-            out_path: args
-                .get("out_path")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string),
-        }),
-        "zf_graph_patch" => {
-            let patch_json = args
-                .get("node")
-                .or_else(|| args.get("patch"))
-                .cloned()
-                .or_else(|| {
-                    if args.get("id").is_some() && args.get("name").is_some() {
-                        Some(args.clone())
-                    } else {
-                        None
-                    }
-                })
-                .ok_or("缺少参数 node（需提供合法的节点定义对象）")?;
-            Ok(IpcCommand::GraphPatch { patch_json })
-        }
-        _ => Err(format!("未知 ZeroFlow MCP 工具 `{name}`")),
+        _ => Err(format!(
+            "未知 ZeroFlow UI MCP 工具 `{name}`（仅支持 zf_ask / zf_review_request / zf_permission_request）"
+        )),
     }
 }
 
-fn is_known_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "zf_context"
-            | "zf_artifact_register"
-            | "zf_artifact_read"
-            | "zf_ask"
-            | "zf_permission_request"
-            | "zf_node_report"
-            | "zf_flow_status"
-            | "zf_dispatch"
-            | "zf_node_complete"
-            | "zf_node_rework"
-            | "zf_dynamic_expand"
-            | "zf_flow_note"
-            | "zf_flow_archive"
-            | "zf_graph_patch"
-    )
-}
-
-fn is_tool_exposed(name: &str, role: McpCallerRole, allow_orchestrator_patch: bool) -> bool {
-    match name {
-        "zf_context"
-        | "zf_artifact_register"
-        | "zf_artifact_read"
-        | "zf_ask"
-        | "zf_permission_request" => true,
-        "zf_node_report" => matches!(
-            role,
-            McpCallerRole::Executor | McpCallerRole::SubOrchestrator | McpCallerRole::Human
-        ),
-        "zf_flow_status"
-        | "zf_dispatch"
-        | "zf_node_complete"
-        | "zf_node_rework"
-        | "zf_dynamic_expand"
-        | "zf_flow_note" => matches!(
-            role,
-            McpCallerRole::SubOrchestrator
-                | McpCallerRole::RootOrchestrator
-                | McpCallerRole::Human
-        ),
-        "zf_flow_archive" => matches!(
-            role,
-            McpCallerRole::RootOrchestrator | McpCallerRole::Human
-        ),
-        "zf_graph_patch" => {
-            matches!(role, McpCallerRole::Human)
-                || (matches!(role, McpCallerRole::RootOrchestrator) && allow_orchestrator_patch)
-        }
-        _ => false,
-    }
-}
-
-fn mcp_tools_for_role(role: McpCallerRole, allow_orchestrator_patch: bool) -> Vec<Value> {
-    all_mcp_tools()
-        .into_iter()
-        .filter(|tool| {
-            tool.get("name")
-                .and_then(|v| v.as_str())
-                .map(|n| is_tool_exposed(n, role, allow_orchestrator_patch))
-                .unwrap_or(false)
-        })
-        .collect()
-}
-
-fn all_mcp_tools() -> Vec<Value> {
+fn ui_mcp_tools() -> Vec<Value> {
     vec![
         json!({
-            "name": "zf_context",
-            "description": "获取当前节点的聚合上下文（原始需求、任务目标、必填交付件清单及解析后的模板内容、合法出口列表、上游已登记产物清单、未关闭返工批注与独立工作树路径）",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "target": {
-                        "type": "string",
-                        "description": "可选目标节点 Key（缺省为当前会话绑定的节点；执行节点仅可查询自身）"
-                    }
-                }
-            }
-        }),
-        json!({
-            "name": "zf_artifact_register",
-            "description": "通过宿主真相金库登记交付件并单向镜像至 .zeroflow/（严禁直接写 .zeroflow/）。支持三选一源：content（直接传 Markdown/文本，免写临时文件）、from_path（源文件路径）、from_git（自动采集节点 Worktree/工作区代码 PatchSet）",
-            "inputSchema": {
-                "type": "object",
-                "required": ["name"],
-                "properties": {
-                    "name": {
-                        "type": "string",
-                        "description": "当前节点声明的交付件名称（例如 prd / design / code_changes）"
-                    },
-                    "content": {
-                        "type": "string",
-                        "description": "直接传入的完整文本/Markdown 内容（推荐用于文档类产物，无需先写临时文件）"
-                    },
-                    "from_path": {
-                        "type": "string",
-                        "description": "已存在的源文件路径（与 content / from_git 三选一）"
-                    },
-                    "from_git": {
-                        "type": "boolean",
-                        "description": "为 true 时自动从当前节点独立 Git Worktree 或工作区采集代码变更 PatchSet"
-                    },
-                    "target_node": {
-                        "type": "string",
-                        "description": "可选，仅编排 Agent 为作用域内子节点代登记时指定"
-                    },
-                    "metadata": {
-                        "type": "object",
-                        "description": "可选附加结构化元数据"
-                    }
-                }
-            }
-        }),
-        json!({
-            "name": "zf_artifact_read",
-            "description": "渐进式只读查询交付件清单、摘要、指定章节、全文片段或跨版本 Diff（mode: list | summary | section | full | diff）",
-            "inputSchema": {
-                "type": "object",
-                "required": ["mode"],
-                "properties": {
-                    "mode": {
-                        "type": "string",
-                        "enum": ["list", "summary", "section", "full", "diff"],
-                        "default": "list",
-                        "description": "读取模式：list=列出清单，summary=大纲摘要，section=按章节标题读取，full=分页读取正文，diff=查看跨版本文本差异"
-                    },
-                    "target": {
-                        "type": "string",
-                        "description": "交付件 Key（如 clarify.prd），mode 为 summary/section/full/diff 时必填"
-                    },
-                    "node_key": {
-                        "type": "string",
-                        "description": "mode=list 时可选按节点过滤"
-                    },
-                    "section": {
-                        "type": "string",
-                        "description": "mode=section 时的章节标题关键词"
-                    },
-                    "offset": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "mode=full 时的起始行偏移"
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "mode=full 时的最大返回行数"
-                    },
-                    "from_version": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "mode=diff 时的对比起始版本号"
-                    },
-                    "to_version": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "mode=diff 时的对比目标版本号"
-                    },
-                    "latest_only": {
-                        "type": "boolean",
-                        "default": true,
-                        "description": "mode=list 时是否仅返回每个交付件的最新版本"
-                    }
-                }
-            }
-        }),
-        json!({
             "name": "zf_ask",
-            "description": "向人类发起结构化提问（同步弹出交互卡片并保活等待；若超热等待窗返回 status=suspended_waiting_human，请立即正常结束回合等待自动唤醒，严禁走 error 出口）",
+            "description": "向人类发起极简结构化提问（Claude Code AskUserQuestion 风格：1-4 题、每题 2-4 个带说明的选项，前端自动内置“其他”自由输入；超热等待窗返回 status=suspended_waiting_human 时请正常结束回合等待唤醒）",
             "inputSchema": {
                 "type": "object",
-                "required": ["title", "prompt", "questions"],
+                "required": ["questions"],
                 "properties": {
-                    "title": {
-                        "type": "string",
-                        "description": "提问标题（简明概括决策点）"
-                    },
-                    "prompt": {
-                        "type": "string",
-                        "description": "背景说明与取舍上下文"
-                    },
                     "questions": {
                         "type": "array",
                         "minItems": 1,
                         "maxItems": 4,
+                        "description": "1-4 个需要人类拍板的清晰问题",
                         "items": {
                             "type": "object",
-                            "required": ["key", "label", "type"],
+                            "required": ["question", "header", "options"],
                             "properties": {
-                                "key": {
+                                "question": {
                                     "type": "string",
-                                    "description": "字段稳定键名（如 auth_mode）"
+                                    "description": "清晰完整的问句（以问号结尾）"
                                 },
-                                "label": {
+                                "header": {
                                     "type": "string",
-                                    "description": "面向人类的清晰问题标签"
-                                },
-                                "type": {
-                                    "type": "string",
-                                    "enum": ["single_select", "multi_select", "text", "confirm"]
-                                },
-                                "required": {
-                                    "type": "boolean",
-                                    "default": true
+                                    "description": "简短标签（<=12字，如「鉴权方式」「缓存策略」）"
                                 },
                                 "options": {
                                     "type": "array",
-                                    "items": { "type": "string" },
-                                    "description": "选择题选项（推荐项放首位）"
+                                    "minItems": 2,
+                                    "maxItems": 4,
+                                    "description": "2-4 个候选项（推荐项置顶并加「（推荐）」，勿手写“其他”选项，UI 自动提供）",
+                                    "items": {
+                                        "type": "object",
+                                        "required": ["label", "description"],
+                                        "properties": {
+                                            "label": {
+                                                "type": "string",
+                                                "description": "简洁选项标题（推荐项加「（推荐）」）"
+                                            },
+                                            "description": {
+                                                "type": "string",
+                                                "description": "该选项的含义、优缺点或权衡"
+                                            },
+                                            "preview": {
+                                                "type": "string",
+                                                "description": "可选：ASCII 架构图、代码片段或接口对比预览"
+                                            }
+                                        }
+                                    }
                                 },
-                                "default_value": {
-                                    "description": "推荐默认值"
+                                "multiSelect": {
+                                    "type": "boolean",
+                                    "default": false,
+                                    "description": "是否允许多选（默认 false 单选）"
                                 }
                             }
                         }
@@ -1153,16 +775,34 @@ fn all_mcp_tools() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "zf_permission_request",
-            "description": "申请高风险或越界操作许可（弹出审批卡片等待人类裁决；若超热等待窗返回 status=suspended_waiting_human 请立即正常结束回合等待唤醒）",
+            "name": "zf_review_request",
+            "description": "主动发起交付件人工审核（弹出 Gerrit 评审台并保活等待人类裁决与行内批注；工具不会在节点完成时自动发起审核）",
             "inputSchema": {
                 "type": "object",
-                "required": ["title", "action", "resource", "reason"],
+                "required": ["artifact"],
                 "properties": {
-                    "title": { "type": "string", "description": "权限申请标题" },
-                    "action": { "type": "string", "description": "拟执行的操作动作（如 shell:drop_table / git:force_push）" },
-                    "resource": { "type": "string", "description": "受影响的目标资源或路径" },
-                    "reason": { "type": "string", "description": "必须执行该操作的充分理由与风险说明" },
+                    "artifact": {
+                        "type": "string",
+                        "description": "已登记的交付件名称（如 prd）或完整键名（如 clarify.prd）"
+                    },
+                    "version": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "可选指定评审版本号（缺省为最新版本）"
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "可选评审单标题"
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "可选附带给评审人的说明"
+                    },
+                    "no_wait": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "为 true 时仅创建评审单立即返回 approval_id"
+                    },
                     "hot_wait_ms": {
                         "type": "integer",
                         "minimum": 1,
@@ -1172,201 +812,32 @@ fn all_mcp_tools() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "zf_node_report",
-            "description": "节点执行完成（或子工作流到达 <scope>/end）后向直接上级编排上报完成摘要、产出清单与所选出口（自动校验本节点必填交付件并返回 deliverable_check）",
+            "name": "zf_permission_request",
+            "description": "申请高风险或越界操作许可（弹出审批卡片等待人类裁决；若超热等待窗返回 status=suspended_waiting_human 请立即正常结束回合等待唤醒）",
             "inputSchema": {
                 "type": "object",
-                "required": ["summary"],
+                "required": ["action", "resource", "reason"],
                 "properties": {
-                    "output": {
+                    "title": {
                         "type": "string",
-                        "default": "next",
-                        "description": "选择的合法出口 ID（如 next / error / branch-*）"
+                        "description": "可选权限申请标题（缺省基于 action 自动生成）"
                     },
-                    "summary": {
-                        "type": "string",
-                        "description": "完成结果、关键决策与验证证据摘要"
-                    },
-                    "artifacts": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "本次登记的交付件 Key 列表（缺省自动汇总）"
-                    },
-                    "metadata": { "type": "object" }
-                }
-            }
-        }),
-        json!({
-            "name": "zf_flow_status",
-            "description": "（编排专用）查询当前作用域的 DAG 拓扑、ready_nodes、各已派发 Agent 会话状态（含 exit_status）、最新交付件与待审批项",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "scope": { "type": "string", "description": "可选限定查询的子工作流作用域" },
-                    "include_events": { "type": "boolean", "default": false },
-                    "events_limit": { "type": "integer", "minimum": 1 }
-                }
-            }
-        }),
-        json!({
-            "name": "zf_dispatch",
-            "description": "（编排专用）统一异步节点调度器：action=run 派发新节点、action=resume 唤醒原会话补齐/追问、action=cancel 中止运行中会话并保留句柄",
-            "inputSchema": {
-                "type": "object",
-                "required": ["action", "target"],
-                "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["run", "resume", "cancel"],
-                        "description": "调度动作：run=首次派发，resume=唤醒已有会话，cancel=中止运行"
+                        "description": "拟执行的操作动作（如 shell:drop_table / git:force_push）"
                     },
-                    "target": { "type": "string", "description": "目标节点 Key" },
-                    "brief": { "type": "string", "description": "action=run 时的任务背景与重点说明" },
-                    "message": { "type": "string", "description": "action=resume 时发送给原会话的补充指令或打回缺失清单" },
-                    "session_id": { "type": "string", "description": "action=resume 时可选精确指定 run_id 或 vendor_session_id" }
-                }
-            }
-        }),
-        json!({
-            "name": "zf_node_complete",
-            "description": "（编排专用）确认节点 exit_status=completed 且必填交付件齐全后提交完成、刷新 README.md 并按出口路由（命中 review_gate 时阻塞等待人工评审）",
-            "inputSchema": {
-                "type": "object",
-                "required": ["target"],
-                "properties": {
-                    "target": { "type": "string", "description": "已完成节点 Key" },
-                    "output": { "type": "string", "default": "next", "description": "路由出口 ID" },
-                    "summary": { "type": "string", "description": "验收备注摘要" },
-                    "wait_for_review": { "type": "boolean", "default": true }
-                }
-            }
-        }),
-        json!({
-            "name": "zf_node_rework",
-            "description": "（编排专用）对作用域内指定节点触发定向局部返工（保留下游外历史版本）",
-            "inputSchema": {
-                "type": "object",
-                "required": ["target", "reason"],
-                "properties": {
-                    "target": { "type": "string", "description": "需返工的节点 Key" },
-                    "reason": { "type": "string", "description": "具体返工原因与验收标准" },
-                    "max_reworks": { "type": "integer", "minimum": 1 }
-                }
-            }
-        }),
-        json!({
-            "name": "zf_dynamic_expand",
-            "description": "（编排专用）展开 dynamic=true 节点：省略 items 时自动解析上游 plan_source 中的 zeroflow-plan 块；传入 items/edges 时直接裂化（命中 Plan 门禁时默认等待审批）。裂化子实例严格继承目标动态节点配置的 Agent/Runtime/Model，并原样保留动态节点内部子工作流结构。",
-            "inputSchema": {
-                "type": "object",
-                "required": ["target"],
-                "properties": {
-                    "target": { "type": "string", "description": "声明了 dynamic: true 的容器节点 Key" },
-                    "wait_for_approval": { "type": "boolean", "default": true },
-                    "items": {
-                        "type": "array",
-                        "description": "可选显式子任务清单（省略则自动解析 plan_source）",
-                        "items": {
-                            "type": "object",
-                            "required": ["id", "title"],
-                            "properties": {
-                                "id": { "type": "string", "description": "子任务稳定 ID（kebab-case）" },
-                                "title": { "type": "string", "description": "子任务标题" },
-                                "brief": { "type": "string", "description": "子任务详细执行说明与验收标准" },
-                                "depends_on": {
-                                    "type": "array",
-                                    "items": { "type": "string" },
-                                    "description": "同级前置子任务 ID 列表"
-                                }
-                            }
-                        }
+                    "resource": {
+                        "type": "string",
+                        "description": "受影响的目标资源或路径"
                     },
-                    "edges": {
-                        "type": "array",
-                        "description": "可选子任务间显式有向边",
-                        "items": {
-                            "type": "object",
-                            "required": ["source", "target"],
-                            "properties": {
-                                "source": { "type": "string" },
-                                "source_output": { "type": "string", "default": "next" },
-                                "target": { "type": "string" },
-                                "label": { "type": "string" }
-                            }
-                        }
-                    }
-                }
-            }
-        }),
-        json!({
-            "name": "zf_flow_note",
-            "description": "（编排专用）向 README.md 编排决策备注区追加一条结构化记录",
-            "inputSchema": {
-                "type": "object",
-                "required": ["append"],
-                "properties": {
-                    "append": { "type": "string", "description": "要追加的决策说明文本" }
-                }
-            }
-        }),
-        json!({
-            "name": "zf_flow_archive",
-            "description": "（仅顶层总编排）在顶层 end 节点完成后打包归档工作流至 .zeroflow/archives/<flow_id>.tar.zst 并清理节点 Worktree",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "summary": { "type": "string", "description": "最终交付归档总结" },
-                    "out_path": { "type": "string", "description": "可选自定义归档输出路径" }
-                }
-            }
-        }),
-        json!({
-            "name": "zf_graph_patch",
-            "description": "（仅顶层总编排，需工作流开启 security_floor.allow_orchestrator_patch）向当前工作流动态追加受控节点",
-            "inputSchema": {
-                "type": "object",
-                "required": ["node"],
-                "properties": {
-                    "node": {
-                        "type": "object",
-                        "required": ["id", "order", "name"],
-                        "properties": {
-                            "id": { "type": "string", "description": "新节点 ID（kebab-case）" },
-                            "order": { "type": "integer", "minimum": 1 },
-                            "name": { "type": "string", "description": "节点中文/英文名称" },
-                            "kind": { "type": "string", "enum": ["task", "workflow", "branch"], "default": "task" },
-                            "depends_on": { "type": "array", "items": { "type": "string" } },
-                            "agent": { "type": "string" },
-                            "runtime": { "type": "string" },
-                            "model": { "type": "string" },
-                            "prompt_brief": { "type": "string" },
-                            "review_gate": { "type": "boolean" },
-                            "artifacts": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "required": ["name", "type", "path"],
-                                    "properties": {
-                                        "name": { "type": "string" },
-                                        "type": { "type": "string", "enum": ["markdown", "code", "binary"] },
-                                        "path": { "type": "string" },
-                                        "required": { "type": "boolean", "default": true },
-                                        "template": { "type": "string" }
-                                    }
-                                }
-                            },
-                            "outputs": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "required": ["id", "label"],
-                                    "properties": {
-                                        "id": { "type": "string" },
-                                        "label": { "type": "string" }
-                                    }
-                                }
-                            }
-                        }
+                    "reason": {
+                        "type": "string",
+                        "description": "必须执行该操作的充分理由与风险说明"
+                    },
+                    "hot_wait_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "可选热等待超时毫秒数"
                     }
                 }
             }

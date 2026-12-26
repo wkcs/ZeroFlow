@@ -1,26 +1,38 @@
-//! `zf` 命令行与 `zf mcp` MCP Server 统一入口（v3.0：1:1 对齐 14 工具 + 扁平 Flag / stdin / file + `zf validate` / `zf doctor` / `zf hook`）。
+//! `zf` 命令行与 `zf ui-mcp` 极简 UI MCP Server 统一入口（v5.0：CLI-First 编排/交付 + 3 工具 UI MCP + 扁平 Flag / stdin / file + `zf validate` / `zf doctor` / `zf hook`）。
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use zf_cli::mcp::{parse_permission_payload, parse_question_payload};
-use zf_contracts::dsl::parse_workflow_yaml;
+use zf_cli::mcp::{parse_inline_option_str, parse_permission_payload, parse_question_payload};
+use zf_cli::wf::{
+    wf_assets, wf_dry_run, wf_edge_add, wf_edge_remove, wf_init, wf_inspect, wf_lint, wf_node_add,
+    wf_node_remove, wf_node_update, AssetEntry, InitPattern, InspectFormat, WfDryRunReport,
+    WfLintReport, WfNodeAddArgs, WfNodeUpdateArgs,
+};
+use zf_contracts::dsl::{parse_workflow_yaml, NodeKind, WorktreeMode};
 use zf_contracts::ipc::{
     DynamicSplitEdge, DynamicSplitItem, IpcCommand, IpcEnvelope, IpcResponse, RecallLevel,
 };
-use zf_contracts::model::{ApprovalPayload, QuestionField, QuestionFieldType};
+use zf_contracts::model::{ApprovalPayload, AskOption, AskQuestionItem};
 use zf_host::send_ipc_request;
 use zf_market::{
     inspect_asset_plugin_dir, pack_signed_workflow_dir, verify_and_extract_zfw_with_trust,
     LocalMarketCatalog, SigningKeyPair, TrustPolicy,
 };
 
+/// 全局输出格式（默认 json 便于机器与 AI 解析，text 便于人类阅读）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliOutputFormat {
+    Json,
+    Text,
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "zf",
-    about = "ZeroFlow 工作流状态管理、交付物金库、审批、实时 Hook 与层级编排 CLI"
+    about = "ZeroFlow 工作流编排设计、状态管理、交付物金库、审批、实时 Hook 与层级调度 CLI"
 )]
 struct Cli {
     /// 本地 IPC 端点（缺省读取 ZF_SOCKET）
@@ -31,12 +43,21 @@ struct Cli {
     #[arg(long, global = true)]
     token: Option<String>,
 
+    /// 输出格式：json（默认，稳定结构化输出）或 text（人类可读摘要）
+    #[arg(long, value_enum, global = true, default_value = "json")]
+    format: CliOutputFormat,
+
     #[command(subcommand)]
     cmd: TopCmd,
 }
 
 #[derive(Debug, Subcommand)]
 enum TopCmd {
+    /// 离线/工作区工作流编排与静态分析（init / inspect / assets / node / edge / lint / dry-run）
+    Wf {
+        #[command(subcommand)]
+        sub: WfCmd,
+    },
     /// 一键获取当前节点聚合上下文（目标、必填交付件与模板、合法出口、上游产物与返工批注）
     Context {
         #[arg(long)]
@@ -67,34 +88,48 @@ enum TopCmd {
         #[command(subcommand)]
         sub: DispatchCmd,
     },
-    /// 向审批中心发起结构化人类提问（支持扁平 Flag、--from-file 或 --json -）
+    /// 向人类发起 Claude Code 风格极简提问（支持位置参数 + `-H` + `-o "标签:说明"`，或 `--stdin` / `--from-file` / `--json`）
     Ask {
+        /// 直接传入单个清晰问句（如 `zf ask "采用哪种鉴权？" -H "鉴权" -o "JWT（推荐）:无状态" -o "Session:可强踢"`）
+        question: Option<String>,
+        /// 短标签（<=12字，用于多题 Tab 与标题摘要）
+        #[arg(short = 'H', long)]
+        header: Option<String>,
+        /// 候选项，可重复传入：`标签:说明`（推荐项置顶并加「（推荐）」，UI 自动提供“其他”自由输入）
+        #[arg(short = 'o', long = "option")]
+        options: Vec<String>,
+        /// 设为多选（布尔开关）
+        #[arg(long = "multi-select")]
+        multi_select: bool,
+        /// 从 stdin 读取 JSON 提问载荷（支持 1-4 题，含 preview）
+        #[arg(long)]
+        stdin: bool,
         /// JSON 载荷（传入 `-` 从 stdin 读取；可省略改用扁平 Flag）
         #[arg(long)]
         json: Option<String>,
         /// 从指定 JSON 文件读取提问载荷
         #[arg(long)]
         from_file: Option<PathBuf>,
-        /// 扁平写法：提问标题
-        #[arg(long)]
+        /// 兼容旧参数：提问标题
+        #[arg(long, hide = true)]
         title: Option<String>,
-        /// 扁平写法：背景说明
-        #[arg(long)]
+        /// 兼容旧参数：背景说明
+        #[arg(long, hide = true)]
         prompt: Option<String>,
-        /// 扁平写法：可重复传入单选选项（推荐项放首位）
-        #[arg(long)]
+        /// 兼容旧参数：单选选项
+        #[arg(long, hide = true)]
         choice: Vec<String>,
-        /// 扁平写法：可重复传入多选选项
-        #[arg(long)]
+        /// 兼容旧参数：多选选项
+        #[arg(long, hide = true)]
         multi: Vec<String>,
-        /// 扁平写法：增加一个确认开关问题
-        #[arg(long)]
+        /// 兼容旧参数：确认开关问题
+        #[arg(long, hide = true)]
         confirm: Option<String>,
-        /// 扁平写法：增加一个文本输入问题键名
-        #[arg(long)]
+        /// 兼容旧参数：文本输入键名
+        #[arg(long, hide = true)]
         text_key: Option<String>,
-        /// 扁平写法：文本输入问题标签
-        #[arg(long)]
+        /// 兼容旧参数：文本输入标签
+        #[arg(long, hide = true)]
         text_label: Option<String>,
         /// 热等待超时毫秒数（缺省读取 ZF_APPROVAL_HOT_WAIT_MS）
         #[arg(long)]
@@ -136,8 +171,9 @@ enum TopCmd {
         #[command(subcommand)]
         sub: MarketCmd,
     },
-    /// 以 stdio MCP Server 模式运行（14 正交工具 + 按角色裁剪）
-    Mcp,
+    /// 以 stdio 模式运行 ZeroFlow 极简 UI 交互 MCP Server（仅 3 工具：zf_ask / zf_review_request / zf_permission_request）
+    #[command(name = "ui-mcp")]
+    UiMcp,
     /// ZeroFlow 原生实时钩子执行器（供 Runtime PreToolUse / SessionStart / Stop / PostToolUse 调用）
     Hook {
         #[command(subcommand)]
@@ -157,6 +193,247 @@ enum TopCmd {
         /// 仅输出协议版本与主机平台信息 JSON 并立即退出（供远端探测使用）
         #[arg(long)]
         info: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliInitPattern {
+    Linear,
+    Parallel,
+    ReviewLoop,
+}
+
+impl From<CliInitPattern> for InitPattern {
+    fn from(v: CliInitPattern) -> Self {
+        match v {
+            CliInitPattern::Linear => InitPattern::Linear,
+            CliInitPattern::Parallel => InitPattern::Parallel,
+            CliInitPattern::ReviewLoop => InitPattern::ReviewLoop,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliInspectView {
+    Json,
+    Tree,
+    Mermaid,
+}
+
+impl From<CliInspectView> for InspectFormat {
+    fn from(v: CliInspectView) -> Self {
+        match v {
+            CliInspectView::Json => InspectFormat::Json,
+            CliInspectView::Tree => InspectFormat::Tree,
+            CliInspectView::Mermaid => InspectFormat::Mermaid,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliNodeKind {
+    Start,
+    End,
+    Task,
+    Workflow,
+}
+
+impl From<CliNodeKind> for NodeKind {
+    fn from(v: CliNodeKind) -> Self {
+        match v {
+            CliNodeKind::Start => NodeKind::Start,
+            CliNodeKind::End => NodeKind::End,
+            CliNodeKind::Task => NodeKind::Task,
+            CliNodeKind::Workflow => NodeKind::Workflow,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliWorktreeMode {
+    Inherit,
+    Isolated,
+    None,
+}
+
+impl From<CliWorktreeMode> for WorktreeMode {
+    fn from(v: CliWorktreeMode) -> Self {
+        match v {
+            CliWorktreeMode::Inherit => WorktreeMode::Inherit,
+            CliWorktreeMode::Isolated => WorktreeMode::Isolated,
+            CliWorktreeMode::None => WorktreeMode::None,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum WfCmd {
+    /// 生成目标导向的合法 `zeroflow/v1` 工作流骨架（linear / parallel / review-loop）
+    Init {
+        /// 输出的 `.zf.yaml` 文件路径
+        file: PathBuf,
+        /// 工作流唯一标识 ID
+        #[arg(long)]
+        id: String,
+        /// 工作流显示名称（缺省同 --id）
+        #[arg(long)]
+        name: Option<String>,
+        /// 工作流顶层目标说明
+        #[arg(long)]
+        goal: String,
+        /// 骨架拓扑模式
+        #[arg(long, value_enum, default_value = "linear")]
+        pattern: CliInitPattern,
+        /// 若目标文件已存在则允许覆盖
+        #[arg(long)]
+        force: bool,
+    },
+    /// 以结构化 JSON、树状摘要或 Mermaid 拓扑图检视 `.zf.yaml`
+    Inspect {
+        file: PathBuf,
+        /// 检视视图（json / tree / mermaid）；缺省按全局 --format 决定
+        #[arg(long, value_enum)]
+        view: Option<CliInspectView>,
+    },
+    /// 列出工作区与内置目录中真实可用的 agents / skills / workflows / templates（杜绝编造 ID）
+    Assets {
+        /// 资产过滤：all / agent / skill / workflow / template / mcp
+        #[arg(long)]
+        kind: Option<String>,
+        /// 目标项目工作区目录（缺省当前目录）
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// 内置资产目录（可选覆盖）
+        #[arg(long)]
+        builtins_root: Option<PathBuf>,
+    },
+    /// 增删改工作流节点（自动维护拓扑与合法性校验）
+    Node {
+        #[command(subcommand)]
+        sub: WfNodeCmd,
+    },
+    /// 增删节点间出口连线（即时执行环检测）
+    Edge {
+        #[command(subcommand)]
+        sub: WfEdgeCmd,
+    },
+    /// 五维静态工程检查（Schema/DAG、目标完备性、交付件与审核闭环、出口连通性、资产引用真实性）
+    Lint {
+        /// `.zf.yaml` 文件路径或 `.zfw` 插件包目录
+        path: PathBuf,
+        /// 目标项目工作区目录（缺省自动推断）
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// 内置资产目录（可选覆盖）
+        #[arg(long)]
+        builtins_root: Option<PathBuf>,
+    },
+    /// 静态执行推演（拓扑分层、并发批次与人工审核关口清单）
+    DryRun {
+        file: PathBuf,
+        /// 模拟输入参数 JSON（传入 `-` 从 stdin 读取）
+        #[arg(long)]
+        inputs: Option<String>,
+        /// 从 JSON 文件读取模拟输入参数
+        #[arg(long)]
+        inputs_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WfNodeCmd {
+    /// 新增节点并可选自动插入到 --after / --before 之间
+    Add {
+        file: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        goal: String,
+        #[arg(long, value_enum, default_value = "task")]
+        kind: CliNodeKind,
+        #[arg(long)]
+        agent: Option<String>,
+        /// 在该节点之后接入（可带端口如 `plan:next`）
+        #[arg(long)]
+        after: Option<String>,
+        /// 接入到该目标节点之前（若同时指定 --after 则自动拆边插入）
+        #[arg(long)]
+        before: Option<String>,
+        /// 必填交付件声明，可重复：`name:type[:required|optional][:review][:template=<tpl>][:desc=<说明>]`
+        #[arg(long = "deliverable", alias = "artifact")]
+        deliverables: Vec<String>,
+        /// 自定义出口声明，可重复：`name[:kind][:description]`
+        #[arg(long = "output")]
+        outputs: Vec<String>,
+        /// 标记为动态展开节点（dynamic: true）
+        #[arg(long)]
+        dynamic: bool,
+        /// 工作目录模式（inherit / isolated / none）
+        #[arg(long, value_enum, default_value = "inherit")]
+        worktree: CliWorktreeMode,
+        /// 节点任务简报
+        #[arg(long)]
+        prompt_brief: Option<String>,
+        /// 节点验收标准（可重复）
+        #[arg(long = "criteria")]
+        acceptance_criteria: Vec<String>,
+    },
+    /// 更新已有节点的名称、目标、Agent、交付件、审核要求或验收标准
+    Update {
+        file: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        goal: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        /// 追加交付件声明（格式同 `wf node add --deliverable`）
+        #[arg(long = "add-deliverable")]
+        add_deliverables: Vec<String>,
+        /// 为指定交付件名称开启 `review_required` 与人工审核关口
+        #[arg(long = "require-review")]
+        require_review: Vec<String>,
+        #[arg(long)]
+        prompt_brief: Option<String>,
+        #[arg(long, value_enum)]
+        worktree: Option<CliWorktreeMode>,
+        /// 追加验收标准（可重复）
+        #[arg(long = "add-criteria")]
+        add_criteria: Vec<String>,
+    },
+    /// 移除节点（`--rewire` 自动将上游入边桥接到下游出边）
+    Remove {
+        file: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        rewire: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WfEdgeCmd {
+    /// 新增节点出口连线（from 支持 `node_id` 或 `node_id:output`）
+    Add {
+        file: PathBuf,
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// 删除节点出口连线（from 支持 `node_id` 或 `node_id:output`）
+    Remove {
+        file: PathBuf,
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
     },
 }
 
@@ -221,7 +498,7 @@ enum MarketCmd {
 
 #[derive(Debug, Subcommand)]
 enum ArtifactCmd {
-    /// 登记节点交付件（写入宿主真相库并单向镜像至 .zeroflow；支持 --content / --from / --from-git）
+    /// 登记节点交付件（写入宿主真相库并单向镜像至 .zeroflow；支持 --content / --stdin / --from / --from-git）
     Register {
         #[arg(long)]
         name: String,
@@ -231,6 +508,9 @@ enum ArtifactCmd {
         /// 直接传入文本/Markdown 内容（传入 `-` 从 stdin 读取，免写临时文件）
         #[arg(long)]
         content: Option<String>,
+        /// 从 stdin 读取文本/Markdown 内容（等价于 `--content -`，便于单引号 heredoc）
+        #[arg(long)]
+        stdin: bool,
         #[arg(long)]
         from: Option<PathBuf>,
         #[arg(long)]
@@ -350,19 +630,34 @@ enum NodeCmd {
         #[arg(long)]
         target: Option<String>,
     },
-    /// 节点 Agent 或子工作流编排 Agent 向直接派发它的上一级编排 Agent 上报完成消息、交付内容及选择的出口
-    Report {
+    /// 只读预检查当前节点或指定节点的必填交付件与完整性（不通知上级）
+    Check {
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        completeness_only: bool,
+    },
+    /// 节点 Agent 或子工作流编排 Agent 主动触发完成检查并向直接上级回报所选出口与总结（别名：report）
+    #[command(visible_alias = "report")]
+    Finish {
         #[arg(long, default_value = "next")]
         output: String,
         #[arg(long)]
-        summary: String,
+        summary: Option<String>,
+        /// 从指定文件读取任务总结文本
+        #[arg(long)]
+        summary_file: Option<PathBuf>,
+        /// 从 stdin 读取任务总结文本
+        #[arg(long)]
+        summary_stdin: bool,
         #[arg(long, value_delimiter = ',')]
         artifacts: Vec<String>,
         #[arg(long)]
         metadata_json: Option<String>,
     },
-    /// 编排 Agent 确认节点齐全后提交完成并路由（命中 review_gate 时默认阻塞等待评审）
-    Complete {
+    /// 编排 Agent 审阅节点完成交付件后接受节点并路由（别名：complete）
+    #[command(visible_alias = "complete")]
+    Accept {
         #[arg(long)]
         target: String,
         #[arg(long, default_value = "next")]
@@ -458,14 +753,19 @@ enum PermissionCmd {
 
 #[derive(Debug, Subcommand)]
 enum ReviewCmd {
-    /// 发起交付件评审（默认阻塞等待人类完成评审后返回）
-    Submit {
-        #[arg(long)]
-        target: String,
+    /// 节点 Agent 主动发起交付件人工审核（别名：submit；默认保活等待人类完成评审）
+    #[command(visible_alias = "submit")]
+    Request {
+        /// 交付件名称（如 prd，自动补齐当前节点前缀）或完整键名（如 clarify.prd）
+        #[arg(long, alias = "target")]
+        artifact: String,
         #[arg(long)]
         version: Option<u32>,
         #[arg(long)]
         title: Option<String>,
+        /// 可选附带给评审人的说明
+        #[arg(long)]
+        message: Option<String>,
         #[arg(long)]
         hot_wait_ms: Option<u64>,
         #[arg(long)]
@@ -719,10 +1019,10 @@ fn run_offline_doctor() {
     }
     println!();
     println!(
-        "{:<14} {:<8} {:<10} {:<6} {:<12} {:<10} Version / Notes",
-        "Runtime", "Tier", "Status", "MCP", "NativeHook", "Blacklist"
+        "{:<14} {:<8} {:<10} {:<8} {:<12} {:<10} Version / Notes",
+        "Runtime", "Tier", "Status", "UI-MCP", "NativeHook", "Blacklist"
     );
-    println!("{}", "-".repeat(92));
+    println!("{}", "-".repeat(94));
 
     struct RuntimeCheck {
         id: &'static str,
@@ -742,7 +1042,7 @@ fn run_offline_doctor() {
             mcp: "YES",
             hooks: "YES (4-ev)",
             blacklist: "YES",
-            note: "全能力：MCP + 原生 PreTool/SessionStart/Stop/PostTool Hook + 工具黑名单",
+            note: "全能力：zf CLI 主干 + 3 工具 zeroflow-ui MCP + 原生 4 事件 Hook + zf-only 权限",
         },
         RuntimeCheck {
             id: "opencode",
@@ -751,7 +1051,7 @@ fn run_offline_doctor() {
             mcp: "YES",
             hooks: "PARTIAL",
             blacklist: "NO",
-            note: "支持 MCP + instructions 注入，宿主真相金库兜底防篡改",
+            note: "zf CLI 主干 + 3 工具 zeroflow-ui MCP + instructions 注入，宿主金库兜底防篡改",
         },
         RuntimeCheck {
             id: "codex",
@@ -760,16 +1060,16 @@ fn run_offline_doctor() {
             mcp: "YES",
             hooks: "NO",
             blacklist: "NO",
-            note: "MCP + app-server JSON-RPC，无原生 Hook（宿主真相金库 + 提示约束）",
+            note: "zf CLI 主干 + 3 工具 zeroflow-ui MCP + app-server JSON-RPC，宿主金库兜底",
         },
         RuntimeCheck {
             id: "cursor-cli",
             tier: "Tier 2",
             bins: &["cursor-agent", "cursor-agent.cmd", "cursor-agent.exe"],
-            mcp: "NO",
+            mcp: "CLI",
             hooks: "NO",
             blacklist: "NO",
-            note: "通过 `zf` CLI 交互，无托管 MCP/Hook（宿主真相金库兜底）",
+            note: "全链路走 `zf` CLI（含 ask/review/permission 兜底），宿主金库兜底",
         },
     ];
 
@@ -785,9 +1085,322 @@ fn run_offline_doctor() {
     }
 }
 
+/// 根据 IPC 响应计算 v5 规范退出码：
+/// - 0: 成功 / 已批准
+/// - 2: 业务拒绝 / 权限不足 / 状态非法 / 人类拒绝
+/// - 3: 交付件或人工审核或子节点检查失败 / 篡改检测失败
+/// - 5: 人工等待超时，已优雅挂起等待异步唤醒
+fn exit_code_for_ipc_response(resp: &IpcResponse) -> i32 {
+    match resp {
+        IpcResponse::Ok { .. } | IpcResponse::Approved { .. } => 0,
+        IpcResponse::Suspended { .. } => 5,
+        IpcResponse::Err { code, .. } => match code.as_str() {
+            "CHECK_FAILED" | "TAMPER_DETECTED" | "MISSING_ARTIFACTS" | "REVIEW_REQUIRED" => 3,
+            _ => 2,
+        },
+    }
+}
+
+fn print_lint_report(report: &WfLintReport, format: CliOutputFormat) -> Result<()> {
+    match format {
+        CliOutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(report)?);
+        }
+        CliOutputFormat::Text => {
+            let status = if report.passed { "PASS" } else { "FAIL" };
+            println!(
+                "[{}] {}@{} ({}) — {} errors, {} warnings, {} info",
+                status,
+                report.workflow_id,
+                report.workflow_version,
+                report.path,
+                report.error_count,
+                report.warning_count,
+                report.info_count
+            );
+            for issue in &report.issues {
+                let loc = issue
+                    .node_id
+                    .as_deref()
+                    .map(|n| format!(" [node={n}]"))
+                    .unwrap_or_default();
+                println!(
+                    "  - [{}][{}]{}: {}",
+                    issue.severity.to_uppercase(),
+                    issue.dimension,
+                    loc,
+                    issue.message
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_assets_report(entries: &[AssetEntry], format: CliOutputFormat) -> Result<()> {
+    match format {
+        CliOutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(entries)?);
+        }
+        CliOutputFormat::Text => {
+            if entries.is_empty() {
+                println!("（未发现匹配资产）");
+                return Ok(());
+            }
+            println!("{:<12} {:<36} {:<16} Detail", "Kind", "ID", "Source");
+            println!("{}", "-".repeat(90));
+            for e in entries {
+                println!("{:<12} {:<36} {:<16} {}", e.kind, e.id, e.source, e.detail);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_dry_run_report(report: &WfDryRunReport, format: CliOutputFormat) -> Result<()> {
+    match format {
+        CliOutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(report)?);
+        }
+        CliOutputFormat::Text => {
+            println!(
+                "工作流推演: {} ({}) — 共 {} 个阶段",
+                report.workflow_name, report.workflow_id, report.total_stages
+            );
+            if let Some(goal) = &report.goal {
+                println!("顶层目标: {goal}");
+            }
+            if !report.human_review_gates.is_empty() {
+                println!("人工审核关口: {}", report.human_review_gates.join(", "));
+            }
+            for stage in &report.stages {
+                let mode = if stage.parallel { "并发" } else { "串行" };
+                println!("\nStage {} ({}):", stage.stage, mode);
+                for n in &stage.nodes {
+                    let dyn_tag = if n.dynamic { " [dynamic]" } else { "" };
+                    println!(
+                        "  - {} ({}, kind={}, agent={}){}",
+                        n.id, n.name, n.kind, n.agent, dyn_tag
+                    );
+                    if let Some(g) = &n.goal {
+                        println!("      目标: {g}");
+                    }
+                    if !n.deliverables.is_empty() {
+                        println!("      交付件: {}", n.deliverables.join(", "));
+                    }
+                    if !n.review_artifacts.is_empty() {
+                        println!("      人工审核: {}", n.review_artifacts.join(", "));
+                    }
+                    if !n.outputs.is_empty() {
+                        println!("      出口: {}", n.outputs.join(", "));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_ipc_response(resp: &IpcResponse, format: CliOutputFormat) -> Result<()> {
+    match format {
+        CliOutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(resp)?);
+        }
+        CliOutputFormat::Text => match resp {
+            IpcResponse::Ok { data } => {
+                println!("{}", serde_json::to_string_pretty(data)?);
+            }
+            IpcResponse::Approved {
+                approval_id,
+                verdict,
+                threads,
+            } => {
+                println!(
+                    "[APPROVED] approval_id={approval_id}\n{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "verdict": verdict,
+                        "threads": threads,
+                    }))?
+                );
+            }
+            IpcResponse::Suspended {
+                approval_id,
+                message,
+            } => {
+                println!("[SUSPENDED] approval_id={approval_id}: {message}");
+            }
+            IpcResponse::Err { code, message } => {
+                eprintln!("[ERROR:{code}] {message}");
+            }
+        },
+    }
+    Ok(())
+}
+
+fn run_wf_command(sub: &WfCmd, format: CliOutputFormat) -> Result<i32> {
+    match sub {
+        WfCmd::Init {
+            file,
+            id,
+            name,
+            goal,
+            pattern,
+            force,
+        } => {
+            let display_name = name.as_deref().unwrap_or(id.as_str());
+            let val = wf_init(file, id, display_name, goal, (*pattern).into(), *force)?;
+            if format == CliOutputFormat::Json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else {
+                println!("已生成工作流骨架: {} (id={id})", file.display());
+            }
+            Ok(0)
+        }
+        WfCmd::Inspect { file, view } => {
+            let fmt = match view {
+                Some(v) => (*v).into(),
+                None => match format {
+                    CliOutputFormat::Json => InspectFormat::Json,
+                    CliOutputFormat::Text => InspectFormat::Tree,
+                },
+            };
+            let out = wf_inspect(file, fmt)?;
+            println!("{out}");
+            Ok(0)
+        }
+        WfCmd::Assets {
+            kind,
+            workspace,
+            builtins_root,
+        } => {
+            let entries = wf_assets(
+                workspace.as_deref(),
+                kind.as_deref(),
+                builtins_root.as_deref(),
+            )?;
+            print_assets_report(&entries, format)?;
+            Ok(0)
+        }
+        WfCmd::Node { sub } => {
+            let val = match sub {
+                WfNodeCmd::Add {
+                    file,
+                    id,
+                    name,
+                    goal,
+                    kind,
+                    agent,
+                    after,
+                    before,
+                    deliverables,
+                    outputs,
+                    dynamic,
+                    worktree,
+                    prompt_brief,
+                    acceptance_criteria,
+                } => wf_node_add(
+                    file,
+                    WfNodeAddArgs {
+                        id: id.clone(),
+                        name: name.clone().unwrap_or_else(|| id.clone()),
+                        goal: goal.clone(),
+                        kind: (*kind).into(),
+                        agent: agent.clone(),
+                        after: after.clone(),
+                        before: before.clone(),
+                        deliverables: deliverables.clone(),
+                        outputs: outputs.clone(),
+                        dynamic: *dynamic,
+                        worktree: (*worktree).into(),
+                        prompt_brief: prompt_brief.clone(),
+                        acceptance_criteria: acceptance_criteria.clone(),
+                    },
+                )?,
+                WfNodeCmd::Update {
+                    file,
+                    id,
+                    name,
+                    goal,
+                    agent,
+                    add_deliverables,
+                    require_review,
+                    prompt_brief,
+                    worktree,
+                    add_criteria,
+                } => wf_node_update(
+                    file,
+                    WfNodeUpdateArgs {
+                        id: id.clone(),
+                        name: name.clone(),
+                        goal: goal.clone(),
+                        agent: agent.clone(),
+                        add_deliverables: add_deliverables.clone(),
+                        require_review: require_review.clone(),
+                        prompt_brief: prompt_brief.clone(),
+                        worktree: worktree.map(Into::into),
+                        add_criteria: add_criteria.clone(),
+                    },
+                )?,
+                WfNodeCmd::Remove { file, id, rewire } => wf_node_remove(file, id, *rewire)?,
+            };
+            println!("{}", serde_json::to_string_pretty(&val)?);
+            Ok(0)
+        }
+        WfCmd::Edge { sub } => {
+            let val = match sub {
+                WfEdgeCmd::Add {
+                    file,
+                    from,
+                    to,
+                    label,
+                } => wf_edge_add(file, from, to, label.clone())?,
+                WfEdgeCmd::Remove { file, from, to } => wf_edge_remove(file, from, to)?,
+            };
+            println!("{}", serde_json::to_string_pretty(&val)?);
+            Ok(0)
+        }
+        WfCmd::Lint {
+            path,
+            workspace,
+            builtins_root,
+        } => {
+            let report = wf_lint(path, workspace.as_deref(), builtins_root.as_deref())?;
+            print_lint_report(&report, format)?;
+            Ok(if report.passed { 0 } else { 3 })
+        }
+        WfCmd::DryRun {
+            file,
+            inputs,
+            inputs_file,
+        } => {
+            let inputs_str = if let Some(p) = inputs_file {
+                Some(
+                    std::fs::read_to_string(p)
+                        .with_context(|| format!("读取输入 JSON 文件 {} 失败", p.display()))?,
+                )
+            } else if let Some(raw) = inputs {
+                Some(read_text_arg_or_stdin(raw)?)
+            } else {
+                None
+            };
+            let report = wf_dry_run(file, inputs_str.as_deref())?;
+            print_dry_run_report(&report, format)?;
+            Ok(0)
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if let TopCmd::Wf { sub } = &cli.cmd {
+        let code = run_wf_command(sub, cli.format)?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
 
     if let TopCmd::Validate { path } = &cli.cmd {
         return run_offline_validate(path);
@@ -915,7 +1528,7 @@ async fn main() -> Result<()> {
         .or_else(|| std::env::var("ZF_RUN_TOKEN").ok())
         .context("缺少作用域令牌：请传入 `--token` 或设置环境变量 `ZF_RUN_TOKEN`")?;
 
-    if matches!(cli.cmd, TopCmd::Mcp) {
+    if matches!(cli.cmd, TopCmd::UiMcp) {
         return zf_cli::mcp::run_stdio_mcp(socket, token).await;
     }
 
@@ -956,16 +1569,21 @@ async fn main() -> Result<()> {
                 name,
                 target_node,
                 content,
+                stdin,
                 from,
                 from_git,
                 metadata_json,
             } => {
-                let content_resolved = match content {
-                    Some(raw) => Some(read_text_arg_or_stdin(&raw)?),
-                    None => None,
+                let content_resolved = if stdin {
+                    Some(read_text_arg_or_stdin("-")?)
+                } else {
+                    match content {
+                        Some(raw) => Some(read_text_arg_or_stdin(&raw)?),
+                        None => None,
+                    }
                 };
                 if content_resolved.is_none() && from.is_none() && !from_git {
-                    bail!("请至少指定 --content <text|->、--from <path> 或 --from-git 之一");
+                    bail!("请至少指定 --content <text|->、--stdin、--from <path> 或 --from-git 之一");
                 }
                 let metadata = match metadata_json {
                     Some(raw) => serde_json::from_str(&raw)?,
@@ -1044,24 +1662,43 @@ async fn main() -> Result<()> {
         },
         TopCmd::Node { sub } => match sub {
             NodeCmd::Info { target } => IpcCommand::NodeInfo { target },
-            NodeCmd::Report {
+            NodeCmd::Check {
+                target,
+                completeness_only,
+            } => IpcCommand::ArtifactVerify {
+                target_node: target,
+                completeness_only,
+            },
+            NodeCmd::Finish {
                 output,
                 summary,
+                summary_file,
+                summary_stdin,
                 artifacts,
                 metadata_json,
             } => {
+                let resolved_summary = if summary_stdin {
+                    read_text_arg_or_stdin("-")?
+                } else if let Some(path) = summary_file {
+                    std::fs::read_to_string(&path)
+                        .with_context(|| format!("读取摘要文件 {} 失败", path.display()))?
+                } else if let Some(s) = summary {
+                    s
+                } else {
+                    bail!("请提供 --summary <text>、--summary-file <path> 或 --summary-stdin 之一");
+                };
                 let metadata = match metadata_json {
                     Some(raw) => serde_json::from_str(&raw)?,
                     None => serde_json::json!({}),
                 };
                 IpcCommand::NodeReport {
                     output,
-                    summary,
+                    summary: resolved_summary,
                     artifacts,
                     metadata,
                 }
             }
-            NodeCmd::Complete {
+            NodeCmd::Accept {
                 target,
                 output,
                 summary,
@@ -1156,6 +1793,11 @@ async fn main() -> Result<()> {
             }
         },
         TopCmd::Ask {
+            question,
+            header,
+            options,
+            multi_select,
+            stdin,
             json,
             from_file,
             title,
@@ -1167,70 +1809,89 @@ async fn main() -> Result<()> {
             text_label,
             hot_wait_ms,
         } => {
+            let effective_json = if stdin { Some("-") } else { json.as_deref() };
             let payload = if let Some(val) =
-                read_json_value_from_args(json.as_deref(), from_file.as_deref())?
+                read_json_value_from_args(effective_json, from_file.as_deref())?
             {
                 parse_question_payload(&val).map_err(anyhow::Error::msg)?
+            } else if let Some(q_text) = question {
+                let q_trimmed = q_text.trim().to_string();
+                if q_trimmed.is_empty() {
+                    bail!("问句不能为空");
+                }
+                let hdr = header
+                    .map(|h| h.trim().to_string())
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or_else(|| q_trimmed.chars().take(12).collect());
+                let parsed_opts: Vec<AskOption> = options
+                    .iter()
+                    .map(|s| parse_inline_option_str(s))
+                    .collect();
+                ApprovalPayload::ask(vec![AskQuestionItem {
+                    header: hdr,
+                    question: q_trimmed,
+                    options: parsed_opts,
+                    multi_select,
+                }])
             } else {
-                let title = title.context("缺少提问标题 --title（或改用 --json / --from-file）")?;
-                let prompt = prompt.unwrap_or_else(|| title.clone());
-                let mut fields: Vec<QuestionField> = Vec::new();
+                // 兼容旧版 `--title / --prompt / --choice / --multi / --confirm` 写法，统一转为新版 AskQuestionItem
+                let t = title.context(
+                    "缺少问句位置参数（例如 `zf ask \"希望用哪种方案？\" -H \"方案\" -o \"A（推荐）:说明\" -o \"B:说明\"`），或改用 `--stdin` / `--from-file` / `--json`",
+                )?;
+                let p = prompt.unwrap_or_else(|| t.clone());
+                let mut items: Vec<AskQuestionItem> = Vec::new();
                 if !choice.is_empty() {
-                    let default_value = choice.first().cloned().map(serde_json::Value::String);
-                    fields.push(QuestionField {
-                        key: "choice".into(),
-                        label: prompt.clone(),
-                        field_type: QuestionFieldType::SingleSelect,
-                        required: true,
-                        options: choice,
-                        default_value,
+                    items.push(AskQuestionItem {
+                        header: t.clone(),
+                        question: p.clone(),
+                        options: choice.iter().map(|s| parse_inline_option_str(s)).collect(),
+                        multi_select: false,
                     });
                 }
                 if !multi.is_empty() {
-                    fields.push(QuestionField {
-                        key: "choices".into(),
-                        label: prompt.clone(),
-                        field_type: QuestionFieldType::MultiSelect,
-                        required: true,
-                        options: multi,
-                        default_value: None,
+                    items.push(AskQuestionItem {
+                        header: t.clone(),
+                        question: p.clone(),
+                        options: multi.iter().map(|s| parse_inline_option_str(s)).collect(),
+                        multi_select: true,
                     });
                 }
                 if let Some(lbl) = confirm {
-                    fields.push(QuestionField {
-                        key: "confirm".into(),
-                        label: lbl,
-                        field_type: QuestionFieldType::Confirm,
-                        required: true,
-                        options: Vec::new(),
-                        default_value: Some(serde_json::Value::Bool(true)),
+                    items.push(AskQuestionItem {
+                        header: "确认".into(),
+                        question: lbl,
+                        options: vec![
+                            AskOption {
+                                label: "是 / 确认".into(),
+                                description: String::new(),
+                                preview: None,
+                            },
+                            AskOption {
+                                label: "否 / 取消".into(),
+                                description: String::new(),
+                                preview: None,
+                            },
+                        ],
+                        multi_select: false,
                     });
                 }
                 if let Some(tk) = text_key {
-                    fields.push(QuestionField {
-                        key: tk.clone(),
-                        label: text_label.unwrap_or(tk),
-                        field_type: QuestionFieldType::Text,
-                        required: true,
+                    items.push(AskQuestionItem {
+                        header: tk.clone(),
+                        question: text_label.unwrap_or(tk),
                         options: Vec::new(),
-                        default_value: None,
+                        multi_select: false,
                     });
                 }
-                if fields.is_empty() {
-                    fields.push(QuestionField {
-                        key: "answer".into(),
-                        label: prompt.clone(),
-                        field_type: QuestionFieldType::Text,
-                        required: true,
+                if items.is_empty() {
+                    items.push(AskQuestionItem {
+                        header: t.clone(),
+                        question: p,
                         options: Vec::new(),
-                        default_value: None,
+                        multi_select: false,
                     });
                 }
-                ApprovalPayload::Question {
-                    title,
-                    prompt,
-                    fields,
-                }
+                ApprovalPayload::ask(items)
             };
             IpcCommand::Ask {
                 payload,
@@ -1270,20 +1931,36 @@ async fn main() -> Result<()> {
         }
         TopCmd::Review {
             sub:
-                ReviewCmd::Submit {
-                    target,
+                ReviewCmd::Request {
+                    artifact,
                     version,
                     title,
+                    message,
                     hot_wait_ms,
                     no_wait,
                 },
-        } => IpcCommand::ReviewSubmit {
-            artifact_key: target,
-            patchset_version: version,
-            title,
-            hot_wait_ms: resolve_hot_wait_ms(hot_wait_ms),
-            wait: !no_wait,
-        },
+        } => {
+            let trimmed = artifact.trim();
+            let artifact_key = if trimmed.contains('.') {
+                trimmed.to_string()
+            } else if let Ok(node_id) = std::env::var("ZF_NODE_ID") {
+                let nid = node_id.trim();
+                if !nid.is_empty() && nid != "_orchestrator" {
+                    format!("{nid}.{trimmed}")
+                } else {
+                    trimmed.to_string()
+                }
+            } else {
+                trimmed.to_string()
+            };
+            IpcCommand::ReviewSubmit {
+                artifact_key,
+                patchset_version: version,
+                title: title.or(message),
+                hot_wait_ms: resolve_hot_wait_ms(hot_wait_ms),
+                wait: !no_wait,
+            }
+        }
         TopCmd::Approval { sub } => match sub {
             ApprovalCmd::Status { id } => IpcCommand::ApprovalStatus { approval_id: id },
             ApprovalCmd::List { pending_only } => IpcCommand::ApprovalList { pending_only },
@@ -1364,18 +2041,35 @@ async fn main() -> Result<()> {
                 wait_for_review: !no_wait,
             },
         },
-        TopCmd::Validate { .. }
+        TopCmd::Wf { .. }
+        | TopCmd::Validate { .. }
         | TopCmd::Doctor
         | TopCmd::Serve { .. }
         | TopCmd::Market { .. }
-        | TopCmd::Mcp
+        | TopCmd::UiMcp
         | TopCmd::Hook { .. } => unreachable!(),
     };
 
-    let resp = send_ipc_request(&socket, &IpcEnvelope { token, command }).await?;
-    println!("{}", serde_json::to_string_pretty(&resp)?);
-    if matches!(resp, IpcResponse::Err { .. }) {
-        std::process::exit(2);
+    let resp = match send_ipc_request(&socket, &IpcEnvelope { token, command }).await {
+        Ok(r) => r,
+        Err(err) => {
+            if cli.format == CliOutputFormat::Json {
+                let err_json = serde_json::json!({
+                    "status": "err",
+                    "code": "IPC_TRANSPORT_ERROR",
+                    "message": format!("{err:#}"),
+                });
+                println!("{}", serde_json::to_string_pretty(&err_json)?);
+            } else {
+                eprintln!("[ERROR:IPC_TRANSPORT_ERROR] {err:#}");
+            }
+            std::process::exit(4);
+        }
+    };
+    print_ipc_response(&resp, cli.format)?;
+    let code = exit_code_for_ipc_response(&resp);
+    if code != 0 {
+        std::process::exit(code);
     }
     Ok(())
 }

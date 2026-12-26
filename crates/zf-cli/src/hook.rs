@@ -48,6 +48,11 @@ impl HookEnvContext {
         let disallow_native_ask = env_bool("ZF_DISALLOW_NATIVE_ASK", true);
         let disallow_native_subagent = env_bool("ZF_DISALLOW_NATIVE_SUBAGENT", false);
         let readonly_zeroflow = env_bool("ZF_READONLY_ZEROFLOW", true);
+        let allow_shell = env_bool("ZF_ALLOW_SHELL", true);
+        let zf_bin = std::env::var("ZF_BIN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         Self {
             socket: socket_override.or_else(|| std::env::var("ZF_SOCKET").ok()),
@@ -61,6 +66,8 @@ impl HookEnvContext {
                 disallow_native_ask,
                 disallow_native_subagent,
                 readonly_zeroflow,
+                allow_shell,
+                zf_bin,
             },
         }
     }
@@ -210,7 +217,7 @@ async fn handle_session_start(payload: &Value, env: &HookEnvContext) -> Value {
     let src = source.as_deref().unwrap_or("startup");
     let fallback = format!(
         "[ZeroFlow SessionStart/{src}] flow=`{flow}` node=`{node}`\n\
-         核心铁律：先调 zf_context；严禁直写 .zeroflow/；人工确认必须走 zf_ask（收到 suspended_waiting_human 立即正常退出等待唤醒）；完成后经 zf_artifact_register 与 zf_node_report 收口。"
+         核心铁律：先执行 `zf context`；严禁直写 .zeroflow/；人工提问/审核/权限必须走 `zf_ask` / `zf_review_request` / `zf_permission_request`（或同源 CLI，收到 suspended_waiting_human/退出码 5 立即正常退出等待唤醒）；交付件用 `zf artifact register` 登记，完成后主动执行 `zf node finish` 收口。"
     );
     json!({
         "hookSpecificOutput": {
@@ -248,7 +255,7 @@ async fn handle_stop(payload: &Value, env: &HookEnvContext) -> Value {
                 let reason = data
                     .get("reason")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("请补齐必填交付件并调用 `zf_node_report` 后再结束回合。");
+                    .unwrap_or("请补齐必填交付件并执行 `zf node finish` 后再结束回合。");
                 return json!({
                     "decision": "block",
                     "reason": reason,
@@ -341,6 +348,8 @@ mod tests {
                 disallow_native_ask: true,
                 disallow_native_subagent: false,
                 readonly_zeroflow: true,
+                allow_shell: true,
+                zf_bin: None,
             },
         }
     }
@@ -396,6 +405,33 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(ctx.contains("compact"));
-        assert!(ctx.contains("zf_context"));
+        assert!(ctx.contains("zf context"));
+        assert!(ctx.contains("zf node finish"));
+    }
+
+    #[tokio::test]
+    async fn pre_tool_enforces_zf_only_when_allow_shell_false() {
+        let mut env = local_env();
+        env.rule_opts.allow_shell = false;
+        env.rule_opts.zf_bin = Some("/usr/local/bin/zf".into());
+
+        let allow = execute_hook_event(
+            HookEventKind::PreTool,
+            r#"{"tool_name":"Bash","tool_input":{"command":"zf flow status"}}"#,
+            &env,
+        )
+        .await;
+        assert!(allow.get("hookSpecificOutput").is_none());
+
+        let deny = execute_hook_event(
+            HookEventKind::PreTool,
+            r#"{"tool_name":"Bash","tool_input":{"command":"zf flow status && rm -rf /tmp/x"}}"#,
+            &env,
+        )
+        .await;
+        assert_eq!(
+            deny["hookSpecificOutput"]["permissionDecision"].as_str(),
+            Some("deny")
+        );
     }
 }
