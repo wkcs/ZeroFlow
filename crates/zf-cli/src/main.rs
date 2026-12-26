@@ -4,7 +4,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use zf_cli::mcp::{parse_inline_option_str, parse_permission_payload, parse_question_payload};
 use zf_cli::wf::{
     wf_assets, wf_dry_run, wf_edge_add, wf_edge_remove, wf_init, wf_inspect, wf_lint, wf_node_add,
@@ -15,8 +15,8 @@ use zf_contracts::dsl::{parse_workflow_yaml, NodeKind, WorktreeMode};
 use zf_contracts::ipc::{
     DynamicSplitEdge, DynamicSplitItem, IpcCommand, IpcEnvelope, IpcResponse, RecallLevel,
 };
-use zf_contracts::model::{ApprovalPayload, AskOption, AskQuestionItem};
-use zf_host::send_ipc_request;
+use zf_contracts::model::{ApprovalPayload, AskOption, AskQuestionItem, RunRole};
+use zf_host::{send_ipc_request, RunTokenSigner};
 use zf_market::{
     inspect_asset_plugin_dir, pack_signed_workflow_dir, verify_and_extract_zfw_with_trust,
     LocalMarketCatalog, SigningKeyPair, TrustPolicy,
@@ -1417,9 +1417,44 @@ fn resolve_output_format(explicit: Option<CliOutputFormat>) -> CliOutputFormat {
     }
 }
 
+/// 当检测到 ZF_RUN_TOKEN 时，按当前令牌角色生成顶部命令速查横幅（对齐 Doc 05 §4.1）。
+fn role_aware_help_banner() -> Option<String> {
+    let tok = std::env::var("ZF_RUN_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let claims = RunTokenSigner::decode_claims_unverified(&tok)?;
+    let banner = match claims.role {
+        RunRole::Executor => {
+            let node = claims.node_key.as_deref().unwrap_or("<node>");
+            format!(
+                "当前角色：执行节点（executor · {node}）常用命令速查：\n  zf context                                  获取节点目标、交付件、模板与出口\n  zf artifact register --name <n> --from <p>  登记交付件至真相金库\n  zf artifact read --mode list|summary|full   只读查阅上游交付件\n  zf review status / request                  查询或主动发起人工审核\n  zf node check / finish --output <exit>      预检或主动完成节点并生成完成交付件\n  zf ask / zf permission request              向人类提问或申请权限（超窗退出码 5）"
+            )
+        }
+        RunRole::Orchestrator => {
+            if let Some(scope) = claims.orchestrator_scope() {
+                format!(
+                    "当前角色：子工作流编排（sub-orchestrator · {scope}）常用命令速查：\n  zf flow status --scope {scope}              查看子工作流状态与就绪子节点\n  zf dispatch run|resume|cancel --target <n>  异步调度作用域内子节点\n  zf dynamic expand --target <n>              展开 dynamic 节点\n  zf node accept|rework --target <n>          验收或打回子节点\n  zf node finish --output <exit>              递归检查子节点并向直接上级提交完成交付件\n  zf artifact read|register / review status   查阅交付件与审核状态"
+                )
+            } else {
+                "当前角色：顶层总编排（root orchestrator）常用命令速查：\n  zf flow status / note / archive             查询状态、追加决策备注或终态归档\n  zf dispatch run|resume|cancel --target <n>  异步调度节点或子工作流\n  zf dynamic expand --target <n>              展开 dynamic 节点\n  zf node accept|rework --target <n>          审阅完成交付件后推进或返工\n  zf graph patch / zf ask                     受控运行期改图或向人类提问".to_string()
+            }
+        }
+        RunRole::Human => {
+            "当前角色：人类运维/全权模式（human）— 可调用全部离线 `zf wf *` 与运行期命令。".to_string()
+        }
+    };
+    Some(banner)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cmd = Cli::command();
+    if let Some(banner) = role_aware_help_banner() {
+        cmd = cmd.before_help(banner);
+    }
+    let matches = cmd.get_matches();
+    let cli = Cli::from_arg_matches(&matches)?;
     let output_format = resolve_output_format(cli.format);
 
     if let TopCmd::Wf { sub } = &cli.cmd {

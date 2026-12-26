@@ -322,3 +322,75 @@ fn hook_pre_tool_zf_only_matrix_and_ipc_transport_exit_code_1() {
         ipc_err.status.code()
     );
 }
+
+#[test]
+fn cli_help_is_role_aware_with_run_token() {
+    use chrono::{Duration, Utc};
+    use zf_contracts::model::{RunRole, RunTokenClaims};
+    use zf_host::RunTokenSigner;
+
+    let signer = RunTokenSigner::from_secret(b"help-test-secret");
+
+    // 1. 无 ZF_RUN_TOKEN 时不展示角色速查横幅
+    let plain_help = Command::new(zf_bin())
+        .arg("--help")
+        .env_remove("ZF_RUN_TOKEN")
+        .output()
+        .expect("执行 zf --help 失败");
+    assert_eq!(plain_help.status.code(), Some(0));
+    let plain_txt = String::from_utf8_lossy(&plain_help.stdout);
+    assert!(
+        !plain_txt.contains("当前角色："),
+        "无令牌时不应展示角色横幅: {plain_txt}"
+    );
+
+    // 2. Executor 令牌展示执行节点专属命令速查
+    let exec_tok = signer
+        .sign(&RunTokenClaims {
+            token_id: "tok-exec-help".into(),
+            role: RunRole::Executor,
+            workspace_id: "ws-help".into(),
+            flow_id: "flow-help".into(),
+            node_key: Some("clarify".into()),
+            agent_run_id: None,
+            parent_run_id: None,
+            allowed_artifacts: vec!["prd".into()],
+            expires_at: Utc::now() + Duration::hours(1),
+        })
+        .unwrap();
+    let exec_help = Command::new(zf_bin())
+        .arg("--help")
+        .env("ZF_RUN_TOKEN", &exec_tok)
+        .output()
+        .expect("执行 executor zf --help 失败");
+    assert_eq!(exec_help.status.code(), Some(0));
+    let exec_txt = String::from_utf8_lossy(&exec_help.stdout);
+    assert!(exec_txt.contains("当前角色：执行节点（executor · clarify）"));
+    assert!(exec_txt.contains("zf node check / finish"));
+    assert!(exec_txt.contains("zf review status / request"));
+
+    // 3. 顶层总编排令牌展示编排专属命令速查
+    let orch_tok = signer
+        .sign(&RunTokenClaims {
+            token_id: "tok-orch-help".into(),
+            role: RunRole::Orchestrator,
+            workspace_id: "ws-help".into(),
+            flow_id: "flow-help".into(),
+            node_key: Some("_orchestrator".into()),
+            agent_run_id: None,
+            parent_run_id: None,
+            allowed_artifacts: vec![],
+            expires_at: Utc::now() + Duration::hours(1),
+        })
+        .unwrap();
+    let orch_help = Command::new(zf_bin())
+        .arg("--help")
+        .env("ZF_RUN_TOKEN", &orch_tok)
+        .output()
+        .expect("执行 orchestrator zf --help 失败");
+    assert_eq!(orch_help.status.code(), Some(0));
+    let orch_txt = String::from_utf8_lossy(&orch_help.stdout);
+    assert!(orch_txt.contains("当前角色：顶层总编排（root orchestrator）"));
+    assert!(orch_txt.contains("zf dispatch run|resume|cancel"));
+    assert!(orch_txt.contains("zf flow status / note / archive"));
+}
