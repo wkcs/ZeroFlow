@@ -21,9 +21,13 @@ import { formatShortcut, matchesShortcut } from "../platform";
 import {
   Badge,
   Button,
+  Chip,
+  ChipGroup,
   EmptyState,
   Field,
   Input,
+  ListGroup,
+  ListItem,
   Modal,
   Panel,
   PanelBody,
@@ -302,23 +306,17 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
     const active = !isNew && selected?.id === s.id;
     const meta = sourceBadgeMeta(s.source, s.plugin_id);
     return (
-      <button
+      <ListItem
         key={s.id}
-        type="button"
-        className={`zf-agent-list-row ${active ? "is-selected" : ""}`.trim()}
+        selected={active}
         onClick={() => {
           setIsNew(false);
           setSelectedId(s.id);
         }}
-      >
-        <div className="zf-agent-list-row-top">
-          <span className="zf-agent-list-row-name">{s.name}</span>
-          <span className="zf-asset-picker-badge">{meta.label}</span>
-        </div>
-        <div className="zf-agent-list-row-bottom">
-          <span className="zf-agent-list-row-id zf-mono">{s.id}</span>
-        </div>
-      </button>
+        title={s.name}
+        subtitle={<span className="zf-mono">{s.id}</span>}
+        trailing={<Badge variant={meta.variant}>{meta.label}</Badge>}
+      />
     );
   };
 
@@ -374,16 +372,14 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
             ) : (
               <div className="zf-skill-groups">
                 {customSkills.length > 0 && (
-                  <div className="zf-skill-group">
-                    <div className="zf-skill-group-label">{t("skills.groupCustom")}</div>
-                    <div className="zf-agent-list">{customSkills.map(renderSkillRow)}</div>
-                  </div>
+                  <ListGroup title={t("skills.groupCustom")} count={customSkills.length}>
+                    {customSkills.map(renderSkillRow)}
+                  </ListGroup>
                 )}
                 {builtinSkills.length > 0 && (
-                  <div className="zf-skill-group">
-                    <div className="zf-skill-group-label">{t("skills.groupBuiltin")}</div>
-                    <div className="zf-agent-list">{builtinSkills.map(renderSkillRow)}</div>
-                  </div>
+                  <ListGroup title={t("skills.groupBuiltin")} count={builtinSkills.length}>
+                    {builtinSkills.map(renderSkillRow)}
+                  </ListGroup>
                 )}
               </div>
             )}
@@ -435,21 +431,13 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
 
               <PanelBody style={{ gap: 12 }}>
                 {isNew && (
-                  <div className="zf-template-strip">
-                    <span className="zf-template-strip-label">{t("skills.templateLabel")}</span>
-                    <div className="zf-mcp-quick-chips">
-                      {SKILL_TEMPLATES.map((tpl) => (
-                        <button
-                          key={tpl.key}
-                          type="button"
-                          className="zf-mcp-quick-chip"
-                          onClick={() => applyTemplate(tpl)}
-                        >
-                          {tpl.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
+                  <ChipGroup label={t("skills.templateLabel")}>
+                    {SKILL_TEMPLATES.map((tpl) => (
+                      <Chip key={tpl.key} onClick={() => applyTemplate(tpl)}>
+                        {tpl.label}
+                      </Chip>
+                    ))}
+                  </ChipGroup>
                 )}
 
                 {canEdit && (viewMode !== "rendered" || isNew) ? (

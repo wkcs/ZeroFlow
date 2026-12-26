@@ -16,7 +16,7 @@ import {
 import { api } from "../../api";
 import type { ArtifactPreview as ArtifactPreviewData, ArtifactVersionRecord } from "../../types";
 import { MarkdownContent } from "../chat/MarkdownContent";
-import { Badge, Button, CodeBlock, EmptyState, SegmentedControl } from "../ui";
+import { Badge, Button, CodeBlock, EmptyState, SegmentedControl, Select } from "../ui";
 
 export type ArtifactPreviewMode = "preview" | "source" | "diff";
 
@@ -294,22 +294,25 @@ export function ArtifactPreview({
             <span className="zf-truncate">{artifact.artifact_key}</span>
           </span>
           {sortedVersions.length > 1 && onSelectVersion ? (
-            <select
-              className="zf-artifact-ver-select zf-mono"
-              aria-label="选择交付件版本"
-              value={artifact.version}
-              onChange={(e) => {
-                const targetVer = Number(e.target.value);
-                const found = sortedVersions.find((v) => v.version === targetVer);
-                if (found) onSelectVersion(found);
-              }}
-            >
-              {sortedVersions.map((v) => (
-                <option key={v.version} value={v.version}>
-                  v{v.version}
-                </option>
-              ))}
-            </select>
+            <div style={{ width: 76, flexShrink: 0 }}>
+              <Select
+                size="sm"
+                className="zf-mono"
+                aria-label="选择交付件版本"
+                value={String(artifact.version)}
+                onChange={(e) => {
+                  const targetVer = Number(e.target.value);
+                  const found = sortedVersions.find((v) => v.version === targetVer);
+                  if (found) onSelectVersion(found);
+                }}
+              >
+                {sortedVersions.map((v) => (
+                  <option key={v.version} value={v.version}>
+                    v{v.version}
+                  </option>
+                ))}
+              </Select>
+            </div>
           ) : (
             <Badge variant="neutral" mono>
               v{artifact.version}

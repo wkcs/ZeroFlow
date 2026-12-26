@@ -59,6 +59,7 @@ import {
   Badge,
   Button,
   Card,
+  Checkbox,
   CodeBlock,
   EmptyState,
   Field,
@@ -68,6 +69,7 @@ import {
   PanelBody,
   PanelHeader,
   SegmentedControl,
+  Select,
   StatusBadge,
   Textarea,
   resolveNodeDisplayStatus,
@@ -2183,31 +2185,10 @@ export function FlowDetailView({
                   : { flex: 1 }
               }
             >
-              <PanelHeader
-                actions={
-                  rightTab === "chat" && workflowNodes.length > 0 ? (
-                    <select
-                      className="zf-select zf-orch-scope-select"
-                      aria-label="切换编排 Agent 会话"
-                      value={centerOrchKey ?? ""}
-                      onChange={(e) => setCenterOrchKey(e.target.value || null)}
-                    >
-                      <option value="">总编排</option>
-                      {workflowNodes.map((wf) => {
-                        const live = hasActiveInSubtree(wf.node_key, detail);
-                        return (
-                          <option key={wf.node_key} value={wf.node_key}>
-                            {live ? "● " : ""}
-                            {wf.title}
-                          </option>
-                        );
-                      })}
-                    </select>
-                  ) : undefined
-                }
-              >
+              <PanelHeader className="zf-flow-right-header">
                 <SegmentedControl<"chat" | "subagent" | "artifacts" | "docs">
-                  fullWidth={rightTab !== "chat" || workflowNodes.length === 0}
+                  fullWidth
+                  size="sm"
                   value={rightTab}
                   onChange={setRightTab}
                   options={[
@@ -2232,6 +2213,30 @@ export function FlowDetailView({
               >
                 {rightTab === "chat" && (
                   <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
+                    {workflowNodes.length > 0 && (
+                      <div className="zf-orch-scope-bar">
+                        <span className="zf-orch-scope-label">编排会话</span>
+                        <div className="zf-orch-scope-select-wrap">
+                          <Select
+                            size="sm"
+                            aria-label="切换编排 Agent 会话"
+                            value={centerOrchKey ?? ""}
+                            onChange={(e) => setCenterOrchKey(e.target.value || null)}
+                          >
+                            <option value="">总编排</option>
+                            {workflowNodes.map((wf) => {
+                              const live = hasActiveInSubtree(wf.node_key, detail);
+                              return (
+                                <option key={wf.node_key} value={wf.node_key}>
+                                  {live ? "● " : ""}
+                                  {wf.title}
+                                </option>
+                              );
+                            })}
+                          </Select>
+                        </div>
+                      </div>
+                    )}
                     {renderChatPaneBody()}
                   </div>
                 )}
@@ -2240,8 +2245,8 @@ export function FlowDetailView({
                   <div className="zf-trace-pane">
                     <div className="zf-trace-toolbar">
                       <div className="zf-trace-selector-row">
-                        <select
-                          className="zf-select zf-trace-node-select"
+                        <Select
+                          className="zf-trace-node-select"
                           aria-label="选择要查看轨迹的节点或工作流编排 Agent"
                           value={selectedNode ?? ""}
                           onChange={(e) => {
@@ -2285,7 +2290,7 @@ export function FlowDetailView({
                                 </option>
                               </optgroup>
                             )}
-                        </select>
+                        </Select>
                       </div>
 
                       <div className="zf-trace-meta-row">
@@ -2752,14 +2757,11 @@ export function FlowDetailView({
             />
           </Field>
 
-          <label className="zf-studio-check-label">
-            <input
-              type="checkbox"
-              checked={editNotifyBlocker}
-              onChange={(e) => setEditNotifyBlocker(e.target.checked)}
-            />
-            <span>阻塞或失败时推送告警</span>
-          </label>
+          <Checkbox
+            checked={editNotifyBlocker}
+            onChange={setEditNotifyBlocker}
+            label="阻塞或失败时推送告警"
+          />
         </div>
       </Modal>
 
@@ -2825,22 +2827,16 @@ export function FlowDetailView({
               placeholder="playbook, rust"
             />
           </Field>
-          <label className="zf-studio-check-label">
-            <input
-              type="checkbox"
-              checked={pbIncludePatches}
-              onChange={(e) => setPbIncludePatches(e.target.checked)}
-            />
-            <span>包含运行期新增节点与覆写配置</span>
-          </label>
-          <label className="zf-studio-check-label">
-            <input
-              type="checkbox"
-              checked={pbPublishMarket}
-              onChange={(e) => setPbPublishMarket(e.target.checked)}
-            />
-            <span>同步发布到资产集市</span>
-          </label>
+          <Checkbox
+            checked={pbIncludePatches}
+            onChange={setPbIncludePatches}
+            label="包含运行期新增节点与覆写配置"
+          />
+          <Checkbox
+            checked={pbPublishMarket}
+            onChange={setPbPublishMarket}
+            label="同步发布到资产集市"
+          />
         </div>
       </Modal>
     </div>

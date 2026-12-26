@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, Lock, Plus, Trash2 } from "lucide-react";
 import type { AgentProfile, RuntimeView } from "../../types";
-import { Button, Field, Input, Select, SwitchRow, Textarea } from "../ui";
+import { Button, Field, Input, NoticeBanner, Select, SwitchRow, Textarea } from "../ui";
 import { AgentInheritanceSummary } from "./AgentInheritanceSummary";
 import {
   isValidSlug,
@@ -319,14 +319,9 @@ export function WorkflowInspectorPanel({
   return (
     <div className="zf-studio-inspector-stack zf-inspector">
       {showReadonlyBanner && (
-        <div className="zf-readonly-strip">
-          <span className="zf-readonly-strip-text">
-            <Lock size={14} strokeWidth={1.5} />
-            <span>
-              来自插件 <code className="zf-mono">{pluginLabel || doc.id}</code>（只读，点顶栏「派生副本」编辑）
-            </span>
-          </span>
-        </div>
+        <NoticeBanner tone="neutral" icon={<Lock size={14} strokeWidth={1.5} />}>
+          来自插件 <code className="zf-mono">{pluginLabel || doc.id}</code>（只读，点顶栏「派生副本」编辑）
+        </NoticeBanner>
       )}
 
       <StudioSection title="基本信息" collapsible={false}>

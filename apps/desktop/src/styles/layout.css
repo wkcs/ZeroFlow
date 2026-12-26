@@ -2171,6 +2171,7 @@
 .zf-studio-switcher-scroll {
   max-height: 360px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
 }
@@ -5602,8 +5603,8 @@
 }
 
 .zf-mp3-card {
-  width: min(560px, calc(100vw - 36px));
-  border-radius: 14px;
+  width: min(560px, calc(100vw - 16px));
+  border-radius: var(--zf-radius-xl);
   border: 1px solid var(--zf-border-default);
   background: var(--zf-bg-surface);
   box-shadow: 0 14px 38px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.06);
@@ -5746,6 +5747,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 6px;
   display: flex;
   flex-direction: column;
@@ -5863,6 +5865,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 6px;
   display: flex;
   flex-direction: column;
@@ -6607,21 +6610,31 @@
 /* ============================================================================
    Workflow Orchestrator Switcher & Trace Toolbar
    ============================================================================ */
-.zf-orch-scope-switcher {
-  display: inline-flex;
-  align-items: center;
-  min-width: 0;
-  max-width: 260px;
+.zf-flow-right-header {
+  flex-wrap: nowrap;
+  gap: 8px;
 }
 
-.zf-orch-scope-select {
-  height: 26px;
-  padding: 0 8px;
+.zf-orch-scope-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-subtle);
+  flex-shrink: 0;
+}
+
+.zf-orch-scope-label {
   font-size: var(--zf-text-xs);
-  max-width: 100%;
+  color: var(--zf-text-muted);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex-shrink: 0;
+}
+
+.zf-orch-scope-select-wrap {
+  flex: 1;
+  min-width: 0;
 }
 
 .zf-suborch-banner {

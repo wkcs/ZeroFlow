@@ -21,6 +21,7 @@ import {
   PanelBody,
   PanelFooter,
   SegmentedControl,
+  Tabs,
 } from "../components/ui";
 import { useI18n, type LocalePreference } from "../i18n";
 import {
@@ -140,27 +141,19 @@ export function SettingsView({
 
   return (
     <div className="zf-settings-shell">
-      <div className="zf-settings-tabs" role="tablist" aria-label="设置分类">
-        {navItems.map((item) => {
-          const active = section === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              className={`zf-settings-tab ${active ? "is-active" : ""}`.trim()}
-              onClick={() => setSection(item.id)}
-            >
-              {item.icon}
-              <span>{item.label}</span>
-              {item.badge && (
-                <span className="zf-settings-tab-count zf-tabular">{item.badge}</span>
-              )}
-            </button>
-          );
-        })}
-      </div>
+      <Tabs<SettingsSection>
+        variant="underline"
+        ariaLabel="设置分类"
+        className="zf-settings-tabs-bar"
+        value={section}
+        onChange={setSection}
+        items={navItems.map((item) => ({
+          value: item.id,
+          label: item.label,
+          icon: item.icon,
+          count: item.badge,
+        }))}
+      />
 
       <div className="zf-settings-body">
         {section === "appearance" && (

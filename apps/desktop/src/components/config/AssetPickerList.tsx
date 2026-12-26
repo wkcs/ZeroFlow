@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Lock, Plus, Search, X } from "lucide-react";
 import { useI18n } from "../../i18n";
-import { Button } from "../ui";
+import { Button, Popover } from "../ui";
 
 export interface AssetPickerItem {
   id: string;
@@ -24,7 +23,7 @@ interface Props {
   compact?: boolean;
 }
 
-/** 已选列表 + Portal 搜索添加浮层（避免被滚动容器裁剪），替代平铺胶囊墙。 */
+/** 已选列表 + 统一 Portal Popover 搜索添加浮层，避免被滚动容器裁剪或点击外部失效。 */
 export function AssetPickerList({
   label,
   items,
@@ -42,67 +41,8 @@ export function AssetPickerList({
   const resolvedEmptyText = emptyText ?? t("common.none");
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [popoverPos, setPopoverPos] = useState<{
-    top: number;
-    left: number;
-    width: number;
-    maxHeight: number;
-  } | null>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const popoverRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
-
-  const updatePos = useCallback(() => {
-    const el = triggerRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const width = Math.min(Math.max(320, rect.width), window.innerWidth - 16);
-    const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8));
-    const spaceBelow = window.innerHeight - rect.bottom - 12;
-    const spaceAbove = rect.top - 12;
-    const openUp = spaceBelow < 200 && spaceAbove > spaceBelow;
-    const maxHeight = Math.max(160, Math.min(280, openUp ? spaceAbove : spaceBelow));
-    const top = openUp ? Math.max(8, rect.top - maxHeight - 4) : rect.bottom + 4;
-    setPopoverPos({ top, left, width, maxHeight });
-  }, []);
-
-  useLayoutEffect(() => {
-    if (!open) {
-      setPopoverPos(null);
-      return;
-    }
-    updatePos();
-    const onResizeOrScroll = () => updatePos();
-    window.addEventListener("resize", onResizeOrScroll);
-    window.addEventListener("scroll", onResizeOrScroll, true);
-    return () => {
-      window.removeEventListener("resize", onResizeOrScroll);
-      window.removeEventListener("scroll", onResizeOrScroll, true);
-    };
-  }, [open, updatePos]);
-
-  // 点击外部或按 Esc 自动关闭（同步排除 Portal 菜单本身）
-  useEffect(() => {
-    if (!open) return;
-    const handlePointerDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (containerRef.current?.contains(target)) return;
-      if (popoverRef.current?.contains(target)) return;
-      setOpen(false);
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [open]);
 
   useEffect(() => {
     if (open) {
@@ -152,10 +92,7 @@ export function AssetPickerList({
   };
 
   return (
-    <div
-      ref={containerRef}
-      className={`zf-asset-picker ${compact ? "is-compact" : ""}`.trim()}
-    >
+    <div className={`zf-asset-picker ${compact ? "is-compact" : ""}`.trim()}>
       <div className="zf-asset-picker-head">
         <div className="zf-asset-picker-title-group">
           <span className="zf-asset-picker-label">{label}</span>
@@ -176,75 +113,71 @@ export function AssetPickerList({
         )}
       </div>
 
-      {open &&
-        !disabled &&
-        popoverPos &&
-        createPortal(
-          <div
-            ref={popoverRef}
-            className="zf-asset-picker-popover is-portal"
-            role="listbox"
-            aria-multiselectable="true"
-            style={{
-              top: popoverPos.top,
-              left: popoverPos.left,
-              width: popoverPos.width,
-              maxHeight: popoverPos.maxHeight,
-            }}
-          >
-            <div className="zf-asset-picker-search">
-              <Search size={14} strokeWidth={1.6} className="zf-asset-picker-search-icon" />
-              <input
-                ref={searchRef}
-                type="text"
-                className="zf-asset-picker-search-input"
-                placeholder={resolvedSearchPlaceholder}
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-            </div>
-            <div className="zf-asset-picker-options">
-              {filteredItems.length === 0 ? (
-                <div className="zf-asset-picker-empty">—</div>
-              ) : (
-                filteredItems.map((item) => {
-                  const checked = Boolean(item.locked || selectedIds.includes(item.id));
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      role="option"
-                      aria-selected={checked}
-                      disabled={Boolean(item.locked)}
-                      className={`zf-asset-picker-option ${checked ? "is-selected" : ""}`.trim()}
-                      onClick={() => toggleItem(item)}
-                    >
-                      <span className="zf-asset-picker-check">
-                        {item.locked ? (
-                          <Lock size={12} strokeWidth={1.6} />
-                        ) : checked ? (
-                          <Check size={14} strokeWidth={1.6} />
-                        ) : null}
+      <Popover
+        open={open && !disabled}
+        onOpenChange={setOpen}
+        triggerRef={triggerRef}
+        align="end"
+        placement="bottom"
+        sideOffset={4}
+        minWidth={320}
+        maxWidth={380}
+        maxHeight={300}
+        role="listbox"
+        ariaMultiselectable
+        className="zf-dropdown-panel"
+      >
+        <div className="zf-dropdown-search">
+          <Search size={13} strokeWidth={1.6} className="zf-dropdown-search-icon" />
+          <input
+            ref={searchRef}
+            type="text"
+            className="zf-dropdown-search-input"
+            placeholder={resolvedSearchPlaceholder}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </div>
+        <div className="zf-dropdown-list">
+          {filteredItems.length === 0 ? (
+            <div className="zf-dropdown-empty">—</div>
+          ) : (
+            filteredItems.map((item) => {
+              const checked = Boolean(item.locked || selectedIds.includes(item.id));
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="option"
+                  aria-selected={checked}
+                  disabled={Boolean(item.locked)}
+                  className={`zf-asset-picker-option ${checked ? "is-selected" : ""}`.trim()}
+                  onClick={() => toggleItem(item)}
+                >
+                  <span className="zf-asset-picker-check">
+                    {item.locked ? (
+                      <Lock size={12} strokeWidth={1.6} />
+                    ) : checked ? (
+                      <Check size={14} strokeWidth={1.6} />
+                    ) : null}
+                  </span>
+                  <span className="zf-asset-picker-option-main">
+                    <span className="zf-asset-picker-option-name">{item.name}</span>
+                    {(item.meta || item.id) && (
+                      <span className="zf-asset-picker-option-meta zf-mono">
+                        {item.meta ?? item.id}
                       </span>
-                      <span className="zf-asset-picker-option-main">
-                        <span className="zf-asset-picker-option-name">{item.name}</span>
-                        {(item.meta || item.id) && (
-                          <span className="zf-asset-picker-option-meta zf-mono">
-                            {item.meta ?? item.id}
-                          </span>
-                        )}
-                      </span>
-                      {item.badge && (
-                        <span className="zf-asset-picker-badge">{item.badge}</span>
-                      )}
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          </div>,
-          document.body
-        )}
+                    )}
+                  </span>
+                  {item.badge && (
+                    <span className="zf-asset-picker-badge">{item.badge}</span>
+                  )}
+                </button>
+              );
+            })
+          )}
+        </div>
+      </Popover>
 
       {selectedRows.length === 0 ? (
         <div className="zf-asset-picker-empty-inline">{resolvedEmptyText}</div>

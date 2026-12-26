@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Braces,
   ChevronDown,
@@ -17,12 +17,15 @@ import { EffectiveConfigWaterfall } from "../config/EffectiveConfigWaterfall";
 import {
   Badge,
   Button,
+  Checkbox,
+  DropdownMenu,
   Field,
   Input,
   SegmentedControl,
   Select,
   Switch,
   SwitchRow,
+  Tabs,
   Textarea,
 } from "../ui";
 import {
@@ -100,21 +103,11 @@ export function NodeInspectorPanel({
   const [customReviewArt, setCustomReviewArt] = useState("");
   const [showOverridePanel, setShowOverridePanel] = useState(false);
   const [expandedArtIdx, setExpandedArtIdx] = useState<number | null>(null);
-  const [varMenuOpen, setVarMenuOpen] = useState(false);
-  const [planMenuOpen, setPlanMenuOpen] = useState(false);
-  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-
-  const varMenuRef = useRef<HTMLDivElement>(null);
-  const planMenuRef = useRef<HTMLDivElement>(null);
-  const moreMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setIdDraftState({ forId: node.id, value: node.id });
     setCustomReviewArt("");
     setExpandedArtIdx(null);
-    setVarMenuOpen(false);
-    setPlanMenuOpen(false);
-    setMoreMenuOpen(false);
     setActiveTab("basic");
     setShowOverridePanel(
       Boolean(
@@ -125,36 +118,6 @@ export function NodeInspectorPanel({
       )
     );
   }, [node.id]);
-
-  // 统一处理浮层外部点击与 Esc 关闭
-  useEffect(() => {
-    if (!varMenuOpen && !planMenuOpen && !moreMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (varMenuOpen && varMenuRef.current && !varMenuRef.current.contains(target)) {
-        setVarMenuOpen(false);
-      }
-      if (planMenuOpen && planMenuRef.current && !planMenuRef.current.contains(target)) {
-        setPlanMenuOpen(false);
-      }
-      if (moreMenuOpen && moreMenuRef.current && !moreMenuRef.current.contains(target)) {
-        setMoreMenuOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setVarMenuOpen(false);
-        setPlanMenuOpen(false);
-        setMoreMenuOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [varMenuOpen, planMenuOpen, moreMenuOpen]);
 
   const skillPickerItems = useMemo<AssetPickerItem[]>(() => {
     return sharedSkills
@@ -346,7 +309,6 @@ export function NodeInspectorPanel({
       const prev = t.prompt_brief ?? "";
       t.prompt_brief = prev ? `${prev}${prev.endsWith(" ") ? "" : " "}${token}` : token;
     });
-    setVarMenuOpen(false);
   };
 
   const resetAllOverrides = () => {
@@ -402,60 +364,50 @@ export function NodeInspectorPanel({
             </Button>
           )}
           {!readOnly && (
-            <div ref={moreMenuRef} className="zf-popover-anchor">
-              <Button
-                variant="ghost"
-                size="icon"
-                aria-label="更多操作"
-                onClick={() => setMoreMenuOpen((prev) => !prev)}
-              >
-                <MoreHorizontal size={14} strokeWidth={1.6} />
-              </Button>
-              {moreMenuOpen && (
-                <div className="zf-popover-menu" role="menu">
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="zf-popover-menu-item is-danger"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      onDeleteNode(node.id);
-                    }}
-                  >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                      <Trash2 size={14} strokeWidth={1.6} />
-                      <span>删除节点</span>
-                    </span>
-                  </button>
-                </div>
+            <DropdownMenu
+              align="end"
+              ariaLabel="节点操作菜单"
+              minWidth={140}
+              trigger={({ ref, toggle, ariaProps }) => (
+                <Button
+                  ref={ref}
+                  variant="ghost"
+                  size="icon"
+                  aria-label="更多操作"
+                  onClick={toggle}
+                  {...ariaProps}
+                >
+                  <MoreHorizontal size={14} strokeWidth={1.6} />
+                </Button>
               )}
-            </div>
+              items={[
+                {
+                  id: "delete",
+                  label: "删除节点",
+                  icon: <Trash2 size={14} strokeWidth={1.6} />,
+                  danger: true,
+                  onSelect: () => onDeleteNode(node.id),
+                },
+              ]}
+            />
           )}
         </div>
       </div>
 
       {/* 双子页签：基础 | 策略（始终可切换，不受只读态锁死） */}
-      <div className="zf-subtabs" role="tablist" aria-label="节点属性分类">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "basic"}
-          className={`zf-subtab-btn ${activeTab === "basic" ? "is-active" : ""}`.trim()}
-          onClick={() => setActiveTab("basic")}
-        >
-          基础
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "policy"}
-          className={`zf-subtab-btn ${activeTab === "policy" ? "is-active" : ""}`.trim()}
-          onClick={() => setActiveTab("policy")}
-        >
-          <span>策略</span>
-          {strategyCount > 0 && <span className="zf-subtab-count">{strategyCount}</span>}
-        </button>
-      </div>
+      <Tabs<NodeTab>
+        value={activeTab}
+        onChange={setActiveTab}
+        ariaLabel="节点属性分类"
+        items={[
+          { value: "basic", label: "基础" },
+          {
+            value: "policy",
+            label: "策略",
+            count: strategyCount > 0 ? strategyCount : undefined,
+          },
+        ]}
+      />
 
       {activeTab === "basic" ? (
         <>
@@ -479,46 +431,40 @@ export function NodeInspectorPanel({
               label="任务指令"
               hint={
                 !readOnly ? (
-                  <div ref={varMenuRef} className="zf-popover-anchor">
-                    <button
-                      type="button"
-                      className="zf-var-trigger"
-                      aria-expanded={varMenuOpen}
-                      onClick={() => setVarMenuOpen((prev) => !prev)}
-                    >
-                      <Braces size={12} strokeWidth={1.6} />
-                      <span>变量</span>
-                    </button>
-                    {varMenuOpen && (
-                      <div className="zf-popover-menu" role="menu">
-                        {DYNAMIC_TEMPLATE_VARS.map((v) => (
-                          <button
-                            key={v.token}
-                            type="button"
-                            className="zf-popover-menu-item"
-                            onClick={() => insertBriefToken(v.token)}
-                          >
-                            <span>{v.label}</span>
-                            <code className="zf-popover-menu-meta zf-mono">{v.token}</code>
-                          </button>
-                        ))}
-                        {workflowInputKeys.map((key) => {
-                          const token = `{{inputs.${key}}}`;
-                          return (
-                            <button
-                              key={key}
-                              type="button"
-                              className="zf-popover-menu-item"
-                              onClick={() => insertBriefToken(token)}
-                            >
-                              <span className="zf-mono">inputs.{key}</span>
-                              <code className="zf-popover-menu-meta zf-mono">输入</code>
-                            </button>
-                          );
-                        })}
-                      </div>
+                  <DropdownMenu
+                    align="end"
+                    ariaLabel="插入模板变量"
+                    minWidth={240}
+                    trigger={({ ref, toggle, ariaProps }) => (
+                      <button
+                        ref={ref}
+                        type="button"
+                        className="zf-var-trigger"
+                        onClick={toggle}
+                        {...ariaProps}
+                      >
+                        <Braces size={12} strokeWidth={1.6} />
+                        <span>变量</span>
+                      </button>
                     )}
-                  </div>
+                    items={[
+                      ...DYNAMIC_TEMPLATE_VARS.map((v) => ({
+                        id: v.token,
+                        label: v.label,
+                        meta: <code className="zf-mono">{v.token}</code>,
+                        onSelect: () => insertBriefToken(v.token),
+                      })),
+                      ...workflowInputKeys.map((key) => {
+                        const token = `{{inputs.${key}}}`;
+                        return {
+                          id: `input:${key}`,
+                          label: <span className="zf-mono">inputs.{key}</span>,
+                          meta: <code className="zf-mono">输入</code>,
+                          onSelect: () => insertBriefToken(token),
+                        };
+                      }),
+                    ]}
+                  />
                 ) : undefined
               }
             >
@@ -1029,15 +975,13 @@ export function NodeInspectorPanel({
                         .map((a) => {
                           const active = reviewArtifacts.includes(a.name);
                           return (
-                            <label key={a.name} className="zf-studio-check-label">
-                              <input
-                                type="checkbox"
-                                checked={active}
-                                disabled={readOnly}
-                                onChange={() => toggleReviewArtifact(a.name)}
-                              />
-                              <span className="zf-mono">{a.name}</span>
-                            </label>
+                            <Checkbox
+                              key={a.name}
+                              checked={active}
+                              disabled={readOnly}
+                              label={<span className="zf-mono">{a.name}</span>}
+                              onChange={() => toggleReviewArtifact(a.name)}
+                            />
                           );
                         })}
                     </div>
@@ -1111,35 +1055,32 @@ export function NodeInspectorPanel({
                       ? "须为 节点.产物"
                       : !readOnly && upstreamArtifactRefs.length > 0
                       ? (
-                          <div ref={planMenuRef} className="zf-popover-anchor">
-                            <button
-                              type="button"
-                              className="zf-var-trigger"
-                              onClick={() => setPlanMenuOpen((prev) => !prev)}
-                            >
-                              选择上游
-                            </button>
-                            {planMenuOpen && (
-                              <div className="zf-popover-menu" role="menu">
-                                {upstreamArtifactRefs.map((opt) => (
-                                  <button
-                                    key={opt.ref}
-                                    type="button"
-                                    className="zf-popover-menu-item"
-                                    onClick={() => {
-                                      onMutateNode((t) => {
-                                        t.plan_source = opt.ref;
-                                      });
-                                      setPlanMenuOpen(false);
-                                    }}
-                                  >
-                                    <span className="zf-mono">{opt.ref}</span>
-                                    <span className="zf-popover-menu-meta">{opt.nodeName}</span>
-                                  </button>
-                                ))}
-                              </div>
+                          <DropdownMenu
+                            align="end"
+                            ariaLabel="选择上游计划来源"
+                            minWidth={240}
+                            trigger={({ ref, toggle, ariaProps }) => (
+                              <button
+                                ref={ref}
+                                type="button"
+                                className="zf-var-trigger"
+                                onClick={toggle}
+                                {...ariaProps}
+                              >
+                                选择上游
+                              </button>
                             )}
-                          </div>
+                            items={upstreamArtifactRefs.map((opt) => ({
+                              id: opt.ref,
+                              label: <span className="zf-mono">{opt.ref}</span>,
+                              meta: opt.nodeName,
+                              onSelect: () => {
+                                onMutateNode((t) => {
+                                  t.plan_source = opt.ref;
+                                });
+                              },
+                            }))}
+                          />
                         )
                       : undefined
                   }

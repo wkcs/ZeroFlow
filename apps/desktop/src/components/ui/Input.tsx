@@ -1,9 +1,10 @@
 import type {
   InputHTMLAttributes,
   ReactNode,
-  SelectHTMLAttributes,
   TextareaHTMLAttributes,
 } from "react";
+
+export { Select, type SelectChangeEvent, type SelectOption, type SelectOptionGroup, type SelectOptionOrGroup, type SelectProps } from "./Select";
 
 export function Field({
   label,
@@ -46,16 +47,4 @@ export function Textarea({
   ...rest
 }: TextareaHTMLAttributes<HTMLTextAreaElement>) {
   return <textarea className={`zf-textarea ${className}`.trim()} {...rest} />;
-}
-
-export function Select({
-  className = "",
-  children,
-  ...rest
-}: SelectHTMLAttributes<HTMLSelectElement>) {
-  return (
-    <select className={`zf-select ${className}`.trim()} {...rest}>
-      {children}
-    </select>
-  );
 }

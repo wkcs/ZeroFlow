@@ -1,18 +1,22 @@
 import type { ReactNode } from "react";
 
-interface SwitchProps {
+export interface SwitchProps {
   checked: boolean;
   onChange: (checked: boolean) => void;
   disabled?: boolean;
   ariaLabel?: string;
+  title?: string;
+  tone?: "accent" | "ok";
 }
 
-/** 轻量开关控件，替代冗长的复选框文字行 */
+/** 统一开关控件，支持强调色与成功色两种语义 */
 export function Switch({
   checked,
   onChange,
   disabled = false,
   ariaLabel,
+  title,
+  tone = "accent",
 }: SwitchProps) {
   return (
     <button
@@ -20,9 +24,13 @@ export function Switch({
       role="switch"
       aria-checked={checked}
       aria-label={ariaLabel}
+      title={title}
       disabled={disabled}
-      className={`zf-switch ${checked ? "is-checked" : ""}`.trim()}
-      onClick={() => {
+      className={`zf-switch ${tone === "ok" ? "is-tone-ok" : ""} ${
+        checked ? "is-checked" : ""
+      }`.trim()}
+      onClick={(e) => {
+        e.stopPropagation();
         if (!disabled) onChange(!checked);
       }}
     >
@@ -37,6 +45,7 @@ interface SwitchRowProps {
   checked: boolean;
   onChange: (checked: boolean) => void;
   disabled?: boolean;
+  tone?: "accent" | "ok";
 }
 
 /** 左文右开关的单行配置项 */
@@ -46,6 +55,7 @@ export function SwitchRow({
   checked,
   onChange,
   disabled = false,
+  tone = "accent",
 }: SwitchRowProps) {
   return (
     <div className={`zf-switch-row ${disabled ? "is-disabled" : ""}`.trim()}>
@@ -57,6 +67,7 @@ export function SwitchRow({
         checked={checked}
         onChange={onChange}
         disabled={disabled}
+        tone={tone}
         ariaLabel={typeof label === "string" ? label : undefined}
       />
     </div>

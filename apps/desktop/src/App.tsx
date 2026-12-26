@@ -42,6 +42,7 @@ import { RemotePathPickerModal } from "./components/remote/RemotePathPickerModal
 import {
   Button,
   Card,
+  Checkbox,
   EmptyState,
   Field,
   Input,
@@ -985,14 +986,11 @@ export function App() {
                   value={sessionFilter}
                   onChange={(e) => setSessionFilter(e.target.value)}
                 />
-                <label className="zf-projects-archive-toggle">
-                  <input
-                    type="checkbox"
-                    checked={showArchived}
-                    onChange={(e) => setShowArchived(e.target.checked)}
-                  />
-                  <span>{t("nav.showArchived")}</span>
-                </label>
+                <Checkbox
+                  checked={showArchived}
+                  onChange={setShowArchived}
+                  label={t("nav.showArchived")}
+                />
               </div>
             )}
 

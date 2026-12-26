@@ -11,7 +11,7 @@ import type {
   SharedMcpServer,
   SharedSkill,
 } from "../../types";
-import { Badge, Button, Field, Input, Select, SwitchRow, Textarea, toast } from "../ui";
+import { Badge, Button, Field, Input, NoticeBanner, Select, SwitchRow, Tabs, Textarea, toast } from "../ui";
 
 interface Props {
   open: boolean;
@@ -258,40 +258,32 @@ export function InlineAgentDrawer({
 
         <div className="zf-drawer-body" style={{ gap: 12 }}>
           {isReadonlyView && sourceAgent && (
-            <div className="zf-readonly-strip" style={{ marginBottom: 0 }}>
-              <span className="zf-readonly-strip-text">
-                <Lock size={14} strokeWidth={1.6} />
-                <span>
-                  来自插件 <code className="zf-mono">{sourceAgent.plugin_id ?? "plugin"}</code>，不可直接编辑
-                </span>
-              </span>
-              <Button variant="secondary" size="xs" onClick={() => setActiveMode("clone")}>
-                <Copy size={14} strokeWidth={1.6} /> 派生副本
-              </Button>
-            </div>
+            <NoticeBanner
+              tone="neutral"
+              icon={<Lock size={14} strokeWidth={1.6} />}
+              action={
+                <Button variant="secondary" size="xs" onClick={() => setActiveMode("clone")}>
+                  <Copy size={14} strokeWidth={1.6} /> 派生副本
+                </Button>
+              }
+            >
+              来自插件 <code className="zf-mono">{sourceAgent.plugin_id ?? "plugin"}</code>，不可直接编辑
+            </NoticeBanner>
           )}
 
-          <div className="zf-subtabs" role="tablist" aria-label="Agent 抽屉分类">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "prompt"}
-              className={`zf-subtab-btn ${activeTab === "prompt" ? "is-active" : ""}`.trim()}
-              onClick={() => setActiveTab("prompt")}
-            >
-              提示词与基础
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "capabilities"}
-              className={`zf-subtab-btn ${activeTab === "capabilities" ? "is-active" : ""}`.trim()}
-              onClick={() => setActiveTab("capabilities")}
-            >
-              <span>能力与工具</span>
-              <span className="zf-subtab-count">{skills.length + mcps.length}</span>
-            </button>
-          </div>
+          <Tabs<"prompt" | "capabilities">
+            value={activeTab}
+            onChange={setActiveTab}
+            ariaLabel="Agent 抽屉分类"
+            items={[
+              { value: "prompt", label: "提示词与基础" },
+              {
+                value: "capabilities",
+                label: "能力与工具",
+                count: skills.length + mcps.length,
+              },
+            ]}
+          />
 
           {activeTab === "prompt" ? (
             <div className="zf-agent-tab-pane is-fill">

@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, Lock, Workflow } from "lucide-react";
 import type { MarketEntry } from "../../types";
-import { Badge } from "../ui";
+import { Badge, Popover } from "../ui";
 import { isBuiltinWorkflowEntry } from "./studioModel";
 
 interface Props {
@@ -46,38 +45,7 @@ export function StudioWorkflowSwitcher({
   onSelectEntry,
 }: Props) {
   const [open, setOpen] = useState(false);
-  const [menuPos, setMenuPos] = useState<{ top: number; left: number; maxHeight: number } | null>(
-    null
-  );
-  const wrapRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const menuRef = useRef<HTMLDivElement | null>(null);
-
-  const updateMenuPos = useCallback(() => {
-    const triggerEl = triggerRef.current;
-    if (!triggerEl) return;
-    const rect = triggerEl.getBoundingClientRect();
-    const width = Math.min(300, window.innerWidth - 16);
-    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
-    const top = rect.bottom + 6;
-    const maxHeight = Math.max(160, Math.min(360, window.innerHeight - top - 12));
-    setMenuPos({ top, left, maxHeight });
-  }, []);
-
-  useLayoutEffect(() => {
-    if (!open) {
-      setMenuPos(null);
-      return;
-    }
-    updateMenuPos();
-    const onScrollOrResize = () => updateMenuPos();
-    window.addEventListener("resize", onScrollOrResize);
-    window.addEventListener("scroll", onScrollOrResize, true);
-    return () => {
-      window.removeEventListener("resize", onScrollOrResize);
-      window.removeEventListener("scroll", onScrollOrResize, true);
-    };
-  }, [open, updateMenuPos]);
 
   const { userWorkflows, builtinWorkflows } = useMemo(() => {
     const user: MarketEntry[] = [];
@@ -94,25 +62,6 @@ export function StudioWorkflowSwitcher({
       builtinWorkflows: sortEntries(builtin),
     };
   }, [marketEntries]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (ev: MouseEvent) => {
-      const target = ev.target as Node;
-      if (wrapRef.current?.contains(target)) return;
-      if (menuRef.current?.contains(target)) return;
-      setOpen(false);
-    };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") setOpen(false);
-    };
-    window.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open]);
 
   const displayName = currentWorkflowName.trim() || currentWorkflowId.trim() || "未命名工作流";
   const displayVer = currentWorkflowVersion.trim() || "1.0.0";
@@ -151,7 +100,7 @@ export function StudioWorkflowSwitcher({
   };
 
   return (
-    <div className="zf-studio-switcher" ref={wrapRef}>
+    <div className="zf-studio-switcher">
       <button
         ref={triggerRef}
         type="button"
@@ -181,50 +130,52 @@ export function StudioWorkflowSwitcher({
         <ChevronDown size={13} strokeWidth={1.5} className="zf-studio-switcher-caret" />
       </button>
 
-      {open &&
-        menuPos &&
-        createPortal(
-          <div
-            ref={menuRef}
-            className="zf-studio-switcher-menu"
-            role="listbox"
-            aria-label="切换工作流"
-            style={{ top: menuPos.top, left: menuPos.left }}
-          >
-            <div className="zf-studio-switcher-scroll" style={{ maxHeight: menuPos.maxHeight }}>
-              <div className="zf-studio-switcher-menu-head">
-                <span>自定义工作流</span>
-                <Badge variant="neutral" className="zf-tabular">
-                  {userWorkflows.length}
-                </Badge>
-              </div>
+      <Popover
+        open={open}
+        onOpenChange={setOpen}
+        triggerRef={triggerRef}
+        align="start"
+        placement="bottom"
+        sideOffset={6}
+        minWidth={300}
+        maxWidth={340}
+        maxHeight={360}
+        role="listbox"
+        ariaLabel="切换工作流"
+        className="zf-dropdown-panel"
+      >
+        <div className="zf-studio-switcher-scroll">
+          <div className="zf-studio-switcher-menu-head">
+            <span>自定义工作流</span>
+            <Badge variant="neutral" className="zf-tabular">
+              {userWorkflows.length}
+            </Badge>
+          </div>
 
-              {userWorkflows.length === 0 ? (
-                <div className="zf-studio-switcher-empty">暂无自定义工作流。</div>
-              ) : (
-                <div className="zf-studio-switcher-list">
-                  {userWorkflows.map((entry) => renderEntryItem(entry, false))}
-                </div>
-              )}
-
-              <div className="zf-studio-switcher-menu-head is-section">
-                <span>资产插件工作流（只读）</span>
-                <Badge variant="info" className="zf-tabular">
-                  {builtinWorkflows.length}
-                </Badge>
-              </div>
-
-              {builtinWorkflows.length === 0 ? (
-                <div className="zf-studio-switcher-empty">暂无内置工作流。</div>
-              ) : (
-                <div className="zf-studio-switcher-list">
-                  {builtinWorkflows.map((entry) => renderEntryItem(entry, true))}
-                </div>
-              )}
+          {userWorkflows.length === 0 ? (
+            <div className="zf-studio-switcher-empty">暂无自定义工作流。</div>
+          ) : (
+            <div className="zf-studio-switcher-list">
+              {userWorkflows.map((entry) => renderEntryItem(entry, false))}
             </div>
-          </div>,
-          document.body
-        )}
+          )}
+
+          <div className="zf-studio-switcher-menu-head is-section">
+            <span>资产插件工作流（只读）</span>
+            <Badge variant="info" className="zf-tabular">
+              {builtinWorkflows.length}
+            </Badge>
+          </div>
+
+          {builtinWorkflows.length === 0 ? (
+            <div className="zf-studio-switcher-empty">暂无内置工作流。</div>
+          ) : (
+            <div className="zf-studio-switcher-list">
+              {builtinWorkflows.map((entry) => renderEntryItem(entry, true))}
+            </div>
+          )}
+        </div>
+      </Popover>
     </div>
   );
 }

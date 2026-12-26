@@ -39,11 +39,14 @@ import {
   Badge,
   Button,
   Card,
+  Checkbox,
   CodeBlock,
   EmptyState,
   Field,
   Input,
+  ListItem,
   Modal,
+  PageHeader,
   Panel,
   PanelBody,
   PanelHeader,
@@ -583,8 +586,8 @@ export function MarketView({
 
   return (
     <div className="zf-market-layout">
-      <div className="zf-view-header">
-        <div className="zf-view-title-group">
+      <PageHeader
+        left={
           <SegmentedControl<AssetTypeTab>
             value={assetTab}
             onChange={setAssetTab}
@@ -603,46 +606,47 @@ export function MarketView({
               },
             ]}
           />
-        </div>
-
-        <div className="zf-view-actions">
-          <div style={{ width: 180 }}>
-            <Input
-              leftIcon={<Search size={14} strokeWidth={1.5} />}
-              placeholder="搜索"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-          </div>
-          <div style={{ width: 148 }}>
-            <Select value={pluginFilter} onChange={(e) => setPluginFilter(e.target.value)}>
-              <option value="all">全部来源</option>
-              <option value="custom">本地自定义</option>
-              {catalog.plugins.map((p) => (
-                <option key={p.plugin_id} value={p.plugin_id}>
-                  插件：{p.plugin_id}
-                </option>
-              ))}
-            </Select>
-          </div>
-          <Button
-            variant="secondary"
-            size="md"
-            disabled={exportBusy}
-            onClick={() => openExportModalForPlugin()}
-          >
-            <Upload size={14} strokeWidth={1.5} /> 导出
-          </Button>
-          <Button
-            variant="primary"
-            size="md"
-            disabled={exportBusy}
-            onClick={() => setImportModalOpen(true)}
-          >
-            <Download size={14} strokeWidth={1.5} /> 导入
-          </Button>
-        </div>
-      </div>
+        }
+        right={
+          <>
+            <div style={{ width: 180 }}>
+              <Input
+                leftIcon={<Search size={14} strokeWidth={1.5} />}
+                placeholder="搜索"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </div>
+            <div style={{ width: 148 }}>
+              <Select value={pluginFilter} onChange={(e) => setPluginFilter(e.target.value)}>
+                <option value="all">全部来源</option>
+                <option value="custom">本地自定义</option>
+                {catalog.plugins.map((p) => (
+                  <option key={p.plugin_id} value={p.plugin_id}>
+                    插件：{p.plugin_id}
+                  </option>
+                ))}
+              </Select>
+            </div>
+            <Button
+              variant="secondary"
+              size="md"
+              disabled={exportBusy}
+              onClick={() => openExportModalForPlugin()}
+            >
+              <Upload size={14} strokeWidth={1.5} /> 导出
+            </Button>
+            <Button
+              variant="primary"
+              size="md"
+              disabled={exportBusy}
+              onClick={() => setImportModalOpen(true)}
+            >
+              <Download size={14} strokeWidth={1.5} /> 导入
+            </Button>
+          </>
+        }
+      />
 
       {assetTab === "workflows" ? (
         <div className="zf-market-grid">
@@ -655,41 +659,40 @@ export function MarketView({
                 visibleWorkflows.map((w) => {
                   const isSelected = previewWfKey === w.entry_key;
                   return (
-                    <Card
+                    <ListItem
                       key={w.entry_key}
-                      variant="interactive"
-                      padding="md"
                       selected={isSelected}
-                      role="button"
-                      tabIndex={0}
-                      className="zf-market-card"
                       onClick={() => void loadWorkflowPreview(w)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          void loadWorkflowPreview(w);
-                        }
-                      }}
-                    >
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
-                          <strong className="zf-truncate" style={{ fontSize: "var(--zf-text-sm)" }}>
-                            {w.name}
-                          </strong>
+                      title={
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                          <span className="zf-truncate">{w.name}</span>
                           <span className="zf-mono zf-text-2xs zf-text-faint" style={{ flexShrink: 0 }}>
                             v{w.version}
                           </span>
-                        </div>
-
-                        <div style={{ display: "inline-flex", gap: 4, flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
+                        </span>
+                      }
+                      subtitle={
+                        <span className="zf-ns-chip zf-mono" title={w.id}>
+                          {w.namespace ? (
+                            <>
+                              <span className="zf-ns-prefix">{w.namespace}:</span>
+                              <span>{w.local_id}</span>
+                            </>
+                          ) : (
+                            w.id
+                          )}
+                        </span>
+                      }
+                      trailing={
+                        <>
                           <Button
                             variant="secondary"
-                            size="sm"
+                            size="xs"
                             disabled={!hasWorkspace}
                             title={hasWorkspace ? "在当前项目中启动" : "请先添加项目"}
                             onClick={() => void onInstantiate(w.id, w.version)}
                           >
-                            <Play size={12} strokeWidth={1.5} /> 启动
+                            <Play size={11} strokeWidth={1.5} /> 启动
                           </Button>
                           {!w.readonly && (
                             <Button
@@ -702,41 +705,25 @@ export function MarketView({
                               <Trash2 size={13} strokeWidth={1.5} />
                             </Button>
                           )}
-                        </div>
-                      </div>
-
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                        <span className="zf-ns-chip zf-mono" title={w.id}>
-                          {w.namespace ? (
-                            <>
-                              <span className="zf-ns-prefix">{w.namespace}:</span>
-                              <span>{w.local_id}</span>
-                            </>
+                        </>
+                      }
+                      tags={
+                        <>
+                          {w.readonly ? (
+                            <Badge variant="info">
+                              <Lock size={10} strokeWidth={1.5} /> {w.source_kind === "official_plugin" ? "官方" : "插件"}
+                            </Badge>
                           ) : (
-                            w.id
+                            <Badge variant="ok">自定义</Badge>
                           )}
-                        </span>
-                        {w.readonly ? (
-                          <Badge variant="info">
-                            <Lock size={10} strokeWidth={1.5} /> {w.source_kind === "official_plugin" ? "官方" : "插件"}
-                          </Badge>
-                        ) : (
-                          <Badge variant="ok">自定义</Badge>
-                        )}
-                      </div>
-
-                      <div className="zf-market-card-desc">
-                        {w.description || "无描述"}
-                      </div>
-
-                      <div style={{ display: "flex", gap: 4, flexWrap: "wrap", minHeight: 20 }}>
-                        {w.tags.slice(0, 3).map((t) => (
-                          <Badge key={t} variant="neutral">
-                            {t}
-                          </Badge>
-                        ))}
-                      </div>
-                    </Card>
+                          {w.tags.slice(0, 3).map((t) => (
+                            <Badge key={t} variant="neutral">
+                              {t}
+                            </Badge>
+                          ))}
+                        </>
+                      }
+                    />
                   );
                 })
               )}
@@ -908,31 +895,12 @@ export function MarketView({
                 visibleAgents.map((a) => {
                   const isSelected = previewAgent?.id === a.id;
                   return (
-                    <Card
+                    <ListItem
                       key={a.id}
-                      variant="interactive"
-                      padding="md"
                       selected={isSelected}
-                      role="button"
-                      tabIndex={0}
-                      className="zf-market-card"
                       onClick={() => setPreviewAgentId(a.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          setPreviewAgentId(a.id);
-                        }
-                      }}
-                    >
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                        <strong className="zf-truncate" style={{ fontSize: "var(--zf-text-sm)" }}>
-                          {a.name}
-                        </strong>
-                        <Badge variant={a.role_kind === "orchestrator" ? "accent" : "neutral"}>
-                          {a.role_kind === "orchestrator" ? "编排" : "执行"}
-                        </Badge>
-                      </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                      title={a.name}
+                      subtitle={
                         <span className="zf-ns-chip zf-mono" title={a.id}>
                           {a.namespace ? (
                             <>
@@ -943,7 +911,19 @@ export function MarketView({
                             a.id
                           )}
                         </span>
-                        {a.readonly ? (
+                      }
+                      meta={
+                        <span className="zf-tabular">
+                          S:{a.skills.length} · M:{a.mcps.length} · H:{a.hooks_count}
+                        </span>
+                      }
+                      trailing={
+                        <Badge variant={a.role_kind === "orchestrator" ? "accent" : "neutral"}>
+                          {a.role_kind === "orchestrator" ? "编排" : "执行"}
+                        </Badge>
+                      }
+                      tags={
+                        a.readonly ? (
                           <Badge variant="info">
                             <Lock size={10} strokeWidth={1.5} /> 插件
                           </Badge>
@@ -951,15 +931,9 @@ export function MarketView({
                           <Badge variant="neutral">内置</Badge>
                         ) : (
                           <Badge variant="ok">自定义</Badge>
-                        )}
-                      </div>
-                      <div className="zf-market-card-desc">
-                        {a.description || "无描述"}
-                      </div>
-                      <div className="zf-text-2xs zf-text-muted zf-tabular">
-                        Skills {a.skills.length} · MCP {a.mcps.length} · Hooks {a.hooks_count}
-                      </div>
-                    </Card>
+                        )
+                      }
+                    />
                   );
                 })
               )}
@@ -1229,11 +1203,14 @@ export function MarketView({
                   <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>暂无本地自定义工作流</span>
                 ) : (
                   customWorkflowsForExport.map((w) => (
-                    <label key={w.id} className="zf-export-check-row">
-                      <input type="checkbox" checked={expWfIds.includes(w.id)} onChange={() => toggleId(setExpWfIds, w.id)} />
-                      <span>{w.name}</span>
+                    <div key={w.id} className="zf-export-check-row">
+                      <Checkbox
+                        checked={expWfIds.includes(w.id)}
+                        onChange={() => toggleId(setExpWfIds, w.id)}
+                        label={w.name}
+                      />
                       <code className="zf-mono" style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>{w.id}@{w.version}</code>
-                    </label>
+                    </div>
                   ))
                 )}
               </div>
@@ -1245,11 +1222,14 @@ export function MarketView({
                   <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>暂无本地自定义智能体</span>
                 ) : (
                   customAgentsForExport.map((a) => (
-                    <label key={a.id} className="zf-export-check-row">
-                      <input type="checkbox" checked={expAgentIds.includes(a.id)} onChange={() => toggleId(setExpAgentIds, a.id)} />
-                      <span>{a.name}</span>
+                    <div key={a.id} className="zf-export-check-row">
+                      <Checkbox
+                        checked={expAgentIds.includes(a.id)}
+                        onChange={() => toggleId(setExpAgentIds, a.id)}
+                        label={a.name}
+                      />
                       <code className="zf-mono" style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>{a.id}</code>
-                    </label>
+                    </div>
                   ))
                 )}
               </div>
@@ -1260,20 +1240,26 @@ export function MarketView({
                 <Field label={`附加 Skill (${expSkillIds.length})`}>
                   <div className="zf-export-check-list">
                     {customSkillsForExport.map((s) => (
-                      <label key={s.id} className="zf-export-check-row">
-                        <input type="checkbox" checked={expSkillIds.includes(s.id)} onChange={() => toggleId(setExpSkillIds, s.id)} />
-                        <span>{s.name}</span>
-                      </label>
+                      <div key={s.id} className="zf-export-check-row">
+                        <Checkbox
+                          checked={expSkillIds.includes(s.id)}
+                          onChange={() => toggleId(setExpSkillIds, s.id)}
+                          label={s.name}
+                        />
+                      </div>
                     ))}
                   </div>
                 </Field>
                 <Field label={`附加 MCP (${expMcpIds.length})`}>
                   <div className="zf-export-check-list">
                     {customMcpsForExport.map((m) => (
-                      <label key={m.id} className="zf-export-check-row">
-                        <input type="checkbox" checked={expMcpIds.includes(m.id)} onChange={() => toggleId(setExpMcpIds, m.id)} />
-                        <span>{m.name}</span>
-                      </label>
+                      <div key={m.id} className="zf-export-check-row">
+                        <Checkbox
+                          checked={expMcpIds.includes(m.id)}
+                          onChange={() => toggleId(setExpMcpIds, m.id)}
+                          label={m.name}
+                        />
+                      </div>
                     ))}
                   </div>
                 </Field>

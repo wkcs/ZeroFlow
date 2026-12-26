@@ -37,6 +37,7 @@ import type {
   SharedSkill,
   SlashCommandDescriptor,
 } from "../../types";
+import { Popover } from "../ui";
 import { AttachmentFileIcon, classifyAttachment } from "./ChatAttachmentChips";
 import { ChatAttachmentPreviewModal } from "./ChatAttachmentPreviewModal";
 import {
@@ -394,7 +395,7 @@ export function ChatComposer({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composerRef = useRef<HTMLDivElement | null>(null);
-  const modelAnchorRef = useRef<HTMLDivElement | null>(null);
+  const modelTriggerRef = useRef<HTMLButtonElement | null>(null);
   const modelSearchRef = useRef<HTMLInputElement | null>(null);
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
@@ -591,16 +592,13 @@ export function ChatComposer({
     });
   };
 
-  // Close popover immediately on click outside, Esc, or Ctrl+1..9 quick select
+  // 处理 slash 菜单外部点击/Esc，以及模型选择器的 Ctrl/Cmd+1..9 快捷切换（模型浮层的点击外部/Esc 由 Popover 统一接管）
   useEffect(() => {
     if (!modelOpen && !slashOpen) return;
 
     const onPointerDown = (e: PointerEvent | MouseEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
-      if (modelOpen && !modelAnchorRef.current?.contains(target)) {
-        closeModelPicker();
-      }
       if (
         slashOpen &&
         currentSlashKey &&
@@ -612,8 +610,7 @@ export function ChatComposer({
     };
 
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") {
-        closeModelPicker();
+      if (e.key === "Escape" && !modelOpen) {
         if (currentSlashKey) {
           setDismissedSlashKey(currentSlashKey);
         }
@@ -1380,33 +1377,46 @@ export function ChatComposer({
               <Plus size={16} />
             </button>
 
-            {/* Unified 3-Column Anchored Model & Reasoning Picker */}
-            <div ref={modelAnchorRef} className="zf-popover-anchor">
-              <button
-                type="button"
-                className={`zf-composer-model-trigger ${modelOpen ? "is-active" : ""}`.trim()}
-                title={`切换运行时、模型与思考等级 (${runtimeTooltip})`}
-                aria-label="切换运行时与模型"
-                aria-expanded={modelOpen}
-                onClick={() => {
-                  if (modelOpen) {
-                    closeModelPicker();
-                  } else {
-                    openModelPicker();
-                  }
-                }}
-              >
-                <RuntimeBrandIcon runtimeId={selectedRuntimeId} size={14} />
-                <span className="zf-composer-model-label">{modelButtonLabel}</span>
-                {activeEffortDisplay && (
-                  <span className="zf-composer-model-effort">{activeEffortDisplay}</span>
-                )}
-                <ChevronDown size={12} className="zf-composer-model-caret" />
-              </button>
+            {/* Unified 3-Column Portal Model & Reasoning Picker */}
+            <button
+              ref={modelTriggerRef}
+              type="button"
+              className={`zf-composer-model-trigger ${modelOpen ? "is-active" : ""}`.trim()}
+              title={`切换运行时、模型与思考等级 (${runtimeTooltip})`}
+              aria-label="切换运行时与模型"
+              aria-expanded={modelOpen}
+              onClick={() => {
+                if (modelOpen) {
+                  closeModelPicker();
+                } else {
+                  openModelPicker();
+                }
+              }}
+            >
+              <RuntimeBrandIcon runtimeId={selectedRuntimeId} size={14} />
+              <span className="zf-composer-model-label">{modelButtonLabel}</span>
+              {activeEffortDisplay && (
+                <span className="zf-composer-model-effort">{activeEffortDisplay}</span>
+              )}
+              <ChevronDown size={12} className="zf-composer-model-caret" />
+            </button>
 
-              {modelOpen && (
-                <div className="zf-anchored-popover zf-mp3-card" role="dialog" aria-label="模型与思考等级选择">
-                  <div className="zf-mp3-body">
+            <Popover
+              open={modelOpen}
+              onOpenChange={(next) => {
+                if (!next) closeModelPicker();
+              }}
+              triggerRef={modelTriggerRef}
+              placement="top"
+              align="start"
+              sideOffset={8}
+              maxWidth={560}
+              maxHeight={360}
+              role="dialog"
+              ariaLabel="模型与思考等级选择"
+              className="zf-mp3-card"
+            >
+              <div className="zf-mp3-body">
                     {/* Left Column: Runtime Icon Rail */}
                     <div className="zf-mp3-rail" role="tablist" aria-label="运行时筛选">
                       <button
@@ -1642,9 +1652,7 @@ export function ChatComposer({
                       </button>
                     )}
                   </div>
-                </div>
-              )}
-            </div>
+            </Popover>
           </div>
 
           <div className="zf-composer-submit-group">

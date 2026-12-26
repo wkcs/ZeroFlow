@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { api, isTauriEnv } from "../api";
 import { RemotePathPickerModal } from "../components/remote/RemotePathPickerModal";
-import { Badge, Button, Card, EmptyState, Modal, SegmentedControl, toast } from "../components/ui";
+import { Badge, Button, Card, EmptyState, Modal, PageHeader, SegmentedControl, toast } from "../components/ui";
 import type { PluginDescriptor } from "../types";
 
 interface Props {
@@ -198,34 +198,37 @@ export function PluginsView({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
-      <div className="zf-view-header">
-        <SegmentedControl<string>
-          value={category}
-          onChange={setCategory}
-          options={categoryOptions}
-        />
-
-        <div className="zf-view-actions">
-          <Button
-            variant="ghost"
-            size="icon-md"
-            disabled={loading}
-            title="刷新"
-            aria-label="刷新"
-            onClick={() => void handleRefresh()}
-          >
-            <RefreshCw size={14} strokeWidth={1.5} className={loading ? "zf-spin" : ""} />
-          </Button>
-          <Button
-            variant="primary"
-            size="md"
-            disabled={loading}
-            onClick={() => setImportModalOpen(true)}
-          >
-            <Download size={14} strokeWidth={1.5} /> 导入插件
-          </Button>
-        </div>
-      </div>
+      <PageHeader
+        left={
+          <SegmentedControl<string>
+            value={category}
+            onChange={setCategory}
+            options={categoryOptions}
+          />
+        }
+        right={
+          <>
+            <Button
+              variant="ghost"
+              size="icon-md"
+              disabled={loading}
+              title="刷新"
+              aria-label="刷新"
+              onClick={() => void handleRefresh()}
+            >
+              <RefreshCw size={14} strokeWidth={1.5} className={loading ? "zf-spin" : ""} />
+            </Button>
+            <Button
+              variant="primary"
+              size="md"
+              disabled={loading}
+              onClick={() => setImportModalOpen(true)}
+            >
+              <Download size={14} strokeWidth={1.5} /> 导入插件
+            </Button>
+          </>
+        }
+      />
 
       {filtered.length === 0 ? (
         <EmptyState icon={<Puzzle size={18} strokeWidth={1.5} />} title="暂无插件" />

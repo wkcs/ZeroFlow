@@ -50,10 +50,11 @@
   --zf-duration-fast: 140ms;
   --zf-duration-base: 200ms;
 
-  /* 层级 */
-  --zf-z-dropdown: 30;
-  --zf-z-modal: 50;
-  --zf-z-popover: 60;
+  /* 层级：确保 Portal 下拉/浮层永远位于 Modal 之上、Toast 之下 */
+  --zf-z-dropdown: 60;
+  --zf-z-modal: 80;
+  --zf-z-popover: 100;
+  --zf-z-toast: 140;
 }
 
 [data-density="compact"] {

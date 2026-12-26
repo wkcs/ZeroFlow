@@ -23,6 +23,7 @@ import {
   Card,
   EmptyState,
   Field,
+  PageHeader,
   Panel,
   PanelBody,
   PanelHeader,
@@ -259,66 +260,69 @@ export function ControlTowerView({
 
   return (
     <div className="zf-tower-root">
-      {/* 单行紧凑工具栏：去除与顶栏/侧边栏重复的大标题与按钮 */}
-      <div className="zf-view-header">
-        <div className="zf-view-title-group">
-          <SegmentedControl<"all" | "active" | "attention" | "completed">
-            value={filter}
-            onChange={setFilter}
-            options={[
-              { value: "all", label: "全部", count: nonArchived.length },
-              { value: "active", label: "进行中", count: activeCount },
-              { value: "attention", label: "待处理", count: attentionItems.length },
-              {
-                value: "completed",
-                label: "已完成",
-                count: nonArchived.filter((o) => o.flow.status === "completed").length,
-              },
-            ]}
-          />
-          <Badge variant={stats.readyRuntimes > 0 ? "ok" : "warn"} dot>
-            {stats.readyRuntimes} 运行时就绪
-          </Badge>
-        </div>
-
-        <div className="zf-view-actions">
-          {workspaces.length > 1 && (
-            <div style={{ width: 168 }}>
-              <Select value={wsFilter} onChange={(e) => setWsFilter(e.target.value)}>
-                <option value="all">全部项目 ({workspaces.length})</option>
-                {workspaces.map((ws) => (
-                  <option key={ws.id} value={ws.id}>
-                    {ws.name}
-                  </option>
-                ))}
-              </Select>
-            </div>
-          )}
-          <Button
-            variant="ghost"
-            size="icon-md"
-            disabled={loading}
-            title="刷新"
-            aria-label="刷新"
-            onClick={() => void onRefresh()}
-          >
-            <RefreshCw size={14} strokeWidth={1.5} className={loading ? "zf-spin" : ""} />
-          </Button>
-          {workspaces.length > 0 ? (
+      {/* 单行紧凑工具栏：统一使用 PageHeader */}
+      <PageHeader
+        left={
+          <>
+            <SegmentedControl<"all" | "active" | "attention" | "completed">
+              value={filter}
+              onChange={setFilter}
+              options={[
+                { value: "all", label: "全部", count: nonArchived.length },
+                { value: "active", label: "进行中", count: activeCount },
+                { value: "attention", label: "待处理", count: attentionItems.length },
+                {
+                  value: "completed",
+                  label: "已完成",
+                  count: nonArchived.filter((o) => o.flow.status === "completed").length,
+                },
+              ]}
+            />
+            <Badge variant={stats.readyRuntimes > 0 ? "ok" : "warn"} dot>
+              {stats.readyRuntimes} 运行时就绪
+            </Badge>
+          </>
+        }
+        right={
+          <>
+            {workspaces.length > 1 && (
+              <div style={{ width: 168 }}>
+                <Select value={wsFilter} onChange={(e) => setWsFilter(e.target.value)}>
+                  <option value="all">全部项目 ({workspaces.length})</option>
+                  {workspaces.map((ws) => (
+                    <option key={ws.id} value={ws.id}>
+                      {ws.name}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+            )}
             <Button
-              variant="primary"
-              size="md"
-              onClick={() => setLaunchOpen((prev) => !prev)}
+              variant="ghost"
+              size="icon-md"
+              disabled={loading}
+              title="刷新"
+              aria-label="刷新"
+              onClick={() => void onRefresh()}
             >
-              <Play size={14} strokeWidth={1.5} /> 启动工作流
+              <RefreshCw size={14} strokeWidth={1.5} className={loading ? "zf-spin" : ""} />
             </Button>
-          ) : (
-            <Button variant="primary" size="md" onClick={onAddWorkspace}>
-              <FolderPlus size={14} strokeWidth={1.5} /> 添加项目
-            </Button>
-          )}
-        </div>
-      </div>
+            {workspaces.length > 0 ? (
+              <Button
+                variant="primary"
+                size="md"
+                onClick={() => setLaunchOpen((prev) => !prev)}
+              >
+                <Play size={14} strokeWidth={1.5} /> 启动工作流
+              </Button>
+            ) : (
+              <Button variant="primary" size="md" onClick={onAddWorkspace}>
+                <FolderPlus size={14} strokeWidth={1.5} /> 添加项目
+              </Button>
+            )}
+          </>
+        }
+      />
 
       {/* 一体式遥测指标带 */}
       <div className="zf-telemetry-strip">

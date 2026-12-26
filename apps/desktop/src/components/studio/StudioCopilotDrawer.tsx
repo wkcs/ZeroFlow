@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import { api } from "../../api";
 import { formatShortcut, matchesShortcut } from "../../platform";
-import { Badge, Button, SegmentedControl, Select, Textarea, toast } from "../ui";
+import { Badge, Button, Checkbox, SegmentedControl, Select, Textarea, toast } from "../ui";
 import type { RuntimeView, StudioCopilotResult } from "../../types";
 import type { StudioEdgeData, StudioNodeData, StudioWorkflowDoc } from "./studioModel";
 
@@ -310,15 +310,16 @@ export function StudioCopilotDrawer({
             ]}
           />
 
-          <label className="zf-copilot-llm-toggle" title="关闭时使用本地离线规则引擎">
-            <input
-              type="checkbox"
-              checked={preferLlm}
-              onChange={(e) => setPreferLlm(e.target.checked)}
-            />
-            <Cpu size={12} strokeWidth={1.5} />
-            <span>使用本地模型</span>
-          </label>
+          <Checkbox
+            checked={preferLlm}
+            onChange={setPreferLlm}
+            label={
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                <Cpu size={12} strokeWidth={1.5} />
+                <span>使用本地模型</span>
+              </span>
+            }
+          />
         </div>
 
         {preferLlm && (

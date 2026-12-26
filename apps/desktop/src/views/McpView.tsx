@@ -23,10 +23,14 @@ import {
   Badge,
   Button,
   Card,
+  Chip,
+  ChipGroup,
   EmptyState,
   Field,
   Input,
+  ListItem,
   Modal,
+  NoticeBanner,
   Panel,
   PanelBody,
   PanelFooter,
@@ -544,75 +548,54 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
                     ? "is-ok"
                     : "is-off";
                   return (
-                    <div
+                    <ListItem
                       key={m.id}
-                      role="button"
-                      tabIndex={0}
-                      className={`zf-mcp-list-row ${active ? "is-selected" : ""} ${
-                        !m.enabled ? "is-muted" : ""
-                      }`.trim()}
+                      selected={active}
+                      muted={!m.enabled}
                       onClick={() => {
                         setIsNew(false);
                         setSelectedId(m.id);
                       }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          setIsNew(false);
-                          setSelectedId(m.id);
-                        }
-                      }}
-                    >
-                      <div className="zf-mcp-list-row-main">
-                        <div className="zf-mcp-list-row-top">
-                          <span className={`zf-status-dot ${dotTone}`} aria-hidden="true" />
-                          <span className="zf-mcp-list-row-name">{m.name}</span>
-                        </div>
-                        <div className="zf-mcp-list-row-meta zf-mono">
+                      leading={<span className={`zf-status-dot ${dotTone}`} aria-hidden="true" />}
+                      title={m.name}
+                      subtitle={
+                        <span className="zf-mono">
                           {m.id} · {m.transport}
                           {testRes?.ok ? ` · ${testRes.tools.length} tools` : ""}
-                        </div>
-                      </div>
-                      <div
-                        className="zf-mcp-list-row-side"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {locked ? (
-                          <span className="zf-asset-picker-badge">
+                        </span>
+                      }
+                      trailing={
+                        locked ? (
+                          <Badge variant="neutral">
                             {m.id === "zeroflow-core" ? t("mcp.coreLocked") : m.plugin_id ?? "Plugin"}
-                          </span>
+                          </Badge>
                         ) : (
                           <Switch
                             checked={m.enabled}
                             disabled={togglingId === m.id}
-                            aria-label={t("mcp.enableToggle")}
+                            ariaLabel={t("mcp.enableToggle")}
                             onChange={() => void handleToggleEnabled(m)}
                           />
-                        )}
-                      </div>
-                    </div>
+                        )
+                      }
+                    />
                   );
                 })}
               </div>
             )}
 
             {/* 精简精选快捷接入入口 */}
-            <div className="zf-mcp-quick-section">
-              <div className="zf-mcp-quick-title">{t("mcp.quickInstall")}</div>
-              <div className="zf-mcp-quick-chips">
-                {MCP_PRESETS.slice(0, 4).map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    className="zf-mcp-quick-chip"
-                    onClick={() => applyPreset(preset)}
-                  >
-                    <Plus size={11} strokeWidth={1.6} />
-                    <span>{preset.name}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
+            <ChipGroup label={t("mcp.quickInstall")}>
+              {MCP_PRESETS.slice(0, 4).map((preset) => (
+                <Chip
+                  key={preset.id}
+                  icon={<Plus size={11} strokeWidth={1.6} />}
+                  onClick={() => applyPreset(preset)}
+                >
+                  {preset.name}
+                </Chip>
+              ))}
+            </ChipGroup>
           </PanelBody>
         </Panel>
 
@@ -655,14 +638,9 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
 
               <PanelBody style={{ gap: 12 }}>
                 {isPluginMcp && selected && (
-                  <div className="zf-readonly-strip">
-                    <span className="zf-readonly-strip-text">
-                      <Lock size={14} strokeWidth={1.5} />
-                      <span>
-                        {selected.plugin_id ?? "plugin"} · {t("common.readonly")}
-                      </span>
-                    </span>
-                  </div>
+                  <NoticeBanner tone="neutral" icon={<Lock size={14} strokeWidth={1.5} />}>
+                    {selected.plugin_id ?? "plugin"} · {t("common.readonly")}
+                  </NoticeBanner>
                 )}
 
                 {editorMode === "json" ? (

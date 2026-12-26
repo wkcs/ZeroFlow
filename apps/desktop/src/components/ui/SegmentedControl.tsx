@@ -12,15 +12,21 @@ export function SegmentedControl<T extends string>({
   options,
   onChange,
   fullWidth = false,
+  size = "md",
+  className = "",
 }: {
   value: T;
   options: Array<SegmentedOption<T>>;
   onChange: (next: T) => void;
   fullWidth?: boolean;
+  size?: "sm" | "md";
+  className?: string;
 }) {
   return (
     <div
-      className={`zf-segmented ${fullWidth ? "zf-segmented-full" : ""}`.trim()}
+      className={`zf-segmented zf-segmented-${size} ${
+        fullWidth ? "zf-segmented-full" : ""
+      } ${className}`.trim()}
       role="tablist"
     >
       {options.map((opt) => {
@@ -35,7 +41,7 @@ export function SegmentedControl<T extends string>({
             onClick={() => onChange(opt.value)}
           >
             {opt.icon}
-            <span>{opt.label}</span>
+            <span className="zf-segmented-label">{opt.label}</span>
             {typeof opt.count === "number" && (
               <span className="zf-segmented-count zf-tabular">{opt.count}</span>
             )}

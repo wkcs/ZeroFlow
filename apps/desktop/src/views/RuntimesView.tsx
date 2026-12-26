@@ -14,15 +14,16 @@ import { RemotePathPickerModal } from "../components/remote/RemotePathPickerModa
 import {
   Badge,
   Button,
-  Card,
   EmptyState,
   Field,
   Input,
+  ListItem,
   Panel,
   PanelBody,
   PanelFooter,
   PanelHeader,
   Select,
+  Switch,
   toast,
 } from "../components/ui";
 import type { RuntimeConfigInput, RuntimeStatus, RuntimeView } from "../types";
@@ -213,70 +214,47 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
                 const modelCount = rt.scan?.models.length ?? 0;
                 const isToggling = togglingId === rt.runtime_id;
                 return (
-                  <Card
+                  <ListItem
                     key={rt.runtime_id}
-                    variant="interactive"
                     selected={isSelected}
-                    padding="sm"
+                    muted={!rt.enabled}
                     onClick={() => setSelectedId(rt.runtime_id)}
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 6,
-                      opacity: rt.enabled ? 1 : 0.65,
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        gap: 6,
-                      }}
-                    >
-                      <strong style={{ fontSize: "var(--zf-text-sm)" }}>{rt.display_name}</strong>
-                      <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    title={rt.display_name}
+                    subtitle={
+                      <span className="zf-mono">
+                        {rt.runtime_id} · {rt.scan?.cli_version ?? "-"} · {modelCount} 模型
+                      </span>
+                    }
+                    trailing={
+                      <>
                         <Badge variant={meta.variant} dot>
                           {meta.label}
                         </Badge>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={rt.enabled}
+                        <Switch
+                          checked={rt.enabled}
                           disabled={isToggling}
+                          tone="ok"
                           title={rt.enabled ? `禁用 ${rt.display_name}` : `启用 ${rt.display_name}`}
-                          aria-label={rt.enabled ? `禁用 ${rt.display_name}` : `启用 ${rt.display_name}`}
-                          className={`zf-switch ${rt.enabled ? "is-on" : ""}`.trim()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleToggleRuntime(rt);
-                          }}
-                        >
-                          <span className="zf-switch-thumb" />
-                        </button>
-                      </div>
-                    </div>
-
-                    <div
-                      className="zf-mono"
-                      style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
-                    >
-                      {rt.runtime_id} · {rt.scan?.cli_version ?? "-"} · {modelCount} 模型
-                    </div>
-
-                    {rt.default_model && (
-                      <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
-                        <Badge variant="accent" mono>
-                          {rt.default_model}
-                        </Badge>
-                        {rt.default_reasoning_effort && (
-                          <Badge variant="neutral" mono>
-                            {rt.default_reasoning_effort}
+                          ariaLabel={rt.enabled ? `禁用 ${rt.display_name}` : `启用 ${rt.display_name}`}
+                          onChange={() => void handleToggleRuntime(rt)}
+                        />
+                      </>
+                    }
+                    tags={
+                      rt.default_model ? (
+                        <>
+                          <Badge variant="accent" mono>
+                            {rt.default_model}
                           </Badge>
-                        )}
-                      </div>
-                    )}
-                  </Card>
+                          {rt.default_reasoning_effort && (
+                            <Badge variant="neutral" mono>
+                              {rt.default_reasoning_effort}
+                            </Badge>
+                          )}
+                        </>
+                      ) : undefined
+                    }
+                  />
                 );
               })
             )}

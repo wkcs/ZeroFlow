@@ -27,15 +27,22 @@ export function PanelHeader({
 }) {
   return (
     <div className={`zf-panel-header ${className}`.trim()}>
-      {children ?? (
+      {children ? (
+        actions ? (
+          <>
+            <div className="zf-panel-header-main">{children}</div>
+            <div className="zf-panel-header-actions">{actions}</div>
+          </>
+        ) : (
+          children
+        )
+      ) : (
         <>
           <div className="zf-panel-title">
             {icon}
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {title}
-            </span>
+            <span className="zf-truncate">{title}</span>
           </div>
-          {actions && <div style={{ display: "flex", alignItems: "center", gap: 6 }}>{actions}</div>}
+          {actions && <div className="zf-panel-header-actions">{actions}</div>}
         </>
       )}
     </div>

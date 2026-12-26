@@ -19,9 +19,11 @@ import {
   Badge,
   Button,
   Card,
+  Checkbox,
   EmptyState,
   Field,
   Input,
+  ListItem,
   Panel,
   PanelBody,
   PanelFooter,
@@ -322,38 +324,29 @@ export function ApprovalCenterView({
           {filteredApprovals.length === 0 ? (
             <EmptyState icon={<CheckCircle2 size={18} strokeWidth={1.5} />} title="暂无审批" />
           ) : (
-            filteredApprovals.map((a) => (
-              <Card
-                key={a.approval_id}
-                variant="interactive"
-                padding="sm"
-                selected={selected?.approval_id === a.approval_id}
-                style={{ display: "flex", flexDirection: "column", gap: 6 }}
-                onClick={() => setSelectedId(a.approval_id)}
-              >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                  <Badge variant="accent">{KIND_LABELS[a.kind] ?? a.kind}</Badge>
-                  {filter !== "pending" && <ApprovalStatusBadge status={a.status} />}
-                </div>
-                <div
-                  style={{
-                    fontSize: "var(--zf-text-sm)",
-                    fontWeight: 600,
-                    color: "var(--zf-text-primary)",
-                    lineHeight: 1.35,
-                  }}
-                >
-                  {a.payload.title}
-                </div>
-                <div
-                  className="zf-mono"
-                  style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
-                >
-                  {flowToWorkspace.get(a.flow_id)?.name ? `${flowToWorkspace.get(a.flow_id)?.name} · ` : ""}
-                  {a.node_key}
-                </div>
-              </Card>
-            ))
+            filteredApprovals.map((a) => {
+              const wsName = flowToWorkspace.get(a.flow_id)?.name;
+              return (
+                <ListItem
+                  key={a.approval_id}
+                  selected={selected?.approval_id === a.approval_id}
+                  onClick={() => setSelectedId(a.approval_id)}
+                  title={a.payload.title}
+                  subtitle={
+                    <span className="zf-mono">
+                      {wsName ? `${wsName} · ` : ""}
+                      {a.node_key}
+                    </span>
+                  }
+                  tags={
+                    <>
+                      <Badge variant="accent">{KIND_LABELS[a.kind] ?? a.kind}</Badge>
+                      {filter !== "pending" && <ApprovalStatusBadge status={a.status} />}
+                    </>
+                  }
+                />
+              );
+            })
           )}
         </PanelBody>
       </Panel>
@@ -412,14 +405,11 @@ export function ApprovalCenterView({
                           ))}
                         </Select>
                       ) : f.field_type === "confirm" ? (
-                        <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "var(--zf-text-sm)" }}>
-                          <input
-                            type="checkbox"
-                            checked={Boolean(answers[f.key] ?? f.default_value ?? false)}
-                            onChange={(e) => setAnswers({ ...answers, [f.key]: e.target.checked })}
-                          />
-                          确认执行
-                        </label>
+                        <Checkbox
+                          checked={Boolean(answers[f.key] ?? f.default_value ?? false)}
+                          onChange={(checked) => setAnswers({ ...answers, [f.key]: checked })}
+                          label="确认执行"
+                        />
                       ) : (
                         <Input
                           value={String(answers[f.key] ?? f.default_value ?? "")}

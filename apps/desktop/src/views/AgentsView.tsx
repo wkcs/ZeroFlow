@@ -18,10 +18,14 @@ import { isReadonlyPluginAgent, splitNamespacedId } from "../components/studio/s
 import {
   Badge,
   Button,
+  Chip,
+  ChipGroup,
   EmptyState,
   Field,
   Input,
   Kbd,
+  ListItem,
+  NoticeBanner,
   Panel,
   PanelBody,
   PanelFooter,
@@ -29,6 +33,7 @@ import {
   SegmentedControl,
   Select,
   SwitchRow,
+  Tabs,
   Textarea,
   toast,
 } from "../components/ui";
@@ -681,33 +686,27 @@ export function AgentsView({
                   const isPlugin = isReadonlyPluginAgent(a);
                   const modelBrief = a.model_id || a.runtime_id || "";
                   return (
-                    <button
+                    <ListItem
                       key={a.id}
-                      type="button"
-                      className={`zf-agent-list-row ${isSelected ? "is-selected" : ""}`.trim()}
+                      selected={isSelected}
                       onClick={() => {
                         setIsNew(false);
                         setSelectedId(a.id);
                       }}
-                    >
-                      <div className="zf-agent-list-row-top">
-                        <span className="zf-agent-list-row-name">{a.name}</span>
-                        {isPlugin ? (
-                          <span className="zf-agent-list-row-tag">
-                            <Lock size={12} strokeWidth={1.6} />
-                            <span>{a.plugin_id ?? "插件"}</span>
-                          </span>
+                      title={a.name}
+                      subtitle={<span className="zf-mono">{a.id}</span>}
+                      meta={modelBrief ? <span className="zf-mono">{modelBrief}</span> : undefined}
+                      trailing={
+                        isPlugin ? (
+                          <Badge variant="neutral">
+                            <Lock size={11} strokeWidth={1.6} />
+                            {a.plugin_id ?? "插件"}
+                          </Badge>
                         ) : a.role_kind === "orchestrator" ? (
-                          <span className="zf-agent-list-row-tag">编排</span>
-                        ) : null}
-                      </div>
-                      <div className="zf-agent-list-row-bottom">
-                        <span className="zf-agent-list-row-id zf-mono">{a.id}</span>
-                        {modelBrief && (
-                          <span className="zf-agent-list-row-model zf-mono">{modelBrief}</span>
-                        )}
-                      </div>
-                    </button>
+                          <Badge variant="info">编排</Badge>
+                        ) : undefined
+                      }
+                    />
                   );
                 })}
               </div>
@@ -748,68 +747,44 @@ export function AgentsView({
 
               <PanelBody style={{ gap: 12 }}>
                 {isPluginReadonly && selected && (
-                  <div className="zf-readonly-strip" style={{ marginBottom: 0 }}>
-                    <span className="zf-readonly-strip-text">
-                      <Lock size={14} strokeWidth={1.5} />
-                      <span>
-                        {t("agents.pluginReadonlyHint", { plugin: selected.plugin_id ?? "plugin" })}
-                      </span>
-                    </span>
-                  </div>
+                  <NoticeBanner tone="neutral" icon={<Lock size={14} strokeWidth={1.5} />}>
+                    {t("agents.pluginReadonlyHint", { plugin: selected.plugin_id ?? "plugin" })}
+                  </NoticeBanner>
                 )}
 
                 {isNew && (
-                  <div className="zf-template-strip" aria-label={t("agents.templates")}>
-                    <span className="zf-template-strip-label">{t("agents.templates")}</span>
-                    <div className="zf-template-chips">
-                      {AGENT_TEMPLATES.map((tpl) => (
-                        <button
-                          key={tpl.key}
-                          type="button"
-                          className={`zf-template-chip ${selectedTemplate === tpl.key ? "is-active" : ""}`.trim()}
-                          onClick={() => applyTemplate(tpl)}
-                        >
-                          {resolvedLocale === "en" ? tpl.labelEn : tpl.labelZh}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
+                  <ChipGroup label={t("agents.templates")} ariaLabel={t("agents.templates")}>
+                    {AGENT_TEMPLATES.map((tpl) => (
+                      <Chip
+                        key={tpl.key}
+                        active={selectedTemplate === tpl.key}
+                        onClick={() => applyTemplate(tpl)}
+                      >
+                        {resolvedLocale === "en" ? tpl.labelEn : tpl.labelZh}
+                      </Chip>
+                    ))}
+                  </ChipGroup>
                 )}
 
-                {/* 平铺下划线三页签（始终可自由切换） */}
-                <div className="zf-subtabs" role="tablist" aria-label="Agent 配置分类">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === "prompt"}
-                    className={`zf-subtab-btn ${activeTab === "prompt" ? "is-active" : ""}`.trim()}
-                    onClick={() => setActiveTab("prompt")}
-                  >
-                    {t("agents.tabPrompt")}
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === "capabilities"}
-                    className={`zf-subtab-btn ${activeTab === "capabilities" ? "is-active" : ""}`.trim()}
-                    onClick={() => setActiveTab("capabilities")}
-                  >
-                    <span>{t("agents.tabCapabilities")}</span>
-                    <span className="zf-subtab-count">{capabilitiesCount}</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === "advanced"}
-                    className={`zf-subtab-btn ${activeTab === "advanced" ? "is-active" : ""}`.trim()}
-                    onClick={() => setActiveTab("advanced")}
-                  >
-                    <span>{t("agents.tabAdvanced")}</span>
-                    {advancedCount > 0 && (
-                      <span className="zf-subtab-count">{advancedCount}</span>
-                    )}
-                  </button>
-                </div>
+                {/* 统一平铺下划线三页签（始终可自由切换） */}
+                <Tabs<"prompt" | "capabilities" | "advanced">
+                  value={activeTab}
+                  onChange={setActiveTab}
+                  ariaLabel="Agent 配置分类"
+                  items={[
+                    { value: "prompt", label: t("agents.tabPrompt") },
+                    {
+                      value: "capabilities",
+                      label: t("agents.tabCapabilities"),
+                      count: capabilitiesCount,
+                    },
+                    {
+                      value: "advanced",
+                      label: t("agents.tabAdvanced"),
+                      count: advancedCount > 0 ? advancedCount : undefined,
+                    },
+                  ]}
+                />
 
                 {activeTab === "prompt" && (
                   <div className="zf-agent-tab-pane is-fill">
