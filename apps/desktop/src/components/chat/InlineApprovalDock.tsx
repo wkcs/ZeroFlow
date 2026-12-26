@@ -446,13 +446,6 @@ export function InlineApprovalDock({
               >
                 <Maximize2 size={13} /> 增强评审弹窗
               </button>
-              <button
-                type="button"
-                className="zf-inline-act-btn is-ghost"
-                onClick={onOpenApprovalCenter}
-              >
-                前往收件箱
-              </button>
             </div>
           </>
         )}
