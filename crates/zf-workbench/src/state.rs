@@ -898,11 +898,7 @@ pub fn seed_builtin_shared_assets(
             let effective_path_str = effective_path.display().to_string();
             let effective_content = fs::read_to_string(&effective_path).unwrap_or(content);
             let (name, description) = parse_skill_title_and_desc(&id, &effective_content);
-            let tags = if id.starts_with("sp-") {
-                vec!["builtin".into(), "superpowers".into()]
-            } else {
-                vec!["builtin".into(), "protocol".into()]
-            };
+            let tags = parse_skill_frontmatter_tags(&effective_content);
             let needs_db_upsert = match &existing_rec {
                 None => true,
                 Some(existing) => {
@@ -1373,6 +1369,129 @@ pub fn parse_skill_title_and_desc(id: &str, content: &str) -> (String, String) {
         }
     }
     (name, desc)
+}
+
+/// 从内置 Skill Markdown 首部的 YAML frontmatter 提取 `tags` 字段。
+/// 支持多行 `- tag` 列表、行内 `[a, b]` 与逗号分隔 `a, b`；
+/// 仅解析首部完整闭合的 `--- ... ---` 区块（兼容 `\r\n`），忽略正文；
+/// 解析结果为空时回退 `["builtin", "protocol"]`，非空时确保 `"builtin"` 居首并按顺序去重。
+pub fn parse_skill_frontmatter_tags(content: &str) -> Vec<String> {
+    let trimmed = content.trim_start_matches('\u{feff}').trim_start();
+    let mut lines = trimmed.lines();
+    let Some(first_line) = lines.next() else {
+        return vec!["builtin".into(), "protocol".into()];
+    };
+    if first_line.trim() != "---" {
+        return vec!["builtin".into(), "protocol".into()];
+    }
+
+    let mut fm_lines = Vec::new();
+    let mut closed = false;
+    for line in lines {
+        if line.trim() == "---" {
+            closed = true;
+            break;
+        }
+        fm_lines.push(line);
+    }
+    if !closed {
+        return vec!["builtin".into(), "protocol".into()];
+    }
+
+    fn clean_yaml_tag(raw: &str) -> String {
+        let s = raw.trim();
+        let unquoted = if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+            || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+        {
+            &s[1..s.len() - 1]
+        } else {
+            s.split(" #")
+                .next()
+                .unwrap_or(s)
+                .split("\t#")
+                .next()
+                .unwrap_or(s)
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+        };
+        unquoted.trim().to_string()
+    }
+
+    let mut parsed: Vec<String> = Vec::new();
+    let mut in_tags_list = false;
+
+    for line in fm_lines {
+        let ltrim = line.trim();
+        if in_tags_list {
+            if ltrim.is_empty() || ltrim.starts_with('#') {
+                continue;
+            }
+            if let Some(rest) = ltrim.strip_prefix('-') {
+                if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                    let item = clean_yaml_tag(rest);
+                    if !item.is_empty() {
+                        parsed.push(item);
+                    }
+                    continue;
+                }
+            }
+            in_tags_list = false;
+        }
+
+        // 仅匹配顶层键（无前导缩进）
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        if k.trim() != "tags" {
+            continue;
+        }
+
+        let raw_val = v.trim();
+        let val_no_comment = if raw_val.starts_with('#') {
+            ""
+        } else if let Some(after_bracket) = raw_val.strip_prefix('[') {
+            if let Some(close_idx) = after_bracket.rfind(']') {
+                &raw_val[..=close_idx + 1]
+            } else {
+                raw_val
+            }
+        } else {
+            raw_val
+        };
+
+        if val_no_comment.is_empty() {
+            in_tags_list = true;
+            continue;
+        }
+
+        let items_src = if val_no_comment.starts_with('[') && val_no_comment.ends_with(']') {
+            &val_no_comment[1..val_no_comment.len() - 1]
+        } else {
+            val_no_comment
+        };
+        for part in items_src.split(',') {
+            let item = clean_yaml_tag(part);
+            if !item.is_empty() {
+                parsed.push(item);
+            }
+        }
+    }
+
+    if parsed.is_empty() {
+        return vec!["builtin".into(), "protocol".into()];
+    }
+
+    let mut out = vec!["builtin".to_string()];
+    for tag in parsed {
+        if !out.contains(&tag) {
+            out.push(tag);
+        }
+    }
+    out
 }
 
 pub fn seed_builtin_agents(
@@ -1852,5 +1971,88 @@ tools_policy:
         assert_eq!(after_second.updated_at, prev_skill_updated);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_skill_frontmatter_tags_supports_yaml_list_and_inline_and_default() {
+        let with_list = "---\nname: demo\ntags:\n  - protocol\n  - audit\n---\n# Demo\n";
+        assert_eq!(
+            parse_skill_frontmatter_tags(with_list),
+            vec!["builtin", "protocol", "audit"]
+        );
+
+        let with_inline = "---\nname: demo\ntags: [governance, security]\n---\nBody\n";
+        assert_eq!(
+            parse_skill_frontmatter_tags(with_inline),
+            vec!["builtin", "governance", "security"]
+        );
+
+        let with_csv = "---\r\nname: demo\r\ntags: review, audit, review\r\n---\r\nBody\r\n";
+        assert_eq!(
+            parse_skill_frontmatter_tags(with_csv),
+            vec!["builtin", "review", "audit"]
+        );
+
+        // 去重、过滤空项且始终保证 builtin 居首
+        let with_dupes_and_empty =
+            "---\r\nname: demo\r\ntags: [\"audit\", \"builtin\", \"\", 'audit', 'security']\r\n---\r\nBody\r\n";
+        assert_eq!(
+            parse_skill_frontmatter_tags(with_dupes_and_empty),
+            vec!["builtin", "audit", "security"]
+        );
+
+        let without_tags = "---\nname: zf-core\ndescription: core\n---\nBody\n";
+        assert_eq!(
+            parse_skill_frontmatter_tags(without_tags),
+            vec!["builtin", "protocol"]
+        );
+
+        // 正文中的 tags 字段不得被误解析为 frontmatter
+        let tags_only_in_body =
+            "---\nname: zf-core\ndescription: core\n---\n# Body\ntags:\n  - leaked\n";
+        assert_eq!(
+            parse_skill_frontmatter_tags(tags_only_in_body),
+            vec!["builtin", "protocol"]
+        );
+
+        // 未闭合 frontmatter 回退默认值
+        let unclosed = "---\nname: zf-core\ntags: [leaked]\n";
+        assert_eq!(
+            parse_skill_frontmatter_tags(unclosed),
+            vec!["builtin", "protocol"]
+        );
+    }
+
+    #[test]
+    fn seed_builtin_skills_derives_tags_from_frontmatter_not_id_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let builtins_root = tmp.path().join("builtins_root");
+        let data_dir = tmp.path().join("data");
+        let sp_dir = builtins_root.join("builtins/skills/sp-demo");
+        let custom_dir = builtins_root.join("builtins/skills/custom-proto");
+        fs::create_dir_all(&sp_dir).unwrap();
+        fs::create_dir_all(&custom_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        fs::write(
+            sp_dir.join("SKILL.md"),
+            "---\nname: sp-demo\ndescription: 无标签测试技能\n---\n# sp-demo\n",
+        )
+        .unwrap();
+        fs::write(
+            custom_dir.join("SKILL.md"),
+            "---\nname: custom-proto\ntags:\n  - governance\n  - audit\n---\n# custom-proto\n",
+        )
+        .unwrap();
+
+        let store = Store::open(&data_dir.join("desktop.db")).unwrap();
+        seed_builtin_shared_assets(&builtins_root, &data_dir, &store).unwrap();
+
+        // sp- 前缀不再硬编码 superpowers 标签，未声明 tags 时统一回退 ["builtin", "protocol"]
+        let sp_skill = store.get_shared_skill("sp-demo").unwrap().unwrap();
+        assert_eq!(sp_skill.tags, vec!["builtin", "protocol"]);
+
+        let custom_skill = store.get_shared_skill("custom-proto").unwrap().unwrap();
+        assert_eq!(custom_skill.tags, vec!["builtin", "governance", "audit"]);
     }
 }

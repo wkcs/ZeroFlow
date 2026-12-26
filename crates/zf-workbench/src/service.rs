@@ -3887,9 +3887,6 @@ impl WorkbenchBackend {
         if clean.is_empty() {
             return Ok(false);
         }
-        if clean == "superpowers" {
-            return Ok(true);
-        }
         if self
             .builtins_root
             .join("official-plugins")
@@ -4169,7 +4166,7 @@ impl WorkbenchBackend {
                         .map_err(|e| e.to_string())?;
                 }
             } else {
-                // 回退官方插件目录或已安装插件目录中同名技能（如 sp-*）
+                // 回退官方插件目录中同名技能
                 let mut found_src: Option<PathBuf> = None;
                 let official_root = self.builtins_root.join("official-plugins");
                 if let Ok(rd) = fs::read_dir(&official_root) {
@@ -5744,8 +5741,7 @@ impl WorkbenchBackend {
         let readonly = is_registered_plugin
             || ns_opt.is_some()
             || self.is_builtin_workflow_id(&manifest.id)?
-            || manifest.tags.iter().any(|t| t == "builtin" || t == "official")
-            || manifest.id == "superpowers";
+            || manifest.tags.iter().any(|t| t == "builtin" || t == "official");
         Ok((manifest, pkg_dir, readonly))
     }
 
@@ -6297,7 +6293,6 @@ fn rewrite_workflow_refs_for_export(
 fn is_builtin_catalog_entry(entry: &CatalogEntry) -> bool {
     entry.tags.iter().any(|t| t == "builtin" || t == "official")
         || entry.archive_rel_path.starts_with("builtins/")
-        || entry.id == "superpowers"
 }
 
 fn is_safe_rel_path(raw: &str) -> bool {
@@ -6909,5 +6904,157 @@ mod tests {
         assert!(parsed_pb.nodes.iter().any(|n| n.id == "compliance-check"));
 
         let _ = fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn builtin_catalog_detection_is_metadata_driven_not_id_hardcoded() {
+        let custom_named_sp = CatalogEntry {
+            id: "superpowers".into(),
+            name: "Custom".into(),
+            version: "1.0.0".into(),
+            publisher: "local".into(),
+            description: String::new(),
+            tags: vec!["custom".into()],
+            archive_rel_path: "local/superpowers-1.0.0.zfw".into(),
+            blake3: "abc".into(),
+            signed: false,
+            kind: "workflow".into(),
+            source_kind: String::new(),
+            workflow_ids: Vec::new(),
+            agent_ids: Vec::new(),
+            skill_ids: Vec::new(),
+            mcp_ids: Vec::new(),
+            hook_count: 0,
+        };
+        assert!(!is_builtin_catalog_entry(&custom_named_sp));
+
+        let generic_official = CatalogEntry {
+            id: "acme-flow".into(),
+            tags: vec!["official".into()],
+            ..custom_named_sp.clone()
+        };
+        assert!(is_builtin_catalog_entry(&generic_official));
+
+        let generic_builtin_path = CatalogEntry {
+            id: "other-flow".into(),
+            tags: vec![],
+            archive_rel_path: "builtins/workflows/other-flow.zfw".into(),
+            ..custom_named_sp
+        };
+        assert!(is_builtin_catalog_entry(&generic_builtin_path));
+    }
+
+    #[tokio::test]
+    async fn builtin_workflow_id_and_readonly_detection_are_metadata_driven() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("home");
+        let empty_builtins = dir.path().join("empty-builtins");
+        fs::create_dir_all(&empty_builtins).unwrap();
+
+        let backend = WorkbenchBackend::boot(data_dir, empty_builtins)
+            .await
+            .unwrap();
+
+        // 当 official-plugins 中无 superpowers 且市场无内置元数据时，不应按 ID 写死为内置
+        assert!(!backend.is_builtin_workflow_id("superpowers").unwrap());
+
+        let yaml = r#"
+schema: zeroflow/v1
+id: superpowers
+name: 同名自定义流
+version: 1.0.0
+nodes:
+  - id: work
+    order: 1
+    name: 执行
+"#;
+        let published = backend
+            .svc_market_publish_from_yaml(MarketPublishParams {
+                id: "superpowers",
+                name: "同名自定义流",
+                version: "1.0.0",
+                description: "验证无官方元数据时同名自定义流可发布且非只读",
+                tags: vec!["custom".into()],
+                workflow_yaml: yaml,
+                layout_json: None,
+            })
+            .unwrap();
+        assert_eq!(published.id, "superpowers");
+
+        let (_, _, readonly) = backend
+            .resolve_package_dir("superpowers", "1.0.0")
+            .unwrap();
+        assert!(!readonly);
+    }
+
+    #[tokio::test]
+    async fn publish_custom_workflow_preserves_shared_config_and_governance_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("ZeroFlow root")
+            .to_path_buf();
+        let backend = WorkbenchBackend::boot(dir.path().to_path_buf(), root)
+            .await
+            .unwrap();
+
+        let yaml = r#"
+schema: zeroflow/v1
+id: custom-shared-flow
+name: 共享配置测试流
+version: 1.0.0
+shared:
+  skills:
+    - zf-core
+  mcp:
+    - zeroflow-ui
+  custom_hooks:
+    - id: wf-post-check
+      kind: command
+      event: PostToolUse
+      matcher: Write
+      command: "echo ok"
+      timeout_ms: 5000
+      enabled: true
+security_floor:
+  readonly_zeroflow: true
+  disallow_native_ask: true
+  protect_secrets: true
+  forbidden_write_paths:
+    - docs/tmp-drafts
+session_reminders:
+  - title: 测试纪律
+    when: recovery_only
+    content: "压缩恢复后核查账本。"
+nodes:
+  - id: work
+    order: 1
+    name: 执行
+"#;
+        let published = backend
+            .svc_market_publish_from_yaml(MarketPublishParams {
+                id: "custom-shared-flow",
+                name: "共享配置测试流",
+                version: "1.0.0",
+                description: "测试工作流级共享配置无损发布",
+                tags: vec!["custom".into()],
+                workflow_yaml: yaml,
+                layout_json: None,
+            })
+            .unwrap();
+        assert_eq!(published.id, "custom-shared-flow");
+
+        let reloaded = backend
+            .svc_market_get_yaml("custom-shared-flow", Some("1.0.0"))
+            .unwrap();
+        let wf = zf_contracts::dsl::parse_workflow_yaml(&reloaded).unwrap();
+        assert_eq!(wf.shared.skills, vec!["zf-core"]);
+        assert_eq!(wf.shared.mcp, vec!["zeroflow-ui"]);
+        assert_eq!(wf.shared.custom_hooks.len(), 1);
+        assert_eq!(wf.shared.custom_hooks[0].id, "wf-post-check");
+        assert_eq!(wf.security_floor.forbidden_write_paths, vec!["docs/tmp-drafts"]);
+        assert_eq!(wf.session_reminders.len(), 1);
+        assert_eq!(wf.session_reminders[0].title.as_deref(), Some("测试纪律"));
     }
 }

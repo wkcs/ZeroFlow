@@ -1544,8 +1544,11 @@ fn normalize_safe_rel(p: &Path) -> Result<String, MarketError> {
 }
 
 fn tempfile_dir(prefix: &str) -> PathBuf {
+    // 叠加进程内原子自增序号，避免多线程在同一微秒内复用同一临时目录产生竞态
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let p = std::env::temp_dir().join(format!(
-        "{prefix}-{}-{}",
+        "{prefix}-{}-{}-{seq}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1718,24 +1721,55 @@ nodes:
         let market = LocalMarketCatalog::open(tmp.path().join("market")).unwrap();
         let workflows_dir = tmp.path().join("workflows");
 
-        let id = "superpowers";
-        let pkg_src = root.join("official-plugins").join(id);
-        let (man, wf) = validate_workflow_package_dir(&pkg_src).unwrap();
-        assert_eq!(man.id, id);
-        assert_eq!(wf.id, id);
+        // 动态扫描 official-plugins/ 下全部含 zfw.toml 的目录并按目录名排序验证
+        let plugins_root = root.join("official-plugins");
+        let mut plugin_dirs: Vec<PathBuf> = fs::read_dir(&plugins_root)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| p.is_dir() && p.join("zfw.toml").is_file())
+            .collect();
+        plugin_dirs.sort();
+        assert!(
+            !plugin_dirs.is_empty(),
+            "official-plugins 目录下至少应包含一个官方插件"
+        );
 
-        let out_zfw = tmp.path().join(format!("{id}.zfw"));
-        pack_workflow_dir(&pkg_src, &out_zfw).unwrap();
-        market.publish_archive(&out_zfw).unwrap();
+        for pkg_src in plugin_dirs {
+            let dir_name = pkg_src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("官方插件目录名应为合法 UTF-8");
+            let loaded = inspect_asset_plugin_dir(&pkg_src).unwrap();
+            let man = &loaded.manifest;
+            assert_eq!(man.id, dir_name);
+            if !loaded.workflows.is_empty() {
+                let (wf_man, wf) = validate_workflow_package_dir(&pkg_src).unwrap();
+                assert_eq!(wf_man.id, man.id);
+                assert!(!wf.id.is_empty());
+            }
 
-        let (inst_man, inst_dir) = market
-            .ensure_installed_persistent(id, Some(&man.version), &workflows_dir)
-            .unwrap();
-        assert_eq!(inst_man.id, id);
-        assert!(inst_dir.join("workflow.zf.yaml").is_file());
-        assert!(inst_dir.join("agents").is_dir());
-        assert!(inst_dir.join("skills").is_dir());
-        assert!(inst_dir.join("templates").is_dir());
+            let out_zfw = tmp.path().join(format!("{}.zfw", man.id));
+            pack_workflow_dir(&pkg_src, &out_zfw).unwrap();
+            market.publish_archive(&out_zfw).unwrap();
+
+            let (inst_man, inst_dir) = market
+                .ensure_installed_persistent(&man.id, Some(&man.version), &workflows_dir)
+                .unwrap();
+            assert_eq!(inst_man.id, man.id);
+            assert!(inst_dir.join("zfw.toml").is_file());
+            for wf in &loaded.workflows {
+                assert!(inst_dir.join(&wf.rel_path).is_file());
+            }
+            if pkg_src.join("agents").is_dir() {
+                assert!(inst_dir.join("agents").is_dir());
+            }
+            if pkg_src.join("skills").is_dir() {
+                assert!(inst_dir.join("skills").is_dir());
+            }
+            if pkg_src.join("templates").is_dir() {
+                assert!(inst_dir.join("templates").is_dir());
+            }
+        }
     }
 
     #[test]
