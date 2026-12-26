@@ -471,9 +471,9 @@ orchestrator:
 shared:
   runtime: codex
   skills:
-    - zf-core
+    - code-review-checklist
   mcp:
-    - zeroflow-ui
+    - docs-search
   custom_hooks:
     - id: wf-post-write-check
       kind: command
@@ -1949,6 +1949,30 @@ const state: {
       created_at: "2026-12-05T00:00:00Z",
       updated_at: "2026-12-05T00:00:00Z",
     },
+    {
+      id: "code-review-checklist",
+      name: "代码审查清单",
+      description: "通用代码审查与变更边界核查清单，覆盖接口契约、并发安全、错误处理与测试充分性",
+      source: "custom",
+      source_path: null,
+      content_md: "# 代码审查清单\n\n- 核对变更范围与接口契约一致性\n- 核查边界条件、错误处理与资源释放\n- 验证单测与回归测试覆盖充分",
+      tags: ["custom", "review"],
+      enabled: true,
+      created_at: "2026-12-10T00:00:00Z",
+      updated_at: "2026-12-10T00:00:00Z",
+    },
+    {
+      id: "release-verification",
+      name: "发布前验证协议",
+      description: "发布前构建、类型检查、集成测试与回滚预案核验流程",
+      source: "custom",
+      source_path: null,
+      content_md: "# 发布前验证协议\n\n- 完成全量编译、类型检查与自动化测试\n- 校验版本号、变更说明与回滚步骤",
+      tags: ["custom", "qa"],
+      enabled: true,
+      created_at: "2026-12-10T00:00:00Z",
+      updated_at: "2026-12-10T00:00:00Z",
+    },
   ],
   sharedMcps: [
     {
@@ -1966,6 +1990,38 @@ const state: {
       tags: ["builtin", "ui"],
       created_at: "2026-12-05T00:00:00Z",
       updated_at: "2026-12-05T00:00:00Z",
+    },
+    {
+      id: "docs-search",
+      name: "技术文档检索 MCP",
+      description: "通过本地 stdio 进程检索项目技术规格、API 文档与架构决策记录",
+      transport: "stdio",
+      command: "npx",
+      args: ["-y", "@example/docs-search-mcp"],
+      url: null,
+      headers: {},
+      env: {},
+      source: "custom",
+      enabled: true,
+      tags: ["custom", "docs"],
+      created_at: "2026-12-10T00:00:00Z",
+      updated_at: "2026-12-10T00:00:00Z",
+    },
+    {
+      id: "issue-tracker",
+      name: "缺陷与需求追踪 MCP",
+      description: "通过 HTTP 接口查询需求单、缺陷状态与关联提交记录",
+      transport: "http",
+      command: null,
+      args: [],
+      url: "http://127.0.0.1:8787/mcp",
+      headers: {},
+      env: {},
+      source: "custom",
+      enabled: true,
+      tags: ["custom", "tracker"],
+      created_at: "2026-12-10T00:00:00Z",
+      updated_at: "2026-12-10T00:00:00Z",
     },
   ],
 };
