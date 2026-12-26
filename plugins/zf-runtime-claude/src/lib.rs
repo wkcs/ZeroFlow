@@ -90,15 +90,41 @@ pub fn claude_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability
     }
 }
 
+/// 将运行期敏感配置安全写入目标文件（Unix 下强制 `0o600`，消除进程 umask 影响）。
+fn write_stage_file_0600(path: &Path, content: &[u8]) -> std::result::Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("打开文件 `{}` 失败: {e}", path.display()))?;
+        file.write_all(content)
+            .map_err(|e| format!("写入文件 `{}` 失败: {e}", path.display()))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("设置文件 `{}` 权限 0600 失败: {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)
+            .map_err(|e| format!("写入文件 `{}` 失败: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
 /// 纯可测的 Claude Code 启动装配函数：
 /// 将运行期 MCP、Settings、超长系统提示词全部写入 `req.stage_dir`，绝不修改用户 `~/.claude`。
 pub fn prepare_claude_launch(req: &ExecRequest) -> std::result::Result<PreparedClaudeLaunch, String> {
     let raw_stage = req.stage_dir.trim();
-    let (stage_dir, fallback_stage_dir) = if !raw_stage.is_empty() {
+    let (stage_dir, mut fallback_guard) = if !raw_stage.is_empty() {
         let dir = PathBuf::from(raw_stage);
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("创建 Claude stage_dir `{}` 失败: {e}", dir.display()))?;
-        (dir, None)
+        (dir, FallbackStageGuard(None))
     } else {
         let dir = std::env::temp_dir().join(format!(
             "zf-claude-stage-{}",
@@ -106,7 +132,15 @@ pub fn prepare_claude_launch(req: &ExecRequest) -> std::result::Result<PreparedC
         ));
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("创建 Claude 兜底临时目录 `{}` 失败: {e}", dir.display()))?;
-        (dir.clone(), Some(dir))
+        // 立即由 RAII 守卫托管，确保后续任一装配步骤报错提前返回时自动清理临时目录
+        let guard = FallbackStageGuard(Some(dir.clone()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("设置兜底临时目录 `{}` 权限 0700 失败: {e}", dir.display()))?;
+        }
+        (dir, guard)
     };
 
     let (use_stream_json_input, stdin_bytes) =
@@ -149,7 +183,7 @@ pub fn prepare_claude_launch(req: &ExecRequest) -> std::result::Result<PreparedC
             || req.system_prompt.chars().any(char::is_control);
         if needs_file {
             let prompt_path = stage_dir.join("system-prompt.md");
-            std::fs::write(&prompt_path, &req.system_prompt)
+            write_stage_file_0600(&prompt_path, req.system_prompt.as_bytes())
                 .map_err(|e| format!("写入 Claude 系统提示词文件失败: {e}"))?;
             args.push("--append-system-prompt-file".into());
             args.push(prompt_path.display().to_string());
@@ -168,7 +202,7 @@ pub fn prepare_claude_launch(req: &ExecRequest) -> std::result::Result<PreparedC
         let mcp_path = stage_dir.join("claude-mcp.json");
         let serialized = serde_json::to_string_pretty(&mcp_json)
             .map_err(|e| format!("序列化 Claude MCP 配置失败: {e}"))?;
-        std::fs::write(&mcp_path, serialized)
+        write_stage_file_0600(&mcp_path, serialized.as_bytes())
             .map_err(|e| format!("写入 Claude MCP 配置文件失败: {e}"))?;
         args.push(format!("--mcp-config={}", mcp_path.display()));
         args.push("--strict-mcp-config".into());
@@ -180,7 +214,7 @@ pub fn prepare_claude_launch(req: &ExecRequest) -> std::result::Result<PreparedC
     let settings_path = stage_dir.join("claude-settings.json");
     let serialized_settings = serde_json::to_string_pretty(&settings_json)
         .map_err(|e| format!("序列化 Claude settings 配置失败: {e}"))?;
-    std::fs::write(&settings_path, serialized_settings)
+    write_stage_file_0600(&settings_path, serialized_settings.as_bytes())
         .map_err(|e| format!("写入 Claude settings 配置文件失败: {e}"))?;
     args.push("--settings".into());
     args.push(settings_path.display().to_string());
@@ -321,14 +355,17 @@ pub fn prepare_claude_launch(req: &ExecRequest) -> std::result::Result<PreparedC
         }
     }
 
-    // 构造子进程环境变量：剔除外部可能残留的 ZF_RUNTIME 并强制覆写为 claude
+    // 构造子进程环境变量：不区分大小写剔除外部可能残留的 ZF_RUNTIME 并强制覆写为 claude
     let mut env: Vec<(String, String)> = req
         .env
         .iter()
-        .filter(|kv| kv.key != "ZF_RUNTIME")
+        .filter(|kv| !kv.key.eq_ignore_ascii_case("ZF_RUNTIME"))
         .map(|kv| (kv.key.clone(), kv.value.clone()))
         .collect();
-    if !env.iter().any(|(k, _)| k == "ENABLE_TOOL_SEARCH") {
+    if !env
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("ENABLE_TOOL_SEARCH"))
+    {
         env.push(("ENABLE_TOOL_SEARCH".into(), "auto".into()));
     }
     env.push(("ZF_RUNTIME".into(), "claude".into()));
@@ -341,7 +378,7 @@ pub fn prepare_claude_launch(req: &ExecRequest) -> std::result::Result<PreparedC
         mcp_config_path,
         settings_path,
         system_prompt_path,
-        fallback_stage_dir,
+        fallback_stage_dir: fallback_guard.0.take(),
     })
 }
 
@@ -714,7 +751,14 @@ impl AgentSessionResource for ClaudeSession {
         }
 
         let exit_status = if let Some(mut c) = self.child.lock().await.take() {
-            c.wait().await.ok()
+            // 给予子进程短暂宽限期正常收敛，超时则整树回收防止挂起的 MCP 进程卡死
+            match tokio::time::timeout(Duration::from_secs(3), c.wait()).await {
+                Ok(res) => res.ok(),
+                Err(_) => {
+                    kill_process_tree(&mut c).await;
+                    c.try_wait().ok().flatten()
+                }
+            }
         } else {
             None
         };
@@ -1229,30 +1273,35 @@ pub fn resolve_claude_binary(override_path: Option<&str>) -> Option<String> {
 }
 
 fn resolve_claude_binary_with_env(override_path: Option<&str>, env: &[EnvPair]) -> Option<String> {
+    // 1. 优先校验显式 override 路径（复用 find_binary 校验可执行位）
     if let Some(custom) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
-        if Path::new(custom).is_file() {
-            return Some(custom.to_string());
+        if let Some(found) = find_binary(Some(custom), &[], &[]) {
+            return Some(found.display().to_string());
         }
     }
+    // 2. 其次校验 CLAUDE_CLI_PATH / ZEROFLOW_CLAUDE_BIN 环境变量指定路径
     for env_key in ["CLAUDE_CLI_PATH", "ZEROFLOW_CLAUDE_BIN"] {
         if let Some(val) = env
             .iter()
-            .find(|kv| kv.key == env_key)
+            .find(|kv| kv.key.eq_ignore_ascii_case(env_key))
             .map(|kv| kv.value.clone())
             .or_else(|| std::env::var(env_key).ok())
         {
             let trimmed = val.trim();
-            if !trimmed.is_empty() && Path::new(trimmed).is_file() {
-                return Some(trimmed.to_string());
+            if !trimmed.is_empty() {
+                if let Some(found) = find_binary(Some(trimmed), &[], &[]) {
+                    return Some(found.display().to_string());
+                }
             }
         }
     }
 
+    // 3. 扫描自定义 PATH、进程 PATH 及常见标准安装目录
     let env_pairs: Vec<(String, String)> = env
         .iter()
         .map(|kv| (kv.key.clone(), kv.value.clone()))
         .collect();
-    if let Some(found) = find_binary(override_path, &["claude"], &env_pairs) {
+    if let Some(found) = find_binary(None, &["claude"], &env_pairs) {
         return Some(found.display().to_string());
     }
 
@@ -1266,8 +1315,9 @@ fn resolve_claude_binary_with_env(override_path: Option<&str>, env: &[EnvPair]) 
         #[cfg(not(windows))]
         let candidates = [h.join(".claude").join("local").join("claude")];
         for cand in candidates {
-            if cand.is_file() {
-                return Some(cand.display().to_string());
+            let cand_str = cand.display().to_string();
+            if let Some(found) = find_binary(Some(&cand_str), &[], &[]) {
+                return Some(found.display().to_string());
             }
         }
     }
@@ -1276,8 +1326,9 @@ fn resolve_claude_binary_with_env(override_path: Option<&str>, env: &[EnvPair]) 
     {
         if let Some(local_app) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
             let p = local_app.join("Programs").join("claude").join("claude.exe");
-            if p.is_file() {
-                return Some(p.display().to_string());
+            let p_str = p.display().to_string();
+            if let Some(found) = find_binary(Some(&p_str), &[], &[]) {
+                return Some(found.display().to_string());
             }
         }
     }
@@ -1297,8 +1348,9 @@ fn resolve_claude_binary_with_env(override_path: Option<&str>, env: &[EnvPair]) 
                             .join("resources")
                             .join("native-binary")
                             .join(exe_name);
-                        if bin.is_file() {
-                            ext_bins.push((name, bin));
+                        let bin_str = bin.display().to_string();
+                        if let Some(found) = find_binary(Some(&bin_str), &[], &[]) {
+                            ext_bins.push((name, found));
                         }
                     }
                 }
@@ -1957,5 +2009,93 @@ mod tests {
         // 验证 FallbackStageGuard 释放后目录被自动回收
         drop(FallbackStageGuard(Some(fallback_dir.clone())));
         assert!(!fallback_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_launch_enforces_0600_file_and_0700_fallback_dir_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let mut req = base_exec_request(cwd.path());
+        req.stage_dir = String::new();
+        // 触发 system-prompt.md 落盘，以便同时校验全部三个运行期敏感文件与兜底目录权限
+        req.system_prompt = "行 1\n行 2".into();
+
+        let launch = prepare_claude_launch(&req).unwrap();
+        let fallback_dir = launch
+            .fallback_stage_dir
+            .clone()
+            .expect("空 stage_dir 应生成兜底临时目录");
+        let _cleanup = FallbackStageGuard(Some(fallback_dir.clone()));
+
+        let dir_mode = std::fs::metadata(&fallback_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "兜底临时目录权限必须为 0700");
+
+        let mcp_path = launch.mcp_config_path.as_ref().unwrap();
+        let prompt_path = launch.system_prompt_path.as_ref().unwrap();
+        for path in [mcp_path, &launch.settings_path, prompt_path] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o600,
+                "运行期敏感文件 `{}` 权限必须为 0600，实际为 {:o}",
+                path.display(),
+                mode
+            );
+        }
+    }
+
+    #[test]
+    fn claude_launch_default_allowed_tools_respects_disallow_file_write_and_case_insensitive_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut req = base_exec_request(tmp.path());
+        req.tool_policy.allowed_tools.clear();
+        req.tool_policy.allow_file_write = false;
+        req.tool_policy.allow_shell = false;
+        req.env.push(EnvPair {
+            key: "zf_runtime".into(),
+            value: "cursor".into(),
+        });
+        req.env.push(EnvPair {
+            key: "enable_tool_search".into(),
+            value: "false".into(),
+        });
+
+        let launch = prepare_claude_launch(&req).unwrap();
+
+        let allow_pos = launch
+            .args
+            .iter()
+            .position(|a| a == "--allowedTools")
+            .unwrap();
+        let allowed_list: Vec<&str> = launch.args[allow_pos + 1].split(',').collect();
+        assert!(allowed_list.contains(&"Read"));
+        assert!(allowed_list.contains(&"Bash(zf *)"));
+        for write_tool in ["Edit", "Write", "MultiEdit", "NotebookEdit"] {
+            assert!(
+                !allowed_list.contains(&write_tool),
+                "allow_file_write=false 时默认白名单不应包含 {write_tool}，实际: {:?}",
+                allowed_list
+            );
+        }
+
+        // 不区分大小写剔除外部 zf_runtime，并只保留唯一 ZF_RUNTIME=claude
+        let runtime_entries: Vec<(&str, &str)> = launch
+            .env
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("ZF_RUNTIME"))
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(runtime_entries, vec![("ZF_RUNTIME", "claude")]);
+
+        // 外部传入小写 enable_tool_search 时不应重复注入 ENABLE_TOOL_SEARCH=auto
+        let tool_search_entries: Vec<&str> = launch
+            .env
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("ENABLE_TOOL_SEARCH"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(tool_search_entries, vec!["false"]);
     }
 }
