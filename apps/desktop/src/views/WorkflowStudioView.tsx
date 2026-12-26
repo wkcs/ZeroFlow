@@ -120,6 +120,7 @@ import {
   SegmentedControl,
   Select,
   Textarea,
+  HorizontalScrollStrip,
   TitlebarPortal,
   toast,
 } from "../components/ui";
@@ -1629,6 +1630,11 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         <TitlebarPortal>
           <div className="zf-studio-titlebar-split" data-tauri-drag-region>
             <div className="zf-studio-titlebar-left" data-tauri-drag-region>
+              <HorizontalScrollStrip
+                className="zf-studio-titlebar-left-strip"
+                trackClassName="zf-studio-titlebar-left-track"
+                ariaLabel="编排工坊工具栏"
+              >
             <div className="zf-view-header zf-studio-toolbar" data-tauri-drag-region>
           <div className="zf-view-actions" style={{ flexWrap: "nowrap" }} data-tauri-drag-region>
             <StudioWorkflowSwitcher
@@ -1745,6 +1751,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             </Button>
           </div>
             </div>
+              </HorizontalScrollStrip>
             </div>
 
             <div
@@ -1755,38 +1762,43 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 width: effectiveInspectorWidth,
               }}
             >
-              <SegmentedControl<"props" | "workflow" | "yaml" | "package">
-                fullWidth
-                size="sm"
-                value={inspectorTab}
-                onChange={setInspectorTab}
-                options={[
-                  {
-                    value: "props",
-                    label: activeEdge ? "连线" : activeNode ? "节点" : "属性",
-                    icon: activeEdge ? (
-                      <GitBranch size={12} />
-                    ) : (
-                      <SlidersHorizontal size={12} />
-                    ),
-                  },
-                  {
-                    value: "workflow",
-                    label: "流程",
-                    icon: <Layers size={12} />,
-                  },
-                  {
-                    value: "package",
-                    label: "包资产",
-                    icon: <Package size={12} />,
-                  },
-                  {
-                    value: "yaml",
-                    label: "YAML",
-                    icon: <Code2 size={12} />,
-                  },
-                ]}
-              />
+              <HorizontalScrollStrip
+                className="zf-studio-titlebar-right-strip"
+                ariaLabel="属性看板分类"
+              >
+                <SegmentedControl<"props" | "workflow" | "yaml" | "package">
+                  fullWidth
+                  size="sm"
+                  value={inspectorTab}
+                  onChange={setInspectorTab}
+                  options={[
+                    {
+                      value: "props",
+                      label: activeEdge ? "连线" : activeNode ? "节点" : "属性",
+                      icon: activeEdge ? (
+                        <GitBranch size={12} />
+                      ) : (
+                        <SlidersHorizontal size={12} />
+                      ),
+                    },
+                    {
+                      value: "workflow",
+                      label: "流程",
+                      icon: <Layers size={12} />,
+                    },
+                    {
+                      value: "package",
+                      label: "包资产",
+                      icon: <Package size={12} />,
+                    },
+                    {
+                      value: "yaml",
+                      label: "YAML",
+                      icon: <Code2 size={12} />,
+                    },
+                  ]}
+                />
+              </HorizontalScrollStrip>
             </div>
           </div>
         </TitlebarPortal>

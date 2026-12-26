@@ -71,6 +71,7 @@ import {
   Select,
   StatusBadge,
   Textarea,
+  HorizontalScrollStrip,
   TitlebarPortal,
   resolveNodeDisplayStatus,
   toast,
@@ -2394,119 +2395,127 @@ export function FlowDetailView({
         <div className="zf-titlebar-flow-bar" data-tauri-drag-region>
           {showChatPane && (
             <div className="zf-titlebar-flow-chat" data-tauri-drag-region>
-              <div className="zf-codex-chat-header-left" data-tauri-drag-region>
-                <Workflow
-                  size={15}
-                  strokeWidth={1.5}
-                  style={{ flexShrink: 0, color: "var(--zf-text-secondary)" }}
-                />
-                <strong
-                  className="zf-truncate zf-codex-chat-title"
-                  title={`${detail.flow.workflow_name} (${detail.flow.flow_id})`}
-                >
-                  {detail.flow.workflow_name}
-                </strong>
-                <StatusBadge status={detail.flow.status} />
-                {workflowNodes.length > 0 && (
-                  <div className="zf-codex-orch-select">
-                    <Select
-                      size="sm"
-                      aria-label="切换编排 Agent 会话"
-                      value={centerOrchKey ?? ""}
-                      onChange={(e) => setCenterOrchKey(e.target.value || null)}
+              <HorizontalScrollStrip
+                className="zf-titlebar-flow-chat-strip"
+                trackClassName="zf-titlebar-flow-chat-track"
+                ariaLabel="会话顶栏工具栏"
+              >
+                <div className="zf-titlebar-flow-chat-inner" data-tauri-drag-region>
+                  <div className="zf-codex-chat-header-left" data-tauri-drag-region>
+                    <Workflow
+                      size={15}
+                      strokeWidth={1.5}
+                      style={{ flexShrink: 0, color: "var(--zf-text-secondary)" }}
+                    />
+                    <strong
+                      className="zf-truncate zf-codex-chat-title"
+                      title={`${detail.flow.workflow_name} (${detail.flow.flow_id})`}
                     >
-                      <option value="">总编排</option>
-                      {workflowNodes.map((wf) => {
-                        const live = hasActiveInSubtree(wf.node_key, detail);
-                        return (
-                          <option key={wf.node_key} value={wf.node_key}>
-                            {live ? "● " : ""}
-                            {wf.title}
-                          </option>
-                        );
-                      })}
-                    </Select>
+                      {detail.flow.workflow_name}
+                    </strong>
+                    <StatusBadge status={detail.flow.status} />
+                    {workflowNodes.length > 0 && (
+                      <div className="zf-codex-orch-select">
+                        <Select
+                          size="sm"
+                          aria-label="切换编排 Agent 会话"
+                          value={centerOrchKey ?? ""}
+                          onChange={(e) => setCenterOrchKey(e.target.value || null)}
+                        >
+                          <option value="">总编排</option>
+                          {workflowNodes.map((wf) => {
+                            const live = hasActiveInSubtree(wf.node_key, detail);
+                            return (
+                              <option key={wf.node_key} value={wf.node_key}>
+                                {live ? "● " : ""}
+                                {wf.title}
+                              </option>
+                            );
+                          })}
+                        </Select>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      className={`zf-ops-autonomy-pill is-${flowResilienceState.autonomy}`}
+                      title="运行策略"
+                      onClick={openResilienceModal}
+                    >
+                      {flowResilienceState.autonomy === "unattended_overnight" ? (
+                        <Moon size={11} strokeWidth={1.5} />
+                      ) : (
+                        <Shield size={11} strokeWidth={1.5} />
+                      )}
+                      <span>
+                        {flowResilienceState.autonomy === "strict"
+                          ? "严控"
+                          : flowResilienceState.autonomy === "unattended_overnight"
+                          ? "过夜"
+                          : "标准"}
+                      </span>
+                    </button>
+                    <span
+                      className="zf-mono zf-tabular zf-text-xs zf-text-muted"
+                      style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+                    >
+                      {completedWorkCount}/{workNodes.length}
+                    </span>
+                    {detail.flow.total_reworks > 0 && (
+                      <Badge variant="warn" className="zf-tabular">
+                        返工 {detail.flow.total_reworks}
+                      </Badge>
+                    )}
+                    {pendingApprovalCount > 0 && (
+                      <button
+                        type="button"
+                        className="zf-flow-approval-pill"
+                        onClick={onOpenApprovals}
+                      >
+                        <AlertTriangle size={11} strokeWidth={1.5} /> {pendingApprovalCount} 待审
+                      </button>
+                    )}
                   </div>
-                )}
-                <button
-                  type="button"
-                  className={`zf-ops-autonomy-pill is-${flowResilienceState.autonomy}`}
-                  title="运行策略"
-                  onClick={openResilienceModal}
-                >
-                  {flowResilienceState.autonomy === "unattended_overnight" ? (
-                    <Moon size={11} strokeWidth={1.5} />
-                  ) : (
-                    <Shield size={11} strokeWidth={1.5} />
-                  )}
-                  <span>
-                    {flowResilienceState.autonomy === "strict"
-                      ? "严控"
-                      : flowResilienceState.autonomy === "unattended_overnight"
-                      ? "过夜"
-                      : "标准"}
-                  </span>
-                </button>
-                <span
-                  className="zf-mono zf-tabular zf-text-xs zf-text-muted"
-                  style={{ whiteSpace: "nowrap", flexShrink: 0 }}
-                >
-                  {completedWorkCount}/{workNodes.length}
-                </span>
-                {detail.flow.total_reworks > 0 && (
-                  <Badge variant="warn" className="zf-tabular">
-                    返工 {detail.flow.total_reworks}
-                  </Badge>
-                )}
-                {pendingApprovalCount > 0 && (
-                  <button
-                    type="button"
-                    className="zf-flow-approval-pill"
-                    onClick={onOpenApprovals}
-                  >
-                    <AlertTriangle size={11} strokeWidth={1.5} /> {pendingApprovalCount} 待审
-                  </button>
-                )}
-              </div>
 
-              <div className="zf-codex-chat-header-right" data-tauri-drag-region>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  title="导出为可复用模板"
-                  onClick={openPlaybookModal}
-                >
-                  <BookMarked size={13} strokeWidth={1.5} /> 导出
-                </Button>
-                {interruptedNodes.length > 0 && (
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    disabled={recovering}
-                    onClick={() => void handleRecoverFlow()}
-                  >
-                    <RotateCcw size={12} strokeWidth={1.5} className={recovering ? "zf-spin" : ""} />
-                    {recovering ? "恢复中..." : `恢复 (${interruptedNodes.length})`}
-                  </Button>
-                )}
-                {!browserOpen && (
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    title="打开右侧内容浏览器"
-                    aria-label="打开右侧内容浏览器"
-                    onClick={() => {
-                      setBrowserOpen(true);
-                      if (browserTabs.length === 0) {
-                        setBrowserTabs(createDefaultBrowserTabs(flowId, groupedArtifacts.length));
-                        setActiveBrowserTabId("core:canvas");
-                      }
-                    }}
-                  >
-                    <PanelRightOpen size={14} strokeWidth={1.6} />
-                  </Button>
-                )}
-              </div>
+                  <div className="zf-codex-chat-header-right" data-tauri-drag-region>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      title="导出为可复用模板"
+                      onClick={openPlaybookModal}
+                    >
+                      <BookMarked size={13} strokeWidth={1.5} /> 导出
+                    </Button>
+                    {interruptedNodes.length > 0 && (
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        disabled={recovering}
+                        onClick={() => void handleRecoverFlow()}
+                      >
+                        <RotateCcw size={12} strokeWidth={1.5} className={recovering ? "zf-spin" : ""} />
+                        {recovering ? "恢复中..." : `恢复 (${interruptedNodes.length})`}
+                      </Button>
+                    )}
+                    {!browserOpen && (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        title="打开右侧内容浏览器"
+                        aria-label="打开右侧内容浏览器"
+                        onClick={() => {
+                          setBrowserOpen(true);
+                          if (browserTabs.length === 0) {
+                            setBrowserTabs(createDefaultBrowserTabs(flowId, groupedArtifacts.length));
+                            setActiveBrowserTabId("core:canvas");
+                          }
+                        }}
+                      >
+                        <PanelRightOpen size={14} strokeWidth={1.6} />
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              </HorizontalScrollStrip>
             </div>
           )}
 

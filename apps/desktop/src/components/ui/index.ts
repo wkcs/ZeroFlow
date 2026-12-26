@@ -7,6 +7,7 @@ export { Chip, ChipGroup, type ChipProps } from "./Chip";
 export { CodeBlock } from "./CodeBlock";
 export { DropdownMenu, type DropdownMenuItem, type DropdownMenuProps } from "./DropdownMenu";
 export { EmptyState } from "./EmptyState";
+export { HorizontalScrollStrip, type HorizontalScrollStripProps } from "./HorizontalScrollStrip";
 export { Field, Input, Textarea, type InputProps } from "./Input";
 export { Kbd, type KbdProps } from "./Kbd";
 export { ListGroup, ListItem, type ListItemProps } from "./ListItem";

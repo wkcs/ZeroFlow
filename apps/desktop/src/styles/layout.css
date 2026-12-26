@@ -156,11 +156,20 @@
   flex: 1 1 0;
   min-width: 0;
   height: 100%;
-  padding: 0 10px 0 14px;
+  padding: 0 8px 0 10px;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+}
+
+.zf-titlebar-flow-chat-inner {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 100%;
+  width: max-content;
+  height: 100%;
 }
 
 .zf-titlebar-flow-browser {
@@ -170,6 +179,66 @@
   align-items: stretch;
   border-left: 1px solid var(--zf-border-subtle);
   background: var(--zf-bg-app);
+}
+
+/* 通用横向滚动条（与内容浏览器标签栏体验一致，供顶栏与工具栏复用） */
+.zf-hscroll-strip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+}
+
+.zf-hscroll-strip.is-fit-content {
+  flex: 0 1 auto;
+  width: fit-content;
+  max-width: 100%;
+}
+
+.zf-hscroll-track {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  overscroll-behavior-x: contain;
+}
+
+.zf-hscroll-track::-webkit-scrollbar {
+  display: none;
+}
+
+.zf-hscroll-btn {
+  width: 22px;
+  height: 26px;
+  padding: 0;
+  border-radius: var(--zf-radius-sm);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-secondary);
+  border: 1px solid var(--zf-border-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-hscroll-btn:hover {
+  background: var(--zf-bg-elevated);
+  color: var(--zf-text-primary);
+}
+
+.zf-hscroll-btn:focus-visible {
+  outline: 2px solid var(--zf-focus-ring);
+  outline-offset: 1px;
 }
 
 /* 顶栏融合：其他页面单行工具栏 */
@@ -182,27 +251,35 @@
   padding: 0 12px;
 }
 
-.zf-titlebar-page-bar .zf-view-header {
+.zf-page-header-strip {
+  height: auto;
+  min-height: 32px;
   width: 100%;
+}
+
+.zf-titlebar-page-bar .zf-page-header-strip {
+  height: 100%;
+}
+
+.zf-page-header-track > .zf-view-header,
+.zf-titlebar-page-bar .zf-view-header {
+  min-width: 100%;
+  width: max-content;
   flex-wrap: nowrap;
   gap: 10px;
 }
 
+.zf-page-header-track .zf-view-title-group,
 .zf-titlebar-page-bar .zf-view-title-group {
-  min-width: 0;
-  flex: 1;
+  flex: 0 0 auto;
   flex-wrap: nowrap;
-  overflow-x: auto;
-  scrollbar-width: none;
+  overflow: visible;
 }
 
-.zf-titlebar-page-bar .zf-view-title-group::-webkit-scrollbar {
-  display: none;
-}
-
+.zf-page-header-track .zf-view-actions,
 .zf-titlebar-page-bar .zf-view-actions {
+  flex: 0 0 auto;
   flex-wrap: nowrap;
-  flex-shrink: 0;
 }
 
 .zf-titlebar-studio-bar .zf-studio-toolbar {
@@ -233,15 +310,14 @@
   height: 28px;
 }
 
-.zf-titlebar-settings-bar .zf-settings-tabs-bar {
+.zf-titlebar-settings-bar .zf-settings-tabs-strip {
   width: fit-content;
   max-width: 100%;
-  overflow-x: auto;
-  scrollbar-width: none;
 }
 
-.zf-titlebar-settings-bar .zf-settings-tabs-bar::-webkit-scrollbar {
-  display: none;
+.zf-titlebar-settings-bar .zf-settings-tabs-bar {
+  width: max-content;
+  max-width: none;
 }
 
 .zf-win-controls {
@@ -2197,30 +2273,27 @@
   display: flex;
   align-items: center;
   padding: 0 8px;
-  overflow-x: auto;
-  scrollbar-width: none;
+  overflow: hidden;
 }
 
 .zf-studio-titlebar-left .zf-studio-toolbar {
-  width: 100%;
+  min-width: 100%;
+  width: max-content;
   gap: 6px;
-  flex-wrap: nowrap;
+  flex-wrap: nowrap !important;
   justify-content: space-between;
 }
 
 .zf-studio-titlebar-left .zf-view-actions {
   gap: 4px;
   flex-wrap: nowrap;
+  flex-shrink: 0;
 }
 
 .zf-studio-titlebar-left .zf-studio-switcher-trigger {
   height: 28px;
   max-width: 156px;
   padding: 0 8px;
-}
-
-.zf-studio-titlebar-left::-webkit-scrollbar {
-  display: none;
 }
 
 .zf-studio-titlebar-right {
@@ -2231,6 +2304,12 @@
   padding: 0 10px;
   border-left: 1px solid var(--zf-border-subtle);
   background: var(--zf-bg-app);
+  overflow: hidden;
+}
+
+.zf-studio-titlebar-right-strip .zf-segmented {
+  min-width: 100%;
+  width: max-content;
 }
 
 .zf-studio-split {
@@ -10022,16 +10101,17 @@ button.zf-telemetry-cell:hover {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
+  flex: 0 0 auto;
+  overflow: visible;
+  white-space: nowrap;
 }
 
 .zf-codex-chat-title {
   font-size: var(--zf-text-sm);
   font-weight: 600;
   color: var(--zf-text-primary);
-  max-width: 240px;
+  max-width: 180px;
+  flex-shrink: 0;
 }
 
 .zf-codex-orch-select {

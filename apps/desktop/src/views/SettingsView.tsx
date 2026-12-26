@@ -23,6 +23,7 @@ import {
   SegmentedControl,
   Tabs,
   TitlebarPortal,
+  HorizontalScrollStrip,
 } from "../components/ui";
 import { useI18n, type LocalePreference } from "../i18n";
 import {
@@ -144,19 +145,21 @@ export function SettingsView({
     <div className="zf-settings-shell">
       <TitlebarPortal>
         <div className="zf-titlebar-page-bar zf-titlebar-settings-bar" data-tauri-drag-region>
-          <Tabs<SettingsSection>
-            variant="pill"
-            ariaLabel="设置分类"
-            className="zf-settings-tabs-bar"
-            value={section}
-            onChange={setSection}
-            items={navItems.map((item) => ({
-              value: item.id,
-              label: item.label,
-              icon: item.icon,
-              count: item.badge,
-            }))}
-          />
+          <HorizontalScrollStrip fitContent className="zf-settings-tabs-strip" ariaLabel="设置分类导航">
+            <Tabs<SettingsSection>
+              variant="pill"
+              ariaLabel="设置分类"
+              className="zf-settings-tabs-bar"
+              value={section}
+              onChange={setSection}
+              items={navItems.map((item) => ({
+                value: item.id,
+                label: item.label,
+                icon: item.icon,
+                count: item.badge,
+              }))}
+            />
+          </HorizontalScrollStrip>
         </div>
       </TitlebarPortal>
 
