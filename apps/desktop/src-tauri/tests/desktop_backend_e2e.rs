@@ -1121,7 +1121,7 @@ nodes:
     assert_eq!(cat_reenabled.workflows.len(), 1);
     assert_eq!(cat_reenabled.agents.len(), 1);
 
-    // 确认 execenv 写入时将插件 MCP 的 `:` 转为 `__`，并注入插件 Hooks
+    // 确认 execenv 装配结构化 ExecRequest 时将插件 MCP 的 `:` 转为 `__`，并注入插件 Hooks 与审计清单
     let prep = zf_orchestrator::execenv::prepare_exec_env(zf_orchestrator::execenv::ExecEnvSpec {
         workspace_root: dir.path(),
         templates_and_builtins_root: &repo_root(),
@@ -1146,6 +1146,8 @@ nodes:
             ..Default::default()
         },
         security_floor: &zf_contracts::dsl::SecurityFloor::default(),
+        runtime_capabilities: zf_orchestrator::execenv::default_conservative_capability(),
+        disable_native_stop_hook: false,
         resolved_skills: &[],
         available_extra_skills: &[],
         resolved_mcps: &[zf_orchestrator::execenv::ResolvedMcpServer {
@@ -1168,11 +1170,24 @@ nodes:
         node_contract: None,
     })
     .unwrap();
-    let mcp_txt = std::fs::read_to_string(&prep.mcp_config_path).unwrap();
-    assert!(mcp_txt.contains("sec-suite__sec-mcp"));
-    assert!(!mcp_txt.contains("\"sec-suite:sec-mcp\""));
-    let hooks_txt = std::fs::read_to_string(&prep.hooks_config_path).unwrap();
-    assert!(hooks_txt.contains("echo sec-check"));
+    assert!(prep
+        .request
+        .mcp_servers
+        .iter()
+        .any(|m| m.id == "sec-suite__sec-mcp" && !m.priority));
+    assert!(!prep
+        .request
+        .mcp_servers
+        .iter()
+        .any(|m| m.id == "sec-suite:sec-mcp"));
+    assert!(prep
+        .request
+        .hooks
+        .iter()
+        .any(|h| h.command.contains("echo sec-check")));
+    let manifest_txt = std::fs::read_to_string(&prep.manifest_path).unwrap();
+    let manifest_json: serde_json::Value = serde_json::from_str(&manifest_txt).unwrap();
+    assert_eq!(manifest_json["schema_version"], 1);
 
     // 确认导出已安装插件与卸载清理闭环
     let re_export = dir.path().join("sec-suite-reexport.zfw");

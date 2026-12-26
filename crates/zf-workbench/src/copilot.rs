@@ -936,7 +936,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 use zf_contracts::zeroflow_runtime::adapter::AgentSession;
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, ExecRequest, SkillRootSpec, ToolPolicySpec,
+    AgentEvent, AttachmentItem, EnvPair, ExecRequest, ToolPolicySpec,
 };
 use zf_host::ZeroFlowZpfHost;
 use zf_orchestrator::watchdog::drain_events_with_watchdog_cancelable;
@@ -1488,9 +1488,25 @@ pub async fn run_studio_copilot_chat(
         })
         .collect();
 
+    // 在独立暂存目录构建无污染双形态 Skill 挂载包（flat/ + plugin/），避免把工作区 CLAUDE.md/AGENTS.md 混入 --add-dir
+    let stage_dir = ws.session_dir.join(".zf-stage");
+    let _ = fs::create_dir_all(&stage_dir);
+    let copilot_skill_ids = vec!["zf-workflow-studio".to_string()];
+    let skill_roots = match zf_orchestrator::execenv::skill_bundle::build_skill_bundle(
+        &stage_dir,
+        &copilot_skill_ids,
+        &[],
+        None,
+        &ws.session_dir,
+        builtins_root,
+    ) {
+        Ok(bundle) if !bundle.skills.is_empty() => vec![bundle.root_spec],
+        _ => Vec::new(),
+    };
+
     let exec_req = ExecRequest {
         cwd: ws.session_dir.display().to_string(),
-        stage_dir: ws.session_dir.display().to_string(),
+        stage_dir: stage_dir.display().to_string(),
         model: model.clone(),
         reasoning_effort: effort,
         binary_path: cfg.binary_path.clone(),
@@ -1501,12 +1517,8 @@ pub async fn run_studio_copilot_chat(
         env,
         mcp_servers: Vec::new(),
         hooks: Vec::new(),
-        skill_roots: vec![SkillRootSpec {
-            id: "studio-copilot".into(),
-            root_dir: ws.skills_root.display().to_string(),
-            plugin_dir: ws.skills_root.display().to_string(),
-        }],
-        // Studio Copilot 运行于独立内置工作区 `ws.session_dir`，与重构前权限一致（允许 Shell 与文件读写，无禁用工具列表）。
+        skill_roots,
+        // Studio Copilot 运行于独立内置工作区 `ws.session_dir`，必须保持允许 Shell 与文件读写、无禁用工具列表。
         tool_policy: ToolPolicySpec {
             allow_shell: true,
             allow_file_write: true,
