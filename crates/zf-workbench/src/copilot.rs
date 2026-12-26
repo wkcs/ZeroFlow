@@ -1506,9 +1506,10 @@ pub async fn run_studio_copilot_chat(
             root_dir: ws.skills_root.display().to_string(),
             plugin_dir: ws.skills_root.display().to_string(),
         }],
+        // Studio Copilot 运行于独立内置工作区 `ws.session_dir`，与重构前权限一致（允许 Shell 与文件读写，无禁用工具列表）。
         tool_policy: ToolPolicySpec {
-            allow_shell: false,
-            allow_file_write: false,
+            allow_shell: true,
+            allow_file_write: true,
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),
             zf_bin_path: String::new(),
