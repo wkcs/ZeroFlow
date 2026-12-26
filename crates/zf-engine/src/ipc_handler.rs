@@ -1559,7 +1559,7 @@ impl EngineIpcHandler {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
             protect_secrets: floor.protect_secrets,
-            forbidden_write_paths: Vec::new(),
+            forbidden_write_paths: floor.forbidden_write_paths,
         };
         match zf_contracts::hook_rules::evaluate_pre_tool(tool_name, arguments_json, &opts) {
             zf_contracts::hook_rules::PreToolVerdict::Allow => IpcResponse::Ok {
@@ -1699,7 +1699,12 @@ impl EngineIpcHandler {
         source: Option<&str>,
     ) -> IpcResponse {
         let flow_id = &claims.flow_id;
-        let node_key = claims.node_key.as_deref().unwrap_or("_orchestrator");
+        let bound_node_key = claims
+            .node_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "_orchestrator");
+        let node_key = bound_node_key.unwrap_or("_orchestrator");
         let src_label = source.unwrap_or("startup");
         let is_recovery = matches!(src_label, "compact" | "clear" | "resume");
         let char_budget = if is_recovery { 6000 } else { 3200 };
@@ -1708,14 +1713,6 @@ impl EngineIpcHandler {
         let wf_opt = flow_opt
             .as_ref()
             .and_then(|f| parse_workflow_yaml(&f.workflow_yaml).ok());
-        let is_superpowers = flow_opt
-            .as_ref()
-            .is_some_and(|f| f.workflow_id == "superpowers")
-            || wf_opt.as_ref().is_some_and(|w| {
-                w.shared.skills.iter().any(|s| s == "using-superpowers")
-                    || find_node_spec(w, node_key)
-                        .is_some_and(|n| n.skills.iter().any(|s| s == "using-superpowers"))
-            });
 
         let mut lines = Vec::new();
         lines.push("<EXTREMELY_IMPORTANT>".to_string());
@@ -1770,13 +1767,46 @@ impl EngineIpcHandler {
             }
         }
 
-        // 2. Superpowers 触发纪律重申（避免压缩后忘调用技能或凭印象跳步）
-        if is_superpowers {
-            lines.push("\n## Superpowers 技能触发纪律（using-superpowers）".into());
-            lines.push(
-                "只要某个 Skill 有 **1% 的可能** 适用当前任务，你**必须**先读取并遵循其完整 `SKILL.md`（压缩后绝不允许凭印象“我记得流程”而跳步或省略脚本/审查/验证）。所有中间产物写入 `$ZF_STAGE_DIR`，正式交付件通过 `zf artifact register` 登记；禁止在业务仓库新建 `docs/superpowers/` 或 `.superpowers/`。"
-                    .into(),
-            );
+        // 2. 工作流声明式会话提醒（由 workflow.zf.yaml 的 session_reminders 通用驱动）
+        if let Some(wf) = wf_opt.as_ref() {
+            let current_role = match claims.role {
+                zf_contracts::model::RunRole::Orchestrator => "orchestrator",
+                _ => "executor",
+            };
+            for rem in &wf.session_reminders {
+                if rem.when == zf_contracts::dsl::ReminderTrigger::RecoveryOnly && !is_recovery {
+                    continue;
+                }
+                if !rem.roles.is_empty()
+                    && !rem
+                        .roles
+                        .iter()
+                        .any(|r| r.trim().eq_ignore_ascii_case(current_role))
+                {
+                    continue;
+                }
+                if !rem.nodes.is_empty() {
+                    // 未绑定具体执行节点（None / 空串 / _orchestrator 哨兵）时不匹配节点限定提醒
+                    let Some(actual_node_key) = bound_node_key else {
+                        continue;
+                    };
+                    let node_tail = actual_node_key.rsplit('/').next().unwrap_or(actual_node_key);
+                    if !rem.nodes.iter().any(|n| {
+                        let clean = n.trim();
+                        !clean.is_empty() && (clean == actual_node_key || clean == node_tail)
+                    }) {
+                        continue;
+                    }
+                }
+                let heading = rem
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("工作流纪律提醒");
+                lines.push(format!("\n## {heading}"));
+                lines.push(rem.content.trim().to_string());
+            }
         }
 
         // 3. 当前节点契约锚点（Goal / 验收 / 交付件 / 审核 / 评审批注 / 合法出口）

@@ -28,6 +28,23 @@ security_floor:
   disallow_native_ask: true
   allow_orchestrator_patch: false
   protect_secrets: true
+  forbidden_write_paths:
+    - docs/superpowers
+    - .superpowers
+
+session_reminders:
+  - title: Superpowers 技能触发纪律（using-superpowers）
+    when: always
+    content: >-
+      只要某个 Skill 有 **1% 的可能** 适用当前任务，你**必须**先读取并遵循其完整 `SKILL.md`（压缩后绝不允许凭印象“我记得流程”而跳步或省略脚本/审查/验证）。所有中间产物写入 `$ZF_STAGE_DIR`，正式交付件通过 `zf artifact register` 登记；禁止在业务仓库新建 `docs/superpowers/` 或 `.superpowers/`。
+  - title: 头脑风暴强交互门禁（brainstorm）
+    when: always
+    roles:
+      - executor
+    nodes:
+      - brainstorm
+    content: >-
+      当前任务已由工作流显式路由至 `brainstorm` 节点，即视为人类明确要求开展头脑风暴。严禁触发原版技能中「信息看似完整或用户未主动要求可直接出设计」的捷径！在起草 `design-spec` 并调用 `zf_review_request` 之前，必须先通过 `zf_ask` 与用户完成至少一轮意图澄清及 2–3 套备选方案选型确认（除非用户在原始需求中显式声明「跳过头脑风暴直接出设计」）。
 
 nodes:
   - id: start

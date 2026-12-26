@@ -655,3 +655,287 @@ async fn development_journal_and_rsi_closed_loop_e2e() {
         "回滚后该经验应已移除"
     );
 }
+
+#[tokio::test]
+async fn generic_workflow_session_reminders_and_forbidden_write_paths_e2e() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _store, ws_root) = build_engine_isolated(dir.path(), "generic-gov");
+
+    let custom_yaml = r#"
+schema: zeroflow/v1
+id: custom-team-flow
+name: 通用团队交付流
+version: 1.0.0
+security_floor:
+  readonly_zeroflow: true
+  disallow_native_ask: true
+  protect_secrets: true
+  forbidden_write_paths:
+    - docs/scratch
+    - .team-cache
+session_reminders:
+  - title: 全局工程纪律
+    when: always
+    content: "所有中间草稿禁止落盘至 docs/scratch。"
+  - title: 仅压缩恢复核对
+    when: recovery_only
+    roles: [executor]
+    content: "压缩后务必先查 git status。"
+  - title: 设计节点专属提醒
+    when: always
+    roles: [executor]
+    nodes: [design]
+    content: "先澄清再出方案。"
+  - title: 哨兵节点名防误配
+    when: always
+    nodes: [_orchestrator]
+    content: "未绑定节点时绝不应触发。"
+nodes:
+  - id: design
+    order: 1
+    name: 架构设计
+    kind: task
+  - id: build
+    order: 2
+    name: 编码构建
+    kind: task
+    depends_on: [design]
+"#;
+    let flow_id = "generic-gov-001";
+    engine
+        .create_flow(flow_id, custom_yaml, serde_json::json!({}))
+        .unwrap();
+
+    let handler = EngineIpcHandler { engine };
+    let design_claims = RunTokenClaims {
+        token_id: "tok-design".into(),
+        role: RunRole::Executor,
+        workspace_id: "generic-gov".into(),
+        flow_id: flow_id.into(),
+        node_key: Some("design".into()),
+        agent_run_id: None,
+        parent_run_id: None,
+        allowed_artifacts: vec![],
+        expires_at: Utc::now() + chrono::Duration::hours(1),
+    };
+
+    // 1. startup 下仅触发 always 且命中 design 节点；recovery_only 与无关哨兵节点不触发
+    match handler
+        .handle(
+            &design_claims,
+            IpcCommand::HookSessionStart {
+                source: Some("startup".into()),
+            },
+        )
+        .await
+    {
+        IpcResponse::Ok { data } => {
+            let text = data["additional_context"].as_str().unwrap();
+            assert!(text.contains("全局工程纪律"));
+            assert!(text.contains("设计节点专属提醒"));
+            assert!(!text.contains("仅压缩恢复核对"));
+            assert!(!text.contains("哨兵节点名防误配"));
+            assert!(!text.contains("using-superpowers"));
+        }
+        other => panic!("unexpected startup response: {other:?}"),
+    }
+
+    // 2. compact 下在 build 节点触发 always + recovery_only，但不触发 design 专属提醒
+    let mut build_claims = design_claims.clone();
+    build_claims.node_key = Some("build".into());
+    match handler
+        .handle(
+            &build_claims,
+            IpcCommand::HookSessionStart {
+                source: Some("compact".into()),
+            },
+        )
+        .await
+    {
+        IpcResponse::Ok { data } => {
+            let text = data["additional_context"].as_str().unwrap();
+            assert!(text.contains("全局工程纪律"));
+            assert!(text.contains("仅压缩恢复核对"));
+            assert!(!text.contains("设计节点专属提醒"));
+        }
+        other => panic!("unexpected compact response: {other:?}"),
+    }
+
+    // 2b. node_key 为 None 或空串时，非空 rem.nodes 绝不能被意外匹配
+    for bad_node in [None, Some(String::new()), Some("   ".to_string())] {
+        let mut orch_claims = design_claims.clone();
+        orch_claims.role = RunRole::Orchestrator;
+        orch_claims.node_key = bad_node;
+        match handler
+            .handle(
+                &orch_claims,
+                IpcCommand::HookSessionStart {
+                    source: Some("startup".into()),
+                },
+            )
+            .await
+        {
+            IpcResponse::Ok { data } => {
+                let text = data["additional_context"].as_str().unwrap();
+                assert!(text.contains("全局工程纪律"));
+                assert!(!text.contains("设计节点专属提醒"));
+                assert!(!text.contains("哨兵节点名防误配"));
+            }
+            other => panic!("unexpected orchestrator startup response: {other:?}"),
+        }
+    }
+
+    // 3. PreToolUse 拦截工作流声明的 forbidden_write_paths（含相对路径、工作区绝对路径、Shell 写），放行正常业务路径
+    match handler
+        .handle(
+            &design_claims,
+            IpcCommand::HookPreTool {
+                tool_name: "Write".into(),
+                arguments_json: r#"{"file_path":"docs/scratch/temp.md","content":"x"}"#.into(),
+                call_id: None,
+            },
+        )
+        .await
+    {
+        IpcResponse::Ok { data } => {
+            assert_eq!(data["decision"], "deny");
+            assert!(data["reason"].as_str().unwrap().contains("docs/scratch"));
+        }
+        other => panic!("unexpected pre-tool deny response: {other:?}"),
+    }
+    let abs_forbidden = ws_root.join("docs/scratch/abs.md");
+    match handler
+        .handle(
+            &design_claims,
+            IpcCommand::HookPreTool {
+                tool_name: "Write".into(),
+                arguments_json: serde_json::json!({
+                    "file_path": abs_forbidden.display().to_string(),
+                    "content": "x"
+                })
+                .to_string(),
+                call_id: None,
+            },
+        )
+        .await
+    {
+        IpcResponse::Ok { data } => {
+            assert_eq!(data["decision"], "deny");
+            assert!(data["reason"].as_str().unwrap().contains("docs/scratch"));
+        }
+        other => panic!("unexpected abs pre-tool deny response: {other:?}"),
+    }
+    match handler
+        .handle(
+            &design_claims,
+            IpcCommand::HookPreTool {
+                tool_name: "Bash".into(),
+                arguments_json: r#"{"command":"echo x > .team-cache/tmp.txt"}"#.into(),
+                call_id: None,
+            },
+        )
+        .await
+    {
+        IpcResponse::Ok { data } => {
+            assert_eq!(data["decision"], "deny");
+            assert!(data["reason"].as_str().unwrap().contains(".team-cache"));
+        }
+        other => panic!("unexpected shell pre-tool deny response: {other:?}"),
+    }
+    match handler
+        .handle(
+            &design_claims,
+            IpcCommand::HookPreTool {
+                tool_name: "Write".into(),
+                arguments_json: r#"{"file_path":"docs/scratchpad.md","content":"ok"}"#.into(),
+                call_id: None,
+            },
+        )
+        .await
+    {
+        IpcResponse::Ok { data } => {
+            assert_eq!(data["decision"], "allow");
+        }
+        other => panic!("unexpected pre-tool allow response: {other:?}"),
+    }
+
+    // 4. 验证官方 superpowers 工作流声明式迁回：brainstorm 门禁仅在 brainstorm 注入，且禁止向 docs/superpowers 与 .superpowers 写入
+    let pkg_dir = repo_root().join("official-plugins/superpowers");
+    let sp_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
+    let sp_flow_id = "sp-declarative-gov-001";
+    handler
+        .engine
+        .create_flow(
+            sp_flow_id,
+            &sp_yaml,
+            serde_json::json!({ "user_request": "新增审批功能" }),
+        )
+        .unwrap();
+    let sp_brainstorm_claims = RunTokenClaims {
+        token_id: "tok-sp-bs".into(),
+        role: RunRole::Executor,
+        workspace_id: "generic-gov".into(),
+        flow_id: sp_flow_id.into(),
+        node_key: Some("brainstorm".into()),
+        agent_run_id: None,
+        parent_run_id: None,
+        allowed_artifacts: vec![],
+        expires_at: Utc::now() + chrono::Duration::hours(1),
+    };
+    match handler
+        .handle(
+            &sp_brainstorm_claims,
+            IpcCommand::HookSessionStart {
+                source: Some("startup".into()),
+            },
+        )
+        .await
+    {
+        IpcResponse::Ok { data } => {
+            let text = data["additional_context"].as_str().unwrap();
+            assert!(text.contains("Superpowers 技能触发纪律（using-superpowers）"));
+            assert!(text.contains("头脑风暴强交互门禁（brainstorm）"));
+        }
+        other => panic!("unexpected superpowers brainstorm startup response: {other:?}"),
+    }
+    let mut sp_intake_claims = sp_brainstorm_claims.clone();
+    sp_intake_claims.node_key = Some("intake".into());
+    match handler
+        .handle(
+            &sp_intake_claims,
+            IpcCommand::HookSessionStart {
+                source: Some("startup".into()),
+            },
+        )
+        .await
+    {
+        IpcResponse::Ok { data } => {
+            let text = data["additional_context"].as_str().unwrap();
+            assert!(text.contains("Superpowers 技能触发纪律（using-superpowers）"));
+            assert!(!text.contains("头脑风暴强交互门禁（brainstorm）"));
+        }
+        other => panic!("unexpected superpowers intake startup response: {other:?}"),
+    }
+    for forbidden_file in ["docs/superpowers/specs/design.md", ".superpowers/brainstorm/a.html"] {
+        match handler
+            .handle(
+                &sp_brainstorm_claims,
+                IpcCommand::HookPreTool {
+                    tool_name: "Write".into(),
+                    arguments_json: serde_json::json!({
+                        "file_path": forbidden_file,
+                        "content": "x"
+                    })
+                    .to_string(),
+                    call_id: None,
+                },
+            )
+            .await
+        {
+            IpcResponse::Ok { data } => {
+                assert_eq!(data["decision"], "deny", "应拦截写入 {forbidden_file}");
+            }
+            other => panic!("unexpected superpowers pre-tool deny response: {other:?}"),
+        }
+    }
+}
