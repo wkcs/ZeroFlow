@@ -22,6 +22,7 @@ import {
   PanelFooter,
   SegmentedControl,
   Tabs,
+  TitlebarPortal,
 } from "../components/ui";
 import { useI18n, type LocalePreference } from "../i18n";
 import {
@@ -141,19 +142,23 @@ export function SettingsView({
 
   return (
     <div className="zf-settings-shell">
-      <Tabs<SettingsSection>
-        variant="underline"
-        ariaLabel="设置分类"
-        className="zf-settings-tabs-bar"
-        value={section}
-        onChange={setSection}
-        items={navItems.map((item) => ({
-          value: item.id,
-          label: item.label,
-          icon: item.icon,
-          count: item.badge,
-        }))}
-      />
+      <TitlebarPortal>
+        <div className="zf-titlebar-page-bar zf-titlebar-settings-bar" data-tauri-drag-region>
+          <Tabs<SettingsSection>
+            variant="pill"
+            ariaLabel="设置分类"
+            className="zf-settings-tabs-bar"
+            value={section}
+            onChange={setSection}
+            items={navItems.map((item) => ({
+              value: item.id,
+              label: item.label,
+              icon: item.icon,
+              count: item.badge,
+            }))}
+          />
+        </div>
+      </TitlebarPortal>
 
       <div className="zf-settings-body">
         {section === "appearance" && (

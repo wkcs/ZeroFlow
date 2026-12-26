@@ -20,14 +20,14 @@ use zf_store::{
 pub use zf_workbench::service::{
     AgentProfileInput, ArtifactPreviewDto, ChatAttachmentInput, ChatAttachmentPreviewDto,
     ConfigProvenanceItemDto, EffectiveNodeConfigDto, EffectiveNodeConfigInput, ExecuteOutcomeDto,
-    FlowDetailDto, FlowOverviewDto, FlowStageOverviewDto, FsDirListingDto, FsEntryDto, HostInfoDto,
-    MarketPublishParams, McpDiscoveredToolDto, McpTestResultDto, MergedConfigPreviewDto,
-    ModelDescriptorDto, NodeOverrideInput, NotificationChannelInput, RecoveryDto,
-    RuntimeCapabilityDto,
-    RuntimeCommandsResultDto, RuntimeConfigInput, RuntimeInfoDto, RuntimeViewDto,
-    SaveSharedSkillInput, SharedMcpInput, SlashCommandDescriptorDto, TimeTravelForkOutcome,
-    WorkflowValidationDto, WorkspaceConfigInput,
+    FlowDetailDto, FlowOverviewDto, FlowStageOverviewDto, FsDirListingDto, FsEntryDto,
+    FsFileContentDto, FsSearchHitDto, HostInfoDto, MarketPublishParams, McpDiscoveredToolDto,
+    McpTestResultDto, MergedConfigPreviewDto, ModelDescriptorDto, NodeOverrideInput,
+    NotificationChannelInput, RecoveryDto, RuntimeCapabilityDto, RuntimeCommandsResultDto,
+    RuntimeConfigInput, RuntimeInfoDto, RuntimeViewDto, SaveSharedSkillInput, SharedMcpInput,
+    SlashCommandDescriptorDto, TimeTravelForkOutcome, WorkflowValidationDto, WorkspaceConfigInput,
 };
+pub use zf_workbench::terminal::{PtyOpenResultDto, PtyOutputEventDto};
 
 use crate::remote::session::{RemoteSession, WindowEventEmitter};
 use crate::remote::ssh_config::discover_ssh_config_hosts;
@@ -107,6 +107,137 @@ pub async fn fs_list_dir(
                 }),
             )
             .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn fs_read_file(
+    window: Window,
+    router: State<'_, AppRouter>,
+    path: String,
+) -> Result<FsFileContentDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_fs_read_file(&path),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("fs_read_file", serde_json::json!({ "path": path }))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn fs_search_files(
+    window: Window,
+    router: State<'_, AppRouter>,
+    root_path: String,
+    query: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<FsSearchHitDto>, String> {
+    let q = query.unwrap_or_default();
+    let lim = limit.unwrap_or(40);
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_fs_search_files(&root_path, &q, lim),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "fs_search_files",
+                serde_json::json!({
+                    "root_path": root_path,
+                    "query": q,
+                    "limit": lim,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn pty_open(
+    window: Window,
+    router: State<'_, AppRouter>,
+    session_id: String,
+    cwd: String,
+    cols: u16,
+    rows: u16,
+) -> Result<PtyOpenResultDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_pty_open(&session_id, &cwd, cols, rows).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "pty_open",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "cwd": cwd,
+                    "cols": cols,
+                    "rows": rows,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn pty_write(
+    window: Window,
+    router: State<'_, AppRouter>,
+    session_id: String,
+    data: String,
+) -> Result<(), String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_pty_write(&session_id, &data).await,
+        WindowBackend::Remote(sess) => {
+            let _: serde_json::Value = sess
+                .call_typed(
+                    "pty_write",
+                    serde_json::json!({ "session_id": session_id, "data": data }),
+                )
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn pty_resize(
+    window: Window,
+    router: State<'_, AppRouter>,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_pty_resize(&session_id, cols, rows).await,
+        WindowBackend::Remote(sess) => {
+            let _: serde_json::Value = sess
+                .call_typed(
+                    "pty_resize",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "cols": cols,
+                        "rows": rows,
+                    }),
+                )
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn pty_close(
+    window: Window,
+    router: State<'_, AppRouter>,
+    session_id: String,
+) -> Result<(), String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_pty_close(&session_id).await,
+        WindowBackend::Remote(sess) => {
+            let _: serde_json::Value = sess
+                .call_typed("pty_close", serde_json::json!({ "session_id": session_id }))
+                .await?;
+            Ok(())
         }
     }
 }

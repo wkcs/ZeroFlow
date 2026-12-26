@@ -53,6 +53,7 @@ import {
   SegmentedControl,
   Select,
   Textarea,
+  TitlebarPortal,
   toast,
 } from "../components/ui";
 import type {
@@ -586,67 +587,73 @@ export function MarketView({
 
   return (
     <div className="zf-market-layout">
-      <PageHeader
-        left={
-          <SegmentedControl<AssetTypeTab>
-            value={assetTab}
-            onChange={setAssetTab}
-            options={[
-              {
-                value: "workflows",
-                label: "工作流",
-                icon: <Workflow size={13} strokeWidth={1.5} />,
-                count: visibleWorkflows.length,
-              },
-              {
-                value: "agents",
-                label: "智能体",
-                icon: <Bot size={13} strokeWidth={1.5} />,
-                count: visibleAgents.length,
-              },
-            ]}
-          />
-        }
-        right={
-          <>
-            <div style={{ width: 180 }}>
-              <Input
-                leftIcon={<Search size={14} strokeWidth={1.5} />}
-                placeholder="搜索"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
+      <TitlebarPortal>
+        <div className="zf-titlebar-page-bar" data-tauri-drag-region>
+          <PageHeader
+            left={
+              <SegmentedControl<AssetTypeTab>
+                size="sm"
+                value={assetTab}
+                onChange={setAssetTab}
+                options={[
+                  {
+                    value: "workflows",
+                    label: "工作流",
+                    icon: <Workflow size={13} strokeWidth={1.5} />,
+                    count: visibleWorkflows.length,
+                  },
+                  {
+                    value: "agents",
+                    label: "智能体",
+                    icon: <Bot size={13} strokeWidth={1.5} />,
+                    count: visibleAgents.length,
+                  },
+                ]}
               />
-            </div>
-            <div style={{ width: 148 }}>
-              <Select value={pluginFilter} onChange={(e) => setPluginFilter(e.target.value)}>
-                <option value="all">全部来源</option>
-                <option value="custom">本地自定义</option>
-                {catalog.plugins.map((p) => (
-                  <option key={p.plugin_id} value={p.plugin_id}>
-                    插件：{p.plugin_id}
-                  </option>
-                ))}
-              </Select>
-            </div>
-            <Button
-              variant="secondary"
-              size="md"
-              disabled={exportBusy}
-              onClick={() => openExportModalForPlugin()}
-            >
-              <Upload size={14} strokeWidth={1.5} /> 导出
-            </Button>
-            <Button
-              variant="primary"
-              size="md"
-              disabled={exportBusy}
-              onClick={() => setImportModalOpen(true)}
-            >
-              <Download size={14} strokeWidth={1.5} /> 导入
-            </Button>
-          </>
-        }
-      />
+            }
+            right={
+              <>
+                <div style={{ width: 170 }}>
+                  <Input
+                    leftIcon={<Search size={13} strokeWidth={1.5} />}
+                    placeholder="搜索"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    style={{ height: 28, fontSize: "var(--zf-text-xs)" }}
+                  />
+                </div>
+                <div style={{ width: 140 }}>
+                  <Select size="sm" value={pluginFilter} onChange={(e) => setPluginFilter(e.target.value)}>
+                    <option value="all">全部来源</option>
+                    <option value="custom">本地自定义</option>
+                    {catalog.plugins.map((p) => (
+                      <option key={p.plugin_id} value={p.plugin_id}>
+                        插件：{p.plugin_id}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={exportBusy}
+                  onClick={() => openExportModalForPlugin()}
+                >
+                  <Upload size={13} strokeWidth={1.5} /> 导出
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={exportBusy}
+                  onClick={() => setImportModalOpen(true)}
+                >
+                  <Download size={13} strokeWidth={1.5} /> 导入
+                </Button>
+              </>
+            }
+          />
+        </div>
+      </TitlebarPortal>
 
       {assetTab === "workflows" ? (
         <div className="zf-market-grid">

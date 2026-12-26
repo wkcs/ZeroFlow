@@ -1,0 +1,136 @@
+import { useEffect, useState } from "react";
+import {
+  Activity,
+  FileCode2,
+  FileText,
+  FolderTree,
+  Layers,
+  Search,
+  Terminal,
+} from "lucide-react";
+import { api } from "../../api";
+import type { FsSearchHit } from "../../types";
+import { Badge } from "../ui";
+
+interface Props {
+  rootPath: string;
+  artifactCount: number;
+  onOpenCoreTab: (kind: "canvas" | "trace" | "artifacts" | "files" | "terminal") => void;
+  onOpenFile: (filePath: string, relPath: string) => void;
+}
+
+/** 类 Codex 内容浏览器新标签页启动器：居中文件搜索 + 快捷入口卡片 */
+export function BrowserNewTabPane({
+  rootPath,
+  artifactCount,
+  onOpenCoreTab,
+  onOpenFile,
+}: Props) {
+  const [query, setQuery] = useState("");
+  const [hits, setHits] = useState<FsSearchHit[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    const q = query.trim();
+    if (!q || !rootPath) {
+      setHits([]);
+      setLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    const timer = window.setTimeout(() => {
+      void api
+        .fsSearchFiles(rootPath, q, 16)
+        .then((res) => {
+          if (!cancelled) setHits(res);
+        })
+        .catch(() => {
+          if (!cancelled) setHits([]);
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    }, 160);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [query, rootPath]);
+
+  const trimmed = query.trim();
+
+  return (
+    <div className="zf-nt-root">
+      <div className="zf-nt-inner">
+        <div className="zf-nt-search-box">
+          <Search size={15} strokeWidth={1.6} className="zf-nt-search-icon" />
+          <input
+            type="text"
+            autoFocus
+            className="zf-nt-search-input"
+            placeholder="搜索工作区文件..."
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </div>
+
+        {trimmed ? (
+          <div className="zf-nt-results">
+            {loading ? (
+              <div className="zf-nt-empty">搜索中...</div>
+            ) : hits.length === 0 ? (
+              <div className="zf-nt-empty">未找到匹配文件</div>
+            ) : (
+              hits.map((hit) => (
+                <button
+                  key={hit.path}
+                  type="button"
+                  className="zf-nt-hit"
+                  onClick={() => onOpenFile(hit.path, hit.rel_path)}
+                >
+                  <FileText size={14} strokeWidth={1.5} style={{ color: "var(--zf-text-muted)", flexShrink: 0 }} />
+                  <span className="zf-nt-hit-name">{hit.name}</span>
+                  <span className="zf-nt-hit-path zf-mono">{hit.rel_path}</span>
+                </button>
+              ))
+            )}
+          </div>
+        ) : (
+          <div className="zf-nt-section">
+            <div className="zf-nt-section-title">打开</div>
+            <div className="zf-nt-grid">
+              <button type="button" className="zf-nt-card" onClick={() => onOpenCoreTab("canvas")}>
+                <Layers size={16} strokeWidth={1.5} />
+                <span>运行画布</span>
+              </button>
+              <button type="button" className="zf-nt-card" onClick={() => onOpenCoreTab("trace")}>
+                <Activity size={16} strokeWidth={1.5} />
+                <span>节点轨迹</span>
+              </button>
+              <button type="button" className="zf-nt-card" onClick={() => onOpenCoreTab("artifacts")}>
+                <div className="zf-nt-card-top">
+                  <FileCode2 size={16} strokeWidth={1.5} />
+                  {artifactCount > 0 && (
+                    <Badge variant="neutral" mono>
+                      {artifactCount}
+                    </Badge>
+                  )}
+                </div>
+                <span>交付件</span>
+              </button>
+              <button type="button" className="zf-nt-card" onClick={() => onOpenCoreTab("files")}>
+                <FolderTree size={16} strokeWidth={1.5} />
+                <span>工作区文件</span>
+              </button>
+              <button type="button" className="zf-nt-card" onClick={() => onOpenCoreTab("terminal")}>
+                <Terminal size={16} strokeWidth={1.5} />
+                <span>终端</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

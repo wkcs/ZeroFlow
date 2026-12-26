@@ -1,0 +1,312 @@
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  Activity,
+  ChevronLeft,
+  ChevronRight,
+  FileCode2,
+  FileText,
+  FolderTree,
+  Layers,
+  Maximize2,
+  Minimize2,
+  PanelRightClose,
+  Plus,
+  Terminal,
+  X,
+} from "lucide-react";
+import { Button } from "../ui";
+import type { ContentBrowserTab } from "./browserTypes";
+
+interface TabBarProps {
+  tabs: ContentBrowserTab[];
+  activeTabId: string;
+  maximized: boolean;
+  onActivateTab: (tabId: string) => void;
+  onCloseTab: (tabId: string) => void;
+  onAddNewTab: () => void;
+  onToggleMaximize: () => void;
+  onCollapse: () => void;
+}
+
+interface PaneProps {
+  tabs: ContentBrowserTab[];
+  activeTabId: string;
+  maximized: boolean;
+  onActivateTab: (tabId: string) => void;
+  onCloseTab: (tabId: string) => void;
+  onAddNewTab: () => void;
+  onToggleMaximize: () => void;
+  onCollapse: () => void;
+  /** 为 true 时隐藏内置标签栏（用于标签栏已上移融入窗口顶栏的场景） */
+  hideTabBar?: boolean;
+  renderTabContent: (tab: ContentBrowserTab, isActive: boolean) => ReactNode;
+}
+
+function TabIcon({ kind }: { kind: ContentBrowserTab["kind"] }) {
+  switch (kind) {
+    case "canvas":
+      return <Layers size={13} strokeWidth={1.6} />;
+    case "trace":
+      return <Activity size={13} strokeWidth={1.6} />;
+    case "artifacts":
+    case "artifact":
+      return <FileCode2 size={13} strokeWidth={1.6} />;
+    case "files":
+      return <FolderTree size={13} strokeWidth={1.6} />;
+    case "file":
+      return <FileText size={13} strokeWidth={1.6} />;
+    case "terminal":
+      return <Terminal size={13} strokeWidth={1.6} />;
+    default:
+      return <Plus size={13} strokeWidth={1.6} />;
+  }
+}
+
+/**
+ * 独立的内容浏览器多标签栏（可放在窗口顶栏右半区，也可内嵌于面板顶部）：
+ * - 非被动 wheel 监听把纵向滚轮转为横向滚动，同时兼容触控板横向滑动
+ * - 溢出时按需展示左右滚动箭头按钮，且 `+` 新建标签按钮永久固定可见
+ * - 激活标签变化时自动平滑滚入视口
+ */
+export function ContentBrowserTabBar({
+  tabs,
+  activeTabId,
+  maximized,
+  onActivateTab,
+  onCloseTab,
+  onAddNewTab,
+  onToggleMaximize,
+  onCollapse,
+}: TabBarProps) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [canScrollLeft, setCanScrollLeft] = useState(false);
+  const [canScrollRight, setCanScrollRight] = useState(false);
+
+  const syncScrollIndicators = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    setCanScrollLeft(el.scrollLeft > 2);
+    setCanScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 2);
+  }, []);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+
+    syncScrollIndicators();
+
+    // 将鼠标纵向滚轮转换为横向滚动，彻底解决多标签溢出后无法滑动的问题
+    const onWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault();
+        el.scrollLeft += e.deltaY;
+      }
+    };
+
+    const onScroll = () => syncScrollIndicators();
+    el.addEventListener("wheel", onWheel, { passive: false });
+    el.addEventListener("scroll", onScroll, { passive: true });
+
+    const ro = new ResizeObserver(syncScrollIndicators);
+    ro.observe(el);
+
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("scroll", onScroll);
+      ro.disconnect();
+    };
+  }, [syncScrollIndicators, tabs.length]);
+
+  // 激活标签变化时自动滚入可视区域
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const activeEl = el.querySelector<HTMLElement>("[aria-selected='true']");
+    activeEl?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+    const timer = window.setTimeout(syncScrollIndicators, 180);
+    return () => window.clearTimeout(timer);
+  }, [activeTabId, tabs.length, syncScrollIndicators]);
+
+  const scrollBy = (delta: number) => {
+    scrollRef.current?.scrollBy({ left: delta, behavior: "smooth" });
+  };
+
+  return (
+    <div className="zf-browser-tabbar">
+      {canScrollLeft && (
+        <button
+          type="button"
+          className="zf-browser-scroll-btn"
+          aria-label="向左滚动标签栏"
+          title="向左滚动"
+          onClick={() => scrollBy(-180)}
+        >
+          <ChevronLeft size={13} strokeWidth={1.8} />
+        </button>
+      )}
+
+      <div ref={scrollRef} className="zf-browser-tablist" role="tablist">
+        {tabs.map((tab, idx) => {
+          const active = tab.id === activeTabId;
+          const prevActive = idx > 0 && tabs[idx - 1]?.id === activeTabId;
+          return (
+            <div
+              key={tab.id}
+              role="tab"
+              aria-selected={active}
+              tabIndex={0}
+              title={tab.relPath || tab.artifactKey || tab.title}
+              className={`zf-browser-tab ${active ? "is-active" : ""} ${
+                prevActive ? "is-after-active" : ""
+              }`.trim()}
+              onClick={() => onActivateTab(tab.id)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onActivateTab(tab.id);
+                }
+              }}
+            >
+              <span className="zf-browser-tab-icon">
+                <TabIcon kind={tab.kind} />
+              </span>
+              <span className="zf-browser-tab-title">{tab.title}</span>
+              {typeof tab.count === "number" && tab.count > 0 && (
+                <span className="zf-browser-tab-count zf-tabular">{tab.count}</span>
+              )}
+              <button
+                type="button"
+                className="zf-browser-tab-close"
+                aria-label={`关闭 ${tab.title}`}
+                title="关闭标签页"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCloseTab(tab.id);
+                }}
+              >
+                <X size={11} strokeWidth={1.8} />
+              </button>
+            </div>
+          );
+        })}
+      </div>
+
+      {canScrollRight && (
+        <button
+          type="button"
+          className="zf-browser-scroll-btn"
+          aria-label="向右滚动标签栏"
+          title="向右滚动"
+          onClick={() => scrollBy(180)}
+        >
+          <ChevronRight size={13} strokeWidth={1.8} />
+        </button>
+      )}
+
+      <button
+        type="button"
+        className="zf-browser-add-btn"
+        aria-label="新建标签页"
+        title="新建标签页"
+        onClick={onAddNewTab}
+      >
+        <Plus size={14} strokeWidth={1.6} />
+      </button>
+
+      <div className="zf-browser-window-actions">
+        <Button
+          variant="ghost"
+          size="icon"
+          title={maximized ? "还原分屏" : "最大化内容浏览器"}
+          aria-label={maximized ? "还原分屏" : "最大化内容浏览器"}
+          onClick={onToggleMaximize}
+        >
+          {maximized ? (
+            <Minimize2 size={13} strokeWidth={1.6} />
+          ) : (
+            <Maximize2 size={13} strokeWidth={1.6} />
+          )}
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon"
+          title="收起右侧内容浏览器"
+          aria-label="收起右侧内容浏览器"
+          onClick={onCollapse}
+        >
+          <PanelRightClose size={14} strokeWidth={1.6} />
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 右侧内容浏览器容器：
+ * - 支持将标签栏上移融入窗口顶栏（`hideTabBar`）
+ * - 对 terminal 标签页保活挂载，切换标签不丢失 PTY 会话与输出历史
+ */
+export function ContentBrowserPane({
+  tabs,
+  activeTabId,
+  maximized,
+  onActivateTab,
+  onCloseTab,
+  onAddNewTab,
+  onToggleMaximize,
+  onCollapse,
+  hideTabBar = false,
+  renderTabContent,
+}: PaneProps) {
+  const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0] ?? null;
+  const terminalTabs = tabs.filter((t) => t.kind === "terminal");
+
+  return (
+    <section className="zf-browser-pane" aria-label="内容浏览器">
+      {!hideTabBar && (
+        <ContentBrowserTabBar
+          tabs={tabs}
+          activeTabId={activeTabId}
+          maximized={maximized}
+          onActivateTab={onActivateTab}
+          onCloseTab={onCloseTab}
+          onAddNewTab={onAddNewTab}
+          onToggleMaximize={onToggleMaximize}
+          onCollapse={onCollapse}
+        />
+      )}
+
+      <div className="zf-browser-body">
+        {/* 终端标签保活挂载，切换标签不丢失输出与 PTY 会话 */}
+        {terminalTabs.map((tTab) => {
+          const isActive = activeTab?.id === tTab.id;
+          return (
+            <div
+              key={tTab.id}
+              className="zf-browser-content-slot"
+              style={{ display: isActive ? "flex" : "none" }}
+            >
+              {renderTabContent(tTab, isActive)}
+            </div>
+          );
+        })}
+
+        {/* 其余标签按需渲染 */}
+        {activeTab && activeTab.kind !== "terminal" && (
+          <div key={activeTab.id} className="zf-browser-content-slot">
+            {renderTabContent(activeTab, true)}
+          </div>
+        )}
+
+        {!activeTab && (
+          <div className="zf-browser-empty-wrap">
+            <Button variant="secondary" size="sm" onClick={onAddNewTab}>
+              <Plus size={13} /> 打开新标签页
+            </Button>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

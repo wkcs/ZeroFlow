@@ -36,6 +36,7 @@ import {
   SegmentedControl,
   Select,
   StatusBadge,
+  TitlebarPortal,
   toast,
 } from "../components/ui";
 import type {
@@ -346,109 +347,115 @@ export function OpsConsoleView({
 
   return (
     <div className="zf-ops-root">
-      {/* 单行紧凑顶栏：统一使用 PageHeader */}
-      <PageHeader
-        left={
-          <SegmentedControl<OpsSection>
-            value={section}
-            onChange={setSection}
-            options={[
-              {
-                value: "health",
-                label: "运行健康",
-                icon: <Activity size={13} strokeWidth={1.5} />,
-                count: healthItems.length > 0 ? healthItems.length : undefined,
-              },
-              { value: "worktrees", label: "Worktree", icon: <GitBranch size={13} strokeWidth={1.5} /> },
-              { value: "metrics", label: "工程度量", icon: <BarChart3 size={13} strokeWidth={1.5} /> },
-              {
-                value: "notifications",
-                label: "告警通道",
-                icon: <Bell size={13} strokeWidth={1.5} />,
-                count: enabledChannelsCount > 0 ? enabledChannelsCount : undefined,
-              },
-            ]}
+      {/* 单行工具栏上移融入窗口顶栏 */}
+      <TitlebarPortal>
+        <div className="zf-titlebar-page-bar" data-tauri-drag-region>
+          <PageHeader
+            left={
+              <SegmentedControl<OpsSection>
+                size="sm"
+                value={section}
+                onChange={setSection}
+                options={[
+                  {
+                    value: "health",
+                    label: "运行健康",
+                    icon: <Activity size={13} strokeWidth={1.5} />,
+                    count: healthItems.length > 0 ? healthItems.length : undefined,
+                  },
+                  { value: "worktrees", label: "Worktree", icon: <GitBranch size={13} strokeWidth={1.5} /> },
+                  { value: "metrics", label: "工程度量", icon: <BarChart3 size={13} strokeWidth={1.5} /> },
+                  {
+                    value: "notifications",
+                    label: "告警通道",
+                    icon: <Bell size={13} strokeWidth={1.5} />,
+                    count: enabledChannelsCount > 0 ? enabledChannelsCount : undefined,
+                  },
+                ]}
+              />
+            }
+            right={
+              <>
+                {section === "health" && (
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    disabled={loadingHealth}
+                    title="刷新（每 5 秒自动同步）"
+                    aria-label="刷新"
+                    onClick={() => void loadHealth()}
+                  >
+                    <RefreshCw size={14} strokeWidth={1.5} className={loadingHealth ? "zf-spin" : ""} />
+                  </Button>
+                )}
+
+                {section === "worktrees" && (
+                  <>
+                    <div style={{ width: 156 }}>
+                      <Select size="sm" value={wtWsId} onChange={(e) => setWtWsId(e.target.value)}>
+                        {workspaces.map((w) => (
+                          <option key={w.id} value={w.id}>
+                            {w.name}
+                          </option>
+                        ))}
+                      </Select>
+                    </div>
+                    <div style={{ width: 112 }}>
+                      <Input
+                        value={mergeTargetBranch}
+                        onChange={(e) => setMergeTargetBranch(e.target.value)}
+                        placeholder="目标分支"
+                        style={{ height: 26, fontSize: "var(--zf-text-xs)" }}
+                      />
+                    </div>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      disabled={loadingWt || !wtWsId}
+                      title="扫描 Worktree"
+                      aria-label="扫描"
+                      onClick={() => void loadWorktrees(wtWsId)}
+                    >
+                      <RefreshCw size={14} strokeWidth={1.5} className={loadingWt ? "zf-spin" : ""} />
+                    </Button>
+                  </>
+                )}
+
+                {section === "metrics" && (
+                  <>
+                    <div style={{ width: 220 }}>
+                      <Select size="sm" value={metricsFlowId} onChange={(e) => setMetricsFlowId(e.target.value)}>
+                        <option value="all">全部项目聚合</option>
+                        {flowOverviews.map((o) => (
+                          <option key={o.flow.flow_id} value={o.flow.flow_id}>
+                            {o.workspace_name} · {o.flow.workflow_name}
+                          </option>
+                        ))}
+                      </Select>
+                    </div>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      disabled={loadingMetrics}
+                      title="刷新度量"
+                      aria-label="刷新"
+                      onClick={() => void loadMetrics(metricsFlowId)}
+                    >
+                      <RefreshCw size={14} strokeWidth={1.5} className={loadingMetrics ? "zf-spin" : ""} />
+                    </Button>
+                  </>
+                )}
+
+                {section === "notifications" && selectedChId !== null && (
+                  <Button variant="secondary" size="sm" onClick={() => selectChannelForEdit(null)}>
+                    <Plus size={13} strokeWidth={1.5} /> 新建通道
+                  </Button>
+                )}
+              </>
+            }
           />
-        }
-        right={
-          <>
-            {section === "health" && (
-              <Button
-                variant="ghost"
-                size="icon-md"
-                disabled={loadingHealth}
-                title="刷新（每 5 秒自动同步）"
-                aria-label="刷新"
-                onClick={() => void loadHealth()}
-              >
-                <RefreshCw size={14} strokeWidth={1.5} className={loadingHealth ? "zf-spin" : ""} />
-              </Button>
-            )}
-
-            {section === "worktrees" && (
-              <>
-                <div style={{ width: 160 }}>
-                  <Select value={wtWsId} onChange={(e) => setWtWsId(e.target.value)}>
-                    {workspaces.map((w) => (
-                      <option key={w.id} value={w.id}>
-                        {w.name}
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-                <div style={{ width: 120 }}>
-                  <Input
-                    value={mergeTargetBranch}
-                    onChange={(e) => setMergeTargetBranch(e.target.value)}
-                    placeholder="目标分支"
-                  />
-                </div>
-                <Button
-                  variant="ghost"
-                  size="icon-md"
-                  disabled={loadingWt || !wtWsId}
-                  title="扫描 Worktree"
-                  aria-label="扫描"
-                  onClick={() => void loadWorktrees(wtWsId)}
-                >
-                  <RefreshCw size={14} strokeWidth={1.5} className={loadingWt ? "zf-spin" : ""} />
-                </Button>
-              </>
-            )}
-
-            {section === "metrics" && (
-              <>
-                <div style={{ width: 240 }}>
-                  <Select value={metricsFlowId} onChange={(e) => setMetricsFlowId(e.target.value)}>
-                    <option value="all">全部项目聚合</option>
-                    {flowOverviews.map((o) => (
-                      <option key={o.flow.flow_id} value={o.flow.flow_id}>
-                        {o.workspace_name} · {o.flow.workflow_name}
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-                <Button
-                  variant="ghost"
-                  size="icon-md"
-                  disabled={loadingMetrics}
-                  title="刷新度量"
-                  aria-label="刷新"
-                  onClick={() => void loadMetrics(metricsFlowId)}
-                >
-                  <RefreshCw size={14} strokeWidth={1.5} className={loadingMetrics ? "zf-spin" : ""} />
-                </Button>
-              </>
-            )}
-
-            {section === "notifications" && selectedChId !== null && (
-              <Button variant="secondary" size="md" onClick={() => selectChannelForEdit(null)}>
-                <Plus size={14} strokeWidth={1.5} /> 新建通道
-              </Button>
-            )}
-          </>
-        }
-      />
+        </div>
+      </TitlebarPortal>
 
       {/* Tab 1: 运行健康 */}
       {section === "health" && (

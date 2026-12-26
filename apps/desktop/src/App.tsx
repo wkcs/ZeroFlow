@@ -49,6 +49,7 @@ import {
   Kbd,
   Modal,
   Select,
+  TitlebarSlotProvider,
   ToastHost,
   toast,
 } from "./components/ui";
@@ -804,13 +805,14 @@ export function App() {
   const filterNeedle = sessionFilter.trim().toLowerCase();
 
   return (
-    <div
-      className={`zf-window-frame ${isTauriEnv() ? "is-tauri" : ""} ${
-        windowMaximized ? "is-maximized" : ""
-      } ${remoteKind === "ssh" ? "is-remote-ssh" : ""} ${
-        remoteKind === "wsl" ? "is-remote-wsl" : ""
-      }`.trim()}
-    >
+    <TitlebarSlotProvider>
+      <div
+        className={`zf-window-frame ${isTauriEnv() ? "is-tauri" : ""} ${
+          windowMaximized ? "is-maximized" : ""
+        } ${remoteKind === "ssh" ? "is-remote-ssh" : ""} ${
+          remoteKind === "wsl" ? "is-remote-wsl" : ""
+        }`.trim()}
+      >
       <WindowTitleBar
         sidebarCollapsed={sidebarCollapsed}
         onToggleSidebar={toggleSidebar}
@@ -1290,7 +1292,7 @@ export function App() {
       </aside>
 
       <main className="zf-main-shell">
-        <div className="zf-content-viewport">
+        <div className={`zf-content-viewport ${tab === "flow" ? "is-flow-viewport" : ""}`.trim()}>
           {tab === "tower" && (
             <div key="tower" className="zf-view-enter">
             <ControlTowerView
@@ -1744,6 +1746,7 @@ export function App() {
           setTab("tower");
         }}
       />
-    </div>
+      </div>
+    </TitlebarSlotProvider>
   );
 }

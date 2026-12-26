@@ -7,6 +7,7 @@ pub mod protocol;
 pub mod server;
 pub mod service;
 pub mod state;
+pub mod terminal;
 
 pub use assets::{
     embedded_assets_fingerprint, materialize_embedded_assets,
@@ -17,9 +18,11 @@ pub use service::{
     AgentProfileInput, ArtifactPreviewDto, AssetAgentDto, AssetMarketCatalogDto,
     AssetPluginExportResultDto, AssetPluginSummaryDto, AssetWorkflowDto, ChatAttachmentInput,
     ChatAttachmentPreviewDto, ExecuteOutcomeDto, ExportCustomAssetPluginInput, FlowDetailDto,
-    FsDirListingDto, FsEntryDto, HostInfoDto, MarketPublishParams, MergedConfigPreviewDto,
-    ModelDescriptorDto, RecoveryDto, RuntimeCapabilityDto, RuntimeCommandsResultDto,
-    RuntimeConfigInput, RuntimeInfoDto, RuntimeViewDto, SharedMcpInput,
-    SlashCommandDescriptorDto, WorkflowValidationDto, WorkspaceConfigInput,
+    FsDirListingDto, FsEntryDto, FsFileContentDto, FsSearchHitDto, HostInfoDto,
+    MarketPublishParams, MergedConfigPreviewDto, ModelDescriptorDto, RecoveryDto,
+    RuntimeCapabilityDto, RuntimeCommandsResultDto, RuntimeConfigInput, RuntimeInfoDto,
+    RuntimeViewDto, SharedMcpInput, SlashCommandDescriptorDto, WorkflowValidationDto,
+    WorkspaceConfigInput,
 };
 pub use state::{NotifyEventDto, WorkbenchBackend, WorkbenchEvent};
+pub use terminal::{PtyOpenResultDto, PtyOutputEventDto};

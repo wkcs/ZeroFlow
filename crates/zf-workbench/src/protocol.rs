@@ -93,6 +93,75 @@ pub async fn dispatch_rpc(
             let p: P = parse_params(params)?;
             to_json(backend.svc_fs_list_dir(p.path.as_deref(), p.include_files, p.show_hidden)?)
         }
+        "fs_read_file" => {
+            #[derive(Deserialize)]
+            struct P {
+                path: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_fs_read_file(&p.path)?)
+        }
+        "fs_search_files" => {
+            #[derive(Deserialize)]
+            struct P {
+                root_path: String,
+                #[serde(default)]
+                query: String,
+                #[serde(default)]
+                limit: Option<usize>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_fs_search_files(&p.root_path, &p.query, p.limit.unwrap_or(40))?)
+        }
+        "pty_open" => {
+            #[derive(Deserialize)]
+            struct P {
+                session_id: String,
+                cwd: String,
+                #[serde(default = "default_pty_cols")]
+                cols: u16,
+                #[serde(default = "default_pty_rows")]
+                rows: u16,
+            }
+            fn default_pty_cols() -> u16 {
+                80
+            }
+            fn default_pty_rows() -> u16 {
+                24
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_pty_open(&p.session_id, &p.cwd, p.cols, p.rows).await?)
+        }
+        "pty_write" => {
+            #[derive(Deserialize)]
+            struct P {
+                session_id: String,
+                data: String,
+            }
+            let p: P = parse_params(params)?;
+            backend.svc_pty_write(&p.session_id, &p.data).await?;
+            Ok(serde_json::Value::Null)
+        }
+        "pty_resize" => {
+            #[derive(Deserialize)]
+            struct P {
+                session_id: String,
+                cols: u16,
+                rows: u16,
+            }
+            let p: P = parse_params(params)?;
+            backend.svc_pty_resize(&p.session_id, p.cols, p.rows).await?;
+            Ok(serde_json::Value::Null)
+        }
+        "pty_close" => {
+            #[derive(Deserialize)]
+            struct P {
+                session_id: String,
+            }
+            let p: P = parse_params(params)?;
+            backend.svc_pty_close(&p.session_id).await?;
+            Ok(serde_json::Value::Null)
+        }
         "list_workspaces" => to_json(backend.svc_list_workspaces()?),
         "register_workspace" => {
             #[derive(Deserialize)]

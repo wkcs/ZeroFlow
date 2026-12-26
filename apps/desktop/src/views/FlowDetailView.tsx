@@ -13,18 +13,10 @@ import {
   ArrowLeft,
   BookMarked,
   Bot,
-  Check,
-  Columns2,
-  Copy,
-  Eye,
-  FileCode2,
-  FileText,
   FolderTree,
-  GitCompare,
-  Layers,
   Maximize2,
-  MessageSquare,
   Moon,
+  PanelRightOpen,
   RotateCcw,
   Save,
   Shield,
@@ -34,13 +26,24 @@ import {
 import { api, subscribeTauriEvent } from "../api";
 import {
   ArtifactPreview,
-  ArtifactTypeIcon,
   type ArtifactPreviewMode,
 } from "../components/artifacts/ArtifactPreview";
+import { ArtifactsBrowserPane } from "../components/browser/ArtifactsBrowserPane";
+import { BrowserNewTabPane } from "../components/browser/BrowserNewTabPane";
+import {
+  ContentBrowserPane,
+  ContentBrowserTabBar,
+} from "../components/browser/ContentBrowserPane";
+import { WorkspaceFileTreePane } from "../components/browser/WorkspaceFileTreePane";
+import { WorkspaceFileViewerPane } from "../components/browser/WorkspaceFileViewerPane";
+import { WorkspaceTerminalPane } from "../components/browser/WorkspaceTerminalPane";
+import {
+  createDefaultBrowserTabs,
+  type ContentBrowserTab,
+} from "../components/browser/browserTypes";
 import { InlineAgentDrawer } from "../components/config/InlineAgentDrawer";
 import { ChatComposer } from "../components/chat/ChatComposer";
 import { InlineApprovalDock } from "../components/chat/InlineApprovalDock";
-import { MarkdownContent } from "../components/chat/MarkdownContent";
 import {
   T3MessagesTimeline,
   type UndoAssistantPayload,
@@ -60,18 +63,15 @@ import {
   Button,
   Card,
   Checkbox,
-  CodeBlock,
   EmptyState,
   Field,
   Input,
   Modal,
-  Panel,
-  PanelBody,
-  PanelHeader,
   SegmentedControl,
   Select,
   StatusBadge,
   Textarea,
+  TitlebarPortal,
   resolveNodeDisplayStatus,
   toast,
 } from "../components/ui";
@@ -94,8 +94,6 @@ import type {
   WorkspaceRecord,
 } from "../types";
 import { resolveAgentProfile } from "../components/studio/studioModel";
-
-type FlowViewMode = "split" | "canvas" | "chat";
 
 interface Props {
   workspaceId: string;
@@ -168,11 +166,11 @@ function hasActiveInSubtree(
   return false;
 }
 
-const RIGHT_PANE_WIDTH_STORAGE_KEY = "zeroflow.flowDetail.rightPaneWidth.v4";
-const DEFAULT_RIGHT_PANE_WIDTH = 460;
-const MIN_CENTER_PANE_WIDTH = 420;
+const RIGHT_PANE_WIDTH_STORAGE_KEY = "zeroflow.flowDetail.browserWidth.v5";
+const DEFAULT_RIGHT_PANE_WIDTH = 560;
+const MIN_CENTER_PANE_WIDTH = 360;
 const MIN_RIGHT_PANE_WIDTH = 340;
-const RESIZER_SIZE = 10;
+const RESIZER_SIZE = 9;
 
 function clamp(val: number, min: number, max: number): number {
   if (max < min) return min;
@@ -495,7 +493,6 @@ export function FlowDetailView({
   onOpenPlaybookInStudio,
 }: Props) {
   const [detail, setDetail] = useState<FlowDetail | null>(null);
-  const [viewMode, setViewMode] = useState<FlowViewMode>("split");
   const [recovering, setRecovering] = useState(false);
   const [agentDrawer, setAgentDrawer] = useState<{
     open: boolean;
@@ -523,18 +520,19 @@ export function FlowDetailView({
   const [providerCommands, setProviderCommands] = useState<SlashCommandDescriptor[]>([]);
   const [providerCommandsLoading, setProviderCommandsLoading] = useState<boolean>(false);
   const [sharedSkills, setSharedSkills] = useState<SharedSkill[]>([]);
-  const [rightOpen, setRightOpen] = useState(true);
-  const [rightTab, setRightTab] = useState<"chat" | "subagent" | "artifacts" | "docs">("chat");
-  const [docTab, setDocTab] = useState<"readme" | "resume">("readme");
-  const [docViewMode, setDocViewMode] = useState<"rendered" | "source">("rendered");
-  const [docCopied, setDocCopied] = useState(false);
-  const [docModalOpen, setDocModalOpen] = useState(false);
-  const [previewTarget, setPreviewTarget] = useState<{
+  const [browserOpen, setBrowserOpen] = useState(true);
+  const [browserMaximized, setBrowserMaximized] = useState(false);
+  const [browserTabs, setBrowserTabs] = useState<ContentBrowserTab[]>(() =>
+    createDefaultBrowserTabs(flowId, 0)
+  );
+  const [activeBrowserTabId, setActiveBrowserTabId] = useState<string>("core:canvas");
+  const [artifactModalTarget, setArtifactModalTarget] = useState<{
     artifactKey: string;
     version: number;
     mode: ArtifactPreviewMode;
   } | null>(null);
-  const [artifactModalOpen, setArtifactModalOpen] = useState(false);
+  const termSeqRef = useRef<number>(2);
+  const newTabSeqRef = useRef<number>(1);
   const [resilienceModalOpen, setResilienceModalOpen] = useState(false);
   const [editAutonomy, setEditAutonomy] = useState<AutonomyProfile>("standard");
   const [editMaxRetries, setEditMaxRetries] = useState<number>(0);
@@ -628,27 +626,198 @@ export function FlowDetailView({
     return () => ro.disconnect();
   }, [detail?.flow.flow_id]);
 
-  // 快捷键 1 / 2 / 3 切换协同分屏 / 全屏画布 / 专注对话
+  // 打开或聚焦核心内容浏览器标签（画布 / 轨迹 / 交付件 / 文件 / 终端）
+  const openCoreBrowserTab = useCallback(
+    (kind: "canvas" | "trace" | "artifacts" | "files" | "terminal") => {
+      const id = `core:${kind}`;
+      const titleMap: Record<typeof kind, string> = {
+        canvas: "画布",
+        trace: "轨迹",
+        artifacts: "交付件",
+        files: "文件",
+        terminal: "终端",
+      };
+      setBrowserOpen(true);
+      setBrowserTabs((prev) => {
+        if (prev.some((t) => t.id === id)) return prev;
+        const created: ContentBrowserTab =
+          kind === "terminal"
+            ? { id, kind, title: titleMap[kind], sessionId: `term:${flowId}:1` }
+            : { id, kind, title: titleMap[kind] };
+        return [...prev, created];
+      });
+      setActiveBrowserTabId(id);
+    },
+    [flowId]
+  );
+
+  // 打开独立工作区文件预览标签（同路径复用）
+  const openWorkspaceFileTab = useCallback((filePath: string, relPath: string) => {
+    const id = `file:${filePath}`;
+    const baseName = relPath.split(/[\\/]/).pop() || filePath.split(/[\\/]/).pop() || "文件";
+    setBrowserOpen(true);
+    setBrowserTabs((prev) => {
+      if (prev.some((t) => t.id === id)) return prev;
+      return [...prev, { id, kind: "file", title: baseName, filePath, relPath }];
+    });
+    setActiveBrowserTabId(id);
+  }, []);
+
+  // 打开独立交付件预览标签（同 artifactKey 复用）
+  const openArtifactBrowserTab = useCallback(
+    (rec: ArtifactVersionRecord, mode: ArtifactPreviewMode = "preview") => {
+      const id = `artifact:${rec.artifact_key}`;
+      setBrowserOpen(true);
+      setBrowserTabs((prev) => {
+        const exists = prev.find((t) => t.id === id);
+        if (exists) {
+          return prev.map((t) =>
+            t.id === id
+              ? { ...t, version: rec.version, initialMode: mode }
+              : t
+          );
+        }
+        return [
+          ...prev,
+          {
+            id,
+            kind: "artifact",
+            title: rec.name || rec.artifact_key,
+            artifactKey: rec.artifact_key,
+            version: rec.version,
+            initialMode: mode,
+          },
+        ];
+      });
+      setActiveBrowserTabId(id);
+    },
+    []
+  );
+
+  const handleCloseBrowserTab = useCallback(
+    (tabId: string) => {
+      setBrowserTabs((prev) => {
+        const target = prev.find((t) => t.id === tabId);
+        if (target?.kind === "terminal" && target.sessionId) {
+          void api.ptyClose(target.sessionId).catch(() => {});
+        }
+        const idx = prev.findIndex((t) => t.id === tabId);
+        const next = prev.filter((t) => t.id !== tabId);
+        if (activeBrowserTabId === tabId) {
+          const fallback = next[Math.min(idx, next.length - 1)] ?? null;
+          setActiveBrowserTabId(fallback?.id ?? "");
+        }
+        return next;
+      });
+    },
+    [activeBrowserTabId]
+  );
+
+  const handleAddBrowserNewTab = useCallback(() => {
+    const id = `newtab:${newTabSeqRef.current++}`;
+    setBrowserOpen(true);
+    setBrowserTabs((prev) => [...prev, { id, kind: "newtab", title: "新标签页" }]);
+    setActiveBrowserTabId(id);
+  }, []);
+
+  const handleAddTerminalTab = useCallback(() => {
+    const num = termSeqRef.current++;
+    const id = `term:${flowId}:${num}`;
+    setBrowserOpen(true);
+    setBrowserTabs((prev) => [
+      ...prev,
+      { id, kind: "terminal", title: `终端 ${num}`, sessionId: id },
+    ]);
+    setActiveBrowserTabId(id);
+  }, [flowId]);
+
+  // 将“新标签页”原地替换为选中的面板或文件
+  const replaceNewTabOrOpen = useCallback(
+    (
+      newTabId: string,
+      target:
+        | { mode: "core"; kind: "canvas" | "trace" | "artifacts" | "files" | "terminal" }
+        | { mode: "file"; filePath: string; relPath: string }
+    ) => {
+      if (target.mode === "core") {
+        const existingId = `core:${target.kind}`;
+        const hasExisting = browserTabs.some((t) => t.id === existingId);
+        if (hasExisting) {
+          setBrowserTabs((prev) => prev.filter((t) => t.id !== newTabId));
+          setActiveBrowserTabId(existingId);
+          return;
+        }
+        const titleMap = {
+          canvas: "画布",
+          trace: "轨迹",
+          artifacts: "交付件",
+          files: "文件",
+          terminal: "终端",
+        };
+        const created: ContentBrowserTab =
+          target.kind === "terminal"
+            ? {
+                id: existingId,
+                kind: "terminal",
+                title: titleMap[target.kind],
+                sessionId: `term:${flowId}:${termSeqRef.current++}`,
+              }
+            : { id: existingId, kind: target.kind, title: titleMap[target.kind] };
+        setBrowserTabs((prev) => prev.map((t) => (t.id === newTabId ? created : t)));
+        setActiveBrowserTabId(existingId);
+        return;
+      }
+
+      const fileTabId = `file:${target.filePath}`;
+      const hasFile = browserTabs.some((t) => t.id === fileTabId);
+      if (hasFile) {
+        setBrowserTabs((prev) => prev.filter((t) => t.id !== newTabId));
+        setActiveBrowserTabId(fileTabId);
+        return;
+      }
+      const baseName =
+        target.relPath.split(/[\\/]/).pop() ||
+        target.filePath.split(/[\\/]/).pop() ||
+        "文件";
+      setBrowserTabs((prev) =>
+        prev.map((t) =>
+          t.id === newTabId
+            ? {
+                id: fileTabId,
+                kind: "file",
+                title: baseName,
+                filePath: target.filePath,
+                relPath: target.relPath,
+              }
+            : t
+        )
+      );
+      setActiveBrowserTabId(fileTabId);
+    },
+    [browserTabs, flowId]
+  );
+
+  // 快捷键 1 / 2 / 3 快速切换右侧浏览器：画布 / 轨迹 / 交付件；4 文件；5 终端
   useEffect(() => {
     if (!isVisible) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
-      const tag = (e.target as HTMLElement | null)?.tagName;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (e.key === "1") {
-        setViewMode("split");
-        setRightOpen(true);
-      } else if (e.key === "2") {
-        setViewMode("canvas");
-      } else if (e.key === "3") {
-        setViewMode("chat");
-      }
+      // 跳过内嵌 xterm 终端内部按键，避免干扰 Shell 输入
+      if (target?.closest(".xterm")) return;
+      if (e.key === "1") openCoreBrowserTab("canvas");
+      else if (e.key === "2") openCoreBrowserTab("trace");
+      else if (e.key === "3") openCoreBrowserTab("artifacts");
+      else if (e.key === "4") openCoreBrowserTab("files");
+      else if (e.key === "5") openCoreBrowserTab("terminal");
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isVisible]);
+  }, [isVisible, openCoreBrowserTab]);
 
-  // 支持从运行态势大盘或决策收件箱直跳具体节点
+  // 支持从运行态势大盘或决策收件箱直跳具体节点轨迹
   useEffect(() => {
     if (!focusNodeKey || !detail) return;
     const found = detail.nodes.find((n) => n.node_key === focusNodeKey);
@@ -657,14 +826,12 @@ export function FlowDetailView({
       if (found.parent_node_key) {
         setTopoScopeKey(found.parent_node_key);
       }
-      setViewMode("split");
-      setRightOpen(true);
-      setRightTab("subagent");
+      openCoreBrowserTab("trace");
     }
     onFocusNodeConsumed?.();
-  }, [focusNodeKey, detail, onFocusNodeConsumed]);
+  }, [focusNodeKey, detail, onFocusNodeConsumed, openCoreBrowserTab]);
 
-  // Reset per-flow UI state & preview modals when switching flows
+  // 切换会话时重置本会话临时预览标签与终端会话
   useEffect(() => {
     loadSeqRef.current += 1;
     detailRef.current = null;
@@ -676,9 +843,11 @@ export function FlowDetailView({
     setCenterOrchKey(null);
     setSubMessages([]);
     setCenterOrchMessages([]);
-    setPreviewTarget(null);
-    setArtifactModalOpen(false);
-    setDocModalOpen(false);
+    setArtifactModalTarget(null);
+    setBrowserTabs(createDefaultBrowserTabs(flowId, 0));
+    setActiveBrowserTabId("core:canvas");
+    setBrowserMaximized(false);
+    termSeqRef.current = 2;
   }, [flowId, clearAllLiveState]);
 
   useEffect(() => {
@@ -1416,8 +1585,7 @@ export function FlowDetailView({
     if (!detail) return false;
     switch (cmd.command) {
       case "/diff": {
-        setRightOpen(true);
-        setRightTab("artifacts");
+        openCoreBrowserTab("artifacts");
         return true;
       }
       default:
@@ -1445,28 +1613,44 @@ export function FlowDetailView({
       list.push(a);
       byKey.set(a.artifact_key, list);
     }
-    return Array.from(byKey.entries()).map(([key, versions]) => {
+    return Array.from(byKey.entries()).map(([artifactKey, versions]) => {
       const sorted = [...versions].sort((a, b) => b.version - a.version);
       return {
-        key,
+        artifactKey,
         latest: sorted[0],
         versions: sorted,
       };
     });
   }, [detail?.artifacts]);
 
-  const activePreviewGroup = useMemo(() => {
-    if (!previewTarget) return null;
-    return groupedArtifacts.find((g) => g.key === previewTarget.artifactKey) ?? null;
-  }, [groupedArtifacts, previewTarget]);
+  // 同步交付件总数角标到浏览器“交付件”标签上
+  useEffect(() => {
+    const count = groupedArtifacts.length;
+    setBrowserTabs((prev) => {
+      let changed = false;
+      const next = prev.map((t) => {
+        if (t.id === "core:artifacts" && t.count !== count) {
+          changed = true;
+          return { ...t, count };
+        }
+        return t;
+      });
+      return changed ? next : prev;
+    });
+  }, [groupedArtifacts.length]);
 
-  const activePreviewRecord = useMemo(() => {
-    if (!previewTarget || !activePreviewGroup) return null;
+  const modalArtifactGroup = useMemo(() => {
+    if (!artifactModalTarget) return null;
+    return groupedArtifacts.find((g) => g.artifactKey === artifactModalTarget.artifactKey) ?? null;
+  }, [groupedArtifacts, artifactModalTarget]);
+
+  const modalArtifactRecord = useMemo(() => {
+    if (!artifactModalTarget || !modalArtifactGroup) return null;
     return (
-      activePreviewGroup.versions.find((v) => v.version === previewTarget.version) ??
-      activePreviewGroup.latest
+      modalArtifactGroup.versions.find((v) => v.version === artifactModalTarget.version) ??
+      modalArtifactGroup.latest
     );
-  }, [activePreviewGroup, previewTarget]);
+  }, [modalArtifactGroup, artifactModalTarget]);
 
   const effectiveRightPaneWidth = useMemo(
     () => computeEffectiveRightPaneWidth(rightPaneWidth, splitContainerWidth),
@@ -1545,37 +1729,21 @@ export function FlowDetailView({
     [splitContainerWidth]
   );
 
-  const openArtifactPreview = useCallback(
-    (
-      rec: ArtifactVersionRecord,
-      mode: ArtifactPreviewMode = "preview",
-      openModal = false
-    ) => {
-      setPreviewTarget({
-        artifactKey: rec.artifact_key,
-        version: rec.version,
-        mode,
-      });
-      if (openModal) {
-        setArtifactModalOpen(true);
-      }
+  const handleSelectTraceNode = useCallback(
+    (nodeKey: string) => {
+      setSelectedNode(nodeKey);
+      openCoreBrowserTab("trace");
     },
-    []
+    [openCoreBrowserTab]
   );
 
-  const handleSelectTraceNode = useCallback((nodeKey: string) => {
-    setSelectedNode(nodeKey);
-    if (viewMode === "canvas") setViewMode("split");
-    setRightOpen(true);
-    setRightTab("subagent");
-  }, [viewMode]);
-
-  const handleViewWorkflowOrchestrator = useCallback((nodeKey: string) => {
-    setSelectedNode(nodeKey);
-    if (viewMode === "canvas") setViewMode("split");
-    setRightOpen(true);
-    setRightTab("subagent");
-  }, [viewMode]);
+  const handleViewWorkflowOrchestrator = useCallback(
+    (nodeKey: string) => {
+      setSelectedNode(nodeKey);
+      openCoreBrowserTab("trace");
+    },
+    [openCoreBrowserTab]
+  );
 
   const displayedOrchMessages = useMemo(() => {
     const persistedHumanArrived = Boolean(
@@ -1664,19 +1832,6 @@ export function FlowDetailView({
     );
   }
 
-  const activeDocTitle = docTab === "readme" ? "README.md" : "RESUME.md";
-  const activeDocContent = docTab === "readme" ? detail.readme_md : detail.resume_md;
-
-  const handleCopyDoc = async () => {
-    try {
-      await navigator.clipboard.writeText(activeDocContent);
-      setDocCopied(true);
-      window.setTimeout(() => setDocCopied(false), 1500);
-    } catch {
-      // ignore clipboard errors
-    }
-  };
-
   const workflowNodes = detail.nodes.filter((n) => n.kind === "workflow");
   const taskNodes = detail.nodes.filter((n) => n.kind === "task");
   const activeRightSubTurn = selectedNode ? liveSubTurns[`node:${selectedNode}`] ?? null : null;
@@ -1743,7 +1898,6 @@ export function FlowDetailView({
   const workNodes = detail.nodes.filter((n) => n.kind !== "start" && n.kind !== "end");
   const completedWorkCount = workNodes.filter((n) => n.status === "completed").length;
   const interruptedNodes = workNodes.filter((n) => n.status === "interrupted");
-  const topStages = workNodes.filter((n) => !n.parent_node_key);
   const pendingApprovalCount = detail.approvals.filter((a) => a.status === "pending").length;
 
   const renderChatPaneBody = () => (
@@ -1771,7 +1925,7 @@ export function FlowDetailView({
                   size="xs"
                   onClick={() => {
                     setTopoScopeKey(centerOrchNode.node_key);
-                    if (viewMode === "chat") setViewMode("split");
+                    openCoreBrowserTab("canvas");
                   }}
                 >
                   <FolderTree size={11} /> 定位拓扑
@@ -1949,710 +2103,527 @@ export function FlowDetailView({
     }
   };
 
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
-      {/* 顶栏：单行状态与三态视图切换 */}
-      <div className="zf-flow-command-bar">
-        <div className="zf-flow-command-left">
-          <Workflow size={15} strokeWidth={1.5} style={{ flexShrink: 0, color: "var(--zf-text-secondary)" }} />
-          <strong className="zf-truncate" style={{ fontSize: "var(--zf-text-sm)" }} title={`${detail.flow.workflow_name} (${detail.flow.flow_id})`}>
-            {detail.flow.workflow_name}
-          </strong>
-          <StatusBadge status={detail.flow.status} />
-          <button
-            type="button"
-            className={`zf-ops-autonomy-pill is-${flowResilienceState.autonomy}`}
-            title="运行策略"
-            onClick={openResilienceModal}
-          >
-            {flowResilienceState.autonomy === "unattended_overnight" ? (
-              <Moon size={12} strokeWidth={1.5} />
-            ) : (
-              <Shield size={12} strokeWidth={1.5} />
-            )}
-            <span>
-              {flowResilienceState.autonomy === "strict"
-                ? "严控"
-                : flowResilienceState.autonomy === "unattended_overnight"
-                ? "过夜"
-                : "标准"}
-            </span>
-          </button>
-          <span className="zf-mono zf-tabular zf-text-xs zf-text-muted" style={{ whiteSpace: "nowrap", flexShrink: 0 }}>
-            {completedWorkCount}/{workNodes.length}
-          </span>
-          {detail.flow.total_reworks > 0 && (
-            <Badge variant="warn" className="zf-tabular">
-              返工 {detail.flow.total_reworks}
-            </Badge>
-          )}
-          {pendingApprovalCount > 0 && (
-            <button
-              type="button"
-              className="zf-flow-approval-pill"
-              onClick={onOpenApprovals}
-            >
-              <AlertTriangle size={12} strokeWidth={1.5} /> {pendingApprovalCount} 待审
-            </button>
-          )}
-        </div>
+  const renderBrowserTabContent = (tabItem: ContentBrowserTab, tabActive: boolean) => {
+    switch (tabItem.kind) {
+      case "canvas":
+        return (
+          <div className="zf-browser-canvas-wrap">
+            <FlowTopologyGraph
+              workspaceId={workspaceId}
+              flowId={detail.flow.flow_id}
+              flowStatus={detail.flow.status}
+              workflowYaml={detail.flow.workflow_yaml}
+              nodes={detail.nodes}
+              edges={detail.edges}
+              selectedNodeKey={selectedNode}
+              activeNodeKeys={detail.active_nodes}
+              agentSessions={detail.agent_sessions}
+              agents={agents}
+              packageAgents={detail.package_agents ?? []}
+              runtimeConfigs={runtimeConfigs}
+              defaultRuntime={activeWorkspace?.default_runtime ?? null}
+              pendingApprovals={detail.approvals}
+              scopeKey={topoScopeKey}
+              visible={isVisible && browserOpen && activeBrowserTabId === tabItem.id}
+              onScopeChange={setTopoScopeKey}
+              onHighlightNode={setSelectedNode}
+              onSelectNode={handleSelectTraceNode}
+              onViewOrchestratorTrace={handleViewWorkflowOrchestrator}
+              onInterruptNode={handleInterruptNode}
+              onExpandDynamicNode={handleExpandDynamicNode}
+              onUpdateNodeAgent={handleUpdateNodeAgent}
+              onUpdateNodeOverrides={handleUpdateNodeOverrides}
+              onSubmitApproval={handleSubmitFlowApproval}
+              onApplyGraphPatch={handleApplyGraphPatch}
+              onForkFromNode={handleForkFromNode}
+              onEditAgent={(ag, mode) =>
+                setAgentDrawer({ open: true, mode, agent: ag })
+              }
+              onOpenSettings={onOpenSettings}
+            />
+          </div>
+        );
 
-        <div className="zf-flow-command-right">
-          <Button
-            variant="ghost"
-            size="sm"
-            title="导出为可复用模板"
-            onClick={openPlaybookModal}
-          >
-            <BookMarked size={13} strokeWidth={1.5} /> 导出模板
-          </Button>
-          {interruptedNodes.length > 0 && (
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={recovering}
-              onClick={() => void handleRecoverFlow()}
-            >
-              <RotateCcw size={13} strokeWidth={1.5} className={recovering ? "zf-spin" : ""} />
-              {recovering ? "恢复中..." : `恢复 (${interruptedNodes.length})`}
-            </Button>
-          )}
-
-          <SegmentedControl<FlowViewMode>
-            value={viewMode}
-            onChange={(m) => {
-              setViewMode(m);
-              if (m === "split") setRightOpen(true);
-            }}
-            options={[
-              { value: "split", label: "分屏", icon: <Columns2 size={12} strokeWidth={1.5} /> },
-              { value: "canvas", label: "画布", icon: <Layers size={12} strokeWidth={1.5} /> },
-              { value: "chat", label: "对话", icon: <MessageSquare size={12} strokeWidth={1.5} /> },
-            ]}
-          />
-        </div>
-      </div>
-
-      {/* 专注对话模式下，顶部保留一条紧凑横向阶段进度条 */}
-      {viewMode === "chat" && topStages.length > 0 && (
-        <div className="zf-flow-inline-stepper">
-          {topStages.map((st, idx) => {
-            const kids = workNodes.filter((n) => n.parent_node_key === st.node_key);
-            const doneKids = kids.filter((k) => k.status === "completed").length;
-            const live =
-              detail.active_nodes.includes(st.node_key) || hasActiveInSubtree(st.node_key, detail);
-            const tone =
-              st.status === "completed"
-                ? "is-ok"
-                : live
-                ? "is-running"
-                : st.status.includes("waiting")
-                ? "is-warn"
-                : st.status === "failed" || st.status === "interrupted"
-                ? "is-err"
-                : "is-idle";
-            return (
-              <div key={st.node_key} className="zf-tower-stage-wrap">
-                {idx > 0 && <span className="zf-tower-stage-link" />}
-                <button
-                  type="button"
-                  className={`zf-tower-stage-pill ${tone} ${st.is_dynamic ? "is-dynamic-node" : ""}`.trim()}
-                  onClick={() => {
-                    setSelectedNode(st.node_key);
-                    setViewMode("split");
-                    setRightOpen(true);
-                    setRightTab("subagent");
+      case "trace":
+        return (
+          <div className="zf-trace-pane zf-browser-pad">
+            <div className="zf-trace-toolbar">
+              <div className="zf-trace-selector-row">
+                <Select
+                  className="zf-trace-node-select"
+                  aria-label="选择要查看轨迹的节点或工作流编排 Agent"
+                  value={selectedNode ?? ""}
+                  onChange={(e) => {
+                    if (e.target.value) setSelectedNode(e.target.value);
                   }}
                 >
-                  {st.is_dynamic && <Layers size={10} />}
-                  <span>{st.title}</span>
-                  {kids.length > 0 && (
-                    <span className="zf-tabular zf-tower-stage-count">
-                      {doneKids}/{kids.length}
-                    </span>
+                  {workflowNodes.length > 0 && (
+                    <optgroup label="工作流编排 Agent">
+                      {workflowNodes.map((n) => {
+                        const live = hasActiveInSubtree(n.node_key, detail);
+                        return (
+                          <option key={n.node_key} value={n.node_key}>
+                            {live ? "● " : ""}
+                            [编排] {n.title} ({n.node_key})
+                          </option>
+                        );
+                      })}
+                    </optgroup>
                   )}
-                </button>
+                  {taskNodes.length > 0 && (
+                    <optgroup label="任务执行节点">
+                      {taskNodes.map((n) => {
+                        const live =
+                          detail.active_nodes.includes(n.node_key) ||
+                          LIVE_TRANSIENT_NODE_STATUSES.has(n.status);
+                        return (
+                          <option key={n.node_key} value={n.node_key}>
+                            {live ? "● " : ""}
+                            {n.title} ({n.node_key})
+                          </option>
+                        );
+                      })}
+                    </optgroup>
+                  )}
+                  {selectedNodeRec &&
+                    selectedNodeRec.kind !== "workflow" &&
+                    selectedNodeRec.kind !== "task" && (
+                      <optgroup label="控制节点">
+                        <option value={selectedNodeRec.node_key}>
+                          {selectedNodeRec.title} ({selectedNodeRec.node_key})
+                        </option>
+                      </optgroup>
+                    )}
+                </Select>
               </div>
-            );
-          })}
+
+              <div className="zf-trace-meta-row">
+                <div className="zf-trace-meta-left">
+                  {selectedNodeRec?.kind === "workflow" ? (
+                    <Badge variant="info">
+                      <Bot size={10} /> 工作流编排 Agent
+                    </Badge>
+                  ) : (
+                    <code className="zf-inline-code">{selectedNode ?? "-"}</code>
+                  )}
+                  {selectedNodeRec && (
+                    <StatusBadge
+                      status={selectedNodeDisplayStatus ?? selectedNodeRec.status}
+                    />
+                  )}
+                  {selectedLatestSession && (
+                    <Badge variant="neutral" mono>
+                      {selectedLatestSession.run_id}
+                    </Badge>
+                  )}
+                </div>
+
+                <div className="zf-trace-meta-right">
+                  {selectedParentWorkflow && (
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      title={`查看所属工作流「${selectedParentWorkflow.title}」的编排 Agent 轨迹`}
+                      onClick={() => setSelectedNode(selectedParentWorkflow.node_key)}
+                    >
+                      <Bot size={11} /> 所属编排
+                    </Button>
+                  )}
+                  {selectedNodeRec?.kind === "workflow" && (
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      title="在主对话栏展开查看该工作流编排 Agent 会话轨迹"
+                      onClick={() => setCenterOrchKey(selectedNodeRec.node_key)}
+                    >
+                      <Maximize2 size={11} /> 主栏查看
+                    </Button>
+                  )}
+                  {selectedNodeRec &&
+                    (selectedNodeRec.kind === "workflow" || selectedNodeRec.is_dynamic) &&
+                    (selectedHasChildren || selectedNodeRec.is_dynamic) && (
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        title="在运行画布中定位该节点内部拓扑"
+                        onClick={() => {
+                          setTopoScopeKey(selectedNodeRec.node_key);
+                          openCoreBrowserTab("canvas");
+                        }}
+                      >
+                        <FolderTree size={11} /> 定位内部拓扑
+                      </Button>
+                    )}
+                  {canStopSelectedNode && selectedNode && (
+                    <Button
+                      variant="danger"
+                      size="xs"
+                      onClick={() => handleInterruptNode(selectedNode)}
+                    >
+                      <Square size={10} fill="currentColor" /> 停止
+                    </Button>
+                  )}
+                  <Badge variant="neutral">Read-Only</Badge>
+                </div>
+              </div>
+            </div>
+
+            <T3MessagesTimeline
+              items={subMessages}
+              liveTurn={activeRightSubTurn}
+              emptyTitle={
+                selectedNodeRec?.kind === "workflow"
+                  ? "该工作流节点的编排 Agent 暂无轨迹"
+                  : "暂无轨迹"
+              }
+              workspaceId={workspaceId}
+              flowId={flowId}
+              readOnly
+            />
+          </div>
+        );
+
+      case "artifacts":
+        return (
+          <ArtifactsBrowserPane
+            nodes={detail.nodes}
+            groupedArtifacts={groupedArtifacts}
+            onOpenArtifact={(rec, mode) => openArtifactBrowserTab(rec, mode)}
+            onJumpToNodeTrace={(nodeKey) => {
+              setSelectedNode(nodeKey);
+              openCoreBrowserTab("trace");
+            }}
+          />
+        );
+
+      case "artifact": {
+        const group = groupedArtifacts.find((g) => g.artifactKey === tabItem.artifactKey);
+        const rec =
+          group?.versions.find((v) => v.version === tabItem.version) ?? group?.latest ?? null;
+        if (!group || !rec) {
+          return (
+            <div className="zf-browser-empty-wrap">
+              <EmptyState title="交付件不存在或已被移除" />
+            </div>
+          );
+        }
+        return (
+          <div className="zf-browser-artifact-wrap">
+            <ArtifactPreview
+              workspaceId={workspaceId}
+              flowId={flowId}
+              artifact={rec}
+              allVersions={group.versions}
+              onSelectVersion={(nextRec) =>
+                setBrowserTabs((prev) =>
+                  prev.map((t) =>
+                    t.id === tabItem.id ? { ...t, version: nextRec.version } : t
+                  )
+                )
+              }
+              initialMode={tabItem.initialMode ?? "preview"}
+              onBack={() => openCoreBrowserTab("artifacts")}
+              onExpand={() =>
+                setArtifactModalTarget({
+                  artifactKey: rec.artifact_key,
+                  version: rec.version,
+                  mode: tabItem.initialMode ?? "preview",
+                })
+              }
+            />
+          </div>
+        );
+      }
+
+      case "files":
+        return (
+          <WorkspaceFileTreePane
+            rootPath={activeWorkspace?.root_path ?? ""}
+            workspaceName={activeWorkspace?.name ?? "workspace"}
+            activeFilePath={
+              browserTabs.find((t) => t.id === activeBrowserTabId)?.filePath ?? null
+            }
+            onOpenFile={openWorkspaceFileTab}
+          />
+        );
+
+      case "file":
+        return (
+          <WorkspaceFileViewerPane
+            filePath={tabItem.filePath ?? ""}
+            relPath={tabItem.relPath ?? tabItem.title}
+            workspaceName={activeWorkspace?.name ?? "workspace"}
+          />
+        );
+
+      case "terminal":
+        return (
+          <WorkspaceTerminalPane
+            sessionId={tabItem.sessionId ?? `term:${flowId}:1`}
+            initialCwd={activeWorkspace?.root_path ?? ""}
+            isActive={isVisible && browserOpen && tabActive}
+            onNewTerminal={handleAddTerminalTab}
+          />
+        );
+
+      case "newtab":
+        return (
+          <BrowserNewTabPane
+            rootPath={activeWorkspace?.root_path ?? ""}
+            artifactCount={groupedArtifacts.length}
+            onOpenCoreTab={(kind) =>
+              replaceNewTabOrOpen(tabItem.id, { mode: "core", kind })
+            }
+            onOpenFile={(filePath, relPath) =>
+              replaceNewTabOrOpen(tabItem.id, { mode: "file", filePath, relPath })
+            }
+          />
+        );
+    }
+  };
+
+  const showChatPane = !browserOpen || !browserMaximized;
+
+  return (
+    <div
+      ref={splitContainerRef}
+      className={`zf-codex-shell ${isResizingRight ? "is-resizing" : ""}`.trim()}
+    >
+      {/* 将原双层顶栏（会话信息 + 内容浏览器标签栏）统一上移融入窗口顶栏 */}
+      <TitlebarPortal active={isVisible}>
+        <div className="zf-titlebar-flow-bar" data-tauri-drag-region>
+          {showChatPane && (
+            <div className="zf-titlebar-flow-chat" data-tauri-drag-region>
+              <div className="zf-codex-chat-header-left" data-tauri-drag-region>
+                <Workflow
+                  size={15}
+                  strokeWidth={1.5}
+                  style={{ flexShrink: 0, color: "var(--zf-text-secondary)" }}
+                />
+                <strong
+                  className="zf-truncate zf-codex-chat-title"
+                  title={`${detail.flow.workflow_name} (${detail.flow.flow_id})`}
+                >
+                  {detail.flow.workflow_name}
+                </strong>
+                <StatusBadge status={detail.flow.status} />
+                {workflowNodes.length > 0 && (
+                  <div className="zf-codex-orch-select">
+                    <Select
+                      size="sm"
+                      aria-label="切换编排 Agent 会话"
+                      value={centerOrchKey ?? ""}
+                      onChange={(e) => setCenterOrchKey(e.target.value || null)}
+                    >
+                      <option value="">总编排</option>
+                      {workflowNodes.map((wf) => {
+                        const live = hasActiveInSubtree(wf.node_key, detail);
+                        return (
+                          <option key={wf.node_key} value={wf.node_key}>
+                            {live ? "● " : ""}
+                            {wf.title}
+                          </option>
+                        );
+                      })}
+                    </Select>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  className={`zf-ops-autonomy-pill is-${flowResilienceState.autonomy}`}
+                  title="运行策略"
+                  onClick={openResilienceModal}
+                >
+                  {flowResilienceState.autonomy === "unattended_overnight" ? (
+                    <Moon size={11} strokeWidth={1.5} />
+                  ) : (
+                    <Shield size={11} strokeWidth={1.5} />
+                  )}
+                  <span>
+                    {flowResilienceState.autonomy === "strict"
+                      ? "严控"
+                      : flowResilienceState.autonomy === "unattended_overnight"
+                      ? "过夜"
+                      : "标准"}
+                  </span>
+                </button>
+                <span
+                  className="zf-mono zf-tabular zf-text-xs zf-text-muted"
+                  style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+                >
+                  {completedWorkCount}/{workNodes.length}
+                </span>
+                {detail.flow.total_reworks > 0 && (
+                  <Badge variant="warn" className="zf-tabular">
+                    返工 {detail.flow.total_reworks}
+                  </Badge>
+                )}
+                {pendingApprovalCount > 0 && (
+                  <button
+                    type="button"
+                    className="zf-flow-approval-pill"
+                    onClick={onOpenApprovals}
+                  >
+                    <AlertTriangle size={11} strokeWidth={1.5} /> {pendingApprovalCount} 待审
+                  </button>
+                )}
+              </div>
+
+              <div className="zf-codex-chat-header-right">
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  title="导出为可复用模板"
+                  onClick={openPlaybookModal}
+                >
+                  <BookMarked size={13} strokeWidth={1.5} /> 导出
+                </Button>
+                {interruptedNodes.length > 0 && (
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    disabled={recovering}
+                    onClick={() => void handleRecoverFlow()}
+                  >
+                    <RotateCcw size={12} strokeWidth={1.5} className={recovering ? "zf-spin" : ""} />
+                    {recovering ? "恢复中..." : `恢复 (${interruptedNodes.length})`}
+                  </Button>
+                )}
+                {!browserOpen && (
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    title="打开右侧内容浏览器"
+                    aria-label="打开右侧内容浏览器"
+                    onClick={() => {
+                      setBrowserOpen(true);
+                      if (browserTabs.length === 0) {
+                        setBrowserTabs(createDefaultBrowserTabs(flowId, groupedArtifacts.length));
+                        setActiveBrowserTabId("core:canvas");
+                      }
+                    }}
+                  >
+                    <PanelRightOpen size={14} strokeWidth={1.6} />
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {browserOpen && (
+            <div
+              className="zf-titlebar-flow-browser"
+              style={
+                browserMaximized
+                  ? { flex: "1 1 0", minWidth: 0 }
+                  : { flex: `0 0 ${effectiveRightPaneWidth}px`, width: effectiveRightPaneWidth }
+              }
+            >
+              <ContentBrowserTabBar
+                tabs={browserTabs}
+                activeTabId={activeBrowserTabId}
+                maximized={browserMaximized}
+                onActivateTab={setActiveBrowserTabId}
+                onCloseTab={handleCloseBrowserTab}
+                onAddNewTab={handleAddBrowserNewTab}
+                onToggleMaximize={() => setBrowserMaximized((prev) => !prev)}
+                onCollapse={() => {
+                  setBrowserMaximized(false);
+                  setBrowserOpen(false);
+                }}
+              />
+            </div>
+          )}
+        </div>
+      </TitlebarPortal>
+
+      {/* 中栏：类 Codex 编排对话主区域（顶部信息已融入窗口顶栏） */}
+      {showChatPane && (
+        <section className="zf-codex-chat-pane" aria-label="编排对话">
+          <div className="zf-codex-chat-body">{renderChatPaneBody()}</div>
+        </section>
+      )}
+
+      {/* 极细发丝线拖拽分隔条 */}
+      {browserOpen && !browserMaximized && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整对话区与内容浏览器宽度"
+          aria-valuenow={effectiveRightPaneWidth}
+          aria-valuemin={MIN_RIGHT_PANE_WIDTH}
+          tabIndex={0}
+          title="拖拽调整宽度（双击重置）"
+          className={`zf-codex-resizer ${isResizingRight ? "is-dragging" : ""}`.trim()}
+          onPointerDown={handleStartRightResize}
+          onDoubleClick={() => setRightPaneWidth(DEFAULT_RIGHT_PANE_WIDTH)}
+          onKeyDown={handleRightResizerKeyDown}
+        />
+      )}
+
+      {/* 右栏：内容浏览器主体（标签栏已融入窗口顶栏） */}
+      {browserOpen && (
+        <div
+          className="zf-codex-browser-wrap"
+          style={
+            browserMaximized
+              ? { flex: "1 1 0", width: "100%" }
+              : { flex: `0 0 ${effectiveRightPaneWidth}px`, width: effectiveRightPaneWidth }
+          }
+        >
+          <ContentBrowserPane
+            hideTabBar
+            tabs={browserTabs}
+            activeTabId={activeBrowserTabId}
+            maximized={browserMaximized}
+            onActivateTab={setActiveBrowserTabId}
+            onCloseTab={handleCloseBrowserTab}
+            onAddNewTab={handleAddBrowserNewTab}
+            onToggleMaximize={() => setBrowserMaximized((prev) => !prev)}
+            onCollapse={() => {
+              setBrowserMaximized(false);
+              setBrowserOpen(false);
+            }}
+            renderTabContent={(tabItem, tabActive) =>
+              renderBrowserTabContent(tabItem, tabActive)
+            }
+          />
         </div>
       )}
 
-      <div
-        ref={splitContainerRef}
-        className={`zf-flow-detail-split ${viewMode !== "split" || !rightOpen ? "is-right-collapsed" : ""} ${
-          isResizingRight ? "is-resizing" : ""
-        }`.trim()}
-      >
-        {/* 主视野（60% 协同分屏 / 100% 全屏画布）：运行画布 */}
-        {viewMode !== "chat" && (
-          <Panel className="zf-split-pane zf-split-pane-center zf-canvas-primary-pane">
-            <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, position: "relative" }}>
-              <FlowTopologyGraph
-                workspaceId={workspaceId}
-                flowId={detail.flow.flow_id}
-                flowStatus={detail.flow.status}
-                workflowYaml={detail.flow.workflow_yaml}
-                nodes={detail.nodes}
-                edges={detail.edges}
-                selectedNodeKey={selectedNode}
-                activeNodeKeys={detail.active_nodes}
-                agentSessions={detail.agent_sessions}
-                agents={agents}
-                packageAgents={detail.package_agents ?? []}
-                runtimeConfigs={runtimeConfigs}
-                defaultRuntime={activeWorkspace?.default_runtime ?? null}
-                pendingApprovals={detail.approvals}
-                scopeKey={topoScopeKey}
-                visible={isVisible}
-                onScopeChange={setTopoScopeKey}
-                onHighlightNode={setSelectedNode}
-                onSelectNode={handleSelectTraceNode}
-                onViewOrchestratorTrace={handleViewWorkflowOrchestrator}
-                onInterruptNode={handleInterruptNode}
-                onExpandDynamicNode={handleExpandDynamicNode}
-                onUpdateNodeAgent={handleUpdateNodeAgent}
-                onUpdateNodeOverrides={handleUpdateNodeOverrides}
-                onSubmitApproval={handleSubmitFlowApproval}
-                onApplyGraphPatch={handleApplyGraphPatch}
-                onForkFromNode={handleForkFromNode}
-                onEditAgent={(ag, mode) =>
-                  setAgentDrawer({ open: true, mode, agent: ag })
-                }
-                onOpenSettings={onOpenSettings}
-              />
-
-              {/* 全屏画布模式下的底部浮动指挥条 */}
-              {viewMode === "canvas" && (
-                <div className="zf-canvas-float-bar">
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--zf-text-xs)" }}>
-                    <Bot size={13} style={{ color: "var(--zf-dynamic)" }} />
-                    {isOrchestratorBusy ? "编排 Agent 正在调度执行中..." : "编排 Agent 就绪"}
-                  </span>
-                  <div style={{ display: "inline-flex", gap: 6 }}>
-                    {pendingApprovalCount > 0 && (
-                      <Button variant="secondary" size="xs" onClick={onOpenApprovals}>
-                        处理 {pendingApprovalCount} 项审批
-                      </Button>
-                    )}
-                    <Button
-                      variant="primary"
-                      size="xs"
-                      onClick={() => {
-                        setViewMode("split");
-                        setRightOpen(true);
-                        setRightTab("chat");
-                      }}
-                    >
-                      <MessageSquare size={12} /> 展开编排对话
-                    </Button>
-                  </div>
-                </div>
-              )}
-            </div>
-          </Panel>
-        )}
-
-        {/* 右侧控制与观测面板（分屏模式 40%，专注对话模式 100%） */}
-        {(viewMode === "chat" || (viewMode === "split" && rightOpen)) && (
-          <>
-            {viewMode === "split" && (
-              <div
-                role="separator"
-                aria-orientation="vertical"
-                aria-label="调整运行画布与右侧控制栏宽度"
-                aria-valuenow={effectiveRightPaneWidth}
-                aria-valuemin={MIN_RIGHT_PANE_WIDTH}
-                tabIndex={0}
-                title="拖拽调整宽度（双击重置）"
-                className={`zf-pane-resizer ${isResizingRight ? "is-dragging" : ""}`.trim()}
-                onPointerDown={handleStartRightResize}
-                onDoubleClick={() => setRightPaneWidth(DEFAULT_RIGHT_PANE_WIDTH)}
-                onKeyDown={handleRightResizerKeyDown}
-              >
-                <span className="zf-pane-resizer-line" />
-              </div>
-            )}
-
-            <Panel
-              className="zf-split-pane zf-split-pane-right"
-              style={
-                viewMode === "split"
-                  ? {
-                      flex: `0 0 ${effectiveRightPaneWidth}px`,
-                      width: effectiveRightPaneWidth,
-                    }
-                  : { flex: 1 }
-              }
-            >
-              <PanelHeader className="zf-flow-right-header">
-                <SegmentedControl<"chat" | "subagent" | "artifacts" | "docs">
-                  fullWidth
-                  size="sm"
-                  value={rightTab}
-                  onChange={setRightTab}
-                  options={[
-                    { value: "chat", label: "编排对话" },
-                    { value: "subagent", label: "节点轨迹" },
-                    { value: "artifacts", label: "交付件", count: groupedArtifacts.length },
-                    { value: "docs", label: "文档" },
-                  ]}
-                />
-              </PanelHeader>
-
-              <PanelBody
-                style={
-                  rightTab === "chat"
-                    ? { padding: 0, overflow: "hidden" }
-                    : rightTab === "subagent" ||
-                      rightTab === "docs" ||
-                      (rightTab === "artifacts" && activePreviewRecord)
-                    ? { overflow: "hidden" }
-                    : undefined
-                }
-              >
-                {rightTab === "chat" && (
-                  <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
-                    {workflowNodes.length > 0 && (
-                      <div className="zf-orch-scope-bar">
-                        <span className="zf-orch-scope-label">编排会话</span>
-                        <div className="zf-orch-scope-select-wrap">
-                          <Select
-                            size="sm"
-                            aria-label="切换编排 Agent 会话"
-                            value={centerOrchKey ?? ""}
-                            onChange={(e) => setCenterOrchKey(e.target.value || null)}
-                          >
-                            <option value="">总编排</option>
-                            {workflowNodes.map((wf) => {
-                              const live = hasActiveInSubtree(wf.node_key, detail);
-                              return (
-                                <option key={wf.node_key} value={wf.node_key}>
-                                  {live ? "● " : ""}
-                                  {wf.title}
-                                </option>
-                              );
-                            })}
-                          </Select>
-                        </div>
-                      </div>
-                    )}
-                    {renderChatPaneBody()}
-                  </div>
-                )}
-
-                {rightTab === "subagent" && (
-                  <div className="zf-trace-pane">
-                    <div className="zf-trace-toolbar">
-                      <div className="zf-trace-selector-row">
-                        <Select
-                          className="zf-trace-node-select"
-                          aria-label="选择要查看轨迹的节点或工作流编排 Agent"
-                          value={selectedNode ?? ""}
-                          onChange={(e) => {
-                            if (e.target.value) setSelectedNode(e.target.value);
-                          }}
-                        >
-                          {workflowNodes.length > 0 && (
-                            <optgroup label="工作流编排 Agent">
-                              {workflowNodes.map((n) => {
-                                const live = hasActiveInSubtree(n.node_key, detail);
-                                return (
-                                  <option key={n.node_key} value={n.node_key}>
-                                    {live ? "● " : ""}
-                                    [编排] {n.title} ({n.node_key})
-                                  </option>
-                                );
-                              })}
-                            </optgroup>
-                          )}
-                          {taskNodes.length > 0 && (
-                            <optgroup label="任务执行节点">
-                              {taskNodes.map((n) => {
-                                const live =
-                                  detail.active_nodes.includes(n.node_key) ||
-                                  LIVE_TRANSIENT_NODE_STATUSES.has(n.status);
-                                return (
-                                  <option key={n.node_key} value={n.node_key}>
-                                    {live ? "● " : ""}
-                                    {n.title} ({n.node_key})
-                                  </option>
-                                );
-                              })}
-                            </optgroup>
-                          )}
-                          {selectedNodeRec &&
-                            selectedNodeRec.kind !== "workflow" &&
-                            selectedNodeRec.kind !== "task" && (
-                              <optgroup label="控制节点">
-                                <option value={selectedNodeRec.node_key}>
-                                  {selectedNodeRec.title} ({selectedNodeRec.node_key})
-                                </option>
-                              </optgroup>
-                            )}
-                        </Select>
-                      </div>
-
-                      <div className="zf-trace-meta-row">
-                        <div className="zf-trace-meta-left">
-                          {selectedNodeRec?.kind === "workflow" ? (
-                            <Badge variant="info">
-                              <Bot size={10} /> 工作流编排 Agent
-                            </Badge>
-                          ) : (
-                            <code className="zf-inline-code">{selectedNode ?? "-"}</code>
-                          )}
-                          {selectedNodeRec && (
-                            <StatusBadge
-                              status={selectedNodeDisplayStatus ?? selectedNodeRec.status}
-                            />
-                          )}
-                          {selectedLatestSession && (
-                            <Badge variant="neutral" mono>
-                              {selectedLatestSession.run_id}
-                            </Badge>
-                          )}
-                        </div>
-
-                        <div className="zf-trace-meta-right">
-                          {selectedParentWorkflow && (
-                            <Button
-                              variant="ghost"
-                              size="xs"
-                              title={`查看所属工作流「${selectedParentWorkflow.title}」的编排 Agent 轨迹`}
-                              onClick={() => setSelectedNode(selectedParentWorkflow.node_key)}
-                            >
-                              <Bot size={11} /> 所属编排
-                            </Button>
-                          )}
-                          {selectedNodeRec?.kind === "workflow" && (
-                            <Button
-                              variant="ghost"
-                              size="xs"
-                              title="在主栏展开查看该工作流编排 Agent 会话轨迹"
-                              onClick={() => setCenterOrchKey(selectedNodeRec.node_key)}
-                            >
-                              <Maximize2 size={11} /> 主栏查看
-                            </Button>
-                          )}
-                          {selectedNodeRec &&
-                            (selectedNodeRec.kind === "workflow" || selectedNodeRec.is_dynamic) &&
-                            (selectedHasChildren || selectedNodeRec.is_dynamic) && (
-                            <Button
-                              variant="ghost"
-                              size="xs"
-                              title="在左侧运行画布中定位该节点内部拓扑"
-                              onClick={() => {
-                                setTopoScopeKey(selectedNodeRec.node_key);
-                                if (viewMode === "chat") setViewMode("split");
-                              }}
-                            >
-                              <FolderTree size={11} /> 定位内部拓扑
-                            </Button>
-                          )}
-                          {canStopSelectedNode && selectedNode && (
-                            <Button
-                              variant="danger"
-                              size="xs"
-                              onClick={() => handleInterruptNode(selectedNode)}
-                            >
-                              <Square size={10} fill="currentColor" /> 停止
-                            </Button>
-                          )}
-                          <Badge variant="neutral">Read-Only</Badge>
-                        </div>
-                      </div>
-                    </div>
-
-                    <T3MessagesTimeline
-                      items={subMessages}
-                      liveTurn={activeRightSubTurn}
-                      emptyTitle={
-                        selectedNodeRec?.kind === "workflow"
-                          ? "该工作流节点的编排 Agent 暂无轨迹"
-                          : "暂无轨迹"
-                      }
-                      workspaceId={workspaceId}
-                      flowId={flowId}
-                      readOnly
-                    />
-                  </div>
-                )}
-
-                {rightTab === "artifacts" && (
-                  activePreviewRecord && activePreviewGroup ? (
-                    <ArtifactPreview
-                      workspaceId={workspaceId}
-                      flowId={flowId}
-                      artifact={activePreviewRecord}
-                      allVersions={activePreviewGroup.versions}
-                      onSelectVersion={(rec) =>
-                        setPreviewTarget((prev) => ({
-                          artifactKey: rec.artifact_key,
-                          version: rec.version,
-                          mode: prev?.mode ?? "preview",
-                        }))
-                      }
-                      initialMode={previewTarget?.mode ?? "preview"}
-                      onBack={() => setPreviewTarget(null)}
-                      onExpand={() => setArtifactModalOpen(true)}
-                    />
-                  ) : groupedArtifacts.length === 0 ? (
-                    <EmptyState icon={<FileCode2 size={16} />} title="暂无交付件" />
-                  ) : (
-                    groupedArtifacts.map(({ latest: a, versions }) => (
-                      <Card
-                        key={`${a.artifact_key}@${a.version}`}
-                        variant="interactive"
-                        padding="sm"
-                        style={{ display: "flex", flexDirection: "column", gap: 6 }}
-                        onClick={() => openArtifactPreview(a, "preview")}
-                      >
-                        <div
-                          style={{
-                            display: "flex",
-                            justifyContent: "space-between",
-                            alignItems: "center",
-                            gap: 6,
-                          }}
-                        >
-                          <strong
-                            className="zf-mono"
-                            style={{
-                              fontSize: "var(--zf-text-xs)",
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: 5,
-                              minWidth: 0,
-                              overflow: "hidden",
-                            }}
-                            title={a.artifact_key}
-                          >
-                            <ArtifactTypeIcon
-                              artifactType={a.artifact_type}
-                              mime={a.mime}
-                              size={13}
-                            />
-                            <span className="zf-truncate">{a.artifact_key}</span>
-                            <span style={{ color: "var(--zf-text-muted)", fontWeight: 400 }}>
-                              v{a.version}
-                            </span>
-                          </strong>
-                          <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                            {versions.length > 1 && (
-                              <Badge variant="neutral" mono>
-                                {versions.length} 版
-                              </Badge>
-                            )}
-                            <Badge variant={a.artifact_type === "code" ? "accent" : "neutral"}>
-                              {a.artifact_type}
-                            </Badge>
-                          </div>
-                        </div>
-                        <div
-                          className="zf-mono zf-truncate"
-                          style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
-                          title={a.relative_path}
-                        >
-                          {a.relative_path} · {formatBytes(a.size_bytes)}
-                        </div>
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 6,
-                          }}
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                            <Button
-                              variant="secondary"
-                              size="xs"
-                              onClick={() => openArtifactPreview(a, "preview")}
-                            >
-                              <Eye size={12} /> 预览
-                            </Button>
-                            {a.artifact_type !== "binary" && (
-                              <Button
-                                variant="outline"
-                                size="xs"
-                                onClick={() => openArtifactPreview(a, "diff")}
-                              >
-                                <GitCompare size={12} /> Diff
-                              </Button>
-                            )}
-                          </div>
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            title="弹窗放大预览"
-                            aria-label={`弹窗预览 ${a.artifact_key}`}
-                            onClick={() => openArtifactPreview(a, "preview", true)}
-                          >
-                            <Maximize2 size={12} />
-                          </Button>
-                        </div>
-                      </Card>
-                    ))
-                  )
-                )}
-
-                {rightTab === "docs" && (
-                  <div className="zf-doc-pane">
-                    <SegmentedControl<"readme" | "resume">
-                      fullWidth
-                      value={docTab}
-                      onChange={setDocTab}
-                      options={[
-                        { value: "readme", label: "README.md", icon: <FileText size={12} /> },
-                        { value: "resume", label: "RESUME.md", icon: <RotateCcw size={12} /> },
-                      ]}
-                    />
-
-                    <div className="zf-doc-toolbar">
-                      <SegmentedControl<"rendered" | "source">
-                        value={docViewMode}
-                        onChange={setDocViewMode}
-                        options={[
-                          { value: "rendered", label: "渲染" },
-                          { value: "source", label: "源码" },
-                        ]}
-                      />
-                      <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          onClick={() => void handleCopyDoc()}
-                          title="复制文档 Markdown"
-                        >
-                          {docCopied ? <Check size={12} /> : <Copy size={12} />}
-                          {docCopied ? "已复制" : "复制"}
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          onClick={() => setDocModalOpen(true)}
-                          title="放大弹窗阅读"
-                          aria-label="放大弹窗阅读文档"
-                        >
-                          <Maximize2 size={12} />
-                        </Button>
-                      </div>
-                    </div>
-
-                    <div className="zf-doc-scroll">
-                      {docViewMode === "rendered" ? (
-                        activeDocContent.trim() ? (
-                          <div className="zf-doc-surface">
-                            <MarkdownContent content={activeDocContent} variant="document" />
-                          </div>
-                        ) : (
-                          <EmptyState icon={<FileText size={16} />} title="暂无文档内容" />
-                        )
-                      ) : (
-                        <CodeBlock
-                          title={activeDocTitle}
-                          language="markdown"
-                          code={activeDocContent || "(空文档)"}
-                        />
-                      )}
-                    </div>
-                  </div>
-                )}
-              </PanelBody>
-            </Panel>
-          </>
-        )}
-      </div>
-
       {/* 交付件弹窗放大预览 */}
       <Modal
-        open={artifactModalOpen && Boolean(activePreviewRecord)}
-        onClose={() => setArtifactModalOpen(false)}
+        open={Boolean(artifactModalTarget && modalArtifactRecord)}
+        onClose={() => setArtifactModalTarget(null)}
         title={
-          activePreviewRecord
-            ? `交付件预览 · ${activePreviewRecord.artifact_key}`
+          modalArtifactRecord
+            ? `交付件预览 · ${modalArtifactRecord.artifact_key}`
             : "交付件预览"
         }
         subtitle={
-          activePreviewRecord
-            ? `${activePreviewRecord.relative_path} · v${activePreviewRecord.version} · ${formatBytes(activePreviewRecord.size_bytes)}`
+          modalArtifactRecord
+            ? `${modalArtifactRecord.relative_path} · v${modalArtifactRecord.version} · ${formatBytes(modalArtifactRecord.size_bytes)}`
             : undefined
         }
         size="xl"
       >
-        {activePreviewRecord && activePreviewGroup && (
+        {modalArtifactRecord && modalArtifactGroup && (
           <ArtifactPreview
             workspaceId={workspaceId}
             flowId={flowId}
-            artifact={activePreviewRecord}
-            allVersions={activePreviewGroup.versions}
+            artifact={modalArtifactRecord}
+            allVersions={modalArtifactGroup.versions}
             onSelectVersion={(rec) =>
-              setPreviewTarget((prev) => ({
+              setArtifactModalTarget((prev) => ({
                 artifactKey: rec.artifact_key,
                 version: rec.version,
                 mode: prev?.mode ?? "preview",
               }))
             }
-            initialMode={previewTarget?.mode ?? "preview"}
+            initialMode={artifactModalTarget?.mode ?? "preview"}
             expanded
           />
         )}
-      </Modal>
-
-      {/* 文档弹窗放大阅读 */}
-      <Modal
-        open={docModalOpen}
-        onClose={() => setDocModalOpen(false)}
-        title={activeDocTitle}
-        subtitle={`${detail.flow.workflow_name} · ${detail.flow.flow_id}`}
-        size="xl"
-      >
-        <div className="zf-doc-modal-body">
-          <div className="zf-doc-toolbar">
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-              <SegmentedControl<"readme" | "resume">
-                value={docTab}
-                onChange={setDocTab}
-                options={[
-                  { value: "readme", label: "README.md" },
-                  { value: "resume", label: "RESUME.md" },
-                ]}
-              />
-              <SegmentedControl<"rendered" | "source">
-                value={docViewMode}
-                onChange={setDocViewMode}
-                options={[
-                  { value: "rendered", label: "渲染" },
-                  { value: "source", label: "源码" },
-                ]}
-              />
-            </div>
-            <Button variant="ghost" size="xs" onClick={() => void handleCopyDoc()}>
-              {docCopied ? <Check size={12} /> : <Copy size={12} />}
-              {docCopied ? "已复制" : "复制"}
-            </Button>
-          </div>
-
-          <div className="zf-doc-modal-scroll">
-            {docViewMode === "rendered" ? (
-              activeDocContent.trim() ? (
-                <div className="zf-doc-surface is-modal">
-                  <MarkdownContent content={activeDocContent} variant="document" />
-                </div>
-              ) : (
-                <EmptyState icon={<FileText size={16} />} title="暂无文档内容" />
-              )
-            ) : (
-              <CodeBlock
-                title={activeDocTitle}
-                language="markdown"
-                code={activeDocContent || "(空文档)"}
-              />
-            )}
-          </div>
-        </div>
       </Modal>
       {/* 运行态就地侧滑编辑 Agent 抽屉 */}
       <InlineAgentDrawer

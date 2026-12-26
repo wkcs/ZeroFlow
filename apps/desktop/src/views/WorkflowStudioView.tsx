@@ -123,6 +123,7 @@ import {
   SegmentedControl,
   Select,
   Textarea,
+  TitlebarPortal,
   toast,
 } from "../components/ui";
 import { useTheme } from "../theme/ThemeProvider";
@@ -1549,8 +1550,10 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
 
     return (
       <div className="zf-studio-root">
-        {/* 顶部单行工具栏：所有控件统一 32px 高，去掉重复的只读状态胶囊 */}
-        <div className="zf-view-header zf-studio-toolbar">
+        {/* 顶部工具栏上移融入窗口顶栏 */}
+        <TitlebarPortal>
+          <div className="zf-titlebar-page-bar zf-titlebar-studio-bar" data-tauri-drag-region>
+            <div className="zf-view-header zf-studio-toolbar">
           <div className="zf-view-actions" style={{ flexWrap: "nowrap" }}>
             <StudioWorkflowSwitcher
               marketEntries={marketEntries}
@@ -1676,6 +1679,8 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             </Button>
           </div>
         </div>
+          </div>
+        </TitlebarPortal>
 
         {/* 主体：画布 + 右侧属性检查器 */}
         <div className="zf-studio-grid">

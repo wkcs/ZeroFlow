@@ -1183,3 +1183,36 @@ export interface StudioCopilotResult {
   changes: string[];
   warnings: string[];
 }
+
+export interface FsFileContent {
+  path: string;
+  name: string;
+  size_bytes: number;
+  mime: string;
+  encoding: "utf8" | "base64" | "unsupported" | string;
+  content: string;
+  truncated: boolean;
+}
+
+export interface FsSearchHit {
+  name: string;
+  rel_path: string;
+  path: string;
+  is_dir: boolean;
+  size_bytes: number;
+}
+
+export interface PtyOpenResult {
+  session_id: string;
+  cwd: string;
+  shell: string;
+  already_existed: boolean;
+  backlog_b64: string;
+}
+
+export interface PtyOutputEvent {
+  session_id: string;
+  data_b64: string;
+  exited: boolean;
+  exit_code: number | null;
+}

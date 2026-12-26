@@ -4,7 +4,7 @@ import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { isTauriEnv } from "../api";
 import { useI18n } from "../i18n";
 import { formatShortcut, isMacOS } from "../platform";
-import { BrandMark, Button } from "./ui";
+import { BrandMark, Button, useTitlebarSlot } from "./ui";
 
 interface Props {
   sidebarCollapsed: boolean;
@@ -24,6 +24,7 @@ export function WindowTitleBar({
   const inTauri = isTauriEnv();
   const isMac = isMacOS();
   const { t } = useI18n();
+  const titlebarSlot = useTitlebarSlot();
   const [maximized, setMaximized] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [focused, setFocused] = useState(true);
@@ -110,6 +111,7 @@ export function WindowTitleBar({
 
   // macOS 非全屏 Tauri 窗口预留左侧原生红绿灯安全区
   const reserveMacTrafficLights = inTauri && isMac && !fullscreen;
+  const hasCustom = Boolean(titlebarSlot?.hasCustomContent);
 
   return (
     <header
@@ -118,13 +120,14 @@ export function WindowTitleBar({
         focused ? "" : "is-unfocused",
         reserveMacTrafficLights ? "is-mac-overlay" : "",
         fullscreen ? "is-fullscreen" : "",
+        hasCustom ? "has-custom-slot" : "",
       ]
         .filter(Boolean)
         .join(" ")}
-      data-tauri-drag-region="deep"
+      data-tauri-drag-region
     >
       {/* 与侧栏等宽的固定品牌与抽屉控制槽位（不随下方抽屉收起而变化） */}
-      <div className="zf-titlebar-brand-slot">
+      <div className="zf-titlebar-brand-slot" data-tauri-drag-region>
         <div className="zf-titlebar-brand">
           <BrandMark size={18} />
           <span className="zf-titlebar-brand-name">ZeroFlow</span>
@@ -146,21 +149,31 @@ export function WindowTitleBar({
         </Button>
       </div>
 
-      {(contextTitle || contextSub) && (
-        <>
-          <span className="zf-titlebar-divider" aria-hidden="true" />
-          <div className="zf-titlebar-context">
-            {contextSub && <span className="zf-titlebar-context-sub">{contextSub}</span>}
-            {contextSub && contextTitle && (
-              <span className="zf-titlebar-context-sep">/</span>
-            )}
-            {contextTitle && <span className="zf-titlebar-context-title">{contextTitle}</span>}
-          </div>
-        </>
-      )}
+      {/* 右侧统一顶栏插槽：无页面接管时展示默认面包屑 + 弹性拖拽区 */}
+      <div className="zf-titlebar-main" data-tauri-drag-region>
+        <div
+          ref={titlebarSlot?.setSlotEl}
+          className={`zf-titlebar-slot ${hasCustom ? "is-active" : ""}`.trim()}
+          data-tauri-drag-region
+        />
 
-      {/* 弹性拖拽区域（由 header 的 data-tauri-drag-region="deep" 统一交由 Tauri 原生 drag.js 处理） */}
-      <div className="zf-titlebar-drag-spacer" />
+        {!hasCustom && (
+          <>
+            {(contextTitle || contextSub) && (
+              <div className="zf-titlebar-context">
+                {contextSub && <span className="zf-titlebar-context-sub">{contextSub}</span>}
+                {contextSub && contextTitle && (
+                  <span className="zf-titlebar-context-sep">/</span>
+                )}
+                {contextTitle && (
+                  <span className="zf-titlebar-context-title">{contextTitle}</span>
+                )}
+              </div>
+            )}
+            <div className="zf-titlebar-drag-spacer" data-tauri-drag-region />
+          </>
+        )}
+      </div>
 
       {/* 仅 Windows / Linux Tauri 渲染自绘窗口控制按钮 */}
       {inTauri && !isMac && (

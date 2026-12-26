@@ -28,6 +28,8 @@ import type {
   FlowOverview,
   FlowRecord,
   FsDirListing,
+  FsFileContent,
+  FsSearchHit,
   GraphPatchOutcome,
   GraphPatchTx,
   HostInfo,
@@ -62,6 +64,7 @@ import type {
   SharedMcpServer,
   SharedSkill,
   StudioCopilotRequest,
+  PtyOpenResult,
   StudioCopilotResult,
   TimeTravelForkOutcome,
   TimeTravelForkRequest,
@@ -3746,4 +3749,47 @@ export const mockBackend = {
   }),
 
   uninstallAssetPlugin: async (_pluginId: string): Promise<void> => {},
+
+  fsReadFile: async (path: string): Promise<FsFileContent> => ({
+    path,
+    name: path.split(/[\\/]/).pop() || "README.md",
+    size_bytes: 128,
+    mime: path.endsWith(".md") ? "text/markdown" : "text/plain",
+    encoding: "utf8",
+    content: `# ${path.split(/[\\/]/).pop() || "预览"}\n\n当前运行在浏览器预览模式，启动桌面端后可查看真实文件内容。`,
+    truncated: false,
+  }),
+
+  fsSearchFiles: async (rootPath: string, query = "", _limit = 40): Promise<FsSearchHit[]> => {
+    const sample = ["README.md", "Cargo.toml", "apps/desktop/package.json", "docs/architecture.md"];
+    const q = query.trim().toLowerCase();
+    return sample
+      .filter((rel) => !q || rel.toLowerCase().includes(q))
+      .map((rel) => ({
+        name: rel.split("/").pop() || rel,
+        rel_path: rel,
+        path: `${rootPath}/${rel}`,
+        is_dir: false,
+        size_bytes: 1024,
+      }));
+  },
+
+  ptyOpen: async (
+    sessionId: string,
+    cwd: string,
+    _cols: number,
+    _rows: number
+  ): Promise<PtyOpenResult> => ({
+    session_id: sessionId,
+    cwd,
+    shell: "zsh",
+    already_existed: false,
+    backlog_b64: "",
+  }),
+
+  ptyWrite: async (_sessionId: string, _data: string): Promise<void> => {},
+
+  ptyResize: async (_sessionId: string, _cols: number, _rows: number): Promise<void> => {},
+
+  ptyClose: async (_sessionId: string): Promise<void> => {},
 };

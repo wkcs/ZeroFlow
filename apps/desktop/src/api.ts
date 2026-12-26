@@ -24,6 +24,8 @@ import type {
   FlowOverview,
   FlowRecord,
   FsDirListing,
+  FsFileContent,
+  FsSearchHit,
   GraphPatchOutcome,
   GraphPatchTx,
   HostInfo,
@@ -58,6 +60,7 @@ import type {
   SharedMcpServer,
   SharedSkill,
   StudioCopilotRequest,
+  PtyOpenResult,
   StudioCopilotResult,
   TimeTravelForkOutcome,
   TimeTravelForkRequest,
@@ -105,6 +108,30 @@ export const api = {
     isTauriEnv()
       ? call<FsDirListing>("fs_list_dir", { path, includeFiles, showHidden })
       : mockBackend.fsListDir(path, includeFiles, showHidden),
+  fsReadFile: (path: string) =>
+    isTauriEnv()
+      ? call<FsFileContent>("fs_read_file", { path })
+      : mockBackend.fsReadFile(path),
+  fsSearchFiles: (rootPath: string, query = "", limit = 40) =>
+    isTauriEnv()
+      ? call<FsSearchHit[]>("fs_search_files", { rootPath, query, limit })
+      : mockBackend.fsSearchFiles(rootPath, query, limit),
+  ptyOpen: (sessionId: string, cwd: string, cols: number, rows: number) =>
+    isTauriEnv()
+      ? call<PtyOpenResult>("pty_open", { sessionId, cwd, cols, rows })
+      : mockBackend.ptyOpen(sessionId, cwd, cols, rows),
+  ptyWrite: (sessionId: string, data: string) =>
+    isTauriEnv()
+      ? call<void>("pty_write", { sessionId, data })
+      : mockBackend.ptyWrite(sessionId, data),
+  ptyResize: (sessionId: string, cols: number, rows: number) =>
+    isTauriEnv()
+      ? call<void>("pty_resize", { sessionId, cols, rows })
+      : mockBackend.ptyResize(sessionId, cols, rows),
+  ptyClose: (sessionId: string) =>
+    isTauriEnv()
+      ? call<void>("pty_close", { sessionId })
+      : mockBackend.ptyClose(sessionId),
 
   remoteListTargets: () =>
     isTauriEnv()

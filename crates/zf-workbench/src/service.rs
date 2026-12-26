@@ -205,6 +205,29 @@ pub struct FsDirListingDto {
     pub entries: Vec<FsEntryDto>,
 }
 
+/// 工作区文件内容预览返回结构。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsFileContentDto {
+    pub path: String,
+    pub name: String,
+    pub size_bytes: u64,
+    pub mime: String,
+    /// `utf8` | `base64` | `unsupported`
+    pub encoding: String,
+    pub content: String,
+    pub truncated: bool,
+}
+
+/// 工作区文件快速搜索命中项。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsSearchHitDto {
+    pub name: String,
+    pub rel_path: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlowDetailDto {
     pub flow: FlowRecord,
@@ -850,6 +873,221 @@ impl WorkbenchBackend {
             path_sep: std::path::MAIN_SEPARATOR.to_string(),
             entries,
         })
+    }
+
+    /// 读取工作区单个文件的内容用于右侧内容浏览器预览（带体积上限与二进制探测）。
+    pub fn svc_fs_read_file(&self, path: &str) -> Result<FsFileContentDto, String> {
+        use std::io::Read;
+
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err("文件路径不能为空".into());
+        }
+        let target = expand_tilde(trimmed);
+        if !target.exists() {
+            return Err(format!("文件不存在：{}", target.display()));
+        }
+        if target.is_dir() {
+            return Err(format!("目标是目录而非文件：{}", target.display()));
+        }
+
+        let canonical = target.canonicalize().unwrap_or(target);
+        let display_path = strip_windows_verbatim_prefix(&canonical);
+        let name = canonical
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| display_path.clone());
+        let meta = fs::metadata(&canonical).map_err(|e| format!("无法读取文件信息: {e}"))?;
+        let size_bytes = meta.len();
+        let mime = infer_mime_from_path(&display_path, "");
+
+        let is_image = mime.starts_with("image/");
+        if is_image {
+            if size_bytes > MAX_BINARY_PREVIEW_BYTES as u64 {
+                return Ok(FsFileContentDto {
+                    path: display_path,
+                    name,
+                    size_bytes,
+                    mime,
+                    encoding: "unsupported".into(),
+                    content: String::new(),
+                    truncated: true,
+                });
+            }
+            let mut file = fs::File::open(&canonical).map_err(|e| format!("无法打开文件: {e}"))?;
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)
+                .map_err(|e| format!("读取图片失败: {e}"))?;
+            return Ok(FsFileContentDto {
+                path: display_path,
+                name,
+                size_bytes,
+                mime,
+                encoding: "base64".into(),
+                content: encode_base64(&buf),
+                truncated: false,
+            });
+        }
+
+        // 有界读取，避免超大文件撑爆内存
+        let read_limit = (MAX_TEXT_PREVIEW_BYTES + 1) as u64;
+        let file = fs::File::open(&canonical).map_err(|e| format!("无法打开文件: {e}"))?;
+        let mut buf = Vec::new();
+        file.take(read_limit)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("读取文件失败: {e}"))?;
+        let truncated = buf.len() > MAX_TEXT_PREVIEW_BYTES || size_bytes > MAX_TEXT_PREVIEW_BYTES as u64;
+        if buf.len() > MAX_TEXT_PREVIEW_BYTES {
+            buf.truncate(MAX_TEXT_PREVIEW_BYTES);
+        }
+
+        let probe_len = buf.len().min(4096);
+        let has_nul = buf[..probe_len].contains(&0);
+        let treat_as_text = is_text_like_mime(&mime) || (!has_nul && std::str::from_utf8(&buf[..probe_len]).is_ok());
+
+        if treat_as_text {
+            Ok(FsFileContentDto {
+                path: display_path,
+                name,
+                size_bytes,
+                mime,
+                encoding: "utf8".into(),
+                content: String::from_utf8_lossy(&buf).into_owned(),
+                truncated,
+            })
+        } else {
+            Ok(FsFileContentDto {
+                path: display_path,
+                name,
+                size_bytes,
+                mime,
+                encoding: "unsupported".into(),
+                content: String::new(),
+                truncated: false,
+            })
+        }
+    }
+
+    /// 在工作区目录内执行有界广度优先文件搜索（自动跳过常见构建/依赖目录）。
+    pub fn svc_fs_search_files(
+        &self,
+        root_path: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<FsSearchHitDto>, String> {
+        use std::collections::VecDeque;
+
+        let trimmed_root = root_path.trim();
+        if trimmed_root.is_empty() {
+            return Ok(Vec::new());
+        }
+        let root = expand_tilde(trimmed_root);
+        if !root.exists() || !root.is_dir() {
+            return Err(format!("搜索根目录不存在或不是目录：{}", root.display()));
+        }
+        let canonical_root = root.canonicalize().unwrap_or(root);
+        let max_results = limit.clamp(1, 80);
+        let needle = query.trim().to_lowercase();
+        const MAX_SCANNED: usize = 6000;
+        const SKIP_DIRS: &[&str] = &[
+            ".git",
+            "node_modules",
+            "target",
+            "dist",
+            "build",
+            ".next",
+            ".turbo",
+            ".venv",
+            "__pycache__",
+            ".DS_Store",
+        ];
+
+        let mut queue = VecDeque::new();
+        queue.push_back(canonical_root.clone());
+        let mut scanned = 0usize;
+        let mut hits: Vec<(u8, FsSearchHitDto)> = Vec::new();
+
+        while let Some(dir) = queue.pop_front() {
+            if scanned >= MAX_SCANNED {
+                break;
+            }
+            let Ok(read_dir) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for item in read_dir.flatten() {
+                if scanned >= MAX_SCANNED {
+                    break;
+                }
+                scanned += 1;
+                let name = item.file_name().to_string_lossy().to_string();
+                if SKIP_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+                let entry_path = item.path();
+                let Ok(meta) = fs::metadata(&entry_path) else {
+                    continue;
+                };
+                let is_dir = meta.is_dir();
+                let rel_path = entry_path
+                    .strip_prefix(&canonical_root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| name.clone());
+
+                if is_dir {
+                    queue.push_back(entry_path);
+                    continue;
+                }
+
+                if needle.is_empty() {
+                    if hits.len() < max_results {
+                        hits.push((
+                            1,
+                            FsSearchHitDto {
+                                name,
+                                rel_path,
+                                path: strip_windows_verbatim_prefix(&entry_path),
+                                is_dir: false,
+                                size_bytes: meta.len(),
+                            },
+                        ));
+                    }
+                    continue;
+                }
+
+                let name_lc = name.to_lowercase();
+                let rel_lc = rel_path.to_lowercase();
+                let priority = if name_lc == needle {
+                    0
+                } else if name_lc.starts_with(&needle) {
+                    1
+                } else if name_lc.contains(&needle) {
+                    2
+                } else if rel_lc.contains(&needle) {
+                    3
+                } else {
+                    continue;
+                };
+
+                hits.push((
+                    priority,
+                    FsSearchHitDto {
+                        name,
+                        rel_path,
+                        path: strip_windows_verbatim_prefix(&entry_path),
+                        is_dir: false,
+                        size_bytes: meta.len(),
+                    },
+                ));
+            }
+        }
+
+        hits.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.rel_path.len().cmp(&b.1.rel_path.len()))
+                .then_with(|| a.1.rel_path.cmp(&b.1.rel_path))
+        });
+        hits.truncate(max_results);
+        Ok(hits.into_iter().map(|(_, item)| item).collect())
     }
 
     pub fn svc_list_workspaces(&self) -> Result<Vec<WorkspaceRecord>, String> {
