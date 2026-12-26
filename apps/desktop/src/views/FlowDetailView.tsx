@@ -503,6 +503,7 @@ export function FlowDetailView({
   const [topoScopeKey, setTopoScopeKey] = useState<string | null>(null);
   const [selectedNode, setSelectedNode] = useState<string | null>(null);
   const [centerOrchKey, setCenterOrchKey] = useState<string | null>(null);
+  const [approvalDockHeight, setApprovalDockHeight] = useState(0);
   const [orchMessages, setOrchMessages] = useState<TranscriptItemRecord[]>([]);
   const [centerOrchMessages, setCenterOrchMessages] = useState<TranscriptItemRecord[]>([]);
   const [optimisticHuman, setOptimisticHuman] = useState<TranscriptItemRecord | null>(null);
@@ -1954,6 +1955,7 @@ export function FlowDetailView({
               emptyTitle="该工作流节点的编排 Agent 暂未产生会话轨迹"
               workspaceId={workspaceId}
               flowId={flowId}
+              bottomOverlayOffset={approvalDockHeight}
               readOnly
             />
 
@@ -1962,6 +1964,7 @@ export function FlowDetailView({
               approvals={detail.approvals}
               onResolved={loadAll}
               onOpenApprovalCenter={onOpenApprovals}
+              onHeightChange={setApprovalDockHeight}
             />
           </div>
         </>
@@ -1973,6 +1976,7 @@ export function FlowDetailView({
               liveTurn={liveTurn}
               workspaceId={workspaceId}
               flowId={flowId}
+              bottomOverlayOffset={approvalDockHeight}
               onEditHumanTurn={handleEditHumanTurn}
               onForkTurn={handleForkTurn}
               onUndoAssistantTurn={handleUndoAssistantTurn}
@@ -1984,6 +1988,7 @@ export function FlowDetailView({
               approvals={detail.approvals}
               onResolved={loadAll}
               onOpenApprovalCenter={onOpenApprovals}
+              onHeightChange={setApprovalDockHeight}
             />
           </div>
 

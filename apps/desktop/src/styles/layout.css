@@ -4265,11 +4265,15 @@
   border: 1px solid var(--zf-border-default);
   background: var(--zf-bg-surface);
   color: var(--zf-text-secondary);
-  font-size: 12px;
+  font-size: var(--zf-text-xs);
   font-weight: 500;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.08);
+  box-shadow: var(--zf-shadow-md);
   cursor: pointer;
-  z-index: 6;
+  z-index: 21;
+  touch-action: manipulation;
+  transition: bottom 140ms var(--zf-ease),
+    background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
 }
 
 .zf-t3-scroll-bottom:hover {

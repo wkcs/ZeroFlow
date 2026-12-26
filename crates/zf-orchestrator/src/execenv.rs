@@ -335,18 +335,7 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
             vec.push(entry);
         }
     }
-    // 通过 --settings 显式覆盖用户 ~/.claude/settings.json 中可能配置的 ENABLE_TOOL_SEARCH=true，
-    // 确保 zeroflow-ui 的 3 个核心交互工具直出到主工具列表（若用户在层配置中显式指定则沿用）
-    let enable_tool_search = spec
-        .eff
-        .env
-        .get("ENABLE_TOOL_SEARCH")
-        .map(String::as_str)
-        .unwrap_or("false");
     let hooks_settings_json = serde_json::json!({
-        "env": {
-            "ENABLE_TOOL_SEARCH": enable_tool_search,
-        },
         "permissions": {
             "allow": allowed_tools,
             "deny": disallowed_tools,
@@ -967,7 +956,8 @@ mod tests {
         assert!(hooks_raw.contains("\"Read\""));
         assert!(hooks_raw.contains("\"Edit\""));
         let parsed_hooks: serde_json::Value = serde_json::from_str(&hooks_raw).unwrap();
-        assert_eq!(parsed_hooks["env"]["ENABLE_TOOL_SEARCH"], "false");
+        // 公共 hooks.json 不应混入 Claude 运行时私有 env 策略（如 ENABLE_TOOL_SEARCH）
+        assert!(parsed_hooks.get("env").is_none());
         let allow_list = parsed_hooks["permissions"]["allow"].as_array().unwrap();
         assert!(!allow_list.iter().any(|v| v.as_str() == Some("Bash")));
         assert!(allow_list.iter().any(|v| v.as_str() == Some("Bash(zf *)")));

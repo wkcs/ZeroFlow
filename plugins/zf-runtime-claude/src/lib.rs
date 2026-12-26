@@ -38,6 +38,31 @@ impl Drop for TempPromptFile {
     }
 }
 
+/// 合并 Claude 私有 `--settings` JSON：保留公共 `hooks.json` 中的 `permissions`/`hooks`/`env`，
+/// 并将 `ENABLE_TOOL_SEARCH` 默认设为 `auto`（10% 上下文阈值自适应，避免用户全局 `true` 强制延迟加载仅 3 个工具的 `zeroflow-ui`，
+/// 同时避免粗暴设 `false` 在挂载大型第三方 MCP 时撑爆上下文）；若用户已在 `req_env` 中显式配置则尊重用户值。
+fn build_claude_settings_json(base_raw: Option<&str>, req_env: &[EnvPair]) -> Value {
+    let mut root = base_raw
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    let tool_search_val = req_env
+        .iter()
+        .find(|kv| kv.key == "ENABLE_TOOL_SEARCH")
+        .map(|kv| kv.value.as_str())
+        .unwrap_or("auto");
+
+    let mut env_obj = root
+        .remove("env")
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    env_obj.insert("ENABLE_TOOL_SEARCH".into(), Value::String(tool_search_val.into()));
+    root.insert("env".into(), Value::Object(env_obj));
+
+    Value::Object(root)
+}
+
 #[zpf_sdk::async_trait]
 impl AgentSessionResource for ClaudeSession {
     async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
@@ -96,7 +121,27 @@ impl AgentSessionResource for ClaudeSession {
             // 严格隔离用户全局 MCP，避免污染工具列表并触发 Claude deferred_tools 延迟加载
             cmd.args(["--mcp-config", mcp, "--strict-mcp-config"]);
         }
-        if let Some(hooks) = &self.req.hooks_config_path {
+        // 生成 Claude 私有临时 --settings 文件覆盖 ~/.claude/settings.json（不污染公共 hooks.json）
+        let mut _settings_file_guard = TempPromptFile(None);
+        let base_hooks_raw = self
+            .req
+            .hooks_config_path
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(p).ok());
+        let merged_settings = build_claude_settings_json(base_hooks_raw.as_deref(), &self.req.env);
+        let settings_fname = format!(
+            "zf-claude-settings-{}.json",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
+        let settings_path = std::env::temp_dir().join(settings_fname);
+        if let Ok(serialized) = serde_json::to_string_pretty(&merged_settings) {
+            if std::fs::write(&settings_path, serialized).is_ok() {
+                cmd.args(["--settings", &settings_path.display().to_string()]);
+                _settings_file_guard = TempPromptFile(Some(settings_path));
+            } else if let Some(hooks) = &self.req.hooks_config_path {
+                cmd.args(["--settings", hooks]);
+            }
+        } else if let Some(hooks) = &self.req.hooks_config_path {
             cmd.args(["--settings", hooks]);
         }
         for dir in &self.req.skills_dirs {
@@ -210,9 +255,9 @@ impl AgentSessionResource for ClaudeSession {
         for kv in &self.req.env {
             cmd.env(&kv.key, &kv.value);
         }
-        // 默认关闭 ToolSearch 延迟加载，确保 zeroflow-ui 的 3 个核心交互工具直出到主工具列表
+        // 默认使用 Claude 官方自适应阈值模式 auto：轻量 MCP（如 zeroflow-ui 3 工具）直出，重型 MCP 自动按需搜索
         if !self.req.env.iter().any(|kv| kv.key == "ENABLE_TOOL_SEARCH") {
-            cmd.env("ENABLE_TOOL_SEARCH", "false");
+            cmd.env("ENABLE_TOOL_SEARCH", "auto");
         }
 
         #[cfg(windows)]
@@ -1620,5 +1665,33 @@ mod tests {
         let extracted = extract_xml_tag_contents(raw, "local-command-stdout");
         assert_eq!(extracted.len(), 1);
         assert_eq!(strip_ansi_codes(&extracted[0]), "Context & Usage: 42%");
+    }
+
+    #[test]
+    fn builds_claude_settings_with_auto_tool_search_and_respects_user_override() {
+        let base = r#"{"permissions":{"allow":["Read"]},"hooks":{"Stop":[]},"env":{"FOO":"bar"}}"#;
+        let default_merged = build_claude_settings_json(Some(base), &[]);
+        assert_eq!(default_merged["env"]["ENABLE_TOOL_SEARCH"], "auto");
+        assert_eq!(default_merged["env"]["FOO"], "bar");
+        assert_eq!(default_merged["permissions"]["allow"][0], "Read");
+        assert!(default_merged["hooks"]["Stop"].is_array());
+
+        let override_true = build_claude_settings_json(
+            Some(base),
+            &[EnvPair {
+                key: "ENABLE_TOOL_SEARCH".into(),
+                value: "true".into(),
+            }],
+        );
+        assert_eq!(override_true["env"]["ENABLE_TOOL_SEARCH"], "true");
+
+        let override_false = build_claude_settings_json(
+            None,
+            &[EnvPair {
+                key: "ENABLE_TOOL_SEARCH".into(),
+                value: "false".into(),
+            }],
+        );
+        assert_eq!(override_false["env"]["ENABLE_TOOL_SEARCH"], "false");
     }
 }

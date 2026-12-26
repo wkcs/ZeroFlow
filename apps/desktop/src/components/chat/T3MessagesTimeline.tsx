@@ -56,6 +56,8 @@ interface Props {
   readOnly?: boolean;
   workspaceId?: string;
   flowId?: string;
+  /** 底部悬浮层（如待审批卡片）高度（px），用于上移“滚动到底部”按钮避免遮挡 */
+  bottomOverlayOffset?: number;
   onEditHumanTurn?: (
     transcriptItemId: number,
     newText: string,
@@ -850,6 +852,7 @@ export const T3MessagesTimeline = memo(function T3MessagesTimeline({
   readOnly = false,
   workspaceId,
   flowId,
+  bottomOverlayOffset = 0,
   onEditHumanTurn,
   onForkTurn,
   onUndoAssistantTurn,
@@ -1174,6 +1177,7 @@ export const T3MessagesTimeline = memo(function T3MessagesTimeline({
         <button
           type="button"
           className="zf-t3-scroll-bottom"
+          style={bottomOverlayOffset > 0 ? { bottom: bottomOverlayOffset + 16 } : undefined}
           onClick={scrollToBottom}
         >
           <ChevronDown size={13} />
