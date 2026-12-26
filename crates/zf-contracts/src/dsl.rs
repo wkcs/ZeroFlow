@@ -9,7 +9,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::agent::{AgentHookConfig, AgentManifest, ToolsPolicy};
+use crate::agent::{AgentHookConfig, AgentHookKind, AgentManifest, ToolsPolicy};
 use crate::expr::validate_expr;
 use crate::model::ArtifactType;
 use crate::plan::is_valid_slug;
@@ -121,6 +121,33 @@ impl Default for ResiliencePolicy {
     }
 }
 
+/// 工作流声明式会话提醒的触发时机。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReminderTrigger {
+    /// 启动与恢复（startup / compact / clear / resume）均注入
+    #[default]
+    Always,
+    /// 仅上下文压缩 / 清空 / 跨会话恢复时注入
+    RecoveryOnly,
+}
+
+/// 工作流级声明式会话提醒（由 `SessionStart` Hook 通用过滤并渲染）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionReminderSpec {
+    #[serde(default)]
+    pub title: Option<String>,
+    pub content: String,
+    #[serde(default)]
+    pub when: ReminderTrigger,
+    /// 空表示全角色；非空时仅允许 `"executor"` / `"orchestrator"`
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// 空表示全节点；非空时匹配精确 `node_key` 或末段 `node_id`
+    #[serde(default)]
+    pub nodes: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowSpec {
     pub schema: String,
@@ -141,6 +168,8 @@ pub struct WorkflowSpec {
     pub shared: SharedConfig,
     #[serde(default)]
     pub security_floor: SecurityFloor,
+    #[serde(default)]
+    pub session_reminders: Vec<SessionReminderSpec>,
     #[serde(default)]
     pub autonomy_profile: AutonomyProfile,
     #[serde(default)]
@@ -201,6 +230,8 @@ pub struct SharedConfig {
     #[serde(default)]
     pub hooks: Vec<String>,
     #[serde(default)]
+    pub custom_hooks: Vec<AgentHookConfig>,
+    #[serde(default)]
     pub cli: Vec<String>,
     #[serde(default)]
     pub mcp: Vec<String>,
@@ -223,6 +254,9 @@ pub struct SecurityFloor {
     /// 是否启用敏感凭证文件（`.env`、私钥等）读取保护，默认开启
     #[serde(default = "default_true")]
     pub protect_secrets: bool,
+    /// 工作流级声明式禁止写入的相对路径前缀列表（由 PreToolUse Hook 通用拦截）
+    #[serde(default)]
+    pub forbidden_write_paths: Vec<String>,
 }
 
 impl Default for SecurityFloor {
@@ -234,6 +268,7 @@ impl Default for SecurityFloor {
             allow_orchestrator_patch: false,
             require_approval_for_patch: true,
             protect_secrets: true,
+            forbidden_write_paths: Vec::new(),
         }
     }
 }
@@ -380,6 +415,8 @@ pub struct NodeSpec {
     pub skills: Vec<String>,
     #[serde(default)]
     pub hooks: Vec<String>,
+    #[serde(default)]
+    pub custom_hooks: Vec<AgentHookConfig>,
     #[serde(default)]
     pub mcp: Vec<String>,
     #[serde(default)]
@@ -583,6 +620,7 @@ pub fn make_control_node(kind: NodeKind, order: u32) -> NodeSpec {
         reasoning_effort: None,
         skills: Vec::new(),
         hooks: Vec::new(),
+        custom_hooks: Vec::new(),
         mcp: Vec::new(),
         cli: Vec::new(),
         env: BTreeMap::new(),
@@ -831,6 +869,11 @@ pub fn validate_workflow(wf: &WorkflowSpec) -> Result<(), DslError> {
             "readonly_zeroflow 与 disallow_native_ask 在 v1 中强制为 true".into(),
         ));
     }
+    for forbidden in &wf.security_floor.forbidden_write_paths {
+        validate_forbidden_write_path(forbidden)?;
+    }
+    validate_session_reminders(&wf.session_reminders)?;
+    validate_custom_hooks("workflow.shared", &wf.shared.custom_hooks)?;
 
     validate_graph("workflow", &wf.nodes, &wf.edges)?;
     validate_plan_sources_recursive(wf, &wf.nodes)
@@ -976,6 +1019,7 @@ fn validate_node(node: &NodeSpec) -> Result<(), DslError> {
     for art in &node.artifacts {
         validate_artifact(art)?;
     }
+    validate_custom_hooks(&format!("node.{}", node.id), &node.custom_hooks)?;
     Ok(())
 }
 
@@ -1007,6 +1051,87 @@ pub fn validate_safe_rel_path(raw: &str) -> Result<(), DslError> {
             std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)
         ) {
             return Err(DslError::UnsafePath(raw.to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// 校验工作流声明的禁止写入路径：必须是安全相对路径且至少包含 1 个有效路径段（禁止 `"."`）。
+pub fn validate_forbidden_write_path(raw: &str) -> Result<(), DslError> {
+    let trimmed = raw.trim();
+    validate_safe_rel_path(trimmed)?;
+    let normalized = trimmed.replace('\\', "/");
+    validate_safe_rel_path(&normalized).map_err(|_| DslError::UnsafePath(raw.to_string()))?;
+    let has_normal = Path::new(&normalized)
+        .components()
+        .any(|c| matches!(c, std::path::Component::Normal(_)));
+    if !has_normal {
+        return Err(DslError::UnsafePath(raw.to_string()));
+    }
+    Ok(())
+}
+
+/// 校验工作流共享层或节点层声明的自定义 Hook 配置。
+fn validate_custom_hooks(scope: &str, hooks: &[AgentHookConfig]) -> Result<(), DslError> {
+    for h in hooks {
+        if !h.enabled || h.kind != AgentHookKind::Command {
+            continue;
+        }
+        if h.id.trim().is_empty() {
+            return Err(DslError::InvalidWorkflowStructure {
+                scope: scope.to_string(),
+                reason: "自定义 Hook 的 id 不能为空".into(),
+            });
+        }
+        if h.command.trim().is_empty() {
+            return Err(DslError::InvalidWorkflowStructure {
+                scope: scope.to_string(),
+                reason: format!("自定义 Hook `{}` 的 command 不能为空", h.id),
+            });
+        }
+        let ev = h.event.trim();
+        if !ev.is_empty()
+            && !matches!(
+                ev,
+                "PreToolUse" | "PostToolUse" | "SessionStart" | "PreCompact" | "Stop"
+            )
+        {
+            return Err(DslError::InvalidWorkflowStructure {
+                scope: scope.to_string(),
+                reason: format!("自定义 Hook `{}` 的事件 `{ev}` 非法", h.id),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// 校验工作流级声明式会话提醒配置。
+fn validate_session_reminders(reminders: &[SessionReminderSpec]) -> Result<(), DslError> {
+    for (idx, rem) in reminders.iter().enumerate() {
+        if rem.content.trim().is_empty() {
+            return Err(DslError::InvalidWorkflowStructure {
+                scope: format!("session_reminders[{idx}]"),
+                reason: "会话提醒正文 content 不能为空".into(),
+            });
+        }
+        for role in &rem.roles {
+            let norm = role.trim().to_ascii_lowercase();
+            if norm != "executor" && norm != "orchestrator" {
+                return Err(DslError::InvalidWorkflowStructure {
+                    scope: format!("session_reminders[{idx}]"),
+                    reason: format!(
+                        "会话提醒 roles 仅允许 executor 或 orchestrator，实际为 `{role}`"
+                    ),
+                });
+            }
+        }
+        for n in &rem.nodes {
+            if n.trim().is_empty() {
+                return Err(DslError::InvalidWorkflowStructure {
+                    scope: format!("session_reminders[{idx}]"),
+                    reason: "会话提醒 nodes 中不可包含空节点 ID".into(),
+                });
+            }
         }
     }
     Ok(())
@@ -1215,9 +1340,25 @@ pub fn resolve_merged_execution_config(
         push_unique(&mut hooks, &a.hooks);
     }
 
-    let custom_hooks = agent_layer
-        .map(|a| a.custom_hooks.clone())
-        .unwrap_or_default();
+    // 按 Workflow.shared → Node → Agent 顺序合并 custom_hooks（同 id 后者覆盖前者）
+    let mut custom_hooks: Vec<AgentHookConfig> = Vec::new();
+    let mut merge_custom_hooks = |items: &[AgentHookConfig]| {
+        for h in items {
+            let clean_id = h.id.trim();
+            if !clean_id.is_empty() {
+                if let Some(pos) = custom_hooks.iter().position(|x| x.id.trim() == clean_id) {
+                    custom_hooks[pos] = h.clone();
+                    continue;
+                }
+            }
+            custom_hooks.push(h.clone());
+        }
+    };
+    merge_custom_hooks(&wf.shared.custom_hooks);
+    merge_custom_hooks(&node.custom_hooks);
+    if let Some(a) = agent_layer {
+        merge_custom_hooks(&a.custom_hooks);
+    }
 
     let mut mcp = vec![CORE_UI_MCP_ID.to_string()];
     let push_mcp_filtered = |dest: &mut Vec<String>, items: &[String]| {
@@ -1717,5 +1858,308 @@ nodes:
             design.review_gate.as_ref().unwrap().checklist,
             vec!["接口边界清晰"]
         );
+    }
+
+    #[test]
+    fn workflow_governance_and_shared_custom_hooks_roundtrip() {
+        let yaml = r#"
+schema: zeroflow/v1
+id: custom-gov-flow
+name: 通用治理与共享配置测试
+version: 1.0.0
+shared:
+  skills:
+    - review-checklist
+  mcp:
+    - docs-server
+  hooks:
+    - custom-audit
+  custom_hooks:
+    - id: lint-after-write
+      kind: command
+      event: PostToolUse
+      matcher: Write|Edit
+      command: "echo lint"
+      timeout_ms: 5000
+      enabled: true
+security_floor:
+  readonly_zeroflow: true
+  disallow_native_ask: true
+  protect_secrets: true
+  forbidden_write_paths:
+    - docs/drafts
+    - .private-state/
+session_reminders:
+  - title: 全局纪律
+    when: always
+    content: "优先写测试再写代码。"
+  - title: 压缩恢复提醒
+    when: recovery_only
+    roles: [executor]
+    nodes: [design]
+    content: "恢复后先执行 zf resume。"
+nodes:
+  - id: design
+    order: 1
+    name: 设计
+    custom_hooks:
+      - id: lint-after-write
+        kind: command
+        event: PostToolUse
+        matcher: Write
+        command: "echo node-override"
+        timeout_ms: 3000
+        enabled: true
+      - id: design-stop
+        kind: command
+        event: Stop
+        matcher: "*"
+        command: "echo done"
+        enabled: true
+"#;
+        let wf = parse_workflow_yaml(yaml).unwrap();
+        assert_eq!(wf.shared.skills, vec!["review-checklist"]);
+        assert_eq!(wf.shared.mcp, vec!["docs-server"]);
+        assert_eq!(wf.shared.custom_hooks.len(), 1);
+        assert_eq!(
+            wf.security_floor.forbidden_write_paths,
+            vec!["docs/drafts", ".private-state/"]
+        );
+        assert_eq!(wf.session_reminders.len(), 2);
+        assert_eq!(wf.session_reminders[0].when, ReminderTrigger::Always);
+        assert_eq!(wf.session_reminders[1].when, ReminderTrigger::RecoveryOnly);
+        assert_eq!(wf.session_reminders[1].roles, vec!["executor"]);
+        assert_eq!(wf.session_reminders[1].nodes, vec!["design"]);
+
+        let dumped = serialize_workflow_yaml(&wf).unwrap();
+        let reparsed = parse_workflow_yaml(&dumped).unwrap();
+        assert_eq!(reparsed.session_reminders, wf.session_reminders);
+        assert_eq!(
+            reparsed.security_floor.forbidden_write_paths,
+            wf.security_floor.forbidden_write_paths
+        );
+        assert_eq!(reparsed.shared.custom_hooks.len(), 1);
+    }
+
+    #[test]
+    fn resolve_merged_merges_workflow_node_and_agent_custom_hooks_by_id() {
+        let yaml = r#"
+schema: zeroflow/v1
+id: merge-hooks-test
+name: Hook 多层合并测试
+version: 1.0.0
+shared:
+  skills: [wf-skill]
+  mcp: [wf-mcp]
+  custom_hooks:
+    - id: hk-shared
+      kind: command
+      event: PostToolUse
+      matcher: "*"
+      command: "echo wf"
+      enabled: true
+    - id: hk-override
+      kind: command
+      event: PreToolUse
+      matcher: Bash
+      command: "echo from-wf"
+      enabled: true
+nodes:
+  - id: work
+    order: 1
+    name: 执行
+    custom_hooks:
+      - id: hk-override
+        kind: command
+        event: PreToolUse
+        matcher: Bash
+        command: "echo from-node"
+        enabled: true
+      - id: hk-node
+        kind: command
+        event: Stop
+        matcher: "*"
+        command: "echo node-stop"
+        enabled: true
+"#;
+        let wf = parse_workflow_yaml(yaml).unwrap();
+        let node = wf.nodes.iter().find(|n| n.id == "work").unwrap();
+
+        // 不带 agent 层时，node 层同 id 应覆盖 workflow.shared 层
+        let eff_without_agent = resolve_merged_execution_config(None, None, &wf, node, None);
+        let ids_without_agent: Vec<&str> = eff_without_agent
+            .custom_hooks
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect();
+        assert_eq!(ids_without_agent, vec!["hk-shared", "hk-override", "hk-node"]);
+        assert_eq!(
+            eff_without_agent
+                .custom_hooks
+                .iter()
+                .find(|h| h.id == "hk-override")
+                .unwrap()
+                .command,
+            "echo from-node"
+        );
+
+        let agent_layer = AgentConfigLayer {
+            id: "dev".into(),
+            custom_hooks: vec![
+                AgentHookConfig {
+                    id: "hk-override".into(),
+                    kind: crate::agent::AgentHookKind::Command,
+                    event: "PreToolUse".into(),
+                    matcher: "Bash".into(),
+                    command: "echo from-agent".into(),
+                    timeout_ms: Some(2000),
+                    enabled: true,
+                },
+                AgentHookConfig {
+                    id: "hk-agent".into(),
+                    kind: crate::agent::AgentHookKind::Command,
+                    event: "PostToolUse".into(),
+                    matcher: "*".into(),
+                    command: "echo agent-post".into(),
+                    timeout_ms: None,
+                    enabled: true,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let eff = resolve_merged_execution_config(None, None, &wf, node, Some(&agent_layer));
+        assert!(eff.skills.contains(&"wf-skill".to_string()));
+        assert!(eff.mcp.contains(&"wf-mcp".to_string()));
+        let ids: Vec<&str> = eff.custom_hooks.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, vec!["hk-shared", "hk-override", "hk-node", "hk-agent"]);
+        let overridden = eff.custom_hooks.iter().find(|h| h.id == "hk-override").unwrap();
+        assert_eq!(overridden.command, "echo from-agent");
+    }
+
+    #[test]
+    fn reject_invalid_forbidden_write_paths_and_session_reminders_and_custom_hooks() {
+        // 1. 禁止 "." 误锁整个工作区
+        let bad_dot = r#"
+schema: zeroflow/v1
+id: bad-dot
+name: Bad
+version: 1.0.0
+security_floor:
+  forbidden_write_paths: ["."]
+nodes:
+  - id: n1
+    order: 1
+    name: N1
+"#;
+        assert!(matches!(parse_workflow_yaml(bad_dot), Err(DslError::UnsafePath(_))));
+
+        // 2. 禁止 ".." 逃逸路径（含反斜杠形式）
+        let bad_parent = bad_dot.replace(r#"["."]"#, r#"["../outside"]"#);
+        assert!(matches!(parse_workflow_yaml(&bad_parent), Err(DslError::UnsafePath(_))));
+        let bad_backslash_parent = bad_dot.replace(r#"["."]"#, r#"["..\\outside"]"#);
+        assert!(matches!(
+            parse_workflow_yaml(&bad_backslash_parent),
+            Err(DslError::UnsafePath(_))
+        ));
+
+        // 3. 禁止空正文 reminder
+        let bad_rem = r#"
+schema: zeroflow/v1
+id: bad-rem
+name: Bad
+version: 1.0.0
+session_reminders:
+  - content: "   "
+nodes:
+  - id: n1
+    order: 1
+    name: N1
+"#;
+        assert!(matches!(
+            parse_workflow_yaml(bad_rem),
+            Err(DslError::InvalidWorkflowStructure { .. })
+        ));
+
+        // 4. 禁止非法 role 与空节点 ID
+        let bad_role = r#"
+schema: zeroflow/v1
+id: bad-role
+name: Bad
+version: 1.0.0
+session_reminders:
+  - content: "ok"
+    roles: ["admin"]
+nodes:
+  - id: n1
+    order: 1
+    name: N1
+"#;
+        assert!(matches!(
+            parse_workflow_yaml(bad_role),
+            Err(DslError::InvalidWorkflowStructure { .. })
+        ));
+
+        let bad_node_id = r#"
+schema: zeroflow/v1
+id: bad-node-rem
+name: Bad
+version: 1.0.0
+session_reminders:
+  - content: "ok"
+    nodes: ["  "]
+nodes:
+  - id: n1
+    order: 1
+    name: N1
+"#;
+        assert!(matches!(
+            parse_workflow_yaml(bad_node_id),
+            Err(DslError::InvalidWorkflowStructure { .. })
+        ));
+
+        // 5. 禁止启用中的命令型 Hook 事件非法、命令为空或 id 为空（含节点级 custom_hooks）
+        let bad_hook = r#"
+schema: zeroflow/v1
+id: bad-hook
+name: Bad
+version: 1.0.0
+shared:
+  custom_hooks:
+    - id: h1
+      kind: command
+      event: UnknownEvent
+      command: "echo 1"
+      enabled: true
+nodes:
+  - id: n1
+    order: 1
+    name: N1
+"#;
+        assert!(matches!(
+            parse_workflow_yaml(bad_hook),
+            Err(DslError::InvalidWorkflowStructure { .. })
+        ));
+
+        let bad_node_hook_cmd = r#"
+schema: zeroflow/v1
+id: bad-node-hook
+name: Bad
+version: 1.0.0
+nodes:
+  - id: n1
+    order: 1
+    name: N1
+    custom_hooks:
+      - id: h-empty
+        kind: command
+        event: PostToolUse
+        command: "   "
+        enabled: true
+"#;
+        assert!(matches!(
+            parse_workflow_yaml(bad_node_hook_cmd),
+            Err(DslError::InvalidWorkflowStructure { .. })
+        ));
     }
 }

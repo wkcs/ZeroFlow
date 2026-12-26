@@ -592,6 +592,7 @@ fn build_fresh_workflow_skeleton(instruction: &str) -> WorkflowSpec {
         },
         shared: SharedConfig::default(),
         security_floor: SecurityFloor::default(),
+        session_reminders: Vec::new(),
         autonomy_profile: AutonomyProfile::Standard,
         resilience: ResiliencePolicy::default(),
         nodes: vec![start, plan, implement, end],

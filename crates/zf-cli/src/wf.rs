@@ -371,6 +371,7 @@ pub fn wf_init(
             ..Default::default()
         },
         security_floor: Default::default(),
+        session_reminders: Vec::new(),
         autonomy_profile: Default::default(),
         resilience: Default::default(),
         nodes,
