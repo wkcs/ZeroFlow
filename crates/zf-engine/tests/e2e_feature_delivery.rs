@@ -901,7 +901,7 @@ fn feature_delivery_dynamic_split_preserves_workflow_agents_and_inner_graph() {
         .unwrap();
     engine.attach_flow_package(flow_id, &pkg_dir).unwrap();
 
-    // 1. feature-delivery@3.0.0 未显式指定 runtime，建流后 dev-tasks.runtime_id 必须为 None（绝不写入无效默认 runtime）
+    // 1. feature-delivery@5.0.0 未显式指定 runtime，建流后 dev-tasks.runtime_id 必须为 None（绝不写入无效默认 runtime）
     let dt_init = store.get_node(flow_id, "dev-tasks").unwrap();
     assert_eq!(dt_init.agent_id.as_deref(), Some("zf.core/orchestrator"));
     assert_eq!(dt_init.runtime_id, None);

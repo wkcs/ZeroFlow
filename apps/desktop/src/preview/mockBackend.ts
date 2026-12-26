@@ -141,9 +141,14 @@ verify_gate: required
 
 const SAMPLE_YAML_FEATURE = `schema: zeroflow/v1
 id: feature-delivery
-name: 全栈特性端到端交付流
-version: 2.0.0
+name: 标准特性研发交付流
+version: 5.0.0
 description: start -> 需求澄清 -> 方案设计 -> 任务拆分 -> 并行研发子工作流(dynamic) -> 动态验收(dynamic) -> end
+goal: "将原始业务需求端到端交付为通过架构评审、TDD 实现、代码审查与集成验收的可合入成果"
+acceptance_criteria:
+  - "PRD、技术方案与任务拆分计划均已获得绑定最新版本的人工审核交付件（approved）"
+  - "所有动态研发子任务均通过 TDD 编码与两阶段代码审查并产出完成交付件"
+  - "端到端集成测试报告与测试产物已登记且验收通过"
 orchestrator:
   agent: zf.core/orchestrator
   runtime: claude-code
@@ -292,8 +297,13 @@ edges:
 const SAMPLE_YAML_BUGFIX = `schema: zeroflow/v1
 id: hotfix-triage
 name: 缺陷定位与回归修复流
-version: 2.1.0
+version: 5.0.0
 description: 四阶段根因复现诊断 -> 修复与两阶段审查子工作流 -> 全量回归验收评审并归档
+goal: "精准定位缺陷根因，以最小化安全补丁完成修复并通过回归测试与人工验收"
+acceptance_criteria:
+  - "根因诊断报告明确缺陷复现路径与真实根因"
+  - "修复补丁已通过回归测试与两阶段审查"
+  - "全量回归验收报告已获得人类审核通过交付件"
 orchestrator:
   agent: builtins/agents/orchestrator.md
   runtime: claude-code
@@ -1391,21 +1401,21 @@ const state: {
   market: [
     {
       id: "feature-delivery",
-      name: "全栈特性端到端交付流",
-      version: "2.0.0",
+      name: "标准特性研发交付流",
+      version: "5.0.0",
       publisher: "zeroflow.official",
-      description: "包含需求澄清、架构设计、动态任务拆分与产物评审门禁的完整工程交付流。",
-      tags: ["engineering", "dynamic-dag", "gerrit"],
+      description: "包含目标导向 PRD、架构设计、动态任务拆分与自主人工审核闭环的完整工程交付流。",
+      tags: ["official", "engineering", "dynamic-dag", "gerrit"],
       archive_rel_path: "builtins/workflows/feature-delivery.zfw",
       blake3: "8b31e9f0c4128a7d6f552194a0bcde8177204f9a",
     },
     {
       id: "hotfix-triage",
       name: "缺陷定位与回归修复流",
-      version: "1.0.4",
+      version: "5.0.0",
       publisher: "zeroflow.official",
-      description: "面向线上缺陷的快速三段式工作流：根因复现 -> 最小化补丁 -> 回归测试审批。",
-      tags: ["hotfix", "triage", "fast-track"],
+      description: "面向线上缺陷的快速三段式工作流：根因复现 -> 最小化补丁 -> 回归测试审核闭环。",
+      tags: ["official", "hotfix", "triage", "fast-track"],
       archive_rel_path: "builtins/workflows/hotfix-triage.zfw",
       blake3: "3e72a4b90118df62c5048a1e72d44f0829c5a117",
     },
@@ -3879,16 +3889,16 @@ export const mockBackend = {
     const plugins: AssetPluginSummary[] = [
       {
         plugin_id: "feature-delivery",
-        name: "全栈特性端到端交付流",
-        version: "3.0.0",
+        name: "标准特性研发交付流",
+        version: "5.0.0",
         publisher: "ed25519:official",
-        description: "官方自包含研发交付资产插件",
+        description: "官方自包含研发交付资产插件（v5.0 目标导向与交付件闭环）",
         tags: ["official", "sdlc"],
         origin: "official",
         enabled: true,
         signed: false,
-        blake3: "preview-fd",
-        install_dir: "~/.zeroflow/workflows/feature-delivery/3.0.0",
+        blake3: "preview-fd-v5",
+        install_dir: "~/.zeroflow/workflows/feature-delivery/5.0.0",
         workflow_count: 1,
         agent_count: 6,
         skill_count: 6,
@@ -3898,21 +3908,55 @@ export const mockBackend = {
         installed_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       },
+      {
+        plugin_id: "hotfix-triage",
+        name: "缺陷定位与回归修复流",
+        version: "5.0.0",
+        publisher: "ed25519:official",
+        description: "官方自包含缺陷修复资产插件（v5.0 目标导向与交付件闭环）",
+        tags: ["official", "hotfix"],
+        origin: "official",
+        enabled: true,
+        signed: false,
+        blake3: "preview-hf-v5",
+        install_dir: "~/.zeroflow/workflows/hotfix-triage/5.0.0",
+        workflow_count: 1,
+        agent_count: 4,
+        skill_count: 4,
+        mcp_count: 0,
+        hook_count: 0,
+        template_count: 3,
+        installed_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
     ];
     const agents = await mockBackend.listAgents();
     const workflows = (await mockBackend.marketSearch(q)).map((m) => ({
-      id: m.id === "feature-delivery" ? "feature-delivery:feature-delivery" : m.id,
+      id:
+        m.id === "feature-delivery" || m.id === "hotfix-triage"
+          ? `${m.id}:${m.id}`
+          : m.id,
       local_id: m.id,
       name: m.name,
       version: m.version,
       publisher: m.publisher,
       description: m.description,
       tags: m.tags,
-      source_kind: m.id === "feature-delivery" ? "official_plugin" : "custom",
-      plugin_id: m.id === "feature-delivery" ? "feature-delivery" : null,
-      plugin_name: m.id === "feature-delivery" ? "全栈特性端到端交付流" : null,
-      namespace: m.id === "feature-delivery" ? "feature-delivery" : null,
-      readonly: m.id === "feature-delivery",
+      source_kind:
+        m.id === "feature-delivery" || m.id === "hotfix-triage"
+          ? "official_plugin"
+          : "custom",
+      plugin_id:
+        m.id === "feature-delivery" || m.id === "hotfix-triage" ? m.id : null,
+      plugin_name:
+        m.id === "feature-delivery"
+          ? "标准特性研发交付流"
+          : m.id === "hotfix-triage"
+          ? "缺陷定位与回归修复流"
+          : null,
+      namespace:
+        m.id === "feature-delivery" || m.id === "hotfix-triage" ? m.id : null,
+      readonly: m.id === "feature-delivery" || m.id === "hotfix-triage",
       archive_rel_path: m.archive_rel_path,
       blake3: m.blake3,
       signed: false,

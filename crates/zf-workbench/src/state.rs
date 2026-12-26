@@ -430,22 +430,51 @@ fn seed_builtin_market(
     for pkg_dir in pkg_dirs {
         let man_raw = fs::read_to_string(pkg_dir.join("zfw.toml"))?;
         let man: zf_market::WorkflowPackageManifest = toml::from_str(&man_raw)?;
+        let zfw_path = std::env::temp_dir().join(format!(
+            "zf-seed-{}-{}-{}-{}.zfw",
+            man.id,
+            man.version,
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        pack_workflow_dir(&pkg_dir, &zfw_path)?;
+        let fresh_blake3 = blake3::hash(&fs::read(&zfw_path)?).to_hex().to_string();
+
         let existing = market.search(&man.id)?;
-        let mut entry_opt = existing
+        let same_ver_entry = existing
             .into_iter()
             .find(|e| e.id == man.id && e.version == man.version);
-        if entry_opt.is_none() {
-            let zfw_path = std::env::temp_dir().join(format!(
-                "zf-seed-{}-{}-{}-{}.zfw",
-                man.id,
-                man.version,
-                std::process::id(),
-                uuid::Uuid::new_v4().simple()
-            ));
-            pack_workflow_dir(&pkg_dir, &zfw_path)?;
-            entry_opt = Some(market.publish_archive(&zfw_path)?);
-            let _ = fs::remove_file(&zfw_path);
+        let needs_republish = same_ver_entry
+            .as_ref()
+            .is_none_or(|e| e.blake3 != fresh_blake3);
+
+        let entry = if needs_republish {
+            // 内容指纹变更或版本升级时重发并覆盖旧版安装目录，确保官方插件资产实时同步至最新内嵌版本
+            let published = market.publish_archive(&zfw_path)?;
+            let ver_install_dir = workflows_dir.join(&man.id).join(&man.version);
+            if ver_install_dir.exists() {
+                let _ = fs::remove_dir_all(&ver_install_dir);
+            }
+            published
+        } else {
+            same_ver_entry.expect("已确认存在同版本且指纹一致的官方包")
+        };
+        let _ = fs::remove_file(&zfw_path);
+
+        // 清理该官方插件旧版本市场条目与安装目录（例如升级至 v5.0.0 时自动移除残留 v3.0.0）
+        let _ = market.prune_other_versions(&man.id, &man.version);
+        let id_dir = workflows_dir.join(&man.id);
+        if id_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&id_dir) {
+                for ent in entries.flatten() {
+                    let fname = ent.file_name();
+                    if fname.to_string_lossy() != man.version && ent.path().is_dir() {
+                        let _ = fs::remove_dir_all(ent.path());
+                    }
+                }
+            }
         }
+
         // 确保官方插件持久化安装在 `$ZF_HOME/workflows/<id>/<version>/`，保留配套全部资产
         let (installed_man, install_dir) =
             market.ensure_installed_persistent(&man.id, Some(&man.version), workflows_dir)?;
@@ -455,12 +484,9 @@ fn seed_builtin_market(
             None => (true, now.clone()),
         };
         let manifest_json = serde_json::to_string(&installed_man).unwrap_or_else(|_| "{}".into());
-        let blake3 = entry_opt
-            .as_ref()
-            .map(|e| e.blake3.clone())
-            .unwrap_or_default();
-        let archive_path = entry_opt.as_ref().map(|e| e.archive_rel_path.clone());
-        let signed = entry_opt.as_ref().is_some_and(|e| e.signed);
+        let blake3 = entry.blake3;
+        let archive_path = Some(entry.archive_rel_path);
+        let signed = entry.signed;
         store.upsert_asset_plugin(&AssetPluginRecord {
             plugin_id: installed_man.id,
             name: installed_man.name,

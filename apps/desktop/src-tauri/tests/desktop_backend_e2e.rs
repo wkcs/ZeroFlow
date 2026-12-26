@@ -85,7 +85,7 @@ async fn desktop_backend_full_workbench_lifecycle() {
     assert!(builtin_skill_ids.iter().any(|id| id == "zf-workflow-studio"));
 
     // 官方工作流插件持久化安装目录保留完整领域资产（不删除）
-    let fd_installed = state.workflows_dir().join("feature-delivery").join("3.0.0");
+    let fd_installed = state.workflows_dir().join("feature-delivery").join("5.0.0");
     assert!(fd_installed.join("agents/developer.md").is_file());
     assert!(fd_installed.join("skills/sp-brainstorming/SKILL.md").is_file());
     assert!(fd_installed.join("templates/prd.md").is_file());
@@ -531,7 +531,7 @@ async fn builtin_workflow_cannot_be_overwritten_but_can_be_forked_and_renamed() 
         .svc_market_publish_from_yaml(MarketPublishParams {
             id: "feature-delivery",
             name: "篡改后的内置流",
-            version: "3.0.0",
+            version: "5.0.0",
             description: "不应允许覆盖",
             tags: vec!["studio".into()],
             workflow_yaml: &builtin_yaml,
@@ -547,7 +547,7 @@ async fn builtin_workflow_cannot_be_overwritten_but_can_be_forked_and_renamed() 
     let forked_yaml = builtin_yaml
         .replace("id: feature-delivery", "id: feature-delivery-custom")
         .replace("name: 标准特性研发交付流", "name: 标准特性研发交付流 (自定义)")
-        .replace("version: 3.0.0", "version: 1.0.0")
+        .replace("version: 5.0.0", "version: 1.0.0")
         .replace("agent: agents/analyst.md", "agent: analyst")
         .replace("agent: agents/architect.md", "agent: architect")
         .replace("agent: agents/planner.md", "agent: planner")
@@ -947,10 +947,10 @@ async fn asset_market_namespace_isolation_import_export_and_readonly_lifecycle()
         })
         .is_err());
     assert!(state_a
-        .svc_market_delete_workflow("feature-delivery:feature-delivery", "3.0.0")
+        .svc_market_delete_workflow("feature-delivery:feature-delivery", "5.0.0")
         .is_err());
     assert!(state_a
-        .svc_market_save_package_file("feature-delivery", "3.0.0", "agents/hack.md", "# no")
+        .svc_market_save_package_file("feature-delivery", "5.0.0", "agents/hack.md", "# no")
         .is_err());
 
     // 3. 创建本地自定义 Skill + MCP + Agent (含 Command Hook) + Workflow，打包导出为自包含 `.zfw`

@@ -1423,6 +1423,37 @@ impl LocalMarketCatalog {
         Ok(found_layout)
     }
 
+    /// 清理指定插件 ID 下除 `keep_version` 之外的旧版本市场条目与归档文件。
+    pub fn prune_other_versions(
+        &self,
+        id: &str,
+        keep_version: &str,
+    ) -> Result<usize, MarketError> {
+        let mut cat = self.load_catalog()?;
+        let mut removed = 0usize;
+        let mut stale_archives = Vec::new();
+        cat.packages.retain(|p| {
+            if p.id == id && p.version != keep_version {
+                removed += 1;
+                stale_archives.push(p.archive_rel_path.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if removed > 0 {
+            for rel in stale_archives {
+                let archive_path = self.root.join(rel);
+                if archive_path.is_file() {
+                    let _ = fs::remove_file(archive_path);
+                }
+            }
+            let s = toml::to_string_pretty(&cat).map_err(|e| MarketError::Toml(e.to_string()))?;
+            fs::write(self.root.join("catalog.toml"), s)?;
+        }
+        Ok(removed)
+    }
+
     pub fn delete_package(&self, id: &str, version: &str) -> Result<(), MarketError> {
         let mut cat = self.load_catalog()?;
         let pos = cat

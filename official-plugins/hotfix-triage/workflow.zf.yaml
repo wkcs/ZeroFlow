@@ -1,7 +1,7 @@
 schema: zeroflow/v1
 id: hotfix-triage
 name: 缺陷定位与回归修复流
-version: 3.0.0
+version: 5.0.0
 description: 遵循 Superpowers 系统化调试与 TDD 修复流：四阶段根因复现诊断 -> 修复与两阶段审查子工作流 -> 全量回归验收评审并归档
 goal: "精准定位缺陷根因，以最小化安全补丁完成修复并通过回归测试与人工验收"
 acceptance_criteria:
