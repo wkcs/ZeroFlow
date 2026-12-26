@@ -26,6 +26,8 @@ pub enum ApprovalError {
     ArtifactNotRegistered(String),
     #[error("评审线程 `{0}` 不存在")]
     ThreadNotFound(String),
+    #[error("参数无效: {0}")]
+    InvalidInput(String),
 }
 
 #[derive(Debug, Clone)]
@@ -443,6 +445,51 @@ impl ApprovalHub {
         Ok(thread)
     }
 
+    /// 重新打开已解决的 Gerrit 评审线程。
+    pub fn reopen_thread(&self, flow_id: &str, thread_id: &str) -> Result<InlineCommentThread, ApprovalError> {
+        let mut thread = self
+            .store
+            .list_review_threads(flow_id, None)?
+            .into_iter()
+            .find(|t| t.thread_id == thread_id)
+            .ok_or_else(|| ApprovalError::ThreadNotFound(thread_id.to_string()))?;
+        thread.status = ThreadStatus::Open;
+        self.store.upsert_review_thread(&thread)?;
+        Ok(thread)
+    }
+
+    /// 在已有 Gerrit 评审线程内追加行内回复。
+    pub fn reply_thread(
+        &self,
+        flow_id: &str,
+        thread_id: &str,
+        author: &str,
+        body: &str,
+    ) -> Result<InlineCommentThread, ApprovalError> {
+        let trimmed_body = body.trim();
+        if trimmed_body.is_empty() {
+            return Err(ApprovalError::InvalidInput("回复内容不能为空".into()));
+        }
+        let trimmed_author = if author.trim().is_empty() {
+            "human"
+        } else {
+            author.trim()
+        };
+        let mut thread = self
+            .store
+            .list_review_threads(flow_id, None)?
+            .into_iter()
+            .find(|t| t.thread_id == thread_id)
+            .ok_or_else(|| ApprovalError::ThreadNotFound(thread_id.to_string()))?;
+        thread.comments.push(InlineComment {
+            author: trimmed_author.to_string(),
+            created_at: Utc::now(),
+            body: trimmed_body.to_string(),
+        });
+        self.store.upsert_review_thread(&thread)?;
+        Ok(thread)
+    }
+
     /// 新版本交付件提交后，使用 Line Diff 将未关闭（`Open`）的批注线程行号重定位到新版本坐标系。
     pub fn relocate_open_threads(
         &self,
@@ -675,5 +722,80 @@ mod tests {
         let outcome = wait_task.await.unwrap().unwrap();
         assert!(matches!(outcome, WaitOutcome::Resolved { .. }));
         assert!(!hub.has_active_waiter(&apr2.approval_id));
+    }
+
+    #[test]
+    fn thread_resolve_reply_and_reopen_roundtrip() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        store
+            .upsert_workspace(&zf_store::WorkspaceRecord {
+                id: "ws-thr".into(),
+                name: "WS".into(),
+                root_path: "/tmp".into(),
+                default_runtime: "claude-code".into(),
+                default_model: None,
+                default_reasoning_effort: None,
+                max_concurrency: 1,
+                skills: Vec::new(),
+                mcps: Vec::new(),
+                hooks: Vec::new(),
+                cli_tools: Vec::new(),
+                env: Default::default(),
+                created_at: now.clone(),
+            })
+            .unwrap();
+        store
+            .insert_flow(&zf_store::FlowRecord {
+                flow_id: "flow-thr".into(),
+                workspace_id: "ws-thr".into(),
+                workflow_id: "wf".into(),
+                workflow_name: "WF".into(),
+                workflow_version: "1.0.0".into(),
+                status: "running".into(),
+                workflow_yaml: String::new(),
+                inputs_json: "{}".into(),
+                orchestrator_session_id: None,
+                active_node_key: None,
+                total_reworks: 0,
+                total_human_turns: 0,
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .unwrap();
+        store
+            .upsert_review_thread(&InlineCommentThread {
+                thread_id: "thr-rt-1".into(),
+                flow_id: "flow-thr".into(),
+                artifact_key: "clarify.prd".into(),
+                patchset_version: 1,
+                file_path: "review/prd.md".into(),
+                side: zf_contracts::model::DiffSide::New,
+                line_start: 10,
+                line_end: 12,
+                quoted_snippet: "核心目标".into(),
+                severity: CommentSeverity::Suggestion,
+                status: ThreadStatus::Open,
+                comments: vec![InlineComment {
+                    author: "human".into(),
+                    created_at: Utc::now(),
+                    body: "请补充异常路径".into(),
+                }],
+            })
+            .unwrap();
+
+        let hub = ApprovalHub::new(store);
+        let resolved = hub.resolve_thread("flow-thr", "thr-rt-1").unwrap();
+        assert_eq!(resolved.status, ThreadStatus::Resolved);
+
+        let replied = hub
+            .reply_thread("flow-thr", "thr-rt-1", "reviewer", "已确认补充")
+            .unwrap();
+        assert_eq!(replied.comments.len(), 2);
+        assert_eq!(replied.comments[1].body, "已确认补充");
+
+        let reopened = hub.reopen_thread("flow-thr", "thr-rt-1").unwrap();
+        assert_eq!(reopened.status, ThreadStatus::Open);
+        assert_eq!(reopened.comments.len(), 2);
     }
 }

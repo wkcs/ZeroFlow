@@ -1297,7 +1297,7 @@ const state: {
       runtime_id: "codex",
       model_id: "gpt-5-codex",
       content:
-        "tc-sub-1: mcp__zeroflow-core__zf_dispatch:{\"action\":\"run\",\"target\":\"dev-tasks/token-layer\",\"brief\":\"实现三层设计 Token 与亮暗切换引擎\"}",
+        "tc-sub-1: Bash: zf dispatch run --target dev-tasks/token-layer --brief \"实现三层设计 Token 与亮暗切换引擎\"",
       metadata_json: JSON.stringify({ session_id: "suborch-sess-400" }),
       created_at: "2026-12-05T10:50:06Z",
     },
@@ -1356,7 +1356,7 @@ const state: {
       runtime_id: "codex",
       model_id: "gpt-5-codex",
       content:
-        "tc-sub-2: mcp__zeroflow-core__zf_dispatch:{\"action\":\"run\",\"target\":\"dev-tasks/auth-token\",\"brief\":\"构建 UI 原语组件库与工作台视图\"}",
+        "tc-sub-2: Bash: zf dispatch run --target dev-tasks/auth-token --brief \"构建 UI 原语组件库与工作台视图\"",
       metadata_json: JSON.stringify({ session_id: "suborch-sess-400" }),
       created_at: "2026-12-05T11:21:00Z",
     },
@@ -2758,6 +2758,37 @@ export const mockBackend = {
     if (!target) throw new Error(`Thread not found: ${threadId}`);
     target.status = "resolved";
     return { ...target };
+  },
+
+  reopenReviewThread: async (
+    _ws: string,
+    _flowId: string,
+    threadId: string
+  ): Promise<InlineCommentThread> => {
+    const target = state.threads.find((t) => t.thread_id === threadId);
+    if (!target) throw new Error(`Thread not found: ${threadId}`);
+    target.status = "open";
+    return { ...target };
+  },
+
+  replyReviewThread: async (
+    _ws: string,
+    _flowId: string,
+    threadId: string,
+    body: string,
+    author = "human"
+  ): Promise<InlineCommentThread> => {
+    const target = state.threads.find((t) => t.thread_id === threadId);
+    if (!target) throw new Error(`Thread not found: ${threadId}`);
+    target.comments = [
+      ...target.comments,
+      {
+        author,
+        created_at: new Date().toISOString(),
+        body: body.trim(),
+      },
+    ];
+    return { ...target, comments: [...target.comments] };
   },
 
   validateWorkflowYaml: async (yamlStr: string): Promise<WorkflowValidationResult> => {

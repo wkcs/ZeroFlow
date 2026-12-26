@@ -222,6 +222,8 @@ pub fn run() {
             commands::submit_approval,
             commands::list_review_threads,
             commands::resolve_review_thread,
+            commands::reopen_review_thread,
+            commands::reply_review_thread,
             commands::validate_workflow_yaml,
             commands::market_search,
             commands::market_get_yaml,

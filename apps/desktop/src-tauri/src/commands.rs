@@ -1403,6 +1403,75 @@ pub async fn resolve_review_thread(
 }
 
 #[tauri::command]
+pub async fn reopen_review_thread(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    flow_id: String,
+    thread_id: String,
+) -> Result<InlineCommentThread, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_reopen_review_thread(&workspace_id, &flow_id, &thread_id)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "reopen_review_thread",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "flow_id": flow_id,
+                    "thread_id": thread_id,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn reply_review_thread(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    flow_id: String,
+    thread_id: String,
+    body: String,
+    author: Option<String>,
+) -> Result<InlineCommentThread, String> {
+    let resolved_author = author.unwrap_or_else(|| "human".into());
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_reply_review_thread(
+                    &workspace_id,
+                    &flow_id,
+                    &thread_id,
+                    &resolved_author,
+                    &body,
+                )
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "reply_review_thread",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "flow_id": flow_id,
+                    "thread_id": thread_id,
+                    "author": resolved_author,
+                    "body": body,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
 pub async fn validate_workflow_yaml(
     window: Window,
     router: State<'_, AppRouter>,

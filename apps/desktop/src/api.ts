@@ -410,6 +410,26 @@ export const api = {
     isTauriEnv()
       ? call<InlineCommentThread>("resolve_review_thread", { workspaceId, flowId, threadId })
       : mockBackend.resolveReviewThread(workspaceId, flowId, threadId),
+  reopenReviewThread: (workspaceId: string, flowId: string, threadId: string) =>
+    isTauriEnv()
+      ? call<InlineCommentThread>("reopen_review_thread", { workspaceId, flowId, threadId })
+      : mockBackend.reopenReviewThread(workspaceId, flowId, threadId),
+  replyReviewThread: (
+    workspaceId: string,
+    flowId: string,
+    threadId: string,
+    body: string,
+    author?: string
+  ) =>
+    isTauriEnv()
+      ? call<InlineCommentThread>("reply_review_thread", {
+          workspaceId,
+          flowId,
+          threadId,
+          body,
+          author,
+        })
+      : mockBackend.replyReviewThread(workspaceId, flowId, threadId, body, author),
 
   validateWorkflowYaml: (yaml: string) =>
     isTauriEnv()

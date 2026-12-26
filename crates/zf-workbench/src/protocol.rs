@@ -635,6 +635,46 @@ pub async fn dispatch_rpc(
                     .await?,
             )
         }
+        "reopen_review_thread" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                thread_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_reopen_review_thread(&p.workspace_id, &p.flow_id, &p.thread_id)
+                    .await?,
+            )
+        }
+        "reply_review_thread" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                flow_id: String,
+                thread_id: String,
+                #[serde(default = "default_human_author")]
+                author: String,
+                body: String,
+            }
+            fn default_human_author() -> String {
+                "human".into()
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_reply_review_thread(
+                        &p.workspace_id,
+                        &p.flow_id,
+                        &p.thread_id,
+                        &p.author,
+                        &p.body,
+                    )
+                    .await?,
+            )
+        }
         "validate_workflow_yaml" => {
             #[derive(Deserialize)]
             struct P {

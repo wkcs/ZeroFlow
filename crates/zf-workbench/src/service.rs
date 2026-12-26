@@ -2890,6 +2890,40 @@ impl WorkbenchBackend {
             .map_err(|e| e.to_string())
     }
 
+    pub async fn svc_reopen_review_thread(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        thread_id: &str,
+    ) -> Result<InlineCommentThread, String> {
+        let (engine, _) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        engine
+            .approvals()
+            .reopen_thread(flow_id, thread_id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn svc_reply_review_thread(
+        &self,
+        workspace_id: &str,
+        flow_id: &str,
+        thread_id: &str,
+        author: &str,
+        body: &str,
+    ) -> Result<InlineCommentThread, String> {
+        let (engine, _) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        engine
+            .approvals()
+            .reply_thread(flow_id, thread_id, author, body)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn svc_validate_workflow_yaml(&self, yaml: &str) -> WorkflowValidationDto {
         match parse_workflow_yaml(yaml) {
             Ok(wf) => WorkflowValidationDto {
