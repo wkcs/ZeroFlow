@@ -4238,7 +4238,8 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 18px 20px 20px;
+  padding: 18px 20px 32px;
+  overscroll-behavior: contain;
 }
 
 .zf-t3-column {
@@ -5106,7 +5107,7 @@
   width: 100%;
   max-width: 780px;
   margin: 0 auto;
-  padding: 0 20px 14px;
+  padding: 8px 20px 14px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -6548,7 +6549,7 @@
   position: absolute;
   left: 0;
   right: 0;
-  bottom: 10px;
+  bottom: 8px;
   z-index: 20;
   pointer-events: none;
   display: flex;

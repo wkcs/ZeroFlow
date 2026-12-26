@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bell,
@@ -841,6 +841,8 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
   );
 });
 
+const BOTTOM_THRESHOLD_PX = 24;
+
 export const T3MessagesTimeline = memo(function T3MessagesTimeline({
   items,
   liveTurn = null,
@@ -854,12 +856,56 @@ export const T3MessagesTimeline = memo(function T3MessagesTimeline({
   onMessageLinkCopied,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const stickBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const lastClientHeightRef = useRef(0);
+  const lastScrollHeightRef = useRef(0);
+  const touchStartYRef = useRef<number | null>(null);
+  const rafScrollIdRef = useRef<number | null>(null);
+  const prevFlowIdRef = useRef<string | undefined>(flowId);
+  const prevLastHumanIdRef = useRef<number | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [previewAtt, setPreviewAtt] = useState<ChatAttachment | null>(null);
   const [highlightedId, setHighlightedId] = useState<number | null>(null);
 
   const turns = useMemo(() => buildT3TimelineTurns(items, liveTurn), [items, liveTurn]);
+  const hasTurns = turns.length > 0;
+
+  // 立即将滚动容器贴至最底部并同步最新几何快照
+  const snapToBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
+    lastClientHeightRef.current = el.clientHeight;
+    lastScrollHeightRef.current = el.scrollHeight;
+    setShowScrollBottom(false);
+  }, []);
+
+  // 立即贴底并在下一帧补一次，兜底 Markdown/代码高亮等异步排版后的最终高度
+  const scheduleSnapToBottom = useCallback(() => {
+    snapToBottom();
+    if (typeof window === "undefined") return;
+    if (rafScrollIdRef.current !== null) {
+      window.cancelAnimationFrame(rafScrollIdRef.current);
+    }
+    rafScrollIdRef.current = window.requestAnimationFrame(() => {
+      rafScrollIdRef.current = null;
+      if (stickBottomRef.current) {
+        snapToBottom();
+      }
+    });
+  }, [snapToBottom]);
+
+  useEffect(() => {
+    return () => {
+      if (rafScrollIdRef.current !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(rafScrollIdRef.current);
+        rafScrollIdRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const focusFromHash = () => {
@@ -916,53 +962,137 @@ export const T3MessagesTimeline = memo(function T3MessagesTimeline({
     return `${liveTurn.work_entries.length}:${tailLen}:${liveTurn.thinking.length}:${liveTurn.content.length}`;
   }, [liveTurn]);
 
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el || !stickBottomRef.current) return;
-    el.scrollTop = el.scrollHeight;
-    setShowScrollBottom(false);
-  }, [turns.length, liveTailSig]);
+  const lastHumanId = useMemo(() => {
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const t = turns[i];
+      if (t.role === "human" && t.id > 0) return t.id;
+    }
+    return null;
+  }, [turns]);
 
-  // 监听滚动视口高度变化（例如下方审批框挂载/展开/收起），若原本贴底则自动滚回底部留出呼吸留白
+  // 切换工作流会话时重置自动贴底状态（若 URL hash 正在定位某条消息则跳过）
+  useEffect(() => {
+    if (prevFlowIdRef.current === flowId) return;
+    prevFlowIdRef.current = flowId;
+    prevLastHumanIdRef.current = null;
+    if (typeof window !== "undefined") {
+      const hash = window.location.hash || "";
+      const match = /(?:^#|&)msg=(\d+)(?:&|$)/.exec(hash) || /^#msg-(\d+)$/.exec(hash);
+      const flowMatch = /(?:^#|&)flow=([^&]+)/.exec(hash);
+      const targetedHere =
+        Boolean(match) &&
+        !(flowMatch && flowId && decodeURIComponent(flowMatch[1]) !== flowId);
+      if (targetedHere) return;
+    }
+    stickBottomRef.current = true;
+    scheduleSnapToBottom();
+  }, [flowId, scheduleSnapToBottom]);
+
+  // 用户发送新消息时主动恢复自动贴底；其余内容更新严格尊重用户上滚意图
+  useEffect(() => {
+    const prevId = prevLastHumanIdRef.current;
+    prevLastHumanIdRef.current = lastHumanId;
+    const isNewHumanTurn =
+      lastHumanId !== null && prevId !== null && lastHumanId > prevId;
+    if (isNewHumanTurn) {
+      stickBottomRef.current = true;
+      scheduleSnapToBottom();
+      return;
+    }
+
+    const el = scrollRef.current;
+    if (!el) return;
+    if (stickBottomRef.current) {
+      scheduleSnapToBottom();
+    } else {
+      const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+      setShowScrollBottom(dist > BOTTOM_THRESHOLD_PX);
+    }
+  }, [turns, liveTailSig, lastHumanId, scheduleSnapToBottom]);
+
+  // 双目标 ResizeObserver：同时监听视口高度变化（如输入框撑高/收起）与内容列高度变化
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
+    const contentEl = contentRef.current;
     const ro = new ResizeObserver(() => {
       if (stickBottomRef.current) {
-        el.scrollTop = el.scrollHeight;
-        setShowScrollBottom(false);
+        snapToBottom();
       } else {
+        lastClientHeightRef.current = el.clientHeight;
+        lastScrollHeightRef.current = el.scrollHeight;
         const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-        setShowScrollBottom(dist >= 48);
+        setShowScrollBottom(dist > BOTTOM_THRESHOLD_PX);
       }
     });
     ro.observe(el);
+    if (contentEl) {
+      ro.observe(contentEl);
+    }
     return () => {
       ro.disconnect();
     };
-  }, [turns.length > 0]);
+  }, [hasTurns, snapToBottom]);
+
+  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    // 用户主动向上滚轮/触控板时立刻解除贴底，避免流式输出时抢滚动条
+    if (e.deltaY < 0 && el.scrollHeight > el.clientHeight + 1) {
+      stickBottomRef.current = false;
+    }
+  };
+
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    touchStartYRef.current = e.touches[0]?.clientY ?? null;
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    const el = scrollRef.current;
+    const startY = touchStartYRef.current;
+    const curY = e.touches[0]?.clientY;
+    if (!el || startY === null || curY === undefined) return;
+    // 手指下滑即内容向上回看，立刻解除贴底
+    if (curY - startY > 4 && el.scrollHeight > el.clientHeight + 1) {
+      stickBottomRef.current = false;
+    }
+  };
 
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const atBottom = dist < 48;
-    stickBottomRef.current = atBottom;
-    setShowScrollBottom(!atBottom);
+    const atBottom = dist <= BOTTOM_THRESHOLD_PX;
+    const scrolledUp = el.scrollTop < lastScrollTopRef.current - 1;
+
+    if (scrolledUp && !atBottom) {
+      stickBottomRef.current = false;
+      setShowScrollBottom(true);
+    } else if (atBottom) {
+      stickBottomRef.current = true;
+      setShowScrollBottom(false);
+    } else if (stickBottomRef.current) {
+      // 未向上滚但距底部变大（典型场景：输入框撑高压缩 clientHeight 且 scroll 先于 ResizeObserver 触发）
+      snapToBottom();
+      return;
+    } else {
+      setShowScrollBottom(true);
+    }
+
+    lastScrollTopRef.current = el.scrollTop;
+    lastClientHeightRef.current = el.clientHeight;
+    lastScrollHeightRef.current = el.scrollHeight;
   };
 
   const scrollToBottom = () => {
-    const el = scrollRef.current;
-    if (!el) return;
     stickBottomRef.current = true;
-    setShowScrollBottom(false);
-    el.scrollTop = el.scrollHeight;
+    snapToBottom();
   };
 
-  if (turns.length === 0) {
+  if (!hasTurns) {
     return (
       <div ref={scrollRef} className="zf-t3-viewport">
-        <div className="zf-t3-column">
+        <div ref={contentRef} className="zf-t3-column">
           <EmptyState icon={<Bot size={18} />} title={emptyTitle} />
         </div>
       </div>
@@ -971,8 +1101,15 @@ export const T3MessagesTimeline = memo(function T3MessagesTimeline({
 
   return (
     <div className="zf-t3-viewport-shell">
-      <div ref={scrollRef} className="zf-t3-viewport" onScroll={handleScroll}>
-        <div className="zf-t3-column">
+      <div
+        ref={scrollRef}
+        className="zf-t3-viewport"
+        onWheel={handleWheel}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onScroll={handleScroll}
+      >
+        <div ref={contentRef} className="zf-t3-column">
           {turns.map((t, idx) => {
             if (t.session_boundary) {
               return (
