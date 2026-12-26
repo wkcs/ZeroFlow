@@ -1,4 +1,4 @@
-import { ArrowRight, GitBranch, Trash2 } from "lucide-react";
+import { ArrowRight, Trash2 } from "lucide-react";
 import { Badge, Button, Field, Input, Select } from "../ui";
 import {
   defaultOutputsForKind,
@@ -36,30 +36,27 @@ export function EdgeInspectorPanel({
   );
 
   return (
-    <div className="zf-studio-inspector-stack">
+    <div className="zf-studio-inspector-stack zf-inspector">
       <div className="zf-studio-inspector-head">
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          <Badge variant="neutral">
-            <GitBranch size={10} /> 连线
-          </Badge>
+        <div className="zf-studio-inspector-head-left">
+          <Badge variant="neutral">连线</Badge>
           <span className="zf-studio-edge-route">
             <span>{sourceNode?.name || edge.source}</span>
-            <ArrowRight size={11} style={{ color: "var(--zf-text-faint)" }} />
+            <ArrowRight size={14} strokeWidth={1.6} style={{ color: "var(--zf-text-faint)", flexShrink: 0 }} />
             <span>{targetNode?.name || edge.target}</span>
           </span>
         </div>
-        <code className="zf-mono zf-studio-id-chip">{edge.id}</code>
+        <code className="zf-mono zf-studio-id-chip" title={edge.id}>
+          {edge.id}
+        </code>
       </div>
 
-      <fieldset
-        disabled={readOnly}
-        style={{ border: "none", padding: 0, margin: 0, minWidth: 0, display: "flex", flexDirection: "column", gap: 10 }}
-      >
-      <StudioSection title="连线属性" icon={<GitBranch size={12} />} defaultOpen>
+      <StudioSection title="连线属性" collapsible={false}>
         {sourceOutputs.length > 0 && (
-          <Field label="起点出口 (source_output)">
+          <Field label="起点出口">
             <Select
               value={edge.source_output || "next"}
+              disabled={readOnly}
               onChange={(e) => {
                 const val = e.target.value;
                 onMutateEdge((draft) => {
@@ -69,16 +66,17 @@ export function EdgeInspectorPanel({
             >
               {sourceOutputs.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.label || p.id} ({p.id} · {p.kind})
+                  {p.label || p.id} · {p.kind}
                 </option>
               ))}
             </Select>
           </Field>
         )}
 
-        <Field label="目标节点 (target)">
+        <Field label="目标节点">
           <Select
             value={edge.target}
+            disabled={readOnly}
             onChange={(e) => {
               const val = e.target.value;
               onMutateEdge((draft) => {
@@ -88,16 +86,17 @@ export function EdgeInspectorPanel({
           >
             {candidateTargets.map((n) => (
               <option key={n.id} value={n.id}>
-                {n.name} ({n.id})
+                {n.name} · {n.id}
               </option>
             ))}
           </Select>
         </Field>
 
-        <Field label="连线标签 (label)" hint="留空则不在画布上显示">
+        <Field label="标签">
           <Input
             value={edge.label ?? ""}
-            placeholder="例如：退回返工 / 验收通过"
+            disabled={readOnly}
+            placeholder="例如：退回返工（留空不显示）"
             onChange={(e) => {
               const raw = e.target.value;
               onMutateEdge((draft) => {
@@ -107,12 +106,11 @@ export function EdgeInspectorPanel({
           />
         </Field>
       </StudioSection>
-      </fieldset>
 
       {!readOnly && (
         <div className="zf-studio-danger-bar">
           <Button variant="danger" size="sm" onClick={() => onDeleteEdge(edge.id)}>
-            <Trash2 size={13} /> 删除连线
+            <Trash2 size={14} strokeWidth={1.6} /> 删除连线
           </Button>
         </div>
       )}

@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
-import { Bot, Check, Copy, Lock, Save, X } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { Bot, Copy, Lock, Save, X } from "lucide-react";
 import { api } from "../../api";
+import { AssetPickerList, type AssetPickerItem } from "./AssetPickerList";
 import { isReadonlyPluginAgent, splitNamespacedId } from "../studio/studioModel";
 import type {
   AgentHookConfig,
@@ -10,7 +11,7 @@ import type {
   SharedMcpServer,
   SharedSkill,
 } from "../../types";
-import { Badge, Button, Field, Input, Select, Textarea, toast } from "../ui";
+import { Badge, Button, Field, Input, Select, SwitchRow, Textarea, toast } from "../ui";
 
 interface Props {
   open: boolean;
@@ -41,6 +42,8 @@ const MANDATORY_HOOK_DEFS: Array<{
   { id: "zf-hook-post-tool", event: "PostToolUse", matcher: "*", command: "zf hook post-tool" },
 ];
 
+type DrawerTab = "prompt" | "capabilities";
+
 export function InlineAgentDrawer({
   open,
   mode,
@@ -52,6 +55,7 @@ export function InlineAgentDrawer({
   onClose,
   onSaved,
 }: Props) {
+  const [activeTab, setActiveTab] = useState<DrawerTab>("prompt");
   const [id, setId] = useState("");
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
@@ -70,6 +74,7 @@ export function InlineAgentDrawer({
 
   useEffect(() => {
     setActiveMode(mode);
+    setActiveTab("prompt");
   }, [mode, open, sourceAgent?.id]);
 
   const isReadonlyView = activeMode === "edit" && isReadonlyPluginAgent(sourceAgent);
@@ -101,7 +106,9 @@ export function InlineAgentDrawer({
       setModelId(sourceAgent.model_id ?? "");
       setEffort(sourceAgent.reasoning_effort ?? "");
       setSkills(sourceAgent.skills.filter((s) => !s.includes(":")));
-      setMcps(Array.from(new Set(["zeroflow-core", ...sourceAgent.mcps.filter((m) => !m.includes(":"))])));
+      setMcps(
+        Array.from(new Set(["zeroflow-core", ...sourceAgent.mcps.filter((m) => !m.includes(":"))]))
+      );
       setAllowShell(sourceAgent.tools_policy.allow_shell);
       setAllowFileWrite(sourceAgent.tools_policy.allow_file_write);
       setSystemPrompt(sourceAgent.system_prompt);
@@ -120,6 +127,28 @@ export function InlineAgentDrawer({
       setSystemPrompt("# 角色职责\n\n");
     }
   }, [open, activeMode, sourceAgent, defaultRoleKind]);
+
+  const skillPickerItems = useMemo<AssetPickerItem[]>(() => {
+    return sharedSkills.map((sk) => ({
+      id: sk.id,
+      name: sk.name,
+      meta: sk.id,
+      badge:
+        sk.id === "zf-core" || sk.id === "zf-orchestrator"
+          ? "内核"
+          : sk.plugin_id ?? undefined,
+    }));
+  }, [sharedSkills]);
+
+  const mcpPickerItems = useMemo<AssetPickerItem[]>(() => {
+    return sharedMcps.map((m) => ({
+      id: m.id,
+      name: m.name,
+      meta: m.id,
+      locked: m.id === "zeroflow-core",
+      badge: m.id === "zeroflow-core" ? "内核" : m.plugin_id ?? undefined,
+    }));
+  }, [sharedMcps]);
 
   if (!open) return null;
 
@@ -195,232 +224,249 @@ export function InlineAgentDrawer({
   return (
     <div className="zf-drawer-backdrop" onClick={onClose}>
       <aside
-        className="zf-drawer-panel"
+        className="zf-drawer-panel zf-inspector"
         role="dialog"
         aria-modal="true"
-        aria-label="就地编辑 Agent 预设"
+        aria-label="编辑 Agent 预设"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="zf-drawer-header">
           <div className="zf-drawer-title-group">
-            <Bot size={15} />
+            <Bot size={16} strokeWidth={1.6} />
             <strong>
               {isReadonlyView
-                ? `查看插件 Agent · ${sourceAgent?.name ?? ""}`
+                ? sourceAgent?.name ?? "查看 Agent"
                 : activeMode === "edit"
-                ? `编辑 Agent · ${sourceAgent?.name ?? ""}`
+                ? sourceAgent?.name ?? "编辑 Agent"
                 : activeMode === "clone"
-                ? `派生新 Agent · 基于 ${sourceAgent?.name ?? ""}`
-                : "新建 Agent 预设"}
+                ? `派生 · ${sourceAgent?.name ?? ""}`
+                : "新建 Agent"}
             </strong>
             {isReadonlyView && (
-              <Badge variant="info">
-                <Lock size={10} /> 只读 · {sourceAgent?.plugin_id ?? "插件"}
+              <Badge variant="neutral">
+                <Lock size={12} strokeWidth={1.6} /> {sourceAgent?.plugin_id ?? "只读"}
               </Badge>
             )}
             {activeMode === "edit" && sourceAgent?.source === "builtin" && (
-              <Badge variant="info">内置角色</Badge>
+              <Badge variant="neutral">内置</Badge>
             )}
           </div>
           <Button variant="ghost" size="icon" aria-label="关闭抽屉" onClick={onClose}>
-            <X size={15} />
+            <X size={16} strokeWidth={1.6} />
           </Button>
         </div>
 
-        <div className="zf-drawer-body">
+        <div className="zf-drawer-body" style={{ gap: 12 }}>
           {isReadonlyView && sourceAgent && (
-            <div className="zf-asset-readonly-banner">
-              <div style={{ display: "flex", alignItems: "flex-start", gap: 6 }}>
-                <Lock size={13} style={{ flexShrink: 0, marginTop: 2 }} />
+            <div className="zf-readonly-strip" style={{ marginBottom: 0 }}>
+              <span className="zf-readonly-strip-text">
+                <Lock size={14} strokeWidth={1.6} />
                 <span>
-                  此智能体来自资产插件 <code className="zf-inline-code">{sourceAgent.plugin_id ?? "plugin"}</code>
-                  （命名空间 <code className="zf-inline-code">{sourceAgent.id}</code>），不可直接编辑。
+                  来自插件 <code className="zf-mono">{sourceAgent.plugin_id ?? "plugin"}</code>，不可直接编辑
                 </span>
-              </div>
+              </span>
               <Button variant="secondary" size="xs" onClick={() => setActiveMode("clone")}>
-                <Copy size={12} /> 派生为自定义智能体
+                <Copy size={14} strokeWidth={1.6} /> 派生副本
               </Button>
             </div>
           )}
-          <fieldset
-            disabled={isReadonlyView}
-            style={{ border: "none", padding: 0, margin: 0, minWidth: 0, display: "flex", flexDirection: "column", gap: 14 }}
-          >
-          <div className="zf-form-grid-2">
-            <Field label="Agent ID">
-              <Input
-                className="zf-mono"
-                value={id}
-                disabled={!isCreating}
-                placeholder="rust-architect"
-                onChange={(e) => setId(e.target.value)}
-              />
-            </Field>
-            <Field label="显示名称">
-              <Input
-                value={name}
-                placeholder="Rust 架构师"
-                onChange={(e) => setName(e.target.value)}
-              />
-            </Field>
+
+          <div className="zf-subtabs" role="tablist" aria-label="Agent 抽屉分类">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "prompt"}
+              className={`zf-subtab-btn ${activeTab === "prompt" ? "is-active" : ""}`.trim()}
+              onClick={() => setActiveTab("prompt")}
+            >
+              提示词与基础
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "capabilities"}
+              className={`zf-subtab-btn ${activeTab === "capabilities" ? "is-active" : ""}`.trim()}
+              onClick={() => setActiveTab("capabilities")}
+            >
+              <span>能力与工具</span>
+              <span className="zf-subtab-count">{skills.length + mcps.length}</span>
+            </button>
           </div>
 
-          <div className="zf-form-grid-2">
-            <Field label="职责角色">
-              <Select
-                value={roleKind}
-                onChange={(e) =>
-                  setRoleKind(e.target.value === "orchestrator" ? "orchestrator" : "executor")
-                }
-              >
-                <option value="executor">执行者 (Executor)</option>
-                <option value="orchestrator">编排者 (Orchestrator)</option>
-              </Select>
-            </Field>
-            <Field label="一句话简介">
-              <Input
-                value={description}
-                placeholder="例如：负责技术架构设计与边界评审"
-                onChange={(e) => setDescription(e.target.value)}
-              />
-            </Field>
-          </div>
+          {activeTab === "prompt" ? (
+            <div className="zf-agent-tab-pane is-fill">
+              <div className="zf-agent-editor-meta">
+                <div className="zf-form-grid-2">
+                  <Field label="ID">
+                    <Input
+                      className="zf-mono"
+                      value={id}
+                      disabled={!isCreating || isReadonlyView}
+                      placeholder="rust-architect"
+                      onChange={(e) => setId(e.target.value)}
+                    />
+                  </Field>
+                  <Field label="名称">
+                    <Input
+                      value={name}
+                      disabled={isReadonlyView}
+                      placeholder="Rust 架构师"
+                      onChange={(e) => setName(e.target.value)}
+                    />
+                  </Field>
+                </div>
 
-          <div className="zf-form-grid-2">
-            <Field label="默认 Runtime">
-              <Select
-                value={runtimeId}
-                onChange={(e) => {
-                  setRuntimeId(e.target.value);
-                  setModelId("");
-                  setEffort("");
-                }}
-              >
-                <option value="">跟随项目/全局默认</option>
-                {runtimeConfigs
-                  .filter((r) => r.enabled || r.runtime_id === runtimeId)
-                  .map((r) => (
-                    <option key={r.runtime_id} value={r.runtime_id}>
-                      {r.display_name} ({r.runtime_id})
-                    </option>
-                  ))}
-              </Select>
-            </Field>
-            <Field label="默认模型">
-              <Select
-                value={modelId}
-                disabled={!runtimeId}
-                onChange={(e) => {
-                  setModelId(e.target.value);
-                  setEffort("");
-                }}
-              >
-                <option value="">
-                  跟随 Runtime{boundRt?.default_model ? ` (${boundRt.default_model})` : ""}
-                </option>
-                {modelId && !scannedModels.some((m) => m.id === modelId) && (
-                  <option value={modelId}>{modelId}</option>
+                <div className="zf-form-grid-2">
+                  <Field label="职责">
+                    <Select
+                      value={roleKind}
+                      disabled={isReadonlyView}
+                      onChange={(e) =>
+                        setRoleKind(
+                          e.target.value === "orchestrator" ? "orchestrator" : "executor"
+                        )
+                      }
+                    >
+                      <option value="executor">执行者</option>
+                      <option value="orchestrator">编排者</option>
+                    </Select>
+                  </Field>
+                  <Field label="简介">
+                    <Input
+                      value={description}
+                      disabled={isReadonlyView}
+                      placeholder="一句话描述职责"
+                      onChange={(e) => setDescription(e.target.value)}
+                    />
+                  </Field>
+                </div>
+
+                <div className="zf-form-grid-2">
+                  <Field label="运行时">
+                    <Select
+                      value={runtimeId}
+                      disabled={isReadonlyView}
+                      onChange={(e) => {
+                        setRuntimeId(e.target.value);
+                        setModelId("");
+                        setEffort("");
+                      }}
+                    >
+                      <option value="">跟随默认</option>
+                      {runtimeConfigs
+                        .filter((r) => r.enabled || r.runtime_id === runtimeId)
+                        .map((r) => (
+                          <option key={r.runtime_id} value={r.runtime_id}>
+                            {r.display_name}
+                          </option>
+                        ))}
+                    </Select>
+                  </Field>
+                  <Field label="模型">
+                    <Select
+                      value={modelId}
+                      disabled={isReadonlyView || !runtimeId}
+                      onChange={(e) => {
+                        setModelId(e.target.value);
+                        setEffort("");
+                      }}
+                    >
+                      <option value="">
+                        跟随默认{boundRt?.default_model ? ` · ${boundRt.default_model}` : ""}
+                      </option>
+                      {modelId && !scannedModels.some((m) => m.id === modelId) && (
+                        <option value={modelId}>{modelId}</option>
+                      )}
+                      {scannedModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.display_name}
+                        </option>
+                      ))}
+                    </Select>
+                  </Field>
+                </div>
+
+                {supportedEfforts.length > 0 && (
+                  <Field label="思考等级">
+                    <Select
+                      value={effort}
+                      disabled={isReadonlyView}
+                      onChange={(e) => setEffort(e.target.value)}
+                    >
+                      <option value="">跟随默认</option>
+                      {supportedEfforts.map((lv) => (
+                        <option key={lv} value={lv}>
+                          {lv}
+                        </option>
+                      ))}
+                    </Select>
+                  </Field>
                 )}
-                {scannedModels.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.display_name}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-          </div>
+              </div>
 
-          {supportedEfforts.length > 0 && (
-            <Field label="思考等级">
-              <Select value={effort} onChange={(e) => setEffort(e.target.value)}>
-                <option value="">跟随默认</option>
-                {supportedEfforts.map((lv) => (
-                  <option key={lv} value={lv}>
-                    {lv}
-                  </option>
-                ))}
-              </Select>
-            </Field>
+              <div className="zf-agent-prompt-section">
+                <div className="zf-agent-prompt-head">
+                  <span className="zf-agent-prompt-label">系统提示词</span>
+                  <span className="zf-agent-prompt-count zf-mono zf-tabular">
+                    {systemPrompt.length} 字
+                  </span>
+                </div>
+                <Textarea
+                  className="zf-mono zf-agent-prompt-textarea"
+                  readOnly={isReadonlyView}
+                  value={systemPrompt}
+                  placeholder="定义角色的工程方法论、交付标准与边界"
+                  onChange={(e) => setSystemPrompt(e.target.value)}
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="zf-agent-tab-pane">
+              <div className="zf-agent-flat-section">
+                <AssetPickerList
+                  label="Skills"
+                  items={skillPickerItems}
+                  selectedIds={skills}
+                  disabled={isReadonlyView}
+                  searchPlaceholder="搜索 Skill"
+                  emptyText="暂未添加 Skill"
+                  onChange={setSkills}
+                />
+              </div>
+
+              <div className="zf-agent-flat-section">
+                <AssetPickerList
+                  label="MCP 服务"
+                  items={mcpPickerItems}
+                  selectedIds={mcps}
+                  disabled={isReadonlyView}
+                  searchPlaceholder="搜索 MCP 服务"
+                  emptyText="仅挂载内核 MCP"
+                  onChange={(next) =>
+                    setMcps(Array.from(new Set(["zeroflow-core", ...next])))
+                  }
+                />
+              </div>
+
+              <div className="zf-agent-flat-section">
+                <div className="zf-agent-flat-section-head">
+                  <span className="zf-agent-flat-section-title">工具权限</span>
+                </div>
+                <SwitchRow
+                  label="允许执行 Shell"
+                  checked={allowShell}
+                  disabled={isReadonlyView}
+                  onChange={setAllowShell}
+                />
+                <SwitchRow
+                  label="允许写入文件"
+                  checked={allowFileWrite}
+                  disabled={isReadonlyView}
+                  onChange={setAllowFileWrite}
+                />
+              </div>
+            </div>
           )}
-
-          <Field label="附加 Skills" hint="zf-core 等内核协议技能自动启用">
-            <div className="zf-studio-toggle-chips">
-              {sharedSkills.map((sk) => {
-                const active = skills.includes(sk.id);
-                return (
-                  <button
-                    key={sk.id}
-                    type="button"
-                    className={`zf-studio-toggle-chip ${active ? "is-active" : ""}`.trim()}
-                    onClick={() =>
-                      setSkills((prev) =>
-                        prev.includes(sk.id) ? prev.filter((x) => x !== sk.id) : [...prev, sk.id]
-                      )
-                    }
-                  >
-                    {active && <Check size={10} />}
-                    <span>{sk.name}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </Field>
-
-          <Field label="挂载 MCP">
-            <div className="zf-studio-toggle-chips">
-              {sharedMcps.map((mcp) => {
-                const locked = mcp.id === "zeroflow-core";
-                const active = locked || mcps.includes(mcp.id);
-                return (
-                  <button
-                    key={mcp.id}
-                    type="button"
-                    className={`zf-studio-toggle-chip ${active ? "is-active" : ""}`.trim()}
-                    onClick={() => {
-                      if (locked) return;
-                      setMcps((prev) =>
-                        prev.includes(mcp.id) ? prev.filter((x) => x !== mcp.id) : [...prev, mcp.id]
-                      );
-                    }}
-                  >
-                    {locked ? <Lock size={10} /> : active ? <Check size={10} /> : null}
-                    <span>{mcp.name}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </Field>
-
-          <div style={{ display: "flex", gap: 18, fontSize: "var(--zf-text-xs)" }}>
-            <label className="zf-studio-check-label">
-              <input
-                type="checkbox"
-                checked={allowShell}
-                onChange={(e) => setAllowShell(e.target.checked)}
-              />
-              <span>允许执行 Shell 命令</span>
-            </label>
-            <label className="zf-studio-check-label">
-              <input
-                type="checkbox"
-                checked={allowFileWrite}
-                onChange={(e) => setAllowFileWrite(e.target.checked)}
-              />
-              <span>允许修改工作区文件</span>
-            </label>
-          </div>
-
-          <Field label="系统提示词 (System Prompt)">
-            <Textarea
-              rows={8}
-              className="zf-mono"
-              readOnly={isReadonlyView}
-              value={systemPrompt}
-              placeholder="定义该 Agent 的工程角色、方法论约束与交付标准..."
-              onChange={(e) => setSystemPrompt(e.target.value)}
-            />
-          </Field>
-          </fieldset>
         </div>
 
         <div className="zf-drawer-footer">
@@ -429,7 +475,7 @@ export function InlineAgentDrawer({
           </Button>
           {isReadonlyView ? (
             <Button variant="primary" size="sm" onClick={() => setActiveMode("clone")}>
-              <Copy size={13} /> 派生为自定义智能体
+              <Copy size={14} strokeWidth={1.6} /> 派生副本
             </Button>
           ) : (
             <Button
@@ -438,8 +484,12 @@ export function InlineAgentDrawer({
               disabled={saving || !id.trim()}
               onClick={() => void handleSave()}
             >
-              {activeMode === "clone" ? <Copy size={13} /> : <Save size={13} />}
-              {saving ? "保存中..." : activeMode === "clone" ? "保存并绑定新 Agent" : "保存并生效"}
+              {activeMode === "clone" ? (
+                <Copy size={14} strokeWidth={1.6} />
+              ) : (
+                <Save size={14} strokeWidth={1.6} />
+              )}
+              {saving ? "保存中…" : activeMode === "clone" ? "保存并绑定" : "保存"}
             </Button>
           )}
         </div>

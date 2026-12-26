@@ -1,24 +1,20 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Bot,
-  Check,
-  ChevronDown,
-  ChevronRight,
   Copy,
   Lock,
   Plus,
   RotateCcw,
   Save,
   Search,
-  Shield,
   Trash2,
 } from "lucide-react";
 import { api } from "../api";
+import { AssetPickerList, type AssetPickerItem } from "../components/config/AssetPickerList";
 import { isReadonlyPluginAgent, splitNamespacedId } from "../components/studio/studioModel";
 import {
   Badge,
   Button,
-  Card,
   EmptyState,
   Field,
   Input,
@@ -26,7 +22,9 @@ import {
   PanelBody,
   PanelFooter,
   PanelHeader,
+  SegmentedControl,
   Select,
+  SwitchRow,
   Textarea,
   toast,
 } from "../components/ui";
@@ -73,6 +71,8 @@ const MANDATORY_HOOK_DEFS: Array<{
 ];
 
 const MANDATORY_HOOK_IDS = new Set(MANDATORY_HOOK_DEFS.map((h) => h.id));
+
+type AgentTab = "prompt" | "capabilities" | "advanced";
 
 function parseCommaList(raw: string): string[] {
   const seen = new Set<string>();
@@ -122,7 +122,7 @@ export function AgentsView({
   const [isNew, setIsNew] = useState(false);
   const [query, setQuery] = useState("");
   const [sourceFilter, setSourceFilter] = useState<"all" | "custom" | "builtin" | "plugin">("all");
-  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [activeTab, setActiveTab] = useState<AgentTab>("prompt");
   const [saving, setSaving] = useState(false);
 
   const [id, setId] = useState("");
@@ -177,6 +177,7 @@ export function AgentsView({
 
   const handleStartCreate = () => {
     setIsNew(true);
+    setActiveTab("prompt");
     setId("");
     setName("");
     setDescription("");
@@ -194,8 +195,29 @@ export function AgentsView({
     setCustomHooks([]);
     setEnvPairs([]);
     setSystemPrompt("# 角色职责与交付准则\n\n");
-    setShowAdvanced(false);
   };
+
+  const skillPickerItems = useMemo<AssetPickerItem[]>(() => {
+    return sharedSkills.map((sk) => ({
+      id: sk.id,
+      name: sk.name,
+      meta: sk.id,
+      badge:
+        sk.id === "zf-core" || sk.id === "zf-orchestrator"
+          ? "内核"
+          : sk.plugin_id ?? undefined,
+    }));
+  }, [sharedSkills]);
+
+  const mcpPickerItems = useMemo<AssetPickerItem[]>(() => {
+    return sharedMcps.map((m) => ({
+      id: m.id,
+      name: m.name,
+      meta: m.id,
+      locked: m.id === "zeroflow-core",
+      badge: m.id === "zeroflow-core" ? "内核" : m.plugin_id ?? undefined,
+    }));
+  }, [sharedMcps]);
 
   const boundRt = runtimeConfigs.find((r) => r.runtime_id === runtimeId) ?? null;
   const scannedModels = boundRt?.scan?.models ?? [];
@@ -214,7 +236,9 @@ export function AgentsView({
   const filteredAgents = agents.filter((a) => {
     if (sourceFilter === "plugin" && !isReadonlyPluginAgent(a)) return false;
     if (sourceFilter === "builtin" && a.source !== "builtin") return false;
-    if (sourceFilter === "custom" && (a.source === "builtin" || isReadonlyPluginAgent(a))) return false;
+    if (sourceFilter === "custom" && (a.source === "builtin" || isReadonlyPluginAgent(a))) {
+      return false;
+    }
     const q = query.trim().toLowerCase();
     if (!q) return true;
     return (
@@ -225,11 +249,15 @@ export function AgentsView({
     );
   });
 
+  const capabilitiesCount = skills.length + mcps.length;
+  const advancedCount = customHooks.length + envPairs.length;
+
   const handleForkPluginAgent = () => {
     if (!selected) return;
     const { localId } = splitNamespacedId(selected.id);
     const baseSlug = (localId || selected.id).replace(/[^a-z0-9_-]/gi, "-").toLowerCase();
     setIsNew(true);
+    setActiveTab("prompt");
     setId(`${baseSlug}-custom`);
     setName(`${selected.name} (自定义)`);
     setDescription(selected.description);
@@ -242,11 +270,11 @@ export function AgentsView({
     setWorktreeIsolation(selected.tools_policy.worktree_isolation ?? "");
     setDisallowedText(selected.tools_policy.disallowed_tools.join(", "));
     setSkills(selected.skills.filter((s) => !s.includes(":")));
-    setMcps(Array.from(new Set(["zeroflow-core", ...selected.mcps.filter((m) => !m.includes(":"))])));
-    setAuditEnabled(true);
-    setCustomHooks(
-      selected.hooks.filter((h) => h.kind === "command").map((h) => ({ ...h }))
+    setMcps(
+      Array.from(new Set(["zeroflow-core", ...selected.mcps.filter((m) => !m.includes(":"))]))
     );
+    setAuditEnabled(true);
+    setCustomHooks(selected.hooks.filter((h) => h.kind === "command").map((h) => ({ ...h })));
     setEnvPairs(Object.entries(selected.env).map(([key, value]) => ({ key, value })));
     setSystemPrompt(selected.system_prompt);
     toast.info(`已基于「${selected.id}」创建自定义草稿，请确认 ID 后保存`);
@@ -348,109 +376,78 @@ export function AgentsView({
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
       <div className="zf-view-header">
         <div className="zf-view-title-group">
-          <Bot size={17} style={{ color: "var(--zf-text-secondary)" }} />
-          <h2 className="zf-view-title">Agent 角色预设</h2>
+          <Bot size={16} strokeWidth={1.6} style={{ color: "var(--zf-text-secondary)" }} />
+          <h2 className="zf-view-title">Agent 角色</h2>
           <Badge variant="neutral" className="zf-tabular">
             {agents.length}
           </Badge>
         </div>
 
         <Button variant="primary" size="sm" onClick={handleStartCreate}>
-          <Plus size={14} /> 新建角色
+          <Plus size={16} strokeWidth={1.6} /> 新建角色
         </Button>
       </div>
 
       <div className="zf-config-split">
+        {/* 左侧精简角色列表 */}
         <Panel>
-          <PanelHeader title="角色列表" icon={<Bot size={14} />} />
-          <PanelBody>
+          <PanelHeader title="角色列表" />
+          <PanelBody style={{ gap: 8 }}>
             <Input
-              leftIcon={<Search size={13} />}
-              placeholder="搜索角色名称、ID 或插件命名空间..."
+              leftIcon={<Search size={14} strokeWidth={1.6} />}
+              placeholder="搜索角色"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
-            <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-              {(
-                [
-                  { id: "all", label: "全部" },
-                  { id: "plugin", label: "插件导入" },
-                  { id: "builtin", label: "核心内置" },
-                  { id: "custom", label: "自定义" },
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  className={`zf-studio-toggle-chip ${sourceFilter === opt.id ? "is-active" : ""}`.trim()}
-                  onClick={() => setSourceFilter(opt.id)}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
+
+            <SegmentedControl<"all" | "plugin" | "builtin" | "custom">
+              fullWidth
+              value={sourceFilter}
+              onChange={setSourceFilter}
+              options={[
+                { value: "all", label: "全部" },
+                { value: "plugin", label: "插件" },
+                { value: "builtin", label: "内置" },
+                { value: "custom", label: "自定义" },
+              ]}
+            />
 
             {filteredAgents.length === 0 ? (
-              <EmptyState icon={<Bot size={16} />} title="暂无匹配 Agent" />
+              <EmptyState icon={<Bot size={16} strokeWidth={1.6} />} title="暂无匹配角色" />
             ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div className="zf-agent-list">
                 {filteredAgents.map((a) => {
                   const isSelected = !isNew && selected?.id === a.id;
                   const isPlugin = isReadonlyPluginAgent(a);
+                  const modelBrief = a.model_id || a.runtime_id || "";
                   return (
-                    <Card
+                    <button
                       key={a.id}
-                      variant="interactive"
-                      selected={isSelected}
-                      padding="sm"
+                      type="button"
+                      className={`zf-agent-list-row ${isSelected ? "is-selected" : ""}`.trim()}
                       onClick={() => {
                         setIsNew(false);
                         setSelectedId(a.id);
                       }}
-                      style={{ display: "flex", flexDirection: "column", gap: 6 }}
                     >
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                        <strong style={{ fontSize: "var(--zf-text-sm)" }}>{a.name}</strong>
-                        <div style={{ display: "inline-flex", gap: 4 }}>
-                          <Badge variant={a.role_kind === "orchestrator" ? "accent" : "neutral"}>
-                            {a.role_kind === "orchestrator" ? "编排" : "执行"}
-                          </Badge>
-                          {isPlugin ? (
-                            <Badge variant="info">
-                              <Lock size={9} /> {a.plugin_id ?? "插件"}
-                            </Badge>
-                          ) : (
-                            <Badge variant={a.source === "builtin" ? "ok" : "warn"}>
-                              {a.source === "builtin" ? "内置" : "自定义"}
-                            </Badge>
-                          )}
-                        </div>
+                      <div className="zf-agent-list-row-top">
+                        <span className="zf-agent-list-row-name">{a.name}</span>
+                        {isPlugin ? (
+                          <span className="zf-agent-list-row-tag">
+                            <Lock size={12} strokeWidth={1.6} />
+                            <span>{a.plugin_id ?? "插件"}</span>
+                          </span>
+                        ) : a.role_kind === "orchestrator" ? (
+                          <span className="zf-agent-list-row-tag">编排</span>
+                        ) : null}
                       </div>
-
-                      <div className="zf-mono" style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
-                        {a.id}
+                      <div className="zf-agent-list-row-bottom">
+                        <span className="zf-agent-list-row-id zf-mono">{a.id}</span>
+                        {modelBrief && (
+                          <span className="zf-agent-list-row-model zf-mono">{modelBrief}</span>
+                        )}
                       </div>
-
-                      {(a.runtime_id || a.model_id || a.reasoning_effort) && (
-                        <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
-                          {a.runtime_id && (
-                            <Badge variant="neutral" mono>
-                              {a.runtime_id}
-                            </Badge>
-                          )}
-                          {a.model_id && (
-                            <Badge variant="neutral" mono>
-                              {a.model_id}
-                            </Badge>
-                          )}
-                          {a.reasoning_effort && (
-                            <Badge variant="accent" mono>
-                              {a.reasoning_effort}
-                            </Badge>
-                          )}
-                        </div>
-                      )}
-                    </Card>
+                    </button>
                   );
                 })}
               </div>
@@ -458,260 +455,266 @@ export function AgentsView({
           </PanelBody>
         </Panel>
 
+        {/* 右侧三页签编辑区 */}
         <Panel>
           {!isNew && !selected ? (
             <PanelBody>
-              <EmptyState icon={<Bot size={18} />} title="选择或新建 Agent 角色" />
+              <EmptyState icon={<Bot size={16} strokeWidth={1.6} />} title="选择或新建角色" />
             </PanelBody>
           ) : (
             <>
               <PanelHeader
-                title={isNew ? "新建 Agent 角色预设" : `${selected?.name ?? id} (${selected?.id ?? id})`}
-                icon={<Bot size={14} />}
+                title={
+                  isNew ? (
+                    "新建 Agent"
+                  ) : (
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                      <span>{selected?.name ?? id}</span>
+                      <code className="zf-mono zf-studio-id-chip">{selected?.id ?? id}</code>
+                    </span>
+                  )
+                }
                 actions={
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <Badge variant="ok">
-                      <Shield size={10} /> 内核必启安全基线已就绪
+                  isPluginReadonly && selected ? (
+                    <Badge variant="neutral">
+                      <Lock size={12} strokeWidth={1.6} /> 只读 · {selected.plugin_id ?? "插件"}
                     </Badge>
-                  </div>
+                  ) : undefined
                 }
               />
 
-              {/* v4.0 单页渐进式表单（插件导入智能体全只读锁定） */}
-              <PanelBody style={{ gap: 16 }}>
+              <PanelBody style={{ gap: 12 }}>
                 {isPluginReadonly && selected && (
-                  <div className="zf-asset-readonly-banner">
-                    <div style={{ display: "flex", alignItems: "flex-start", gap: 6 }}>
-                      <Lock size={13} style={{ flexShrink: 0, marginTop: 2 }} />
+                  <div className="zf-readonly-strip" style={{ marginBottom: 0 }}>
+                    <span className="zf-readonly-strip-text">
+                      <Lock size={14} strokeWidth={1.6} />
                       <span>
-                        此智能体来自资产插件 <code className="zf-inline-code">{selected.plugin_id ?? "plugin"}</code>
-                        （命名空间 <code className="zf-inline-code">{selected.id}</code>），不可直接编辑或单独删除。如需定制，请点击「派生为自定义智能体」。
+                        来自插件 <code className="zf-mono">{selected.plugin_id ?? "plugin"}</code>，不可直接编辑
                       </span>
-                    </div>
+                    </span>
                     <Button variant="secondary" size="xs" onClick={handleForkPluginAgent}>
-                      <Copy size={12} /> 派生为自定义智能体
+                      <Copy size={14} strokeWidth={1.6} /> 派生副本
                     </Button>
                   </div>
                 )}
-                <fieldset
-                  disabled={isPluginReadonly}
-                  style={{ border: "none", padding: 0, margin: 0, minWidth: 0, display: "flex", flexDirection: "column", gap: 16 }}
-                >
-                <section className="zf-agent-form-block">
-                  <div className="zf-agent-form-block-title">身份与执行模型</div>
-                  <div className="zf-form-grid-2">
-                    <Field label="角色 ID">
-                      <Input
-                        className="zf-mono"
-                        value={id}
-                        disabled={!isNew}
-                        placeholder="rust-architect"
-                        onChange={(e) => setId(e.target.value)}
-                      />
-                    </Field>
-                    <Field label="显示名称">
-                      <Input
-                        value={name}
-                        placeholder="Rust 架构师"
-                        onChange={(e) => setName(e.target.value)}
-                      />
-                    </Field>
-                  </div>
 
-                  <div className="zf-form-grid-2">
-                    <Field label="角色职责">
-                      <Select value={roleKind} onChange={(e) => setRoleKind(e.target.value)}>
-                        <option value="executor">执行者（负责节点具体工程任务）</option>
-                        <option value="orchestrator">编排者（负责监督与动态路由）</option>
-                      </Select>
-                    </Field>
-                    <Field label="简介">
-                      <Input
-                        value={description}
-                        placeholder="一句话描述该角色的专长"
-                        onChange={(e) => setDescription(e.target.value)}
-                      />
-                    </Field>
-                  </div>
-
-                  <div className="zf-form-grid-2">
-                    <Field label="默认 Runtime">
-                      <Select
-                        value={runtimeId}
-                        onChange={(e) => {
-                          setRuntimeId(e.target.value);
-                          setModelId("");
-                          setReasoningEffort("");
-                        }}
-                      >
-                        <option value="">跟随项目 / 全局默认</option>
-                        {runtimeConfigs
-                          .filter((rt) => rt.enabled || rt.runtime_id === runtimeId)
-                          .map((rt) => (
-                            <option
-                              key={rt.runtime_id}
-                              value={rt.runtime_id}
-                              disabled={!rt.enabled}
-                            >
-                              {rt.display_name} · {RUNTIME_STATUS_LABEL[rt.status]}
-                            </option>
-                          ))}
-                      </Select>
-                    </Field>
-                    <Field label="默认模型">
-                      <Select
-                        value={modelId}
-                        disabled={!runtimeId}
-                        onChange={(e) => {
-                          setModelId(e.target.value);
-                          setReasoningEffort("");
-                        }}
-                      >
-                        <option value="">
-                          跟随 Runtime 默认{boundRt?.default_model ? ` (${boundRt.default_model})` : ""}
-                        </option>
-                        {hasMissingModelFallback && <option value={modelId}>{modelId}</option>}
-                        {scannedModels.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.display_name} ({m.id})
-                          </option>
-                        ))}
-                      </Select>
-                    </Field>
-                  </div>
-
-                  {supportedEfforts.length > 0 && (
-                    <Field label="思考等级">
-                      <Select
-                        value={reasoningEffort}
-                        onChange={(e) => setReasoningEffort(e.target.value)}
-                      >
-                        <option value="">跟随模型默认</option>
-                        {supportedEfforts.map((eff) => (
-                          <option key={eff} value={eff}>
-                            {eff}
-                            {effectiveModelObj?.default_reasoning_effort === eff ? " (默认)" : ""}
-                          </option>
-                        ))}
-                      </Select>
-                    </Field>
-                  )}
-                </section>
-
-                <section className="zf-agent-form-block">
-                  <div className="zf-agent-form-block-title">能力包（Skills 与 MCP）</div>
-                  <Field label={`已启用 Skills (${skills.length})`} hint="zf-core 与编排协议技能由内核自动注入">
-                    <div className="zf-studio-toggle-chips">
-                      {sharedSkills.map((sk) => {
-                        const checked = skills.includes(sk.id);
-                        return (
-                          <button
-                            key={sk.id}
-                            type="button"
-                            className={`zf-studio-toggle-chip ${checked ? "is-active" : ""}`.trim()}
-                            onClick={() =>
-                              setSkills((prev) =>
-                                prev.includes(sk.id)
-                                  ? prev.filter((x) => x !== sk.id)
-                                  : [...prev, sk.id]
-                              )
-                            }
-                          >
-                            {checked && <Check size={10} />}
-                            <span>{sk.name}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </Field>
-
-                  <Field label={`已挂载 MCP (${mcps.length})`}>
-                    <div className="zf-studio-toggle-chips">
-                      {sharedMcps.map((m) => {
-                        const locked = m.id === "zeroflow-core";
-                        const checked = locked || mcps.includes(m.id);
-                        return (
-                          <button
-                            key={m.id}
-                            type="button"
-                            className={`zf-studio-toggle-chip ${checked ? "is-active" : ""}`.trim()}
-                            onClick={() => {
-                              if (locked) return;
-                              setMcps((prev) =>
-                                prev.includes(m.id)
-                                  ? prev.filter((x) => x !== m.id)
-                                  : [...prev, m.id]
-                              );
-                            }}
-                          >
-                            {locked ? <Lock size={10} /> : checked ? <Check size={10} /> : null}
-                            <span>{m.name}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </Field>
-                </section>
-
-                <section className="zf-agent-form-block">
-                  <div className="zf-agent-form-block-title">系统提示词 (System Prompt)</div>
-                  <Textarea
-                    rows={8}
-                    className="zf-mono"
-                    value={systemPrompt}
-                    placeholder="定义该角色的工程方法论、交付标准与严守边界..."
-                    onChange={(e) => setSystemPrompt(e.target.value)}
-                  />
-                </section>
-
-                <section className="zf-agent-form-block">
+                {/* 平铺下划线三页签（始终可自由切换） */}
+                <div className="zf-subtabs" role="tablist" aria-label="Agent 配置分类">
                   <button
                     type="button"
-                    className="zf-inline-disclosure-btn"
-                    onClick={() => setShowAdvanced((prev) => !prev)}
+                    role="tab"
+                    aria-selected={activeTab === "prompt"}
+                    className={`zf-subtab-btn ${activeTab === "prompt" ? "is-active" : ""}`.trim()}
+                    onClick={() => setActiveTab("prompt")}
                   >
-                    {showAdvanced ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                    <span>
-                      高级权限、自定义 Hooks 与环境变量
-                      {customHooks.length + envPairs.length > 0
-                        ? ` (${customHooks.length} Hooks · ${envPairs.length} Env)`
-                        : ""}
-                    </span>
+                    提示词与基础
                   </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "capabilities"}
+                    className={`zf-subtab-btn ${activeTab === "capabilities" ? "is-active" : ""}`.trim()}
+                    onClick={() => setActiveTab("capabilities")}
+                  >
+                    <span>能力与工具</span>
+                    <span className="zf-subtab-count">{capabilitiesCount}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "advanced"}
+                    className={`zf-subtab-btn ${activeTab === "advanced" ? "is-active" : ""}`.trim()}
+                    onClick={() => setActiveTab("advanced")}
+                  >
+                    <span>高级</span>
+                    {advancedCount > 0 && (
+                      <span className="zf-subtab-count">{advancedCount}</span>
+                    )}
+                  </button>
+                </div>
 
-                  {showAdvanced && (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 10 }}>
-                      <div style={{ display: "flex", gap: 18, flexWrap: "wrap", fontSize: "var(--zf-text-xs)" }}>
-                        <label className="zf-studio-check-label">
-                          <input
-                            type="checkbox"
-                            checked={allowShell}
-                            onChange={(e) => setAllowShell(e.target.checked)}
+                {activeTab === "prompt" && (
+                  <div className="zf-agent-tab-pane is-fill">
+                    <div className="zf-agent-editor-meta">
+                      <div className="zf-form-grid-3">
+                        <Field label="ID">
+                          <Input
+                            className="zf-mono"
+                            value={id}
+                            disabled={!isNew || isPluginReadonly}
+                            placeholder="rust-architect"
+                            onChange={(e) => setId(e.target.value)}
                           />
-                          <span>允许执行 Shell</span>
-                        </label>
-                        <label className="zf-studio-check-label">
-                          <input
-                            type="checkbox"
-                            checked={allowFileWrite}
-                            onChange={(e) => setAllowFileWrite(e.target.checked)}
+                        </Field>
+                        <Field label="名称">
+                          <Input
+                            value={name}
+                            disabled={isPluginReadonly}
+                            placeholder="Rust 架构师"
+                            onChange={(e) => setName(e.target.value)}
                           />
-                          <span>允许写文件</span>
-                        </label>
-                        <label className="zf-studio-check-label">
-                          <input
-                            type="checkbox"
-                            checked={auditEnabled}
-                            onChange={(e) => setAuditEnabled(e.target.checked)}
-                          />
-                          <span>启用工具审计遥测</span>
-                        </label>
+                        </Field>
+                        <Field label="职责">
+                          <Select
+                            value={roleKind}
+                            disabled={isPluginReadonly}
+                            onChange={(e) => setRoleKind(e.target.value)}
+                          >
+                            <option value="executor">执行者</option>
+                            <option value="orchestrator">编排者</option>
+                          </Select>
+                        </Field>
                       </div>
 
-                      <div className="zf-form-grid-2">
+                      <Field label="简介">
+                        <Input
+                          value={description}
+                          disabled={isPluginReadonly}
+                          placeholder="一句话描述角色专长"
+                          onChange={(e) => setDescription(e.target.value)}
+                        />
+                      </Field>
+
+                      <div className={supportedEfforts.length > 0 ? "zf-form-grid-3" : "zf-form-grid-2"}>
+                        <Field label="运行时">
+                          <Select
+                            value={runtimeId}
+                            disabled={isPluginReadonly}
+                            onChange={(e) => {
+                              setRuntimeId(e.target.value);
+                              setModelId("");
+                              setReasoningEffort("");
+                            }}
+                          >
+                            <option value="">跟随默认</option>
+                            {runtimeConfigs
+                              .filter((rt) => rt.enabled || rt.runtime_id === runtimeId)
+                              .map((rt) => (
+                                <option
+                                  key={rt.runtime_id}
+                                  value={rt.runtime_id}
+                                  disabled={!rt.enabled}
+                                >
+                                  {rt.display_name} · {RUNTIME_STATUS_LABEL[rt.status]}
+                                </option>
+                              ))}
+                          </Select>
+                        </Field>
+
+                        <Field label="模型">
+                          <Select
+                            value={modelId}
+                            disabled={isPluginReadonly || !runtimeId}
+                            onChange={(e) => {
+                              setModelId(e.target.value);
+                              setReasoningEffort("");
+                            }}
+                          >
+                            <option value="">
+                              跟随默认{boundRt?.default_model ? ` · ${boundRt.default_model}` : ""}
+                            </option>
+                            {hasMissingModelFallback && <option value={modelId}>{modelId}</option>}
+                            {scannedModels.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.display_name}
+                              </option>
+                            ))}
+                          </Select>
+                        </Field>
+
+                        {supportedEfforts.length > 0 && (
+                          <Field label="思考等级">
+                            <Select
+                              value={reasoningEffort}
+                              disabled={isPluginReadonly}
+                              onChange={(e) => setReasoningEffort(e.target.value)}
+                            >
+                              <option value="">跟随默认</option>
+                              {supportedEfforts.map((eff) => (
+                                <option key={eff} value={eff}>
+                                  {eff}
+                                </option>
+                              ))}
+                            </Select>
+                          </Field>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="zf-agent-prompt-section">
+                      <div className="zf-agent-prompt-head">
+                        <span className="zf-agent-prompt-label">系统提示词</span>
+                        <span className="zf-agent-prompt-count zf-mono zf-tabular">
+                          {systemPrompt.length} 字
+                        </span>
+                      </div>
+                      <Textarea
+                        className="zf-mono zf-agent-prompt-textarea"
+                        readOnly={isPluginReadonly}
+                        value={systemPrompt}
+                        placeholder="定义角色的工程方法论、交付标准与边界"
+                        onChange={(e) => setSystemPrompt(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {activeTab === "capabilities" && (
+                  <div className="zf-agent-tab-pane">
+                    <div className="zf-agent-flat-section">
+                      <AssetPickerList
+                        label="Skills"
+                        items={skillPickerItems}
+                        selectedIds={skills}
+                        disabled={isPluginReadonly}
+                        searchPlaceholder="搜索 Skill"
+                        emptyText="暂未添加 Skill"
+                        onChange={setSkills}
+                      />
+                    </div>
+
+                    <div className="zf-agent-flat-section">
+                      <AssetPickerList
+                        label="MCP 服务"
+                        items={mcpPickerItems}
+                        selectedIds={mcps}
+                        disabled={isPluginReadonly}
+                        searchPlaceholder="搜索 MCP 服务"
+                        emptyText="仅挂载内核 MCP"
+                        onChange={(next) =>
+                          setMcps(Array.from(new Set(["zeroflow-core", ...next])))
+                        }
+                      />
+                    </div>
+
+                    <div className="zf-agent-flat-section">
+                      <div className="zf-agent-flat-section-head">
+                        <span className="zf-agent-flat-section-title">工具权限</span>
+                      </div>
+                      <SwitchRow
+                        label="允许执行 Shell"
+                        checked={allowShell}
+                        disabled={isPluginReadonly}
+                        onChange={setAllowShell}
+                      />
+                      <SwitchRow
+                        label="允许写入文件"
+                        checked={allowFileWrite}
+                        disabled={isPluginReadonly}
+                        onChange={setAllowFileWrite}
+                      />
+                      <SwitchRow
+                        label="工具审计遥测"
+                        checked={auditEnabled}
+                        disabled={isPluginReadonly}
+                        onChange={setAuditEnabled}
+                      />
+
+                      <div className="zf-form-grid-2" style={{ marginTop: 4 }}>
                         <Field label="Worktree 策略">
                           <Select
                             value={worktreeIsolation}
+                            disabled={isPluginReadonly}
                             onChange={(e) => setWorktreeIsolation(e.target.value)}
                           >
                             <option value="">跟随节点与项目设置</option>
@@ -719,22 +722,64 @@ export function AgentsView({
                             <option value="shared">共享工作区</option>
                           </Select>
                         </Field>
-                        <Field label="禁用工具黑名单" hint="逗号分隔">
+                        <Field label="禁用工具" hint="逗号分隔">
                           <Input
                             className="zf-mono"
                             value={disallowedText}
-                            placeholder="例如：AskUserQuestion"
+                            disabled={isPluginReadonly}
+                            placeholder="AskUserQuestion"
                             onChange={(e) => setDisallowedText(e.target.value)}
                           />
                         </Field>
                       </div>
+                    </div>
+                  </div>
+                )}
 
-                      <Field label={`自定义 Command Hooks (${customHooks.length})`}>
-                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {activeTab === "advanced" && (
+                  <div className="zf-agent-tab-pane">
+                    <div className="zf-agent-flat-section">
+                      <div className="zf-agent-flat-section-head">
+                        <span className="zf-agent-flat-section-title">
+                          自定义 Hooks
+                        </span>
+                        {!isPluginReadonly && (
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            onClick={() =>
+                              setCustomHooks((prev) => [
+                                ...prev,
+                                {
+                                  id: `custom-hook-${prev.length + 1}`,
+                                  kind: "command",
+                                  event: "PostToolUse",
+                                  matcher: "*",
+                                  command: "",
+                                  timeout_ms: 10000,
+                                  enabled: true,
+                                },
+                              ])
+                            }
+                          >
+                            <Plus size={14} strokeWidth={1.6} /> 添加
+                          </Button>
+                        )}
+                      </div>
+
+                      {customHooks.length === 0 ? (
+                        <div className="zf-studio-empty-hint">暂无自定义 Hook</div>
+                      ) : (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                           {customHooks.map((h, idx) => (
-                            <div key={idx} className="zf-kv-row" style={{ gridTemplateColumns: "110px 1fr 1fr auto" }}>
+                            <div
+                              key={idx}
+                              className="zf-kv-row"
+                              style={{ gridTemplateColumns: "120px 1fr 1.4fr auto" }}
+                            >
                               <Select
                                 value={h.event}
+                                disabled={isPluginReadonly}
                                 onChange={(e) =>
                                   setCustomHooks((prev) =>
                                     prev.map((item, i) =>
@@ -749,7 +794,8 @@ export function AgentsView({
                               </Select>
                               <Input
                                 className="zf-mono"
-                                placeholder="matcher (*)"
+                                disabled={isPluginReadonly}
+                                placeholder="匹配器 (*)"
                                 value={h.matcher}
                                 onChange={(e) =>
                                   setCustomHooks((prev) =>
@@ -761,7 +807,8 @@ export function AgentsView({
                               />
                               <Input
                                 className="zf-mono"
-                                placeholder="shell command"
+                                disabled={isPluginReadonly}
+                                placeholder="命令"
                                 value={h.command}
                                 onChange={(e) =>
                                   setCustomHooks((prev) =>
@@ -771,48 +818,51 @@ export function AgentsView({
                                   )
                                 }
                               />
-                              <Button
-                                variant="ghost"
-                                size="icon"
-                                onClick={() =>
-                                  setCustomHooks((prev) => prev.filter((_, i) => i !== idx))
-                                }
-                              >
-                                <Trash2 size={13} />
-                              </Button>
+                              {!isPluginReadonly ? (
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  aria-label="删除 Hook"
+                                  onClick={() =>
+                                    setCustomHooks((prev) => prev.filter((_, i) => i !== idx))
+                                  }
+                                >
+                                  <Trash2 size={14} strokeWidth={1.6} />
+                                </Button>
+                              ) : (
+                                <span />
+                              )}
                             </div>
                           ))}
-                          <div>
-                            <Button
-                              variant="outline"
-                              size="xs"
-                              onClick={() =>
-                                setCustomHooks((prev) => [
-                                  ...prev,
-                                  {
-                                    id: `custom-hook-${prev.length + 1}`,
-                                    kind: "command",
-                                    event: "PostToolUse",
-                                    matcher: "*",
-                                    command: "",
-                                    timeout_ms: 10000,
-                                    enabled: true,
-                                  },
-                                ])
-                              }
-                            >
-                              <Plus size={12} /> 添加 Hook
-                            </Button>
-                          </div>
                         </div>
-                      </Field>
+                      )}
+                    </div>
 
-                      <Field label={`角色专属环境变量 (${envPairs.length})`}>
-                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div className="zf-agent-flat-section">
+                      <div className="zf-agent-flat-section-head">
+                        <span className="zf-agent-flat-section-title">环境变量</span>
+                        {!isPluginReadonly && (
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            onClick={() =>
+                              setEnvPairs((prev) => [...prev, { key: "", value: "" }])
+                            }
+                          >
+                            <Plus size={14} strokeWidth={1.6} /> 添加
+                          </Button>
+                        )}
+                      </div>
+
+                      {envPairs.length === 0 ? (
+                        <div className="zf-studio-empty-hint">暂无环境变量</div>
+                      ) : (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                           {envPairs.map((row, idx) => (
                             <div key={idx} className="zf-kv-row">
                               <Input
                                 className="zf-mono"
+                                disabled={isPluginReadonly}
                                 placeholder="KEY"
                                 value={row.key}
                                 onChange={(e) =>
@@ -825,6 +875,7 @@ export function AgentsView({
                               />
                               <Input
                                 className="zf-mono"
+                                disabled={isPluginReadonly}
                                 placeholder="VALUE"
                                 value={row.value}
                                 onChange={(e) =>
@@ -835,38 +886,31 @@ export function AgentsView({
                                   )
                                 }
                               />
-                              <Button
-                                variant="ghost"
-                                size="icon"
-                                onClick={() =>
-                                  setEnvPairs((prev) => prev.filter((_, i) => i !== idx))
-                                }
-                              >
-                                <Trash2 size={13} />
-                              </Button>
+                              {!isPluginReadonly ? (
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  aria-label="删除变量"
+                                  onClick={() =>
+                                    setEnvPairs((prev) => prev.filter((_, i) => i !== idx))
+                                  }
+                                >
+                                  <Trash2 size={14} strokeWidth={1.6} />
+                                </Button>
+                              ) : (
+                                <span />
+                              )}
                             </div>
                           ))}
-                          <div>
-                            <Button
-                              variant="outline"
-                              size="xs"
-                              onClick={() =>
-                                setEnvPairs((prev) => [...prev, { key: "", value: "" }])
-                              }
-                            >
-                              <Plus size={12} /> 添加变量
-                            </Button>
-                          </div>
                         </div>
-                      </Field>
+                      )}
                     </div>
-                  )}
-                </section>
-                </fieldset>
+                  </div>
+                )}
               </PanelBody>
 
               <PanelFooter>
-                <div style={{ display: "inline-flex", gap: 8 }}>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
                   {!isNew && selected?.source === "builtin" && (
                     <Button
                       variant="secondary"
@@ -874,7 +918,7 @@ export function AgentsView({
                       disabled={saving}
                       onClick={() => void handleResetBuiltin()}
                     >
-                      <RotateCcw size={13} /> 重置为内置默认
+                      <RotateCcw size={14} strokeWidth={1.6} /> 重置默认
                     </Button>
                   )}
                   {!isNew && selected && selected.source !== "builtin" && !isPluginReadonly && (
@@ -884,18 +928,18 @@ export function AgentsView({
                       disabled={saving}
                       onClick={() => void handleDelete()}
                     >
-                      <Trash2 size={13} /> 删除
+                      <Trash2 size={14} strokeWidth={1.6} /> 删除
                     </Button>
                   )}
                   {isPluginReadonly && (
                     <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                      如需移除此智能体，请前往「设置 → 插件」卸载所属资产插件
+                      可在「设置 → 插件」卸载所属插件
                     </span>
                   )}
                 </div>
                 {isPluginReadonly ? (
                   <Button variant="primary" size="sm" onClick={handleForkPluginAgent}>
-                    <Copy size={14} /> 派生为自定义智能体
+                    <Copy size={14} strokeWidth={1.6} /> 派生副本
                   </Button>
                 ) : (
                   <Button
@@ -904,7 +948,7 @@ export function AgentsView({
                     disabled={saving || !id.trim()}
                     onClick={() => void handleSave()}
                   >
-                    <Save size={14} /> {saving ? "保存中..." : "保存角色"}
+                    <Save size={14} strokeWidth={1.6} /> {saving ? "保存中…" : "保存"}
                   </Button>
                 )}
               </PanelFooter>

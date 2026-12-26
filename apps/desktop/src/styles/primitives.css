@@ -320,20 +320,22 @@
 .zf-field {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
 }
 
 .zf-field-label {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   font-size: var(--zf-text-xs);
   font-weight: 500;
   color: var(--zf-text-secondary);
 }
 
 .zf-field-hint {
-  font-size: var(--zf-text-2xs);
+  font-size: var(--zf-text-xs);
+  font-weight: 400;
   color: var(--zf-text-muted);
 }
 
@@ -369,6 +371,31 @@
 .zf-select {
   height: 32px;
   padding: 0 12px;
+  line-height: 1.4;
+}
+
+.zf-select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 28px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238a8a91' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 12px 12px;
+  cursor: pointer;
+}
+
+.zf-select::-ms-expand {
+  display: none;
+}
+
+.zf-select::picker-icon {
+  display: none;
+}
+
+.zf-select:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
 }
 
 .zf-input.has-icon {
@@ -966,4 +993,155 @@
   display: flex;
   flex-direction: column;
   justify-content: space-between;
+}
+
+/* Switch 开关控件 */
+.zf-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  width: 32px;
+  height: 18px;
+  padding: 2px;
+  border-radius: var(--zf-radius-pill);
+  border: 1px solid var(--zf-border-strong);
+  background: var(--zf-bg-inset);
+  cursor: pointer;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-switch.is-checked {
+  background: var(--zf-accent);
+  border-color: var(--zf-accent);
+}
+
+.zf-switch:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.zf-switch-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: var(--zf-radius-pill);
+  background: var(--zf-text-secondary);
+  transform: translateX(0);
+  transition: transform var(--zf-duration-fast) var(--zf-ease),
+    background-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-switch.is-checked .zf-switch-thumb {
+  background: var(--zf-accent-fg);
+  transform: translateX(14px);
+}
+
+.zf-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 32px;
+}
+
+.zf-switch-row.is-disabled {
+  opacity: 0.6;
+}
+
+.zf-switch-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.zf-switch-row-label {
+  font-size: var(--zf-text-sm);
+  font-weight: 400;
+  color: var(--zf-text-primary);
+  line-height: 1.4;
+}
+
+.zf-switch-row-desc {
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-muted);
+  line-height: 1.4;
+}
+
+/* 平铺下划线式子页签（用于检查器与 Agent 详情区） */
+.zf-subtabs {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  flex-shrink: 0;
+}
+
+.zf-subtab-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 36px;
+  padding: 0 2px;
+  border: none;
+  background: transparent;
+  color: var(--zf-text-muted);
+  font-size: var(--zf-text-sm);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-subtab-btn:hover {
+  color: var(--zf-text-primary);
+}
+
+.zf-subtab-btn.is-active {
+  color: var(--zf-text-primary);
+}
+
+.zf-subtab-btn.is-active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--zf-accent);
+}
+
+.zf-subtab-count {
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.zf-subtab-btn.is-active .zf-subtab-count {
+  color: var(--zf-text-secondary);
+}
+
+/* 窄栏属性检查器表单上下文 */
+.zf-inspector .zf-input,
+.zf-inspector .zf-select,
+.zf-inspector .zf-textarea {
+  font-size: var(--zf-text-sm);
+}
+
+.zf-inspector .zf-input,
+.zf-inspector .zf-select {
+  padding: 0 8px;
+}
+
+.zf-inspector .zf-select {
+  padding-right: 24px;
+  background-position: right 6px center;
+}
+
+.zf-inspector .zf-textarea {
+  padding: 8px 10px;
+  min-height: 72px;
 }

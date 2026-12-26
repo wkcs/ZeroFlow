@@ -9,5 +9,6 @@ export { Modal } from "./Modal";
 export { Panel, PanelBody, PanelFooter, PanelHeader } from "./Panel";
 export { SegmentedControl, type SegmentedOption } from "./SegmentedControl";
 export { StatusBadge, resolveNodeDisplayStatus } from "./StatusBadge";
+export { Switch, SwitchRow } from "./Switch";
 export { ToastBanner, type BannerTone } from "./ToastBanner";
 export { ToastHost, dismissToast, showToast, toast, type ToastItem } from "./ToastHost";

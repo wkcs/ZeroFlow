@@ -1,8 +1,7 @@
 import { useEffect, useState } from "react";
-import { ChevronDown, ChevronRight, Layers } from "lucide-react";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import { api } from "../../api";
 import type { EffectiveNodeConfig, EffectiveNodeConfigInput } from "../../types";
-import { Badge } from "../ui";
 
 interface Props {
   input: EffectiveNodeConfigInput;
@@ -10,18 +9,16 @@ interface Props {
   compact?: boolean;
 }
 
-const LAYER_META: Record<
-  string,
-  { label: string; variant: "accent" | "info" | "ok" | "warn" | "dynamic" | "neutral" }
-> = {
-  node: { label: "节点覆写", variant: "dynamic" },
-  agent: { label: "Agent", variant: "info" },
-  workflow: { label: "工作流", variant: "accent" },
-  workspace: { label: "项目默认", variant: "ok" },
-  runtime: { label: "运行时", variant: "neutral" },
-  core: { label: "Core 必启", variant: "neutral" },
+const LAYER_LABEL: Record<string, string> = {
+  node: "节点覆写",
+  agent: "Agent",
+  workflow: "工作流",
+  workspace: "项目默认",
+  runtime: "运行时",
+  core: "内核必启",
 };
 
+/** 轻量单层键值溯源表，不再给每条字段套独立圆角边框 */
 export function EffectiveConfigWaterfall({
   input,
   defaultOpen = false,
@@ -53,6 +50,10 @@ export function EffectiveConfigWaterfall({
     };
   }, [open, sig]);
 
+  const hintText = data
+    ? `${data.runtime}${data.model ? ` · ${data.model}` : ""}`
+    : "查看合并来源";
+
   return (
     <div className={`zf-waterfall ${compact ? "is-compact" : ""}`.trim()}>
       <button
@@ -62,38 +63,45 @@ export function EffectiveConfigWaterfall({
         aria-expanded={open}
       >
         <span className="zf-waterfall-toggle-left">
-          {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-          <Layers size={12} />
-          <span>生效配置溯源</span>
+          {open ? (
+            <ChevronDown size={14} strokeWidth={1.6} />
+          ) : (
+            <ChevronRight size={14} strokeWidth={1.6} />
+          )}
+          <span>生效来源</span>
         </span>
-        <span className="zf-waterfall-toggle-hint">
-          {data ? `${data.runtime}${data.model ? ` · ${data.model}` : ""}` : "查看最终合并来源"}
+        <span className="zf-waterfall-toggle-hint zf-mono" title={hintText}>
+          {hintText}
         </span>
       </button>
 
       {open && (
         <div className="zf-waterfall-body">
           {loading && !data ? (
-            <div className="zf-waterfall-empty">计算生效配置中...</div>
+            <div className="zf-waterfall-empty">计算中…</div>
           ) : !data ? (
-            <div className="zf-waterfall-empty">暂无法获取生效配置</div>
+            <div className="zf-waterfall-empty">暂无生效配置</div>
           ) : (
             <div className="zf-waterfall-list">
               {data.provenance.map((row) => {
-                const meta = LAYER_META[row.source_layer] ?? {
-                  label: row.source_layer,
-                  variant: "neutral" as const,
-                };
+                const layerText = LAYER_LABEL[row.source_layer] ?? row.source_layer;
                 return (
-                  <div key={row.field} className="zf-waterfall-row">
-                    <div className="zf-waterfall-row-head">
-                      <span className="zf-waterfall-label">{row.label}</span>
-                      <Badge variant={meta.variant}>{meta.label}</Badge>
-                    </div>
-                    <div className="zf-waterfall-val zf-mono" title={row.value}>
+                  <div
+                    key={row.field}
+                    className="zf-waterfall-row"
+                    title={row.source_detail}
+                  >
+                    <span className="zf-waterfall-label">{row.label}</span>
+                    <span className="zf-waterfall-val zf-mono" title={row.value}>
                       {row.value}
-                    </div>
-                    <div className="zf-waterfall-detail">{row.source_detail}</div>
+                    </span>
+                    <span
+                      className={`zf-waterfall-source ${
+                        row.source_layer === "node" ? "is-override" : ""
+                      }`.trim()}
+                    >
+                      {layerText}
+                    </span>
                   </div>
                 );
               })}

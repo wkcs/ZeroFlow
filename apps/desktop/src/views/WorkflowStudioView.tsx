@@ -1981,16 +1981,16 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   />
                 ) : (
                   <EmptyState
-                    icon={<SlidersHorizontal size={18} />}
+                    icon={<SlidersHorizontal size={16} strokeWidth={1.6} />}
                     title="未选中节点或连线"
-                    description="单击左侧画布中的任意节点或连线即可立即编辑属性，或切换到「工作流属性」配置全局设置。"
+                    description="在画布中点选节点或连线以编辑属性"
                     action={
                       <Button
                         variant="secondary"
                         size="xs"
                         onClick={() => setInspectorTab("workflow")}
                       >
-                        <Layers size={12} /> 查看工作流属性
+                        <Layers size={14} strokeWidth={1.6} /> 流程属性
                       </Button>
                     }
                   />
