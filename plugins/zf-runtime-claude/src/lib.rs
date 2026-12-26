@@ -93,7 +93,8 @@ impl AgentSessionResource for ClaudeSession {
         }
 
         if let Some(mcp) = &self.req.mcp_config_path {
-            cmd.args(["--mcp-config", mcp]);
+            // 严格隔离用户全局 MCP，避免污染工具列表并触发 Claude deferred_tools 延迟加载
+            cmd.args(["--mcp-config", mcp, "--strict-mcp-config"]);
         }
         if let Some(hooks) = &self.req.hooks_config_path {
             cmd.args(["--settings", hooks]);
@@ -208,6 +209,10 @@ impl AgentSessionResource for ClaudeSession {
         }
         for kv in &self.req.env {
             cmd.env(&kv.key, &kv.value);
+        }
+        // 默认关闭 ToolSearch 延迟加载，确保 zeroflow-ui 的 3 个核心交互工具直出到主工具列表
+        if !self.req.env.iter().any(|kv| kv.key == "ENABLE_TOOL_SEARCH") {
+            cmd.env("ENABLE_TOOL_SEARCH", "false");
         }
 
         #[cfg(windows)]

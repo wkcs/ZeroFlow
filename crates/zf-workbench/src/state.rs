@@ -759,6 +759,54 @@ pub fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// 判断源目录中的所有文件（忽略 `.git` / `node_modules`）是否已在目标目录中存在且内容一致。
+fn dir_contains_matching_files(src: &Path, dst: &Path) -> bool {
+    if !dst.is_dir() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(src) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".git" || name_str == "node_modules" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if from.is_dir() {
+            if !dir_contains_matching_files(&from, &to) {
+                return false;
+            }
+        } else if from.is_file() {
+            if !to.is_file() {
+                return false;
+            }
+            let Ok(src_bytes) = fs::read(&from) else {
+                return false;
+            };
+            let Ok(dst_bytes) = fs::read(&to) else {
+                return false;
+            };
+            if src_bytes != dst_bytes {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn tools_policy_eq(
+    a: &zf_contracts::agent::ToolsPolicy,
+    b: &zf_contracts::agent::ToolsPolicy,
+) -> bool {
+    a.allow_shell == b.allow_shell
+        && a.allow_file_write == b.allow_file_write
+        && a.worktree_isolation == b.worktree_isolation
+        && a.disallowed_tools == b.disallowed_tools
+}
+
 pub fn seed_builtin_shared_assets(
     builtins_root: &Path,
     data_dir: &Path,
@@ -808,21 +856,27 @@ pub fn seed_builtin_shared_assets(
             let content = fs::read_to_string(&src_skill_md)?;
             let dest_dir = zf_skills_dir.join(&id);
             let dest_skill_md = dest_dir.join("SKILL.md");
+            let existing_rec = store.get_shared_skill(&id)?;
+            let is_builtin_or_missing = existing_rec
+                .as_ref()
+                .is_none_or(|s| s.source == "builtin");
+            let mut dir_updated = false;
             if !dest_skill_md.is_file() {
-                let _ = copy_dir_recursive(&entry.path(), &dest_dir);
-            } else if let Ok(Some(existing)) = store.get_shared_skill(&id) {
-                if existing.source == "builtin"
-                    && existing.updated_at == existing.created_at
-                    && existing.content_md != content
-                {
-                    let _ = copy_dir_recursive(&entry.path(), &dest_dir);
-                }
+                copy_dir_recursive(&entry.path(), &dest_dir)?;
+                dir_updated = true;
+            } else if is_builtin_or_missing
+                && !dir_contains_matching_files(&entry.path(), &dest_dir)
+            {
+                // 内置技能或其 references 有变更时无条件热更新，不再受 updated_at == created_at 限制
+                copy_dir_recursive(&entry.path(), &dest_dir)?;
+                dir_updated = true;
             }
             let effective_path = if dest_skill_md.is_file() {
                 dest_skill_md
             } else {
                 src_skill_md
             };
+            let effective_path_str = effective_path.display().to_string();
             let effective_content = fs::read_to_string(&effective_path).unwrap_or(content);
             let (name, description) = parse_skill_title_and_desc(&id, &effective_content);
             let tags = if id.starts_with("sp-") {
@@ -830,23 +884,37 @@ pub fn seed_builtin_shared_assets(
             } else {
                 vec!["builtin".into(), "protocol".into()]
             };
-            let created_at = store
-                .get_shared_skill(&id)?
-                .map(|s| s.created_at)
-                .unwrap_or_else(|| now.clone());
-            store.upsert_shared_skill(&SharedSkillRecord {
-                id: id.clone(),
-                name,
-                description,
-                source: "builtin".into(),
-                plugin_id: None,
-                source_path: Some(effective_path.display().to_string()),
-                content_md: effective_content,
-                tags,
-                enabled: true,
-                created_at,
-                updated_at: now.clone(),
-            })?;
+            let needs_db_upsert = match &existing_rec {
+                None => true,
+                Some(existing) => {
+                    dir_updated
+                        || existing.name != name
+                        || existing.description != description
+                        || existing.source_path.as_deref() != Some(effective_path_str.as_str())
+                        || existing.content_md != effective_content
+                        || existing.tags != tags
+                }
+            };
+            if needs_db_upsert {
+                let created_at = existing_rec
+                    .as_ref()
+                    .map(|s| s.created_at.clone())
+                    .unwrap_or_else(|| now.clone());
+                let enabled = existing_rec.as_ref().map(|s| s.enabled).unwrap_or(true);
+                store.upsert_shared_skill(&SharedSkillRecord {
+                    id: id.clone(),
+                    name,
+                    description,
+                    source: "builtin".into(),
+                    plugin_id: None,
+                    source_path: Some(effective_path_str),
+                    content_md: effective_content,
+                    tags,
+                    enabled,
+                    created_at,
+                    updated_at: now.clone(),
+                })?;
+            }
         }
     }
 
@@ -903,25 +971,35 @@ pub fn sync_disk_skills_into_store(
             } else {
                 vec!["zeroflow".into()]
             };
-            let _ = store.upsert_shared_skill(&SharedSkillRecord {
-                id: id.clone(),
-                name,
-                description,
-                source: if is_builtin {
-                    "builtin".into()
-                } else {
-                    "zeroflow".into()
-                },
-                plugin_id: None,
-                source_path: Some(skill_md.display().to_string()),
-                content_md: content,
-                tags,
-                enabled: true,
-                created_at: existing
-                    .map(|e| e.created_at)
-                    .unwrap_or_else(|| now.clone()),
-                updated_at: now.clone(),
+            let source_path_str = skill_md.display().to_string();
+            let source_str = if is_builtin { "builtin" } else { "zeroflow" };
+            let unchanged = existing.as_ref().is_some_and(|e| {
+                e.name == name
+                    && e.description == description
+                    && e.source == source_str
+                    && e.plugin_id.is_none()
+                    && e.source_path.as_deref() == Some(source_path_str.as_str())
+                    && e.content_md == content
+                    && e.tags == tags
             });
+            if !unchanged {
+                let enabled = existing.as_ref().map(|e| e.enabled).unwrap_or(true);
+                let _ = store.upsert_shared_skill(&SharedSkillRecord {
+                    id: id.clone(),
+                    name,
+                    description,
+                    source: source_str.into(),
+                    plugin_id: None,
+                    source_path: Some(source_path_str),
+                    content_md: content,
+                    tags,
+                    enabled,
+                    created_at: existing
+                        .map(|e| e.created_at)
+                        .unwrap_or_else(|| now.clone()),
+                    updated_at: now.clone(),
+                });
+            }
         }
     }
 
@@ -950,21 +1028,35 @@ pub fn sync_disk_skills_into_store(
                     continue;
                 }
                 let (name, description) = parse_skill_title_and_desc(&id, &content);
-                let _ = store.upsert_shared_skill(&SharedSkillRecord {
-                    id: id.clone(),
-                    name,
-                    description,
-                    source: "agents_home".into(),
-                    plugin_id: None,
-                    source_path: Some(skill_md.display().to_string()),
-                    content_md: content,
-                    tags: vec!["agents".into()],
-                    enabled: true,
-                    created_at: existing
-                        .map(|e| e.created_at)
-                        .unwrap_or_else(|| now.clone()),
-                    updated_at: now.clone(),
+                let source_path_str = skill_md.display().to_string();
+                let tags = vec!["agents".into()];
+                let unchanged = existing.as_ref().is_some_and(|e| {
+                    e.name == name
+                        && e.description == description
+                        && e.source == "agents_home"
+                        && e.plugin_id.is_none()
+                        && e.source_path.as_deref() == Some(source_path_str.as_str())
+                        && e.content_md == content
+                        && e.tags == tags
                 });
+                if !unchanged {
+                    let enabled = existing.as_ref().map(|e| e.enabled).unwrap_or(true);
+                    let _ = store.upsert_shared_skill(&SharedSkillRecord {
+                        id: id.clone(),
+                        name,
+                        description,
+                        source: "agents_home".into(),
+                        plugin_id: None,
+                        source_path: Some(source_path_str),
+                        content_md: content,
+                        tags,
+                        enabled,
+                        created_at: existing
+                            .map(|e| e.created_at)
+                            .unwrap_or_else(|| now.clone()),
+                        updated_at: now.clone(),
+                    });
+                }
             }
         }
     }
@@ -1283,16 +1375,101 @@ pub fn seed_builtin_agents(
             let Ok(def) = parse_agent_markdown(&raw) else {
                 continue;
             };
-            if let Some(existing) = store.get_agent(&def.manifest.id)? {
+            let def_rec = agent_profile_from_builtin_def(&def);
+            if let Some(mut existing) = store.get_agent(&def.manifest.id)? {
                 let target_md = zf_agents_dir.join(format!("{}.md", existing.id));
+                if existing.source == "builtin" {
+                    let has_legacy_mcp = existing.mcps.iter().any(|m| m == "zeroflow-core");
+                    let missing_ui_mcp = !existing
+                        .mcps
+                        .iter()
+                        .any(|m| m == zf_contracts::CORE_UI_MCP_ID);
+                    let prompt_changed =
+                        existing.system_prompt.trim() != def_rec.system_prompt.trim();
+                    let meta_changed = existing.name != def_rec.name
+                        || existing.description != def_rec.description
+                        || existing.role_kind != def_rec.role_kind;
+                    let policy_changed =
+                        !tools_policy_eq(&existing.tools_policy, &def_rec.tools_policy);
+                    let missing_hook = def_rec
+                        .hooks
+                        .iter()
+                        .any(|dh| !existing.hooks.iter().any(|eh| eh.id == dh.id));
+                    let missing_cli = def_rec
+                        .cli_tools
+                        .iter()
+                        .any(|dc| !existing.cli_tools.iter().any(|ec| ec == dc));
+                    let missing_skill = def_rec
+                        .skills
+                        .iter()
+                        .any(|ds| !existing.skills.iter().any(|es| es == ds));
+
+                    if has_legacy_mcp
+                        || missing_ui_mcp
+                        || prompt_changed
+                        || meta_changed
+                        || policy_changed
+                        || missing_hook
+                        || missing_cli
+                        || missing_skill
+                    {
+                        // 内置 Agent 热升级：同步契约/提示词/强制 MCP 与 Hook，同时保留用户的运行配置与扩展挂载
+                        existing.name = def_rec.name;
+                        existing.description = def_rec.description;
+                        existing.role_kind = def_rec.role_kind;
+                        existing.system_prompt = def_rec.system_prompt;
+                        existing.tools_policy = def_rec.tools_policy;
+
+                        let mut next_mcps = vec![zf_contracts::CORE_UI_MCP_ID.to_string()];
+                        for m in &def_rec.mcps {
+                            if m != "zeroflow-core" && !next_mcps.contains(m) {
+                                next_mcps.push(m.clone());
+                            }
+                        }
+                        for m in &existing.mcps {
+                            if m != "zeroflow-core" && !next_mcps.contains(m) {
+                                next_mcps.push(m.clone());
+                            }
+                        }
+                        existing.mcps = next_mcps;
+
+                        let mut next_hooks = def_rec.hooks;
+                        for eh in &existing.hooks {
+                            if !next_hooks.iter().any(|h| h.id == eh.id) {
+                                next_hooks.push(eh.clone());
+                            }
+                        }
+                        existing.hooks = next_hooks;
+
+                        let mut next_cli = def_rec.cli_tools;
+                        for ec in &existing.cli_tools {
+                            if !next_cli.contains(ec) {
+                                next_cli.push(ec.clone());
+                            }
+                        }
+                        existing.cli_tools = next_cli;
+
+                        let mut next_skills = def_rec.skills;
+                        for es in &existing.skills {
+                            if !next_skills.contains(es) {
+                                next_skills.push(es.clone());
+                            }
+                        }
+                        existing.skills = next_skills;
+
+                        existing.updated_at = Utc::now().to_rfc3339();
+                        store.upsert_agent(&existing)?;
+                        let _ = sync_agent_to_disk(&zf_agents_dir, &existing);
+                        continue;
+                    }
+                }
                 if !target_md.is_file() {
                     let _ = sync_agent_to_disk(&zf_agents_dir, &existing);
                 }
                 continue;
             }
-            let rec = agent_profile_from_builtin_def(&def);
-            store.upsert_agent(&rec)?;
-            let _ = sync_agent_to_disk(&zf_agents_dir, &rec);
+            store.upsert_agent(&def_rec)?;
+            let _ = sync_agent_to_disk(&zf_agents_dir, &def_rec);
         }
     }
 
@@ -1475,4 +1652,185 @@ pub fn seed_default_runtime_configs(store: &Store) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hot_upgrades_stale_v4_builtin_skills_and_agents_preserving_user_overrides() {
+        let tmp = std::env::temp_dir().join(format!(
+            "zf-builtin-upgrade-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let builtins_root = tmp.join("builtins_root");
+        let data_dir = tmp.join("data");
+        let skill_dir = builtins_root.join("builtins/skills/zf-orchestrator");
+        let skill_ref_dir = skill_dir.join("references");
+        let agents_dir = builtins_root.join("builtins/agents");
+        fs::create_dir_all(&skill_ref_dir).unwrap();
+        fs::create_dir_all(&agents_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let v5_skill_md = "# zf-orchestrator\n\n使用 zf flow status 与 zf dispatch run 推进工作流。\n";
+        let v5_ref_md = "# 参考 v5\n\n最新参考内容。\n";
+        fs::write(skill_dir.join("SKILL.md"), v5_skill_md).unwrap();
+        fs::write(skill_ref_dir.join("guide.md"), v5_ref_md).unwrap();
+
+        let v5_agent_md = r#"---
+schema: zeroflow-agent/v1
+id: orchestrator
+name: 总编排智能体
+description: v5.0 CLI 优先编排器
+role_kind: orchestrator
+skills:
+  - zf-orchestrator
+mcp:
+  - zeroflow-ui
+cli:
+  - zf
+hooks:
+  - builtin-guard
+tools_policy:
+  allow_shell: true
+  allow_file_write: true
+---
+你是 ZeroFlow v5.0 总编排器，请使用 `zf flow status` 推进。
+"#;
+        fs::write(agents_dir.join("orchestrator.md"), v5_agent_md).unwrap();
+
+        let store = Store::open(&data_dir.join("desktop.db")).unwrap();
+
+        // 模拟旧版内置 zeroflow-core MCP 记录
+        store
+            .upsert_shared_mcp(&SharedMcpRecord {
+                id: "zeroflow-core".into(),
+                name: "ZeroFlow Core MCP".into(),
+                description: "旧版 MCP".into(),
+                transport: "stdio".into(),
+                command: Some("zf".into()),
+                args: vec!["mcp".into()],
+                url: None,
+                headers: BTreeMap::new(),
+                env: BTreeMap::new(),
+                source: "builtin".into(),
+                plugin_id: None,
+                enabled: true,
+                tags: vec!["builtin".into()],
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .unwrap();
+
+        // 模拟旧版 v4 磁盘技能（updated_at != created_at）与 references 过期文件
+        let stale_skill_dir = data_dir.join("skills/zf-orchestrator");
+        let stale_ref_dir = stale_skill_dir.join("references");
+        fs::create_dir_all(&stale_ref_dir).unwrap();
+        fs::write(stale_skill_dir.join("SKILL.md"), "# zf-orchestrator\n\n旧版 zf_flow_status\n").unwrap();
+        fs::write(stale_ref_dir.join("guide.md"), "# 旧参考\n").unwrap();
+        store
+            .upsert_shared_skill(&SharedSkillRecord {
+                id: "zf-orchestrator".into(),
+                name: "zf-orchestrator".into(),
+                description: "旧版描述".into(),
+                source: "builtin".into(),
+                plugin_id: None,
+                source_path: Some(stale_skill_dir.join("SKILL.md").display().to_string()),
+                content_md: "# zf-orchestrator\n\n旧版 zf_flow_status\n".into(),
+                tags: vec!["builtin".into(), "protocol".into()],
+                enabled: true,
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-02-01T00:00:00Z".into(),
+            })
+            .unwrap();
+
+        // 模拟旧版 v4 内置 orchestrator（含 zeroflow-core、旧提示词、用户自定义模型/技能/MCP/环境变量/Command Hook）
+        let custom_hook = AgentHookConfig {
+            id: "my-custom-hook".into(),
+            kind: AgentHookKind::Command,
+            event: "PostToolUse".into(),
+            matcher: "Bash".into(),
+            command: "echo ok".into(),
+            timeout_ms: Some(5000),
+            enabled: true,
+        };
+        let mut user_env = BTreeMap::new();
+        user_env.insert("MY_FLAG".into(), "1".into());
+        store
+            .upsert_agent(&AgentProfileRecord {
+                id: "orchestrator".into(),
+                name: "旧编排".into(),
+                description: "旧版说明".into(),
+                role_kind: "orchestrator".into(),
+                source: "builtin".into(),
+                plugin_id: None,
+                readonly: false,
+                runtime_id: Some("claude-code".into()),
+                model_id: Some("my-custom-model".into()),
+                reasoning_effort: Some("high".into()),
+                skills: vec!["grill-me".into()],
+                mcps: vec!["zeroflow-core".into(), "custom-mcp".into()],
+                hooks: vec![custom_hook.clone()],
+                cli_tools: vec!["git".into()],
+                tools_policy: zf_contracts::agent::ToolsPolicy::default(),
+                env: user_env.clone(),
+                system_prompt: "旧版提示词：请调用 zf_flow_status".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-02-01T00:00:00Z".into(),
+            })
+            .unwrap();
+
+        // 执行启动热升级
+        seed_builtin_shared_assets(&builtins_root, &data_dir, &store).unwrap();
+        seed_builtin_agents(&builtins_root, &data_dir, &store).unwrap();
+
+        // 校验技能与 references 已升级且保留 created_at
+        let upgraded_skill = store.get_shared_skill("zf-orchestrator").unwrap().unwrap();
+        assert_eq!(upgraded_skill.content_md, v5_skill_md);
+        assert_eq!(upgraded_skill.created_at, "2026-01-01T00:00:00Z");
+        assert_ne!(upgraded_skill.updated_at, "2026-02-01T00:00:00Z");
+        assert_eq!(
+            fs::read_to_string(stale_ref_dir.join("guide.md")).unwrap(),
+            v5_ref_md
+        );
+
+        // 校验内置 zeroflow-core MCP 已被清理并替换为 zeroflow-ui
+        assert!(store.get_shared_mcp("zeroflow-core").unwrap().is_none());
+        assert!(store.get_shared_mcp("zeroflow-ui").unwrap().is_some());
+
+        // 校验内置 Agent 已升级且保留全部用户覆盖项
+        let upgraded_agent = store.get_agent("orchestrator").unwrap().unwrap();
+        assert_eq!(upgraded_agent.name, "总编排智能体");
+        assert!(upgraded_agent.system_prompt.contains("zf flow status"));
+        assert!(!upgraded_agent.system_prompt.contains("zf_flow_status"));
+        assert!(!upgraded_agent.mcps.iter().any(|m| m == "zeroflow-core"));
+        assert!(upgraded_agent.mcps.iter().any(|m| m == "zeroflow-ui"));
+        assert!(upgraded_agent.mcps.iter().any(|m| m == "custom-mcp"));
+        assert!(upgraded_agent.skills.iter().any(|s| s == "zf-orchestrator"));
+        assert!(upgraded_agent.skills.iter().any(|s| s == "grill-me"));
+        assert!(upgraded_agent.cli_tools.iter().any(|c| c == "zf"));
+        assert!(upgraded_agent.cli_tools.iter().any(|c| c == "git"));
+        assert!(upgraded_agent.hooks.iter().any(|h| h.id == "my-custom-hook"));
+        assert!(upgraded_agent.hooks.iter().any(|h| h.id == "builtin-guard"));
+        assert_eq!(upgraded_agent.runtime_id.as_deref(), Some("claude-code"));
+        assert_eq!(upgraded_agent.model_id.as_deref(), Some("my-custom-model"));
+        assert_eq!(upgraded_agent.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(upgraded_agent.env, user_env);
+        assert_eq!(upgraded_agent.created_at, "2026-01-01T00:00:00Z");
+
+        // 校验磁盘 agent markdown 也已同步更新
+        let disk_md = fs::read_to_string(data_dir.join("agents/orchestrator.md")).unwrap();
+        assert!(disk_md.contains("zf flow status"));
+        assert!(!disk_md.contains("zeroflow-core"));
+        assert!(disk_md.contains("zeroflow-ui"));
+
+        // 二次幂等运行不应再改写 skill updated_at
+        let prev_skill_updated = upgraded_skill.updated_at.clone();
+        seed_builtin_shared_assets(&builtins_root, &data_dir, &store).unwrap();
+        let after_second = store.get_shared_skill("zf-orchestrator").unwrap().unwrap();
+        assert_eq!(after_second.updated_at, prev_skill_updated);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

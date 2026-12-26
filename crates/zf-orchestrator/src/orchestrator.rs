@@ -1978,7 +1978,7 @@ impl OrchestratorService {
                 } else {
                     format!(
                         "工作流 `{}` ({}) 状态：`{}`；本编排会话：`{}`；就绪节点：{:?}；待审批：{:?}。{}\n\
-                         请先调用 `zf_flow_status` 核对状态，按 `zf-orchestrator` 规范使用 `zf_dispatch` / `zf_node_complete` / `zf_flow_archive` 推进。\n\n\
+                         请先在终端执行 `zf flow status` 核对状态，按 `zf-orchestrator` 规范通过 `zf dispatch run` / `zf node accept` / `zf node rework` / `zf flow archive` 推进；需向人类提问时调用 `zf_ask`（或 `zf ask`）。\n\n\
                          用户消息：\n{}",
                         flow.workflow_name,
                         flow_id,
@@ -4788,30 +4788,30 @@ impl OrchestratorService {
 
         let mut body = format!(
             "[ZeroFlow 子编排自检提醒 ({nudge_count}/{MAX_SUB_ORCH_STALL_NUDGES})] \
-             检测到子工作流 `{}` ({}) 回合已结束，但当前没有任何运行中子节点、待处理审批或排队消息，且子工作流尚未收敛（未完成 `{}/end` 且未调用 `zf_node_report`）。\n",
+             检测到子工作流 `{}` ({}) 回合已结束，但当前没有任何运行中子节点、待处理审批或排队消息，且子工作流尚未收敛（未完成 `{}/end` 且未调用 `zf node finish`）。\n",
             sess.node_key, sess.title, sess.node_key
         );
         if !diag.has_children {
             body.push_str(&format!(
-                "- **当前子图状态**：尚未展开子节点（如为动态节点，请调用 `zf_dynamic_expand(target=\"{}\")`）。\n",
+                "- **当前子图状态**：尚未展开子节点（如为动态节点，请执行 `zf dynamic expand --target {}`）。\n",
                 sess.node_key
             ));
         }
         if !diag.ready_nodes.is_empty() {
             body.push_str(&format!(
-                "- **就绪待派发节点**：`{:?}`（请调用 `zf_dispatch(action=\"run\", ...)` 派发，或若包含 `{}/end` 请调用 `zf_node_complete` 收敛）\n",
+                "- **就绪待派发节点**：`{:?}`（请执行 `zf dispatch run --target <node>` 派发，或若包含 `{}/end` 请执行 `zf node accept --target <node> --output <exit>` 收敛）\n",
                 diag.ready_nodes, sess.node_key
             ));
         }
         if !diag.awaiting_advance_nodes.is_empty() {
             body.push_str(&format!(
-                "- **已结束待推进子节点**：`{:?}`（请核查其回报与交付件后调用 `zf_node_complete` 或 `zf_dispatch(action=\"resume\")`）\n",
+                "- **已结束待推进子节点**：`{:?}`（请核查其回报与交付件后执行 `zf node accept --target <node> --output <exit>` 或 `zf dispatch resume --target <node>`）\n",
                 diag.awaiting_advance_nodes
             ));
         }
         if !diag.failed_nodes.is_empty() {
             body.push_str(&format!(
-                "- **失败子节点**：`{:?}`（请排查原因并重跑，或经 `zf_ask` 请求人类决策，或通过 `zf_node_report(output=\"error\", ...)` 上报）\n",
+                "- **失败子节点**：`{:?}`（请排查原因并重跑，或经 `zf_ask` / `zf ask` 请求人类决策，或执行 `zf node finish --output error --summary \"...\"` 上报）\n",
                 diag.failed_nodes
             ));
         }
@@ -4827,7 +4827,7 @@ impl OrchestratorService {
             }
         }
         body.push_str(
-            "- **下一步要求**：请先调用 `zf_flow_status` 确认作用域状态并立即继续推进；如所有子节点均已完成且 `{end}` 已完成，请调用 `zf_node_report` 向直接上级回报；如遇无法自行解决的阻塞，请调用 `zf_ask` 或 `zf_node_report(output=\"error\", summary=\"...\")`。\n"
+            "- **下一步要求**：请先执行 `zf flow status` 确认作用域状态并立即继续推进；如所有子节点均已完成且 `{end}` 已完成，请执行 `zf node finish --output <exit> --summary \"...\"` 向直接上级回报；如遇无法自行解决的阻塞，请调用 `zf_ask`（或 `zf ask`）或执行 `zf node finish --output error --summary \"...\"`。\n"
                 .replace("{end}", &format!("{}/end", sess.node_key))
                 .as_str(),
         );
@@ -7294,7 +7294,7 @@ fn format_incoming_agent_message(msg: &AgentMessageRecord) -> String {
     }
     if let Some(from_rid) = &msg.from_run_id {
         out.push_str(&format!(
-            "- **回复/追问方式**：如需唤醒该节点原会话补齐或追问，请调用 `zf_dispatch(action=\"resume\", target=\"{}\", session_id=\"{from_rid}\", message=\"...\")`。\n",
+            "- **回复/追问方式**：如需唤醒该节点原会话补齐或追问，请执行 `zf dispatch resume --target {} --session {from_rid} --message \"...\"`。\n",
             msg.from_node_key
         ));
     }
@@ -7509,7 +7509,7 @@ fn build_task_node_prompt(
         out.push_str(&format!("- **可选完成出口**：{}\n", ports.join(" / ")));
     }
     out.push_str(
-        "- **执行与收口提示**：启动后先调 `zf_context` 核对目标与模板；全部必填交付件通过 `zf_artifact_register` 登记后，调用 `zf_node_report` 向上级汇报所选出口。\n",
+        "- **执行与收口提示**：启动后先执行 `zf context` 核对目标与模板；全部必填交付件通过 `zf artifact register` 登记（如需人工审核，先主动调用 `zf_review_request` 或 `zf review request` 取得 `approved` 审核件）后，执行 `zf node finish --output <exit> --summary \"...\"` 向上级汇报所选出口。\n",
     );
     out
 }
@@ -7590,7 +7590,7 @@ fn build_sub_workflow_prompt(
         }
     }
     out.push_str(&format!(
-        "- **子工作流作用域与收口提示**：仅编排 `{}` 内部子节点（使用 `zf_flow_status` / `zf_dynamic_expand` / `zf_dispatch` / `zf_node_complete`）；派发子节点后可直接结束本回合等待子节点自动唤醒（期间不会误报给上级）；仅当内部 `{}/end` 全部完成（或遇到无法自行恢复的阻塞需走 `error` 出口）时，调用 `zf_node_report` 向直接上级 `{}` 回报（切勿调用 `zf_flow_archive`）。\n",
+        "- **子工作流作用域与收口提示**：仅编排 `{}` 内部子节点（使用 `zf flow status` / `zf dynamic expand` / `zf dispatch run` / `zf node accept`）；派发子节点后可直接结束本回合等待子节点自动唤醒（期间不会误报给上级）；仅当内部 `{}/end` 全部完成（或遇到无法自行恢复的阻塞需走 `error` 出口）时，执行 `zf node finish --output <exit> --summary \"...\"` 向直接上级 `{}` 回报（切勿执行 `zf flow archive`）。\n",
         node_rec.node_key, node_rec.node_key, parent_orchestrator
     ));
     out

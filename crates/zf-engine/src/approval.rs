@@ -327,7 +327,7 @@ impl ApprovalHub {
     }
 
     /// 精确判断指定 `(flow_id, node_key)` 是否正在阻塞等待人工审批/评审（避免全局误暂停其他并发节点看门狗）。
-    /// 注意：编排节点调用 `zf_node_complete` 等待子节点 `review_gate` 时，审批单的 `node_key` 为子节点；
+    /// 注意：编排节点执行 `zf node accept` 等待子节点 `review_gate` 时，审批单的 `node_key` 为子节点；
     /// 若传入 `_orchestrator`，同时匹配同 flow 下等待评审的直接子节点；若传入子工作流 `<scope>`，匹配 `<scope>` 及 `<scope>/*`。
     pub fn has_active_waiters_for(&self, flow_id: &str, node_key: &str) -> bool {
         let guard = self.waiters.lock().unwrap();

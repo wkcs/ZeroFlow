@@ -629,6 +629,9 @@ fn render_node_contract_section(spec: &ExecEnvSpec<'_>, l0_skill_prompts: &str) 
                 }
             }
         }
+        if ctx.supports_ui_mcp {
+            out.push_str("\n## 人机交互工具\n- 可直接调用 `zeroflow-ui` MCP 提供的 3 个交互工具（`mcp__zeroflow-ui__zf_ask`、`mcp__zeroflow-ui__zf_review_request`、`mcp__zeroflow-ui__zf_permission_request`），用于向人类提问、发起产物评审或申请权限；若 MCP 暂不可用，可回退使用 `zf ask` / `zf review request`。\n");
+        }
         if !ctx.outputs.is_empty() {
             out.push_str("\n## 合法出口\n");
             for o in &ctx.outputs {
