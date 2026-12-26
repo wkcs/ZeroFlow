@@ -48,20 +48,30 @@
 
 .zf-btn-sm {
   height: 28px;
-  padding: 0 12px;
+  padding: 0 10px;
   font-size: var(--zf-text-xs);
+  border-radius: var(--zf-radius-sm);
 }
 
 .zf-btn-md {
   height: 32px;
-  padding: 0 16px;
+  padding: 0 12px;
   font-size: var(--zf-text-sm);
+  border-radius: var(--zf-radius-md);
 }
 
 .zf-btn-icon {
   width: 28px;
   height: 28px;
   padding: 0;
+  border-radius: var(--zf-radius-sm);
+}
+
+.zf-btn-icon-md {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: var(--zf-radius-md);
 }
 
 .zf-btn-primary {
@@ -139,7 +149,7 @@
   align-items: center;
   gap: 4px;
   height: 20px;
-  padding: 0 8px;
+  padding: 0 6px;
   border-radius: var(--zf-radius-sm);
   border: 1px solid var(--zf-border-subtle);
   background: var(--zf-bg-subtle);
@@ -252,7 +262,7 @@
 }
 
 .zf-card-pad-sm {
-  padding: 8px 12px;
+  padding: 12px;
 }
 
 .zf-card-pad-md {
@@ -278,7 +288,7 @@
 
 .zf-panel-header {
   min-height: 44px;
-  padding: 8px var(--zf-panel-pad-x);
+  padding: 8px 16px;
   border-bottom: 1px solid var(--zf-border-subtle);
   background: var(--zf-bg-subtle);
   display: flex;
@@ -310,7 +320,12 @@
 }
 
 .zf-panel-footer {
-  padding: 12px var(--zf-panel-pad-x);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 52px;
+  padding: 10px 16px;
   border-top: 1px solid var(--zf-border-subtle);
   background: var(--zf-bg-subtle);
   flex-shrink: 0;
@@ -432,6 +447,7 @@
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  height: 32px;
   padding: 2px;
   border-radius: var(--zf-radius-md);
   border: 1px solid var(--zf-border-subtle);
@@ -448,8 +464,8 @@
   align-items: center;
   justify-content: center;
   gap: 6px;
-  height: 28px;
-  padding: 0 12px;
+  height: 26px;
+  padding: 0 10px;
   border-radius: calc(var(--zf-radius-md) - 2px);
   border: none;
   background: transparent;
@@ -460,6 +476,21 @@
   white-space: nowrap;
   transition: background-color var(--zf-duration-fast) var(--zf-ease),
     color var(--zf-duration-fast) var(--zf-ease);
+}
+
+/* 面板头与紧凑命令栏内的分段控件统一为 28px 高 */
+.zf-panel-header .zf-segmented,
+.zf-flow-command-bar .zf-segmented {
+  height: 28px;
+  padding: 2px;
+  border-radius: var(--zf-radius-sm);
+}
+
+.zf-panel-header .zf-segmented-item,
+.zf-flow-command-bar .zf-segmented-item {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: calc(var(--zf-radius-sm) - 2px);
 }
 
 .zf-segmented-item:hover:not(.is-active) {
@@ -845,8 +876,8 @@
   border: 1px solid var(--zf-border-default);
   border-radius: var(--zf-radius-lg);
   overflow: auto;
-  min-height: 220px;
-  max-height: 52vh;
+  min-height: 200px;
+  max-height: 42vh;
   flex-shrink: 0;
   background: var(--zf-bg-inset);
 }
@@ -943,15 +974,21 @@
 /* Theme Swatch Grid */
 .zf-theme-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 780px) {
+  .zf-theme-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .zf-theme-option {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px;
+  padding: 12px;
   border-radius: var(--zf-radius-lg);
   border: 1px solid var(--zf-border-default);
   background: var(--zf-bg-subtle);
@@ -959,6 +996,14 @@
   text-align: left;
   transition: border-color var(--zf-duration-fast) var(--zf-ease),
     background-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-theme-option-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 22px;
 }
 
 .zf-theme-option:hover {
@@ -1083,7 +1128,7 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 36px;
+  height: 32px;
   padding: 0 2px;
   border: none;
   background: transparent;

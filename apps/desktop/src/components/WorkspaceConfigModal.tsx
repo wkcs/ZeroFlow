@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, Info, Lock, Plus, Save, Trash2 } from "lucide-react";
+import { Check, Lock, Plus, Save, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { Badge, Button, Field, Input, Modal, Select, toast } from "../components/ui";
 import type {
@@ -115,18 +115,11 @@ export function WorkspaceConfigModal({
       }
     >
       <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-        <div className="zf-config-hint-banner">
-          <Info size={13} style={{ flexShrink: 0, marginTop: 1 }} />
-          <span>
-            此处仅配置<strong>项目级默认执行参数</strong>（兜底 Runtime、并发上限、项目专属 MCP 与环境变量）。角色技能与提示词归属 Agent 或节点就地微调。
-          </span>
-        </div>
-
         <div className="zf-form-grid-2">
           <Field label="项目名称">
             <Input value={name} onChange={(e) => setName(e.target.value)} />
           </Field>
-          <Field label="并发子任务上限" hint="动态裂化同时运行的 Agent 上限">
+          <Field label="并发上限" hint="1~16">
             <Input
               type="number"
               min={1}

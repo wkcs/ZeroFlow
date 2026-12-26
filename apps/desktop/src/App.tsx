@@ -688,7 +688,7 @@ export function App() {
   const titlebarContext = (() => {
     switch (tab) {
       case "tower":
-        return { sub: null, title: "运行态势总览" };
+        return { sub: null, title: "运行态势" };
       case "flow":
         return {
           sub: activeWs?.name ?? null,
@@ -697,11 +697,11 @@ export function App() {
       case "approvals":
         return { sub: null, title: "决策收件箱" };
       case "ops":
-        return { sub: null, title: "长时运维与工程度量" };
+        return { sub: null, title: "运维与度量" };
       case "studio":
         return {
           sub: null,
-          title: studioDirty ? "编排工坊 · 有未发布修改" : "编排工坊",
+          title: studioDirty ? "编排工坊 · 未发布" : "编排工坊",
         };
       case "market":
         return { sub: null, title: "资产集市" };
@@ -726,8 +726,6 @@ export function App() {
         contextSub={titlebarContext.sub}
         contextTitle={titlebarContext.title}
         onMaximizedChange={setWindowMaximized}
-        windowContext={windowContext}
-        onOpenRemoteModal={() => setRemoteModalOpen(true)}
       />
 
       <ToastHost />
@@ -779,24 +777,24 @@ export function App() {
 
             <button
               type="button"
-              title="运行态势总览"
+              title="运行态势"
               className={`zf-nav-item ${tab === "tower" ? "is-active" : ""}`.trim()}
               onClick={() => runWithStudioGuard(() => setTab("tower"))}
             >
               <span className="zf-nav-item-main">
-                <Activity size={15} style={{ flexShrink: 0 }} />
+                <Activity size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
                 {!sidebarCollapsed && <span className="zf-nav-label">运行态势</span>}
               </span>
             </button>
 
             <button
               type="button"
-              title="决策收件箱（跨项目）"
+              title="决策收件箱"
               className={`zf-nav-item ${tab === "approvals" ? "is-active" : ""}`.trim()}
               onClick={() => runWithStudioGuard(() => setTab("approvals"))}
             >
               <span className="zf-nav-item-main">
-                <CheckSquare size={15} style={{ flexShrink: 0 }} />
+                <CheckSquare size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
                 {!sidebarCollapsed && <span className="zf-nav-label">决策收件箱</span>}
               </span>
               {!sidebarCollapsed && pendingCount > 0 && (
@@ -808,24 +806,24 @@ export function App() {
 
             <button
               type="button"
-              title="长时运维与度量（Watchdog / Worktree / 成本 / 外部告警）"
+              title="运维与度量"
               className={`zf-nav-item ${tab === "ops" ? "is-active" : ""}`.trim()}
               onClick={() => runWithStudioGuard(() => setTab("ops"))}
             >
               <span className="zf-nav-item-main">
-                <HeartPulse size={15} style={{ flexShrink: 0 }} />
+                <HeartPulse size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
                 {!sidebarCollapsed && <span className="zf-nav-label">运维与度量</span>}
               </span>
             </button>
 
             <button
               type="button"
-              title={studioDirty ? "编排工坊（有未发布修改）" : "编排工坊"}
+              title={studioDirty ? "编排工坊 · 未发布" : "编排工坊"}
               className={`zf-nav-item ${tab === "studio" ? "is-active" : ""}`.trim()}
               onClick={() => setTab("studio")}
             >
               <span className="zf-nav-item-main">
-                <Workflow size={15} style={{ flexShrink: 0 }} />
+                <Workflow size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
                 {!sidebarCollapsed && <span className="zf-nav-label">编排工坊</span>}
               </span>
               {studioDirty && (
@@ -844,7 +842,7 @@ export function App() {
               onClick={() => runWithStudioGuard(() => setTab("market"))}
             >
               <span className="zf-nav-item-main">
-                <Store size={15} style={{ flexShrink: 0 }} />
+                <Store size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
                 {!sidebarCollapsed && <span className="zf-nav-label">资产集市</span>}
               </span>
             </button>
@@ -892,8 +890,8 @@ export function App() {
             {!sidebarCollapsed && filterPanelOpen && (
               <div className="zf-projects-filter-bar">
                 <Input
-                  leftIcon={<Search size={12} />}
-                  placeholder="搜索会话..."
+                  leftIcon={<Search size={14} strokeWidth={1.5} />}
+                  placeholder="搜索会话"
                   value={sessionFilter}
                   onChange={(e) => setSessionFilter(e.target.value)}
                 />
@@ -1173,17 +1171,17 @@ export function App() {
           >
             <span className="zf-nav-item-main">
               {remoteKind === "wsl" ? (
-                <Terminal size={15} style={{ flexShrink: 0 }} />
+                <Terminal size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
               ) : remoteKind === "ssh" ? (
-                <Server size={15} style={{ flexShrink: 0 }} />
+                <Server size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
               ) : (
-                <Plug size={15} style={{ flexShrink: 0 }} />
+                <Plug size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
               )}
               {!sidebarCollapsed && (
                 <span className="zf-nav-label">
                   {isRemote && remoteLabel
                     ? `${remoteKind === "wsl" ? "WSL" : "SSH"}: ${remoteLabel}`
-                    : "远程 · SSH / WSL"}
+                    : "远程连接"}
                 </span>
               )}
             </span>
@@ -1196,7 +1194,7 @@ export function App() {
             onClick={() => runWithStudioGuard(() => setTab("settings"))}
           >
             <span className="zf-nav-item-main">
-              <Settings size={15} style={{ flexShrink: 0 }} />
+              <Settings size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
               {!sidebarCollapsed && <span className="zf-nav-label">设置</span>}
             </span>
           </button>
@@ -1288,15 +1286,15 @@ export function App() {
               <Card style={{ maxWidth: 440, margin: "64px auto" }} padding="lg">
                 <EmptyState
                   icon={<FolderPlus size={20} />}
-                  title={isRemote ? `添加远端项目 (${remoteLabel ?? "Remote"})` : "添加本地项目"}
+                  title={isRemote ? `添加远端项目 (${remoteLabel ?? "Remote"})` : "添加项目"}
                   description={
                     isRemote
-                      ? "将远端主机上的代码仓库目录添加为 ZeroFlow 项目，所有运行时、金库与 Git Worktree 均仅在远端执行。"
-                      : "将代码仓库目录添加为 ZeroFlow 项目后，即可在左侧项目下直接发起并管理多智能体工作流会话。"
+                      ? "绑定远端仓库目录，任务仅在远端执行。"
+                      : "绑定代码仓库目录后即可发起工作流会话。"
                   }
                   action={
-                    <Button variant="primary" size="sm" onClick={() => setWsModalOpen(true)}>
-                      <FolderPlus size={14} /> 添加项目
+                    <Button variant="primary" size="md" onClick={() => setWsModalOpen(true)}>
+                      <FolderPlus size={14} strokeWidth={1.5} /> 添加项目
                     </Button>
                   }
                 />
@@ -1304,17 +1302,17 @@ export function App() {
             ) : (
               <Card style={{ maxWidth: 440, margin: "64px auto" }} padding="lg">
                 <EmptyState
-                  icon={<MessageSquarePlus size={20} />}
-                  title={activeWs ? `在「${activeWs.name}」中开始新会话` : "选择或新建会话"}
-                  description="从左侧项目下方选择已有会话，或点击下方按钮选择工作流模板新建会话。"
+                  icon={<MessageSquarePlus size={20} strokeWidth={1.5} />}
+                  title={activeWs ? `「${activeWs.name}」暂无会话` : "选择或新建会话"}
+                  description="选择左侧已有会话，或新建工作流会话。"
                   action={
                     activeWs ? (
                       <Button
                         variant="primary"
-                        size="sm"
+                        size="md"
                         onClick={() => openNewSessionModal(activeWs.id)}
                       >
-                        <Plus size={14} /> 新建会话
+                        <Plus size={14} strokeWidth={1.5} /> 新建会话
                       </Button>
                     ) : undefined
                   }
@@ -1497,10 +1495,11 @@ export function App() {
             </Button>
             <Button
               variant="primary"
+              size="md"
               disabled={creatingSession || sortedMarketEntries.length === 0}
               onClick={() => void handleCreateSession()}
             >
-              <Play size={13} /> {creatingSession ? "创建中..." : "创建并进入"}
+              <Play size={14} strokeWidth={1.5} /> {creatingSession ? "创建中..." : "创建"}
             </Button>
           </>
         }
@@ -1549,12 +1548,11 @@ export function App() {
         }
       >
         <div style={{ fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
-          确定要永久删除会话{" "}
+          删除会话{" "}
           <strong>
             {deleteFlowTarget ? getSessionDisplayTitle(deleteFlowTarget.flow) : ""}
           </strong>{" "}
-          （<code className="zf-inline-code">{deleteFlowTarget?.flow.flow_id}</code>）及其关联的{" "}
-          <code className="zf-inline-code">.zeroflow</code> 交付产物记录？此操作不可撤销。
+          及关联交付记录？此操作不可撤销。
         </div>
       </Modal>
 

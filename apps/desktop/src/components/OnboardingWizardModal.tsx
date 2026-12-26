@@ -108,32 +108,32 @@ export function OnboardingWizardModal({
     <Modal
       open={open}
       onClose={onClose}
-      title="初始化工程环境"
-      subtitle="完成本机运行时探测、技能同步与首个仓库绑定"
+      title="初始化环境"
+      subtitle="探测运行时、同步技能并绑定首个仓库"
       size="md"
       footer={
         <div style={{ display: "flex", justifyContent: "space-between", width: "100%", alignItems: "center" }}>
-          <Button variant="ghost" size="sm" onClick={onClose}>
+          <Button variant="ghost" size="md" onClick={onClose}>
             稍后配置
           </Button>
           <div style={{ display: "inline-flex", gap: 8 }}>
             {step > 1 && (
-              <Button variant="secondary" size="sm" onClick={() => setStep((s) => (s - 1) as 1 | 2 | 3)}>
+              <Button variant="secondary" size="md" onClick={() => setStep((s) => (s - 1) as 1 | 2 | 3)}>
                 上一步
               </Button>
             )}
             {step < 3 ? (
-              <Button variant="primary" size="sm" onClick={() => setStep((s) => (s + 1) as 1 | 2 | 3)}>
-                下一步 <ArrowRight size={13} />
+              <Button variant="primary" size="md" onClick={() => setStep((s) => (s + 1) as 1 | 2 | 3)}>
+                下一步 <ArrowRight size={14} strokeWidth={1.5} />
               </Button>
             ) : (
               <Button
                 variant="primary"
-                size="sm"
+                size="md"
                 disabled={creatingWs || !wsName.trim() || !wsPath.trim()}
                 onClick={() => void handleCreateProject()}
               >
-                <FolderPlus size={13} /> {creatingWs ? "绑定中..." : "完成并进入指挥台"}
+                <FolderPlus size={14} strokeWidth={1.5} /> {creatingWs ? "绑定中..." : "完成"}
               </Button>
             )}
           </div>
@@ -142,13 +142,13 @@ export function OnboardingWizardModal({
     >
       <div className="zf-onboard-steps">
         <span className={`zf-onboard-step ${step === 1 ? "is-active" : step > 1 ? "is-done" : ""}`}>
-          1. 运行时体检
+          1. 运行时
         </span>
         <span className={`zf-onboard-step ${step === 2 ? "is-active" : step > 2 ? "is-done" : ""}`}>
-          2. 复用本机技能与 MCP
+          2. 技能与 MCP
         </span>
         <span className={`zf-onboard-step ${step === 3 ? "is-active" : ""}`}>
-          3. 绑定首个工程项目
+          3. 绑定项目
         </span>
       </div>
 
@@ -156,10 +156,10 @@ export function OnboardingWizardModal({
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)" }}>
-              ZeroFlow 直接调度本机已认证的 CLI Agent（Claude Code / Codex / OpenCode / Cursor）。
+              自动检测已安装的 CLI Agent。
             </span>
-            <Button variant="secondary" size="xs" disabled={scanningRt} onClick={() => void handleScanRuntimes()}>
-              <RefreshCw size={12} className={scanningRt ? "zf-spin" : ""} /> 重新探测
+            <Button variant="secondary" size="sm" disabled={scanningRt} onClick={() => void handleScanRuntimes()}>
+              <RefreshCw size={13} strokeWidth={1.5} className={scanningRt ? "zf-spin" : ""} /> 扫描
             </Button>
           </div>
 
@@ -229,8 +229,7 @@ export function OnboardingWizardModal({
       {step === 2 && (
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)", lineHeight: 1.55 }}>
-            自动扫描并复用你本机已配置的 MCP Servers（Claude Desktop / Cursor / Codex 配置）以及{" "}
-            <code className="zf-inline-code">~/.agents/skills</code> 中的工程技能，无需重复配置。
+            扫描并复用本机已配置的 MCP 与 <code className="zf-inline-code">~/.agents/skills</code>。
           </div>
 
           <div className="zf-form-grid-2">
@@ -275,7 +274,7 @@ export function OnboardingWizardModal({
       {step === 3 && (
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)" }}>
-            选择一个 Git 仓库目录作为你的首个 ZeroFlow 工程项目。ZeroFlow 会在独立宿主金库维护交付物，并为并发子任务自动分配隔离 Git Worktree。
+            选择一个 Git 仓库目录作为首个项目。
           </div>
 
           <Field label="项目名称">

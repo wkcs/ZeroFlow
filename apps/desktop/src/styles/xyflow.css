@@ -1618,9 +1618,10 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding: 8px 12px;
+  gap: 8px;
+  flex-wrap: nowrap;
+  min-height: 40px;
+  padding: 6px 12px;
   border-bottom: 1px solid var(--zf-dynamic-border);
   background: var(--zf-dynamic-soft);
   color: var(--zf-text-primary);

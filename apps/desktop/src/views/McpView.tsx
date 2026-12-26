@@ -335,43 +335,35 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
-      <div className="zf-view-header">
-        <div className="zf-view-title-group">
-          <Plug size={17} style={{ color: "var(--zf-text-secondary)" }} />
-          <h2 className="zf-view-title">MCP 服务中心</h2>
-          <Badge variant="neutral" className="zf-tabular">
-            {mcps.length}
-          </Badge>
-        </div>
-
-        <div className="zf-view-actions">
-          <div style={{ width: 170 }}>
+      <div className="zf-config-split">
+        <Panel>
+          <PanelHeader
+            title="MCP 列表"
+            icon={<Plug size={14} strokeWidth={1.5} />}
+            actions={
+              <div style={{ display: "inline-flex", gap: 4 }}>
+                <Button variant="ghost" size="icon" title="预设" aria-label="预设" onClick={() => setPresetModalOpen(true)}>
+                  <Bookmark size={13} strokeWidth={1.5} />
+                </Button>
+                <Button variant="ghost" size="icon" title="导入 JSON" aria-label="导入 JSON" onClick={() => setJsonImportOpen(true)}>
+                  <Code2 size={13} strokeWidth={1.5} />
+                </Button>
+                <Button variant="ghost" size="icon" title={isRemote ? "导入远端" : "扫描本机"} aria-label="扫描" onClick={() => void handleScanLocal()}>
+                  <Download size={13} strokeWidth={1.5} />
+                </Button>
+                <Button variant="primary" size="sm" onClick={handleNew}>
+                  <Plus size={13} strokeWidth={1.5} /> 新建
+                </Button>
+              </div>
+            }
+          />
+          <PanelBody style={{ gap: 8 }}>
             <Input
-              leftIcon={<Search size={13} />}
-              placeholder="搜索 MCP..."
+              leftIcon={<Search size={14} strokeWidth={1.5} />}
+              placeholder="搜索 MCP"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
-          </div>
-          <Button variant="secondary" size="sm" onClick={() => setPresetModalOpen(true)}>
-            <Bookmark size={14} /> 常用预设
-          </Button>
-          <Button variant="secondary" size="sm" onClick={() => setJsonImportOpen(true)}>
-            <Code2 size={13} /> JSON 导入
-          </Button>
-          <Button variant="secondary" size="sm" onClick={() => void handleScanLocal()}>
-            <Download size={13} /> {isRemote ? "导入远端" : "扫描本机"}
-          </Button>
-          <Button variant="primary" size="sm" onClick={handleNew}>
-            <Plus size={14} /> 新建
-          </Button>
-        </div>
-      </div>
-
-      <div className="zf-config-split">
-        <Panel>
-          <PanelHeader title="MCP Servers" icon={<Plug size={14} />} />
-          <PanelBody>
             {filtered.length === 0 ? (
               <EmptyState title="暂无 MCP" />
             ) : (
@@ -421,16 +413,16 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
           ) : (
             <>
               <PanelHeader
-                title={isNew ? "新建 MCP 服务" : selected?.name ?? mcpId}
+                title={isNew ? "新建 MCP" : selected?.name ?? mcpId}
                 actions={
                   <Button
                     variant="secondary"
-                    size="xs"
+                    size="sm"
                     disabled={testing || (!isCore && !mcpCommand.trim() && !mcpUrl.trim())}
                     onClick={() => void handleTestConnection()}
                   >
-                    {testing ? <RefreshCw size={12} className="zf-spin" /> : <Wifi size={12} />}
-                    {testing ? "探测中..." : "测试连接 & 探测 Tools"}
+                    {testing ? <RefreshCw size={13} strokeWidth={1.5} className="zf-spin" /> : <Wifi size={13} strokeWidth={1.5} />}
+                    {testing ? "测试中..." : "测试连接"}
                   </Button>
                 }
               />
@@ -438,10 +430,9 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
                 {isPluginMcp && selected && (
                   <div className="zf-asset-readonly-banner">
                     <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                      <Lock size={13} style={{ flexShrink: 0 }} />
+                      <Lock size={13} strokeWidth={1.5} style={{ flexShrink: 0 }} />
                       <span>
-                        此 MCP 来自资产插件 <code className="zf-inline-code">{selected.plugin_id ?? "plugin"}</code>
-                        （命名空间 <code className="zf-inline-code">{selected.id}</code>），随所属插件只读提供。
+                        来自插件 <code className="zf-inline-code">{selected.plugin_id ?? "plugin"}</code>（只读）
                       </span>
                     </div>
                   </div>
@@ -608,10 +599,10 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
                     <div>
                       <Button
                         variant="outline"
-                        size="xs"
+                        size="sm"
                         onClick={() => setKvPairs((prev) => [...prev, { key: "", value: "" }])}
                       >
-                        <Plus size={12} /> 添加
+                        <Plus size={13} strokeWidth={1.5} /> 添加
                       </Button>
                     </div>
                   </div>
@@ -621,19 +612,19 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
               <PanelFooter>
                 <div>
                   {!isNew && selected && !isReadonlyMcp && (
-                    <Button variant="danger" size="sm" onClick={() => void handleDelete()}>
-                      <Trash2 size={14} /> 删除
+                    <Button variant="danger" size="md" onClick={() => void handleDelete()}>
+                      <Trash2 size={14} strokeWidth={1.5} /> 删除
                     </Button>
                   )}
                 </div>
                 {!isPluginMcp && (
                   <Button
                     variant="primary"
-                    size="sm"
+                    size="md"
                     disabled={!mcpId.trim()}
                     onClick={() => void handleSave()}
                   >
-                    <Save size={14} /> 保存
+                    <Save size={14} strokeWidth={1.5} /> 保存
                   </Button>
                 )}
               </PanelFooter>

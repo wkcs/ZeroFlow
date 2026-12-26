@@ -15,7 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../../api";
-import { Badge, Button, Select, Textarea, toast } from "../ui";
+import { Badge, Button, SegmentedControl, Select, Textarea, toast } from "../ui";
 import type { RuntimeView, StudioCopilotResult } from "../../types";
 import type { StudioEdgeData, StudioNodeData, StudioWorkflowDoc } from "./studioModel";
 
@@ -287,45 +287,36 @@ export function StudioCopilotDrawer({
   };
 
   return (
-    <div className="zf-copilot-drawer" role="region" aria-label="Studio AI 编排副驾">
+    <div className="zf-copilot-drawer" role="region" aria-label="编排助手">
       <div className="zf-copilot-head">
         <div className="zf-copilot-title-row">
-          <Bot size={15} />
-          <strong>AI 编排副驾 · Visual Graph Diff</strong>
-          <Badge variant="dynamic">v4.0</Badge>
+          <Bot size={15} strokeWidth={1.5} />
+          <strong>编排助手</strong>
         </div>
-        <Button variant="ghost" size="icon" aria-label="关闭 AI 编排副驾" onClick={onClose}>
-          <X size={14} />
+        <Button variant="ghost" size="icon" aria-label="关闭编排助手" onClick={onClose}>
+          <X size={14} strokeWidth={1.5} />
         </Button>
       </div>
 
       <div className="zf-copilot-body">
         <div className="zf-copilot-mode-bar">
-          <div className="zf-copilot-mode-pills">
-            <button
-              type="button"
-              className={`zf-copilot-mode-pill ${mode === "mutate" ? "is-active" : ""}`.trim()}
-              onClick={() => setMode("mutate")}
-            >
-              增量演化当前图
-            </button>
-            <button
-              type="button"
-              className={`zf-copilot-mode-pill ${mode === "fresh" ? "is-active" : ""}`.trim()}
-              onClick={() => setMode("fresh")}
-            >
-              从零生成新工作流
-            </button>
-          </div>
+          <SegmentedControl<"mutate" | "fresh">
+            value={mode}
+            onChange={setMode}
+            options={[
+              { value: "mutate", label: "演化当前图" },
+              { value: "fresh", label: "从零生成" },
+            ]}
+          />
 
-          <label className="zf-copilot-llm-toggle" title="关闭时使用瞬时确定性工程编排引擎，100% 离线可用">
+          <label className="zf-copilot-llm-toggle" title="关闭时使用本地离线规则引擎">
             <input
               type="checkbox"
               checked={preferLlm}
               onChange={(e) => setPreferLlm(e.target.checked)}
             />
-            <Cpu size={12} />
-            <span>优先本地 LLM</span>
+            <Cpu size={12} strokeWidth={1.5} />
+            <span>使用本地模型</span>
           </label>
         </div>
 
@@ -365,7 +356,7 @@ export function StudioCopilotDrawer({
 
         <Textarea
           rows={3}
-          placeholder="用自然语言描述你想对工作流做的调整，例如：「在代码实现后新增安全边界审计与人工门禁，并把开发节点升级为动态并行裂化」..."
+          placeholder="描述要调整或新增的流程节点"
           value={instruction}
           onChange={(e) => setInstruction(e.target.value)}
           onKeyDown={(e) => {
@@ -377,15 +368,15 @@ export function StudioCopilotDrawer({
         />
 
         <div className="zf-copilot-action-row">
-          <span className="zf-copilot-hint">Ctrl+Enter 快速生成 · 所有提案均经过静态 DAG 校验</span>
+          <span className="zf-copilot-hint">Ctrl+Enter 生成</span>
           <Button
             variant="primary"
-            size="sm"
+            size="md"
             disabled={generating || !instruction.trim()}
             onClick={() => void handleGenerate()}
           >
-            {generating ? <RefreshCw size={13} className="zf-spin" /> : <Bot size={13} />}
-            {generating ? "推演编排中..." : "生成图 Diff 提案"}
+            {generating ? <RefreshCw size={14} strokeWidth={1.5} className="zf-spin" /> : <Bot size={14} strokeWidth={1.5} />}
+            {generating ? "生成中..." : "生成变更"}
           </Button>
         </div>
 

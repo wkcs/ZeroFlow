@@ -2,8 +2,10 @@ import { useEffect, useState } from "react";
 import {
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   ExternalLink,
   FileCode2,
   GitBranch,
@@ -49,6 +51,7 @@ export function InlineApprovalDock({
   const [diffText, setDiffText] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [collapsed, setCollapsed] = useState(false);
 
   const safeIndex = pending.length > 0 ? Math.min(index, pending.length - 1) : 0;
   const active = pending[safeIndex] ?? null;
@@ -245,7 +248,7 @@ export function InlineApprovalDock({
         <input
           type="text"
           className="zf-inline-input"
-          placeholder="请输入回答..."
+          placeholder="输入回答"
           value={typeof val === "string" ? val : ""}
           onChange={(e) => setAnswers((prev) => ({ ...prev, [field.key]: e.target.value }))}
         />
@@ -254,23 +257,32 @@ export function InlineApprovalDock({
   };
 
   return (
-    <div className={`zf-inline-approval-dock is-tone-${meta.tone}`} role="region" aria-label="快速审批与问答选择框">
-      <div className="zf-inline-approval-head">
+    <div className={`zf-inline-approval-dock is-tone-${meta.tone}`} role="region" aria-label="快捷审批">
+      <div
+        className="zf-inline-approval-head"
+        style={{ cursor: "pointer", borderBottom: collapsed ? "none" : undefined }}
+        onClick={() => setCollapsed((prev) => !prev)}
+      >
         <div className="zf-inline-approval-head-left">
           {active.kind === "question" ? (
-            <HelpCircle size={14} />
+            <HelpCircle size={14} strokeWidth={1.5} />
           ) : active.kind === "permission" ? (
-            <ShieldAlert size={14} />
+            <ShieldAlert size={14} strokeWidth={1.5} />
           ) : active.kind === "plan_gate" ? (
-            <GitBranch size={14} />
+            <GitBranch size={14} strokeWidth={1.5} />
           ) : (
-            <FileCode2 size={14} />
+            <FileCode2 size={14} strokeWidth={1.5} />
           )}
           <span className="zf-inline-approval-kind">{meta.label}</span>
           <code className="zf-inline-approval-node">{active.node_key}</code>
+          {collapsed && (
+            <span className="zf-text-xs zf-text-muted zf-truncate" style={{ maxWidth: 160 }}>
+              {active.payload.title}
+            </span>
+          )}
         </div>
 
-        <div className="zf-inline-approval-head-right">
+        <div className="zf-inline-approval-head-right" onClick={(e) => e.stopPropagation()}>
           {pending.length > 1 && (
             <div className="zf-inline-approval-pager">
               <button
@@ -300,14 +312,23 @@ export function InlineApprovalDock({
             type="button"
             className="zf-inline-open-center"
             onClick={onOpenApprovalCenter}
-            title="在完整审批中心查看"
+            title="打开决策收件箱"
           >
-            审批中心 <ExternalLink size={11} />
+            收件箱 <ExternalLink size={11} />
+          </button>
+          <button
+            type="button"
+            className="zf-inline-pager-btn"
+            aria-label={collapsed ? "展开审批面板" : "收起审批面板"}
+            title={collapsed ? "展开" : "收起"}
+            onClick={() => setCollapsed((prev) => !prev)}
+          >
+            {collapsed ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
           </button>
         </div>
       </div>
 
-      <div className="zf-inline-approval-body">
+      {!collapsed && <div className="zf-inline-approval-body">
         {active.payload.kind === "question" && (
           <>
             <div className="zf-inline-approval-title">{active.payload.title}</div>
@@ -406,7 +427,7 @@ export function InlineApprovalDock({
             <input
               type="text"
               className="zf-inline-input"
-              placeholder="可选：审批备注或打回原因..."
+              placeholder="备注（可选）"
               value={reviewComment}
               onChange={(e) => setReviewComment(e.target.value)}
             />
@@ -463,7 +484,7 @@ export function InlineApprovalDock({
             <input
               type="text"
               className="zf-inline-input"
-              placeholder="可选：评审意见或打回修改说明..."
+              placeholder="评审意见（可选）"
               value={reviewComment}
               onChange={(e) => setReviewComment(e.target.value)}
             />
@@ -553,7 +574,7 @@ export function InlineApprovalDock({
         )}
 
         {errorMsg && <div className="zf-inline-approval-err">{errorMsg}</div>}
-      </div>
+      </div>}
     </div>
   );
 }

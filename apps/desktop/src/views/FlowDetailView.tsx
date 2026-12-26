@@ -1949,37 +1949,36 @@ export function FlowDetailView({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
-      {/* 顶栏：工作流状态、介入档位、断点恢复条与 3 态视图切换 (1/2/3) */}
+      {/* 顶栏：单行状态与三态视图切换 */}
       <div className="zf-flow-command-bar">
         <div className="zf-flow-command-left">
-          <Workflow size={15} style={{ flexShrink: 0, color: "var(--zf-text-secondary)" }} />
-          <strong className="zf-truncate" style={{ fontSize: "var(--zf-text-sm)" }}>
+          <Workflow size={15} strokeWidth={1.5} style={{ flexShrink: 0, color: "var(--zf-text-secondary)" }} />
+          <strong className="zf-truncate" style={{ fontSize: "var(--zf-text-sm)" }} title={`${detail.flow.workflow_name} (${detail.flow.flow_id})`}>
             {detail.flow.workflow_name}
           </strong>
-          <code className="zf-mono zf-studio-id-chip">{detail.flow.flow_id}</code>
           <StatusBadge status={detail.flow.status} />
           <button
             type="button"
             className={`zf-ops-autonomy-pill is-${flowResilienceState.autonomy}`}
-            title="点击切换运行介入档位（严控 / 标准 / 无人值守过夜）与容错自愈策略"
+            title="运行策略"
             onClick={openResilienceModal}
           >
             {flowResilienceState.autonomy === "unattended_overnight" ? (
-              <Moon size={11} />
+              <Moon size={12} strokeWidth={1.5} />
             ) : (
-              <Shield size={11} />
+              <Shield size={12} strokeWidth={1.5} />
             )}
             <span>
               {flowResilienceState.autonomy === "strict"
                 ? "严控"
                 : flowResilienceState.autonomy === "unattended_overnight"
-                ? "无人值守过夜"
+                ? "过夜"
                 : "标准"}
             </span>
           </button>
-          <Badge variant="neutral" className="zf-tabular">
-            进度 {completedWorkCount}/{workNodes.length}
-          </Badge>
+          <span className="zf-mono zf-tabular zf-text-xs zf-text-muted" style={{ whiteSpace: "nowrap", flexShrink: 0 }}>
+            {completedWorkCount}/{workNodes.length}
+          </span>
           {detail.flow.total_reworks > 0 && (
             <Badge variant="warn" className="zf-tabular">
               返工 {detail.flow.total_reworks}
@@ -1991,29 +1990,29 @@ export function FlowDetailView({
               className="zf-flow-approval-pill"
               onClick={onOpenApprovals}
             >
-              <AlertTriangle size={11} /> {pendingApprovalCount} 待审批
+              <AlertTriangle size={12} strokeWidth={1.5} /> {pendingApprovalCount} 待审
             </button>
           )}
         </div>
 
         <div className="zf-flow-command-right">
           <Button
-            variant="secondary"
-            size="xs"
-            title="将本次真实运行（含运行期热插拔与节点覆写）导出为可复用 Playbook 模板"
+            variant="ghost"
+            size="sm"
+            title="导出为可复用模板"
             onClick={openPlaybookModal}
           >
-            <BookMarked size={12} /> 沉淀 Playbook
+            <BookMarked size={13} strokeWidth={1.5} /> 导出模板
           </Button>
           {interruptedNodes.length > 0 && (
             <Button
               variant="secondary"
-              size="xs"
+              size="sm"
               disabled={recovering}
               onClick={() => void handleRecoverFlow()}
             >
-              <RotateCcw size={12} className={recovering ? "zf-spin" : ""} />
-              {recovering ? "恢复中..." : `恢复 ${interruptedNodes.length} 个中断断点`}
+              <RotateCcw size={13} strokeWidth={1.5} className={recovering ? "zf-spin" : ""} />
+              {recovering ? "恢复中..." : `恢复 (${interruptedNodes.length})`}
             </Button>
           )}
 
@@ -2024,9 +2023,9 @@ export function FlowDetailView({
               if (m === "split") setRightOpen(true);
             }}
             options={[
-              { value: "split", label: "协同分屏", icon: <Columns2 size={12} /> },
-              { value: "canvas", label: "全屏画布", icon: <Layers size={12} /> },
-              { value: "chat", label: "专注对话", icon: <MessageSquare size={12} /> },
+              { value: "split", label: "分屏", icon: <Columns2 size={12} strokeWidth={1.5} /> },
+              { value: "canvas", label: "画布", icon: <Layers size={12} strokeWidth={1.5} /> },
+              { value: "chat", label: "对话", icon: <MessageSquare size={12} strokeWidth={1.5} /> },
             ]}
           />
         </div>
@@ -2665,29 +2664,30 @@ export function FlowDetailView({
         }}
       />
 
-      {/* M3 运行介入档位与容错自愈策略 Modal */}
+      {/* 运行策略 Modal */}
       <Modal
         open={resilienceModalOpen}
         onClose={() => setResilienceModalOpen(false)}
-        title="长时运行介入档位与容错自愈策略"
-        subtitle="实时生效并持久化至当前工作流 flow.yaml"
+        title="运行策略"
+        subtitle="保存后立即生效"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setResilienceModalOpen(false)}>
+            <Button variant="ghost" size="md" onClick={() => setResilienceModalOpen(false)}>
               取消
             </Button>
             <Button
               variant="primary"
+              size="md"
               disabled={savingResilience}
               onClick={() => void handleSaveResilience()}
             >
-              <Save size={13} /> {savingResilience ? "保存中..." : "保存并应用"}
+              <Save size={14} strokeWidth={1.5} /> {savingResilience ? "保存中..." : "保存"}
             </Button>
           </>
         }
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <Field label="运行介入档位 (Autonomy Profile)">
+          <Field label="介入档位">
             <SegmentedControl<AutonomyProfile>
               fullWidth
               value={editAutonomy}
@@ -2700,24 +2700,21 @@ export function FlowDetailView({
                 }
               }}
               options={[
-                { value: "strict", label: "严控模式" },
-                { value: "standard", label: "标准模式" },
-                { value: "unattended_overnight", label: "无人值守过夜" },
+                { value: "strict", label: "严控" },
+                { value: "standard", label: "标准" },
+                { value: "unattended_overnight", label: "过夜无人值守" },
               ]}
             />
           </Field>
 
           <div className="zf-config-hint-banner">
-            {editAutonomy === "strict" &&
-              "严控模式：所有 PlanGate 与门禁均强制等待人工批准，关闭自动退避重试与备用模型降级，适合核心生产变更。"}
-            {editAutonomy === "standard" &&
-              "标准模式：保留关键里程碑 PlanGate 与 Gerrit 评审门禁，并在网络抖动或 Watchdog 超时时按策略自动退避自愈。"}
-            {editAutonomy === "unattended_overnight" &&
-              "无人值守过夜模式：自动展开动态计划（跳过 PlanGate 阻塞）、至少启用 2 次退避重试与备用模型降级，遇不可恢复阻塞时秒级推送外部告警并冻结现场。"}
+            {editAutonomy === "strict" && "所有门禁均需人工确认，关闭自动重试与模型降级。"}
+            {editAutonomy === "standard" && "保留关键门禁，超时或异常时按策略自动重试。"}
+            {editAutonomy === "unattended_overnight" && "自动展开动态计划，启用重试与降级，阻塞时推送外部告警。"}
           </div>
 
           <div className="zf-form-grid-2">
-            <Field label="单节点最大自动重试次数 (0~10)">
+            <Field label="最大自动重试">
               <Input
                 type="number"
                 min={0}
@@ -2726,7 +2723,7 @@ export function FlowDetailView({
                 onChange={(e) => setEditMaxRetries(Number(e.target.value))}
               />
             </Field>
-            <Field label="首次退避秒数（指数递增）">
+            <Field label="退避间隔（秒）">
               <Input
                 type="number"
                 min={0}
@@ -2737,10 +2734,7 @@ export function FlowDetailView({
             </Field>
           </div>
 
-          <Field
-            label="Watchdog 语义失活超时（秒）"
-            hint="连续该时长内无有效语义事件输出时触发看门狗自愈或中止（30~7200s）"
-          >
+          <Field label="失活超时（秒）" hint="30~7200">
             <Input
               type="number"
               min={30}
@@ -2750,10 +2744,7 @@ export function FlowDetailView({
             />
           </Field>
 
-          <Field
-            label="备用运行时/模型降级链（逗号分隔）"
-            hint="例如：codex:o3, claude-code:claude-sonnet-4；重试时自动按序降级切换"
-          >
+          <Field label="备用降级链" hint="逗号分隔">
             <Input
               value={editFallbackChain}
               onChange={(e) => setEditFallbackChain(e.target.value)}
@@ -2767,43 +2758,44 @@ export function FlowDetailView({
               checked={editNotifyBlocker}
               onChange={(e) => setEditNotifyBlocker(e.target.checked)}
             />
-            <span>遇审批阻塞、看门狗超时或不可恢复失败时自动推送至外部告警通道</span>
+            <span>阻塞或失败时推送告警</span>
           </label>
         </div>
       </Modal>
 
-      {/* M4 Run-to-Playbook 沉淀导出 Modal */}
+      {/* 导出模板 Modal */}
       <Modal
         open={playbookModalOpen}
         onClose={() => setPlaybookModalOpen(false)}
-        title="导出为可复用工程模板"
-        subtitle={`提取工作流 ${detail.flow.flow_id} 的结构、容错档位与运行期最佳实践`}
+        title="导出为模板"
+        subtitle={detail.flow.flow_id}
         footer={
           <>
-            <Button variant="ghost" onClick={() => setPlaybookModalOpen(false)}>
+            <Button variant="ghost" size="md" onClick={() => setPlaybookModalOpen(false)}>
               取消
             </Button>
             <Button
               variant="primary"
+              size="md"
               disabled={exportingPlaybook || !pbId.trim() || !pbName.trim()}
               onClick={() => void handleExportPlaybook()}
             >
-              <BookMarked size={13} />{" "}
-              {exportingPlaybook ? "沉淀导出中..." : "沉淀并在编排工坊打开"}
+              <BookMarked size={14} strokeWidth={1.5} />{" "}
+              {exportingPlaybook ? "导出中..." : "导出并在工坊打开"}
             </Button>
           </>
         }
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div className="zf-form-grid-2">
-            <Field label="Playbook ID（小写 slug）">
+            <Field label="模板 ID">
               <Input
                 value={pbId}
                 onChange={(e) => setPbId(e.target.value)}
-                placeholder="例如: feature-delivery-playbook"
+                placeholder="feature-delivery-playbook"
               />
             </Field>
-            <Field label="版本号">
+            <Field label="版本">
               <Input
                 value={pbVersion}
                 onChange={(e) => setPbVersion(e.target.value)}
@@ -2811,11 +2803,11 @@ export function FlowDetailView({
               />
             </Field>
           </div>
-          <Field label="Playbook 名称">
+          <Field label="名称">
             <Input
               value={pbName}
               onChange={(e) => setPbName(e.target.value)}
-              placeholder="例如: 后端微服务安全交付 Playbook"
+              placeholder="微服务交付模板"
             />
           </Field>
           <Field label="说明">
@@ -2823,14 +2815,14 @@ export function FlowDetailView({
               rows={2}
               value={pbDesc}
               onChange={(e) => setPbDesc(e.target.value)}
-              placeholder="简述该 Playbook 适用的工程场景与关键门禁..."
+              placeholder="适用场景"
             />
           </Field>
-          <Field label="标签（逗号分隔）">
+          <Field label="标签" hint="逗号分隔">
             <Input
               value={pbTags}
               onChange={(e) => setPbTags(e.target.value)}
-              placeholder="playbook, engineering, rust"
+              placeholder="playbook, rust"
             />
           </Field>
           <label className="zf-studio-check-label">
@@ -2839,7 +2831,7 @@ export function FlowDetailView({
               checked={pbIncludePatches}
               onChange={(e) => setPbIncludePatches(e.target.checked)}
             />
-            <span>包含运行期热插拔的新节点及真实覆写的 Agent / 模型配置</span>
+            <span>包含运行期新增节点与覆写配置</span>
           </label>
           <label className="zf-studio-check-label">
             <input
@@ -2847,7 +2839,7 @@ export function FlowDetailView({
               checked={pbPublishMarket}
               onChange={(e) => setPbPublishMarket(e.target.checked)}
             />
-            <span>同步打包发布到本地资产集市（.zfw），便于全项目复用与自包含分发</span>
+            <span>同步发布到资产集市</span>
           </label>
         </div>
       </Modal>

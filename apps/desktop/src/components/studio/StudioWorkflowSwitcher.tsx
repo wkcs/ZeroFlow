@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Check, ChevronDown, Lock, Workflow } from "lucide-react";
 import type { MarketEntry } from "../../types";
 import { Badge } from "../ui";
@@ -45,7 +46,38 @@ export function StudioWorkflowSwitcher({
   onSelectEntry,
 }: Props) {
   const [open, setOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState<{ top: number; left: number; maxHeight: number } | null>(
+    null
+  );
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  const updateMenuPos = useCallback(() => {
+    const triggerEl = triggerRef.current;
+    if (!triggerEl) return;
+    const rect = triggerEl.getBoundingClientRect();
+    const width = Math.min(300, window.innerWidth - 16);
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+    const top = rect.bottom + 6;
+    const maxHeight = Math.max(160, Math.min(360, window.innerHeight - top - 12));
+    setMenuPos({ top, left, maxHeight });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setMenuPos(null);
+      return;
+    }
+    updateMenuPos();
+    const onScrollOrResize = () => updateMenuPos();
+    window.addEventListener("resize", onScrollOrResize);
+    window.addEventListener("scroll", onScrollOrResize, true);
+    return () => {
+      window.removeEventListener("resize", onScrollOrResize);
+      window.removeEventListener("scroll", onScrollOrResize, true);
+    };
+  }, [open, updateMenuPos]);
 
   const { userWorkflows, builtinWorkflows } = useMemo(() => {
     const user: MarketEntry[] = [];
@@ -66,9 +98,10 @@ export function StudioWorkflowSwitcher({
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (ev: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(ev.target as Node)) {
-        setOpen(false);
-      }
+      const target = ev.target as Node;
+      if (wrapRef.current?.contains(target)) return;
+      if (menuRef.current?.contains(target)) return;
+      setOpen(false);
     };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") setOpen(false);
@@ -120,6 +153,7 @@ export function StudioWorkflowSwitcher({
   return (
     <div className="zf-studio-switcher" ref={wrapRef}>
       <button
+        ref={triggerRef}
         type="button"
         className={`zf-studio-switcher-trigger ${open ? "is-open" : ""} ${
           isDirty ? "is-dirty" : ""
@@ -131,61 +165,66 @@ export function StudioWorkflowSwitcher({
         }`}
         onClick={() => setOpen((prev) => !prev)}
       >
-        <Workflow size={14} className="zf-studio-switcher-icon" />
+        <Workflow size={14} strokeWidth={1.5} className="zf-studio-switcher-icon" />
         <span className="zf-studio-switcher-name">{displayName}</span>
         <span className="zf-studio-switcher-ver zf-mono">v{displayVer}</span>
         {isBuiltinCurrent && (
-          <span className="zf-studio-switcher-builtin-tag">
-            <Lock size={9} /> 内置
-          </span>
+          <Lock size={12} strokeWidth={1.5} style={{ color: "var(--zf-text-muted)", flexShrink: 0 }} />
         )}
         {isDirty && (
           <span
             className="zf-studio-dirty-dot"
-            title="当前工作流有未发布的修改"
+            title="有未发布修改"
             aria-label="未发布修改"
           />
         )}
-        <ChevronDown size={13} className="zf-studio-switcher-caret" />
+        <ChevronDown size={13} strokeWidth={1.5} className="zf-studio-switcher-caret" />
       </button>
 
-      {open && (
-        <div className="zf-studio-switcher-menu" role="listbox" aria-label="切换工作流">
-          <div className="zf-studio-switcher-scroll">
-            <div className="zf-studio-switcher-menu-head">
-              <span>自定义工作流</span>
-              <Badge variant="neutral" className="zf-tabular">
-                {userWorkflows.length}
-              </Badge>
+      {open &&
+        menuPos &&
+        createPortal(
+          <div
+            ref={menuRef}
+            className="zf-studio-switcher-menu"
+            role="listbox"
+            aria-label="切换工作流"
+            style={{ top: menuPos.top, left: menuPos.left }}
+          >
+            <div className="zf-studio-switcher-scroll" style={{ maxHeight: menuPos.maxHeight }}>
+              <div className="zf-studio-switcher-menu-head">
+                <span>自定义工作流</span>
+                <Badge variant="neutral" className="zf-tabular">
+                  {userWorkflows.length}
+                </Badge>
+              </div>
+
+              {userWorkflows.length === 0 ? (
+                <div className="zf-studio-switcher-empty">暂无自定义工作流。</div>
+              ) : (
+                <div className="zf-studio-switcher-list">
+                  {userWorkflows.map((entry) => renderEntryItem(entry, false))}
+                </div>
+              )}
+
+              <div className="zf-studio-switcher-menu-head is-section">
+                <span>资产插件工作流（只读）</span>
+                <Badge variant="info" className="zf-tabular">
+                  {builtinWorkflows.length}
+                </Badge>
+              </div>
+
+              {builtinWorkflows.length === 0 ? (
+                <div className="zf-studio-switcher-empty">暂无内置工作流。</div>
+              ) : (
+                <div className="zf-studio-switcher-list">
+                  {builtinWorkflows.map((entry) => renderEntryItem(entry, true))}
+                </div>
+              )}
             </div>
-
-            {userWorkflows.length === 0 ? (
-              <div className="zf-studio-switcher-empty">
-                暂无自定义工作流，可点击「新建工作流」或在内置工作流基础上重命名发布。
-              </div>
-            ) : (
-              <div className="zf-studio-switcher-list">
-                {userWorkflows.map((entry) => renderEntryItem(entry, false))}
-              </div>
-            )}
-
-            <div className="zf-studio-switcher-menu-head is-section">
-              <span>资产插件工作流（只读）</span>
-              <Badge variant="info" className="zf-tabular">
-                {builtinWorkflows.length}
-              </Badge>
-            </div>
-
-            {builtinWorkflows.length === 0 ? (
-              <div className="zf-studio-switcher-empty">暂无内置工作流。</div>
-            ) : (
-              <div className="zf-studio-switcher-list">
-                {builtinWorkflows.map((entry) => renderEntryItem(entry, true))}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

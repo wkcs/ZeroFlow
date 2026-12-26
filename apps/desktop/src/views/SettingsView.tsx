@@ -19,7 +19,6 @@ import {
   Field,
   Panel,
   PanelBody,
-  PanelHeader,
   SegmentedControl,
 } from "../components/ui";
 import {
@@ -98,13 +97,13 @@ export function SettingsView({
   }> = [
     {
       id: "appearance",
-      label: "外观与主题",
-      icon: <Palette size={14} />,
+      label: "外观",
+      icon: <Palette size={14} strokeWidth={1.5} />,
     },
     {
       id: "runtimes",
       label: "运行时",
-      icon: <Cpu size={14} />,
+      icon: <Cpu size={14} strokeWidth={1.5} />,
       badge:
         runtimeConfigs.length > 0
           ? `${readyRuntimesCount}/${enabledRuntimesCount}`
@@ -112,26 +111,26 @@ export function SettingsView({
     },
     {
       id: "agents",
-      label: "Agents",
-      icon: <Bot size={14} />,
+      label: "智能体",
+      icon: <Bot size={14} strokeWidth={1.5} />,
       badge: agents.length > 0 ? String(agents.length) : undefined,
     },
     {
       id: "skills",
       label: "Skills",
-      icon: <BookOpen size={14} />,
+      icon: <BookOpen size={14} strokeWidth={1.5} />,
       badge: sharedSkills.length > 0 ? String(sharedSkills.length) : undefined,
     },
     {
       id: "mcps",
       label: "MCP",
-      icon: <Plug size={14} />,
+      icon: <Plug size={14} strokeWidth={1.5} />,
       badge: sharedMcps.length > 0 ? String(sharedMcps.length) : undefined,
     },
     {
       id: "plugins",
       label: "插件",
-      icon: <Puzzle size={14} />,
+      icon: <Puzzle size={14} strokeWidth={1.5} />,
       badge: plugins.length > 0 ? String(plugins.length) : undefined,
     },
   ];
@@ -164,8 +163,7 @@ export function SettingsView({
         {section === "appearance" && (
           <div className="zf-settings-appearance-wrap">
             <Panel>
-              <PanelHeader title="外观与主题" icon={<Palette size={14} />} />
-              <PanelBody style={{ gap: 18 }}>
+              <PanelBody style={{ gap: 20, padding: 20 }}>
                 <Field
                   label="明暗模式"
                   hint={
@@ -256,14 +254,7 @@ export function SettingsView({
                             </div>
                           </div>
 
-                          <div
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 8,
-                            }}
-                          >
+                          <div className="zf-theme-option-meta">
                             <div
                               style={{
                                 display: "flex",
@@ -272,23 +263,17 @@ export function SettingsView({
                                 fontSize: "var(--zf-text-sm)",
                                 fontWeight: 600,
                                 color: "var(--zf-text-primary)",
+                                minWidth: 0,
                               }}
                             >
-                              <span>{preset.name}</span>
-                              <span
-                                style={{
-                                  fontSize: "var(--zf-text-2xs)",
-                                  fontWeight: 400,
-                                  color: "var(--zf-text-muted)",
-                                }}
-                              >
-                                {preset.subtitle}
-                              </span>
+                              <span className="zf-truncate">{preset.name}</span>
                             </div>
-                            {active && (
+                            {active ? (
                               <Badge variant="accent">
                                 <Check size={11} />
                               </Badge>
+                            ) : (
+                              <span style={{ width: 24, height: 20, flexShrink: 0 }} aria-hidden="true" />
                             )}
                           </div>
                         </button>
@@ -322,14 +307,13 @@ export function SettingsView({
                     }}
                   >
                     <span>
-                      快捷键：<kbd className="zf-kbd">Ctrl+K</kbd> 全局命令 ·{" "}
-                      <kbd className="zf-kbd">1</kbd> <kbd className="zf-kbd">2</kbd>{" "}
-                      <kbd className="zf-kbd">3</kbd> 切换视图 ·{" "}
-                      <kbd className="zf-kbd">Ctrl+,</kbd> 打开设置
+                      <kbd className="zf-kbd">Ctrl+K</kbd> 命令面板 ·{" "}
+                      <kbd className="zf-kbd">Ctrl+,</kbd> 设置 ·{" "}
+                      <kbd className="zf-kbd">Ctrl+Shift+R</kbd> 远程连接
                     </span>
                     {onOpenOnboarding && (
-                      <Button variant="secondary" size="xs" onClick={onOpenOnboarding}>
-                        <SlidersHorizontal size={12} /> 环境初始化向导
+                      <Button variant="secondary" size="sm" onClick={onOpenOnboarding}>
+                        <SlidersHorizontal size={13} strokeWidth={1.5} /> 初始化向导
                       </Button>
                     )}
                   </div>

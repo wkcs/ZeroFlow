@@ -69,8 +69,8 @@
 
 .zf-titlebar-sidebar-toggle {
   flex-shrink: 0;
-  width: 26px !important;
-  height: 26px !important;
+  width: 28px !important;
+  height: 28px !important;
   color: var(--zf-text-muted);
 }
 
@@ -291,8 +291,8 @@
 }
 
 .zf-sidebar-icon-btn {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border-radius: var(--zf-radius-sm);
   border: 1px solid transparent;
   background: transparent;
@@ -651,7 +651,7 @@
 
 .zf-settings-appearance-wrap {
   width: 100%;
-  max-width: 760px;
+  max-width: 960px;
 }
 
 /* Main Workbench Area */
@@ -2040,7 +2040,19 @@
 }
 
 .zf-studio-toolbar {
-  gap: 10px;
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+
+@media (max-width: 1240px) {
+  .zf-studio-toolbar {
+    flex-wrap: wrap;
+  }
+}
+
+.zf-studio-toolbar > .zf-view-actions {
+  flex-wrap: nowrap;
+  flex-shrink: 0;
 }
 
 .zf-studio-toolbar-sep {
@@ -2068,12 +2080,12 @@
 }
 
 .zf-studio-switcher-trigger {
-  height: 28px;
-  max-width: 310px;
+  height: 32px;
+  max-width: 240px;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 0 9px;
+  padding: 0 10px;
   border-radius: var(--zf-radius-md);
   border: 1px solid var(--zf-border-default);
   background: var(--zf-bg-surface);
@@ -2126,16 +2138,14 @@
 }
 
 .zf-studio-switcher-menu {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
+  position: fixed;
   width: 300px;
   max-width: min(340px, 88vw);
   border-radius: var(--zf-radius-lg);
   border: 1px solid var(--zf-border-default);
   background: var(--zf-bg-elevated);
   box-shadow: var(--zf-shadow-lg);
-  z-index: var(--zf-z-dropdown);
+  z-index: var(--zf-z-popover);
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -2671,9 +2681,9 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: var(--zf-radius-pill);
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--zf-radius-sm);
   border: 1px solid var(--zf-border-default);
   background: var(--zf-bg-surface);
   color: var(--zf-text-secondary);
@@ -3388,9 +3398,20 @@
 .zf-market-card {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   flex-shrink: 0;
   outline: none;
+}
+
+.zf-market-card-desc {
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-muted);
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-height: 2.9em;
 }
 
 .zf-market-card:focus-visible {
@@ -3623,6 +3644,10 @@
   font-size: var(--zf-text-2xs);
   color: var(--zf-text-secondary);
   line-height: 1.5;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .zf-ns-prefix {
@@ -3699,6 +3724,59 @@
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
   gap: var(--zf-gap);
+  align-items: stretch;
+}
+
+.zf-plugin-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  height: 100%;
+}
+
+.zf-plugin-card-desc {
+  flex: 1;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-secondary);
+  line-height: 1.5;
+}
+
+.zf-model-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-subtle);
+  overflow: hidden;
+}
+
+.zf-model-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: none;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  background: transparent;
+  color: var(--zf-text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-model-row:last-child {
+  border-bottom: none;
+}
+
+.zf-model-row:hover {
+  background: var(--zf-bg-hover);
+}
+
+.zf-model-row.is-default {
+  background: var(--zf-accent-soft);
 }
 
 .zf-config-split {
@@ -6095,11 +6173,10 @@
    ============================================================================ */
 
 .zf-inline-approval-dock {
-  margin: 0 12px 8px;
-  border: 1px solid var(--zf-border-strong);
-  border-radius: var(--zf-radius-lg, 12px);
+  margin: 8px 12px 8px;
+  border: 1px solid var(--zf-border-default);
+  border-radius: var(--zf-radius-lg);
   background: var(--zf-bg-elevated);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
   overflow: hidden;
   flex-shrink: 0;
 }
@@ -6116,6 +6193,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: nowrap;
   gap: 8px;
   padding: 8px 12px;
   border-bottom: 1px solid var(--zf-border-subtle);
@@ -6126,9 +6204,17 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
   color: var(--zf-text-primary);
   font-size: var(--zf-text-xs);
   font-weight: 600;
+}
+
+.zf-inline-approval-kind {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .zf-inline-approval-node {
@@ -6139,12 +6225,15 @@
   background: var(--zf-bg-inset);
   padding: 1px 6px;
   border-radius: var(--zf-radius-xs);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .zf-inline-approval-head-right {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .zf-inline-approval-pager {
@@ -6202,8 +6291,8 @@
   padding: 10px 12px 12px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  max-height: 320px;
+  gap: 8px;
+  max-height: 220px;
   overflow-y: auto;
 }
 
@@ -7498,8 +7587,10 @@ button.zf-telemetry-cell:hover {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 12px;
-  margin-bottom: 8px;
+  row-gap: 6px;
+  min-height: 44px;
+  padding: 6px 12px;
+  margin-bottom: 0;
   border-radius: var(--zf-radius-lg);
   border: 1px solid var(--zf-border-subtle);
   background: var(--zf-bg-surface);
@@ -7512,7 +7603,8 @@ button.zf-telemetry-cell:hover {
   align-items: center;
   gap: 8px;
   min-width: 0;
-  flex-wrap: wrap;
+  flex: 1;
+  overflow: hidden;
 }
 
 .zf-flow-command-right {
@@ -7525,15 +7617,17 @@ button.zf-telemetry-cell:hover {
 .zf-flow-approval-pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 24px;
-  padding: 0 9px;
-  border-radius: var(--zf-radius-pill);
+  gap: 4px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--zf-radius-sm);
   border: 1px solid var(--zf-warn-border);
   background: var(--zf-warn-soft);
   color: var(--zf-warn-fg);
-  font-size: var(--zf-text-2xs);
-  font-weight: 600;
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: filter var(--zf-duration-fast) var(--zf-ease);
 }
@@ -7855,7 +7949,7 @@ button.zf-telemetry-cell:hover {
   justify-content: space-between;
   gap: 10px;
   width: 100%;
-  height: 30px;
+  height: 32px;
   padding: 0 12px;
   border: none;
   background: var(--zf-bg-subtle);
@@ -8196,6 +8290,15 @@ button.zf-telemetry-cell:hover {
   overflow: hidden;
 }
 
+.zf-ops-list-stream {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
 .zf-ops-metrics-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
@@ -8321,15 +8424,17 @@ button.zf-telemetry-cell:hover {
 .zf-ops-autonomy-pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 23px;
-  padding: 0 9px;
-  border-radius: var(--zf-radius-pill);
+  gap: 4px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--zf-radius-sm);
   border: 1px solid var(--zf-border-default);
   background: var(--zf-bg-subtle);
   color: var(--zf-text-secondary);
-  font-size: var(--zf-text-2xs);
-  font-weight: 600;
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: border-color var(--zf-duration-fast) var(--zf-ease),
     background-color var(--zf-duration-fast) var(--zf-ease);

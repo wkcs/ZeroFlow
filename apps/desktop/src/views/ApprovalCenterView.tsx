@@ -5,7 +5,6 @@ import {
   FastForward,
   GitBranch,
   GitCompare,
-  Inbox,
   MessageSquare,
   MessageSquarePlus,
   Plus,
@@ -25,6 +24,7 @@ import {
   Input,
   Panel,
   PanelBody,
+  PanelFooter,
   PanelHeader,
   SegmentedControl,
   Select,
@@ -57,9 +57,9 @@ interface Props {
 const KIND_LABELS: Record<ApprovalKind, string> = {
   question: "AI 提问",
   permission: "权限审批",
-  plan_gate: "展开计划审批",
-  artifact_review: "Gerrit 评审",
-  graph_patch: "运行期热改图",
+  plan_gate: "展开计划",
+  artifact_review: "产物评审",
+  graph_patch: "热改图",
 };
 
 // 审批记录独立状态文案，避免复用节点状态将 pending 误显示为「待启动」
@@ -261,22 +261,14 @@ export function ApprovalCenterView({
   return (
     <div className="zf-approval-grid">
       <Panel>
-        <PanelHeader
-          title="决策收件箱（跨项目）"
-          icon={<Inbox size={14} />}
-          actions={
-            <Badge variant={pendingTotal > 0 ? "warn" : "neutral"} className="zf-tabular">
-              {pendingTotal} 待办
-            </Badge>
-          }
-        />
         <div
           style={{
-            padding: "8px var(--zf-panel-pad-x)",
+            padding: "12px 16px",
             borderBottom: "1px solid var(--zf-border-subtle)",
             display: "flex",
             flexDirection: "column",
             gap: 8,
+            flexShrink: 0,
           }}
         >
           <SegmentedControl<"all" | "pending" | "resolved">
@@ -292,9 +284,9 @@ export function ApprovalCenterView({
           <div className="zf-form-grid-2">
             <Select value={kindFilter} onChange={(e) => setKindFilter(e.target.value)}>
               <option value="all">全部类型</option>
-              <option value="plan_gate">展开计划审批</option>
-              <option value="graph_patch">运行期热改图</option>
-              <option value="artifact_review">Gerrit 评审</option>
+              <option value="plan_gate">展开计划</option>
+              <option value="graph_patch">热改图</option>
+              <option value="artifact_review">产物评审</option>
               <option value="permission">权限审批</option>
               <option value="question">AI 提问</option>
             </Select>
@@ -328,7 +320,7 @@ export function ApprovalCenterView({
 
         <PanelBody>
           {filteredApprovals.length === 0 ? (
-            <EmptyState icon={<CheckCircle2 size={18} />} title="暂无审批" />
+            <EmptyState icon={<CheckCircle2 size={18} strokeWidth={1.5} />} title="暂无审批" />
           ) : (
             filteredApprovals.map((a) => (
               <Card
@@ -341,7 +333,7 @@ export function ApprovalCenterView({
               >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
                   <Badge variant="accent">{KIND_LABELS[a.kind] ?? a.kind}</Badge>
-                  <ApprovalStatusBadge status={a.status} />
+                  {filter !== "pending" && <ApprovalStatusBadge status={a.status} />}
                 </div>
                 <div
                   style={{
@@ -358,7 +350,7 @@ export function ApprovalCenterView({
                   style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
                 >
                   {flowToWorkspace.get(a.flow_id)?.name ? `${flowToWorkspace.get(a.flow_id)?.name} · ` : ""}
-                  {a.flow_id} · {a.node_key}
+                  {a.node_key}
                 </div>
               </Card>
             ))
@@ -369,30 +361,30 @@ export function ApprovalCenterView({
       <Panel>
         {!selected ? (
           <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
-            <EmptyState icon={<ShieldCheck size={20} />} title="选择左侧审批项" />
+            <EmptyState icon={<ShieldCheck size={20} strokeWidth={1.5} />} title="选择左侧审批项" />
           </div>
         ) : (
           <>
             <PanelHeader
               title={
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  <span>{selected.payload.title}</span>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                  <span className="zf-truncate">{selected.payload.title}</span>
                   <Badge variant="neutral" mono>
                     {selected.approval_id}
                   </Badge>
                 </span>
               }
               actions={
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
                   {onJumpToFlowNode && activeWsId && (
                     <Button
                       variant="secondary"
-                      size="xs"
+                      size="sm"
                       onClick={() =>
                         onJumpToFlowNode(activeWsId, selected.flow_id, selected.node_key)
                       }
                     >
-                      <ArrowUpRight size={12} /> 定位到画布节点
+                      <ArrowUpRight size={13} strokeWidth={1.5} /> 定位节点
                     </Button>
                   )}
                   <ApprovalStatusBadge status={selected.status} />
@@ -436,24 +428,6 @@ export function ApprovalCenterView({
                       )}
                     </Field>
                   ))}
-
-                  {selected.status === "pending" && (
-                    <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                      <Button
-                        variant="primary"
-                        onClick={async () => {
-                          if (!activeWsId) return;
-                          await api.submitApproval(activeWsId, selected.approval_id, {
-                            verdict: "answered",
-                            answers,
-                          });
-                          await onRefresh();
-                        }}
-                      >
-                        <CheckCircle2 size={14} /> 提交回答并唤醒 AI
-                      </Button>
-                    </div>
-                  )}
                 </Card>
               )}
 
@@ -478,48 +452,6 @@ export function ApprovalCenterView({
                     <span style={{ color: "var(--zf-text-muted)" }}>申请原因</span>
                     <span style={{ color: "var(--zf-text-primary)" }}>{selected.payload.reason}</span>
                   </div>
-
-                  {selected.status === "pending" && (
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", paddingTop: 4 }}>
-                      <Button
-                        variant="success"
-                        onClick={async () => {
-                          if (!activeWsId) return;
-                          await api.submitApproval(activeWsId, selected.approval_id, {
-                            verdict: "allow_once",
-                          });
-                          await onRefresh();
-                        }}
-                      >
-                        允许本次
-                      </Button>
-                      <Button
-                        variant="primary"
-                        onClick={async () => {
-                          if (!activeWsId) return;
-                          await api.submitApproval(activeWsId, selected.approval_id, {
-                            verdict: "allow_for_flow",
-                          });
-                          await onRefresh();
-                        }}
-                      >
-                        本工作流允许
-                      </Button>
-                      <Button
-                        variant="danger"
-                        onClick={async () => {
-                          if (!activeWsId) return;
-                          await api.submitApproval(activeWsId, selected.approval_id, {
-                            verdict: "deny",
-                            reason: "人工拒绝授权",
-                          });
-                          await onRefresh();
-                        }}
-                      >
-                        拒绝授权
-                      </Button>
-                    </div>
-                  )}
                 </Card>
               )}
 
@@ -669,43 +601,6 @@ export function ApprovalCenterView({
                       </div>
                     ))}
                   </div>
-
-                  {selected.status === "pending" && (
-                    <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-                      <Button
-                        variant="danger"
-                        onClick={async () => {
-                          if (!activeWsId) return;
-                          await api.submitApproval(activeWsId, selected.approval_id, {
-                            verdict: "deny",
-                            reason: "人工拒绝此次运行期改图补丁",
-                          });
-                          toast.info("已拒绝图补丁提案");
-                          await onRefresh();
-                        }}
-                      >
-                        <XCircle size={14} /> 拒绝修改
-                      </Button>
-                      <Button
-                        variant="success"
-                        onClick={async () => {
-                          if (!activeWsId) return;
-                          try {
-                            await api.submitApproval(activeWsId, selected.approval_id, {
-                              verdict: "approve",
-                              summary: "批准事务型运行期图补丁",
-                            });
-                            toast.ok("图补丁已应用到当前工作流");
-                            await onRefresh();
-                          } catch (e) {
-                            toast.err(`应用补丁失败：${String(e)}`);
-                          }
-                        }}
-                      >
-                        <CheckCircle2 size={14} /> 批准并事务应用补丁
-                      </Button>
-                    </div>
-                  )}
                 </Card>
               )}
 
@@ -730,9 +625,9 @@ export function ApprovalCenterView({
                           color: "var(--zf-text-muted)",
                         }}
                       >
-                        <GitCompare size={13} /> PatchSet 对比
+                        <GitCompare size={13} strokeWidth={1.5} /> 版本对比
                       </span>
-                      <div style={{ width: 68 }}>
+                      <div style={{ width: 64 }}>
                         <Input
                           type="number"
                           min={0}
@@ -741,9 +636,9 @@ export function ApprovalCenterView({
                         />
                       </div>
                       <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                        vs
+                        →
                       </span>
-                      <div style={{ width: 68 }}>
+                      <div style={{ width: 64 }}>
                         <Input
                           type="number"
                           min={1}
@@ -753,7 +648,7 @@ export function ApprovalCenterView({
                       </div>
                       <Button
                         variant="outline"
-                        size="xs"
+                        size="sm"
                         onClick={() => {
                           const latest =
                             selected.payload.kind === "artifact_review"
@@ -762,11 +657,11 @@ export function ApprovalCenterView({
                           void reloadCustomDiff(Math.max(0, latest - 1), latest);
                         }}
                       >
-                        上次 vs 最新
+                        上版对比
                       </Button>
                       <Button
                         variant="outline"
-                        size="xs"
+                        size="sm"
                         onClick={() => {
                           const latest =
                             selected.payload.kind === "artifact_review"
@@ -775,7 +670,7 @@ export function ApprovalCenterView({
                           void reloadCustomDiff(0, latest);
                         }}
                       >
-                        Base vs 最新
+                        初版对比
                       </Button>
                     </div>
 
@@ -783,8 +678,8 @@ export function ApprovalCenterView({
                       value={diffMode}
                       onChange={setDiffMode}
                       options={[
-                        { value: "unified", label: "Unified" },
-                        { value: "split", label: "Split" },
+                        { value: "unified", label: "单栏" },
+                        { value: "split", label: "双栏" },
                       ]}
                     />
                   </div>
@@ -923,7 +818,7 @@ export function ApprovalCenterView({
                   {threads.length > 0 && (
                     <Card variant="subtle" padding="sm" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                       <div style={{ fontSize: "var(--zf-text-xs)", fontWeight: 600 }}>
-                        已有讨论线程 ({threads.length})
+                        讨论 ({threads.length})
                       </div>
                       {threads.map((t) => (
                         <div
@@ -948,7 +843,7 @@ export function ApprovalCenterView({
                           {t.status === "open" && (
                             <Button
                               variant="outline"
-                              size="xs"
+                              size="sm"
                               onClick={async () => {
                                 if (!activeWsId) return;
                                 await api.resolveReviewThread(
@@ -963,42 +858,145 @@ export function ApprovalCenterView({
                                 setThreads(updated);
                               }}
                             >
-                              Resolve
+                              标记已解决
                             </Button>
                           )}
                         </div>
                       ))}
                     </Card>
                   )}
-
-                  {selected.status === "pending" && (
-                    <Card variant="subtle" padding="md" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                      <Field label="Gerrit Submit Review 总评语">
-                        <Textarea
-                          placeholder="填写本次产物评审结论与补充要求..."
-                          value={summary}
-                          onChange={(e) => setSummary(e.target.value)}
-                        />
-                      </Field>
-                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                        <Button variant="success" onClick={() => void handleSubmitReview("approve")}>
-                          <CheckCircle2 size={14} /> Approve
-                        </Button>
-                        <Button
-                          variant="danger"
-                          onClick={() => void handleSubmitReview("request_changes")}
-                        >
-                          <XCircle size={14} /> Request Changes
-                        </Button>
-                        <Button variant="secondary" onClick={() => void handleSubmitReview("comment")}>
-                          <MessageSquare size={14} /> Comment
-                        </Button>
-                      </div>
-                    </Card>
-                  )}
                 </>
               )}
             </PanelBody>
+
+            {/* 所有待审批项的操作按钮固定吸底，避免长 Diff 将按钮顶出视口 */}
+            {selected.status === "pending" && selected.payload.kind !== "plan_gate" && (
+              <PanelFooter style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
+                {selected.payload.kind === "question" && (
+                  <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                    <Button
+                      variant="primary"
+                      size="md"
+                      onClick={async () => {
+                        if (!activeWsId) return;
+                        await api.submitApproval(activeWsId, selected.approval_id, {
+                          verdict: "answered",
+                          answers,
+                        });
+                        await onRefresh();
+                      }}
+                    >
+                      <CheckCircle2 size={14} strokeWidth={1.5} /> 提交回答
+                    </Button>
+                  </div>
+                )}
+
+                {selected.payload.kind === "permission" && (
+                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
+                    <Button
+                      variant="danger"
+                      size="md"
+                      onClick={async () => {
+                        if (!activeWsId) return;
+                        await api.submitApproval(activeWsId, selected.approval_id, {
+                          verdict: "deny",
+                          reason: "人工拒绝授权",
+                        });
+                        await onRefresh();
+                      }}
+                    >
+                      拒绝
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="md"
+                      onClick={async () => {
+                        if (!activeWsId) return;
+                        await api.submitApproval(activeWsId, selected.approval_id, {
+                          verdict: "allow_once",
+                        });
+                        await onRefresh();
+                      }}
+                    >
+                      允许本次
+                    </Button>
+                    <Button
+                      variant="primary"
+                      size="md"
+                      onClick={async () => {
+                        if (!activeWsId) return;
+                        await api.submitApproval(activeWsId, selected.approval_id, {
+                          verdict: "allow_for_flow",
+                        });
+                        await onRefresh();
+                      }}
+                    >
+                      本流程允许
+                    </Button>
+                  </div>
+                )}
+
+                {selected.payload.kind === "graph_patch" && (
+                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                    <Button
+                      variant="danger"
+                      size="md"
+                      onClick={async () => {
+                        if (!activeWsId) return;
+                        await api.submitApproval(activeWsId, selected.approval_id, {
+                          verdict: "deny",
+                          reason: "拒绝此次改图补丁",
+                        });
+                        toast.info("已拒绝改图提案");
+                        await onRefresh();
+                      }}
+                    >
+                      <XCircle size={14} strokeWidth={1.5} /> 拒绝
+                    </Button>
+                    <Button
+                      variant="success"
+                      size="md"
+                      onClick={async () => {
+                        if (!activeWsId) return;
+                        try {
+                          await api.submitApproval(activeWsId, selected.approval_id, {
+                            verdict: "approve",
+                            summary: "批准改图补丁",
+                          });
+                          toast.ok("已应用改图补丁");
+                          await onRefresh();
+                        } catch (e) {
+                          toast.err(`应用补丁失败：${String(e)}`);
+                        }
+                      }}
+                    >
+                      <CheckCircle2 size={14} strokeWidth={1.5} /> 批准并应用
+                    </Button>
+                  </div>
+                )}
+
+                {selected.payload.kind === "artifact_review" && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <Input
+                      placeholder="评审意见（可选）"
+                      value={summary}
+                      onChange={(e) => setSummary(e.target.value)}
+                    />
+                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
+                      <Button variant="secondary" size="md" onClick={() => void handleSubmitReview("comment")}>
+                        <MessageSquare size={14} strokeWidth={1.5} /> 仅评论
+                      </Button>
+                      <Button variant="danger" size="md" onClick={() => void handleSubmitReview("request_changes")}>
+                        <XCircle size={14} strokeWidth={1.5} /> 要求修改
+                      </Button>
+                      <Button variant="success" size="md" onClick={() => void handleSubmitReview("approve")}>
+                        <CheckCircle2 size={14} strokeWidth={1.5} /> 通过
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </PanelFooter>
+            )}
           </>
         )}
       </Panel>

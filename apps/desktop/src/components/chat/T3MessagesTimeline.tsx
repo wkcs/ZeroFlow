@@ -922,6 +922,25 @@ export const T3MessagesTimeline = memo(function T3MessagesTimeline({
     setShowScrollBottom(false);
   }, [turns.length, liveTailSig]);
 
+  // 监听滚动视口高度变化（例如下方审批框挂载/展开/收起），若原本贴底则自动滚回底部留出呼吸留白
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (stickBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
+        setShowScrollBottom(false);
+      } else {
+        const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+        setShowScrollBottom(dist >= 48);
+      }
+    });
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+    };
+  }, [turns.length > 0]);
+
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;

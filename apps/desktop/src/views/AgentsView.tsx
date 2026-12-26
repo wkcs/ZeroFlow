@@ -372,26 +372,40 @@ export function AgentsView({
     }
   };
 
+  const sourceFilterOptions = (
+    [
+      { value: "all" as const, label: "全部", count: agents.length },
+      {
+        value: "plugin" as const,
+        label: "插件",
+        count: agents.filter((a) => isReadonlyPluginAgent(a)).length,
+      },
+      {
+        value: "builtin" as const,
+        label: "内置",
+        count: agents.filter((a) => !isReadonlyPluginAgent(a) && a.source === "builtin").length,
+      },
+      {
+        value: "custom" as const,
+        label: "自定义",
+        count: agents.filter((a) => !isReadonlyPluginAgent(a) && a.source !== "builtin").length,
+      },
+    ] as const
+  ).filter((opt) => opt.value === "all" || opt.count > 0 || opt.value === sourceFilter);
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
-      <div className="zf-view-header">
-        <div className="zf-view-title-group">
-          <Bot size={16} strokeWidth={1.6} style={{ color: "var(--zf-text-secondary)" }} />
-          <h2 className="zf-view-title">Agent 角色</h2>
-          <Badge variant="neutral" className="zf-tabular">
-            {agents.length}
-          </Badge>
-        </div>
-
-        <Button variant="primary" size="sm" onClick={handleStartCreate}>
-          <Plus size={16} strokeWidth={1.6} /> 新建角色
-        </Button>
-      </div>
-
       <div className="zf-config-split">
         {/* 左侧精简角色列表 */}
         <Panel>
-          <PanelHeader title="角色列表" />
+          <PanelHeader
+            title="角色列表"
+            actions={
+              <Button variant="primary" size="sm" onClick={handleStartCreate}>
+                <Plus size={13} strokeWidth={1.5} /> 新建
+              </Button>
+            }
+          />
           <PanelBody style={{ gap: 8 }}>
             <Input
               leftIcon={<Search size={14} strokeWidth={1.6} />}
@@ -400,17 +414,14 @@ export function AgentsView({
               onChange={(e) => setQuery(e.target.value)}
             />
 
-            <SegmentedControl<"all" | "plugin" | "builtin" | "custom">
-              fullWidth
-              value={sourceFilter}
-              onChange={setSourceFilter}
-              options={[
-                { value: "all", label: "全部" },
-                { value: "plugin", label: "插件" },
-                { value: "builtin", label: "内置" },
-                { value: "custom", label: "自定义" },
-              ]}
-            />
+            {sourceFilterOptions.length > 2 && (
+              <SegmentedControl<"all" | "plugin" | "builtin" | "custom">
+                fullWidth
+                value={sourceFilter}
+                onChange={setSourceFilter}
+                options={sourceFilterOptions.map(({ value, label }) => ({ value, label }))}
+              />
+            )}
 
             {filteredAgents.length === 0 ? (
               <EmptyState icon={<Bot size={16} strokeWidth={1.6} />} title="暂无匹配角色" />
@@ -487,14 +498,11 @@ export function AgentsView({
                 {isPluginReadonly && selected && (
                   <div className="zf-readonly-strip" style={{ marginBottom: 0 }}>
                     <span className="zf-readonly-strip-text">
-                      <Lock size={14} strokeWidth={1.6} />
+                      <Lock size={14} strokeWidth={1.5} />
                       <span>
-                        来自插件 <code className="zf-mono">{selected.plugin_id ?? "plugin"}</code>，不可直接编辑
+                        来自插件 <code className="zf-mono">{selected.plugin_id ?? "plugin"}</code>（只读，点底部「派生副本」编辑）
                       </span>
                     </span>
-                    <Button variant="secondary" size="xs" onClick={handleForkPluginAgent}>
-                      <Copy size={14} strokeWidth={1.6} /> 派生副本
-                    </Button>
                   </div>
                 )}
 
@@ -536,7 +544,13 @@ export function AgentsView({
                 {activeTab === "prompt" && (
                   <div className="zf-agent-tab-pane is-fill">
                     <div className="zf-agent-editor-meta">
-                      <div className="zf-form-grid-3">
+                      <div
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1.45fr) 132px",
+                          gap: 10,
+                        }}
+                      >
                         <Field label="ID">
                           <Input
                             className="zf-mono"
@@ -570,7 +584,7 @@ export function AgentsView({
                         <Input
                           value={description}
                           disabled={isPluginReadonly}
-                          placeholder="一句话描述角色专长"
+                          placeholder="一句话描述专长"
                           onChange={(e) => setDescription(e.target.value)}
                         />
                       </Field>
@@ -914,41 +928,41 @@ export function AgentsView({
                   {!isNew && selected?.source === "builtin" && (
                     <Button
                       variant="secondary"
-                      size="sm"
+                      size="md"
                       disabled={saving}
                       onClick={() => void handleResetBuiltin()}
                     >
-                      <RotateCcw size={14} strokeWidth={1.6} /> 重置默认
+                      <RotateCcw size={14} strokeWidth={1.5} /> 重置默认
                     </Button>
                   )}
                   {!isNew && selected && selected.source !== "builtin" && !isPluginReadonly && (
                     <Button
                       variant="danger"
-                      size="sm"
+                      size="md"
                       disabled={saving}
                       onClick={() => void handleDelete()}
                     >
-                      <Trash2 size={14} strokeWidth={1.6} /> 删除
+                      <Trash2 size={14} strokeWidth={1.5} /> 删除
                     </Button>
                   )}
                   {isPluginReadonly && (
                     <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                      可在「设置 → 插件」卸载所属插件
+                      可在「插件」中卸载所属插件
                     </span>
                   )}
                 </div>
                 {isPluginReadonly ? (
-                  <Button variant="primary" size="sm" onClick={handleForkPluginAgent}>
-                    <Copy size={14} strokeWidth={1.6} /> 派生副本
+                  <Button variant="primary" size="md" onClick={handleForkPluginAgent}>
+                    <Copy size={14} strokeWidth={1.5} /> 派生副本
                   </Button>
                 ) : (
                   <Button
                     variant="primary"
-                    size="sm"
+                    size="md"
                     disabled={saving || !id.trim()}
                     onClick={() => void handleSave()}
                   >
-                    <Save size={14} strokeWidth={1.6} /> {saving ? "保存中…" : "保存"}
+                    <Save size={14} strokeWidth={1.5} /> {saving ? "保存中…" : "保存"}
                   </Button>
                 )}
               </PanelFooter>

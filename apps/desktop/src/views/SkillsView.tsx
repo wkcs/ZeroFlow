@@ -2,9 +2,7 @@ import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   BookOpen,
-  Download,
   FolderInput,
-  FolderOpen,
   Lock,
   Pencil,
   Plus,
@@ -220,65 +218,38 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
-      <div className="zf-view-header">
-        <div className="zf-view-title-group">
-          <BookOpen size={17} style={{ color: "var(--zf-text-secondary)" }} />
-          <h2 className="zf-view-title">Skills 工程技能库</h2>
-          <Badge variant="neutral" className="zf-tabular">
-            {skills.length}
-          </Badge>
-        </div>
-
-        <div className="zf-view-actions">
-          <div style={{ width: 190 }}>
+      <div className="zf-config-split">
+        <Panel>
+          <PanelHeader
+            title="已安装"
+            icon={<BookOpen size={14} strokeWidth={1.5} />}
+            actions={
+              <div style={{ display: "inline-flex", gap: 4 }}>
+                <Button variant="ghost" size="icon" disabled={busy} title={isRemote ? "同步远端" : "同步本机"} aria-label="同步" onClick={() => void handleScanLocal()}>
+                  <RefreshCw size={13} strokeWidth={1.5} className={busy ? "zf-spin" : ""} />
+                </Button>
+                <Button variant="ghost" size="icon" disabled={busy} title="导入目录" aria-label="导入目录" onClick={() => void handleImportSkillDir()}>
+                  <FolderInput size={13} strokeWidth={1.5} />
+                </Button>
+                <Button variant="primary" size="sm" disabled={busy} onClick={handleStartNew}>
+                  <Plus size={13} strokeWidth={1.5} /> 新建
+                </Button>
+              </div>
+            }
+          />
+          <PanelBody style={{ gap: 8 }}>
             <Input
-              leftIcon={<Search size={13} />}
-              placeholder="搜索 Skill..."
+              leftIcon={<Search size={14} strokeWidth={1.5} />}
+              placeholder="搜索 Skill"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
-          </div>
-          <Button variant="secondary" size="sm" disabled={busy} onClick={() => void handleScanLocal()}>
-            {busy ? <RefreshCw size={14} className="zf-spin" /> : <Download size={14} />}
-            {isRemote ? "同步远端" : "同步本机"}
-          </Button>
-          <Button variant="secondary" size="sm" disabled={busy} onClick={() => void handleImportSkillDir()}>
-            <FolderInput size={14} /> 导入目录
-          </Button>
-          <Button variant="primary" size="sm" disabled={busy} onClick={handleStartNew}>
-            <Plus size={14} /> 新建 Skill
-          </Button>
-        </div>
-      </div>
-
-      <div className="zf-config-split">
-        <Panel>
-          <PanelHeader title="已安装 Skills" icon={<BookOpen size={14} />} />
-          <PanelBody>
-            <div
-              className="zf-mono"
-              style={{
-                fontSize: "var(--zf-text-2xs)",
-                color: "var(--zf-text-muted)",
-                padding: "6px 8px",
-                borderRadius: "var(--zf-radius-md)",
-                background: "var(--zf-bg-subtle)",
-                border: "1px solid var(--zf-border-subtle)",
-                display: "flex",
-                alignItems: "center",
-                gap: 6,
-              }}
-              title="ZeroFlow 会自动加载这两个目录下的 Skills"
-            >
-              <FolderOpen size={12} style={{ flexShrink: 0 }} />
-              <span className="zf-truncate">~/.zeroflow/skills · ~/.agents/skills</span>
-            </div>
 
             {filtered.length === 0 ? (
               <EmptyState
-                icon={<BookOpen size={18} />}
+                icon={<BookOpen size={18} strokeWidth={1.5} />}
                 title="暂无 Skill"
-                description="可直接点击「新建 Skill」在工作台内编写，或点击「导入目录」导入已有 SKILL.md。"
+                description="可点击右上角新建或导入目录。"
               />
             ) : (
               filtered.map((s) => {
@@ -448,18 +419,16 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
                   {!isNew && selected && !isReadonlySkill && (
                     <Button
                       variant="danger"
-                      size="sm"
+                      size="md"
                       disabled={busy}
                       onClick={() => setDeleteTarget(selected)}
                     >
-                      <Trash2 size={14} /> 删除
+                      <Trash2 size={14} strokeWidth={1.5} /> 删除
                     </Button>
                   )}
                   {isReadonlySkill && (
                     <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                      {isPlugin
-                        ? "此 Skill 随所属资产插件提供，不可单独编辑或删除；请前往「设置 → 插件」管理所属插件"
-                        : "内置协议 Skill 受保护不可修改；可点击右上角「新建 Skill」创建自定义技能"}
+                      {isPlugin ? "插件提供 · 只读" : "内置 · 只读"}
                     </span>
                   )}
                 </div>
@@ -469,7 +438,7 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
                     {isNew && (
                       <Button
                         variant="ghost"
-                        size="sm"
+                        size="md"
                         onClick={() => {
                           setIsNew(false);
                           setViewMode("rendered");
@@ -480,11 +449,11 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
                     )}
                     <Button
                       variant="primary"
-                      size="sm"
+                      size="md"
                       disabled={busy || !draftId.trim() || (!hasUnsaved && !isNew)}
                       onClick={() => void handleSaveSkill()}
                     >
-                      <Save size={14} /> {busy ? "保存中..." : "保存到本地 Skill 库"}
+                      <Save size={14} strokeWidth={1.5} /> {busy ? "保存中..." : "保存"}
                     </Button>
                   </div>
                 )}

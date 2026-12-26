@@ -125,7 +125,6 @@ description: 工作流包内嵌专项工程规范与执行指南
 export function PackageAssetsPane({
   activeEntryKey,
   isBuiltinCurrent,
-  onRequestForkBuiltin,
   onWorkflowYamlUpdated,
   onPackageRepacked,
 }: Props) {
@@ -306,11 +305,8 @@ export function PackageAssetsPane({
 
       {isBuiltinCurrent && (
         <div className="zf-pkg-readonly-banner">
-          <Lock size={13} style={{ flexShrink: 0 }} />
-          <span>资产插件包为只读，不可直接编辑包内文件。</span>
-          <Button variant="secondary" size="xs" onClick={onRequestForkBuiltin}>
-            派生为自定义包解锁编辑
-          </Button>
+          <Lock size={13} strokeWidth={1.5} style={{ flexShrink: 0 }} />
+          <span>只读插件包，点顶栏「派生副本」解锁编辑。</span>
         </div>
       )}
 

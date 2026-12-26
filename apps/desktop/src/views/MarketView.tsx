@@ -17,7 +17,6 @@ import {
   Play,
   Search,
   ShieldCheck,
-  Store,
   Trash2,
   Upload,
   Workflow,
@@ -586,8 +585,6 @@ export function MarketView({
     <div className="zf-market-layout">
       <div className="zf-view-header">
         <div className="zf-view-title-group">
-          <Store size={17} style={{ color: "var(--zf-text-secondary)" }} />
-          <h2 className="zf-view-title">资产集市</h2>
           <SegmentedControl<AssetTypeTab>
             value={assetTab}
             onChange={setAssetTab}
@@ -595,13 +592,13 @@ export function MarketView({
               {
                 value: "workflows",
                 label: "工作流",
-                icon: <Workflow size={13} />,
+                icon: <Workflow size={13} strokeWidth={1.5} />,
                 count: visibleWorkflows.length,
               },
               {
                 value: "agents",
                 label: "智能体",
-                icon: <Bot size={13} />,
+                icon: <Bot size={13} strokeWidth={1.5} />,
                 count: visibleAgents.length,
               },
             ]}
@@ -609,15 +606,15 @@ export function MarketView({
         </div>
 
         <div className="zf-view-actions">
-          <div style={{ width: 170 }}>
+          <div style={{ width: 180 }}>
             <Input
-              leftIcon={<Search size={13} />}
-              placeholder="搜索名称、命名空间..."
+              leftIcon={<Search size={14} strokeWidth={1.5} />}
+              placeholder="搜索"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
           </div>
-          <div style={{ width: 150 }}>
+          <div style={{ width: 148 }}>
             <Select value={pluginFilter} onChange={(e) => setPluginFilter(e.target.value)}>
               <option value="all">全部来源</option>
               <option value="custom">本地自定义</option>
@@ -630,19 +627,19 @@ export function MarketView({
           </div>
           <Button
             variant="secondary"
-            size="sm"
+            size="md"
             disabled={exportBusy}
             onClick={() => openExportModalForPlugin()}
           >
-            <Upload size={13} /> 导出插件
+            <Upload size={14} strokeWidth={1.5} /> 导出
           </Button>
           <Button
             variant="primary"
-            size="sm"
+            size="md"
             disabled={exportBusy}
             onClick={() => setImportModalOpen(true)}
           >
-            <Download size={13} /> 导入插件
+            <Download size={14} strokeWidth={1.5} /> 导入
           </Button>
         </div>
       </div>
@@ -650,18 +647,10 @@ export function MarketView({
       {assetTab === "workflows" ? (
         <div className="zf-market-grid">
           <Panel>
-            <PanelHeader
-              title="工作流资产"
-              icon={<Workflow size={14} />}
-              actions={
-                <Badge variant="neutral" className="zf-tabular">
-                  {visibleWorkflows.length}
-                </Badge>
-              }
-            />
+            <PanelHeader title="列表" icon={<Workflow size={14} strokeWidth={1.5} />} />
             <PanelBody>
               {visibleWorkflows.length === 0 ? (
-                <EmptyState icon={<Workflow size={18} />} title="无匹配工作流资产" />
+                <EmptyState icon={<Workflow size={18} strokeWidth={1.5} />} title="无匹配工作流" />
               ) : (
                 visibleWorkflows.map((w) => {
                   const isSelected = previewWfKey === w.entry_key;
@@ -682,69 +671,70 @@ export function MarketView({
                         }
                       }}
                     >
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10, flexWrap: "wrap" }}>
-                        <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0, flex: "1 1 200px" }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                            <strong style={{ fontSize: "var(--zf-text-md)" }}>{w.name}</strong>
-                            <span className="zf-ns-chip zf-mono">
-                              {w.namespace ? (
-                                <>
-                                  <span className="zf-ns-prefix">{w.namespace}:</span>
-                                  <span>{w.local_id}</span>
-                                </>
-                              ) : (
-                                w.id
-                              )}
-                            </span>
-                            <Badge variant="neutral" mono>
-                              v{w.version}
-                            </Badge>
-                            {w.readonly ? (
-                              <Badge variant="info">
-                                <Lock size={9} /> {sourceBadgeLabel(w.source_kind, w.plugin_id)}
-                              </Badge>
-                            ) : (
-                              <Badge variant="ok">自定义</Badge>
-                            )}
-                          </div>
-                          <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)", lineHeight: 1.45 }}>
-                            {w.description || "无描述"}
-                          </div>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                          <strong className="zf-truncate" style={{ fontSize: "var(--zf-text-sm)" }}>
+                            {w.name}
+                          </strong>
+                          <span className="zf-mono zf-text-2xs zf-text-faint" style={{ flexShrink: 0 }}>
+                            v{w.version}
+                          </span>
                         </div>
 
-                        <div style={{ display: "flex", gap: 6, flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
+                        <div style={{ display: "inline-flex", gap: 4, flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
                           <Button
-                            variant="primary"
+                            variant="secondary"
                             size="sm"
                             disabled={!hasWorkspace}
-                            title={hasWorkspace ? "在当前项目中启动此工作流" : "请先在左侧添加并选择项目"}
+                            title={hasWorkspace ? "在当前项目中启动" : "请先添加项目"}
                             onClick={() => void onInstantiate(w.id, w.version)}
                           >
-                            <Play size={13} /> 启动
+                            <Play size={12} strokeWidth={1.5} /> 启动
                           </Button>
                           {!w.readonly && (
                             <Button
-                              variant="danger"
-                              size="sm"
-                              title="删除自定义工作流"
+                              variant="ghost"
+                              size="icon"
+                              title="删除"
+                              aria-label="删除"
                               onClick={() => setDeleteTarget(w)}
                             >
-                              <Trash2 size={13} />
+                              <Trash2 size={13} strokeWidth={1.5} />
                             </Button>
                           )}
                         </div>
                       </div>
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                          {w.tags.map((t) => (
-                            <Badge key={t} variant="accent">
-                              #{t}
-                            </Badge>
-                          ))}
-                        </div>
-                        <span className="zf-mono" style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-faint)" }}>
-                          {w.blake3.slice(0, 12)}
+
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                        <span className="zf-ns-chip zf-mono" title={w.id}>
+                          {w.namespace ? (
+                            <>
+                              <span className="zf-ns-prefix">{w.namespace}:</span>
+                              <span>{w.local_id}</span>
+                            </>
+                          ) : (
+                            w.id
+                          )}
                         </span>
+                        {w.readonly ? (
+                          <Badge variant="info">
+                            <Lock size={10} strokeWidth={1.5} /> {w.source_kind === "official_plugin" ? "官方" : "插件"}
+                          </Badge>
+                        ) : (
+                          <Badge variant="ok">自定义</Badge>
+                        )}
+                      </div>
+
+                      <div className="zf-market-card-desc">
+                        {w.description || "无描述"}
+                      </div>
+
+                      <div style={{ display: "flex", gap: 4, flexWrap: "wrap", minHeight: 20 }}>
+                        {w.tags.slice(0, 3).map((t) => (
+                          <Badge key={t} variant="neutral">
+                            {t}
+                          </Badge>
+                        ))}
                       </div>
                     </Card>
                   );
@@ -755,17 +745,17 @@ export function MarketView({
 
           <Panel>
             <PanelHeader
-              title={previewWf ? previewWf.name : "工作流预览"}
-              icon={<Workflow size={14} />}
+              title={previewWf ? previewWf.name : "预览"}
+              icon={<Workflow size={14} strokeWidth={1.5} />}
               actions={
                 previewWf ? (
                   <SegmentedControl<WorkflowPreviewTab>
                     value={wfPreviewTab}
                     onChange={setWfPreviewTab}
                     options={[
-                      { value: "graph", label: "流程图", icon: <Workflow size={12} /> },
-                      { value: "detail", label: "详情", icon: <Layers size={12} /> },
-                      { value: "yaml", label: "YAML", icon: <FileCode2 size={12} /> },
+                      { value: "graph", label: "流程图", icon: <Workflow size={12} strokeWidth={1.5} /> },
+                      { value: "detail", label: "详情", icon: <Layers size={12} strokeWidth={1.5} /> },
+                      { value: "yaml", label: "YAML", icon: <FileCode2 size={12} strokeWidth={1.5} /> },
                     ]}
                   />
                 ) : undefined
@@ -774,64 +764,27 @@ export function MarketView({
 
             {previewWf ? (
               <>
-                <div className="zf-market-preview-meta">
-                  <div className="zf-market-preview-meta-main">
-                    <div className="zf-market-preview-meta-badges">
-                      <span className="zf-ns-chip zf-mono">
-                        {previewWf.namespace ? (
-                          <>
-                            <span className="zf-ns-prefix">{previewWf.namespace}:</span>
-                            <span>{previewWf.local_id}</span>
-                          </>
-                        ) : (
-                          previewWf.id
-                        )}
+                <div className="zf-market-preview-meta" style={{ alignItems: "center", padding: "8px 16px" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1, fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
+                    {previewDoc && (
+                      <span className="zf-tabular">
+                        {previewStats.taskCount} 任务
+                        {previewStats.subflowCount > 0 ? ` · ${previewStats.subflowCount} 子流程` : ""}
                       </span>
-                      {previewWf.readonly ? (
-                        <Badge variant="info">
-                          <Lock size={10} /> 只读（不可直接编辑）
-                        </Badge>
-                      ) : (
-                        <Badge variant="ok">自定义（可编辑）</Badge>
-                      )}
-                      {previewDoc && (
-                        <>
-                          <Badge variant="neutral" className="zf-tabular">
-                            {previewStats.taskCount} 任务
-                          </Badge>
-                          {previewStats.subflowCount > 0 && (
-                            <Badge variant="info" className="zf-tabular">
-                              {previewStats.subflowCount} 子工作流
-                            </Badge>
-                          )}
-                        </>
-                      )}
-                    </div>
-                    {previewWf.description && (
-                      <div className="zf-market-preview-meta-desc">{previewWf.description}</div>
                     )}
+                    <span>·</span>
+                    <span>{previewWf.readonly ? "只读模板" : "可编辑"}</span>
                   </div>
-                  <div style={{ display: "flex", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
-                    {previewWf.plugin_id && (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => openExportModalForPlugin(previewWf.plugin_id!)}
-                      >
-                        <Upload size={13} /> 导出所属插件
-                      </Button>
-                    )}
-                    {onOpenInStudio && (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => onOpenInStudio(previewWf.entry_key)}
-                      >
-                        <Workflow size={13} />
-                        {previewWf.readonly ? "在编排器只读查看" : "在编排器编辑"}
-                      </Button>
-                    )}
-                  </div>
+                  {onOpenInStudio && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => onOpenInStudio(previewWf.entry_key)}
+                    >
+                      <Workflow size={13} strokeWidth={1.5} />
+                      {previewWf.readonly ? "在工坊查看" : "在工坊编辑"}
+                    </Button>
+                  )}
                 </div>
 
                 <div className="zf-market-preview-body">
@@ -947,18 +900,10 @@ export function MarketView({
       ) : (
         <div className="zf-market-grid">
           <Panel>
-            <PanelHeader
-              title="智能体资产"
-              icon={<Bot size={14} />}
-              actions={
-                <Badge variant="neutral" className="zf-tabular">
-                  {visibleAgents.length}
-                </Badge>
-              }
-            />
+            <PanelHeader title="列表" icon={<Bot size={14} strokeWidth={1.5} />} />
             <PanelBody>
               {visibleAgents.length === 0 ? (
-                <EmptyState icon={<Bot size={18} />} title="无匹配智能体资产" />
+                <EmptyState icon={<Bot size={18} strokeWidth={1.5} />} title="无匹配智能体" />
               ) : (
                 visibleAgents.map((a) => {
                   const isSelected = previewAgent?.id === a.id;
@@ -979,42 +924,40 @@ export function MarketView({
                         }
                       }}
                     >
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, flexWrap: "wrap" }}>
-                        <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0, flex: "1 1 200px" }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                            <strong style={{ fontSize: "var(--zf-text-md)" }}>{a.name}</strong>
-                            <span className="zf-ns-chip zf-mono">
-                              {a.namespace ? (
-                                <>
-                                  <span className="zf-ns-prefix">{a.namespace}:</span>
-                                  <span>{a.local_id}</span>
-                                </>
-                              ) : (
-                                a.id
-                              )}
-                            </span>
-                            <Badge variant={a.role_kind === "orchestrator" ? "accent" : "neutral"}>
-                              {a.role_kind === "orchestrator" ? "编排" : "执行"}
-                            </Badge>
-                            {a.readonly ? (
-                              <Badge variant="info">
-                                <Lock size={9} /> {sourceBadgeLabel(a.source_kind, a.plugin_id)}
-                              </Badge>
-                            ) : a.source_kind === "builtin" ? (
-                              <Badge variant="ok">核心内置</Badge>
-                            ) : (
-                              <Badge variant="warn">自定义</Badge>
-                            )}
-                          </div>
-                          <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)", lineHeight: 1.45 }}>
-                            {a.description || "无描述"}
-                          </div>
-                        </div>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <strong className="zf-truncate" style={{ fontSize: "var(--zf-text-sm)" }}>
+                          {a.name}
+                        </strong>
+                        <Badge variant={a.role_kind === "orchestrator" ? "accent" : "neutral"}>
+                          {a.role_kind === "orchestrator" ? "编排" : "执行"}
+                        </Badge>
                       </div>
-                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                        <Badge variant="neutral">Skills {a.skills.length}</Badge>
-                        <Badge variant="neutral">MCP {a.mcps.length}</Badge>
-                        <Badge variant="neutral">Hooks {a.hooks_count}</Badge>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                        <span className="zf-ns-chip zf-mono" title={a.id}>
+                          {a.namespace ? (
+                            <>
+                              <span className="zf-ns-prefix">{a.namespace}:</span>
+                              <span>{a.local_id}</span>
+                            </>
+                          ) : (
+                            a.id
+                          )}
+                        </span>
+                        {a.readonly ? (
+                          <Badge variant="info">
+                            <Lock size={10} strokeWidth={1.5} /> 插件
+                          </Badge>
+                        ) : a.source_kind === "builtin" ? (
+                          <Badge variant="neutral">内置</Badge>
+                        ) : (
+                          <Badge variant="ok">自定义</Badge>
+                        )}
+                      </div>
+                      <div className="zf-market-card-desc">
+                        {a.description || "无描述"}
+                      </div>
+                      <div className="zf-text-2xs zf-text-muted zf-tabular">
+                        Skills {a.skills.length} · MCP {a.mcps.length} · Hooks {a.hooks_count}
                       </div>
                     </Card>
                   );
@@ -1025,16 +968,16 @@ export function MarketView({
 
           <Panel>
             <PanelHeader
-              title={previewAgent ? previewAgent.name : "智能体预览"}
-              icon={<Bot size={14} />}
+              title={previewAgent ? previewAgent.name : "预览"}
+              icon={<Bot size={14} strokeWidth={1.5} />}
               actions={
                 previewAgent ? (
                   <SegmentedControl<AgentPreviewTab>
                     value={agentPreviewTab}
                     onChange={setAgentPreviewTab}
                     options={[
-                      { value: "detail", label: "详情", icon: <Layers size={12} /> },
-                      { value: "prompt", label: "System Prompt", icon: <FileCode2 size={12} /> },
+                      { value: "detail", label: "详情", icon: <Layers size={12} strokeWidth={1.5} /> },
+                      { value: "prompt", label: "提示词", icon: <FileCode2 size={12} strokeWidth={1.5} /> },
                     ]}
                   />
                 ) : undefined
@@ -1042,47 +985,18 @@ export function MarketView({
             />
             {previewAgent ? (
               <>
-                <div className="zf-market-preview-meta">
-                  <div className="zf-market-preview-meta-main">
-                    <div className="zf-market-preview-meta-badges">
-                      <span className="zf-ns-chip zf-mono">
-                        {previewAgent.namespace ? (
-                          <>
-                            <span className="zf-ns-prefix">{previewAgent.namespace}:</span>
-                            <span>{previewAgent.local_id}</span>
-                          </>
-                        ) : (
-                          previewAgent.id
-                        )}
-                      </span>
-                      {previewAgent.readonly && (
-                        <Badge variant="info">
-                          <Lock size={10} /> 只读（不可直接编辑）
-                        </Badge>
-                      )}
-                    </div>
-                    {previewAgent.description && (
-                      <div className="zf-market-preview-meta-desc">{previewAgent.description}</div>
-                    )}
+                <div className="zf-market-preview-meta" style={{ alignItems: "center", padding: "8px 16px" }}>
+                  <div className="zf-text-xs zf-text-muted zf-tabular">
+                    {previewAgent.role_kind === "orchestrator" ? "编排者" : "执行者"} ·{" "}
+                    {previewAgent.readonly ? "只读" : "可编辑"}
                   </div>
-                  <div style={{ display: "flex", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
-                    {previewAgent.plugin_id && (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => openExportModalForPlugin(previewAgent.plugin_id!)}
-                      >
-                        <Upload size={13} /> 导出所属插件
-                      </Button>
-                    )}
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => setCloneDrawerAgent(previewAgent.profile)}
-                    >
-                      <Copy size={13} /> 派生为自定义智能体
-                    </Button>
-                  </div>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setCloneDrawerAgent(previewAgent.profile)}
+                  >
+                    <Copy size={13} strokeWidth={1.5} /> 派生副本
+                  </Button>
                 </div>
 
                 <div className="zf-market-preview-body">
@@ -1199,14 +1113,14 @@ export function MarketView({
         open={importModalOpen}
         onClose={() => setImportModalOpen(false)}
         title="导入资产插件"
-        subtitle="支持自包含 .zfw 插件包或含 zfw.toml 的插件目录；插件内工作流与智能体将按插件名自动建立命名空间隔离且保持只读"
+        subtitle="支持 .zfw 插件包或含 zfw.toml 的目录"
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <Button variant="primary" disabled={exportBusy} onClick={() => void handlePickImport("file")}>
-            <Download size={14} /> 导入 .zfw 资产插件包文件
+          <Button variant="primary" size="md" disabled={exportBusy} onClick={() => void handlePickImport("file")}>
+            <Download size={14} strokeWidth={1.5} /> 导入 .zfw 插件包
           </Button>
-          <Button variant="secondary" disabled={exportBusy} onClick={() => void handlePickImport("directory")}>
-            <FolderInput size={14} /> 导入未打包资产插件目录
+          <Button variant="secondary" size="md" disabled={exportBusy} onClick={() => void handlePickImport("directory")}>
+            <FolderInput size={14} strokeWidth={1.5} /> 导入插件目录
           </Button>
         </div>
       </Modal>

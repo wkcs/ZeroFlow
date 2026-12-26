@@ -271,7 +271,6 @@ export function WorkflowInspectorPanel({
   isBuiltinWorkflow = false,
   readOnly = false,
   pluginLabel,
-  onRequestFork,
   onUpdateDoc,
 }: Props) {
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
@@ -322,16 +321,11 @@ export function WorkflowInspectorPanel({
       {showReadonlyBanner && (
         <div className="zf-readonly-strip">
           <span className="zf-readonly-strip-text">
-            <Lock size={14} strokeWidth={1.6} />
+            <Lock size={14} strokeWidth={1.5} />
             <span>
-              来自插件 <code className="zf-mono">{pluginLabel || doc.id}</code>（只读）
+              来自插件 <code className="zf-mono">{pluginLabel || doc.id}</code>（只读，点顶栏「派生副本」编辑）
             </span>
           </span>
-          {onRequestFork && (
-            <Button variant="secondary" size="xs" onClick={onRequestFork}>
-              派生副本
-            </Button>
-          )}
         </div>
       )}
 

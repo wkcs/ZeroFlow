@@ -23,7 +23,7 @@ import { computeNodeCardWidth } from "../studio/studioLayout";
 import { Badge, StatusBadge, resolveNodeDisplayStatus } from "../ui";
 
 export const TOPO_NODE_BASE_WIDTH = 280;
-export const TOPO_NODE_HEIGHT = 112;
+export const TOPO_NODE_HEIGHT = 136;
 export const TOPO_CONTROL_SIZE = { width: 152, height: 34 } as const;
 
 export interface FlowTopologyNodeData extends Record<string, unknown> {

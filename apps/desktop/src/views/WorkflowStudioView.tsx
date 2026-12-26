@@ -1549,9 +1549,9 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
 
     return (
       <div className="zf-studio-root">
-        {/* 顶部工具栏 */}
+        {/* 顶部单行工具栏：所有控件统一 32px 高，去掉重复的只读状态胶囊 */}
         <div className="zf-view-header zf-studio-toolbar">
-          <div className="zf-view-actions">
+          <div className="zf-view-actions" style={{ flexWrap: "nowrap" }}>
             <StudioWorkflowSwitcher
               marketEntries={marketEntries}
               activeEntryKey={activeEntryKey}
@@ -1563,103 +1563,68 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               onSelectEntry={handleSelectWorkflowFromSwitcher}
             />
 
-            <Button variant="secondary" size="sm" onClick={handleRequestNewCanvas}>
-              <FilePlus2 size={14} /> 新建工作流
+            <Button variant="secondary" size="md" onClick={handleRequestNewCanvas}>
+              <FilePlus2 size={14} strokeWidth={1.5} /> 新建
             </Button>
-
-            {isCurrentBuiltin ? (
-              isDirty ? (
-                <span
-                  className="zf-studio-status-pill is-dirty"
-                  title="内置工作流不可直接覆盖，发布时将提示重命名另存为自定义工作流"
-                >
-                  <span className="zf-studio-status-dot" />
-                  基于内置已修改（发布需重命名）
-                </span>
-              ) : (
-                <span
-                  className="zf-studio-status-pill is-builtin"
-                  title="市场内置工作流不可直接修改，发布时可重命名另存为自定义工作流"
-                >
-                  <Lock size={11} /> 内置模板（不可覆盖）
-                </span>
-              )
-            ) : isDirty ? (
-              <span
-                className="zf-studio-status-pill is-dirty"
-                title="当前工作流包含尚未发布的改动"
-              >
-                <span className="zf-studio-status-dot" />
-                {isNewDraft ? "未发布草稿" : "有未发布修改"}
-              </span>
-            ) : activeEntryKey ? (
-              <span className="zf-studio-status-pill is-clean" title="与已发布版本同步">
-                <Check size={11} /> 已发布
-              </span>
-            ) : null}
 
             <span className="zf-studio-toolbar-sep" aria-hidden="true" />
 
             <Button
               variant="ghost"
-              size="icon"
+              size="icon-md"
               disabled={isCurrentBuiltin || undoStack.length === 0}
               title="撤销 (Ctrl+Z)"
               aria-label="撤销"
               onClick={handleUndo}
             >
-              <Undo2 size={14} />
+              <Undo2 size={14} strokeWidth={1.5} />
             </Button>
             <Button
               variant="ghost"
-              size="icon"
+              size="icon-md"
               disabled={isCurrentBuiltin || redoStack.length === 0}
               title="重做 (Ctrl+Shift+Z)"
               aria-label="重做"
               onClick={handleRedo}
             >
-              <Redo2 size={14} />
+              <Redo2 size={14} strokeWidth={1.5} />
             </Button>
 
             <span className="zf-studio-toolbar-sep" aria-hidden="true" />
 
             <Button
               variant="secondary"
-              size="sm"
+              size="md"
               disabled={isCurrentBuiltin}
               onClick={() => addNode("task")}
             >
-              <Plus size={14} /> 节点
+              <Plus size={14} strokeWidth={1.5} /> 节点
             </Button>
             <Button
               variant="secondary"
-              size="sm"
+              size="md"
               disabled={isCurrentBuiltin}
               onClick={() => addNode("workflow")}
             >
-              <FolderTree size={14} /> 子工作流
+              <FolderTree size={14} strokeWidth={1.5} /> 子流程
             </Button>
             <Button
               variant="secondary"
-              size="sm"
+              size="md"
               disabled={isCurrentBuiltin}
               onClick={autoTopologicalLayout}
             >
-              <LayoutGrid size={14} /> 自动布局
+              <LayoutGrid size={14} strokeWidth={1.5} /> 布局
             </Button>
             <Button
               variant={copilotOpen ? "primary" : "secondary"}
-              size="sm"
+              size="md"
               disabled={isCurrentBuiltin}
               className="zf-studio-copilot-btn"
-              title={
-                isCurrentBuiltin
-                  ? "资产插件工作流为只读，请先派生为自定义副本后再使用编排助手"
-                  : "自然语言编排助手与可视化图 Diff 预览"
-              }
+              title="自然语言编排助手"
               onClick={() => setCopilotOpen((prev) => !prev)}
             >
-              <Bot size={14} /> 编排助手
+              <Bot size={14} strokeWidth={1.5} /> 助手
             </Button>
           </div>
 
@@ -1667,43 +1632,43 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             {isDirty && (activeEntryKey || baselineYaml) && (
               <Button
                 variant="ghost"
-                size="sm"
-                title="放弃当前未发布改动"
+                size="md"
+                title="还原未发布修改"
                 onClick={handleRevertChanges}
               >
-                <RotateCcw size={13} /> 还原
+                <RotateCcw size={14} strokeWidth={1.5} /> 还原
               </Button>
             )}
-            <Button variant="secondary" size="sm" onClick={() => void handleValidate()}>
-              <Check size={14} /> 校验
+            <Button variant="secondary" size="md" onClick={() => void handleValidate()}>
+              <Check size={14} strokeWidth={1.5} /> 校验
             </Button>
             {onRunWorkflowYaml && (
               <Button
                 variant="success"
-                size="sm"
-                title="在选定项目中试跑当前画布草稿（无需先发布）"
+                size="md"
+                title="试跑当前草稿"
                 onClick={handleOpenQuickRun}
               >
-                <Play size={13} /> 试跑
+                <Play size={14} strokeWidth={1.5} /> 试跑
               </Button>
             )}
             <Button
               variant="primary"
-              size="sm"
+              size="md"
               disabled={publishing}
               className={!isCurrentBuiltin && isDirty ? "zf-studio-publish-dirty-btn" : undefined}
               title={
                 isCurrentBuiltin
-                  ? "资产插件工作流为只读，不可直接编辑；点击可派生为自定义副本"
-                  : "发布工作流到资产集市 (Ctrl+S)"
+                  ? "只读模板，点击派生为可编辑副本"
+                  : "发布到资产集市 (Ctrl+S)"
               }
               onClick={() => void handlePublish()}
             >
-              <Upload size={14} />
+              <Upload size={14} strokeWidth={1.5} />
               {publishing
                 ? "发布中..."
                 : isCurrentBuiltin
-                ? "派生为自定义副本"
+                ? "派生副本"
                 : isDirty
                 ? "发布更改"
                 : "发布"}
@@ -1871,9 +1836,6 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                       <AlertTriangle size={11} /> {warnCount} 提示
                     </Badge>
                   )}
-                  <span style={{ color: "var(--zf-text-muted)", fontSize: "var(--zf-text-xs)" }}>
-                    实时静态校验（点击条目直接定位节点）
-                  </span>
                 </span>
                 {problemsOpen ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
               </button>
@@ -1881,9 +1843,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               {problemsOpen && (
                 <div className="zf-studio-problems-list">
                   {diagnostics.length === 0 ? (
-                    <div className="zf-studio-problems-empty">
-                      当前工作流无结构错误或警告，可随时点击「立即试跑」验证。
-                    </div>
+                    <div className="zf-studio-problems-empty">无结构错误或警告</div>
                   ) : (
                     diagnostics.map((d) => (
                       <button

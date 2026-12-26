@@ -526,9 +526,29 @@ export function FlowTopologyGraph({
   const lastFitSigRef = useRef<string>("");
   const pendingFitRef = useRef<boolean>(false);
   const fitRafRef = useRef<number | null>(null);
+  const resizeFitTimerRef = useRef<number | null>(null);
+  const canvasHostRef = useRef<HTMLDivElement | null>(null);
+  const lastCanvasSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   const prevFlowIdRef = useRef<string>(flowId);
   const visibleRef = useRef<boolean>(visible);
   visibleRef.current = visible;
+
+  // 防抖触发 fitView，避免隐藏切回或容器尺寸大幅变化时节点缩得过小
+  const scheduleDebouncedFitView = useCallback((delay = 120) => {
+    if (resizeFitTimerRef.current != null) {
+      window.clearTimeout(resizeFitTimerRef.current);
+      resizeFitTimerRef.current = null;
+    }
+    resizeFitTimerRef.current = window.setTimeout(() => {
+      resizeFitTimerRef.current = null;
+      if (!visibleRef.current) {
+        pendingFitRef.current = true;
+        return;
+      }
+      pendingFitRef.current = false;
+      void rfRef.current?.fitView({ padding: 0.16, duration: 0 });
+    }, delay);
+  }, []);
 
   const scheduleFitView = useCallback((duration = 0) => {
     if (!visibleRef.current) {
@@ -555,15 +575,42 @@ export function FlowTopologyGraph({
       if (fitRafRef.current != null) {
         window.cancelAnimationFrame(fitRafRef.current);
       }
+      if (resizeFitTimerRef.current != null) {
+        window.clearTimeout(resizeFitTimerRef.current);
+      }
     };
   }, []);
 
-  // 从隐藏切回可见时，若期间发生过作用域/结构变更，立即无动画贴合视口
+  // 监听画布容器真实尺寸变化（初次挂载、从 display:none 恢复、窗口缩放或拖拽分屏条）
   useEffect(() => {
-    if (visible && pendingFitRef.current) {
-      scheduleFitView(0);
-    }
-  }, [visible, scheduleFitView]);
+    const el = canvasHostRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (!rect) return;
+      const w = Math.round(rect.width);
+      const h = Math.round(rect.height);
+      if (w < 40 || h < 40) return;
+      const prev = lastCanvasSizeRef.current;
+      const wasEmpty = prev.w === 0 || prev.h === 0;
+      const deltaW = Math.abs(w - prev.w);
+      const deltaH = Math.abs(h - prev.h);
+      if (wasEmpty || deltaW > 24 || deltaH > 24) {
+        lastCanvasSizeRef.current = { w, h };
+        scheduleDebouncedFitView(120);
+      }
+    });
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+    };
+  }, [scheduleDebouncedFitView]);
+
+  // 从隐藏切回可见时复用防抖 fitView
+  useEffect(() => {
+    if (!visible) return;
+    scheduleDebouncedFitView(120);
+  }, [visible, scheduleDebouncedFitView]);
 
   // 切换工作流时回到顶层作用域并清空旧布局缓存（仅在 flowId 实际变化时触发，避免切换右侧标签重挂载时丢失钻取层级）
   useEffect(() => {
@@ -849,6 +896,11 @@ export function FlowTopologyGraph({
     [expandedGroups, byKey, getInlineSubgraph]
   );
 
+  const planGateSig = useMemo(
+    () => Array.from(planGateByNodeKey.keys()).sort().join(","),
+    [planGateByNodeKey]
+  );
+
   const structureSig = useMemo(() => {
     const nSig = scopeNodes
       .map((n) => `${n.node_key}:${n.kind}:${n.outputs.map((o) => o.id).join(",")}`)
@@ -858,8 +910,8 @@ export function FlowTopologyGraph({
       .map((e) => `${e.source_key}:${e.source_output}->${e.target_key}`)
       .sort()
       .join("|");
-    return `${flowId}::${scopeKey ?? "root"}::${isTemplateScope ? "tpl" : "live"}::${nSig}::${eSig}::exp[${expandedSig}]`;
-  }, [flowId, scopeKey, isTemplateScope, scopeNodes, scopeEdges, expandedSig]);
+    return `${flowId}::${scopeKey ?? "root"}::${isTemplateScope ? "tpl" : "live"}::${nSig}::${eSig}::exp[${expandedSig}]::pg[${planGateSig}]`;
+  }, [flowId, scopeKey, isTemplateScope, scopeNodes, scopeEdges, expandedSig, planGateSig]);
 
   // 同步当前作用域的 React Flow 节点与边（支持原地可展开复合子图 + 动态包围盒排布）
   useEffect(() => {
@@ -947,6 +999,20 @@ export function FlowTopologyGraph({
       });
     }
 
+    // 为未展开的复合容器与含待确认展开计划的节点补充精确高度估算，防止纵向重叠
+    for (const n of scopeNodes) {
+      if (measuredSizes[n.node_key]) continue;
+      if (n.kind === "start" || n.kind === "end") continue;
+      const width = computeNodeCardWidth(resolveOutputs(n).length, TOPO_NODE_BASE_WIDTH);
+      if (planGateByNodeKey.has(n.node_key)) {
+        measuredSizes[n.node_key] = { width, height: 204 };
+      } else if (n.kind === "workflow" && n.is_dynamic) {
+        measuredSizes[n.node_key] = { width, height: 176 };
+      } else if (n.kind === "workflow" || n.is_dynamic) {
+        measuredSizes[n.node_key] = { width, height: 156 };
+      }
+    }
+
     // 2. 使用精确 measuredSizes 排布外层作用域节点（确保展开后的复合子图不与兄弟节点重叠）
     let positions = layoutCacheRef.current.get(structureSig);
     if (!positions) {
@@ -967,7 +1033,7 @@ export function FlowTopologyGraph({
         centerX: 260,
         topY: 28,
         hGap: 48,
-        vGap: 56,
+        vGap: 64,
         cardWidth: TOPO_NODE_BASE_WIDTH,
         cardHeight: TOPO_NODE_HEIGHT,
         controlSize: { ...TOPO_CONTROL_SIZE },
@@ -1379,27 +1445,22 @@ export function FlowTopologyGraph({
 
   return (
     <div className="zf-topo-shell">
-      {/* 待确认动态展开 PlanGate 提示条 */}
+      {/* 待确认动态展开计划提示条（单行紧凑） */}
       {pendingPlanGates.length > 0 && (
         <div className="zf-ghost-alert-bar">
           <div className="zf-ghost-alert-left">
-            <GitFork size={14} style={{ flexShrink: 0 }} />
-            <span>
-              <strong>{pendingPlanGates.length} 个动态容器待确认展开计划</strong>
-              <span className="zf-text-muted" style={{ marginLeft: 8 }}>
-                可在启动前调整依赖连线、单任务模型与最大并发数
-              </span>
-            </span>
+            <GitFork size={14} strokeWidth={1.5} style={{ flexShrink: 0 }} />
+            <strong>待确认展开计划</strong>
           </div>
           <div className="zf-ghost-alert-actions">
             {pendingPlanGates.map((apr) => (
               <Button
                 key={apr.approval_id}
-                variant="primary"
-                size="xs"
+                variant="secondary"
+                size="sm"
                 onClick={() => setGhostApprovalId(apr.approval_id)}
               >
-                <GitFork size={12} /> 审核「{apr.node_key}」展开计划 (
+                审核 {apr.node_key} (
                 {apr.payload.kind === "plan_gate" ? apr.payload.tasks.length : 0})
               </Button>
             ))}
@@ -1407,14 +1468,14 @@ export function FlowTopologyGraph({
         </div>
       )}
 
-      <div className="zf-topo-canvas-host">
-        {/* 画布左上角悬浮工具条：原地展开复合子图 + 事务型运行期热插节点 */}
+      <div className="zf-topo-canvas-host" ref={canvasHostRef}>
+        {/* 画布左上角悬浮工具条 */}
         <div className="zf-topo-left-actions">
           {expandableContainerKeys.length > 0 && (
             <Button
               variant="secondary"
-              size="xs"
-              title={anyGroupExpanded ? "折叠所有已展开的复合子图" : "在当前画布原地展开所有工作流/动态子图"}
+              size="sm"
+              title={anyGroupExpanded ? "折叠所有子图" : "展开所有子图"}
               onClick={() => {
                 if (anyGroupExpanded) {
                   setExpandedGroups({});
@@ -1427,11 +1488,11 @@ export function FlowTopologyGraph({
             >
               {anyGroupExpanded ? (
                 <>
-                  <FoldVertical size={12} /> 全部折叠
+                  <FoldVertical size={13} strokeWidth={1.5} /> 折叠子图
                 </>
               ) : (
                 <>
-                  <UnfoldVertical size={12} /> 原地展开子图 ({expandableContainerKeys.length})
+                  <UnfoldVertical size={13} strokeWidth={1.5} /> 展开子图 ({expandableContainerKeys.length})
                 </>
               )}
             </Button>
@@ -1439,11 +1500,11 @@ export function FlowTopologyGraph({
           {canHotMutate && (
             <Button
               variant="secondary"
-              size="xs"
-              title="在当前作用域内事务型插入新任务节点（受 Kahn 无环校验保护）"
+              size="sm"
+              title="在当前作用域插入新任务节点"
               onClick={() => openHotInsertModal()}
             >
-              <Plus size={12} /> 热插节点
+              <Plus size={13} strokeWidth={1.5} /> 插入节点
             </Button>
           )}
         </div>
@@ -1594,7 +1655,7 @@ export function FlowTopologyGraph({
             }}
             onInit={(inst) => {
               rfRef.current = inst;
-              scheduleFitView(0);
+              scheduleDebouncedFitView(120);
             }}
             fitView
             fitViewOptions={{ padding: 0.18 }}

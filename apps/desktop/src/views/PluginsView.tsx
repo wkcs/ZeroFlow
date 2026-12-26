@@ -185,54 +185,50 @@ export function PluginsView({
     }
   };
 
+  const categoryOptions = Object.entries(CATEGORY_LABELS)
+    .map(([value, label]) => ({
+      value,
+      label,
+      count:
+        value === "all"
+          ? plugins.length
+          : plugins.filter((p) => p.category === value).length,
+    }))
+    .filter((opt) => opt.value === "all" || opt.count > 0 || opt.value === category);
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
       <div className="zf-view-header">
-        <div className="zf-view-title-group">
-          <Puzzle size={17} style={{ color: "var(--zf-text-secondary)" }} />
-          <h2 className="zf-view-title">插件</h2>
-          <Badge variant="neutral" className="zf-tabular">
-            {plugins.length}
-          </Badge>
-        </div>
-
-        <div className="zf-view-actions">
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={loading}
-            onClick={() => setImportModalOpen(true)}
-          >
-            <Download size={14} /> 导入资产插件
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled={loading}
-            onClick={() => void handleRefresh()}
-          >
-            <RefreshCw size={14} className={loading ? "zf-spin" : ""} /> 刷新
-          </Button>
-        </div>
-      </div>
-
-      <div>
         <SegmentedControl<string>
           value={category}
           onChange={setCategory}
-          options={Object.entries(CATEGORY_LABELS).map(([value, label]) => ({
-            value,
-            label,
-            count:
-              value === "all"
-                ? plugins.length
-                : plugins.filter((p) => p.category === value).length,
-          }))}
+          options={categoryOptions}
         />
+
+        <div className="zf-view-actions">
+          <Button
+            variant="ghost"
+            size="icon-md"
+            disabled={loading}
+            title="刷新"
+            aria-label="刷新"
+            onClick={() => void handleRefresh()}
+          >
+            <RefreshCw size={14} strokeWidth={1.5} className={loading ? "zf-spin" : ""} />
+          </Button>
+          <Button
+            variant="primary"
+            size="md"
+            disabled={loading}
+            onClick={() => setImportModalOpen(true)}
+          >
+            <Download size={14} strokeWidth={1.5} /> 导入插件
+          </Button>
+        </div>
       </div>
 
       {filtered.length === 0 ? (
-        <EmptyState icon={<Puzzle size={18} />} title="暂无插件" />
+        <EmptyState icon={<Puzzle size={18} strokeWidth={1.5} />} title="暂无插件" />
       ) : (
         <div className="zf-card-grid">
           {filtered.map((p) => {
@@ -245,7 +241,7 @@ export function PluginsView({
                 key={`${p.category}:${p.name}`}
                 variant="subtle"
                 padding="md"
-                style={{ display: "flex", flexDirection: "column", gap: 8 }}
+                className="zf-plugin-card"
               >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                   <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
@@ -275,7 +271,7 @@ export function PluginsView({
                   )}
                 </div>
 
-                <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)", lineHeight: 1.55 }}>
+                <div className="zf-plugin-card-desc">
                   {p.description}
                 </div>
 
@@ -327,22 +323,24 @@ export function PluginsView({
         open={importModalOpen}
         onClose={() => setImportModalOpen(false)}
         title="导入资产插件"
-        subtitle="支持自包含 .zfw 归档包或包含 zfw.toml 的插件目录（自动以插件名建立命名空间隔离）"
+        subtitle="支持 .zfw 插件包或含 zfw.toml 的目录"
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <Button
             variant="primary"
+            size="md"
             disabled={loading}
             onClick={() => void handlePickImport("file")}
           >
-            <Download size={14} /> 导入 .zfw 插件包文件
+            <Download size={14} strokeWidth={1.5} /> 导入 .zfw 插件包
           </Button>
           <Button
             variant="secondary"
+            size="md"
             disabled={loading}
             onClick={() => void handlePickImport("directory")}
           >
-            <FolderInput size={14} /> 导入未打包资产插件目录
+            <FolderInput size={14} strokeWidth={1.5} /> 导入插件目录
           </Button>
         </div>
       </Modal>

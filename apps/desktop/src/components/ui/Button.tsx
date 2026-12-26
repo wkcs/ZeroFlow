@@ -8,7 +8,7 @@ export type ButtonVariant =
   | "danger"
   | "success";
 
-export type ButtonSize = "xs" | "sm" | "md" | "icon";
+export type ButtonSize = "xs" | "sm" | "md" | "icon" | "icon-md";
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant;

@@ -121,7 +121,7 @@ export function FlowLaunchForm({
         <Field label="任务说明（可选）">
           <Textarea
             rows={compact ? 3 : 4}
-            placeholder="输入本次工程工作流的原始需求或目标（也可进入后直接向编排 Agent 发送）"
+            placeholder="输入需求或目标"
             value={typeof values.requirement === "string" ? values.requirement : ""}
             onChange={(e) => setField("requirement", e.target.value)}
           />
@@ -195,7 +195,7 @@ export function FlowLaunchForm({
           onClick={() => setShowAdvanced((prev) => !prev)}
         >
           {showAdvanced ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-          <span>高级启动选项（自定义会话 ID）</span>
+          <span>自定义会话 ID</span>
         </button>
 
         {showAdvanced && (

@@ -9,7 +9,6 @@ import {
   Clock,
   GitBranch,
   GitMerge,
-  HeartPulse,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -29,6 +28,7 @@ import {
   Input,
   Panel,
   PanelBody,
+  PanelFooter,
   PanelHeader,
   SegmentedControl,
   Select,
@@ -62,37 +62,37 @@ const CHANNEL_KIND_OPTIONS: Array<{
 }> = [
   {
     value: "feishu",
-    label: "飞书机器人 (Feishu)",
+    label: "飞书",
     placeholder: "https://open.feishu.cn/open-apis/bot/v2/hook/...",
   },
   {
     value: "dingtalk",
-    label: "钉钉机器人 (DingTalk)",
+    label: "钉钉",
     placeholder: "https://oapi.dingtalk.com/robot/send?access_token=...",
   },
   {
     value: "wecom",
-    label: "企业微信 (WeCom)",
+    label: "企业微信",
     placeholder: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...",
   },
   {
     value: "slack",
-    label: "Slack Incoming Webhook",
+    label: "Slack",
     placeholder: "https://hooks.slack.com/services/...",
   },
   {
     value: "webhook",
-    label: "通用 Webhook (JSON + HMAC)",
+    label: "自定义 Webhook",
     placeholder: "https://hooks.example.com/zeroflow",
   },
 ];
 
 const NOTIF_EVENT_OPTIONS: Array<{ id: string; label: string }> = [
-  { id: "approval", label: "等待人工审批 / PlanGate / 评审" },
-  { id: "failed", label: "节点或工作流失败" },
-  { id: "completed", label: "工作流完成" },
-  { id: "conflict", label: "Worktree 合并冲突" },
-  { id: "watchdog", label: "Watchdog 语义失活告警" },
+  { id: "approval", label: "待审批" },
+  { id: "failed", label: "失败" },
+  { id: "completed", label: "完成" },
+  { id: "conflict", label: "合并冲突" },
+  { id: "watchdog", label: "失活告警" },
 ];
 
 const AUTONOMY_LABELS: Record<string, { label: string; variant: "neutral" | "info" | "dynamic" }> = {
@@ -339,290 +339,302 @@ export function OpsConsoleView({
     [metrics]
   );
 
+  const enabledChannelsCount = channels.filter((c) => c.enabled).length;
+
   return (
     <div className="zf-ops-root">
+      {/* 单行紧凑顶栏：去除重复大标题与无关常驻角标，右侧动态放置当前页专属动作 */}
       <div className="zf-view-header">
         <div className="zf-view-title-group">
-          <HeartPulse size={17} style={{ color: "var(--zf-ok)" }} />
-          <h2 className="zf-view-title">长时运维与工程度量</h2>
-          <Badge variant={healthItems.length > 0 ? "info" : "neutral"} className="zf-tabular">
-            {healthItems.length} 活跃/异常观测点
-          </Badge>
-        </div>
-
-        <div className="zf-view-actions">
           <SegmentedControl<OpsSection>
             value={section}
             onChange={setSection}
             options={[
-              { value: "health", label: "看门狗健康", icon: <Activity size={13} /> },
-              { value: "worktrees", label: "Worktree 池", icon: <GitBranch size={13} /> },
-              { value: "metrics", label: "度量与成本", icon: <BarChart3 size={13} /> },
+              {
+                value: "health",
+                label: "运行健康",
+                icon: <Activity size={13} strokeWidth={1.5} />,
+                count: healthItems.length > 0 ? healthItems.length : undefined,
+              },
+              { value: "worktrees", label: "Worktree", icon: <GitBranch size={13} strokeWidth={1.5} /> },
+              { value: "metrics", label: "工程度量", icon: <BarChart3 size={13} strokeWidth={1.5} /> },
               {
                 value: "notifications",
-                label: "外部告警",
-                icon: <Bell size={13} />,
-                count: channels.filter((c) => c.enabled).length || undefined,
+                label: "告警通道",
+                icon: <Bell size={13} strokeWidth={1.5} />,
+                count: enabledChannelsCount > 0 ? enabledChannelsCount : undefined,
               },
             ]}
           />
         </div>
-      </div>
 
-      {/* Tab 1: Watchdog 实时健康监控 */}
-      {section === "health" && (
-        <Panel style={{ flex: 1, minHeight: 0 }}>
-          <PanelHeader
-            title="Watchdog 实时语义心跳与断点恢复台"
-            icon={<HeartPulse size={14} style={{ color: "var(--zf-ok)" }} />}
-            actions={
-              <Button variant="ghost" size="xs" disabled={loadingHealth} onClick={() => void loadHealth()}>
-                <RefreshCw size={12} className={loadingHealth ? "zf-spin" : ""} /> 刷新（每 5s 自动同步）
-              </Button>
-            }
-          />
-          <PanelBody style={{ gap: 10 }}>
-            {healthItems.length === 0 ? (
-              <EmptyState
-                icon={<CheckCircle2 size={20} />}
-                title="所有托管工程工作流健康平稳"
-                description="当前没有正在超时、阻塞、中断或失败的节点。当有工作流运行时，这里会实时展示每个执行单元的耗时与 Watchdog 语义失活水位。"
-              />
-            ) : (
-              healthItems.map((item) => {
-                const ratio = Math.min(
-                  100,
-                  Math.round((item.elapsed_secs / Math.max(30, item.stall_timeout_secs)) * 100)
-                );
-                const tone =
-                  item.status === "failed" || item.status === "interrupted" || ratio >= 90
-                    ? "is-err"
-                    : ratio >= 65 || item.status.includes("waiting")
-                    ? "is-warn"
-                    : "is-ok";
-                const prof = AUTONOMY_LABELS[item.autonomy_profile] ?? AUTONOMY_LABELS.standard;
-                return (
-                  <Card key={`${item.flow_id}::${item.node_key}`} variant="subtle" padding="sm" className="zf-ops-health-card">
-                    <div className="zf-ops-health-head">
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
-                        <StatusBadge status={item.status} />
-                        <strong>{item.node_title}</strong>
-                        <code className="zf-inline-code">{item.node_key}</code>
-                        <Badge variant={prof.variant}>
-                          <Shield size={10} /> {prof.label}
-                        </Badge>
-                        <Badge variant="neutral" mono>
-                          {item.runtime_id}
-                          {item.model_id ? ` · ${item.model_id}` : ""}
-                        </Badge>
-                      </div>
+        <div className="zf-view-actions">
+          {section === "health" && (
+            <Button
+              variant="ghost"
+              size="icon-md"
+              disabled={loadingHealth}
+              title="刷新（每 5 秒自动同步）"
+              aria-label="刷新"
+              onClick={() => void loadHealth()}
+            >
+              <RefreshCw size={14} strokeWidth={1.5} className={loadingHealth ? "zf-spin" : ""} />
+            </Button>
+          )}
 
-                      <div style={{ display: "inline-flex", gap: 6, flexShrink: 0 }}>
-                        <Button
-                          variant="secondary"
-                          size="xs"
-                          onClick={() => onJumpToFlowNode(item.workspace_id, item.flow_id, item.node_key)}
-                        >
-                          <ArrowUpRight size={11} /> 定位画布
-                        </Button>
-                        {["running", "expanding", "verifying"].includes(item.status) && (
-                          <Button
-                            variant="danger"
-                            size="xs"
-                            onClick={async () => {
-                              await api.interruptNode(item.workspace_id, item.flow_id, item.node_key);
-                              toast.info(`已中止节点 ${item.node_title}`);
-                              await loadHealth();
-                            }}
-                          >
-                            <Square size={10} fill="currentColor" /> 中止
-                          </Button>
-                        )}
-                        {["interrupted", "failed"].includes(item.status) && (
-                          <Button
-                            variant="primary"
-                            size="xs"
-                            onClick={async () => {
-                              await api.recoverFlow(item.workspace_id, item.flow_id);
-                              toast.ok(`已对 ${item.flow_id} 执行断点恢复`);
-                              await loadHealth();
-                            }}
-                          >
-                            <RotateCcw size={11} /> 断点续跑
-                          </Button>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="zf-ops-health-meta">
-                      <span>
-                        {item.workspace_name} · {item.workflow_name} ({item.flow_id})
-                      </span>
-                      <span className="zf-mono zf-tabular">
-                        尝试 #{item.attempts} · 返工 {item.rework_count} · 耗时 {formatDurationSec(item.elapsed_secs)} / Watchdog 上限 {formatDurationSec(item.stall_timeout_secs)}
-                      </span>
-                    </div>
-
-                    <div className="zf-ops-bar-track">
-                      <div className={`zf-ops-bar-fill ${tone}`} style={{ width: `${Math.max(4, ratio)}%` }} />
-                    </div>
-                  </Card>
-                );
-              })
-            )}
-          </PanelBody>
-        </Panel>
-      )}
-
-      {/* Tab 2: Git Worktree 生命周期台 */}
-      {section === "worktrees" && (
-        <Panel style={{ flex: 1, minHeight: 0 }}>
-          <PanelHeader
-            title="Git Worktree 隔离工作区生命周期管理台"
-            icon={<GitBranch size={14} style={{ color: "var(--zf-info)" }} />}
-            actions={
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                <Select
-                  value={wtWsId}
-                  onChange={(e) => setWtWsId(e.target.value)}
-                  style={{ minWidth: 180 }}
-                >
+          {section === "worktrees" && (
+            <>
+              <div style={{ width: 160 }}>
+                <Select value={wtWsId} onChange={(e) => setWtWsId(e.target.value)}>
                   {workspaces.map((w) => (
                     <option key={w.id} value={w.id}>
                       {w.name}
                     </option>
                   ))}
                 </Select>
+              </div>
+              <div style={{ width: 120 }}>
                 <Input
                   value={mergeTargetBranch}
                   onChange={(e) => setMergeTargetBranch(e.target.value)}
-                  placeholder="合入目标分支 (main)"
-                  style={{ width: 130 }}
+                  placeholder="目标分支"
                 />
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  disabled={loadingWt || !wtWsId}
-                  onClick={() => void loadWorktrees(wtWsId)}
-                >
-                  <RefreshCw size={12} className={loadingWt ? "zf-spin" : ""} /> 扫描
-                </Button>
               </div>
-            }
-          />
-          <PanelBody style={{ gap: 10 }}>
-            {worktrees.length === 0 ? (
+              <Button
+                variant="ghost"
+                size="icon-md"
+                disabled={loadingWt || !wtWsId}
+                title="扫描 Worktree"
+                aria-label="扫描"
+                onClick={() => void loadWorktrees(wtWsId)}
+              >
+                <RefreshCw size={14} strokeWidth={1.5} className={loadingWt ? "zf-spin" : ""} />
+              </Button>
+            </>
+          )}
+
+          {section === "metrics" && (
+            <>
+              <div style={{ width: 240 }}>
+                <Select value={metricsFlowId} onChange={(e) => setMetricsFlowId(e.target.value)}>
+                  <option value="all">全部项目聚合</option>
+                  {flowOverviews.map((o) => (
+                    <option key={o.flow.flow_id} value={o.flow.flow_id}>
+                      {o.workspace_name} · {o.flow.workflow_name}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+              <Button
+                variant="ghost"
+                size="icon-md"
+                disabled={loadingMetrics}
+                title="刷新度量"
+                aria-label="刷新"
+                onClick={() => void loadMetrics(metricsFlowId)}
+              >
+                <RefreshCw size={14} strokeWidth={1.5} className={loadingMetrics ? "zf-spin" : ""} />
+              </Button>
+            </>
+          )}
+
+          {section === "notifications" && selectedChId !== null && (
+            <Button variant="secondary" size="md" onClick={() => selectChannelForEdit(null)}>
+              <Plus size={14} strokeWidth={1.5} /> 新建通道
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {/* Tab 1: 运行健康 */}
+      {section === "health" && (
+        <div className="zf-ops-list-stream">
+          {healthItems.length === 0 ? (
+            <Card padding="lg" style={{ maxWidth: 420, margin: "32px auto" }}>
               <EmptyState
-                icon={<GitBranch size={20} />}
-                title="未检测到 Git Worktree"
-                description="请确认当前项目已初始化 Git 仓库；当工作流开启 `worktree: isolated` 并行裂化任务时，所有隔离工作区都会在此集中纳管。"
+                icon={<CheckCircle2 size={20} strokeWidth={1.5} />}
+                title="暂无异常节点"
+                description="所有运行中的工作流状态正常。"
               />
-            ) : (
-              worktrees.map((wt) => (
-                <Card key={wt.path} variant="subtle" padding="sm" className="zf-ops-wt-card">
+            </Card>
+          ) : (
+            healthItems.map((item) => {
+              const ratio = Math.min(
+                100,
+                Math.round((item.elapsed_secs / Math.max(30, item.stall_timeout_secs)) * 100)
+              );
+              const tone =
+                item.status === "failed" || item.status === "interrupted" || ratio >= 90
+                  ? "is-err"
+                  : ratio >= 65 || item.status.includes("waiting")
+                  ? "is-warn"
+                  : "is-ok";
+              const prof = AUTONOMY_LABELS[item.autonomy_profile] ?? AUTONOMY_LABELS.standard;
+              return (
+                <Card key={`${item.flow_id}::${item.node_key}`} padding="md" className="zf-ops-health-card">
                   <div className="zf-ops-health-head">
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
-                      <Badge variant={wt.is_main ? "accent" : wt.is_zeroflow ? "dynamic" : "neutral"}>
-                        {wt.is_main ? "主工作区" : wt.is_zeroflow ? "ZeroFlow 隔离区" : "外部 Worktree"}
+                      <StatusBadge status={item.status} />
+                      <strong>{item.node_title}</strong>
+                      <code className="zf-inline-code">{item.node_key}</code>
+                      <Badge variant={prof.variant}>
+                        <Shield size={10} /> {prof.label}
                       </Badge>
-                      <strong className="zf-mono">{wt.branch || "(detached)"}</strong>
-                      <code className="zf-inline-code">{wt.head_oid}</code>
-                      {wt.ahead_commits > 0 && (
-                        <Badge variant="ok" mono>
-                          +{wt.ahead_commits} commits
-                        </Badge>
-                      )}
-                      {wt.dirty_files_count > 0 && (
-                        <Badge variant="warn" mono>
-                          {wt.dirty_files_count} 处未提交改动
-                        </Badge>
-                      )}
-                      {wt.has_conflict && (
-                        <Badge variant="err">
-                          <AlertTriangle size={10} /> 存在冲突
-                        </Badge>
-                      )}
+                      <Badge variant="neutral" mono>
+                        {item.runtime_id}
+                        {item.model_id ? ` · ${item.model_id}` : ""}
+                      </Badge>
                     </div>
 
-                    {!wt.is_main && (
-                      <div style={{ display: "inline-flex", gap: 6, flexShrink: 0 }}>
-                        {wt.flow_id && (
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            onClick={() => onJumpToFlowNode(wt.workspace_id, wt.flow_id!)}
-                          >
-                            <ArrowUpRight size={11} /> 查看 Flow
-                          </Button>
-                        )}
-                        <Button
-                          variant="primary"
-                          size="xs"
-                          disabled={busyWtPath === wt.path}
-                          onClick={() => void handleMergeWorktree(wt)}
-                        >
-                          <GitMerge size={11} /> 合入 {mergeTargetBranch || "main"}
-                        </Button>
+                    <div style={{ display: "inline-flex", gap: 6, flexShrink: 0 }}>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => onJumpToFlowNode(item.workspace_id, item.flow_id, item.node_key)}
+                      >
+                        <ArrowUpRight size={12} strokeWidth={1.5} /> 定位节点
+                      </Button>
+                      {["running", "expanding", "verifying"].includes(item.status) && (
                         <Button
                           variant="danger"
-                          size="xs"
-                          disabled={busyWtPath === wt.path}
-                          onClick={() => void handleRemoveWorktree(wt, wt.dirty_files_count > 0)}
+                          size="sm"
+                          onClick={async () => {
+                            await api.interruptNode(item.workspace_id, item.flow_id, item.node_key);
+                            toast.info(`已中止节点 ${item.node_title}`);
+                            await loadHealth();
+                          }}
                         >
-                          <Trash2 size={11} /> {wt.dirty_files_count > 0 ? "强制清理" : "释放"}
+                          <Square size={10} fill="currentColor" /> 中止
                         </Button>
-                      </div>
+                      )}
+                      {["interrupted", "failed"].includes(item.status) && (
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          onClick={async () => {
+                            await api.recoverFlow(item.workspace_id, item.flow_id);
+                            toast.ok(`已对 ${item.flow_id} 执行断点恢复`);
+                            await loadHealth();
+                          }}
+                        >
+                          <RotateCcw size={12} strokeWidth={1.5} /> 恢复
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="zf-ops-health-meta">
+                    <span>
+                      {item.workspace_name} · {item.workflow_name}
+                    </span>
+                    <span className="zf-mono zf-tabular">
+                      第 {item.attempts} 次 · 返工 {item.rework_count} · {formatDurationSec(item.elapsed_secs)} / {formatDurationSec(item.stall_timeout_secs)}
+                    </span>
+                  </div>
+
+                  <div className="zf-ops-bar-track">
+                    <div className={`zf-ops-bar-fill ${tone}`} style={{ width: `${Math.max(4, ratio)}%` }} />
+                  </div>
+                </Card>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {/* Tab 2: Worktree 池 */}
+      {section === "worktrees" && (
+        <div className="zf-ops-list-stream">
+          {worktrees.length === 0 ? (
+            <Card padding="lg" style={{ maxWidth: 420, margin: "32px auto" }}>
+              <EmptyState
+                icon={<GitBranch size={20} strokeWidth={1.5} />}
+                title="暂无隔离 Worktree"
+                description="并行任务开启隔离模式后会在此列出。"
+              />
+            </Card>
+          ) : (
+            worktrees.map((wt) => (
+              <Card key={wt.path} padding="md" className="zf-ops-wt-card">
+                <div className="zf-ops-health-head">
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
+                    <Badge variant={wt.is_main ? "accent" : wt.is_zeroflow ? "dynamic" : "neutral"}>
+                      {wt.is_main ? "主工作区" : wt.is_zeroflow ? "隔离区" : "外部"}
+                    </Badge>
+                    <strong className="zf-mono">{wt.branch || "(detached)"}</strong>
+                    <code className="zf-inline-code">{wt.head_oid}</code>
+                    {wt.ahead_commits > 0 && (
+                      <Badge variant="ok" mono>
+                        +{wt.ahead_commits}
+                      </Badge>
+                    )}
+                    {wt.dirty_files_count > 0 && (
+                      <Badge variant="warn" mono>
+                        {wt.dirty_files_count} 未提交
+                      </Badge>
+                    )}
+                    {wt.has_conflict && (
+                      <Badge variant="err">
+                        <AlertTriangle size={10} /> 冲突
+                      </Badge>
                     )}
                   </div>
 
-                  <div className="zf-mono zf-text-2xs zf-text-muted">{wt.path}</div>
-
-                  {wt.dirty_preview.length > 0 && (
-                    <pre className="zf-ops-dirty-pre">{wt.dirty_preview.join("\n")}</pre>
+                  {!wt.is_main && (
+                    <div style={{ display: "inline-flex", gap: 6, flexShrink: 0 }}>
+                      {wt.flow_id && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => onJumpToFlowNode(wt.workspace_id, wt.flow_id!)}
+                        >
+                          <ArrowUpRight size={12} strokeWidth={1.5} /> 查看
+                        </Button>
+                      )}
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={busyWtPath === wt.path}
+                        onClick={() => void handleMergeWorktree(wt)}
+                      >
+                        <GitMerge size={12} strokeWidth={1.5} /> 合入 {mergeTargetBranch || "main"}
+                      </Button>
+                      <Button
+                        variant="danger"
+                        size="sm"
+                        disabled={busyWtPath === wt.path}
+                        onClick={() => void handleRemoveWorktree(wt, wt.dirty_files_count > 0)}
+                      >
+                        <Trash2 size={12} strokeWidth={1.5} /> {wt.dirty_files_count > 0 ? "强制清理" : "释放"}
+                      </Button>
+                    </div>
                   )}
-                </Card>
-              ))
-            )}
-          </PanelBody>
-        </Panel>
+                </div>
+
+                <div className="zf-mono zf-text-2xs zf-text-muted">{wt.path}</div>
+
+                {wt.dirty_preview.length > 0 && (
+                  <pre className="zf-ops-dirty-pre">{wt.dirty_preview.join("\n")}</pre>
+                )}
+              </Card>
+            ))
+          )}
+        </div>
       )}
 
-      {/* Tab 3: 工程度量与成本看板 */}
+      {/* Tab 3: 工程度量与成本 */}
       {section === "metrics" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 12, flex: 1, minHeight: 0, overflowY: "auto" }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <Select
-              value={metricsFlowId}
-              onChange={(e) => setMetricsFlowId(e.target.value)}
-              style={{ maxWidth: 340 }}
-            >
-              <option value="all">全局跨项目聚合度量</option>
-              {flowOverviews.map((o) => (
-                <option key={o.flow.flow_id} value={o.flow.flow_id}>
-                  {o.workspace_name} · {o.flow.workflow_name} ({o.flow.flow_id})
-                </option>
-              ))}
-            </Select>
-            <Button
-              variant="ghost"
-              size="xs"
-              disabled={loadingMetrics}
-              onClick={() => void loadMetrics(metricsFlowId)}
-            >
-              <RefreshCw size={12} className={loadingMetrics ? "zf-spin" : ""} /> 刷新指标
-            </Button>
-          </div>
-
+        <div style={{ display: "flex", flexDirection: "column", gap: 16, flex: 1, minHeight: 0, overflowY: "auto" }}>
           {metrics && (
             <>
               <div className="zf-telemetry-strip">
                 <div className="zf-telemetry-cell">
-                  <span className="zf-tower-kpi-label">一次通过率 (FPY)</span>
+                  <span className="zf-tower-kpi-label">一次通过率</span>
                   <strong className="zf-tower-kpi-val zf-tabular" style={{ color: "var(--zf-ok-fg)" }}>
                     {metrics.first_pass_rate.toFixed(1)}%
                   </strong>
                   <span className="zf-tower-kpi-sub zf-tabular">
-                    共 {metrics.total_runs} 次节点执行 · 失败 {metrics.failed_runs}
+                    {metrics.total_runs} 次执行 · {metrics.failed_runs} 失败
                   </span>
                 </div>
 
@@ -632,37 +644,37 @@ export function OpsConsoleView({
                     {formatDurationMs(metrics.avg_node_duration_ms)}
                   </strong>
                   <span className="zf-tower-kpi-sub zf-tabular">
-                    累计执行 {formatDurationMs(metrics.total_duration_ms)}
+                    总耗时 {formatDurationMs(metrics.total_duration_ms)}
                   </span>
                 </div>
 
                 <div className="zf-telemetry-cell">
-                  <span className="zf-tower-kpi-label">容错重试 / 返工</span>
+                  <span className="zf-tower-kpi-label">重试 / 返工</span>
                   <strong className="zf-tower-kpi-val zf-tabular">
                     {metrics.total_retries} / {metrics.total_reworks}
                   </strong>
                   <span className="zf-tower-kpi-sub zf-tabular">
-                    自动重试 {metrics.total_retries} · 模型降级 {metrics.total_fallbacks}
+                    降级 {metrics.total_fallbacks} 次
                   </span>
                 </div>
 
                 <div className="zf-telemetry-cell">
-                  <span className="zf-tower-kpi-label">估算 Token 与成本</span>
+                  <span className="zf-tower-kpi-label">估算成本</span>
                   <strong className="zf-tower-kpi-val zf-tabular">
                     ${metrics.total_estimated_cost_usd.toFixed(3)}
                   </strong>
                   <span className="zf-tower-kpi-sub zf-tabular">
-                    In {formatTokens(metrics.total_input_tokens)} · Out {formatTokens(metrics.total_output_tokens)}
+                    输入 {formatTokens(metrics.total_input_tokens)} · 输出 {formatTokens(metrics.total_output_tokens)}
                   </span>
                 </div>
               </div>
 
               <div className="zf-ops-metrics-grid">
                 <Panel>
-                  <PanelHeader title="按 Runtime / 模型执行分布" icon={<BarChart3 size={14} />} />
+                  <PanelHeader title="运行时与模型分布" icon={<BarChart3 size={14} strokeWidth={1.5} />} />
                   <PanelBody style={{ gap: 12 }}>
                     {metrics.by_runtime.length === 0 ? (
-                      <div className="zf-text-xs zf-text-muted">暂无节点执行遥测记录</div>
+                      <div className="zf-text-xs zf-text-muted">暂无记录</div>
                     ) : (
                       metrics.by_runtime.map((b, idx) => {
                         const pct = Math.max(8, Math.round((b.runs / maxRuntimeRuns) * 100));
@@ -691,10 +703,10 @@ export function OpsConsoleView({
                 </Panel>
 
                 <Panel>
-                  <PanelHeader title="节点耗时瓶颈排行" icon={<Clock size={14} />} />
+                  <PanelHeader title="节点耗时排行" icon={<Clock size={14} strokeWidth={1.5} />} />
                   <PanelBody style={{ gap: 6 }}>
                     {metrics.by_node.length === 0 ? (
-                      <div className="zf-text-xs zf-text-muted">暂无节点瓶颈数据</div>
+                      <div className="zf-text-xs zf-text-muted">暂无记录</div>
                     ) : (
                       metrics.by_node.slice(0, 8).map((n) => (
                         <div key={n.node_key} className="zf-ops-node-row">
@@ -715,25 +727,17 @@ export function OpsConsoleView({
         </div>
       )}
 
-      {/* Tab 4: 外部异步告警通道 */}
+      {/* Tab 4: 告警通道 */}
       {section === "notifications" && (
         <div className="zf-config-split">
           <Panel>
-            <PanelHeader
-              title="外部异步告警通道"
-              icon={<Bell size={14} />}
-              actions={
-                <Button variant="primary" size="xs" onClick={() => selectChannelForEdit(null)}>
-                  <Plus size={12} /> 新建通道
-                </Button>
-              }
-            />
+            <PanelHeader title="已配置通道" icon={<Bell size={14} strokeWidth={1.5} />} />
             <PanelBody style={{ gap: 8 }}>
               {channels.length === 0 ? (
                 <EmptyState
-                  icon={<Bell size={18} />}
-                  title="尚未配置外部告警通道"
-                  description="支持接入飞书、钉钉、企业微信、Slack 与自定义 Webhook。无人值守过夜运行时，审批阻塞或异常失败会秒级推送到手机。"
+                  icon={<Bell size={18} strokeWidth={1.5} />}
+                  title="暂未配置告警通道"
+                  description="支持飞书、钉钉、企业微信、Slack 与自定义 Webhook。"
                 />
               ) : (
                 channels.map((ch) => (
@@ -767,22 +771,22 @@ export function OpsConsoleView({
 
           <Panel>
             <PanelHeader
-              title={selectedChId ? "编辑外部告警通道" : "新建外部告警通道"}
-              icon={<Send size={14} />}
+              title={selectedChId ? "编辑通道" : "新建通道"}
+              icon={<Send size={14} strokeWidth={1.5} />}
               actions={
                 selectedChId ? (
                   <div style={{ display: "inline-flex", gap: 6 }}>
                     <Button
                       variant="secondary"
-                      size="xs"
+                      size="sm"
                       disabled={testingChId === selectedChId}
                       onClick={() => void handleTestChannel(selectedChId)}
                     >
-                      <Send size={11} /> {testingChId === selectedChId ? "发送中..." : "发送测试推送"}
+                      <Send size={12} strokeWidth={1.5} /> {testingChId === selectedChId ? "发送中..." : "测试推送"}
                     </Button>
                     <Button
                       variant="danger"
-                      size="xs"
+                      size="sm"
                       onClick={async () => {
                         await api.deleteNotificationChannel(selectedChId);
                         await loadChannels();
@@ -790,7 +794,7 @@ export function OpsConsoleView({
                         toast.info("已删除告警通道");
                       }}
                     >
-                      <Trash2 size={11} /> 删除
+                      <Trash2 size={12} strokeWidth={1.5} /> 删除
                     </Button>
                   </div>
                 ) : undefined
@@ -802,10 +806,10 @@ export function OpsConsoleView({
                   <Input
                     value={chName}
                     onChange={(e) => setChName(e.target.value)}
-                    placeholder="例如：研发值守飞书群"
+                    placeholder="研发值守飞书群"
                   />
                 </Field>
-                <Field label="平台协议">
+                <Field label="平台">
                   <Select
                     value={chKind}
                     onChange={(e) => setChKind(e.target.value as NotificationChannelKind)}
@@ -830,19 +834,16 @@ export function OpsConsoleView({
                 />
               </Field>
 
-              <Field
-                label="签名密钥 Secret（可选）"
-                hint="飞书自动计算 timestamp+sign；通用 Webhook 自动附加 X-ZeroFlow-Signature: sha256=..."
-              >
+              <Field label="签名密钥" hint="可选">
                 <Input
                   type="password"
                   value={chSecret}
                   onChange={(e) => setChSecret(e.target.value)}
-                  placeholder="留空表示不启用 HMAC 签名"
+                  placeholder="留空不启用 HMAC 签名"
                 />
               </Field>
 
-              <Field label="触发推送的事件类型">
+              <Field label="订阅事件">
                 <div className="zf-studio-toggle-chips">
                   {NOTIF_EVENT_OPTIONS.map((ev) => {
                     const active = chEvents.includes(ev.id);
@@ -870,15 +871,15 @@ export function OpsConsoleView({
                   checked={chEnabled}
                   onChange={(e) => setChEnabled(e.target.checked)}
                 />
-                <span>启用该外部告警通道（命中订阅事件时后台异步推送）</span>
+                <span>启用通道</span>
               </label>
-
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                <Button variant="primary" disabled={savingCh} onClick={() => void handleSaveChannel()}>
-                  <Save size={13} /> {savingCh ? "保存中..." : "保存通道配置"}
-                </Button>
-              </div>
             </PanelBody>
+            <PanelFooter>
+              <div />
+              <Button variant="primary" size="md" disabled={savingCh} onClick={() => void handleSaveChannel()}>
+                <Save size={14} strokeWidth={1.5} /> {savingCh ? "保存中..." : "保存"}
+              </Button>
+            </PanelFooter>
           </Panel>
         </div>
       )}

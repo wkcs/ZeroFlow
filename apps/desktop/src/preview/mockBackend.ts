@@ -1284,9 +1284,9 @@ const state: {
     {
       id: "feature-delivery",
       name: "全栈特性端到端交付流",
-      version: "1.2.0",
+      version: "2.0.0",
       publisher: "zeroflow.official",
-      description: "包含需求澄清、架构设计、dynamic_dag 自动任务拆分与 Gerrit 产物门禁的完整工程交付流。",
+      description: "包含需求澄清、架构设计、动态任务拆分与产物评审门禁的完整工程交付流。",
       tags: ["engineering", "dynamic-dag", "gerrit"],
       archive_rel_path: "builtins/workflows/feature-delivery.zfw",
       blake3: "8b31e9f0c4128a7d6f552194a0bcde8177204f9a",
@@ -3323,11 +3323,11 @@ export const mockBackend = {
   listWatchdogHealth: async (): Promise<WatchdogHealthItem[]> => [
     {
       workspace_id: "ws-demo",
-      workspace_name: "ZeroFlow Demo",
+      workspace_name: "ZeroFlow Core",
       flow_id: "20261205-001",
-      workflow_name: "标准特性研发交付流",
-      node_key: "dev-tasks/token-layer",
-      node_title: "三层设计 Token 引擎",
+      workflow_name: "全栈特性端到端交付流",
+      node_key: "dev-tasks/auth-token",
+      node_title: "认证令牌与租约模块",
       runtime_id: "codex",
       model_id: "gpt-5-codex",
       status: "running",
@@ -3602,7 +3602,7 @@ export const mockBackend = {
     const plugins: AssetPluginSummary[] = [
       {
         plugin_id: "feature-delivery",
-        name: "标准特性研发交付流",
+        name: "全栈特性端到端交付流",
         version: "3.0.0",
         publisher: "ed25519:official",
         description: "官方自包含研发交付资产插件",
@@ -3633,7 +3633,7 @@ export const mockBackend = {
       tags: m.tags,
       source_kind: m.id === "feature-delivery" ? "official_plugin" : "custom",
       plugin_id: m.id === "feature-delivery" ? "feature-delivery" : null,
-      plugin_name: m.id === "feature-delivery" ? "标准特性研发交付流" : null,
+      plugin_name: m.id === "feature-delivery" ? "全栈特性端到端交付流" : null,
       namespace: m.id === "feature-delivery" ? "feature-delivery" : null,
       readonly: m.id === "feature-delivery",
       archive_rel_path: m.archive_rel_path,
