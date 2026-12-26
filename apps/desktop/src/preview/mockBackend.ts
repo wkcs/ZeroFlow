@@ -458,7 +458,7 @@ const state: {
       default_reasoning_effort: "medium",
       max_concurrency: 3,
       skills: ["zf-core"],
-      mcps: ["zeroflow-core"],
+      mcps: ["zeroflow-ui"],
       hooks: [],
       cli_tools: ["zf", "cargo"],
       env: {},
@@ -473,7 +473,7 @@ const state: {
       default_reasoning_effort: "medium",
       max_concurrency: 2,
       skills: ["zf-core"],
-      mcps: ["zeroflow-core"],
+      mcps: ["zeroflow-ui"],
       hooks: [],
       cli_tools: ["zf"],
       env: {},
@@ -937,6 +937,77 @@ const state: {
   },
   approvals: [
     {
+      approval_id: "apr-review-105",
+      flow_id: "20261205-001",
+      node_key: "clarify",
+      kind: "artifact_review",
+      status: "pending",
+      payload: {
+        kind: "artifact_review",
+        title: "评审需求规格说明书: prd.md (v2)",
+        artifact_key: "prd",
+        artifact_type: "markdown",
+        patchset_version: 2,
+        compare_from_version: 1,
+      },
+      verdict: null,
+      resume_session_id: "claude-sess-105",
+      created_at: "2026-12-05T15:30:00Z",
+      resolved_at: null,
+    },
+    {
+      approval_id: "apr-ask-106",
+      flow_id: "20261205-001",
+      node_key: "design",
+      kind: "question",
+      status: "pending",
+      payload: {
+        kind: "question",
+        questions: [
+          {
+            header: "架构方案",
+            question: "内置交互工具（提问 / 产物评审 / 权限审批）采用哪种暴露方式？",
+            multi_select: false,
+            options: [
+              {
+                label: "方案 A：CLI-first + 3 工具精简 UI MCP（推荐）",
+                description: "常规流转走 zf CLI，3 个高频 UI 阻塞交互通过 zeroflow-ui MCP 提供结构化输入并保留 1:1 CLI 兜底。",
+                preview: "zeroflow-ui MCP (3 tools):\n  - zf_ask\n  - zf_review_request\n  - zf_permission_request\n其余 11+ 工具全部收敛为 zf CLI",
+              },
+              {
+                label: "方案 B：纯 CLI（零内置 MCP）",
+                description: "所有能力全部走命令行参数或 stdin JSON，彻底移除内置 MCP。",
+                preview: "zf ask --stdin <<'EOF'\n{ \"questions\": [...] }\nEOF",
+              },
+            ],
+          },
+          {
+            header: "验收范围",
+            question: "本次评审需要额外开启哪些核验项？",
+            multi_select: true,
+            options: [
+              {
+                label: "BLAKE3 完整性校验",
+                description: "验证已登记产物未被静默篡改",
+              },
+              {
+                label: "递归子节点交付检查",
+                description: "工作流节点收尾前自动检查全部子节点 .zf-completion.md",
+              },
+              {
+                label: "亮暗双模式对比度审计",
+                description: "在 Codex Graphite / T3 Pulse 的亮暗模式下检查可读性",
+              },
+            ],
+          },
+        ],
+      },
+      verdict: null,
+      resume_session_id: "claude-sess-106",
+      created_at: "2026-12-05T15:26:00Z",
+      resolved_at: null,
+    },
+    {
       approval_id: "apr-review-104",
       flow_id: "20261205-002",
       node_key: "patch",
@@ -1035,6 +1106,26 @@ const state: {
     },
   ],
   threads: [
+    {
+      thread_id: "thr-prd-001",
+      flow_id: "20261205-001",
+      artifact_key: "prd",
+      patchset_version: 2,
+      file_path: "review/prd.md",
+      side: "new",
+      line_start: 15,
+      line_end: 18,
+      quoted_snippet: "2. **交付件即时预览**：支持 Markdown 渲染预览、代码 Diff 着色与二进制图片/PDF 预览",
+      severity: "suggestion",
+      status: "open",
+      comments: [
+        {
+          author: "reviewer",
+          created_at: "2026-12-05T15:31:00Z",
+          body: "建议补充说明：Markdown 渲染视图支持按块级原文位置直接添加 Gerrit 风格批注，且代码块需支持 highlight.js 语法高亮。",
+        },
+      ],
+    },
     {
       thread_id: "thr-001",
       flow_id: "20261205-002",
@@ -1544,7 +1635,7 @@ const state: {
       model_id: null,
       reasoning_effort: null,
       skills: ["zf-core", "zf-orchestrator"],
-      mcps: ["zeroflow-core"],
+      mcps: ["zeroflow-ui"],
       hooks: [
         {
           id: "zf-hook-pre-tool",
@@ -1593,7 +1684,7 @@ const state: {
       model_id: null,
       reasoning_effort: null,
       skills: ["zf-core"],
-      mcps: ["zeroflow-core"],
+      mcps: ["zeroflow-ui"],
       hooks: [
         {
           id: "zf-hook-pre-tool",
@@ -1624,7 +1715,7 @@ const state: {
       description: "Use on every ZeroFlow agent session to enforce context lookup, artifact registration, human approval escalation, and node reporting",
       source: "builtin",
       source_path: null,
-      content_md: "# ZeroFlow Core\nUse `zf_context`, `zf_artifact_register`, `zf_ask`, `zf_node_report`.",
+      content_md: "# ZeroFlow Core\nUse `zf context`, `zf artifact register`, `zf_ask`, `zf_review_request`, `zf node finish`.",
       tags: ["builtin", "core"],
       enabled: true,
       created_at: "2026-12-05T00:00:00Z",
@@ -1636,7 +1727,7 @@ const state: {
       description: "Use on every ZeroFlow orchestrator session to manage DAG dispatch, exit_status gating, deliverable verification, and scope boundaries",
       source: "builtin",
       source_path: null,
-      content_md: "# ZeroFlow Orchestrator\nUse `zf_flow_status`, `zf_dispatch`, `zf_node_complete`, `zf_flow_archive`.",
+      content_md: "# ZeroFlow Orchestrator\nUse `zf flow status`, `zf dispatch run`, `zf node accept`, `zf flow archive`.",
       tags: ["builtin", "core"],
       enabled: true,
       created_at: "2026-12-05T00:00:00Z",
@@ -1645,18 +1736,18 @@ const state: {
   ],
   sharedMcps: [
     {
-      id: "zeroflow-core",
-      name: "ZeroFlow Core MCP",
-      description: "ZeroFlow 内置核心协议 MCP",
+      id: "zeroflow-ui",
+      name: "ZeroFlow UI MCP",
+      description: "ZeroFlow 极简 UI 交互 MCP（仅 zf_ask / zf_review_request / zf_permission_request；编排与交付走 zf CLI）",
       transport: "stdio",
       command: "zf",
-      args: ["mcp"],
+      args: ["ui-mcp"],
       url: null,
       headers: {},
       env: {},
       source: "builtin",
       enabled: true,
-      tags: ["builtin"],
+      tags: ["builtin", "ui"],
       created_at: "2026-12-05T00:00:00Z",
       updated_at: "2026-12-05T00:00:00Z",
     },
@@ -1838,7 +1929,7 @@ export const mockBackend = {
       default_reasoning_effort: null,
       max_concurrency: 3,
       skills: [],
-      mcps: ["zeroflow-core"],
+      mcps: ["zeroflow-ui"],
       hooks: [],
       cli_tools: ["zf"],
       env: {},
@@ -2910,7 +3001,7 @@ export const mockBackend = {
         ])
       ),
       custom_hooks: agent?.hooks.filter((h) => h.kind === "command") ?? [],
-      mcp: Array.from(new Set(["zeroflow-core", ...(ws?.mcps ?? []), ...(agent?.mcps ?? [])])),
+      mcp: Array.from(new Set(["zeroflow-ui", ...(ws?.mcps ?? []), ...(agent?.mcps ?? [])])),
       cli: Array.from(new Set(["zf", ...(ws?.cli_tools ?? []), ...(agent?.cli_tools ?? [])])),
       env: { ...(ws?.env ?? {}), ...(agent?.env ?? {}) },
       disallowed_tools: ["AskUserQuestion", "ask_user"],
@@ -3195,7 +3286,7 @@ export const mockBackend = {
       new Set(["zf-core", ...(input.workflow_skills ?? []), ...(input.node_skills ?? [])])
     );
     const mcp = Array.from(
-      new Set(["zeroflow-core", ...(input.workflow_mcp ?? []), ...(input.node_mcp ?? [])])
+      new Set(["zeroflow-ui", ...(input.workflow_mcp ?? []), ...(input.node_mcp ?? [])])
     );
     const hooks = ["zf-hook-pre-tool", "zf-hook-session-start", "zf-hook-stop"];
     return {

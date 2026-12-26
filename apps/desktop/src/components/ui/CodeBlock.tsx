@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Check, Copy } from "lucide-react";
+import { highlightCodeToHtml, normalizeHighlightLang } from "../../utils/highlight";
 import { Button } from "./Button";
 
 export function CodeBlock({
@@ -16,6 +17,12 @@ export function CodeBlock({
   fill?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
+
+  const normalizedLang = useMemo(() => normalizeHighlightLang(language), [language]);
+  const highlightedHtml = useMemo(
+    () => (normalizedLang && normalizedLang !== "plaintext" ? highlightCodeToHtml(code, normalizedLang) : null),
+    [code, normalizedLang]
+  );
 
   const handleCopy = async () => {
     try {
@@ -57,7 +64,14 @@ export function CodeBlock({
         className="zf-codeblock-pre"
         style={!fill && maxHeight ? { maxHeight, overflowY: "auto" } : undefined}
       >
-        {code}
+        {highlightedHtml !== null ? (
+          <code
+            className={`hljs language-${normalizedLang}`}
+            dangerouslySetInnerHTML={{ __html: highlightedHtml }}
+          />
+        ) : (
+          code
+        )}
       </pre>
     </div>
   );

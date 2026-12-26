@@ -273,7 +273,7 @@ export function AgentsView({
   const [worktreeIsolation, setWorktreeIsolation] = useState("");
   const [disallowedText, setDisallowedText] = useState("");
   const [skills, setSkills] = useState<string[]>([]);
-  const [mcps, setMcps] = useState<string[]>(["zeroflow-core"]);
+  const [mcps, setMcps] = useState<string[]>(["zeroflow-ui"]);
   const [auditEnabled, setAuditEnabled] = useState(true);
   const [customHooks, setCustomHooks] = useState<AgentHookConfig[]>([]);
   const [envPairs, setEnvPairs] = useState<Array<{ key: string; value: string }>>([]);
@@ -308,7 +308,7 @@ export function AgentsView({
     const nextWorktree = selected.tools_policy.worktree_isolation ?? "";
     const nextDisallowed = selected.tools_policy.disallowed_tools.join(", ");
     const nextSkills = [...selected.skills];
-    const nextMcps = Array.from(new Set(["zeroflow-core", ...selected.mcps]));
+    const nextMcps = Array.from(new Set(["zeroflow-ui", ...selected.mcps.filter((m) => m !== "zeroflow-core")]));
     const auditHook = selected.hooks.find((h) => h.id === "audit-and-telemetry");
     const nextAudit = auditHook ? auditHook.enabled : true;
     const nextHooks = selected.hooks
@@ -401,7 +401,7 @@ export function AgentsView({
     setReasoningEffort("");
     setDisallowedText("");
     setSkills(["zf-core"]);
-    setMcps(["zeroflow-core"]);
+    setMcps(["zeroflow-ui"]);
     setAuditEnabled(true);
     setCustomHooks([]);
     setEnvPairs([]);
@@ -450,8 +450,8 @@ export function AgentsView({
       id: m.id,
       name: m.name,
       meta: m.id,
-      locked: m.id === "zeroflow-core",
-      badge: m.id === "zeroflow-core" ? "内核" : m.plugin_id ?? undefined,
+      locked: m.id === "zeroflow-ui" || m.id === "zeroflow-core",
+      badge: m.id === "zeroflow-ui" || m.id === "zeroflow-core" ? "UI 必启" : m.plugin_id ?? undefined,
     }));
   }, [sharedMcps]);
 
@@ -507,7 +507,7 @@ export function AgentsView({
     setDisallowedText(selected.tools_policy.disallowed_tools.join(", "));
     setSkills(selected.skills.filter((s) => !s.includes(":")));
     setMcps(
-      Array.from(new Set(["zeroflow-core", ...selected.mcps.filter((m) => !m.includes(":"))]))
+      Array.from(new Set(["zeroflow-ui", ...selected.mcps.filter((m) => m !== "zeroflow-core" && !m.includes(":"))]))
     );
     setAuditEnabled(true);
     setCustomHooks(selected.hooks.filter((h) => h.kind === "command").map((h) => ({ ...h })));
@@ -551,7 +551,7 @@ export function AgentsView({
         model_id: modelId || null,
         reasoning_effort: reasoningEffort || null,
         skills,
-        mcps: Array.from(new Set(["zeroflow-core", ...mcps])),
+        mcps: Array.from(new Set(["zeroflow-ui", ...mcps.filter((m) => m !== "zeroflow-core")])),
         hooks,
         cli_tools: ["zf"],
         tools_policy: {
@@ -987,7 +987,7 @@ export function AgentsView({
                         searchPlaceholder={t("mcp.searchPlaceholder")}
                         emptyText="仅挂载内核 MCP"
                         onChange={(next) =>
-                          setMcps(Array.from(new Set(["zeroflow-core", ...next])))
+                          setMcps(Array.from(new Set(["zeroflow-ui", ...next.filter((m) => m !== "zeroflow-core")])))
                         }
                       />
                     </div>

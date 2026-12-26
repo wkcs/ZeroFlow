@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ArrowLeft,
   Check,
@@ -8,15 +8,18 @@ import {
   FileCode2,
   FileText,
   GitBranch,
-  GitCompare,
   Image as ImageIcon,
   Maximize2,
   RefreshCw,
 } from "lucide-react";
 import { api } from "../../api";
-import type { ArtifactPreview as ArtifactPreviewData, ArtifactVersionRecord } from "../../types";
-import { MarkdownContent } from "../chat/MarkdownContent";
-import { Badge, Button, CodeBlock, EmptyState, SegmentedControl, Select } from "../ui";
+import type {
+  ArtifactPreview as ArtifactPreviewData,
+  ArtifactVersionRecord,
+  InlineCommentThread,
+} from "../../types";
+import { GerritArtifactReviewer, type ReviewerViewMode } from "../review/GerritArtifactReviewer";
+import { Badge, Button, EmptyState, Select } from "../ui";
 
 export type ArtifactPreviewMode = "preview" | "source" | "diff";
 
@@ -38,82 +41,9 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function inferLanguage(relPath: string, mime: string, artifactType: string): string {
-  const lower = relPath.toLowerCase();
-  const ext = lower.includes(".") ? lower.split(".").pop() ?? "" : "";
-  const map: Record<string, string> = {
-    md: "markdown",
-    markdown: "markdown",
-    diff: "diff",
-    patch: "diff",
-    ts: "typescript",
-    tsx: "tsx",
-    js: "javascript",
-    jsx: "jsx",
-    rs: "rust",
-    py: "python",
-    go: "go",
-    json: "json",
-    yaml: "yaml",
-    yml: "yaml",
-    toml: "toml",
-    css: "css",
-    html: "html",
-    htm: "html",
-    xml: "xml",
-    svg: "xml",
-    sh: "bash",
-    bash: "bash",
-    sql: "sql",
-    csv: "csv",
-    txt: "text",
-  };
-  if (ext && map[ext]) return map[ext];
-  if (mime === "text/markdown" || artifactType === "markdown") return "markdown";
-  if (mime === "text/x-diff") return "diff";
-  if (mime === "application/json") return "json";
-  return artifactType === "code" ? "diff" : "text";
-}
-
 function looksLikeUnifiedDiff(content: string, mime: string): boolean {
   if (mime === "text/x-diff") return true;
   return /^diff --git /m.test(content) || /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/m.test(content);
-}
-
-function ColoredDiffView({ diffText, maxHeight }: { diffText: string; maxHeight?: number | string }) {
-  const lines = useMemo(() => diffText.replace(/\r\n/g, "\n").split("\n"), [diffText]);
-
-  if (!diffText.trim()) {
-    return <EmptyState icon={<GitCompare size={16} />} title="无文本差异" />;
-  }
-
-  return (
-    <div
-      className="zf-diff-table zf-preview-diff-table"
-      style={maxHeight ? { maxHeight } : undefined}
-    >
-      {lines.map((line, idx) => {
-        let cls = "";
-        if (line.startsWith("diff --git ") || line.startsWith("Index: ")) {
-          cls = "is-file";
-        } else if (line.startsWith("@@")) {
-          cls = "is-hunk";
-        } else if (line.startsWith("+++") || line.startsWith("---")) {
-          cls = "is-meta";
-        } else if (line.startsWith("+")) {
-          cls = "is-add";
-        } else if (line.startsWith("-")) {
-          cls = "is-del";
-        }
-        return (
-          <div key={idx} className={`zf-diff-line ${cls}`.trim()}>
-            <span className="zf-diff-gutter zf-preview-diff-gutter zf-tabular">{idx + 1}</span>
-            <span className="zf-diff-code">{line || " "}</span>
-          </div>
-        );
-      })}
-    </div>
-  );
 }
 
 export function ArtifactTypeIcon({
@@ -148,32 +78,34 @@ export function ArtifactPreview({
   onExpand,
   onBack,
 }: Props) {
-  const [mode, setMode] = useState<ArtifactPreviewMode>(initialMode);
+  const [reviewerMode, setReviewerMode] = useState<ReviewerViewMode>(
+    initialMode === "diff" ? "diff" : initialMode === "source" ? "source" : "rendered"
+  );
   const [preview, setPreview] = useState<ArtifactPreviewData | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [diffText, setDiffText] = useState<string | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
-  const [diffError, setDiffError] = useState<string | null>(null);
+  const [threads, setThreads] = useState<InlineCommentThread[]>([]);
   const [copied, setCopied] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
-
-  useEffect(() => {
-    setMode(initialMode);
-  }, [initialMode, artifact.artifact_key, artifact.version]);
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setErrorMsg(null);
     setDiffText(null);
-    setDiffError(null);
 
-    void api
-      .getArtifactPreview(workspaceId, flowId, artifact.artifact_key, artifact.version)
-      .then((res) => {
+    void Promise.all([
+      api.getArtifactPreview(workspaceId, flowId, artifact.artifact_key, artifact.version),
+      api
+        .listReviewThreads(flowId, artifact.artifact_key)
+        .catch(() => [] as InlineCommentThread[]),
+    ])
+      .then(([res, threadList]) => {
         if (!cancelled) {
           setPreview(res);
+          setThreads(threadList);
           setLoading(false);
         }
       })
@@ -191,11 +123,10 @@ export function ArtifactPreview({
   }, [workspaceId, flowId, artifact.artifact_key, artifact.version, reloadTick]);
 
   useEffect(() => {
-    if (mode !== "diff" || artifact.artifact_type === "binary") return;
+    if (reviewerMode !== "diff" || artifact.artifact_type === "binary") return;
     if (diffText !== null) return;
     let cancelled = false;
     setDiffLoading(true);
-    setDiffError(null);
 
     const fromVer = artifact.version > 1 ? artifact.version - 1 : 0;
     void api
@@ -206,9 +137,9 @@ export function ArtifactPreview({
           setDiffLoading(false);
         }
       })
-      .catch((err) => {
+      .catch(() => {
         if (!cancelled) {
-          setDiffError(String(err));
+          setDiffText("");
           setDiffLoading(false);
         }
       });
@@ -216,7 +147,7 @@ export function ArtifactPreview({
     return () => {
       cancelled = true;
     };
-  }, [mode, workspaceId, flowId, artifact.artifact_key, artifact.version, artifact.artifact_type, diffText]);
+  }, [reviewerMode, workspaceId, flowId, artifact.artifact_key, artifact.version, artifact.artifact_type, diffText]);
 
   const effectiveMime = preview?.mime || artifact.mime;
   const isMarkdown =
@@ -229,34 +160,22 @@ export function ArtifactPreview({
   );
   const isImage = Boolean(preview?.encoding === "base64" && effectiveMime.startsWith("image/"));
   const isPdf = Boolean(preview?.encoding === "base64" && effectiveMime === "application/pdf");
-  const lang = inferLanguage(artifact.relative_path, effectiveMime, artifact.artifact_type);
 
-  const canShowDiff = artifact.artifact_type !== "binary";
-  const showSourceToggle = isMarkdown || isUnifiedDiff;
+  const defaultReviewerMode: ReviewerViewMode = useMemo(() => {
+    if (initialMode === "diff") return "diff";
+    if (initialMode === "source") return "source";
+    if (isMarkdown) return "rendered";
+    if (isUnifiedDiff) return "diff";
+    return "source";
+  }, [initialMode, isMarkdown, isUnifiedDiff]);
 
-  const modeOptions = useMemo(() => {
-    const opts: Array<{ value: ArtifactPreviewMode; label: string }> = [];
-    if (isMarkdown) {
-      opts.push({ value: "preview", label: "渲染" });
-      opts.push({ value: "source", label: "源码" });
-    } else if (isUnifiedDiff) {
-      opts.push({ value: "preview", label: "差异" });
-      opts.push({ value: "source", label: "原文" });
-    } else {
-      opts.push({ value: "preview", label: "预览" });
-    }
-    if (canShowDiff) {
-      opts.push({
-        value: "diff",
-        label: artifact.version > 1 ? `v${artifact.version - 1}→v${artifact.version}` : "Diff",
-      });
-    }
-    return opts;
-  }, [isMarkdown, isUnifiedDiff, canShowDiff, artifact.version]);
+  const handleViewModeChange = useCallback((nextMode: ReviewerViewMode) => {
+    setReviewerMode(nextMode);
+  }, []);
 
   const copyPayload =
-    mode === "diff"
-      ? diffText ?? ""
+    reviewerMode === "diff"
+      ? (diffText || (isUnifiedDiff && preview ? preview.content : ""))
       : isUtf8 && preview
       ? preview.content
       : "";
@@ -348,16 +267,14 @@ export function ArtifactPreview({
         <span className="zf-artifact-preview-meta zf-mono" title={artifact.relative_path}>
           {artifact.relative_path} · {formatBytes(artifact.size_bytes)} · {effectiveMime}
         </span>
-        {modeOptions.length > 1 && (
-          <SegmentedControl<ArtifactPreviewMode>
-            value={modeOptions.some((o) => o.value === mode) ? mode : "preview"}
-            onChange={setMode}
-            options={modeOptions}
-          />
+        {threads.length > 0 && (
+          <Badge variant="info" mono>
+            评审线程 {threads.length}
+          </Badge>
         )}
       </div>
 
-      {artifact.changed_files.length > 0 && mode !== "diff" && (
+      {artifact.changed_files.length > 0 && reviewerMode !== "diff" && (
         <div className="zf-artifact-changed-files">
           <span className="zf-artifact-changed-label">
             <GitBranch size={11} /> 变更文件 ({artifact.changed_files.length})
@@ -372,32 +289,17 @@ export function ArtifactPreview({
         </div>
       )}
 
-      {preview?.truncated && mode !== "diff" && (
+      {preview?.truncated && reviewerMode !== "diff" && (
         <div className="zf-artifact-trunc-note">
           文件体积较大，已截断展示前 2 MB 文本内容。
         </div>
       )}
 
       <div className="zf-artifact-preview-body">
-        {mode === "diff" ? (
-          diffLoading ? (
-            <div className="zf-preview-loading">
-              <span className="zf-spinner" />
-              <span>加载版本差异中...</span>
-            </div>
-          ) : diffError ? (
-            <EmptyState
-              icon={<GitCompare size={16} />}
-              title="加载差异失败"
-              description={diffError}
-            />
-          ) : (
-            <ColoredDiffView diffText={diffText ?? ""} />
-          )
-        ) : loading ? (
+        {loading ? (
           <div className="zf-preview-loading">
             <span className="zf-spinner" />
-            <span>加载交付件预览中...</span>
+            <span>加载交付件预览中…</span>
           </div>
         ) : errorMsg ? (
           <EmptyState
@@ -412,21 +314,20 @@ export function ArtifactPreview({
           />
         ) : !preview ? (
           <EmptyState icon={<Eye size={16} />} title="暂无预览内容" />
-        ) : isMarkdown && mode === "preview" ? (
-          preview.content.trim() ? (
-            <div className="zf-doc-surface">
-              <MarkdownContent content={preview.content} variant="document" />
-            </div>
-          ) : (
-            <EmptyState icon={<FileText size={16} />} title="空 Markdown 文件" />
-          )
-        ) : isUnifiedDiff && mode === "preview" ? (
-          <ColoredDiffView diffText={preview.content} />
-        ) : isUtf8 && (!showSourceToggle || mode === "source" || mode === "preview") ? (
-          <CodeBlock
-            title={artifact.relative_path}
-            language={lang}
-            code={preview.content || "(空文件)"}
+        ) : isUtf8 ? (
+          <GerritArtifactReviewer
+            artifactKey={artifact.artifact_key}
+            artifactType={artifact.artifact_type}
+            filePath={artifact.relative_path}
+            mime={effectiveMime}
+            content={preview.content}
+            diffText={diffText ?? (isUnifiedDiff ? preview.content : "")}
+            loading={diffLoading && reviewerMode === "diff"}
+            threads={threads}
+            drafts={[]}
+            annotatable={false}
+            defaultViewMode={defaultReviewerMode}
+            onViewModeChange={handleViewModeChange}
           />
         ) : isImage ? (
           <div className="zf-preview-image-stage">

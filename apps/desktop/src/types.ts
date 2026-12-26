@@ -130,6 +130,20 @@ export type ApprovalKind =
   | "graph_patch";
 export type ApprovalStatus = "pending" | "resolved" | "cancelled";
 
+export interface AskOption {
+  label: string;
+  description?: string;
+  preview?: string | null;
+}
+
+export interface AskQuestionItem {
+  header: string;
+  question: string;
+  options: AskOption[];
+  multi_select?: boolean;
+  multiSelect?: boolean;
+}
+
 export interface QuestionField {
   key: string;
   label: string;
@@ -199,9 +213,10 @@ export interface GraphPatchOutcome {
 export type ApprovalPayload =
   | {
       kind: "question";
-      title: string;
-      prompt: string;
-      fields: QuestionField[];
+      questions?: AskQuestionItem[];
+      title?: string;
+      prompt?: string;
+      fields?: QuestionField[];
     }
   | {
       kind: "permission";

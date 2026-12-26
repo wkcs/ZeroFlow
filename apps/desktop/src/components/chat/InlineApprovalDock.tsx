@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import {
-  Check,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
@@ -18,8 +17,11 @@ import type {
   ApprovalKind,
   ApprovalRecord,
   ApprovalVerdict,
-  QuestionField,
 } from "../../types";
+import {
+  AskQuestionPanel,
+  getQuestionDisplayTitle,
+} from "../approvals/AskQuestionPanel";
 
 interface Props {
   workspaceId: string;
@@ -44,8 +46,6 @@ export function InlineApprovalDock({
 }: Props) {
   const pending = approvals.filter((a) => a.status === "pending");
   const [index, setIndex] = useState(0);
-  const [answers, setAnswers] = useState<Record<string, unknown>>({});
-  const [otherInputs, setOtherInputs] = useState<Record<string, string>>({});
   const [reviewComment, setReviewComment] = useState("");
   const [showDiff, setShowDiff] = useState(false);
   const [diffText, setDiffText] = useState<string | null>(null);
@@ -62,25 +62,14 @@ export function InlineApprovalDock({
     setReviewComment("");
     setShowDiff(false);
     setDiffText(null);
-    if (active.payload.kind === "question") {
-      const defaults: Record<string, unknown> = {};
-      for (const f of active.payload.fields) {
-        if (f.default_value !== undefined && f.default_value !== null) {
-          defaults[f.key] = f.default_value;
-        } else if (f.field_type === "multi_select") {
-          defaults[f.key] = [];
-        } else if (f.field_type === "confirm") {
-          defaults[f.key] = true;
-        } else {
-          defaults[f.key] = "";
-        }
-      }
-      setAnswers(defaults);
-      setOtherInputs({});
-    }
   }, [active?.approval_id]);
 
   if (!active) return null;
+
+  const activeTitle =
+    active.payload.kind === "question"
+      ? getQuestionDisplayTitle(active.payload)
+      : active.payload.title;
 
   const meta = KIND_META[active.kind] ?? { label: active.kind, tone: "info" };
 
@@ -121,141 +110,6 @@ export function InlineApprovalDock({
     }
   };
 
-  const renderQuestionField = (field: QuestionField) => {
-    const val = answers[field.key];
-
-    if (field.field_type === "single_select") {
-      const chosen = typeof val === "string" ? val : "";
-      const customVal = otherInputs[field.key] ?? "";
-      return (
-        <div key={field.key} className="zf-inline-q-field">
-          <div className="zf-inline-q-label">
-            <span>{field.label}</span>
-            {field.required && <span className="zf-inline-q-req">*</span>}
-          </div>
-          <div className="zf-inline-options">
-            {field.options.map((opt, idx) => {
-              const selected = chosen === opt;
-              return (
-                <button
-                  key={opt}
-                  type="button"
-                  className={`zf-inline-option-btn ${selected ? "is-selected" : ""}`}
-                  onClick={() =>
-                    setAnswers((prev) => ({
-                      ...prev,
-                      [field.key]: opt,
-                    }))
-                  }
-                >
-                  <span className="zf-inline-option-num">{idx + 1}</span>
-                  <span className="zf-inline-option-text">{opt}</span>
-                  {selected && <Check size={13} className="zf-inline-option-check" />}
-                </button>
-              );
-            })}
-            <div className="zf-inline-option-custom">
-              <input
-                type="text"
-                className="zf-inline-input"
-                placeholder="或输入自定义选项..."
-                value={customVal}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  setOtherInputs((prev) => ({ ...prev, [field.key]: v }));
-                  if (v.trim()) {
-                    setAnswers((prev) => ({ ...prev, [field.key]: v }));
-                  }
-                }}
-              />
-            </div>
-          </div>
-        </div>
-      );
-    }
-
-    if (field.field_type === "multi_select") {
-      const selectedArr = Array.isArray(val) ? (val as string[]) : [];
-      return (
-        <div key={field.key} className="zf-inline-q-field">
-          <div className="zf-inline-q-label">
-            <span>{field.label}（可多选）</span>
-            {field.required && <span className="zf-inline-q-req">*</span>}
-          </div>
-          <div className="zf-inline-options">
-            {field.options.map((opt, idx) => {
-              const selected = selectedArr.includes(opt);
-              return (
-                <button
-                  key={opt}
-                  type="button"
-                  className={`zf-inline-option-btn ${selected ? "is-selected" : ""}`}
-                  onClick={() => {
-                    const next = selected
-                      ? selectedArr.filter((x) => x !== opt)
-                      : [...selectedArr, opt];
-                    setAnswers((prev) => ({ ...prev, [field.key]: next }));
-                  }}
-                >
-                  <span className="zf-inline-option-num">{idx + 1}</span>
-                  <span className="zf-inline-option-text">{opt}</span>
-                  {selected && <Check size={13} className="zf-inline-option-check" />}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      );
-    }
-
-    if (field.field_type === "confirm") {
-      const yes = Boolean(val);
-      return (
-        <div key={field.key} className="zf-inline-q-field">
-          <div className="zf-inline-q-label">
-            <span>{field.label}</span>
-          </div>
-          <div className="zf-inline-confirm-row">
-            <button
-              type="button"
-              className={`zf-inline-option-btn ${yes ? "is-selected" : ""}`}
-              onClick={() => setAnswers((prev) => ({ ...prev, [field.key]: true }))}
-            >
-              <span className="zf-inline-option-num">1</span>
-              <span className="zf-inline-option-text">是 / 确认</span>
-              {yes && <Check size={13} className="zf-inline-option-check" />}
-            </button>
-            <button
-              type="button"
-              className={`zf-inline-option-btn ${!yes ? "is-selected" : ""}`}
-              onClick={() => setAnswers((prev) => ({ ...prev, [field.key]: false }))}
-            >
-              <span className="zf-inline-option-num">2</span>
-              <span className="zf-inline-option-text">否 / 取消</span>
-              {!yes && <Check size={13} className="zf-inline-option-check" />}
-            </button>
-          </div>
-        </div>
-      );
-    }
-
-    return (
-      <div key={field.key} className="zf-inline-q-field">
-        <div className="zf-inline-q-label">
-          <span>{field.label}</span>
-          {field.required && <span className="zf-inline-q-req">*</span>}
-        </div>
-        <input
-          type="text"
-          className="zf-inline-input"
-          placeholder="输入回答"
-          value={typeof val === "string" ? val : ""}
-          onChange={(e) => setAnswers((prev) => ({ ...prev, [field.key]: e.target.value }))}
-        />
-      </div>
-    );
-  };
-
   return (
     <div className={`zf-inline-approval-dock is-tone-${meta.tone}`} role="region" aria-label="快捷审批">
       <div
@@ -277,7 +131,7 @@ export function InlineApprovalDock({
           <code className="zf-inline-approval-node">{active.node_key}</code>
           {collapsed && (
             <span className="zf-text-xs zf-text-muted zf-truncate" style={{ maxWidth: 160 }}>
-              {active.payload.title}
+              {activeTitle}
             </span>
           )}
         </div>
@@ -330,33 +184,14 @@ export function InlineApprovalDock({
 
       {!collapsed && <div className="zf-inline-approval-body">
         {active.payload.kind === "question" && (
-          <>
-            <div className="zf-inline-approval-title">{active.payload.title}</div>
-            {active.payload.prompt && (
-              <div className="zf-inline-approval-desc">{active.payload.prompt}</div>
-            )}
-            <div className="zf-inline-q-list">
-              {active.payload.fields.map(renderQuestionField)}
-            </div>
-            <div className="zf-inline-approval-actions">
-              <button
-                type="button"
-                className="zf-inline-act-btn is-primary"
-                disabled={submitting}
-                onClick={() => void submit({ verdict: "answered", answers })}
-              >
-                <CheckCircle2 size={13} /> 提交回答
-              </button>
-              <button
-                type="button"
-                className="zf-inline-act-btn is-ghost"
-                disabled={submitting}
-                onClick={() => void submit({ verdict: "dismissed", reason: "用户跳过" })}
-              >
-                跳过
-              </button>
-            </div>
-          </>
+          <AskQuestionPanel
+            approvalId={active.approval_id}
+            payload={active.payload}
+            compact
+            submitting={submitting}
+            onSubmit={(ans) => submit({ verdict: "answered", answers: ans })}
+            onDismiss={() => submit({ verdict: "dismissed", reason: "用户跳过" })}
+          />
         )}
 
         {active.payload.kind === "permission" && (

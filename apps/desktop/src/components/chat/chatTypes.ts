@@ -331,18 +331,18 @@ const LEGACY_APPROVAL_WAKE_RE =
   /^人类已完成审批单\s*`([^`]+)`\s*的回复，裁决结果如下：\r?\n```json\r?\n([\s\S]*?)\r?\n```\r?\n请基于以上人类答复继续完成当前任务。$/;
 
 function inferApprovalToolName(verdictObj: Record<string, unknown> | null, kind?: string): string {
-  if (kind === "permission") return "mcp__zeroflow-core__zf_permission_request";
-  if (kind === "artifact_review") return "mcp__zeroflow-core__zf_review_submit";
-  if (kind === "plan_gate") return "mcp__zeroflow-core__zf_dynamic_expand";
-  if (kind === "question") return "mcp__zeroflow-core__zf_ask";
+  if (kind === "permission") return "mcp__zeroflow-ui__zf_permission_request";
+  if (kind === "artifact_review") return "mcp__zeroflow-ui__zf_review_request";
+  if (kind === "plan_gate") return "zf dynamic expand";
+  if (kind === "question") return "mcp__zeroflow-ui__zf_ask";
   const v = typeof verdictObj?.verdict === "string" ? verdictObj.verdict : "";
   if (v === "allow_once" || v === "allow_for_node" || v === "allow_for_flow" || v === "deny") {
-    return "mcp__zeroflow-core__zf_permission_request";
+    return "mcp__zeroflow-ui__zf_permission_request";
   }
   if (v === "approve" || v === "request_changes" || v === "comment") {
-    return "mcp__zeroflow-core__zf_review_submit";
+    return "mcp__zeroflow-ui__zf_review_request";
   }
-  return "mcp__zeroflow-core__zf_ask";
+  return "mcp__zeroflow-ui__zf_ask";
 }
 
 function extractLegacyApprovalResult(item: TranscriptItemRecord): ToolCallItem | null {

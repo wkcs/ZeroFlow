@@ -207,11 +207,13 @@ export function formatT3ActionRow(tool: ToolCallItem, childStatus?: string): T3F
   const rawTarget = (tool.target || "").trim();
   const jsonArgs = parseJsonObject(rawTarget);
 
-  const zfFn = lower.startsWith("mcp__zeroflow-core__")
-    ? lower.replace("mcp__zeroflow-core__", "")
-    : lower.startsWith("zf_")
-      ? lower
-      : null;
+  const zfFn = lower.startsWith("mcp__zeroflow-ui__")
+    ? lower.replace("mcp__zeroflow-ui__", "")
+    : lower.startsWith("mcp__zeroflow-core__")
+      ? lower.replace("mcp__zeroflow-core__", "")
+      : lower.startsWith("zf_")
+        ? lower
+        : null;
 
   if (zfFn) {
     const fn = zfFn;
@@ -393,12 +395,16 @@ export function formatT3ActionRow(tool: ToolCallItem, childStatus?: string): T3F
         return { iconKind: "read", label: `已召回交付件 ${targetNode}`, detail: rawTarget };
       case "zf_artifact_verify":
         return { iconKind: "search", label: "已核查交付件齐全性", detail: rawTarget };
+      case "zf_review_request":
       case "zf_review_submit": {
+        const artName =
+          (typeof jsonArgs?.artifact === "string" && jsonArgs.artifact.trim()) ||
+          targetNode;
         const titlePart =
           typeof jsonArgs?.title === "string" && jsonArgs.title.trim()
             ? ` · ${jsonArgs.title.trim()}`
-            : targetNode
-              ? ` ${targetNode}`
+            : artName
+              ? ` ${artName}`
               : "";
         if (tool.status === "running") {
           return { iconKind: "tool", label: `等待人工评审${titlePart}`, detail: rawTarget };
@@ -441,7 +447,46 @@ export function formatT3ActionRow(tool: ToolCallItem, childStatus?: string): T3F
     return { iconKind: "edit", label: `已编辑 ${shortenPath(p) || "文件"}`, detail: rawTarget };
   }
   if (lower === "bash" || lower === "ran" || tool.kind === "command") {
-    const cmd = (typeof jsonArgs?.command === "string" && jsonArgs.command) || rawTarget || title;
+    const cmd = ((typeof jsonArgs?.command === "string" && jsonArgs.command) || rawTarget || title).trim();
+    const zfMatch = /^(?:[^\s]*\/)?zf(?:\.exe)?\s+(.+)$/i.exec(cmd);
+    if (zfMatch) {
+      const rest = zfMatch[1].trim();
+      const lowerRest = rest.toLowerCase();
+      if (lowerRest.startsWith("context")) {
+        return { iconKind: "search", label: "zf context · 获取节点上下文", detail: cmd };
+      }
+      if (lowerRest.startsWith("flow status")) {
+        return { iconKind: "search", label: "zf flow status · 查询工作流状态", detail: cmd };
+      }
+      if (lowerRest.startsWith("flow archive")) {
+        return { iconKind: "dispatch", label: "zf flow archive · 归档工作流", detail: cmd };
+      }
+      if (lowerRest.startsWith("artifact register")) {
+        return { iconKind: "edit", label: "zf artifact register · 登记交付件", detail: cmd };
+      }
+      if (lowerRest.startsWith("artifact read")) {
+        return { iconKind: "read", label: "zf artifact read · 读取交付件", detail: cmd };
+      }
+      if (lowerRest.startsWith("node finish") || lowerRest.startsWith("node report")) {
+        return { iconKind: "dispatch", label: "zf node finish · 提交节点完成", detail: cmd };
+      }
+      if (lowerRest.startsWith("node accept") || lowerRest.startsWith("node complete")) {
+        return { iconKind: "dispatch", label: "zf node accept · 接受节点并路由", detail: cmd };
+      }
+      if (lowerRest.startsWith("node rework")) {
+        return { iconKind: "dispatch", label: "zf node rework · 触发定向返工", detail: cmd };
+      }
+      if (lowerRest.startsWith("dispatch ")) {
+        return { iconKind: "dispatch", label: `zf ${rest.split(/\s+/).slice(0, 2).join(" ")} · 调度节点`, detail: cmd };
+      }
+      if (lowerRest.startsWith("dynamic expand")) {
+        return { iconKind: "dispatch", label: "zf dynamic expand · 展开动态节点", detail: cmd };
+      }
+      if (lowerRest.startsWith("wf ")) {
+        return { iconKind: "edit", label: `zf ${rest.split(/\s+/).slice(0, 3).join(" ")}`, detail: cmd };
+      }
+      return { iconKind: "command", label: cmd, detail: cmd };
+    }
     return { iconKind: "command", label: cmd, detail: rawTarget };
   }
   if (tool.kind === "dispatch") {

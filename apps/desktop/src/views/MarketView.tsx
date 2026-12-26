@@ -458,7 +458,7 @@ export function MarketView({
     [sharedSkills]
   );
   const customMcpsForExport = useMemo(
-    () => sharedMcps.filter((m) => m.id !== "zeroflow-core" && m.source !== "plugin"),
+    () => sharedMcps.filter((m) => m.id !== "zeroflow-ui" && m.id !== "zeroflow-core" && m.source !== "plugin"),
     [sharedMcps]
   );
 

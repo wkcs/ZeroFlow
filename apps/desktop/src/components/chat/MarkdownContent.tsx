@@ -227,7 +227,7 @@ function renderInline(text: string, keyPrefix = "in"): ReactNode[] {
       }
     }
 
-    // 9. Word-boundary _..._ (never touches mcp__zeroflow-core__zf_flow_status)
+    // 9. Word-boundary _..._ (never touches mcp__zeroflow-ui__zf_review_request)
     if (
       ch === "_" &&
       text[idx + 1] !== "_" &&
@@ -413,9 +413,10 @@ interface FrontmatterEntry {
 function extractFrontmatter(rawLines: string[]): {
   frontmatter: FrontmatterEntry[];
   bodyLines: string[];
+  bodyLineOffset: number;
 } {
   if (rawLines.length < 3 || rawLines[0].trim() !== "---") {
-    return { frontmatter: [], bodyLines: rawLines };
+    return { frontmatter: [], bodyLines: rawLines, bodyLineOffset: 0 };
   }
   const maxScan = Math.min(rawLines.length, 48);
   let closeIdx = -1;
@@ -427,7 +428,7 @@ function extractFrontmatter(rawLines: string[]): {
     }
   }
   if (closeIdx < 1) {
-    return { frontmatter: [], bodyLines: rawLines };
+    return { frontmatter: [], bodyLines: rawLines, bodyLineOffset: 0 };
   }
 
   const block = rawLines.slice(1, closeIdx);
@@ -447,16 +448,20 @@ function extractFrontmatter(rawLines: string[]): {
       continue;
     } else {
       // Not valid YAML frontmatter; treat original document as normal markdown
-      return { frontmatter: [], bodyLines: rawLines };
+      return { frontmatter: [], bodyLines: rawLines, bodyLineOffset: 0 };
     }
   }
   if (!hasKeyValue) {
-    return { frontmatter: [], bodyLines: rawLines };
+    return { frontmatter: [], bodyLines: rawLines, bodyLineOffset: 0 };
   }
-  return { frontmatter: entries, bodyLines: rawLines.slice(closeIdx + 1) };
+  return {
+    frontmatter: entries,
+    bodyLines: rawLines.slice(closeIdx + 1),
+    bodyLineOffset: closeIdx + 1,
+  };
 }
 
-function stripHtmlCommentsOutsideFences(lines: string[]): string[] {
+function stripHtmlCommentsOutsideFences(lines: string[], preserveLineCount = false): string[] {
   const out: string[] = [];
   let fenceChar: string | null = null;
   let fenceLen = 0;
@@ -525,6 +530,7 @@ function stripHtmlCommentsOutsideFences(lines: string[]): string[] {
     }
 
     if (hadComment && !outLine.trim()) {
+      if (preserveLineCount) out.push("");
       continue;
     }
     out.push(outLine);
@@ -532,14 +538,55 @@ function stripHtmlCommentsOutsideFences(lines: string[]): string[] {
   return out;
 }
 
+export interface MarkdownBlockMeta {
+  /** 原文 1-indexed 起始行号 */
+  lineStart: number;
+  /** 原文 1-indexed 结束行号（含） */
+  lineEnd: number;
+  /** 该块原文首行摘要（用于行内批注 quoted_snippet） */
+  rawText: string;
+  blockIndex: number;
+}
+
+export type MarkdownBlockWrapper = (meta: MarkdownBlockMeta, children: ReactNode) => ReactNode;
+
 function parseBlocks(
   lines: string[],
   compact: boolean,
   codeMaxHeight: number,
-  keyPrefix = "b"
+  keyPrefix = "b",
+  lineOffset = 0,
+  wrapBlock?: MarkdownBlockWrapper
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
   let i = 0;
+  let blockIdx = 0;
+
+  const pushBlock = (startIdx: number, endIdxExclusive: number, element: ReactNode) => {
+    if (!wrapBlock) {
+      nodes.push(element);
+      return;
+    }
+    const lineStart = lineOffset + startIdx + 1;
+    const lineEnd = lineOffset + Math.max(startIdx + 1, endIdxExclusive);
+    const firstNonEmpty =
+      lines.slice(startIdx, endIdxExclusive).find((l) => l.trim().length > 0)?.trim() ?? "";
+    const curBlock = blockIdx;
+    blockIdx += 1;
+    nodes.push(
+      <Fragment key={`${keyPrefix}-wrap-${curBlock}-${lineStart}`}>
+        {wrapBlock(
+          {
+            lineStart,
+            lineEnd,
+            rawText: firstNonEmpty.slice(0, 140),
+            blockIndex: curBlock,
+          },
+          element
+        )}
+      </Fragment>
+    );
+  };
 
   while (i < lines.length) {
     const line = lines[i];
@@ -548,6 +595,8 @@ function parseBlocks(
       i += 1;
       continue;
     }
+
+    const startI = i;
 
     // 1. Fenced code block (also gracefully renders unclosed streaming fence)
     const fenceOpen = FENCE_OPEN_RE.exec(line);
@@ -569,7 +618,9 @@ function parseBlocks(
         codeLines.push(lines[i]);
         i += 1;
       }
-      nodes.push(
+      pushBlock(
+        startI,
+        i,
         <CodeBlock
           key={`${keyPrefix}-code-${i}`}
           language={lang}
@@ -585,19 +636,21 @@ function parseBlocks(
     if (heading) {
       const level = heading[1].length;
       const HeadingTag = `h${level}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
-      nodes.push(
-        <HeadingTag key={`${keyPrefix}-h-${i}`}>
-          {renderInline(heading[2], `${keyPrefix}-hi-${i}`)}
+      i += 1;
+      pushBlock(
+        startI,
+        i,
+        <HeadingTag key={`${keyPrefix}-h-${startI}`}>
+          {renderInline(heading[2], `${keyPrefix}-hi-${startI}`)}
         </HeadingTag>
       );
-      i += 1;
       continue;
     }
 
     // 3. Horizontal rule
     if (HR_RE.test(line)) {
-      nodes.push(<hr key={`${keyPrefix}-hr-${i}`} className="zf-md-hr" />);
       i += 1;
+      pushBlock(startI, i, <hr key={`${keyPrefix}-hr-${startI}`} className="zf-md-hr" />);
       continue;
     }
 
@@ -615,14 +668,17 @@ function parseBlocks(
         rows.push(splitTableRow(lines[r]));
         r += 1;
       }
-      nodes.push(
-        <div key={`${keyPrefix}-tbl-${i}`} className="zf-md-table-wrap">
+      i = r;
+      pushBlock(
+        startI,
+        i,
+        <div key={`${keyPrefix}-tbl-${startI}`} className="zf-md-table-wrap">
           <table className="zf-md-table">
             <thead>
               <tr>
                 {headers.map((h, ci) => (
                   <th key={ci} style={aligns[ci] ? { textAlign: aligns[ci] } : undefined}>
-                    {renderInline(h, `${keyPrefix}-th-${i}-${ci}`)}
+                    {renderInline(h, `${keyPrefix}-th-${startI}-${ci}`)}
                   </th>
                 ))}
               </tr>
@@ -636,7 +692,7 @@ function parseBlocks(
                         key={ci}
                         style={aligns[ci] ? { textAlign: aligns[ci] } : undefined}
                       >
-                        {renderInline(row[ci] ?? "", `${keyPrefix}-td-${i}-${ri}-${ci}`)}
+                        {renderInline(row[ci] ?? "", `${keyPrefix}-td-${startI}-${ri}-${ci}`)}
                       </td>
                     ))}
                   </tr>
@@ -646,7 +702,6 @@ function parseBlocks(
           </table>
         </div>
       );
-      i = r;
       continue;
     }
 
@@ -659,9 +714,11 @@ function parseBlocks(
         innerLines.push(qm[1]);
         i += 1;
       }
-      nodes.push(
-        <blockquote key={`${keyPrefix}-q-${i}`} className="zf-md-quote">
-          {parseBlocks(innerLines, compact, codeMaxHeight, `${keyPrefix}-qi-${i}`)}
+      pushBlock(
+        startI,
+        i,
+        <blockquote key={`${keyPrefix}-q-${startI}`} className="zf-md-quote">
+          {parseBlocks(innerLines, compact, codeMaxHeight, `${keyPrefix}-qi-${startI}`)}
         </blockquote>
       );
       continue;
@@ -671,8 +728,8 @@ function parseBlocks(
     const lm = LIST_ITEM_RE.exec(line);
     if (lm) {
       const parsed = parseList(lines, i, lm[1].length, `${keyPrefix}-lst-${i}`);
-      nodes.push(parsed.node);
       i = parsed.nextIdx;
+      pushBlock(startI, i, parsed.node);
       continue;
     }
 
@@ -683,12 +740,14 @@ function parseBlocks(
       i += 1;
     }
     if (paraLines.length > 0) {
-      nodes.push(
-        <p key={`${keyPrefix}-p-${i}`}>
+      pushBlock(
+        startI,
+        i,
+        <p key={`${keyPrefix}-p-${startI}`}>
           {paraLines.map((pl, pi) => (
             <Fragment key={pi}>
               {pi > 0 && <br />}
-              {renderInline(pl, `${keyPrefix}-pi-${i}-${pi}`)}
+              {renderInline(pl, `${keyPrefix}-pi-${startI}-${pi}`)}
             </Fragment>
           ))}
         </p>
@@ -705,23 +764,27 @@ export const MarkdownContent = memo(function MarkdownContent({
   content,
   compact = false,
   variant = "chat",
+  renderBlockWrapper,
 }: {
   content: string;
   compact?: boolean;
   variant?: "chat" | "document";
+  /** 可选块级包装器：用于 Gerrit 风格 Markdown 原位批注，接收精确原文 1-indexed 行区间 */
+  renderBlockWrapper?: MarkdownBlockWrapper;
 }) {
   if (!content.trim()) return null;
   const rawLines = content.replace(/\r\n/g, "\n").split("\n");
-  const { frontmatter, bodyLines } =
+  const { frontmatter, bodyLines, bodyLineOffset } =
     variant === "document"
       ? extractFrontmatter(rawLines)
-      : { frontmatter: [], bodyLines: rawLines };
-  const cleanedLines = stripHtmlCommentsOutsideFences(bodyLines);
+      : { frontmatter: [], bodyLines: rawLines, bodyLineOffset: 0 };
+  const cleanedLines = stripHtmlCommentsOutsideFences(bodyLines, Boolean(renderBlockWrapper));
   const codeMaxHeight = compact ? 180 : variant === "document" ? 520 : 320;
   const cls = [
     "zf-md",
     compact ? "is-compact" : "",
     variant === "document" ? "is-document" : "",
+    renderBlockWrapper ? "is-annotatable" : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -738,7 +801,14 @@ export const MarkdownContent = memo(function MarkdownContent({
           ))}
         </div>
       )}
-      {parseBlocks(cleanedLines, compact, codeMaxHeight)}
+      {parseBlocks(
+        cleanedLines,
+        compact,
+        codeMaxHeight,
+        "b",
+        bodyLineOffset,
+        renderBlockWrapper
+      )}
     </div>
   );
 });

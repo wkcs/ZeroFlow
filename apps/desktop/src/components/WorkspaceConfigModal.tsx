@@ -32,7 +32,7 @@ export function WorkspaceConfigModal({
   const [defaultModel, setDefaultModel] = useState("");
   const [defaultEffort, setDefaultEffort] = useState("");
   const [maxConcurrency, setMaxConcurrency] = useState(3);
-  const [mcps, setMcps] = useState<string[]>(["zeroflow-core"]);
+  const [mcps, setMcps] = useState<string[]>(["zeroflow-ui"]);
   const [envPairs, setEnvPairs] = useState<Array<{ key: string; value: string }>>([]);
   const [saving, setSaving] = useState(false);
 
@@ -48,7 +48,7 @@ export function WorkspaceConfigModal({
     setDefaultModel(workspace.default_model ?? "");
     setDefaultEffort(workspace.default_reasoning_effort ?? "");
     setMaxConcurrency(Math.max(1, workspace.max_concurrency || 3));
-    setMcps(Array.from(new Set(["zeroflow-core", ...workspace.mcps])));
+    setMcps(Array.from(new Set(["zeroflow-ui", ...workspace.mcps.filter((m) => m !== "zeroflow-core")])));
     setEnvPairs(Object.entries(workspace.env).map(([key, value]) => ({ key, value })));
   }, [open, workspace, runtimeConfigs]);
 
@@ -82,7 +82,7 @@ export function WorkspaceConfigModal({
         max_concurrency: Math.max(1, Number(maxConcurrency) || 3),
         // v4.0 三层配置分离：Skills 与 Hooks 归属 Agent 预设与工作流节点，保留既有值不重复配置
         skills: workspace.skills,
-        mcps: Array.from(new Set(["zeroflow-core", ...mcps])),
+        mcps: Array.from(new Set(["zeroflow-ui", ...mcps.filter((m) => m !== "zeroflow-core")])),
         hooks: workspace.hooks,
         cli_tools: ["zf"],
         env,
@@ -184,10 +184,10 @@ export function WorkspaceConfigModal({
           </Field>
         )}
 
-        <Field label="项目专属挂载 MCP" hint="zeroflow-core 内核强制挂载；此处可为本项目额外追加数据库/仓库等 MCP">
+        <Field label="项目专属挂载 MCP" hint="zeroflow-ui 强 UI 交互 MCP 内核必启；编排/交付走 zf CLI；此处可追加数据库/仓库等第三方 MCP">
           <div className="zf-picker-grid">
             {sharedMcps.map((mcp) => {
-              const locked = mcp.id === "zeroflow-core";
+              const locked = mcp.id === "zeroflow-ui" || mcp.id === "zeroflow-core";
               const checked = locked || mcps.includes(mcp.id);
               return (
                 <button

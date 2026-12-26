@@ -255,7 +255,7 @@ export function OnboardingWizardModal({
                 {sharedMcps.length}
               </div>
               <span style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
-                zeroflow-core 自动强制注入
+                zeroflow-ui 自动强制注入（编排/交付全走 zf CLI）
               </span>
             </Card>
           </div>

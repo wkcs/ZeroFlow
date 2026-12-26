@@ -64,7 +64,7 @@ export function InlineAgentDrawer({
   const [modelId, setModelId] = useState("");
   const [effort, setEffort] = useState("");
   const [skills, setSkills] = useState<string[]>(["zf-core"]);
-  const [mcps, setMcps] = useState<string[]>(["zeroflow-core"]);
+  const [mcps, setMcps] = useState<string[]>(["zeroflow-ui"]);
   const [allowShell, setAllowShell] = useState(true);
   const [allowFileWrite, setAllowFileWrite] = useState(true);
   const [systemPrompt, setSystemPrompt] = useState("");
@@ -91,7 +91,7 @@ export function InlineAgentDrawer({
       setModelId(sourceAgent.model_id ?? "");
       setEffort(sourceAgent.reasoning_effort ?? "");
       setSkills([...sourceAgent.skills]);
-      setMcps(Array.from(new Set(["zeroflow-core", ...sourceAgent.mcps])));
+      setMcps(Array.from(new Set(["zeroflow-ui", ...sourceAgent.mcps.filter((m) => m !== "zeroflow-core")])));
       setAllowShell(sourceAgent.tools_policy.allow_shell);
       setAllowFileWrite(sourceAgent.tools_policy.allow_file_write);
       setSystemPrompt(sourceAgent.system_prompt);
@@ -107,7 +107,7 @@ export function InlineAgentDrawer({
       setEffort(sourceAgent.reasoning_effort ?? "");
       setSkills(sourceAgent.skills.filter((s) => !s.includes(":")));
       setMcps(
-        Array.from(new Set(["zeroflow-core", ...sourceAgent.mcps.filter((m) => !m.includes(":"))]))
+        Array.from(new Set(["zeroflow-ui", ...sourceAgent.mcps.filter((m) => m !== "zeroflow-core" && !m.includes(":"))]))
       );
       setAllowShell(sourceAgent.tools_policy.allow_shell);
       setAllowFileWrite(sourceAgent.tools_policy.allow_file_write);
@@ -121,7 +121,7 @@ export function InlineAgentDrawer({
       setModelId("");
       setEffort("");
       setSkills(defaultRoleKind === "orchestrator" ? ["zf-core", "zf-orchestrator"] : ["zf-core"]);
-      setMcps(["zeroflow-core"]);
+      setMcps(["zeroflow-ui"]);
       setAllowShell(true);
       setAllowFileWrite(true);
       setSystemPrompt("# 角色职责\n\n");
@@ -145,8 +145,8 @@ export function InlineAgentDrawer({
       id: m.id,
       name: m.name,
       meta: m.id,
-      locked: m.id === "zeroflow-core",
-      badge: m.id === "zeroflow-core" ? "内核" : m.plugin_id ?? undefined,
+      locked: m.id === "zeroflow-ui" || m.id === "zeroflow-core",
+      badge: m.id === "zeroflow-ui" || m.id === "zeroflow-core" ? "UI 必启" : m.plugin_id ?? undefined,
     }));
   }, [sharedMcps]);
 
@@ -197,7 +197,7 @@ export function InlineAgentDrawer({
         model_id: modelId || null,
         reasoning_effort: effort || null,
         skills,
-        mcps: Array.from(new Set(["zeroflow-core", ...mcps])),
+        mcps: Array.from(new Set(["zeroflow-ui", ...mcps.filter((m) => m !== "zeroflow-core")])),
         hooks,
         cli_tools: ["zf"],
         tools_policy: {
@@ -435,7 +435,7 @@ export function InlineAgentDrawer({
                   searchPlaceholder="搜索 MCP 服务"
                   emptyText="仅挂载内核 MCP"
                   onChange={(next) =>
-                    setMcps(Array.from(new Set(["zeroflow-core", ...next])))
+                    setMcps(Array.from(new Set(["zeroflow-ui", ...next.filter((m) => m !== "zeroflow-core")])))
                   }
                 />
               </div>

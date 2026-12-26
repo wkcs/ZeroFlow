@@ -4,24 +4,24 @@ import {
   CheckCircle2,
   FastForward,
   GitBranch,
-  GitCompare,
   MessageSquare,
-  MessageSquarePlus,
   Plus,
   RotateCcw,
   ShieldCheck,
-  Trash2,
   XCircle,
 } from "lucide-react";
 import { api } from "../api";
 import { GhostPlanGateEditor } from "../components/flow/GhostPlanGateEditor";
 import {
+  AskQuestionPanel,
+  getQuestionDisplayTitle,
+} from "../components/approvals/AskQuestionPanel";
+import { GerritArtifactReviewer } from "../components/review/GerritArtifactReviewer";
+import {
   Badge,
   Button,
   Card,
-  Checkbox,
   EmptyState,
-  Field,
   Input,
   ListItem,
   Panel,
@@ -31,7 +31,6 @@ import {
   SegmentedControl,
   Select,
   StatusBadge,
-  Textarea,
   toast,
 } from "../components/ui";
 import type {
@@ -105,19 +104,17 @@ export function ApprovalCenterView({
   const [wsFilter, setWsFilter] = useState<string>("all");
   const [selectedId, setSelectedId] = useState<string | null>(approvals[0]?.approval_id ?? null);
   const [answers, setAnswers] = useState<Record<string, unknown>>({});
+  const [questionCanSubmit, setQuestionCanSubmit] = useState(false);
   const [summary, setSummary] = useState("");
-  const [diffMode, setDiffMode] = useState<"unified" | "split">("unified");
   const [fromVer, setFromVer] = useState<number>(0);
   const [toVer, setToVer] = useState<number>(1);
   const [diffText, setDiffText] = useState<string>("");
+  const [artifactContent, setArtifactContent] = useState<string>("");
+  const [artifactFilePath, setArtifactFilePath] = useState<string>("");
+  const [artifactMime, setArtifactMime] = useState<string>("");
+  const [artifactLoading, setArtifactLoading] = useState<boolean>(false);
   const [threads, setThreads] = useState<InlineCommentThread[]>([]);
   const [drafts, setDrafts] = useState<DraftInlineComment[]>([]);
-  const [commentLine, setCommentLine] = useState<number | null>(null);
-  const [commentSnippet, setCommentSnippet] = useState("");
-  const [commentBody, setCommentBody] = useState("");
-  const [commentSeverity, setCommentSeverity] = useState<"blocker" | "suggestion" | "info">(
-    "suggestion"
-  );
 
   // 跨项目自动映射每条审批所属 Workspace
   const flowToWorkspace = useMemo(() => {
@@ -181,56 +178,70 @@ export function ApprovalCenterView({
 
   useEffect(() => {
     if (!selected || !activeWsId) return;
+    let cancelled = false;
     if (selected.payload.kind === "artifact_review") {
       const p = selected.payload;
       const fromV = p.compare_from_version ?? 0;
       const toV = p.patchset_version;
       setFromVer(fromV);
       setToVer(toV);
-      void api
-        .getArtifactDiff(activeWsId, selected.flow_id, p.artifact_key, fromV, toV)
-        .then(setDiffText)
-        .catch(() => setDiffText(""));
-      void api
-        .listReviewThreads(selected.flow_id, p.artifact_key)
-        .then(setThreads)
-        .catch(() => setThreads([]));
+      setArtifactLoading(true);
+      void Promise.all([
+        api
+          .getArtifactPreview(activeWsId, selected.flow_id, p.artifact_key, toV)
+          .catch(() => null),
+        api
+          .getArtifactDiff(activeWsId, selected.flow_id, p.artifact_key, fromV, toV)
+          .catch(() => ""),
+        api
+          .listReviewThreads(selected.flow_id, p.artifact_key)
+          .catch(() => [] as InlineCommentThread[]),
+      ]).then(([preview, diff, threadList]) => {
+        if (cancelled) return;
+        setArtifactContent(preview && preview.encoding === "utf8" ? preview.content : "");
+        setArtifactFilePath(preview?.relative_path ?? p.artifact_key);
+        setArtifactMime(preview?.mime ?? "");
+        setDiffText(diff);
+        setThreads(threadList);
+        setArtifactLoading(false);
+      });
+    } else {
+      setArtifactContent("");
+      setArtifactFilePath("");
+      setArtifactMime("");
+      setDiffText("");
+      setThreads([]);
+      setArtifactLoading(false);
     }
     setDrafts([]);
-    setCommentLine(null);
+    return () => {
+      cancelled = true;
+    };
   }, [selected?.approval_id, activeWsId]);
 
   const reloadCustomDiff = async (fv: number, tv: number) => {
     if (!selected || !activeWsId || selected.payload.kind !== "artifact_review") return;
+    const key = selected.payload.artifact_key;
+    const prevTo = toVer;
     setFromVer(fv);
     setToVer(tv);
-    const d = await api.getArtifactDiff(
-      activeWsId,
-      selected.flow_id,
-      selected.payload.artifact_key,
-      fv,
-      tv
-    );
-    setDiffText(d);
-  };
-
-  const addDraft = () => {
-    if (!selected || selected.payload.kind !== "artifact_review" || commentLine === null) return;
-    if (!commentBody.trim()) return;
-    setDrafts((prev) => [
-      ...prev,
-      {
-        file_path: selected.payload.kind === "artifact_review" ? selected.payload.artifact_key : "",
-        side: "new",
-        line_start: commentLine,
-        line_end: commentLine,
-        quoted_snippet: commentSnippet,
-        body: commentBody.trim(),
-        severity: commentSeverity,
-      },
-    ]);
-    setCommentBody("");
-    setCommentLine(null);
+    setArtifactLoading(true);
+    try {
+      const [d, preview] = await Promise.all([
+        api.getArtifactDiff(activeWsId, selected.flow_id, key, fv, tv).catch(() => ""),
+        tv !== prevTo
+          ? api.getArtifactPreview(activeWsId, selected.flow_id, key, tv).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      setDiffText(d);
+      if (preview) {
+        setArtifactContent(preview.encoding === "utf8" ? preview.content : "");
+        setArtifactFilePath(preview.relative_path);
+        setArtifactMime(preview.mime);
+      }
+    } finally {
+      setArtifactLoading(false);
+    }
   };
 
   const handleSubmitReview = async (kind: "approve" | "request_changes" | "comment") => {
@@ -331,7 +342,11 @@ export function ApprovalCenterView({
                   key={a.approval_id}
                   selected={selected?.approval_id === a.approval_id}
                   onClick={() => setSelectedId(a.approval_id)}
-                  title={a.payload.title}
+                  title={
+                    a.payload.kind === "question"
+                      ? getQuestionDisplayTitle(a.payload)
+                      : a.payload.title
+                  }
                   subtitle={
                     <span className="zf-mono">
                       {wsName ? `${wsName} · ` : ""}
@@ -361,7 +376,11 @@ export function ApprovalCenterView({
             <PanelHeader
               title={
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                  <span className="zf-truncate">{selected.payload.title}</span>
+                  <span className="zf-truncate">
+                    {selected.payload.kind === "question"
+                      ? getQuestionDisplayTitle(selected.payload)
+                      : selected.payload.title}
+                  </span>
                   <Badge variant="neutral" mono>
                     {selected.approval_id}
                   </Badge>
@@ -387,37 +406,38 @@ export function ApprovalCenterView({
 
             <PanelBody style={{ gap: 12 }}>
               {selected.payload.kind === "question" && (
-                <Card variant="subtle" padding="md" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                  <div style={{ fontSize: "var(--zf-text-base)", color: "var(--zf-text-primary)" }}>
-                    {selected.payload.prompt}
-                  </div>
-                  {selected.payload.fields.map((f) => (
-                    <Field key={f.key} label={f.label} hint={f.required ? "必填" : "可选"}>
-                      {f.field_type === "single_select" ? (
-                        <Select
-                          value={String(answers[f.key] ?? f.default_value ?? f.options[0] ?? "")}
-                          onChange={(e) => setAnswers({ ...answers, [f.key]: e.target.value })}
-                        >
-                          {f.options.map((opt) => (
-                            <option key={opt} value={opt}>
-                              {opt}
-                            </option>
-                          ))}
-                        </Select>
-                      ) : f.field_type === "confirm" ? (
-                        <Checkbox
-                          checked={Boolean(answers[f.key] ?? f.default_value ?? false)}
-                          onChange={(checked) => setAnswers({ ...answers, [f.key]: checked })}
-                          label="确认执行"
-                        />
-                      ) : (
-                        <Input
-                          value={String(answers[f.key] ?? f.default_value ?? "")}
-                          onChange={(e) => setAnswers({ ...answers, [f.key]: e.target.value })}
-                        />
-                      )}
-                    </Field>
-                  ))}
+                <Card variant="subtle" padding="md">
+                  <AskQuestionPanel
+                    approvalId={selected.approval_id}
+                    payload={selected.payload}
+                    readOnly={selected.status !== "pending"}
+                    savedAnswers={
+                      selected.verdict &&
+                      selected.verdict.verdict === "answered" &&
+                      typeof selected.verdict.answers === "object" &&
+                      selected.verdict.answers !== null
+                        ? (selected.verdict.answers as Record<string, unknown>)
+                        : null
+                    }
+                    hideActions
+                    onAnswersChange={(nextAns) => {
+                      setAnswers(nextAns);
+                      setQuestionCanSubmit(Object.keys(nextAns).some((k) => {
+                        const v = nextAns[k];
+                        if (Array.isArray(v)) return v.length > 0;
+                        if (typeof v === "string") return v.trim().length > 0;
+                        return v !== undefined && v !== null;
+                      }));
+                    }}
+                    onSubmit={async (ans) => {
+                      if (!activeWsId) return;
+                      await api.submitApproval(activeWsId, selected.approval_id, {
+                        verdict: "answered",
+                        answers: ans,
+                      });
+                      await onRefresh();
+                    }}
+                  />
                 </Card>
               )}
 
@@ -595,267 +615,35 @@ export function ApprovalCenterView({
               )}
 
               {selected.payload.kind === "artifact_review" && (
-                <>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                      <span
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 5,
-                          fontSize: "var(--zf-text-xs)",
-                          color: "var(--zf-text-muted)",
-                        }}
-                      >
-                        <GitCompare size={13} strokeWidth={1.5} /> 版本对比
-                      </span>
-                      <div style={{ width: 64 }}>
-                        <Input
-                          type="number"
-                          min={0}
-                          value={fromVer}
-                          onChange={(e) => void reloadCustomDiff(Number(e.target.value), toVer)}
-                        />
-                      </div>
-                      <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                        →
-                      </span>
-                      <div style={{ width: 64 }}>
-                        <Input
-                          type="number"
-                          min={1}
-                          value={toVer}
-                          onChange={(e) => void reloadCustomDiff(fromVer, Number(e.target.value))}
-                        />
-                      </div>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => {
-                          const latest =
-                            selected.payload.kind === "artifact_review"
-                              ? selected.payload.patchset_version
-                              : toVer;
-                          void reloadCustomDiff(Math.max(0, latest - 1), latest);
-                        }}
-                      >
-                        上版对比
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => {
-                          const latest =
-                            selected.payload.kind === "artifact_review"
-                              ? selected.payload.patchset_version
-                              : toVer;
-                          void reloadCustomDiff(0, latest);
-                        }}
-                      >
-                        初版对比
-                      </Button>
-                    </div>
-
-                    <SegmentedControl<"unified" | "split">
-                      value={diffMode}
-                      onChange={setDiffMode}
-                      options={[
-                        { value: "unified", label: "单栏" },
-                        { value: "split", label: "双栏" },
-                      ]}
-                    />
-                  </div>
-
-                  {/* Gerrit Diff 表格 */}
-                  <div className="zf-diff-table">
-                    {diffText.split("\n").map((line, idx) => {
-                      const cls = line.startsWith("@@")
-                        ? "is-hunk"
-                        : line.startsWith("+")
-                        ? "is-add"
-                        : line.startsWith("-")
-                        ? "is-del"
-                        : "";
-                      return (
-                        <div key={idx} className={`zf-diff-line ${cls}`.trim()}>
-                          <span
-                            className="zf-diff-gutter zf-tabular"
-                            title="点击添加行级批注"
-                            onClick={() => {
-                              setCommentLine(idx + 1);
-                              setCommentSnippet(line);
-                            }}
-                          >
-                            <Plus size={10} />
-                            {idx + 1}
-                          </span>
-                          {diffMode === "split" ? (
-                            <span className="zf-diff-split">
-                              <span>{line.startsWith("+") ? "" : line}</span>
-                              <span>{line.startsWith("-") ? "" : line}</span>
-                            </span>
-                          ) : (
-                            <span className="zf-diff-code">{line}</span>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {commentLine !== null && (
-                    <Card
-                      variant="elevated"
-                      padding="md"
-                      style={{
-                        borderColor: "var(--zf-accent-border)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 10,
-                      }}
-                    >
-                      <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)" }}>
-                        添加第 {commentLine} 行批注：
-                        <code className="zf-inline-code" style={{ marginLeft: 6 }}>
-                          {commentSnippet}
-                        </code>
-                      </div>
-                      <Field label="严重级别">
-                        <Select
-                          value={commentSeverity}
-                          onChange={(e) =>
-                            setCommentSeverity(e.target.value as "blocker" | "suggestion" | "info")
-                          }
-                        >
-                          <option value="blocker">BLOCKER（阻塞问题）</option>
-                          <option value="suggestion">SUGGESTION（修改建议）</option>
-                          <option value="info">INFO（提示信息）</option>
-                        </Select>
-                      </Field>
-                      <Field label="批注内容">
-                        <Textarea
-                          placeholder="输入行级修改意见或审阅备注..."
-                          value={commentBody}
-                          onChange={(e) => setCommentBody(e.target.value)}
-                        />
-                      </Field>
-                      <div style={{ display: "flex", gap: 8 }}>
-                        <Button variant="primary" size="sm" onClick={addDraft}>
-                          <MessageSquarePlus size={14} /> 暂存草稿批注
-                        </Button>
-                        <Button variant="ghost" size="sm" onClick={() => setCommentLine(null)}>
-                          取消
-                        </Button>
-                      </div>
-                    </Card>
-                  )}
-
-                  {drafts.length > 0 && (
-                    <Card variant="subtle" padding="sm" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                      <div style={{ fontSize: "var(--zf-text-xs)", fontWeight: 600 }}>
-                        待随审阅提交的草稿批注 ({drafts.length})
-                      </div>
-                      {drafts.map((d, i) => (
-                        <div
-                          key={i}
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 8,
-                            padding: "6px 8px",
-                            borderRadius: "var(--zf-radius-sm)",
-                            background: "var(--zf-bg-inset)",
-                            fontSize: "var(--zf-text-xs)",
-                          }}
-                        >
-                          <div>
-                            <Badge
-                              variant={
-                                d.severity === "blocker"
-                                  ? "err"
-                                  : d.severity === "suggestion"
-                                  ? "warn"
-                                  : "info"
-                              }
-                            >
-                              {d.severity.toUpperCase()} · L{d.line_start}
-                            </Badge>
-                            <span style={{ marginLeft: 8 }}>{d.body}</span>
-                          </div>
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            aria-label="移除草稿"
-                            onClick={() =>
-                              setDrafts((prev) => prev.filter((_, idx) => idx !== i))
-                            }
-                          >
-                            <Trash2 size={12} />
-                          </Button>
-                        </div>
-                      ))}
-                    </Card>
-                  )}
-
-                  {threads.length > 0 && (
-                    <Card variant="subtle" padding="sm" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                      <div style={{ fontSize: "var(--zf-text-xs)", fontWeight: 600 }}>
-                        讨论 ({threads.length})
-                      </div>
-                      {threads.map((t) => (
-                        <div
-                          key={t.thread_id}
-                          style={{
-                            padding: "8px 10px",
-                            borderRadius: "var(--zf-radius-sm)",
-                            background: "var(--zf-bg-inset)",
-                            border: "1px solid var(--zf-border-subtle)",
-                            display: "flex",
-                            justifyContent: "space-between",
-                            alignItems: "center",
-                            gap: 8,
-                            fontSize: "var(--zf-text-xs)",
-                          }}
-                        >
-                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                            <StatusBadge status={t.status} />
-                            <strong className="zf-mono">L{t.line_start}</strong>
-                            <span>{t.comments[0]?.body}</span>
-                          </div>
-                          {t.status === "open" && (
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              onClick={async () => {
-                                if (!activeWsId) return;
-                                await api.resolveReviewThread(
-                                  activeWsId,
-                                  selected.flow_id,
-                                  t.thread_id
-                                );
-                                const updated = await api.listReviewThreads(
-                                  selected.flow_id,
-                                  t.artifact_key
-                                );
-                                setThreads(updated);
-                              }}
-                            >
-                              标记已解决
-                            </Button>
-                          )}
-                        </div>
-                      ))}
-                    </Card>
-                  )}
-                </>
+                <GerritArtifactReviewer
+                  artifactKey={selected.payload.artifact_key}
+                  artifactType={selected.payload.artifact_type}
+                  filePath={artifactFilePath || selected.payload.artifact_key}
+                  mime={artifactMime || undefined}
+                  content={artifactContent}
+                  diffText={diffText}
+                  loading={artifactLoading}
+                  latestVersion={selected.payload.patchset_version}
+                  fromVersion={fromVer}
+                  toVersion={toVer}
+                  onChangeCompareVersions={(fv, tv) => void reloadCustomDiff(fv, tv)}
+                  threads={threads}
+                  drafts={drafts}
+                  annotatable={selected.status === "pending"}
+                  onAddDraft={(draft) => setDrafts((prev) => [...prev, draft])}
+                  onRemoveDraft={(idx) =>
+                    setDrafts((prev) => prev.filter((_, i) => i !== idx))
+                  }
+                  onResolveThread={async (threadId) => {
+                    if (!activeWsId || selected.payload.kind !== "artifact_review") return;
+                    await api.resolveReviewThread(activeWsId, selected.flow_id, threadId);
+                    const updated = await api.listReviewThreads(
+                      selected.flow_id,
+                      selected.payload.artifact_key
+                    );
+                    setThreads(updated);
+                  }}
+                />
               )}
             </PanelBody>
 
@@ -863,10 +651,25 @@ export function ApprovalCenterView({
             {selected.status === "pending" && selected.payload.kind !== "plan_gate" && (
               <PanelFooter style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
                 {selected.payload.kind === "question" && (
-                  <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                    <Button
+                      variant="ghost"
+                      size="md"
+                      onClick={async () => {
+                        if (!activeWsId) return;
+                        await api.submitApproval(activeWsId, selected.approval_id, {
+                          verdict: "dismissed",
+                          reason: "用户跳过",
+                        });
+                        await onRefresh();
+                      }}
+                    >
+                      跳过
+                    </Button>
                     <Button
                       variant="primary"
                       size="md"
+                      disabled={!questionCanSubmit}
                       onClick={async () => {
                         if (!activeWsId) return;
                         await api.submitApproval(activeWsId, selected.approval_id, {
@@ -968,20 +771,41 @@ export function ApprovalCenterView({
                 {selected.payload.kind === "artifact_review" && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                     <Input
-                      placeholder="评审意见（可选）"
+                      placeholder="评审总结意见（可选，将与行级批注一同写入评审交付件）"
                       value={summary}
                       onChange={(e) => setSummary(e.target.value)}
                     />
-                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
-                      <Button variant="secondary" size="md" onClick={() => void handleSubmitReview("comment")}>
-                        <MessageSquare size={14} strokeWidth={1.5} /> 仅评论
-                      </Button>
-                      <Button variant="danger" size="md" onClick={() => void handleSubmitReview("request_changes")}>
-                        <XCircle size={14} strokeWidth={1.5} /> 要求修改
-                      </Button>
-                      <Button variant="success" size="md" onClick={() => void handleSubmitReview("approve")}>
-                        <CheckCircle2 size={14} strokeWidth={1.5} /> 通过
-                      </Button>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
+                        {drafts.length > 0 ? (
+                          <span>
+                            待提交草稿批注 <strong className="zf-tabular">{drafts.length}</strong> 条
+                          </span>
+                        ) : (
+                          <span>点击行号或段落右上角「+」可在原文位置添加批注</span>
+                        )}
+                      </div>
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                        <Button variant="secondary" size="md" onClick={() => void handleSubmitReview("comment")}>
+                          <MessageSquare size={14} strokeWidth={1.5} /> 仅评论
+                          {drafts.length > 0 ? ` (${drafts.length})` : ""}
+                        </Button>
+                        <Button variant="danger" size="md" onClick={() => void handleSubmitReview("request_changes")}>
+                          <XCircle size={14} strokeWidth={1.5} /> 要求修改
+                          {drafts.length > 0 ? ` (${drafts.length})` : ""}
+                        </Button>
+                        <Button variant="success" size="md" onClick={() => void handleSubmitReview("approve")}>
+                          <CheckCircle2 size={14} strokeWidth={1.5} /> 通过
+                        </Button>
+                      </div>
                     </div>
                   </div>
                 )}

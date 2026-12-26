@@ -109,6 +109,19 @@
   --zf-diff-hunk-bg: rgba(91, 156, 246, 0.1);
   --zf-diff-hunk-fg: #8bb8f9;
 
+  /* 语法高亮令牌（暗色：冷静高对比开发者配色） */
+  --zf-hl-keyword: #c792ea;
+  --zf-hl-string: #8bd5a8;
+  --zf-hl-number: #f0b86c;
+  --zf-hl-comment: #767b87;
+  --zf-hl-function: #7ab3f8;
+  --zf-hl-type: #e5c07b;
+  --zf-hl-attr: #76c7d9;
+  --zf-hl-meta: #9da4b4;
+  --zf-hl-variable: #e68c8c;
+  --zf-hl-addition: #72d6a6;
+  --zf-hl-deletion: #f08084;
+
   /* 暗色靠表面色阶与发丝线区分层次，仅浮层/弹窗保留中性阴影 */
   --zf-shadow-sm: none;
   --zf-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.4);
@@ -150,6 +163,19 @@
   --zf-diff-del-gutter: rgba(220, 38, 38, 0.16);
   --zf-diff-hunk-bg: rgba(37, 99, 235, 0.07);
   --zf-diff-hunk-fg: #1d4ed8;
+
+  /* 语法高亮令牌（亮色：高对比度专业代码配色，对比度 >= 4.5:1） */
+  --zf-hl-keyword: #7c3aed;
+  --zf-hl-string: #15803d;
+  --zf-hl-number: #b45309;
+  --zf-hl-comment: #6b7280;
+  --zf-hl-function: #1d4ed8;
+  --zf-hl-type: #9a3412;
+  --zf-hl-attr: #0e7490;
+  --zf-hl-meta: #4b5563;
+  --zf-hl-variable: #b91c1c;
+  --zf-hl-addition: #15803d;
+  --zf-hl-deletion: #b91c1c;
 
   --zf-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
   --zf-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.08);

@@ -212,7 +212,7 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
   }, [editorMode, selected?.id, isNew]);
 
   const handleToggleEnabled = async (m: SharedMcpServer) => {
-    if (m.id === "zeroflow-core" || m.source === "plugin" || m.plugin_id) return;
+    if (m.id === "zeroflow-ui" || m.id === "zeroflow-core" || m.source === "plugin" || m.plugin_id) return;
     setTogglingId(m.id);
     try {
       const updated = await api.saveSharedMcp({
@@ -423,7 +423,7 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
     }
   }, [buildInput, onUpdated]);
 
-  const isCore = mcpId === "zeroflow-core";
+  const isCore = mcpId === "zeroflow-ui" || mcpId === "zeroflow-core";
   const isPluginMcp = !isNew && Boolean(selected?.source === "plugin" || selected?.plugin_id);
   const isReadonlyMcp = isCore || isPluginMcp;
 
@@ -538,7 +538,7 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
               <div className="zf-agent-list">
                 {filtered.map((m) => {
                   const active = !isNew && selected?.id === m.id;
-                  const locked = m.id === "zeroflow-core" || m.source === "plugin" || Boolean(m.plugin_id);
+                  const locked = m.id === "zeroflow-ui" || m.id === "zeroflow-core" || m.source === "plugin" || Boolean(m.plugin_id);
                   const testRes = testResultsById[m.id];
                   const dotTone = testRes
                     ? testRes.ok
@@ -567,7 +567,7 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
                       trailing={
                         locked ? (
                           <Badge variant="neutral">
-                            {m.id === "zeroflow-core" ? t("mcp.coreLocked") : m.plugin_id ?? "Plugin"}
+                            {m.id === "zeroflow-ui" || m.id === "zeroflow-core" ? t("mcp.coreLocked") : m.plugin_id ?? "Plugin"}
                           </Badge>
                         ) : (
                           <Switch
