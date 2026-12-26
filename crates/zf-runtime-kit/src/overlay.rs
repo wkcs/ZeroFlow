@@ -36,29 +36,48 @@ impl OverlayGuard {
             return Err(OverlayError::InvalidPath("overlay_dir 不能为空".into()));
         }
 
-        // 防御性校验：严禁 overlay_dir 与 source_dir 指向同一目录
-        let canonical_src = opts
-            .source_dir
-            .as_ref()
-            .filter(|p| p.is_dir())
-            .and_then(|p| fs::canonicalize(p).ok());
+        // source_dir 存在性与有效性校验：区分不存在（允许视为空源目录）与其他访问失败/非目录情况（Hard Fail）
+        let canonical_src = match opts.source_dir.as_ref() {
+            None => None,
+            Some(src) => match fs::metadata(src) {
+                Ok(meta) => {
+                    if !meta.is_dir() {
+                        return Err(OverlayError::InvalidPath(format!(
+                            "source_dir 存在但不是有效目录: {}",
+                            src.display()
+                        )));
+                    }
+                    Some(fs::canonicalize(src)?)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(OverlayError::Io(e)),
+            },
+        };
 
-        if let (Some(src_canon), Ok(ov_canon)) =
-            (canonical_src.as_ref(), fs::canonicalize(&opts.overlay_dir))
-        {
-            if src_canon == &ov_canon {
+        // 防御性校验（在 create_dir_all 之前）：严禁 overlay_dir 与 source_dir 相同或存在父子嵌套
+        if let Some(src_canon) = canonical_src.as_ref() {
+            let ov_resolved = resolve_lexical_or_canonical(&opts.overlay_dir)?;
+            if ov_resolved == *src_canon
+                || ov_resolved.starts_with(src_canon)
+                || src_canon.starts_with(&ov_resolved)
+            {
                 return Err(OverlayError::InvalidPath(
-                    "overlay_dir 不得与用户真实 source_dir 相同".into(),
+                    "overlay_dir 与 source_dir 不得相同或存在父子嵌套关系".into(),
                 ));
             }
         }
 
         fs::create_dir_all(&opts.overlay_dir)?;
         let canonical_root = fs::canonicalize(&opts.overlay_dir)?;
+
+        // 防御性校验（在 create_dir_all 之后）：二次断言绝无相同或嵌套
         if let Some(src_canon) = canonical_src.as_ref() {
-            if src_canon == &canonical_root {
+            if &canonical_root == src_canon
+                || canonical_root.starts_with(src_canon)
+                || src_canon.starts_with(&canonical_root)
+            {
                 return Err(OverlayError::InvalidPath(
-                    "overlay_dir 不得指向用户真实 source_dir".into(),
+                    "overlay_dir 不得指向用户真实 source_dir 或与其嵌套".into(),
                 ));
             }
         }
@@ -99,36 +118,94 @@ impl OverlayGuard {
         &self.canonical_root
     }
 
-    /// 在 Overlay 内部原子写入文件（同目录临时文件 + 0600 权限 + rename），禁止路径穿越。
+    /// 在 Overlay 内部原子写入文件（逐级检查符号链接 + 同目录临时文件 + 0600 权限 + rename），禁止路径逃逸与穿透。
     pub fn write_atomic_0600(
         &self,
         rel_path: &str,
         bytes: &[u8],
     ) -> Result<PathBuf, OverlayError> {
         let rel = Path::new(rel_path);
-        if rel.is_absolute()
-            || rel.components().any(|c| {
-                matches!(
-                    c,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                )
-            })
-        {
+        let mut has_normal = false;
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(_) => has_normal = true,
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(OverlayError::InvalidPath(format!(
+                        "不允许路径穿越或绝对路径: {rel_path}"
+                    )));
+                }
+            }
+        }
+        if !has_normal {
             return Err(OverlayError::InvalidPath(format!(
-                "不允许路径穿越或绝对路径: {rel_path}"
+                "目标路径必须包含有效文件名或相对路径组件: {rel_path}"
             )));
         }
 
-        let target = self.canonical_root.join(rel);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let parent = target.parent().unwrap_or(&self.canonical_root);
-        let tmp_name = format!(".zf-tmp-{}", uuid::Uuid::new_v4().simple());
-        let tmp_path = parent.join(tmp_name);
+        let mut cur = self.canonical_root.clone();
+        let components: Vec<_> = rel.components().collect();
+        let parent_comps = &components[..components.len() - 1];
+        let file_comp = components.last().unwrap();
 
-        write_file_0600(&tmp_path, bytes)?;
-        fs::rename(&tmp_path, &target)?;
+        // 逐级检查并创建到目标父目录的各级目录，若遇符号链接立即拒绝
+        for comp in parent_comps {
+            match comp {
+                Component::Normal(c) => {
+                    cur.push(c);
+                    if let Ok(meta) = fs::symlink_metadata(&cur) {
+                        if meta.file_type().is_symlink() {
+                            return Err(OverlayError::InvalidPath(format!(
+                                "路径组件为符号链接，拒绝穿透写入: {}",
+                                cur.display()
+                            )));
+                        }
+                        if !meta.is_dir() {
+                            return Err(OverlayError::InvalidPath(format!(
+                                "路径组件已存在但不是目录: {}",
+                                cur.display()
+                            )));
+                        }
+                    } else {
+                        fs::create_dir(&cur)?;
+                    }
+                }
+                Component::CurDir => continue,
+                _ => unreachable!(),
+            }
+        }
+
+        let parent_canon = fs::canonicalize(&cur)?;
+        if !parent_canon.starts_with(&self.canonical_root) {
+            return Err(OverlayError::InvalidPath(format!(
+                "父目录逃逸 Overlay 根目录: {}",
+                parent_canon.display()
+            )));
+        }
+
+        let target = match file_comp {
+            Component::Normal(c) => parent_canon.join(c),
+            _ => unreachable!(),
+        };
+
+        // 目标文件若已存在且为符号链接，严格拒绝穿透覆写
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() {
+                return Err(OverlayError::InvalidPath(format!(
+                    "目标路径已存在符号链接，拒绝穿透写入: {}",
+                    target.display()
+                )));
+            }
+        }
+
+        let tmp_name = format!(".zf-tmp-{}", uuid::Uuid::new_v4().simple());
+        let tmp_path = parent_canon.join(tmp_name);
+
+        write_file_0600_create_new(&tmp_path, bytes)?;
+        if let Err(e) = fs::rename(&tmp_path, &target) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(OverlayError::Io(e));
+        }
         Ok(target)
     }
 }
@@ -139,14 +216,49 @@ impl Drop for OverlayGuard {
     }
 }
 
-fn write_file_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// 解析路径已存在的祖先并拼装剩余相对路径，用于在目录尚未创建时获知其规范绝对路径。
+fn resolve_lexical_or_canonical(path: &Path) -> std::io::Result<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Ok(canon);
+    }
+
+    let abs_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+
+    if let Ok(canon) = fs::canonicalize(&abs_path) {
+        return Ok(canon);
+    }
+
+    let mut remainder = Vec::new();
+    let mut curr = abs_path.as_path();
+    while let Some(name) = curr.file_name() {
+        remainder.push(name.to_os_string());
+        if let Some(parent) = curr.parent() {
+            if let Ok(parent_canon) = fs::canonicalize(parent) {
+                let mut resolved = parent_canon;
+                for part in remainder.into_iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
+            }
+            curr = parent;
+        } else {
+            break;
+        }
+    }
+    Ok(abs_path)
+}
+
+fn write_file_0600_create_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let mut f = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .write(true)
             .mode(0o600)
             .open(path)?;
@@ -156,7 +268,16 @@ fn write_file_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        fs::write(path, bytes)
+        // 非 Unix 平台（如 Windows）：标准库不支持原生 mode(0o600) 八进制 POSIX 权限设置。
+        // 此处通过 create_new(true) 独占创建临时文件，权限边界依赖宿主环境与用户配置目录本身的 ACL 继承与隔离保护。
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
     }
 }
 
@@ -174,8 +295,32 @@ fn link_or_windows_fallback(
     }
     #[cfg(windows)]
     {
-        let meta = fs::metadata(src_path)?;
-        let link_res = if meta.is_dir() {
+        let sym_meta = match fs::symlink_metadata(src_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // 悬空符号链接或源条目已被移走：跳过以避免中断整体 prepare
+                return Ok(());
+            }
+            Err(e) => return Err(OverlayError::Io(e)),
+        };
+
+        if sym_meta.file_type().is_symlink() {
+            // 源目录中本身存在符号链接：在 Windows 下创建指向相同源目标的符号链接，若无权限则跳过悬空链接
+            let is_dir = fs::metadata(src_path).map(|m| m.is_dir()).unwrap_or(false);
+            let link_res = if is_dir {
+                std::os::windows::fs::symlink_dir(src_path, dst_path)
+            } else {
+                std::os::windows::fs::symlink_file(src_path, dst_path)
+            };
+            if link_res.is_ok() {
+                return Ok(());
+            }
+            // 无符号链接权限或悬空链接：跳过，不阻断 prepare
+            return Ok(());
+        }
+
+        let is_dir = sym_meta.is_dir();
+        let link_res = if is_dir {
             std::os::windows::fs::symlink_dir(src_path, dst_path)
         } else {
             std::os::windows::fs::symlink_file(src_path, dst_path)
@@ -183,10 +328,11 @@ fn link_or_windows_fallback(
         if link_res.is_ok() {
             return Ok(());
         }
+
         // Windows 无开发者模式/符号链接权限时：仅拷贝白名单凭据文件（0600）
-        if meta.is_file() && windows_allowlist.iter().any(|w| w == name) {
+        if sym_meta.is_file() && windows_allowlist.iter().any(|w| w == name) {
             let bytes = fs::read(src_path)?;
-            write_file_0600(dst_path, &bytes)?;
+            write_file_0600_create_new(dst_path, &bytes)?;
             return Ok(());
         }
         // 其余非关键缓存条目跳过，避免把大体积历史日志全量拷贝进临时目录
@@ -194,7 +340,8 @@ fn link_or_windows_fallback(
     }
 }
 
-/// 严格不跟随符号链接的目录清理：遇到 symlink 仅删除链接本体，绝不触碰目标源目录。
+/// 严格不跟随符号链接的目录清理（尽力清理）：遇到 symlink 仅删除链接本体，绝不触碰目标源目录。
+/// 记录首个错误但继续清理其余条目，确保不因单条目失败漏删其余符号链接或敏感凭据文件。
 fn remove_overlay_tree_no_follow(dir: &Path) -> std::io::Result<()> {
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return Ok(());
@@ -205,19 +352,59 @@ fn remove_overlay_tree_no_follow(dir: &Path) -> std::io::Result<()> {
     if !meta.is_dir() {
         return fs::remove_file(dir);
     }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+
+    let mut first_error: Option<std::io::Error> = None;
+
+    let entries = fs::read_dir(dir)?;
+
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+                continue;
+            }
+        };
         let path = entry.path();
-        let entry_meta = fs::symlink_metadata(&path)?;
-        if entry_meta.file_type().is_symlink() {
-            remove_symlink_entry(&path)?;
+        let entry_meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+                continue;
+            }
+        };
+
+        let res = if entry_meta.file_type().is_symlink() {
+            remove_symlink_entry(&path)
         } else if entry_meta.is_dir() {
-            remove_overlay_tree_no_follow(&path)?;
+            remove_overlay_tree_no_follow(&path)
         } else {
-            fs::remove_file(&path)?;
+            fs::remove_file(&path)
+        };
+
+        if let Err(err) = res {
+            if first_error.is_none() {
+                first_error = Some(err);
+            }
         }
     }
-    fs::remove_dir(dir)
+
+    let dir_res = fs::remove_dir(dir);
+    if let Err(err) = dir_res {
+        if first_error.is_none() {
+            first_error = Some(err);
+        }
+    }
+
+    if let Some(err) = first_error {
+        Err(err)
+    } else {
+        Ok(())
+    }
 }
 
 fn remove_symlink_entry(path: &Path) -> std::io::Result<()> {
@@ -273,6 +460,17 @@ mod tests {
             // 排除条目绝不从源目录链接过来
             assert!(!guard.root().join("hooks.json").exists());
             assert!(!guard.root().join("config.toml").exists());
+
+            // Unix 下显式断言非排除条目为符号链接
+            #[cfg(unix)]
+            {
+                let auth_link_meta =
+                    std::fs::symlink_metadata(guard.root().join("auth.json")).unwrap();
+                assert!(auth_link_meta.file_type().is_symlink(), "未排除文件必须为符号链接");
+                let sessions_link_meta =
+                    std::fs::symlink_metadata(guard.root().join("sessions")).unwrap();
+                assert!(sessions_link_meta.file_type().is_symlink(), "未排除目录必须为符号链接");
+            }
 
             // 原子 0600 写入隔离配置
             let written = guard
@@ -336,5 +534,96 @@ mod tests {
         });
         assert!(err.is_err());
         assert_eq!(std::fs::read_to_string(src.join("auth.json")).unwrap(), "keep");
+    }
+
+    #[test]
+    fn write_atomic_rejects_symlink_penetration_and_empty_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("user-codex");
+        let auth_dir = src.join("sessions");
+        std::fs::create_dir_all(&auth_dir).unwrap();
+        std::fs::write(src.join("auth.json"), r#"{"token":"secret"}"#).unwrap();
+
+        let overlay_path = tmp.path().join("overlay-codex");
+        let guard = OverlayGuard::prepare(&OverlayOptions {
+            source_dir: Some(src.clone()),
+            overlay_dir: overlay_path.clone(),
+            exclude_entries: vec![],
+            windows_copy_allowlist: vec!["auth.json".into()],
+        })
+        .unwrap();
+
+        // 穿透子目录符号链接被拒绝
+        let pen_err = guard.write_atomic_0600("sessions/escape.json", b"malicious");
+        assert!(pen_err.is_err(), "穿透子目录符号链接必须被拒绝");
+        assert!(!src.join("sessions/escape.json").exists(), "源目录绝不可被污染");
+
+        // 直接覆盖已存在的符号链接文件必须被拒绝
+        #[cfg(unix)]
+        {
+            let overwrite_symlink_err = guard.write_atomic_0600("auth.json", b"hacked");
+            assert!(overwrite_symlink_err.is_err(), "覆写符号链接本身必须被拒绝");
+            assert_eq!(
+                std::fs::read_to_string(src.join("auth.json")).unwrap(),
+                r#"{"token":"secret"}"#
+            );
+        }
+
+        // 空路径与 "." 必须被拒绝
+        assert!(guard.write_atomic_0600("", b"x").is_err());
+        assert!(guard.write_atomic_0600(".", b"x").is_err());
+        assert!(guard.write_atomic_0600("./.", b"x").is_err());
+    }
+
+    #[test]
+    fn prepare_fails_hard_when_dirs_are_nested() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("source-dir");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("auth.json"), "keep").unwrap();
+
+        // 1. overlay_dir 在 source_dir 内部
+        let ov_inside_src = src.join("nested/overlay");
+        let err1 = OverlayGuard::prepare(&OverlayOptions {
+            source_dir: Some(src.clone()),
+            overlay_dir: ov_inside_src,
+            exclude_entries: vec![],
+            windows_copy_allowlist: vec![],
+        });
+        assert!(err1.is_err());
+        assert_eq!(std::fs::read_to_string(src.join("auth.json")).unwrap(), "keep");
+
+        // 2. source_dir 在 overlay_dir 内部
+        let ov_outer = tmp.path().join("outer-overlay");
+        let src_inside_ov = ov_outer.join("nested/source");
+        std::fs::create_dir_all(&src_inside_ov).unwrap();
+        std::fs::write(src_inside_ov.join("auth.json"), "keep-inside").unwrap();
+
+        let err2 = OverlayGuard::prepare(&OverlayOptions {
+            source_dir: Some(src_inside_ov.clone()),
+            overlay_dir: ov_outer,
+            exclude_entries: vec![],
+            windows_copy_allowlist: vec![],
+        });
+        assert!(err2.is_err());
+        assert_eq!(
+            std::fs::read_to_string(src_inside_ov.join("auth.json")).unwrap(),
+            "keep-inside"
+        );
+    }
+
+    #[test]
+    fn prepare_fails_hard_when_source_dir_is_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file_src = tmp.path().join("not-a-dir.txt");
+        std::fs::write(&file_src, "plain-file").unwrap();
+
+        let err = OverlayGuard::prepare(&OverlayOptions {
+            source_dir: Some(file_src),
+            overlay_dir: tmp.path().join("ov"),
+            exclude_entries: vec![],
+            windows_copy_allowlist: vec![],
+        });
+        assert!(err.is_err());
     }
 }
