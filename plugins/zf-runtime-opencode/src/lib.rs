@@ -1,375 +1,468 @@
-//! OpenCode CLI Runtime 适配器（通过隔离 `XDG_CONFIG_HOME` 注入受限 `opencode.json`）。
+//! OpenCode CLI Runtime 适配器（ACP 长连接优先 + `OPENCODE_CONFIG_DIR` 受管 Overlay + 旧版 CLI 平滑回退）。
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, McpServerSpec,
-    McpTransport, ModelDescriptor, RuntimeCapability, RuntimeInfo, SkillDeliveryMode,
-    SlashCommandDescriptor, TransportMode,
+    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, ModelDescriptor,
+    RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TokenUsage,
+    TransportMode,
+};
+use zf_runtime_kit::acp::{AcpLaunchConfig, AcpSessionHandle};
+use zf_runtime_kit::materialize::{render_opencode_config_content, render_opencode_hook_plugin_js};
+use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
+use zf_runtime_kit::proc::{
+    configure_isolated_command, find_binary, kill_process_tree, SemVer,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
 use zpf_sdk::prelude::*;
 
-struct OpenCodeSession {
-    req: ExecRequest,
-    binary: String,
-    child: Arc<Mutex<Option<tokio::process::Child>>>,
+/// 当调用方未提供 `stage_dir` 时创建的 `0o700` 兜底临时目录守卫，会话结束或装配失败时自动回收。
+struct FallbackStageGuard(Option<PathBuf>);
+
+impl Drop for FallbackStageGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
-#[zpf_sdk::async_trait]
-impl AgentSessionResource for OpenCodeSession {
-    async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
-        let uid = &uuid::Uuid::new_v4().simple().to_string()[..12];
-        let isolated_xdg = std::env::temp_dir().join(format!("zf-opencode-{uid}"));
-        let cfg_dir = isolated_xdg.join("opencode");
-        let _ = std::fs::create_dir_all(&cfg_dir);
+/// OpenCode 单次会话的可测启动装配结果：
+/// 通过受管 `OPENCODE_CONFIG_DIR` Overlay 隔离 `plugins/`、`AGENTS.md` 与 `opencode.json`，绝不污染用户真实配置目录。
+pub struct PreparedOpenCodeEnv {
+    /// 隔离后的受管 `OPENCODE_CONFIG_DIR` Overlay 守卫（声明在 `_fallback_stage` 之前，确保先无跟随清理 Overlay 再删父目录）
+    pub overlay: OverlayGuard,
+    /// 渲染好的 `OPENCODE_CONFIG_CONTENT` JSON 文本
+    pub config_content_json: String,
+    /// 1.x 版本落盘于 `<stage_dir>/system-prompt.md` 的路径（2.x 版本通过 Overlay `AGENTS.md` 注入，此处为 `None`）
+    pub system_prompt_file: Option<PathBuf>,
+    /// 注入到子进程的环境变量列表（大小写无关去重，含 `OPENCODE_CONFIG_DIR`、`OPENCODE_CONFIG_CONTENT`、`ZF_RUNTIME=opencode` 及按需补齐的 `ZF_BIN` / `ZF_ALLOW_SHELL`）
+    pub env: Vec<(String, String)>,
+    /// 仅当 `req.stage_dir` 为空时由内部创建的 `0o700` 兜底临时目录守卫
+    _fallback_stage: FallbackStageGuard,
+}
 
-        let mcp_map = build_opencode_mcp_map(&self.req.mcp_servers);
+/// 按实测 OpenCode 版本与 ACP 探测结果生成诚实的 `RuntimeCapability` 声明。
+pub fn opencode_capabilities(
+    cli_version: Option<SemVer>,
+    supports_acp: bool,
+) -> RuntimeCapability {
+    let skill_delivery = if cli_version.is_some_and(|v| v.at_least(2, 0, 14)) {
+        SkillDeliveryMode::NativeRoots
+    } else {
+        SkillDeliveryMode::PromptIndexOnly
+    };
+    RuntimeCapability {
+        transport: if supports_acp {
+            TransportMode::Acp
+        } else {
+            TransportMode::OneShotCli
+        },
+        supports_resume: true,
+        supports_followup: supports_acp,
+        supports_mcp: true,
+        supports_tool_policy: true,
+        supports_reasoning_effort: false,
+        supports_compact: false,
+        skill_delivery,
+        instructions_each_start: true,
+        hooks: HookCapabilities {
+            pre_tool_use: true,
+            post_tool_use: true,
+            session_start: true,
+            pre_compact: false,
+            stop: true,
+        },
+    }
+}
 
-        let mut instructions = Vec::new();
-        if !self.req.system_prompt.trim().is_empty() {
-            let sys_file = cfg_dir.join("zeroflow-system.md");
-            if std::fs::write(&sys_file, &self.req.system_prompt).is_ok() {
-                instructions.push(sys_file.display().to_string());
-            }
-        }
+/// 大小写无关地写入或覆盖环境变量键值对，防止跨平台大小写重复导致子进程读取旧值。
+fn upsert_env_case_insensitive(env: &mut Vec<(String, String)>, key: String, value: String) {
+    env.retain(|(k, _)| !k.eq_ignore_ascii_case(&key));
+    env.push((key, value));
+}
 
-        let mut cfg_obj = serde_json::json!({
-            "$schema": "https://opencode.ai/config.json",
-            "mcp": mcp_map,
-            "permission": { "question": "deny" }
-        });
-        if !instructions.is_empty() {
-            cfg_obj["instructions"] = serde_json::json!(instructions);
-        }
-        let _ = std::fs::write(cfg_dir.join("opencode.json"), cfg_obj.to_string());
+/// 判断环境变量列表中是否已存在非空的指定键（大小写无关）。
+fn has_non_empty_env_case_insensitive(env: &[(String, String)], key: &str) -> bool {
+    env.iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case(key) && !v.trim().is_empty())
+}
 
-        let mut cmd = Command::new(&self.binary);
-        cmd.current_dir(&self.req.cwd).args(["run", "--format", "json"]);
-        if !self.req.model.trim().is_empty() {
-            cmd.args(["--model", &self.req.model]);
-        }
-        for att in &self.req.attachments {
-            if Path::new(&att.path).is_file() {
-                cmd.args(["--file", &att.path]);
-            }
-        }
-        cmd.arg(&self.req.prompt)
-            .env("XDG_CONFIG_HOME", &isolated_xdg)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        if let Some(rsid) = &self.req.resume_session_id {
-            cmd.args(["--session", rsid]);
-        }
-        for kv in &self.req.env {
-            cmd.env(&kv.key, &kv.value);
-        }
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
+/// 将 `EnvPair` 切片转换为大小写无关去重后的 `(String, String)` 列表。
+fn dedup_env_pairs(pairs: &[EnvPair]) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(pairs.len());
+    for kv in pairs {
+        upsert_env_case_insensitive(&mut out, kv.key.clone(), kv.value.clone());
+    }
+    out
+}
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = out
-                    .send(&AgentEvent::Failed(format!("启动 `opencode` 失败: {e}")))
-                    .await;
-                let _ = out.end();
-                return Ok(());
-            }
-        };
-        let Some(stdout) = child.stdout.take() else {
-            let _ = out.send(&AgentEvent::Failed("opencode stdout 不可用".into())).await;
-            let _ = out.end();
-            return Ok(());
-        };
-        let stderr_handle = child.stderr.take().map(|mut err| {
-            tokio::spawn(async move {
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                while let Ok(n) = err.read(&mut chunk).await {
-                    if n == 0 {
-                        break;
-                    }
-                    if buf.len() < 16_384 {
-                        let remain = 16_384 - buf.len();
-                        buf.extend_from_slice(&chunk[..n.min(remain)]);
-                    }
+/// 将运行期敏感文件以 `0o600` 权限安全写入目标路径（Unix 下消除 umask 影响）。
+fn write_stage_file_0600(path: &Path, content: &[u8]) -> std::result::Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("打开文件 `{}` 失败: {e}", path.display()))?;
+        file.write_all(content)
+            .map_err(|e| format!("写入文件 `{}` 失败: {e}", path.display()))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("设置文件 `{}` 权限 0600 失败: {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)
+            .map_err(|e| format!("写入文件 `{}` 失败: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// 解析用户真实 OpenCode 配置目录（仅作只读继承源，绝不写入）：
+/// 显式参数 > `req.env` 中的 `OPENCODE_CONFIG_DIR` > `req.env` 中的 `XDG_CONFIG_HOME/opencode`
+/// > 进程 `OPENCODE_CONFIG_DIR` > 进程 `XDG_CONFIG_HOME/opencode` > `~/.config/opencode`。
+fn resolve_user_opencode_config_dir(
+    req_env: &[EnvPair],
+    explicit_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit_dir.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(p);
+    }
+    if let Some(v) = req_env
+        .iter()
+        .rev()
+        .find(|kv| {
+            kv.key.eq_ignore_ascii_case("OPENCODE_CONFIG_DIR") && !kv.value.trim().is_empty()
+        })
+        .map(|kv| PathBuf::from(kv.value.trim()))
+    {
+        return Some(v);
+    }
+    if let Some(xdg) = req_env
+        .iter()
+        .rev()
+        .find(|kv| kv.key.eq_ignore_ascii_case("XDG_CONFIG_HOME") && !kv.value.trim().is_empty())
+        .map(|kv| PathBuf::from(kv.value.trim()))
+    {
+        return Some(xdg.join("opencode"));
+    }
+    default_opencode_config_dir()
+}
+
+/// 读取进程默认 OpenCode 配置目录（`OPENCODE_CONFIG_DIR` > `XDG_CONFIG_HOME/opencode` > `~/.config/opencode`）。
+fn default_opencode_config_dir() -> Option<PathBuf> {
+    if let Some(v) = std::env::var_os("OPENCODE_CONFIG_DIR") {
+        let p = PathBuf::from(v);
+        if !p.as_os_str().is_empty() {
+            return Some(p);
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let p = PathBuf::from(xdg);
+        if !p.as_os_str().is_empty() {
+            return Some(p.join("opencode"));
+        }
+    }
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| PathBuf::from(h).join(".config").join("opencode"))
+}
+
+/// 准备 OpenCode 受管 `OPENCODE_CONFIG_DIR` Overlay、JS Hook 插件、版本化系统提示词与环境变量。
+/// 任何步骤失败直接返回 `Err`，绝不退化修改用户真实 `OPENCODE_CONFIG_DIR` / `~/.config/opencode`。
+pub fn prepare_opencode_overlay(
+    req: &ExecRequest,
+    user_config_dir: Option<PathBuf>,
+    cli_version: Option<SemVer>,
+) -> std::result::Result<PreparedOpenCodeEnv, String> {
+    let source_dir = resolve_user_opencode_config_dir(&req.env, user_config_dir);
+
+    let raw_stage = req.stage_dir.trim();
+    let (stage_dir, fallback_guard) = if !raw_stage.is_empty() {
+        let dir = PathBuf::from(raw_stage);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("创建 OpenCode stage_dir `{}` 失败: {e}", dir.display()))?;
+        (dir, FallbackStageGuard(None))
+    } else {
+        let dir = std::env::temp_dir().join(format!(
+            "zf-opencode-stage-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("创建 OpenCode 兜底临时目录 `{}` 失败: {e}", dir.display()))?;
+        // 立即由 RAII 守卫托管，确保后续装配失败提前返回时自动清理临时目录
+        let guard = FallbackStageGuard(Some(dir.clone()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(
+                |e| {
+                    format!(
+                        "设置 OpenCode 兜底临时目录 `{}` 权限 0700 失败: {e}",
+                        dir.display()
+                    )
+                },
+            )?;
+        }
+        (dir, guard)
+    };
+
+    let overlay_dir = stage_dir.join("overlay-opencode");
+    let overlay = OverlayGuard::prepare(&OverlayOptions {
+        source_dir: source_dir.clone(),
+        overlay_dir,
+        exclude_entries: vec![
+            "plugins".into(),
+            "AGENTS.md".into(),
+            "opencode.json".into(),
+        ],
+        windows_copy_allowlist: vec!["auth.json".into()],
+    })
+    .map_err(|e| format!("准备 OpenCode 受管 Overlay 目录失败: {e}"))?;
+
+    // 1. 写入受管 JS Hook 桥接插件（0600 原子写入，不触碰用户原 plugins 目录）
+    let hook_plugin_js = render_opencode_hook_plugin_js(&req.hooks);
+    overlay
+        .write_atomic_0600("plugins/zeroflow-hook-plugin.js", hook_plugin_js.as_bytes())
+        .map_err(|e| format!("写入 OpenCode Overlay Hook 插件失败: {e}"))?;
+
+    // 2. 按版本投放系统提示词：
+    //    - 2.x（>= 2.0.0）：只读合并用户原 AGENTS.md 与 req.system_prompt 写入 Overlay AGENTS.md；
+    //    - 1.x 或版本未知：将 req.system_prompt 以 0600 权限写入 <stage_dir>/system-prompt.md 并传入 instructions。
+    let is_v2 = cli_version.is_some_and(|v| v.major >= 2);
+    let mut system_prompt_file: Option<PathBuf> = None;
+
+    if is_v2 {
+        let user_agents_raw = if let Some(src) = source_dir.as_ref() {
+            let agents_path = src.join("AGENTS.md");
+            match std::fs::read_to_string(&agents_path) {
+                Ok(content) => Some(content),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(format!(
+                        "只读读取用户 OpenCode AGENTS.md `{}` 失败: {e}",
+                        agents_path.display()
+                    ));
                 }
-                String::from_utf8_lossy(&buf).trim().to_string()
-            })
-        });
-        *self.child.lock().await = Some(child);
-
-        let mut lines = BufReader::new(stdout).lines();
-        let mut completed_sent = false;
-        let mut last_error: Option<String> = None;
-        while let Ok(Some(line)) = lines.next_line().await {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
             }
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                if let Some(sid) = v.get("sessionID").and_then(|s| s.as_str()) {
-                    let _ = out.send(&AgentEvent::SessionBound(sid.to_string())).await;
-                }
-                let ev_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                if ev_type == "error" || v.get("error").is_some() {
-                    let err_msg = v
-                        .pointer("/error/data/message")
-                        .or_else(|| v.pointer("/error/message"))
-                        .or_else(|| v.get("error"))
-                        .or_else(|| v.get("message"))
-                        .and_then(|s| s.as_str())
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| "OpenCode 执行返回错误".into());
-                    last_error = Some(err_msg.clone());
-                    let _ = out.send(&AgentEvent::Failed(err_msg)).await;
-                    completed_sent = true;
-                    continue;
-                }
-                if let Some(txt) = v.pointer("/part/text").and_then(|s| s.as_str()) {
-                    let _ = out.send(&AgentEvent::TextDelta(txt.to_string())).await;
-                }
-            }
-        }
-        let exit_status = if let Some(mut c) = self.child.lock().await.take() {
-            c.wait().await.ok()
         } else {
             None
         };
-        let exit_ok = exit_status.map(|s| s.success()).unwrap_or(false);
-        let stderr_text = match stderr_handle {
-            Some(h) => h.await.unwrap_or_default(),
-            None => String::new(),
-        };
-        let _ = std::fs::remove_dir_all(&isolated_xdg);
-        if !completed_sent {
-            if exit_ok && last_error.is_none() {
-                let _ = out.send(&AgentEvent::Completed(None)).await;
-            } else {
-                let msg = if let Some(err) = last_error {
-                    err
-                } else if !stderr_text.is_empty() {
-                    format!("OpenCode 执行失败: {stderr_text}")
-                } else if let Some(code) = exit_status.and_then(|s| s.code()) {
-                    format!("OpenCode 进程异常退出（exit code={code}）")
-                } else {
-                    "OpenCode 进程异常退出".into()
-                };
-                let _ = out.send(&AgentEvent::Failed(msg)).await;
-            }
-        }
-        let _ = out.end();
-        Ok(())
-    }
 
-    async fn send_followup(
-        &self,
-        _message: String,
-        _attachments: Vec<AttachmentItem>,
-    ) -> Result<WitResult<(), String>> {
-        Ok(WitResult::Err("OpenCode run 模式请通过 `--session` 恢复".into()))
-    }
-
-    async fn interrupt(&self) -> Result<WitResult<(), String>> {
-        if let Some(mut c) = self.child.lock().await.take() {
-            kill_child_process_tree(&mut c).await;
-        }
-        Ok(WitResult::Ok(()))
-    }
-
-    async fn on_release(&self) {
-        if let Some(mut c) = self.child.lock().await.take() {
-            kill_child_process_tree(&mut c).await;
-        }
-    }
-}
-
-async fn kill_child_process_tree(child: &mut tokio::process::Child) {
-    #[cfg(windows)]
-    if let Some(pid) = child.id() {
-        let mut tk = Command::new("taskkill");
-        tk.args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_0000);
-        let _ = tk.status().await;
-    }
-    let _ = child.kill().await;
-}
-
-struct OpenCodeRuntimeImpl;
-
-#[zpf_sdk::async_trait]
-impl Adapter for OpenCodeRuntimeImpl {
-    async fn probe(&self) -> Result<RuntimeInfo> {
-        self.probe_with_config(None, Vec::new()).await
-    }
-
-    async fn probe_with_config(
-        &self,
-        binary_path: Option<String>,
-        env: Vec<EnvPair>,
-    ) -> Result<RuntimeInfo> {
-        let custom = binary_path
+        let user_part = user_agents_raw
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty() && Path::new(s).is_file())
-            .map(ToString::to_string);
-        let bin = custom.or_else(|| find_binary("opencode"));
-        let ver = bin.as_deref().and_then(|b| read_version(b, &env));
-        let online = bin.is_some() && ver.is_some();
-        let models = if online {
-            read_opencode_models(bin.as_deref().unwrap(), &env)
-        } else {
-            Vec::new()
+            .filter(|s| !s.is_empty());
+        let sys_part = (!req.system_prompt.trim().is_empty()).then_some(req.system_prompt.trim());
+        let merged_agents = match (user_part, sys_part) {
+            (Some(u), Some(s)) => Some(format!("{u}\n\n{s}\n")),
+            (Some(u), None) => Some(format!("{u}\n")),
+            (None, Some(s)) => Some(format!("{s}\n")),
+            (None, None) => None,
         };
-        let slash_commands = if online {
-            scan_opencode_commands(None)
-        } else {
-            Vec::new()
-        };
-        Ok(RuntimeInfo {
-            id: "opencode".into(),
-            display_name: "OpenCode CLI".into(),
-            cli_version: ver,
-            binary_path: bin,
-            online,
-            authenticated: online,
-            account_label: None,
-            status_message: Some(if online {
-                format!("在线就绪 · 已发现 {} 个模型", models.len())
-            } else {
-                "未检测到 opencode CLI".into()
-            }),
-            capabilities: RuntimeCapability {
-                transport: TransportMode::OneShotCli,
-                supports_resume: true,
-                supports_followup: false,
-                supports_mcp: true,
-                supports_tool_policy: false,
-                supports_reasoning_effort: false,
-                supports_compact: false,
-                skill_delivery: SkillDeliveryMode::PromptIndexOnly,
-                instructions_each_start: true,
-                hooks: HookCapabilities {
-                    pre_tool_use: false,
-                    post_tool_use: false,
-                    session_start: false,
-                    pre_compact: false,
-                    stop: false,
-                },
-            },
-            models,
-            slash_commands,
-        })
+        if let Some(content) = merged_agents {
+            overlay
+                .write_atomic_0600("AGENTS.md", content.as_bytes())
+                .map_err(|e| format!("写入 OpenCode Overlay AGENTS.md 失败: {e}"))?;
+        }
+    } else if !req.system_prompt.trim().is_empty() {
+        let prompt_path = stage_dir.join("system-prompt.md");
+        write_stage_file_0600(&prompt_path, req.system_prompt.as_bytes())
+            .map_err(|e| format!("写入 OpenCode 1.x 系统提示词文件失败: {e}"))?;
+        system_prompt_file = Some(prompt_path);
     }
 
-    async fn probe_commands(
-        &self,
-        cwd: Option<String>,
-        _binary_path: Option<String>,
-        _env: Vec<EnvPair>,
-    ) -> Result<Vec<SlashCommandDescriptor>> {
-        Ok(scan_opencode_commands(cwd.as_deref()))
+    // 3. 渲染受管 OPENCODE_CONFIG_CONTENT JSON
+    let cfg_val = render_opencode_config_content(
+        &req.mcp_servers,
+        &req.skill_roots,
+        cli_version,
+        system_prompt_file.as_deref(),
+    );
+    let config_content_json = serde_json::to_string(&cfg_val)
+        .map_err(|e| format!("序列化 OpenCode OPENCODE_CONFIG_CONTENT 失败: {e}"))?;
+
+    // 4. 环境变量大小写无关去重，并强制注入受管配置与 Hook 运行时对齐变量
+    let mut env = Vec::with_capacity(req.env.len() + 5);
+    for kv in &req.env {
+        upsert_env_case_insensitive(&mut env, kv.key.clone(), kv.value.clone());
+    }
+    upsert_env_case_insensitive(
+        &mut env,
+        "OPENCODE_CONFIG_DIR".into(),
+        overlay.root().display().to_string(),
+    );
+    upsert_env_case_insensitive(
+        &mut env,
+        "OPENCODE_CONFIG_CONTENT".into(),
+        config_content_json.clone(),
+    );
+    upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "opencode".into());
+
+    // 与 materialize::render_opencode_hook_plugin_js 对齐：若未显式设置非空 ZF_BIN 且策略提供路径则自动补齐
+    let zf_bin = req.tool_policy.zf_bin_path.trim();
+    if !zf_bin.is_empty() && !has_non_empty_env_case_insensitive(&env, "ZF_BIN") {
+        upsert_env_case_insensitive(&mut env, "ZF_BIN".into(), zf_bin.to_string());
+    }
+    // 若策略禁用 Shell 且未显式设置 ZF_ALLOW_SHELL，补齐 ZF_ALLOW_SHELL=0 供 `zf hook pre-tool` 拦截
+    if !req.tool_policy.allow_shell && !has_non_empty_env_case_insensitive(&env, "ZF_ALLOW_SHELL") {
+        upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "0".into());
     }
 
-    async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
-        let custom = req
-            .binary_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && Path::new(s).is_file())
-            .map(ToString::to_string);
-        let Some(binary) = custom.or_else(|| find_binary("opencode")) else {
-            return Ok(WitResult::Err("未在本机 PATH 中找到 `opencode` CLI".into()));
-        };
-        Ok(WitResult::Ok(AgentSession::local(OpenCodeSession {
-            req,
-            binary,
-            child: Arc::new(Mutex::new(None)),
-        })))
-    }
+    Ok(PreparedOpenCodeEnv {
+        overlay,
+        config_content_json,
+        system_prompt_file,
+        env,
+        _fallback_stage: fallback_guard,
+    })
 }
 
-/// 将结构化 `McpServerSpec` 列表转换为 OpenCode `opencode.json` 中的 `mcp` 字段映射。
-fn build_opencode_mcp_map(servers: &[McpServerSpec]) -> serde_json::Value {
-    let mut out = serde_json::Map::new();
-    for srv in servers {
-        match srv.transport {
-            McpTransport::Stdio => {
-                if let Some(cmd) = &srv.command {
-                    let mut cmd_vec = vec![serde_json::Value::String(cmd.clone())];
-                    for a in &srv.args {
-                        cmd_vec.push(serde_json::Value::String(a.clone()));
-                    }
-                    let mut entry = serde_json::json!({
-                        "type": "local",
-                        "command": cmd_vec,
-                        "enabled": true,
-                    });
-                    if !srv.env.is_empty() {
-                        let mut env_obj = serde_json::Map::new();
-                        for kv in &srv.env {
-                            env_obj.insert(kv.key.clone(), serde_json::Value::String(kv.value.clone()));
-                        }
-                        entry["environment"] = serde_json::Value::Object(env_obj);
-                    }
-                    out.insert(srv.id.clone(), entry);
-                }
-            }
-            McpTransport::Http | McpTransport::Sse => {
-                if let Some(url) = &srv.url {
-                    let mut entry = serde_json::json!({
-                        "type": "remote",
-                        "url": url,
-                        "enabled": true,
-                    });
-                    if !srv.headers.is_empty() {
-                        let mut hdr_obj = serde_json::Map::new();
-                        for kv in &srv.headers {
-                            hdr_obj.insert(kv.key.clone(), serde_json::Value::String(kv.value.clone()));
-                        }
-                        entry["headers"] = serde_json::Value::Object(hdr_obj);
-                    }
-                    out.insert(srv.id.clone(), entry);
-                }
-            }
+/// 有限读取异步流前 `limit` 字节，同时继续排空剩余字节以防子进程写满管道缓冲卡死。
+async fn read_capped_and_drain<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        if buf.len() < limit {
+            let remain = limit - buf.len();
+            buf.extend_from_slice(&chunk[..n.min(remain)]);
         }
     }
-    serde_json::Value::Object(out)
+    buf
 }
 
-fn read_opencode_models(bin: &str, env: &[EnvPair]) -> Vec<ModelDescriptor> {
-    let mut cmd = std::process::Command::new(bin);
-    cmd.arg("models");
-    for kv in env {
-        cmd.env(&kv.key, &kv.value);
+/// 在隔离进程组下运行带短超时的探测命令；超时即整树回收子进程，避免残留孤儿。
+async fn run_isolated_probe_command(
+    bin: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    timeout: Duration,
+) -> Option<(std::process::ExitStatus, String, String)> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_isolated_command(&mut cmd);
+    for (k, v) in env {
+        cmd.env(k, v);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+
+    let mut child = cmd.spawn().ok()?;
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|s| tokio::spawn(read_capped_and_drain(s, 65_536)));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|s| tokio::spawn(read_capped_and_drain(s, 16_384)));
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            let stdout_bytes = match stdout_task {
+                Some(h) => tokio::time::timeout(Duration::from_millis(200), h)
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let stderr_bytes = match stderr_task {
+                Some(h) => tokio::time::timeout(Duration::from_millis(200), h)
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            Some((
+                status,
+                String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                String::from_utf8_lossy(&stderr_bytes).into_owned(),
+            ))
+        }
+        Ok(Err(_)) | Err(_) => {
+            kill_process_tree(&mut child).await;
+            None
+        }
     }
-    let Ok(out) = cmd.output() else {
+}
+
+/// 带进程隔离与短超时探测 `opencode acp --help`，判定本机 OpenCode CLI 是否支持 ACP 长连接。
+pub async fn probe_acp_support(bin: &Path, env: &[(String, String)], timeout: Duration) -> bool {
+    let Some((status, stdout, stderr)) =
+        run_isolated_probe_command(bin, &["acp", "--help"], env, timeout).await
+    else {
+        return false;
+    };
+    if !status.success() {
+        return false;
+    }
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    !(combined.contains("unknown command")
+        || combined.contains("unrecognized subcommand")
+        || combined.contains("unexpected argument"))
+}
+
+/// 异步读取 `opencode --version` 原始输出并尝试解析 `SemVer`。
+async fn read_opencode_version(
+    bin: &Path,
+    env: &[(String, String)],
+    timeout: Duration,
+) -> Option<(String, Option<SemVer>)> {
+    let (status, stdout, stderr) =
+        run_isolated_probe_command(bin, &["--version"], env, timeout).await?;
+    if !status.success() {
+        return None;
+    }
+    let raw_out = stdout.trim();
+    let raw = if !raw_out.is_empty() {
+        raw_out.to_string()
+    } else {
+        stderr.trim().to_string()
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    let semver = SemVer::parse(&raw);
+    Some((raw, semver))
+}
+
+/// 异步读取 `opencode models` 模型列表（带进程隔离与超时回收）。
+async fn read_opencode_models(
+    bin: &Path,
+    env: &[(String, String)],
+    timeout: Duration,
+) -> Vec<ModelDescriptor> {
+    let Some((status, stdout, _)) =
+        run_isolated_probe_command(bin, &["models"], env, timeout).await
+    else {
         return Vec::new();
     };
-    if !out.status.success() {
+    if !status.success() {
         return Vec::new();
     }
-    String::from_utf8_lossy(&out.stdout)
+    stdout
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && l.contains('/'))
@@ -385,45 +478,533 @@ fn read_opencode_models(bin: &str, env: &[EnvPair]) -> Vec<ModelDescriptor> {
         .collect()
 }
 
-fn find_binary(name: &str) -> Option<String> {
-    #[cfg(windows)]
-    let out = {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("where.exe")
-            .arg(name)
-            .creation_flags(0x0800_0000)
-            .output()
-            .ok()?
-    };
-    #[cfg(not(windows))]
-    let out = std::process::Command::new("which").arg(name).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+/// 统一事件出口抽象：生产使用 ZPF `TypedSender`，单测可直接接入 `mpsc::UnboundedSender` 端到端验证。
+enum EventSink {
+    Typed(TypedSender<AgentEvent>),
+    #[cfg(test)]
+    Channel(mpsc::UnboundedSender<AgentEvent>),
 }
 
-fn read_version(bin: &str, env: &[EnvPair]) -> Option<String> {
-    let mut cmd = std::process::Command::new(bin);
-    cmd.arg("--version");
-    for kv in env {
-        cmd.env(&kv.key, &kv.value);
+impl EventSink {
+    async fn send(&self, ev: &AgentEvent) -> bool {
+        match self {
+            Self::Typed(out) => out.send(ev).await.is_ok(),
+            #[cfg(test)]
+            Self::Channel(tx) => tx.send(ev.clone()).is_ok(),
+        }
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+
+    fn end(&self) {
+        match self {
+            Self::Typed(out) => {
+                let _ = out.end();
+            }
+            #[cfg(test)]
+            Self::Channel(_) => {}
+        }
     }
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
+}
+
+/// 对在途 ACP 回合数做饱和减一，返回扣减前的旧值。
+fn decrement_pending_turns(counter: &AtomicUsize) -> usize {
+    loop {
+        let cur = counter.load(Ordering::SeqCst);
+        let next = cur.saturating_sub(1);
+        if counter
+            .compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return cur;
+        }
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() { None } else { Some(s) }
+}
+
+struct OpenCodeSession {
+    req: ExecRequest,
+    binary: PathBuf,
+    acp_handle: Arc<Mutex<Option<Arc<AcpSessionHandle>>>>,
+    cli_child: Arc<Mutex<Option<tokio::process::Child>>>,
+    /// 记录 ACP 长连接模式下未决的 `session/prompt` 回合数（首轮为 1，每次 `send_followup` 加 1）
+    pending_acp_turns: Arc<AtomicUsize>,
+    /// 中断/释放标记，防止 `interrupt` 与 `spawn` 并发竞态导致残留子进程
+    cancelled: Arc<AtomicBool>,
+    /// 托管当前会话的 `PreparedOpenCodeEnv`（声明在子进程句柄之后，保证 Drop 时先回收子进程再清理 Overlay）
+    prepared: Arc<Mutex<Option<PreparedOpenCodeEnv>>>,
+}
+
+impl OpenCodeSession {
+    fn new(req: ExecRequest, binary: PathBuf) -> Self {
+        Self {
+            req,
+            binary,
+            acp_handle: Arc::new(Mutex::new(None)),
+            cli_child: Arc::new(Mutex::new(None)),
+            pending_acp_turns: Arc::new(AtomicUsize::new(0)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            prepared: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// 回收当前活跃子进程（ACP 或 CLI 回退）并随后释放受管 Overlay。
+    async fn cleanup_processes_then_overlay(&self) {
+        if let Some(handle) = self.acp_handle.lock().await.take() {
+            handle.shutdown().await;
+        }
+        if let Some(mut child) = self.cli_child.lock().await.take() {
+            kill_process_tree(&mut child).await;
+        }
+        let _ = self.prepared.lock().await.take();
+    }
+
+    /// 核心会话执行流程：版本与 ACP 探测 -> 准备受管 Overlay -> ACP 优先或 CLI 回退执行 -> 彻底回收。
+    async fn run_events(&self, sink: EventSink) {
+        let probe_env = dedup_env_pairs(&self.req.env);
+        let cli_ver = read_opencode_version(&self.binary, &probe_env, Duration::from_secs(3))
+            .await
+            .and_then(|(_, sv)| sv);
+
+        let prepared = match prepare_opencode_overlay(&self.req, None, cli_ver) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = sink
+                    .send(&AgentEvent::Failed(format!(
+                        "准备 OpenCode 受管环境失败: {e}"
+                    )))
+                    .await;
+                sink.end();
+                return;
+            }
+        };
+        let child_env = prepared.env.clone();
+        *self.prepared.lock().await = Some(prepared);
+
+        let supports_acp =
+            probe_acp_support(&self.binary, &probe_env, Duration::from_secs(3)).await;
+        if self.cancelled.load(Ordering::SeqCst) {
+            self.cleanup_processes_then_overlay().await;
+            sink.end();
+            return;
+        }
+        if supports_acp {
+            self.run_acp_session(child_env, &sink).await;
+        } else {
+            let _ = sink
+                .send(&AgentEvent::CapabilityDegraded(
+                    "opencode_acp_fallback_cli".into(),
+                ))
+                .await;
+            self.run_cli_fallback_session(child_env, &sink).await;
+        }
+
+        sink.end();
+    }
+
+    /// ACP 长连接主路径：通过 `AcpSessionHandle::spawn` 启动 `opencode acp`，支持热续话与权限桥接。
+    async fn run_acp_session(&self, child_env: Vec<(String, String)>, sink: &EventSink) {
+        let mut args = vec!["acp".to_string()];
+        for arg in &self.req.extra_args {
+            if !arg.trim().is_empty() {
+                args.push(arg.clone());
+            }
+        }
+        let model = {
+            let m = self.req.model.trim();
+            if !m.is_empty() && m != "default" {
+                Some(m.to_string())
+            } else {
+                None
+            }
+        };
+
+        let cfg = AcpLaunchConfig {
+            binary: self.binary.clone(),
+            args,
+            cwd: PathBuf::from(&self.req.cwd),
+            env: child_env,
+            runtime_name: "opencode".into(),
+            mcp_servers: self.req.mcp_servers.clone(),
+            tool_policy: self.req.tool_policy.clone(),
+            resume_session_id: self.req.resume_session_id.clone(),
+            model,
+        };
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+        self.pending_acp_turns.store(1, Ordering::SeqCst);
+
+        let handle = match AcpSessionHandle::spawn(
+            cfg,
+            None,
+            self.req.prompt.clone(),
+            self.req.attachments.clone(),
+            ev_tx,
+        )
+        .await
+        {
+            Ok(h) => Arc::new(h),
+            Err(e) => {
+                self.pending_acp_turns.store(0, Ordering::SeqCst);
+                self.cleanup_processes_then_overlay().await;
+                let _ = sink
+                    .send(&AgentEvent::Failed(format!(
+                        "启动 OpenCode ACP 会话失败: {e}"
+                    )))
+                    .await;
+                return;
+            }
+        };
+
+        if self.cancelled.load(Ordering::SeqCst) {
+            handle.shutdown().await;
+            self.cleanup_processes_then_overlay().await;
+            return;
+        }
+        *self.acp_handle.lock().await = Some(Arc::clone(&handle));
+
+        let mut terminal_sent = false;
+        while let Some(ev) = ev_rx.recv().await {
+            match &ev {
+                AgentEvent::Completed(_) => {
+                    let prev = decrement_pending_turns(&self.pending_acp_turns);
+                    if prev > 1 {
+                        // 仍有通过 `send_followup` 注入的在途回合，暂不终结事件流
+                        continue;
+                    }
+                    let _ = sink.send(&ev).await;
+                    terminal_sent = true;
+                    break;
+                }
+                AgentEvent::Failed(_) => {
+                    self.pending_acp_turns.store(0, Ordering::SeqCst);
+                    let _ = sink.send(&ev).await;
+                    terminal_sent = true;
+                    break;
+                }
+                _ => {
+                    if !sink.send(&ev).await {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 先彻底关闭 ACP 子进程树，再释放受管 Overlay 目录
+        self.cleanup_processes_then_overlay().await;
+
+        if !terminal_sent {
+            let _ = sink
+                .send(&AgentEvent::Failed(
+                    "OpenCode ACP 会话提前结束（未收到完成事件）".into(),
+                ))
+                .await;
+        }
+    }
+
+    /// 旧版 CLI 平滑回退路径：`opencode run --format json`，沿用受管 `OPENCODE_CONFIG_DIR` Overlay 与进程树隔离回收。
+    async fn run_cli_fallback_session(&self, child_env: Vec<(String, String)>, sink: &EventSink) {
+        let mut cmd = Command::new(&self.binary);
+        cmd.current_dir(&self.req.cwd)
+            .args(["run", "--format", "json"]);
+        let model = self.req.model.trim();
+        if !model.is_empty() && model != "default" {
+            cmd.args(["--model", model]);
+        }
+        for att in &self.req.attachments {
+            if Path::new(&att.path).is_file() {
+                cmd.args(["--file", &att.path]);
+            }
+        }
+        if let Some(rsid) = self
+            .req
+            .resume_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.args(["--session", rsid]);
+        }
+        for arg in &self.req.extra_args {
+            if !arg.trim().is_empty() {
+                cmd.arg(arg);
+            }
+        }
+        cmd.arg(&self.req.prompt)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        configure_isolated_command(&mut cmd);
+        for (k, v) in &child_env {
+            cmd.env(k, v);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                self.cleanup_processes_then_overlay().await;
+                let _ = sink
+                    .send(&AgentEvent::Failed(format!("启动 `opencode` 失败: {e}")))
+                    .await;
+                return;
+            }
+        };
+
+        let Some(stdout) = child.stdout.take() else {
+            kill_process_tree(&mut child).await;
+            self.cleanup_processes_then_overlay().await;
+            let _ = sink
+                .send(&AgentEvent::Failed("opencode stdout 不可用".into()))
+                .await;
+            return;
+        };
+        let stderr_handle = child.stderr.take().map(|err| {
+            tokio::spawn(async move {
+                let bytes = read_capped_and_drain(err, 16_384).await;
+                String::from_utf8_lossy(&bytes).trim().to_string()
+            })
+        });
+        if self.cancelled.load(Ordering::SeqCst) {
+            kill_process_tree(&mut child).await;
+            self.cleanup_processes_then_overlay().await;
+            return;
+        }
+        *self.cli_child.lock().await = Some(child);
+
+        let mut lines = BufReader::new(stdout).lines();
+        let mut completed_sent = false;
+        let mut last_error: Option<String> = None;
+        let mut bound_session: Option<String> = None;
+
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            if let Some(sid) = v
+                .get("sessionID")
+                .or_else(|| v.get("sessionId"))
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                if bound_session.as_deref() != Some(sid) {
+                    bound_session = Some(sid.to_string());
+                    if !sink.send(&AgentEvent::SessionBound(sid.to_string())).await {
+                        break;
+                    }
+                }
+            }
+            let ev_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if ev_type == "error" || v.get("error").is_some_and(|e| !e.is_null()) {
+                let err_msg = v
+                    .pointer("/error/data/message")
+                    .or_else(|| v.pointer("/error/message"))
+                    .or_else(|| v.get("error"))
+                    .or_else(|| v.get("message"))
+                    .and_then(|s| s.as_str())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "OpenCode 执行返回错误".into());
+                last_error = Some(err_msg.clone());
+                let _ = sink.send(&AgentEvent::Failed(err_msg)).await;
+                completed_sent = true;
+                continue;
+            }
+            if let Some(txt) = v.pointer("/part/text").and_then(|s| s.as_str()) {
+                let part_type = v.pointer("/part/type").and_then(|t| t.as_str()).unwrap_or("");
+                let ev = if part_type == "reasoning" {
+                    AgentEvent::ThinkingDelta(txt.to_string())
+                } else {
+                    AgentEvent::TextDelta(txt.to_string())
+                };
+                if !sink.send(&ev).await {
+                    break;
+                }
+            }
+            if let Some(tokens) = v.pointer("/part/tokens").or_else(|| v.get("tokens")) {
+                let input_tokens = tokens.get("input").and_then(|n| n.as_u64()).unwrap_or(0);
+                let output_tokens = tokens.get("output").and_then(|n| n.as_u64()).unwrap_or(0);
+                let cache_read_tokens = tokens
+                    .pointer("/cache/read")
+                    .or_else(|| tokens.get("cache_read"))
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(0);
+                if input_tokens > 0 || output_tokens > 0 || cache_read_tokens > 0 {
+                    let _ = sink
+                        .send(&AgentEvent::Usage(TokenUsage {
+                            input_tokens,
+                            output_tokens,
+                            cache_read_tokens,
+                        }))
+                        .await;
+                }
+            }
+        }
+
+        // 等待子进程自然退出并加短超时保护，超时立即整树回收防止挂起或孤儿残留
+        let exit_status = if let Some(mut c) = self.cli_child.lock().await.take() {
+            match tokio::time::timeout(Duration::from_secs(3), c.wait()).await {
+                Ok(Ok(status)) => Some(status),
+                Ok(Err(_)) => {
+                    kill_process_tree(&mut c).await;
+                    None
+                }
+                Err(_) => {
+                    kill_process_tree(&mut c).await;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let exit_ok = exit_status.map(|s| s.success()).unwrap_or(false);
+        let stderr_text = match stderr_handle {
+            Some(h) => tokio::time::timeout(Duration::from_secs(1), h)
+                .await
+                .ok()
+                .and_then(std::result::Result::ok)
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+
+        // 确保 Overlay 守卫存活至子进程与 stderr 彻底回收之后再释放
+        let _ = self.prepared.lock().await.take();
+
+        if !completed_sent {
+            if exit_ok && last_error.is_none() {
+                let _ = sink.send(&AgentEvent::Completed(None)).await;
+            } else {
+                let msg = if let Some(err) = last_error {
+                    err
+                } else if !stderr_text.is_empty() {
+                    format!("OpenCode 执行失败: {stderr_text}")
+                } else if let Some(code) = exit_status.and_then(|s| s.code()) {
+                    format!("OpenCode 进程异常退出（exit code={code}）")
+                } else {
+                    "OpenCode 进程异常退出".into()
+                };
+                let _ = sink.send(&AgentEvent::Failed(msg)).await;
+            }
+        }
+    }
+}
+
+#[zpf_sdk::async_trait]
+impl AgentSessionResource for OpenCodeSession {
+    async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
+        self.run_events(EventSink::Typed(out)).await;
+        Ok(())
+    }
+
+    async fn send_followup(
+        &self,
+        message: String,
+        attachments: Vec<AttachmentItem>,
+    ) -> Result<WitResult<(), String>> {
+        let Some(handle) = self.acp_handle.lock().await.clone() else {
+            return Ok(WitResult::Err(
+                "OpenCode 当前处于单轮 CLI 模式或尚未就绪，请通过 `--session` 恢复".into(),
+            ));
+        };
+        self.pending_acp_turns.fetch_add(1, Ordering::SeqCst);
+        match handle.send_prompt(message, attachments).await {
+            Ok(()) => Ok(WitResult::Ok(())),
+            Err(e) => {
+                decrement_pending_turns(&self.pending_acp_turns);
+                Ok(WitResult::Err(e))
+            }
+        }
+    }
+
+    async fn interrupt(&self) -> Result<WitResult<(), String>> {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.pending_acp_turns.store(0, Ordering::SeqCst);
+        self.cleanup_processes_then_overlay().await;
+        Ok(WitResult::Ok(()))
+    }
+
+    async fn on_release(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.pending_acp_turns.store(0, Ordering::SeqCst);
+        self.cleanup_processes_then_overlay().await;
+    }
+}
+
+struct OpenCodeRuntimeImpl;
+
+#[zpf_sdk::async_trait]
+impl Adapter for OpenCodeRuntimeImpl {
+    async fn probe(&self) -> Result<RuntimeInfo> {
+        self.probe_with_config(None, Vec::new()).await
+    }
+
+    async fn probe_with_config(
+        &self,
+        binary_path: Option<String>,
+        env: Vec<EnvPair>,
+    ) -> Result<RuntimeInfo> {
+        let env_pairs = dedup_env_pairs(&env);
+        let bin = find_binary(binary_path.as_deref(), &["opencode"], &env_pairs);
+        let ver_info = match bin.as_deref() {
+            Some(b) => read_opencode_version(b, &env_pairs, Duration::from_secs(3)).await,
+            None => None,
+        };
+        let (cli_version_raw, semver) = match ver_info {
+            Some((raw, sv)) => (Some(raw), sv),
+            None => (None, None),
+        };
+        let online = bin.is_some() && cli_version_raw.is_some();
+
+        let (supports_acp, models, slash_commands) = if online {
+            let b = bin.as_deref().unwrap();
+            let acp_ok = probe_acp_support(b, &env_pairs, Duration::from_secs(3)).await;
+            let models = read_opencode_models(b, &env_pairs, Duration::from_secs(5)).await;
+            let cmds = scan_opencode_commands(None);
+            (acp_ok, models, cmds)
+        } else {
+            (false, Vec::new(), Vec::new())
+        };
+
+        let capabilities = opencode_capabilities(semver, supports_acp);
+        let mode_label = if supports_acp { "ACP 长连接" } else { "CLI 回退" };
+
+        Ok(RuntimeInfo {
+            id: "opencode".into(),
+            display_name: "OpenCode CLI".into(),
+            cli_version: cli_version_raw,
+            binary_path: bin.map(|p| p.display().to_string()),
+            online,
+            authenticated: online,
+            account_label: None,
+            status_message: Some(if online {
+                format!("在线就绪（{mode_label}）· 已发现 {} 个模型", models.len())
+            } else {
+                "未检测到 opencode CLI".into()
+            }),
+            capabilities,
+            models,
+            slash_commands,
+        })
+    }
+
+    async fn probe_commands(
+        &self,
+        cwd: Option<String>,
+        _binary_path: Option<String>,
+        _env: Vec<EnvPair>,
+    ) -> Result<Vec<SlashCommandDescriptor>> {
+        Ok(scan_opencode_commands(cwd.as_deref()))
+    }
+
+    async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
+        let env_pairs = dedup_env_pairs(&req.env);
+        let Some(binary) = find_binary(req.binary_path.as_deref(), &["opencode"], &env_pairs)
+        else {
+            return Ok(WitResult::Err("未在本机 PATH 中找到 `opencode` CLI".into()));
+        };
+        Ok(WitResult::Ok(AgentSession::local(OpenCodeSession::new(
+            req, binary,
+        ))))
+    }
 }
 
 fn scan_opencode_commands(cwd: Option<&str>) -> Vec<SlashCommandDescriptor> {
@@ -431,15 +1012,8 @@ fn scan_opencode_commands(cwd: Option<&str>) -> Vec<SlashCommandDescriptor> {
     if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
         dirs.push((Path::new(dir).join(".opencode").join("commands"), "project"));
     }
-    if let Some(cfg_home) = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .or_else(|| std::env::var_os("HOME"))
-                .map(|h| PathBuf::from(h).join(".config"))
-        })
-    {
-        dirs.push((cfg_home.join("opencode").join("commands"), "user"));
+    if let Some(cfg_dir) = default_opencode_config_dir() {
+        dirs.push((cfg_dir.join("commands"), "user"));
     }
     scan_markdown_command_dirs(&dirs)
 }
@@ -531,5 +1105,762 @@ impl Plugin for OpenCodeRuntimePlugin {
 
     async fn open_stream(&self, call: Call, end: StreamEnd) -> Result<()> {
         self.server.dispatch_stream(call, end).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zf_contracts::zeroflow_runtime::types::{
+        HookEventKind, HookSpec, McpServerSpec, McpTransport, SkillRootSpec, ToolPolicySpec,
+    };
+
+    #[cfg(unix)]
+    fn write_executable(path: &Path, content: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, content).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn base_exec_request(cwd: &Path, stage_dir: &str) -> ExecRequest {
+        ExecRequest {
+            cwd: cwd.display().to_string(),
+            stage_dir: stage_dir.to_string(),
+            model: "anthropic/claude-sonnet-4-5".into(),
+            reasoning_effort: None,
+            binary_path: None,
+            extra_args: vec![],
+            system_prompt: "# ZeroFlow Node Rules".into(),
+            prompt: "hello".into(),
+            attachments: vec![],
+            env: vec![],
+            mcp_servers: vec![McpServerSpec {
+                id: "zeroflow-ui".into(),
+                transport: McpTransport::Stdio,
+                command: Some("/bin/zf".into()),
+                args: vec!["ui-mcp".into()],
+                url: None,
+                headers: vec![],
+                env: vec![],
+                priority: true,
+            }],
+            hooks: vec![HookSpec {
+                event: HookEventKind::PreToolUse,
+                matcher: Some("*".into()),
+                command: "/bin/zf".into(),
+                args: vec!["hook".into(), "pre-tool".into()],
+                timeout_secs: 5,
+            }],
+            skill_roots: vec![SkillRootSpec {
+                id: "s1".into(),
+                root_dir: "/tmp/flat".into(),
+                plugin_dir: "/tmp/plugin".into(),
+            }],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: "/bin/zf".into(),
+            },
+            resume_session_id: None,
+            timeout_ms: 60_000,
+            semantic_inactivity_ms: 30_000,
+        }
+    }
+
+    #[test]
+    fn opencode_overlay_writes_hook_plugin_and_merges_v2_agents_md_without_touching_user_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_cfg = tmp.path().join("user-opencode");
+        std::fs::create_dir_all(&user_cfg).unwrap();
+        std::fs::write(user_cfg.join("auth.json"), "user-auth").unwrap();
+        std::fs::write(user_cfg.join("AGENTS.md"), "# User Global Rules\n").unwrap();
+
+        let stage = tmp.path().join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let mut req = base_exec_request(tmp.path(), &stage.display().to_string());
+        req.mcp_servers.clear();
+
+        {
+            let prep = prepare_opencode_overlay(
+                &req,
+                Some(user_cfg.clone()),
+                Some(SemVer {
+                    major: 2,
+                    minor: 0,
+                    patch: 14,
+                }),
+            )
+            .unwrap();
+            let ov = prep.overlay.root();
+            assert!(ov.join("auth.json").exists());
+            assert!(ov.join("plugins/zeroflow-hook-plugin.js").is_file());
+            let merged_agents = std::fs::read_to_string(ov.join("AGENTS.md")).unwrap();
+            assert!(merged_agents.contains("User Global Rules"));
+            assert!(merged_agents.contains("ZeroFlow Node Rules"));
+            assert!(prep.system_prompt_file.is_none());
+            let cfg_val: serde_json::Value =
+                serde_json::from_str(&prep.config_content_json).unwrap();
+            assert_eq!(cfg_val["skills"]["paths"][0], "/tmp/flat");
+            assert!(prep
+                .env
+                .iter()
+                .any(|(k, v)| k == "OPENCODE_CONFIG_DIR" && v == &ov.display().to_string()));
+            assert!(prep
+                .env
+                .iter()
+                .any(|(k, v)| k == "ZF_RUNTIME" && v == "opencode"));
+        }
+
+        // Drop 后用户原 AGENTS.md 与 auth.json 完全不变
+        assert_eq!(
+            std::fs::read_to_string(user_cfg.join("AGENTS.md")).unwrap(),
+            "# User Global Rules\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(user_cfg.join("auth.json")).unwrap(),
+            "user-auth"
+        );
+    }
+
+    #[test]
+    fn opencode_overlay_v1_writes_0600_system_prompt_and_flat_mcp_without_skills_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_cfg = tmp.path().join("user-opencode");
+        std::fs::create_dir_all(user_cfg.join("plugins")).unwrap();
+        std::fs::write(user_cfg.join("auth.json"), "token-v1").unwrap();
+        std::fs::write(user_cfg.join("opencode.json"), r#"{"user":true}"#).unwrap();
+        std::fs::write(user_cfg.join("plugins/user-plugin.js"), "// user").unwrap();
+        std::fs::write(user_cfg.join("AGENTS.md"), "# User v1").unwrap();
+
+        let stage = tmp.path().join("stage-v1");
+        std::fs::create_dir_all(&stage).unwrap();
+        let req = base_exec_request(tmp.path(), &stage.display().to_string());
+
+        let prep = prepare_opencode_overlay(
+            &req,
+            Some(user_cfg.clone()),
+            Some(SemVer {
+                major: 1,
+                minor: 9,
+                patch: 2,
+            }),
+        )
+        .unwrap();
+
+        let ov = prep.overlay.root();
+        // 排除条目不得被链接到 Overlay 根目录
+        assert!(!ov.join("AGENTS.md").exists());
+        assert!(!ov.join("opencode.json").exists());
+        assert!(!ov.join("plugins/user-plugin.js").exists());
+        assert!(ov.join("plugins/zeroflow-hook-plugin.js").is_file());
+        assert!(ov.join("auth.json").exists());
+
+        // 1.x 系统提示词落盘至 <stage_dir>/system-prompt.md 并具备 0600 权限
+        let sp_file = prep
+            .system_prompt_file
+            .as_ref()
+            .expect("1.x 路径必须生成 system-prompt.md");
+        assert_eq!(sp_file, &stage.join("system-prompt.md"));
+        assert_eq!(
+            std::fs::read_to_string(sp_file).unwrap(),
+            "# ZeroFlow Node Rules"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sp_mode = std::fs::metadata(sp_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(sp_mode, 0o600, "1.x system-prompt.md 必须为 0600 权限");
+            let plugin_mode = std::fs::metadata(ov.join("plugins/zeroflow-hook-plugin.js"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(plugin_mode, 0o600, "Overlay Hook 插件必须为 0600 权限");
+        }
+
+        // 1.x OPENCODE_CONFIG_CONTENT 使用扁平 mcp 与 instructions，不含 skills.paths
+        let cfg: serde_json::Value = serde_json::from_str(&prep.config_content_json).unwrap();
+        assert_eq!(cfg["instructions"][0], sp_file.display().to_string());
+        assert!(cfg["mcp"]["zeroflow-ui"].is_object());
+        assert!(cfg["mcp"].get("servers").is_none());
+        assert!(cfg.get("skills").is_none());
+
+        drop(prep);
+        // 用户原配置目录零污染
+        assert_eq!(
+            std::fs::read_to_string(user_cfg.join("opencode.json")).unwrap(),
+            r#"{"user":true}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(user_cfg.join("plugins/user-plugin.js")).unwrap(),
+            "// user"
+        );
+    }
+
+    #[test]
+    fn opencode_overlay_dedups_env_injects_zf_bin_and_allow_shell_and_cleans_fallback_stage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_cfg = tmp.path().join("user-opencode");
+        std::fs::create_dir_all(&user_cfg).unwrap();
+        std::fs::write(user_cfg.join("auth.json"), "secret").unwrap();
+
+        let mut req = base_exec_request(tmp.path(), "");
+        req.tool_policy.allow_shell = false;
+        req.tool_policy.zf_bin_path = "/opt/zeroflow/bin/zf".into();
+        // 注入大小写变体冲突项，验证被强制去重覆盖
+        req.env = vec![
+            EnvPair {
+                key: "opencode_config_dir".into(),
+                value: "/should/be/overridden".into(),
+            },
+            EnvPair {
+                key: "zf_runtime".into(),
+                value: "wrong".into(),
+            },
+            EnvPair {
+                key: "CUSTOM_KEY".into(),
+                value: "v1".into(),
+            },
+            EnvPair {
+                key: "custom_key".into(),
+                value: "v2".into(),
+            },
+        ];
+
+        let fallback_parent: PathBuf;
+        {
+            let prep = prepare_opencode_overlay(
+                &req,
+                Some(user_cfg.clone()),
+                Some(SemVer {
+                    major: 2,
+                    minor: 0,
+                    patch: 13,
+                }),
+            )
+            .unwrap();
+            let ov = prep.overlay.root().to_path_buf();
+            fallback_parent = ov.parent().unwrap().to_path_buf();
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let dir_mode =
+                    std::fs::metadata(&fallback_parent).unwrap().permissions().mode() & 0o777;
+                assert_eq!(dir_mode, 0o700, "兜底 stage 目录必须为 0700 权限");
+            }
+
+            // 2.0.13 应使用 v2 mcp.servers 但不注入 skills.paths（门槛为 >=2.0.14）
+            let cfg: serde_json::Value = serde_json::from_str(&prep.config_content_json).unwrap();
+            assert!(cfg["mcp"]["servers"]["zeroflow-ui"].is_object());
+            assert!(cfg.get("skills").is_none());
+
+            // 大小写无关去重检查
+            let count_key = |target: &str| {
+                prep.env
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case(target))
+                    .count()
+            };
+            assert_eq!(count_key("OPENCODE_CONFIG_DIR"), 1);
+            assert_eq!(count_key("OPENCODE_CONFIG_CONTENT"), 1);
+            assert_eq!(count_key("ZF_RUNTIME"), 1);
+            assert_eq!(count_key("ZF_BIN"), 1);
+            assert_eq!(count_key("ZF_ALLOW_SHELL"), 1);
+            assert_eq!(count_key("CUSTOM_KEY"), 1);
+
+            let get_val = |target: &str| {
+                prep.env
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(target))
+                    .map(|(_, v)| v.clone())
+            };
+            assert_eq!(get_val("OPENCODE_CONFIG_DIR"), Some(ov.display().to_string()));
+            assert_eq!(get_val("ZF_RUNTIME").as_deref(), Some("opencode"));
+            assert_eq!(get_val("ZF_BIN").as_deref(), Some("/opt/zeroflow/bin/zf"));
+            assert_eq!(get_val("ZF_ALLOW_SHELL").as_deref(), Some("0"));
+            assert_eq!(get_val("CUSTOM_KEY").as_deref(), Some("v2"));
+        }
+
+        // Drop 后 Overlay 与兜底临时目录均被自动清理，用户源目录完全不受影响
+        assert!(!fallback_parent.exists());
+        assert_eq!(
+            std::fs::read_to_string(user_cfg.join("auth.json")).unwrap(),
+            "secret"
+        );
+
+        // 若 req.env 显式设置了 ZF_BIN 与 ZF_ALLOW_SHELL，应尊重显式配置而不强行改写
+        let mut req_explicit = base_exec_request(tmp.path(), "");
+        req_explicit.tool_policy.allow_shell = false;
+        req_explicit.tool_policy.zf_bin_path = "/default/zf".into();
+        req_explicit.env = vec![
+            EnvPair {
+                key: "zf_bin".into(),
+                value: "/custom/zf".into(),
+            },
+            EnvPair {
+                key: "zf_allow_shell".into(),
+                value: "1".into(),
+            },
+        ];
+        let prep2 = prepare_opencode_overlay(&req_explicit, Some(user_cfg), None).unwrap();
+        assert_eq!(
+            prep2
+                .env
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("ZF_BIN"))
+                .map(|(_, v)| v.as_str()),
+            Some("/custom/zf")
+        );
+        assert_eq!(
+            prep2
+                .env
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("ZF_ALLOW_SHELL"))
+                .map(|(_, v)| v.as_str()),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn opencode_capabilities_honestly_reflect_version_and_acp_support() {
+        let v2_14_acp = opencode_capabilities(
+            Some(SemVer {
+                major: 2,
+                minor: 0,
+                patch: 14,
+            }),
+            true,
+        );
+        assert_eq!(v2_14_acp.transport, TransportMode::Acp);
+        assert!(v2_14_acp.supports_followup);
+        assert!(v2_14_acp.supports_resume);
+        assert!(v2_14_acp.supports_mcp);
+        assert!(v2_14_acp.supports_tool_policy);
+        assert_eq!(v2_14_acp.skill_delivery, SkillDeliveryMode::NativeRoots);
+        assert!(v2_14_acp.hooks.pre_tool_use);
+        assert!(v2_14_acp.hooks.post_tool_use);
+        assert!(v2_14_acp.hooks.session_start);
+        assert!(!v2_14_acp.hooks.pre_compact);
+        assert!(v2_14_acp.hooks.stop);
+
+        let v2_13_acp = opencode_capabilities(
+            Some(SemVer {
+                major: 2,
+                minor: 0,
+                patch: 13,
+            }),
+            true,
+        );
+        assert_eq!(v2_13_acp.transport, TransportMode::Acp);
+        assert_eq!(v2_13_acp.skill_delivery, SkillDeliveryMode::PromptIndexOnly);
+
+        let v1_cli = opencode_capabilities(
+            Some(SemVer {
+                major: 1,
+                minor: 4,
+                patch: 0,
+            }),
+            false,
+        );
+        assert_eq!(v1_cli.transport, TransportMode::OneShotCli);
+        assert!(!v1_cli.supports_followup);
+        assert_eq!(v1_cli.skill_delivery, SkillDeliveryMode::PromptIndexOnly);
+        assert!(!v1_cli.hooks.pre_compact);
+        assert!(v1_cli.hooks.pre_tool_use);
+    }
+
+    #[tokio::test]
+    async fn opencode_session_prefers_acp_with_followup_permission_and_overlay_isolation() {
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let user_cfg = tmp.path().join("user-opencode");
+            std::fs::create_dir_all(&user_cfg).unwrap();
+            std::fs::write(user_cfg.join("auth.json"), "auth-acp").unwrap();
+            std::fs::write(user_cfg.join("AGENTS.md"), "# User ACP Rules\n").unwrap();
+
+            let stage = tmp.path().join("stage-acp");
+            let env_dump = tmp.path().join("acp-env-dump.json");
+            let fake_opencode = tmp.path().join("fake-opencode-acp");
+            write_executable(
+                &fake_opencode,
+                &format!(
+                    r#"#!/usr/bin/env python3
+import json, os, sys
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("opencode 2.0.14")
+    sys.exit(0)
+if args == ["acp", "--help"]:
+    print("Usage: opencode acp [options]")
+    sys.exit(0)
+if args == ["models"]:
+    print("anthropic/claude-sonnet-4-5")
+    print("openai/gpt-5")
+    sys.exit(0)
+if args and args[0] == "acp":
+    cfg_dir = os.environ.get("OPENCODE_CONFIG_DIR", "")
+    with open({dump:?}, "w") as f:
+        json.dump({{
+            "config_dir": cfg_dir,
+            "zf_runtime": os.environ.get("ZF_RUNTIME", ""),
+            "zf_bin": os.environ.get("ZF_BIN", ""),
+            "has_hook_plugin": os.path.isfile(os.path.join(cfg_dir, "plugins", "zeroflow-hook-plugin.js")),
+            "has_agents": os.path.isfile(os.path.join(cfg_dir, "AGENTS.md")),
+            "has_auth": os.path.exists(os.path.join(cfg_dir, "auth.json")),
+            "config_content": json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT", "{{}}")),
+        }}, f)
+    first_prompt_id = None
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        mid = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params", {{}})
+        if method == "initialize":
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
+        elif method == "session/new":
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"oc-acp-1"}}}}), flush=True)
+        elif method == "session/set_model":
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}), flush=True)
+        elif method == "session/prompt":
+            text = params["prompt"][0]["text"]
+            if text == "first-turn":
+                # 触发权限请求验证 shell 策略拦截
+                print(json.dumps({{"jsonrpc":"2.0","id":7001,"method":"session/request_permission","params":{{"sessionId":"oc-acp-1","toolCall":{{"toolCallId":"c1","title":"Bash","kind":"execute","rawInput":{{"command":"rm -rf /"}}}},"options":[{{"optionId":"allow_once","kind":"allow_once"}},{{"optionId":"reject_once","kind":"reject_once"}}]}}}}), flush=True)
+                perm_reply = json.loads(sys.stdin.readline())
+                outcome = perm_reply["result"]["outcome"]["optionId"]
+                print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"oc-acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"acp:" + outcome}}}}}}}}), flush=True)
+                # 等待宿主发来热续话后再一起完结，验证长连接热续话不提前关流
+                first_prompt_id = mid
+            else:
+                print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"oc-acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"|followup:" + text}}}}}}}}), flush=True)
+                if first_prompt_id is not None:
+                    print(json.dumps({{"jsonrpc":"2.0","id":first_prompt_id,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+                    first_prompt_id = None
+                print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+"#,
+                    dump = env_dump.display().to_string()
+                ),
+            );
+
+            // 1. 验证 probe_with_config 诚实返回 ACP 与 NativeRoots
+            let adapter = OpenCodeRuntimeImpl;
+            let info = adapter
+                .probe_with_config(Some(fake_opencode.display().to_string()), vec![])
+                .await
+                .unwrap();
+            assert!(info.online);
+            assert_eq!(info.capabilities.transport, TransportMode::Acp);
+            assert!(info.capabilities.supports_followup);
+            assert_eq!(
+                info.capabilities.skill_delivery,
+                SkillDeliveryMode::NativeRoots
+            );
+            assert_eq!(info.models.len(), 2);
+
+            // 2. 验证 OpenCodeSession 走 ACP 主路径 + 热续话 + Overlay 零污染
+            let mut req = base_exec_request(tmp.path(), &stage.display().to_string());
+            req.prompt = "first-turn".into();
+            req.tool_policy.allow_shell = false;
+            req.env = vec![EnvPair {
+                key: "OPENCODE_CONFIG_DIR".into(),
+                value: user_cfg.display().to_string(),
+            }];
+
+            let session = Arc::new(OpenCodeSession::new(req, fake_opencode));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let sess_for_run = Arc::clone(&session);
+            let run_task = tokio::spawn(async move {
+                sess_for_run.run_events(EventSink::Channel(tx)).await;
+            });
+
+            let mut texts = String::new();
+            let mut bound_sid = None;
+            let mut followup_sent = false;
+            let mut saw_completed = false;
+            let mut saw_degraded = false;
+
+            while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("ACP 会话事件接收超时")
+            {
+                match ev {
+                    AgentEvent::SessionBound(sid) => {
+                        bound_sid = Some(sid);
+                    }
+                    AgentEvent::TextDelta(t) => {
+                        texts.push_str(&t);
+                        if !followup_sent && texts.contains("acp:reject_once") {
+                            followup_sent = true;
+                            let res = session
+                                .send_followup("second-turn".into(), vec![])
+                                .await
+                                .unwrap();
+                            assert!(matches!(res, WitResult::Ok(())));
+                        }
+                    }
+                    AgentEvent::CapabilityDegraded(_) => saw_degraded = true,
+                    AgentEvent::Completed(_) => {
+                        saw_completed = true;
+                        break;
+                    }
+                    AgentEvent::Failed(e) => panic!("ACP 会话意外失败: {e}"),
+                    _ => {}
+                }
+            }
+            run_task.await.unwrap();
+
+            assert_eq!(bound_sid.as_deref(), Some("oc-acp-1"));
+            assert_eq!(texts, "acp:reject_once|followup:second-turn");
+            assert!(saw_completed);
+            assert!(!saw_degraded, "支持 ACP 时不得发射回退降级事件");
+
+            let dumped: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&env_dump).unwrap()).unwrap();
+            assert_eq!(dumped["zf_runtime"], "opencode");
+            assert_eq!(dumped["zf_bin"], "/bin/zf");
+            assert_eq!(dumped["has_hook_plugin"], true);
+            assert_eq!(dumped["has_agents"], true);
+            assert_eq!(dumped["has_auth"], true);
+            assert_eq!(dumped["config_content"]["skills"]["paths"][0], "/tmp/flat");
+
+            // 会话结束后 Overlay 已清理，用户原配置目录完好无损
+            assert!(!stage.join("overlay-opencode").exists());
+            assert_eq!(
+                std::fs::read_to_string(user_cfg.join("AGENTS.md")).unwrap(),
+                "# User ACP Rules\n"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn opencode_session_falls_back_to_cli_and_emits_capability_degraded() {
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let user_cfg = tmp.path().join("user-opencode-v1");
+            std::fs::create_dir_all(&user_cfg).unwrap();
+            std::fs::write(user_cfg.join("auth.json"), "auth-v1").unwrap();
+
+            let stage = tmp.path().join("stage-cli");
+            let env_dump = tmp.path().join("cli-env-dump.json");
+            let fake_opencode = tmp.path().join("fake-opencode-v1");
+            write_executable(
+                &fake_opencode,
+                &format!(
+                    r#"#!/usr/bin/env python3
+import json, os, sys
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("opencode 1.8.0")
+    sys.exit(0)
+if args == ["acp", "--help"]:
+    sys.stderr.write("error: unknown command 'acp'\n")
+    sys.exit(1)
+if args == ["models"]:
+    print("anthropic/claude-sonnet-4-5")
+    sys.exit(0)
+if args and args[0] == "run":
+    cfg_dir = os.environ.get("OPENCODE_CONFIG_DIR", "")
+    with open({dump:?}, "w") as f:
+        json.dump({{
+            "args": args,
+            "config_dir": cfg_dir,
+            "zf_runtime": os.environ.get("ZF_RUNTIME", ""),
+            "zf_bin": os.environ.get("ZF_BIN", ""),
+            "has_hook_plugin": os.path.isfile(os.path.join(cfg_dir, "plugins", "zeroflow-hook-plugin.js")),
+            "has_auth": os.path.exists(os.path.join(cfg_dir, "auth.json")),
+            "config_content": json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT", "{{}}")),
+        }}, f)
+    print(json.dumps({{"sessionID":"oc-cli-99","type":"text","part":{{"text":"hello from cli"}}}}), flush=True)
+    sys.exit(0)
+sys.exit(2)
+"#,
+                    dump = env_dump.display().to_string()
+                ),
+            );
+
+            // 1. 验证 probe_with_config 对旧版 CLI 返回 OneShotCli + PromptIndexOnly
+            let adapter = OpenCodeRuntimeImpl;
+            let info = adapter
+                .probe_with_config(Some(fake_opencode.display().to_string()), vec![])
+                .await
+                .unwrap();
+            assert!(info.online);
+            assert_eq!(info.capabilities.transport, TransportMode::OneShotCli);
+            assert!(!info.capabilities.supports_followup);
+            assert_eq!(
+                info.capabilities.skill_delivery,
+                SkillDeliveryMode::PromptIndexOnly
+            );
+
+            // 2. 验证回退 CLI 路径发射 CapabilityDegraded("opencode_acp_fallback_cli") 并透出流式文本
+            let mut req = base_exec_request(tmp.path(), &stage.display().to_string());
+            req.resume_session_id = Some("prev-sess".into());
+            req.env = vec![EnvPair {
+                key: "OPENCODE_CONFIG_DIR".into(),
+                value: user_cfg.display().to_string(),
+            }];
+
+            let session = OpenCodeSession::new(req, fake_opencode);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            session.run_events(EventSink::Channel(tx)).await;
+
+            // 回退模式下 send_followup 应返回明确错误提示
+            let followup_res = session.send_followup("more".into(), vec![]).await.unwrap();
+            assert!(matches!(followup_res, WitResult::Err(_)));
+
+            let mut degraded_reasons = Vec::new();
+            let mut bound_sid = None;
+            let mut text = String::new();
+            let mut completed = false;
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    AgentEvent::CapabilityDegraded(r) => degraded_reasons.push(r),
+                    AgentEvent::SessionBound(s) => bound_sid = Some(s),
+                    AgentEvent::TextDelta(t) => text.push_str(&t),
+                    AgentEvent::Completed(_) => completed = true,
+                    AgentEvent::Failed(e) => panic!("CLI 回退意外失败: {e}"),
+                    _ => {}
+                }
+            }
+
+            assert_eq!(degraded_reasons, vec!["opencode_acp_fallback_cli"]);
+            assert_eq!(bound_sid.as_deref(), Some("oc-cli-99"));
+            assert_eq!(text, "hello from cli");
+            assert!(completed);
+
+            let dumped: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&env_dump).unwrap()).unwrap();
+            let args_arr: Vec<String> = dumped["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect();
+            assert!(args_arr.contains(&"--format".into()));
+            assert!(args_arr.contains(&"json".into()));
+            assert!(args_arr.contains(&"--session".into()));
+            assert!(args_arr.contains(&"prev-sess".into()));
+            assert_eq!(dumped["zf_runtime"], "opencode");
+            assert_eq!(dumped["has_hook_plugin"], true);
+            assert_eq!(dumped["has_auth"], true);
+            assert!(dumped["config_content"]["instructions"][0]
+                .as_str()
+                .unwrap()
+                .ends_with("system-prompt.md"));
+
+            // 会话结束后 Overlay 已清理，用户原目录零污染
+            assert!(!stage.join("overlay-opencode").exists());
+            assert_eq!(
+                std::fs::read_to_string(user_cfg.join("auth.json")).unwrap(),
+                "auth-v1"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_acp_support_times_out_cleanly_and_kills_hanging_process() {
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let hanging = tmp.path().join("hanging-opencode");
+            write_executable(&hanging, "#!/bin/sh\nsleep 30 & wait\n");
+
+            let started = std::time::Instant::now();
+            let supported = probe_acp_support(&hanging, &[], Duration::from_millis(200)).await;
+            assert!(!supported, "超时探测必须返回 false");
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "超时探测应立即整树回收而不等待 30s"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn opencode_session_interrupt_shuts_down_acp_and_cleans_overlay() {
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let user_cfg = tmp.path().join("user-opencode-int");
+            std::fs::create_dir_all(&user_cfg).unwrap();
+            std::fs::write(user_cfg.join("auth.json"), "auth-int").unwrap();
+
+            let stage = tmp.path().join("stage-int");
+            let fake_opencode = tmp.path().join("fake-opencode-int");
+            write_executable(
+                &fake_opencode,
+                r#"#!/usr/bin/env python3
+import json, sys, time
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("opencode 2.0.14")
+    sys.exit(0)
+if args == ["acp", "--help"]:
+    print("Usage: opencode acp")
+    sys.exit(0)
+if args and args[0] == "acp":
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        mid = msg.get("id")
+        method = msg.get("method")
+        if method == "initialize":
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+        elif method == "session/new":
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"oc-int-1"}}), flush=True)
+        elif method == "session/set_model":
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+        elif method == "session/prompt":
+            # 模拟长时间挂起，等待宿主调用 interrupt
+            time.sleep(30)
+"#,
+            );
+
+            let mut req = base_exec_request(tmp.path(), &stage.display().to_string());
+            req.env = vec![EnvPair {
+                key: "OPENCODE_CONFIG_DIR".into(),
+                value: user_cfg.display().to_string(),
+            }];
+            let session = Arc::new(OpenCodeSession::new(req, fake_opencode));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let sess_for_run = Arc::clone(&session);
+            let run_task = tokio::spawn(async move {
+                sess_for_run.run_events(EventSink::Channel(tx)).await;
+            });
+
+            // 等到 SessionBound 后主动 interrupt
+            let bound = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("等待 SessionBound 超时")
+                .expect("通道意外关闭");
+            assert!(matches!(bound, AgentEvent::SessionBound(ref s) if s == "oc-int-1"));
+            assert!(stage.join("overlay-opencode").exists());
+
+            let started = std::time::Instant::now();
+            let res = session.interrupt().await.unwrap();
+            assert!(matches!(res, WitResult::Ok(())));
+            tokio::time::timeout(Duration::from_secs(5), run_task)
+                .await
+                .expect("interrupt 后事件循环应迅速结束")
+                .unwrap();
+            assert!(started.elapsed() < Duration::from_secs(4));
+            assert!(!stage.join("overlay-opencode").exists());
+            assert_eq!(
+                std::fs::read_to_string(user_cfg.join("auth.json")).unwrap(),
+                "auth-int"
+            );
+        }
     }
 }
