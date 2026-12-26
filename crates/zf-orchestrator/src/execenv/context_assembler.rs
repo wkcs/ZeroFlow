@@ -25,9 +25,10 @@ pub struct ContextAssembleInput<'a> {
     pub flow_id: &'a str,
     pub node_key: &'a str,
     pub agent_persona_md: &'a str,
-    pub agent_source_path: &'a str,
     pub node_contract: Option<&'a NodeContractContext>,
     pub capabilities: &'a RuntimeCapability,
+    pub allow_shell: bool,
+    pub allow_file_write: bool,
     pub mandatory_skills: &'a [BundledSkillMeta],
     pub available_extra_skills: &'a [AvailableSkillHint],
     pub upstream_recall_hints: &'a [String],
@@ -51,33 +52,14 @@ pub fn assemble_context(input: &ContextAssembleInput<'_>) -> AssembledContext {
         .map(|c| c.artifacts.iter().map(|a| a.path.clone()).collect())
         .unwrap_or_default();
 
-    // 恢复态且运行时长会话已持久化系统指令：仅下发精简增量状态提醒，绝不重复完整角色正文
+    // 恢复态且运行时长会话已持久化系统指令：仅下发精简增量状态提醒（返工指令优先，总预算严格 <= 1500B）
     if input.is_resume && !input.capabilities.instructions_each_start {
-        let footer = "</zeroflow_resume_delta>\n";
-        let mut delta = format!(
-            "<zeroflow_resume_delta>\nflow=`{}` node=`{}`\n",
-            input.flow_id, input.node_key
+        let delta = render_resume_delta(
+            input.flow_id,
+            input.node_key,
+            input.rework_context,
+            &artifacts_injected,
         );
-        if !artifacts_injected.is_empty() {
-            delta.push_str(&format!(
-                "- 关注交付件：{}\n",
-                artifacts_injected.join(", ")
-            ));
-        }
-        if let Some(rw) = input.rework_context.filter(|s| !s.trim().is_empty()) {
-            let line = format!("- 返工指令：{}\n", rw.trim());
-            let max_inner = DYNAMIC_SECTION_MAX_BYTES.saturating_sub(footer.len());
-            if delta.len() + line.len() <= max_inner {
-                delta.push_str(&line);
-            } else {
-                let remain = max_inner.saturating_sub(delta.len() + 1);
-                if remain > 16 {
-                    delta.push_str(&truncate_utf8_bytes(&line, remain));
-                    delta.push('\n');
-                }
-            }
-        }
-        delta.push_str(footer);
         let l4_bytes = delta.len();
         return AssembledContext {
             system_prompt: delta,
@@ -96,12 +78,14 @@ pub fn assemble_context(input: &ContextAssembleInput<'_>) -> AssembledContext {
         format!("{}\n", input.agent_persona_md.trim())
     };
 
-    // L2: 节点契约层（按 capabilities.supports_mcp 动态切换交互指引）
+    // L2: 节点契约层（按 capabilities.supports_mcp 与工具访问策略动态渲染）
     let l2 = render_l2_contract(
         input.flow_id,
         input.node_key,
         input.node_contract,
         input.capabilities.supports_mcp,
+        input.allow_shell,
+        input.allow_file_write,
     );
 
     // L3: 技能导航层（全渐进披露、绝不内联正文、硬上限 8192 字节）
@@ -134,11 +118,62 @@ pub fn assemble_context(input: &ContextAssembleInput<'_>) -> AssembledContext {
     }
 }
 
+/// 渲染恢复态增量提醒：返工指令最高优先级（置于关注交付件之前），整体严格 <= DYNAMIC_SECTION_MAX_BYTES。
+fn render_resume_delta(
+    flow_id: &str,
+    node_key: &str,
+    rework_context: Option<&str>,
+    artifacts_injected: &[String],
+) -> String {
+    let footer = "</zeroflow_resume_delta>\n";
+    let max_inner = DYNAMIC_SECTION_MAX_BYTES.saturating_sub(footer.len());
+
+    let mut out = format!("<zeroflow_resume_delta>\nflow=`{flow_id}` node=`{node_key}`\n");
+    let mut chunks = Vec::new();
+    // 优先级 1：返工指令（绝不被交付件列表挤掉）
+    if let Some(rw) = rework_context.filter(|s| !s.trim().is_empty()) {
+        chunks.push(format!("- 返工指令：{}\n", rw.trim()));
+    }
+    // 优先级 2：关注交付件清单
+    if !artifacts_injected.is_empty() {
+        chunks.push(format!("- 关注交付件：{}\n", artifacts_injected.join(", ")));
+    }
+
+    for chunk in chunks {
+        if out.len() + chunk.len() <= max_inner {
+            out.push_str(&chunk);
+        } else {
+            let remain = max_inner.saturating_sub(out.len() + 1);
+            if remain > 16 {
+                let clipped = truncate_utf8_bytes(&chunk, remain);
+                out.push_str(&clipped);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            break;
+        }
+    }
+
+    // 极端兜底：即使 flow_id/node_key 本身超长，也保证总长度严格 <= DYNAMIC_SECTION_MAX_BYTES
+    if out.len() > max_inner {
+        let max_prefix = max_inner.saturating_sub(1);
+        out = truncate_utf8_bytes(&out, max_prefix);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out.push_str(footer);
+    out
+}
+
 fn render_l2_contract(
     flow_id: &str,
     node_key: &str,
     contract: Option<&NodeContractContext>,
     supports_mcp: bool,
+    allow_shell: bool,
+    allow_file_write: bool,
 ) -> String {
     let mut out = String::from("<zeroflow_node_contract>\n");
     if let Some(ctx) = contract {
@@ -210,6 +245,16 @@ fn render_l2_contract(
         out.push_str(&format!(
             "## 节点身份\n- flow_id: `{flow_id}` | node_key: `{node_key}`\n"
         ));
+    }
+
+    if !allow_shell || !allow_file_write {
+        out.push_str("\n## 工具访问策略\n");
+        if !allow_shell {
+            out.push_str("- 当前处于受限 `zf-only` 模式（`allow_shell=false`）：仅允许执行单条 `zf` CLI 命令（支持单引号 heredoc `<< 'EOF'` 传入 `--stdin`），严禁其他 Shell 命令或管道/链式拼接。\n");
+        }
+        if !allow_file_write {
+            out.push_str("- 当前 Agent 策略禁止直接修改工作区业务代码文件。\n");
+        }
     }
 
     if supports_mcp {

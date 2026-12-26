@@ -95,7 +95,6 @@ pub struct NodeContractContext {
     pub human_review_artifacts: Vec<String>,
     pub human_review_checklist: Vec<String>,
     pub outputs: Vec<NodeContractOutput>,
-    pub supports_ui_mcp: bool,
 }
 
 /// 执行环境装配输入规格。
@@ -143,7 +142,7 @@ impl Drop for PreparedExecEnv {
     }
 }
 
-/// 构造缺省保守运行时能力（在尚未扫描或缓存解析失败时使用）。
+/// 构造缺省保守运行时能力（在未知适配器或无法推断能力时使用）。
 pub fn default_conservative_capability() -> RuntimeCapability {
     RuntimeCapability {
         transport: TransportMode::OneShotCli,
@@ -165,17 +164,78 @@ pub fn default_conservative_capability() -> RuntimeCapability {
     }
 }
 
-/// 从 `RuntimeConfigRecord.cached_scan_json` 解析缓存探测能力；缺省返回保守能力。
-pub fn runtime_capability_from_cached_scan(cached_scan_json: Option<&str>) -> RuntimeCapability {
-    let Some(raw) = cached_scan_json.filter(|s| !s.trim().is_empty()) else {
-        return default_conservative_capability();
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return default_conservative_capability();
-    };
-    let Some(cap) = val.get("capabilities").and_then(|v| v.as_object()) else {
-        return default_conservative_capability();
-    };
+/// 按适配器 ID 构造未扫描时的已知基线能力，避免未扫描 Claude/Codex 时盲裁掉 MCP 与 Hook。
+pub fn default_capability_for_adapter(adapter_id: &str) -> RuntimeCapability {
+    let norm = adapter_id.trim().to_ascii_lowercase();
+    if norm.contains("claude") {
+        RuntimeCapability {
+            transport: TransportMode::NativeStream,
+            supports_resume: true,
+            supports_followup: true,
+            supports_mcp: true,
+            supports_tool_policy: true,
+            supports_reasoning_effort: true,
+            supports_compact: true,
+            skill_delivery: SkillDeliveryMode::NativeRoots,
+            instructions_each_start: true,
+            hooks: HookCapabilities {
+                pre_tool_use: true,
+                post_tool_use: true,
+                session_start: true,
+                pre_compact: true,
+                stop: true,
+            },
+        }
+    } else if norm.contains("codex") {
+        RuntimeCapability {
+            transport: TransportMode::AppServer,
+            supports_resume: true,
+            supports_followup: true,
+            supports_mcp: true,
+            supports_tool_policy: false,
+            supports_reasoning_effort: true,
+            supports_compact: true,
+            skill_delivery: SkillDeliveryMode::PromptIndexOnly,
+            instructions_each_start: false,
+            hooks: HookCapabilities {
+                pre_tool_use: false,
+                post_tool_use: false,
+                session_start: false,
+                pre_compact: false,
+                stop: false,
+            },
+        }
+    } else if norm.contains("opencode") {
+        RuntimeCapability {
+            transport: TransportMode::OneShotCli,
+            supports_resume: true,
+            supports_followup: false,
+            supports_mcp: true,
+            supports_tool_policy: false,
+            supports_reasoning_effort: false,
+            supports_compact: false,
+            skill_delivery: SkillDeliveryMode::PromptIndexOnly,
+            instructions_each_start: true,
+            hooks: HookCapabilities {
+                pre_tool_use: false,
+                post_tool_use: false,
+                session_start: false,
+                pre_compact: false,
+                stop: false,
+            },
+        }
+    } else {
+        default_conservative_capability()
+    }
+}
+
+/// 尝试从 `RuntimeConfigRecord.cached_scan_json` 解析缓存探测能力。
+pub fn try_parse_runtime_capability_from_scan(
+    cached_scan_json: Option<&str>,
+) -> Option<RuntimeCapability> {
+    let raw = cached_scan_json.filter(|s| !s.trim().is_empty())?;
+    let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let cap = val.get("capabilities").and_then(|v| v.as_object())?;
 
     let transport = match cap.get("transport").and_then(|v| v.as_str()).unwrap_or("") {
         "native-stream" => TransportMode::NativeStream,
@@ -202,7 +262,7 @@ pub fn runtime_capability_from_cached_scan(cached_scan_json: Option<&str>) -> Ru
             .unwrap_or(false)
     };
 
-    RuntimeCapability {
+    Some(RuntimeCapability {
         transport,
         supports_resume: bool_field(cap, "supports_resume", false),
         supports_followup: bool_field(cap, "supports_followup", false),
@@ -219,7 +279,22 @@ pub fn runtime_capability_from_cached_scan(cached_scan_json: Option<&str>) -> Ru
             pre_compact: hook_flag("pre_compact"),
             stop: hook_flag("stop"),
         },
-    }
+    })
+}
+
+/// 从 `RuntimeConfigRecord.cached_scan_json` 解析缓存探测能力；缺省返回保守能力。
+pub fn runtime_capability_from_cached_scan(cached_scan_json: Option<&str>) -> RuntimeCapability {
+    try_parse_runtime_capability_from_scan(cached_scan_json)
+        .unwrap_or_else(default_conservative_capability)
+}
+
+/// 优先采用 `cached_scan_json` 中的真实探测能力；尚未扫描或解析失败时按适配器基线兜底。
+pub fn resolve_runtime_capability(
+    adapter_id: &str,
+    cached_scan_json: Option<&str>,
+) -> RuntimeCapability {
+    try_parse_runtime_capability_from_scan(cached_scan_json)
+        .unwrap_or_else(|| default_capability_for_adapter(adapter_id))
 }
 
 #[cfg(test)]
@@ -292,7 +367,7 @@ mod tests {
         std::fs::create_dir_all(&stage).unwrap();
         let bundle = skill_bundle::build_skill_bundle(
             &stage,
-            &["demo".into()],
+            &["demo".into(), "missing-skill".into()],
             &[ResolvedSkillContent {
                 id: "demo".into(),
                 content_md: "---\nname: demo\ndescription: 演示技能\n---\n# Body\n".into(),
@@ -315,6 +390,7 @@ mod tests {
         assert!(!plugin.join(".mcp.json").exists());
         assert!(!flat.join("demo/settings.json").exists());
         assert!(!flat.join("demo/CLAUDE.md").exists());
+        assert_eq!(bundle.skipped_skills, vec!["missing-skill"]);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -324,17 +400,128 @@ mod tests {
                 .mode();
             assert_ne!(mode & 0o111, 0, "附属脚本必须保留可执行位");
         }
+
+        // 幂等重建：第二次以不同技能集合构建时，必须清空残留旧技能目录
+        let bundle2 = skill_bundle::build_skill_bundle(
+            &stage,
+            &["fresh".into()],
+            &[ResolvedSkillContent {
+                id: "fresh".into(),
+                content_md: "---\ndescription: 新技能\n---\n# Fresh\n".into(),
+                source_dir: None,
+            }],
+            None,
+            tmp.path(),
+            tmp.path(),
+        )
+        .unwrap();
+        assert!(!PathBuf::from(&bundle2.root_spec.root_dir).join("demo").exists());
+        assert!(PathBuf::from(&bundle2.root_spec.root_dir)
+            .join("fresh/SKILL.md")
+            .is_file());
+    }
+
+    #[test]
+    fn skill_bundle_skips_symlinks_and_blocks_disk_probe_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. 磁盘探测路径穿越防护：在工作区外部目录放置 SKILL.md，使用 `../outside` 不得被探测加载
+        let workspace = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(workspace.join(".zeroflow/skills")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("SKILL.md"),
+            "---\ndescription: 越界秘密\n---\nOUTSIDE_SECRET_BODY\n",
+        )
+        .unwrap();
+
+        let stage = tmp.path().join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let traversal_bundle = skill_bundle::build_skill_bundle(
+            &stage,
+            &["../../../outside".into(), "ns:../outside".into()],
+            &[],
+            None,
+            &workspace,
+            &workspace,
+        )
+        .unwrap();
+        assert!(
+            traversal_bundle.skills.is_empty(),
+            "越界路径探测必须被拒绝，不得加载工作区外目录"
+        );
+        assert_eq!(traversal_bundle.skipped_skills.len(), 2);
+
+        // 2. 符号链接逃逸、环链与悬空链跳过验证
+        #[cfg(unix)]
+        {
+            let secret_host_file = tmp.path().join("host-secret.txt");
+            std::fs::write(&secret_host_file, "TOP_SECRET_HOST_CREDENTIAL").unwrap();
+            let src_skill = tmp.path().join("symlink-skill");
+            std::fs::create_dir_all(&src_skill).unwrap();
+            std::fs::write(
+                src_skill.join("SKILL.md"),
+                "---\ndescription: 含符号链接的技能\n---\n# Safe\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&secret_host_file, src_skill.join("leak.txt")).unwrap();
+            std::os::unix::fs::symlink(&src_skill, src_skill.join("loop_dir")).unwrap();
+            std::os::unix::fs::symlink(
+                tmp.path().join("does-not-exist"),
+                src_skill.join("dangling.txt"),
+            )
+            .unwrap();
+
+            let bundle = skill_bundle::build_skill_bundle(
+                &stage,
+                &["symlink-skill".into()],
+                &[ResolvedSkillContent {
+                    id: "symlink-skill".into(),
+                    content_md: "---\ndescription: 含符号链接的技能\n---\n# Safe\n".into(),
+                    source_dir: Some(src_skill),
+                }],
+                None,
+                &workspace,
+                &workspace,
+            )
+            .unwrap();
+
+            let flat_skill = PathBuf::from(&bundle.root_spec.root_dir).join("symlink-skill");
+            assert!(flat_skill.join("SKILL.md").is_file());
+            assert!(
+                !flat_skill.join("leak.txt").exists(),
+                "绝不得跟随符号链接复制宿主机敏感文件"
+            );
+            assert!(
+                !flat_skill.join("loop_dir").exists(),
+                "绝不得跟随目录符号链接引发环链递归"
+            );
+            assert!(!flat_skill.join("dangling.txt").exists());
+        }
     }
 
     #[test]
     fn context_assembler_never_inlines_skill_body_and_enforces_budgets() {
-        let bundled = vec![skill_bundle::BundledSkillMeta {
-            id: "zf-core".into(),
-            description: "ZeroFlow 核心协作规范".into(),
-            mandatory: true,
-            skill_md_path: PathBuf::from("/tmp/stage/flat/zf-core/SKILL.md"),
-            bundled_resources: vec!["scripts/check.sh".into()],
-        }];
+        let tmp = tempfile::tempdir().unwrap();
+        let stage = tmp.path().join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+
+        // 真实经过 skill_bundle 打包含密文正文的技能，校验 assemble_context 绝不内联正文
+        let bundle = skill_bundle::build_skill_bundle(
+            &stage,
+            &["zf-core".into()],
+            &[ResolvedSkillContent {
+                id: "zf-core".into(),
+                content_md: "---\nname: zf-core\ndescription: ZeroFlow 核心协作规范\n---\nUNIQUE_BODY_SECRET_TOKEN_XYZ\n".into(),
+                source_dir: None,
+            }],
+            None,
+            tmp.path(),
+            tmp.path(),
+        )
+        .unwrap();
+
         let extra: Vec<AvailableSkillHint> = (0..60)
             .map(|i| AvailableSkillHint {
                 id: format!("extra-skill-{i:02}"),
@@ -351,10 +538,11 @@ mod tests {
                 flow_id: "flow-1",
                 node_key: "design",
                 agent_persona_md: "你是系统架构师",
-                agent_source_path: "/repo/builtins/agents/architect.md",
                 node_contract: None,
                 capabilities: &full_caps(true, true),
-                mandatory_skills: &bundled,
+                allow_shell: false,
+                allow_file_write: false,
+                mandatory_skills: &bundle.skills,
                 available_extra_skills: &extra,
                 upstream_recall_hints: &["上游输出了需求文档".into()],
                 rework_context: Some("必须优先保留此返工要求: 补充安全边界"),
@@ -368,7 +556,10 @@ mod tests {
         );
         assert!(assembled
             .system_prompt
-            .contains("/tmp/stage/flat/zf-core/SKILL.md"));
+            .contains(&bundle.skills[0].skill_md_path.display().to_string()));
+        assert!(assembled.system_prompt.contains("## 工具访问策略"));
+        assert!(assembled.system_prompt.contains("allow_shell=false"));
+        assert!(assembled.system_prompt.contains("禁止直接修改工作区业务代码文件"));
         assert!(
             assembled.layer_bytes.l3_skills_bytes <= context_assembler::SKILLS_SECTION_MAX_BYTES,
             "L3 技能导航超出 8192B 上限: {}",
@@ -387,6 +578,17 @@ mod tests {
 
     #[test]
     fn context_assembler_switches_guidance_by_supports_mcp_and_resume_mode() {
+        let many_artifacts: Vec<NodeContractArtifact> = (0..40)
+            .map(|i| NodeContractArtifact {
+                name: format!("design-spec-{i:02}"),
+                artifact_type: "markdown".into(),
+                path: format!("docs/architecture/subsystem-{i:02}/detailed-design-spec.md"),
+                required: true,
+                review_required: true,
+                description: None,
+                template: None,
+            })
+            .collect();
         let contract = NodeContractContext {
             node_title: "设计".into(),
             node_kind: "task".into(),
@@ -395,24 +597,15 @@ mod tests {
             node_goal: Some("产出设计规格".into()),
             acceptance_criteria: vec!["零污染".into()],
             prompt_brief: None,
-            artifacts: vec![NodeContractArtifact {
-                name: "design-spec".into(),
-                artifact_type: "markdown".into(),
-                path: "docs/spec.md".into(),
-                required: true,
-                review_required: true,
-                description: None,
-                template: None,
-            }],
+            artifacts: many_artifacts,
             human_review_required: true,
-            human_review_artifacts: vec!["design-spec".into()],
+            human_review_artifacts: vec!["design-spec-00".into()],
             human_review_checklist: vec![],
             outputs: vec![NodeContractOutput {
                 id: "done".into(),
                 label: "完成".into(),
                 kind: "normal".into(),
             }],
-            supports_ui_mcp: false,
         };
 
         let no_mcp =
@@ -420,9 +613,10 @@ mod tests {
                 flow_id: "f1",
                 node_key: "n1",
                 agent_persona_md: "角色正文",
-                agent_source_path: "/agents/a.md",
                 node_contract: Some(&contract),
                 capabilities: &full_caps(false, true),
+                allow_shell: true,
+                allow_file_write: true,
                 mandatory_skills: &[],
                 available_extra_skills: &[],
                 upstream_recall_hints: &[],
@@ -432,27 +626,44 @@ mod tests {
             });
         assert!(no_mcp.system_prompt.contains("zf ask"));
         assert!(!no_mcp.system_prompt.contains("zeroflow-ui MCP"));
+        assert!(!no_mcp.system_prompt.contains("## 工具访问策略"));
 
-        // instructions_each_start=false 且 is_resume=true 时，仅下发增量摘要，不重复完整角色正文
+        // instructions_each_start=false 且 is_resume=true 时：
+        // 1. 不重复完整角色正文；2. 返工指令优先于大量交付件；3. 整体严格 <= 1500B
         let resumed =
             context_assembler::assemble_context(&context_assembler::ContextAssembleInput {
                 flow_id: "f1",
                 node_key: "n1",
                 agent_persona_md: "LONG_PERSONA_SHOULD_NOT_REPEAT",
-                agent_source_path: "/agents/a.md",
                 node_contract: Some(&contract),
                 capabilities: &full_caps(true, false),
+                allow_shell: true,
+                allow_file_write: true,
                 mandatory_skills: &[],
                 available_extra_skills: &[],
                 upstream_recall_hints: &[],
-                rework_context: Some("补齐测试"),
+                rework_context: Some("最高优先级返工指令：补齐安全测试"),
                 playbook_lessons: &[],
                 is_resume: true,
             });
         assert!(!resumed
             .system_prompt
             .contains("LONG_PERSONA_SHOULD_NOT_REPEAT"));
-        assert!(resumed.system_prompt.contains("补齐测试"));
+        assert!(
+            resumed
+                .system_prompt
+                .contains("最高优先级返工指令：补齐安全测试"),
+            "恢复态下返工指令绝不得被大量交付件挤出"
+        );
+        assert!(
+            resumed.system_prompt.len() <= context_assembler::DYNAMIC_SECTION_MAX_BYTES,
+            "恢复态增量提醒总字节超出 1500B 上限: {}",
+            resumed.system_prompt.len()
+        );
+        assert_eq!(
+            resumed.layer_bytes.l4_dynamic_bytes,
+            resumed.system_prompt.len()
+        );
     }
 
     #[test]
@@ -526,6 +737,10 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&prep.manifest_path).unwrap()).unwrap();
         assert_eq!(manifest["schema_version"], 1);
         assert_eq!(manifest["stop_hook_mode"], "backend_nudge_only");
+        assert_eq!(
+            manifest["mcp_servers"],
+            serde_json::json!([zf_contracts::CORE_UI_MCP_ID])
+        );
     }
 
     #[test]
@@ -533,7 +748,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut eff = zf_contracts::dsl::EffectiveNodeConfig::default();
         eff.runtime = "claude-code".into();
-        eff.skills = vec!["sec-suite:audit-skill".into()];
+        eff.skills = vec!["sec-suite:audit-skill".into(), "nonexistent-skill".into()];
         let floor = zf_contracts::dsl::SecurityFloor::default();
 
         let prep = prepare_exec_env(ExecEnvSpec {
@@ -560,15 +775,27 @@ mod tests {
                 description: "可选代码检查".into(),
                 path: Some("/tmp/extra-lint/SKILL.md".into()),
             }],
-            resolved_mcps: &[ResolvedMcpServer {
-                id: "sec-suite:sec-mcp".into(),
-                transport: "stdio".into(),
-                command: Some("node".into()),
-                args: vec!["server.js".into()],
-                url: None,
-                headers: BTreeMap::new(),
-                env: BTreeMap::new(),
-            }],
+            resolved_mcps: &[
+                ResolvedMcpServer {
+                    id: "sec-suite:sec-mcp".into(),
+                    transport: "stdio".into(),
+                    command: Some("node".into()),
+                    args: vec!["server.js".into()],
+                    url: None,
+                    headers: BTreeMap::new(),
+                    env: BTreeMap::new(),
+                },
+                // 清洗后与上一条冲突，必须自动去重
+                ResolvedMcpServer {
+                    id: "sec-suite__sec-mcp".into(),
+                    transport: "stdio".into(),
+                    command: Some("node".into()),
+                    args: vec!["dup.js".into()],
+                    url: None,
+                    headers: BTreeMap::new(),
+                    env: BTreeMap::new(),
+                },
+            ],
             prompt: "audit".into(),
             attachments: vec![],
             upstream_recall_hints: &[],
@@ -594,7 +821,8 @@ mod tests {
             .contains("UNIQUE_BODY_SECRET_TOKEN_XYZ"));
         assert!(!prep.root_dir.join("mcp.json").exists());
         assert!(!prep.root_dir.join("hooks.json").exists());
-        // 第三方 MCP 命名空间清洗为 `__`，且 zeroflow-ui 标记为 priority=true
+        // 第三方 MCP 命名空间清洗为 `__` 并去重，且 zeroflow-ui 标记为 priority=true
+        assert_eq!(prep.request.mcp_servers.len(), 2);
         let ui_mcp = prep
             .request
             .mcp_servers
@@ -610,18 +838,170 @@ mod tests {
             .unwrap();
         assert!(!third_mcp.priority);
 
-        // 追加降级记录并验证原子写回与去重
+        // 追加降级记录并验证原子写回、去重以及 mcp_servers/skipped_skills 审计字段
         append_manifest_degradation(&prep.manifest_path, "hooks.stop unavailable on cli").unwrap();
         append_manifest_degradation(&prep.manifest_path, "hooks.stop unavailable on cli").unwrap();
         let manifest: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&prep.manifest_path).unwrap()).unwrap();
         assert_eq!(manifest["stop_hook_mode"], "native_stop_hook");
+        assert_eq!(
+            manifest["mcp_servers"],
+            serde_json::json!([zf_contracts::CORE_UI_MCP_ID, "sec-suite__sec-mcp"])
+        );
+        assert_eq!(
+            manifest["skipped_skills"],
+            serde_json::json!(["nonexistent-skill"])
+        );
         let skills = manifest["skills"].as_array().unwrap();
         assert_eq!(skills.len(), 2);
         assert!(skills.iter().all(|s| s["inlined"] == false));
         let degs = manifest["degradations"].as_array().unwrap();
         assert_eq!(degs.len(), 1);
         assert_eq!(degs[0], "hooks.stop unavailable on cli");
+    }
+
+    #[test]
+    fn exec_spec_builder_prunes_hooks_and_mcp_strictly_by_runtime_capability() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut eff = zf_contracts::dsl::EffectiveNodeConfig::default();
+        eff.runtime = "cursor".into();
+        eff.custom_hooks.push(zf_contracts::agent::AgentHookConfig {
+            id: "custom-pre".into(),
+            kind: zf_contracts::agent::AgentHookKind::Command,
+            event: "PreToolUse".into(),
+            matcher: "*".into(),
+            command: "echo pre".into(),
+            timeout_ms: Some(5000),
+            enabled: true,
+        });
+        let floor = zf_contracts::dsl::SecurityFloor::default();
+
+        // 仅支持 PreToolUse，不支持 Stop / SessionStart / PostToolUse / PreCompact，也不支持 MCP
+        let partial_caps = RuntimeCapability {
+            transport: TransportMode::OneShotCli,
+            supports_resume: true,
+            supports_followup: false,
+            supports_mcp: false,
+            supports_tool_policy: false,
+            supports_reasoning_effort: false,
+            supports_compact: false,
+            skill_delivery: SkillDeliveryMode::PromptIndexOnly,
+            instructions_each_start: true,
+            hooks: HookCapabilities {
+                pre_tool_use: true,
+                post_tool_use: false,
+                session_start: false,
+                pre_compact: false,
+                stop: false,
+            },
+        };
+
+        let prep = prepare_exec_env(ExecEnvSpec {
+            workspace_root: tmp.path(),
+            templates_and_builtins_root: tmp.path(),
+            package_root: None,
+            socket_endpoint: "/tmp/zf.sock",
+            run_token: "tok",
+            flow_id: "f-cap",
+            node_key: "n-cap",
+            agent_run_id: None,
+            parent_run_id: None,
+            eff: &eff,
+            security_floor: &floor,
+            runtime_capabilities: partial_caps,
+            disable_native_stop_hook: false,
+            resolved_skills: &[],
+            available_extra_skills: &[],
+            resolved_mcps: &[ResolvedMcpServer {
+                id: "github".into(),
+                transport: "stdio".into(),
+                command: Some("npx".into()),
+                args: vec!["gh-mcp".into()],
+                url: None,
+                headers: BTreeMap::new(),
+                env: BTreeMap::new(),
+            }],
+            prompt: "go".into(),
+            attachments: vec![],
+            upstream_recall_hints: &[],
+            rework_context: None,
+            playbook_lessons: &[],
+            node_contract: None,
+            resume_session_id: None,
+            timeout_ms: 60_000,
+            semantic_inactivity_ms: 30_000,
+        })
+        .unwrap();
+
+        // supports_mcp = false 时必须彻底裁剪 MCP 与 mcp__* 工具白名单
+        assert!(prep.request.mcp_servers.is_empty());
+        assert!(!prep
+            .request
+            .tool_policy
+            .allowed_tools
+            .iter()
+            .any(|t| t.starts_with("mcp__")));
+        // 仅保留 PreToolUse（核心 + 自定义），其余不支持的事件全部裁剪，与 stop_hook_mode 完全一致
+        assert_eq!(prep.request.hooks.len(), 2);
+        assert!(prep
+            .request
+            .hooks
+            .iter()
+            .all(|h| h.event == HookEventKind::PreToolUse));
+        assert_eq!(prep.manifest.stop_hook_mode, "backend_nudge_only");
+        assert!(prep.manifest.mcp_servers.is_empty());
+    }
+
+    #[test]
+    fn cached_scan_parser_and_adapter_defaults_resolve_capabilities_accurately() {
+        let scan_json = serde_json::json!({
+            "id": "codex",
+            "capabilities": {
+                "transport": "app-server",
+                "supports_resume": true,
+                "supports_followup": true,
+                "supports_mcp": true,
+                "supports_tool_policy": false,
+                "supports_reasoning_effort": true,
+                "supports_compact": true,
+                "skill_delivery": "native-roots",
+                "instructions_each_start": false,
+                "hooks": {
+                    "pre_tool_use": true,
+                    "post_tool_use": false,
+                    "session_start": true,
+                    "pre_compact": false,
+                    "stop": true
+                }
+            }
+        })
+        .to_string();
+
+        let parsed = runtime_capability_from_cached_scan(Some(&scan_json));
+        assert_eq!(parsed.transport, TransportMode::AppServer);
+        assert_eq!(parsed.skill_delivery, SkillDeliveryMode::NativeRoots);
+        assert!(parsed.supports_mcp);
+        assert!(!parsed.instructions_each_start);
+        assert!(parsed.hooks.pre_tool_use);
+        assert!(!parsed.hooks.post_tool_use);
+        assert!(parsed.hooks.session_start);
+        assert!(parsed.hooks.stop);
+
+        // 缺失或非法 cached_scan_json 时按适配器基线兜底
+        let claude_fallback = resolve_runtime_capability("claude-code", None);
+        assert!(claude_fallback.supports_mcp);
+        assert!(claude_fallback.hooks.pre_tool_use);
+        assert!(claude_fallback.hooks.stop);
+
+        let codex_fallback = resolve_runtime_capability("codex", Some("{invalid"));
+        assert!(codex_fallback.supports_mcp);
+        assert!(!codex_fallback.instructions_each_start);
+        assert!(!codex_fallback.hooks.stop);
+
+        let unknown_fallback = resolve_runtime_capability("unknown-cli", None);
+        assert!(!unknown_fallback.supports_mcp);
+        assert!(unknown_fallback.instructions_each_start);
+        assert!(!unknown_fallback.hooks.pre_tool_use);
     }
 
     #[test]
@@ -665,9 +1045,10 @@ mod tests {
                 flow_id: "f-utf8",
                 node_key: "n-utf8",
                 agent_persona_md: "角色",
-                agent_source_path: "override:inline",
                 node_contract: None,
                 capabilities: &full_caps(true, true),
+                allow_shell: true,
+                allow_file_write: true,
                 mandatory_skills: &huge_mandatory,
                 available_extra_skills: &[],
                 upstream_recall_hints: &["上游交付件中文摘要".repeat(30)],

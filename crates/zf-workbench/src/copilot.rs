@@ -1490,7 +1490,12 @@ pub async fn run_studio_copilot_chat(
 
     // 在独立暂存目录构建无污染双形态 Skill 挂载包（flat/ + plugin/），避免把工作区 CLAUDE.md/AGENTS.md 混入 --add-dir
     let stage_dir = ws.session_dir.join(".zf-stage");
-    let _ = fs::create_dir_all(&stage_dir);
+    if let Err(err) = fs::create_dir_all(&stage_dir) {
+        eprintln!(
+            "[zf-copilot] 警告: 创建 Studio 暂存目录失败（{}）: {err}",
+            stage_dir.display()
+        );
+    }
     let copilot_skill_ids = vec!["zf-workflow-studio".to_string()];
     let skill_roots = match zf_orchestrator::execenv::skill_bundle::build_skill_bundle(
         &stage_dir,
@@ -1501,7 +1506,11 @@ pub async fn run_studio_copilot_chat(
         builtins_root,
     ) {
         Ok(bundle) if !bundle.skills.is_empty() => vec![bundle.root_spec],
-        _ => Vec::new(),
+        Ok(_) => Vec::new(),
+        Err(err) => {
+            eprintln!("[zf-copilot] 警告: 构建 Studio 技能挂载包失败，将降级为空 skill_roots: {err}");
+            Vec::new()
+        }
     };
 
     let exec_req = ExecRequest {

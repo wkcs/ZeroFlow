@@ -1146,7 +1146,7 @@ nodes:
             ..Default::default()
         },
         security_floor: &zf_contracts::dsl::SecurityFloor::default(),
-        runtime_capabilities: zf_orchestrator::execenv::default_conservative_capability(),
+        runtime_capabilities: zf_orchestrator::execenv::default_capability_for_adapter("claude-code"),
         disable_native_stop_hook: false,
         resolved_skills: &[],
         available_extra_skills: &[],

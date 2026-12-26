@@ -1,8 +1,13 @@
 //! 双形态 Skill 挂载包构建器：同时生成 `flat/`（Codex / OpenCode）与 `plugin/`（Claude --add-dir）。
-//! 强不变量：`plugin/` 与 `flat/` 内绝不包含 `settings.json` / `CLAUDE.md` / `AGENTS.md` / `.mcp.json`；保留脚本可执行权限。
+//! 强不变量：
+//! 1. `plugin/` 与 `flat/` 内绝不包含 `settings.json` / `CLAUDE.md` / `AGENTS.md` / `.mcp.json`；
+//! 2. 复制源目录时使用 `symlink_metadata` 严格跳过符号链接，防止宿主机文件逃逸、环链递归或悬空链崩溃；
+//! 3. 磁盘探测前校验单段路径安全性，阻断 `../` 越界探测；
+//! 4. 每次构建前清空旧 `skills-bundle/` 保证幂等，并保留脚本可执行权限。
 
+use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use zf_contracts::zeroflow_runtime::types::SkillRootSpec;
 
@@ -23,6 +28,8 @@ pub struct BundledSkillMeta {
 pub struct BuiltSkillBundle {
     pub root_spec: SkillRootSpec,
     pub skills: Vec<BundledSkillMeta>,
+    /// 因缺失有效 `SKILL.md` 或清洗后目录名冲突而被跳过的技能 ID 列表。
+    pub skipped_skills: Vec<String>,
 }
 
 /// 在 `stage_dir/skills-bundle/` 下构建 `flat/` 与 `plugin/` 双形态技能挂载包。
@@ -35,6 +42,11 @@ pub fn build_skill_bundle(
     builtins_root: &Path,
 ) -> Result<BuiltSkillBundle, ExecEnvError> {
     let bundle_root = stage_dir.join("skills-bundle");
+    // 幂等清理旧挂载目录，防止持久 stage_dir（如 Studio Copilot）残留过期技能或 Windows 旧副本
+    if bundle_root.symlink_metadata().is_ok() {
+        fs::remove_dir_all(&bundle_root)?;
+    }
+
     let flat_dir = bundle_root.join("flat");
     let plugin_dir = bundle_root.join("plugin");
     let claude_skills_dir = plugin_dir.join(".claude").join("skills");
@@ -45,7 +57,8 @@ pub fn build_skill_bundle(
     fs::create_dir_all(&generic_skills_dir)?;
 
     let mut metas = Vec::new();
-    let mut seen_safe_names = std::collections::HashSet::new();
+    let mut skipped_skills = Vec::new();
+    let mut seen_safe_names = HashSet::new();
 
     for sk in mandatory_skill_ids {
         let resolved_item = resolved_skills.iter().find(|s| s.id == *sk);
@@ -68,11 +81,13 @@ pub fn build_skill_bundle(
             });
 
         let Some(content) = content_opt else {
+            skipped_skills.push(sk.clone());
             continue;
         };
 
         let safe_name = sanitize_skill_dir_name(sk);
         if !seen_safe_names.insert(safe_name.clone()) {
+            skipped_skills.push(sk.clone());
             continue;
         }
         let dest = flat_dir.join(&safe_name);
@@ -105,6 +120,7 @@ pub fn build_skill_bundle(
             plugin_dir: plugin_dir.display().to_string(),
         },
         skills: metas,
+        skipped_skills,
     })
 }
 
@@ -152,6 +168,26 @@ fn sanitize_skill_dir_name(raw: &str) -> String {
     }
 }
 
+/// 校验字符串是否为安全单段目录名（拒绝包含 `/`, `\`, `..`, `\0` 或绝对路径）。
+fn is_safe_single_segment(seg: &str) -> bool {
+    if seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.contains('/')
+        || seg.contains('\\')
+        || seg.contains('\0')
+        || seg.contains("..")
+    {
+        return false;
+    }
+    let p = Path::new(seg);
+    if p.is_absolute() {
+        return false;
+    }
+    let mut comps = p.components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -177,7 +213,15 @@ fn copy_dir_preserving_exec(src: &Path, dst: &Path) -> Result<(), ExecEnvError> 
         }
         let src_path = entry.path();
         let dst_path = dst.join(&name);
-        let meta = fs::metadata(&src_path)?;
+        // 使用 symlink_metadata 避免跟随符号链接复制宿主机敏感文件、形成环链或触发悬空链错误
+        let meta = fs::symlink_metadata(&src_path)?;
+        if meta.file_type().is_symlink() {
+            eprintln!(
+                "[zf-execenv] 警告: 跳过技能目录中的符号链接以防逃逸: {}",
+                src_path.display()
+            );
+            continue;
+        }
         if meta.is_dir() {
             copy_dir_preserving_exec(&src_path, &dst_path)?;
         } else if meta.is_file() {
@@ -251,9 +295,15 @@ fn collect_bundled_resources(dir: &Path, limit: usize) -> Vec<String> {
             if name.starts_with('.') || name == "node_modules" {
                 continue;
             }
-            if p.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
                 walk(base, &p, out, limit);
-            } else if p.is_file() {
+            } else if meta.is_file() {
                 if let Ok(rel) = p.strip_prefix(base) {
                     let s = rel.display().to_string().replace('\\', "/");
                     if s != "SKILL.md" {
@@ -280,10 +330,14 @@ fn find_skill_dir_on_disk(
     builtins_root: &Path,
 ) -> Option<PathBuf> {
     let (_, bare) = zf_contracts::split_namespaced_id(skill_id);
+    // 严格校验单段名称，防止 `../outside` 或绝对路径越出 skills/ 探测外部目录
+    if !is_safe_single_segment(bare) {
+        return None;
+    }
     let mut candidates = Vec::new();
     if let Some(pkg) = package_root {
         candidates.push(pkg.join("skills").join(bare));
-        if bare != skill_id {
+        if bare != skill_id && is_safe_single_segment(skill_id) {
             candidates.push(pkg.join("skills").join(skill_id));
         }
     }

@@ -1,13 +1,14 @@
 //! 结构化执行请求与上下文审计清单构建器（零私有格式文件，原子写入 `context-manifest.json`）。
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use zf_contracts::agent::{normalize_agent_id, parse_agent_markdown, AgentHookKind};
 use zf_contracts::zeroflow_runtime::types::{
-    EnvPair, ExecRequest, HookEventKind, HookSpec, McpServerSpec, McpTransport, SkillDeliveryMode,
-    SkillRootSpec, ToolPolicySpec,
+    EnvPair, ExecRequest, HookCapabilities, HookEventKind, HookSpec, McpServerSpec, McpTransport,
+    SkillDeliveryMode, SkillRootSpec, ToolPolicySpec,
 };
 
 use super::context_assembler::{assemble_context, ContextAssembleInput, ContextLayerBytes};
@@ -46,6 +47,8 @@ pub struct ContextManifest {
     pub system_prompt_bytes: usize,
     pub layers: ContextLayerBytes,
     pub skills: Vec<ManifestSkillEntry>,
+    pub skipped_skills: Vec<String>,
+    pub mcp_servers: Vec<String>,
     pub artifacts_injected: Vec<String>,
     pub hooks: Vec<ManifestHookEntry>,
     pub stop_hook_mode: String,
@@ -89,9 +92,10 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         flow_id: spec.flow_id,
         node_key: spec.node_key,
         agent_persona_md: &agent_persona_md,
-        agent_source_path: &agent_source_path,
         node_contract: spec.node_contract,
         capabilities: &spec.runtime_capabilities,
+        allow_shell: spec.eff.tools_policy.allow_shell,
+        allow_file_write: spec.eff.tools_policy.allow_file_write,
         mandatory_skills: &built_bundle.skills,
         available_extra_skills: spec.available_extra_skills,
         upstream_recall_hints: spec.upstream_recall_hints,
@@ -100,13 +104,13 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         is_resume,
     });
 
-    // 4. 构造纯结构化 MCP Servers（zeroflow-ui 标注 priority=true，第三方命名空间清洗为 `__`）
+    // 4. 按 RuntimeCapability.supports_mcp 构造纯结构化 MCP Servers（zeroflow-ui 标 priority=true，第三方去重清洗）
     let mcp_server_specs = build_mcp_server_specs(&spec, &stage_dir, &zf_bin);
 
     // 5. 构造纯结构化工具安全策略（allow_shell=false 时绝不封杀 Bash，而是放行 Bash(zf *)）
     let tool_policy = build_tool_policy(&spec, &mcp_server_specs, &zf_bin);
 
-    // 6. 构造纯结构化 Hooks（SessionStart 固定 compact|resume|clear；按 disable_native_stop_hook 裁剪 Stop）
+    // 6. 严格按 RuntimeCapability.hooks 与 disable_native_stop_hook 裁剪构造纯结构化 Hooks
     let hook_specs = build_hook_specs(&spec, &zf_bin);
 
     // 7. 计算并原子落盘 <stage_dir>/context-manifest.json
@@ -153,6 +157,8 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         })
         .collect();
 
+    let manifest_mcp_servers: Vec<String> = mcp_server_specs.iter().map(|m| m.id.clone()).collect();
+
     let manifest = ContextManifest {
         schema_version: 1,
         flow_id: spec.flow_id.to_string(),
@@ -163,6 +169,8 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         system_prompt_bytes: assembled.system_prompt.len(),
         layers: assembled.layer_bytes,
         skills: manifest_skills,
+        skipped_skills: built_bundle.skipped_skills,
+        mcp_servers: manifest_mcp_servers,
         artifacts_injected: assembled.artifacts_injected,
         hooks: manifest_hooks,
         stop_hook_mode,
@@ -285,7 +293,13 @@ fn build_mcp_server_specs(
     stage_dir: &Path,
     zf_bin: &str,
 ) -> Vec<McpServerSpec> {
+    // 当前运行时不支持 MCP 时诚实裁剪，不注入任何 MCP Server
+    if !spec.runtime_capabilities.supports_mcp {
+        return Vec::new();
+    }
+
     let mut mcp_server_specs = Vec::new();
+    let mut seen_keys = HashSet::new();
     let hot_wait_ms = spec
         .eff
         .env
@@ -337,8 +351,10 @@ fn build_mcp_server_specs(
     }
 
     // 注入核心 zeroflow-ui MCP（标记 priority=true，禁止被用户同名 MCP 覆盖）
+    let core_ui_id = zf_contracts::CORE_UI_MCP_ID.to_string();
+    seen_keys.insert(core_ui_id.clone());
     mcp_server_specs.push(McpServerSpec {
-        id: zf_contracts::CORE_UI_MCP_ID.to_string(),
+        id: core_ui_id,
         transport: McpTransport::Stdio,
         command: Some(zf_bin.to_string()),
         args: vec!["ui-mcp".into()],
@@ -352,8 +368,11 @@ fn build_mcp_server_specs(
         if srv.id == "zeroflow-core" || srv.id == zf_contracts::CORE_UI_MCP_ID {
             continue;
         }
-        // 将命名空间中的 `:` 清洗为 `__`，避免 CLI 解析或工具白名单冲突
+        // 将命名空间中的 `:` 清洗为 `__` 并对清洗后的运行时键去重，避免 CLI 解析或工具白名单冲突
         let server_key = zf_contracts::sanitize_mcp_runtime_key(&srv.id);
+        if !seen_keys.insert(server_key.clone()) {
+            continue;
+        }
         let env_pairs: Vec<EnvPair> = srv
             .env
             .iter()
@@ -439,9 +458,12 @@ fn build_tool_policy(
     }
 
     let mut allowed_tools = Vec::new();
-    for srv in mcp_servers {
-        allowed_tools.push(format!("mcp__{}", srv.id));
-        allowed_tools.push(format!("mcp__{}__*", srv.id));
+    // 仅在运行时支持 MCP 时放行对应 `mcp__*` 工具白名单
+    if spec.runtime_capabilities.supports_mcp {
+        for srv in mcp_servers {
+            allowed_tools.push(format!("mcp__{}", srv.id));
+            allowed_tools.push(format!("mcp__{}__*", srv.id));
+        }
     }
     for tool in [
         "Read",
@@ -489,12 +511,23 @@ fn build_tool_policy(
     }
 }
 
+fn hook_event_supported(hooks: &HookCapabilities, kind: HookEventKind) -> bool {
+    match kind {
+        HookEventKind::PreToolUse => hooks.pre_tool_use,
+        HookEventKind::PostToolUse => hooks.post_tool_use,
+        HookEventKind::SessionStart => hooks.session_start,
+        HookEventKind::PreCompact => hooks.pre_compact,
+        HookEventKind::Stop => hooks.stop,
+    }
+}
+
 fn build_hook_specs(spec: &ExecEnvSpec<'_>, zf_bin: &str) -> Vec<HookSpec> {
     let mut hook_specs = Vec::new();
+    let hook_caps = &spec.runtime_capabilities.hooks;
 
-    // 1. ZeroFlow Core 原生实时钩子
+    // 1. ZeroFlow Core 原生实时钩子（严格按 RuntimeCapability.hooks 诚实裁剪）
     //    - SessionStart 严格收紧为 "compact|resume|clear"（剔除 startup，避免首轮重复注入上下文）
-    //    - Stop 受 RuntimeConfigRecord.disable_native_stop_hook 控制，开启时裁剪不加入
+    //    - Stop 同时受 RuntimeCapability.hooks.stop 与 RuntimeConfigRecord.disable_native_stop_hook 约束
     let core_hooks = [
         (HookEventKind::PreToolUse, "*", "pre-tool", 5u32),
         (
@@ -508,6 +541,9 @@ fn build_hook_specs(spec: &ExecEnvSpec<'_>, zf_bin: &str) -> Vec<HookSpec> {
         (HookEventKind::PostToolUse, "*", "post-tool", 2u32),
     ];
     for (event_kind, matcher, subcmd, timeout_secs) in core_hooks {
+        if !hook_event_supported(hook_caps, event_kind) {
+            continue;
+        }
         if event_kind == HookEventKind::Stop && spec.disable_native_stop_hook {
             continue;
         }
@@ -520,7 +556,7 @@ fn build_hook_specs(spec: &ExecEnvSpec<'_>, zf_bin: &str) -> Vec<HookSpec> {
         });
     }
 
-    // 2. 插件或 Agent 自定义命令型 Hook
+    // 2. 插件或 Agent 自定义命令型 Hook（同样按运行时支持位与 Stop 开关裁剪）
     for h in &spec.eff.custom_hooks {
         if !h.enabled || h.kind != AgentHookKind::Command || h.command.trim().is_empty() {
             continue;
@@ -537,6 +573,9 @@ fn build_hook_specs(spec: &ExecEnvSpec<'_>, zf_bin: &str) -> Vec<HookSpec> {
             "Stop" => HookEventKind::Stop,
             _ => HookEventKind::PreToolUse,
         };
+        if !hook_event_supported(hook_caps, event_kind) {
+            continue;
+        }
         if event_kind == HookEventKind::Stop && spec.disable_native_stop_hook {
             continue;
         }

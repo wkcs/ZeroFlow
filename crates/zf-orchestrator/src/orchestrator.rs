@@ -38,9 +38,9 @@ use zpf_codec::WitResult;
 use zpf_sdk::InvokeOpts;
 
 use crate::execenv::{
-    append_manifest_degradation, prepare_exec_env, runtime_capability_from_cached_scan,
-    AvailableSkillHint, ExecEnvError, ExecEnvSpec, NodeContractArtifact, NodeContractContext,
-    NodeContractOutput, ResolvedMcpServer, ResolvedSkillContent,
+    append_manifest_degradation, prepare_exec_env, resolve_runtime_capability, AvailableSkillHint,
+    ExecEnvError, ExecEnvSpec, NodeContractArtifact, NodeContractContext, NodeContractOutput,
+    ResolvedMcpServer, ResolvedSkillContent,
 };
 use crate::watchdog::{drain_events_with_watchdog_pausable, WatchdogError};
 
@@ -6542,7 +6542,7 @@ impl OrchestratorService {
                 )
             })
             .unwrap_or_default();
-        // 先从 RuntimeConfigRecord 读取启用状态、Stop Hook 开关与缓存探测能力（缺省按保守能力构造）
+        // 先从 RuntimeConfigRecord 读取启用状态、Stop Hook 开关与缓存探测能力（未扫描时按适配器基线兜底）
         let runtime_cfg = store.get_runtime_config(&target.eff.runtime).ok().flatten();
         if let Some(ref rt_cfg) = runtime_cfg {
             if !rt_cfg.enabled {
@@ -6556,7 +6556,12 @@ impl OrchestratorService {
             .as_ref()
             .map(|c| c.disable_native_stop_hook)
             .unwrap_or(false);
-        let runtime_capabilities = runtime_capability_from_cached_scan(
+        let adapter_id_for_caps = runtime_cfg
+            .as_ref()
+            .map(|c| c.adapter_id.as_str())
+            .unwrap_or(target.eff.runtime.as_str());
+        let runtime_capabilities = resolve_runtime_capability(
+            adapter_id_for_caps,
             runtime_cfg
                 .as_ref()
                 .and_then(|c| c.cached_scan_json.as_deref()),
@@ -6633,7 +6638,6 @@ impl OrchestratorService {
                     kind: format!("{:?}", o.kind).to_lowercase(),
                 })
                 .collect();
-            let supports_ui_mcp = runtime_capabilities.supports_mcp;
             NodeContractContext {
                 node_title,
                 node_kind,
@@ -6649,7 +6653,6 @@ impl OrchestratorService {
                 human_review_artifacts,
                 human_review_checklist,
                 outputs,
-                supports_ui_mcp,
             }
         });
 
@@ -6764,6 +6767,7 @@ impl OrchestratorService {
                         "skill_delivery": prepared.manifest.skill_delivery,
                         "layers": prepared.manifest.layers,
                         "manifest_path": prepared.manifest_path.display().to_string(),
+                        "manifest": serde_json::to_value(&prepared.manifest).unwrap_or_default(),
                     }),
                     started_at: manifest_now_iso.clone(),
                     ended_at: manifest_now_iso,
