@@ -197,7 +197,7 @@ export function PluginsView({
     .filter((opt) => opt.value === "all" || opt.count > 0 || opt.value === category);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0, overflowY: "auto", padding: "12px 16px 16px" }}>
       <PageHeader
         left={
           <SegmentedControl<string>

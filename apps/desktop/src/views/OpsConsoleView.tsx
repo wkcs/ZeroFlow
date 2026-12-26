@@ -636,7 +636,7 @@ export function OpsConsoleView({
 
       {/* Tab 3: 工程度量与成本 */}
       {section === "metrics" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 16, flex: 1, minHeight: 0, overflowY: "auto" }}>
+        <div className="zf-ops-list-stream" style={{ gap: 16 }}>
           {metrics && (
             <>
               <div className="zf-telemetry-strip">
