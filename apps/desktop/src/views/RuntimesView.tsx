@@ -24,9 +24,16 @@ import {
   PanelHeader,
   Select,
   Switch,
+  SwitchRow,
   toast,
 } from "../components/ui";
-import type { RuntimeConfigInput, RuntimeStatus, RuntimeView } from "../types";
+import type {
+  HookCapabilities,
+  RuntimeCapability,
+  RuntimeConfigInput,
+  RuntimeStatus,
+  RuntimeView,
+} from "../types";
 
 interface Props {
   runtimeConfigs: RuntimeView[];
@@ -45,6 +52,32 @@ const STATUS_META: Record<
   disabled: { label: "已禁用", variant: "neutral" },
 };
 
+/** 传输协议展示文案映射 */
+const TRANSPORT_LABELS: Record<RuntimeCapability["transport"], string> = {
+  "native-stream": "stream-json",
+  "app-server": "app-server",
+  acp: "ACP",
+  "one-shot-cli": "CLI",
+};
+
+/** Skill 挂载方式展示文案映射 */
+const SKILL_DELIVERY_LABELS: Record<RuntimeCapability["skill_delivery"], string> = {
+  "native-roots": "原生目录",
+  "prompt-index-only": "路径索引",
+};
+
+/** 5 项原生 Hook 能力展示顺序与标签 */
+const HOOK_CAPABILITY_ITEMS: ReadonlyArray<{
+  key: keyof HookCapabilities;
+  label: string;
+}> = [
+  { key: "pre_tool_use", label: "PreTool" },
+  { key: "session_start", label: "SessionStart" },
+  { key: "pre_compact", label: "PreCompact" },
+  { key: "stop", label: "Stop" },
+  { key: "post_tool_use", label: "PostTool" },
+];
+
 export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remoteLabel }: Props) {
   const [selectedId, setSelectedId] = useState<string>(
     runtimeConfigs[0]?.runtime_id ?? ""
@@ -59,6 +92,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
   const [defaultModel, setDefaultModel] = useState("");
   const [defaultEffort, setDefaultEffort] = useState("");
   const [extraArgsText, setExtraArgsText] = useState("");
+  const [disableNativeStopHook, setDisableNativeStopHook] = useState(false);
   const [envPairs, setEnvPairs] = useState<Array<{ key: string; value: string }>>([]);
 
   const selected =
@@ -72,6 +106,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
     setDefaultModel(selected.default_model ?? "");
     setDefaultEffort(selected.default_reasoning_effort ?? "");
     setExtraArgsText(selected.extra_args.join(" "));
+    setDisableNativeStopHook(Boolean(selected.disable_native_stop_hook));
     setEnvPairs(Object.entries(selected.env).map(([key, value]) => ({ key, value })));
   }, [
     selected?.runtime_id,
@@ -80,6 +115,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
     selected?.default_reasoning_effort,
     selected?.binary_path,
     selected?.enabled,
+    selected?.disable_native_stop_hook,
   ]);
 
   const buildInput = (rescan: boolean, overrideEnabled?: boolean): RuntimeConfigInput | null => {
@@ -102,6 +138,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
       default_reasoning_effort: defaultEffort.trim() || null,
       env,
       extra_args,
+      disable_native_stop_hook: disableNativeStopHook,
       rescan,
     };
   };
@@ -133,6 +170,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
         default_reasoning_effort: rt.default_reasoning_effort ?? null,
         env: rt.env,
         extra_args: rt.extra_args,
+        disable_native_stop_hook: Boolean(rt.disable_native_stop_hook),
         rescan: false,
       });
       onUpdated(runtimeConfigs.map((r) => (r.runtime_id === updated.runtime_id ? updated : r)));
@@ -169,6 +207,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
   const realModels = selected?.scan?.models ?? [];
   const chosenModelObj = realModels.find((m) => m.id === defaultModel);
   const effortChoices = chosenModelObj?.supported_reasoning_efforts ?? [];
+  const capabilities = selected?.scan?.capabilities ?? null;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
@@ -281,6 +320,104 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
                   </div>
                 )}
 
+                {/* 运行时精细能力只读徽标行：展示传输协议、Skill 挂载方式、MCP、工具策略与 5 项原生 Hook 能力 */}
+                {capabilities && (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                      padding: "10px 12px",
+                      borderRadius: "var(--zf-radius-md)",
+                      border: "1px solid var(--zf-border-subtle)",
+                      background: "var(--zf-bg-canvas)",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: 6,
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontSize: "var(--zf-text-xs)",
+                          fontWeight: 500,
+                          color: "var(--zf-text-secondary)",
+                          marginRight: 2,
+                        }}
+                      >
+                        运行时能力
+                      </span>
+                      <Badge variant="info" mono title={`传输协议：${capabilities.transport}`}>
+                        {TRANSPORT_LABELS[capabilities.transport] ?? capabilities.transport}
+                      </Badge>
+                      <Badge
+                        variant="neutral"
+                        title={`Skill 挂载方式：${capabilities.skill_delivery}`}
+                      >
+                        Skill · {SKILL_DELIVERY_LABELS[capabilities.skill_delivery] ?? capabilities.skill_delivery}
+                      </Badge>
+                      <Badge
+                        variant={capabilities.supports_mcp ? "ok" : "neutral"}
+                        dot={capabilities.supports_mcp}
+                        title={capabilities.supports_mcp ? "支持原生 MCP" : "不支持原生 MCP"}
+                      >
+                        MCP
+                      </Badge>
+                      <Badge
+                        variant={capabilities.supports_tool_policy ? "ok" : "neutral"}
+                        dot={capabilities.supports_tool_policy}
+                        title={
+                          capabilities.supports_tool_policy
+                            ? "支持工具策略（读写与禁用列表）"
+                            : "不支持工具策略"
+                        }
+                      >
+                        工具策略
+                      </Badge>
+                    </div>
+
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: 6,
+                        paddingTop: 8,
+                        borderTop: "1px solid var(--zf-border-subtle)",
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontSize: "var(--zf-text-xs)",
+                          fontWeight: 500,
+                          color: "var(--zf-text-secondary)",
+                          marginRight: 2,
+                        }}
+                      >
+                        原生 Hook
+                      </span>
+                      {HOOK_CAPABILITY_ITEMS.map(({ key, label }) => {
+                        const supported = Boolean(capabilities.hooks?.[key]);
+                        return (
+                          <Badge
+                            key={key}
+                            variant={supported ? "ok" : "neutral"}
+                            dot={supported}
+                            mono
+                            title={`${label}：${supported ? "支持" : "不支持"}`}
+                          >
+                            {label}
+                          </Badge>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 <Field label="可执行路径">
                   <div style={{ display: "flex", gap: 8 }}>
                     <Input
@@ -367,6 +504,25 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
                     value={extraArgsText}
                     onChange={(e) => setExtraArgsText(e.target.value)}
                   />
+                </Field>
+
+                {/* 原生 Stop 拦截开关：允许关闭运行时原生 Stop Hook，改由编排器后端兜底补齐未登记交付件 */}
+                <Field label="原生 Stop 拦截">
+                  <div
+                    style={{
+                      padding: "8px 12px",
+                      borderRadius: "var(--zf-radius-md)",
+                      border: "1px solid var(--zf-border-subtle)",
+                      background: "var(--zf-bg-canvas)",
+                    }}
+                  >
+                    <SwitchRow
+                      label="禁用原生 Stop 拦截"
+                      description="关闭运行时原生 Stop Hook，改由编排器后端兜底补齐未登记交付件"
+                      checked={disableNativeStopHook}
+                      onChange={setDisableNativeStopHook}
+                    />
+                  </div>
                 </Field>
 
                 <Field label="环境变量">

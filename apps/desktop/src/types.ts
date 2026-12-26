@@ -383,6 +383,29 @@ export interface RuntimeCommandsResult {
   scanned_at: string;
 }
 
+/** 运行时原生 Hook 能力位（与后端 HookCapabilitiesDto 严格对齐） */
+export interface HookCapabilities {
+  pre_tool_use: boolean;
+  post_tool_use: boolean;
+  session_start: boolean;
+  pre_compact: boolean;
+  stop: boolean;
+}
+
+/** 运行时精细能力声明（与后端 RuntimeCapabilityDto 严格对齐） */
+export interface RuntimeCapability {
+  transport: "native-stream" | "app-server" | "acp" | "one-shot-cli";
+  supports_resume: boolean;
+  supports_followup: boolean;
+  supports_mcp: boolean;
+  supports_tool_policy: boolean;
+  supports_reasoning_effort: boolean;
+  supports_compact: boolean;
+  skill_delivery: "native-roots" | "prompt-index-only";
+  instructions_each_start: boolean;
+  hooks: HookCapabilities;
+}
+
 export interface RuntimeInfo {
   id: string;
   display_name: string;
@@ -392,14 +415,7 @@ export interface RuntimeInfo {
   authenticated: boolean;
   account_label: string | null;
   status_message: string | null;
-  capabilities: {
-    supports_resume: boolean;
-    supports_tool_blacklist: boolean;
-    supports_hooks: boolean;
-    supports_mcp: boolean;
-    supports_reasoning_effort: boolean;
-    supports_compact?: boolean;
-  };
+  capabilities: RuntimeCapability;
   models: ModelDescriptor[];
   slash_commands?: SlashCommandDescriptor[];
 }
@@ -417,6 +433,8 @@ export interface RuntimeView {
   default_reasoning_effort: string | null;
   env: Record<string, string>;
   extra_args: string[];
+  /** 是否禁用运行时原生 Stop Hook，改由编排器后端兜底校验交付件 */
+  disable_native_stop_hook?: boolean;
   last_scanned_at: string | null;
   scan: RuntimeInfo | null;
 }
@@ -430,6 +448,8 @@ export interface RuntimeConfigInput {
   default_reasoning_effort?: string | null;
   env: Record<string, string>;
   extra_args: string[];
+  /** 是否禁用运行时原生 Stop Hook，改由编排器后端兜底校验交付件 */
+  disable_native_stop_hook?: boolean;
   rescan?: boolean;
 }
 
