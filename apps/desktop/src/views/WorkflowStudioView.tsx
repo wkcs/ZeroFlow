@@ -1619,8 +1619,8 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         <TitlebarPortal>
           <div className="zf-studio-titlebar-split" data-tauri-drag-region>
             <div className="zf-studio-titlebar-left" data-tauri-drag-region>
-            <div className="zf-view-header zf-studio-toolbar">
-          <div className="zf-view-actions" style={{ flexWrap: "nowrap" }}>
+            <div className="zf-view-header zf-studio-toolbar" data-tauri-drag-region>
+          <div className="zf-view-actions" style={{ flexWrap: "nowrap" }} data-tauri-drag-region>
             <StudioWorkflowSwitcher
               marketEntries={marketEntries}
               activeEntryKey={activeEntryKey}
@@ -1687,7 +1687,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             </Button>
           </div>
 
-          <div className="zf-view-actions">
+          <div className="zf-view-actions" data-tauri-drag-region>
             {isDirty && (activeEntryKey || baselineYaml) && (
               <Button
                 variant="ghost"
@@ -1739,6 +1739,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
 
             <div
               className="zf-studio-titlebar-right"
+              data-tauri-drag-region
               style={{
                 flex: `0 0 ${effectiveInspectorWidth}px`,
                 width: effectiveInspectorWidth,

@@ -133,7 +133,7 @@ export function ContentBrowserTabBar({
   };
 
   return (
-    <div className="zf-browser-tabbar">
+    <div className="zf-browser-tabbar" data-tauri-drag-region>
       {canScrollLeft && (
         <button
           type="button"
@@ -146,7 +146,7 @@ export function ContentBrowserTabBar({
         </button>
       )}
 
-      <div ref={scrollRef} className="zf-browser-tablist" role="tablist">
+      <div ref={scrollRef} className="zf-browser-tablist" role="tablist" data-tauri-drag-region>
         {tabs.map((tab, idx) => {
           const active = tab.id === activeTabId;
           const prevActive = idx > 0 && tabs[idx - 1]?.id === activeTabId;
@@ -214,7 +214,7 @@ export function ContentBrowserTabBar({
         <Plus size={14} strokeWidth={1.6} />
       </button>
 
-      <div className="zf-browser-window-actions">
+      <div className="zf-browser-window-actions" data-tauri-drag-region>
         <Button
           variant="ghost"
           size="icon"

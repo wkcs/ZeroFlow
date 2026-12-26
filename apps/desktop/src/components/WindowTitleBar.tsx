@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { isTauriEnv } from "../api";
@@ -105,6 +105,29 @@ export function WindowTitleBar({
     });
   };
 
+  // 统一兜底：顶栏内非交互区域（空白/纯文本/徽章）支持单击拖拽与双击最大化/还原
+  const handleTitlebarMouseDown = (e: ReactMouseEvent<HTMLElement>) => {
+    if (!inTauri || e.button !== 0) return;
+    const rawTarget = e.target as Node | null;
+    const el =
+      rawTarget instanceof Element ? rawTarget : rawTarget?.parentElement ?? null;
+    if (!el) return;
+    if (el.hasAttribute("data-tauri-drag-region")) return;
+    if (
+      el.closest(
+        'button, a, input, textarea, select, option, [role="button"], [role="tab"], [role="combobox"], [role="listbox"], [role="menuitem"], [role="switch"], [role="checkbox"], [contenteditable="true"], .zf-select-trigger, .zf-seg-item, .zf-studio-switcher-trigger, .zf-browser-tab'
+      )
+    ) {
+      return;
+    }
+    const win = getCurrentWindow();
+    if (e.detail === 2) {
+      void win.toggleMaximize().catch(() => {});
+    } else if (e.detail === 1) {
+      void win.startDragging().catch(() => {});
+    }
+  };
+
   const toggleHint = `${
     sidebarCollapsed ? t("nav.expandSidebar") : t("nav.collapseSidebar")
   } (${formatShortcut("toggleSidebar")})`;
@@ -125,6 +148,7 @@ export function WindowTitleBar({
         .filter(Boolean)
         .join(" ")}
       data-tauri-drag-region
+      onMouseDown={handleTitlebarMouseDown}
     >
       {/* 与侧栏等宽的固定品牌与抽屉控制槽位（不随下方抽屉收起而变化） */}
       <div className="zf-titlebar-brand-slot" data-tauri-drag-region>

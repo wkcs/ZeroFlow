@@ -2469,7 +2469,7 @@ export function FlowDetailView({
                 )}
               </div>
 
-              <div className="zf-codex-chat-header-right">
+              <div className="zf-codex-chat-header-right" data-tauri-drag-region>
                 <Button
                   variant="ghost"
                   size="xs"
@@ -2513,6 +2513,7 @@ export function FlowDetailView({
           {browserOpen && (
             <div
               className="zf-titlebar-flow-browser"
+              data-tauri-drag-region
               style={
                 browserMaximized
                   ? { flex: "1 1 0", minWidth: 0 }
