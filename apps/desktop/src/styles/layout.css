@@ -986,7 +986,7 @@
   border: 1px solid var(--zf-border-default);
   background: var(--zf-bg-inset);
   font-family: var(--zf-font-mono);
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-secondary);
 }
 
@@ -1115,7 +1115,7 @@
 
 .zf-tool-diff-stat {
   font-family: var(--zf-font-mono);
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-ok-fg);
   background: var(--zf-ok-soft);
   padding: 0 5px;
@@ -1133,7 +1133,7 @@
 
 .zf-tool-dur {
   font-family: var(--zf-font-mono);
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
 }
 
 .zf-tool-output {
@@ -1785,7 +1785,7 @@
 
 .zf-att-size {
   font-family: var(--zf-font-mono);
-  font-size: 10px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-muted);
   flex-shrink: 0;
 }
@@ -1952,7 +1952,7 @@
   gap: 8px;
   min-width: 0;
   padding: 3px 9px 4px;
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   font-weight: 600;
   color: var(--zf-text-muted);
   letter-spacing: 0.02em;
@@ -2029,7 +2029,7 @@
 }
 
 .zf-slash-arg-hint {
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-faint);
   min-width: 0;
   flex-shrink: 2;
@@ -2063,7 +2063,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 10px;
+  font-size: var(--zf-text-2xs);
   padding: 1px 6px;
   border-radius: 999px;
   border: 1px solid var(--zf-border-subtle);
@@ -2112,7 +2112,7 @@
   align-items: center;
   justify-content: space-between;
   padding: 4px 8px;
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   font-weight: 600;
   color: var(--zf-text-muted);
 }
@@ -2147,7 +2147,7 @@
 
 .zf-model-id {
   font-family: var(--zf-font-mono);
-  font-size: 10px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-muted);
 }
 
@@ -2156,7 +2156,7 @@
   align-items: center;
   gap: 6px;
   font-family: var(--zf-font-mono);
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-muted);
 }
 
@@ -2361,7 +2361,7 @@
 }
 
 .zf-studio-switcher-ver {
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-muted);
   flex-shrink: 0;
 }
@@ -2495,7 +2495,7 @@
 }
 
 .zf-studio-switcher-item-meta {
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3799,7 +3799,7 @@
 }
 
 .zf-market-detail-k {
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-faint);
 }
 
@@ -3904,7 +3904,7 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-muted);
 }
 
@@ -4380,7 +4380,7 @@
 }
 
 .zf-human-file-meta {
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   font-family: var(--zf-font-mono);
   color: var(--zf-text-muted);
   overflow: hidden;
@@ -4450,7 +4450,7 @@
 
 .zf-t3-steered-tag {
   align-self: flex-end;
-  font-size: 10px;
+  font-size: var(--zf-text-2xs);
   padding: 1px 6px;
   border-radius: 999px;
   background: var(--zf-accent-soft);
@@ -4547,6 +4547,12 @@
   left: auto;
   right: 0;
   transform: translateY(4px);
+}
+
+.zf-msg-time-wrap:focus-visible {
+  outline: 2px solid var(--zf-focus-ring);
+  outline-offset: 2px;
+  border-radius: var(--zf-radius-xs);
 }
 
 .zf-msg-time-wrap:hover .zf-msg-time-tooltip,
@@ -5006,7 +5012,7 @@
 }
 
 .zf-t3-interrupted-pill {
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   padding: 1px 7px;
   border-radius: 999px;
   border: 1px solid var(--zf-warn-border);
@@ -5161,7 +5167,7 @@
 }
 
 .zf-t3-queue-more {
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   font-family: var(--zf-font-mono);
   color: var(--zf-text-muted);
 }
@@ -5364,7 +5370,7 @@
 }
 
 .zf-composer-file-meta {
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   font-family: var(--zf-font-mono);
   color: var(--zf-text-muted);
   overflow: hidden;
@@ -6259,7 +6265,7 @@
 }
 
 .zf-dispatched-count {
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   padding: 0 6px;
   border-radius: 999px;
   background: var(--zf-bg-elevated);
@@ -6271,24 +6277,24 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   padding: 1px 6px;
   border-radius: 999px;
 }
 
 .zf-dispatched-pill-stat.is-running {
-  background: var(--zf-info-soft, rgba(59, 130, 246, 0.12));
-  color: var(--zf-info, #3b82f6);
+  background: var(--zf-info-soft);
+  color: var(--zf-info);
 }
 
 .zf-dispatched-pill-stat.is-waiting-children {
-  background: var(--zf-info-soft, rgba(59, 130, 246, 0.1));
-  color: var(--zf-info, #3b82f6);
+  background: var(--zf-info-soft);
+  color: var(--zf-info);
 }
 
 .zf-dispatched-pill-stat.is-waiting {
-  background: var(--zf-warn-soft, rgba(245, 158, 11, 0.14));
-  color: var(--zf-warn, #d97706);
+  background: var(--zf-warn-soft);
+  color: var(--zf-warn);
 }
 
 .zf-dispatched-chevron {
@@ -6354,7 +6360,7 @@
 .zf-icon-ok { color: var(--zf-ok); }
 .zf-icon-err { color: var(--zf-err); }
 .zf-icon-warn { color: var(--zf-warn); }
-.zf-icon-info { color: var(--zf-info, #3b82f6); }
+.zf-icon-info { color: var(--zf-info); }
 .zf-icon-muted { color: var(--zf-text-faint); }
 
 .zf-dispatched-chip-name {
@@ -6366,7 +6372,7 @@
 
 .zf-dispatched-chip-id {
   font-family: var(--zf-font-mono);
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-muted);
   background: var(--zf-bg-inset);
   padding: 0 4px;
@@ -6374,7 +6380,7 @@
 }
 
 .zf-dispatched-chip-meta {
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-faint);
   white-space: nowrap;
 }
@@ -6467,7 +6473,7 @@
 }
 
 .zf-inline-approval-dock.is-tone-warn {
-  border-color: var(--zf-warn, #d97706);
+  border-color: var(--zf-warn);
 }
 
 .zf-inline-approval-dock.is-tone-accent {
@@ -6683,7 +6689,7 @@
   border: 1px solid var(--zf-border-subtle);
   color: var(--zf-text-muted);
   font-family: var(--zf-font-mono);
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -6756,7 +6762,7 @@
 .zf-inline-plan-deps {
   margin-left: auto;
   font-family: var(--zf-font-mono);
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-faint);
 }
 
@@ -6824,19 +6830,19 @@
 }
 
 .zf-inline-act-btn.is-success {
-  background: var(--zf-ok, #16a34a);
-  border-color: var(--zf-ok, #16a34a);
+  background: var(--zf-ok);
+  border-color: var(--zf-ok);
   color: #fff;
 }
 
 .zf-inline-act-btn.is-danger {
   background: transparent;
-  border-color: var(--zf-err, #dc2626);
-  color: var(--zf-err, #dc2626);
+  border-color: var(--zf-err);
+  color: var(--zf-err);
 }
 
 .zf-inline-act-btn.is-danger:hover {
-  background: rgba(220, 38, 38, 0.1);
+  background: var(--zf-err-soft);
 }
 
 .zf-inline-act-btn.is-secondary {
@@ -7316,7 +7322,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 10px;
+  font-size: var(--zf-text-2xs);
   flex-shrink: 0;
 }
 
@@ -7850,7 +7856,7 @@ button.zf-telemetry-cell:hover {
   padding: 0 4px;
   border-radius: var(--zf-radius-xs);
   background: rgba(0, 0, 0, 0.12);
-  font-size: 10px;
+  font-size: var(--zf-text-2xs);
   font-weight: 600;
 }
 
@@ -8003,8 +8009,8 @@ button.zf-telemetry-cell:hover {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 14px 16px;
+  gap: 8px;
+  padding: 12px 16px;
   border-bottom: 1px solid var(--zf-border-subtle);
   flex-shrink: 0;
 }
@@ -8027,10 +8033,11 @@ button.zf-telemetry-cell:hover {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 16px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
 }
 
 .zf-drawer-footer {
@@ -8523,7 +8530,7 @@ button.zf-telemetry-cell:hover {
 }
 
 .zf-cmdk-item-group {
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-faint);
 }
 
@@ -9132,7 +9139,7 @@ button.zf-telemetry-cell:hover {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.24), 0 2px 6px rgba(15, 23, 42, 0.14);
+  box-shadow: var(--zf-shadow-md);
   transition: transform 150ms var(--zf-ease), box-shadow 150ms var(--zf-ease),
     background-color 150ms var(--zf-ease);
 }
@@ -9140,7 +9147,7 @@ button.zf-telemetry-cell:hover {
 .zf-studio-copilot-fab:hover {
   background: var(--zf-accent-hover);
   transform: translateY(-2px) scale(1.03);
-  box-shadow: 0 14px 32px rgba(15, 23, 42, 0.3);
+  box-shadow: var(--zf-shadow-lg);
 }
 
 .zf-studio-copilot-fab.is-open {
@@ -9150,7 +9157,7 @@ button.zf-telemetry-cell:hover {
 }
 
 .zf-studio-copilot-fab.is-busy {
-  box-shadow: 0 0 0 4px var(--zf-accent-soft), 0 10px 24px rgba(15, 23, 42, 0.22);
+  box-shadow: 0 0 0 4px var(--zf-accent-soft), var(--zf-shadow-md);
 }
 
 .zf-studio-copilot-fab-dot {
@@ -9175,7 +9182,7 @@ button.zf-telemetry-cell:hover {
   background: var(--zf-bg-surface);
   border: 1px solid var(--zf-border-strong);
   border-radius: var(--zf-radius-lg);
-  box-shadow: 0 20px 54px rgba(15, 23, 42, 0.22), 0 4px 12px rgba(15, 23, 42, 0.08);
+  box-shadow: var(--zf-shadow-lg);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -9192,7 +9199,7 @@ button.zf-telemetry-cell:hover {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 9px 10px 9px 12px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--zf-border-subtle);
   background: var(--zf-bg-app);
   flex-shrink: 0;
@@ -9338,6 +9345,7 @@ button.zf-telemetry-cell:hover {
   padding: 0 10px 10px;
   max-height: 210px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .zf-studio-copilot-composer {
@@ -10276,7 +10284,7 @@ button.zf-telemetry-cell:hover {
 
 .zf-browser-tab-count {
   font-family: var(--zf-font-mono);
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   padding: 0 4px;
   border-radius: var(--zf-radius-xs);
   background: var(--zf-bg-inset);
@@ -10500,7 +10508,7 @@ button.zf-telemetry-cell:hover {
 }
 
 .zf-ab-group-key {
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   padding: 1px 5px;
   border-radius: var(--zf-radius-xs);
   background: var(--zf-bg-inset);
@@ -10686,7 +10694,7 @@ button.zf-telemetry-cell:hover {
 }
 
 .zf-ft-size {
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-faint);
   flex-shrink: 0;
 }
@@ -10729,7 +10737,7 @@ button.zf-telemetry-cell:hover {
 }
 
 .zf-ft-hit-rel {
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-faint);
   overflow: hidden;
   text-overflow: ellipsis;

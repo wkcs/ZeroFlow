@@ -430,6 +430,7 @@ export function WorkflowPreviewCanvas({
                 variant="ghost"
                 size="icon"
                 title="关闭节点详情"
+                aria-label="关闭节点详情"
                 onClick={() => setSelectedNodeId(null)}
                 style={{ width: 22, height: 22 }}
               >

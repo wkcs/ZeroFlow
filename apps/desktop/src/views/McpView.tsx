@@ -775,6 +775,8 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
                             <Button
                               variant="ghost"
                               size="icon"
+                              title="删除条目"
+                              aria-label="删除条目"
                               onClick={() => setKvPairs((prev) => prev.filter((_, i) => i !== idx))}
                             >
                               <Trash2 size={13} strokeWidth={1.5} />

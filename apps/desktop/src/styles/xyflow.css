@@ -558,7 +558,7 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 10px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-info-fg);
   flex-shrink: 0;
 }
@@ -567,7 +567,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   font-weight: 500;
   color: var(--zf-info-fg);
   padding-top: 2px;
@@ -663,7 +663,7 @@
 
 .zf-flow-node-order {
   font-family: var(--zf-font-mono);
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   font-weight: 600;
   padding: 1px 6px;
   border-radius: var(--zf-radius-xs);
@@ -688,7 +688,7 @@
   justify-content: space-between;
   gap: 8px;
   font-family: var(--zf-font-mono);
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-muted);
 }
 
@@ -744,7 +744,7 @@
   border: 1px solid var(--zf-border-subtle);
   background: var(--zf-bg-inset);
   color: var(--zf-text-muted);
-  font-size: 10px;
+  font-size: var(--zf-text-2xs);
   font-weight: 500;
   line-height: 1;
 }
@@ -988,7 +988,7 @@
 }
 
 .zf-studio-port-chip {
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   font-family: var(--zf-font-sans);
   font-weight: 500;
   line-height: 1.2;
@@ -1367,7 +1367,7 @@
   background: var(--zf-bg-inset);
   color: var(--zf-text-secondary);
   font-family: var(--zf-font-sans);
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   font-weight: 500;
   line-height: 1;
   cursor: pointer;
@@ -1586,7 +1586,7 @@
   border-radius: var(--zf-radius-pill);
   background: var(--zf-bg-inset);
   border: 1px solid var(--zf-border-subtle);
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   font-weight: 600;
   color: var(--zf-text-muted);
   flex-shrink: 0;
@@ -1839,7 +1839,7 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 10.5px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-muted);
   max-width: 100%;
   overflow: hidden;

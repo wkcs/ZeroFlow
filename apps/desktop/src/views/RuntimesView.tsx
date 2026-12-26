@@ -400,6 +400,8 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
                         <Button
                           variant="ghost"
                           size="icon"
+                          title="删除变量"
+                          aria-label="删除变量"
                           onClick={() =>
                             setEnvPairs((prev) => prev.filter((_, i) => i !== idx))
                           }

@@ -339,6 +339,7 @@
 .zf-panel-body {
   flex: 1;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: var(--zf-panel-pad-y) var(--zf-panel-pad-x);
   display: flex;
   flex-direction: column;
@@ -899,6 +900,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -1712,7 +1714,7 @@
 .zf-list-item.is-bordered {
   background: var(--zf-bg-surface);
   border-color: var(--zf-border-default);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  box-shadow: var(--zf-shadow-sm);
 }
 
 .zf-list-item.is-bordered.is-interactive:hover {

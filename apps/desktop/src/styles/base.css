@@ -32,12 +32,25 @@ h3 {
   text-wrap: balance;
 }
 
+@media (pointer: fine) {
+  html {
+    overscroll-behavior: none;
+  }
+}
+
 button,
 input,
 select,
 textarea {
   font-family: inherit;
   color: inherit;
+}
+
+button,
+a,
+[role="button"],
+[role="tab"] {
+  touch-action: manipulation;
 }
 
 code,
