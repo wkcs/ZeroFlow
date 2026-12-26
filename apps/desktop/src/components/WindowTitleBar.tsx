@@ -104,11 +104,6 @@ export function WindowTitleBar({
     });
   };
 
-  const handleDoubleClickDragArea = () => {
-    if (!inTauri) return;
-    handleToggleMaximize();
-  };
-
   const toggleHint = `${
     sidebarCollapsed ? t("nav.expandSidebar") : t("nav.collapseSidebar")
   } (${formatShortcut("toggleSidebar")})`;
@@ -120,156 +115,133 @@ export function WindowTitleBar({
     <header
       className={[
         "zf-titlebar",
-        sidebarCollapsed ? "is-collapsed" : "",
         focused ? "" : "is-unfocused",
         reserveMacTrafficLights ? "is-mac-overlay" : "",
         fullscreen ? "is-fullscreen" : "",
       ]
         .filter(Boolean)
         .join(" ")}
+      data-tauri-drag-region="deep"
     >
-      {/* 左侧与侧边栏等宽无缝衔接的品牌与拖拽区 */}
-      <div
-        className="zf-titlebar-sidebar"
-        data-tauri-drag-region
-        onDoubleClick={handleDoubleClickDragArea}
-      >
-        {!reserveMacTrafficLights || !sidebarCollapsed ? (
-          <div className="zf-titlebar-brand" data-tauri-drag-region>
-            <BrandMark size={20} />
-            {!sidebarCollapsed && <span className="zf-titlebar-brand-name">ZeroFlow</span>}
-          </div>
-        ) : null}
-
-        {!sidebarCollapsed && (
-          <Button
-            variant="ghost"
-            size="icon"
-            className="zf-titlebar-sidebar-toggle"
-            title={toggleHint}
-            aria-label={t("nav.collapseSidebar")}
-            onClick={onToggleSidebar}
-          >
-            <PanelLeftClose size={16} strokeWidth={1.5} />
-          </Button>
-        )}
-      </div>
-
-      {/* 主区沉浸式拖拽栏 + 当前上下文轻提示 + 仅 Windows/Linux 渲染自绘窗口控制按钮 */}
-      <div
-        className="zf-titlebar-main"
-        onDoubleClick={handleDoubleClickDragArea}
-      >
-        <div className="zf-titlebar-main-left" data-tauri-drag-region>
-          {sidebarCollapsed && (
-            <Button
-              variant="ghost"
-              size="icon"
-              className="zf-titlebar-sidebar-toggle"
-              title={toggleHint}
-              aria-label={t("nav.expandSidebar")}
-              onClick={onToggleSidebar}
-            >
-              <PanelLeftOpen size={16} strokeWidth={1.5} />
-            </Button>
-          )}
-          {(contextTitle || contextSub) && (
-            <div className="zf-titlebar-context">
-              {contextSub && <span className="zf-titlebar-context-sub">{contextSub}</span>}
-              {contextSub && contextTitle && (
-                <span className="zf-titlebar-context-sep">/</span>
-              )}
-              {contextTitle && <span className="zf-titlebar-context-title">{contextTitle}</span>}
-            </div>
-          )}
+      {/* 与侧栏等宽的固定品牌与抽屉控制槽位（不随下方抽屉收起而变化） */}
+      <div className="zf-titlebar-brand-slot">
+        <div className="zf-titlebar-brand">
+          <BrandMark size={18} />
+          <span className="zf-titlebar-brand-name">ZeroFlow</span>
         </div>
 
-        <div
-          className="zf-titlebar-drag-spacer"
-          data-tauri-drag-region
-          onDoubleClick={handleDoubleClickDragArea}
-        />
+        <Button
+          variant="ghost"
+          size="icon"
+          className="zf-titlebar-sidebar-toggle"
+          title={toggleHint}
+          aria-label={sidebarCollapsed ? t("nav.expandSidebar") : t("nav.collapseSidebar")}
+          onClick={onToggleSidebar}
+        >
+          {sidebarCollapsed ? (
+            <PanelLeftOpen size={16} strokeWidth={1.5} />
+          ) : (
+            <PanelLeftClose size={16} strokeWidth={1.5} />
+          )}
+        </Button>
+      </div>
 
-        {inTauri && !isMac && (
-          <div className="zf-win-controls" role="group" aria-label="Window controls">
-            <button
-              type="button"
-              className="zf-win-btn"
-              title="Minimize"
-              aria-label="Minimize window"
-              onClick={handleMinimize}
-            >
-              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-                <line
-                  x1="0.5"
-                  y1="5"
-                  x2="9.5"
-                  y2="5"
+      {(contextTitle || contextSub) && (
+        <>
+          <span className="zf-titlebar-divider" aria-hidden="true" />
+          <div className="zf-titlebar-context">
+            {contextSub && <span className="zf-titlebar-context-sub">{contextSub}</span>}
+            {contextSub && contextTitle && (
+              <span className="zf-titlebar-context-sep">/</span>
+            )}
+            {contextTitle && <span className="zf-titlebar-context-title">{contextTitle}</span>}
+          </div>
+        </>
+      )}
+
+      {/* 弹性拖拽区域（由 header 的 data-tauri-drag-region="deep" 统一交由 Tauri 原生 drag.js 处理） */}
+      <div className="zf-titlebar-drag-spacer" />
+
+      {/* 仅 Windows / Linux Tauri 渲染自绘窗口控制按钮 */}
+      {inTauri && !isMac && (
+        <div className="zf-win-controls" role="group" aria-label="Window controls">
+          <button
+            type="button"
+            className="zf-win-btn"
+            title="Minimize"
+            aria-label="Minimize window"
+            onClick={handleMinimize}
+          >
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+              <line
+                x1="0.5"
+                y1="5"
+                x2="9.5"
+                y2="5"
+                stroke="currentColor"
+                strokeWidth="1.1"
+                strokeLinecap="round"
+              />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            className="zf-win-btn"
+            title={maximized ? "Restore" : "Maximize"}
+            aria-label={maximized ? "Restore window" : "Maximize window"}
+            onClick={handleToggleMaximize}
+          >
+            {maximized ? (
+              <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+                <path
+                  d="M3 2.5V1.25h5.75V7H7.5"
                   stroke="currentColor"
                   strokeWidth="1.1"
-                  strokeLinecap="round"
                 />
-              </svg>
-            </button>
-
-            <button
-              type="button"
-              className="zf-win-btn"
-              title={maximized ? "Restore" : "Maximize"}
-              aria-label={maximized ? "Restore window" : "Maximize window"}
-              onClick={handleToggleMaximize}
-            >
-              {maximized ? (
-                <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
-                  <path
-                    d="M3 2.5V1.25h5.75V7H7.5"
-                    stroke="currentColor"
-                    strokeWidth="1.1"
-                  />
-                  <rect
-                    x="1.25"
-                    y="2.75"
-                    width="6"
-                    height="6"
-                    rx="0.6"
-                    stroke="currentColor"
-                    strokeWidth="1.1"
-                  />
-                </svg>
-              ) : (
-                <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
-                  <rect
-                    x="1.25"
-                    y="1.25"
-                    width="7.5"
-                    height="7.5"
-                    rx="0.7"
-                    stroke="currentColor"
-                    strokeWidth="1.1"
-                  />
-                </svg>
-              )}
-            </button>
-
-            <button
-              type="button"
-              className="zf-win-btn is-close"
-              title="Close"
-              aria-label="Close window"
-              onClick={handleClose}
-            >
-              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-                <path
-                  d="M1.25 1.25L8.75 8.75M8.75 1.25L1.25 8.75"
+                <rect
+                  x="1.25"
+                  y="2.75"
+                  width="6"
+                  height="6"
+                  rx="0.6"
                   stroke="currentColor"
-                  strokeWidth="1.15"
-                  strokeLinecap="round"
+                  strokeWidth="1.1"
                 />
               </svg>
-            </button>
-          </div>
-        )}
-      </div>
+            ) : (
+              <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+                <rect
+                  x="1.25"
+                  y="1.25"
+                  width="7.5"
+                  height="7.5"
+                  rx="0.7"
+                  stroke="currentColor"
+                  strokeWidth="1.1"
+                />
+              </svg>
+            )}
+          </button>
+
+          <button
+            type="button"
+            className="zf-win-btn is-close"
+            title="Close"
+            aria-label="Close window"
+            onClick={handleClose}
+          >
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+              <path
+                d="M1.25 1.25L8.75 8.75M8.75 1.25L1.25 8.75"
+                stroke="currentColor"
+                strokeWidth="1.15"
+                strokeLinecap="round"
+              />
+            </svg>
+          </button>
+        </div>
+      )}
     </header>
   );
 }

@@ -23,65 +23,42 @@
 .zf-titlebar {
   height: var(--zf-titlebar-h);
   flex-shrink: 0;
-  display: grid;
-  grid-template-columns: var(--zf-sidebar-w) 1fr;
-  align-items: stretch;
+  display: flex;
+  align-items: center;
   user-select: none;
-  background: var(--zf-bg-canvas);
-  transition: grid-template-columns 180ms var(--zf-ease);
+  background: var(--zf-bg-app);
+  border-bottom: 1px solid var(--zf-border-subtle);
 }
 
-.zf-titlebar.is-collapsed {
-  grid-template-columns: var(--zf-sidebar-collapsed-w) 1fr;
-}
-
-.zf-titlebar-sidebar {
+/* 固定与侧栏等宽的品牌与抽屉控制槽位（不随下方抽屉收起而变化） */
+.zf-titlebar-brand-slot {
+  width: var(--zf-sidebar-w);
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 8px 0 12px;
-  background: var(--zf-bg-app);
-  border-right: 1px solid var(--zf-border-subtle);
-  min-width: 0;
-  transition: padding-left 180ms var(--zf-ease);
+  gap: 8px;
+  padding: 0 10px 0 14px;
 }
 
-.zf-titlebar.is-collapsed .zf-titlebar-sidebar {
-  justify-content: center;
-  padding: 0;
-}
-
-/* macOS 原生 Overlay 红绿灯安全区适配 */
-.zf-titlebar.is-mac-overlay .zf-titlebar-sidebar {
-  padding-left: 78px;
-}
-
-.zf-titlebar.is-mac-overlay.is-fullscreen .zf-titlebar-sidebar {
-  padding-left: 12px;
-}
-
-.zf-titlebar.is-mac-overlay.is-collapsed .zf-titlebar-sidebar {
-  border-right: none;
-  background: var(--zf-bg-app);
-  padding: 0;
-}
-
-.zf-titlebar.is-mac-overlay.is-collapsed:not(.is-fullscreen) .zf-titlebar-main {
-  padding-left: 28px;
+/* macOS 原生 Overlay 红绿灯安全区：红绿灯(16..68pt) + 22pt 呼吸间距 */
+.zf-titlebar.is-mac-overlay:not(.is-fullscreen) .zf-titlebar-brand-slot {
+  padding-left: 90px;
 }
 
 .zf-titlebar-brand {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   min-width: 0;
+  flex-shrink: 0;
   pointer-events: none;
 }
 
 .zf-titlebar-brand-name {
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 600;
-  letter-spacing: 0;
+  letter-spacing: -0.01em;
   color: var(--zf-text-primary);
   white-space: nowrap;
 }
@@ -99,20 +76,11 @@
   color: var(--zf-text-muted);
 }
 
-.zf-titlebar-main {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  background: var(--zf-bg-canvas);
-  padding-left: 10px;
-}
-
-.zf-titlebar-main-left {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  max-width: 72%;
+.zf-titlebar-divider {
+  width: 1px;
+  height: 14px;
+  background: var(--zf-border-default);
+  flex-shrink: 0;
 }
 
 .zf-titlebar-context {
@@ -120,6 +88,8 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
+  max-width: 48%;
+  margin-left: 14px;
   font-size: var(--zf-text-xs);
   color: var(--zf-text-muted);
   pointer-events: none;
@@ -677,8 +647,28 @@
 
 .zf-settings-appearance-wrap {
   width: 100%;
-  max-width: 960px;
-  margin: 0 auto;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.zf-settings-appearance-wrap > .zf-panel {
+  flex: 1;
+  min-height: 0;
+}
+
+.zf-settings-appearance-controls {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 960px) {
+  .zf-settings-appearance-controls {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* Main Workbench Area */
@@ -9405,10 +9395,9 @@ button.zf-telemetry-cell:hover {
   line-height: 1.35;
 }
 
-/* 超宽屏舒适阅读宽度（保持画布类视图全宽） */
+/* 超宽屏舒适阅读宽度（设置页与画布类视图保持铺满全宽） */
 .zf-tower-root,
-.zf-ops-root,
-.zf-settings-shell {
+.zf-ops-root {
   max-width: 1360px;
   width: 100%;
   margin-left: auto;

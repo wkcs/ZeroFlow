@@ -1,6 +1,6 @@
 import { useId } from "react";
 
-/** ZeroFlow 彩色品牌标识（与 macOS Dock / icon.png / favicon.svg 保持一致）。 */
+/** ZeroFlow 彩色品牌标识（与 apps/desktop/public/favicon.svg / Dock 图标 1:1 一致）。 */
 export function BrandMark({ size = 20 }: { size?: number }) {
   const gradId = `zf-brand-bg-${useId().replace(/[:]/g, "")}`;
   return (
@@ -15,19 +15,19 @@ export function BrandMark({ size = 20 }: { size?: number }) {
     >
       <defs>
         <linearGradient id={gradId} x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#111622" />
-          <stop offset="100%" stopColor="#1d2436" />
+          <stop offset="0%" stopColor="#11141b" />
+          <stop offset="100%" stopColor="#1d222e" />
         </linearGradient>
       </defs>
       <rect
-        x="3"
-        y="3"
-        width="58"
-        height="58"
+        x="4"
+        y="4"
+        width="56"
+        height="56"
         rx="14"
         fill={`url(#${gradId})`}
-        stroke="#3a465e"
-        strokeWidth="2.5"
+        stroke="#3a4256"
+        strokeWidth="2"
       />
       <path
         d="M19 21H43L21 43H45"
@@ -36,8 +36,8 @@ export function BrandMark({ size = 20 }: { size?: number }) {
         strokeLinecap="round"
         strokeLinejoin="round"
       />
-      <circle cx="43" cy="21" r="4.8" fill="#38bdf8" stroke="#111622" strokeWidth="1.8" />
-      <circle cx="21" cy="43" r="4.8" fill="#34d399" stroke="#111622" strokeWidth="1.8" />
+      <circle cx="43" cy="21" r="4.5" fill="#38bdf8" stroke="#11141b" strokeWidth="1.6" />
+      <circle cx="21" cy="43" r="4.5" fill="#34d399" stroke="#11141b" strokeWidth="1.6" />
     </svg>
   );
 }

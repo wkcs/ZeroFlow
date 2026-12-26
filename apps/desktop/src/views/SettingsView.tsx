@@ -15,11 +15,11 @@ import {
 import {
   Badge,
   Button,
-  Card,
   Field,
   Kbd,
   Panel,
   PanelBody,
+  PanelFooter,
   SegmentedControl,
 } from "../components/ui";
 import { useI18n, type LocalePreference } from "../i18n";
@@ -166,44 +166,58 @@ export function SettingsView({
         {section === "appearance" && (
           <div className="zf-settings-appearance-wrap">
             <Panel>
-              <PanelBody style={{ gap: 20, padding: 20 }}>
-                <Field
-                  label={t("settings.colorMode")}
-                  hint={
-                    mode === "system"
-                      ? t("settings.modeSystemHint", {
-                          mode:
-                            resolvedMode === "dark"
-                              ? t("settings.modeDark")
-                              : t("settings.modeLight"),
-                        })
-                      : undefined
-                  }
-                >
-                  <SegmentedControl<AppearanceMode>
-                    fullWidth
-                    value={mode}
-                    onChange={setMode}
-                    options={[
-                      { value: "dark", label: t("settings.modeDark"), icon: <Moon size={13} /> },
-                      { value: "light", label: t("settings.modeLight"), icon: <Sun size={13} /> },
-                      { value: "system", label: t("settings.modeSystem"), icon: <Monitor size={13} /> },
-                    ]}
-                  />
-                </Field>
+              <PanelBody style={{ gap: 22, padding: 24 }}>
+                <div className="zf-settings-appearance-controls">
+                  <Field
+                    label={t("settings.colorMode")}
+                    hint={
+                      mode === "system"
+                        ? t("settings.modeSystemHint", {
+                            mode:
+                              resolvedMode === "dark"
+                                ? t("settings.modeDark")
+                                : t("settings.modeLight"),
+                          })
+                        : undefined
+                    }
+                  >
+                    <SegmentedControl<AppearanceMode>
+                      fullWidth
+                      value={mode}
+                      onChange={setMode}
+                      options={[
+                        { value: "dark", label: t("settings.modeDark"), icon: <Moon size={13} /> },
+                        { value: "light", label: t("settings.modeLight"), icon: <Sun size={13} /> },
+                        { value: "system", label: t("settings.modeSystem"), icon: <Monitor size={13} /> },
+                      ]}
+                    />
+                  </Field>
 
-                <Field label={t("settings.language")}>
-                  <SegmentedControl<LocalePreference>
-                    fullWidth
-                    value={locale}
-                    onChange={setLocale}
-                    options={[
-                      { value: "system", label: t("settings.langSystem") },
-                      { value: "zh-Hans", label: t("settings.langZh") },
-                      { value: "en", label: t("settings.langEn") },
-                    ]}
-                  />
-                </Field>
+                  <Field label={t("settings.language")}>
+                    <SegmentedControl<LocalePreference>
+                      fullWidth
+                      value={locale}
+                      onChange={setLocale}
+                      options={[
+                        { value: "system", label: t("settings.langSystem") },
+                        { value: "zh-Hans", label: t("settings.langZh") },
+                        { value: "en", label: t("settings.langEn") },
+                      ]}
+                    />
+                  </Field>
+
+                  <Field label={t("settings.density")}>
+                    <SegmentedControl<DensityMode>
+                      fullWidth
+                      value={density}
+                      onChange={setDensity}
+                      options={[
+                        { value: "comfortable", label: t("settings.densityComfortable") },
+                        { value: "compact", label: t("settings.densityCompact") },
+                      ]}
+                    />
+                  </Field>
+                </div>
 
                 <Field label={t("settings.themePreset")}>
                   <div className="zf-theme-grid">
@@ -304,45 +318,29 @@ export function SettingsView({
                     })}
                   </div>
                 </Field>
-
-                <Field label={t("settings.density")}>
-                  <SegmentedControl<DensityMode>
-                    fullWidth
-                    value={density}
-                    onChange={setDensity}
-                    options={[
-                      { value: "comfortable", label: t("settings.densityComfortable") },
-                      { value: "compact", label: t("settings.densityCompact") },
-                    ]}
-                  />
-                </Field>
-
-                <Card variant="subtle" padding="sm">
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      flexWrap: "wrap",
-                      fontSize: "var(--zf-text-xs)",
-                      color: "var(--zf-text-muted)",
-                    }}
-                  >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      <Kbd shortcut="commandPalette" /> {t("settings.shortcutCmdk")} ·{" "}
-                      <Kbd shortcut="openSettings" /> {t("settings.shortcutSettings")} ·{" "}
-                      <Kbd shortcut="toggleSidebar" /> {t("settings.shortcutSidebar")} ·{" "}
-                      <Kbd shortcut="remoteConnect" /> {t("settings.shortcutRemote")}
-                    </span>
-                    {onOpenOnboarding && (
-                      <Button variant="secondary" size="sm" onClick={onOpenOnboarding}>
-                        <SlidersHorizontal size={13} strokeWidth={1.5} /> {t("settings.onboarding")}
-                      </Button>
-                    )}
-                  </div>
-                </Card>
               </PanelBody>
+              <PanelFooter>
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    flexWrap: "wrap",
+                    fontSize: "var(--zf-text-xs)",
+                    color: "var(--zf-text-muted)",
+                  }}
+                >
+                  <Kbd shortcut="commandPalette" /> {t("settings.shortcutCmdk")} ·{" "}
+                  <Kbd shortcut="openSettings" /> {t("settings.shortcutSettings")} ·{" "}
+                  <Kbd shortcut="toggleSidebar" /> {t("settings.shortcutSidebar")} ·{" "}
+                  <Kbd shortcut="remoteConnect" /> {t("settings.shortcutRemote")}
+                </span>
+                {onOpenOnboarding && (
+                  <Button variant="secondary" size="sm" onClick={onOpenOnboarding}>
+                    <SlidersHorizontal size={13} strokeWidth={1.5} /> {t("settings.onboarding")}
+                  </Button>
+                )}
+              </PanelFooter>
             </Panel>
           </div>
         )}
