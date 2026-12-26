@@ -124,7 +124,8 @@ fn default_cursor_config_dir() -> Option<PathBuf> {
         }
     }
     std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
         .map(|h| PathBuf::from(h).join(".cursor"))
 }
 
@@ -147,8 +148,19 @@ pub fn prepare_cursor_overlay(
             "zf-cursor-stage-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..12]
         ));
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("创建 Cursor 兜底临时目录 `{}` 失败: {e}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .map_err(|e| format!("创建 Cursor 兜底临时目录 `{}` 失败: {e}", dir.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(&dir)
+                .map_err(|e| format!("创建 Cursor 兜底临时目录 `{}` 失败: {e}", dir.display()))?;
+        }
         // 立即交由 RAII 守卫托管，确保后续装配失败提前返回时自动清理临时目录
         let guard = FallbackStageGuard(Some(dir.clone()));
         #[cfg(unix)]
@@ -255,135 +267,200 @@ fn is_dir_writable(dir: &Path) -> bool {
     }
 }
 
-/// 无污染预检工作区 `<cwd>/.cursor/rules` 路径链最深已存在目录是否可写。
+/// 无符号链接跟随地检查路径是否为真实目录（符号链接或非目录一律返回 `false`，防止越界穿透）。
+fn is_real_dir_no_follow(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => !meta.file_type().is_symlink() && meta.is_dir(),
+        Err(_) => false,
+    }
+}
+
+/// 无污染预检工作区 `<cwd>/.cursor/rules` 路径链最深已存在目录是否安全可写；
+/// 一旦 `.cursor` 或 `.cursor/rules` 为符号链接或非目录，一律返回 `false` 拒绝穿透。
 fn is_cursor_rules_writable(cwd: &Path) -> bool {
     let dot_cursor = cwd.join(".cursor");
     let rules_dir = dot_cursor.join("rules");
 
-    if let Ok(meta) = std::fs::symlink_metadata(&dot_cursor) {
-        if !meta.is_dir() && !dot_cursor.is_dir() {
-            return false;
-        }
-        if let Ok(rules_meta) = std::fs::symlink_metadata(&rules_dir) {
-            if !rules_meta.is_dir() && !rules_dir.is_dir() {
+    match std::fs::symlink_metadata(&dot_cursor) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
                 return false;
             }
-            return is_dir_writable(&rules_dir);
         }
-        return is_dir_writable(&dot_cursor);
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return is_dir_writable(cwd);
+        }
+        Err(_) => return false,
     }
-    is_dir_writable(cwd)
+
+    match std::fs::symlink_metadata(&rules_dir) {
+        Ok(rules_meta) => {
+            if rules_meta.file_type().is_symlink() || !rules_meta.is_dir() {
+                return false;
+            }
+            is_dir_writable(&rules_dir)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => is_dir_writable(&dot_cursor),
+        Err(_) => false,
+    }
 }
 
-/// 以 `0o600` 权限创建并写入新建瞬时规则文件（Unix 下通过 `create_new` + `mode(0o600)` + `set_permissions` 防符号链接碰撞与 umask 放宽）。
+/// 无跟随校验并按需创建受管子目录：
+/// - `Ok(true)` 表示本次新建（退出清理时若为空则删除）；
+/// - `Ok(false)` 表示目标已存在且为非符号链接的真实目录（含并发会话同时建目录场景，退出清理时保留）；
+/// - `Err(())` 表示目标为符号链接/非目录或创建失败（应触发只读降级）。
+fn ensure_real_subdir(dir: &Path) -> std::result::Result<bool, ()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(());
+            }
+            return Ok(false);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(()),
+    }
+
+    match std::fs::create_dir(dir) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // 并发会话抢先创建了同名路径：无跟随二次核验其为真实目录，若是则继续写入且不误删
+            if is_real_dir_no_follow(dir) {
+                Ok(false)
+            } else {
+                Err(())
+            }
+        }
+        Err(_) => Err(()),
+    }
+}
+
+/// 以 `0o600` 权限创建并写入新建瞬时规则文件（Unix 下通过 `create_new` + `mode(0o600)` + 基于 fd 的 `file.set_permissions` 彻底消除路径 TOCTOU 与 umask 放宽）。
 fn write_ephemeral_rule_0600(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)?;
+        opts.mode(0o600);
+        let mut file = opts.open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         file.write_all(content)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
     #[cfg(not(unix))]
     {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(path)?;
+        let mut file = opts.open(path)?;
         file.write_all(content)?;
     }
     Ok(())
 }
 
+/// 严格写入 Cursor 瞬时规则 `.mdc` 并返回零残留清理闭包；
+/// 任何符号链接越界、只读目录或运行期 I/O 错误均自动回滚本次新建空目录并返回 `Err(())`，由上层执行降级闭环。
+fn prepare_cursor_ephemeral_rule_strict(
+    cwd: &Path,
+    system_prompt: &str,
+) -> std::result::Result<Box<dyn FnOnce() + Send>, ()> {
+    let trimmed = system_prompt.trim();
+    if trimmed.is_empty() {
+        return Ok(Box::new(|| {}));
+    }
+
+    if !is_cursor_rules_writable(cwd) {
+        return Err(());
+    }
+
+    let dot_cursor = cwd.join(".cursor");
+    let rules_dir = dot_cursor.join("rules");
+
+    let created_dot_cursor = ensure_real_subdir(&dot_cursor)?;
+    let created_rules_dir = match ensure_real_subdir(&rules_dir) {
+        Ok(created) => created,
+        Err(()) => {
+            if created_dot_cursor {
+                let _ = std::fs::remove_dir(&dot_cursor);
+            }
+            return Err(());
+        }
+    };
+
+    // 写入前再次无跟随核验目录链，阻止中间窗口替换为符号链接
+    if !is_real_dir_no_follow(&dot_cursor) || !is_real_dir_no_follow(&rules_dir) {
+        if created_rules_dir {
+            let _ = std::fs::remove_dir(&rules_dir);
+        }
+        if created_dot_cursor {
+            let _ = std::fs::remove_dir(&dot_cursor);
+        }
+        return Err(());
+    }
+
+    let short_uuid = &uuid::Uuid::new_v4().simple().to_string()[..12];
+    let rule_path = rules_dir.join(format!("zf-session-{short_uuid}.mdc"));
+    let mdc_content = render_cursor_temp_rule_mdc(trimmed);
+
+    if write_ephemeral_rule_0600(&rule_path, mdc_content.as_bytes()).is_err() {
+        let _ = std::fs::remove_file(&rule_path);
+        if created_rules_dir {
+            let _ = std::fs::remove_dir(&rules_dir);
+        }
+        if created_dot_cursor {
+            let _ = std::fs::remove_dir(&dot_cursor);
+        }
+        return Err(());
+    }
+
+    Ok(Box::new(move || {
+        let _ = std::fs::remove_file(&rule_path);
+        if created_rules_dir {
+            // `remove_dir` 仅在目录为空时生效，绝不误删用户并发写入的任何文件
+            let _ = std::fs::remove_dir(&rules_dir);
+        }
+        if created_dot_cursor {
+            // `remove_dir` 仅在目录为空时生效，绝不误删用户并发写入的任何文件或子目录
+            let _ = std::fs::remove_dir(&dot_cursor);
+        }
+    }))
+}
+
 /// 构造 Cursor `around_session_open` 瞬时规则写入与退出零残留清理守卫：
 /// - `system_prompt` 为空时不触碰文件系统；
-/// - 记录写入前 `.cursor` 与 `.cursor/rules` 是否已存在，以 `0o600` 写入 `<cwd>/.cursor/rules/zf-session-<short_uuid>.mdc`；
-/// - 清理闭包删除该 `.mdc` 文件，若 `.cursor/rules` 或 `.cursor` 为本次新建且为空则一并删除，绝不误删用户原有目录与文件；
-/// - 若工作区只读或不可写导致无法落盘，自动回滚本次新建空目录、发射 `CapabilityDegraded("cursor_temp_rule_readonly_fallback")` 并返回空清理闭包，避免中断 `AcpSessionHandle::spawn`。
+/// - 无跟随校验 `.cursor` 与 `.cursor/rules` 拒绝符号链接越界穿透，并妥善处理并发建目录；
+/// - 以 `0o600` 写入 `<cwd>/.cursor/rules/zf-session-<short_uuid>.mdc`，清理闭包删除该文件及本次新建的空目录；
+/// - 若工作区只读或不可写导致无法落盘，自动回滚本次新建空目录、发射 `CapabilityDegraded("cursor_temp_rule_readonly_fallback")` 并返回空清理闭包。
 pub fn make_cursor_around_session_open(
     system_prompt: String,
     degraded_tx: mpsc::UnboundedSender<AgentEvent>,
 ) -> AcpOpenGuard {
     Box::new(move |cwd: &Path| {
-        let trimmed = system_prompt.trim();
-        if trimmed.is_empty() {
-            return Ok(Box::new(|| {}));
-        }
-
-        if !is_cursor_rules_writable(cwd) {
-            let _ = degraded_tx.send(AgentEvent::CapabilityDegraded(
-                "cursor_temp_rule_readonly_fallback".into(),
-            ));
-            return Ok(Box::new(|| {}));
-        }
-
-        let dot_cursor = cwd.join(".cursor");
-        let rules_dir = dot_cursor.join("rules");
-        let dot_cursor_existed = dot_cursor.symlink_metadata().is_ok();
-        let rules_dir_existed = rules_dir.symlink_metadata().is_ok();
-
-        let created_dot_cursor = if !dot_cursor_existed {
-            if std::fs::create_dir(&dot_cursor).is_err() {
+        match prepare_cursor_ephemeral_rule_strict(cwd, &system_prompt) {
+            Ok(cleanup) => Ok(cleanup),
+            Err(()) => {
                 let _ = degraded_tx.send(AgentEvent::CapabilityDegraded(
                     "cursor_temp_rule_readonly_fallback".into(),
                 ));
-                return Ok(Box::new(|| {}));
+                Ok(Box::new(|| {}))
             }
-            true
-        } else {
-            false
-        };
-
-        let created_rules_dir = if !rules_dir_existed {
-            if std::fs::create_dir(&rules_dir).is_err() {
-                if created_dot_cursor {
-                    let _ = std::fs::remove_dir(&dot_cursor);
-                }
-                let _ = degraded_tx.send(AgentEvent::CapabilityDegraded(
-                    "cursor_temp_rule_readonly_fallback".into(),
-                ));
-                return Ok(Box::new(|| {}));
-            }
-            true
-        } else {
-            false
-        };
-
-        let short_uuid = &uuid::Uuid::new_v4().simple().to_string()[..12];
-        let rule_path = rules_dir.join(format!("zf-session-{short_uuid}.mdc"));
-        let mdc_content = render_cursor_temp_rule_mdc(trimmed);
-
-        if write_ephemeral_rule_0600(&rule_path, mdc_content.as_bytes()).is_err() {
-            let _ = std::fs::remove_file(&rule_path);
-            if created_rules_dir {
-                let _ = std::fs::remove_dir(&rules_dir);
-            }
-            if created_dot_cursor {
-                let _ = std::fs::remove_dir(&dot_cursor);
-            }
-            let _ = degraded_tx.send(AgentEvent::CapabilityDegraded(
-                "cursor_temp_rule_readonly_fallback".into(),
-            ));
-            return Ok(Box::new(|| {}));
         }
+    })
+}
 
-        Ok(Box::new(move || {
-            let _ = std::fs::remove_file(&rule_path);
-            if created_rules_dir {
-                // `remove_dir` 仅在目录为空时生效，绝不误删用户并发写入的任何文件
-                let _ = std::fs::remove_dir(&rules_dir);
+/// 内部 ACP 会话专用严格 `around_session_open` 守卫：
+/// 运行期若因真实 I/O 失败或符号链接拦截无法落盘 `.mdc`，置位 `fallback_triggered` 并返回错误中断首次 `session/new`，
+/// 让 `run_acp_session` 安全回收首个进程后发射降级事件并以拼接 `system_prompt` 的首轮 prompt 重试，绝不静默丢失系统指令。
+fn make_strict_cursor_around_session_open(
+    system_prompt: String,
+    fallback_triggered: Arc<AtomicBool>,
+) -> AcpOpenGuard {
+    Box::new(move |cwd: &Path| {
+        match prepare_cursor_ephemeral_rule_strict(cwd, &system_prompt) {
+            Ok(cleanup) => Ok(cleanup),
+            Err(()) => {
+                fallback_triggered.store(true, Ordering::SeqCst);
+                Err("cursor_temp_rule_readonly_fallback".to_string())
             }
-            if created_dot_cursor {
-                // `remove_dir` 仅在目录为空时生效，绝不误删用户并发写入的任何文件或子目录
-                let _ = std::fs::remove_dir(&dot_cursor);
-            }
-        }))
+        }
     })
 }
 
@@ -401,6 +478,31 @@ async fn read_capped_and_drain<R: AsyncRead + Unpin>(mut reader: R, limit: usize
         }
     }
     buf
+}
+
+/// 在短超时窗口内等待读取任务完成，超时则立刻 `abort()` 避免后台读管道任务泄漏。
+async fn join_or_abort_reader(
+    task: Option<tokio::task::JoinHandle<Vec<u8>>>,
+    wait: Duration,
+) -> Vec<u8> {
+    let Some(mut handle) = task else {
+        return Vec::new();
+    };
+    match tokio::time::timeout(wait, &mut handle).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => Vec::new(),
+        Err(_) => {
+            handle.abort();
+            Vec::new()
+        }
+    }
+}
+
+/// 取消或超时退出时立即中止未完成的管道读取任务。
+fn abort_reader_task(task: Option<tokio::task::JoinHandle<Vec<u8>>>) {
+    if let Some(handle) = task {
+        handle.abort();
+    }
 }
 
 /// 在隔离进程组下运行带短超时与可选取消信号的探测命令；超时或取消即整树回收子进程，避免残留孤儿。
@@ -443,12 +545,16 @@ async fn run_isolated_probe_command(
         notified.as_mut().enable();
         if flag.load(Ordering::SeqCst) {
             kill_process_tree(&mut child).await;
+            abort_reader_task(stdout_task);
+            abort_reader_task(stderr_task);
             return None;
         }
         tokio::select! {
             biased;
             _ = &mut notified => {
                 kill_process_tree(&mut child).await;
+                abort_reader_task(stdout_task);
+                abort_reader_task(stderr_task);
                 return None;
             }
             res = tokio::time::timeout(timeout, child.wait()) => res,
@@ -459,22 +565,8 @@ async fn run_isolated_probe_command(
 
     match wait_res {
         Ok(Ok(status)) => {
-            let stdout_bytes = match stdout_task {
-                Some(h) => tokio::time::timeout(Duration::from_millis(200), h)
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or_default(),
-                None => Vec::new(),
-            };
-            let stderr_bytes = match stderr_task {
-                Some(h) => tokio::time::timeout(Duration::from_millis(200), h)
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or_default(),
-                None => Vec::new(),
-            };
+            let stdout_bytes = join_or_abort_reader(stdout_task, Duration::from_millis(200)).await;
+            let stderr_bytes = join_or_abort_reader(stderr_task, Duration::from_millis(200)).await;
             Some((
                 status,
                 String::from_utf8_lossy(&stdout_bytes).into_owned(),
@@ -483,6 +575,8 @@ async fn run_isolated_probe_command(
         }
         Ok(Err(_)) | Err(_) => {
             kill_process_tree(&mut child).await;
+            abort_reader_task(stdout_task);
+            abort_reader_task(stderr_task);
             None
         }
     }
@@ -830,41 +924,10 @@ impl CursorSession {
             .map(ToString::to_string);
 
         let cwd = PathBuf::from(&self.req.cwd);
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
-
-        // 系统提示词注入与只读工作区降级闭环：
-        // - 工作区可写时通过 `around_session_open` 在 `session/new|load` 瞬间写入 `.cursor/rules/zf-session-*.mdc` 并即刻清理；
-        // - 工作区只读不可写时直接发射 `CapabilityDegraded("cursor_temp_rule_readonly_fallback")` 并将 `system_prompt` 前置拼入首轮 prompt。
-        let is_slash = self.req.prompt.trim_start().starts_with('/');
-        let has_sys_prompt = !self.req.system_prompt.trim().is_empty();
-        let (around_session_open, initial_prompt) = if has_sys_prompt && !is_slash {
-            if is_cursor_rules_writable(&cwd) {
-                (
-                    Some(make_cursor_around_session_open(
-                        self.req.system_prompt.clone(),
-                        ev_tx.clone(),
-                    )),
-                    self.req.prompt.clone(),
-                )
-            } else {
-                let _ = sink
-                    .send(&AgentEvent::CapabilityDegraded(
-                        "cursor_temp_rule_readonly_fallback".into(),
-                    ))
-                    .await;
-                (
-                    None,
-                    prepend_system_prompt(&self.req.system_prompt, &self.req.prompt),
-                )
-            }
-        } else {
-            (None, self.req.prompt.clone())
-        };
-
         let cfg = AcpLaunchConfig {
             binary: self.binary.clone(),
             args,
-            cwd,
+            cwd: cwd.clone(),
             env: child_env,
             runtime_name: "cursor".into(),
             mcp_servers: self.req.mcp_servers.clone(),
@@ -873,29 +936,120 @@ impl CursorSession {
             model,
         };
 
-        let handle = match AcpSessionHandle::spawn(
-            cfg,
-            around_session_open,
-            initial_prompt,
-            self.req.attachments.clone(),
-            ev_tx,
-        )
-        .await
-        {
-            Ok(h) => Arc::new(h),
-            Err(e) => {
-                // 若 `around_session_open` 在 spawn 失败前已投递降级事件，先冲刷透出
-                while let Ok(ev) = ev_rx.try_recv() {
-                    if matches!(ev, AgentEvent::CapabilityDegraded(_)) {
-                        let _ = sink.send(&ev).await;
+        // 系统提示词注入与只读工作区降级闭环：
+        // 1. 预检确认工作区不可写或 `.cursor` / `.cursor/rules` 为符号链接时，直接发射降级事件并将 `system_prompt` 前置拼入首轮 prompt；
+        // 2. 预检通过但运行期 `around_session_open` 仍因真实 I/O（如 NTFS ACL 只读或 Unix TOCTOU）失败时，
+        //    首次 `AcpSessionHandle::spawn` 在 `session/new` 前安全 `shutdown()`，随后在此发射降级事件并以拼接后的首轮 prompt 自动重试，绝不静默丢失指令。
+        let is_slash = self.req.prompt.trim_start().starts_with('/');
+        let has_sys_prompt = !self.req.system_prompt.trim().is_empty();
+        let (handle, mut ev_rx) = if has_sys_prompt && !is_slash {
+            if is_cursor_rules_writable(&cwd) {
+                let fallback_triggered = Arc::new(AtomicBool::new(false));
+                let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+                let open_guard = make_strict_cursor_around_session_open(
+                    self.req.system_prompt.clone(),
+                    Arc::clone(&fallback_triggered),
+                );
+                match AcpSessionHandle::spawn(
+                    cfg.clone(),
+                    Some(open_guard),
+                    self.req.prompt.clone(),
+                    self.req.attachments.clone(),
+                    ev_tx,
+                )
+                .await
+                {
+                    Ok(h) => (Arc::new(h), ev_rx),
+                    Err(_) if fallback_triggered.load(Ordering::SeqCst) => {
+                        if self.cancelled.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let _ = sink
+                            .send(&AgentEvent::CapabilityDegraded(
+                                "cursor_temp_rule_readonly_fallback".into(),
+                            ))
+                            .await;
+                        let (retry_tx, retry_rx) = mpsc::unbounded_channel::<AgentEvent>();
+                        let fallback_prompt =
+                            prepend_system_prompt(&self.req.system_prompt, &self.req.prompt);
+                        match AcpSessionHandle::spawn(
+                            cfg,
+                            None,
+                            fallback_prompt,
+                            self.req.attachments.clone(),
+                            retry_tx,
+                        )
+                        .await
+                        {
+                            Ok(h) => (Arc::new(h), retry_rx),
+                            Err(e) => {
+                                let _ = sink
+                                    .send(&AgentEvent::Failed(format!(
+                                        "启动 Cursor ACP 会话失败: {e}"
+                                    )))
+                                    .await;
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = sink
+                            .send(&AgentEvent::Failed(format!(
+                                "启动 Cursor ACP 会话失败: {e}"
+                            )))
+                            .await;
+                        return;
                     }
                 }
+            } else {
                 let _ = sink
-                    .send(&AgentEvent::Failed(format!(
-                        "启动 Cursor ACP 会话失败: {e}"
-                    )))
+                    .send(&AgentEvent::CapabilityDegraded(
+                        "cursor_temp_rule_readonly_fallback".into(),
+                    ))
                     .await;
-                return;
+                let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+                let fallback_prompt =
+                    prepend_system_prompt(&self.req.system_prompt, &self.req.prompt);
+                match AcpSessionHandle::spawn(
+                    cfg,
+                    None,
+                    fallback_prompt,
+                    self.req.attachments.clone(),
+                    ev_tx,
+                )
+                .await
+                {
+                    Ok(h) => (Arc::new(h), ev_rx),
+                    Err(e) => {
+                        let _ = sink
+                            .send(&AgentEvent::Failed(format!(
+                                "启动 Cursor ACP 会话失败: {e}"
+                            )))
+                            .await;
+                        return;
+                    }
+                }
+            }
+        } else {
+            let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+            match AcpSessionHandle::spawn(
+                cfg,
+                None,
+                self.req.prompt.clone(),
+                self.req.attachments.clone(),
+                ev_tx,
+            )
+            .await
+            {
+                Ok(h) => (Arc::new(h), ev_rx),
+                Err(e) => {
+                    let _ = sink
+                        .send(&AgentEvent::Failed(format!(
+                            "启动 Cursor ACP 会话失败: {e}"
+                        )))
+                        .await;
+                    return;
+                }
             }
         };
 
@@ -2546,6 +2700,333 @@ if "-p" in args:
                 std::fs::read_to_string(user_cursor.join("cli-config.json")).unwrap(),
                 r#"{"auth":"int"}"#
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn cursor_ephemeral_rule_rejects_symlink_escape_for_dot_cursor_and_rules() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let user_cursor = tmp.path().join("user-cursor-sym");
+            std::fs::create_dir_all(&user_cursor).unwrap();
+
+            // 1. `.cursor` 为指向工作区外部目录的符号链接：禁止穿透写入外部目录，安全降级
+            let outside_dot_cursor = tmp.path().join("outside-dot-cursor");
+            std::fs::create_dir_all(&outside_dot_cursor).unwrap();
+            let ws1 = tmp.path().join("ws-symlink-dot-cursor");
+            std::fs::create_dir_all(&ws1).unwrap();
+            symlink(&outside_dot_cursor, ws1.join(".cursor")).unwrap();
+
+            assert!(
+                !is_cursor_rules_writable(&ws1),
+                "`.cursor` 为符号链接时必须被预检拒绝"
+            );
+            assert!(
+                ensure_real_subdir(&ws1.join(".cursor")).is_err(),
+                "ensure_real_subdir 必须拒绝符号链接目录"
+            );
+            let (tx1, mut rx1) = mpsc::unbounded_channel();
+            let cleanup1 = make_cursor_around_session_open("绝不可穿透".into(), tx1)(&ws1)
+                .expect("符号链接拒绝应走降级而非抛错中断");
+            cleanup1();
+            assert_eq!(
+                rx1.try_recv().unwrap(),
+                AgentEvent::CapabilityDegraded("cursor_temp_rule_readonly_fallback".into())
+            );
+            assert_eq!(
+                std::fs::read_dir(&outside_dot_cursor).unwrap().count(),
+                0,
+                "外部目录不得被写入任何文件或子目录"
+            );
+            assert!(
+                ws1.join(".cursor")
+                    .symlink_metadata()
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "用户原有符号链接不得被删除或修改"
+            );
+
+            // 2. `.cursor/rules` 为指向工作区外部目录的符号链接：同样拒绝穿透且端到端 ACP 拼入首轮 prompt
+            let outside_rules = tmp.path().join("outside-rules");
+            std::fs::create_dir_all(&outside_rules).unwrap();
+            let ws2 = tmp.path().join("ws-symlink-rules");
+            std::fs::create_dir_all(ws2.join(".cursor")).unwrap();
+            symlink(&outside_rules, ws2.join(".cursor/rules")).unwrap();
+
+            assert!(
+                !is_cursor_rules_writable(&ws2),
+                "`.cursor/rules` 为符号链接时必须被预检拒绝"
+            );
+            let (tx2, mut rx2) = mpsc::unbounded_channel();
+            let cleanup2 = make_cursor_around_session_open("绝不可穿透 rules".into(), tx2)(&ws2)
+                .expect("rules 符号链接拒绝应走降级");
+            cleanup2();
+            assert_eq!(
+                rx2.try_recv().unwrap(),
+                AgentEvent::CapabilityDegraded("cursor_temp_rule_readonly_fallback".into())
+            );
+            assert_eq!(
+                std::fs::read_dir(&outside_rules).unwrap().count(),
+                0,
+                "外部 rules 目录不得被写入任何文件"
+            );
+
+            let stage = tmp.path().join("stage-sym-acp");
+            let prompt_dump = tmp.path().join("sym-prompt-dump.json");
+            let fake_cursor = tmp.path().join("fake-cursor-sym");
+            write_executable(
+                &fake_cursor,
+                &format!(
+                    r#"#!/usr/bin/env python3
+import json, sys
+
+args = sys.argv[1:]
+if args == ["acp", "--help"]:
+    print("Usage: cursor-agent acp")
+    sys.exit(0)
+if "acp" in args:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        mid = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params", {{}})
+        if method == "initialize":
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
+        elif method == "session/new":
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"cur-sym-1"}}}}), flush=True)
+        elif method == "session/set_model":
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}), flush=True)
+        elif method == "session/prompt":
+            with open({dump:?}, "w", encoding="utf-8") as f:
+                json.dump({{"prompt_text": params["prompt"][0]["text"]}}, f)
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+"#,
+                    dump = prompt_dump.display().to_string()
+                ),
+            );
+
+            let mut req = base_exec_request(&ws2, &stage.display().to_string());
+            req.system_prompt = "符号链接拦截后前置注入规则".into();
+            req.prompt = "开始扫描".into();
+            req.env = vec![EnvPair {
+                key: "CURSOR_CONFIG_DIR".into(),
+                value: user_cursor.display().to_string(),
+            }];
+
+            let session = CursorSession::new(req, fake_cursor);
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+            session.run_events(EventSink::Channel(ev_tx)).await;
+
+            let mut degraded = Vec::new();
+            let mut completed = false;
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    AgentEvent::CapabilityDegraded(r) => degraded.push(r),
+                    AgentEvent::Completed(_) => completed = true,
+                    AgentEvent::Failed(e) => panic!("符号链接降级 ACP 会话不应失败: {e}"),
+                    _ => {}
+                }
+            }
+            assert_eq!(degraded, vec!["cursor_temp_rule_readonly_fallback"]);
+            assert!(completed);
+            assert_eq!(
+                std::fs::read_dir(&outside_rules).unwrap().count(),
+                0,
+                "端到端 ACP 会话同样绝不可穿透符号链接写入外部目录"
+            );
+            let dumped: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&prompt_dump).unwrap()).unwrap();
+            let sent = dumped["prompt_text"].as_str().unwrap();
+            assert!(sent.contains("[System Instructions]"));
+            assert!(sent.contains("符号链接拦截后前置注入规则"));
+            assert!(sent.contains("开始扫描"));
+        }
+    }
+
+    #[test]
+    fn cursor_ephemeral_rule_handles_concurrent_dir_creation_without_false_degradation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("concurrent-ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // 多线程经 Barrier 同步起跑，验证 `create_dir` 返回 AlreadyExists 时无误降级且全部成功落盘
+        let workers = 8usize;
+        let barrier = Arc::new(std::sync::Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+
+        for i in 0..workers {
+            let ws_clone = ws.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let guard = make_cursor_around_session_open(format!("并发规则-{i}"), tx);
+                b.wait();
+                let cleanup = guard(&ws_clone).unwrap();
+                // 确认没有触发任何误降级事件
+                assert!(
+                    rx.try_recv().is_err(),
+                    "并发建目录不应误触发 cursor_temp_rule_readonly_fallback"
+                );
+                // 等待全部线程完成写入后再各自释放，模拟真实并发重叠会话
+                b.wait();
+                cleanup();
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // 所有会话清理完成后，确认工作区内零 `.mdc` 文件残留，且已新建的空目录全部回收（若仍有目录也不含残留文件）
+        if ws.join(".cursor/rules").exists() {
+            assert_eq!(
+                std::fs::read_dir(ws.join(".cursor/rules")).unwrap().count(),
+                0,
+                "所有并发会话清理后不得遗留任何 .mdc 文件"
+            );
+        }
+
+        // 已存在真实目录场景：`ensure_real_subdir` 返回 Ok(false)，绝不误删用户已有目录
+        let existing_ws = tmp.path().join("existing-concurrent-ws");
+        std::fs::create_dir_all(existing_ws.join(".cursor/rules")).unwrap();
+        assert!(!ensure_real_subdir(&existing_ws.join(".cursor")).unwrap());
+        assert!(!ensure_real_subdir(&existing_ws.join(".cursor/rules")).unwrap());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cleanup = make_cursor_around_session_open("保留已有目录".into(), tx)(&existing_ws)
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        cleanup();
+        assert!(existing_ws.join(".cursor/rules").is_dir());
+    }
+
+    #[tokio::test]
+    async fn cursor_acp_runtime_write_failure_retries_with_prepended_system_prompt() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let user_cursor = tmp.path().join("user-cursor-toctou");
+            std::fs::create_dir_all(&user_cursor).unwrap();
+
+            let ws = tmp.path().join("ws-toctou");
+            std::fs::create_dir_all(&ws).unwrap();
+
+            struct RestorePerms(PathBuf);
+            impl Drop for RestorePerms {
+                fn drop(&mut self) {
+                    let _ = std::fs::set_permissions(
+                        &self.0,
+                        std::fs::Permissions::from_mode(0o755),
+                    );
+                }
+            }
+            let _restore = RestorePerms(ws.clone());
+
+            let stage = tmp.path().join("stage-toctou");
+            let state_dump = tmp.path().join("toctou-state.json");
+            let fake_cursor = tmp.path().join("fake-cursor-toctou");
+            // 首次 initialize 返回前把工作区权限切为 0555，精确模拟“预检可写但运行期 around_session_open 写盘失败”的 TOCTOU
+            write_executable(
+                &fake_cursor,
+                &format!(
+                    r#"#!/usr/bin/env python3
+import json, os, sys
+
+state_file = {state:?}
+ws_dir = {ws:?}
+args = sys.argv[1:]
+if args == ["acp", "--help"]:
+    print("Usage: cursor-agent acp")
+    sys.exit(0)
+if "acp" in args:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        mid = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params", {{}})
+        if method == "initialize":
+            data = {{"init_count": 0, "prompt_text": ""}}
+            if os.path.exists(state_file):
+                with open(state_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            data["init_count"] += 1
+            with open(state_file, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            if data["init_count"] == 1:
+                # 在首次 around_session_open 执行前把工作区改为只读，触发运行期写盘失败闭环
+                os.chmod(ws_dir, 0o555)
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
+        elif method == "session/new":
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"cur-toctou-2"}}}}), flush=True)
+        elif method == "session/set_model":
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}), flush=True)
+        elif method == "session/prompt":
+            with open(state_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            data["prompt_text"] = params["prompt"][0]["text"]
+            with open(state_file, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"cur-toctou-2","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"retry-ok"}}}}}}}}), flush=True)
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+"#,
+                    state = state_dump.display().to_string(),
+                    ws = ws.display().to_string()
+                ),
+            );
+
+            let mut req = base_exec_request(&ws, &stage.display().to_string());
+            req.system_prompt = "运行期写盘失败必须保留的系统指令".into();
+            req.prompt = "执行核心任务".into();
+            req.env = vec![EnvPair {
+                key: "CURSOR_CONFIG_DIR".into(),
+                value: user_cursor.display().to_string(),
+            }];
+
+            let session = CursorSession::new(req, fake_cursor);
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+            session.run_events(EventSink::Channel(ev_tx)).await;
+
+            let mut degraded = Vec::new();
+            let mut text = String::new();
+            let mut completed = false;
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    AgentEvent::CapabilityDegraded(r) => degraded.push(r),
+                    AgentEvent::TextDelta(t) => text.push_str(&t),
+                    AgentEvent::Completed(_) => completed = true,
+                    AgentEvent::Failed(e) => panic!("运行期降级重试 ACP 会话不应失败: {e}"),
+                    _ => {}
+                }
+            }
+
+            assert_eq!(degraded, vec!["cursor_temp_rule_readonly_fallback"]);
+            assert_eq!(text, "retry-ok");
+            assert!(completed);
+
+            let dumped: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&state_dump).unwrap()).unwrap();
+            assert_eq!(
+                dumped["init_count"], 2,
+                "应经历首次 spawn 安全回收 + 降级重试第二次 spawn"
+            );
+            let sent_prompt = dumped["prompt_text"].as_str().unwrap();
+            assert!(sent_prompt.contains("[System Instructions]"));
+            assert!(sent_prompt.contains("运行期写盘失败必须保留的系统指令"));
+            assert!(sent_prompt.contains("[User Task]"));
+            assert!(sent_prompt.contains("执行核心任务"));
+            assert!(!ws.join(".cursor").exists());
+            assert!(!stage.join("overlay-cursor").exists());
         }
     }
 }
