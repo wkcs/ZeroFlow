@@ -551,8 +551,8 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               agentRuntime,
               subNodeCount: n.workflow?.nodes?.length ?? 0,
               artifactCount: n.artifacts?.length ?? 0,
-              hasReviewGate: Boolean(n.review_gate),
-              reviewRequired: Boolean(n.review_gate?.required),
+              hasReviewGate: Boolean(n.review_gate ?? n.human_review),
+              reviewRequired: Boolean((n.review_gate ?? n.human_review)?.required),
               hasWhen: Boolean(n.when?.trim()),
               worktreeMode: n.worktree,
               hasFailurePolicy: Boolean(n.on_failure),
@@ -1266,11 +1266,21 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           if (n.id !== selectedNodeId) return n;
           const copy: StudioNodeData = {
             ...n,
+            acceptance_criteria: n.acceptance_criteria
+              ? [...n.acceptance_criteria]
+              : undefined,
             outputs: n.outputs ? n.outputs.map((p) => ({ ...p })) : undefined,
             artifacts: n.artifacts ? n.artifacts.map((a) => ({ ...a })) : undefined,
-            review_gate: n.review_gate
-              ? { ...n.review_gate, artifacts: [...n.review_gate.artifacts] }
+            review_gate: (n.review_gate ?? n.human_review)
+              ? {
+                  ...(n.review_gate ?? n.human_review)!,
+                  artifacts: [...((n.review_gate ?? n.human_review)!.artifacts ?? [])],
+                  checklist: (n.review_gate ?? n.human_review)!.checklist
+                    ? [...(n.review_gate ?? n.human_review)!.checklist!]
+                    : undefined,
+                }
               : undefined,
+            human_review: undefined,
             on_failure: n.on_failure ? { ...n.on_failure } : undefined,
             constraints: n.constraints
               ? {

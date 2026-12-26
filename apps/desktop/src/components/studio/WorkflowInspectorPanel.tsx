@@ -274,6 +274,14 @@ export function WorkflowInspectorPanel({
   onUpdateDoc,
 }: Props) {
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  const [criteriaDraft, setCriteriaDraft] = useState(() =>
+    (doc.acceptance_criteria ?? []).join("\n")
+  );
+
+  // 切换工作流或外部修改时同步验收标准草稿，避免编辑换行时光标跳动
+  useEffect(() => {
+    setCriteriaDraft((doc.acceptance_criteria ?? []).join("\n"));
+  }, [doc.id, (doc.acceptance_criteria ?? []).join("\n")]);
 
   const idValid = isValidSlug(doc.id ?? "");
   const orchAgentNorm = normalizeAgentId(doc.orchestrator?.agent);
@@ -379,11 +387,43 @@ export function WorkflowInspectorPanel({
             rows={2}
             value={doc.description ?? ""}
             disabled={readOnly}
-            placeholder="适用场景与目标（可选）"
+            placeholder="适用场景与背景说明（可选）"
             onChange={(e) => {
               const val = e.target.value;
               onUpdateDoc((d) => {
                 d.description = val.trim() ? val : undefined;
+              });
+            }}
+          />
+        </Field>
+
+        <Field label="工作流目标">
+          <Textarea
+            rows={2}
+            value={doc.goal ?? ""}
+            disabled={readOnly}
+            placeholder="以结果和价值描述该工作流要达成的最终目标"
+            onChange={(e) => {
+              const val = e.target.value;
+              onUpdateDoc((d) => {
+                d.goal = val.trim() ? val : undefined;
+              });
+            }}
+          />
+        </Field>
+
+        <Field label="验收标准">
+          <Textarea
+            rows={3}
+            value={criteriaDraft}
+            disabled={readOnly}
+            placeholder="每行一条可客观核验的验收标准（可选）"
+            onChange={(e) => {
+              const val = e.target.value;
+              setCriteriaDraft(val);
+              const lines = val.split("\n").map((s) => s.trim()).filter(Boolean);
+              onUpdateDoc((d) => {
+                d.acceptance_criteria = lines.length > 0 ? lines : undefined;
               });
             }}
           />

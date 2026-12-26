@@ -39,15 +39,18 @@ export interface StudioOrchestratorSpec {
 export interface StudioArtifact {
   name: string;
   type: ArtifactType;
+  description?: string;
   template?: string;
   path: string;
   required?: boolean;
+  review_required?: boolean;
 }
 
 export interface StudioReviewGate {
   artifacts: string[];
   required: boolean;
   title?: string;
+  checklist?: string[];
 }
 
 export interface StudioFailurePolicy {
@@ -92,8 +95,12 @@ export interface StudioNodeData {
   when?: string;
   agent?: string;
   worktree?: WorktreeMode;
+  goal?: string;
+  acceptance_criteria?: string[];
   artifacts?: StudioArtifact[];
   review_gate?: StudioReviewGate;
+  /** 兼容 v5.0 DSL 中的 human_review 别名，规范化时自动合并至 review_gate */
+  human_review?: StudioReviewGate;
   on_failure?: StudioFailurePolicy;
   plan_source?: string;
   constraints?: StudioDynamicConstraints;
@@ -116,6 +123,8 @@ export interface StudioWorkflowDoc {
   name: string;
   version: string;
   description?: string;
+  goal?: string;
+  acceptance_criteria?: string[];
   inputs?: Record<string, StudioInputSpec>;
   orchestrator: StudioOrchestratorSpec;
   // Legacy / forbidden shared overrides (stripped on edit/publish)
@@ -409,6 +418,15 @@ function sanitizeNodeRecursive(node: StudioNodeData): {
     if (node.join_policy && node.join_policy !== "all_success") {
       clean.join_policy = node.join_policy;
     }
+    if (node.goal && node.goal.trim()) {
+      clean.goal = node.goal.trim();
+    }
+    if (node.acceptance_criteria && node.acceptance_criteria.length > 0) {
+      const criteria = node.acceptance_criteria.map((s) => s.trim()).filter(Boolean);
+      if (criteria.length > 0) {
+        clean.acceptance_criteria = criteria;
+      }
+    }
   }
 
   if (node.depends_on && node.depends_on.length > 0) {
@@ -433,29 +451,42 @@ function sanitizeNodeRecursive(node: StudioNodeData): {
           type: art.type || "markdown",
           path: art.path,
         };
+        if (art.description && art.description.trim()) {
+          entry.description = art.description.trim();
+        }
         if (entry.type === "markdown" && art.template && art.template.trim()) {
           entry.template = art.template.trim();
         }
         if (art.required === false) {
           entry.required = false;
         }
+        if (art.review_required === true) {
+          entry.review_required = true;
+        }
         return entry;
       });
     }
 
-    if (node.review_gate) {
+    const rawGate = node.review_gate ?? node.human_review;
+    if (rawGate) {
       const rg: StudioReviewGate = {
         artifacts: Array.from(
           new Set(
-            (node.review_gate.artifacts ?? [])
+            (rawGate.artifacts ?? [])
               .map((a) => a.trim())
               .filter(Boolean)
           )
         ),
-        required: node.review_gate.required ?? true,
+        required: rawGate.required ?? true,
       };
-      if (node.review_gate.title && node.review_gate.title.trim()) {
-        rg.title = node.review_gate.title.trim();
+      if (rawGate.title && rawGate.title.trim()) {
+        rg.title = rawGate.title.trim();
+      }
+      if (rawGate.checklist && rawGate.checklist.length > 0) {
+        const checklist = rawGate.checklist.map((s) => s.trim()).filter(Boolean);
+        if (checklist.length > 0) {
+          rg.checklist = checklist;
+        }
       }
       clean.review_gate = rg;
     }
@@ -619,6 +650,17 @@ export function sanitizeWorkflowDoc(doc: StudioWorkflowDoc): {
 
   if (doc.description && doc.description.trim()) {
     clean.description = doc.description;
+  }
+
+  if (doc.goal && doc.goal.trim()) {
+    clean.goal = doc.goal.trim();
+  }
+
+  if (doc.acceptance_criteria && doc.acceptance_criteria.length > 0) {
+    const criteria = doc.acceptance_criteria.map((s) => s.trim()).filter(Boolean);
+    if (criteria.length > 0) {
+      clean.acceptance_criteria = criteria;
+    }
   }
 
   if (doc.inputs && Object.keys(doc.inputs).length > 0) {

@@ -103,6 +103,19 @@ export function NodeInspectorPanel({
   const [customReviewArt, setCustomReviewArt] = useState("");
   const [showOverridePanel, setShowOverridePanel] = useState(false);
   const [expandedArtIdx, setExpandedArtIdx] = useState<number | null>(null);
+  const effectiveReviewGate = node.review_gate ?? node.human_review;
+  const nodeCriteriaJoined = (node.acceptance_criteria ?? []).join("\n");
+  const reviewChecklistJoined = (effectiveReviewGate?.checklist ?? []).join("\n");
+  const [criteriaDraft, setCriteriaDraft] = useState(nodeCriteriaJoined);
+  const [checklistDraft, setChecklistDraft] = useState(reviewChecklistJoined);
+
+  useEffect(() => {
+    setCriteriaDraft(nodeCriteriaJoined);
+  }, [node.id, nodeCriteriaJoined]);
+
+  useEffect(() => {
+    setChecklistDraft(reviewChecklistJoined);
+  }, [node.id, reviewChecklistJoined]);
 
   useEffect(() => {
     setIdDraftState({ forId: node.id, value: node.id });
@@ -255,8 +268,8 @@ export function NodeInspectorPanel({
 
   const upstreamArtifactRefs = allArtifactRefs.filter((r) => r.nodeId !== node.id);
 
-  const reviewGateEnabled = Boolean(node.review_gate);
-  const reviewArtifacts = node.review_gate?.artifacts ?? [];
+  const reviewGateEnabled = Boolean(effectiveReviewGate);
+  const reviewArtifacts = effectiveReviewGate?.artifacts ?? [];
   const onFailureEnabled = Boolean(node.on_failure);
   const allowedAgents = node.constraints?.allowed_agents ?? [];
 
@@ -296,10 +309,12 @@ export function NodeInspectorPanel({
     const clean = name.trim();
     if (!clean) return;
     onMutateNode((t) => {
-      const current = t.review_gate ?? { artifacts: [], required: true };
+      const base = t.review_gate ?? t.human_review ?? { artifacts: [], required: true };
+      const current = { ...base, artifacts: [...(base.artifacts ?? [])] };
       const list = current.artifacts ?? [];
       const next = list.includes(clean) ? list.filter((x) => x !== clean) : [...list, clean];
       t.review_gate = { ...current, artifacts: next };
+      delete t.human_review;
     });
   };
 
@@ -422,6 +437,38 @@ export function NodeInspectorPanel({
                   const val = e.target.value;
                   onMutateNode((t) => {
                     t.name = val;
+                  });
+                }}
+              />
+            </Field>
+
+            <Field label="节点目标">
+              <Textarea
+                rows={2}
+                value={node.goal ?? ""}
+                disabled={readOnly}
+                placeholder="明确本节点要达成的目标与预期结果"
+                onChange={(e) => {
+                  const val = e.target.value;
+                  onMutateNode((t) => {
+                    t.goal = val.trim() ? val : undefined;
+                  });
+                }}
+              />
+            </Field>
+
+            <Field label="验收标准">
+              <Textarea
+                rows={2}
+                value={criteriaDraft}
+                disabled={readOnly}
+                placeholder="每行一条验收标准（可选）"
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setCriteriaDraft(val);
+                  const lines = val.split("\n").map((s) => s.trim()).filter(Boolean);
+                  onMutateNode((t) => {
+                    t.acceptance_criteria = lines.length > 0 ? lines : undefined;
                   });
                 }}
               />
@@ -894,6 +941,27 @@ export function NodeInspectorPanel({
                             </Field>
                           )}
 
+                          <Field label="说明">
+                            <Input
+                              value={art.description ?? ""}
+                              disabled={readOnly}
+                              placeholder="交付件用途与内容要求（可选）"
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                onMutateNode((t) => {
+                                  const list = [...(t.artifacts ?? [])];
+                                  if (list[idx]) {
+                                    list[idx] = {
+                                      ...list[idx],
+                                      description: val.trim() ? val : undefined,
+                                    };
+                                  }
+                                  t.artifacts = list;
+                                });
+                              }}
+                            />
+                          </Field>
+
                           <SwitchRow
                             label="必填交付件"
                             checked={art.required !== false}
@@ -908,6 +976,49 @@ export function NodeInspectorPanel({
                                   };
                                 }
                                 t.artifacts = list;
+                              });
+                            }}
+                          />
+
+                          <SwitchRow
+                            label="需人工审核"
+                            checked={Boolean(
+                              art.review_required ||
+                                (art.name.trim() && reviewArtifacts.includes(art.name.trim()))
+                            )}
+                            disabled={readOnly}
+                            onChange={(checked) => {
+                              onMutateNode((t) => {
+                                const list = [...(t.artifacts ?? [])];
+                                const artName = list[idx]?.name?.trim() ?? "";
+                                if (list[idx]) {
+                                  list[idx] = {
+                                    ...list[idx],
+                                    review_required: checked ? true : undefined,
+                                  };
+                                }
+                                t.artifacts = list;
+                                if (!artName) return;
+                                const baseGate = t.review_gate ?? t.human_review;
+                                if (checked) {
+                                  const curList = baseGate?.artifacts ?? [];
+                                  const nextList = Array.from(new Set([...curList, artName]));
+                                  t.review_gate = {
+                                    ...(baseGate ?? { required: true }),
+                                    artifacts: nextList,
+                                    required: baseGate?.required ?? true,
+                                  };
+                                  delete t.human_review;
+                                } else if (baseGate) {
+                                  const nextList = (baseGate.artifacts ?? []).filter(
+                                    (a) => a !== artName
+                                  );
+                                  t.review_gate = {
+                                    ...baseGate,
+                                    artifacts: nextList,
+                                  };
+                                  delete t.human_review;
+                                }
                               });
                             }}
                           />
@@ -928,40 +1039,90 @@ export function NodeInspectorPanel({
               onChange={(enabled) => {
                 onMutateNode((t) => {
                   if (enabled) {
+                    const base = t.review_gate ?? t.human_review;
                     t.review_gate = {
+                      ...(base ?? {}),
                       artifacts: (t.artifacts ?? []).map((a) => a.name).filter(Boolean),
                       required: true,
-                      title: `请评审「${t.name}」产物`,
+                      title: base?.title ?? `请评审「${t.name}」产物`,
                     };
+                    delete t.human_review;
                   } else {
                     delete t.review_gate;
+                    delete t.human_review;
+                    if (t.artifacts) {
+                      t.artifacts = t.artifacts.map((a) => ({
+                        ...a,
+                        review_required: undefined,
+                      }));
+                    }
                   }
                 });
               }}
             />
 
-            {reviewGateEnabled && node.review_gate && (
+            <div className="zf-studio-empty-hint">
+              人工审核由节点 Agent 主动通过 <code className="zf-mono">zf_review_request</code> 发起，
+              <code className="zf-mono">zf node finish</code> 自动核验审核交付件
+            </div>
+
+            {reviewGateEnabled && effectiveReviewGate && (
               <div className="zf-override-group-body">
                 <SwitchRow
                   label="强制阻塞"
-                  checked={node.review_gate.required}
+                  checked={effectiveReviewGate.required}
                   disabled={readOnly}
                   onChange={(checked) => {
                     onMutateNode((t) => {
-                      if (t.review_gate) t.review_gate.required = checked;
+                      const base = t.review_gate ?? t.human_review;
+                      if (base) {
+                        t.review_gate = { ...base, required: checked };
+                        delete t.human_review;
+                      }
                     });
                   }}
                 />
 
                 <Field label="评审标题">
                   <Input
-                    value={node.review_gate.title ?? ""}
+                    value={effectiveReviewGate.title ?? ""}
                     disabled={readOnly}
                     placeholder="请评审技术方案"
                     onChange={(e) => {
                       const val = e.target.value;
                       onMutateNode((t) => {
-                        if (t.review_gate) t.review_gate.title = val.trim() ? val : undefined;
+                        const base = t.review_gate ?? t.human_review;
+                        if (base) {
+                          t.review_gate = {
+                            ...base,
+                            title: val.trim() ? val : undefined,
+                          };
+                          delete t.human_review;
+                        }
+                      });
+                    }}
+                  />
+                </Field>
+
+                <Field label="评审检查清单">
+                  <Textarea
+                    rows={2}
+                    value={checklistDraft}
+                    disabled={readOnly}
+                    placeholder="每行一条供人类评审员核对的检查项（可选）"
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setChecklistDraft(val);
+                      const lines = val.split("\n").map((s) => s.trim()).filter(Boolean);
+                      onMutateNode((t) => {
+                        const base = t.review_gate ?? t.human_review;
+                        if (base) {
+                          t.review_gate = {
+                            ...base,
+                            checklist: lines.length > 0 ? lines : undefined,
+                          };
+                          delete t.human_review;
+                        }
                       });
                     }}
                   />
