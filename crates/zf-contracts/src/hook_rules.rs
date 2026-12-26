@@ -178,27 +178,41 @@ pub fn evaluate_pre_tool(
     }
 
     // 4b. 工作流声明的禁止写入路径护栏（security_floor.forbidden_write_paths）
-    for forbidden in &opts.forbidden_write_paths {
-        let clean_prefix = forbidden.trim();
-        if clean_prefix.is_empty() {
-            continue;
-        }
-        let hit = if is_shell_tool(trimmed_tool) {
-            extract_shell_command(arguments_json)
-                .is_some_and(|cmd| shell_mutates_rel_prefix(&cmd, clean_prefix))
-        } else if is_file_mutation_tool(trimmed_tool) {
-            file_tool_targets_rel_prefix(
-                arguments_json,
-                opts.workspace_root.as_deref(),
-                clean_prefix,
-            )
-        } else {
-            false
-        };
-        if hit {
-            return PreToolVerdict::Deny(format!(
-                "工作流安全策略禁止向业务工作区路径 `{clean_prefix}` 写入或修改文件！请将中间产物写入 `$ZF_STAGE_DIR` 并通过 `zf artifact register` 正式登记。"
-            ));
+    if !opts.forbidden_write_paths.is_empty() {
+        let is_shell = is_shell_tool(trimmed_tool);
+        let is_file_mut = !is_shell && is_file_mutation_tool(trimmed_tool);
+        if is_shell || is_file_mut {
+            let shell_cmd = if is_shell {
+                extract_shell_command(arguments_json)
+            } else {
+                None
+            };
+            for forbidden in &opts.forbidden_write_paths {
+                let clean_prefix = forbidden.trim();
+                if clean_prefix.is_empty() {
+                    continue;
+                }
+                let hit = if is_shell {
+                    shell_cmd.as_deref().is_some_and(|cmd| {
+                        shell_mutates_rel_prefix_in_workspace(
+                            cmd,
+                            opts.workspace_root.as_deref(),
+                            clean_prefix,
+                        )
+                    })
+                } else {
+                    file_tool_targets_rel_prefix(
+                        arguments_json,
+                        opts.workspace_root.as_deref(),
+                        clean_prefix,
+                    )
+                };
+                if hit {
+                    return PreToolVerdict::Deny(format!(
+                        "工作流安全策略禁止向业务工作区路径 `{clean_prefix}` 写入或修改文件！请将中间产物写入 `$ZF_STAGE_DIR` 并通过 `zf artifact register` 正式登记。"
+                    ));
+                }
+            }
         }
     }
 
@@ -783,52 +797,88 @@ fn extract_shell_command(args_json: &str) -> Option<String> {
 ///
 /// 精确区分：
 /// - 放行：`cat .zeroflow/flows/1/README.md`、`Get-Content .zeroflow/...`、`rg .zeroflow src/`、
-///   `cat << 'EOF' > $ZF_STAGE_DIR/doc.md`（正文提到 `.zeroflow` 但重定向目标不在 `.zeroflow`）；
-/// - 拦截：`echo x > .zeroflow/...`、`rm -rf .zeroflow`、`Remove-Item .zeroflow`、`Set-Content .zeroflow/...`、
-///   `cd .zeroflow && rm ...`、`python -c "open('.zeroflow/x','w').write('y')"` 等。
+///   `cat << 'EOF' > $ZF_STAGE_DIR/doc.md`（正文提到 `.zeroflow` 但重定向目标不在 `.zeroflow`）、
+///   `cd .zeroflow && ls 2>/dev/null`；
+/// - 拦截：`echo x > .zeroflow/...`、`echo x >| .zeroflow/...`、`rm -rf .zeroflow`、`Remove-Item .zeroflow`、
+///   `Set-Content .zeroflow/...`、`cd .zeroflow && rm ...`、`python -c "open('.zeroflow/x','w').write('y')"` 等。
 pub fn shell_mutates_zeroflow(command: &str) -> bool {
     shell_mutates_with_matcher(
         command,
+        None,
         &|norm_lower| norm_lower.contains(".zeroflow"),
-        &|tok, _cwd| token_has_zeroflow(tok),
-        &|seg_norm_lower| seg_norm_lower.contains(".zeroflow"),
+        &|tok, cwd, cwd_in_target| token_has_zeroflow_with_cwd(tok, cwd, cwd_in_target),
+        &|seg_norm_lower, _cwd| seg_norm_lower.contains(".zeroflow"),
     )
 }
 
-/// 判断 Shell 命令是否试图修改/创建/删除工作区内给定相对路径前缀下的文件或目录。
+/// 判断 Shell 命令是否试图修改/创建/删除工作区内给定相对路径前缀下的文件或目录（无工作区根上下文版本）。
 ///
 /// 严格按路径段边界匹配（不误杀 `docs/superpowers-guide.md`），放行只读命令、heredoc 正文以及
 /// 指向 `$ZF_STAGE_DIR` 等非目标路径的重定向。
 pub fn shell_mutates_rel_prefix(command: &str, rel_prefix: &str) -> bool {
+    shell_mutates_rel_prefix_in_workspace(command, None, rel_prefix)
+}
+
+/// 在已知工作区根目录（可选）的上下文中，判断 Shell 命令是否试图修改/创建/删除
+/// `workspace_root/<rel_prefix>` 目录树内的文件或目录。
+///
+/// 当提供 `workspace_root` 时，绝对路径先经 `strip_workspace_prefix` 精确剥离工作区根，
+/// 既放行工作区外暂存目录（如 `/var/tmp/zf-stage-123/docs/superpowers/...`）及工作区内嵌套同名目录
+/// （如 `/ws/packages/foo/docs/superpowers/...`），又精准拦截 `/ws/docs/superpowers/...`。
+pub fn shell_mutates_rel_prefix_in_workspace(
+    command: &str,
+    workspace_root: Option<&Path>,
+    rel_prefix: &str,
+) -> bool {
     let Some(prefix_segs) = normalize_rel_prefix_segments(rel_prefix) else {
         return false;
     };
     let needle = prefix_segs.join("/");
     shell_mutates_with_matcher(
         command,
+        workspace_root,
         &|norm_lower| prefix_segs.iter().all(|seg| norm_lower.contains(seg.as_str())),
-        &|tok, cwd| token_targets_rel_prefix_with_cwd(tok, cwd, &prefix_segs),
-        &|seg_norm_lower| text_contains_prefix_boundary(seg_norm_lower, &needle),
+        &|tok, cwd, _cwd_in_target| {
+            token_targets_rel_prefix_with_cwd(tok, cwd, workspace_root, &prefix_segs)
+        },
+        &|seg_norm_lower, cwd| {
+            if text_contains_prefix_boundary(seg_norm_lower, &needle) {
+                return true;
+            }
+            // 若已 `cd` 进入受保护前缀的父目录（如 `cd docs`），内联脚本按剩余相对前缀（`superpowers`）匹配
+            if let ShellCwd::WorkspaceRel(cur) = cwd {
+                if !cur.is_empty()
+                    && cur.len() < prefix_segs.len()
+                    && prefix_segs[..cur.len()] == cur[..]
+                {
+                    let rem = prefix_segs[cur.len()..].join("/");
+                    return text_contains_prefix_boundary(seg_norm_lower, &rem);
+                }
+            }
+            false
+        },
     )
 }
 
 /// Shell 命令分段扫描时的逻辑工作目录状态。
+#[derive(Clone)]
 enum ShellCwd {
     /// 相对工作区根的路径段（空列表表示仍在工作区根目录）。
     WorkspaceRel(Vec<String>),
-    /// 明确的绝对目录路径（由 `cd /abs/...` 进入）。
+    /// 明确的绝对目录路径（未提供 `workspace_root` 时由 `cd /abs/...` 进入）。
     Absolute(PathBuf),
-    /// 外部或不可静态解析的目录（如 `cd`、`cd -`、`cd $ZF_STAGE_DIR`、`cd ../outside`）。
+    /// 工作区外或不可静态解析的目录（如 `cd`、`cd -`、`cd $ZF_STAGE_DIR`、`cd ../outside` 或工作区外绝对路径）。
     External,
 }
 
 /// 通用 Shell 写操作检测引擎：共享 heredoc 剥离、输出重定向检查、命令分段、`cd`/`pushd` 追踪、
-/// 破坏性命令识别、脚本内联写入与 PowerShell 静态 .NET 写 API 检测。
+/// 破坏性命令与 `git` 全局选项识别、脚本内联写入与 PowerShell 静态 .NET 写 API 检测。
 fn shell_mutates_with_matcher(
     command: &str,
+    workspace_root: Option<&Path>,
     quick_match: &dyn Fn(&str) -> bool,
-    token_matches: &dyn Fn(&str, &ShellCwd) -> bool,
-    seg_text_matches: &dyn Fn(&str) -> bool,
+    token_matches: &dyn Fn(&str, &ShellCwd, bool) -> bool,
+    seg_text_matches: &dyn Fn(&str, &ShellCwd) -> bool,
 ) -> bool {
     let all_norm_lower = command.replace('\\', "/").to_ascii_lowercase();
     if !quick_match(&all_norm_lower) {
@@ -853,62 +903,80 @@ fn shell_mutates_with_matcher(
             continue;
         }
 
-        // 先检查本段输出重定向（覆盖空命令截断 `> target` 及随 `cd` 变化的相对重定向）
-        if cwd_in_target && has_unquoted_redirection(trimmed) {
-            return true;
-        }
+        // 先检查本段输出重定向（按目标路径结合当前 cwd 精确判定：拦截落入受保护目录的重定向，放行 >$ZF_STAGE_DIR 与 2>/dev/null）
         if has_redirection_matching(trimmed, &|target| {
-            token_matches(&target.to_ascii_lowercase(), &cwd)
+            token_matches(target, &cwd, cwd_in_target)
         }) {
             return true;
         }
 
         let seg_lower = trimmed.to_ascii_lowercase();
         let seg_norm_lower = seg_lower.replace('\\', "/");
-        let tokens = tokenize_shell_segment(&seg_lower);
-        let Some(first) = first_effective_cmd(&tokens) else {
+        // 保留原始大小写分词，用于区分 `git -C` 与 `git -c` 及保留大小写敏感工作区路径
+        let tokens = tokenize_shell_segment(trimmed);
+        let Some((first_raw, cmd_idx)) = first_effective_cmd_with_index(&tokens) else {
             continue;
         };
+        let first = first_raw.to_ascii_lowercase();
+        let cmd_args = &tokens[cmd_idx + 1..];
 
         // 检查是否 cd / pushd 进入或离开了受保护路径
-        if matches!(first, "cd" | "pushd" | "set-location" | "sl" | "chdir") {
-            update_shell_cwd(&tokens, &mut cwd, &mut cwd_in_target, token_matches);
+        if matches!(
+            first.as_str(),
+            "cd" | "pushd" | "set-location" | "sl" | "chdir"
+        ) {
+            update_shell_cwd(
+                cmd_args,
+                &mut cwd,
+                &mut cwd_in_target,
+                workspace_root,
+                token_matches,
+            );
             continue;
         }
 
-        // 如果前序命令已进入受保护目录，则后续任何写/删/脚本写一律拦截
+        // 如果前序命令已进入受保护目录，则后续非 git 写/删命令与脚本写一律拦截（git 留待下方按子命令精准判定）
         if cwd_in_target
-            && (is_mutating_shell_cmd(first, &tokens)
-                || is_script_write_invocation(first, &seg_lower))
+            && ((first != "git" && is_mutating_shell_cmd(&first, cmd_args))
+                || is_script_write_invocation(&first, &seg_lower))
         {
             return true;
         }
 
         // a. 明确的写/删/改命令 + 参数指向受保护路径
-        if is_mutating_shell_cmd(first, &tokens) {
-            // `git commit -m "..."` 等不修改受保护文件；但 `git rm`/`git clean`/`git checkout`/`git restore`/`git mv` 指向目标要拦截
+        if is_mutating_shell_cmd(&first, cmd_args) {
+            // `git commit -m "..."` / `git status` 等不修改受保护文件；但 `git rm`/`clean`/`checkout`/`restore`/`mv` 指向目标要拦截
             if first == "git" {
-                let sub = tokens.get(1).map(|s| s.as_str()).unwrap_or("");
-                if matches!(sub, "rm" | "clean" | "checkout" | "restore" | "mv")
-                    && tokens
-                        .iter()
-                        .skip(2)
-                        .any(|t| token_matches_with_kv(t, &cwd, token_matches))
-                {
-                    return true;
+                if let Some((sub, sub_args, git_cwd, git_in_target)) = resolve_git_invocation(
+                    cmd_args,
+                    &cwd,
+                    cwd_in_target,
+                    workspace_root,
+                    token_matches,
+                ) {
+                    if matches!(sub.as_str(), "rm" | "clean" | "checkout" | "restore" | "mv") {
+                        // `git clean` 在无路径参数时作用于整个目标工作目录
+                        if sub == "clean" && git_in_target {
+                            return true;
+                        }
+                        if sub_args.iter().any(|t| {
+                            token_matches_with_kv(t, &git_cwd, git_in_target, token_matches)
+                        }) {
+                            return true;
+                        }
+                    }
                 }
-            } else if tokens
+            } else if cmd_args
                 .iter()
-                .skip(1)
-                .any(|t| token_matches_with_kv(t, &cwd, token_matches))
+                .any(|t| token_matches_with_kv(t, &cwd, cwd_in_target, token_matches))
             {
                 return true;
             }
         }
 
         // b. 内联脚本解释器（python/node/perl/ruby/pwsh/powershell）与 PowerShell .NET 静态文件写 API
-        if seg_text_matches(&seg_norm_lower) {
-            if is_script_write_invocation(first, &seg_lower) {
+        if seg_text_matches(&seg_norm_lower, &cwd) {
+            if is_script_write_invocation(&first, &seg_lower) {
                 return true;
             }
             if seg_lower.contains("::write")
@@ -925,33 +993,107 @@ fn shell_mutates_with_matcher(
     false
 }
 
+/// 解析 `git` 命令的参数，跳过常见全局选项（`-C <dir>`、`-c <k=v>`、`--git-dir <p>`、
+/// `--work-tree <p>`、`--no-pager`、`--literal-pathspecs` 等），定位真实子命令（小写）、
+/// 子命令参数以及叠加 `-C` 后的有效工作目录状态。
+fn resolve_git_invocation<'a>(
+    git_args: &'a [String],
+    base_cwd: &ShellCwd,
+    base_in_target: bool,
+    workspace_root: Option<&Path>,
+    token_matches: &dyn Fn(&str, &ShellCwd, bool) -> bool,
+) -> Option<(String, &'a [String], ShellCwd, bool)> {
+    let mut git_cwd = base_cwd.clone();
+    let mut git_in_target = base_in_target;
+    let mut i = 0;
+
+    while i < git_args.len() {
+        let tok = git_args[i].as_str();
+        if tok == "-C" {
+            if let Some(dir) = git_args.get(i + 1) {
+                apply_cd_target(
+                    dir,
+                    &mut git_cwd,
+                    &mut git_in_target,
+                    workspace_root,
+                    token_matches,
+                );
+                i += 2;
+                continue;
+            }
+            return None;
+        }
+        if tok.starts_with("-C") && tok.len() > 2 {
+            let dir = tok[2..].trim_start_matches('=');
+            if !dir.is_empty() {
+                apply_cd_target(
+                    dir,
+                    &mut git_cwd,
+                    &mut git_in_target,
+                    workspace_root,
+                    token_matches,
+                );
+            }
+            i += 1;
+            continue;
+        }
+        // 带独立参数的常见 git 全局选项
+        if matches!(
+            tok,
+            "-c" | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--super-prefix"
+                | "--config-env"
+                | "--exec-path"
+        ) {
+            i += 2;
+            continue;
+        }
+        // 其他全局开关或 `--opt=val` 形式选项
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some((
+            tok.to_ascii_lowercase(),
+            &git_args[i + 1..],
+            git_cwd,
+            git_in_target,
+        ));
+    }
+    None
+}
+
 /// 检查命令参数本身或其 `key=value` 右侧值（如 `dd of=docs/superpowers/x`）是否命中受保护路径。
 fn token_matches_with_kv(
     token: &str,
     cwd: &ShellCwd,
-    token_matches: &dyn Fn(&str, &ShellCwd) -> bool,
+    cwd_in_target: bool,
+    token_matches: &dyn Fn(&str, &ShellCwd, bool) -> bool,
 ) -> bool {
-    if token_matches(token, cwd) {
+    if token_matches(token, cwd, cwd_in_target) {
         return true;
     }
     if let Some((_, val)) = token.split_once('=') {
-        if !val.is_empty() && token_matches(val, cwd) {
+        if !val.is_empty() && token_matches(val, cwd, cwd_in_target) {
             return true;
         }
     }
     false
 }
 
-/// 根据 `cd` / `pushd` / `Set-Location` 命令更新逻辑工作目录与 `cwd_in_target` 状态。
+/// 根据 `cd` / `pushd` / `Set-Location` 的参数切片更新逻辑工作目录与 `cwd_in_target` 状态。
 fn update_shell_cwd(
-    tokens: &[String],
+    args: &[String],
     cwd: &mut ShellCwd,
     cwd_in_target: &mut bool,
-    token_matches: &dyn Fn(&str, &ShellCwd) -> bool,
+    workspace_root: Option<&Path>,
+    token_matches: &dyn Fn(&str, &ShellCwd, bool) -> bool,
 ) {
     // 提取首个有效目录参数（跳过 `-P` / `-L` / `-Path` 等开关）
     let mut dir_arg: Option<&str> = None;
-    for tok in tokens.iter().skip(1) {
+    for tok in args {
         if tok == "-" {
             // `cd -` 无法静态推断目标目录，置为外部目录状态
             *cwd = ShellCwd::External;
@@ -978,6 +1120,17 @@ fn update_shell_cwd(
         return;
     };
 
+    apply_cd_target(raw_dir, cwd, cwd_in_target, workspace_root, token_matches);
+}
+
+/// 将单个目录参数应用到逻辑工作目录 `cwd` 并刷新 `cwd_in_target`。
+fn apply_cd_target(
+    raw_dir: &str,
+    cwd: &mut ShellCwd,
+    cwd_in_target: &mut bool,
+    workspace_root: Option<&Path>,
+    token_matches: &dyn Fn(&str, &ShellCwd, bool) -> bool,
+) {
     let norm = raw_dir
         .trim()
         .trim_matches('"')
@@ -992,15 +1145,37 @@ fn update_shell_cwd(
     // 环境变量或家目录开头（如 `$ZF_STAGE_DIR`、`~`）：置为外部目录并直接校验自身
     if norm.starts_with('$') || norm.starts_with('~') {
         *cwd = ShellCwd::External;
-        *cwd_in_target = token_matches(&norm, &root_cwd);
+        *cwd_in_target = token_matches(&norm, &root_cwd, false);
         return;
     }
 
     // 绝对路径
-    if norm.starts_with('/') || is_windows_abs_path(&norm) {
+    let win_abs = is_windows_abs_path(&norm);
+    if norm.starts_with('/') || win_abs {
         let resolved = lexical_normalize(Path::new(&norm));
+        if let Some(ws) = workspace_root {
+            let ws_norm =
+                lexical_normalize(&PathBuf::from(ws.to_string_lossy().replace('\\', "/")));
+            if let Some(rel) = strip_workspace_prefix(&resolved, &ws_norm, win_abs) {
+                let rel_segs: Vec<String> = rel
+                    .components()
+                    .filter_map(|c| match c {
+                        Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+                        _ => None,
+                    })
+                    .collect();
+                let joined = rel_segs.join("/");
+                *cwd_in_target = !joined.is_empty() && token_matches(&joined, &root_cwd, false);
+                *cwd = ShellCwd::WorkspaceRel(rel_segs);
+            } else {
+                // 绝对路径落在工作区之外（如 `/var/tmp/zf-stage-123`），记为 External
+                *cwd = ShellCwd::External;
+                *cwd_in_target = false;
+            }
+            return;
+        }
         let resolved_str = resolved.to_string_lossy().replace('\\', "/");
-        *cwd_in_target = token_matches(&resolved_str, &root_cwd);
+        *cwd_in_target = token_matches(&resolved_str, &root_cwd, false);
         *cwd = ShellCwd::Absolute(resolved);
         return;
     }
@@ -1008,12 +1183,13 @@ fn update_shell_cwd(
     // 在当前目录基础上叠加相对目录
     match cwd {
         ShellCwd::External => {
-            *cwd_in_target = false;
+            // 对 `.zeroflow` 等全局段保护会命中 true；对 `rel_prefix` 因 cwd 为 External 仍返回 false（继续放行 $ZF_STAGE_DIR）
+            *cwd_in_target = token_matches(&norm, cwd, false);
         }
         ShellCwd::Absolute(abs_base) => {
             let resolved = lexical_normalize(&abs_base.join(&norm));
             let resolved_str = resolved.to_string_lossy().replace('\\', "/");
-            *cwd_in_target = token_matches(&resolved_str, &root_cwd);
+            *cwd_in_target = token_matches(&resolved_str, &root_cwd, false);
             *abs_base = resolved;
         }
         ShellCwd::WorkspaceRel(rel_segs) => {
@@ -1039,7 +1215,7 @@ fn update_shell_cwd(
                 })
                 .collect();
             let joined = new_segs.join("/");
-            *cwd_in_target = !joined.is_empty() && token_matches(&joined, &root_cwd);
+            *cwd_in_target = !joined.is_empty() && token_matches(&joined, &root_cwd, false);
             *rel_segs = new_segs;
         }
     }
@@ -1057,14 +1233,94 @@ fn abs_path_contains_prefix_segs(resolved: &Path, prefix_segs: &[String]) -> boo
     segs.len() >= prefix_segs.len() && segs.windows(prefix_segs.len()).any(|w| w == prefix_segs)
 }
 
+/// 判断已词法规范化的绝对路径是否命中工作区相对前缀：
+/// - 已知 `workspace_root` 时，通过 `strip_workspace_prefix` 仅匹配工作区顶层相对前缀（工作区外路径与嵌套同名目录一律放行）；
+/// - 未知 `workspace_root` 时，退化为检查是否包含连续路径段 `prefix_segs`。
+fn abs_path_targets_rel_prefix(
+    resolved: &Path,
+    workspace_root: Option<&Path>,
+    prefix_segs: &[String],
+    win_abs: bool,
+) -> bool {
+    if let Some(ws) = workspace_root {
+        let ws_norm = lexical_normalize(&PathBuf::from(ws.to_string_lossy().replace('\\', "/")));
+        let Some(rel) = strip_workspace_prefix(resolved, &ws_norm, win_abs) else {
+            return false;
+        };
+        let segs: Vec<String> = rel
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect();
+        segs.len() >= prefix_segs.len() && segs[..prefix_segs.len()] == prefix_segs[..]
+    } else {
+        abs_path_contains_prefix_segs(resolved, prefix_segs)
+    }
+}
+
+/// 判断 Shell 参数 token（结合当前逻辑工作目录）是否落在 `.zeroflow` 目录树内。
+///
+/// 放行 `/dev/null`、`nul` 以及自身不含 `.zeroflow` 的 `$ZF_STAGE_DIR/...` / 外部绝对路径重定向，
+/// 同时拦截在 `.zeroflow` 目录内对相对路径的写入或重定向。
+fn token_has_zeroflow_with_cwd(token: &str, cwd: &ShellCwd, cwd_in_target: bool) -> bool {
+    let clean = token
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .replace('\\', "/");
+    if clean.is_empty() {
+        return false;
+    }
+    let clean_lower = clean.to_ascii_lowercase();
+    if clean_lower == "/dev/null" || clean_lower == "nul" {
+        return false;
+    }
+    if token_has_zeroflow(&clean_lower) {
+        return true;
+    }
+    // 绝对路径或环境变量/家目录路径且自身不含 `.zeroflow`，不受当前目录影响
+    if clean.starts_with('/')
+        || is_windows_abs_path(&clean)
+        || clean.starts_with('$')
+        || clean.starts_with('~')
+    {
+        return false;
+    }
+    match cwd {
+        ShellCwd::WorkspaceRel(rel_segs) => {
+            let mut base = PathBuf::new();
+            for s in rel_segs {
+                base.push(s);
+            }
+            base.push(&clean);
+            let resolved = lexical_normalize(&base);
+            resolved.components().any(|c| match c {
+                Component::Normal(seg) => seg.to_string_lossy().eq_ignore_ascii_case(".zeroflow"),
+                _ => false,
+            })
+        }
+        ShellCwd::Absolute(abs_base) => {
+            let resolved = lexical_normalize(&abs_base.join(&clean));
+            resolved.components().any(|c| match c {
+                Component::Normal(seg) => seg.to_string_lossy().eq_ignore_ascii_case(".zeroflow"),
+                _ => false,
+            })
+        }
+        ShellCwd::External => cwd_in_target && !clean.starts_with(".."),
+    }
+}
+
 /// 判断 Shell 参数 token（结合当前逻辑工作目录）是否指向给定工作区相对路径前缀。
 ///
 /// - 相对路径：在工作区目录内与 `cwd` 拼接规范化后严格按段前缀匹配；若当前已切入 `$ZF_STAGE_DIR` 等外部目录则放行；
-/// - 绝对路径：词法规范化后检查是否包含连续路径段 `prefix_segs`（等价于 `/<needle>` 结尾或 `/<needle>/` 包含）；
-/// - 环境变量/家目录开头（如 `$ZF_STAGE_DIR/...`）：不归属工作区相对前缀，自然放行。
+/// - 绝对路径：已知 `workspace_root` 时经 `strip_workspace_prefix` 精准校验顶层前缀，否则检查连续路径段 `prefix_segs`；
+/// - `/dev/null` 及环境变量/家目录开头（如 `$ZF_STAGE_DIR/...`）：不归属工作区相对前缀，自然放行。
 fn token_targets_rel_prefix_with_cwd(
     token: &str,
     cwd: &ShellCwd,
+    workspace_root: Option<&Path>,
     prefix_segs: &[String],
 ) -> bool {
     if prefix_segs.is_empty() {
@@ -1078,11 +1334,16 @@ fn token_targets_rel_prefix_with_cwd(
     if clean.is_empty() {
         return false;
     }
+    let clean_lower = clean.to_ascii_lowercase();
+    if clean_lower == "/dev/null" || clean_lower == "nul" {
+        return false;
+    }
 
-    // 绝对路径（Unix `/...` 或 Windows `C:/...`）：检查连续完整路径段匹配，避免误杀 `-guide` 等兄弟路径
-    if clean.starts_with('/') || is_windows_abs_path(&clean) {
+    // 绝对路径（Unix `/...` 或 Windows `C:/...`）
+    let win_abs = is_windows_abs_path(&clean);
+    if clean.starts_with('/') || win_abs {
         let resolved = lexical_normalize(Path::new(&clean));
-        return abs_path_contains_prefix_segs(&resolved, prefix_segs);
+        return abs_path_targets_rel_prefix(&resolved, workspace_root, prefix_segs, win_abs);
     }
 
     // 环境变量或家目录路径（如 `$ZF_STAGE_DIR/docs/superpowers/a.md`）不归属工作区相对前缀
@@ -1094,7 +1355,8 @@ fn token_targets_rel_prefix_with_cwd(
         ShellCwd::External => false,
         ShellCwd::Absolute(abs_base) => {
             let resolved = lexical_normalize(&abs_base.join(&clean));
-            abs_path_contains_prefix_segs(&resolved, prefix_segs)
+            let abs_win = is_windows_abs_path(&abs_base.to_string_lossy().replace('\\', "/"));
+            abs_path_targets_rel_prefix(&resolved, workspace_root, prefix_segs, abs_win)
         }
         ShellCwd::WorkspaceRel(cwd_rel_segs) => {
             let mut base = PathBuf::new();
@@ -1123,7 +1385,8 @@ fn token_targets_rel_prefix_with_cwd(
 
 /// 在已转为 `/` 分隔且小写的文本中，按完整路径段边界检查是否出现 `needle`。
 ///
-/// 防止内联脚本写入 `docs/superpowers-guide.md` 时被 `docs/superpowers` 误杀，且全程保证 UTF-8 字符边界安全。
+/// 防止内联脚本写入 `docs/superpowers-guide.md` 时被 `docs/superpowers` 误杀，支持 JS 模板字符串反引号，
+/// 且全程保证 UTF-8 字符边界安全。
 fn text_contains_prefix_boundary(text_norm_lower: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
@@ -1136,13 +1399,25 @@ fn text_contains_prefix_boundary(text_norm_lower: &str, needle: &str) -> bool {
         let before_ok = start == 0
             || matches!(
                 bytes[start - 1],
-                b'/' | b'\'' | b'"' | b' ' | b'\t' | b'(' | b'[' | b'{' | b'=' | b':' | b',' | b';'
+                b'/' | b'\''
+                    | b'"'
+                    | b'`'
+                    | b' '
+                    | b'\t'
+                    | b'('
+                    | b'['
+                    | b'{'
+                    | b'='
+                    | b':'
+                    | b','
+                    | b';'
             );
         let after_ok = end == bytes.len()
             || matches!(
                 bytes[end],
                 b'/' | b'\''
                     | b'"'
+                    | b'`'
                     | b' '
                     | b'\t'
                     | b')'
@@ -1163,11 +1438,6 @@ fn text_contains_prefix_boundary(text_norm_lower: &str, needle: &str) -> bool {
         offset = start + step;
     }
     false
-}
-
-/// 检查命令段中是否存在非引号包裹的真实输出重定向（排除 `->`、`=>`、`>&1`）。
-fn has_unquoted_redirection(seg: &str) -> bool {
-    has_redirection_matching(seg, &|_| true)
 }
 
 fn strip_heredoc_bodies(command: &str) -> String {
@@ -1240,13 +1510,12 @@ fn has_redirection_matching(command: &str, target_matches: &dyn Fn(&str) -> bool
                 continue;
             }
             let mut j = i + 1;
+            let mut had_amp = false;
             if j < bytes.len() && (bytes[j] == b'>' || bytes[j] == b'|') {
                 j += 1;
-            }
-            // 跳过 fd 复制 `>&1` / `>&2`
-            if j < bytes.len() && bytes[j] == b'&' {
-                i = j + 1;
-                continue;
+            } else if j < bytes.len() && bytes[j] == b'&' {
+                had_amp = true;
+                j += 1;
             }
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
@@ -1270,7 +1539,18 @@ fn has_redirection_matching(command: &str, target_matches: &dyn Fn(&str) -> bool
                 }
                 j += 1;
             }
-            let target = command[start..j].trim_matches(|c| c == '"' || c == '\'');
+            let raw_target = &command[start..j];
+            // 仅对 `>&-` 或纯数字 fd（如 `>&1` / `>&2`）视为 fd 复制/关闭放行；`>& file` 按重定向目标校验
+            if had_amp
+                && q.is_none()
+                && (raw_target == "-"
+                    || (!raw_target.is_empty()
+                        && raw_target.bytes().all(|c| c.is_ascii_digit())))
+            {
+                i = j;
+                continue;
+            }
+            let target = raw_target.trim_matches(|c| c == '"' || c == '\'');
             if !target.is_empty() && target_matches(target) {
                 return true;
             }
@@ -1306,10 +1586,15 @@ fn split_shell_segments(command: &str) -> Vec<String> {
                 segments.push(std::mem::take(&mut cur));
             }
             '|' if !in_single && !in_double => {
-                if chars.peek() == Some(&'|') {
-                    chars.next();
+                // `>|`（含 `1>|` / `2>|` / `&>|`）为 noclobber 强制覆写重定向，不得误切为管道段
+                if cur.ends_with('>') {
+                    cur.push(c);
+                } else {
+                    if chars.peek() == Some(&'|') {
+                        chars.next();
+                    }
+                    segments.push(std::mem::take(&mut cur));
                 }
-                segments.push(std::mem::take(&mut cur));
             }
             _ => cur.push(c),
         }
@@ -1343,23 +1628,36 @@ fn tokenize_shell_segment(seg: &str) -> Vec<String> {
     tokens
 }
 
-fn first_effective_cmd(tokens: &[String]) -> Option<&str> {
-    for tok in tokens {
+/// 返回命令段中首个有效可执行命令名（去掉路径前缀与 `.exe` 后缀）及其在 `tokens` 中的下标。
+fn first_effective_cmd_with_index(tokens: &[String]) -> Option<(&str, usize)> {
+    for (idx, tok) in tokens.iter().enumerate() {
         // 跳过环境变量赋值 `FOO=bar` 与常见前置修饰词
         if tok.contains('=') && !tok.starts_with('-') && !tok.contains('/') && !tok.contains('\\') {
             continue;
         }
-        if matches!(tok.as_str(), "env" | "sudo" | "nohup" | "time" | "command") {
+        if matches!(
+            tok.to_ascii_lowercase().as_str(),
+            "env" | "sudo" | "nohup" | "time" | "command" | "builtin"
+        ) {
             continue;
         }
         let base = tok
             .rsplit(['/', '\\'])
             .next()
-            .unwrap_or(tok.as_str())
-            .trim_end_matches(".exe");
-        return Some(base);
+            .unwrap_or(tok.as_str());
+        let trimmed_exe = if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe")
+        {
+            &base[..base.len() - 4]
+        } else {
+            base
+        };
+        return Some((trimmed_exe, idx));
     }
     None
+}
+
+fn first_effective_cmd(tokens: &[String]) -> Option<&str> {
+    first_effective_cmd_with_index(tokens).map(|(cmd, _)| cmd)
 }
 
 fn token_has_zeroflow(token: &str) -> bool {
@@ -2087,5 +2385,176 @@ mod tests {
             "cat docs/superpowers/specs/a.md",
             "docs/superpowers"
         ));
+    }
+
+    #[test]
+    fn shell_guard_review_regressions_and_edge_cases() {
+        let ws = PathBuf::from("/tmp/zf-demo-ws");
+        let opts = PreToolRuleOptions {
+            workspace_root: Some(ws.clone()),
+            forbidden_write_paths: vec!["docs/superpowers".into(), ".superpowers/".into()],
+            ..Default::default()
+        };
+
+        // Critical #1: `>|`（含 1>| / 2>| / &>|）noclobber 强制覆写重定向不得被 `|` 误切段
+        for bad_cmd in [
+            r#"{"command":"echo hi >| docs/superpowers/a.md"}"#,
+            r#"{"command":"cd docs/superpowers && echo hi >| a.md"}"#,
+            r#"{"command":"echo hi >| .zeroflow/state.json"}"#,
+            r#"{"command":"echo hi 1>| docs/superpowers/a.md"}"#,
+            r#"{"command":"echo hi 2>| docs/superpowers/a.md"}"#,
+            r#"{"command":"echo hi &>| docs/superpowers/a.md"}"#,
+        ] {
+            assert!(
+                matches!(evaluate_pre_tool("Bash", bad_cmd, &opts), PreToolVerdict::Deny(_)),
+                "expected deny for noclobber redirect {bad_cmd}"
+            );
+        }
+
+        // Critical #2: `.zeroflow` 全局只读保护在 cd .. / cd / cd - / command cd 下不得回归
+        for bad_cmd in [
+            r#"{"command":"cd .. && cd repo/.zeroflow && touch a.txt"}"#,
+            r#"{"command":"cd .. && cd repo/.zeroflow && echo hack > README.md"}"#,
+            r#"{"command":"cd && cd .zeroflow && rm -rf *"}"#,
+            r#"{"command":"cd - && cd .zeroflow && touch a.txt"}"#,
+            r#"{"command":"command cd .zeroflow && touch a.txt"}"#,
+            r#"{"command":"command cd docs/superpowers && touch a.md"}"#,
+        ] {
+            assert!(
+                matches!(evaluate_pre_tool("Bash", bad_cmd, &opts), PreToolVerdict::Deny(_)),
+                "expected deny for cd regression {bad_cmd}"
+            );
+        }
+
+        // Important #1: `evaluate_pre_tool` Shell 分支必须感知 `workspace_root`
+        for ok_cmd in [
+            r#"{"command":"echo ok > /var/tmp/zf-stage-123/docs/superpowers/spec.md"}"#,
+            r#"{"command":"cd /var/tmp/zf-stage-123 && mkdir -p docs/superpowers && touch docs/superpowers/spec.md"}"#,
+            r#"{"command":"touch /tmp/zf-demo-ws/packages/foo/docs/superpowers/a.md"}"#,
+            r#"{"command":"cd /tmp/zf-demo-ws/packages/foo && touch docs/superpowers/a.md"}"#,
+        ] {
+            assert_eq!(
+                evaluate_pre_tool("Bash", ok_cmd, &opts),
+                PreToolVerdict::Allow,
+                "expected allow for outside/nested path {ok_cmd}"
+            );
+        }
+        assert!(matches!(
+            evaluate_pre_tool(
+                "Bash",
+                r#"{"command":"touch /tmp/zf-demo-ws/docs/superpowers/a.md"}"#,
+                &opts
+            ),
+            PreToolVerdict::Deny(_)
+        ));
+        // 含大写字母的工作区绝对路径（如 macOS/Linux 大小写敏感目录）亦须精准拦截
+        let mixed_case_opts = PreToolRuleOptions {
+            workspace_root: Some(PathBuf::from("/Volumes/Zero-win/ZeroFlow")),
+            forbidden_write_paths: vec!["docs/superpowers".into()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_pre_tool(
+                "Bash",
+                r#"{"command":"touch /Volumes/Zero-win/ZeroFlow/docs/superpowers/a.md"}"#,
+                &mixed_case_opts
+            ),
+            PreToolVerdict::Deny(_)
+        ));
+
+        // Important #2: 受保护目录内向 `$ZF_STAGE_DIR` / `/dev/null` / fd 重定向放行；`>& file` 与目录内相对重定向拦截
+        for ok_cmd in [
+            r#"{"command":"cd docs/superpowers && cat note.md > $ZF_STAGE_DIR/out.md"}"#,
+            r#"{"command":"cd docs/superpowers && ls 2>/dev/null"}"#,
+            r#"{"command":"cd docs/superpowers && ls 2>&1"}"#,
+            r#"{"command":"cd docs/superpowers && ls 2>&-"}"#,
+            r#"{"command":"cd .zeroflow && cat flows/1/README.md > $ZF_STAGE_DIR/out.md"}"#,
+            r#"{"command":"cd .zeroflow && ls 2>/dev/null"}"#,
+        ] {
+            assert_eq!(
+                evaluate_pre_tool("Bash", ok_cmd, &opts),
+                PreToolVerdict::Allow,
+                "expected allow for safe redirect {ok_cmd}"
+            );
+        }
+        for bad_cmd in [
+            r#"{"command":"echo hi >& docs/superpowers/a.md"}"#,
+            r#"{"command":"echo hi >&.zeroflow/state.json"}"#,
+            r#"{"command":"cd .zeroflow && echo x > a.txt"}"#,
+            r#"{"command":"cd docs/superpowers && echo x > a.md"}"#,
+        ] {
+            assert!(
+                matches!(evaluate_pre_tool("Bash", bad_cmd, &opts), PreToolVerdict::Deny(_)),
+                "expected deny for dangerous redirect {bad_cmd}"
+            );
+        }
+
+        // Important #3: 内联脚本写（cd 父目录后按剩余前缀匹配 & JS 模板字符串反引号边界）
+        for bad_cmd in [
+            r#"{"command":"cd docs && python3 -c \"open('superpowers/a.md','w').write('x')\""}"#,
+            r#"{"command":"cd /tmp/zf-demo-ws/docs && python3 -c \"open('superpowers/a.md','w').write('x')\""}"#,
+            r#"{"command":"node -e \"require('fs').writeFileSync(`docs/superpowers/a.md`,'x')\""}"#,
+            r#"{"command":"cd docs && node -e \"require('fs').writeFileSync(`superpowers/a.md`,'x')\""}"#,
+        ] {
+            assert!(
+                matches!(evaluate_pre_tool("Bash", bad_cmd, &opts), PreToolVerdict::Deny(_)),
+                "expected deny for inline script write {bad_cmd}"
+            );
+        }
+        for ok_cmd in [
+            r#"{"command":"cd docs && python3 -c \"open('superpowers-guide.md','w').write('x')\""}"#,
+            r#"{"command":"node -e \"require('fs').writeFileSync(`docs/superpowers-guide.md`,'x')\""}"#,
+        ] {
+            assert_eq!(
+                evaluate_pre_tool("Bash", ok_cmd, &opts),
+                PreToolVerdict::Allow,
+                "expected allow for boundary-safe inline script {ok_cmd}"
+            );
+        }
+
+        // Important #4: `git` 前置修饰词、环境变量与全局选项（-C / -c / --git-dir / --work-tree / --no-pager）
+        for bad_cmd in [
+            r#"{"command":"FOO=1 git rm docs/superpowers/a.md"}"#,
+            r#"{"command":"sudo git rm docs/superpowers/a.md"}"#,
+            r#"{"command":"git -C . rm docs/superpowers/a.md"}"#,
+            r#"{"command":"git -C docs rm superpowers/a.md"}"#,
+            r#"{"command":"git -C docs/superpowers clean -fd"}"#,
+            r#"{"command":"git -c core.quotepath=false rm docs/superpowers/a.md"}"#,
+            r#"{"command":"git --no-pager --git-dir .git --work-tree . rm docs/superpowers/a.md"}"#,
+            r#"{"command":"git -C .zeroflow rm a.txt"}"#,
+        ] {
+            assert!(
+                matches!(evaluate_pre_tool("Bash", bad_cmd, &opts), PreToolVerdict::Deny(_)),
+                "expected deny for git mutation {bad_cmd}"
+            );
+        }
+        for ok_cmd in [
+            r#"{"command":"FOO=1 sudo git -C . commit -m \"docs/superpowers\""}"#,
+            r#"{"command":"cd docs/superpowers && git status"}"#,
+            r#"{"command":"git -C /var/tmp/zf-stage-123 rm docs/superpowers/a.md"}"#,
+        ] {
+            assert_eq!(
+                evaluate_pre_tool("Bash", ok_cmd, &opts),
+                PreToolVerdict::Allow,
+                "expected allow for safe git command {ok_cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_tool_rule_options_deserializes_legacy_json_without_forbidden_write_paths() {
+        let legacy_json = r#"{
+            "workspace_root": "/tmp/zf-demo-ws",
+            "disallow_native_ask": true,
+            "disallow_native_subagent": false,
+            "readonly_zeroflow": true,
+            "allow_shell": true,
+            "zf_bin": null,
+            "protect_secrets": true
+        }"#;
+        let parsed: PreToolRuleOptions =
+            serde_json::from_str(legacy_json).expect("legacy PreToolRuleOptions JSON should parse");
+        assert!(parsed.forbidden_write_paths.is_empty());
+        assert_eq!(parsed.workspace_root, Some(PathBuf::from("/tmp/zf-demo-ws")));
     }
 }
