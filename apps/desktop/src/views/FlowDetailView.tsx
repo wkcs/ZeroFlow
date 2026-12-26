@@ -503,7 +503,6 @@ export function FlowDetailView({
   const [topoScopeKey, setTopoScopeKey] = useState<string | null>(null);
   const [selectedNode, setSelectedNode] = useState<string | null>(null);
   const [centerOrchKey, setCenterOrchKey] = useState<string | null>(null);
-  const [approvalDockHeight, setApprovalDockHeight] = useState(0);
   const [orchMessages, setOrchMessages] = useState<TranscriptItemRecord[]>([]);
   const [centerOrchMessages, setCenterOrchMessages] = useState<TranscriptItemRecord[]>([]);
   const [optimisticHuman, setOptimisticHuman] = useState<TranscriptItemRecord | null>(null);
@@ -1948,49 +1947,41 @@ export function FlowDetailView({
             </div>
           </div>
 
-          <div className="zf-codex-chat-stage">
-            <T3MessagesTimeline
-              items={centerOrchMessages}
-              liveTurn={centerOrchLiveTurn}
-              emptyTitle="该工作流节点的编排 Agent 暂未产生会话轨迹"
-              workspaceId={workspaceId}
-              flowId={flowId}
-              bottomOverlayOffset={approvalDockHeight}
-              readOnly
-            />
+          <T3MessagesTimeline
+            items={centerOrchMessages}
+            liveTurn={centerOrchLiveTurn}
+            emptyTitle="该工作流节点的编排 Agent 暂未产生会话轨迹"
+            workspaceId={workspaceId}
+            flowId={flowId}
+            readOnly
+          />
 
-            <InlineApprovalDock
-              workspaceId={workspaceId}
-              approvals={detail.approvals}
-              onResolved={loadAll}
-              onOpenApprovalCenter={onOpenApprovals}
-              onHeightChange={setApprovalDockHeight}
-            />
-          </div>
+          <InlineApprovalDock
+            workspaceId={workspaceId}
+            approvals={detail.approvals}
+            onResolved={loadAll}
+            onOpenApprovalCenter={onOpenApprovals}
+          />
         </>
       ) : (
         <>
-          <div className="zf-codex-chat-stage">
-            <T3MessagesTimeline
-              items={displayedOrchMessages}
-              liveTurn={liveTurn}
-              workspaceId={workspaceId}
-              flowId={flowId}
-              bottomOverlayOffset={approvalDockHeight}
-              onEditHumanTurn={handleEditHumanTurn}
-              onForkTurn={handleForkTurn}
-              onUndoAssistantTurn={handleUndoAssistantTurn}
-              onMessageLinkCopied={handleMessageLinkCopied}
-            />
+          <T3MessagesTimeline
+            items={displayedOrchMessages}
+            liveTurn={liveTurn}
+            workspaceId={workspaceId}
+            flowId={flowId}
+            onEditHumanTurn={handleEditHumanTurn}
+            onForkTurn={handleForkTurn}
+            onUndoAssistantTurn={handleUndoAssistantTurn}
+            onMessageLinkCopied={handleMessageLinkCopied}
+          />
 
-            <InlineApprovalDock
-              workspaceId={workspaceId}
-              approvals={detail.approvals}
-              onResolved={loadAll}
-              onOpenApprovalCenter={onOpenApprovals}
-              onHeightChange={setApprovalDockHeight}
-            />
-          </div>
+          <InlineApprovalDock
+            workspaceId={workspaceId}
+            approvals={detail.approvals}
+            onResolved={loadAll}
+            onOpenApprovalCenter={onOpenApprovals}
+          />
 
           <ChatComposer
             runtimeConfigs={runtimeConfigs}

@@ -4269,10 +4269,9 @@
   font-weight: 500;
   box-shadow: var(--zf-shadow-md);
   cursor: pointer;
-  z-index: 21;
+  z-index: 6;
   touch-action: manipulation;
-  transition: bottom 140ms var(--zf-ease),
-    background-color var(--zf-duration-fast) var(--zf-ease),
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
     color var(--zf-duration-fast) var(--zf-ease);
 }
 
@@ -6546,40 +6545,25 @@
 }
 
 /* ============================================================================
-   Floating Codex-style Approval & Question Card Overlay
+   Inline Codex-style Approval & Question Card（与底部输入框等宽，流式挤压内容区）
    ============================================================================ */
 
-.zf-inline-approval-overlay {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 8px;
-  z-index: 20;
-  pointer-events: none;
-  display: flex;
-  justify-content: center;
-  padding: 0 12px;
+.zf-inline-approval-shell {
+  width: 100%;
+  max-width: 780px;
+  margin: 0 auto;
+  padding: 6px 20px 2px;
+  flex-shrink: 0;
 }
 
 .zf-inline-approval-dock {
-  pointer-events: auto;
-  width: min(480px, 100%);
+  width: 100%;
   margin: 0;
   border: 1px solid var(--zf-border-default);
   border-radius: var(--zf-radius-lg);
   background: var(--zf-bg-elevated);
-  box-shadow: var(--zf-shadow-lg);
+  box-shadow: var(--zf-shadow-sm);
   overflow: hidden;
-  flex-shrink: 0;
-}
-
-.zf-inline-approval-dock.has-preview {
-  width: min(600px, 100%);
-}
-
-.zf-inline-approval-dock.is-collapsed {
-  width: fit-content;
-  max-width: min(440px, 100%);
 }
 
 .zf-inline-approval-dock.is-tone-warn {
@@ -6701,7 +6685,7 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: min(320px, 46vh);
+  max-height: min(300px, 42vh);
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -10175,16 +10159,6 @@ button.zf-telemetry-cell:hover {
 }
 
 .zf-codex-chat-body {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-/* 对话输出主舞台：悬浮审批/提问弹窗仅覆盖其上层，绝不挤占时间线高度 */
-.zf-codex-chat-stage {
-  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;

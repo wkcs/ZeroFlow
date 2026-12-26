@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   CheckCircle2,
@@ -35,8 +35,6 @@ interface Props {
   approvals: ApprovalRecord[];
   onResolved: () => Promise<void>;
   onOpenApprovalCenter: () => void;
-  /** 悬浮审批卡片渲染高度变化回调（px），无待审批项或卸载时回传 0，供时间线回底按钮避让 */
-  onHeightChange?: (height: number) => void;
 }
 
 const KIND_META: Record<ApprovalKind, { label: string; tone: "accent" | "warn" | "info" }> = {
@@ -52,9 +50,7 @@ export function InlineApprovalDock({
   approvals,
   onResolved,
   onOpenApprovalCenter,
-  onHeightChange,
 }: Props) {
-  const dockRef = useRef<HTMLDivElement | null>(null);
   const pending = approvals.filter((a) => a.status === "pending");
   const [index, setIndex] = useState(0);
   const [reviewComment, setReviewComment] = useState("");
@@ -115,31 +111,6 @@ export function InlineApprovalDock({
     };
   }, [reviewModalOpen, active?.approval_id, workspaceId]);
 
-  // 实时上报悬浮审批卡片高度（展开/收起/切换 Diff/展开备注），确保底部“滚动到底部”按钮始终避让
-  useEffect(() => {
-    if (!onHeightChange) return;
-    if (!active || !dockRef.current) {
-      onHeightChange(0);
-      return;
-    }
-    const el = dockRef.current;
-    const report = () => {
-      onHeightChange(Math.ceil(el.getBoundingClientRect().height));
-    };
-    report();
-    if (typeof ResizeObserver === "undefined") {
-      return () => {
-        onHeightChange(0);
-      };
-    }
-    const ro = new ResizeObserver(report);
-    ro.observe(el);
-    return () => {
-      ro.disconnect();
-      onHeightChange(0);
-    };
-  }, [active?.approval_id, collapsed, onHeightChange]);
-
   if (!active) return null;
 
   const reloadModalDiff = async (fv: number, tv: number) => {
@@ -173,13 +144,6 @@ export function InlineApprovalDock({
       : active.payload.title;
 
   const meta = KIND_META[active.kind] ?? { label: active.kind, tone: "info" };
-  const hasQuestionPreview =
-    active.payload.kind === "question" &&
-    Boolean(
-      active.payload.questions?.some((q) =>
-        q.options?.some((o) => Boolean(o.preview?.trim()))
-      )
-    );
 
   const submit = async (verdict: ApprovalVerdict) => {
     setSubmitting(true);
@@ -219,12 +183,11 @@ export function InlineApprovalDock({
   };
 
   return (
-    <div className="zf-inline-approval-overlay">
+    <div className="zf-inline-approval-shell">
       <div
-        ref={dockRef}
         className={`zf-inline-approval-dock is-tone-${meta.tone}${
           collapsed ? " is-collapsed" : ""
-        }${hasQuestionPreview && !collapsed ? " has-preview" : ""}`}
+        }`}
         role="region"
         aria-label="快捷审批"
       >
