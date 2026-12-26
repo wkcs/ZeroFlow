@@ -368,9 +368,9 @@ fn build_mcp_server_specs(
         if srv.id == "zeroflow-core" || srv.id == zf_contracts::CORE_UI_MCP_ID {
             continue;
         }
-        // 将命名空间中的 `:` 清洗为 `__` 并对清洗后的运行时键去重，避免 CLI 解析或工具白名单冲突
+        // 将命名空间中的 `:` 清洗为 `__` 并仅在确认条目有效且准备写入时登记去重键，避免前方无效条目抢占 key
         let server_key = zf_contracts::sanitize_mcp_runtime_key(&srv.id);
-        if !seen_keys.insert(server_key.clone()) {
+        if seen_keys.contains(&server_key) {
             continue;
         }
         let env_pairs: Vec<EnvPair> = srv
@@ -390,34 +390,38 @@ fn build_mcp_server_specs(
             })
             .collect();
         if srv.transport == "stdio" {
-            if let Some(cmd) = &srv.command {
-                mcp_server_specs.push(McpServerSpec {
-                    id: server_key,
-                    transport: McpTransport::Stdio,
-                    command: Some(cmd.clone()),
-                    args: srv.args.clone(),
-                    url: None,
-                    headers: Vec::new(),
-                    env: env_pairs,
-                    priority: false,
-                });
+            if let Some(cmd) = srv.command.as_deref().filter(|s| !s.trim().is_empty()) {
+                if seen_keys.insert(server_key.clone()) {
+                    mcp_server_specs.push(McpServerSpec {
+                        id: server_key,
+                        transport: McpTransport::Stdio,
+                        command: Some(cmd.to_string()),
+                        args: srv.args.clone(),
+                        url: None,
+                        headers: Vec::new(),
+                        env: env_pairs,
+                        priority: false,
+                    });
+                }
             }
-        } else if let Some(url) = &srv.url {
+        } else if let Some(url) = srv.url.as_deref().filter(|s| !s.trim().is_empty()) {
             let transport = if srv.transport.eq_ignore_ascii_case("sse") {
                 McpTransport::Sse
             } else {
                 McpTransport::Http
             };
-            mcp_server_specs.push(McpServerSpec {
-                id: server_key,
-                transport,
-                command: None,
-                args: Vec::new(),
-                url: Some(url.clone()),
-                headers: header_pairs,
-                env: env_pairs,
-                priority: false,
-            });
+            if seen_keys.insert(server_key.clone()) {
+                mcp_server_specs.push(McpServerSpec {
+                    id: server_key,
+                    transport,
+                    command: None,
+                    args: Vec::new(),
+                    url: Some(url.to_string()),
+                    headers: header_pairs,
+                    env: env_pairs,
+                    priority: false,
+                });
+            }
         }
     }
 

@@ -192,17 +192,17 @@ pub fn default_capability_for_adapter(adapter_id: &str) -> RuntimeCapability {
             supports_resume: true,
             supports_followup: true,
             supports_mcp: true,
-            supports_tool_policy: false,
+            supports_tool_policy: true,
             supports_reasoning_effort: true,
             supports_compact: true,
-            skill_delivery: SkillDeliveryMode::PromptIndexOnly,
+            skill_delivery: SkillDeliveryMode::NativeRoots,
             instructions_each_start: false,
             hooks: HookCapabilities {
-                pre_tool_use: false,
-                post_tool_use: false,
-                session_start: false,
-                pre_compact: false,
-                stop: false,
+                pre_tool_use: true,
+                post_tool_use: true,
+                session_start: true,
+                pre_compact: true,
+                stop: true,
             },
         }
     } else if norm.contains("opencode") {
@@ -211,17 +211,36 @@ pub fn default_capability_for_adapter(adapter_id: &str) -> RuntimeCapability {
             supports_resume: true,
             supports_followup: false,
             supports_mcp: true,
-            supports_tool_policy: false,
+            supports_tool_policy: true,
             supports_reasoning_effort: false,
             supports_compact: false,
             skill_delivery: SkillDeliveryMode::PromptIndexOnly,
             instructions_each_start: true,
             hooks: HookCapabilities {
-                pre_tool_use: false,
-                post_tool_use: false,
-                session_start: false,
+                pre_tool_use: true,
+                post_tool_use: true,
+                session_start: true,
                 pre_compact: false,
-                stop: false,
+                stop: true,
+            },
+        }
+    } else if norm.contains("cursor") {
+        RuntimeCapability {
+            transport: TransportMode::OneShotCli,
+            supports_resume: true,
+            supports_followup: false,
+            supports_mcp: false,
+            supports_tool_policy: true,
+            supports_reasoning_effort: false,
+            supports_compact: false,
+            skill_delivery: SkillDeliveryMode::PromptIndexOnly,
+            instructions_each_start: true,
+            hooks: HookCapabilities {
+                pre_tool_use: true,
+                post_tool_use: true,
+                session_start: true,
+                pre_compact: false,
+                stop: true,
             },
         }
     } else {
@@ -230,6 +249,7 @@ pub fn default_capability_for_adapter(adapter_id: &str) -> RuntimeCapability {
 }
 
 /// 尝试从 `RuntimeConfigRecord.cached_scan_json` 解析缓存探测能力。
+/// 严格校验 v2 schema 必填字段（`transport` 字符串与 `hooks` 对象），防止历史 v1 缓存被误解析为全禁用 Hook。
 pub fn try_parse_runtime_capability_from_scan(
     cached_scan_json: Option<&str>,
 ) -> Option<RuntimeCapability> {
@@ -237,12 +257,15 @@ pub fn try_parse_runtime_capability_from_scan(
     let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
     let cap = val.get("capabilities").and_then(|v| v.as_object())?;
 
-    let transport = match cap.get("transport").and_then(|v| v.as_str()).unwrap_or("") {
+    let transport = match cap.get("transport").and_then(|v| v.as_str())? {
         "native-stream" => TransportMode::NativeStream,
         "app-server" => TransportMode::AppServer,
         "acp" => TransportMode::Acp,
-        _ => TransportMode::OneShotCli,
+        "one-shot-cli" => TransportMode::OneShotCli,
+        _ => return None,
     };
+    let hooks_obj = cap.get("hooks").and_then(|v| v.as_object())?;
+
     let skill_delivery = match cap
         .get("skill_delivery")
         .and_then(|v| v.as_str())
@@ -254,10 +277,9 @@ pub fn try_parse_runtime_capability_from_scan(
     let bool_field = |obj: &serde_json::Map<String, serde_json::Value>, k: &str, default: bool| {
         obj.get(k).and_then(|v| v.as_bool()).unwrap_or(default)
     };
-    let hooks_obj = cap.get("hooks").and_then(|v| v.as_object());
     let hook_flag = |k: &str| {
         hooks_obj
-            .and_then(|h| h.get(k))
+            .get(k)
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
     };
@@ -987,16 +1009,72 @@ mod tests {
         assert!(parsed.hooks.session_start);
         assert!(parsed.hooks.stop);
 
-        // 缺失或非法 cached_scan_json 时按适配器基线兜底
+        // 缺失、非法或历史 v1 cached_scan_json 时按适配器基线兜底
         let claude_fallback = resolve_runtime_capability("claude-code", None);
         assert!(claude_fallback.supports_mcp);
         assert!(claude_fallback.hooks.pre_tool_use);
         assert!(claude_fallback.hooks.stop);
 
+        // 历史 v1 缓存无 transport 与 hooks 对象：必须返回 None 并回退到完整基线能力，避免安全门禁静默失效
+        let legacy_v1_scan = serde_json::json!({
+            "id": "claude-code",
+            "capabilities": {
+                "supports_resume": true,
+                "supports_hooks": true
+            }
+        })
+        .to_string();
+        assert!(try_parse_runtime_capability_from_scan(Some(&legacy_v1_scan)).is_none());
+        let claude_from_v1 = resolve_runtime_capability("claude-code", Some(&legacy_v1_scan));
+        assert_eq!(claude_from_v1.transport, TransportMode::NativeStream);
+        assert!(claude_from_v1.supports_mcp);
+        assert!(claude_from_v1.supports_tool_policy);
+        assert!(claude_from_v1.hooks.pre_tool_use);
+        assert!(claude_from_v1.hooks.stop);
+
+        // Codex 未扫描基线对齐 v2 真实能力（AppServer + NativeRoots + 全 5 项 Hook + 工具策略）
         let codex_fallback = resolve_runtime_capability("codex", Some("{invalid"));
+        assert_eq!(codex_fallback.transport, TransportMode::AppServer);
+        assert_eq!(codex_fallback.skill_delivery, SkillDeliveryMode::NativeRoots);
         assert!(codex_fallback.supports_mcp);
+        assert!(codex_fallback.supports_tool_policy);
         assert!(!codex_fallback.instructions_each_start);
-        assert!(!codex_fallback.hooks.stop);
+        assert!(codex_fallback.hooks.pre_tool_use);
+        assert!(codex_fallback.hooks.post_tool_use);
+        assert!(codex_fallback.hooks.session_start);
+        assert!(codex_fallback.hooks.pre_compact);
+        assert!(codex_fallback.hooks.stop);
+
+        // OpenCode 与 Cursor 保持保守 OneShotCli，但具备受管 Overlay 的工具策略与 4 项 Hook
+        let opencode_fallback = resolve_runtime_capability("opencode", None);
+        assert_eq!(opencode_fallback.transport, TransportMode::OneShotCli);
+        assert!(opencode_fallback.supports_mcp);
+        assert!(opencode_fallback.supports_tool_policy);
+        assert_eq!(
+            opencode_fallback.skill_delivery,
+            SkillDeliveryMode::PromptIndexOnly
+        );
+        assert!(opencode_fallback.instructions_each_start);
+        assert!(opencode_fallback.hooks.pre_tool_use);
+        assert!(opencode_fallback.hooks.post_tool_use);
+        assert!(opencode_fallback.hooks.session_start);
+        assert!(!opencode_fallback.hooks.pre_compact);
+        assert!(opencode_fallback.hooks.stop);
+
+        let cursor_fallback = resolve_runtime_capability("cursor", None);
+        assert_eq!(cursor_fallback.transport, TransportMode::OneShotCli);
+        assert!(!cursor_fallback.supports_mcp);
+        assert!(cursor_fallback.supports_tool_policy);
+        assert_eq!(
+            cursor_fallback.skill_delivery,
+            SkillDeliveryMode::PromptIndexOnly
+        );
+        assert!(cursor_fallback.instructions_each_start);
+        assert!(cursor_fallback.hooks.pre_tool_use);
+        assert!(cursor_fallback.hooks.post_tool_use);
+        assert!(cursor_fallback.hooks.session_start);
+        assert!(!cursor_fallback.hooks.pre_compact);
+        assert!(cursor_fallback.hooks.stop);
 
         let unknown_fallback = resolve_runtime_capability("unknown-cli", None);
         assert!(!unknown_fallback.supports_mcp);

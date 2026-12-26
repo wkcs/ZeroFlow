@@ -183,7 +183,12 @@ pub async fn kill_process_tree(child: &mut tokio::process::Child) {
 
     #[cfg(unix)]
     {
-        let pgid = -(pid as i32);
+        // 防御 pid <= 1 或 i32 溢出：绝不向系统全局/自身进程组发信号
+        let Some(pgid) = i32::try_from(pid).ok().filter(|&p| p > 1).map(|p| -p) else {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+            return;
+        };
         // 先向进程组发送 SIGTERM(15)，给予优雅退出窗口
         unsafe {
             let _ = libc_kill(pgid, 15);
@@ -267,10 +272,10 @@ mod tests {
 
     #[tokio::test]
     async fn read_cli_version_and_kill_tree_work() {
-        let tmp = tempfile::tempdir().unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir().unwrap();
             let ver_script = tmp.path().join("mock-ver");
             std::fs::write(&ver_script, "#!/bin/sh\necho 'codex-cli 0.98.3'\n").unwrap();
             std::fs::set_permissions(&ver_script, std::fs::Permissions::from_mode(0o755)).unwrap();

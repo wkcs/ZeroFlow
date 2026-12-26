@@ -327,7 +327,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
                       display: "flex",
                       flexDirection: "column",
                       gap: 8,
-                      padding: "10px 12px",
+                      padding: "8px 12px",
                       borderRadius: "var(--zf-radius-md)",
                       border: "1px solid var(--zf-border-subtle)",
                       background: "var(--zf-bg-canvas)",

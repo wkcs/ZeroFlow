@@ -86,19 +86,9 @@ fn upsert_env_case_insensitive(env: &mut Vec<(String, String)>, key: String, val
 /// 解析用户真实 `CODEX_HOME` 源目录（只读继承认证与配置）：
 /// 显式参数 > `req.env` 中的 `CODEX_HOME` > 进程 `CODEX_HOME` > `~/.codex`。
 fn resolve_user_codex_home(req: &ExecRequest, explicit_home: Option<PathBuf>) -> Option<PathBuf> {
-    if let Some(p) = explicit_home.filter(|p| !p.as_os_str().is_empty()) {
-        return Some(p);
-    }
-    if let Some(v) = req
-        .env
-        .iter()
-        .rev()
-        .find(|kv| kv.key.eq_ignore_ascii_case("CODEX_HOME") && !kv.value.trim().is_empty())
-        .map(|kv| PathBuf::from(kv.value.trim()))
-    {
-        return Some(v);
-    }
-    codex_home_dir(&[])
+    explicit_home
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| codex_home_dir(&req.env))
 }
 
 /// 从用户原 `config.toml` 中只读提取已有 `[mcp_servers]` 的键名列表，用于非 priority MCP 同名避让。
@@ -208,8 +198,8 @@ pub fn prepare_codex_overlay_and_args(
         .write_atomic_0600("config.toml", merged_config.as_bytes())
         .map_err(|e| format!("写入 Codex Overlay config.toml 失败: {e}"))?;
 
-    // 环境变量大小写无关去重，并强制注入 CODEX_HOME、ZF_RUNTIME 与 MCP Bearer Token 变量
-    let mut env: Vec<(String, String)> = Vec::with_capacity(req.env.len() + mcp_token_env.len() + 2);
+    // 环境变量大小写无关去重，并强制注入 CODEX_HOME、ZF_RUNTIME、ZF_ALLOW_SHELL 兜底与 MCP Bearer Token 变量
+    let mut env: Vec<(String, String)> = Vec::with_capacity(req.env.len() + mcp_token_env.len() + 3);
     for kv in &req.env {
         upsert_env_case_insensitive(&mut env, kv.key.clone(), kv.value.clone());
     }
@@ -219,6 +209,11 @@ pub fn prepare_codex_overlay_and_args(
         overlay.root().display().to_string(),
     );
     upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "codex".into());
+    if !req.tool_policy.allow_shell {
+        upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "0".into());
+    } else if !env.iter().any(|(k, _)| k.eq_ignore_ascii_case("ZF_ALLOW_SHELL")) {
+        upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "1".into());
+    }
     for (k, v) in mcp_token_env {
         upsert_env_case_insensitive(&mut env, k, v);
     }
@@ -600,7 +595,7 @@ impl AgentSessionResource for CodexSession {
                 // 优先处理 `skills/extraRoots/set` 响应：若旧版 Codex CLI 不支持，则显式降级并继续启动会话
                 if extra_roots_req_id.is_some() && resp_id == extra_roots_req_id {
                     extra_roots_req_id = None;
-                    if msg.get("error").is_some() {
+                    if msg.get("error").is_some_and(|e| !e.is_null()) {
                         let _ = out
                             .send(&AgentEvent::CapabilityDegraded(
                                 "codex_skills_extra_roots_unsupported".into(),
@@ -626,7 +621,7 @@ impl AgentSessionResource for CodexSession {
                     continue;
                 }
 
-                if let Some(err) = msg.get("error") {
+                if let Some(err) = msg.get("error").filter(|e| !e.is_null()) {
                     let err_msg = err
                         .get("message")
                         .and_then(|v| v.as_str())
@@ -1231,169 +1226,174 @@ async fn probe_codex_app_server(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动 codex app-server 失败: {e}"))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "codex stdin 不可用".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "codex stdout 不可用".to_string())?;
 
-    let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "clientInfo": { "name": "zeroflow-probe", "version": env!("CARGO_PKG_VERSION") },
-            "capabilities": { "experimentalApi": true }
-        }
-    });
-    let mut init_bytes = serde_json::to_vec(&init_req).map_err(|e| e.to_string())?;
-    init_bytes.push(b'\n');
-    stdin
-        .write_all(&init_bytes)
-        .await
-        .map_err(|e| e.to_string())?;
-    stdin.flush().await.map_err(|e| e.to_string())?;
+    // 将 spawn 之后的全部探测步骤包入内部块，确保任意早退错误路径都能统一回收子进程树
+    let outcome: std::result::Result<CodexProbeResult, String> = async {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "codex stdin 不可用".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "codex stdout 不可用".to_string())?;
 
-    let ctx_map = read_codex_models_cache_context(env);
-    let mut lines = BufReader::new(stdout).lines();
-
-    let res = tokio::time::timeout(Duration::from_secs(8), async {
-        let mut got_account = false;
-        let mut got_models = false;
-        let mut got_skills = false;
-        let mut authenticated = false;
-        let mut account_label = None;
-        let mut models = Vec::new();
-        let mut skills = Vec::new();
-
-        while let Ok(Some(line)) = lines.next_line().await {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": { "name": "zeroflow-probe", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": { "experimentalApi": true }
             }
-            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            let id = v.get("id").and_then(|x| x.as_u64());
-            if id == Some(1) {
-                for msg in [
-                    json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
-                    json!({ "jsonrpc": "2.0", "id": 2, "method": "account/read", "params": {} }),
-                    json!({ "jsonrpc": "2.0", "id": 3, "method": "model/list", "params": { "includeHidden": false } }),
-                    json!({ "jsonrpc": "2.0", "id": 4, "method": "skills/list", "params": {} }),
-                ] {
-                    let mut b = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
-                    b.push(b'\n');
-                    stdin.write_all(&b).await.map_err(|e| e.to_string())?;
+        });
+        let mut init_bytes = serde_json::to_vec(&init_req).map_err(|e| e.to_string())?;
+        init_bytes.push(b'\n');
+        stdin
+            .write_all(&init_bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+        stdin.flush().await.map_err(|e| e.to_string())?;
+
+        let ctx_map = read_codex_models_cache_context(env);
+        let mut lines = BufReader::new(stdout).lines();
+
+        let res = tokio::time::timeout(Duration::from_secs(8), async {
+            let mut got_account = false;
+            let mut got_models = false;
+            let mut got_skills = false;
+            let mut authenticated = false;
+            let mut account_label = None;
+            let mut models = Vec::new();
+            let mut skills = Vec::new();
+
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
                 }
-                stdin.flush().await.map_err(|e| e.to_string())?;
-            } else if id == Some(2) {
-                got_account = true;
-                if let Some(res) = v.get("result") {
-                    let requires_auth = res
-                        .get("requiresOpenaiAuth")
-                        .and_then(|b| b.as_bool())
-                        .unwrap_or(true);
-                    let acc = res.get("account").filter(|a| !a.is_null());
-                    authenticated = acc.is_some() || !requires_auth;
-                    if let Some(a) = acc {
-                        let email = a.get("email").and_then(|s| s.as_str());
-                        let typ = a.get("type").and_then(|s| s.as_str());
-                        let plan = a.get("planType").and_then(|s| s.as_str());
-                        account_label = match (email, typ, plan) {
-                            (Some(e), Some(t), Some(p)) => Some(format!("{e} ({t} · {p})")),
-                            (Some(e), Some(t), None) => Some(format!("{e} ({t})")),
-                            (Some(e), None, _) => Some(e.to_string()),
-                            (None, Some(t), Some(p)) => Some(format!("{t} · {p}")),
-                            (None, Some(t), None) => Some(t.to_string()),
-                            _ => None,
-                        };
+                let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let id = v.get("id").and_then(|x| x.as_u64());
+                if id == Some(1) {
+                    for msg in [
+                        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+                        json!({ "jsonrpc": "2.0", "id": 2, "method": "account/read", "params": {} }),
+                        json!({ "jsonrpc": "2.0", "id": 3, "method": "model/list", "params": { "includeHidden": false } }),
+                        json!({ "jsonrpc": "2.0", "id": 4, "method": "skills/list", "params": {} }),
+                    ] {
+                        let mut b = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
+                        b.push(b'\n');
+                        stdin.write_all(&b).await.map_err(|e| e.to_string())?;
                     }
-                }
-            } else if id == Some(3) {
-                got_models = true;
-                if let Some(arr) = v.pointer("/result/data").and_then(|d| d.as_array()) {
-                    for item in arr {
-                        let Some(model_id) = item
-                            .get("id")
-                            .or_else(|| item.get("model"))
-                            .and_then(|s| s.as_str())
-                        else {
-                            continue;
-                        };
-                        let display_name = item
-                            .get("displayName")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or(model_id)
-                            .to_string();
-                        let description = item
-                            .get("description")
-                            .and_then(|s| s.as_str())
-                            .map(ToString::to_string);
-                        let is_default = item
-                            .get("isDefault")
+                    stdin.flush().await.map_err(|e| e.to_string())?;
+                } else if id == Some(2) {
+                    got_account = true;
+                    if let Some(res) = v.get("result") {
+                        let requires_auth = res
+                            .get("requiresOpenaiAuth")
                             .and_then(|b| b.as_bool())
-                            .unwrap_or(false);
-                        let default_effort = item
-                            .get("defaultReasoningEffort")
-                            .and_then(|s| s.as_str())
-                            .map(ToString::to_string);
-                        let supported_efforts = item
-                            .get("supportedReasoningEfforts")
-                            .and_then(|a| a.as_array())
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|e| {
-                                        e.get("reasoningEffort")
-                                            .and_then(|s| s.as_str())
-                                            .map(ToString::to_string)
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default();
-                        let context_window = ctx_map.get(model_id).copied().unwrap_or(0);
-                        models.push(ModelDescriptor {
-                            id: model_id.to_string(),
-                            display_name,
-                            context_window,
-                            description,
-                            is_default,
-                            default_reasoning_effort: default_effort,
-                            supported_reasoning_efforts: supported_efforts,
-                        });
+                            .unwrap_or(true);
+                        let acc = res.get("account").filter(|a| !a.is_null());
+                        authenticated = acc.is_some() || !requires_auth;
+                        if let Some(a) = acc {
+                            let email = a.get("email").and_then(|s| s.as_str());
+                            let typ = a.get("type").and_then(|s| s.as_str());
+                            let plan = a.get("planType").and_then(|s| s.as_str());
+                            account_label = match (email, typ, plan) {
+                                (Some(e), Some(t), Some(p)) => Some(format!("{e} ({t} · {p})")),
+                                (Some(e), Some(t), None) => Some(format!("{e} ({t})")),
+                                (Some(e), None, _) => Some(e.to_string()),
+                                (None, Some(t), Some(p)) => Some(format!("{t} · {p}")),
+                                (None, Some(t), None) => Some(t.to_string()),
+                                _ => None,
+                            };
+                        }
+                    }
+                } else if id == Some(3) {
+                    got_models = true;
+                    if let Some(arr) = v.pointer("/result/data").and_then(|d| d.as_array()) {
+                        for item in arr {
+                            let Some(model_id) = item
+                                .get("id")
+                                .or_else(|| item.get("model"))
+                                .and_then(|s| s.as_str())
+                            else {
+                                continue;
+                            };
+                            let display_name = item
+                                .get("displayName")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or(model_id)
+                                .to_string();
+                            let description = item
+                                .get("description")
+                                .and_then(|s| s.as_str())
+                                .map(ToString::to_string);
+                            let is_default = item
+                                .get("isDefault")
+                                .and_then(|b| b.as_bool())
+                                .unwrap_or(false);
+                            let default_effort = item
+                                .get("defaultReasoningEffort")
+                                .and_then(|s| s.as_str())
+                                .map(ToString::to_string);
+                            let supported_efforts = item
+                                .get("supportedReasoningEfforts")
+                                .and_then(|a| a.as_array())
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|e| {
+                                            e.get("reasoningEffort")
+                                                .and_then(|s| s.as_str())
+                                                .map(ToString::to_string)
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            let context_window = ctx_map.get(model_id).copied().unwrap_or(0);
+                            models.push(ModelDescriptor {
+                                id: model_id.to_string(),
+                                display_name,
+                                context_window,
+                                description,
+                                is_default,
+                                default_reasoning_effort: default_effort,
+                                supported_reasoning_efforts: supported_efforts,
+                            });
+                        }
+                    }
+                } else if id == Some(4) {
+                    got_skills = true;
+                    if !v.get("error").is_some_and(|e| !e.is_null()) {
+                        skills = parse_codex_skills_list(&v);
                     }
                 }
-            } else if id == Some(4) {
-                got_skills = true;
-                if v.get("error").is_none() {
-                    skills = parse_codex_skills_list(&v);
+
+                if got_account && got_models && got_skills {
+                    break;
                 }
             }
 
-            if got_account && got_models && got_skills {
-                break;
-            }
-        }
-
-        Ok::<_, String>(CodexProbeResult {
-            authenticated,
-            account_label,
-            models,
-            skills,
+            Ok::<_, String>(CodexProbeResult {
+                authenticated,
+                account_label,
+                models,
+                skills,
+            })
         })
-    })
+        .await;
+
+        match res {
+            Ok(inner) => inner,
+            Err(_) => Err("codex app-server 探测超时".into()),
+        }
+    }
     .await;
 
-    drop(stdin);
     kill_process_tree(&mut child).await;
-    match res {
-        Ok(Ok(ok)) => Ok(ok),
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err("codex app-server 探测超时".into()),
-    }
+    outcome
 }
 
 async fn probe_codex_skills_for_cwd(
@@ -1414,76 +1414,81 @@ async fn probe_codex_skills_for_cwd(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动 codex app-server 失败: {e}"))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "codex stdin 不可用".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "codex stdout 不可用".to_string())?;
 
-    let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "clientInfo": { "name": "zeroflow-probe-cmds", "version": env!("CARGO_PKG_VERSION") },
-            "capabilities": { "experimentalApi": true }
-        }
-    });
-    let mut init_bytes = serde_json::to_vec(&init_req).map_err(|e| e.to_string())?;
-    init_bytes.push(b'\n');
-    stdin
-        .write_all(&init_bytes)
-        .await
-        .map_err(|e| e.to_string())?;
-    stdin.flush().await.map_err(|e| e.to_string())?;
+    // 将 spawn 之后的全部探测步骤包入内部块，确保任意早退错误路径都能统一回收子进程树
+    let outcome: std::result::Result<Vec<SlashCommandDescriptor>, String> = async {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "codex stdin 不可用".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "codex stdout 不可用".to_string())?;
 
-    let skills_params = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(dir) => json!({ "cwds": [dir] }),
-        None => json!({}),
-    };
-
-    let mut lines = BufReader::new(stdout).lines();
-    let res = tokio::time::timeout(Duration::from_secs(8), async {
-        while let Ok(Some(line)) = lines.next_line().await {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": { "name": "zeroflow-probe-cmds", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": { "experimentalApi": true }
             }
-            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            let id = v.get("id").and_then(|x| x.as_u64());
-            if id == Some(1) {
-                for msg in [
-                    json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
-                    json!({ "jsonrpc": "2.0", "id": 2, "method": "skills/list", "params": skills_params }),
-                ] {
-                    let mut b = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
-                    b.push(b'\n');
-                    stdin.write_all(&b).await.map_err(|e| e.to_string())?;
+        });
+        let mut init_bytes = serde_json::to_vec(&init_req).map_err(|e| e.to_string())?;
+        init_bytes.push(b'\n');
+        stdin
+            .write_all(&init_bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+        stdin.flush().await.map_err(|e| e.to_string())?;
+
+        let skills_params = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(dir) => json!({ "cwds": [dir] }),
+            None => json!({}),
+        };
+
+        let mut lines = BufReader::new(stdout).lines();
+        let res = tokio::time::timeout(Duration::from_secs(8), async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
                 }
-                stdin.flush().await.map_err(|e| e.to_string())?;
-            } else if id == Some(2) {
-                if v.get("error").is_some() {
-                    return Ok::<_, String>(Vec::new());
+                let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let id = v.get("id").and_then(|x| x.as_u64());
+                if id == Some(1) {
+                    for msg in [
+                        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+                        json!({ "jsonrpc": "2.0", "id": 2, "method": "skills/list", "params": skills_params }),
+                    ] {
+                        let mut b = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
+                        b.push(b'\n');
+                        stdin.write_all(&b).await.map_err(|e| e.to_string())?;
+                    }
+                    stdin.flush().await.map_err(|e| e.to_string())?;
+                } else if id == Some(2) {
+                    if v.get("error").is_some_and(|e| !e.is_null()) {
+                        return Ok::<_, String>(Vec::new());
+                    }
+                    return Ok(parse_codex_skills_list(&v));
                 }
-                return Ok(parse_codex_skills_list(&v));
             }
+            Ok(Vec::new())
+        })
+        .await;
+
+        match res {
+            Ok(inner) => inner,
+            Err(_) => Err("codex skills/list 探测超时".into()),
         }
-        Ok(Vec::new())
-    })
+    }
     .await;
 
-    drop(stdin);
     kill_process_tree(&mut child).await;
-    match res {
-        Ok(Ok(skills)) => Ok(skills),
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err("codex skills/list 探测超时".into()),
-    }
+    outcome
 }
 
 fn codex_home_dir(env: &[EnvPair]) -> Option<PathBuf> {
@@ -1525,95 +1530,6 @@ fn read_codex_models_cache_context(env: &[EnvPair]) -> HashMap<String, u32> {
         }
     }
     map
-}
-
-/// 将 `mcp.json`（`{ "mcpServers": { ... } }`）编码为 Codex `-c mcp_servers.<k>.*=<TOML>` 覆写项。
-pub fn build_codex_mcp_overrides(mcp_json_path: &Path) -> Vec<(String, String)> {
-    let Ok(raw) = std::fs::read_to_string(mcp_json_path) else {
-        return Vec::new();
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
-    };
-    let Some(servers) = val.get("mcpServers").and_then(|s| s.as_object()) else {
-        return Vec::new();
-    };
-
-    let mut out = Vec::new();
-    for (name, spec) in servers {
-        let Some(obj) = spec.as_object() else {
-            continue;
-        };
-        let key_seg = format_toml_key_segment(name);
-        let prefix = format!("mcp_servers.{key_seg}");
-
-        if let Some(cmd) = obj.get("command").and_then(|v| v.as_str()) {
-            out.push((
-                format!("{prefix}.command"),
-                toml::Value::String(cmd.to_string()).to_string(),
-            ));
-        }
-        if let Some(args) = obj.get("args").and_then(|v| v.as_array()) {
-            let toml_arr = toml::Value::Array(
-                args.iter()
-                    .filter_map(|a| a.as_str().map(|s| toml::Value::String(s.to_string())))
-                    .collect(),
-            );
-            out.push((format!("{prefix}.args"), toml_arr.to_string()));
-        }
-        if let Some(url) = obj.get("url").and_then(|v| v.as_str()) {
-            out.push((
-                format!("{prefix}.url"),
-                toml::Value::String(url.to_string()).to_string(),
-            ));
-        }
-        if let Some(env_map) = obj.get("env").and_then(|v| v.as_object()) {
-            for (ek, ev) in env_map {
-                if let Some(s) = ev.as_str() {
-                    let ek_seg = format_toml_key_segment(ek);
-                    out.push((
-                        format!("{prefix}.env.{ek_seg}"),
-                        toml::Value::String(s.to_string()).to_string(),
-                    ));
-                }
-            }
-        }
-        if let Some(headers_map) = obj.get("headers").and_then(|v| v.as_object()) {
-            for (hk, hv) in headers_map {
-                if let Some(s) = hv.as_str() {
-                    let hk_seg = format_toml_key_segment(hk);
-                    out.push((
-                        format!("{prefix}.http_headers.{hk_seg}"),
-                        toml::Value::String(s.to_string()).to_string(),
-                    ));
-                }
-            }
-        }
-        if let Some(timeout_sec) = obj.get("tool_timeout_sec").and_then(|v| v.as_u64()) {
-            out.push((
-                format!("{prefix}.tool_timeout_sec"),
-                toml::Value::Integer(timeout_sec as i64).to_string(),
-            ));
-        } else if name == "zeroflow-ui" || name == "zeroflow-core" {
-            out.push((
-                format!("{prefix}.tool_timeout_sec"),
-                toml::Value::Integer(3600).to_string(),
-            ));
-        }
-    }
-    out
-}
-
-fn format_toml_key_segment(raw: &str) -> String {
-    if !raw.is_empty()
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        raw.to_string()
-    } else {
-        toml::Value::String(raw.to_string()).to_string()
-    }
 }
 
 /// 跨平台扫描本机 `codex` CLI：自定义路径 > 环境变量 > PATH > 标准/独立包安装目录。
@@ -1743,39 +1659,6 @@ mod tests {
     use zf_contracts::zeroflow_runtime::types::{
         HookEventKind, HookSpec, McpServerSpec, McpTransport, ToolPolicySpec,
     };
-
-    #[test]
-    fn encodes_mcp_json_into_codex_toml_overrides() {
-        let dir = tempfile::tempdir().unwrap();
-        let mcp_path = dir.path().join("mcp.json");
-        std::fs::write(
-            &mcp_path,
-            serde_json::json!({
-                "mcpServers": {
-                    "zeroflow-ui": {
-                        "command": "zf",
-                        "args": ["ui-mcp"],
-                        "env": {
-                            "ZF_SOCKET": "\\\\.\\pipe\\zf-test"
-                        }
-                    }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let overrides = build_codex_mcp_overrides(&mcp_path);
-        assert!(overrides
-            .iter()
-            .any(|(k, v)| k == "mcp_servers.zeroflow-ui.command" && v == "\"zf\""));
-        assert!(overrides
-            .iter()
-            .any(|(k, v)| k == "mcp_servers.zeroflow-ui.args" && v == "[\"ui-mcp\"]"));
-        assert!(overrides
-            .iter()
-            .any(|(k, _)| k == "mcp_servers.zeroflow-ui.env.ZF_SOCKET"));
-    }
 
     #[test]
     fn builds_local_image_inputs_for_codex_turns() {
@@ -2103,6 +1986,33 @@ mod tests {
             .env
             .iter()
             .any(|(k, v)| k == "ZF_RUNTIME" && v == "codex"));
+        assert!(prepared
+            .env
+            .iter()
+            .any(|(k, v)| k == "ZF_ALLOW_SHELL" && v == "1"));
+
+        // 验证 allow_shell=false 时强制覆写 ZF_ALLOW_SHELL=0（即便 req.env 传入 ZF_ALLOW_SHELL=1）
+        let mut restricted_req = req.clone();
+        restricted_req.tool_policy.allow_shell = false;
+        restricted_req.env.push(EnvPair {
+            key: "zf_allow_shell".into(),
+            value: "1".into(),
+        });
+        let restricted =
+            prepare_codex_overlay_and_args(&restricted_req, Some(tmp.path().join("real-codex-home")))
+                .unwrap();
+        assert_eq!(
+            restricted
+                .env
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("ZF_ALLOW_SHELL"))
+                .count(),
+            1
+        );
+        assert!(restricted
+            .env
+            .iter()
+            .any(|(k, v)| k == "ZF_ALLOW_SHELL" && v == "0"));
     }
 
     #[test]

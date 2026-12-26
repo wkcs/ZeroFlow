@@ -722,6 +722,28 @@ fn is_file_write_tool_call(tool_title: &str, tool_kind: &str) -> bool {
         )
 }
 
+/// 从 ACP `toolCall.rawInput` 或 `toolCall.title` 提取待执行的 Shell 命令行，用于 `zf-only` 词法校验。
+fn extract_acp_shell_command(raw_input: &Value, tool_title: &str) -> Option<String> {
+    if let Some(obj) = raw_input.as_object() {
+        for key in ["command", "cmd", "script", "CommandLine", "input"] {
+            if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+                if !s.trim().is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    } else if let Some(s) = raw_input.as_str() {
+        if !s.trim().is_empty() {
+            return Some(s.to_string());
+        }
+    }
+    let title = tool_title.trim();
+    if !title.is_empty() {
+        return Some(title.to_string());
+    }
+    None
+}
+
 /// 将 ACP `session/request_permission` 同步桥接至 `zf hook pre-tool`，确保 ZeroFlow 安全红线生效。
 async fn evaluate_acp_permission(
     params: &Value,
@@ -778,9 +800,16 @@ async fn evaluate_acp_permission(
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    // 1. 强策略门禁：allow_shell / allow_file_write（同时基于 toolCall.kind 与 toolCall.title 判定）
+    let zf_bin_trimmed = policy.zf_bin_path.trim();
+    let zf_bin_opt = (!zf_bin_trimmed.is_empty()).then_some(zf_bin_trimmed);
+
+    // 1. 强策略门禁：allow_shell == false 遵循 ZeroFlow 全链路 zf-only 语义（允许单条 zf CLI，拒绝其余与链式拼接）
     if !policy.allow_shell && is_shell_tool_call(tool_title, tool_kind) {
-        return pick_option(false);
+        let is_valid_zf_only = extract_acp_shell_command(&raw_input, tool_title)
+            .is_some_and(|cmd| zf_contracts::hook_rules::shell_is_zf_only_command(&cmd, zf_bin_opt));
+        if !is_valid_zf_only {
+            return pick_option(false);
+        }
     }
     if !policy.allow_file_write && is_file_write_tool_call(tool_title, tool_kind) {
         return pick_option(false);
@@ -794,9 +823,9 @@ async fn evaluate_acp_permission(
         return pick_option(false);
     }
 
-    // 3. 同步调用 `zf hook pre-tool` 进行策略裁决（stdin 写入与 stdout 读取并发执行并整体纳入 5s 超时）
-    if !policy.zf_bin_path.trim().is_empty() {
-        let mut cmd = Command::new(&policy.zf_bin_path);
+    // 3. 同步调用 `zf hook pre-tool` 进行策略裁决（stdin 写入与 stdout 读取并发执行并整体纳入 5s 超时，异常/超时严格 fail-closed）
+    if !zf_bin_trimmed.is_empty() {
+        let mut cmd = Command::new(zf_bin_trimmed);
         cmd.args(["hook", "pre-tool"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -806,61 +835,77 @@ async fn evaluate_acp_permission(
             cmd.env(k, v);
         }
         cmd.env("ZF_RUNTIME", runtime_name);
+        // 防调用方遗漏或传入冲突值：allow_shell=false 时显式锁定 ZF_ALLOW_SHELL=0
+        if !policy.allow_shell {
+            cmd.env("ZF_ALLOW_SHELL", "0");
+        }
 
-        if let Ok(mut child) = cmd.spawn() {
-            let mut hook_payload = json!({
-                "tool_name": tool_name,
-                "tool_input": raw_input,
-            });
-            if let Some(tool_use_id) = params
-                .pointer("/toolCall/toolCallId")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                hook_payload["tool_use_id"] = Value::String(tool_use_id.to_string());
-            }
+        let Ok(mut child) = cmd.spawn() else {
+            return pick_option(false);
+        };
 
-            let stdin_pipe = child.stdin.take();
-            let stdout_pipe = child.stdout.take();
-            let payload_bytes = hook_payload.to_string().into_bytes();
+        let mut hook_payload = json!({
+            "tool_name": tool_name,
+            "tool_input": raw_input,
+        });
+        if let Some(tool_use_id) = params
+            .pointer("/toolCall/toolCallId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            hook_payload["tool_use_id"] = Value::String(tool_use_id.to_string());
+        }
 
-            let io_and_wait = async {
-                let write_fut = async move {
-                    if let Some(mut stdin) = stdin_pipe {
-                        let _ = stdin.write_all(&payload_bytes).await;
-                        let _ = stdin.shutdown().await;
-                        drop(stdin);
-                    }
-                };
-                let read_fut = async move {
-                    let mut stdout_bytes = Vec::new();
-                    if let Some(mut pipe) = stdout_pipe {
-                        let _ = pipe.read_to_end(&mut stdout_bytes).await;
-                    }
-                    stdout_bytes
-                };
-                let (_, stdout_bytes) = tokio::join!(write_fut, read_fut);
-                let _ = child.wait().await;
+        let stdin_pipe = child.stdin.take();
+        let stdout_pipe = child.stdout.take();
+        let payload_bytes = hook_payload.to_string().into_bytes();
+
+        let io_and_wait = async {
+            let write_fut = async move {
+                if let Some(mut stdin) = stdin_pipe {
+                    let _ = stdin.write_all(&payload_bytes).await;
+                    let _ = stdin.shutdown().await;
+                    drop(stdin);
+                }
+            };
+            let read_fut = async move {
+                let mut stdout_bytes = Vec::new();
+                if let Some(mut pipe) = stdout_pipe {
+                    let _ = pipe.read_to_end(&mut stdout_bytes).await;
+                }
                 stdout_bytes
             };
+            let (_, stdout_bytes) = tokio::join!(write_fut, read_fut);
+            let status = child.wait().await;
+            (status, stdout_bytes)
+        };
 
-            match tokio::time::timeout(Duration::from_secs(5), io_and_wait).await {
-                Ok(stdout_bytes) => {
-                    if let Ok(v) = serde_json::from_slice::<Value>(&stdout_bytes) {
-                        let denied = v.get("decision").and_then(|d| d.as_str()) == Some("deny")
-                            || v.get("permission").and_then(|d| d.as_str()) == Some("deny")
-                            || v.pointer("/hookSpecificOutput/permissionDecision")
-                                .and_then(|d| d.as_str())
-                                == Some("deny");
-                        if denied {
-                            return pick_option(false);
-                        }
+        match tokio::time::timeout(Duration::from_secs(5), io_and_wait).await {
+            Ok((status_res, stdout_bytes)) => {
+                if !matches!(status_res, Ok(s) if s.success()) {
+                    return pick_option(false);
+                }
+                let trimmed = std::str::from_utf8(&stdout_bytes)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !trimmed.is_empty() {
+                    let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                        return pick_option(false);
+                    };
+                    let denied = v.get("decision").and_then(|d| d.as_str()) == Some("deny")
+                        || v.get("permission").and_then(|d| d.as_str()) == Some("deny")
+                        || v.pointer("/hookSpecificOutput/permissionDecision")
+                            .and_then(|d| d.as_str())
+                            == Some("deny");
+                    if denied {
+                        return pick_option(false);
                     }
                 }
-                Err(_) => {
-                    // 裁决超时时整树回收 hook 进程，避免残留孤儿
-                    kill_process_tree(&mut child).await;
-                }
+            }
+            Err(_) => {
+                // 裁决超时时整树回收 hook 进程并严格 fail-closed
+                kill_process_tree(&mut child).await;
+                return pick_option(false);
             }
         }
     }
@@ -1674,6 +1719,164 @@ for line in sys.stdin:
             }
             assert!(saw_bound && saw_text);
             handle.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_permission_preserves_zf_only_when_shell_disallowed() {
+        let options = json!([
+            { "optionId": "opt_allow_once", "kind": "allow_once" },
+            { "optionId": "opt_reject_once", "kind": "reject_once" }
+        ]);
+        let zf_only_no_bin = ToolPolicySpec {
+            allow_shell: false,
+            allow_file_write: true,
+            allowed_tools: vec![],
+            disallowed_tools: vec![],
+            zf_bin_path: String::new(),
+        };
+
+        // 1. 合法单条 zf CLI 命令应放行（对象 command 字段与纯字符串 rawInput 均支持）
+        let allow_artifact = evaluate_acp_permission(
+            &json!({
+                "toolCall": {
+                    "toolCallId": "z1",
+                    "title": "Bash",
+                    "kind": "execute",
+                    "rawInput": { "command": "zf artifact register --name spec --type md --content hi" }
+                },
+                "options": options
+            }),
+            &zf_only_no_bin,
+            &[],
+            "opencode",
+        )
+        .await;
+        assert_eq!(allow_artifact, "opt_allow_once");
+
+        let allow_raw_str = evaluate_acp_permission(
+            &json!({
+                "toolCall": {
+                    "toolCallId": "z2",
+                    "title": "terminal",
+                    "kind": "execute",
+                    "rawInput": "zf context"
+                },
+                "options": options
+            }),
+            &zf_only_no_bin,
+            &[],
+            "cursor",
+        )
+        .await;
+        assert_eq!(allow_raw_str, "opt_allow_once");
+
+        // 2. 非 zf Shell 命令与链式拼接必须直接拒绝
+        let deny_rm = evaluate_acp_permission(
+            &json!({
+                "toolCall": {
+                    "toolCallId": "z3",
+                    "title": "Bash",
+                    "kind": "execute",
+                    "rawInput": { "command": "rm -rf /tmp/x" }
+                },
+                "options": options
+            }),
+            &zf_only_no_bin,
+            &[],
+            "opencode",
+        )
+        .await;
+        assert_eq!(deny_rm, "opt_reject_once");
+
+        let deny_chained = evaluate_acp_permission(
+            &json!({
+                "toolCall": {
+                    "toolCallId": "z4",
+                    "title": "Bash",
+                    "kind": "execute",
+                    "rawInput": { "command": "zf context && rm -rf /" }
+                },
+                "options": options
+            }),
+            &zf_only_no_bin,
+            &[],
+            "opencode",
+        )
+        .await;
+        assert_eq!(deny_chained, "opt_reject_once");
+
+        // 3. 配置 zf_bin_path 时，合法 zf 命令继续走 zf hook pre-tool，显式锁定 ZF_ALLOW_SHELL=0 且异常时 fail-closed
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let env_dump = tmp.path().join("hook-env.txt");
+            let fake_zf_ok = tmp.path().join("fake-zf-ok");
+            write_executable(
+                &fake_zf_ok,
+                &format!(
+                    r#"#!/bin/sh
+cat >/dev/null
+printf 'ZF_ALLOW_SHELL=%s\n' "$ZF_ALLOW_SHELL" > {dump:?}
+echo '{{}}'
+"#,
+                    dump = env_dump.display().to_string()
+                ),
+            );
+
+            let policy_with_bin = ToolPolicySpec {
+                allow_shell: false,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: fake_zf_ok.display().to_string(),
+            };
+            // 即便调用方 env 误传 ZF_ALLOW_SHELL=1，也必须被强制覆写为 0
+            let dec_ok = evaluate_acp_permission(
+                &json!({
+                    "toolCall": {
+                        "toolCallId": "z5",
+                        "title": "Bash",
+                        "kind": "execute",
+                        "rawInput": { "command": "zf artifact register --name doc --type md --content ok" }
+                    },
+                    "options": options
+                }),
+                &policy_with_bin,
+                &[("ZF_ALLOW_SHELL".into(), "1".into())],
+                "opencode",
+            )
+            .await;
+            assert_eq!(dec_ok, "opt_allow_once");
+            assert_eq!(
+                std::fs::read_to_string(&env_dump).unwrap().trim(),
+                "ZF_ALLOW_SHELL=0"
+            );
+
+            // Hook 二进制不存在（spawn 失败）时必须 fail-closed 拒绝
+            let policy_bad_bin = ToolPolicySpec {
+                allow_shell: false,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: tmp.path().join("nonexistent-zf").display().to_string(),
+            };
+            let dec_fail_closed = evaluate_acp_permission(
+                &json!({
+                    "toolCall": {
+                        "toolCallId": "z6",
+                        "title": "Bash",
+                        "kind": "execute",
+                        "rawInput": { "command": "zf context" }
+                    },
+                    "options": options
+                }),
+                &policy_bad_bin,
+                &[],
+                "opencode",
+            )
+            .await;
+            assert_eq!(dec_fail_closed, "opt_reject_once");
         }
     }
 }
