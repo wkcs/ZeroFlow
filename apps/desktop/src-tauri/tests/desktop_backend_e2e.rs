@@ -349,12 +349,14 @@ nodes:
             default_reasoning_effort: None,
             env: BTreeMap::new(),
             extra_args: vec![],
+            disable_native_stop_hook: false,
             rescan: false,
         })
         .await
         .unwrap();
     assert!(!disabled_codex.enabled);
     assert_eq!(disabled_codex.status, "disabled");
+    assert!(!disabled_codex.disable_native_stop_hook);
 
     // 9. 公共 Skills 导入/删除管理（保存于 ~/.zeroflow/skills）+ MCP + 工作空间配置 + Agent 富配置
     let ext_skill_dir = dir.path().join("external_skills").join("rust-strict");
@@ -413,6 +415,7 @@ nodes:
             default_reasoning_effort: Some("high".into()),
             env: BTreeMap::from([("RT_FLAG".into(), "on".into())]),
             extra_args: vec![],
+            disable_native_stop_hook: false,
             rescan: false,
         })
         .await

@@ -11,8 +11,8 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability,
-    RuntimeInfo, SlashCommandDescriptor,
+    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, ModelDescriptor,
+    RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TransportMode,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -251,12 +251,22 @@ impl Adapter for CursorRuntimeImpl {
                 "未检测到 cursor-agent CLI（可执行 `cursor-agent`）".into()
             }),
             capabilities: RuntimeCapability {
+                transport: TransportMode::OneShotCli,
                 supports_resume: true,
-                supports_tool_blacklist: false,
-                supports_hooks: false,
+                supports_followup: false,
                 supports_mcp: false,
+                supports_tool_policy: false,
                 supports_reasoning_effort: false,
                 supports_compact: false,
+                skill_delivery: SkillDeliveryMode::PromptIndexOnly,
+                instructions_each_start: true,
+                hooks: HookCapabilities {
+                    pre_tool_use: false,
+                    post_tool_use: false,
+                    session_start: false,
+                    pre_compact: false,
+                    stop: false,
+                },
             },
             models,
             slash_commands,

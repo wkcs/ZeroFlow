@@ -1,14 +1,51 @@
-/// ZeroFlow 核心插件契约集（基于 ZeroPluginFW WIT 规范，见 docs/design/07）。
-package zeroflow:runtime@1.0.0;
+/// ZeroFlow 核心插件契约集（基于 ZeroPluginFW WIT 规范）。
+package zeroflow:runtime@2.0.0;
 
 interface types {
+  /// 运行时加载 Skill 的原生投放方式。
+  enum skill-delivery-mode {
+    /// 支持原生目录/根路径挂载（Claude --add-dir / Codex skills/extraRoots/set / OpenCode >=2.0.14 skills.paths）。
+    native-roots,
+    /// 不支持原生 Skill 目录，仅在系统提示词注入精简路径索引由模型按需 Read。
+    prompt-index-only,
+  }
+
+  /// 运行时底层会话传输协议形态。
+  enum transport-mode {
+    /// 原生流式控制协议（如 Claude Code stream-json）。
+    native-stream,
+    /// 结构化 JSON-RPC 应用服务器长连接（如 Codex app-server）。
+    app-server,
+    /// Agent Client Protocol JSON-RPC 长连接（OpenCode / Cursor 新版）。
+    acp,
+    /// 单轮非交互 CLI 子进程回退模式（OpenCode / Cursor 旧版）。
+    one-shot-cli,
+  }
+
+  /// 运行时原生支持拦截的 5 类 Hook 能力位。
+  record hook-capabilities {
+    pre-tool-use: bool,
+    post-tool-use: bool,
+    session-start: bool,
+    pre-compact: bool,
+    stop: bool,
+  }
+
+  /// 运行时精细化真实能力声明（诚实反映当前本机版本探测结果）。
   record runtime-capability {
+    transport: transport-mode,
     supports-resume: bool,
-    supports-tool-blacklist: bool,
-    supports-hooks: bool,
+    supports-followup: bool,
     supports-mcp: bool,
+    supports-tool-policy: bool,
     supports-reasoning-effort: bool,
     supports-compact: bool,
+    skill-delivery: skill-delivery-mode,
+    /// 恢复已有会话（resume）时是否仍需在每次启动时重新下发 system-prompt。
+    /// true：恢复态也完整下发（如 Claude CLI 每次调用需 --append-system-prompt）；
+    /// false：会话状态内已持久化系统指令，恢复态仅下发增量提醒。
+    instructions-each-start: bool,
+    hooks: hook-capabilities,
   }
 
   record slash-command-descriptor {
@@ -56,8 +93,69 @@ interface types {
     is-image: bool,
   }
 
+  /// 平台无关的结构化 MCP 传输方式。
+  enum mcp-transport {
+    stdio,
+    http,
+    sse,
+  }
+
+  /// 平台无关的结构化 MCP Server 声明（不再传递 Claude 私有 mcp.json 路径）。
+  record mcp-server-spec {
+    id: string,
+    transport: mcp-transport,
+    command: option<string>,
+    args: list<string>,
+    url: option<string>,
+    headers: list<env-pair>,
+    env: list<env-pair>,
+    /// 若为 true，说明这是 ZeroFlow 受控核心服务（如 zeroflow-ui），不得被用户同名 MCP 覆盖。
+    priority: bool,
+  }
+
+  /// 平台无关的 Hook 事件类型。
+  enum hook-event-kind {
+    pre-tool-use,
+    post-tool-use,
+    session-start,
+    pre-compact,
+    stop,
+  }
+
+  /// 平台无关的结构化 Hook 声明（不再传递 Claude 私有 hooks.json 路径）。
+  record hook-spec {
+    event: hook-event-kind,
+    /// 可选正则/字面匹配器（例如 SessionStart 严格使用 "compact|resume|clear"）。
+    matcher: option<string>,
+    /// 执行命令（不含外壳包裹，由各插件按自身方言序列化）。
+    command: string,
+    args: list<string>,
+    timeout-secs: u32,
+  }
+
+  /// 平台无关的 Skill 挂载根声明（同时提供平铺目录与插件目录双形态）。
+  record skill-root-spec {
+    id: string,
+    /// 平铺 Skill 根目录：`<root-dir>/<skill-id>/SKILL.md`（供 Codex / OpenCode 原生挂载）。
+    root-dir: string,
+    /// 插件目录形态：`<plugin-dir>/.claude/skills/<skill-id>` 与 `<plugin-dir>/skills/<skill-id>`（供 Claude --add-dir，且绝不含 settings.json / CLAUDE.md）。
+    plugin-dir: string,
+  }
+
+  /// 平台无关的工具安全策略声明。
+  record tool-policy-spec {
+    allow-shell: bool,
+    allow-file-write: bool,
+    allowed-tools: list<string>,
+    disallowed-tools: list<string>,
+    /// 已解析的 `zf` 可执行文件绝对路径（供插件/Hook 桥接器直接调用，零 PATH 猜测）。
+    zf-bin-path: string,
+  }
+
   record exec-request {
     cwd: string,
+    /// 本次节点执行的隔离暂存目录（用于存放 Overlay、审计清单与插件私有中间文件）。
+    stage-dir: string,
     model: string,
     reasoning-effort: option<string>,
     binary-path: option<string>,
@@ -66,10 +164,10 @@ interface types {
     prompt: string,
     attachments: list<attachment-item>,
     env: list<env-pair>,
-    mcp-config-path: option<string>,
-    hooks-config-path: option<string>,
-    skills-dirs: list<string>,
-    disallowed-tools: list<string>,
+    mcp-servers: list<mcp-server-spec>,
+    hooks: list<hook-spec>,
+    skill-roots: list<skill-root-spec>,
+    tool-policy: tool-policy-spec,
     resume-session-id: option<string>,
     timeout-ms: u64,
     semantic-inactivity-ms: u64,
@@ -91,6 +189,8 @@ interface types {
     tool-finished(tuple<string, bool, string>),
     usage(token-usage),
     warning(string),
+    /// 当请求中的某项非致命能力无法在当前 CLI 版本原生落地而触发显式降级时发射。
+    capability-degraded(string),
     completed(option<string>),
     failed(string),
   }
@@ -99,29 +199,24 @@ interface types {
 interface adapter {
   use types.{runtime-info, exec-request, agent-event, env-pair, attachment-item, slash-command-descriptor};
 
-  /// 探测本机运行时可用性、版本与已登录状态。
   /// @idempotent
   /// @timeout(10s)
   probe: func() -> runtime-info;
 
-  /// 使用自定义二进制路径和环境变量探测本机运行时。
   /// @idempotent
   /// @timeout(15s)
   probe-with-config: func(binary-path: option<string>, env: list<env-pair>) -> runtime-info;
 
-  /// 在指定工作区目录上下文下动态探测运行时原生斜杠命令与技能。
   /// @idempotent
   /// @timeout(15s)
   probe-commands: func(cwd: option<string>, binary-path: option<string>, env: list<env-pair>) -> list<slash-command-descriptor>;
 
-  /// 受控执行会话能力对象：丢弃 own<agent-session> 自动触发 $release 清理子进程。
   resource agent-session {
     events: func() -> stream<agent-event>;
     send-followup: func(message: string, attachments: list<attachment-item>) -> result<_, string>;
     interrupt: func() -> result<_, string>;
   }
 
-  /// 启动或恢复一次执行会话。
   /// @timeout(none)
   execute: func(req: exec-request) -> result<own<agent-session>, string>;
 }

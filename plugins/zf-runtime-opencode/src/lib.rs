@@ -11,8 +11,9 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability,
-    RuntimeInfo, SlashCommandDescriptor,
+    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, McpServerSpec,
+    McpTransport, ModelDescriptor, RuntimeCapability, RuntimeInfo, SkillDeliveryMode,
+    SlashCommandDescriptor, TransportMode,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -32,12 +33,7 @@ impl AgentSessionResource for OpenCodeSession {
         let cfg_dir = isolated_xdg.join("opencode");
         let _ = std::fs::create_dir_all(&cfg_dir);
 
-        let mcp_map = self
-            .req
-            .mcp_config_path
-            .as_deref()
-            .map(|p| build_opencode_mcp_map(Path::new(p)))
-            .unwrap_or_else(|| serde_json::json!({}));
+        let mcp_map = build_opencode_mcp_map(&self.req.mcp_servers);
 
         let mut instructions = Vec::new();
         if !self.req.system_prompt.trim().is_empty() {
@@ -259,12 +255,22 @@ impl Adapter for OpenCodeRuntimeImpl {
                 "未检测到 opencode CLI".into()
             }),
             capabilities: RuntimeCapability {
+                transport: TransportMode::OneShotCli,
                 supports_resume: true,
-                supports_tool_blacklist: false,
-                supports_hooks: false,
+                supports_followup: false,
                 supports_mcp: true,
+                supports_tool_policy: false,
                 supports_reasoning_effort: false,
                 supports_compact: false,
+                skill_delivery: SkillDeliveryMode::PromptIndexOnly,
+                instructions_each_start: true,
+                hooks: HookCapabilities {
+                    pre_tool_use: false,
+                    post_tool_use: false,
+                    session_start: false,
+                    pre_compact: false,
+                    stop: false,
+                },
             },
             models,
             slash_commands,
@@ -298,46 +304,49 @@ impl Adapter for OpenCodeRuntimeImpl {
     }
 }
 
-fn build_opencode_mcp_map(mcp_config_path: &Path) -> serde_json::Value {
+/// 将结构化 `McpServerSpec` 列表转换为 OpenCode `opencode.json` 中的 `mcp` 字段映射。
+fn build_opencode_mcp_map(servers: &[McpServerSpec]) -> serde_json::Value {
     let mut out = serde_json::Map::new();
-    let Ok(raw) = std::fs::read_to_string(mcp_config_path) else {
-        return serde_json::Value::Object(out);
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return serde_json::Value::Object(out);
-    };
-    let Some(servers) = val.get("mcpServers").and_then(|v| v.as_object()) else {
-        return serde_json::Value::Object(out);
-    };
-    for (name, cfg) in servers {
-        if let Some(cmd) = cfg.get("command").and_then(|v| v.as_str()) {
-            let mut cmd_vec = vec![serde_json::Value::String(cmd.to_string())];
-            if let Some(args) = cfg.get("args").and_then(|v| v.as_array()) {
-                for a in args {
-                    if let Some(s) = a.as_str() {
-                        cmd_vec.push(serde_json::Value::String(s.to_string()));
+    for srv in servers {
+        match srv.transport {
+            McpTransport::Stdio => {
+                if let Some(cmd) = &srv.command {
+                    let mut cmd_vec = vec![serde_json::Value::String(cmd.clone())];
+                    for a in &srv.args {
+                        cmd_vec.push(serde_json::Value::String(a.clone()));
                     }
+                    let mut entry = serde_json::json!({
+                        "type": "local",
+                        "command": cmd_vec,
+                        "enabled": true,
+                    });
+                    if !srv.env.is_empty() {
+                        let mut env_obj = serde_json::Map::new();
+                        for kv in &srv.env {
+                            env_obj.insert(kv.key.clone(), serde_json::Value::String(kv.value.clone()));
+                        }
+                        entry["environment"] = serde_json::Value::Object(env_obj);
+                    }
+                    out.insert(srv.id.clone(), entry);
                 }
             }
-            let mut entry = serde_json::json!({
-                "type": "local",
-                "command": cmd_vec,
-                "enabled": true,
-            });
-            if let Some(env) = cfg.get("env").and_then(|v| v.as_object()) {
-                entry["environment"] = serde_json::Value::Object(env.clone());
+            McpTransport::Http | McpTransport::Sse => {
+                if let Some(url) = &srv.url {
+                    let mut entry = serde_json::json!({
+                        "type": "remote",
+                        "url": url,
+                        "enabled": true,
+                    });
+                    if !srv.headers.is_empty() {
+                        let mut hdr_obj = serde_json::Map::new();
+                        for kv in &srv.headers {
+                            hdr_obj.insert(kv.key.clone(), serde_json::Value::String(kv.value.clone()));
+                        }
+                        entry["headers"] = serde_json::Value::Object(hdr_obj);
+                    }
+                    out.insert(srv.id.clone(), entry);
+                }
             }
-            out.insert(name.clone(), entry);
-        } else if let Some(url) = cfg.get("url").and_then(|v| v.as_str()) {
-            let mut entry = serde_json::json!({
-                "type": "remote",
-                "url": url,
-                "enabled": true,
-            });
-            if let Some(headers) = cfg.get("headers").and_then(|v| v.as_object()) {
-                entry["headers"] = serde_json::Value::Object(headers.clone());
-            }
-            out.insert(name.clone(), entry);
         }
     }
     serde_json::Value::Object(out)

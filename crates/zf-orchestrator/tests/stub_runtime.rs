@@ -10,8 +10,9 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability,
-    RuntimeInfo, SlashCommandDescriptor, TokenUsage,
+    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, ModelDescriptor,
+    RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TokenUsage,
+    TransportMode,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -29,10 +30,10 @@ publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 loader = "native"
 
 [contracts]
-"zeroflow.runtime" = "^1.0"
+"zeroflow.runtime" = "^2.0"
 
 [[provides]]
-interface = "zeroflow.runtime/adapter@1.0.0"
+interface = "zeroflow.runtime/adapter@2.0.0"
 attributes = { runtime = "stub" }
 "#;
 
@@ -336,12 +337,22 @@ impl Adapter for StubRuntimeImpl {
             account_label: Some("Test Stub".into()),
             status_message: Some("测试桩运行时就绪".into()),
             capabilities: RuntimeCapability {
+                transport: TransportMode::NativeStream,
                 supports_resume: true,
-                supports_tool_blacklist: true,
-                supports_hooks: true,
+                supports_followup: true,
                 supports_mcp: true,
+                supports_tool_policy: true,
                 supports_reasoning_effort: false,
                 supports_compact: false,
+                skill_delivery: SkillDeliveryMode::NativeRoots,
+                instructions_each_start: true,
+                hooks: HookCapabilities {
+                    pre_tool_use: true,
+                    post_tool_use: true,
+                    session_start: true,
+                    pre_compact: true,
+                    stop: true,
+                },
             },
             models: vec![ModelDescriptor {
                 id: "stub/v1".into(),

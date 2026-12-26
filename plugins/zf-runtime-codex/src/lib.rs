@@ -15,8 +15,9 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability,
-    RuntimeInfo, SlashCommandDescriptor, TokenUsage,
+    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, McpServerSpec,
+    McpTransport, ModelDescriptor, RuntimeCapability, RuntimeInfo, SkillDeliveryMode,
+    SlashCommandDescriptor, TokenUsage, TransportMode,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -191,11 +192,9 @@ impl AgentSessionResource for CodexSession {
 
         let mut cmd = Command::new(&self.binary);
 
-        // 将 mcp.json 中的 MCP Servers 通过 `-c mcp_servers.<name>.*=...` 注入 Codex
-        if let Some(mcp_path) = &self.req.mcp_config_path {
-            for (k, v) in build_codex_mcp_overrides(Path::new(mcp_path)) {
-                cmd.arg("-c").arg(format!("{k}={v}"));
-            }
+        // 将结构化 MCP Servers 通过 `-c mcp_servers.<name>.*=...` 注入 Codex
+        for (k, v) in build_codex_mcp_overrides_from_specs(&self.req.mcp_servers) {
+            cmd.arg("-c").arg(format!("{k}={v}"));
         }
         for arg in &self.req.extra_args {
             if !arg.trim().is_empty() {
@@ -825,12 +824,22 @@ async fn probe_codex_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Run
                 "未检测到 codex CLI，请安装 OpenAI Codex CLI 或在配置中指定可执行路径".into(),
             ),
             capabilities: RuntimeCapability {
+                transport: TransportMode::AppServer,
                 supports_resume: true,
-                supports_tool_blacklist: false,
-                supports_hooks: false,
+                supports_followup: true,
                 supports_mcp: true,
+                supports_tool_policy: true,
                 supports_reasoning_effort: true,
                 supports_compact: true,
+                skill_delivery: SkillDeliveryMode::NativeRoots,
+                instructions_each_start: false,
+                hooks: HookCapabilities {
+                    pre_tool_use: true,
+                    post_tool_use: true,
+                    session_start: true,
+                    pre_compact: true,
+                    stop: true,
+                },
             },
             models: Vec::new(),
             slash_commands: Vec::new(),
@@ -890,14 +899,24 @@ async fn probe_codex_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Run
         account_label,
         status_message,
         capabilities: RuntimeCapability {
+            transport: TransportMode::AppServer,
             supports_resume: true,
-            supports_tool_blacklist: false,
-            supports_hooks: false,
+            supports_followup: true,
             supports_mcp: true,
+            supports_tool_policy: true,
             supports_reasoning_effort: models
                 .iter()
                 .any(|m| !m.supported_reasoning_efforts.is_empty()),
             supports_compact: true,
+            skill_delivery: SkillDeliveryMode::NativeRoots,
+            instructions_each_start: false,
+            hooks: HookCapabilities {
+                pre_tool_use: true,
+                post_tool_use: true,
+                session_start: true,
+                pre_compact: true,
+                stop: true,
+            },
         },
         models,
         slash_commands,
@@ -1219,6 +1238,63 @@ fn read_codex_models_cache_context() -> HashMap<String, u32> {
         }
     }
     map
+}
+
+/// 将结构化 `McpServerSpec` 列表编码为 Codex `-c mcp_servers.<k>.*=<TOML>` 覆写项。
+fn build_codex_mcp_overrides_from_specs(servers: &[McpServerSpec]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for srv in servers {
+        let key_seg = format_toml_key_segment(&srv.id);
+        let prefix = format!("mcp_servers.{key_seg}");
+        match srv.transport {
+            McpTransport::Stdio => {
+                if let Some(cmd) = &srv.command {
+                    out.push((
+                        format!("{prefix}.command"),
+                        toml::Value::String(cmd.clone()).to_string(),
+                    ));
+                }
+                if !srv.args.is_empty() {
+                    let toml_arr = toml::Value::Array(
+                        srv.args
+                            .iter()
+                            .map(|s| toml::Value::String(s.clone()))
+                            .collect(),
+                    );
+                    out.push((format!("{prefix}.args"), toml_arr.to_string()));
+                }
+                for kv in &srv.env {
+                    let ek_seg = format_toml_key_segment(&kv.key);
+                    out.push((
+                        format!("{prefix}.env.{ek_seg}"),
+                        toml::Value::String(kv.value.clone()).to_string(),
+                    ));
+                }
+            }
+            McpTransport::Http | McpTransport::Sse => {
+                if let Some(url) = &srv.url {
+                    out.push((
+                        format!("{prefix}.url"),
+                        toml::Value::String(url.clone()).to_string(),
+                    ));
+                }
+                for kv in &srv.headers {
+                    let hk_seg = format_toml_key_segment(&kv.key);
+                    out.push((
+                        format!("{prefix}.http_headers.{hk_seg}"),
+                        toml::Value::String(kv.value.clone()).to_string(),
+                    ));
+                }
+            }
+        }
+        if srv.priority || srv.id == "zeroflow-ui" || srv.id == "zeroflow-core" {
+            out.push((
+                format!("{prefix}.tool_timeout_sec"),
+                toml::Value::Integer(3600).to_string(),
+            ));
+        }
+    }
+    out
 }
 
 /// 将 `mcp.json`（`{ "mcpServers": { ... } }`）编码为 Codex `-c mcp_servers.<k>.*=<TOML>` 覆写项。

@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use zf_contracts::agent::{normalize_agent_id, parse_agent_markdown, AgentHookKind};
 use zf_contracts::dsl::{EffectiveNodeConfig, SecurityFloor};
-use zf_contracts::zeroflow_runtime::types::{AttachmentItem, EnvPair, ExecRequest};
+use zf_contracts::zeroflow_runtime::types::{
+    AttachmentItem, EnvPair, ExecRequest, HookEventKind, HookSpec, McpServerSpec, McpTransport,
+    SkillRootSpec, ToolPolicySpec,
+};
 
 #[derive(Debug, Error)]
 pub enum ExecEnvError {
@@ -132,15 +135,46 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
 
     let zf_bin = resolve_zf_binary(spec.templates_and_builtins_root);
 
-    // 1. 生成专属 mcp.json（注入极简 3 工具 zeroflow-ui + 第三方外部 MCP Servers）
+    // 1. 生成专属 mcp.json（注入极简 3 工具 zeroflow-ui + 第三方外部 MCP Servers）与结构化 McpServerSpec
     let mcp_config_path = root_dir.join("mcp.json");
     let mut mcp_servers = serde_json::Map::new();
+    let mut mcp_server_specs: Vec<McpServerSpec> = Vec::new();
     let hot_wait_ms = spec
         .eff
         .env
         .get("ZF_APPROVAL_HOT_WAIT_MS")
         .cloned()
         .unwrap_or_else(|| "120000".to_string());
+    let mut zf_mcp_env_pairs = vec![
+        EnvPair {
+            key: "ZF_SOCKET".into(),
+            value: spec.socket_endpoint.to_string(),
+        },
+        EnvPair {
+            key: "ZF_RUN_TOKEN".into(),
+            value: spec.run_token.to_string(),
+        },
+        EnvPair {
+            key: "ZF_FLOW_ID".into(),
+            value: spec.flow_id.to_string(),
+        },
+        EnvPair {
+            key: "ZF_NODE_ID".into(),
+            value: spec.node_key.to_string(),
+        },
+        EnvPair {
+            key: "ZF_STAGE_DIR".into(),
+            value: stage_dir.display().to_string(),
+        },
+        EnvPair {
+            key: "ZF_WORKSPACE".into(),
+            value: spec.workspace_root.display().to_string(),
+        },
+        EnvPair {
+            key: "ZF_APPROVAL_HOT_WAIT_MS".into(),
+            value: hot_wait_ms.clone(),
+        },
+    ];
     let mut zf_mcp_env = serde_json::json!({
         "ZF_SOCKET": spec.socket_endpoint,
         "ZF_RUN_TOKEN": spec.run_token,
@@ -153,9 +187,17 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
     if let Some(obj) = zf_mcp_env.as_object_mut() {
         if let Some(rid) = spec.agent_run_id {
             obj.insert("ZF_AGENT_RUN_ID".into(), serde_json::json!(rid));
+            zf_mcp_env_pairs.push(EnvPair {
+                key: "ZF_AGENT_RUN_ID".into(),
+                value: rid.to_string(),
+            });
         }
         if let Some(pid) = spec.parent_run_id {
             obj.insert("ZF_PARENT_RUN_ID".into(), serde_json::json!(pid));
+            zf_mcp_env_pairs.push(EnvPair {
+                key: "ZF_PARENT_RUN_ID".into(),
+                value: pid.to_string(),
+            });
         }
     }
     mcp_servers.insert(
@@ -167,32 +209,83 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
             "tool_timeout_sec": 3600,
         }),
     );
+    mcp_server_specs.push(McpServerSpec {
+        id: zf_contracts::CORE_UI_MCP_ID.to_string(),
+        transport: McpTransport::Stdio,
+        command: Some(zf_bin.clone()),
+        args: vec!["ui-mcp".into()],
+        url: None,
+        headers: Vec::new(),
+        env: zf_mcp_env_pairs,
+        priority: true,
+    });
     for srv in spec.resolved_mcps {
         if srv.id == "zeroflow-core" || srv.id == zf_contracts::CORE_UI_MCP_ID {
             continue;
         }
         // 运行时 mcp.json key 将命名空间中的 `:` 转为 `__`，避免 CLI 解析或工具白名单冲突
         let server_key = zf_contracts::sanitize_mcp_runtime_key(&srv.id);
+        let env_pairs: Vec<EnvPair> = srv
+            .env
+            .iter()
+            .map(|(k, v)| EnvPair {
+                key: k.clone(),
+                value: v.clone(),
+            })
+            .collect();
+        let header_pairs: Vec<EnvPair> = srv
+            .headers
+            .iter()
+            .map(|(k, v)| EnvPair {
+                key: k.clone(),
+                value: v.clone(),
+            })
+            .collect();
         if srv.transport == "stdio" {
             if let Some(cmd) = &srv.command {
                 mcp_servers.insert(
-                    server_key,
+                    server_key.clone(),
                     serde_json::json!({
                         "command": cmd,
                         "args": srv.args,
                         "env": srv.env,
                     }),
                 );
+                mcp_server_specs.push(McpServerSpec {
+                    id: server_key,
+                    transport: McpTransport::Stdio,
+                    command: Some(cmd.clone()),
+                    args: srv.args.clone(),
+                    url: None,
+                    headers: Vec::new(),
+                    env: env_pairs,
+                    priority: false,
+                });
             }
         } else if let Some(url) = &srv.url {
             mcp_servers.insert(
-                server_key,
+                server_key.clone(),
                 serde_json::json!({
                     "type": srv.transport,
                     "url": url,
                     "headers": srv.headers,
                 }),
             );
+            let transport = if srv.transport.eq_ignore_ascii_case("sse") {
+                McpTransport::Sse
+            } else {
+                McpTransport::Http
+            };
+            mcp_server_specs.push(McpServerSpec {
+                id: server_key,
+                transport,
+                command: None,
+                args: Vec::new(),
+                url: Some(url.clone()),
+                headers: header_pairs,
+                env: env_pairs,
+                priority: false,
+            });
         }
     }
     let mcp_json = serde_json::json!({ "mcpServers": mcp_servers });
@@ -275,25 +368,41 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
 
     let hooks_config_path = root_dir.join("hooks.json");
     let mut hooks_by_event: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    let mut hook_specs: Vec<HookSpec> = Vec::new();
     // 2a. 强制注入 ZeroFlow Core 原生实时钩子（所有 Agent 自动启用，不可关闭）
     let core_hooks = [
-        ("PreToolUse", "*", format_hook_command(&zf_bin, "pre-tool"), 5u64),
+        (
+            "PreToolUse",
+            HookEventKind::PreToolUse,
+            "*",
+            "pre-tool",
+            5u32,
+        ),
         (
             "SessionStart",
+            HookEventKind::SessionStart,
             "startup|clear|resume|compact",
-            format_hook_command(&zf_bin, "session-start"),
-            5u64,
+            "session-start",
+            5u32,
         ),
         (
             "PreCompact",
+            HookEventKind::PreCompact,
             "*",
-            format_hook_command(&zf_bin, "pre-compact"),
-            5u64,
+            "pre-compact",
+            5u32,
         ),
-        ("Stop", "*", format_hook_command(&zf_bin, "stop"), 5u64),
-        ("PostToolUse", "*", format_hook_command(&zf_bin, "post-tool"), 2u64),
+        ("Stop", HookEventKind::Stop, "*", "stop", 5u32),
+        (
+            "PostToolUse",
+            HookEventKind::PostToolUse,
+            "*",
+            "post-tool",
+            2u32,
+        ),
     ];
-    for (event_key, matcher, cmd_line, timeout_sec) in core_hooks {
+    for (event_key, event_kind, matcher, subcmd, timeout_sec) in core_hooks {
+        let cmd_line = format_hook_command(&zf_bin, subcmd);
         let entry = serde_json::json!({
             "matcher": matcher,
             "hooks": [{
@@ -308,6 +417,13 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         if let Some(vec) = arr.as_array_mut() {
             vec.push(entry);
         }
+        hook_specs.push(HookSpec {
+            event: event_kind,
+            matcher: Some(matcher.to_string()),
+            command: zf_bin.clone(),
+            args: vec!["hook".into(), subcmd.into()],
+            timeout_secs: timeout_sec,
+        });
     }
     // 2b. 追加插件或 Agent 自定义命令型 Hook
     for h in &spec.eff.custom_hooks {
@@ -342,6 +458,20 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         if let Some(vec) = arr.as_array_mut() {
             vec.push(entry);
         }
+        let event_kind = match event_key {
+            "PostToolUse" => HookEventKind::PostToolUse,
+            "SessionStart" => HookEventKind::SessionStart,
+            "PreCompact" => HookEventKind::PreCompact,
+            "Stop" => HookEventKind::Stop,
+            _ => HookEventKind::PreToolUse,
+        };
+        hook_specs.push(HookSpec {
+            event: event_kind,
+            matcher: Some(matcher.to_string()),
+            command: h.command.clone(),
+            args: Vec::new(),
+            timeout_secs: timeout_sec as u32,
+        });
     }
     let hooks_settings_json = serde_json::json!({
         "permissions": {
@@ -356,7 +486,7 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
     )?;
 
     // 3. 装配 Skills（分离 L0 核心技能与 L1 领域技能，确保自定义 Agent 末尾统一追加节点契约与核心铁律）
-    let mut skills_dirs = Vec::new();
+    let mut skill_roots: Vec<SkillRootSpec> = Vec::new();
     let mut l0_skill_prompts = String::new();
     let mut l1_skill_prompts = String::new();
     for sk in &spec.eff.skills {
@@ -392,7 +522,11 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
                 let _ = copy_dir_recursive(src_dir, &dest_dir);
             }
             fs::write(dest_dir.join("SKILL.md"), &content)?;
-            skills_dirs.push(dest_dir.display().to_string());
+            skill_roots.push(SkillRootSpec {
+                id: safe_dir_name,
+                root_dir: skills_root.display().to_string(),
+                plugin_dir: dest_dir.display().to_string(),
+            });
             let bundled = collect_bundled_skill_resources(&dest_dir, 20);
             let resources_line = if bundled.is_empty() {
                 String::new()
@@ -562,6 +696,7 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
 
     let request = ExecRequest {
         cwd: spec.workspace_root.display().to_string(),
+        stage_dir: stage_dir.display().to_string(),
         model: spec.eff.model.clone().unwrap_or_default(),
         reasoning_effort: spec.eff.reasoning_effort.clone(),
         binary_path: spec.eff.binary_path.clone(),
@@ -570,10 +705,16 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         prompt: spec.prompt,
         attachments: spec.attachments,
         env,
-        mcp_config_path: Some(mcp_config_path.display().to_string()),
-        hooks_config_path: Some(hooks_config_path.display().to_string()),
-        skills_dirs,
-        disallowed_tools,
+        mcp_servers: mcp_server_specs,
+        hooks: hook_specs,
+        skill_roots,
+        tool_policy: ToolPolicySpec {
+            allow_shell: spec.eff.tools_policy.allow_shell,
+            allow_file_write: spec.eff.tools_policy.allow_file_write,
+            allowed_tools,
+            disallowed_tools,
+            zf_bin_path: zf_bin,
+        },
         resume_session_id: spec.resume_session_id,
         timeout_ms: spec.timeout_ms,
         semantic_inactivity_ms: spec.semantic_inactivity_ms,
@@ -1016,13 +1157,13 @@ mod tests {
         .unwrap();
 
         for banned in ["AskUserQuestion", "ask_user"] {
-            assert!(prep.request.disallowed_tools.iter().any(|t| t == banned));
+            assert!(prep.request.tool_policy.disallowed_tools.iter().any(|t| t == banned));
         }
         // allow_shell=false 时不能封杀 Bash，而是细粒度放行 Bash(zf *)
-        assert!(!prep.request.disallowed_tools.iter().any(|t| t == "Bash"));
-        assert!(!prep.request.disallowed_tools.iter().any(|t| t == "Agent"));
-        assert!(!prep.request.disallowed_tools.iter().any(|t| t == "Task"));
-        assert!(!prep.request.disallowed_tools.iter().any(|t| t == "spawn_agent"));
+        assert!(!prep.request.tool_policy.disallowed_tools.iter().any(|t| t == "Bash"));
+        assert!(!prep.request.tool_policy.disallowed_tools.iter().any(|t| t == "Agent"));
+        assert!(!prep.request.tool_policy.disallowed_tools.iter().any(|t| t == "Task"));
+        assert!(!prep.request.tool_policy.disallowed_tools.iter().any(|t| t == "spawn_agent"));
         assert_eq!(prep.request.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(prep.request.binary_path.as_deref(), Some("C:/bin/claude.exe"));
         assert_eq!(prep.request.extra_args, vec!["--max-turns", "5"]);

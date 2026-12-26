@@ -6954,6 +6954,17 @@ impl OrchestratorService {
                     emit_delta("system", None, None, Some(false), msg.clone());
                     recorded_events.push(("system".into(), msg));
                 }
+                AgentEvent::CapabilityDegraded(reason) => {
+                    // 记录运行时显式能力降级事件，便于审计轨迹与界面提示
+                    let msg = format!("[能力降级] {reason}");
+                    recorded_work.push(RecordedWorkEntry::System {
+                        id: format!("sys-{}", recorded_work.len() + 1),
+                        content: msg.clone(),
+                        is_error: false,
+                    });
+                    emit_delta("system", None, None, Some(false), msg.clone());
+                    recorded_events.push(("warning".into(), msg));
+                }
                 AgentEvent::Completed(sum) => {
                     saw_completed = true;
                     outcome.final_summary = sum.clone();

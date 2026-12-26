@@ -15,8 +15,9 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, ExecRequest, ModelDescriptor, RuntimeCapability,
-    RuntimeInfo, SlashCommandDescriptor, TokenUsage,
+    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, HookEventKind, HookSpec,
+    McpServerSpec, McpTransport, ModelDescriptor, RuntimeCapability, RuntimeInfo,
+    SkillDeliveryMode, SlashCommandDescriptor, TokenUsage, ToolPolicySpec, TransportMode,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -36,6 +37,100 @@ impl Drop for TempPromptFile {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+/// 将结构化 `McpServerSpec` 列表序列化为 Claude Code `--mcp-config` 所需的 JSON 对象。
+fn serialize_claude_mcp_json(servers: &[McpServerSpec]) -> Value {
+    let mut map = serde_json::Map::new();
+    for srv in servers {
+        match srv.transport {
+            McpTransport::Stdio => {
+                if let Some(cmd) = &srv.command {
+                    let mut env_obj = serde_json::Map::new();
+                    for kv in &srv.env {
+                        env_obj.insert(kv.key.clone(), Value::String(kv.value.clone()));
+                    }
+                    let mut entry = json!({
+                        "command": cmd,
+                        "args": srv.args,
+                        "env": Value::Object(env_obj),
+                    });
+                    if srv.priority {
+                        entry["tool_timeout_sec"] = json!(3600);
+                    }
+                    map.insert(srv.id.clone(), entry);
+                }
+            }
+            McpTransport::Http | McpTransport::Sse => {
+                if let Some(url) = &srv.url {
+                    let mut hdr_obj = serde_json::Map::new();
+                    for kv in &srv.headers {
+                        hdr_obj.insert(kv.key.clone(), Value::String(kv.value.clone()));
+                    }
+                    let transport_type = match srv.transport {
+                        McpTransport::Sse => "sse",
+                        _ => "http",
+                    };
+                    map.insert(
+                        srv.id.clone(),
+                        json!({
+                            "type": transport_type,
+                            "url": url,
+                            "headers": Value::Object(hdr_obj),
+                        }),
+                    );
+                }
+            }
+        }
+    }
+    json!({ "mcpServers": Value::Object(map) })
+}
+
+/// 将结构化 `HookSpec` 与 `ToolPolicySpec` 序列化为 Claude Code `--settings` 基础 JSON。
+fn serialize_claude_base_settings(hooks: &[HookSpec], tool_policy: &ToolPolicySpec) -> String {
+    let mut hooks_by_event = serde_json::Map::new();
+    for h in hooks {
+        let event_key = match h.event {
+            HookEventKind::PreToolUse => "PreToolUse",
+            HookEventKind::PostToolUse => "PostToolUse",
+            HookEventKind::SessionStart => "SessionStart",
+            HookEventKind::PreCompact => "PreCompact",
+            HookEventKind::Stop => "Stop",
+        };
+        let cmd_line = if h.args.is_empty() {
+            h.command.clone()
+        } else {
+            let quoted_cmd = if h.command.contains(' ') {
+                format!("\"{}\"", h.command)
+            } else {
+                h.command.clone()
+            };
+            format!("{quoted_cmd} {}", h.args.join(" "))
+        };
+        let matcher = h.matcher.as_deref().unwrap_or("*");
+        let entry = json!({
+            "matcher": matcher,
+            "hooks": [{
+                "type": "command",
+                "command": cmd_line,
+                "timeout": h.timeout_secs.max(1),
+            }]
+        });
+        let arr = hooks_by_event
+            .entry(event_key.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(vec) = arr.as_array_mut() {
+            vec.push(entry);
+        }
+    }
+    json!({
+        "permissions": {
+            "allow": tool_policy.allowed_tools,
+            "deny": tool_policy.disallowed_tools,
+        },
+        "hooks": Value::Object(hooks_by_event),
+    })
+    .to_string()
 }
 
 /// 合并 Claude 私有 `--settings` JSON：保留公共 `hooks.json` 中的 `permissions`/`hooks`/`env`，
@@ -117,17 +212,32 @@ impl AgentSessionResource for ClaudeSession {
             }
         }
 
-        if let Some(mcp) = &self.req.mcp_config_path {
+        let mut _mcp_file_guard = TempPromptFile(None);
+        if !self.req.mcp_servers.is_empty() {
             // 严格隔离用户全局 MCP，避免污染工具列表并触发 Claude deferred_tools 延迟加载
-            cmd.args(["--mcp-config", mcp, "--strict-mcp-config"]);
+            let mcp_json = serialize_claude_mcp_json(&self.req.mcp_servers);
+            let mcp_fname = format!(
+                "zf-claude-mcp-{}.json",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            );
+            let mcp_path = std::env::temp_dir().join(mcp_fname);
+            if let Ok(serialized) = serde_json::to_string_pretty(&mcp_json) {
+                if std::fs::write(&mcp_path, serialized).is_ok() {
+                    cmd.args([
+                        "--mcp-config",
+                        &mcp_path.display().to_string(),
+                        "--strict-mcp-config",
+                    ]);
+                    _mcp_file_guard = TempPromptFile(Some(mcp_path));
+                }
+            }
         }
-        // 生成 Claude 私有临时 --settings 文件覆盖 ~/.claude/settings.json（不污染公共 hooks.json）
+        // 生成 Claude 私有临时 --settings 文件覆盖 ~/.claude/settings.json
         let mut _settings_file_guard = TempPromptFile(None);
-        let base_hooks_raw = self
-            .req
-            .hooks_config_path
-            .as_deref()
-            .and_then(|p| std::fs::read_to_string(p).ok());
+        let base_hooks_raw = (!self.req.hooks.is_empty()
+            || !self.req.tool_policy.allowed_tools.is_empty()
+            || !self.req.tool_policy.disallowed_tools.is_empty())
+        .then(|| serialize_claude_base_settings(&self.req.hooks, &self.req.tool_policy));
         let merged_settings = build_claude_settings_json(base_hooks_raw.as_deref(), &self.req.env);
         let settings_fname = format!(
             "zf-claude-settings-{}.json",
@@ -138,13 +248,14 @@ impl AgentSessionResource for ClaudeSession {
             if std::fs::write(&settings_path, serialized).is_ok() {
                 cmd.args(["--settings", &settings_path.display().to_string()]);
                 _settings_file_guard = TempPromptFile(Some(settings_path));
-            } else if let Some(hooks) = &self.req.hooks_config_path {
-                cmd.args(["--settings", hooks]);
             }
-        } else if let Some(hooks) = &self.req.hooks_config_path {
-            cmd.args(["--settings", hooks]);
         }
-        for dir in &self.req.skills_dirs {
+        for sr in &self.req.skill_roots {
+            let dir = if !sr.plugin_dir.trim().is_empty() {
+                &sr.plugin_dir
+            } else {
+                &sr.root_dir
+            };
             if !dir.trim().is_empty() {
                 cmd.args(["--add-dir", dir]);
             }
@@ -167,7 +278,7 @@ impl AgentSessionResource for ClaudeSession {
 
         // 强制禁用原生交互提问工具；允许节点内部按需使用原生子代理（Agent / Task）
         let mut disallowed = vec!["AskUserQuestion".to_string()];
-        for t in &self.req.disallowed_tools {
+        for t in &self.req.tool_policy.disallowed_tools {
             if !disallowed.iter().any(|d| d == t) {
                 disallowed.push(t.clone());
             }
@@ -175,40 +286,36 @@ impl AgentSessionResource for ClaudeSession {
         cmd.args(["--disallowedTools", &disallowed.join(",")]);
 
         // 预授权 ZeroFlow UI MCP、所有已挂载第三方 MCP 与非禁用基础工具（含子代理工具），防止 headless 下触发交互拒绝。
-        // 当 ZF_ALLOW_SHELL=0 时启用 zf-only 细粒度放行：仅授予 Bash(zf *)，不授予通配 Bash/PowerShell。
+        // 当 allow_shell=false 或 ZF_ALLOW_SHELL=0 时启用 zf-only 细粒度放行：仅授予 Bash(zf *)，不授予通配 Bash/PowerShell。
         let mut allowed_tools = Vec::new();
         let mut mcp_keys = vec!["zeroflow-ui".to_string()];
-        if let Some(mcp_path) = &self.req.mcp_config_path {
-            if let Ok(raw) = std::fs::read_to_string(mcp_path) {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(map) = v.get("mcpServers").and_then(|m| m.as_object()) {
-                        for k in map.keys() {
-                            if !mcp_keys.iter().any(|x| x == k) {
-                                mcp_keys.push(k.clone());
-                            }
-                        }
-                    }
-                }
+        for srv in &self.req.mcp_servers {
+            if !mcp_keys.iter().any(|x| x == &srv.id) {
+                mcp_keys.push(srv.id.clone());
             }
         }
         for k in mcp_keys {
             allowed_tools.push(format!("mcp__{k}"));
             allowed_tools.push(format!("mcp__{k}__*"));
         }
-        let allow_shell = self
-            .req
-            .env
-            .iter()
-            .find(|kv| kv.key == "ZF_ALLOW_SHELL")
-            .map(|kv| kv.value.trim() != "0")
-            .unwrap_or(true);
-        let zf_bin_env = self
-            .req
-            .env
-            .iter()
-            .find(|kv| kv.key == "ZF_BIN")
-            .map(|kv| kv.value.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let allow_shell = self.req.tool_policy.allow_shell
+            && self
+                .req
+                .env
+                .iter()
+                .find(|kv| kv.key == "ZF_ALLOW_SHELL")
+                .map(|kv| kv.value.trim() != "0")
+                .unwrap_or(true);
+        let zf_bin_env = (!self.req.tool_policy.zf_bin_path.trim().is_empty())
+            .then(|| self.req.tool_policy.zf_bin_path.trim().to_string())
+            .or_else(|| {
+                self.req
+                    .env
+                    .iter()
+                    .find(|kv| kv.key == "ZF_BIN")
+                    .map(|kv| kv.value.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
 
         for tool in [
             "Read",
@@ -736,12 +843,22 @@ async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Ru
                 "未检测到 claude CLI，请安装 Claude Code 或在配置中指定可执行路径".into(),
             ),
             capabilities: RuntimeCapability {
+                transport: TransportMode::NativeStream,
                 supports_resume: true,
-                supports_tool_blacklist: true,
-                supports_hooks: true,
+                supports_followup: true,
                 supports_mcp: true,
+                supports_tool_policy: true,
                 supports_reasoning_effort: true,
                 supports_compact: true,
+                skill_delivery: SkillDeliveryMode::NativeRoots,
+                instructions_each_start: true,
+                hooks: HookCapabilities {
+                    pre_tool_use: true,
+                    post_tool_use: true,
+                    session_start: true,
+                    pre_compact: true,
+                    stop: true,
+                },
             },
             models: Vec::new(),
             slash_commands: Vec::new(),
@@ -824,14 +941,24 @@ async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Ru
         account_label,
         status_message,
         capabilities: RuntimeCapability {
+            transport: TransportMode::NativeStream,
             supports_resume: true,
-            supports_tool_blacklist: true,
-            supports_hooks: true,
+            supports_followup: true,
             supports_mcp: true,
+            supports_tool_policy: true,
             supports_reasoning_effort: models
                 .iter()
                 .any(|m| !m.supported_reasoning_efforts.is_empty()),
             supports_compact: true,
+            skill_delivery: SkillDeliveryMode::NativeRoots,
+            instructions_each_start: true,
+            hooks: HookCapabilities {
+                pre_tool_use: true,
+                post_tool_use: true,
+                session_start: true,
+                pre_compact: true,
+                stop: true,
+            },
         },
         models,
         slash_commands,

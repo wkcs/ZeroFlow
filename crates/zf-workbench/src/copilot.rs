@@ -935,7 +935,9 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 use zf_contracts::zeroflow_runtime::adapter::AgentSession;
-use zf_contracts::zeroflow_runtime::types::{AgentEvent, AttachmentItem, EnvPair, ExecRequest};
+use zf_contracts::zeroflow_runtime::types::{
+    AgentEvent, AttachmentItem, EnvPair, ExecRequest, SkillRootSpec, ToolPolicySpec,
+};
 use zf_host::ZeroFlowZpfHost;
 use zf_orchestrator::watchdog::drain_events_with_watchdog_cancelable;
 use zf_orchestrator::{RecordedToolCall, RecordedWorkEntry, WatchdogError};
@@ -1488,6 +1490,7 @@ pub async fn run_studio_copilot_chat(
 
     let exec_req = ExecRequest {
         cwd: ws.session_dir.display().to_string(),
+        stage_dir: ws.session_dir.display().to_string(),
         model: model.clone(),
         reasoning_effort: effort,
         binary_path: cfg.binary_path.clone(),
@@ -1496,10 +1499,20 @@ pub async fn run_studio_copilot_chat(
         prompt: prompt_text,
         attachments: exec_attachments,
         env,
-        mcp_config_path: None,
-        hooks_config_path: None,
-        skills_dirs: vec![ws.skills_root.display().to_string()],
-        disallowed_tools: Vec::new(),
+        mcp_servers: Vec::new(),
+        hooks: Vec::new(),
+        skill_roots: vec![SkillRootSpec {
+            id: "studio-copilot".into(),
+            root_dir: ws.skills_root.display().to_string(),
+            plugin_dir: ws.skills_root.display().to_string(),
+        }],
+        tool_policy: ToolPolicySpec {
+            allow_shell: false,
+            allow_file_write: false,
+            allowed_tools: Vec::new(),
+            disallowed_tools: Vec::new(),
+            zf_bin_path: String::new(),
+        },
         resume_session_id: prev_resume_id,
         timeout_ms: 180_000,
         semantic_inactivity_ms: 90_000,
@@ -1722,6 +1735,48 @@ pub async fn run_studio_copilot_chat(
                         tool_name: None,
                         is_error: Some(*is_err),
                         content: clipped,
+                    },
+                );
+            }
+            AgentEvent::Warning(w) => {
+                let msg = format!("[WARN] {w}");
+                recorded_work.push(RecordedWorkEntry::System {
+                    id: format!("sys-{}", recorded_work.len() + 1),
+                    content: msg.clone(),
+                    is_error: false,
+                });
+                emit_copilot_delta(
+                    event_tx,
+                    StudioCopilotDeltaPayload {
+                        session_id: session_id_owned.clone(),
+                        role: "system".into(),
+                        runtime_id: runtime_id_owned.clone(),
+                        model_id: model_id_opt.clone(),
+                        call_id: None,
+                        tool_name: Some("warning".into()),
+                        is_error: Some(false),
+                        content: msg,
+                    },
+                );
+            }
+            AgentEvent::CapabilityDegraded(reason) => {
+                let msg = format!("[能力降级] {reason}");
+                recorded_work.push(RecordedWorkEntry::System {
+                    id: format!("sys-{}", recorded_work.len() + 1),
+                    content: msg.clone(),
+                    is_error: false,
+                });
+                emit_copilot_delta(
+                    event_tx,
+                    StudioCopilotDeltaPayload {
+                        session_id: session_id_owned.clone(),
+                        role: "system".into(),
+                        runtime_id: runtime_id_owned.clone(),
+                        model_id: model_id_opt.clone(),
+                        call_id: None,
+                        tool_name: Some("warning".into()),
+                        is_error: Some(false),
+                        content: msg,
                     },
                 );
             }
