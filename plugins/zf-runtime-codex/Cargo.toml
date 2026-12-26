@@ -14,7 +14,9 @@ zpf_export = []
 serde_json.workspace = true
 tokio.workspace = true
 toml.workspace = true
+uuid.workspace = true
 zf-contracts.workspace = true
+zf-runtime-kit.workspace = true
 zpf-codec.workspace = true
 zpf-sdk.workspace = true
 

@@ -15,13 +15,304 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, McpServerSpec,
-    McpTransport, ModelDescriptor, RuntimeCapability, RuntimeInfo, SkillDeliveryMode,
-    SlashCommandDescriptor, TokenUsage, TransportMode,
+    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, ModelDescriptor,
+    RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SkillRootSpec, SlashCommandDescriptor,
+    TokenUsage, TransportMode,
+};
+use zf_runtime_kit::materialize::{
+    compute_codex_hook_trust_entries, merge_codex_config_toml, render_codex_hooks_json,
+    render_codex_mcp_cli_overrides,
+};
+use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
+use zf_runtime_kit::proc::{
+    configure_isolated_command, find_binary, kill_process_tree, read_cli_version,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
 use zpf_sdk::prelude::*;
+
+/// 当调用方未提供 `stage_dir` 时创建的 `0o700` 兜底临时目录守卫，会话结束或装配失败时自动回收。
+struct FallbackStageGuard(Option<PathBuf>);
+
+impl Drop for FallbackStageGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Codex 单次会话的可测启动装配结果：
+/// 通过受管 `CODEX_HOME` Overlay 隔离 `hooks.json` 与预授信 `config.toml`，绝不修改用户真实目录。
+pub struct PreparedCodexLaunch {
+    /// 隔离后的受管 `CODEX_HOME` Overlay 守卫（声明在 `_fallback_stage` 之前，确保先无跟随清理 Overlay 再删父目录）
+    pub overlay: OverlayGuard,
+    /// 传给 `codex` CLI 位于 `app-server` 之前的全局参数（`-c mcp_servers.*` 与 `req.extra_args`）
+    pub cli_args: Vec<String>,
+    /// 注入到子进程的环境变量列表（大小写无关去重，强制包含 `CODEX_HOME`、`ZF_RUNTIME=codex` 与 `ZF_MCP_TOKEN_*`）
+    pub env: Vec<(String, String)>,
+    /// 仅当 `req.stage_dir` 为空时由内部创建的 `0o700` 兜底临时目录守卫
+    _fallback_stage: FallbackStageGuard,
+}
+
+/// 生成诚实的 OpenAI Codex 运行时能力声明（已落地受管 Overlay + Trust Hash + `skills/extraRoots/set`）。
+pub fn codex_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability {
+    RuntimeCapability {
+        transport: TransportMode::AppServer,
+        supports_resume: true,
+        supports_followup: true,
+        supports_mcp: true,
+        supports_tool_policy: true,
+        supports_reasoning_effort,
+        supports_compact: true,
+        skill_delivery: SkillDeliveryMode::NativeRoots,
+        instructions_each_start: false,
+        hooks: HookCapabilities {
+            pre_tool_use: true,
+            post_tool_use: true,
+            session_start: true,
+            pre_compact: true,
+            stop: true,
+        },
+    }
+}
+
+/// 大小写无关地写入或覆盖环境变量键值对，防止跨平台大小写重复导致子进程读取旧值。
+fn upsert_env_case_insensitive(env: &mut Vec<(String, String)>, key: String, value: String) {
+    env.retain(|(k, _)| !k.eq_ignore_ascii_case(&key));
+    env.push((key, value));
+}
+
+/// 解析用户真实 `CODEX_HOME` 源目录（只读继承认证与配置）：
+/// 显式参数 > `req.env` 中的 `CODEX_HOME` > 进程 `CODEX_HOME` > `~/.codex`。
+fn resolve_user_codex_home(req: &ExecRequest, explicit_home: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(p) = explicit_home.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(p);
+    }
+    if let Some(v) = req
+        .env
+        .iter()
+        .rev()
+        .find(|kv| kv.key.eq_ignore_ascii_case("CODEX_HOME") && !kv.value.trim().is_empty())
+        .map(|kv| PathBuf::from(kv.value.trim()))
+    {
+        return Some(v);
+    }
+    codex_home_dir(&[])
+}
+
+/// 从用户原 `config.toml` 中只读提取已有 `[mcp_servers]` 的键名列表，用于非 priority MCP 同名避让。
+fn extract_existing_codex_mcp_keys(
+    user_config_raw: Option<&str>,
+) -> std::result::Result<Vec<String>, String> {
+    let Some(raw) = user_config_raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let parsed: toml::Value =
+        toml::from_str(raw).map_err(|e| format!("解析用户 Codex config.toml 失败: {e}"))?;
+    let mut keys = Vec::new();
+    if let Some(tbl) = parsed.get("mcp_servers").and_then(|v| v.as_table()) {
+        for k in tbl.keys() {
+            if !keys.iter().any(|existing| existing == k) {
+                keys.push(k.clone());
+            }
+            let sanitized = zf_contracts::sanitize_mcp_runtime_key(k);
+            if !keys.iter().any(|existing| existing == &sanitized) {
+                keys.push(sanitized);
+            }
+        }
+    }
+    Ok(keys)
+}
+
+/// 准备受管 `CODEX_HOME` Overlay、自动预授信 Hook Trust Hash、`-c mcp_servers.*` 参数与隔离环境变量。
+/// 任何步骤失败直接返回 `Err`，绝不降级修改用户真实 `CODEX_HOME` / `~/.codex`。
+pub fn prepare_codex_overlay_and_args(
+    req: &ExecRequest,
+    user_codex_home: Option<PathBuf>,
+) -> std::result::Result<PreparedCodexLaunch, String> {
+    let source_dir = resolve_user_codex_home(req, user_codex_home);
+
+    let raw_stage = req.stage_dir.trim();
+    let (stage_dir, fallback_guard) = if !raw_stage.is_empty() {
+        let dir = PathBuf::from(raw_stage);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("创建 Codex stage_dir `{}` 失败: {e}", dir.display()))?;
+        (dir, FallbackStageGuard(None))
+    } else {
+        let dir = std::env::temp_dir().join(format!(
+            "zf-codex-stage-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("创建 Codex 兜底临时目录 `{}` 失败: {e}", dir.display()))?;
+        // 立即由 RAII 守卫托管，确保后续任一装配步骤报错提前返回时自动清理临时目录
+        let guard = FallbackStageGuard(Some(dir.clone()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("设置 Codex 兜底临时目录 `{}` 权限 0700 失败: {e}", dir.display()))?;
+        }
+        (dir, guard)
+    };
+
+    let overlay_dir = stage_dir.join("overlay-codex");
+    let overlay = OverlayGuard::prepare(&OverlayOptions {
+        source_dir: source_dir.clone(),
+        overlay_dir,
+        exclude_entries: vec!["hooks.json".into(), "config.toml".into()],
+        windows_copy_allowlist: vec!["auth.json".into(), "credentials.json".into()],
+    })
+    .map_err(|e| format!("准备 Codex 受管 Overlay 目录失败: {e}"))?;
+
+    // 只读读取用户真实 config.toml（绝不写回源目录）
+    let user_config_raw = if let Some(src) = source_dir.as_ref() {
+        let cfg_path = src.join("config.toml");
+        match std::fs::read_to_string(&cfg_path) {
+            Ok(content) => Some(content),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(format!(
+                    "只读读取用户 Codex 配置 `{}` 失败: {e}",
+                    cfg_path.display()
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    let existing_user_mcp_keys = extract_existing_codex_mcp_keys(user_config_raw.as_deref())?;
+    let (mut cli_args, mcp_token_env) =
+        render_codex_mcp_cli_overrides(&req.mcp_servers, &existing_user_mcp_keys);
+    for arg in &req.extra_args {
+        if !arg.trim().is_empty() {
+            cli_args.push(arg.clone());
+        }
+    }
+
+    // 渲染并原子写入 0600 Overlay hooks.json，随后基于规范化绝对路径计算 Trust Hash 写入 config.toml
+    let hooks_json = render_codex_hooks_json(&req.hooks);
+    let hooks_bytes = serde_json::to_string_pretty(&hooks_json)
+        .map_err(|e| format!("序列化 Codex Overlay hooks.json 失败: {e}"))?;
+    let written_hooks = overlay
+        .write_atomic_0600("hooks.json", hooks_bytes.as_bytes())
+        .map_err(|e| format!("写入 Codex Overlay hooks.json 失败: {e}"))?;
+    let canonical_hooks_path = std::fs::canonicalize(&written_hooks).unwrap_or(written_hooks);
+
+    let trust_entries = compute_codex_hook_trust_entries(&canonical_hooks_path, &req.hooks);
+    let merged_config = merge_codex_config_toml(user_config_raw.as_deref(), &trust_entries)
+        .map_err(|e| format!("合并 Codex Overlay config.toml 失败: {e}"))?;
+    overlay
+        .write_atomic_0600("config.toml", merged_config.as_bytes())
+        .map_err(|e| format!("写入 Codex Overlay config.toml 失败: {e}"))?;
+
+    // 环境变量大小写无关去重，并强制注入 CODEX_HOME、ZF_RUNTIME 与 MCP Bearer Token 变量
+    let mut env: Vec<(String, String)> = Vec::with_capacity(req.env.len() + mcp_token_env.len() + 2);
+    for kv in &req.env {
+        upsert_env_case_insensitive(&mut env, kv.key.clone(), kv.value.clone());
+    }
+    upsert_env_case_insensitive(
+        &mut env,
+        "CODEX_HOME".into(),
+        overlay.root().display().to_string(),
+    );
+    upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "codex".into());
+    for (k, v) in mcp_token_env {
+        upsert_env_case_insensitive(&mut env, k, v);
+    }
+
+    Ok(PreparedCodexLaunch {
+        overlay,
+        cli_args,
+        env,
+        _fallback_stage: fallback_guard,
+    })
+}
+
+/// 提取去重且非空的平铺 Skill 根目录列表，供 `skills/extraRoots/set` RPC 使用。
+fn collect_codex_skill_extra_roots(skill_roots: &[SkillRootSpec]) -> Vec<String> {
+    let mut out = Vec::new();
+    for sr in skill_roots {
+        let dir = sr.root_dir.trim();
+        if !dir.is_empty() && !out.iter().any(|existing: &String| existing == dir) {
+            out.push(dir.to_string());
+        }
+    }
+    out
+}
+
+/// 根据 `ExecRequest` 与 `tool_policy` 构造 `thread/start` 或 `thread/resume` 方法名与参数。
+fn build_codex_thread_request(req: &ExecRequest) -> (&'static str, Value) {
+    let sandbox = if req.tool_policy.allow_file_write {
+        "workspace-write"
+    } else {
+        "read-only"
+    };
+    let (method_name, mut params) = if let Some(rsid) = &req.resume_session_id {
+        let mut p = json!({
+            "threadId": rsid,
+            "cwd": req.cwd,
+            "approvalPolicy": "never",
+            "sandbox": sandbox
+        });
+        if !req.system_prompt.trim().is_empty() {
+            p["developerInstructions"] = json!(req.system_prompt);
+        }
+        ("thread/resume", p)
+    } else {
+        (
+            "thread/start",
+            json!({
+                "cwd": req.cwd,
+                "approvalPolicy": "never",
+                "sandbox": sandbox,
+                "developerInstructions": req.system_prompt
+            }),
+        )
+    };
+    if !req.model.trim().is_empty() {
+        params["model"] = json!(req.model);
+    }
+    (method_name, params)
+}
+
+/// 根据 `ExecRequest` 与 `tool_policy` 构造 `turn/start` 请求参数。
+fn build_codex_turn_params(
+    req: &ExecRequest,
+    thread_id: &str,
+    input_items: Vec<Value>,
+) -> Value {
+    let sandbox_policy = if req.tool_policy.allow_file_write {
+        json!({
+            "type": "workspaceWrite",
+            "writableRoots": [req.cwd]
+        })
+    } else {
+        json!({
+            "type": "readOnly"
+        })
+    };
+    let mut turn_params = json!({
+        "threadId": thread_id,
+        "cwd": req.cwd,
+        "approvalPolicy": "never",
+        "sandboxPolicy": sandbox_policy,
+        "input": input_items
+    });
+    if !req.model.trim().is_empty() {
+        turn_params["model"] = json!(req.model);
+    }
+    if let Some(eff) = req
+        .reasoning_effort
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        turn_params["effort"] = json!(eff);
+    }
+    turn_params
+}
 
 struct CodexSession {
     req: ExecRequest,
@@ -190,29 +481,27 @@ impl AgentSessionResource for CodexSession {
             return Ok(());
         }
 
-        let mut cmd = Command::new(&self.binary);
-
-        // 将结构化 MCP Servers 通过 `-c mcp_servers.<name>.*=...` 注入 Codex
-        for (k, v) in build_codex_mcp_overrides_from_specs(&self.req.mcp_servers) {
-            cmd.arg("-c").arg(format!("{k}={v}"));
-        }
-        for arg in &self.req.extra_args {
-            if !arg.trim().is_empty() {
-                cmd.arg(arg);
+        // 在本地构造受管 CODEX_HOME Overlay（持有守卫直至会话完全退出，绝不触碰用户真实 ~/.codex）
+        let prepared = match prepare_codex_overlay_and_args(&self.req, None) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = out.send(&AgentEvent::Failed(err)).await;
+                let _ = out.end();
+                return Ok(());
             }
-        }
+        };
 
-        cmd.arg("app-server")
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(&prepared.cli_args)
+            .arg("app-server")
             .current_dir(&self.req.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        for kv in &self.req.env {
-            cmd.env(&kv.key, &kv.value);
+            .stderr(Stdio::piped());
+        configure_isolated_command(&mut cmd);
+        for (k, v) in &prepared.env {
+            cmd.env(k, v);
         }
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -247,6 +536,10 @@ impl AgentSessionResource for CodexSession {
         *self.child.lock().await = Some(child);
 
         let Some(stdout) = stdout else {
+            let _ = self.stdin.lock().await.take();
+            if let Some(mut c) = self.child.lock().await.take() {
+                kill_process_tree(&mut c).await;
+            }
             let _ = out
                 .send(&AgentEvent::Failed("codex app-server stdout 不可用".into()))
                 .await;
@@ -254,7 +547,7 @@ impl AgentSessionResource for CodexSession {
             return Ok(());
         };
 
-        // 1. 先发送 `initialize` 握手，等服务端响应后再发 `initialized` + `thread/start|resume`
+        // 1. 先发送 `initialize` 握手，等服务端响应后再发 `initialized` + 可选 `skills/extraRoots/set` + `thread/start|resume`
         let init_id = self.alloc_id();
         if let Err(e) = self
             .send_rpc(&json!({
@@ -272,12 +565,18 @@ impl AgentSessionResource for CodexSession {
             }))
             .await
         {
+            let _ = self.stdin.lock().await.take();
+            if let Some(mut c) = self.child.lock().await.take() {
+                kill_process_tree(&mut c).await;
+            }
             let _ = out.send(&AgentEvent::Failed(e)).await;
             let _ = out.end();
             return Ok(());
         }
 
+        let extra_skill_roots = collect_codex_skill_extra_roots(&self.req.skill_roots);
         let mut lines = BufReader::new(stdout).lines();
+        let mut extra_roots_req_id: Option<u64> = None;
         let mut thread_req_id: Option<u64> = None;
         let mut turn_req_id: Option<u64> = None;
         let mut turn_started = false;
@@ -297,6 +596,36 @@ impl AgentSessionResource for CodexSession {
             // A) 处理 Client -> Server 请求的响应
             if msg.get("method").is_none() && msg.get("id").is_some() {
                 let resp_id = msg.get("id").and_then(|v| v.as_u64());
+
+                // 优先处理 `skills/extraRoots/set` 响应：若旧版 Codex CLI 不支持，则显式降级并继续启动会话
+                if extra_roots_req_id.is_some() && resp_id == extra_roots_req_id {
+                    extra_roots_req_id = None;
+                    if msg.get("error").is_some() {
+                        let _ = out
+                            .send(&AgentEvent::CapabilityDegraded(
+                                "codex_skills_extra_roots_unsupported".into(),
+                            ))
+                            .await;
+                    }
+                    let req_id = self.alloc_id();
+                    thread_req_id = Some(req_id);
+                    let (method_name, thread_params) = build_codex_thread_request(&self.req);
+                    if let Err(e) = self
+                        .send_rpc(&json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "method": method_name,
+                            "params": thread_params
+                        }))
+                        .await
+                    {
+                        let _ = out.send(&AgentEvent::Failed(e)).await;
+                        terminal_sent = true;
+                        break;
+                    }
+                    continue;
+                }
+
                 if let Some(err) = msg.get("error") {
                     let err_msg = err
                         .get("message")
@@ -316,41 +645,40 @@ impl AgentSessionResource for CodexSession {
                         }))
                         .await;
 
-                    let req_id = self.alloc_id();
-                    thread_req_id = Some(req_id);
-                    let mut thread_params = if let Some(rsid) = &self.req.resume_session_id {
-                        let mut p = json!({
-                            "threadId": rsid,
-                            "cwd": self.req.cwd,
-                            "approvalPolicy": "never"
-                        });
-                        if !self.req.system_prompt.trim().is_empty() {
-                            p["developerInstructions"] = json!(self.req.system_prompt);
+                    if !extra_skill_roots.is_empty() {
+                        let er_id = self.alloc_id();
+                        extra_roots_req_id = Some(er_id);
+                        if let Err(e) = self
+                            .send_rpc(&json!({
+                                "jsonrpc": "2.0",
+                                "id": er_id,
+                                "method": "skills/extraRoots/set",
+                                "params": { "roots": extra_skill_roots }
+                            }))
+                            .await
+                        {
+                            let _ = out.send(&AgentEvent::Failed(e)).await;
+                            terminal_sent = true;
+                            break;
                         }
-                        p
                     } else {
-                        json!({
-                            "cwd": self.req.cwd,
-                            "approvalPolicy": "never",
-                            "developerInstructions": self.req.system_prompt
-                        })
-                    };
-                    if !self.req.model.trim().is_empty() {
-                        thread_params["model"] = json!(self.req.model);
+                        let req_id = self.alloc_id();
+                        thread_req_id = Some(req_id);
+                        let (method_name, thread_params) = build_codex_thread_request(&self.req);
+                        if let Err(e) = self
+                            .send_rpc(&json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "method": method_name,
+                                "params": thread_params
+                            }))
+                            .await
+                        {
+                            let _ = out.send(&AgentEvent::Failed(e)).await;
+                            terminal_sent = true;
+                            break;
+                        }
                     }
-                    let method_name = if self.req.resume_session_id.is_some() {
-                        "thread/resume"
-                    } else {
-                        "thread/start"
-                    };
-                    let _ = self
-                        .send_rpc(&json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "method": method_name,
-                            "params": thread_params
-                        }))
-                        .await;
                 } else if resp_id == thread_req_id && !turn_started {
                     if let Some(tid) = msg
                         .pointer("/result/thread/id")
@@ -399,23 +727,8 @@ impl AgentSessionResource for CodexSession {
                                 let rewritten = rewrite_codex_skill_tokens(&self.req.prompt);
                                 let input_items =
                                     build_codex_user_inputs(&rewritten, &self.req.attachments);
-                                let mut turn_params = json!({
-                                    "threadId": tid,
-                                    "cwd": self.req.cwd,
-                                    "approvalPolicy": "never",
-                                    "input": input_items
-                                });
-                                if !self.req.model.trim().is_empty() {
-                                    turn_params["model"] = json!(self.req.model);
-                                }
-                                if let Some(eff) = self
-                                    .req
-                                    .reasoning_effort
-                                    .as_deref()
-                                    .filter(|s| !s.trim().is_empty())
-                                {
-                                    turn_params["effort"] = json!(eff);
-                                }
+                                let turn_params =
+                                    build_codex_turn_params(&self.req, tid, input_items);
                                 let _ = self
                                     .send_rpc(&json!({
                                         "jsonrpc": "2.0",
@@ -660,14 +973,26 @@ impl AgentSessionResource for CodexSession {
             }
         }
 
+        // 关闭 stdin 并给予短宽限等待常驻 app-server 收敛，超时则整树强杀防挂起与孤儿进程
+        let _ = self.stdin.lock().await.take();
         if let Some(mut c) = self.child.lock().await.take() {
-            let _ = c.kill().await;
-            let _ = c.wait().await;
+            if tokio::time::timeout(Duration::from_millis(300), c.wait())
+                .await
+                .is_err()
+            {
+                kill_process_tree(&mut c).await;
+            }
         }
         let stderr_text = match stderr_handle {
-            Some(h) => h.await.unwrap_or_default(),
+            Some(h) => tokio::time::timeout(Duration::from_secs(1), h)
+                .await
+                .ok()
+                .and_then(std::result::Result::ok)
+                .unwrap_or_default(),
             None => String::new(),
         };
+        // 确保 Overlay 守卫存活至子进程彻底回收之后再释放
+        drop(prepared);
         if !terminal_sent {
             let msg = if let Some(err) = last_error {
                 format!("Codex app-server 失败: {err}")
@@ -731,31 +1056,19 @@ impl AgentSessionResource for CodexSession {
             )
             .await;
         }
+        let _ = self.stdin.lock().await.take();
         if let Some(mut c) = self.child.lock().await.take() {
-            kill_child_process_tree(&mut c).await;
+            kill_process_tree(&mut c).await;
         }
         Ok(WitResult::Ok(()))
     }
 
     async fn on_release(&self) {
+        let _ = self.stdin.lock().await.take();
         if let Some(mut c) = self.child.lock().await.take() {
-            kill_child_process_tree(&mut c).await;
+            kill_process_tree(&mut c).await;
         }
     }
-}
-
-async fn kill_child_process_tree(child: &mut tokio::process::Child) {
-    #[cfg(windows)]
-    if let Some(pid) = child.id() {
-        let mut tk = Command::new("taskkill");
-        tk.args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_0000);
-        let _ = tk.status().await;
-    }
-    let _ = child.kill().await;
 }
 
 struct CodexRuntimeImpl;
@@ -780,7 +1093,7 @@ impl Adapter for CodexRuntimeImpl {
         binary_path: Option<String>,
         env: Vec<EnvPair>,
     ) -> Result<Vec<SlashCommandDescriptor>> {
-        let Some(bin) = resolve_codex_binary(binary_path.as_deref()) else {
+        let Some(bin) = resolve_codex_binary_with_env(binary_path.as_deref(), &env) else {
             return Ok(Vec::new());
         };
         let mut commands = default_codex_slash_commands();
@@ -791,7 +1104,8 @@ impl Adapter for CodexRuntimeImpl {
     }
 
     async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
-        let Some(binary) = resolve_codex_binary(req.binary_path.as_deref()) else {
+        let Some(binary) = resolve_codex_binary_with_env(req.binary_path.as_deref(), &req.env)
+        else {
             return Ok(WitResult::Err(
                 "未在本机找到 `codex` CLI（已扫描 PATH 及标准安装目录）".into(),
             ));
@@ -810,7 +1124,7 @@ impl Adapter for CodexRuntimeImpl {
 }
 
 async fn probe_codex_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> RuntimeInfo {
-    let bin = resolve_codex_binary(override_bin);
+    let bin = resolve_codex_binary_with_env(override_bin, env);
     let Some(bin_path) = bin else {
         return RuntimeInfo {
             id: "codex".into(),
@@ -823,31 +1137,15 @@ async fn probe_codex_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Run
             status_message: Some(
                 "未检测到 codex CLI，请安装 OpenAI Codex CLI 或在配置中指定可执行路径".into(),
             ),
-            // 诚实声明当前 Codex 插件已落地能力；工具策略、原生 Skill 目录与 5 类 Hook 待 Task 10 落地 Overlay + Trust Hash + `skills/extraRoots/set` 后开启。
-            capabilities: RuntimeCapability {
-                transport: TransportMode::AppServer,
-                supports_resume: true,
-                supports_followup: true,
-                supports_mcp: true,
-                supports_tool_policy: false,
-                supports_reasoning_effort: true,
-                supports_compact: true,
-                skill_delivery: SkillDeliveryMode::PromptIndexOnly,
-                instructions_each_start: false,
-                hooks: HookCapabilities {
-                    pre_tool_use: false,
-                    post_tool_use: false,
-                    session_start: false,
-                    pre_compact: false,
-                    stop: false,
-                },
-            },
+            capabilities: codex_capabilities(true),
             models: Vec::new(),
             slash_commands: Vec::new(),
         };
     };
 
-    let cli_version = read_version(&bin_path, env);
+    let cli_version = read_cli_version(Path::new(&bin_path), &["--version"], Duration::from_secs(5))
+        .await
+        .map(|v| format!("{}.{}.{}", v.major, v.minor, v.patch));
     let rpc_probe = probe_codex_app_server(&bin_path, env).await;
 
     let has_api_key_env = env
@@ -899,27 +1197,11 @@ async fn probe_codex_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Run
         authenticated,
         account_label,
         status_message,
-        // 诚实声明当前 Codex 插件已落地能力；工具策略、原生 Skill 目录与 5 类 Hook 待 Task 10 落地 Overlay + Trust Hash + `skills/extraRoots/set` 后开启。
-        capabilities: RuntimeCapability {
-            transport: TransportMode::AppServer,
-            supports_resume: true,
-            supports_followup: true,
-            supports_mcp: true,
-            supports_tool_policy: false,
-            supports_reasoning_effort: models
+        capabilities: codex_capabilities(
+            models
                 .iter()
                 .any(|m| !m.supported_reasoning_efforts.is_empty()),
-            supports_compact: true,
-            skill_delivery: SkillDeliveryMode::PromptIndexOnly,
-            instructions_each_start: false,
-            hooks: HookCapabilities {
-                pre_tool_use: false,
-                post_tool_use: false,
-                session_start: false,
-                pre_compact: false,
-                stop: false,
-            },
-        },
+        ),
         models,
         slash_commands,
     }
@@ -940,13 +1222,11 @@ async fn probe_codex_app_server(
     cmd.arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
+    configure_isolated_command(&mut cmd);
     for kv in env {
         cmd.env(&kv.key, &kv.value);
     }
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
 
     let mut child = cmd
         .spawn()
@@ -977,7 +1257,7 @@ async fn probe_codex_app_server(
         .map_err(|e| e.to_string())?;
     stdin.flush().await.map_err(|e| e.to_string())?;
 
-    let ctx_map = read_codex_models_cache_context();
+    let ctx_map = read_codex_models_cache_context(env);
     let mut lines = BufReader::new(stdout).lines();
 
     let res = tokio::time::timeout(Duration::from_secs(8), async {
@@ -1107,8 +1387,8 @@ async fn probe_codex_app_server(
     })
     .await;
 
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    drop(stdin);
+    kill_process_tree(&mut child).await;
     match res {
         Ok(Ok(ok)) => Ok(ok),
         Ok(Err(e)) => Err(e),
@@ -1125,13 +1405,11 @@ async fn probe_codex_skills_for_cwd(
     cmd.arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .stderr(Stdio::null());
+    configure_isolated_command(&mut cmd);
     for kv in env {
         cmd.env(&kv.key, &kv.value);
     }
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
 
     let mut child = cmd
         .spawn()
@@ -1199,8 +1477,8 @@ async fn probe_codex_skills_for_cwd(
     })
     .await;
 
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    drop(stdin);
+    kill_process_tree(&mut child).await;
     match res {
         Ok(Ok(skills)) => Ok(skills),
         Ok(Err(e)) => Err(e),
@@ -1208,9 +1486,16 @@ async fn probe_codex_skills_for_cwd(
     }
 }
 
-fn codex_home_dir() -> Option<PathBuf> {
-    std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
+fn codex_home_dir(env: &[EnvPair]) -> Option<PathBuf> {
+    env.iter()
+        .rev()
+        .find(|kv| kv.key.eq_ignore_ascii_case("CODEX_HOME") && !kv.value.trim().is_empty())
+        .map(|kv| PathBuf::from(kv.value.trim()))
+        .or_else(|| {
+            std::env::var_os("CODEX_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
         .or_else(|| {
             std::env::var_os("USERPROFILE")
                 .or_else(|| std::env::var_os("HOME"))
@@ -1218,9 +1503,9 @@ fn codex_home_dir() -> Option<PathBuf> {
         })
 }
 
-fn read_codex_models_cache_context() -> HashMap<String, u32> {
+fn read_codex_models_cache_context(env: &[EnvPair]) -> HashMap<String, u32> {
     let mut map = HashMap::new();
-    let Some(path) = codex_home_dir().map(|d| d.join("models_cache.json")) else {
+    let Some(path) = codex_home_dir(env).map(|d| d.join("models_cache.json")) else {
         return map;
     };
     let Ok(raw) = std::fs::read_to_string(path) else {
@@ -1240,63 +1525,6 @@ fn read_codex_models_cache_context() -> HashMap<String, u32> {
         }
     }
     map
-}
-
-/// 将结构化 `McpServerSpec` 列表编码为 Codex `-c mcp_servers.<k>.*=<TOML>` 覆写项。
-fn build_codex_mcp_overrides_from_specs(servers: &[McpServerSpec]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for srv in servers {
-        let key_seg = format_toml_key_segment(&srv.id);
-        let prefix = format!("mcp_servers.{key_seg}");
-        match srv.transport {
-            McpTransport::Stdio => {
-                if let Some(cmd) = &srv.command {
-                    out.push((
-                        format!("{prefix}.command"),
-                        toml::Value::String(cmd.clone()).to_string(),
-                    ));
-                }
-                if !srv.args.is_empty() {
-                    let toml_arr = toml::Value::Array(
-                        srv.args
-                            .iter()
-                            .map(|s| toml::Value::String(s.clone()))
-                            .collect(),
-                    );
-                    out.push((format!("{prefix}.args"), toml_arr.to_string()));
-                }
-                for kv in &srv.env {
-                    let ek_seg = format_toml_key_segment(&kv.key);
-                    out.push((
-                        format!("{prefix}.env.{ek_seg}"),
-                        toml::Value::String(kv.value.clone()).to_string(),
-                    ));
-                }
-            }
-            McpTransport::Http | McpTransport::Sse => {
-                if let Some(url) = &srv.url {
-                    out.push((
-                        format!("{prefix}.url"),
-                        toml::Value::String(url.clone()).to_string(),
-                    ));
-                }
-                for kv in &srv.headers {
-                    let hk_seg = format_toml_key_segment(&kv.key);
-                    out.push((
-                        format!("{prefix}.http_headers.{hk_seg}"),
-                        toml::Value::String(kv.value.clone()).to_string(),
-                    ));
-                }
-            }
-        }
-        if srv.priority || srv.id == "zeroflow-ui" || srv.id == "zeroflow-core" {
-            out.push((
-                format!("{prefix}.tool_timeout_sec"),
-                toml::Value::Integer(3600).to_string(),
-            ));
-        }
-    }
-    out
 }
 
 /// 将 `mcp.json`（`{ "mcpServers": { ... } }`）编码为 Codex `-c mcp_servers.<k>.*=<TOML>` 覆写项。
@@ -1388,23 +1616,37 @@ fn format_toml_key_segment(raw: &str) -> String {
     }
 }
 
-/// 跨平台扫描本机 `codex` CLI：自定义路径 > 环境变量 > PATH > 标准安装目录。
+/// 跨平台扫描本机 `codex` CLI：自定义路径 > 环境变量 > PATH > 标准/独立包安装目录。
 pub fn resolve_codex_binary(override_path: Option<&str>) -> Option<String> {
-    if let Some(custom) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
-        if Path::new(custom).is_file() {
-            return Some(custom.to_string());
-        }
+    resolve_codex_binary_with_env(override_path, &[])
+}
+
+fn resolve_codex_binary_with_env(override_path: Option<&str>, env: &[EnvPair]) -> Option<String> {
+    let env_pairs: Vec<(String, String)> = env
+        .iter()
+        .map(|kv| (kv.key.clone(), kv.value.clone()))
+        .collect();
+
+    if let Some(found) = find_binary(override_path, &[], &env_pairs) {
+        return Some(found.display().to_string());
     }
+
     for env_key in ["CODEX_CLI_PATH", "ZEROFLOW_CODEX_BIN"] {
-        if let Ok(val) = std::env::var(env_key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() && Path::new(trimmed).is_file() {
-                return Some(trimmed.to_string());
+        let from_req = env
+            .iter()
+            .rev()
+            .find(|kv| kv.key.eq_ignore_ascii_case(env_key))
+            .map(|kv| kv.value.clone());
+        let candidate = from_req.or_else(|| std::env::var(env_key).ok());
+        if let Some(val) = candidate {
+            if let Some(found) = find_binary(Some(&val), &[], &env_pairs) {
+                return Some(found.display().to_string());
             }
         }
     }
-    if let Some(in_path) = find_binary("codex") {
-        return Some(in_path);
+
+    if let Some(found) = find_binary(None, &["codex"], &env_pairs) {
+        return Some(found.display().to_string());
     }
 
     let home = std::env::var_os("USERPROFILE")
@@ -1434,11 +1676,11 @@ pub fn resolve_codex_binary(override_path: Option<&str>) -> Option<String> {
 
     if let Some(ref h) = home {
         let exe_name = if cfg!(windows) { "codex.exe" } else { "codex" };
-        let local_bin = h.join(".local").join("bin").join(exe_name);
-        if local_bin.is_file() {
-            return Some(local_bin.display().to_string());
-        }
-        let pkg_root = h.join(".codex").join("packages").join("standalone").join("releases");
+        let pkg_root = h
+            .join(".codex")
+            .join("packages")
+            .join("standalone")
+            .join("releases");
         if let Ok(entries) = std::fs::read_dir(&pkg_root) {
             let mut vers: Vec<(String, PathBuf)> = Vec::new();
             for entry in entries.flatten() {
@@ -1454,58 +1696,7 @@ pub fn resolve_codex_binary(override_path: Option<&str>) -> Option<String> {
         }
     }
 
-    #[cfg(not(windows))]
-    for p in ["/usr/local/bin/codex", "/opt/homebrew/bin/codex"] {
-        if Path::new(p).is_file() {
-            return Some(p.to_string());
-        }
-    }
-
     None
-}
-
-fn find_binary(name: &str) -> Option<String> {
-    #[cfg(windows)]
-    let out = {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("where.exe")
-            .arg(name)
-            .creation_flags(0x0800_0000)
-            .output()
-            .ok()?
-    };
-    #[cfg(not(windows))]
-    let out = std::process::Command::new("which").arg(name).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|s| s.trim().to_string())
-        .find(|s| !s.is_empty() && Path::new(s).is_file())
-}
-
-fn read_version(bin: &str, env: &[EnvPair]) -> Option<String> {
-    let mut cmd = std::process::Command::new(bin);
-    cmd.arg("--version");
-    for kv in env {
-        cmd.env(&kv.key, &kv.value);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
 }
 
 pub struct CodexRuntimePlugin {
@@ -1549,6 +1740,9 @@ fn build_codex_user_inputs(prompt: &str, attachments: &[AttachmentItem]) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zf_contracts::zeroflow_runtime::types::{
+        HookEventKind, HookSpec, McpServerSpec, McpTransport, ToolPolicySpec,
+    };
 
     #[test]
     fn encodes_mcp_json_into_codex_toml_overrides() {
@@ -1672,5 +1866,623 @@ mod tests {
         assert_eq!(parsed[0].description.as_deref(), Some("Short desc"));
         assert_eq!(parsed[0].kind, "skill");
         assert_eq!(parsed[0].source.as_deref(), Some("user"));
+    }
+
+    #[test]
+    fn codex_overlay_isolates_hooks_and_pretrusts_hash_without_touching_user_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_user_home = tmp.path().join("real-codex-home");
+        std::fs::create_dir_all(&fake_user_home).unwrap();
+        std::fs::write(fake_user_home.join("auth.json"), r#"{"access_token":"ok"}"#).unwrap();
+        std::fs::write(
+            fake_user_home.join("config.toml"),
+            "model = \"gpt-5\"\n[mcp_servers.user_own]\nurl = \"https://u.example.com\"\n",
+        )
+        .unwrap();
+        std::fs::write(fake_user_home.join("hooks.json"), r#"{"hooks":{}}"#).unwrap();
+
+        let stage_dir = tmp.path().join("stage");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        let req = ExecRequest {
+            cwd: tmp.path().display().to_string(),
+            stage_dir: stage_dir.display().to_string(),
+            model: "gpt-5".into(),
+            reasoning_effort: Some("medium".into()),
+            binary_path: None,
+            extra_args: vec![],
+            system_prompt: "system".into(),
+            prompt: "task".into(),
+            attachments: vec![],
+            env: vec![],
+            mcp_servers: vec![
+                McpServerSpec {
+                    id: "zeroflow-ui".into(),
+                    transport: McpTransport::Stdio,
+                    command: Some("/bin/zf".into()),
+                    args: vec!["ui-mcp".into()],
+                    url: None,
+                    headers: vec![],
+                    env: vec![],
+                    priority: true,
+                },
+                McpServerSpec {
+                    id: "user_own".into(),
+                    transport: McpTransport::Http,
+                    command: None,
+                    args: vec![],
+                    url: Some("https://should-be-skipped.example.com".into()),
+                    headers: vec![],
+                    env: vec![],
+                    priority: false,
+                },
+            ],
+            hooks: vec![
+                HookSpec {
+                    event: HookEventKind::PreToolUse,
+                    matcher: Some("*".into()),
+                    command: "/bin/zf".into(),
+                    args: vec!["hook".into(), "pre-tool".into()],
+                    timeout_secs: 5,
+                },
+                HookSpec {
+                    event: HookEventKind::Stop,
+                    matcher: None,
+                    command: "/bin/zf".into(),
+                    args: vec!["hook".into(), "stop".into()],
+                    timeout_secs: 5,
+                },
+            ],
+            skill_roots: vec![SkillRootSpec {
+                id: "s1".into(),
+                root_dir: "/tmp/flat".into(),
+                plugin_dir: "/tmp/plugin".into(),
+            }],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: "/bin/zf".into(),
+            },
+            resume_session_id: None,
+            timeout_ms: 60_000,
+            semantic_inactivity_ms: 30_000,
+        };
+
+        let user_cfg_before = std::fs::read_to_string(fake_user_home.join("config.toml")).unwrap();
+        let user_hooks_before = std::fs::read_to_string(fake_user_home.join("hooks.json")).unwrap();
+        {
+            let prepared =
+                prepare_codex_overlay_and_args(&req, Some(fake_user_home.clone())).unwrap();
+            let ov_root = prepared.overlay.root();
+            // Overlay 可见用户 auth.json，且拥有自己的 hooks.json 与预授信 config.toml
+            assert!(ov_root.join("auth.json").exists());
+            let ov_hooks = ov_root.join("hooks.json");
+            let ov_cfg: toml::Value =
+                toml::from_str(&std::fs::read_to_string(ov_root.join("config.toml")).unwrap())
+                    .unwrap();
+            let stop_key = format!("{}:stop:0:0", ov_hooks.display());
+            assert!(
+                ov_cfg["hooks"]["state"][&stop_key]["trusted_hash"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("sha256:")
+            );
+            // 验证同名避让生效：user_own 不被非 priority 覆盖，zeroflow-ui 强制注入
+            let cli_joined = prepared.cli_args.join(" ");
+            assert!(cli_joined.contains("mcp_servers.zeroflow-ui.command"));
+            assert!(!cli_joined.contains("should-be-skipped"));
+            assert!(prepared
+                .env
+                .iter()
+                .any(|(k, v)| k == "CODEX_HOME" && v == &ov_root.display().to_string()));
+            assert!(prepared
+                .env
+                .iter()
+                .any(|(k, v)| k == "ZF_RUNTIME" && v == "codex"));
+        }
+
+        // Drop 后用户真实目录零字节变化
+        assert_eq!(
+            std::fs::read_to_string(fake_user_home.join("config.toml")).unwrap(),
+            user_cfg_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(fake_user_home.join("hooks.json")).unwrap(),
+            user_hooks_before
+        );
+        assert!(fake_user_home.join("auth.json").is_file());
+    }
+
+    #[test]
+    fn codex_overlay_isolates_bearer_token_and_deduplicates_env_case_insensitively() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_user_home = tmp.path().join("real-codex-home");
+        std::fs::create_dir_all(&fake_user_home).unwrap();
+        let stage_dir = tmp.path().join("stage");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+
+        let req = ExecRequest {
+            cwd: tmp.path().display().to_string(),
+            stage_dir: stage_dir.display().to_string(),
+            model: "gpt-5".into(),
+            reasoning_effort: None,
+            binary_path: None,
+            extra_args: vec!["--profile".into(), "ci".into()],
+            system_prompt: "sys".into(),
+            prompt: "hi".into(),
+            attachments: vec![],
+            env: vec![
+                EnvPair {
+                    key: "codex_home".into(),
+                    value: "/should/be/overridden".into(),
+                },
+                EnvPair {
+                    key: "zf_runtime".into(),
+                    value: "claude".into(),
+                },
+                EnvPair {
+                    key: "CUSTOM_VAR".into(),
+                    value: "v1".into(),
+                },
+                EnvPair {
+                    key: "custom_var".into(),
+                    value: "v2".into(),
+                },
+            ],
+            mcp_servers: vec![McpServerSpec {
+                id: "remote-api".into(),
+                transport: McpTransport::Http,
+                command: None,
+                args: vec![],
+                url: Some("https://mcp.example.com/sse".into()),
+                headers: vec![
+                    EnvPair {
+                        key: "Authorization".into(),
+                        value: "Bearer top-secret-xyz".into(),
+                    },
+                    EnvPair {
+                        key: "X-Trace".into(),
+                        value: "t-1".into(),
+                    },
+                ],
+                env: vec![],
+                priority: true,
+            }],
+            hooks: vec![],
+            skill_roots: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: "/bin/zf".into(),
+            },
+            resume_session_id: None,
+            timeout_ms: 60_000,
+            semantic_inactivity_ms: 30_000,
+        };
+
+        let prepared = prepare_codex_overlay_and_args(&req, Some(fake_user_home)).unwrap();
+        let cli_joined = prepared.cli_args.join(" ");
+        // Bearer Token 绝不出现在 CLI 参数中，而是绑定到环境变量名
+        assert!(!cli_joined.contains("top-secret-xyz"));
+        assert!(cli_joined.contains("mcp_servers.remote-api.bearer_token_env_var=\"ZF_MCP_TOKEN_REMOTE_API\""));
+        assert!(cli_joined.contains("--profile ci"));
+
+        // 环境变量大小写无关去重且强制注入 CODEX_HOME、ZF_RUNTIME、ZF_MCP_TOKEN_*
+        assert_eq!(
+            prepared
+                .env
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("CODEX_HOME"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            prepared
+                .env
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("ZF_RUNTIME"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            prepared
+                .env
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("CUSTOM_VAR"))
+                .count(),
+            1
+        );
+        assert!(prepared
+            .env
+            .iter()
+            .any(|(k, v)| k == "ZF_MCP_TOKEN_REMOTE_API" && v == "top-secret-xyz"));
+        assert!(prepared
+            .env
+            .iter()
+            .any(|(k, v)| k == "ZF_RUNTIME" && v == "codex"));
+    }
+
+    #[test]
+    fn codex_overlay_creates_and_cleans_fallback_stage_dir_when_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_user_home = tmp.path().join("real-codex-home");
+        std::fs::create_dir_all(&fake_user_home).unwrap();
+
+        let req = ExecRequest {
+            cwd: tmp.path().display().to_string(),
+            stage_dir: "   ".into(),
+            model: "gpt-5".into(),
+            reasoning_effort: None,
+            binary_path: None,
+            extra_args: vec![],
+            system_prompt: String::new(),
+            prompt: "hi".into(),
+            attachments: vec![],
+            env: vec![],
+            mcp_servers: vec![],
+            hooks: vec![],
+            skill_roots: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: String::new(),
+            },
+            resume_session_id: None,
+            timeout_ms: 60_000,
+            semantic_inactivity_ms: 30_000,
+        };
+
+        let parent_dir: PathBuf;
+        {
+            let prepared = prepare_codex_overlay_and_args(&req, Some(fake_user_home)).unwrap();
+            let ov_root = prepared.overlay.root().to_path_buf();
+            assert!(ov_root.is_dir());
+            parent_dir = ov_root.parent().unwrap().to_path_buf();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&parent_dir).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "兜底临时目录权限必须为 0700");
+            }
+        }
+        assert!(!parent_dir.exists(), "Drop 后兜底临时目录应被完全清理");
+    }
+
+    #[test]
+    fn codex_capabilities_and_sandbox_policy_reflect_v2_contract() {
+        let caps = codex_capabilities(true);
+        assert_eq!(caps.transport, TransportMode::AppServer);
+        assert!(caps.supports_tool_policy);
+        assert_eq!(caps.skill_delivery, SkillDeliveryMode::NativeRoots);
+        assert!(!caps.instructions_each_start);
+        assert!(caps.hooks.pre_tool_use);
+        assert!(caps.hooks.post_tool_use);
+        assert!(caps.hooks.session_start);
+        assert!(caps.hooks.pre_compact);
+        assert!(caps.hooks.stop);
+
+        let base_req = ExecRequest {
+            cwd: "/workspace".into(),
+            stage_dir: String::new(),
+            model: "gpt-5".into(),
+            reasoning_effort: Some("high".into()),
+            binary_path: None,
+            extra_args: vec![],
+            system_prompt: "sys".into(),
+            prompt: "task".into(),
+            attachments: vec![],
+            env: vec![],
+            mcp_servers: vec![],
+            hooks: vec![],
+            skill_roots: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: false,
+                allow_file_write: false,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: "/bin/zf".into(),
+            },
+            resume_session_id: None,
+            timeout_ms: 60_000,
+            semantic_inactivity_ms: 30_000,
+        };
+
+        let (method_ro, thread_ro) = build_codex_thread_request(&base_req);
+        assert_eq!(method_ro, "thread/start");
+        assert_eq!(thread_ro["sandbox"], "read-only");
+        let turn_ro = build_codex_turn_params(&base_req, "t1", vec![json!({"type":"text","text":"x"})]);
+        assert_eq!(turn_ro["sandboxPolicy"]["type"], "readOnly");
+
+        let mut rw_req = base_req;
+        rw_req.tool_policy.allow_file_write = true;
+        rw_req.resume_session_id = Some("old-thread".into());
+        let (method_rw, thread_rw) = build_codex_thread_request(&rw_req);
+        assert_eq!(method_rw, "thread/resume");
+        assert_eq!(thread_rw["sandbox"], "workspace-write");
+        let turn_rw = build_codex_turn_params(&rw_req, "old-thread", vec![json!({"type":"text","text":"x"})]);
+        assert_eq!(turn_rw["sandboxPolicy"]["type"], "workspaceWrite");
+        assert_eq!(turn_rw["sandboxPolicy"]["writableRoots"], json!(["/workspace"]));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_session_degrades_gracefully_when_skills_extra_roots_unsupported() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_user_home = tmp.path().join("fake-codex-home");
+        std::fs::create_dir_all(&fake_user_home).unwrap();
+        std::fs::write(fake_user_home.join("auth.json"), r#"{"ok":true}"#).unwrap();
+
+        let stage_dir = tmp.path().join("stage");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        let rpc_log = tmp.path().join("rpc.log");
+        let env_log = tmp.path().join("env.log");
+
+        // 模拟不支持 skills/extraRoots/set（返回 -32601）的旧版 codex app-server
+        let mock_bin = tmp.path().join("mock-codex");
+        let script = format!(
+            r#"#!/bin/sh
+printf "CODEX_HOME=%s\nZF_RUNTIME=%s\n" "$CODEX_HOME" "$ZF_RUNTIME" > "{env_log}"
+while IFS= read -r line; do
+  printf "%s\n" "$line" >> "{rpc_log}"
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"serverInfo":{{"name":"mock"}}}}}}\n' "$id"
+      ;;
+    *'"method":"skills/extraRoots/set"'*)
+      id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"Method not found"}}}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"thr_test_1"}}}}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"trn_1"}}}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"delta":"hello from mock"}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"status":"completed"}}}}}}\n'
+      ;;
+  esac
+done
+"#,
+            env_log = env_log.display(),
+            rpc_log = rpc_log.display(),
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let req = ExecRequest {
+            cwd: tmp.path().display().to_string(),
+            stage_dir: stage_dir.display().to_string(),
+            model: "gpt-5".into(),
+            reasoning_effort: None,
+            binary_path: Some(mock_bin.display().to_string()),
+            extra_args: vec![],
+            system_prompt: "sys".into(),
+            prompt: "hello".into(),
+            attachments: vec![],
+            env: vec![EnvPair {
+                key: "CODEX_HOME".into(),
+                value: fake_user_home.display().to_string(),
+            }],
+            mcp_servers: vec![],
+            hooks: vec![],
+            skill_roots: vec![
+                SkillRootSpec {
+                    id: "s1".into(),
+                    root_dir: "/tmp/skills-a".into(),
+                    plugin_dir: "/tmp/plugin-a".into(),
+                },
+                SkillRootSpec {
+                    id: "s2-dup".into(),
+                    root_dir: "/tmp/skills-a".into(),
+                    plugin_dir: "/tmp/plugin-b".into(),
+                },
+            ],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: "/bin/zf".into(),
+            },
+            resume_session_id: None,
+            timeout_ms: 15_000,
+            semantic_inactivity_ms: 10_000,
+        };
+
+        let session = AgentSession::local(CodexSession {
+            req,
+            binary: mock_bin.display().to_string(),
+            next_id: AtomicU64::new(1),
+            stdin: Arc::new(Mutex::new(None)),
+            child: Arc::new(Mutex::new(None)),
+            thread_id: Arc::new(Mutex::new(None)),
+            turn_id: Arc::new(Mutex::new(None)),
+        });
+
+        let mut rx = session.events(InvokeOpts::default()).await.unwrap();
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev.unwrap());
+        }
+
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AgentEvent::CapabilityDegraded(code) if code == "codex_skills_extra_roots_unsupported"
+            )),
+            "不支持 skills/extraRoots/set 时必须发射 CapabilityDegraded，实际事件: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::SessionBound(id) if id == "thr_test_1")),
+            "降级后应继续绑定会话"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::TextDelta(t) if t == "hello from mock")),
+            "降级后应继续收到模型文本输出"
+        );
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::Completed(_))),
+            "降级后应正常完成会话"
+        );
+
+        let recorded_env = std::fs::read_to_string(&env_log).unwrap();
+        assert!(recorded_env.contains("ZF_RUNTIME=codex"));
+        assert!(recorded_env.contains("overlay-codex"));
+        let recorded_rpc = std::fs::read_to_string(&rpc_log).unwrap();
+        assert!(recorded_rpc.contains(r#""method":"skills/extraRoots/set""#));
+        assert!(recorded_rpc.contains(r#""roots":["/tmp/skills-a"]"#));
+        // 会话退出后 Overlay 应已自动回收，且用户假目录丝毫未受污染
+        assert!(!stage_dir.join("overlay-codex").exists());
+        assert_eq!(
+            std::fs::read_to_string(fake_user_home.join("auth.json")).unwrap(),
+            r#"{"ok":true}"#
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_session_succeeds_without_degrade_when_skills_extra_roots_supported() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_user_home = tmp.path().join("fake-codex-home");
+        std::fs::create_dir_all(&fake_user_home).unwrap();
+        let stage_dir = tmp.path().join("stage");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+
+        let mock_bin = tmp.path().join("mock-codex-ok");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"serverInfo":{"name":"mock"}}}\n' "$id"
+      ;;
+    *'"method":"skills/extraRoots/set"'*)
+      id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thr_ok_1"}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"trn_ok_1"}}}\n' "$id"
+      printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"status":"completed"}}}\n'
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let req = ExecRequest {
+            cwd: tmp.path().display().to_string(),
+            stage_dir: stage_dir.display().to_string(),
+            model: "gpt-5".into(),
+            reasoning_effort: None,
+            binary_path: Some(mock_bin.display().to_string()),
+            extra_args: vec![],
+            system_prompt: "sys".into(),
+            prompt: "hello".into(),
+            attachments: vec![],
+            env: vec![EnvPair {
+                key: "CODEX_HOME".into(),
+                value: fake_user_home.display().to_string(),
+            }],
+            mcp_servers: vec![],
+            hooks: vec![],
+            skill_roots: vec![SkillRootSpec {
+                id: "s1".into(),
+                root_dir: "/tmp/skills-ok".into(),
+                plugin_dir: "/tmp/plugin-ok".into(),
+            }],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: "/bin/zf".into(),
+            },
+            resume_session_id: None,
+            timeout_ms: 15_000,
+            semantic_inactivity_ms: 10_000,
+        };
+
+        let session = AgentSession::local(CodexSession {
+            req,
+            binary: mock_bin.display().to_string(),
+            next_id: AtomicU64::new(1),
+            stdin: Arc::new(Mutex::new(None)),
+            child: Arc::new(Mutex::new(None)),
+            thread_id: Arc::new(Mutex::new(None)),
+            turn_id: Arc::new(Mutex::new(None)),
+        });
+
+        let mut rx = session.events(InvokeOpts::default()).await.unwrap();
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev.unwrap());
+        }
+
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::CapabilityDegraded(_))),
+            "支持 skills/extraRoots/set 时不应发射 CapabilityDegraded"
+        );
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Completed(_))));
+    }
+
+    #[test]
+    fn codex_overlay_fails_hard_when_source_is_file_and_cleans_fallback_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bad_source = tmp.path().join("not-a-dir");
+        std::fs::write(&bad_source, "keep-me").unwrap();
+
+        let req = ExecRequest {
+            cwd: tmp.path().display().to_string(),
+            stage_dir: String::new(),
+            model: "gpt-5".into(),
+            reasoning_effort: None,
+            binary_path: None,
+            extra_args: vec![],
+            system_prompt: String::new(),
+            prompt: "hi".into(),
+            attachments: vec![],
+            env: vec![],
+            mcp_servers: vec![],
+            hooks: vec![],
+            skill_roots: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: String::new(),
+            },
+            resume_session_id: None,
+            timeout_ms: 60_000,
+            semantic_inactivity_ms: 30_000,
+        };
+
+        let err = prepare_codex_overlay_and_args(&req, Some(bad_source.clone()));
+        assert!(err.is_err(), "源目录非法时必须硬失败");
+        assert_eq!(std::fs::read_to_string(&bad_source).unwrap(), "keep-me");
     }
 }

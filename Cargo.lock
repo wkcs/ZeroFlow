@@ -5390,7 +5390,9 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.8.23",
+ "uuid",
  "zf-contracts",
+ "zf-runtime-kit",
  "zpf-codec",
  "zpf-sdk",
 ]
