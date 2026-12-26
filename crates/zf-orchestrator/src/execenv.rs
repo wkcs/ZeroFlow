@@ -335,7 +335,18 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
             vec.push(entry);
         }
     }
+    // 通过 --settings 显式覆盖用户 ~/.claude/settings.json 中可能配置的 ENABLE_TOOL_SEARCH=true，
+    // 确保 zeroflow-ui 的 3 个核心交互工具直出到主工具列表（若用户在层配置中显式指定则沿用）
+    let enable_tool_search = spec
+        .eff
+        .env
+        .get("ENABLE_TOOL_SEARCH")
+        .map(String::as_str)
+        .unwrap_or("false");
     let hooks_settings_json = serde_json::json!({
+        "env": {
+            "ENABLE_TOOL_SEARCH": enable_tool_search,
+        },
         "permissions": {
             "allow": allowed_tools,
             "deny": disallowed_tools,
@@ -630,7 +641,9 @@ fn render_node_contract_section(spec: &ExecEnvSpec<'_>, l0_skill_prompts: &str) 
             }
         }
         if ctx.supports_ui_mcp {
-            out.push_str("\n## 人机交互工具\n- 可直接调用 `zeroflow-ui` MCP 提供的 3 个交互工具（`mcp__zeroflow-ui__zf_ask`、`mcp__zeroflow-ui__zf_review_request`、`mcp__zeroflow-ui__zf_permission_request`），用于向人类提问、发起产物评审或申请权限；若 MCP 暂不可用，可回退使用 `zf ask` / `zf review request`。\n");
+            out.push_str("\n## 人机交互工具\n- 优先直接调用 `zeroflow-ui` MCP 提供的 3 个交互工具（`mcp__zeroflow-ui__zf_ask`、`mcp__zeroflow-ui__zf_review_request`、`mcp__zeroflow-ui__zf_permission_request`），用于向人类提问、发起产物评审或申请权限。\n- 重要回退：若当前模型或代理通道未暴露 `mcp__zeroflow-ui__*` 工具，**切勿仅在对话纯文本里直接向用户提问**；必须立即在 Bash 中执行 `zf ask \"<清晰问句>\" -H \"<短标题>\" -o \"选项A（推荐）:说明\" -o \"选项B:说明\"`（或 `zf review request --artifact <name>`），该 CLI 同样会弹出桌面端交互卡片并阻塞等待人类回答。\n");
+        } else {
+            out.push_str("\n## 人机交互工具\n- 需要向人类提问或发起产物评审时，**切勿仅在对话纯文本里直接向用户提问**；必须立即在 Bash 中执行 `zf ask \"<清晰问句>\" -H \"<短标题>\" -o \"选项A（推荐）:说明\" -o \"选项B:说明\"`（或 `zf review request --artifact <name>`），该 CLI 会弹出桌面端交互卡片并阻塞等待人类回答。\n");
         }
         if !ctx.outputs.is_empty() {
             out.push_str("\n## 合法出口\n");
@@ -918,6 +931,7 @@ mod tests {
         assert!(pos_custom < pos_l1 && pos_l1 < pos_contract);
         assert!(prep.request.system_prompt.contains("消除需求歧义"));
         assert!(prep.request.system_prompt.contains("zf_review_request"));
+        assert!(prep.request.system_prompt.contains("zf ask"));
         assert!(prep.request.system_prompt.contains("zf node finish"));
         assert!(prep.request.system_prompt.contains("<available_skills>"));
         assert!(prep.request.system_prompt.contains("sp-systematic-debugging"));
@@ -953,6 +967,7 @@ mod tests {
         assert!(hooks_raw.contains("\"Read\""));
         assert!(hooks_raw.contains("\"Edit\""));
         let parsed_hooks: serde_json::Value = serde_json::from_str(&hooks_raw).unwrap();
+        assert_eq!(parsed_hooks["env"]["ENABLE_TOOL_SEARCH"], "false");
         let allow_list = parsed_hooks["permissions"]["allow"].as_array().unwrap();
         assert!(!allow_list.iter().any(|v| v.as_str() == Some("Bash")));
         assert!(allow_list.iter().any(|v| v.as_str() == Some("Bash(zf *)")));
