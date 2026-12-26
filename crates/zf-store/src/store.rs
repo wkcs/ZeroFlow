@@ -84,6 +84,8 @@ pub struct RuntimeConfigRecord {
     pub default_reasoning_effort: Option<String>,
     pub env: BTreeMap<String, String>,
     pub extra_args: Vec<String>,
+    #[serde(default)]
+    pub disable_native_stop_hook: bool,
     pub last_scanned_at: Option<String>,
     pub cached_scan_json: Option<String>,
     pub updated_at: String,
@@ -389,6 +391,7 @@ impl Store {
         ensure_workspace_columns(&conn)?;
         ensure_node_columns(&conn)?;
         ensure_asset_plugin_columns(&conn)?;
+        ensure_runtime_config_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -400,6 +403,7 @@ impl Store {
         ensure_workspace_columns(&conn)?;
         ensure_node_columns(&conn)?;
         ensure_asset_plugin_columns(&conn)?;
+        ensure_runtime_config_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -569,8 +573,8 @@ impl Store {
         let args_json = serde_json::to_string(&cfg.extra_args)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO runtime_configs (runtime_id, display_name, adapter_id, enabled, binary_path, default_model, default_reasoning_effort, env_json, extra_args_json, last_scanned_at, cached_scan_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "INSERT INTO runtime_configs (runtime_id, display_name, adapter_id, enabled, binary_path, default_model, default_reasoning_effort, env_json, extra_args_json, disable_native_stop_hook, last_scanned_at, cached_scan_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(runtime_id) DO UPDATE SET
                display_name = excluded.display_name,
                adapter_id = excluded.adapter_id,
@@ -580,6 +584,7 @@ impl Store {
                default_reasoning_effort = excluded.default_reasoning_effort,
                env_json = excluded.env_json,
                extra_args_json = excluded.extra_args_json,
+               disable_native_stop_hook = excluded.disable_native_stop_hook,
                last_scanned_at = excluded.last_scanned_at,
                cached_scan_json = excluded.cached_scan_json,
                updated_at = excluded.updated_at",
@@ -593,6 +598,7 @@ impl Store {
                 cfg.default_reasoning_effort,
                 env_json,
                 args_json,
+                if cfg.disable_native_stop_hook { 1i64 } else { 0i64 },
                 cfg.last_scanned_at,
                 cfg.cached_scan_json,
                 cfg.updated_at,
@@ -605,7 +611,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let row_opt = conn
             .query_row(
-                "SELECT runtime_id, display_name, adapter_id, enabled, binary_path, default_model, default_reasoning_effort, env_json, extra_args_json, last_scanned_at, cached_scan_json, updated_at
+                "SELECT runtime_id, display_name, adapter_id, enabled, binary_path, default_model, default_reasoning_effort, env_json, extra_args_json, disable_native_stop_hook, last_scanned_at, cached_scan_json, updated_at
                  FROM runtime_configs WHERE runtime_id = ?1",
                 params![runtime_id],
                 |row| {
@@ -619,9 +625,10 @@ impl Store {
                         row.get::<_, Option<String>>(6)?,
                         row.get::<_, String>(7)?,
                         row.get::<_, String>(8)?,
-                        row.get::<_, Option<String>>(9)?,
+                        row.get::<_, i64>(9)?,
                         row.get::<_, Option<String>>(10)?,
-                        row.get::<_, String>(11)?,
+                        row.get::<_, Option<String>>(11)?,
+                        row.get::<_, String>(12)?,
                     ))
                 },
             )
@@ -636,6 +643,7 @@ impl Store {
             default_reasoning_effort,
             env_json,
             args_json,
+            disable_native_stop_hook,
             last_scanned_at,
             cached_scan_json,
             updated_at,
@@ -653,6 +661,7 @@ impl Store {
             default_reasoning_effort,
             env: serde_json::from_str(&env_json)?,
             extra_args: serde_json::from_str(&args_json)?,
+            disable_native_stop_hook: disable_native_stop_hook != 0,
             last_scanned_at,
             cached_scan_json,
             updated_at,
@@ -662,7 +671,7 @@ impl Store {
     pub fn list_runtime_configs(&self) -> Result<Vec<RuntimeConfigRecord>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT runtime_id, display_name, adapter_id, enabled, binary_path, default_model, default_reasoning_effort, env_json, extra_args_json, last_scanned_at, cached_scan_json, updated_at
+            "SELECT runtime_id, display_name, adapter_id, enabled, binary_path, default_model, default_reasoning_effort, env_json, extra_args_json, disable_native_stop_hook, last_scanned_at, cached_scan_json, updated_at
              FROM runtime_configs ORDER BY runtime_id ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -676,9 +685,10 @@ impl Store {
                 row.get::<_, Option<String>>(6)?,
                 row.get::<_, String>(7)?,
                 row.get::<_, String>(8)?,
-                row.get::<_, Option<String>>(9)?,
+                row.get::<_, i64>(9)?,
                 row.get::<_, Option<String>>(10)?,
-                row.get::<_, String>(11)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, String>(12)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -693,6 +703,7 @@ impl Store {
                 default_reasoning_effort,
                 env_json,
                 args_json,
+                disable_native_stop_hook,
                 last_scanned_at,
                 cached_scan_json,
                 updated_at,
@@ -707,6 +718,7 @@ impl Store {
                 default_reasoning_effort,
                 env: serde_json::from_str(&env_json)?,
                 extra_args: serde_json::from_str(&args_json)?,
+                disable_native_stop_hook: disable_native_stop_hook != 0,
                 last_scanned_at,
                 cached_scan_json,
                 updated_at,
@@ -3650,6 +3662,21 @@ fn ensure_asset_plugin_columns(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// 确保 runtime_configs 表包含增量迁移字段（如 disable_native_stop_hook）。
+fn ensure_runtime_config_columns(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(runtime_configs)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == "disable_native_stop_hook") {
+        conn.execute(
+            "ALTER TABLE runtime_configs ADD COLUMN disable_native_stop_hook INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn ensure_workspace_columns(conn: &Connection) -> Result<(), StoreError> {
     let mut stmt = conn.prepare("PRAGMA table_info(workspaces)")?;
     let cols: Vec<String> = stmt
@@ -3832,6 +3859,7 @@ mod tests {
                 default_reasoning_effort: Some("high".into()),
                 env: BTreeMap::from([("A".into(), "1".into())]),
                 extra_args: vec![],
+                disable_native_stop_hook: false,
                 last_scanned_at: Some(now.clone()),
                 cached_scan_json: None,
                 updated_at: now.clone(),
@@ -4079,5 +4107,49 @@ mod tests {
         assert_eq!(chs[0].kind, NotificationChannelKind::Feishu);
         store.delete_notification_channel("ch-feishu-1").unwrap();
         assert!(store.list_notification_channels().unwrap().is_empty());
+    }
+
+    #[test]
+    fn runtime_config_persists_disable_native_stop_hook_and_migrates_legacy_db() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("legacy.db");
+
+        // 1. 模拟旧版无 disable_native_stop_hook 列的数据库
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE runtime_configs (
+                    runtime_id TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    adapter_id TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    binary_path TEXT,
+                    default_model TEXT,
+                    default_reasoning_effort TEXT,
+                    env_json TEXT NOT NULL DEFAULT '{}',
+                    extra_args_json TEXT NOT NULL DEFAULT '[]',
+                    last_scanned_at TEXT,
+                    cached_scan_json TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO runtime_configs (runtime_id, display_name, adapter_id, enabled, updated_at)
+                VALUES ('codex', 'Codex', 'codex', 1, '2026-12-26T00:00:00Z');",
+            )
+            .unwrap();
+        }
+
+        // 2. 用 Store::open 自动迁移并读取默认值 false
+        let store = Store::open(&db_path).unwrap();
+        let legacy = store.get_runtime_config("codex").unwrap().unwrap();
+        assert!(!legacy.disable_native_stop_hook);
+
+        // 3. 更新为 true 后往返持久化
+        let mut updated = legacy;
+        updated.disable_native_stop_hook = true;
+        store.upsert_runtime_config(&updated).unwrap();
+        let reloaded = store.get_runtime_config("codex").unwrap().unwrap();
+        assert!(reloaded.disable_native_stop_hook);
+        let all = store.list_runtime_configs().unwrap();
+        assert!(all.iter().any(|r| r.runtime_id == "codex" && r.disable_native_stop_hook));
     }
 }

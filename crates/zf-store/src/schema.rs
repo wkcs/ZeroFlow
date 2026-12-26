@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS runtime_configs (
     default_reasoning_effort TEXT,
     env_json TEXT NOT NULL DEFAULT '{}',
     extra_args_json TEXT NOT NULL DEFAULT '[]',
+    disable_native_stop_hook INTEGER NOT NULL DEFAULT 0,
     last_scanned_at TEXT,
     cached_scan_json TEXT,
     updated_at TEXT NOT NULL
