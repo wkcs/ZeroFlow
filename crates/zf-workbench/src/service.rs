@@ -324,26 +324,62 @@ impl From<RuntimeInfo> for RuntimeInfoDto {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HookCapabilitiesDto {
+    pub pre_tool_use: bool,
+    pub post_tool_use: bool,
+    pub session_start: bool,
+    pub pre_compact: bool,
+    pub stop: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeCapabilityDto {
+    pub transport: String,
     pub supports_resume: bool,
-    pub supports_tool_blacklist: bool,
-    pub supports_hooks: bool,
+    pub supports_followup: bool,
     pub supports_mcp: bool,
+    pub supports_tool_policy: bool,
     pub supports_reasoning_effort: bool,
-    #[serde(default)]
     pub supports_compact: bool,
+    pub skill_delivery: String,
+    pub instructions_each_start: bool,
+    pub hooks: HookCapabilitiesDto,
 }
 
 impl From<RuntimeCapability> for RuntimeCapabilityDto {
     fn from(c: RuntimeCapability) -> Self {
+        let transport = match c.transport {
+            zf_contracts::zeroflow_runtime::types::TransportMode::NativeStream => "native-stream",
+            zf_contracts::zeroflow_runtime::types::TransportMode::AppServer => "app-server",
+            zf_contracts::zeroflow_runtime::types::TransportMode::Acp => "acp",
+            zf_contracts::zeroflow_runtime::types::TransportMode::OneShotCli => "one-shot-cli",
+        }
+        .to_string();
+        let skill_delivery = match c.skill_delivery {
+            zf_contracts::zeroflow_runtime::types::SkillDeliveryMode::NativeRoots => "native-roots",
+            zf_contracts::zeroflow_runtime::types::SkillDeliveryMode::PromptIndexOnly => {
+                "prompt-index-only"
+            }
+        }
+        .to_string();
         Self {
+            transport,
             supports_resume: c.supports_resume,
-            supports_tool_blacklist: c.supports_tool_blacklist,
-            supports_hooks: c.supports_hooks,
+            supports_followup: c.supports_followup,
             supports_mcp: c.supports_mcp,
+            supports_tool_policy: c.supports_tool_policy,
             supports_reasoning_effort: c.supports_reasoning_effort,
             supports_compact: c.supports_compact,
+            skill_delivery,
+            instructions_each_start: c.instructions_each_start,
+            hooks: HookCapabilitiesDto {
+                pre_tool_use: c.hooks.pre_tool_use,
+                post_tool_use: c.hooks.post_tool_use,
+                session_start: c.hooks.session_start,
+                pre_compact: c.hooks.pre_compact,
+                stop: c.hooks.stop,
+            },
         }
     }
 }
@@ -385,6 +421,8 @@ pub struct RuntimeViewDto {
     pub default_reasoning_effort: Option<String>,
     pub env: BTreeMap<String, String>,
     pub extra_args: Vec<String>,
+    #[serde(default)]
+    pub disable_native_stop_hook: bool,
     pub last_scanned_at: Option<String>,
     pub scan: Option<RuntimeInfoDto>,
 }
@@ -399,6 +437,8 @@ pub struct RuntimeConfigInput {
     pub default_reasoning_effort: Option<String>,
     pub env: BTreeMap<String, String>,
     pub extra_args: Vec<String>,
+    #[serde(default)]
+    pub disable_native_stop_hook: bool,
     #[serde(default)]
     pub rescan: bool,
 }
@@ -4555,6 +4595,7 @@ impl WorkbenchBackend {
             .into_iter()
             .filter(|a| !a.trim().is_empty())
             .collect();
+        cfg.disable_native_stop_hook = input.disable_native_stop_hook;
         cfg.updated_at = Utc::now().to_rfc3339();
         self.store
             .upsert_runtime_config(&cfg)
@@ -6031,6 +6072,7 @@ fn runtime_record_to_view(cfg: RuntimeConfigRecord) -> RuntimeViewDto {
         default_reasoning_effort: cfg.default_reasoning_effort,
         env: cfg.env,
         extra_args: cfg.extra_args,
+        disable_native_stop_hook: cfg.disable_native_stop_hook,
         last_scanned_at: cfg.last_scanned_at,
         scan,
     }

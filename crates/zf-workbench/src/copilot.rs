@@ -935,7 +935,9 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 use zf_contracts::zeroflow_runtime::adapter::AgentSession;
-use zf_contracts::zeroflow_runtime::types::{AgentEvent, AttachmentItem, EnvPair, ExecRequest};
+use zf_contracts::zeroflow_runtime::types::{
+    AgentEvent, AttachmentItem, EnvPair, ExecRequest, ToolPolicySpec,
+};
 use zf_host::ZeroFlowZpfHost;
 use zf_orchestrator::watchdog::drain_events_with_watchdog_cancelable;
 use zf_orchestrator::{RecordedToolCall, RecordedWorkEntry, WatchdogError};
@@ -1486,8 +1488,34 @@ pub async fn run_studio_copilot_chat(
         })
         .collect();
 
+    // 在独立暂存目录构建无污染双形态 Skill 挂载包（flat/ + plugin/），避免把工作区 CLAUDE.md/AGENTS.md 混入 --add-dir
+    let stage_dir = ws.session_dir.join(".zf-stage");
+    if let Err(err) = fs::create_dir_all(&stage_dir) {
+        eprintln!(
+            "[zf-copilot] 警告: 创建 Studio 暂存目录失败（{}）: {err}",
+            stage_dir.display()
+        );
+    }
+    let copilot_skill_ids = vec!["zf-workflow-studio".to_string()];
+    let skill_roots = match zf_orchestrator::execenv::skill_bundle::build_skill_bundle(
+        &stage_dir,
+        &copilot_skill_ids,
+        &[],
+        None,
+        &ws.session_dir,
+        builtins_root,
+    ) {
+        Ok(bundle) if !bundle.skills.is_empty() => vec![bundle.root_spec],
+        Ok(_) => Vec::new(),
+        Err(err) => {
+            eprintln!("[zf-copilot] 警告: 构建 Studio 技能挂载包失败，将降级为空 skill_roots: {err}");
+            Vec::new()
+        }
+    };
+
     let exec_req = ExecRequest {
         cwd: ws.session_dir.display().to_string(),
+        stage_dir: stage_dir.display().to_string(),
         model: model.clone(),
         reasoning_effort: effort,
         binary_path: cfg.binary_path.clone(),
@@ -1496,10 +1524,17 @@ pub async fn run_studio_copilot_chat(
         prompt: prompt_text,
         attachments: exec_attachments,
         env,
-        mcp_config_path: None,
-        hooks_config_path: None,
-        skills_dirs: vec![ws.skills_root.display().to_string()],
-        disallowed_tools: Vec::new(),
+        mcp_servers: Vec::new(),
+        hooks: Vec::new(),
+        skill_roots,
+        // Studio Copilot 运行于独立内置工作区 `ws.session_dir`，必须保持允许 Shell 与文件读写、无禁用工具列表。
+        tool_policy: ToolPolicySpec {
+            allow_shell: true,
+            allow_file_write: true,
+            allowed_tools: Vec::new(),
+            disallowed_tools: Vec::new(),
+            zf_bin_path: String::new(),
+        },
         resume_session_id: prev_resume_id,
         timeout_ms: 180_000,
         semantic_inactivity_ms: 90_000,
@@ -1722,6 +1757,48 @@ pub async fn run_studio_copilot_chat(
                         tool_name: None,
                         is_error: Some(*is_err),
                         content: clipped,
+                    },
+                );
+            }
+            AgentEvent::Warning(w) => {
+                let msg = format!("[WARN] {w}");
+                recorded_work.push(RecordedWorkEntry::System {
+                    id: format!("sys-{}", recorded_work.len() + 1),
+                    content: msg.clone(),
+                    is_error: false,
+                });
+                emit_copilot_delta(
+                    event_tx,
+                    StudioCopilotDeltaPayload {
+                        session_id: session_id_owned.clone(),
+                        role: "system".into(),
+                        runtime_id: runtime_id_owned.clone(),
+                        model_id: model_id_opt.clone(),
+                        call_id: None,
+                        tool_name: Some("warning".into()),
+                        is_error: Some(false),
+                        content: msg,
+                    },
+                );
+            }
+            AgentEvent::CapabilityDegraded(reason) => {
+                let msg = format!("[能力降级] {reason}");
+                recorded_work.push(RecordedWorkEntry::System {
+                    id: format!("sys-{}", recorded_work.len() + 1),
+                    content: msg.clone(),
+                    is_error: false,
+                });
+                emit_copilot_delta(
+                    event_tx,
+                    StudioCopilotDeltaPayload {
+                        session_id: session_id_owned.clone(),
+                        role: "system".into(),
+                        runtime_id: runtime_id_owned.clone(),
+                        model_id: model_id_opt.clone(),
+                        call_id: None,
+                        tool_name: Some("warning".into()),
+                        is_error: Some(false),
+                        content: msg,
                     },
                 );
             }

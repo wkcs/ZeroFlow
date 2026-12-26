@@ -38,8 +38,9 @@ use zpf_codec::WitResult;
 use zpf_sdk::InvokeOpts;
 
 use crate::execenv::{
-    prepare_exec_env, AvailableSkillHint, ExecEnvError, ExecEnvSpec, NodeContractArtifact,
-    NodeContractContext, NodeContractOutput, ResolvedMcpServer, ResolvedSkillContent,
+    append_manifest_degradation, prepare_exec_env, resolve_runtime_capability, AvailableSkillHint,
+    ExecEnvError, ExecEnvSpec, NodeContractArtifact, NodeContractContext, NodeContractOutput,
+    ResolvedMcpServer, ResolvedSkillContent,
 };
 use crate::watchdog::{drain_events_with_watchdog_pausable, WatchdogError};
 
@@ -6541,6 +6542,31 @@ impl OrchestratorService {
                 )
             })
             .unwrap_or_default();
+        // 先从 RuntimeConfigRecord 读取启用状态、Stop Hook 开关与缓存探测能力（未扫描时按适配器基线兜底）
+        let runtime_cfg = store.get_runtime_config(&target.eff.runtime).ok().flatten();
+        if let Some(ref rt_cfg) = runtime_cfg {
+            if !rt_cfg.enabled {
+                return Err(OrchestratorError::Runtime(format!(
+                    "运行时 `{}` 已被禁用，请在「设置 -> 运行时」中重新启用或切换其他运行时",
+                    target.eff.runtime
+                )));
+            }
+        }
+        let disable_native_stop_hook = runtime_cfg
+            .as_ref()
+            .map(|c| c.disable_native_stop_hook)
+            .unwrap_or(false);
+        let adapter_id_for_caps = runtime_cfg
+            .as_ref()
+            .map(|c| c.adapter_id.as_str())
+            .unwrap_or(target.eff.runtime.as_str());
+        let runtime_capabilities = resolve_runtime_capability(
+            adapter_id_for_caps,
+            runtime_cfg
+                .as_ref()
+                .and_then(|c| c.cached_scan_json.as_deref()),
+        );
+
         let node_contract = flow_spec.as_ref().map(|wf| {
             let role_label = match target.role {
                 RunRole::Orchestrator if target.node_key == "_orchestrator" => "root_orchestrator",
@@ -6612,7 +6638,6 @@ impl OrchestratorService {
                     kind: format!("{:?}", o.kind).to_lowercase(),
                 })
                 .collect();
-            let supports_ui_mcp = !target.eff.runtime.to_ascii_lowercase().contains("cursor");
             NodeContractContext {
                 node_title,
                 node_kind,
@@ -6628,7 +6653,6 @@ impl OrchestratorService {
                 human_review_artifacts,
                 human_review_checklist,
                 outputs,
-                supports_ui_mcp,
             }
         });
 
@@ -6684,6 +6708,8 @@ impl OrchestratorService {
             parent_run_id: target.parent_run_id,
             eff: &target.eff,
             security_floor: &security_floor,
+            runtime_capabilities,
+            disable_native_stop_hook,
             resolved_skills: &shared_assets.skills,
             available_extra_skills: &shared_assets.available_extra_skills,
             resolved_mcps: &shared_assets.mcps,
@@ -6698,13 +6724,54 @@ impl OrchestratorService {
             semantic_inactivity_ms: target.semantic_inactivity_timeout.as_millis() as u64,
         })?;
 
-        if let Ok(Some(rt_cfg)) = store.get_runtime_config(&target.eff.runtime) {
-            if !rt_cfg.enabled {
-                return Err(OrchestratorError::Runtime(format!(
-                    "运行时 `{}` 已被禁用，请在「设置 -> 运行时」中重新启用或切换其他运行时",
-                    target.eff.runtime
-                )));
-            }
+        // 记录同源 dev_trace Span（context_manifest_prepared），与 <stage_dir>/context-manifest.json 保持一致
+        {
+            let manifest_now_iso = Utc::now().to_rfc3339();
+            let prompt_hash_hex = blake3::hash(prepared.request.system_prompt.as_bytes())
+                .to_hex()
+                .to_string();
+            let _ = self
+                .engine
+                .record_dev_trace_span(&zf_contracts::model::DevTraceSpan {
+                    span_id: format!("sp-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+                    flow_id: target.flow_id.to_string(),
+                    node_key: Some(target.node_key.to_string()),
+                    agent_run_id: target.agent_run_id.map(ToString::to_string),
+                    attempt: target.attempt.max(1),
+                    span_kind: "context_manifest_prepared".into(),
+                    name: format!("context_manifest:{}:{}", target.channel, target.node_key),
+                    status: "ok".into(),
+                    runtime_id: Some(target.eff.runtime.clone()),
+                    model_id: target.eff.model.clone(),
+                    prompt_hash: Some(
+                        prompt_hash_hex[..16.min(prompt_hash_hex.len())].to_string(),
+                    ),
+                    skills: target.eff.skills.clone(),
+                    duration_ms: 0,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    estimated_cost_usd: 0.0,
+                    input_summary: Some(format!(
+                        "agent={} prompt_bytes={} stop_hook={} skill_delivery={}",
+                        prepared.manifest.agent_source_path,
+                        prepared.manifest.system_prompt_bytes,
+                        prepared.manifest.stop_hook_mode,
+                        prepared.manifest.skill_delivery,
+                    )),
+                    output_summary: None,
+                    error_message: None,
+                    evidence_json: serde_json::json!({
+                        "agent_source_path": prepared.manifest.agent_source_path,
+                        "system_prompt_bytes": prepared.manifest.system_prompt_bytes,
+                        "stop_hook_mode": prepared.manifest.stop_hook_mode,
+                        "skill_delivery": prepared.manifest.skill_delivery,
+                        "layers": prepared.manifest.layers,
+                        "manifest_path": prepared.manifest_path.display().to_string(),
+                        "manifest": serde_json::to_value(&prepared.manifest).unwrap_or_default(),
+                    }),
+                    started_at: manifest_now_iso.clone(),
+                    ended_at: manifest_now_iso,
+                });
         }
 
         let adapter = self
@@ -6953,6 +7020,51 @@ impl OrchestratorService {
                     });
                     emit_delta("system", None, None, Some(false), msg.clone());
                     recorded_events.push(("system".into(), msg));
+                }
+                AgentEvent::CapabilityDegraded(reason) => {
+                    // 将能力降级原因原子追加写回 context-manifest.json，并同步记录低噪时间线与 dev_trace
+                    let _ = append_manifest_degradation(&prepared.manifest_path, reason);
+                    let deg_now_iso = Utc::now().to_rfc3339();
+                    let _ = self
+                        .engine
+                        .record_dev_trace_span(&zf_contracts::model::DevTraceSpan {
+                            span_id: format!(
+                                "sp-{}",
+                                &uuid::Uuid::new_v4().simple().to_string()[..10]
+                            ),
+                            flow_id: flow_id_owned.clone(),
+                            node_key: Some(node_key_owned.clone()),
+                            agent_run_id: run_id_for_bind.clone(),
+                            attempt: target.attempt.max(1),
+                            span_kind: "capability_degraded".into(),
+                            name: format!("capability_degraded:{}:{}", channel_owned, node_key_owned),
+                            status: "warning".into(),
+                            runtime_id: Some(runtime_id_owned.clone()),
+                            model_id: model_id_owned.clone(),
+                            prompt_hash: None,
+                            skills: Vec::new(),
+                            duration_ms: 0,
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            estimated_cost_usd: 0.0,
+                            input_summary: Some(reason.clone()),
+                            output_summary: None,
+                            error_message: None,
+                            evidence_json: serde_json::json!({
+                                "reason": reason,
+                                "manifest_path": prepared.manifest_path.display().to_string(),
+                            }),
+                            started_at: deg_now_iso.clone(),
+                            ended_at: deg_now_iso,
+                        });
+                    let msg = format!("[能力降级] {reason}");
+                    recorded_work.push(RecordedWorkEntry::System {
+                        id: format!("sys-{}", recorded_work.len() + 1),
+                        content: msg.clone(),
+                        is_error: false,
+                    });
+                    emit_delta("system", None, None, Some(false), msg.clone());
+                    recorded_events.push(("warning".into(), msg));
                 }
                 AgentEvent::Completed(sum) => {
                     saw_completed = true;

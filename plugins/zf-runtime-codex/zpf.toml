@@ -9,8 +9,8 @@ publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 loader = "native"
 
 [contracts]
-"zeroflow.runtime" = "^1.0"
+"zeroflow.runtime" = "^2.0"
 
 [[provides]]
-interface = "zeroflow.runtime/adapter@1.0.0"
+interface = "zeroflow.runtime/adapter@2.0.0"
 attributes = { runtime = "codex" }

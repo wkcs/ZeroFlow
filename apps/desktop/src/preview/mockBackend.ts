@@ -1439,12 +1439,22 @@ const state: {
       account_label: "huqihan@live.com (chatgpt · plus)",
       status_message: "在线就绪 · 已发现 2 个真实模型（预览模式）",
       capabilities: {
+        transport: "app-server",
         supports_resume: true,
-        supports_tool_blacklist: true,
-        supports_hooks: true,
+        supports_followup: true,
         supports_mcp: true,
+        supports_tool_policy: true,
         supports_reasoning_effort: true,
         supports_compact: true,
+        skill_delivery: "native-roots",
+        instructions_each_start: false,
+        hooks: {
+          pre_tool_use: true,
+          post_tool_use: true,
+          session_start: true,
+          pre_compact: true,
+          stop: true,
+        },
       },
       slash_commands: [
         {
@@ -1496,12 +1506,22 @@ const state: {
       account_label: "firstParty · oauth_token",
       status_message: "在线就绪 · 已发现 2 个真实模型（预览模式）",
       capabilities: {
+        transport: "native-stream",
         supports_resume: true,
-        supports_tool_blacklist: true,
-        supports_hooks: true,
+        supports_followup: true,
         supports_mcp: true,
+        supports_tool_policy: true,
         supports_reasoning_effort: true,
         supports_compact: true,
+        skill_delivery: "native-roots",
+        instructions_each_start: true,
+        hooks: {
+          pre_tool_use: true,
+          post_tool_use: true,
+          session_start: true,
+          pre_compact: true,
+          stop: true,
+        },
       },
       slash_commands: [
         {
@@ -1557,11 +1577,22 @@ const state: {
       account_label: null,
       status_message: "未检测到 opencode CLI",
       capabilities: {
+        transport: "acp",
         supports_resume: true,
-        supports_tool_blacklist: false,
-        supports_hooks: false,
+        supports_followup: true,
         supports_mcp: true,
+        supports_tool_policy: true,
         supports_reasoning_effort: false,
+        supports_compact: false,
+        skill_delivery: "prompt-index-only",
+        instructions_each_start: true,
+        hooks: {
+          pre_tool_use: true,
+          post_tool_use: true,
+          session_start: true,
+          pre_compact: false,
+          stop: true,
+        },
       },
       models: [],
     },
@@ -1575,11 +1606,22 @@ const state: {
       account_label: null,
       status_message: "未检测到 cursor-agent CLI",
       capabilities: {
+        transport: "acp",
         supports_resume: true,
-        supports_tool_blacklist: false,
-        supports_hooks: false,
+        supports_followup: true,
         supports_mcp: true,
+        supports_tool_policy: true,
         supports_reasoning_effort: false,
+        supports_compact: false,
+        skill_delivery: "prompt-index-only",
+        instructions_each_start: true,
+        hooks: {
+          pre_tool_use: true,
+          post_tool_use: true,
+          session_start: true,
+          pre_compact: false,
+          stop: true,
+        },
       },
       models: [],
     },
@@ -1592,7 +1634,7 @@ const state: {
       state: "Active",
       category: "runtime_adapter",
       description: "提供 Claude Code CLI 协议适配能力（需在「运行时」页面扫描并配置本机 CLI）",
-      interfaces: ["zeroflow:runtime/adapter@1.0.0"],
+      interfaces: ["zeroflow:runtime/adapter@2.0.0"],
       attributes: { runtime: "claude-code" },
     },
     {
@@ -1601,7 +1643,7 @@ const state: {
       state: "Active",
       category: "runtime_adapter",
       description: "提供 OpenAI Codex App-Server JSON-RPC 适配能力（需在「运行时」页面扫描就绪）",
-      interfaces: ["zeroflow:runtime/adapter@1.0.0"],
+      interfaces: ["zeroflow:runtime/adapter@2.0.0"],
       attributes: { runtime: "codex" },
     },
     {
@@ -2919,6 +2961,7 @@ export const mockBackend = {
             rt.models.find((m) => m.is_default)?.default_reasoning_effort ?? null,
           env: {},
           extra_args: [],
+          disable_native_stop_hook: false,
           last_scanned_at: new Date().toISOString(),
           scan: rt,
         }));
@@ -2948,6 +2991,7 @@ export const mockBackend = {
         default_reasoning_effort: input.default_reasoning_effort ?? null,
         env: input.env,
         extra_args: input.extra_args,
+        disable_native_stop_hook: Boolean(input.disable_native_stop_hook),
         status: !input.enabled
           ? "disabled"
           : !list[idx].scan?.online

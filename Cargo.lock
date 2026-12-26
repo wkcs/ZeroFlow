@@ -5373,9 +5373,11 @@ name = "zf-runtime-claude"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tempfile",
  "tokio",
  "uuid",
  "zf-contracts",
+ "zf-runtime-kit",
  "zpf-codec",
  "zpf-sdk",
 ]
@@ -5388,7 +5390,9 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.8.23",
+ "uuid",
  "zf-contracts",
+ "zf-runtime-kit",
  "zpf-codec",
  "zpf-sdk",
 ]
@@ -5398,10 +5402,29 @@ name = "zf-runtime-cursor"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tempfile",
  "tokio",
+ "uuid",
  "zf-contracts",
+ "zf-runtime-kit",
  "zpf-codec",
  "zpf-sdk",
+]
+
+[[package]]
+name = "zf-runtime-kit"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "ring",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "toml 0.8.23",
+ "uuid",
+ "zf-contracts",
 ]
 
 [[package]]
@@ -5409,9 +5432,11 @@ name = "zf-runtime-opencode"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tempfile",
  "tokio",
  "uuid",
  "zf-contracts",
+ "zf-runtime-kit",
  "zpf-codec",
  "zpf-sdk",
 ]

@@ -84,7 +84,7 @@ loader = "native"
 [contracts]
 "zeroflow.hook" = "^1.0"
 "zeroflow.vcs" = "^1.0"
-"zeroflow.runtime" = "^1.0"
+"zeroflow.runtime" = "^2.0"
 "zeroflow.market" = "^1.0"
 "zeroflow.checker" = "^1.0"
 "zeroflow.notifier" = "^1.0"
@@ -96,7 +96,7 @@ interface = "zeroflow.hook/interceptor@^1.0"
 interface = "zeroflow.vcs/vcs@^1.0"
 
 [[requires]]
-interface = "zeroflow.runtime/adapter@^1.0"
+interface = "zeroflow.runtime/adapter@^2.0"
 cardinality = "many"
 when = "lazy"
 
@@ -170,20 +170,20 @@ impl ZeroFlowZpfHost {
         let _guard = BOOT_LOCK.lock().await;
         *CAPTURED_CTX.lock().unwrap() = None;
 
-        for (dir_name, pkg_name, wit_pkg) in [
-            ("zeroflow-hook", "zeroflow.hook", "zeroflow:hook"),
-            ("zeroflow-vcs", "zeroflow.vcs", "zeroflow:vcs"),
-            ("zeroflow-runtime", "zeroflow.runtime", "zeroflow:runtime"),
-            ("zeroflow-market", "zeroflow.market", "zeroflow:market"),
-            ("zeroflow-checker", "zeroflow.checker", "zeroflow:checker"),
-            ("zeroflow-notifier", "zeroflow.notifier", "zeroflow:notifier"),
+        for (dir_name, pkg_name, wit_pkg, version) in [
+            ("zeroflow-hook", "zeroflow.hook", "zeroflow:hook", "1.0.0"),
+            ("zeroflow-vcs", "zeroflow.vcs", "zeroflow:vcs", "1.0.0"),
+            ("zeroflow-runtime", "zeroflow.runtime", "zeroflow:runtime", "2.0.0"),
+            ("zeroflow-market", "zeroflow.market", "zeroflow:market", "1.0.0"),
+            ("zeroflow-checker", "zeroflow.checker", "zeroflow:checker", "1.0.0"),
+            ("zeroflow-notifier", "zeroflow.notifier", "zeroflow:notifier", "1.0.0"),
         ] {
             let pdir = runtime_dir.join("plugins").join(dir_name);
             std::fs::create_dir_all(&pdir)?;
             std::fs::write(
                 pdir.join("zpf.toml"),
                 format!(
-                    "schema = 1\n\n[plugin]\nname = \"{pkg_name}\"\nversion = \"1.0.0\"\npublisher = \"{ZF_PUBLISHER}\"\n\n[runtime]\nloader = \"none\"\n\n[contract]\nwit_package = \"{wit_pkg}\"\n"
+                    "schema = 1\n\n[plugin]\nname = \"{pkg_name}\"\nversion = \"{version}\"\npublisher = \"{ZF_PUBLISHER}\"\n\n[runtime]\nloader = \"none\"\n\n[contract]\nwit_package = \"{wit_pkg}\"\n"
                 ),
             )?;
         }
@@ -220,7 +220,7 @@ catalogs = ["dir:./plugins"]
 [plugins]
 "zeroflow.hook"       = {{ version = "^1.0", publisher = "zeroflow" }}
 "zeroflow.vcs"        = {{ version = "^1.0", publisher = "zeroflow" }}
-"zeroflow.runtime"    = {{ version = "^1.0", publisher = "zeroflow" }}
+"zeroflow.runtime"    = {{ version = "^2.0", publisher = "zeroflow" }}
 "zeroflow.market"     = {{ version = "^1.0", publisher = "zeroflow" }}
 "zeroflow.checker"    = {{ version = "^1.0", publisher = "zeroflow" }}
 "zeroflow.notifier"   = {{ version = "^1.0", publisher = "zeroflow" }}

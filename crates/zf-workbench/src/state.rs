@@ -1664,6 +1664,7 @@ pub fn seed_default_runtime_configs(store: &Store) -> Result<()> {
                 default_reasoning_effort: None,
                 env: BTreeMap::new(),
                 extra_args: Vec::new(),
+                disable_native_stop_hook: false,
                 last_scanned_at: None,
                 cached_scan_json: None,
                 updated_at: now.clone(),
