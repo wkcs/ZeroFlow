@@ -15,13 +15,20 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, HookEventKind, HookSpec,
-    McpServerSpec, McpTransport, ModelDescriptor, RuntimeCapability, RuntimeInfo,
-    SkillDeliveryMode, SlashCommandDescriptor, TokenUsage, ToolPolicySpec, TransportMode,
+    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, ModelDescriptor,
+    RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TokenUsage,
+    TransportMode,
+};
+use zf_runtime_kit::materialize::{render_claude_mcp_json, render_claude_settings_json};
+use zf_runtime_kit::proc::{
+    configure_isolated_command, find_binary, kill_process_tree, read_cli_version,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
 use zpf_sdk::prelude::*;
+
+/// Claude Code 命令行内联 `--append-system-prompt` 字节上限；超过该上限或包含控制字符时改写文件。
+const CLAUDE_INLINE_SYSTEM_PROMPT_MAX_BYTES: usize = 32_768;
 
 struct ClaudeSession {
     req: ExecRequest,
@@ -29,288 +36,235 @@ struct ClaudeSession {
     child: Arc<Mutex<Option<tokio::process::Child>>>,
 }
 
-struct TempPromptFile(Option<PathBuf>);
+/// 当调用方未提供 `stage_dir` 时创建的兜底临时目录守卫，会话结束时自动回收。
+struct FallbackStageGuard(Option<PathBuf>);
 
-impl Drop for TempPromptFile {
+impl Drop for FallbackStageGuard {
     fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = std::fs::remove_file(p);
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
 
-/// 将结构化 `McpServerSpec` 列表序列化为 Claude Code `--mcp-config` 所需的 JSON 对象。
-fn serialize_claude_mcp_json(servers: &[McpServerSpec]) -> Value {
-    let mut map = serde_json::Map::new();
-    for srv in servers {
-        match srv.transport {
-            McpTransport::Stdio => {
-                if let Some(cmd) = &srv.command {
-                    let mut env_obj = serde_json::Map::new();
-                    for kv in &srv.env {
-                        env_obj.insert(kv.key.clone(), Value::String(kv.value.clone()));
-                    }
-                    let mut entry = json!({
-                        "command": cmd,
-                        "args": srv.args,
-                        "env": Value::Object(env_obj),
-                    });
-                    if srv.priority {
-                        entry["tool_timeout_sec"] = json!(3600);
-                    }
-                    map.insert(srv.id.clone(), entry);
-                }
-            }
-            McpTransport::Http | McpTransport::Sse => {
-                if let Some(url) = &srv.url {
-                    let mut hdr_obj = serde_json::Map::new();
-                    for kv in &srv.headers {
-                        hdr_obj.insert(kv.key.clone(), Value::String(kv.value.clone()));
-                    }
-                    let transport_type = match srv.transport {
-                        McpTransport::Sse => "sse",
-                        _ => "http",
-                    };
-                    map.insert(
-                        srv.id.clone(),
-                        json!({
-                            "type": transport_type,
-                            "url": url,
-                            "headers": Value::Object(hdr_obj),
-                        }),
-                    );
-                }
-            }
-        }
-    }
-    json!({ "mcpServers": Value::Object(map) })
+/// Claude Code 单次会话的可测启动装配结果（运行期配置全部落盘于 `stage_dir`，绝不触碰 `~/.claude`）。
+#[derive(Debug, Clone)]
+pub struct PreparedClaudeLaunch {
+    /// 传递给 `claude` CLI 的完整参数列表
+    pub args: Vec<String>,
+    /// 注入到子进程的环境变量列表（强制包含 `ZF_RUNTIME=claude`）
+    pub env: Vec<(String, String)>,
+    /// 当附件包含受支持图片时为 `true`，启用 `--input-format stream-json`
+    pub use_stream_json_input: bool,
+    /// 通过 stdin 写入的完整提示词或 stream-json 多模态载荷
+    pub stdin_bytes: Vec<u8>,
+    /// 若 `mcp_servers` 非空，写入的 `<stage_dir>/claude-mcp.json` 路径
+    pub mcp_config_path: Option<PathBuf>,
+    /// 写入的 `<stage_dir>/claude-settings.json` 路径
+    pub settings_path: PathBuf,
+    /// 当系统提示词超长或包含控制字符时写入的 `<stage_dir>/system-prompt.md` 路径
+    pub system_prompt_path: Option<PathBuf>,
+    /// 仅当 `req.stage_dir` 为空字符串时生成的兜底临时目录
+    pub fallback_stage_dir: Option<PathBuf>,
 }
 
-/// 将结构化 `HookSpec` 与 `ToolPolicySpec` 序列化为 Claude Code `--settings` 基础 JSON。
-fn serialize_claude_base_settings(hooks: &[HookSpec], tool_policy: &ToolPolicySpec) -> String {
-    let mut hooks_by_event = serde_json::Map::new();
-    for h in hooks {
-        let event_key = match h.event {
-            HookEventKind::PreToolUse => "PreToolUse",
-            HookEventKind::PostToolUse => "PostToolUse",
-            HookEventKind::SessionStart => "SessionStart",
-            HookEventKind::PreCompact => "PreCompact",
-            HookEventKind::Stop => "Stop",
-        };
-        let cmd_line = if h.args.is_empty() {
-            h.command.clone()
-        } else {
-            let quoted_cmd = if h.command.contains(' ') {
-                format!("\"{}\"", h.command)
-            } else {
-                h.command.clone()
-            };
-            format!("{quoted_cmd} {}", h.args.join(" "))
-        };
-        let matcher = h.matcher.as_deref().unwrap_or("*");
-        let entry = json!({
-            "matcher": matcher,
-            "hooks": [{
-                "type": "command",
-                "command": cmd_line,
-                "timeout": h.timeout_secs.max(1),
-            }]
-        });
-        let arr = hooks_by_event
-            .entry(event_key.to_string())
-            .or_insert_with(|| Value::Array(Vec::new()));
-        if let Some(vec) = arr.as_array_mut() {
-            vec.push(entry);
-        }
-    }
-    json!({
-        "permissions": {
-            "allow": tool_policy.allowed_tools,
-            "deny": tool_policy.disallowed_tools,
+/// 生成诚实的 Claude Code 运行时能力声明。
+pub fn claude_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability {
+    RuntimeCapability {
+        transport: TransportMode::NativeStream,
+        supports_resume: true,
+        supports_followup: true,
+        supports_mcp: true,
+        supports_tool_policy: true,
+        supports_reasoning_effort,
+        supports_compact: true,
+        skill_delivery: SkillDeliveryMode::NativeRoots,
+        instructions_each_start: true,
+        hooks: HookCapabilities {
+            pre_tool_use: true,
+            post_tool_use: true,
+            session_start: true,
+            pre_compact: true,
+            stop: true,
         },
-        "hooks": Value::Object(hooks_by_event),
-    })
-    .to_string()
+    }
 }
 
-/// 合并 Claude 私有 `--settings` JSON：保留公共 `hooks.json` 中的 `permissions`/`hooks`/`env`，
-/// 并将 `ENABLE_TOOL_SEARCH` 默认设为 `auto`（10% 上下文阈值自适应，避免用户全局 `true` 强制延迟加载仅 3 个工具的 `zeroflow-ui`，
-/// 同时避免粗暴设 `false` 在挂载大型第三方 MCP 时撑爆上下文）；若用户已在 `req_env` 中显式配置则尊重用户值。
-fn build_claude_settings_json(base_raw: Option<&str>, req_env: &[EnvPair]) -> Value {
-    let mut root = base_raw
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+/// 纯可测的 Claude Code 启动装配函数：
+/// 将运行期 MCP、Settings、超长系统提示词全部写入 `req.stage_dir`，绝不修改用户 `~/.claude`。
+pub fn prepare_claude_launch(req: &ExecRequest) -> std::result::Result<PreparedClaudeLaunch, String> {
+    let raw_stage = req.stage_dir.trim();
+    let (stage_dir, fallback_stage_dir) = if !raw_stage.is_empty() {
+        let dir = PathBuf::from(raw_stage);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("创建 Claude stage_dir `{}` 失败: {e}", dir.display()))?;
+        (dir, None)
+    } else {
+        let dir = std::env::temp_dir().join(format!(
+            "zf-claude-stage-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("创建 Claude 兜底临时目录 `{}` 失败: {e}", dir.display()))?;
+        (dir.clone(), Some(dir))
+    };
 
-    let tool_search_val = req_env
-        .iter()
-        .find(|kv| kv.key == "ENABLE_TOOL_SEARCH")
-        .map(|kv| kv.value.as_str())
-        .unwrap_or("auto");
+    let (use_stream_json_input, stdin_bytes) =
+        build_claude_stdin_payload(&req.prompt, &req.attachments);
 
-    let mut env_obj = root
-        .remove("env")
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-    env_obj.insert("ENABLE_TOOL_SEARCH".into(), Value::String(tool_search_val.into()));
-    root.insert("env".into(), Value::Object(env_obj));
+    let mut args: Vec<String> = vec![
+        "-p".into(),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--verbose".into(),
+        "--include-partial-messages".into(),
+        "--permission-mode".into(),
+        "acceptEdits".into(),
+        "--permission-prompts".into(),
+        "none".into(),
+    ];
+    if use_stream_json_input {
+        args.push("--input-format".into());
+        args.push("stream-json".into());
+    }
 
-    Value::Object(root)
-}
+    if !req.model.trim().is_empty() && req.model != "default" {
+        args.push("--model".into());
+        args.push(req.model.clone());
+    }
+    if let Some(effort) = req
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--effort".into());
+        args.push(effort.to_string());
+    }
 
-#[zpf_sdk::async_trait]
-impl AgentSessionResource for ClaudeSession {
-    async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
-        let (use_stream_json_input, stdin_bytes) =
-            build_claude_stdin_payload(&self.req.prompt, &self.req.attachments);
-
-        let mut cmd = Command::new(&self.binary);
-        cmd.current_dir(&self.req.cwd)
-            .args([
-                "-p",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--include-partial-messages",
-                "--permission-mode",
-                "acceptEdits",
-                "--permission-prompts",
-                "none",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        if use_stream_json_input {
-            cmd.args(["--input-format", "stream-json"]);
+    // 系统提示词超 32KB 或含控制字符（含换行/制表/NUL 等）时落盘至 <stage_dir>/system-prompt.md
+    let mut system_prompt_path = None;
+    if !req.system_prompt.trim().is_empty() {
+        let needs_file = req.system_prompt.len() > CLAUDE_INLINE_SYSTEM_PROMPT_MAX_BYTES
+            || req.system_prompt.chars().any(char::is_control);
+        if needs_file {
+            let prompt_path = stage_dir.join("system-prompt.md");
+            std::fs::write(&prompt_path, &req.system_prompt)
+                .map_err(|e| format!("写入 Claude 系统提示词文件失败: {e}"))?;
+            args.push("--append-system-prompt-file".into());
+            args.push(prompt_path.display().to_string());
+            system_prompt_path = Some(prompt_path);
+        } else {
+            args.push("--append-system-prompt".into());
+            args.push(req.system_prompt.clone());
         }
+    }
 
-        if !self.req.model.trim().is_empty() && self.req.model != "default" {
-            cmd.args(["--model", &self.req.model]);
-        }
-        if let Some(effort) = self.req.reasoning_effort.as_deref().filter(|s| !s.trim().is_empty())
-        {
-            cmd.args(["--effort", effort]);
-        }
+    // MCP 配置写入 <stage_dir>/claude-mcp.json，并以单 token `--mcp-config=<path>` 配合 `--strict-mcp-config` 传入，
+    // 防止 Claude CLI 的 variadic 参数解析吞掉后续选项或位置参数。
+    let mut mcp_config_path = None;
+    if !req.mcp_servers.is_empty() {
+        let mcp_json = render_claude_mcp_json(&req.mcp_servers);
+        let mcp_path = stage_dir.join("claude-mcp.json");
+        let serialized = serde_json::to_string_pretty(&mcp_json)
+            .map_err(|e| format!("序列化 Claude MCP 配置失败: {e}"))?;
+        std::fs::write(&mcp_path, serialized)
+            .map_err(|e| format!("写入 Claude MCP 配置文件失败: {e}"))?;
+        args.push(format!("--mcp-config={}", mcp_path.display()));
+        args.push("--strict-mcp-config".into());
+        mcp_config_path = Some(mcp_path);
+    }
 
-        let mut _prompt_file_guard = TempPromptFile(None);
-        if !self.req.system_prompt.trim().is_empty() {
-            if self.req.system_prompt.len() > 8000 {
-                let fname = format!(
-                    "zf-claude-sys-{}.md",
-                    &uuid::Uuid::new_v4().simple().to_string()[..8]
-                );
-                let path = std::env::temp_dir().join(fname);
-                if std::fs::write(&path, &self.req.system_prompt).is_ok() {
-                    cmd.args(["--append-system-prompt-file", &path.display().to_string()]);
-                    _prompt_file_guard = TempPromptFile(Some(path));
-                } else {
-                    cmd.args(["--append-system-prompt", &self.req.system_prompt]);
-                }
-            } else {
-                cmd.args(["--append-system-prompt", &self.req.system_prompt]);
-            }
-        }
+    // Settings 配置写入 <stage_dir>/claude-settings.json，隔离用户全局 ~/.claude/settings.json
+    let settings_json = render_claude_settings_json(&req.hooks, &req.tool_policy, &req.env);
+    let settings_path = stage_dir.join("claude-settings.json");
+    let serialized_settings = serde_json::to_string_pretty(&settings_json)
+        .map_err(|e| format!("序列化 Claude settings 配置失败: {e}"))?;
+    std::fs::write(&settings_path, serialized_settings)
+        .map_err(|e| format!("写入 Claude settings 配置文件失败: {e}"))?;
+    args.push("--settings".into());
+    args.push(settings_path.display().to_string());
 
-        let mut _mcp_file_guard = TempPromptFile(None);
-        if !self.req.mcp_servers.is_empty() {
-            // 严格隔离用户全局 MCP，避免污染工具列表并触发 Claude deferred_tools 延迟加载
-            let mcp_json = serialize_claude_mcp_json(&self.req.mcp_servers);
-            let mcp_fname = format!(
-                "zf-claude-mcp-{}.json",
-                &uuid::Uuid::new_v4().simple().to_string()[..8]
-            );
-            let mcp_path = std::env::temp_dir().join(mcp_fname);
-            if let Ok(serialized) = serde_json::to_string_pretty(&mcp_json) {
-                if std::fs::write(&mcp_path, serialized).is_ok() {
-                    cmd.args([
-                        "--mcp-config",
-                        &mcp_path.display().to_string(),
-                        "--strict-mcp-config",
-                    ]);
-                    _mcp_file_guard = TempPromptFile(Some(mcp_path));
-                }
-            }
+    // 挂载 Skill 根目录（优先使用 plugin_dir 结构化插件目录）及工作区外附件所在父目录
+    let mut added_dirs: Vec<String> = Vec::new();
+    for sr in &req.skill_roots {
+        let dir = if !sr.plugin_dir.trim().is_empty() {
+            sr.plugin_dir.trim()
+        } else {
+            sr.root_dir.trim()
+        };
+        if !dir.is_empty() && !added_dirs.iter().any(|d| d == dir) {
+            added_dirs.push(dir.to_string());
+            args.push("--add-dir".into());
+            args.push(dir.to_string());
         }
-        // 生成 Claude 私有临时 --settings 文件覆盖 ~/.claude/settings.json
-        let mut _settings_file_guard = TempPromptFile(None);
-        let base_hooks_raw = (!self.req.hooks.is_empty()
-            || !self.req.tool_policy.allowed_tools.is_empty()
-            || !self.req.tool_policy.disallowed_tools.is_empty())
-        .then(|| serialize_claude_base_settings(&self.req.hooks, &self.req.tool_policy));
-        let merged_settings = build_claude_settings_json(base_hooks_raw.as_deref(), &self.req.env);
-        let settings_fname = format!(
-            "zf-claude-settings-{}.json",
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
-        );
-        let settings_path = std::env::temp_dir().join(settings_fname);
-        if let Ok(serialized) = serde_json::to_string_pretty(&merged_settings) {
-            if std::fs::write(&settings_path, serialized).is_ok() {
-                cmd.args(["--settings", &settings_path.display().to_string()]);
-                _settings_file_guard = TempPromptFile(Some(settings_path));
-            }
-        }
-        for sr in &self.req.skill_roots {
-            let dir = if !sr.plugin_dir.trim().is_empty() {
-                &sr.plugin_dir
-            } else {
-                &sr.root_dir
-            };
-            if !dir.trim().is_empty() {
-                cmd.args(["--add-dir", dir]);
-            }
-        }
-        let cwd_path = Path::new(&self.req.cwd);
-        let mut extra_att_dirs: Vec<PathBuf> = Vec::new();
-        for att in &self.req.attachments {
-            if let Some(parent) = Path::new(&att.path).parent() {
-                if !parent.starts_with(cwd_path)
-                    && !extra_att_dirs.iter().any(|d| d == parent)
-                {
-                    extra_att_dirs.push(parent.to_path_buf());
-                    cmd.args(["--add-dir", &parent.display().to_string()]);
+    }
+    let cwd_path = Path::new(&req.cwd);
+    for att in &req.attachments {
+        if let Some(parent) = Path::new(&att.path).parent() {
+            if !parent.as_os_str().is_empty() && !parent.starts_with(cwd_path) {
+                let parent_str = parent.display().to_string();
+                if !added_dirs.iter().any(|d| d == &parent_str) {
+                    added_dirs.push(parent_str.clone());
+                    args.push("--add-dir".into());
+                    args.push(parent_str);
                 }
             }
         }
-        if let Some(rsid) = &self.req.resume_session_id {
-            cmd.args(["--resume", rsid]);
-        }
+    }
 
-        // 强制禁用原生交互提问工具；允许节点内部按需使用原生子代理（Agent / Task）
-        let mut disallowed = vec!["AskUserQuestion".to_string()];
-        for t in &self.req.tool_policy.disallowed_tools {
-            if !disallowed.iter().any(|d| d == t) {
-                disallowed.push(t.clone());
-            }
-        }
-        cmd.args(["--disallowedTools", &disallowed.join(",")]);
+    if let Some(rsid) = req
+        .resume_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--resume".into());
+        args.push(rsid.to_string());
+    }
 
-        // 预授权 ZeroFlow UI MCP、所有已挂载第三方 MCP 与非禁用基础工具（含子代理工具），防止 headless 下触发交互拒绝。
-        // 当 allow_shell=false 或 ZF_ALLOW_SHELL=0 时启用 zf-only 细粒度放行：仅授予 Bash(zf *)，不授予通配 Bash/PowerShell。
-        let mut allowed_tools = Vec::new();
-        let mut mcp_keys = vec!["zeroflow-ui".to_string()];
-        for srv in &self.req.mcp_servers {
-            if !mcp_keys.iter().any(|x| x == &srv.id) {
-                mcp_keys.push(srv.id.clone());
+    // 强制禁用原生交互提问工具 AskUserQuestion，并透传策略中声明的全部禁用工具
+    let mut disallowed = vec!["AskUserQuestion".to_string()];
+    for t in &req.tool_policy.disallowed_tools {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() && !disallowed.iter().any(|d| d == trimmed) {
+            disallowed.push(trimmed.to_string());
+        }
+    }
+    args.push("--disallowedTools".into());
+    args.push(disallowed.join(","));
+
+    // 优先直接透传上游已编译好的 allowed_tools；仅在未提供显式列表时按策略推导默认放行集合
+    let mut allowed_tools: Vec<String> = Vec::new();
+    for t in &req.tool_policy.allowed_tools {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() && !allowed_tools.iter().any(|a| a == trimmed) {
+            allowed_tools.push(trimmed.to_string());
+        }
+    }
+    if allowed_tools.is_empty() {
+        let mut mcp_keys = Vec::new();
+        for srv in &req.mcp_servers {
+            let key = zf_contracts::sanitize_mcp_runtime_key(&srv.id);
+            if !mcp_keys.iter().any(|x| x == &key) {
+                mcp_keys.push(key);
             }
         }
         for k in mcp_keys {
             allowed_tools.push(format!("mcp__{k}"));
             allowed_tools.push(format!("mcp__{k}__*"));
         }
-        let allow_shell = self.req.tool_policy.allow_shell
-            && self
-                .req
+        let allow_shell = req.tool_policy.allow_shell
+            && req
                 .env
                 .iter()
                 .find(|kv| kv.key == "ZF_ALLOW_SHELL")
                 .map(|kv| kv.value.trim() != "0")
                 .unwrap_or(true);
-        let zf_bin_env = (!self.req.tool_policy.zf_bin_path.trim().is_empty())
-            .then(|| self.req.tool_policy.zf_bin_path.trim().to_string())
+        let zf_bin_env = (!req.tool_policy.zf_bin_path.trim().is_empty())
+            .then(|| req.tool_policy.zf_bin_path.trim().to_string())
             .or_else(|| {
-                self.req
-                    .env
+                req.env
                     .iter()
                     .find(|kv| kv.key == "ZF_BIN")
                     .map(|kv| kv.value.trim().to_string())
@@ -328,13 +282,16 @@ impl AgentSessionResource for ClaudeSession {
             "ToolSearch",
             "Agent",
             "Task",
-            "Edit",
-            "Write",
-            "MultiEdit",
-            "NotebookEdit",
         ] {
             if !disallowed.iter().any(|d| d == tool) {
                 allowed_tools.push(tool.to_string());
+            }
+        }
+        if req.tool_policy.allow_file_write {
+            for tool in ["Edit", "Write", "MultiEdit", "NotebookEdit"] {
+                if !disallowed.iter().any(|d| d == tool) {
+                    allowed_tools.push(tool.to_string());
+                }
             }
         }
         if allow_shell {
@@ -352,23 +309,65 @@ impl AgentSessionResource for ClaudeSession {
                 }
             }
         }
-        cmd.args(["--allowedTools", &allowed_tools.join(",")]);
+    }
+    if !allowed_tools.is_empty() {
+        args.push("--allowedTools".into());
+        args.push(allowed_tools.join(","));
+    }
 
-        for arg in &self.req.extra_args {
-            if !arg.trim().is_empty() {
-                cmd.arg(arg);
+    for arg in &req.extra_args {
+        if !arg.trim().is_empty() {
+            args.push(arg.clone());
+        }
+    }
+
+    // 构造子进程环境变量：剔除外部可能残留的 ZF_RUNTIME 并强制覆写为 claude
+    let mut env: Vec<(String, String)> = req
+        .env
+        .iter()
+        .filter(|kv| kv.key != "ZF_RUNTIME")
+        .map(|kv| (kv.key.clone(), kv.value.clone()))
+        .collect();
+    if !env.iter().any(|(k, _)| k == "ENABLE_TOOL_SEARCH") {
+        env.push(("ENABLE_TOOL_SEARCH".into(), "auto".into()));
+    }
+    env.push(("ZF_RUNTIME".into(), "claude".into()));
+
+    Ok(PreparedClaudeLaunch {
+        args,
+        env,
+        use_stream_json_input,
+        stdin_bytes,
+        mcp_config_path,
+        settings_path,
+        system_prompt_path,
+        fallback_stage_dir,
+    })
+}
+
+#[zpf_sdk::async_trait]
+impl AgentSessionResource for ClaudeSession {
+    async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
+        let launch = match prepare_claude_launch(&self.req) {
+            Ok(l) => l,
+            Err(err) => {
+                let _ = out.send(&AgentEvent::Failed(err)).await;
+                let _ = out.end();
+                return Ok(());
             }
-        }
-        for kv in &self.req.env {
-            cmd.env(&kv.key, &kv.value);
-        }
-        // 默认使用 Claude 官方自适应阈值模式 auto：轻量 MCP（如 zeroflow-ui 3 工具）直出，重型 MCP 自动按需搜索
-        if !self.req.env.iter().any(|kv| kv.key == "ENABLE_TOOL_SEARCH") {
-            cmd.env("ENABLE_TOOL_SEARCH", "auto");
-        }
+        };
+        let _fallback_guard = FallbackStageGuard(launch.fallback_stage_dir.clone());
 
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
+        let mut cmd = Command::new(&self.binary);
+        cmd.current_dir(&self.req.cwd)
+            .args(&launch.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in &launch.env {
+            cmd.env(k, v);
+        }
+        configure_isolated_command(&mut cmd);
 
         let mut spawned = match cmd.spawn() {
             Ok(c) => c,
@@ -382,6 +381,7 @@ impl AgentSessionResource for ClaudeSession {
         };
 
         // 通过 stdin 写入 prompt（含图片时采用 stream-json 多模态协议）并立即关闭，避免 Windows 32KB 命令行限制且保持非交互隔离
+        let stdin_bytes = launch.stdin_bytes;
         if let Some(mut stdin) = spawned.stdin.take() {
             tokio::spawn(async move {
                 let _ = stdin.write_all(&stdin_bytes).await;
@@ -755,30 +755,16 @@ impl AgentSessionResource for ClaudeSession {
 
     async fn interrupt(&self) -> Result<WitResult<(), String>> {
         if let Some(mut c) = self.child.lock().await.take() {
-            kill_child_process_tree(&mut c).await;
+            kill_process_tree(&mut c).await;
         }
         Ok(WitResult::Ok(()))
     }
 
     async fn on_release(&self) {
         if let Some(mut c) = self.child.lock().await.take() {
-            kill_child_process_tree(&mut c).await;
+            kill_process_tree(&mut c).await;
         }
     }
-}
-
-async fn kill_child_process_tree(child: &mut tokio::process::Child) {
-    #[cfg(windows)]
-    if let Some(pid) = child.id() {
-        let mut tk = Command::new("taskkill");
-        tk.args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_0000);
-        let _ = tk.status().await;
-    }
-    let _ = child.kill().await;
 }
 
 struct ClaudeRuntimeImpl;
@@ -803,7 +789,7 @@ impl Adapter for ClaudeRuntimeImpl {
         binary_path: Option<String>,
         env: Vec<EnvPair>,
     ) -> Result<Vec<SlashCommandDescriptor>> {
-        let Some(bin) = resolve_claude_binary(binary_path.as_deref()) else {
+        let Some(bin) = resolve_claude_binary_with_env(binary_path.as_deref(), &env) else {
             return Ok(Vec::new());
         };
         let cmds = probe_control_init(&bin, cwd.as_deref(), &env)
@@ -814,7 +800,8 @@ impl Adapter for ClaudeRuntimeImpl {
     }
 
     async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
-        let Some(binary) = resolve_claude_binary(req.binary_path.as_deref()) else {
+        let Some(binary) = resolve_claude_binary_with_env(req.binary_path.as_deref(), &req.env)
+        else {
             return Ok(WitResult::Err(
                 "未在本机找到 `claude` CLI（已扫描 PATH 及标准/IDE扩展安装路径）".into(),
             ));
@@ -829,7 +816,7 @@ impl Adapter for ClaudeRuntimeImpl {
 }
 
 async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> RuntimeInfo {
-    let bin = resolve_claude_binary(override_bin);
+    let bin = resolve_claude_binary_with_env(override_bin, env);
     let Some(bin_path) = bin else {
         return RuntimeInfo {
             id: "claude-code".into(),
@@ -842,31 +829,16 @@ async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Ru
             status_message: Some(
                 "未检测到 claude CLI，请安装 Claude Code 或在配置中指定可执行路径".into(),
             ),
-            capabilities: RuntimeCapability {
-                transport: TransportMode::NativeStream,
-                supports_resume: true,
-                supports_followup: true,
-                supports_mcp: true,
-                supports_tool_policy: true,
-                supports_reasoning_effort: true,
-                supports_compact: true,
-                skill_delivery: SkillDeliveryMode::NativeRoots,
-                instructions_each_start: true,
-                hooks: HookCapabilities {
-                    pre_tool_use: true,
-                    post_tool_use: true,
-                    session_start: true,
-                    pre_compact: true,
-                    stop: true,
-                },
-            },
+            capabilities: claude_capabilities(true),
             models: Vec::new(),
             slash_commands: Vec::new(),
         };
     };
 
-    let cli_version = read_version(&bin_path, env);
-    let auth_info = read_auth_status(&bin_path, env);
+    let cli_version = read_cli_version(Path::new(&bin_path), &["--version"], Duration::from_secs(5))
+        .await
+        .map(|v| format!("{}.{}.{}", v.major, v.minor, v.patch));
+    let auth_info = read_auth_status(&bin_path, env).await;
     let ctrl_probe = probe_control_init(&bin_path, None, env).await;
 
     let version_str = ctrl_probe
@@ -931,6 +903,11 @@ async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Ru
         ))
     };
 
+    let supports_reasoning = models.is_empty()
+        || models
+            .iter()
+            .any(|m| !m.supported_reasoning_efforts.is_empty());
+
     RuntimeInfo {
         id: "claude-code".into(),
         display_name: "Claude Code CLI".into(),
@@ -940,26 +917,7 @@ async fn probe_claude_runtime(override_bin: Option<&str>, env: &[EnvPair]) -> Ru
         authenticated,
         account_label,
         status_message,
-        capabilities: RuntimeCapability {
-            transport: TransportMode::NativeStream,
-            supports_resume: true,
-            supports_followup: true,
-            supports_mcp: true,
-            supports_tool_policy: true,
-            supports_reasoning_effort: models
-                .iter()
-                .any(|m| !m.supported_reasoning_efforts.is_empty()),
-            supports_compact: true,
-            skill_delivery: SkillDeliveryMode::NativeRoots,
-            instructions_each_start: true,
-            hooks: HookCapabilities {
-                pre_tool_use: true,
-                post_tool_use: true,
-                session_start: true,
-                pre_compact: true,
-                stop: true,
-            },
-        },
+        capabilities: claude_capabilities(supports_reasoning),
         models,
         slash_commands,
     }
@@ -970,18 +928,20 @@ struct AuthProbe {
     label: Option<String>,
 }
 
-fn read_auth_status(bin: &str, env: &[EnvPair]) -> Option<AuthProbe> {
-    let mut cmd = std::process::Command::new(bin);
-    cmd.args(["auth", "status"]);
+async fn read_auth_status(bin: &str, env: &[EnvPair]) -> Option<AuthProbe> {
+    let mut cmd = Command::new(bin);
+    cmd.args(["auth", "status"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for kv in env {
         cmd.env(&kv.key, &kv.value);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let out = cmd.output().ok()?;
+    configure_isolated_command(&mut cmd);
+    let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let val: Value = serde_json::from_str(text.trim()).ok()?;
     let logged_in = val.get("loggedIn").and_then(|v| v.as_bool());
@@ -1024,13 +984,11 @@ async fn probe_control_init(
     ])
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .kill_on_drop(true);
+    .stderr(Stdio::null());
     for kv in env {
         cmd.env(&kv.key, &kv.value);
     }
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
+    configure_isolated_command(&mut cmd);
 
     let mut child = cmd.spawn().ok()?;
     let mut stdin = child.stdin.take()?;
@@ -1188,7 +1146,7 @@ async fn probe_control_init(
     .ok()
     .flatten();
 
-    let _ = child.kill().await;
+    kill_process_tree(&mut child).await;
     result
 }
 
@@ -1265,23 +1223,37 @@ fn read_models_from_settings() -> Vec<ModelDescriptor> {
     out
 }
 
-/// 跨平台扫描本机 `claude` CLI：自定义路径 > 环境变量 > PATH > 标准/IDE扩展安装目录。
+/// 跨平台扫描本机 `claude` CLI：自定义路径 > 环境变量 > `zf_runtime_kit::proc::find_binary` > Claude 专属/IDE 扩展安装目录。
 pub fn resolve_claude_binary(override_path: Option<&str>) -> Option<String> {
+    resolve_claude_binary_with_env(override_path, &[])
+}
+
+fn resolve_claude_binary_with_env(override_path: Option<&str>, env: &[EnvPair]) -> Option<String> {
     if let Some(custom) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
         if Path::new(custom).is_file() {
             return Some(custom.to_string());
         }
     }
     for env_key in ["CLAUDE_CLI_PATH", "ZEROFLOW_CLAUDE_BIN"] {
-        if let Ok(val) = std::env::var(env_key) {
+        if let Some(val) = env
+            .iter()
+            .find(|kv| kv.key == env_key)
+            .map(|kv| kv.value.clone())
+            .or_else(|| std::env::var(env_key).ok())
+        {
             let trimmed = val.trim();
             if !trimmed.is_empty() && Path::new(trimmed).is_file() {
                 return Some(trimmed.to_string());
             }
         }
     }
-    if let Some(in_path) = find_binary("claude") {
-        return Some(in_path);
+
+    let env_pairs: Vec<(String, String)> = env
+        .iter()
+        .map(|kv| (kv.key.clone(), kv.value.clone()))
+        .collect();
+    if let Some(found) = find_binary(override_path, &["claude"], &env_pairs) {
+        return Some(found.display().to_string());
     }
 
     let home = std::env::var_os("USERPROFILE")
@@ -1290,16 +1262,9 @@ pub fn resolve_claude_binary(override_path: Option<&str>) -> Option<String> {
 
     if let Some(ref h) = home {
         #[cfg(windows)]
-        let candidates = [
-            h.join(".local").join("bin").join("claude.exe"),
-            h.join(".claude").join("local").join("claude.exe"),
-        ];
+        let candidates = [h.join(".claude").join("local").join("claude.exe")];
         #[cfg(not(windows))]
-        let candidates = [
-            h.join(".local").join("bin").join("claude"),
-            h.join(".claude").join("local").join("claude"),
-            h.join(".npm-global").join("bin").join("claude"),
-        ];
+        let candidates = [h.join(".claude").join("local").join("claude")];
         for cand in candidates {
             if cand.is_file() {
                 return Some(cand.display().to_string());
@@ -1314,19 +1279,6 @@ pub fn resolve_claude_binary(override_path: Option<&str>) -> Option<String> {
             if p.is_file() {
                 return Some(p.display().to_string());
             }
-        }
-        if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
-            let p = appdata.join("npm").join("claude.cmd");
-            if p.is_file() {
-                return Some(p.display().to_string());
-            }
-        }
-    }
-
-    #[cfg(not(windows))]
-    for p in ["/usr/local/bin/claude", "/opt/homebrew/bin/claude"] {
-        if Path::new(p).is_file() {
-            return Some(p.to_string());
         }
     }
 
@@ -1359,51 +1311,6 @@ pub fn resolve_claude_binary(override_path: Option<&str>) -> Option<String> {
     }
 
     None
-}
-
-fn find_binary(name: &str) -> Option<String> {
-    #[cfg(windows)]
-    let out = {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("where.exe")
-            .arg(name)
-            .creation_flags(0x0800_0000)
-            .output()
-            .ok()?
-    };
-    #[cfg(not(windows))]
-    let out = std::process::Command::new("which").arg(name).output().ok()?;
-
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|s| s.trim().to_string())
-        .find(|s| !s.is_empty() && Path::new(s).is_file())
-}
-
-fn read_version(bin: &str, env: &[EnvPair]) -> Option<String> {
-    let mut cmd = std::process::Command::new(bin);
-    cmd.arg("--version");
-    for kv in env {
-        cmd.env(&kv.key, &kv.value);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
 }
 
 const MAX_CLAUDE_INLINE_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
@@ -1693,6 +1600,9 @@ impl Plugin for ClaudeRuntimePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zf_contracts::zeroflow_runtime::types::{
+        HookEventKind, HookSpec, McpServerSpec, McpTransport, SkillRootSpec, ToolPolicySpec,
+    };
 
     #[tokio::test]
     async fn missing_binary_returns_offline_and_zero_fake_models() {
@@ -1796,15 +1706,28 @@ mod tests {
 
     #[test]
     fn builds_claude_settings_with_auto_tool_search_and_respects_user_override() {
-        let base = r#"{"permissions":{"allow":["Read"]},"hooks":{"Stop":[]},"env":{"FOO":"bar"}}"#;
-        let default_merged = build_claude_settings_json(Some(base), &[]);
-        assert_eq!(default_merged["env"]["ENABLE_TOOL_SEARCH"], "auto");
-        assert_eq!(default_merged["env"]["FOO"], "bar");
-        assert_eq!(default_merged["permissions"]["allow"][0], "Read");
-        assert!(default_merged["hooks"]["Stop"].is_array());
+        let policy = ToolPolicySpec {
+            allow_shell: false,
+            allow_file_write: true,
+            allowed_tools: vec!["Read".into()],
+            disallowed_tools: vec!["AskUserQuestion".into()],
+            zf_bin_path: "/bin/zf".into(),
+        };
+        let hooks = vec![HookSpec {
+            event: HookEventKind::Stop,
+            matcher: None,
+            command: "/bin/zf".into(),
+            args: vec!["hook".into(), "stop".into()],
+            timeout_secs: 5,
+        }];
+        let default_settings = render_claude_settings_json(&hooks, &policy, &[]);
+        assert_eq!(default_settings["env"]["ENABLE_TOOL_SEARCH"], "auto");
+        assert_eq!(default_settings["permissions"]["allow"][0], "Read");
+        assert!(default_settings["hooks"]["Stop"].is_array());
 
-        let override_true = build_claude_settings_json(
-            Some(base),
+        let override_true = render_claude_settings_json(
+            &hooks,
+            &policy,
             &[EnvPair {
                 key: "ENABLE_TOOL_SEARCH".into(),
                 value: "true".into(),
@@ -1812,13 +1735,227 @@ mod tests {
         );
         assert_eq!(override_true["env"]["ENABLE_TOOL_SEARCH"], "true");
 
-        let override_false = build_claude_settings_json(
-            None,
+        let override_false = render_claude_settings_json(
+            &[],
+            &policy,
             &[EnvPair {
                 key: "ENABLE_TOOL_SEARCH".into(),
                 value: "false".into(),
             }],
         );
         assert_eq!(override_false["env"]["ENABLE_TOOL_SEARCH"], "false");
+    }
+
+    fn base_exec_request(stage_dir: &Path) -> ExecRequest {
+        ExecRequest {
+            cwd: stage_dir.display().to_string(),
+            stage_dir: stage_dir.display().to_string(),
+            model: "claude-sonnet-4-5".into(),
+            reasoning_effort: Some("high".into()),
+            binary_path: None,
+            extra_args: vec![],
+            system_prompt: "你是架构师".into(),
+            prompt: "执行节点".into(),
+            attachments: vec![],
+            env: vec![],
+            mcp_servers: vec![McpServerSpec {
+                id: "zeroflow-ui".into(),
+                transport: McpTransport::Stdio,
+                command: Some("/bin/zf".into()),
+                args: vec!["ui-mcp".into()],
+                url: None,
+                headers: vec![],
+                env: vec![],
+                priority: true,
+            }],
+            hooks: vec![HookSpec {
+                event: HookEventKind::SessionStart,
+                matcher: Some("compact|resume|clear".into()),
+                command: "/bin/zf".into(),
+                args: vec!["hook".into(), "session-start".into()],
+                timeout_secs: 5,
+            }],
+            skill_roots: vec![SkillRootSpec {
+                id: "node-skills".into(),
+                root_dir: "/tmp/flat".into(),
+                plugin_dir: "/tmp/plugin".into(),
+            }],
+            tool_policy: ToolPolicySpec {
+                allow_shell: false,
+                allow_file_write: true,
+                allowed_tools: vec!["Read".into(), "Bash(zf *)".into()],
+                disallowed_tools: vec!["AskUserQuestion".into()],
+                zf_bin_path: "/bin/zf".into(),
+            },
+            resume_session_id: None,
+            timeout_ms: 60_000,
+            semantic_inactivity_ms: 30_000,
+        }
+    }
+
+    #[test]
+    fn claude_launch_uses_single_token_mcp_config_and_plugin_dir_add_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let req = base_exec_request(tmp.path());
+
+        let launch = prepare_claude_launch(&req).unwrap();
+        // 关键：--mcp-config=<path> 必须为单 token，防止 variadic 吞掉后续参数
+        assert!(
+            launch
+                .args
+                .iter()
+                .any(|a| a.starts_with("--mcp-config=") && a.ends_with("claude-mcp.json")),
+            "必须使用 --mcp-config=<path> 单 token，实际参数: {:?}",
+            launch.args
+        );
+        assert!(launch.args.iter().any(|a| a == "--strict-mcp-config"));
+        // --add-dir 必须指向 plugin_dir 而非 flat root_dir
+        let add_dir_pos = launch.args.iter().position(|a| a == "--add-dir").unwrap();
+        assert_eq!(launch.args[add_dir_pos + 1], "/tmp/plugin");
+        assert!(launch.env.iter().any(|(k, v)| k == "ZF_RUNTIME" && v == "claude"));
+        assert!(tmp.path().join("claude-mcp.json").is_file());
+        assert!(tmp.path().join("claude-settings.json").is_file());
+    }
+
+    #[test]
+    fn claude_launch_handles_short_and_long_or_control_system_prompts() {
+        // 1. 短且无控制字符的系统提示词直接走 --append-system-prompt，不落盘
+        let tmp_short = tempfile::tempdir().unwrap();
+        let req_short = base_exec_request(tmp_short.path());
+        let launch_short = prepare_claude_launch(&req_short).unwrap();
+        let pos = launch_short
+            .args
+            .iter()
+            .position(|a| a == "--append-system-prompt")
+            .expect("短提示词应使用 --append-system-prompt");
+        assert_eq!(launch_short.args[pos + 1], "你是架构师");
+        assert!(!launch_short
+            .args
+            .iter()
+            .any(|a| a == "--append-system-prompt-file"));
+        assert!(!tmp_short.path().join("system-prompt.md").exists());
+
+        // 2. 超过 32KB 的系统提示词必须写入 <stage_dir>/system-prompt.md 并传 --append-system-prompt-file
+        let tmp_long = tempfile::tempdir().unwrap();
+        let mut req_long = base_exec_request(tmp_long.path());
+        req_long.system_prompt = "A".repeat(32_769);
+        let launch_long = prepare_claude_launch(&req_long).unwrap();
+        let file_pos = launch_long
+            .args
+            .iter()
+            .position(|a| a == "--append-system-prompt-file")
+            .expect(">32KB 提示词应使用 --append-system-prompt-file");
+        let expected_path = tmp_long.path().join("system-prompt.md");
+        assert_eq!(launch_long.args[file_pos + 1], expected_path.display().to_string());
+        assert_eq!(
+            std::fs::read_to_string(&expected_path).unwrap(),
+            req_long.system_prompt
+        );
+        assert!(!launch_long.args.iter().any(|a| a == "--append-system-prompt"));
+
+        // 3. 含换行/控制字符的短提示词也应安全落盘，避免命令行截断或解析歧义
+        let tmp_ctrl = tempfile::tempdir().unwrap();
+        let mut req_ctrl = base_exec_request(tmp_ctrl.path());
+        req_ctrl.system_prompt = "第一行指令\n第二行指令".into();
+        let launch_ctrl = prepare_claude_launch(&req_ctrl).unwrap();
+        assert!(launch_ctrl
+            .args
+            .iter()
+            .any(|a| a == "--append-system-prompt-file"));
+        assert!(tmp_ctrl.path().join("system-prompt.md").is_file());
+    }
+
+    #[test]
+    fn claude_launch_enforces_zf_runtime_env_and_forwards_tool_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut req = base_exec_request(tmp.path());
+        // 外部残留的错误 ZF_RUNTIME 必须被强制覆写为 claude
+        req.env.push(EnvPair {
+            key: "ZF_RUNTIME".into(),
+            value: "codex".into(),
+        });
+        req.env.push(EnvPair {
+            key: "ENABLE_TOOL_SEARCH".into(),
+            value: "true".into(),
+        });
+        req.tool_policy.disallowed_tools = vec!["AskUserQuestion".into(), "Write".into()];
+        req.tool_policy.allowed_tools = vec!["Read".into(), "Bash(zf *)".into()];
+
+        let launch = prepare_claude_launch(&req).unwrap();
+
+        let runtime_vals: Vec<&str> = launch
+            .env
+            .iter()
+            .filter(|(k, _)| k == "ZF_RUNTIME")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(runtime_vals, vec!["claude"]);
+
+        let settings_raw =
+            std::fs::read_to_string(tmp.path().join("claude-settings.json")).unwrap();
+        let settings_val: Value = serde_json::from_str(&settings_raw).unwrap();
+        assert_eq!(settings_val["env"]["ENABLE_TOOL_SEARCH"], "true");
+
+        let allow_pos = launch
+            .args
+            .iter()
+            .position(|a| a == "--allowedTools")
+            .unwrap();
+        assert_eq!(launch.args[allow_pos + 1], "Read,Bash(zf *)");
+
+        let deny_pos = launch
+            .args
+            .iter()
+            .position(|a| a == "--disallowedTools")
+            .unwrap();
+        assert_eq!(launch.args[deny_pos + 1], "AskUserQuestion,Write");
+    }
+
+    #[test]
+    fn claude_capabilities_are_honest() {
+        let caps = claude_capabilities(true);
+        assert_eq!(caps.transport, TransportMode::NativeStream);
+        assert_eq!(caps.skill_delivery, SkillDeliveryMode::NativeRoots);
+        assert!(caps.instructions_each_start);
+        assert!(caps.hooks.pre_tool_use);
+        assert!(caps.hooks.post_tool_use);
+        assert!(caps.hooks.session_start);
+        assert!(caps.hooks.pre_compact);
+        assert!(caps.hooks.stop);
+    }
+
+    #[test]
+    fn claude_launch_omits_mcp_flags_when_empty_and_cleans_fallback_stage_dir() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut req = base_exec_request(cwd.path());
+        req.stage_dir = String::new();
+        req.mcp_servers.clear();
+        req.tool_policy.allowed_tools.clear();
+        req.tool_policy.allow_shell = true;
+
+        let launch = prepare_claude_launch(&req).unwrap();
+        assert!(!launch.args.iter().any(|a| a.starts_with("--mcp-config")));
+        assert!(!launch.args.iter().any(|a| a == "--strict-mcp-config"));
+        assert!(launch.mcp_config_path.is_none());
+
+        // 空 allowed_tools 场景应回退推导基础工具及 Shell 工具
+        let allow_pos = launch
+            .args
+            .iter()
+            .position(|a| a == "--allowedTools")
+            .unwrap();
+        assert!(launch.args[allow_pos + 1].contains("Read"));
+        assert!(launch.args[allow_pos + 1].contains("Bash"));
+
+        let fallback_dir = launch
+            .fallback_stage_dir
+            .clone()
+            .expect("空 stage_dir 应生成兜底临时目录");
+        assert!(fallback_dir.is_dir());
+        assert!(fallback_dir.join("claude-settings.json").is_file());
+
+        // 验证 FallbackStageGuard 释放后目录被自动回收
+        drop(FallbackStageGuard(Some(fallback_dir.clone())));
+        assert!(!fallback_dir.exists());
     }
 }

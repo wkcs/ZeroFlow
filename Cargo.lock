@@ -5373,9 +5373,11 @@ name = "zf-runtime-claude"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tempfile",
  "tokio",
  "uuid",
  "zf-contracts",
+ "zf-runtime-kit",
  "zpf-codec",
  "zpf-sdk",
 ]
