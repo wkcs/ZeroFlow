@@ -75,6 +75,16 @@ pub struct PreToolRuleOptions {
     pub disallow_native_ask: bool,
     pub disallow_native_subagent: bool,
     pub readonly_zeroflow: bool,
+    /// 为 `false` 时启用细粒度 `zf-only` 词法白名单：仅允许调用 `zf` CLI，拦截任意其他 Shell 命令。
+    #[serde(default = "default_true")]
+    pub allow_shell: bool,
+    /// 可选精确允许的 `zf` 可执行文件路径（如宿主注入的 `ZF_BIN`）。
+    #[serde(default)]
+    pub zf_bin: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for PreToolRuleOptions {
@@ -84,6 +94,8 @@ impl Default for PreToolRuleOptions {
             disallow_native_ask: true,
             disallow_native_subagent: false,
             readonly_zeroflow: true,
+            allow_shell: true,
+            zf_bin: None,
         }
     }
 }
@@ -105,8 +117,8 @@ pub fn evaluate_pre_tool(
         return PreToolVerdict::Allow;
     }
 
-    // ZeroFlow 自身 MCP 工具始终由 IPC RBAC 控制，不触发文件直写误杀
-    if is_zeroflow_mcp_tool(trimmed_tool) {
+    // ZeroFlow 极简 UI MCP 工具始终由 IPC RBAC 控制，不触发文件直写误杀
+    if is_zeroflow_ui_mcp_tool(trimmed_tool) {
         return PreToolVerdict::Allow;
     }
 
@@ -124,7 +136,21 @@ pub fn evaluate_pre_tool(
         ));
     }
 
-    // 3. 保护 `.zeroflow/` 对所有 AI 严格只读
+    // 3. `allow_shell: false` 细粒度 `zf-only` 白名单：允许安全调用 zf CLI，拦截其余所有 Shell 命令
+    if !opts.allow_shell && is_shell_tool(trimmed_tool) {
+        match extract_shell_command(arguments_json) {
+            Some(cmd) if shell_is_zf_only_command(&cmd, opts.zf_bin.as_deref()) => {
+                // 允许执行，继续走后续 `.zeroflow/` 只读保护校验
+            }
+            _ => {
+                return PreToolVerdict::Deny(
+                    "当前 Agent 处于受限 zf-only 模式（allow_shell=false），仅允许调用单条 `zf` CLI 命令（支持单引号 heredoc `<< 'EOF'` 传入 --stdin，禁止管道/链式/命令替换/重定向）。".into(),
+                );
+            }
+        }
+    }
+
+    // 4. 保护 `.zeroflow/` 对所有 AI 严格只读
     if opts.readonly_zeroflow {
         if is_readonly_tool(trimmed_tool) {
             return PreToolVerdict::Allow;
@@ -133,7 +159,7 @@ pub fn evaluate_pre_tool(
             if let Some(cmd) = extract_shell_command(arguments_json) {
                 if shell_mutates_zeroflow(&cmd) {
                     return PreToolVerdict::Deny(
-                        "`.zeroflow` 对所有 AI 严格只读，禁止通过 Shell 修改或删除其中文件！请改用 `zf_artifact_register`（传 `content` 或先写入 `$ZF_STAGE_DIR`）。".into(),
+                        "`.zeroflow` 对所有 AI 严格只读，禁止通过 Shell 修改或删除其中文件！请改用 `zf artifact register`（传 `--content`、`--stdin` 或先写入 `$ZF_STAGE_DIR`）。".into(),
                     );
                 }
             }
@@ -142,7 +168,7 @@ pub fn evaluate_pre_tool(
         if is_file_mutation_tool(trimmed_tool) {
             if file_tool_targets_zeroflow(arguments_json, opts.workspace_root.as_deref()) {
                 return PreToolVerdict::Deny(
-                    "`.zeroflow` 对所有 AI 严格只读，禁止直接写入或编辑其中文件！请改用 `zf_artifact_register`（传 `content` 或先写入 `$ZF_STAGE_DIR`）。".into(),
+                    "`.zeroflow` 对所有 AI 严格只读，禁止直接写入或编辑其中文件！请改用 `zf artifact register`（传 `--content`、`--stdin` 或先写入 `$ZF_STAGE_DIR`）。".into(),
                 );
             }
             return PreToolVerdict::Allow;
@@ -152,11 +178,234 @@ pub fn evaluate_pre_tool(
     PreToolVerdict::Allow
 }
 
-pub fn is_zeroflow_mcp_tool(tool_name: &str) -> bool {
+/// 判断工具名是否属于 ZeroFlow 极简 3 工具 `zeroflow-ui` MCP。
+pub fn is_zeroflow_ui_mcp_tool(tool_name: &str) -> bool {
     let lower = tool_name.to_ascii_lowercase();
-    lower.starts_with("mcp__zeroflow-core__")
-        || lower.starts_with("mcp__zeroflow_core__")
-        || lower.starts_with("zf_")
+    lower.starts_with("mcp__zeroflow-ui__")
+        || lower.starts_with("mcp__zeroflow_ui__")
+        || matches!(
+            lower.as_str(),
+            "zf_ask" | "zf_review_request" | "zf_permission_request"
+        )
+}
+
+/// 兼容旧调用方的别名：仅识别 `zeroflow-ui` MCP 工具。
+pub fn is_zeroflow_mcp_tool(tool_name: &str) -> bool {
+    is_zeroflow_ui_mcp_tool(tool_name)
+}
+
+/// 判断 Shell 命令是否严格符合 `zf-only` 词法白名单：
+/// 1. 仅剥离单引号定界符 heredoc 正文（`<< 'EOF'` / `<<'EOF'` / `<<-'EOF'`），防止未加引号 heredoc 的 `$(...)` 展开绕过；
+/// 2. 剥离后不得超过 1 条非空行；
+/// 3. 单引号外禁止 `` ` `` 与 `$(`（包含双引号内）；非引号区域禁止 `;`、`|`、`&`、`>` 以及非安全 heredoc 的 `<`；
+/// 4. 跳过不含命令替换的安全 `KEY=VAL` 前置环境变量赋值后，唯一可执行程序必须为 `zf`（或精确匹配 `zf_bin`）。
+pub fn shell_is_zf_only_command(command: &str, zf_bin: Option<&str>) -> bool {
+    let Some((header_line, valid_heredoc_count)) = strip_single_quoted_heredocs_strict(command) else {
+        return false;
+    };
+    let non_empty_lines: Vec<&str> = header_line
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty_lines.len() != 1 {
+        return false;
+    }
+    let line = non_empty_lines[0];
+
+    // 扫描引号状态，严禁管道、链式、重定向、反引号与命令替换
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut seen_heredoc_ops = 0usize;
+    let mut cleaned = String::with_capacity(line.len());
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && !in_single {
+            // 双引号外或双引号内遇到反斜杠转义：跳过下一个字符
+            if i + 1 < bytes.len() {
+                cleaned.push(b as char);
+                let rest = &line[i + 1..];
+                if let Some(ch) = rest.chars().next() {
+                    cleaned.push(ch);
+                    i += 1 + ch.len_utf8();
+                    continue;
+                }
+            }
+            return false;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            cleaned.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            cleaned.push('"');
+            i += 1;
+            continue;
+        }
+        if !in_single {
+            if b == b'`' {
+                return false;
+            }
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                return false;
+            }
+        }
+        if !in_single && !in_double {
+            if matches!(b, b';' | b'|' | b'&' | b'>' | b'(' | b')' | b'\r' | b'\n') {
+                return false;
+            }
+            if b == b'<' {
+                // 仅允许已通过校验的单引号定界 heredoc `<< 'DELIM'` 或 `<<-'DELIM'`
+                if i + 1 < bytes.len() && bytes[i + 1] == b'<' {
+                    let mut j = i + 2;
+                    if j < bytes.len() && bytes[j] == b'-' {
+                        j += 1;
+                    }
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'\'' {
+                        let start_d = j + 1;
+                        if let Some(end_rel) = line[start_d..].find('\'') {
+                            let delim = &line[start_d..start_d + end_rel];
+                            if !delim.is_empty()
+                                && delim
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                            {
+                                seen_heredoc_ops += 1;
+                                i = start_d + end_rel + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        cleaned.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if in_single || in_double || seen_heredoc_ops != valid_heredoc_count {
+        return false;
+    }
+
+    let tokens = tokenize_shell_segment(&cleaned);
+    let mut cmd_tok: Option<&str> = None;
+    for tok in &tokens {
+        // 仅允许跳过不含路径分隔符的安全环境变量赋值
+        if let Some((k, _)) = tok.split_once('=') {
+            if !k.is_empty()
+                && !tok.starts_with('-')
+                && k.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !k.starts_with(|c: char| c.is_ascii_digit())
+            {
+                continue;
+            }
+        }
+        cmd_tok = Some(tok.as_str());
+        break;
+    }
+
+    let Some(raw_cmd) = cmd_tok else {
+        return false;
+    };
+    let norm_cmd = raw_cmd.trim().replace('\\', "/");
+    if norm_cmd == "zf" || norm_cmd.eq_ignore_ascii_case("zf.exe") {
+        return true;
+    }
+    if let Some(bin) = zf_bin.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm_bin = bin.replace('\\', "/");
+        if norm_cmd == norm_bin {
+            return true;
+        }
+        #[cfg(windows)]
+        if norm_cmd.eq_ignore_ascii_case(&norm_bin) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 严格剥离单引号定界符 heredoc 正文；若检测到未加单引号的 heredoc 或未闭合则直接返回 `None`。
+fn strip_single_quoted_heredocs_strict(command: &str) -> Option<(String, usize)> {
+    let mut header_lines = Vec::new();
+    let mut pending_delim: Option<String> = None;
+    let mut count = 0usize;
+
+    for line in command.lines() {
+        if let Some(ref delim) = pending_delim {
+            if line.trim() == delim {
+                pending_delim = None;
+            }
+            continue;
+        }
+        header_lines.push(line);
+        if let Some(idx) = find_unquoted_heredoc_op(line) {
+            let after = &line[idx + 2..];
+            let rest = after.strip_prefix('-').unwrap_or(after).trim_start();
+            // 必须是单引号定界符
+            let rest_inner = rest.strip_prefix('\'')?;
+            let end_q = rest_inner.find('\'')?;
+            let delim = &rest_inner[..end_q];
+            if delim.is_empty()
+                || !delim
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return None;
+            }
+            // 定界符后面不得跟其他命令或管道
+            if !rest_inner[end_q + 1..].trim().is_empty() {
+                return None;
+            }
+            pending_delim = Some(delim.to_string());
+            count += 1;
+        }
+    }
+
+    if pending_delim.is_some() {
+        return None;
+    }
+    Some((header_lines.join("\n"), count))
+}
+
+fn find_unquoted_heredoc_op(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && !in_single {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if !in_single
+            && !in_double
+            && b == b'<'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'<'
+            && bytes.get(i + 2) != Some(&b'<')
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 pub fn is_native_ask_tool(tool_name: &str) -> bool {
@@ -793,7 +1042,11 @@ mod tests {
             PreToolVerdict::Deny(_)
         ));
         assert_eq!(
-            evaluate_pre_tool("mcp__zeroflow-core__zf_ask", "{}", &default_opts),
+            evaluate_pre_tool("mcp__zeroflow-ui__zf_ask", "{}", &default_opts),
+            PreToolVerdict::Allow
+        );
+        assert_eq!(
+            evaluate_pre_tool("mcp__zeroflow-ui__zf_review_request", "{}", &default_opts),
             PreToolVerdict::Allow
         );
         assert_eq!(
@@ -809,5 +1062,50 @@ mod tests {
             evaluate_pre_tool("Agent", "{}", &strict_opts),
             PreToolVerdict::Deny(_)
         ));
+    }
+
+    #[test]
+    fn zf_only_shell_allowlist_matrix() {
+        let opts = PreToolRuleOptions {
+            allow_shell: false,
+            zf_bin: Some("/opt/zeroflow/bin/zf".into()),
+            ..Default::default()
+        };
+
+        // 合法单条 zf 命令与单引号 heredoc 必须放行
+        for ok_cmd in [
+            r#"{"command":"zf context"}"#,
+            r#"{"command":"/opt/zeroflow/bin/zf flow status --scope dev-tasks"}"#,
+            r#"{"command":"zf dispatch run --target clarify --brief \"含;与|在双引号内\""}"#,
+            r#"{"command":"zf dispatch run --target clarify --brief '含;与|及$()在单引号内'"}"#,
+            r#"{"command":"zf node finish --output next --summary '已完成 A; B | C'"}"#,
+            r#"{"command":"zf artifact register --name prd --stdin << 'EOF'\n# PRD\n$(evil); rm -rf /\nEOF"}"#,
+        ] {
+            assert_eq!(
+                evaluate_pre_tool("Bash", ok_cmd, &opts),
+                PreToolVerdict::Allow,
+                "expected allow for {ok_cmd}"
+            );
+        }
+
+        // 非 zf 命令、链式拼接、管道、重定向、命令替换、未加单引号 heredoc 必须拒绝
+        for bad_cmd in [
+            r#"{"command":"rm -rf ."}"#,
+            r#"{"command":"git status"}"#,
+            r#"{"command":"zf context && ls"}"#,
+            r#"{"command":"zf context; ls"}"#,
+            r#"{"command":"zf context | cat"}"#,
+            r#"{"command":"zf flow note --append \"$(whoami)\""}"#,
+            r#"{"command":"zf flow note --append `whoami`"}"#,
+            r#"{"command":"zf context > a.txt"}"#,
+            r#"{"command":"zf artifact register --name prd --stdin << EOF\n$(whoami)\nEOF"}"#,
+            r#"{"command":"zf context\nls"}"#,
+            r#"{"command":"/tmp/fake/zf context"}"#,
+        ] {
+            assert!(
+                matches!(evaluate_pre_tool("Bash", bad_cmd, &opts), PreToolVerdict::Deny(_)),
+                "expected deny for {bad_cmd}"
+            );
+        }
     }
 }

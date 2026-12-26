@@ -85,8 +85,17 @@ pub enum ApprovalStatus {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ApprovalPayload {
     Question {
+        /// 新版 Claude Code 风格问题列表（1-4 题，每题自带“其他”自由输入）
+        #[serde(default)]
+        questions: Vec<AskQuestionItem>,
+        /// 摘要标题（新版自动从首题推导，旧版数据库记录兼容保留）
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         title: String,
+        /// 补充说明（旧版数据库记录兼容保留）
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         prompt: String,
+        /// 旧版表单字段（仅向后兼容反序列化历史记录，新写入不再使用）
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         fields: Vec<QuestionField>,
     },
     Permission {
@@ -190,6 +199,147 @@ pub struct GraphPatchOutcome {
     pub scope_node_key: Option<String>,
     pub applied_ops: usize,
     pub affected_nodes: Vec<String>,
+}
+
+/// Claude Code 风格的单个候选项（标题 + 说明 + 可选代码/ASCII 预览）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AskOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+
+/// Claude Code 风格的结构化问题条目（1-4 个问题、2-4 个选项，前端始终内置“其他”自由输入）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AskQuestionItem {
+    /// 短标签（如 "认证方案"、"缓存策略"），用于多题 Tab 指示
+    pub header: String,
+    /// 清晰完整的问句
+    pub question: String,
+    /// 候选选项（推荐项置顶并带 `（推荐）`）；为空时直接渲染自由文本输入
+    #[serde(default)]
+    pub options: Vec<AskOption>,
+    /// 是否允许多选（默认 false 单选）
+    #[serde(default, alias = "multiSelect")]
+    pub multi_select: bool,
+}
+
+impl ApprovalPayload {
+    /// 以 Claude Code 风格构造极简结构化提问载荷。
+    pub fn ask(questions: Vec<AskQuestionItem>) -> Self {
+        let title = questions
+            .first()
+            .map(|q| {
+                let h = q.header.trim();
+                if !h.is_empty() {
+                    h.to_string()
+                } else {
+                    q.question.chars().take(24).collect()
+                }
+            })
+            .unwrap_or_else(|| "人工确认".to_string());
+        Self::Question {
+            questions,
+            title,
+            prompt: String::new(),
+            fields: Vec::new(),
+        }
+    }
+
+    /// 统一提取可读标题（兼容新版 `questions` 与历史旧版 `title`）。
+    pub fn display_title(&self) -> String {
+        match self {
+            ApprovalPayload::Question {
+                questions, title, ..
+            } => {
+                if !title.trim().is_empty() {
+                    title.clone()
+                } else if let Some(first) = questions.first() {
+                    if !first.header.trim().is_empty() {
+                        first.header.clone()
+                    } else {
+                        first.question.chars().take(28).collect()
+                    }
+                } else {
+                    "人工提问".to_string()
+                }
+            }
+            ApprovalPayload::Permission { title, .. }
+            | ApprovalPayload::PlanGate { title, .. }
+            | ApprovalPayload::ArtifactReview { title, .. }
+            | ApprovalPayload::GraphPatch { title, .. } => title.clone(),
+        }
+    }
+
+    /// 统一返回 Claude Code 风格的问题列表（若为历史旧版 `fields` 记录则自动无损转换）。
+    pub fn question_items(&self) -> Vec<AskQuestionItem> {
+        let ApprovalPayload::Question {
+            questions,
+            title,
+            prompt,
+            fields,
+        } = self
+        else {
+            return Vec::new();
+        };
+        if !questions.is_empty() {
+            return questions.clone();
+        }
+        if fields.is_empty() {
+            let q = if !prompt.trim().is_empty() {
+                prompt.clone()
+            } else {
+                title.clone()
+            };
+            return vec![AskQuestionItem {
+                header: if !title.trim().is_empty() {
+                    title.clone()
+                } else {
+                    "确认".into()
+                },
+                question: q,
+                options: Vec::new(),
+                multi_select: false,
+            }];
+        }
+        fields
+            .iter()
+            .map(|f| {
+                let options = match f.field_type {
+                    QuestionFieldType::Confirm => vec![
+                        AskOption {
+                            label: "是 / 确认".into(),
+                            description: String::new(),
+                            preview: None,
+                        },
+                        AskOption {
+                            label: "否 / 取消".into(),
+                            description: String::new(),
+                            preview: None,
+                        },
+                    ],
+                    QuestionFieldType::SingleSelect | QuestionFieldType::MultiSelect => f
+                        .options
+                        .iter()
+                        .map(|o| AskOption {
+                            label: o.clone(),
+                            description: String::new(),
+                            preview: None,
+                        })
+                        .collect(),
+                    QuestionFieldType::Text => Vec::new(),
+                };
+                AskQuestionItem {
+                    header: f.key.clone(),
+                    question: f.label.clone(),
+                    options,
+                    multi_select: f.field_type == QuestionFieldType::MultiSelect,
+                }
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

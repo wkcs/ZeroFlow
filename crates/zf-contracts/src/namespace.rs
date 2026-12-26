@@ -40,6 +40,9 @@ pub fn qualify_id(plugin_id: &str, local_id: &str) -> String {
     format!("{}{NAMESPACE_SEP}{clean_local}", plugin_id.trim())
 }
 
+/// ZeroFlow Core 唯一内置的极简 UI 交互 MCP ID。
+pub const CORE_UI_MCP_ID: &str = "zeroflow-ui";
+
 /// 判断 Agent 引用是否指向 ZeroFlow Core 内置基础角色。
 pub fn is_core_agent_ref(raw: &str) -> bool {
     let trimmed = raw.trim().replace('\\', "/");
@@ -52,17 +55,23 @@ pub fn is_core_agent_ref(raw: &str) -> bool {
         .unwrap_or(&trimmed);
     let last_seg = no_prefix.rsplit('/').next().unwrap_or(no_prefix);
     let bare = last_seg.strip_suffix(".md").unwrap_or(last_seg);
-    matches!(bare, "orchestrator" | "sub-orchestrator" | "worker")
+    matches!(
+        bare,
+        "orchestrator" | "sub-orchestrator" | "worker" | "studio-copilot"
+    )
 }
 
 /// 判断 Skill ID 是否为 ZeroFlow Core 内置协议技能。
 pub fn is_core_skill_id(id: &str) -> bool {
-    matches!(id.trim(), "zf-core" | "zf-orchestrator")
+    matches!(
+        id.trim(),
+        "zf-core" | "zf-orchestrator" | "zf-workflow-studio"
+    )
 }
 
-/// 判断 MCP ID 是否为 ZeroFlow Core 内置协议服务。
+/// 判断 MCP ID 是否为 ZeroFlow Core 内置协议服务（识别新版 `zeroflow-ui` 并兼容历史 `zeroflow-core`）。
 pub fn is_core_mcp_id(id: &str) -> bool {
-    id.trim() == "zeroflow-core"
+    matches!(id.trim(), CORE_UI_MCP_ID | "zeroflow-core")
 }
 
 /// 将插件内引用的 Agent 标识规范化为命名空间引用：
@@ -125,8 +134,10 @@ mod tests {
 
         assert!(is_core_skill_id("zf-core"));
         assert!(is_core_skill_id("zf-orchestrator"));
+        assert!(is_core_skill_id("zf-workflow-studio"));
         assert!(!is_core_skill_id("sp-brainstorming"));
 
+        assert!(is_core_mcp_id("zeroflow-ui"));
         assert!(is_core_mcp_id("zeroflow-core"));
         assert!(!is_core_mcp_id("my-plugin:docs"));
 
@@ -146,6 +157,6 @@ mod tests {
             sanitize_mcp_runtime_key("feature-delivery:docs-mcp"),
             "feature-delivery__docs-mcp"
         );
-        assert_eq!(sanitize_mcp_runtime_key("zeroflow-core"), "zeroflow-core");
+        assert_eq!(sanitize_mcp_runtime_key("zeroflow-ui"), "zeroflow-ui");
     }
 }

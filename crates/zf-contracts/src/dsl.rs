@@ -48,9 +48,13 @@ pub enum DslError {
     SecurityFloorViolation(String),
 }
 
-/// ZeroFlow Core 唯一内置的 2 个基础 Agent 标识。
+/// ZeroFlow Core 内置的 3 个基础 Agent 标识。
 pub const DEFAULT_CORE_ORCHESTRATOR_AGENT: &str = "zf.core/orchestrator";
 pub const DEFAULT_CORE_WORKER_AGENT: &str = "zf.core/worker";
+pub const DEFAULT_CORE_STUDIO_COPILOT_AGENT: &str = "zf.core/studio-copilot";
+
+/// ZeroFlow Core 唯一内置的极简 UI 交互 MCP ID。
+pub const CORE_UI_MCP_ID: &str = crate::namespace::CORE_UI_MCP_ID;
 
 /// ZeroFlow Core 全员默认自动启用的核心 Skill（不可移除）。
 pub const MANDATORY_CORE_SKILLS: &[&str] = &["zf-core"];
@@ -125,6 +129,10 @@ pub struct WorkflowSpec {
     pub version: String,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
     #[serde(default)]
     pub inputs: BTreeMap<String, InputSpec>,
     #[serde(default)]
@@ -377,8 +385,12 @@ pub struct NodeSpec {
     #[serde(default)]
     pub worktree: WorktreeMode,
     #[serde(default)]
-    pub artifacts: Vec<ArtifactSpec>,
+    pub goal: Option<String>,
     #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+    #[serde(default)]
+    pub artifacts: Vec<ArtifactSpec>,
+    #[serde(default, alias = "human_review")]
     pub review_gate: Option<ReviewGateSpec>,
     #[serde(default)]
     pub on_failure: Option<FailurePolicy>,
@@ -398,19 +410,26 @@ pub struct ArtifactSpec {
     #[serde(rename = "type")]
     pub artifact_type: ArtifactType,
     #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
     pub template: Option<String>,
     pub path: String,
     #[serde(default = "default_true")]
     pub required: bool,
+    #[serde(default)]
+    pub review_required: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReviewGateSpec {
+    #[serde(default)]
     pub artifacts: Vec<String>,
     #[serde(default = "default_true")]
     pub required: bool,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub checklist: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -558,6 +577,8 @@ pub fn make_control_node(kind: NodeKind, order: u32) -> NodeSpec {
         cli: Vec::new(),
         env: BTreeMap::new(),
         worktree: WorktreeMode::Inherit,
+        goal: None,
+        acceptance_criteria: Vec::new(),
         artifacts: Vec::new(),
         review_gate: None,
         on_failure: None,
@@ -599,6 +620,46 @@ pub fn normalize_graph(nodes: &mut Vec<NodeSpec>, edges: &mut Vec<EdgeSpec>) {
             n.outputs = default_outputs_for_kind(n.kind);
         } else if n.kind == NodeKind::End {
             n.outputs.clear();
+        }
+        // 双向同步 `human_review` / `review_gate` 与交付件的 `review_required`
+        if let Some(gate) = n.review_gate.as_mut() {
+            if gate.required {
+                if gate.artifacts.is_empty() {
+                    let req_names: Vec<String> = n
+                        .artifacts
+                        .iter()
+                        .filter(|a| a.required)
+                        .map(|a| a.name.clone())
+                        .collect();
+                    for art in &mut n.artifacts {
+                        if art.required {
+                            art.review_required = true;
+                        }
+                    }
+                    gate.artifacts = req_names;
+                } else {
+                    for art in &mut n.artifacts {
+                        if gate.artifacts.iter().any(|g| g == &art.name) {
+                            art.review_required = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            let reviewed_arts: Vec<String> = n
+                .artifacts
+                .iter()
+                .filter(|a| a.review_required)
+                .map(|a| a.name.clone())
+                .collect();
+            if !reviewed_arts.is_empty() {
+                n.review_gate = Some(ReviewGateSpec {
+                    artifacts: reviewed_arts,
+                    required: true,
+                    title: None,
+                    checklist: Vec::new(),
+                });
+            }
         }
         if let Some(sub) = n.workflow.as_mut() {
             normalize_graph(&mut sub.nodes, &mut sub.edges);
@@ -1148,14 +1209,24 @@ pub fn resolve_merged_execution_config(
         .map(|a| a.custom_hooks.clone())
         .unwrap_or_default();
 
-    let mut mcp = vec!["zeroflow-core".to_string()];
+    let mut mcp = vec![CORE_UI_MCP_ID.to_string()];
+    let push_mcp_filtered = |dest: &mut Vec<String>, items: &[String]| {
+        for item in items {
+            if item.trim() == "zeroflow-core" {
+                continue;
+            }
+            if !dest.iter().any(|x| x == item) {
+                dest.push(item.clone());
+            }
+        }
+    };
     if let Some(ws) = workspace {
-        push_unique(&mut mcp, &ws.mcps);
+        push_mcp_filtered(&mut mcp, &ws.mcps);
     }
-    push_unique(&mut mcp, &wf.shared.mcp);
-    push_unique(&mut mcp, &node.mcp);
+    push_mcp_filtered(&mut mcp, &wf.shared.mcp);
+    push_mcp_filtered(&mut mcp, &node.mcp);
     if let Some(a) = agent_layer {
-        push_unique(&mut mcp, &a.mcps);
+        push_mcp_filtered(&mut mcp, &a.mcps);
     }
 
     let mut cli = vec!["zf".to_string()];
@@ -1518,9 +1589,10 @@ nodes:
             assert!(eff.skills.contains(&s.to_string()), "missing skill {s}");
         }
         assert!(!eff.skills.contains(&"zf-orchestrator".to_string()));
-        for m in ["zeroflow-core", "ws-mcp", "wf-mcp", "node-mcp", "agent-mcp"] {
+        for m in ["zeroflow-ui", "ws-mcp", "wf-mcp", "node-mcp", "agent-mcp"] {
             assert!(eff.mcp.contains(&m.to_string()), "missing mcp {m}");
         }
+        assert!(!eff.mcp.contains(&"zeroflow-core".to_string()));
         for h in ["protect-zeroflow-dir", "block-native-ask", "stop-deliverable-guard", "ws-hook", "wf-hook", "agent-hook"] {
             assert!(eff.hooks.contains(&h.to_string()), "missing hook {h}");
         }
@@ -1584,5 +1656,56 @@ nodes:
         );
         // 动态实例路径不应误命中模板节点
         assert!(find_node_spec_mut_exact(&mut wf, "dev-tasks/auth/implement").is_none());
+    }
+
+    #[test]
+    fn goal_human_review_and_review_required_sync() {
+        let yaml = r#"
+schema: zeroflow/v1
+id: goal-sync-test
+name: 目标与审核同步测试
+version: 1.0.0
+goal: "验证目标与人工审核字段规范化"
+acceptance_criteria:
+  - "PRD 通过审核"
+nodes:
+  - id: clarify
+    order: 1
+    name: 澄清
+    goal: "产出现实可行的 PRD"
+    artifacts:
+      - name: prd
+        type: markdown
+        description: "产品需求文档"
+        path: review/prd.md
+        review_required: true
+  - id: design
+    order: 2
+    name: 设计
+    depends_on: [clarify]
+    artifacts:
+      - name: spec
+        type: markdown
+        path: design/spec.md
+    human_review:
+      required: true
+      artifacts: [spec]
+      title: "评审技术方案"
+      checklist:
+        - "接口边界清晰"
+"#;
+        let wf = parse_workflow_yaml(yaml).unwrap();
+        assert_eq!(wf.goal.as_deref(), Some("验证目标与人工审核字段规范化"));
+        let clarify = wf.nodes.iter().find(|n| n.id == "clarify").unwrap();
+        assert_eq!(clarify.goal.as_deref(), Some("产出现实可行的 PRD"));
+        assert!(clarify.review_gate.is_some());
+        assert_eq!(clarify.review_gate.as_ref().unwrap().artifacts, vec!["prd"]);
+
+        let design = wf.nodes.iter().find(|n| n.id == "design").unwrap();
+        assert!(design.artifacts[0].review_required);
+        assert_eq!(
+            design.review_gate.as_ref().unwrap().checklist,
+            vec!["接口边界清晰"]
+        );
     }
 }

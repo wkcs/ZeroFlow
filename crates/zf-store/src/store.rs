@@ -54,7 +54,7 @@ pub struct WorkspaceRecord {
 }
 
 fn default_workspace_mcps() -> Vec<String> {
-    vec!["zeroflow-core".to_string()]
+    vec![zf_contracts::CORE_UI_MCP_ID.to_string()]
 }
 
 fn default_workspace_cli() -> Vec<String> {
@@ -3198,7 +3198,7 @@ fn ensure_workspace_columns(conn: &Connection) -> Result<(), StoreError> {
         ),
         (
             "mcps_json",
-            "ALTER TABLE workspaces ADD COLUMN mcps_json TEXT NOT NULL DEFAULT '[\"zeroflow-core\"]'",
+            "ALTER TABLE workspaces ADD COLUMN mcps_json TEXT NOT NULL DEFAULT '[\"zeroflow-ui\"]'",
         ),
         (
             "hooks_json",
@@ -3240,7 +3240,7 @@ mod tests {
                 default_reasoning_effort: None,
                 max_concurrency: 3,
                 skills: Vec::new(),
-                mcps: vec!["zeroflow-core".into()],
+                mcps: vec!["zeroflow-ui".into()],
                 hooks: Vec::new(),
                 cli_tools: vec!["zf".into()],
                 env: BTreeMap::new(),
@@ -3349,7 +3349,7 @@ mod tests {
         let store = Store::open(&db_path).unwrap();
         let ws = store.get_workspace("ws-old").unwrap().unwrap();
         assert_eq!(ws.default_runtime, "codex");
-        assert_eq!(ws.mcps, vec!["zeroflow-core"]);
+        assert_eq!(ws.mcps, vec!["zeroflow-ui"]);
 
         let now = Utc::now().to_rfc3339();
         store
@@ -3452,7 +3452,7 @@ mod tests {
                 default_reasoning_effort: None,
                 max_concurrency: 3,
                 skills: Vec::new(),
-                mcps: vec!["zeroflow-core".into()],
+                mcps: vec!["zeroflow-ui".into()],
                 hooks: Vec::new(),
                 cli_tools: vec!["zf".into()],
                 env: BTreeMap::new(),

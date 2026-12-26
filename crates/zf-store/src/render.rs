@@ -376,7 +376,7 @@ fn short_time(iso: &str) -> &str {
 
 fn summarize_payload(payload: &ApprovalPayload) -> String {
     match payload {
-        ApprovalPayload::Question { title, .. } => title.clone(),
+        ApprovalPayload::Question { .. } => payload.display_title(),
         ApprovalPayload::Permission { title, action, .. } => format!("{title} ({action})"),
         ApprovalPayload::PlanGate { title, tasks, .. } => {
             format!("{title} ({} 子任务)", tasks.len())

@@ -10,7 +10,7 @@ use similar::TextDiff;
 use thiserror::Error;
 use zf_contracts::dsl::{find_node_spec, ArtifactSpec, NodeKind, NodeSpec, WorkflowSpec};
 use zf_contracts::ipc::RecallLevel;
-use zf_contracts::model::ArtifactType;
+use zf_contracts::model::{ArtifactType, CommentSeverity, InlineCommentThread, ThreadStatus};
 use zf_contracts::plan::extract_plan_from_markdown;
 use zf_store::{ArtifactVersionRecord, Store, StoreError};
 
@@ -79,6 +79,120 @@ pub struct RegisterInput {
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
+/// 不可变人工审核交付件元数据（落盘至 `<node_dir>/.zf-reviews/<artifact>.review.v<ver>.r<round>.md`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HumanReviewDeliverable {
+    pub schema: String,
+    pub approval_id: String,
+    pub flow_id: String,
+    pub node_key: String,
+    pub artifact_key: String,
+    pub artifact_name: String,
+    pub reviewed_version: u32,
+    pub reviewed_blake3: String,
+    pub round: u32,
+    /// `approved` | `request_changes` | `commented`
+    pub verdict: String,
+    pub summary: String,
+    pub reviewer: String,
+    pub reviewed_at: String,
+    pub open_blockers_count: usize,
+    pub threads_count: usize,
+    pub relative_path: String,
+}
+
+/// 单个需人工审核交付件的核验条目（检测缺失、失效/stale、被拒绝或存在未关闭 Blocker）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HumanReviewCheckItem {
+    pub artifact_key: String,
+    pub source_node_key: String,
+    pub required: bool,
+    /// `approved` | `missing` | `stale` | `rejected` | `commented` | `artifact_missing`
+    pub status: String,
+    pub latest_artifact_version: Option<u32>,
+    pub latest_artifact_blake3: Option<String>,
+    pub reviewed_version: Option<u32>,
+    pub reviewed_blake3: Option<String>,
+    pub round: Option<u32>,
+    pub review_deliverable_path: Option<String>,
+    pub open_blockers_count: usize,
+    pub reason: Option<String>,
+}
+
+/// 工作流节点递归核验时单个后代节点的检查结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChildNodeCheckItem {
+    pub node_key: String,
+    pub kind: String,
+    pub status: String,
+    pub has_completion_deliverable: bool,
+    pub completion_path: Option<String>,
+    pub passed: bool,
+    pub reason: Option<String>,
+}
+
+/// 标准节点完成交付件（由 `zf node finish` 直接生成，同步物化为 `.zf-completion.md` 与 `.zf-completion.json`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeCompletionDeliverable {
+    pub schema: String,
+    pub flow_id: String,
+    pub node_key: String,
+    pub node_title: String,
+    pub node_kind: String,
+    pub attempt: u32,
+    pub goal: Option<String>,
+    pub summary: String,
+    pub chosen_output: String,
+    pub chosen_output_label: String,
+    pub is_error_exit: bool,
+    pub check_passed: bool,
+    pub routed_targets: Vec<String>,
+    pub check: DeliverableCompleteness,
+    pub completion_md_path: String,
+    pub completion_json_path: String,
+    pub generated_by: String,
+    pub generated_at: String,
+}
+
+/// 写入人工审核交付件的输入参数。
+#[derive(Debug, Clone)]
+pub struct WriteReviewDeliverableInput {
+    pub flow_id: String,
+    pub node_key: String,
+    pub dir_rel_path: String,
+    pub approval_id: String,
+    pub artifact_key: String,
+    pub artifact_name: String,
+    pub reviewed_version: u32,
+    pub reviewed_blake3: String,
+    pub verdict: String,
+    pub summary: String,
+    pub reviewer: String,
+    pub threads: Vec<InlineCommentThread>,
+}
+
+/// 写入标准节点完成交付件的输入参数。
+#[derive(Debug, Clone)]
+pub struct WriteCompletionDeliverableInput {
+    pub flow_id: String,
+    pub node_key: String,
+    pub node_title: String,
+    pub node_kind: String,
+    pub dir_rel_path: String,
+    pub attempt: u32,
+    pub goal: Option<String>,
+    pub summary: String,
+    pub chosen_output: String,
+    pub chosen_output_label: String,
+    pub is_error_exit: bool,
+    pub routed_targets: Vec<String>,
+    pub check: DeliverableCompleteness,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeliverableAcceptanceItem {
     pub artifact_key: String,
@@ -92,6 +206,10 @@ pub struct DeliverableAcceptanceItem {
     pub relative_path: Option<String>,
     pub blake3: Option<String>,
     pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub review_required: bool,
+    #[serde(default)]
+    pub review_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +217,10 @@ pub struct DeliverableCompleteness {
     pub passed: bool,
     pub complete: bool,
     pub integrity_ok: bool,
+    #[serde(default = "default_true_bool")]
+    pub review_ok: bool,
+    #[serde(default = "default_true_bool")]
+    pub children_ok: bool,
     pub target_node: Option<String>,
     pub required: Vec<String>,
     pub registered: Vec<String>,
@@ -106,7 +228,17 @@ pub struct DeliverableCompleteness {
     pub optional_registered: Vec<String>,
     pub tampered_files: Vec<String>,
     #[serde(default)]
+    pub missing_reviews: Vec<String>,
+    #[serde(default)]
+    pub stale_reviews: Vec<String>,
+    #[serde(default)]
+    pub incomplete_children: Vec<String>,
+    #[serde(default)]
     pub items: Vec<DeliverableAcceptanceItem>,
+    #[serde(default)]
+    pub review_checks: Vec<HumanReviewCheckItem>,
+    #[serde(default)]
+    pub child_node_checks: Vec<ChildNodeCheckItem>,
     #[serde(default)]
     pub inherited_from_nodes: Vec<String>,
 }
@@ -718,6 +850,15 @@ impl ArtifactVault {
         let mut optional_registered = Vec::new();
         let mut items = Vec::with_capacity(expected_list.len());
         let mut inherited_nodes_set: HashSet<String> = HashSet::new();
+        let all_reviews = self.list_review_deliverables(flow_id).unwrap_or_default();
+        let all_threads = self
+            .store
+            .list_review_threads(flow_id, None)
+            .unwrap_or_default();
+
+        let mut review_checks = Vec::new();
+        let mut missing_reviews = Vec::new();
+        let mut stale_reviews = Vec::new();
 
         for exp in expected_list {
             if exp.inherited {
@@ -734,6 +875,123 @@ impl ArtifactVault {
                 (None, _, true) => "missing",
                 (None, _, false) => "optional_missing",
             };
+
+            let review_required = exp.spec.review_required
+                || find_node_spec(wf, &exp.source_node_key)
+                    .and_then(|ns| ns.review_gate.as_ref())
+                    .is_some_and(|g| {
+                        g.required && g.artifacts.iter().any(|a| a == &exp.spec.name)
+                    });
+
+            let mut item_review_status: Option<String> = None;
+            if review_required {
+                let open_blockers_count = all_threads
+                    .iter()
+                    .filter(|t| {
+                        t.artifact_key == exp.artifact_key
+                            && t.status == ThreadStatus::Open
+                            && t.severity == CommentSeverity::Blocker
+                    })
+                    .count();
+                let reviews_for_art: Vec<&HumanReviewDeliverable> = all_reviews
+                    .iter()
+                    .filter(|r| r.artifact_key == exp.artifact_key)
+                    .collect();
+                let latest_review = reviews_for_art
+                    .iter()
+                    .copied()
+                    .max_by(|a, b| {
+                        a.reviewed_version
+                            .cmp(&b.reviewed_version)
+                            .then_with(|| a.round.cmp(&b.round))
+                            .then_with(|| a.reviewed_at.cmp(&b.reviewed_at))
+                    });
+
+                let (r_status, r_reason) = match latest {
+                    None => (
+                        "artifact_missing".to_string(),
+                        Some(format!(
+                            "交付件 `{}` 尚未登记，需先登记后主动调用 `zf_review_request` / `zf review request`",
+                            exp.artifact_key
+                        )),
+                    ),
+                    Some(art_rec) => match latest_review {
+                        None => (
+                            "missing".to_string(),
+                            Some(format!(
+                                "交付件 `{}@v{}` 尚未提供人工审核交付件，请主动调用 `zf_review_request`（或 `zf review request --artifact {}`）",
+                                exp.artifact_key, art_rec.version, exp.spec.name
+                            )),
+                        ),
+                        Some(rev) => {
+                            let version_matches = rev.reviewed_version == art_rec.version
+                                && rev.reviewed_blake3 == art_rec.blake3;
+                            if !version_matches {
+                                (
+                                    "stale".to_string(),
+                                    Some(format!(
+                                        "交付件 `{}` 已更新至 v{}，旧审核交付件（v{} r{}）已自动失效，请针对最新版本重新发起人工审核",
+                                        exp.artifact_key,
+                                        art_rec.version,
+                                        rev.reviewed_version,
+                                        rev.round
+                                    )),
+                                )
+                            } else if rev.verdict == "approved" {
+                                if open_blockers_count > 0 {
+                                    (
+                                        "rejected".to_string(),
+                                        Some(format!(
+                                            "交付件 `{}@v{}` 仍有 {} 条未解决 Blocker 批注",
+                                            exp.artifact_key, art_rec.version, open_blockers_count
+                                        )),
+                                    )
+                                } else {
+                                    ("approved".to_string(), None)
+                                }
+                            } else if rev.verdict == "request_changes" {
+                                (
+                                    "rejected".to_string(),
+                                    Some(format!(
+                                        "交付件 `{}@v{}` 最近一轮人工审核结论为 `request_changes`，请按批注修改、重新登记新版本并再次发起人工审核",
+                                        exp.artifact_key, art_rec.version
+                                    )),
+                                )
+                            } else {
+                                (
+                                    "commented".to_string(),
+                                    Some(format!(
+                                        "交付件 `{}@v{}` 最近一轮人工审核仅为评论（`commented`），尚未获得 `approved` 批准",
+                                        exp.artifact_key, art_rec.version
+                                    )),
+                                )
+                            }
+                        }
+                    },
+                };
+
+                if r_status == "stale" {
+                    stale_reviews.push(exp.artifact_key.clone());
+                } else if r_status != "approved" {
+                    missing_reviews.push(exp.artifact_key.clone());
+                }
+                item_review_status = Some(r_status.clone());
+
+                review_checks.push(HumanReviewCheckItem {
+                    artifact_key: exp.artifact_key.clone(),
+                    source_node_key: exp.source_node_key.clone(),
+                    required: true,
+                    status: r_status,
+                    latest_artifact_version: latest.map(|r| r.version),
+                    latest_artifact_blake3: latest.map(|r| r.blake3.clone()),
+                    reviewed_version: latest_review.map(|r| r.reviewed_version),
+                    reviewed_blake3: latest_review.map(|r| r.reviewed_blake3.clone()),
+                    round: latest_review.map(|r| r.round),
+                    review_deliverable_path: latest_review.map(|r| r.relative_path.clone()),
+                    open_blockers_count,
+                    reason: r_reason,
+                });
+            }
 
             if exp.spec.required {
                 required.push(exp.artifact_key.clone());
@@ -758,7 +1016,86 @@ impl ArtifactVault {
                 relative_path: latest.map(|r| r.relative_path.clone()),
                 blake3: latest.map(|r| r.blake3.clone()),
                 size_bytes: latest.map(|r| r.size_bytes),
+                review_required,
+                review_status: item_review_status,
             });
+        }
+
+        // 若目标节点是工作流节点（或动态容器），递归检查全部非 skipped 子孙节点的状态与完成交付件
+        let mut child_node_checks = Vec::new();
+        let mut incomplete_children = Vec::new();
+        if let Some(target) = target_node {
+            let skipped_keys: HashSet<&str> = all_nodes
+                .iter()
+                .filter(|n| n.status == "skipped")
+                .map(|n| n.node_key.as_str())
+                .collect();
+            let target_rec = all_nodes.iter().find(|n| n.node_key == target);
+            let is_workflow_target = target_rec
+                .is_some_and(|r| r.kind == "workflow" || r.is_dynamic)
+                || find_node_spec(wf, target)
+                    .is_some_and(|ns| ns.kind == NodeKind::Workflow || ns.dynamic);
+
+            if is_workflow_target {
+                let prefix = format!("{target}/");
+                let mut descendants: Vec<&zf_store::NodeRecord> = all_nodes
+                    .iter()
+                    .filter(|n| {
+                        n.node_key.starts_with(&prefix)
+                            && n.kind != "start"
+                            && n.status != "skipped"
+                            && !has_skipped_ancestor(&n.node_key, Some(target), &skipped_keys)
+                    })
+                    .collect();
+                descendants.sort_by(|a, b| a.node_key.cmp(&b.node_key));
+
+                if descendants.is_empty() && target_rec.is_some_and(|r| r.is_dynamic) {
+                    incomplete_children.push(format!("{target}/*"));
+                    child_node_checks.push(ChildNodeCheckItem {
+                        node_key: format!("{target}/*"),
+                        kind: "dynamic".into(),
+                        status: "unexpanded".into(),
+                        has_completion_deliverable: false,
+                        completion_path: None,
+                        passed: false,
+                        reason: Some(format!(
+                            "动态容器节点 `{target}` 尚未展开子任务，请先执行 `zf dynamic expand --target {target}`"
+                        )),
+                    });
+                }
+
+                for child in descendants {
+                    let completion_rel = format!("{}/.zf-completion.md", child.dir_rel_path);
+                    let has_completion =
+                        self.truth_flow_dir(flow_id).join(&completion_rel).is_file();
+                    let passed = child.status == "completed";
+                    let reason = if passed {
+                        None
+                    } else if child.kind == "end" && child.status == "ready" {
+                        Some(format!(
+                            "子工作流终点 `{}` 处于 `ready` 态，请先执行 `zf node accept --target {}` 收敛子工作流",
+                            child.node_key, child.node_key
+                        ))
+                    } else {
+                        Some(format!(
+                            "子节点 `{}` 尚未完成（当前状态：`{}`）",
+                            child.node_key, child.status
+                        ))
+                    };
+                    if !passed {
+                        incomplete_children.push(child.node_key.clone());
+                    }
+                    child_node_checks.push(ChildNodeCheckItem {
+                        node_key: child.node_key.clone(),
+                        kind: child.kind.clone(),
+                        status: child.status.clone(),
+                        has_completion_deliverable: has_completion,
+                        completion_path: has_completion.then_some(completion_rel),
+                        passed,
+                        reason,
+                    });
+                }
+            }
         }
 
         let mut inherited_from_nodes: Vec<String> = inherited_nodes_set.into_iter().collect();
@@ -766,19 +1103,391 @@ impl ArtifactVault {
 
         let complete = missing.is_empty();
         let integrity_ok = tampered_files.is_empty();
+        let review_ok = missing_reviews.is_empty() && stale_reviews.is_empty();
+        let children_ok = incomplete_children.is_empty();
         Ok(DeliverableCompleteness {
-            passed: complete && integrity_ok,
+            passed: complete && integrity_ok && review_ok && children_ok,
             complete,
             integrity_ok,
+            review_ok,
+            children_ok,
             target_node: target_node.map(ToString::to_string),
             required,
             registered,
             missing,
             optional_registered,
             tampered_files,
+            missing_reviews,
+            stale_reviews,
+            incomplete_children,
             items,
+            review_checks,
+            child_node_checks,
             inherited_from_nodes,
         })
+    }
+
+    /// 写入不可变人工审核交付件至 `<node_dir>/.zf-reviews/<artifact>.review.v<ver>.r<round>.md`。
+    pub fn write_review_deliverable(
+        &self,
+        input: WriteReviewDeliverableInput,
+    ) -> Result<HumanReviewDeliverable, VaultError> {
+        let existing = self.list_review_deliverables(&input.flow_id).unwrap_or_default();
+        let next_round = existing
+            .iter()
+            .filter(|r| {
+                r.artifact_key == input.artifact_key && r.reviewed_version == input.reviewed_version
+            })
+            .map(|r| r.round)
+            .max()
+            .unwrap_or(0)
+            + 1;
+
+        let open_blockers_count = input
+            .threads
+            .iter()
+            .filter(|t| t.status == ThreadStatus::Open && t.severity == CommentSeverity::Blocker)
+            .count();
+        let reviewed_at = Utc::now().to_rfc3339();
+        let safe_name = input
+            .artifact_name
+            .replace(['/', '\\', ' '], "_");
+        let rel_path = format!(
+            "{}/.zf-reviews/{}.review.v{}.r{}.md",
+            input.dir_rel_path.trim_end_matches('/'),
+            safe_name,
+            input.reviewed_version,
+            next_round
+        );
+
+        let record = HumanReviewDeliverable {
+            schema: "zeroflow-human-review/v1".into(),
+            approval_id: input.approval_id,
+            flow_id: input.flow_id.clone(),
+            node_key: input.node_key,
+            artifact_key: input.artifact_key,
+            artifact_name: input.artifact_name,
+            reviewed_version: input.reviewed_version,
+            reviewed_blake3: input.reviewed_blake3,
+            round: next_round,
+            verdict: input.verdict,
+            summary: input.summary,
+            reviewer: input.reviewer,
+            reviewed_at,
+            open_blockers_count,
+            threads_count: input.threads.len(),
+            relative_path: rel_path.clone(),
+        };
+
+        let mut md = String::new();
+        md.push_str("---\n");
+        md.push_str(&format!("schema: {}\n", record.schema));
+        md.push_str(&format!("approval_id: {}\n", record.approval_id));
+        md.push_str(&format!("flow_id: {}\n", record.flow_id));
+        md.push_str(&format!("node_key: {}\n", record.node_key));
+        md.push_str(&format!("artifact_key: {}\n", record.artifact_key));
+        md.push_str(&format!("artifact_name: {}\n", record.artifact_name));
+        md.push_str(&format!("reviewed_version: {}\n", record.reviewed_version));
+        md.push_str(&format!("reviewed_blake3: {}\n", record.reviewed_blake3));
+        md.push_str(&format!("round: {}\n", record.round));
+        md.push_str(&format!("verdict: {}\n", record.verdict));
+        md.push_str(&format!("reviewer: {}\n", record.reviewer));
+        md.push_str(&format!("reviewed_at: {}\n", record.reviewed_at));
+        md.push_str(&format!(
+            "open_blockers_count: {}\n",
+            record.open_blockers_count
+        ));
+        md.push_str(&format!("threads_count: {}\n", record.threads_count));
+        md.push_str("---\n");
+        md.push_str(&format!(
+            "# 人工审核交付件：`{}@v{}` (Round {})\n\n",
+            record.artifact_key, record.reviewed_version, record.round
+        ));
+        md.push_str(&format!("- **裁决结论**：`{}`\n", record.verdict));
+        md.push_str(&format!("- **评审人**：`{}`\n", record.reviewer));
+        md.push_str(&format!("- **审批单号**：`{}`\n", record.approval_id));
+        md.push_str(&format!(
+            "- **绑定内容校验（BLAKE3）**：`{}`\n",
+            record.reviewed_blake3
+        ));
+        md.push_str(&format!(
+            "- **未解决 Blocker 数**：{}\n\n",
+            record.open_blockers_count
+        ));
+        md.push_str("## 评审总结\n");
+        if record.summary.trim().is_empty() {
+            md.push_str("（无附加说明）\n");
+        } else {
+            md.push_str(record.summary.trim());
+            md.push('\n');
+        }
+        if !input.threads.is_empty() {
+            md.push_str("\n## 行内批注清单\n");
+            for (idx, t) in input.threads.iter().enumerate() {
+                let first_body = t
+                    .comments
+                    .first()
+                    .map(|c| c.body.as_str())
+                    .unwrap_or("");
+                md.push_str(&format!(
+                    "{}. [{:?} / {:?}] `{}:L{}-L{}` — {}\n",
+                    idx + 1,
+                    t.severity,
+                    t.status,
+                    t.file_path,
+                    t.line_start,
+                    t.line_end,
+                    first_body.replace('\n', " ")
+                ));
+            }
+        }
+
+        self.write_managed_file(&input.flow_id, &rel_path, md.as_bytes())?;
+        Ok(record)
+    }
+
+    /// 扫描工作流真相目录中全部不可变人工审核交付件（`.zf-reviews/*.md`）。
+    pub fn list_review_deliverables(
+        &self,
+        flow_id: &str,
+    ) -> Result<Vec<HumanReviewDeliverable>, VaultError> {
+        let root = self.truth_flow_dir(flow_id);
+        if !root.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut rel_files = Vec::new();
+        collect_files_recursive(&root, &root, &mut rel_files)?;
+        let mut out = Vec::new();
+        for rel in rel_files {
+            if !rel.contains("/.zf-reviews/") || !rel.ends_with(".md") {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(root.join(&rel)) {
+                if let Some(parsed) = parse_review_deliverable_frontmatter(&raw, &rel) {
+                    out.push(parsed);
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            a.artifact_key
+                .cmp(&b.artifact_key)
+                .then_with(|| a.reviewed_version.cmp(&b.reviewed_version))
+                .then_with(|| a.round.cmp(&b.round))
+        });
+        Ok(out)
+    }
+
+    /// 生成并固化标准节点完成交付件（`<node_dir>/.zf-completion.md` 与 `<node_dir>/.zf-completion.json`）。
+    pub fn write_node_completion_deliverable(
+        &self,
+        input: WriteCompletionDeliverableInput,
+    ) -> Result<NodeCompletionDeliverable, VaultError> {
+        let dir_rel = input.dir_rel_path.trim_end_matches('/');
+        let md_rel = format!("{dir_rel}/.zf-completion.md");
+        let json_rel = format!("{dir_rel}/.zf-completion.json");
+        let generated_at = Utc::now().to_rfc3339();
+
+        let deliverable = NodeCompletionDeliverable {
+            schema: "zeroflow-node-completion/v1".into(),
+            flow_id: input.flow_id.clone(),
+            node_key: input.node_key.clone(),
+            node_title: input.node_title.clone(),
+            node_kind: input.node_kind.clone(),
+            attempt: input.attempt.max(1),
+            goal: input.goal.clone(),
+            summary: input.summary.clone(),
+            chosen_output: input.chosen_output.clone(),
+            chosen_output_label: input.chosen_output_label.clone(),
+            is_error_exit: input.is_error_exit,
+            check_passed: input.check.passed,
+            routed_targets: input.routed_targets.clone(),
+            check: input.check.clone(),
+            completion_md_path: md_rel.clone(),
+            completion_json_path: json_rel.clone(),
+            generated_by: "zf-cli".into(),
+            generated_at: generated_at.clone(),
+        };
+
+        let mut md = String::new();
+        md.push_str("---\n");
+        md.push_str(&format!("schema: {}\n", deliverable.schema));
+        md.push_str(&format!("flow_id: {}\n", deliverable.flow_id));
+        md.push_str(&format!("node_key: {}\n", deliverable.node_key));
+        md.push_str(&format!("node_kind: {}\n", deliverable.node_kind));
+        md.push_str(&format!("attempt: {}\n", deliverable.attempt));
+        md.push_str(&format!("chosen_output: {}\n", deliverable.chosen_output));
+        md.push_str(&format!(
+            "chosen_output_label: {}\n",
+            deliverable.chosen_output_label.replace('\n', " ")
+        ));
+        md.push_str(&format!("is_error_exit: {}\n", deliverable.is_error_exit));
+        md.push_str(&format!("check_passed: {}\n", deliverable.check_passed));
+        md.push_str("generated_by: zf-cli\n");
+        md.push_str(&format!("generated_at: {}\n", deliverable.generated_at));
+        md.push_str("---\n");
+        md.push_str(&format!(
+            "# 节点完成交付件：`{}` (`{}`)\n\n",
+            deliverable.node_title, deliverable.node_key
+        ));
+        md.push_str("## 1. 节点目标\n");
+        match deliverable.goal.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(g) => {
+                md.push_str(g);
+                md.push_str("\n\n");
+            }
+            None => md.push_str("（未单独配置节点目标）\n\n"),
+        }
+        md.push_str("## 2. 任务总结（Agent 提交）\n");
+        md.push_str(deliverable.summary.trim());
+        md.push_str("\n\n");
+        md.push_str("## 3. 选择的出口\n");
+        md.push_str(&format!(
+            "- 出口 ID：`{}`（{}）\n",
+            deliverable.chosen_output, deliverable.chosen_output_label
+        ));
+        if deliverable.routed_targets.is_empty() {
+            md.push_str("- 预设后继节点：（无预设后继连线）\n\n");
+        } else {
+            md.push_str(&format!(
+                "- 预设后继节点：{}\n\n",
+                deliverable
+                    .routed_targets
+                    .iter()
+                    .map(|t| format!("`{t}`"))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ));
+        }
+
+        md.push_str("## 4. 交付件清单\n");
+        if deliverable.check.items.is_empty() {
+            md.push_str("（该节点未声明业务交付件）\n\n");
+        } else {
+            md.push_str("| 交付件 | 来源节点 | 类型 | 版本 | 路径 | 审核状态 | 检查结果 |\n");
+            md.push_str("| --- | --- | --- | --- | --- | --- | --- |\n");
+            for item in &deliverable.check.items {
+                let ver = item
+                    .version
+                    .map(|v| format!("v{v}"))
+                    .unwrap_or_else(|| "-".into());
+                let path = item
+                    .relative_path
+                    .as_deref()
+                    .map(|p| format!("`{p}`"))
+                    .unwrap_or_else(|| "-".into());
+                let rev = item
+                    .review_status
+                    .as_deref()
+                    .unwrap_or(if item.review_required { "未审核" } else { "免审核" });
+                let chk_label = match item.status.as_str() {
+                    "delivered" => "通过",
+                    "tampered" => "完整性异常",
+                    "missing" => "缺失",
+                    _ => "可选未提供",
+                };
+                md.push_str(&format!(
+                    "| `{}` | `{}` | {:?} | {} | {} | {} | {} |\n",
+                    item.artifact_key,
+                    item.source_node_key,
+                    item.artifact_type,
+                    ver,
+                    path,
+                    rev,
+                    chk_label
+                ));
+            }
+            md.push('\n');
+        }
+
+        md.push_str("## 5. 人工审核交付件\n");
+        if deliverable.check.review_checks.is_empty() {
+            md.push_str("（无强制人工审核要求）\n\n");
+        } else {
+            for rc in &deliverable.check.review_checks {
+                let ver_s = rc
+                    .latest_artifact_version
+                    .map(|v| format!("v{v}"))
+                    .unwrap_or_else(|| "未登记".into());
+                let path_s = rc
+                    .review_deliverable_path
+                    .as_deref()
+                    .map(|p| format!("`{p}`"))
+                    .unwrap_or_else(|| "无".into());
+                md.push_str(&format!(
+                    "- `{}@{}`：`{}` · 评审交付件 {}（{} 条未解决 Blocker）\n",
+                    rc.artifact_key, ver_s, rc.status, path_s, rc.open_blockers_count
+                ));
+            }
+            md.push('\n');
+        }
+
+        md.push_str("## 6. 工具自动检查结果（客观核验，不替代编排决策）\n");
+        md.push_str("- 出口合法性：通过\n");
+        md.push_str(&format!(
+            "- 必填交付件完整性：{}（{}/{}）\n",
+            if deliverable.check.complete { "通过" } else { "未齐全" },
+            deliverable.check.registered.len(),
+            deliverable.check.required.len()
+        ));
+        md.push_str(&format!(
+            "- 托管文件防篡改（BLAKE3）：{}\n",
+            if deliverable.check.integrity_ok {
+                "通过"
+            } else {
+                "异常"
+            }
+        ));
+        if deliverable.check.child_node_checks.is_empty() {
+            md.push_str("- 子工作流递归核验：不适用（普通任务节点）\n");
+        } else {
+            let done_cnt = deliverable
+                .check
+                .child_node_checks
+                .iter()
+                .filter(|c| c.passed)
+                .count();
+            md.push_str(&format!(
+                "- 子工作流递归核验：{}（{}/{}）\n",
+                if deliverable.check.children_ok {
+                    "通过"
+                } else {
+                    "未完成"
+                },
+                done_cnt,
+                deliverable.check.child_node_checks.len()
+            ));
+        }
+        if deliverable.check.review_checks.is_empty() {
+            md.push_str("- 人工审核交付件核验：不适用\n");
+        } else {
+            let ok_cnt = deliverable
+                .check
+                .review_checks
+                .iter()
+                .filter(|r| r.status == "approved")
+                .count();
+            md.push_str(&format!(
+                "- 人工审核交付件核验：{}（{}/{}）\n",
+                if deliverable.check.review_ok {
+                    "通过（均匹配最新版本）"
+                } else {
+                    "未通过或已失效"
+                },
+                ok_cnt,
+                deliverable.check.review_checks.len()
+            ));
+        }
+        if deliverable.is_error_exit && !deliverable.check_passed {
+            md.push_str(
+                "- 备注：本次选择 `error` 出口上报阻塞/失败，已豁免硬门禁并如实记录上述未齐全/未审核状态，请上级编排自主决策后续处理。\n",
+            );
+        }
+
+        let json_bytes = serde_json::to_vec_pretty(&deliverable)
+            .map_err(|e| VaultError::Validation(format!("序列化完成交付件失败: {e}")))?;
+        self.write_managed_file(&input.flow_id, &md_rel, md.as_bytes())?;
+        self.write_managed_file(&input.flow_id, &json_rel, &json_bytes)?;
+        Ok(deliverable)
     }
 
     /// 打包并归档指定工作流目录（含 `flow.yaml`、`README.md`、`RESUME.md`、`events.jsonl` 与全部交付件/版本快照）
@@ -1187,6 +1896,51 @@ fn collect_expected_deliverables_for_flow(
     out
 }
 
+fn parse_review_deliverable_frontmatter(
+    raw: &str,
+    rel_path: &str,
+) -> Option<HumanReviewDeliverable> {
+    let rest = raw.strip_prefix("---\n").or_else(|| raw.strip_prefix("---\r\n"))?;
+    let end_idx = rest.find("\n---").or_else(|| rest.find("\r\n---"))?;
+    let fm = &rest[..end_idx];
+    let mut map: HashMap<String, String> = HashMap::new();
+    for line in fm.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            map.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    if map.get("schema").map(String::as_str) != Some("zeroflow-human-review/v1") {
+        return None;
+    }
+    Some(HumanReviewDeliverable {
+        schema: map.remove("schema")?,
+        approval_id: map.remove("approval_id").unwrap_or_default(),
+        flow_id: map.remove("flow_id").unwrap_or_default(),
+        node_key: map.remove("node_key").unwrap_or_default(),
+        artifact_key: map.remove("artifact_key")?,
+        artifact_name: map.remove("artifact_name").unwrap_or_default(),
+        reviewed_version: map.get("reviewed_version")?.parse::<u32>().ok()?,
+        reviewed_blake3: map.remove("reviewed_blake3").unwrap_or_default(),
+        round: map
+            .get("round")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1),
+        verdict: map.remove("verdict")?,
+        summary: String::new(),
+        reviewer: map.remove("reviewer").unwrap_or_else(|| "human".into()),
+        reviewed_at: map.remove("reviewed_at").unwrap_or_default(),
+        open_blockers_count: map
+            .get("open_blockers_count")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0),
+        threads_count: map
+            .get("threads_count")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0),
+        relative_path: rel_path.to_string(),
+    })
+}
+
 fn collect_files_recursive(
     root: &Path,
     dir: &Path,
@@ -1310,7 +2064,7 @@ mod tests {
                 default_reasoning_effort: None,
                 max_concurrency: 2,
                 skills: Vec::new(),
-                mcps: vec!["zeroflow-core".into()],
+                mcps: vec!["zeroflow-ui".into()],
                 hooks: Vec::new(),
                 cli_tools: vec!["zf".into()],
                 env: BTreeMap::new(),
@@ -1409,7 +2163,7 @@ nodes:
                 default_reasoning_effort: None,
                 max_concurrency: 2,
                 skills: Vec::new(),
-                mcps: vec!["zeroflow-core".into()],
+                mcps: vec!["zeroflow-ui".into()],
                 hooks: Vec::new(),
                 cli_tools: vec!["zf".into()],
             })
@@ -1596,7 +2350,7 @@ nodes:
                 default_reasoning_effort: None,
                 max_concurrency: 2,
                 skills: Vec::new(),
-                mcps: vec!["zeroflow-core".into()],
+                mcps: vec!["zeroflow-ui".into()],
                 hooks: Vec::new(),
                 cli_tools: vec!["zf".into()],
                 env: BTreeMap::new(),

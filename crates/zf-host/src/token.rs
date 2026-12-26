@@ -72,7 +72,7 @@ impl RunTokenSigner {
         Ok(claims)
     }
 
-    /// 无需密钥仅解码令牌中的 Claims 载荷（供 `zf mcp` 客户端侧动态按角色过滤工具清单，安全裁决仍由服务端 `verify` 执行）。
+    /// 无需密钥仅解码令牌中的 Claims 载荷（供 `zf ui-mcp` 与 CLI 客户端侧解析上下文，安全裁决仍由服务端 `verify` 执行）。
     pub fn decode_claims_unverified(token: &str) -> Option<RunTokenClaims> {
         let (payload_hex, _) = token.split_once('.')?;
         let payload = hex_decode(payload_hex)?;

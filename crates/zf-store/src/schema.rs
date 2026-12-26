@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     default_reasoning_effort TEXT,
     max_concurrency INTEGER NOT NULL DEFAULT 3,
     skills_json TEXT NOT NULL DEFAULT '[]',
-    mcps_json TEXT NOT NULL DEFAULT '["zeroflow-core"]',
+    mcps_json TEXT NOT NULL DEFAULT '["zeroflow-ui"]',
     hooks_json TEXT NOT NULL DEFAULT '[]',
     cli_tools_json TEXT NOT NULL DEFAULT '["zf"]',
     env_json TEXT NOT NULL DEFAULT '{}',

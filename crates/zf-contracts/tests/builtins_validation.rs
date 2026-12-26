@@ -69,7 +69,7 @@ fn skill_exists_in_pkg_or_core(root: &Path, pkg_dir: &Path, skill_id: &str) -> b
 fn validate_minimal_core_builtins_and_self_contained_official_plugins() {
     let root = repo_root();
 
-    // 1. 严格校验 ZeroFlow Core 仅内置 2 个基础 Agent（orchestrator / worker）
+    // 1. 严格校验 ZeroFlow Core 仅内置 3 个基础 Agent（orchestrator / studio-copilot / worker）
     let agents_dir = root.join("builtins").join("agents");
     let mut core_agent_ids = Vec::new();
     for entry in std::fs::read_dir(&agents_dir).unwrap() {
@@ -89,11 +89,15 @@ fn validate_minimal_core_builtins_and_self_contained_official_plugins() {
     core_agent_ids.sort();
     assert_eq!(
         core_agent_ids,
-        vec!["orchestrator".to_string(), "worker".to_string()],
-        "ZeroFlow Core 必须且仅内置 orchestrator 与 worker 两个基础 Agent"
+        vec![
+            "orchestrator".to_string(),
+            "studio-copilot".to_string(),
+            "worker".to_string(),
+        ],
+        "ZeroFlow Core 必须且仅内置 orchestrator / studio-copilot / worker 三个基础 Agent"
     );
 
-    // 2. 严格校验 ZeroFlow Core 仅内置 2 个极简核心 Skill（zf-core / zf-orchestrator）且不含行业模板/工作流
+    // 2. 严格校验 ZeroFlow Core 仅内置 3 个核心 Skill（zf-core / zf-orchestrator / zf-workflow-studio）且不含行业模板/工作流
     let skills_dir = root.join("builtins").join("skills");
     let mut core_skill_ids = Vec::new();
     for entry in std::fs::read_dir(&skills_dir).unwrap() {
@@ -114,11 +118,19 @@ fn validate_minimal_core_builtins_and_self_contained_official_plugins() {
     core_skill_ids.sort();
     assert_eq!(
         core_skill_ids,
-        vec!["zf-core".to_string(), "zf-orchestrator".to_string()],
-        "ZeroFlow Core 必须且仅内置 zf-core 与 zf-orchestrator"
+        vec![
+            "zf-core".to_string(),
+            "zf-orchestrator".to_string(),
+            "zf-workflow-studio".to_string(),
+        ],
+        "ZeroFlow Core 必须且仅内置 zf-core / zf-orchestrator / zf-workflow-studio"
     );
     assert!(
         root.join("builtins/skills/zf-orchestrator/references/plan-schema.md")
+            .is_file()
+    );
+    assert!(
+        root.join("builtins/skills/zf-workflow-studio/references/goal-to-workflow-patterns.md")
             .is_file()
     );
     assert!(!root.join("builtins/templates").exists());
@@ -208,7 +220,8 @@ fn validate_minimal_core_builtins_and_self_contained_official_plugins() {
     assert!(eff_exec.skills.iter().any(|s| s == "zf-core"));
     assert!(!eff_exec.skills.iter().any(|s| s == "zf-orchestrator"));
     assert!(eff_exec.skills.iter().any(|s| s == "sp-test-driven-development"));
-    assert!(eff_exec.mcp.iter().any(|m| m == "zeroflow-core"));
+    assert!(eff_exec.mcp.iter().any(|m| m == "zeroflow-ui"));
+    assert!(!eff_exec.mcp.iter().any(|m| m == "zeroflow-core"));
     assert!(eff_exec.hooks.iter().any(|h| h == "protect-zeroflow-dir"));
 
     let dev_wf_node = fd.nodes.iter().find(|n| n.id == "dev-tasks").unwrap();
