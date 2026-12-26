@@ -97,6 +97,10 @@ export const api = {
   getWindowContext: () =>
     isTauriEnv() ? call<WindowContext>("get_window_context") : mockBackend.getWindowContext(),
   hostInfo: () => (isTauriEnv() ? call<HostInfo>("host_info") : mockBackend.hostInfo()),
+  setAppLocale: (locale: string) =>
+    isTauriEnv()
+      ? call<void>("set_app_locale", { locale }).catch(() => {})
+      : Promise.resolve(),
   fsListDir: (path?: string, includeFiles = false, showHidden = false) =>
     isTauriEnv()
       ? call<FsDirListing>("fs_list_dir", { path, includeFiles, showHidden })

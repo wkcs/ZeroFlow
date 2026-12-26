@@ -1,4 +1,10 @@
 import yaml from "js-yaml";
+import {
+  getPlatformOS,
+  getSampleHomeDir,
+  getSampleProjectsRoot,
+  isMacOS,
+} from "../platform";
 import type {
   AgentProfile,
   AgentProfileInput,
@@ -412,6 +418,11 @@ edges:
     target: end
 `;
 
+const SAMPLE_OS = getPlatformOS();
+const SAMPLE_SEP = SAMPLE_OS === "windows" ? "\\" : "/";
+const SAMPLE_ROOT = getSampleProjectsRoot(SAMPLE_OS);
+const SAMPLE_HOME = getSampleHomeDir(SAMPLE_OS);
+
 const state: {
   workspaces: WorkspaceRecord[];
   flows: FlowRecord[];
@@ -435,7 +446,7 @@ const state: {
     {
       id: "ws-zeroflow",
       name: "ZeroFlow Core",
-      root_path: "E:\\projects\\Zero\\ZeroFlow",
+      root_path: `${SAMPLE_ROOT}${SAMPLE_SEP}Zero${SAMPLE_SEP}ZeroFlow`,
       default_runtime: "codex",
       default_model: "gpt-6.2-sol",
       default_reasoning_effort: "medium",
@@ -450,7 +461,7 @@ const state: {
     {
       id: "ws-zpf",
       name: "ZeroPluginFW",
-      root_path: "E:\\projects\\Zero\\ZeroPluginFW",
+      root_path: `${SAMPLE_ROOT}${SAMPLE_SEP}Zero${SAMPLE_SEP}ZeroPluginFW`,
       default_runtime: "claude-code",
       default_model: "sonnet",
       default_reasoning_effort: "medium",
@@ -1323,7 +1334,10 @@ const state: {
       id: "codex",
       display_name: "OpenAI Codex CLI",
       cli_version: "0.172.0",
-      binary_path: "D:\\Users\\nick\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin\\codex.exe",
+      binary_path:
+        SAMPLE_OS === "windows"
+          ? "D:\\Users\\nick\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin\\codex.exe"
+          : "/opt/homebrew/bin/codex",
       online: true,
       authenticated: true,
       account_label: "huqihan@live.com (chatgpt · plus)",
@@ -1377,7 +1391,10 @@ const state: {
       id: "claude-code",
       display_name: "Claude Code CLI",
       cli_version: "2.1.336",
-      binary_path: "D:\\Users\\nick\\.vscode\\extensions\\anthropic.claude-code-2.1.336-win32-x64\\resources\\native-binary\\claude.exe",
+      binary_path:
+        SAMPLE_OS === "windows"
+          ? "D:\\Users\\nick\\.vscode\\extensions\\anthropic.claude-code-2.1.336-win32-x64\\resources\\native-binary\\claude.exe"
+          : "/usr/local/bin/claude",
       online: true,
       authenticated: true,
       account_label: "firstParty · oauth_token",
@@ -2951,24 +2968,24 @@ export const mockBackend = {
   hostInfo: async (): Promise<HostInfo> => ({
     hostname: "preview-host",
     username: "developer",
-    os: "windows",
-    arch: "x86_64",
-    home_dir: "C:\\Users\\developer",
-    zeroflow_home: "C:\\Users\\developer\\.zeroflow",
+    os: SAMPLE_OS,
+    arch: isMacOS(SAMPLE_OS) ? "aarch64" : "x86_64",
+    home_dir: SAMPLE_HOME,
+    zeroflow_home: `${SAMPLE_HOME}${SAMPLE_SEP}.zeroflow`,
     zf_version: "0.1.0",
-    path_sep: "\\",
+    path_sep: SAMPLE_SEP,
   }),
 
   getWindowContext: async (): Promise<WindowContext> => {
     const host: HostInfo = {
       hostname: "preview-host",
       username: "developer",
-      os: "windows",
-      arch: "x86_64",
-      home_dir: "C:\\Users\\developer",
-      zeroflow_home: "C:\\Users\\developer\\.zeroflow",
+      os: SAMPLE_OS,
+      arch: isMacOS(SAMPLE_OS) ? "aarch64" : "x86_64",
+      home_dir: SAMPLE_HOME,
+      zeroflow_home: `${SAMPLE_HOME}${SAMPLE_SEP}.zeroflow`,
       zf_version: "0.1.0",
-      path_sep: "\\",
+      path_sep: SAMPLE_SEP,
     };
     return {
       mode: "local",

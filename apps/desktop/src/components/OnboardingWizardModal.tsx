@@ -13,6 +13,7 @@ import {
   Terminal,
 } from "lucide-react";
 import { api, isTauriEnv } from "../api";
+import { getLocalProjectPathPlaceholder } from "../platform";
 import type {
   RuntimeView,
   SharedMcpServer,
@@ -288,7 +289,7 @@ export function OnboardingWizardModal({
             <div style={{ display: "flex", gap: 8 }}>
               <Input
                 className="zf-mono"
-                placeholder={isRemote ? "/home/dev/repo" : "E:\\projects\\my-app"}
+                placeholder={isRemote ? "/home/dev/repo" : getLocalProjectPathPlaceholder()}
                 value={wsPath}
                 onChange={(e) => setWsPath(e.target.value)}
               />

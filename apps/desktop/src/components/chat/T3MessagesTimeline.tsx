@@ -21,6 +21,7 @@ import {
   Undo2,
   Wrench,
 } from "lucide-react";
+import { formatShortcut, matchesShortcut } from "../../platform";
 import type { TranscriptItemRecord } from "../../types";
 import { EmptyState } from "../ui";
 import { HumanMessageAttachments } from "./ChatAttachmentChips";
@@ -358,14 +359,14 @@ function HumanMessageCard({
                 if (e.key === "Escape") {
                   e.preventDefault();
                   setEditing(false);
-                } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                } else if (matchesShortcut(e, "inlineSave")) {
                   e.preventDefault();
                   void handleConfirmEdit();
                 }
               }}
             />
             <div className="zf-human-inline-actions">
-              <span className="zf-human-inline-hint">Ctrl+Enter 保存并重发 · Esc 取消</span>
+              <span className="zf-human-inline-hint">{formatShortcut("inlineSave")} 保存并重发 · Esc 取消</span>
               <div className="zf-human-inline-btns">
                 <button
                   type="button"

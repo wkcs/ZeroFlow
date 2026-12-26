@@ -113,6 +113,55 @@ pre,
   }
 }
 
+@keyframes zf-view-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes zf-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes zf-drawer-in {
+  from {
+    opacity: 0;
+    transform: translateX(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.zf-view-enter {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  animation: zf-view-enter 160ms var(--zf-ease);
+}
+
+.zf-popover-in {
+  animation: zf-popover-in 120ms var(--zf-ease);
+}
+
+.zf-drawer-in {
+  animation: zf-drawer-in 180ms var(--zf-ease);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *:not(.zf-spin):not(.zf-spinner):not(.zf-dot-pulse):not(.react-flow__edge-path):not(.zf-step-arrow-flow):not(.zf-step-arrow-chevron),
   *:not(.zf-step-arrow-flow)::before,

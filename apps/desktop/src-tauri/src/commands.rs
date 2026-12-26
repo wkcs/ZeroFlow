@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, Window};
+use tauri::{AppHandle, Emitter, Manager, State, Window};
 use zf_contracts::dsl::{AutonomyProfile, ResiliencePolicy};
 use zf_contracts::model::{
     ApprovalVerdict, FlowMetricsSummary, GraphPatchOutcome, GraphPatchTx, InlineCommentThread,
@@ -202,14 +202,7 @@ pub fn open_remote_window_internal(
     // 必须先注册窗口映射，再创建 WebviewWindow，确保新窗口首帧 get_window_context 绝不会落回本地
     router.register_remote_window(window_label.clone(), Arc::clone(&session));
 
-    if let Err(e) = WebviewWindowBuilder::new(app, &window_label, WebviewUrl::App("index.html".into()))
-        .title(&title)
-        .inner_size(1440.0, 900.0)
-        .min_inner_size(1080.0, 700.0)
-        .decorations(false)
-        .shadow(true)
-        .build()
-    {
+    if let Err(e) = crate::window_chrome::build_workbench_window(app, &window_label, &title) {
         let _ = router.remove_window(&window_label);
         return Err(format!("创建远端 ZeroFlow 窗口失败: {e}"));
     }
@@ -248,34 +241,37 @@ pub async fn remote_focus_window(app: AppHandle, window_label: String) -> Result
     win.set_focus().map_err(|e| e.to_string())
 }
 
+/// 供原生菜单“新建窗口”与远程窗口切回本地共用的窗口创建逻辑。
+pub(crate) fn open_new_local_window_internal(app: &AppHandle) -> Result<String, String> {
+    let router = app.state::<AppRouter>();
+    let label = router.next_local_window_label();
+    router.register_local_window(label.clone());
+    if let Err(e) = crate::window_chrome::build_workbench_window(app, &label, "ZeroFlow") {
+        let _ = router.remove_window(&label);
+        return Err(format!("打开本地 ZeroFlow 窗口失败: {e}"));
+    }
+    Ok(label)
+}
+
 #[tauri::command]
 pub async fn remote_open_local_window(app: AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let router = app.state::<AppRouter>();
         if let Some(main_win) = app.get_webview_window("main") {
             let _ = main_win.unminimize();
             let _ = main_win.show();
             let _ = main_win.set_focus();
             return Ok("main".into());
         }
-        let label = router.next_local_window_label();
-        router.register_local_window(label.clone());
-        if let Err(e) =
-            WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
-                .title("ZeroFlow")
-                .inner_size(1440.0, 900.0)
-                .min_inner_size(1080.0, 700.0)
-                .decorations(false)
-                .shadow(true)
-                .build()
-        {
-            let _ = router.remove_window(&label);
-            return Err(format!("打开本地 ZeroFlow 窗口失败: {e}"));
-        }
-        Ok(label)
+        open_new_local_window_internal(&app)
     })
     .await
     .map_err(|e| format!("打开本地 ZeroFlow 窗口任务失败: {e}"))?
+}
+
+/// 同步切换前端语言与 macOS 原生全局菜单栏文案。
+#[tauri::command]
+pub fn set_app_locale(app: AppHandle, locale: String) -> Result<(), String> {
+    crate::menu::apply_app_menu(&app, &locale).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

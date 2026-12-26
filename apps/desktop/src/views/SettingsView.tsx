@@ -17,10 +17,12 @@ import {
   Button,
   Card,
   Field,
+  Kbd,
   Panel,
   PanelBody,
   SegmentedControl,
 } from "../components/ui";
+import { useI18n, type LocalePreference } from "../i18n";
 import {
   THEME_PRESETS,
   type AppearanceMode,
@@ -85,6 +87,7 @@ export function SettingsView({
 }: Props) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const { mode, resolvedMode, theme, density, setMode, setTheme, setDensity } = useTheme();
+  const { locale, resolvedLocale, setLocale, t } = useI18n();
 
   const readyRuntimesCount = runtimeConfigs.filter((r) => r.status === "ready").length;
   const enabledRuntimesCount = runtimeConfigs.filter((r) => r.enabled).length;
@@ -97,12 +100,12 @@ export function SettingsView({
   }> = [
     {
       id: "appearance",
-      label: "外观",
+      label: t("settings.tabAppearance"),
       icon: <Palette size={14} strokeWidth={1.5} />,
     },
     {
       id: "runtimes",
-      label: "运行时",
+      label: t("settings.tabRuntimes"),
       icon: <Cpu size={14} strokeWidth={1.5} />,
       badge:
         runtimeConfigs.length > 0
@@ -111,25 +114,25 @@ export function SettingsView({
     },
     {
       id: "agents",
-      label: "智能体",
+      label: t("settings.tabAgents"),
       icon: <Bot size={14} strokeWidth={1.5} />,
       badge: agents.length > 0 ? String(agents.length) : undefined,
     },
     {
       id: "skills",
-      label: "Skills",
+      label: t("settings.tabSkills"),
       icon: <BookOpen size={14} strokeWidth={1.5} />,
       badge: sharedSkills.length > 0 ? String(sharedSkills.length) : undefined,
     },
     {
       id: "mcps",
-      label: "MCP",
+      label: t("settings.tabMcps"),
       icon: <Plug size={14} strokeWidth={1.5} />,
       badge: sharedMcps.length > 0 ? String(sharedMcps.length) : undefined,
     },
     {
       id: "plugins",
-      label: "插件",
+      label: t("settings.tabPlugins"),
       icon: <Puzzle size={14} strokeWidth={1.5} />,
       badge: plugins.length > 0 ? String(plugins.length) : undefined,
     },
@@ -165,10 +168,15 @@ export function SettingsView({
             <Panel>
               <PanelBody style={{ gap: 20, padding: 20 }}>
                 <Field
-                  label="明暗模式"
+                  label={t("settings.colorMode")}
                   hint={
                     mode === "system"
-                      ? `当前跟随系统：${resolvedMode === "dark" ? "暗色" : "亮色"}`
+                      ? t("settings.modeSystemHint", {
+                          mode:
+                            resolvedMode === "dark"
+                              ? t("settings.modeDark")
+                              : t("settings.modeLight"),
+                        })
                       : undefined
                   }
                 >
@@ -177,14 +185,27 @@ export function SettingsView({
                     value={mode}
                     onChange={setMode}
                     options={[
-                      { value: "dark", label: "暗色", icon: <Moon size={13} /> },
-                      { value: "light", label: "亮色", icon: <Sun size={13} /> },
-                      { value: "system", label: "跟随系统", icon: <Monitor size={13} /> },
+                      { value: "dark", label: t("settings.modeDark"), icon: <Moon size={13} /> },
+                      { value: "light", label: t("settings.modeLight"), icon: <Sun size={13} /> },
+                      { value: "system", label: t("settings.modeSystem"), icon: <Monitor size={13} /> },
                     ]}
                   />
                 </Field>
 
-                <Field label="主题预设">
+                <Field label={t("settings.language")}>
+                  <SegmentedControl<LocalePreference>
+                    fullWidth
+                    value={locale}
+                    onChange={setLocale}
+                    options={[
+                      { value: "system", label: t("settings.langSystem") },
+                      { value: "zh-Hans", label: t("settings.langZh") },
+                      { value: "en", label: t("settings.langEn") },
+                    ]}
+                  />
+                </Field>
+
+                <Field label={t("settings.themePreset")}>
                   <div className="zf-theme-grid">
                     {THEME_PRESETS.map((preset) => {
                       const active = preset.id === theme;
@@ -266,7 +287,9 @@ export function SettingsView({
                                 minWidth: 0,
                               }}
                             >
-                              <span className="zf-truncate">{preset.name}</span>
+                              <span className="zf-truncate">
+                                {resolvedLocale === "en" ? preset.subtitle : preset.name}
+                              </span>
                             </div>
                             {active ? (
                               <Badge variant="accent">
@@ -282,14 +305,14 @@ export function SettingsView({
                   </div>
                 </Field>
 
-                <Field label="信息密度">
+                <Field label={t("settings.density")}>
                   <SegmentedControl<DensityMode>
                     fullWidth
                     value={density}
                     onChange={setDensity}
                     options={[
-                      { value: "comfortable", label: "标准" },
-                      { value: "compact", label: "紧凑" },
+                      { value: "comfortable", label: t("settings.densityComfortable") },
+                      { value: "compact", label: t("settings.densityCompact") },
                     ]}
                   />
                 </Field>
@@ -306,14 +329,15 @@ export function SettingsView({
                       color: "var(--zf-text-muted)",
                     }}
                   >
-                    <span>
-                      <kbd className="zf-kbd">Ctrl+K</kbd> 命令面板 ·{" "}
-                      <kbd className="zf-kbd">Ctrl+,</kbd> 设置 ·{" "}
-                      <kbd className="zf-kbd">Ctrl+Shift+R</kbd> 远程连接
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <Kbd shortcut="commandPalette" /> {t("settings.shortcutCmdk")} ·{" "}
+                      <Kbd shortcut="openSettings" /> {t("settings.shortcutSettings")} ·{" "}
+                      <Kbd shortcut="toggleSidebar" /> {t("settings.shortcutSidebar")} ·{" "}
+                      <Kbd shortcut="remoteConnect" /> {t("settings.shortcutRemote")}
                     </span>
                     {onOpenOnboarding && (
                       <Button variant="secondary" size="sm" onClick={onOpenOnboarding}>
-                        <SlidersHorizontal size={13} strokeWidth={1.5} /> 初始化向导
+                        <SlidersHorizontal size={13} strokeWidth={1.5} /> {t("settings.onboarding")}
                       </Button>
                     )}
                   </div>

@@ -11,7 +11,8 @@ import {
   Workflow,
 } from "lucide-react";
 import type { FlowOverview, WorkspaceRecord } from "../types";
-import { Badge, StatusBadge } from "./ui";
+import { useI18n } from "../i18n";
+import { Badge, Kbd, StatusBadge } from "./ui";
 
 export interface CommandPaletteAction {
   id: string;
@@ -62,6 +63,7 @@ export function CommandPalette({
   onNewSession,
   onAddWorkspace,
 }: Props) {
+  const { t } = useI18n();
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -77,65 +79,67 @@ export function CommandPalette({
     const list: CommandPaletteAction[] = [
       {
         id: "nav-tower",
-        group: "视图",
-        title: "运行态势",
-        subtitle: "跨项目工作流状态与恢复",
+        group: t("cmdk.groupViews"),
+        title: t("nav.tower"),
+        subtitle: t("cmdk.towerSub"),
         icon: <Activity size={14} strokeWidth={1.5} />,
         keywords: "home dashboard tower overview 总览 看板",
         onSelect: () => onNavigateTab("tower"),
       },
       {
         id: "nav-approvals",
-        group: "视图",
-        title: "决策收件箱",
-        subtitle: "展开计划、产物评审与权限审批",
+        group: t("cmdk.groupViews"),
+        title: t("nav.approvals"),
+        subtitle: t("cmdk.approvalsSub"),
         badge:
-          pendingApprovals > 0 ? <Badge variant="warn">{pendingApprovals} 待处理</Badge> : undefined,
+          pendingApprovals > 0 ? (
+            <Badge variant="warn">{t("cmdk.pendingBadge", { count: pendingApprovals })}</Badge>
+          ) : undefined,
         icon: <CheckSquare size={14} strokeWidth={1.5} />,
         keywords: "approval review gerrit plan gate 审批",
         onSelect: () => onNavigateTab("approvals"),
       },
       {
         id: "nav-ops",
-        group: "视图",
-        title: "运维与度量",
-        subtitle: "健康检查、Worktree、成本与告警",
+        group: t("cmdk.groupViews"),
+        title: t("nav.ops"),
+        subtitle: t("cmdk.opsSub"),
         icon: <HeartPulse size={14} strokeWidth={1.5} />,
         keywords: "ops health watchdog worktree metrics cost webhook feishu dingtalk slack 运维 度量 告警",
         onSelect: () => onNavigateTab("ops"),
       },
       {
         id: "nav-studio",
-        group: "视图",
-        title: "编排工坊",
-        subtitle: "可视化编排与试跑工作流",
+        group: t("cmdk.groupViews"),
+        title: t("nav.studio"),
+        subtitle: t("cmdk.studioSub"),
         icon: <Workflow size={14} strokeWidth={1.5} />,
         keywords: "studio editor yaml dag 编排",
         onSelect: () => onNavigateTab("studio"),
       },
       {
         id: "nav-market",
-        group: "视图",
-        title: "资产集市",
-        subtitle: "工作流与智能体资产管理",
+        group: t("cmdk.groupViews"),
+        title: t("nav.market"),
+        subtitle: t("cmdk.marketSub"),
         icon: <Store size={14} strokeWidth={1.5} />,
         keywords: "market assets plugin workflow agent 资产集市 市场 插件",
         onSelect: () => onNavigateTab("market"),
       },
       {
         id: "nav-settings",
-        group: "视图",
-        title: "设置",
-        subtitle: "外观、运行时、智能体与插件",
+        group: t("cmdk.groupViews"),
+        title: t("nav.settings"),
+        subtitle: t("cmdk.settingsSub"),
         icon: <Settings size={14} strokeWidth={1.5} />,
-        keywords: "settings runtime agent skill mcp 设置",
+        keywords: "settings runtime agent skill mcp language theme 设置 语言",
         onSelect: () => onNavigateTab("settings"),
       },
       {
         id: "act-add-ws",
-        group: "操作",
-        title: "添加项目",
-        subtitle: "绑定本地或远端仓库",
+        group: t("cmdk.groupActions"),
+        title: t("nav.addProject"),
+        subtitle: t("cmdk.addProjectSub"),
         icon: <FolderPlus size={14} strokeWidth={1.5} />,
         keywords: "add workspace project 添加 项目",
         onSelect: onAddWorkspace,
@@ -145,8 +149,8 @@ export function CommandPalette({
     for (const ws of workspaces) {
       list.push({
         id: `new-session-${ws.id}`,
-        group: "快捷发起工作流",
-        title: `在「${ws.name}」中发起新工作流`,
+        group: t("cmdk.groupStart"),
+        title: `${ws.name} · ${t("nav.newSession")}`,
         subtitle: ws.root_path,
         icon: <Play size={14} />,
         keywords: `start new flow ${ws.name}`,
@@ -158,7 +162,7 @@ export function CommandPalette({
       const title = getTitle(o);
       list.push({
         id: `flow-${o.flow.flow_id}`,
-        group: "活跃与历史工作流",
+        group: t("cmdk.groupFlows"),
         title,
         subtitle: `${o.workspace_name} · ${o.flow.workflow_name} (${o.flow.flow_id})`,
         badge: <StatusBadge status={o.flow.status} />,
@@ -177,6 +181,7 @@ export function CommandPalette({
     onOpenFlow,
     onNewSession,
     onAddWorkspace,
+    t,
   ]);
 
   const filtered = useMemo(() => {
@@ -234,7 +239,7 @@ export function CommandPalette({
             ref={inputRef}
             type="text"
             className="zf-cmdk-input"
-            placeholder="搜索工作流、项目或命令"
+            placeholder={t("cmdk.placeholder")}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -243,7 +248,7 @@ export function CommandPalette({
 
         <div className="zf-cmdk-list">
           {filtered.length === 0 ? (
-            <div className="zf-cmdk-empty">未找到匹配项</div>
+            <div className="zf-cmdk-empty">{t("cmdk.empty")}</div>
           ) : (
             filtered.map((item, idx) => (
               <button
@@ -271,13 +276,13 @@ export function CommandPalette({
 
         <div className="zf-cmdk-footer">
           <span>
-            <kbd className="zf-kbd">↑</kbd> <kbd className="zf-kbd">↓</kbd> 选择
+            <kbd className="zf-kbd">↑</kbd> <kbd className="zf-kbd">↓</kbd> {t("cmdk.select")}
           </span>
           <span>
-            <kbd className="zf-kbd">Enter</kbd> 执行
+            <kbd className="zf-kbd">Enter</kbd> {t("cmdk.run")}
           </span>
           <span>
-            <kbd className="zf-kbd">Ctrl+K</kbd> 随时唤起
+            <Kbd shortcut="commandPalette" /> {t("cmdk.toggleHint")}
           </span>
         </div>
       </div>

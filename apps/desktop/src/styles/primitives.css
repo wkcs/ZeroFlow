@@ -87,6 +87,18 @@
   border-color: var(--zf-accent-hover);
 }
 
+.zf-btn-primary .zf-kbd {
+  background: rgba(0, 0, 0, 0.14);
+  border-color: rgba(0, 0, 0, 0.2);
+  color: inherit;
+}
+
+[data-mode="light"] .zf-btn-primary .zf-kbd {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.28);
+  color: inherit;
+}
+
 .zf-btn-secondary {
   background: var(--zf-bg-elevated);
   border-color: var(--zf-border-default);

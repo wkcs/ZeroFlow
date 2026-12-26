@@ -11,6 +11,13 @@
           var mode = localStorage.getItem("zeroflow.appearance") || "dark";
           var theme = localStorage.getItem("zeroflow.theme") || "codex";
           var density = localStorage.getItem("zeroflow.density") || "comfortable";
+          var localePref = localStorage.getItem("zeroflow.locale") || "system";
+          var resolvedLocale =
+            localePref === "zh-Hans" || localePref === "en"
+              ? localePref
+              : (navigator.language || "").toLowerCase().startsWith("en")
+              ? "en"
+              : "zh-Hans";
           var resolved =
             mode === "system"
               ? window.matchMedia("(prefers-color-scheme: dark)").matches
@@ -19,7 +26,12 @@
               : mode === "light"
               ? "light"
               : "dark";
+          var plat = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "";
+          var platLower = String(plat).toLowerCase();
+          var os = platLower.indexOf("mac") !== -1 ? "macos" : platLower.indexOf("win") !== -1 ? "windows" : "linux";
           var root = document.documentElement;
+          root.lang = resolvedLocale;
+          root.dataset.os = os;
           root.dataset.mode = resolved;
           root.dataset.theme = theme;
           root.dataset.density = density;

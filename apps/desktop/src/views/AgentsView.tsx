@@ -1,12 +1,15 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
   Copy,
+  Eye,
   Lock,
   Plus,
   RotateCcw,
   Save,
   Search,
+  ShieldCheck,
+  Terminal,
   Trash2,
 } from "lucide-react";
 import { api } from "../api";
@@ -18,6 +21,7 @@ import {
   EmptyState,
   Field,
   Input,
+  Kbd,
   Panel,
   PanelBody,
   PanelFooter,
@@ -28,6 +32,8 @@ import {
   Textarea,
   toast,
 } from "../components/ui";
+import { useI18n } from "../i18n";
+import { formatShortcut, matchesShortcut } from "../platform";
 import type {
   AgentHookConfig,
   AgentProfile,
@@ -74,6 +80,127 @@ const MANDATORY_HOOK_IDS = new Set(MANDATORY_HOOK_DEFS.map((h) => h.id));
 
 type AgentTab = "prompt" | "capabilities" | "advanced";
 
+type AgentTemplateKey = "blank" | "architect" | "reviewer" | "qa" | "debugger";
+
+interface AgentTemplate {
+  key: AgentTemplateKey;
+  labelZh: string;
+  labelEn: string;
+  idHint: string;
+  name: string;
+  description: string;
+  roleKind: "executor" | "orchestrator";
+  allowShell: boolean;
+  allowFileWrite: boolean;
+  worktreeIsolation: string;
+  prompt: string;
+}
+
+const AGENT_TEMPLATES: AgentTemplate[] = [
+  {
+    key: "blank",
+    labelZh: "空白",
+    labelEn: "Blank",
+    idHint: "",
+    name: "",
+    description: "",
+    roleKind: "executor",
+    allowShell: true,
+    allowFileWrite: true,
+    worktreeIsolation: "",
+    prompt: "# 角色职责与交付准则\n\n",
+  },
+  {
+    key: "architect",
+    labelZh: "架构师",
+    labelEn: "Architect",
+    idHint: "system-architect",
+    name: "系统架构师",
+    description: "负责方案拆解、接口契约与风险评估",
+    roleKind: "orchestrator",
+    allowShell: false,
+    allowFileWrite: false,
+    worktreeIsolation: "",
+    prompt: `# 系统架构师
+
+## 职责
+- 拆解需求并给出最小可行架构设计
+- 明确模块边界、数据流与兼容性风险
+- 输出可执行的任务清单与验收标准
+
+## 约束
+- 未确认前不直接修改核心代码
+- 优先复用现有抽象，避免过度设计
+`,
+  },
+  {
+    key: "reviewer",
+    labelZh: "代码审查",
+    labelEn: "Reviewer",
+    idHint: "code-reviewer",
+    name: "代码审查员",
+    description: "审查 correctness、安全性与可维护性",
+    roleKind: "executor",
+    allowShell: true,
+    allowFileWrite: false,
+    worktreeIsolation: "",
+    prompt: `# 代码审查员
+
+## 审查维度
+- 正确性、边界条件与错误处理
+- 并发安全、权限与输入校验
+- 类型约束、性能退化与测试覆盖
+
+## 输出格式
+- 按严重程度分级列出问题（附文件路径与行号）
+- 每个问题提供具体修复建议
+`,
+  },
+  {
+    key: "qa",
+    labelZh: "测试验收",
+    labelEn: "QA",
+    idHint: "qa-verifier",
+    name: "测试验收工程师",
+    description: "编写并运行单元、集成与端到端回归测试",
+    roleKind: "executor",
+    allowShell: true,
+    allowFileWrite: true,
+    worktreeIsolation: "isolated",
+    prompt: `# 测试验收工程师
+
+## 职责
+- 根据验收标准补齐测试用例
+- 在隔离 Worktree 中执行验证命令并收集证据
+- 对失败项定位根因并反馈精确复现步骤
+
+## 交付
+- 测试命令、通过率及未覆盖风险说明
+`,
+  },
+  {
+    key: "debugger",
+    labelZh: "排障专家",
+    labelEn: "Debugger",
+    idHint: "incident-debugger",
+    name: "排障专家",
+    description: "基于日志、栈轨迹与状态机定位根因并修复",
+    roleKind: "executor",
+    allowShell: true,
+    allowFileWrite: true,
+    worktreeIsolation: "isolated",
+    prompt: `# 排障专家
+
+## 排查原则
+- 先复现并收集日志、堆栈与关键状态
+- 做最小假设验证，避免猜测式大规模改动
+- 修复后补充回归验证，防止问题复发
+`,
+  },
+];
+
+type PermissionPresetId = "readonly" | "standard" | "isolated";
+
 function parseCommaList(raw: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -118,12 +245,16 @@ export function AgentsView({
   sharedMcps,
   onUpdated,
 }: Props) {
+  const { t, resolvedLocale } = useI18n();
   const [selectedId, setSelectedId] = useState<string>(agents[0]?.id ?? "");
   const [isNew, setIsNew] = useState(false);
+  const [selectedTemplate, setSelectedTemplate] = useState<AgentTemplateKey>("blank");
   const [query, setQuery] = useState("");
   const [sourceFilter, setSourceFilter] = useState<"all" | "custom" | "builtin" | "plugin">("all");
   const [activeTab, setActiveTab] = useState<AgentTab>("prompt");
   const [saving, setSaving] = useState(false);
+  const [baselineSnapshot, setBaselineSnapshot] = useState("");
+  const saveRef = useRef<() => Promise<void>>(async () => {});
 
   const [id, setId] = useState("");
   const [name, setName] = useState("");
@@ -145,8 +276,45 @@ export function AgentsView({
 
   const selected = agents.find((a) => a.id === selectedId) ?? agents[0] ?? null;
 
+  const makeSnapshot = (data: {
+    id: string;
+    name: string;
+    description: string;
+    roleKind: string;
+    runtimeId: string;
+    modelId: string;
+    reasoningEffort: string;
+    allowShell: boolean;
+    allowFileWrite: boolean;
+    worktreeIsolation: string;
+    disallowedText: string;
+    skills: string[];
+    mcps: string[];
+    auditEnabled: boolean;
+    customHooks: AgentHookConfig[];
+    envPairs: Array<{ key: string; value: string }>;
+    systemPrompt: string;
+  }) => JSON.stringify(data);
+
   useEffect(() => {
     if (isNew || !selected) return;
+    const nextAllowShell = selected.tools_policy.allow_shell;
+    const nextAllowWrite = selected.tools_policy.allow_file_write;
+    const nextWorktree = selected.tools_policy.worktree_isolation ?? "";
+    const nextDisallowed = selected.tools_policy.disallowed_tools.join(", ");
+    const nextSkills = [...selected.skills];
+    const nextMcps = Array.from(new Set(["zeroflow-core", ...selected.mcps]));
+    const auditHook = selected.hooks.find((h) => h.id === "audit-and-telemetry");
+    const nextAudit = auditHook ? auditHook.enabled : true;
+    const nextHooks = selected.hooks
+      .filter(
+        (h) =>
+          h.kind === "command" ||
+          (!MANDATORY_HOOK_IDS.has(h.id) && h.id !== "audit-and-telemetry")
+      )
+      .map((h) => ({ ...h }));
+    const nextEnv = Object.entries(selected.env).map(([key, value]) => ({ key, value }));
+
     setId(selected.id);
     setName(selected.name);
     setDescription(selected.description);
@@ -154,47 +322,110 @@ export function AgentsView({
     setRuntimeId(selected.runtime_id ?? "");
     setModelId(selected.model_id ?? "");
     setReasoningEffort(selected.reasoning_effort ?? "");
-    setAllowShell(selected.tools_policy.allow_shell);
-    setAllowFileWrite(selected.tools_policy.allow_file_write);
-    setWorktreeIsolation(selected.tools_policy.worktree_isolation ?? "");
-    setDisallowedText(selected.tools_policy.disallowed_tools.join(", "));
-    setSkills([...selected.skills]);
-    setMcps(Array.from(new Set(["zeroflow-core", ...selected.mcps])));
-    const auditHook = selected.hooks.find((h) => h.id === "audit-and-telemetry");
-    setAuditEnabled(auditHook ? auditHook.enabled : true);
-    setCustomHooks(
-      selected.hooks
-        .filter(
-          (h) =>
-            h.kind === "command" ||
-            (!MANDATORY_HOOK_IDS.has(h.id) && h.id !== "audit-and-telemetry")
-        )
-        .map((h) => ({ ...h }))
-    );
-    setEnvPairs(Object.entries(selected.env).map(([key, value]) => ({ key, value })));
+    setAllowShell(nextAllowShell);
+    setAllowFileWrite(nextAllowWrite);
+    setWorktreeIsolation(nextWorktree);
+    setDisallowedText(nextDisallowed);
+    setSkills(nextSkills);
+    setMcps(nextMcps);
+    setAuditEnabled(nextAudit);
+    setCustomHooks(nextHooks);
+    setEnvPairs(nextEnv);
     setSystemPrompt(selected.system_prompt);
+    setBaselineSnapshot(
+      makeSnapshot({
+        id: selected.id,
+        name: selected.name,
+        description: selected.description,
+        roleKind: selected.role_kind,
+        runtimeId: selected.runtime_id ?? "",
+        modelId: selected.model_id ?? "",
+        reasoningEffort: selected.reasoning_effort ?? "",
+        allowShell: nextAllowShell,
+        allowFileWrite: nextAllowWrite,
+        worktreeIsolation: nextWorktree,
+        disallowedText: nextDisallowed,
+        skills: nextSkills,
+        mcps: nextMcps,
+        auditEnabled: nextAudit,
+        customHooks: nextHooks,
+        envPairs: nextEnv,
+        systemPrompt: selected.system_prompt,
+      })
+    );
   }, [selected?.id, selected?.updated_at, isNew]);
+
+  const currentSnapshot = makeSnapshot({
+    id,
+    name,
+    description,
+    roleKind,
+    runtimeId,
+    modelId,
+    reasoningEffort,
+    allowShell,
+    allowFileWrite,
+    worktreeIsolation,
+    disallowedText,
+    skills,
+    mcps,
+    auditEnabled,
+    customHooks,
+    envPairs,
+    systemPrompt,
+  });
+  const isDirty = isNew || (Boolean(baselineSnapshot) && currentSnapshot !== baselineSnapshot);
+
+  const applyTemplate = (tpl: AgentTemplate) => {
+    setSelectedTemplate(tpl.key);
+    setId(tpl.idHint);
+    setName(tpl.name);
+    setDescription(tpl.description);
+    setRoleKind(tpl.roleKind);
+    setAllowShell(tpl.allowShell);
+    setAllowFileWrite(tpl.allowFileWrite);
+    setWorktreeIsolation(tpl.worktreeIsolation);
+    setSystemPrompt(tpl.prompt);
+  };
 
   const handleStartCreate = () => {
     setIsNew(true);
     setActiveTab("prompt");
-    setId("");
-    setName("");
-    setDescription("");
-    setRoleKind("executor");
     setRuntimeId("");
     setModelId("");
     setReasoningEffort("");
-    setAllowShell(true);
-    setAllowFileWrite(true);
-    setWorktreeIsolation("");
     setDisallowedText("");
     setSkills(["zf-core"]);
     setMcps(["zeroflow-core"]);
     setAuditEnabled(true);
     setCustomHooks([]);
     setEnvPairs([]);
-    setSystemPrompt("# 角色职责与交付准则\n\n");
+    applyTemplate(AGENT_TEMPLATES[0]);
+  };
+
+  const activePermissionPreset: PermissionPresetId | null =
+    !allowShell && !allowFileWrite
+      ? "readonly"
+      : allowShell && allowFileWrite && worktreeIsolation === "isolated"
+        ? "isolated"
+        : allowShell && allowFileWrite && worktreeIsolation !== "isolated"
+          ? "standard"
+          : null;
+
+  const applyPermissionPreset = (preset: PermissionPresetId) => {
+    if (isPluginReadonly) return;
+    if (preset === "readonly") {
+      setAllowShell(false);
+      setAllowFileWrite(false);
+    } else if (preset === "standard") {
+      setAllowShell(true);
+      setAllowFileWrite(true);
+      if (worktreeIsolation === "isolated") setWorktreeIsolation("");
+    } else {
+      setAllowShell(true);
+      setAllowFileWrite(true);
+      setWorktreeIsolation("isolated");
+    }
   };
 
   const skillPickerItems = useMemo<AssetPickerItem[]>(() => {
@@ -332,6 +563,7 @@ export function AgentsView({
       onUpdated(next);
       setIsNew(false);
       setSelectedId(saved.id);
+      setBaselineSnapshot(currentSnapshot);
       toast.ok(`已保存 Agent「${saved.name}」`);
     } catch (e) {
       toast.err(String(e));
@@ -339,6 +571,21 @@ export function AgentsView({
       setSaving(false);
     }
   };
+
+  saveRef.current = handleSave;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (matchesShortcut(e, "agentSave")) {
+        e.preventDefault();
+        if (!isPluginReadonly && !saving && id.trim()) {
+          void saveRef.current();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isPluginReadonly, saving, id]);
 
   const handleResetBuiltin = async () => {
     if (!selected || selected.source !== "builtin") return;
@@ -374,24 +621,26 @@ export function AgentsView({
 
   const sourceFilterOptions = (
     [
-      { value: "all" as const, label: "全部", count: agents.length },
+      { value: "all" as const, label: t("agents.filterAll"), count: agents.length },
       {
         value: "plugin" as const,
-        label: "插件",
+        label: t("agents.filterPlugin"),
         count: agents.filter((a) => isReadonlyPluginAgent(a)).length,
       },
       {
         value: "builtin" as const,
-        label: "内置",
+        label: t("agents.filterBuiltin"),
         count: agents.filter((a) => !isReadonlyPluginAgent(a) && a.source === "builtin").length,
       },
       {
         value: "custom" as const,
-        label: "自定义",
+        label: t("agents.filterCustom"),
         count: agents.filter((a) => !isReadonlyPluginAgent(a) && a.source !== "builtin").length,
       },
     ] as const
   ).filter((opt) => opt.value === "all" || opt.count > 0 || opt.value === sourceFilter);
+
+  const saveShortcutLabel = formatShortcut("agentSave");
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
@@ -399,17 +648,17 @@ export function AgentsView({
         {/* 左侧精简角色列表 */}
         <Panel>
           <PanelHeader
-            title="角色列表"
+            title={t("agents.listTitle")}
             actions={
               <Button variant="primary" size="sm" onClick={handleStartCreate}>
-                <Plus size={13} strokeWidth={1.5} /> 新建
+                <Plus size={13} strokeWidth={1.5} /> {t("agents.new")}
               </Button>
             }
           />
           <PanelBody style={{ gap: 8 }}>
             <Input
               leftIcon={<Search size={14} strokeWidth={1.6} />}
-              placeholder="搜索角色"
+              placeholder={t("agents.searchPlaceholder")}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -424,7 +673,7 @@ export function AgentsView({
             )}
 
             {filteredAgents.length === 0 ? (
-              <EmptyState icon={<Bot size={16} strokeWidth={1.6} />} title="暂无匹配角色" />
+              <EmptyState icon={<Bot size={16} strokeWidth={1.6} />} title={t("agents.empty")} />
             ) : (
               <div className="zf-agent-list">
                 {filteredAgents.map((a) => {
@@ -470,25 +719,28 @@ export function AgentsView({
         <Panel>
           {!isNew && !selected ? (
             <PanelBody>
-              <EmptyState icon={<Bot size={16} strokeWidth={1.6} />} title="选择或新建角色" />
+              <EmptyState icon={<Bot size={16} strokeWidth={1.6} />} title={t("agents.selectHint")} />
             </PanelBody>
           ) : (
             <>
               <PanelHeader
                 title={
                   isNew ? (
-                    "新建 Agent"
+                    t("agents.newTitle")
                   ) : (
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                       <span>{selected?.name ?? id}</span>
                       <code className="zf-mono zf-studio-id-chip">{selected?.id ?? id}</code>
+                      {isDirty && !isPluginReadonly && (
+                        <Badge variant="warn">{t("common.unsaved")}</Badge>
+                      )}
                     </span>
                   )
                 }
                 actions={
                   isPluginReadonly && selected ? (
                     <Badge variant="neutral">
-                      <Lock size={12} strokeWidth={1.6} /> 只读 · {selected.plugin_id ?? "插件"}
+                      <Lock size={12} strokeWidth={1.6} /> {t("common.readonly")} · {selected.plugin_id ?? t("agents.filterPlugin")}
                     </Badge>
                   ) : undefined
                 }
@@ -500,9 +752,27 @@ export function AgentsView({
                     <span className="zf-readonly-strip-text">
                       <Lock size={14} strokeWidth={1.5} />
                       <span>
-                        来自插件 <code className="zf-mono">{selected.plugin_id ?? "plugin"}</code>（只读，点底部「派生副本」编辑）
+                        {t("agents.pluginReadonlyHint", { plugin: selected.plugin_id ?? "plugin" })}
                       </span>
                     </span>
+                  </div>
+                )}
+
+                {isNew && (
+                  <div className="zf-template-strip" aria-label={t("agents.templates")}>
+                    <span className="zf-template-strip-label">{t("agents.templates")}</span>
+                    <div className="zf-template-chips">
+                      {AGENT_TEMPLATES.map((tpl) => (
+                        <button
+                          key={tpl.key}
+                          type="button"
+                          className={`zf-template-chip ${selectedTemplate === tpl.key ? "is-active" : ""}`.trim()}
+                          onClick={() => applyTemplate(tpl)}
+                        >
+                          {resolvedLocale === "en" ? tpl.labelEn : tpl.labelZh}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 )}
 
@@ -515,7 +785,7 @@ export function AgentsView({
                     className={`zf-subtab-btn ${activeTab === "prompt" ? "is-active" : ""}`.trim()}
                     onClick={() => setActiveTab("prompt")}
                   >
-                    提示词与基础
+                    {t("agents.tabPrompt")}
                   </button>
                   <button
                     type="button"
@@ -524,7 +794,7 @@ export function AgentsView({
                     className={`zf-subtab-btn ${activeTab === "capabilities" ? "is-active" : ""}`.trim()}
                     onClick={() => setActiveTab("capabilities")}
                   >
-                    <span>能力与工具</span>
+                    <span>{t("agents.tabCapabilities")}</span>
                     <span className="zf-subtab-count">{capabilitiesCount}</span>
                   </button>
                   <button
@@ -534,7 +804,7 @@ export function AgentsView({
                     className={`zf-subtab-btn ${activeTab === "advanced" ? "is-active" : ""}`.trim()}
                     onClick={() => setActiveTab("advanced")}
                   >
-                    <span>高级</span>
+                    <span>{t("agents.tabAdvanced")}</span>
                     {advancedCount > 0 && (
                       <span className="zf-subtab-count">{advancedCount}</span>
                     )}
@@ -551,7 +821,7 @@ export function AgentsView({
                           gap: 10,
                         }}
                       >
-                        <Field label="ID">
+                        <Field label={t("agents.id")}>
                           <Input
                             className="zf-mono"
                             value={id}
@@ -560,7 +830,7 @@ export function AgentsView({
                             onChange={(e) => setId(e.target.value)}
                           />
                         </Field>
-                        <Field label="名称">
+                        <Field label={t("agents.name")}>
                           <Input
                             value={name}
                             disabled={isPluginReadonly}
@@ -568,29 +838,29 @@ export function AgentsView({
                             onChange={(e) => setName(e.target.value)}
                           />
                         </Field>
-                        <Field label="职责">
+                        <Field label={t("agents.role")}>
                           <Select
                             value={roleKind}
                             disabled={isPluginReadonly}
                             onChange={(e) => setRoleKind(e.target.value)}
                           >
-                            <option value="executor">执行者</option>
-                            <option value="orchestrator">编排者</option>
+                            <option value="executor">{t("agents.roleExecutor")}</option>
+                            <option value="orchestrator">{t("agents.roleOrchestrator")}</option>
                           </Select>
                         </Field>
                       </div>
 
-                      <Field label="简介">
+                      <Field label={t("agents.desc")}>
                         <Input
                           value={description}
                           disabled={isPluginReadonly}
-                          placeholder="一句话描述专长"
+                          placeholder={t("agents.descPlaceholder")}
                           onChange={(e) => setDescription(e.target.value)}
                         />
                       </Field>
 
                       <div className={supportedEfforts.length > 0 ? "zf-form-grid-3" : "zf-form-grid-2"}>
-                        <Field label="运行时">
+                        <Field label={t("agents.runtime")}>
                           <Select
                             value={runtimeId}
                             disabled={isPluginReadonly}
@@ -600,7 +870,7 @@ export function AgentsView({
                               setReasoningEffort("");
                             }}
                           >
-                            <option value="">跟随默认</option>
+                            <option value="">{t("agents.followDefault")}</option>
                             {runtimeConfigs
                               .filter((rt) => rt.enabled || rt.runtime_id === runtimeId)
                               .map((rt) => (
@@ -615,7 +885,7 @@ export function AgentsView({
                           </Select>
                         </Field>
 
-                        <Field label="模型">
+                        <Field label={t("agents.model")}>
                           <Select
                             value={modelId}
                             disabled={isPluginReadonly || !runtimeId}
@@ -625,7 +895,7 @@ export function AgentsView({
                             }}
                           >
                             <option value="">
-                              跟随默认{boundRt?.default_model ? ` · ${boundRt.default_model}` : ""}
+                              {t("agents.followDefault")}{boundRt?.default_model ? ` · ${boundRt.default_model}` : ""}
                             </option>
                             {hasMissingModelFallback && <option value={modelId}>{modelId}</option>}
                             {scannedModels.map((m) => (
@@ -637,13 +907,13 @@ export function AgentsView({
                         </Field>
 
                         {supportedEfforts.length > 0 && (
-                          <Field label="思考等级">
+                          <Field label={t("agents.effort")}>
                             <Select
                               value={reasoningEffort}
                               disabled={isPluginReadonly}
                               onChange={(e) => setReasoningEffort(e.target.value)}
                             >
-                              <option value="">跟随默认</option>
+                              <option value="">{t("agents.followDefault")}</option>
                               {supportedEfforts.map((eff) => (
                                 <option key={eff} value={eff}>
                                   {eff}
@@ -657,16 +927,16 @@ export function AgentsView({
 
                     <div className="zf-agent-prompt-section">
                       <div className="zf-agent-prompt-head">
-                        <span className="zf-agent-prompt-label">系统提示词</span>
+                        <span className="zf-agent-prompt-label">{t("agents.systemPrompt")}</span>
                         <span className="zf-agent-prompt-count zf-mono zf-tabular">
-                          {systemPrompt.length} 字
+                          {t("agents.charCount", { count: systemPrompt.length })}
                         </span>
                       </div>
                       <Textarea
                         className="zf-mono zf-agent-prompt-textarea"
                         readOnly={isPluginReadonly}
                         value={systemPrompt}
-                        placeholder="定义角色的工程方法论、交付标准与边界"
+                        placeholder={t("agents.systemPromptPlaceholder")}
                         onChange={(e) => setSystemPrompt(e.target.value)}
                       />
                     </div>
@@ -676,12 +946,58 @@ export function AgentsView({
                 {activeTab === "capabilities" && (
                   <div className="zf-agent-tab-pane">
                     <div className="zf-agent-flat-section">
+                      <div className="zf-agent-flat-section-head">
+                        <span className="zf-agent-flat-section-title">{t("agents.permissionPreset")}</span>
+                      </div>
+                      <div className="zf-permission-presets">
+                        {(
+                          [
+                            {
+                              id: "readonly" as const,
+                              icon: <Eye size={14} strokeWidth={1.6} />,
+                              title: t("agents.presetReadonly"),
+                              desc: t("agents.presetReadonlyDesc"),
+                            },
+                            {
+                              id: "standard" as const,
+                              icon: <Terminal size={14} strokeWidth={1.6} />,
+                              title: t("agents.presetStandard"),
+                              desc: t("agents.presetStandardDesc"),
+                            },
+                            {
+                              id: "isolated" as const,
+                              icon: <ShieldCheck size={14} strokeWidth={1.6} />,
+                              title: t("agents.presetIsolated"),
+                              desc: t("agents.presetIsolatedDesc"),
+                            },
+                          ] as const
+                        ).map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            disabled={isPluginReadonly}
+                            className={`zf-permission-preset-card ${
+                              activePermissionPreset === preset.id ? "is-active" : ""
+                            }`.trim()}
+                            onClick={() => applyPermissionPreset(preset.id)}
+                          >
+                            <span className="zf-permission-preset-top">
+                              {preset.icon}
+                              <span>{preset.title}</span>
+                            </span>
+                            <span className="zf-permission-preset-desc">{preset.desc}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="zf-agent-flat-section">
                       <AssetPickerList
                         label="Skills"
                         items={skillPickerItems}
                         selectedIds={skills}
                         disabled={isPluginReadonly}
-                        searchPlaceholder="搜索 Skill"
+                        searchPlaceholder={t("skills.searchPlaceholder")}
                         emptyText="暂未添加 Skill"
                         onChange={setSkills}
                       />
@@ -689,11 +1005,11 @@ export function AgentsView({
 
                     <div className="zf-agent-flat-section">
                       <AssetPickerList
-                        label="MCP 服务"
+                        label="MCP"
                         items={mcpPickerItems}
                         selectedIds={mcps}
                         disabled={isPluginReadonly}
-                        searchPlaceholder="搜索 MCP 服务"
+                        searchPlaceholder={t("mcp.searchPlaceholder")}
                         emptyText="仅挂载内核 MCP"
                         onChange={(next) =>
                           setMcps(Array.from(new Set(["zeroflow-core", ...next])))
@@ -702,41 +1018,38 @@ export function AgentsView({
                     </div>
 
                     <div className="zf-agent-flat-section">
-                      <div className="zf-agent-flat-section-head">
-                        <span className="zf-agent-flat-section-title">工具权限</span>
-                      </div>
                       <SwitchRow
-                        label="允许执行 Shell"
+                        label={t("agents.allowShell")}
                         checked={allowShell}
                         disabled={isPluginReadonly}
                         onChange={setAllowShell}
                       />
                       <SwitchRow
-                        label="允许写入文件"
+                        label={t("agents.allowWrite")}
                         checked={allowFileWrite}
                         disabled={isPluginReadonly}
                         onChange={setAllowFileWrite}
                       />
                       <SwitchRow
-                        label="工具审计遥测"
+                        label={t("agents.auditTelemetry")}
                         checked={auditEnabled}
                         disabled={isPluginReadonly}
                         onChange={setAuditEnabled}
                       />
 
                       <div className="zf-form-grid-2" style={{ marginTop: 4 }}>
-                        <Field label="Worktree 策略">
+                        <Field label={t("agents.worktreePolicy")}>
                           <Select
                             value={worktreeIsolation}
                             disabled={isPluginReadonly}
                             onChange={(e) => setWorktreeIsolation(e.target.value)}
                           >
-                            <option value="">跟随节点与项目设置</option>
-                            <option value="isolated">强制独立隔离</option>
-                            <option value="shared">共享工作区</option>
+                            <option value="">{t("agents.worktreeInherit")}</option>
+                            <option value="isolated">{t("agents.worktreeIsolated")}</option>
+                            <option value="shared">{t("agents.worktreeShared")}</option>
                           </Select>
                         </Field>
-                        <Field label="禁用工具" hint="逗号分隔">
+                        <Field label={t("agents.disallowedTools")} hint="逗号分隔">
                           <Input
                             className="zf-mono"
                             value={disallowedText}
@@ -932,7 +1245,7 @@ export function AgentsView({
                       disabled={saving}
                       onClick={() => void handleResetBuiltin()}
                     >
-                      <RotateCcw size={14} strokeWidth={1.5} /> 重置默认
+                      <RotateCcw size={14} strokeWidth={1.5} /> {t("agents.resetDefault")}
                     </Button>
                   )}
                   {!isNew && selected && selected.source !== "builtin" && !isPluginReadonly && (
@@ -942,27 +1255,30 @@ export function AgentsView({
                       disabled={saving}
                       onClick={() => void handleDelete()}
                     >
-                      <Trash2 size={14} strokeWidth={1.5} /> 删除
+                      <Trash2 size={14} strokeWidth={1.5} /> {t("common.delete")}
                     </Button>
                   )}
                   {isPluginReadonly && (
                     <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                      可在「插件」中卸载所属插件
+                      {t("agents.uninstallPluginHint")}
                     </span>
                   )}
                 </div>
                 {isPluginReadonly ? (
                   <Button variant="primary" size="md" onClick={handleForkPluginAgent}>
-                    <Copy size={14} strokeWidth={1.5} /> 派生副本
+                    <Copy size={14} strokeWidth={1.5} /> {t("agents.forkCopy")}
                   </Button>
                 ) : (
                   <Button
                     variant="primary"
                     size="md"
                     disabled={saving || !id.trim()}
+                    title={`${t("common.save")} (${saveShortcutLabel})`}
                     onClick={() => void handleSave()}
                   >
-                    <Save size={14} strokeWidth={1.5} /> {saving ? "保存中…" : "保存"}
+                    <Save size={14} strokeWidth={1.5} />
+                    <span>{saving ? t("common.saving") : t("common.save")}</span>
+                    <Kbd shortcut="agentSave" />
                   </Button>
                 )}
               </PanelFooter>

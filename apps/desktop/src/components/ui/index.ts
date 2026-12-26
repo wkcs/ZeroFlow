@@ -5,6 +5,7 @@ export { Card, type CardPadding, type CardProps, type CardVariant } from "./Card
 export { CodeBlock } from "./CodeBlock";
 export { EmptyState } from "./EmptyState";
 export { Field, Input, Select, Textarea, type InputProps } from "./Input";
+export { Kbd, type KbdProps } from "./Kbd";
 export { Modal } from "./Modal";
 export { Panel, PanelBody, PanelFooter, PanelHeader } from "./Panel";
 export { SegmentedControl, type SegmentedOption } from "./SegmentedControl";

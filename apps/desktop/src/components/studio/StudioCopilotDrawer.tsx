@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../../api";
+import { formatShortcut, matchesShortcut } from "../../platform";
 import { Badge, Button, SegmentedControl, Select, Textarea, toast } from "../ui";
 import type { RuntimeView, StudioCopilotResult } from "../../types";
 import type { StudioEdgeData, StudioNodeData, StudioWorkflowDoc } from "./studioModel";
@@ -281,7 +282,7 @@ export function StudioCopilotDrawer({
   const handleApply = () => {
     if (!result) return;
     onApplyYaml(result.proposed_yaml, mode === "fresh" ? "replace" : "mutate");
-    toast.ok("已应用编排变更到画布（可按 Ctrl+Z 撤销）");
+    toast.ok(`已应用编排变更到画布（可按 ${formatShortcut("studioUndo")} 撤销）`);
     setResult(null);
     onClose();
   };
@@ -360,7 +361,7 @@ export function StudioCopilotDrawer({
           value={instruction}
           onChange={(e) => setInstruction(e.target.value)}
           onKeyDown={(e) => {
-            if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+            if (matchesShortcut(e, "copilotGenerate")) {
               e.preventDefault();
               void handleGenerate();
             }
@@ -368,7 +369,7 @@ export function StudioCopilotDrawer({
         />
 
         <div className="zf-copilot-action-row">
-          <span className="zf-copilot-hint">Ctrl+Enter 生成</span>
+          <span className="zf-copilot-hint">{formatShortcut("copilotGenerate")} 生成</span>
           <Button
             variant="primary"
             size="md"
@@ -493,7 +494,7 @@ export function StudioCopilotDrawer({
                 丢弃提案
               </Button>
               <Button variant="primary" size="sm" onClick={handleApply}>
-                <Check size={14} /> 应用到画布 (支持 Ctrl+Z)
+                <Check size={14} /> 应用到画布 ({formatShortcut("studioUndo")})
               </Button>
             </div>
           </div>

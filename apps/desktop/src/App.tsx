@@ -45,11 +45,23 @@ import {
   EmptyState,
   Field,
   Input,
+  Kbd,
   Modal,
   Select,
   ToastHost,
   toast,
 } from "./components/ui";
+import { useI18n } from "./i18n";
+import {
+  SHORTCUTS,
+  formatShortcut,
+  getLocalProjectPathPlaceholder,
+  isMacOS,
+  matchesShortcut,
+  setPlatformOSOverride,
+  type ShortcutId,
+} from "./platform";
+import { useTheme } from "./theme/ThemeProvider";
 import type {
   AgentProfile,
   ApprovalRecord,
@@ -115,31 +127,6 @@ function getSessionDisplayTitle(flow: FlowRecord): string {
   return flow.workflow_name || flow.flow_id;
 }
 
-function formatRelativeTime(iso: string): string {
-  const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return "";
-  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 60) return "刚刚";
-  const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return `${mins}m`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}h`;
-  const days = Math.floor(hours / 24);
-  if (days < 30) return `${days}d`;
-  const months = Math.floor(days / 30);
-  if (months < 12) return `${months}mo`;
-  return `${Math.floor(days / 365)}y`;
-}
-
-function sortFlowsByUpdatedDesc(list: FlowRecord[]): FlowRecord[] {
-  return [...list].sort((a, b) => {
-    const ta = Date.parse(a.updated_at || a.created_at) || 0;
-    const tb = Date.parse(b.updated_at || b.created_at) || 0;
-    if (tb !== ta) return tb - ta;
-    return b.flow_id.localeCompare(a.flow_id);
-  });
-}
-
 function statusDotClass(status: string): string | null {
   switch (status) {
     case "running":
@@ -159,6 +146,11 @@ function statusDotClass(status: string): string | null {
 }
 
 export function App() {
+  const { t, formatRelativeTime } = useI18n();
+  const { resolvedMode, setMode } = useTheme();
+  const resolvedModeRef = useRef(resolvedMode);
+  resolvedModeRef.current = resolvedMode;
+
   const [windowContext, setWindowContext] = useState<WindowContext | null>(null);
   const [remoteModalOpen, setRemoteModalOpen] = useState(false);
   const [remoteDirPickerOpen, setRemoteDirPickerOpen] = useState(false);
@@ -170,8 +162,31 @@ export function App() {
   const [focusNodeKey, setFocusNodeKey] = useState<string | null>(null);
   const [cmdPaletteOpen, setCmdPaletteOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => typeof window !== "undefined" && window.innerWidth < 1120
+  );
+  const userToggledSidebarRef = useRef(false);
   const [windowMaximized, setWindowMaximized] = useState(false);
+
+  const toggleSidebar = useCallback(() => {
+    userToggledSidebarRef.current = true;
+    setSidebarCollapsed((prev) => !prev);
+  }, []);
+
+  // 窄屏自动收起侧边栏，宽屏恢复（尊重用户在当前尺寸断点内的手动覆盖）
+  useEffect(() => {
+    let lastCompact = window.innerWidth < 1120;
+    const onResize = () => {
+      const compact = window.innerWidth < 1120;
+      if (compact !== lastCompact) {
+        lastCompact = compact;
+        userToggledSidebarRef.current = false;
+        setSidebarCollapsed(compact);
+      }
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   const studioRef = useRef<WorkflowStudioHandle | null>(null);
   const tabRef = useRef<Tab>(tab);
@@ -284,6 +299,15 @@ export function App() {
       active = false;
     };
   }, [newSessionWsId, selectedMarketKey]);
+
+  const sortFlowsByUpdatedDesc = useCallback((list: FlowRecord[]): FlowRecord[] => {
+    return [...list].sort((a, b) => {
+      const ta = Date.parse(a.updated_at || a.created_at) || 0;
+      const tb = Date.parse(b.updated_at || b.created_at) || 0;
+      if (tb !== ta) return tb - ta;
+      return b.flow_id.localeCompare(a.flow_id);
+    });
+  }, []);
 
   const refreshFlowOverviews = useCallback(async () => {
     setOverviewsLoading(true);
@@ -460,6 +484,9 @@ export function App() {
           status: mergedStatus,
           host_info: mergedStatus.host_info ?? ctx.host_info,
         });
+        if (ctx.mode === "local" && ctx.host_info?.os) {
+          setPlatformOSOverride(ctx.host_info.os);
+        }
         if (ctx.mode === "remote" && ctx.target) {
           const prefix = ctx.target.kind === "wsl" ? "WSL" : "SSH";
           document.title = `ZeroFlow [${prefix}: ${ctx.target.label}]`;
@@ -471,18 +498,81 @@ export function App() {
       }
     })();
 
+    const runActionById = (actionId: string) => {
+      switch (actionId) {
+        case "menu:command-palette":
+          setCmdPaletteOpen((prev) => !prev);
+          break;
+        case "menu:open-settings":
+          runWithStudioGuard(() => setTab((prev) => (prev === "settings" ? "tower" : "settings")));
+          break;
+        case "menu:toggle-sidebar":
+          toggleSidebar();
+          break;
+        case "menu:remote-connect":
+          setRemoteModalOpen((prev) => !prev);
+          break;
+        case "menu:toggle-theme":
+          setMode(resolvedModeRef.current === "dark" ? "light" : "dark");
+          break;
+        case "menu:add-workspace":
+          setWsModalOpen(true);
+          break;
+        case "menu:nav-tower":
+          runWithStudioGuard(() => setTab("tower"));
+          break;
+        case "menu:nav-approvals":
+          runWithStudioGuard(() => setTab("approvals"));
+          break;
+        case "menu:nav-ops":
+          runWithStudioGuard(() => setTab("ops"));
+          break;
+        case "menu:nav-studio":
+          setTab("studio");
+          break;
+        case "menu:nav-market":
+          runWithStudioGuard(() => setTab("market"));
+          break;
+      }
+    };
+
+    if (isTauriEnv()) {
+      void subscribeTauriEvent<string>("zeroflow://menu-action", (actionId) => {
+        if (active) runActionById(actionId);
+      })
+        .then((unlisten) => {
+          if (active) cleanups.push(unlisten);
+          else unlisten();
+        })
+        .catch(() => {});
+    }
+
+    const shortcutMenuMap: Array<[ShortcutId, string]> = [
+      ["commandPalette", "menu:command-palette"],
+      ["openSettings", "menu:open-settings"],
+      ["toggleSidebar", "menu:toggle-sidebar"],
+      ["remoteConnect", "menu:remote-connect"],
+      ["toggleTheme", "menu:toggle-theme"],
+      ["addWorkspace", "menu:add-workspace"],
+      ["navTower", "menu:nav-tower"],
+      ["navApprovals", "menu:nav-approvals"],
+      ["navOps", "menu:nav-ops"],
+      ["navStudio", "menu:nav-studio"],
+      ["navMarket", "menu:nav-market"],
+    ];
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setCmdPaletteOpen((prev) => !prev);
-      } else if ((e.ctrlKey || e.metaKey) && e.key === ",") {
-        e.preventDefault();
-        runWithStudioGuard(() => {
-          setTab((prev) => (prev === "settings" ? "tower" : "settings"));
-        });
-      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "r") {
-        e.preventDefault();
-        setRemoteModalOpen((prev) => !prev);
+      const macNativeMenu = isTauriEnv() && isMacOS();
+      for (const [shortcutId, menuActionId] of shortcutMenuMap) {
+        const def = SHORTCUTS[shortcutId];
+        if (macNativeMenu && "menuOwnedOnMac" in def && def.menuOwnedOnMac) {
+          continue;
+        }
+        if (matchesShortcut(e, shortcutId)) {
+          e.preventDefault();
+          runActionById(menuActionId);
+          return;
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -512,7 +602,7 @@ export function App() {
       window.removeEventListener("keydown", onKeyDown);
       for (const fn of cleanups) fn();
     };
-  }, [runWithStudioGuard]);
+  }, [runWithStudioGuard, setMode, toggleSidebar]);
 
   // 仅当当前窗口绑定的后端（本地或对应远端机器）就绪后，才拉取工作台资源与订阅业务事件
   useEffect(() => {
@@ -688,25 +778,25 @@ export function App() {
   const titlebarContext = (() => {
     switch (tab) {
       case "tower":
-        return { sub: null, title: "运行态势" };
+        return { sub: null, title: t("nav.tower") };
       case "flow":
         return {
           sub: activeWs?.name ?? null,
           title: activeFlow ? getSessionDisplayTitle(activeFlow) : null,
         };
       case "approvals":
-        return { sub: null, title: "决策收件箱" };
+        return { sub: null, title: t("nav.approvals") };
       case "ops":
-        return { sub: null, title: "运维与度量" };
+        return { sub: null, title: t("nav.ops") };
       case "studio":
         return {
           sub: null,
-          title: studioDirty ? "编排工坊 · 未发布" : "编排工坊",
+          title: studioDirty ? t("nav.studioDirty") : t("nav.studio"),
         };
       case "market":
-        return { sub: null, title: "资产集市" };
+        return { sub: null, title: t("nav.market") };
       case "settings":
-        return { sub: null, title: "设置" };
+        return { sub: null, title: t("nav.settings") };
     }
   })();
 
@@ -722,7 +812,7 @@ export function App() {
     >
       <WindowTitleBar
         sidebarCollapsed={sidebarCollapsed}
-        onToggleSidebar={() => setSidebarCollapsed((prev) => !prev)}
+        onToggleSidebar={toggleSidebar}
         contextSub={titlebarContext.sub}
         contextTitle={titlebarContext.title}
         onMaximizedChange={setWindowMaximized}
@@ -764,38 +854,38 @@ export function App() {
               <button
                 type="button"
                 className="zf-sidebar-cmdk-btn"
-                title="打开全局命令面板 (Ctrl+K)"
+                title={`${t("nav.searchCommands")} (${formatShortcut("commandPalette")})`}
                 onClick={() => setCmdPaletteOpen(true)}
               >
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                   <Command size={12} />
-                  <span>搜索命令</span>
+                  <span>{t("nav.searchCommands")}</span>
                 </span>
-                <kbd className="zf-kbd">Ctrl+K</kbd>
+                <Kbd shortcut="commandPalette" />
               </button>
             )}
 
             <button
               type="button"
-              title="运行态势"
+              title={`${t("nav.tower")} (${formatShortcut("navTower")})`}
               className={`zf-nav-item ${tab === "tower" ? "is-active" : ""}`.trim()}
               onClick={() => runWithStudioGuard(() => setTab("tower"))}
             >
               <span className="zf-nav-item-main">
                 <Activity size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
-                {!sidebarCollapsed && <span className="zf-nav-label">运行态势</span>}
+                {!sidebarCollapsed && <span className="zf-nav-label">{t("nav.tower")}</span>}
               </span>
             </button>
 
             <button
               type="button"
-              title="决策收件箱"
+              title={`${t("nav.approvals")} (${formatShortcut("navApprovals")})`}
               className={`zf-nav-item ${tab === "approvals" ? "is-active" : ""}`.trim()}
               onClick={() => runWithStudioGuard(() => setTab("approvals"))}
             >
               <span className="zf-nav-item-main">
                 <CheckSquare size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
-                {!sidebarCollapsed && <span className="zf-nav-label">决策收件箱</span>}
+                {!sidebarCollapsed && <span className="zf-nav-label">{t("nav.approvals")}</span>}
               </span>
               {!sidebarCollapsed && pendingCount > 0 && (
                 <span className="zf-settings-tab-count zf-tabular" style={{ color: "var(--zf-warn-fg)", fontWeight: 500 }}>
@@ -806,44 +896,44 @@ export function App() {
 
             <button
               type="button"
-              title="运维与度量"
+              title={`${t("nav.ops")} (${formatShortcut("navOps")})`}
               className={`zf-nav-item ${tab === "ops" ? "is-active" : ""}`.trim()}
               onClick={() => runWithStudioGuard(() => setTab("ops"))}
             >
               <span className="zf-nav-item-main">
                 <HeartPulse size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
-                {!sidebarCollapsed && <span className="zf-nav-label">运维与度量</span>}
+                {!sidebarCollapsed && <span className="zf-nav-label">{t("nav.ops")}</span>}
               </span>
             </button>
 
             <button
               type="button"
-              title={studioDirty ? "编排工坊 · 未发布" : "编排工坊"}
+              title={`${studioDirty ? t("nav.studioDirty") : t("nav.studio")} (${formatShortcut("navStudio")})`}
               className={`zf-nav-item ${tab === "studio" ? "is-active" : ""}`.trim()}
               onClick={() => setTab("studio")}
             >
               <span className="zf-nav-item-main">
                 <Workflow size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
-                {!sidebarCollapsed && <span className="zf-nav-label">编排工坊</span>}
+                {!sidebarCollapsed && <span className="zf-nav-label">{t("nav.studio")}</span>}
               </span>
               {studioDirty && (
                 <span
                   className="zf-studio-nav-dirty-dot"
-                  title="有未发布修改"
-                  aria-label="编排工坊有未发布修改"
+                  title={t("common.unsaved")}
+                  aria-label={t("nav.studioDirty")}
                 />
               )}
             </button>
 
             <button
               type="button"
-              title="资产集市"
+              title={`${t("nav.market")} (${formatShortcut("navMarket")})`}
               className={`zf-nav-item ${tab === "market" ? "is-active" : ""}`.trim()}
               onClick={() => runWithStudioGuard(() => setTab("market"))}
             >
               <span className="zf-nav-item-main">
                 <Store size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
-                {!sidebarCollapsed && <span className="zf-nav-label">资产集市</span>}
+                {!sidebarCollapsed && <span className="zf-nav-label">{t("nav.market")}</span>}
               </span>
             </button>
           </div>
@@ -852,13 +942,13 @@ export function App() {
           <div className="zf-nav-group zf-projects-group">
             {!sidebarCollapsed ? (
               <div className="zf-nav-group-header zf-projects-header">
-                <span>项目</span>
+                <span>{t("nav.projects")}</span>
                 <div className="zf-projects-header-actions">
                   <button
                     type="button"
                     className={`zf-sidebar-icon-btn ${filterPanelOpen || showArchived || sessionFilter ? "is-active" : ""}`.trim()}
-                    title="筛选会话 / 显示已归档"
-                    aria-label="筛选会话"
+                    title={t("nav.searchSessions")}
+                    aria-label={t("nav.searchSessions")}
                     onClick={() => setFilterPanelOpen((prev) => !prev)}
                   >
                     <SlidersHorizontal size={13} />
@@ -866,8 +956,8 @@ export function App() {
                   <button
                     type="button"
                     className="zf-sidebar-icon-btn"
-                    title="添加项目"
-                    aria-label="添加项目"
+                    title={`${t("nav.addProject")} (${formatShortcut("addWorkspace")})`}
+                    aria-label={t("nav.addProject")}
                     onClick={() => setWsModalOpen(true)}
                   >
                     <FolderPlus size={13} />
@@ -879,7 +969,7 @@ export function App() {
                 <Button
                   variant="ghost"
                   size="icon"
-                  title="添加项目"
+                  title={`${t("nav.addProject")} (${formatShortcut("addWorkspace")})`}
                   onClick={() => setWsModalOpen(true)}
                 >
                   <FolderPlus size={14} />
@@ -891,7 +981,7 @@ export function App() {
               <div className="zf-projects-filter-bar">
                 <Input
                   leftIcon={<Search size={14} strokeWidth={1.5} />}
-                  placeholder="搜索会话"
+                  placeholder={t("nav.searchSessions")}
                   value={sessionFilter}
                   onChange={(e) => setSessionFilter(e.target.value)}
                 />
@@ -901,7 +991,7 @@ export function App() {
                     checked={showArchived}
                     onChange={(e) => setShowArchived(e.target.checked)}
                   />
-                  <span>显示已归档会话</span>
+                  <span>{t("nav.showArchived")}</span>
                 </label>
               </div>
             )}
@@ -909,9 +999,9 @@ export function App() {
             {workspaces.length === 0 ? (
               !sidebarCollapsed && (
                 <div className="zf-projects-empty">
-                  <span>暂无项目</span>
+                  <span>{t("nav.noProjects")}</span>
                   <Button variant="ghost" size="xs" onClick={() => setWsModalOpen(true)}>
-                    <FolderPlus size={12} /> 添加项目
+                    <FolderPlus size={12} /> {t("nav.addProject")}
                   </Button>
                 </div>
               )
@@ -1032,7 +1122,7 @@ export function App() {
                                 openNewSessionModal(ws.id);
                               }}
                             >
-                              {filterNeedle ? "无匹配会话" : "新建会话"}
+                              {filterNeedle ? t("nav.noMatchingSessions") : t("nav.newSession")}
                             </button>
                           ) : (
                             <>
@@ -1078,8 +1168,8 @@ export function App() {
                                       <button
                                         type="button"
                                         className="zf-sidebar-icon-btn"
-                                        title={isArchived ? "取消归档" : "归档会话"}
-                                        aria-label={isArchived ? "取消归档" : "归档会话"}
+                                        title={isArchived ? t("nav.unarchiveSession") : t("nav.archiveSession")}
+                                        aria-label={isArchived ? t("nav.unarchiveSession") : t("nav.archiveSession")}
                                         onClick={(e) => {
                                           e.stopPropagation();
                                           void handleToggleArchiveSession(ws.id, flow);
@@ -1094,8 +1184,8 @@ export function App() {
                                       <button
                                         type="button"
                                         className="zf-sidebar-icon-btn is-danger"
-                                        title="删除会话"
-                                        aria-label="删除会话"
+                                        title={t("nav.deleteSession")}
+                                        aria-label={t("nav.deleteSession")}
                                         onClick={(e) => {
                                           e.stopPropagation();
                                           setDeleteFlowTarget({ workspaceId: ws.id, flow });
@@ -1119,7 +1209,7 @@ export function App() {
                                     }))
                                   }
                                 >
-                                  展开其余 {remainingCount} 个
+                                  {t("nav.expandMore", { count: remainingCount })}
                                 </button>
                               )}
 
@@ -1136,7 +1226,7 @@ export function App() {
                                       }))
                                     }
                                   >
-                                    收起
+                                    {t("nav.collapse")}
                                   </button>
                                 )}
                             </>
@@ -1157,8 +1247,8 @@ export function App() {
             type="button"
             title={
               isRemote && remoteLabel
-                ? `当前远端：${remoteKind === "wsl" ? "WSL" : "SSH"} · ${remoteLabel}（点击切换或打开其他远端窗口）`
-                : "远程连接 · SSH / WSL (Ctrl + Shift + R)"
+                ? `${remoteKind === "wsl" ? "WSL" : "SSH"} · ${remoteLabel}`
+                : `${t("nav.remote")} · SSH / WSL (${formatShortcut("remoteConnect")})`
             }
             className={`zf-nav-item zf-sidebar-remote-btn ${
               remoteKind === "ssh"
@@ -1181,7 +1271,7 @@ export function App() {
                 <span className="zf-nav-label">
                   {isRemote && remoteLabel
                     ? `${remoteKind === "wsl" ? "WSL" : "SSH"}: ${remoteLabel}`
-                    : "远程连接"}
+                    : t("nav.remote")}
                 </span>
               )}
             </span>
@@ -1189,13 +1279,13 @@ export function App() {
 
           <button
             type="button"
-            title="设置 (Ctrl + ,)"
+            title={`${t("nav.settings")} (${formatShortcut("openSettings")})`}
             className={`zf-nav-item zf-sidebar-settings-btn ${tab === "settings" ? "is-active" : ""}`.trim()}
             onClick={() => runWithStudioGuard(() => setTab("settings"))}
           >
             <span className="zf-nav-item-main">
               <Settings size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
-              {!sidebarCollapsed && <span className="zf-nav-label">设置</span>}
+              {!sidebarCollapsed && <span className="zf-nav-label">{t("nav.settings")}</span>}
             </span>
           </button>
         </div>
@@ -1204,6 +1294,7 @@ export function App() {
       <main className="zf-main-shell">
         <div className="zf-content-viewport">
           {tab === "tower" && (
+            <div key="tower" className="zf-view-enter">
             <ControlTowerView
               overviews={flowOverviews}
               workspaces={workspaces}
@@ -1226,10 +1317,12 @@ export function App() {
               onAddWorkspace={() => setWsModalOpen(true)}
               onStartFlow={handleStartFromMarket}
             />
+            </div>
           )}
 
           {activeWsId && activeFlowId && (
             <div
+              className={tab === "flow" ? "zf-view-enter" : ""}
               style={{
                 display: tab === "flow" ? "flex" : "none",
                 flexDirection: "column",
@@ -1322,6 +1415,7 @@ export function App() {
           )}
 
           {tab === "approvals" && (
+            <div key="approvals" className="zf-view-enter">
             <ApprovalCenterView
               workspaceId={activeWsId}
               workspaces={workspaces}
@@ -1342,9 +1436,11 @@ export function App() {
                 setTab("flow");
               }}
             />
+            </div>
           )}
 
           {tab === "ops" && (
+            <div key="ops" className="zf-view-enter">
             <OpsConsoleView
               workspaces={workspaces}
               activeWorkspaceId={activeWsId}
@@ -1356,9 +1452,11 @@ export function App() {
                 setTab("flow");
               }}
             />
+            </div>
           )}
 
           {tab === "studio" && (
+            <div key="studio" className="zf-view-enter">
             <WorkflowStudioView
               ref={studioRef}
               marketEntries={marketEntries}
@@ -1378,9 +1476,11 @@ export function App() {
               onRunWorkflowYaml={handleStartFromYaml}
               onPublished={refreshAllAssetsAndPlugins}
             />
+            </div>
           )}
 
           {tab === "market" && (
+            <div key="market" className="zf-view-enter">
             <MarketView
               catalog={assetCatalog}
               agents={agents}
@@ -1401,9 +1501,11 @@ export function App() {
               }}
               onAgentsUpdated={setAgents}
             />
+            </div>
           )}
 
           {tab === "settings" && (
+            <div key="settings" className="zf-view-enter">
             <SettingsView
               runtimeConfigs={runtimeConfigs}
               onRuntimeConfigsUpdated={setRuntimeConfigs}
@@ -1420,6 +1522,7 @@ export function App() {
               remoteLabel={remoteLabel}
               onOpenOnboarding={() => setOnboardingOpen(true)}
             />
+            </div>
           )}
         </div>
       </main>
@@ -1428,34 +1531,34 @@ export function App() {
       <Modal
         open={wsModalOpen}
         onClose={() => setWsModalOpen(false)}
-        title="添加项目"
+        title={t("nav.addProject")}
         footer={
           <>
             <Button variant="ghost" onClick={() => setWsModalOpen(false)}>
-              取消
+              {t("common.cancel")}
             </Button>
             <Button
               variant="primary"
               disabled={!newWsName.trim() || !newWsPath.trim()}
               onClick={() => void handleBindProject()}
             >
-              添加
+              {t("common.add")}
             </Button>
           </>
         }
       >
-        <Field label="项目名称">
+        <Field label={t("nav.projectName")}>
           <Input
             placeholder="ZeroFlow"
             value={newWsName}
             onChange={(e) => setNewWsName(e.target.value)}
           />
         </Field>
-        <Field label={isRemote ? `远端路径 (${remoteLabel ?? "Remote"})` : "本地路径"}>
+        <Field label={isRemote ? `${t("nav.remotePath")} (${remoteLabel ?? "Remote"})` : t("nav.localPath")}>
           <div style={{ display: "flex", gap: 8 }}>
             <Input
               className="zf-mono"
-              placeholder={isRemote ? "/home/user/projects/demo" : "E:\\projects\\demo"}
+              placeholder={isRemote ? "/home/user/projects/demo" : getLocalProjectPathPlaceholder()}
               value={newWsPath}
               onChange={(e) => setNewWsPath(e.target.value)}
             />

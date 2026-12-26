@@ -1,8 +1,12 @@
 //! ZeroFlow Tauri v2 桌面工作台宿主库（支持本地窗口 + 独立 SSH/WSL 远端开发窗口）。
 
 pub mod commands;
+mod menu;
+#[cfg(target_os = "macos")]
+mod platform_macos;
 pub mod remote;
 pub mod state;
+mod window_chrome;
 
 use std::sync::Arc;
 
@@ -69,7 +73,14 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .on_menu_event(|app, event| {
+            menu::handle_menu_event(app, event.id().as_ref());
+        })
         .setup(move |app| {
+            // macOS 非 .app Bundle（如 `cargo run`）启动时显式注入 Dock 彩色图标并初始化原生全局菜单
+            #[cfg(target_os = "macos")]
+            platform_macos::init_macos_dock_icon();
+            let _ = menu::apply_app_menu(app.handle(), "zh-Hans");
             #[cfg(dev)]
             {
                 let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 1420));
@@ -122,7 +133,7 @@ pub fn run() {
 
             app.manage(router);
 
-            // 若通过命令行 `--remote-ssh <host>` / `--remote-wsl <distro>` 启动，自动打开对应远端窗口并隐藏默认本地主窗
+            // 若通过命令行 `--remote-ssh <host>` / `--remote-wsl <distro>` 启动，直接打开远端窗口；否则通过统一窗口工厂创建本地主窗
             if let Some(target) = cli_remote {
                 let handle = app.handle().clone();
                 let router_state = app.state::<AppRouter>();
@@ -134,12 +145,12 @@ pub fn run() {
                         force_new_window: true,
                     },
                 )
-                .is_ok()
+                .is_err()
                 {
-                    if let Some(main_win) = app.get_webview_window("main") {
-                        let _ = main_win.close();
-                    }
+                    let _ = window_chrome::build_workbench_window(app.handle(), "main", "ZeroFlow");
                 }
+            } else {
+                window_chrome::build_workbench_window(app.handle(), "main", "ZeroFlow")?;
             }
 
             Ok(())
@@ -160,6 +171,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_window_context,
             commands::host_info,
+            commands::set_app_locale,
             commands::fs_list_dir,
             commands::remote_list_targets,
             commands::remote_save_profile,

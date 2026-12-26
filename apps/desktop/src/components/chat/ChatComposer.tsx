@@ -29,6 +29,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { formatModCombo, formatShortcut, matchesModKey, matchesShortcut } from "../../platform";
 import type {
   ModelDescriptor,
   RuntimeStatus,
@@ -618,7 +619,7 @@ export function ChatComposer({
         }
         return;
       }
-      if (modelOpen && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+      if (modelOpen && matchesModKey(e) && !e.altKey && !e.shiftKey) {
         const digit = Number(e.key);
         if (digit >= 1 && digit <= 9) {
           const entry = visibleModelEntries[digit - 1];
@@ -926,7 +927,7 @@ export function ChatComposer({
       return;
     }
 
-    if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && isBusy && onSteerMessage) {
+    if (matchesShortcut(e, "composerSteer") && isBusy && onSteerMessage) {
       e.preventDefault();
       void handleSteerCurrent();
       return;
@@ -1333,8 +1334,8 @@ export function ChatComposer({
               selectedCommand
                 ? selectedCommand.argumentHint ?? ""
                 : isBusy
-                ? "输入追加指令（Enter 加入队列，Ctrl+Enter 立即插入）..."
-                : "想问什么都可以，输入 / 使用命令，拖拽或 Ctrl+V 粘贴图片/文件"
+                ? `输入追加指令（Enter 加入队列，${formatShortcut("composerSteer")} 立即插入）...`
+                : `想问什么都可以，输入 / 使用命令，拖拽或 ${formatShortcut("composerPaste")} 粘贴图片/文件`
             }
             value={text}
             onChange={(e) => {
@@ -1372,7 +1373,7 @@ export function ChatComposer({
             <button
               type="button"
               className="zf-t3-ghost-icon"
-              title="添加文件或图片（支持拖拽 / Ctrl+V 粘贴截图）"
+              title={`添加文件或图片（支持拖拽 / ${formatShortcut("composerPaste")} 粘贴截图）`}
               aria-label="添加文件或图片"
               onClick={() => fileInputRef.current?.click()}
             >
@@ -1534,7 +1535,7 @@ export function ChatComposer({
                                   )}
                                 </span>
                                 {idx < 9 && (
-                                  <kbd className="zf-mp3-kbd">Ctrl+{idx + 1}</kbd>
+                                  <kbd className="zf-mp3-kbd">{formatModCombo(String(idx + 1))}</kbd>
                                 )}
                               </button>
                             );
@@ -1661,7 +1662,7 @@ export function ChatComposer({
                   <button
                     type="button"
                     className="zf-t3-ghost-text is-accent"
-                    title="立即插入当前轮次 (Ctrl+Enter)"
+                    title={`立即插入当前轮次 (${formatShortcut("composerSteer")})`}
                     onClick={() => void handleSteerCurrent()}
                   >
                     插入

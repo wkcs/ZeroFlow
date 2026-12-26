@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { isTauriEnv } from "../api";
+import { useI18n } from "../i18n";
+import { formatShortcut, isMacOS } from "../platform";
 import { BrandMark, Button } from "./ui";
 
 interface Props {
@@ -20,7 +22,10 @@ export function WindowTitleBar({
   onMaximizedChange,
 }: Props) {
   const inTauri = isTauriEnv();
+  const isMac = isMacOS();
+  const { t } = useI18n();
   const [maximized, setMaximized] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
   const [focused, setFocused] = useState(true);
 
   useEffect(() => {
@@ -29,23 +34,27 @@ export function WindowTitleBar({
     const win = getCurrentWindow();
     const unlisteners: Array<() => void> = [];
 
-    const syncMaximized = async () => {
+    const syncWindowState = async () => {
       try {
-        const next = await win.isMaximized();
+        const [nextMax, nextFs] = await Promise.all([
+          win.isMaximized().catch(() => false),
+          win.isFullscreen().catch(() => false),
+        ]);
         if (active) {
-          setMaximized(next);
-          onMaximizedChange?.(next);
+          setMaximized(nextMax);
+          setFullscreen(nextFs);
+          onMaximizedChange?.(nextMax || nextFs);
         }
       } catch {
         // ignore outside native window
       }
     };
 
-    void syncMaximized();
+    void syncWindowState();
 
     void win
       .onResized(() => {
-        void syncMaximized();
+        void syncWindowState();
       })
       .then((unlisten) => {
         if (active) unlisteners.push(unlisten);
@@ -95,25 +104,50 @@ export function WindowTitleBar({
     });
   };
 
+  const handleDoubleClickDragArea = () => {
+    if (!inTauri) return;
+    handleToggleMaximize();
+  };
+
+  const toggleHint = `${
+    sidebarCollapsed ? t("nav.expandSidebar") : t("nav.collapseSidebar")
+  } (${formatShortcut("toggleSidebar")})`;
+
+  // macOS 非全屏 Tauri 窗口预留左侧原生红绿灯安全区
+  const reserveMacTrafficLights = inTauri && isMac && !fullscreen;
+
   return (
     <header
-      className={`zf-titlebar ${sidebarCollapsed ? "is-collapsed" : ""} ${
-        focused ? "" : "is-unfocused"
-      }`.trim()}
+      className={[
+        "zf-titlebar",
+        sidebarCollapsed ? "is-collapsed" : "",
+        focused ? "" : "is-unfocused",
+        reserveMacTrafficLights ? "is-mac-overlay" : "",
+        fullscreen ? "is-fullscreen" : "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
     >
       {/* 左侧与侧边栏等宽无缝衔接的品牌与拖拽区 */}
-      <div className="zf-titlebar-sidebar" data-tauri-drag-region>
-        <div className="zf-titlebar-brand" data-tauri-drag-region>
-          <BrandMark size={19} />
-          {!sidebarCollapsed && <span className="zf-titlebar-brand-name">ZeroFlow</span>}
-        </div>
+      <div
+        className="zf-titlebar-sidebar"
+        data-tauri-drag-region
+        onDoubleClick={handleDoubleClickDragArea}
+      >
+        {!reserveMacTrafficLights || !sidebarCollapsed ? (
+          <div className="zf-titlebar-brand" data-tauri-drag-region>
+            <BrandMark size={20} />
+            {!sidebarCollapsed && <span className="zf-titlebar-brand-name">ZeroFlow</span>}
+          </div>
+        ) : null}
+
         {!sidebarCollapsed && (
           <Button
             variant="ghost"
             size="icon"
             className="zf-titlebar-sidebar-toggle"
-            title="收起侧边栏"
-            aria-label="收起侧边栏"
+            title={toggleHint}
+            aria-label={t("nav.collapseSidebar")}
             onClick={onToggleSidebar}
           >
             <PanelLeftClose size={16} strokeWidth={1.5} />
@@ -121,16 +155,19 @@ export function WindowTitleBar({
         )}
       </div>
 
-      {/* 主区沉浸式拖拽栏 + 当前上下文轻提示 + Windows 原生风格窗口控制按钮 */}
-      <div className="zf-titlebar-main">
+      {/* 主区沉浸式拖拽栏 + 当前上下文轻提示 + 仅 Windows/Linux 渲染自绘窗口控制按钮 */}
+      <div
+        className="zf-titlebar-main"
+        onDoubleClick={handleDoubleClickDragArea}
+      >
         <div className="zf-titlebar-main-left" data-tauri-drag-region>
           {sidebarCollapsed && (
             <Button
               variant="ghost"
               size="icon"
               className="zf-titlebar-sidebar-toggle"
-              title="展开侧边栏"
-              aria-label="展开侧边栏"
+              title={toggleHint}
+              aria-label={t("nav.expandSidebar")}
               onClick={onToggleSidebar}
             >
               <PanelLeftOpen size={16} strokeWidth={1.5} />
@@ -147,15 +184,19 @@ export function WindowTitleBar({
           )}
         </div>
 
-        <div className="zf-titlebar-drag-spacer" data-tauri-drag-region />
+        <div
+          className="zf-titlebar-drag-spacer"
+          data-tauri-drag-region
+          onDoubleClick={handleDoubleClickDragArea}
+        />
 
-        {inTauri && (
-          <div className="zf-win-controls" role="group" aria-label="窗口控制">
+        {inTauri && !isMac && (
+          <div className="zf-win-controls" role="group" aria-label="Window controls">
             <button
               type="button"
               className="zf-win-btn"
-              title="最小化"
-              aria-label="最小化窗口"
+              title="Minimize"
+              aria-label="Minimize window"
               onClick={handleMinimize}
             >
               <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
@@ -174,8 +215,8 @@ export function WindowTitleBar({
             <button
               type="button"
               className="zf-win-btn"
-              title={maximized ? "还原" : "最大化"}
-              aria-label={maximized ? "还原窗口" : "最大化窗口"}
+              title={maximized ? "Restore" : "Maximize"}
+              aria-label={maximized ? "Restore window" : "Maximize window"}
               onClick={handleToggleMaximize}
             >
               {maximized ? (
@@ -213,8 +254,8 @@ export function WindowTitleBar({
             <button
               type="button"
               className="zf-win-btn is-close"
-              title="关闭"
-              aria-label="关闭窗口"
+              title="Close"
+              aria-label="Close window"
               onClick={handleClose}
             >
               <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">

@@ -1,4 +1,4 @@
-import type { ButtonHTMLAttributes, ReactNode } from "react";
+import { forwardRef, type ButtonHTMLAttributes, type ReactNode } from "react";
 
 export type ButtonVariant =
   | "primary"
@@ -19,19 +19,22 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   rightIcon?: ReactNode;
 }
 
-export function Button({
-  variant = "secondary",
-  size = "md",
-  active = false,
-  loading = false,
-  leftIcon,
-  rightIcon,
-  className = "",
-  disabled,
-  children,
-  type = "button",
-  ...rest
-}: ButtonProps) {
+export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
+  {
+    variant = "secondary",
+    size = "md",
+    active = false,
+    loading = false,
+    leftIcon,
+    rightIcon,
+    className = "",
+    disabled,
+    children,
+    type = "button",
+    ...rest
+  },
+  ref
+) {
   const classes = [
     "zf-btn",
     `zf-btn-${variant}`,
@@ -43,10 +46,10 @@ export function Button({
     .join(" ");
 
   return (
-    <button type={type} className={classes} disabled={disabled || loading} {...rest}>
+    <button ref={ref} type={type} className={classes} disabled={disabled || loading} {...rest}>
       {leftIcon}
       {children}
       {rightIcon}
     </button>
   );
-}
+});

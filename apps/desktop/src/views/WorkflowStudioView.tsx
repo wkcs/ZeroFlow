@@ -51,6 +51,7 @@ import {
   Upload,
 } from "lucide-react";
 import { api } from "../api";
+import { formatShortcut, matchesShortcut } from "../platform";
 import { InlineAgentDrawer } from "../components/config/InlineAgentDrawer";
 import {
   FlowLaunchForm,
@@ -1380,21 +1381,20 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       }
     };
 
-    // Ctrl+S quick publish + Ctrl+Z / Ctrl+Shift+Z Undo/Redo inside Studio
+    // 跨平台快捷键：保存发布 / 撤销 / 重做
     useEffect(() => {
       const onKeyDown = (e: KeyboardEvent) => {
         const tag = (e.target as HTMLElement | null)?.tagName;
         const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
-        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        if (matchesShortcut(e, "studioSave")) {
           e.preventDefault();
           void handlePublish();
-        } else if (!isTyping && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
-          e.preventDefault();
-          if (e.shiftKey) handleRedo();
-          else handleUndo();
-        } else if (!isTyping && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+        } else if (!isTyping && matchesShortcut(e, "studioRedo")) {
           e.preventDefault();
           handleRedo();
+        } else if (!isTyping && matchesShortcut(e, "studioUndo")) {
+          e.preventDefault();
+          handleUndo();
         }
       };
       window.addEventListener("keydown", onKeyDown);
@@ -1573,7 +1573,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               variant="ghost"
               size="icon-md"
               disabled={isCurrentBuiltin || undoStack.length === 0}
-              title="撤销 (Ctrl+Z)"
+              title={`撤销 (${formatShortcut("studioUndo")})`}
               aria-label="撤销"
               onClick={handleUndo}
             >
@@ -1583,7 +1583,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               variant="ghost"
               size="icon-md"
               disabled={isCurrentBuiltin || redoStack.length === 0}
-              title="重做 (Ctrl+Shift+Z)"
+              title={`重做 (${formatShortcut("studioRedo")})`}
               aria-label="重做"
               onClick={handleRedo}
             >
@@ -1660,7 +1660,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               title={
                 isCurrentBuiltin
                   ? "只读模板，点击派生为可编辑副本"
-                  : "发布到资产集市 (Ctrl+S)"
+                  : `发布到资产集市 (${formatShortcut("studioSave")})`
               }
               onClick={() => void handlePublish()}
             >
