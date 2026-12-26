@@ -32,8 +32,9 @@ use zf_store::{
     Store, StoreError, WorkspaceRecord,
 };
 use zf_vault::{
-    ArtifactVault, DeliverableCompleteness, FlowArchiveBundle, RegisterInput, VaultError,
-    WorkspaceToml,
+    ArtifactVault, DeliverableCompleteness, FlowArchiveBundle, NodeCompletionDeliverable,
+    RegisterInput, VaultError, WorkspaceToml, WriteCompletionDeliverableInput,
+    WriteReviewDeliverableInput,
 };
 
 use crate::approval::{ApprovalError, ApprovalHub, SubmitOutcome, WaitOutcome};
@@ -58,6 +59,11 @@ pub enum EngineError {
     Approval(#[from] ApprovalError),
     #[error("条件表达式错误: {0}")]
     Expr(#[from] zf_contracts::expr::ExprError),
+    #[error("节点完成检查未通过: {message}")]
+    CheckFailed {
+        message: String,
+        check: Box<DeliverableCompleteness>,
+    },
     #[error("操作被拒绝: {0}")]
     Rejected(String),
 }
@@ -86,6 +92,8 @@ pub struct FlowInitOutcome {
 pub struct NodeReportOutcome {
     pub report: NodeReportRecord,
     pub deliverable_check: DeliverableCompleteness,
+    #[serde(default)]
+    pub completion: Option<NodeCompletionDeliverable>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,7 +201,7 @@ impl WorkflowEngine {
                 default_reasoning_effort: None,
                 max_concurrency: 3,
                 skills: Vec::new(),
-                mcps: vec!["zeroflow-core".into()],
+                mcps: vec![zf_contracts::CORE_UI_MCP_ID.into()],
                 hooks: Vec::new(),
                 cli_tools: vec!["zf".into()],
                 env: BTreeMap::new(),
@@ -1403,45 +1411,30 @@ impl WorkflowEngine {
             self.vault.refresh_flow_docs(flow_id)?;
             return Ok(node);
         }
+        let is_error_exit = chosen_output == "error"
+            || node
+                .outputs
+                .iter()
+                .any(|o| o.id == chosen_output && o.kind == OutputKind::Error);
+
         ensure_node_transition(node_key, cur, NodeStatus::Verifying)?;
+        if !is_error_exit {
+            // 先校验受管文件完整性（保留 TamperDetected 精确错误类型），再核验必填交付件、递归子节点与人工审核交付件
+            self.verify_node_required_artifacts(&wf, &node)?;
+            let check = self
+                .vault
+                .check_deliverable_completeness(flow_id, &wf, Some(node_key), true)?;
+            if !check.passed {
+                return Err(EngineError::CheckFailed {
+                    message: format_check_failure_message(node_key, &check),
+                    check: Box::new(check),
+                });
+            }
+        }
+
         node.status = node_status_str(NodeStatus::Verifying).to_string();
         node.active_output = Some(chosen_output.clone());
         self.store.upsert_node(&node)?;
-
-        if node.kind == "task" {
-            self.verify_node_required_artifacts(&wf, &node)?;
-            if chosen_output != "error" {
-                if let Some((art_key, title)) = self.find_review_gate(&wf, &node)? {
-                    ensure_node_transition(node_key, NodeStatus::Verifying, NodeStatus::WaitingReview)?;
-                    node.status = node_status_str(NodeStatus::WaitingReview).to_string();
-                    self.store.upsert_node(&node)?;
-                    self.store.update_flow_status(
-                        flow_id,
-                        flow_status_str(FlowStatus::WaitingApproval),
-                        Some(node_key),
-                    )?;
-
-                    let apr = self.approvals.create_artifact_review(
-                        flow_id,
-                        node_key,
-                        &art_key,
-                        None,
-                        title.as_deref(),
-                    )?;
-                    self.vault.append_event_and_refresh(
-                        flow_id,
-                        "review_requested",
-                        "engine",
-                        Some(node_key),
-                        &serde_json::json!({ "approval_id": apr.approval_id, "artifact_key": art_key }),
-                    )?;
-                    return Ok(node);
-                }
-            }
-        } else if node.kind == "workflow" && chosen_output != "error" {
-            // 工作流节点自动继承其下全部子节点需交付的产物（零拷贝校验）
-            self.verify_node_required_artifacts(&wf, &node)?;
-        }
 
         self.finalize_node_completed(flow_id, &mut node, &chosen_output)?;
         Ok(node)
@@ -1487,7 +1480,7 @@ impl WorkflowEngine {
             .count();
         if existing_children_count > 0 && cur == NodeStatus::Running {
             return Err(EngineError::Rejected(format!(
-                "动态节点 `{container_key}` 已展开（已有 {existing_children_count} 个子节点），无需重复展开；请通过 `zf_flow_status` 查看内部子任务或对指定子任务触发返工"
+                "动态节点 `{container_key}` 已展开（已有 {existing_children_count} 个子节点），无需重复展开；请通过 `zf flow status` 查看内部子任务或对指定子任务触发返工"
             )));
         }
 
@@ -2068,19 +2061,15 @@ impl WorkflowEngine {
         .await
     }
 
-    /// 发起交付件评审（默认阻塞等待人类完成评审后返回裁决与行级批注）。
-    #[allow(clippy::too_many_arguments)]
-    pub async fn submit_review_blocking(
+    /// 同步创建交付件人工评审单并将节点置为 `waiting_review`（供非阻塞发起或同步测试直接调用）。
+    pub fn request_artifact_review(
         &self,
         flow_id: &str,
         node_key: &str,
         artifact_key: &str,
         patchset_version: Option<u32>,
         title: Option<&str>,
-        wait: bool,
-        timeout: Option<Duration>,
-        on_created: Option<&(dyn Fn(&ApprovalRecord) + Send + Sync)>,
-    ) -> Result<(ApprovalRecord, Option<WaitOutcome>), EngineError> {
+    ) -> Result<ApprovalRecord, EngineError> {
         let apr = self.approvals.create_artifact_review(
             flow_id,
             node_key,
@@ -2090,7 +2079,10 @@ impl WorkflowEngine {
         )?;
         if let Ok(mut node) = self.store.get_node(flow_id, node_key) {
             let cur = parse_node_status(&node.status);
-            if matches!(cur, NodeStatus::Running | NodeStatus::Verifying) {
+            if matches!(
+                cur,
+                NodeStatus::Running | NodeStatus::Verifying | NodeStatus::Reworking
+            ) {
                 node.status = node_status_str(NodeStatus::WaitingReview).to_string();
                 self.store.upsert_node(&node)?;
             }
@@ -2109,6 +2101,29 @@ impl WorkflowEngine {
                 "approval_id": apr.approval_id,
                 "artifact_key": artifact_key,
             }),
+        )?;
+        Ok(apr)
+    }
+
+    /// 发起交付件评审（默认阻塞等待人类完成评审后返回裁决与行级批注）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_review_blocking(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        artifact_key: &str,
+        patchset_version: Option<u32>,
+        title: Option<&str>,
+        wait: bool,
+        timeout: Option<Duration>,
+        on_created: Option<&(dyn Fn(&ApprovalRecord) + Send + Sync)>,
+    ) -> Result<(ApprovalRecord, Option<WaitOutcome>), EngineError> {
+        let apr = self.request_artifact_review(
+            flow_id,
+            node_key,
+            artifact_key,
+            patchset_version,
+            title,
         )?;
         if let Some(cb) = on_created {
             cb(&apr);
@@ -2330,27 +2345,104 @@ impl WorkflowEngine {
                 }
                 _ => {}
             },
-            ApprovalKind::ArtifactReview => match &verdict {
-                ApprovalVerdict::Approve { .. } => {
-                    let mut node = self.store.get_node(flow_id, node_key)?;
-                    if parse_node_status(&node.status) == NodeStatus::WaitingReview {
+            ApprovalKind::ArtifactReview => {
+                // 固化不可变人工审核交付件（绑定被审产物版本与 BLAKE3），供后续 zf node finish 客观核验
+                if let ApprovalPayload::ArtifactReview {
+                    artifact_key,
+                    patchset_version,
+                    ..
+                } = &outcome.record.payload
+                {
+                    let (verdict_tag, summary_text) = match &verdict {
+                        ApprovalVerdict::Approve { summary } => (
+                            "approved",
+                            summary.clone().unwrap_or_default(),
+                        ),
+                        ApprovalVerdict::RequestChanges { summary, .. } => {
+                            ("request_changes", summary.clone())
+                        }
+                        ApprovalVerdict::Comment { summary, .. } => {
+                            ("commented", summary.clone())
+                        }
+                        _ => ("commented", String::new()),
+                    };
+                    if let Some(art_ver) = self
+                        .store
+                        .list_artifact_versions(flow_id)?
+                        .into_iter()
+                        .find(|v| v.artifact_key == *artifact_key && v.version == *patchset_version)
+                    {
+                        let target_node_key = art_ver.node_key.clone();
+                        let dir_rel_path = self
+                            .store
+                            .get_node(flow_id, &target_node_key)
+                            .map(|n| n.dir_rel_path)
+                            .unwrap_or_else(|_| target_node_key.clone());
+                        let threads = self
+                            .store
+                            .list_review_threads(flow_id, Some(artifact_key))
+                            .unwrap_or_default();
+                        if let Ok(rev_deliv) =
+                            self.vault.write_review_deliverable(WriteReviewDeliverableInput {
+                                flow_id: flow_id.to_string(),
+                                node_key: target_node_key.clone(),
+                                dir_rel_path,
+                                approval_id: approval_id.to_string(),
+                                artifact_key: artifact_key.clone(),
+                                artifact_name: art_ver.name.clone(),
+                                reviewed_version: art_ver.version,
+                                reviewed_blake3: art_ver.blake3.clone(),
+                                verdict: verdict_tag.to_string(),
+                                summary: summary_text,
+                                reviewer: "human".into(),
+                                threads,
+                            })
+                        {
+                            let _ = self.vault.append_event_and_refresh(
+                                flow_id,
+                                "human_review_deliverable_recorded",
+                                "human",
+                                Some(&target_node_key),
+                                &serde_json::json!({
+                                    "approval_id": approval_id,
+                                    "artifact_key": rev_deliv.artifact_key,
+                                    "reviewed_version": rev_deliv.reviewed_version,
+                                    "reviewed_blake3": rev_deliv.reviewed_blake3,
+                                    "round": rev_deliv.round,
+                                    "verdict": rev_deliv.verdict,
+                                    "relative_path": rev_deliv.relative_path,
+                                }),
+                            );
+                        }
+                    }
+                }
+
+                // 节点自主审核闭环：审核裁决不代替 Agent/编排自动完成节点，而是恢复节点继续收口或进入返工
+                match &verdict {
+                    ApprovalVerdict::Approve { .. } | ApprovalVerdict::Comment { .. } => {
+                        if let Ok(mut node) = self.store.get_node(flow_id, node_key) {
+                            if parse_node_status(&node.status) == NodeStatus::WaitingReview {
+                                ensure_node_transition(
+                                    node_key,
+                                    NodeStatus::WaitingReview,
+                                    NodeStatus::Running,
+                                )?;
+                                node.status = node_status_str(NodeStatus::Running).to_string();
+                                self.store.upsert_node(&node)?;
+                            }
+                        }
                         self.store.update_flow_status(
                             flow_id,
                             flow_status_str(FlowStatus::Running),
                             Some(node_key),
                         )?;
-                        let out = node
-                            .active_output
-                            .clone()
-                            .unwrap_or_else(|| "next".to_string());
-                        self.finalize_node_completed(flow_id, &mut node, &out)?;
                     }
+                    ApprovalVerdict::RequestChanges { summary, .. } => {
+                        self.trigger_rework(flow_id, node_key, summary, 5)?;
+                    }
+                    _ => {}
                 }
-                ApprovalVerdict::RequestChanges { summary, .. } => {
-                    self.trigger_rework(flow_id, node_key, summary, 5)?;
-                }
-                _ => {}
-            },
+            }
             ApprovalKind::Question | ApprovalKind::Permission => {
                 if let Ok(mut node) = self.store.get_node(flow_id, node_key) {
                     if parse_node_status(&node.status) == NodeStatus::WaitingForApproval {
@@ -3589,26 +3681,6 @@ impl WorkflowEngine {
         Ok(())
     }
 
-    fn find_review_gate(
-        &self,
-        wf: &WorkflowSpec,
-        node: &NodeRecord,
-    ) -> Result<Option<(String, Option<String>)>, EngineError> {
-        let Some(nspec) = find_node_spec(wf, &node.node_key) else {
-            return Ok(None);
-        };
-        let Some(gate) = &nspec.review_gate else {
-            return Ok(None);
-        };
-        if !gate.required || gate.artifacts.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some((
-            format!("{}.{}", node.node_key, gate.artifacts[0]),
-            gate.title.clone(),
-        )))
-    }
-
     /// 供 `zf hook post-tool` 旁路记录工具错误审计事件。
     pub fn record_hook_tool_event(
         &self,
@@ -3776,7 +3848,10 @@ impl WorkflowEngine {
         })
     }
 
-    /// 节点 Agent（或子工作流编排 Agent）向直接派发它的上一级编排 Agent 上报完成消息、交付内容及选择的出口。
+    /// 节点 Agent（或子工作流编排 Agent）主动触发完成检查（`zf node finish`）：
+    /// - 客观检查出口合法性、必填交付件与 BLAKE3 完整性、子工作流递归子节点、以及匹配最新版本的人工审核交付件；
+    /// - 非 `error` 出口若任一项检查失败则直接打回节点 Agent（不生成完成交付件、不通知上级）；
+    /// - 检查通过（或 `error` 出口豁免硬门禁并如实记录状态）后，直接生成 `.zf-completion.md` 与 `.zf-completion.json` 标准交付件。
     pub fn report_node_completion(
         &self,
         flow_id: &str,
@@ -3802,13 +3877,66 @@ impl WorkflowEngine {
             )));
         }
 
+        let is_error_exit = chosen_output == "error"
+            || node
+                .outputs
+                .iter()
+                .any(|o| o.id == chosen_output && o.kind == OutputKind::Error);
+
+        let deliverable_check =
+            self.vault
+                .check_deliverable_completeness(flow_id, &wf, Some(node_key), true)?;
+
+        // 非 error 出口严格执行客观检查门禁：任一缺失/篡改/子节点未完成/审核未通过或失效即打回节点 Agent
+        if !is_error_exit && !deliverable_check.passed {
+            return Err(EngineError::CheckFailed {
+                message: format_check_failure_message(node_key, &deliverable_check),
+                check: Box::new(deliverable_check),
+            });
+        }
+
         let parent_orchestrator = node
             .parent_node_key
             .clone()
             .unwrap_or_else(|| "_orchestrator".to_string());
-        let deliverable_check =
-            self.vault
-                .check_deliverable_completeness(flow_id, &wf, Some(node_key), true)?;
+
+        let chosen_output_label = node
+            .outputs
+            .iter()
+            .find(|o| o.id == chosen_output)
+            .map(|o| o.label.clone())
+            .unwrap_or_else(|| chosen_output.to_string());
+        let routed_targets: Vec<String> = self
+            .store
+            .list_edges(flow_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| {
+                e.scope_node_key == node.parent_node_key
+                    && e.source_key == node.node_key
+                    && e.source_output == chosen_output
+            })
+            .map(|e| e.target_key)
+            .collect();
+        let node_goal = find_node_spec(&wf, node_key).and_then(|ns| ns.goal.clone());
+
+        let completion = self
+            .vault
+            .write_node_completion_deliverable(WriteCompletionDeliverableInput {
+                flow_id: flow_id.to_string(),
+                node_key: node_key.to_string(),
+                node_title: node.title.clone(),
+                node_kind: node.kind.clone(),
+                dir_rel_path: node.dir_rel_path.clone(),
+                attempt: node.attempts.max(1),
+                goal: node_goal,
+                summary: summary.to_string(),
+                chosen_output: chosen_output.to_string(),
+                chosen_output_label,
+                is_error_exit,
+                routed_targets,
+                check: deliverable_check.clone(),
+            })?;
 
         let reported_artifacts = if artifacts.is_empty() {
             let mut list = deliverable_check.registered.clone();
@@ -3818,6 +3946,20 @@ impl WorkflowEngine {
             artifacts
         };
 
+        let mut enriched_meta = metadata;
+        if let Some(obj) = enriched_meta.as_object_mut() {
+            obj.insert(
+                "completion_md_path".into(),
+                serde_json::json!(completion.completion_md_path),
+            );
+            obj.insert(
+                "completion_json_path".into(),
+                serde_json::json!(completion.completion_json_path),
+            );
+            obj.insert("check_passed".into(), serde_json::json!(completion.check_passed));
+            obj.insert("is_error_exit".into(), serde_json::json!(is_error_exit));
+        }
+
         let report = NodeReportRecord {
             flow_id: flow_id.to_string(),
             node_key: node_key.to_string(),
@@ -3825,7 +3967,7 @@ impl WorkflowEngine {
             output: chosen_output.to_string(),
             summary: summary.to_string(),
             artifacts: reported_artifacts,
-            metadata,
+            metadata: enriched_meta,
             reported_at: Utc::now().to_rfc3339(),
         };
         self.store.upsert_node_report(&report)?;
@@ -3846,13 +3988,20 @@ impl WorkflowEngine {
                 "output": chosen_output,
                 "summary": summary,
                 "deliverables_complete": deliverable_check.complete,
+                "check_passed": deliverable_check.passed,
                 "missing_artifacts": deliverable_check.missing,
+                "missing_reviews": deliverable_check.missing_reviews,
+                "stale_reviews": deliverable_check.stale_reviews,
+                "incomplete_children": deliverable_check.incomplete_children,
+                "completion_md_path": completion.completion_md_path,
+                "completion_json_path": completion.completion_json_path,
             }),
         )?;
 
         Ok(NodeReportOutcome {
             report,
             deliverable_check,
+            completion: Some(completion),
         })
     }
 
@@ -4386,6 +4535,73 @@ impl WorkflowEngine {
 
     pub fn workspace_root(&self) -> &PathBuf {
         &self.workspace_root
+    }
+}
+
+fn format_check_failure_message(node_key: &str, check: &DeliverableCompleteness) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !check.integrity_ok {
+        parts.push(format!(
+            "托管文件完整性异常（BLAKE3 校验失败）：{:?}",
+            check.tampered_files
+        ));
+    }
+    if !check.missing.is_empty() {
+        parts.push(format!(
+            "缺少必填交付件：{:?}（请通过 `zf artifact register --name <name> ...` 登记）",
+            check.missing
+        ));
+    }
+    if !check.stale_reviews.is_empty() {
+        parts.push(format!(
+            "以下交付件已更新版本导致旧人工审核交付件失效（stale）：{:?}（请针对最新版本重新调用 `zf_review_request` / `zf review request`）",
+            check.stale_reviews
+        ));
+    }
+    if !check.missing_reviews.is_empty() {
+        let details: Vec<String> = check
+            .review_checks
+            .iter()
+            .filter(|r| check.missing_reviews.contains(&r.artifact_key))
+            .map(|r| {
+                r.reason
+                    .clone()
+                    .unwrap_or_else(|| format!("{} ({})", r.artifact_key, r.status))
+            })
+            .collect();
+        parts.push(format!(
+            "人工审核交付件未通过或未提供：{}",
+            if details.is_empty() {
+                format!("{:?}", check.missing_reviews)
+            } else {
+                details.join("；")
+            }
+        ));
+    }
+    if !check.incomplete_children.is_empty() {
+        let child_reasons: Vec<String> = check
+            .child_node_checks
+            .iter()
+            .filter(|c| !c.passed)
+            .map(|c| {
+                c.reason
+                    .clone()
+                    .unwrap_or_else(|| format!("{} ({})", c.node_key, c.status))
+            })
+            .collect();
+        parts.push(format!(
+            "子工作流仍有未完成子节点：{}",
+            if child_reasons.is_empty() {
+                format!("{:?}", check.incomplete_children)
+            } else {
+                child_reasons.join("；")
+            }
+        ));
+    }
+    if parts.is_empty() {
+        format!("节点 `{node_key}` 完成条件未满足，请运行 `zf node check` 查看详情")
+    } else {
+        format!("节点 `{node_key}` 检查未通过：{}", parts.join("；"))
     }
 }
 

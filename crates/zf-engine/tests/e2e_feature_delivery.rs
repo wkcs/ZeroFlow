@@ -9,8 +9,8 @@ use zf_contracts::model::{
     QuestionFieldType, ThreadStatus, TimeTravelForkRequest,
 };
 use zf_engine::{
-    ApprovalError, HotWaitApprovalParams, NodeOverridePatch, RegisterArtifactParams, WaitOutcome,
-    WorkflowEngine,
+    ApprovalError, EngineError, HotWaitApprovalParams, NodeOverridePatch, RegisterArtifactParams,
+    WaitOutcome, WorkflowEngine,
 };
 use zf_store::Store;
 
@@ -77,15 +77,16 @@ async fn e2e_five_stage_nested_workflow_dynamic_split_and_rework() {
             registered_by: "analyst",
         })
         .unwrap();
-    let n1 = engine.complete_node(flow_id, "clarify").unwrap();
-    assert_eq!(n1.status, "waiting_review");
-
-    let pending_apr = store
-        .list_approvals(flow_id)
-        .unwrap()
-        .into_iter()
-        .find(|a| a.status == ApprovalStatus::Pending)
+    // v5：未提供人工审核交付件时直接 complete_node 必须被 CheckFailed 拦截
+    assert!(matches!(
+        engine.complete_node(flow_id, "clarify"),
+        Err(EngineError::CheckFailed { .. })
+    ));
+    // 由节点 Agent 主动发起人工审核
+    let pending_apr = engine
+        .request_artifact_review(flow_id, "clarify", "clarify.prd", None, None)
         .unwrap();
+    assert_eq!(store.get_node(flow_id, "clarify").unwrap().status, "waiting_review");
 
     let reject_out = engine
         .submit_approval(
@@ -127,17 +128,13 @@ async fn e2e_five_stage_nested_workflow_dynamic_split_and_rework() {
             registered_by: "analyst",
         })
         .unwrap();
-    engine.complete_node(flow_id, "clarify").unwrap();
-
     let tid = &reject_out.created_threads[0].thread_id;
     let resolved_t = engine.approvals().resolve_thread(flow_id, tid).unwrap();
     assert_eq!(resolved_t.status, ThreadStatus::Resolved);
 
-    let apr_v2 = store
-        .list_approvals(flow_id)
-        .unwrap()
-        .into_iter()
-        .find(|a| a.status == ApprovalStatus::Pending)
+    // 返工登记 v2 后由节点主动再次提交人工审核 -> 人类批准生成审核交付件 -> 节点收口并验收完成
+    let apr_v2 = engine
+        .request_artifact_review(flow_id, "clarify", "clarify.prd", Some(2), None)
         .unwrap();
     engine
         .submit_approval(
@@ -147,6 +144,17 @@ async fn e2e_five_stage_nested_workflow_dynamic_split_and_rework() {
             },
         )
         .unwrap();
+    engine
+        .report_node_completion(
+            flow_id,
+            "clarify",
+            "next",
+            "PRD v2 已通过人工审核",
+            vec!["clarify.prd".into()],
+            serde_json::json!({}),
+        )
+        .unwrap();
+    engine.complete_node(flow_id, "clarify").unwrap();
     assert_eq!(store.get_node(flow_id, "design").unwrap().status, "ready");
 
     // 2. 02-design
@@ -167,12 +175,8 @@ async fn e2e_five_stage_nested_workflow_dynamic_split_and_rework() {
             registered_by: "architect",
         })
         .unwrap();
-    engine.complete_node(flow_id, "design").unwrap();
-    let apr_design = store
-        .list_approvals(flow_id)
-        .unwrap()
-        .into_iter()
-        .find(|a| a.status == ApprovalStatus::Pending)
+    let apr_design = engine
+        .request_artifact_review(flow_id, "design", "design.tech-spec", None, None)
         .unwrap();
     engine
         .submit_approval(
@@ -180,6 +184,17 @@ async fn e2e_five_stage_nested_workflow_dynamic_split_and_rework() {
             ApprovalVerdict::Approve { summary: None },
         )
         .unwrap();
+    engine
+        .report_node_completion(
+            flow_id,
+            "design",
+            "next",
+            "架构设计已评审通过",
+            vec!["design.tech-spec".into()],
+            serde_json::json!({}),
+        )
+        .unwrap();
+    engine.complete_node(flow_id, "design").unwrap();
 
     // 3. 03-task-split：产出带 3 子任务 DAG 的 Plan
     engine.dispatch_node(flow_id, "task-split").unwrap();
@@ -227,12 +242,8 @@ tasks:
             registered_by: "planner",
         })
         .unwrap();
-    engine.complete_node(flow_id, "task-split").unwrap();
-    let apr_split = store
-        .list_approvals(flow_id)
-        .unwrap()
-        .into_iter()
-        .find(|a| a.status == ApprovalStatus::Pending)
+    let apr_split = engine
+        .request_artifact_review(flow_id, "task-split", "task-split.task-plan", None, None)
         .unwrap();
     engine
         .submit_approval(
@@ -240,6 +251,17 @@ tasks:
             ApprovalVerdict::Approve { summary: None },
         )
         .unwrap();
+    engine
+        .report_node_completion(
+            flow_id,
+            "task-split",
+            "next",
+            "任务拆分已评审通过",
+            vec!["task-split.task-plan".into()],
+            serde_json::json!({}),
+        )
+        .unwrap();
+    engine.complete_node(flow_id, "task-split").unwrap();
 
     // 4. 04-dev-tasks (kind=workflow, dynamic=true)：人工审批门禁后裂化为 3 个嵌套子工作流节点
     let container = engine.expand_dynamic_node(flow_id, "dev-tasks").unwrap();
@@ -589,6 +611,7 @@ nodes:
                 node_key: "work",
                 kind: ApprovalKind::Question,
                 payload: ApprovalPayload::Question {
+                    questions: vec![],
                     title: "选型确认".into(),
                     prompt: "请选择加密算法".into(),
                     fields: vec![QuestionField {
@@ -988,16 +1011,24 @@ fn feature_delivery_dynamic_split_preserves_workflow_agents_and_inner_graph() {
                 registered_by: "tester",
             })
             .unwrap();
-        engine.complete_node(flow_id2, node_key).unwrap();
-        let apr = store
-            .list_approvals(flow_id2)
-            .unwrap()
-            .into_iter()
-            .find(|a| a.status == ApprovalStatus::Pending)
+        let art_key = format!("{node_key}.{art_name}");
+        let apr = engine
+            .request_artifact_review(flow_id2, node_key, &art_key, None, None)
             .unwrap();
         engine
             .submit_approval(&apr.approval_id, ApprovalVerdict::Approve { summary: None })
             .unwrap();
+        engine
+            .report_node_completion(
+                flow_id2,
+                node_key,
+                "next",
+                "评审通过",
+                vec![art_key],
+                serde_json::json!({}),
+            )
+            .unwrap();
+        engine.complete_node(flow_id2, node_key).unwrap();
     }
 
     engine.expand_dynamic_node(flow_id2, "dev-tasks").unwrap();
@@ -1074,16 +1105,24 @@ fn dynamic_expand_recovers_from_running_failed_interrupted_and_reworking_and_gua
                 registered_by: "tester",
             })
             .unwrap();
-        engine.complete_node(flow_id, node_key).unwrap();
-        let apr = store
-            .list_approvals(flow_id)
-            .unwrap()
-            .into_iter()
-            .find(|a| a.status == ApprovalStatus::Pending)
+        let art_key = format!("{node_key}.{art_name}");
+        let apr = engine
+            .request_artifact_review(flow_id, node_key, &art_key, None, None)
             .unwrap();
         engine
             .submit_approval(&apr.approval_id, ApprovalVerdict::Approve { summary: None })
             .unwrap();
+        engine
+            .report_node_completion(
+                flow_id,
+                node_key,
+                "next",
+                "评审通过",
+                vec![art_key],
+                serde_json::json!({}),
+            )
+            .unwrap();
+        engine.complete_node(flow_id, node_key).unwrap();
     }
 
     // 1. 精确复现线上卡死状态：dev-tasks 处于 running、attempts=4、无任何动态子节点
@@ -1730,12 +1769,8 @@ fn time_travel_fork_from_node_preserves_upstream_artifacts_and_resets_downstream
             registered_by: "analyst",
         })
         .unwrap();
-    engine.complete_node(src_flow_id, "clarify").unwrap();
-    let apr = store
-        .list_approvals(src_flow_id)
-        .unwrap()
-        .into_iter()
-        .find(|a| a.status == ApprovalStatus::Pending)
+    let apr = engine
+        .request_artifact_review(src_flow_id, "clarify", "clarify.prd", None, None)
         .unwrap();
     engine
         .submit_approval(
@@ -1743,6 +1778,17 @@ fn time_travel_fork_from_node_preserves_upstream_artifacts_and_resets_downstream
             ApprovalVerdict::Approve { summary: None },
         )
         .unwrap();
+    engine
+        .report_node_completion(
+            src_flow_id,
+            "clarify",
+            "next",
+            "PRD 评审通过",
+            vec!["clarify.prd".into()],
+            serde_json::json!({}),
+        )
+        .unwrap();
+    engine.complete_node(src_flow_id, "clarify").unwrap();
     assert_eq!(store.get_node(src_flow_id, "clarify").unwrap().status, "completed");
     assert_eq!(store.get_node(src_flow_id, "design").unwrap().status, "ready");
 
@@ -1817,4 +1863,211 @@ fn time_travel_fork_from_node_preserves_upstream_artifacts_and_resets_downstream
     // 验证源工作流未受任何影响
     assert_eq!(store.get_node(src_flow_id, "design").unwrap().status, "running");
     assert_eq!(store.list_artifact_versions(src_flow_id).unwrap().len(), 2);
+}
+
+#[test]
+fn v5_node_finish_review_deliverable_stale_invalidation_and_recursive_child_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("v5_gate.db")).unwrap();
+    let engine = WorkflowEngine::new("ws-v5", "V5Gate", dir.path(), &root, store.clone()).unwrap();
+
+    let pkg_dir = root.join("official-plugins/feature-delivery");
+    let raw_yaml = fs::read_to_string(pkg_dir.join("workflow.zf.yaml")).unwrap();
+    let flow_id = "flow-v5-gate";
+    engine
+        .start_flow(flow_id, &raw_yaml, serde_json::json!({}))
+        .unwrap();
+    engine.attach_flow_package(flow_id, &pkg_dir).unwrap();
+    engine.dispatch_node(flow_id, "clarify").unwrap();
+
+    // 1. 缺失交付件时调用 zf node finish -> CheckFailed 打回，不写 .zf-completion.md
+    let err_missing = engine
+        .report_node_completion(
+            flow_id,
+            "clarify",
+            "next",
+            "尝试在未登记交付件时收口",
+            Vec::new(),
+            serde_json::json!({}),
+        )
+        .unwrap_err();
+    match err_missing {
+        EngineError::CheckFailed { check, .. } => {
+            assert!(!check.passed);
+            assert!(!check.complete);
+            assert!(check.missing.contains(&"clarify.prd".to_string()));
+        }
+        other => panic!("期望 CheckFailed，实际: {other:?}"),
+    }
+    let flow_dir = engine.vault().flow_dir(flow_id);
+    assert!(!flow_dir.join("01-clarify/.zf-completion.md").exists());
+
+    // 2. 登记 v1 但未提交人工审核 -> CheckFailed（missing_reviews）
+    let stage = dir.path().join("stage_v5");
+    fs::create_dir_all(&stage).unwrap();
+    let prd_v1 = stage.join("prd_v1.md");
+    fs::write(
+        &prd_v1,
+        "---\ntitle: V5 PRD\nstatus: draft\n---\n# V5 PRD\n## 1. 背景与目标\nA\n## 2. 需求范围\nB\n## 3. 验收标准\nC\n",
+    )
+    .unwrap();
+    engine
+        .register_artifact(RegisterArtifactParams {
+            flow_id,
+            node_key: "clarify",
+            artifact_name: "prd",
+            from_path: Some(prd_v1),
+            from_git: false,
+            registered_by: "analyst",
+        })
+        .unwrap();
+
+    let err_no_review = engine
+        .report_node_completion(
+            flow_id,
+            "clarify",
+            "next",
+            "未人工审核尝试收口",
+            vec!["clarify.prd".into()],
+            serde_json::json!({}),
+        )
+        .unwrap_err();
+    match err_no_review {
+        EngineError::CheckFailed { check, .. } => {
+            assert!(!check.review_ok);
+            assert!(check.missing_reviews.contains(&"clarify.prd".to_string()));
+        }
+        other => panic!("期望 CheckFailed(missing_reviews)，实际: {other:?}"),
+    }
+
+    // 3. 节点主动发起审核 + 人类批准 -> 落盘 .zf-reviews/prd.review.v1.r1.md 且节点停留在 running
+    let apr1 = engine
+        .request_artifact_review(flow_id, "clarify", "clarify.prd", Some(1), None)
+        .unwrap();
+    engine
+        .submit_approval(
+            &apr1.approval_id,
+            ApprovalVerdict::Approve {
+                summary: Some("v1 初审通过".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(store.get_node(flow_id, "clarify").unwrap().status, "running");
+    assert!(flow_dir.join("01-clarify/.zf-reviews/prd.review.v1.r1.md").is_file());
+
+    // 4. 登记 v2 覆盖 v1 -> v1 审核自动标为 stale -> CheckFailed
+    let prd_v2 = stage.join("prd_v2.md");
+    fs::write(
+        &prd_v2,
+        "---\ntitle: V5 PRD\nstatus: final\n---\n# V5 PRD\n## 1. 背景与目标\nA2\n## 2. 需求范围\nB2\n## 3. 验收标准\nC2\n",
+    )
+    .unwrap();
+    engine
+        .register_artifact(RegisterArtifactParams {
+            flow_id,
+            node_key: "clarify",
+            artifact_name: "prd",
+            from_path: Some(prd_v2),
+            from_git: false,
+            registered_by: "analyst",
+        })
+        .unwrap();
+    let err_stale = engine
+        .report_node_completion(
+            flow_id,
+            "clarify",
+            "next",
+            "v2 未重审尝试收口",
+            vec!["clarify.prd".into()],
+            serde_json::json!({}),
+        )
+        .unwrap_err();
+    match err_stale {
+        EngineError::CheckFailed { check, .. } => {
+            assert!(!check.review_ok);
+            assert!(check.stale_reviews.contains(&"clarify.prd".to_string()));
+        }
+        other => panic!("期望 CheckFailed(stale_reviews)，实际: {other:?}"),
+    }
+
+    // 5. 针对 v2 再次主动审核通过 -> report_node_completion 通过并生成 .zf-completion.md & .json
+    let apr2 = engine
+        .request_artifact_review(flow_id, "clarify", "clarify.prd", Some(2), None)
+        .unwrap();
+    engine
+        .submit_approval(
+            &apr2.approval_id,
+            ApprovalVerdict::Approve {
+                summary: Some("v2 终审通过".into()),
+            },
+        )
+        .unwrap();
+    assert!(flow_dir.join("01-clarify/.zf-reviews/prd.review.v2.r1.md").is_file());
+
+    let ok_report = engine
+        .report_node_completion(
+            flow_id,
+            "clarify",
+            "next",
+            "PRD v2 已通过人工评审，准备进入架构设计",
+            vec!["clarify.prd".into()],
+            serde_json::json!({}),
+        )
+        .unwrap();
+    let comp = ok_report.completion.expect("必须生成标准节点完成交付件");
+    assert!(comp.check.passed);
+    assert!(flow_dir.join(&comp.completion_md_path).is_file());
+    assert!(flow_dir.join(&comp.completion_json_path).is_file());
+    let comp_md = fs::read_to_string(flow_dir.join(&comp.completion_md_path)).unwrap();
+    assert!(comp_md.contains("PRD v2 已通过人工评审"));
+    assert!(comp_md.contains("clarify.prd"));
+    assert!(comp_md.contains("prd.review.v2.r1.md"));
+
+    // 6. error 出口豁免硬门禁，但如实记录缺失事实
+    engine.complete_node(flow_id, "clarify").unwrap();
+    engine.dispatch_node(flow_id, "design").unwrap();
+    let err_exit_report = engine
+        .report_node_completion(
+            flow_id,
+            "design",
+            "error",
+            "外部依赖不可用，提前走 error 出口上报",
+            Vec::new(),
+            serde_json::json!({}),
+        )
+        .unwrap();
+    let err_comp = err_exit_report.completion.expect("error 出口仍需生成透明完成交付件");
+    assert!(!err_comp.check.passed);
+    assert!(err_comp.check.missing.contains(&"design.tech-spec".to_string()));
+    assert!(flow_dir.join(&err_comp.completion_md_path).is_file());
+
+    // 7. 工作流节点递归检查未完成子节点 -> CheckFailed 打回
+    let hotfix_pkg = root.join("official-plugins/hotfix-triage");
+    let raw_hotfix = fs::read_to_string(hotfix_pkg.join("workflow.zf.yaml")).unwrap();
+    let hf_flow = "flow-v5-recursive";
+    engine
+        .start_flow(hf_flow, &raw_hotfix, serde_json::json!({}))
+        .unwrap();
+    engine.attach_flow_package(hf_flow, &hotfix_pkg).unwrap();
+    let mut fc = store.get_node(hf_flow, "fix-cycle").unwrap();
+    fc.status = "running".into();
+    store.upsert_node(&fc).unwrap();
+    let err_children = engine
+        .report_node_completion(
+            hf_flow,
+            "fix-cycle",
+            "next",
+            "子节点未完成却尝试收口",
+            Vec::new(),
+            serde_json::json!({}),
+        )
+        .unwrap_err();
+    match err_children {
+        EngineError::CheckFailed { check, .. } => {
+            assert!(!check.children_ok);
+            assert!(!check.incomplete_children.is_empty());
+        }
+        other => panic!("期望 CheckFailed(incomplete_children)，实际: {other:?}"),
+    }
 }

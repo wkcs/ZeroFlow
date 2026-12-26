@@ -162,6 +162,7 @@ pub fn ensure_node_transition(
             NodeStatus::Running,
             NodeStatus::Expanding
                 | NodeStatus::WaitingForApproval
+                | NodeStatus::WaitingReview
                 | NodeStatus::Interrupted
                 | NodeStatus::Verifying
                 | NodeStatus::Completed
@@ -191,12 +192,16 @@ pub fn ensure_node_transition(
                 | NodeStatus::Reworking
         ) | (
             NodeStatus::WaitingReview,
-            NodeStatus::Completed | NodeStatus::Reworking | NodeStatus::Cancelled
+            NodeStatus::Running
+                | NodeStatus::Completed
+                | NodeStatus::Reworking
+                | NodeStatus::Cancelled
         ) | (
             NodeStatus::Reworking,
             NodeStatus::Ready
                 | NodeStatus::Expanding
                 | NodeStatus::Running
+                | NodeStatus::WaitingReview
                 | NodeStatus::Verifying
                 | NodeStatus::Completed
                 | NodeStatus::Failed

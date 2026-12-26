@@ -392,6 +392,7 @@ pub fn synthesize_workflow_deterministic(
                     artifacts: art_names,
                     required: true,
                     title: Some(format!("{} 人工评审门禁", last_task.name)),
+                    checklist: Vec::new(),
                 });
                 changes.push(format!(
                     "为节点 `{}` (`{}`) 开启强人工评审门禁 (`review_gate`)",
@@ -582,6 +583,8 @@ fn build_fresh_workflow_skeleton(instruction: &str) -> WorkflowSpec {
         name: wf_name,
         version: "0.1.0".into(),
         description: Some(format!("由 ZeroFlow Studio Copilot 根据指令生成：{instruction}")),
+        goal: Some(instruction.to_string()),
+        acceptance_criteria: Vec::new(),
         inputs,
         orchestrator: OrchestratorSpec {
             agent: DEFAULT_CORE_ORCHESTRATOR_AGENT.into(),
@@ -610,6 +613,7 @@ fn build_task_node(
             artifacts: vec![artifact_name.to_string()],
             required: true,
             title: Some(format!("{name} 人工审批门禁")),
+            checklist: Vec::new(),
         })
     } else {
         None
@@ -625,9 +629,11 @@ fn build_task_node(
         artifacts: vec![ArtifactSpec {
             name: artifact_name.to_string(),
             artifact_type: ArtifactType::Markdown,
+            description: Some(brief.to_string()),
             template: None,
             path: artifact_path.to_string(),
             required: true,
+            review_required: with_review_gate,
         }],
         review_gate,
         prompt_brief: Some(brief.to_string()),
@@ -1880,7 +1886,7 @@ fn base64_decode_simple(input: &str) -> Result<Vec<u8>, ()> {
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
-    if cleaned.len() % 4 != 0 {
+    if !cleaned.len().is_multiple_of(4) {
         return Err(());
     }
     let val = |b: u8| -> Result<u8, ()> {
@@ -1894,7 +1900,7 @@ fn base64_decode_simple(input: &str) -> Result<Vec<u8>, ()> {
         }
     };
     let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    for chunk in cleaned.chunks_exact(4) {
+    for chunk in cleaned.as_chunks::<4>().0 {
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         out.push((a << 2) | (b >> 4));

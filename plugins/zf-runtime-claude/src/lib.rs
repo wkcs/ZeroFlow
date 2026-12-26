@@ -128,9 +128,10 @@ impl AgentSessionResource for ClaudeSession {
         }
         cmd.args(["--disallowedTools", &disallowed.join(",")]);
 
-        // 预授权 ZeroFlow Core MCP、所有已挂载共享 MCP 与非禁用基础工具（含子代理工具），防止 headless 下触发交互拒绝
+        // 预授权 ZeroFlow UI MCP、所有已挂载第三方 MCP 与非禁用基础工具（含子代理工具），防止 headless 下触发交互拒绝。
+        // 当 ZF_ALLOW_SHELL=0 时启用 zf-only 细粒度放行：仅授予 Bash(zf *)，不授予通配 Bash/PowerShell。
         let mut allowed_tools = Vec::new();
-        let mut mcp_keys = vec!["zeroflow-core".to_string()];
+        let mut mcp_keys = vec!["zeroflow-ui".to_string()];
         if let Some(mcp_path) = &self.req.mcp_config_path {
             if let Ok(raw) = std::fs::read_to_string(mcp_path) {
                 if let Ok(v) = serde_json::from_str::<Value>(&raw) {
@@ -148,6 +149,21 @@ impl AgentSessionResource for ClaudeSession {
             allowed_tools.push(format!("mcp__{k}"));
             allowed_tools.push(format!("mcp__{k}__*"));
         }
+        let allow_shell = self
+            .req
+            .env
+            .iter()
+            .find(|kv| kv.key == "ZF_ALLOW_SHELL")
+            .map(|kv| kv.value.trim() != "0")
+            .unwrap_or(true);
+        let zf_bin_env = self
+            .req
+            .env
+            .iter()
+            .find(|kv| kv.key == "ZF_BIN")
+            .map(|kv| kv.value.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         for tool in [
             "Read",
             "Glob",
@@ -163,11 +179,24 @@ impl AgentSessionResource for ClaudeSession {
             "Write",
             "MultiEdit",
             "NotebookEdit",
-            "Bash",
-            "PowerShell",
         ] {
             if !disallowed.iter().any(|d| d == tool) {
                 allowed_tools.push(tool.to_string());
+            }
+        }
+        if allow_shell {
+            for tool in ["Bash", "PowerShell"] {
+                if !disallowed.iter().any(|d| d == tool) {
+                    allowed_tools.push(tool.to_string());
+                }
+            }
+        } else {
+            allowed_tools.push("Bash(zf *)".to_string());
+            if let Some(bin) = zf_bin_env {
+                if Path::new(&bin).is_absolute() {
+                    let norm = bin.replace('\\', "/");
+                    allowed_tools.push(format!("Bash({norm} *)"));
+                }
             }
         }
         cmd.args(["--allowedTools", &allowed_tools.join(",")]);

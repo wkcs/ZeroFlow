@@ -43,6 +43,44 @@ pub struct ResolvedMcpServer {
     pub env: BTreeMap<String, String>,
 }
 
+/// 节点契约中的交付件条目（用于末尾追加 `<zeroflow_node_contract>`）。
+#[derive(Debug, Clone)]
+pub struct NodeContractArtifact {
+    pub name: String,
+    pub artifact_type: String,
+    pub path: String,
+    pub required: bool,
+    pub review_required: bool,
+    pub description: Option<String>,
+    pub template: Option<String>,
+}
+
+/// 节点契约中的合法出口条目。
+#[derive(Debug, Clone)]
+pub struct NodeContractOutput {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+}
+
+/// 运行期自动追加到任何 Agent（含自定义 Agent）系统提示词末尾的节点契约上下文。
+#[derive(Debug, Clone)]
+pub struct NodeContractContext {
+    pub node_title: String,
+    pub node_kind: String,
+    pub role_label: String,
+    pub workflow_goal: Option<String>,
+    pub node_goal: Option<String>,
+    pub acceptance_criteria: Vec<String>,
+    pub prompt_brief: Option<String>,
+    pub artifacts: Vec<NodeContractArtifact>,
+    pub human_review_required: bool,
+    pub human_review_artifacts: Vec<String>,
+    pub human_review_checklist: Vec<String>,
+    pub outputs: Vec<NodeContractOutput>,
+    pub supports_ui_mcp: bool,
+}
+
 pub struct ExecEnvSpec<'a> {
     pub workspace_root: &'a Path,
     pub templates_and_builtins_root: &'a Path,
@@ -62,6 +100,7 @@ pub struct ExecEnvSpec<'a> {
     pub attachments: Vec<AttachmentItem>,
     pub upstream_recall_hints: &'a [String],
     pub rework_context: Option<&'a str>,
+    pub node_contract: Option<&'a NodeContractContext>,
     pub resume_session_id: Option<String>,
     pub timeout_ms: u64,
     pub semantic_inactivity_ms: u64,
@@ -91,7 +130,7 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
 
     let zf_bin = resolve_zf_binary(spec.templates_and_builtins_root);
 
-    // 1. 生成专属 mcp.json（注入 zeroflow-core + 所有已启用合并 MCP Servers）
+    // 1. 生成专属 mcp.json（注入极简 3 工具 zeroflow-ui + 第三方外部 MCP Servers）
     let mcp_config_path = root_dir.join("mcp.json");
     let mut mcp_servers = serde_json::Map::new();
     let hot_wait_ms = spec
@@ -118,16 +157,16 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         }
     }
     mcp_servers.insert(
-        "zeroflow-core".to_string(),
+        zf_contracts::CORE_UI_MCP_ID.to_string(),
         serde_json::json!({
             "command": zf_bin,
-            "args": ["mcp"],
+            "args": ["ui-mcp"],
             "env": zf_mcp_env,
             "tool_timeout_sec": 3600,
         }),
     );
     for srv in spec.resolved_mcps {
-        if srv.id == "zeroflow-core" {
+        if srv.id == "zeroflow-core" || srv.id == zf_contracts::CORE_UI_MCP_ID {
             continue;
         }
         // 运行时 mcp.json key 将命名空间中的 `:` 转为 `__`，避免 CLI 解析或工具白名单冲突
@@ -161,7 +200,9 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
     )?;
 
     // 2. 先计算禁用/允许工具集合，再生成符合 Claude Code `--settings` 规范的 hooks.json
-    // 强制禁用原生交互提问工具；原生子代理默认放开，仅当 security_floor.disallow_native_subagent == true 时禁用
+    // 强制禁用原生交互提问工具；原生子代理默认放开，仅当 security_floor.disallow_native_subagent == true 时禁用；
+    // 注意：当 allow_shell == false 时，严禁把 Bash/PowerShell 放入 disallowed_tools，
+    // 否则会连同 `Bash(zf *)` 一并封杀！改为仅授予 `Bash(zf *)` + `zf hook pre-tool` 词法白名单双重保护。
     let mut disallowed_tools = spec.eff.disallowed_tools.clone();
     if spec.security_floor.disallow_native_ask {
         for mandatory in ["AskUserQuestion", "ask_user"] {
@@ -178,11 +219,7 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         }
     }
     if !spec.eff.tools_policy.allow_shell {
-        for sh in ["Bash", "PowerShell", "shell"] {
-            if !disallowed_tools.iter().any(|t| t == sh) {
-                disallowed_tools.push(sh.to_string());
-            }
-        }
+        disallowed_tools.retain(|t| !matches!(t.as_str(), "Bash" | "PowerShell" | "shell"));
     }
     if !spec.eff.tools_policy.allow_file_write {
         for wr in ["Write", "Edit", "NotebookEdit"] {
@@ -225,6 +262,12 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
             if !disallowed_tools.iter().any(|d| d == tool) {
                 allowed_tools.push(tool.to_string());
             }
+        }
+    } else {
+        allowed_tools.push("Bash(zf *)".to_string());
+        if Path::new(&zf_bin).is_absolute() {
+            let norm_bin = zf_bin.replace('\\', "/");
+            allowed_tools.push(format!("Bash({norm_bin} *)"));
         }
     }
 
@@ -304,9 +347,10 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         serde_json::to_string_pretty(&hooks_settings_json).unwrap_or_default(),
     )?;
 
-    // 3. 装配 Skills（优先公共库解析内容，并回退 ~/.zeroflow/skills、~/.agents/skills、项目 .agents/skills 与 builtins/skills）
+    // 3. 装配 Skills（分离 L0 核心技能与 L1 领域技能，确保自定义 Agent 末尾统一追加节点契约与核心铁律）
     let mut skills_dirs = Vec::new();
-    let mut skill_prompts = String::new();
+    let mut l0_skill_prompts = String::new();
+    let mut l1_skill_prompts = String::new();
     for sk in &spec.eff.skills {
         let resolved_item = spec.resolved_skills.iter().find(|s| s.id == *sk);
         let fallback_dir = find_skill_dir_on_disk(
@@ -341,11 +385,19 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
             }
             fs::write(dest_dir.join("SKILL.md"), &content)?;
             skills_dirs.push(dest_dir.display().to_string());
-            skill_prompts.push_str(&format!("\n### Skill: {sk}\n{content}\n"));
+            let section = format!("\n### Skill: {sk}\n{content}\n");
+            if matches!(sk.as_str(), "zf-core" | "zf-orchestrator") {
+                l0_skill_prompts.push_str(&section);
+            } else {
+                l1_skill_prompts.push_str(&section);
+            }
         }
     }
 
-    // 4. 组装 System Prompt（结构化 Agent / agent.md + 协议守则 + CLI 工具 + Skills + 上游召回 + 返工上下文）
+    // 4. 三段式组装 System Prompt：
+    //    第一段：原样前置选定 Agent（自定义/插件/内置）的系统提示词；
+    //    第二段：L1 领域技能正文 + 工作区可选技能渐进索引；
+    //    第三段：末尾强制追加 `<zeroflow_node_contract>`（节点目标/交付件/审核/出口/上游/返工/策略/L0 铁律）。
     let mut sys_prompt = String::new();
     if let Some(override_sp) = spec
         .eff
@@ -389,15 +441,8 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         }
     }
 
-    // 单一真相源：核心协议铁律由自动加载的 L0 Core Skills（zf-core / zf-orchestrator）承载，此处仅附加动态策略提示
-    if !spec.eff.tools_policy.allow_shell {
-        sys_prompt.push_str("\n- 当前 Agent 策略禁止执行 Shell/命令工具。\n");
-    }
-    if !spec.eff.tools_policy.allow_file_write {
-        sys_prompt.push_str("\n- 当前 Agent 策略禁止直接修改工作区代码文件。\n");
-    }
-    if !skill_prompts.is_empty() {
-        sys_prompt.push_str(&skill_prompts);
+    if !l1_skill_prompts.is_empty() {
+        sys_prompt.push_str(&l1_skill_prompts);
     }
     if !spec.available_extra_skills.is_empty() {
         sys_prompt.push_str("\n<available_skills>\n以下为工作区/插件池中可按需读取的扩展技能（仅命中触发条件时再按路径读取对应 SKILL.md）：\n");
@@ -415,16 +460,12 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         }
         sys_prompt.push_str("</available_skills>\n");
     }
-    if !spec.upstream_recall_hints.is_empty() {
-        sys_prompt.push_str("\n### 上游可召回交付件\n");
-        for h in spec.upstream_recall_hints {
-            sys_prompt.push_str(&format!("- {h}\n"));
-        }
-    }
-    if let Some(rework) = spec.rework_context {
-        sys_prompt.push_str("\n### 返工/评审批注上下文\n");
-        sys_prompt.push_str(rework);
+
+    // 第三段：末尾强制追加 <zeroflow_node_contract>
+    let contract_block = render_node_contract_section(&spec, &l0_skill_prompts);
+    if !contract_block.is_empty() {
         sys_prompt.push('\n');
+        sys_prompt.push_str(&contract_block);
     }
 
     // 5. 合并环境变量（先用户/层配置 env，再注入 zf 所在目录到 PATH，最后锁定 ZF_* 系统环境变量）
@@ -457,6 +498,11 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
     merged_env.insert("ZF_RUN_TOKEN".into(), spec.run_token.to_string());
     merged_env.insert("ZF_FLOW_ID".into(), spec.flow_id.to_string());
     merged_env.insert("ZF_NODE_ID".into(), spec.node_key.to_string());
+    merged_env.insert("ZF_BIN".into(), zf_bin.clone());
+    merged_env.insert(
+        "ZF_ALLOW_SHELL".into(),
+        if spec.eff.tools_policy.allow_shell { "1" } else { "0" }.into(),
+    );
     if let Some(rid) = spec.agent_run_id {
         merged_env.insert("ZF_AGENT_RUN_ID".into(), rid.to_string());
     }
@@ -511,6 +557,128 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         hooks_config_path,
         request,
     })
+}
+
+fn render_node_contract_section(spec: &ExecEnvSpec<'_>, l0_skill_prompts: &str) -> String {
+    let mut out = String::from("<zeroflow_node_contract>\n");
+    if let Some(ctx) = spec.node_contract {
+        out.push_str(&format!(
+            "## 节点身份\n- flow_id: `{}` | node_key: `{}` ({}) | kind: `{}` | 角色: `{}`\n",
+            spec.flow_id, spec.node_key, ctx.node_title, ctx.node_kind, ctx.role_label
+        ));
+        if ctx.workflow_goal.is_some()
+            || ctx.node_goal.is_some()
+            || !ctx.acceptance_criteria.is_empty()
+            || ctx.prompt_brief.is_some()
+        {
+            out.push_str("\n## 目标与验收标准\n");
+            if let Some(wg) = ctx.workflow_goal.as_deref().filter(|s| !s.trim().is_empty()) {
+                out.push_str(&format!("- 工作流总目标：{}\n", wg.trim()));
+            }
+            if let Some(ng) = ctx.node_goal.as_deref().filter(|s| !s.trim().is_empty()) {
+                out.push_str(&format!("- 当前节点目标：{}\n", ng.trim()));
+            }
+            if !ctx.acceptance_criteria.is_empty() {
+                out.push_str("- 验收标准：\n");
+                for c in &ctx.acceptance_criteria {
+                    out.push_str(&format!("  - {}\n", c.trim()));
+                }
+            }
+            if let Some(brief) = ctx.prompt_brief.as_deref().filter(|s| !s.trim().is_empty()) {
+                out.push_str(&format!("- 节点补充要求：{}\n", brief.trim()));
+            }
+        }
+        if !ctx.artifacts.is_empty() {
+            out.push_str("\n## 声明交付件清单\n");
+            for a in &ctx.artifacts {
+                let req_tag = if a.required { "必填" } else { "可选" };
+                let rev_tag = if a.review_required { " · 需人工审核" } else { "" };
+                let desc = a
+                    .description
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| format!("：{}", s.trim()))
+                    .unwrap_or_default();
+                let tpl = a
+                    .template
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| format!(" | 模板: `{s}`"))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "- `{}` (`{}`, {req_tag}{rev_tag}) -> `{}`{tpl}{desc}\n",
+                    a.name, a.artifact_type, a.path
+                ));
+            }
+            out.push_str("- 登记命令：`zf artifact register --name <name> (--from <file> | --stdin | --content <text> | --from-git)`\n");
+        }
+        if ctx.human_review_required && !ctx.human_review_artifacts.is_empty() {
+            let ask_rev_cmd = if ctx.supports_ui_mcp {
+                "`zf_review_request`（或 `zf review request`）"
+            } else {
+                "`zf review request --artifact <name>`"
+            };
+            out.push_str(&format!(
+                "\n## 人工审核要求\n- 必须由你主动调用 {ask_rev_cmd} 发起审核并取得匹配最新版本的 `approved` 审核交付件（工具不会在节点完成时自动发起审核）。\n- 需审核交付件：{}\n",
+                ctx.human_review_artifacts.join(", ")
+            ));
+            if !ctx.human_review_checklist.is_empty() {
+                out.push_str("- 评审核对清单：\n");
+                for item in &ctx.human_review_checklist {
+                    out.push_str(&format!("  - {}\n", item.trim()));
+                }
+            }
+        }
+        if !ctx.outputs.is_empty() {
+            out.push_str("\n## 合法出口\n");
+            for o in &ctx.outputs {
+                out.push_str(&format!("- `{}` (`{}`): {}\n", o.id, o.kind, o.label));
+            }
+        }
+    }
+
+    if !spec.eff.tools_policy.allow_shell || !spec.eff.tools_policy.allow_file_write {
+        out.push_str("\n## 工具访问策略\n");
+        if !spec.eff.tools_policy.allow_shell {
+            out.push_str("- 当前处于受限 `zf-only` 模式（`allow_shell=false`）：仅允许执行单条 `zf` CLI 命令（支持单引号 heredoc `<< 'EOF'` 传入 `--stdin`），严禁其他 Shell 命令或管道/链式拼接。\n");
+        }
+        if !spec.eff.tools_policy.allow_file_write {
+            out.push_str("- 当前 Agent 策略禁止直接修改工作区业务代码文件。\n");
+        }
+    }
+
+    if !spec.upstream_recall_hints.is_empty() {
+        out.push_str("\n## 上游可召回交付件\n");
+        for h in spec.upstream_recall_hints {
+            out.push_str(&format!("- {h}\n"));
+        }
+        out.push_str("- 读取命令：`zf artifact read --mode summary|section|full|diff --target <node.artifact>`\n");
+    }
+    if let Some(rework) = spec.rework_context {
+        out.push_str("\n## 返工与评审批注上下文\n");
+        out.push_str(rework);
+        out.push('\n');
+    }
+
+    if !l0_skill_prompts.trim().is_empty() {
+        out.push_str(l0_skill_prompts);
+    }
+
+    if let Some(ctx) = spec.node_contract {
+        if ctx.node_key_is_root_orch() {
+            out.push_str("\n## 收口提示\n- 顶层 `end` 节点完成后，执行 `zf flow archive --summary \"<总结>\"` 归档。\n");
+        } else {
+            out.push_str("\n## 收口提示\n- 完成任务并登记全部必填交付件（以及完成必要人工审核）后，主动执行 `zf node finish --output <id> --summary \"<总结>\"`；检查未通过将被打回（退出码 3）。\n");
+        }
+    }
+    out.push_str("</zeroflow_node_contract>\n");
+    out
+}
+
+impl NodeContractContext {
+    fn node_key_is_root_orch(&self) -> bool {
+        self.role_label == "root_orchestrator"
+    }
 }
 
 fn user_home_dir() -> Option<PathBuf> {
@@ -645,7 +813,7 @@ mod tests {
                 timeout_ms: Some(5000),
                 enabled: true,
             }],
-            mcp: vec!["zeroflow-core".into(), "github".into()],
+            mcp: vec!["zeroflow-ui".into(), "github".into()],
             cli: vec!["zf".into(), "cargo".into()],
             env: BTreeMap::from([("CUSTOM_ENV".into(), "ok".into())]),
             disallowed_tools: vec![],
@@ -658,6 +826,33 @@ mod tests {
             binary_path: Some("C:/bin/claude.exe".into()),
             extra_args: vec!["--max-turns".into(), "5".into()],
             system_prompt_override: Some("自定义 Agent 系统提示词".into()),
+        };
+        let contract = NodeContractContext {
+            node_title: "需求澄清".into(),
+            node_kind: "task".into(),
+            role_label: "executor".into(),
+            workflow_goal: Some("完成高质量 PRD".into()),
+            node_goal: Some("消除需求歧义".into()),
+            acceptance_criteria: vec!["PRD 获得人类审核通过".into()],
+            prompt_brief: Some("优先澄清边界条件".into()),
+            artifacts: vec![NodeContractArtifact {
+                name: "prd".into(),
+                artifact_type: "markdown".into(),
+                path: "review/prd.md".into(),
+                required: true,
+                review_required: true,
+                description: Some("产品需求文档".into()),
+                template: Some("templates/prd.md".into()),
+            }],
+            human_review_required: true,
+            human_review_artifacts: vec!["prd".into()],
+            human_review_checklist: vec!["场景完整".into()],
+            outputs: vec![NodeContractOutput {
+                id: "next".into(),
+                label: "下一步".into(),
+                kind: "next".into(),
+            }],
+            supports_ui_mcp: true,
         };
         let prep = prepare_exec_env(ExecEnvSpec {
             workspace_root: dir.path(),
@@ -694,27 +889,37 @@ mod tests {
             attachments: Vec::new(),
             upstream_recall_hints: &[],
             rework_context: None,
+            node_contract: Some(&contract),
             resume_session_id: None,
             timeout_ms: 60_000,
             semantic_inactivity_ms: 10_000,
         })
         .unwrap();
 
-        for banned in ["AskUserQuestion", "ask_user", "Bash"] {
+        for banned in ["AskUserQuestion", "ask_user"] {
             assert!(prep.request.disallowed_tools.iter().any(|t| t == banned));
         }
+        // allow_shell=false 时不能封杀 Bash，而是细粒度放行 Bash(zf *)
+        assert!(!prep.request.disallowed_tools.iter().any(|t| t == "Bash"));
         assert!(!prep.request.disallowed_tools.iter().any(|t| t == "Agent"));
         assert!(!prep.request.disallowed_tools.iter().any(|t| t == "Task"));
         assert!(!prep.request.disallowed_tools.iter().any(|t| t == "spawn_agent"));
         assert_eq!(prep.request.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(prep.request.binary_path.as_deref(), Some("C:/bin/claude.exe"));
         assert_eq!(prep.request.extra_args, vec!["--max-turns", "5"]);
-        assert!(prep.request.system_prompt.contains("自定义 Agent 系统提示词"));
-        assert!(prep.request.system_prompt.contains("Custom Skill Guide"));
+
+        // 三段式顺序：自定义提示词 < L1 Skill < <zeroflow_node_contract>
+        let pos_custom = prep.request.system_prompt.find("自定义 Agent 系统提示词").unwrap();
+        let pos_l1 = prep.request.system_prompt.find("Custom Skill Guide").unwrap();
+        let pos_contract = prep.request.system_prompt.find("<zeroflow_node_contract>").unwrap();
+        assert!(pos_custom < pos_l1 && pos_l1 < pos_contract);
+        assert!(prep.request.system_prompt.contains("消除需求歧义"));
+        assert!(prep.request.system_prompt.contains("zf_review_request"));
+        assert!(prep.request.system_prompt.contains("zf node finish"));
         assert!(prep.request.system_prompt.contains("<available_skills>"));
         assert!(prep.request.system_prompt.contains("sp-systematic-debugging"));
-        assert!(!prep.request.system_prompt.contains("[ZeroFlow 系统约束]"));
         assert!(prep.request.env.iter().any(|e| e.key == "CUSTOM_ENV" && e.value == "ok"));
+        assert!(prep.request.env.iter().any(|e| e.key == "ZF_ALLOW_SHELL" && e.value == "0"));
         assert!(prep
             .request
             .env
@@ -722,7 +927,9 @@ mod tests {
             .any(|e| e.key == "ZF_APPROVAL_HOT_WAIT_MS" && e.value == "120000"));
 
         let mcp_raw = fs::read_to_string(&prep.mcp_config_path).unwrap();
-        assert!(mcp_raw.contains("zeroflow-core"));
+        assert!(mcp_raw.contains("zeroflow-ui"));
+        assert!(mcp_raw.contains("\"ui-mcp\""));
+        assert!(!mcp_raw.contains("zeroflow-core"));
         assert!(mcp_raw.contains("ZF_RUN_TOKEN"));
         assert!(mcp_raw.contains("github"));
 
@@ -738,13 +945,14 @@ mod tests {
         assert!(!prep.root_dir.join("zeroflow-guard.json").exists());
         assert!(hooks_raw.contains("echo checking"));
         assert!(hooks_raw.contains("\"permissions\""));
-        assert!(hooks_raw.contains("mcp__zeroflow-core__*"));
+        assert!(hooks_raw.contains("mcp__zeroflow-ui__*"));
         assert!(hooks_raw.contains("mcp__github__*"));
         assert!(hooks_raw.contains("\"Read\""));
         assert!(hooks_raw.contains("\"Edit\""));
         let parsed_hooks: serde_json::Value = serde_json::from_str(&hooks_raw).unwrap();
         let allow_list = parsed_hooks["permissions"]["allow"].as_array().unwrap();
         assert!(!allow_list.iter().any(|v| v.as_str() == Some("Bash")));
+        assert!(allow_list.iter().any(|v| v.as_str() == Some("Bash(zf *)")));
         assert!(allow_list.iter().any(|v| v.as_str() == Some("Agent")));
         assert!(allow_list.iter().any(|v| v.as_str() == Some("Task")));
     }

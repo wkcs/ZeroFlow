@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -17,7 +17,7 @@ const BASE64_TABLE: &[u8; 64] =
 
 /// Base64 编码字节流，避免 PTY 原始字节（如被分包截断的 UTF-8 中文）在 JSON 中损坏。
 fn encode_b64(input: &[u8]) -> String {
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     let mut i = 0;
     while i < input.len() {
         let b0 = input[i] as u32;
@@ -95,7 +95,7 @@ fn resolve_initial_cwd(raw: &str) -> Result<PathBuf, String> {
     Ok(candidate.canonicalize().unwrap_or(candidate))
 }
 
-fn display_path(path: &PathBuf) -> String {
+fn display_path(path: &Path) -> String {
     let s = path.to_string_lossy().to_string();
     #[cfg(windows)]
     {

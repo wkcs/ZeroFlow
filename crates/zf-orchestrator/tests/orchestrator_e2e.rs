@@ -338,13 +338,13 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
         other => panic!("Async DispatchRun repro failed: {other:?}"),
     };
 
-    // 等待 repro 后台完成并由 ZeroFlow 自动向 root_run_id 发送完成通知且唤醒总编排
-    wait_until("repro auto_completion delivered to root orchestrator", || {
+    // v5：repro 未调用 zf node finish 便静默退出 -> 先触发 1 次 auto_finish_nudge，仍未收口则以 incomplete_exit 上报总编排（绝不伪装 auto_completion）
+    wait_until("repro incomplete_exit delivered to root orchestrator", || {
         let msgs = store
             .list_agent_messages(flow_id, Some(&repro_run_id))
             .unwrap_or_default();
         msgs.iter().any(|m| {
-            m.kind == "auto_completion"
+            m.kind == "incomplete_exit"
                 && m.to_run_id == root_run_id
                 && m.delivery_status == "delivered_resumed"
         })
@@ -356,8 +356,16 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
         .vendor_session_id
         .clone()
         .expect("repro must bind vendor_session_id");
+    assert_eq!(repro_sess_after_first.status, "incomplete_exit");
     assert_eq!(repro_sess_after_first.dispatched_by_run_id.as_deref(), Some(root_run_id.as_str()));
     assert!(repro_sess_after_first.parent_notified);
+    let nudge_count_first = store
+        .list_agent_messages(flow_id, Some(&repro_run_id))
+        .unwrap()
+        .iter()
+        .filter(|m| m.kind == "auto_finish_nudge")
+        .count();
+    assert_eq!(nudge_count_first, 1, "静默退出必须先触发恰好 1 次 auto_finish_nudge");
 
     // 验证总编排对话记录中已收到自动完成通知（提示缺少 root-cause）并产生唤醒后的助手回复
     let orch_transcripts = store
@@ -428,9 +436,9 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
     let repro_msgs = store
         .list_agent_messages(flow_id, Some(&repro_run_id))
         .unwrap();
-    let auto_count = repro_msgs
+    let incomplete_count = repro_msgs
         .iter()
-        .filter(|m| m.kind == "auto_completion" && m.from_run_id.as_deref() == Some(repro_run_id.as_str()))
+        .filter(|m| m.kind == "incomplete_exit" && m.from_run_id.as_deref() == Some(repro_run_id.as_str()))
         .count();
     let proactive_count = repro_msgs
         .iter()
@@ -440,7 +448,7 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
                 && m.to_run_id == root_run_id
         })
         .count();
-    assert_eq!(auto_count, 1, "第二轮节点主动发消息后，ZeroFlow 不应重复发送 auto_completion");
+    assert_eq!(incomplete_count, 1, "第二轮节点主动发消息后，ZeroFlow 不应重复发送 incomplete_exit");
     assert_eq!(proactive_count, 1, "应恰好有 1 条节点主动发送给编排的 agent_message");
 
     // 校验 repro 交付件齐全并提交完成，解锁 fix-cycle
@@ -733,7 +741,7 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
         IpcCommand::DispatchRun {
             target: "regression".into(),
             brief: format!(
-                "[SIM:REGISTER:test-report:{}]\n[SIM:AGENT_SEND:$PARENT:next:全量回归 42/42 通过]",
+                "[SIM:REGISTER:test-report:{}]\n[SIM:AGENT_SEND:$PARENT:-:已登记全量回归报告，待人工审核]",
                 test_report_draft.display()
             ),
         },
@@ -743,7 +751,7 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
         IpcResponse::Ok { data } => data["run_id"].as_str().unwrap().to_string(),
         other => panic!("DispatchRun regression failed: {other:?}"),
     };
-    wait_until("regression completed and delivered message", || {
+    wait_until("regression registered test-report and notified parent", || {
         store
             .get_agent_session(&reg_run_id)
             .is_ok_and(|s| s.status == "completed" && s.parent_notified)
@@ -760,6 +768,7 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
                 token: ask_tok,
                 command: IpcCommand::Ask {
                     payload: ApprovalPayload::Question {
+                        questions: vec![],
                         title: "发布分支确认".into(),
                         prompt: "是否同步合并至 release/2.1？".into(),
                         fields: vec![QuestionField {
@@ -808,19 +817,48 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
     let ask_res = ask_handle.await.unwrap();
     assert!(matches!(ask_res, IpcResponse::Approved { .. }));
 
-    // 5b. 测试阻塞式 review_gate（NodeComplete wait_for_review=true 阻塞直到人类批准评审）
-    let comp_ep = endpoint.clone();
-    let comp_tok = root_orch_token.clone();
-    let comp_handle = tokio::spawn(async move {
+    // 5b. v5：未提供人工审核交付件时 NodeComplete 必须返回 CHECK_FAILED；
+    //     由节点主动调用阻塞式 ReviewSubmit(wait=true) 阻塞直到人类批准并生成审核交付件 -> 再收口完成
+    let premature_comp = call_with(
+        root_orch_token.clone(),
+        IpcCommand::NodeComplete {
+            target: "regression".into(),
+            output: "next".into(),
+            summary: Some("未人工审核直接验收应被拒绝".into()),
+            wait_for_review: true,
+        },
+    )
+    .await;
+    assert!(
+        matches!(premature_comp, IpcResponse::Err { ref code, .. } if code == "CHECK_FAILED"),
+        "未人工审核时 NodeComplete 必须返回 CHECK_FAILED，实际: {premature_comp:?}"
+    );
+
+    let reg_exec_token = signer
+        .sign(&RunTokenClaims {
+            token_id: "tok-reg-review".into(),
+            role: RunRole::Executor,
+            workspace_id: "ws-orch-e2e".into(),
+            flow_id: flow_id.into(),
+            node_key: Some("regression".into()),
+            agent_run_id: Some(reg_run_id.clone()),
+            parent_run_id: Some(root_run_id.clone()),
+            allowed_artifacts: vec!["regression.test-report".into()],
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        })
+        .unwrap();
+    let rev_ep = endpoint.clone();
+    let rev_handle = tokio::spawn(async move {
         send_ipc_request(
-            &comp_ep,
+            &rev_ep,
             &IpcEnvelope {
-                token: comp_tok,
-                command: IpcCommand::NodeComplete {
-                    target: "regression".into(),
-                    output: "next".into(),
-                    summary: Some("回归报告齐全，提交评审门禁".into()),
-                    wait_for_review: true,
+                token: reg_exec_token,
+                command: IpcCommand::ReviewSubmit {
+                    artifact_key: "regression.test-report".into(),
+                    patchset_version: None,
+                    title: Some("全量回归验收报告评审".into()),
+                    hot_wait_ms: None,
+                    wait: true,
                 },
             },
         )
@@ -828,7 +866,7 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
         .unwrap()
     });
 
-    wait_until("pending review_gate approval created", || {
+    wait_until("pending artifact review approval created", || {
         store
             .list_approvals(flow_id)
             .unwrap_or_default()
@@ -837,7 +875,7 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
     })
     .await;
     tokio::time::sleep(Duration::from_millis(60)).await;
-    assert!(!comp_handle.is_finished(), "命中 review_gate 时 NodeComplete 必须阻塞直到评审完成");
+    assert!(!rev_handle.is_finished(), "主动发起阻塞式 ReviewSubmit 在人类审批前必须保持阻塞");
 
     let rev_apr = store
         .list_approvals(flow_id)
@@ -854,14 +892,39 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
         )
         .unwrap();
 
-    let comp_res = comp_handle.await.unwrap();
+    let rev_res = rev_handle.await.unwrap();
+    assert!(
+        matches!(rev_res, IpcResponse::Approved { .. }),
+        "人类批准后 ReviewSubmit 必须返回 Approved，实际: {rev_res:?}"
+    );
+
+    // 审核通过后由节点收口并由总编排验收推进
+    engine
+        .report_node_completion(
+            flow_id,
+            "regression",
+            "next",
+            "回归验收已通过人工审核",
+            vec!["regression.test-report".into()],
+            serde_json::json!({}),
+        )
+        .unwrap();
+    let comp_res = call_with(
+        root_orch_token.clone(),
+        IpcCommand::NodeComplete {
+            target: "regression".into(),
+            output: "next".into(),
+            summary: Some("回归报告已通过人工审核，验收推进".into()),
+            wait_for_review: true,
+        },
+    )
+    .await;
     match comp_res {
         IpcResponse::Ok { data } => {
             assert_eq!(data["node"]["status"], "completed");
             assert_eq!(data["waiting_review"], false);
-            assert_eq!(data["review"]["verdict"]["verdict"], "approve");
         }
-        other => panic!("Blocking review_gate NodeComplete failed: {other:?}"),
+        other => panic!("NodeComplete after human review failed: {other:?}"),
     }
     assert_eq!(store.get_node(flow_id, "end").unwrap().status, "ready");
 
@@ -1003,6 +1066,7 @@ nodes:
             token: node_tok.clone(),
             command: IpcCommand::Ask {
                 payload: ApprovalPayload::Question {
+                    questions: vec![],
                     title: "短窗挂起验证".into(),
                     prompt: "超窗后应优雅挂起".into(),
                     fields: vec![QuestionField {
@@ -1045,6 +1109,7 @@ nodes:
                 token: node_tok,
                 command: IpcCommand::Ask {
                     payload: ApprovalPayload::Question {
+                        questions: vec![],
                         title: "确认方案".into(),
                         prompt: "请选择实现路径".into(),
                         fields: vec![QuestionField {
@@ -1479,7 +1544,7 @@ async fn workflow_node_auto_inherits_child_deliverables_without_copy_and_auto_ve
             token: root_tok.clone(),
             command: IpcCommand::DispatchRun {
                 target: "fix-cycle".into(),
-                brief: "[SIM:AGENT_SEND:$PARENT:next:先回报一次，尚缺自审报告]".into(),
+                brief: "[SIM:AGENT_SEND:$PARENT:-:先汇报进度，尚缺自审报告]".into(),
             },
         },
     )
@@ -1548,11 +1613,20 @@ async fn workflow_node_auto_inherits_child_deliverables_without_copy_and_auto_ve
         "工作流节点继承子交付产物不得拷贝副本"
     );
 
+    // 将内部子节点标记完成，验证工作流节点递归子节点检查 + 零拷贝继承全部通过
+    for nk in ["fix-cycle/patch", "fix-cycle/self-review", "fix-cycle/end"] {
+        let mut n = store.get_node(flow_id, nk).unwrap();
+        n.status = "completed".into();
+        n.active_output = Some("next".into());
+        store.upsert_node(&n).unwrap();
+    }
+
     let chk_after = engine
         .check_node_deliverables(flow_id, Some("fix-cycle"), true)
         .unwrap();
     assert!(chk_after.passed);
     assert!(chk_after.complete);
+    assert!(chk_after.children_ok);
     assert_eq!(chk_after.registered.len(), 2);
     assert!(chk_after.missing.is_empty());
     assert!(chk_after
@@ -2146,7 +2220,7 @@ async fn feature_delivery_dev_tasks_inherits_orchestrator_runtime_and_recovers_l
         .dispatch_node_async(
             flow_id,
             "dev-tasks",
-            "[SIM:AGENT_SEND:$PARENT:next:已收到 dev-tasks 编排上下文]",
+            "[SIM:AGENT_SEND:$PARENT:-:已收到 dev-tasks 编排上下文]",
             Some(&orch_sess.run_id),
             "_orchestrator",
             Duration::from_secs(10),
@@ -2365,16 +2439,24 @@ async fn sub_orchestrator_expands_running_dev_tasks_and_recovers_legacy_zero_run
                 registered_by: "tester",
             })
             .unwrap();
-        engine.complete_node(flow_id, node_key).unwrap();
-        let apr = store
-            .list_approvals(flow_id)
-            .unwrap()
-            .into_iter()
-            .find(|a| a.status == ApprovalStatus::Pending)
+        let art_key = format!("{node_key}.{art_name}");
+        let apr = engine
+            .request_artifact_review(flow_id, node_key, &art_key, None, None)
             .unwrap();
         engine
             .submit_approval(&apr.approval_id, ApprovalVerdict::Approve { summary: None })
             .unwrap();
+        engine
+            .report_node_completion(
+                flow_id,
+                node_key,
+                "next",
+                "评审通过",
+                vec![art_key],
+                serde_json::json!({}),
+            )
+            .unwrap();
+        engine.complete_node(flow_id, node_key).unwrap();
     }
 
     // 模拟 dev-tasks 卡在 running + attempt 4 + 遗留 zero runtime 且无动态子节点
@@ -2532,10 +2614,10 @@ async fn stopped_orchestrator_rejects_late_child_dispatch_and_flow_is_not_busy_a
             None,
         )
         .unwrap();
-    wait_until("clarify session completed", || {
+    wait_until("clarify session exited cleanly after nudge", || {
         store
             .get_agent_session(&receipt.run_id)
-            .is_ok_and(|s| s.status == "completed")
+            .is_ok_and(|s| matches!(s.status.as_str(), "completed" | "incomplete_exit"))
             && orch.active_node_keys(flow_id).is_empty()
     })
     .await;
@@ -2841,6 +2923,7 @@ async fn sub_orchestrator_waits_when_child_has_pending_approval() {
             "fix-cycle/patch",
             ApprovalKind::Question,
             ApprovalPayload::Question {
+                questions: vec![],
                 title: "确认修复方案".into(),
                 prompt: "是否兼容旧版客户端？".into(),
                 fields: Vec::new(),
@@ -3017,13 +3100,13 @@ async fn sub_orchestrator_runtime_failure_sends_auto_failure_and_converged_fallb
         )
         .unwrap();
 
-    wait_until("converged sub-orchestrator sends fallback auto_completion", || {
+    wait_until("converged sub-orchestrator sends incomplete_exit after nudge", || {
         store
             .list_agent_messages(flow_id, Some(&resume_r.run_id))
             .unwrap_or_default()
             .iter()
             .any(|m| {
-                m.kind == "auto_completion"
+                m.kind == "incomplete_exit"
                     && m.to_run_id == root_sess.run_id
                     && m.delivery_status == "delivered_resumed"
                     && m.metadata["deliverables_passed"] == true
@@ -3032,7 +3115,7 @@ async fn sub_orchestrator_runtime_failure_sends_auto_failure_and_converged_fallb
     .await;
     assert_eq!(
         store.get_agent_session(&resume_r.run_id).unwrap().status,
-        "completed"
+        "incomplete_exit"
     );
 
     ipc_srv.shutdown();

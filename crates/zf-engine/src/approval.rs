@@ -619,6 +619,7 @@ mod tests {
                 "_orchestrator",
                 ApprovalKind::Question,
                 ApprovalPayload::Question {
+                    questions: vec![],
                     title: "Q1".into(),
                     prompt: "P1".into(),
                     fields: vec![],
@@ -632,6 +633,7 @@ mod tests {
                 "task1",
                 ApprovalKind::Question,
                 ApprovalPayload::Question {
+                    questions: vec![],
                     title: "Q2".into(),
                     prompt: "P2".into(),
                     fields: vec![],

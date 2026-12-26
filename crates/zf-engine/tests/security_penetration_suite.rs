@@ -371,14 +371,13 @@ nodes:
             registered_by: "analyst",
         })
         .unwrap();
-    engine.complete_node(flow_id, "clarify").unwrap();
-
-    let pending = store.list_approvals(flow_id).unwrap();
-    assert_eq!(pending.len(), 1);
+    let apr1 = engine
+        .request_artifact_review(flow_id, "clarify", "clarify.prd", None, None)
+        .unwrap();
     // 第 8 行是 "需要补充指标。"，打回并记录行级批注
     engine
         .submit_approval(
-            &pending[0].approval_id,
+            &apr1.approval_id,
             ApprovalVerdict::RequestChanges {
                 summary: "请补充量化指标".into(),
                 comments: vec![DraftInlineComment {
@@ -456,16 +455,27 @@ nodes:
             registered_by: "analyst",
         })
         .unwrap();
-    engine.complete_node(flow_id, "clarify").unwrap();
-    let pending2 = store
-        .list_approvals(flow_id)
-        .unwrap()
-        .into_iter()
-        .find(|a| format!("{:?}", a.status) == "Pending")
+    // 解决未决 Blocker 线程并由节点主动发起 v3 人工审核 -> 批准 -> 收口完成
+    for t in store.list_review_threads(flow_id, Some("clarify.prd")).unwrap() {
+        engine.approvals().resolve_thread(flow_id, &t.thread_id).unwrap();
+    }
+    let apr3 = engine
+        .request_artifact_review(flow_id, "clarify", "clarify.prd", Some(3), None)
         .unwrap();
     engine
-        .submit_approval(&pending2.approval_id, ApprovalVerdict::Approve { summary: None })
+        .submit_approval(&apr3.approval_id, ApprovalVerdict::Approve { summary: None })
         .unwrap();
+    engine
+        .report_node_completion(
+            flow_id,
+            "clarify",
+            "next",
+            "PRD v3 审核通过",
+            vec!["clarify.prd".into()],
+            serde_json::json!({}),
+        )
+        .unwrap();
+    engine.complete_node(flow_id, "clarify").unwrap();
 
     // =========================================================================
     // Threat 4: dynamic_dag 环拦截 + max_nodes 溢出 + max_reworks 熔断

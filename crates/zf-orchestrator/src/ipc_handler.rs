@@ -413,30 +413,35 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
 
                         let mut message_id = None;
                         if let Some(target_run_id) = &parent_target_id {
+                            let completion_line = rep_out
+                                .completion
+                                .as_ref()
+                                .map(|c| {
+                                    format!(
+                                        "- **标准节点完成交付件**：`{}`（结构化 JSON：`{}`）\n",
+                                        c.completion_md_path, c.completion_json_path
+                                    )
+                                })
+                                .unwrap_or_default();
                             let acceptance_sec =
                                 format_deliverable_acceptance_section(&rep_out.deliverable_check);
-                            let guidance = if !rep_out.deliverable_check.integrity_ok {
+                            let guidance = if !rep_out.deliverable_check.passed {
                                 format!(
-                                    "- **自动验收建议**：检测到受管交付件完整性异常（tampered={:?}），禁止推进，请先核查。\n",
-                                    rep_out.deliverable_check.tampered_files
-                                )
-                            } else if !rep_out.deliverable_check.complete {
-                                let child_rid = claims.agent_run_id.as_deref().unwrap_or("<child_run_id>");
-                                format!(
-                                    "- **自动验收建议**：仍有缺失必填交付产物 `{:?}`，请勿标记节点完成，使用 `zf agent send --to {child_rid}` 或 `zf dispatch resume --target {node_key} --session {child_rid}` 唤醒该节点补齐。\n",
-                                    rep_out.deliverable_check.missing
+                                    "- **工具客观提示（不替代编排决策）**：该节点通过 `{}` 出口上报，检查结果存在未通过项；请审阅完成交付件后自主决定 `zf node accept --target {node_key} --output {}`、`zf node rework --target {node_key} --reason \"...\"` 或 `zf dispatch resume --target {node_key}`。\n",
+                                    rep_out.report.output, rep_out.report.output
                                 )
                             } else {
                                 format!(
-                                    "- **自动验收建议**：节点已正常上报且交付产物自动验收通过，请调用 `zf dispatch complete --target {node_key} --output {}` 更新状态与 README.md 并路由至下一节点。\n",
+                                    "- **工具客观提示（不替代编排决策）**：全部客观检查项已通过并已生成标准完成交付件；请审阅后决定执行 `zf node accept --target {node_key} --output {}` 推进路由，或执行 `zf node rework --target {node_key} --reason \"...\"` 要求返工。\n",
                                     rep_out.report.output
                                 )
                             };
                             let body = format!(
-                                "节点 `{}` 已主动上报完成（结束状态：`completed` 正常结束 · 出口：`{}`）：{}\n\n{}{}",
+                                "节点 `{}` 已通过 `zf node finish` 提交完成交付件（出口：`{}`）：{}\n\n{}{}{}",
                                 node_key,
                                 rep_out.report.output,
                                 rep_out.report.summary,
+                                completion_line,
                                 acceptance_sec,
                                 guidance,
                             );
@@ -458,6 +463,11 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                                         "deliverables_complete": rep_out.deliverable_check.complete,
                                         "deliverables_passed": rep_out.deliverable_check.passed,
                                         "missing_artifacts": rep_out.deliverable_check.missing,
+                                        "missing_reviews": rep_out.deliverable_check.missing_reviews,
+                                        "stale_reviews": rep_out.deliverable_check.stale_reviews,
+                                        "incomplete_children": rep_out.deliverable_check.incomplete_children,
+                                        "completion_md_path": rep_out.completion.as_ref().map(|c| &c.completion_md_path),
+                                        "completion_json_path": rep_out.completion.as_ref().map(|c| &c.completion_json_path),
                                         "deliverable_check": rep_out.deliverable_check,
                                     }),
                                     self.node_inactivity_timeout,
@@ -473,6 +483,7 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                         IpcResponse::Ok {
                             data: serde_json::json!({
                                 "reported": true,
+                                "finished": true,
                                 "node_key": rep_out.report.node_key,
                                 "parent_orchestrator": rep_out.report.parent_orchestrator,
                                 "parent_run_id": parent_target_id,
@@ -481,10 +492,27 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                                 "summary": rep_out.report.summary,
                                 "artifacts": rep_out.report.artifacts,
                                 "reported_at": rep_out.report.reported_at,
+                                "completion_md_path": rep_out.completion.as_ref().map(|c| &c.completion_md_path),
+                                "completion_json_path": rep_out.completion.as_ref().map(|c| &c.completion_json_path),
+                                "completion": rep_out.completion,
                                 "deliverable_check": rep_out.deliverable_check,
                             }),
                         }
                     }
+                    Err(zf_engine::EngineError::CheckFailed { message, .. }) => IpcResponse::Err {
+                        code: "CHECK_FAILED".into(),
+                        message,
+                    },
+                    Err(zf_engine::EngineError::Vault(zf_vault::VaultError::TamperDetected {
+                        path,
+                        expected,
+                        actual,
+                    })) => IpcResponse::Err {
+                        code: "TAMPER_DETECTED".into(),
+                        message: format!(
+                            "安全告警: `.zeroflow` 受管文件 `{path}` 遭到旁路篡改（预期 {expected}，实际 {actual}）"
+                        ),
+                    },
                     Err(e) => IpcResponse::Err {
                         code: "NODE_REPORT_FAILED".into(),
                         message: e.to_string(),

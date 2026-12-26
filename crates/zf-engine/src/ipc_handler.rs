@@ -245,6 +245,8 @@ impl EngineIpcHandler {
                         "passed": check.passed,
                         "complete": check.complete,
                         "integrity_ok": check.integrity_ok,
+                        "review_ok": check.review_ok,
+                        "children_ok": check.children_ok,
                         "target_node": check.target_node,
                         "verified": check.registered,
                         "required": check.required,
@@ -252,7 +254,12 @@ impl EngineIpcHandler {
                         "missing": check.missing,
                         "optional_registered": check.optional_registered,
                         "tampered_files": check.tampered_files,
+                        "missing_reviews": check.missing_reviews,
+                        "stale_reviews": check.stale_reviews,
+                        "incomplete_children": check.incomplete_children,
                         "items": check.items,
+                        "review_checks": check.review_checks,
+                        "child_node_checks": check.child_node_checks,
                         "inherited_from_nodes": check.inherited_from_nodes,
                     }),
                 },
@@ -364,6 +371,7 @@ impl EngineIpcHandler {
                     Ok(out) => IpcResponse::Ok {
                         data: serde_json::json!({
                             "reported": true,
+                            "finished": true,
                             "node_key": out.report.node_key,
                             "parent_orchestrator": out.report.parent_orchestrator,
                             "output": out.report.output,
@@ -371,7 +379,20 @@ impl EngineIpcHandler {
                             "artifacts": out.report.artifacts,
                             "reported_at": out.report.reported_at,
                             "deliverable_check": out.deliverable_check,
+                            "completion_md_path": out.completion.as_ref().map(|c| &c.completion_md_path),
+                            "completion_json_path": out.completion.as_ref().map(|c| &c.completion_json_path),
+                            "completion": out.completion,
                         }),
+                    },
+                    Err(crate::EngineError::CheckFailed { message, .. }) => IpcResponse::Err {
+                        code: "CHECK_FAILED".into(),
+                        message,
+                    },
+                    Err(crate::EngineError::Vault(zf_vault::VaultError::TamperDetected {
+                        ..
+                    })) => IpcResponse::Err {
+                        code: "TAMPER_DETECTED".into(),
+                        message: "检测到 .zeroflow 受管文件完整性异常，请核查".into(),
                     },
                     Err(e) => IpcResponse::Err {
                         code: "NODE_REPORT_FAILED".into(),
@@ -759,6 +780,20 @@ impl EngineIpcHandler {
                         }),
                     }
                 }
+                Err(crate::EngineError::CheckFailed { message, .. }) => IpcResponse::Err {
+                    code: "CHECK_FAILED".into(),
+                    message,
+                },
+                Err(crate::EngineError::Vault(zf_vault::VaultError::TamperDetected {
+                    path,
+                    expected,
+                    actual,
+                })) => IpcResponse::Err {
+                    code: "TAMPER_DETECTED".into(),
+                    message: format!(
+                        "安全告警: `.zeroflow` 受管文件 `{path}` 遭到旁路篡改（预期 {expected}，实际 {actual}）"
+                    ),
+                },
                 Err(e) => IpcResponse::Err {
                     code: "COMPLETE_FAILED".into(),
                     message: e.to_string(),
@@ -839,7 +874,7 @@ impl EngineIpcHandler {
                 tool_name,
                 arguments_json,
                 ..
-            } => self.handle_hook_pre_tool(flow_id, &tool_name, &arguments_json),
+            } => self.handle_hook_pre_tool(claims, &tool_name, &arguments_json),
             IpcCommand::HookSessionStart { source } => {
                 self.handle_hook_session_start(claims, source.as_deref())
             }
@@ -1161,25 +1196,87 @@ impl EngineIpcHandler {
         }
     }
 
+    fn resolve_caller_allow_shell(&self, claims: &RunTokenClaims) -> bool {
+        if matches!(claims.role, zf_contracts::model::RunRole::Human) {
+            return true;
+        }
+        let store = self.engine.store();
+        let flow = store.get_flow(&claims.flow_id).ok();
+        let wf = flow
+            .as_ref()
+            .and_then(|f| parse_workflow_yaml(&f.workflow_yaml).ok());
+
+        // 优先查询本次会话记录的 Agent ID，其次从节点定义推断
+        let sess_agent_id = claims
+            .agent_run_id
+            .as_deref()
+            .and_then(|rid| store.get_agent_session(rid).ok())
+            .and_then(|s| s.agent_id)
+            .or_else(|| {
+                claims
+                    .node_key
+                    .as_deref()
+                    .and_then(|nk| store.get_node(&claims.flow_id, nk).ok())
+                    .and_then(|n| n.agent_id)
+            })
+            .or_else(|| {
+                wf.as_ref().and_then(|w| {
+                    if claims.role == zf_contracts::model::RunRole::Orchestrator {
+                        Some(w.orchestrator.agent.clone())
+                    } else {
+                        claims
+                            .node_key
+                            .as_deref()
+                            .and_then(|nk| find_node_spec(w, nk))
+                            .and_then(|ns| ns.agent.clone())
+                    }
+                })
+            });
+
+        if let Some(ref aid) = sess_agent_id {
+            let norm = zf_contracts::agent::normalize_agent_id(aid);
+            // 先查数据库用户/插件覆写配置
+            if let Ok(Some(rec)) = store.get_agent(&norm) {
+                return rec.tools_policy.allow_shell;
+            }
+            if let Ok(Some(rec)) = store.get_agent(aid) {
+                return rec.tools_policy.allow_shell;
+            }
+            // 内置核心编排与工坊助手默认为受限 zf-only 模式（allow_shell = false）
+            if matches!(norm.as_str(), "orchestrator" | "sub-orchestrator" | "studio-copilot") {
+                return false;
+            }
+        } else if claims.role == zf_contracts::model::RunRole::Orchestrator {
+            return false;
+        }
+        true
+    }
+
     fn handle_hook_pre_tool(
         &self,
-        flow_id: &str,
+        claims: &RunTokenClaims,
         tool_name: &str,
         arguments_json: &str,
     ) -> IpcResponse {
         let floor = self
             .engine
             .store()
-            .get_flow(flow_id)
+            .get_flow(&claims.flow_id)
             .ok()
             .and_then(|f| parse_workflow_yaml(&f.workflow_yaml).ok())
             .map(|wf| wf.security_floor)
             .unwrap_or_default();
+        let allow_shell = self.resolve_caller_allow_shell(claims);
         let opts = zf_contracts::hook_rules::PreToolRuleOptions {
             workspace_root: Some(self.engine.workspace_root().to_path_buf()),
             disallow_native_ask: floor.disallow_native_ask,
             disallow_native_subagent: floor.disallow_native_subagent,
             readonly_zeroflow: floor.readonly_zeroflow,
+            allow_shell,
+            zf_bin: std::env::var("ZF_BIN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
         };
         match zf_contracts::hook_rules::evaluate_pre_tool(tool_name, arguments_json, &opts) {
             zf_contracts::hook_rules::PreToolVerdict::Allow => IpcResponse::Ok {
@@ -1227,7 +1324,7 @@ impl EngineIpcHandler {
                     }
                 }
                 lines.push(
-                    "核心铁律：先调 zf_flow_status；子节点 failed/interrupted 严禁调用 zf_node_complete；仅按 deliverable_check 齐全性决定 resume 或 complete；严禁直接改写 .zeroflow/ 或调原生 Ask。".into(),
+                    "核心铁律：先运行 `zf flow status`；子节点 failed/interrupted 严禁调用 `zf node accept`；仅按交付件检查与完成件决定 resume 或 accept；严禁直接改写 .zeroflow/ 或调原生 Ask。".into(),
                 );
             }
             _ => {
@@ -1240,6 +1337,18 @@ impl EngineIpcHandler {
                     } else if !check.required.is_empty() {
                         lines.push(format!("必填交付件已齐全 ({} 项)", check.required.len()));
                     }
+                    if !check.stale_reviews.is_empty() {
+                        lines.push(format!(
+                            "已失效人工审核（交付件更新后需重审）: {}",
+                            check.stale_reviews.join(", ")
+                        ));
+                    }
+                    if !check.missing_reviews.is_empty() {
+                        lines.push(format!(
+                            "待主动发起人工审核交付件: {}",
+                            check.missing_reviews.join(", ")
+                        ));
+                    }
                 }
                 if let Ok(threads) = self.engine.store().list_review_threads(flow_id, None) {
                     let open_cnt = threads
@@ -1250,11 +1359,11 @@ impl EngineIpcHandler {
                         })
                         .count();
                     if open_cnt > 0 {
-                        lines.push(format!("存在 {open_cnt} 条未关闭的返工评审批注，请优先通过 zf_context 查看并修复。"));
+                        lines.push(format!("存在 {open_cnt} 条未关闭的返工评审批注，请优先通过 `zf context` 查看并修复。"));
                     }
                 }
                 lines.push(
-                    "核心铁律：1) 先调 zf_context 确认目标与出口；2) 严禁直写 .zeroflow/，交付件经 zf_artifact_register 登记；3) 人工确认必须走 zf_ask（收到 suspended_waiting_human 立即正常结束等待唤醒，严禁走 error）；4) 完成后务必调 zf_node_report 回报。".into(),
+                    "核心铁律：1) 先运行 `zf context` 确认目标与出口；2) 严禁直写 .zeroflow/，交付件经 `zf artifact register` 登记；3) 人工确认/审核必须走 `zf_ask` / `zf_review_request`（或同源 CLI；收到 suspended_waiting_human 立即正常结束等待唤醒，严禁走 error）；4) 完成后务必执行 `zf node finish` 收口。".into(),
                 );
             }
         }
@@ -1271,8 +1380,10 @@ impl EngineIpcHandler {
         claims: &RunTokenClaims,
         _stop_hook_active: bool,
     ) -> IpcResponse {
-        // 编排 Agent 每回合结束等待子节点或人类消息，始终放行
-        if claims.role != zf_contracts::model::RunRole::Executor {
+        // 顶层总编排 Agent 每回合结束等待子节点或人类消息，始终放行；子工作流编排与普通节点均受收口检查保护
+        let is_sub_orchestrator =
+            claims.role == zf_contracts::model::RunRole::Orchestrator && claims.orchestrator_scope().is_some();
+        if claims.role != zf_contracts::model::RunRole::Executor && !is_sub_orchestrator {
             return IpcResponse::Ok {
                 data: serde_json::json!({ "decision": "allow" }),
             };
@@ -1291,7 +1402,12 @@ impl EngineIpcHandler {
             .list_approvals(flow_id)
             .unwrap_or_default()
             .iter()
-            .any(|a| a.node_key == node_key && a.status == ApprovalStatus::Pending);
+            .any(|a| {
+                a.status == ApprovalStatus::Pending
+                    && (a.node_key == node_key
+                        || (is_sub_orchestrator
+                            && a.node_key.starts_with(&format!("{node_key}/"))))
+            });
         if has_open_approval {
             return IpcResponse::Ok {
                 data: serde_json::json!({
@@ -1311,13 +1427,58 @@ impl EngineIpcHandler {
             }
         }
 
-        let missing = self
+        // 子工作流编排若仍有正在运行或等待审批的子节点，放行本轮退出等待子节点回报
+        if is_sub_orchestrator {
+            let prefix = format!("{node_key}/");
+            let has_active_child = self
+                .engine
+                .store()
+                .list_nodes(flow_id)
+                .unwrap_or_default()
+                .iter()
+                .any(|n| {
+                    n.node_key.starts_with(&prefix)
+                        && matches!(
+                            n.status.as_str(),
+                            "running"
+                                | "expanding"
+                                | "waiting_for_approval"
+                                | "waiting_review"
+                                | "waiting_plan_approval"
+                        )
+                });
+            if has_active_child {
+                return IpcResponse::Ok {
+                    data: serde_json::json!({
+                        "decision": "allow",
+                        "reason": "waiting_children",
+                    }),
+                };
+            }
+        }
+
+        let check = self
             .engine
             .check_node_deliverables(flow_id, Some(node_key), false)
-            .map(|c| c.missing)
+            .ok();
+        let missing = check
+            .as_ref()
+            .map(|c| c.missing.clone())
+            .unwrap_or_default();
+        let missing_reviews = check
+            .as_ref()
+            .map(|c| c.missing_reviews.clone())
+            .unwrap_or_default();
+        let stale_reviews = check
+            .as_ref()
+            .map(|c| c.stale_reviews.clone())
+            .unwrap_or_default();
+        let incomplete_children = check
+            .as_ref()
+            .map(|c| c.incomplete_children.clone())
             .unwrap_or_default();
 
-        // 检查本节点最新会话以来是否已调用过 zf_node_report
+        // 检查本节点最新会话以来是否已通过 `zf node finish` 生成完成交付件
         let latest_sess_created = self
             .engine
             .store()
@@ -1337,29 +1498,39 @@ impl EngineIpcHandler {
                     .is_none_or(|created| rep.reported_at.as_str() >= created)
             });
 
-        if !missing.is_empty() {
+        if !reported_in_attempt {
+            let mut hints = Vec::new();
+            if !missing.is_empty() {
+                hints.push(format!("缺少必填交付件：{missing:?}"));
+            }
+            if !stale_reviews.is_empty() {
+                hints.push(format!("旧人工审核已失效（需对最新版本重审）：{stale_reviews:?}"));
+            }
+            if !missing_reviews.is_empty() {
+                hints.push(format!("尚未提供通过的人工审核交付件：{missing_reviews:?}"));
+            }
+            if !incomplete_children.is_empty() {
+                hints.push(format!("子工作流存在未完成子节点：{incomplete_children:?}"));
+            }
+            let detail = if hints.is_empty() {
+                format!(
+                    "节点 `{node_key}` 尚未执行 `zf node finish` 生成标准完成交付件并汇报上级编排。请立即运行 `zf node finish --output <exit> --summary \"...\"` 收口。"
+                )
+            } else {
+                format!(
+                    "禁止直接退出：{}。请补齐后执行 `zf node finish --output <exit> --summary \"...\"`（若需人工决策请调 `zf_ask`，需人工审核请调 `zf_review_request`）。",
+                    hints.join("；")
+                )
+            };
             return IpcResponse::Ok {
                 data: serde_json::json!({
                     "decision": "block",
                     "missing_artifacts": missing,
-                    "reported": reported_in_attempt,
-                    "reason": format!(
-                        "尚有必填交付件未登记：{:?}。禁止直接退出，请立即通过 `zf_artifact_register` 登记缺失交付件并调用 `zf_node_report` 上报；若需人类决策请调用 `zf_ask`。",
-                        missing
-                    ),
-                }),
-            };
-        }
-
-        if !reported_in_attempt {
-            return IpcResponse::Ok {
-                data: serde_json::json!({
-                    "decision": "block",
-                    "missing_artifacts": [],
+                    "missing_reviews": missing_reviews,
+                    "stale_reviews": stale_reviews,
+                    "incomplete_children": incomplete_children,
                     "reported": false,
-                    "reason": format!(
-                        "节点 `{node_key}` 尚未调用 `zf_node_report` 向上级编排回报最终出口与摘要。请先调用 `zf_node_report`（或若需确认则调用 `zf_ask`）后再结束回合。"
-                    ),
+                    "reason": detail,
                 }),
             };
         }
@@ -1607,7 +1778,9 @@ impl EngineIpcHandler {
                             "artifact_key": key,
                             "type": art.artifact_type,
                             "path": art.path,
+                            "description": art.description,
                             "required": art.required,
+                            "review_required": art.review_required,
                             "registered_version": latest_arts.get(&key).map(|r| r.version),
                             "template": resolved_tpl,
                         })
@@ -1634,11 +1807,21 @@ impl EngineIpcHandler {
             .get_node_worktree_dir(flow_id, &node_key)
             .map(|p| p.display().to_string());
 
+        let deliverable_check = if node_key != "_orchestrator" {
+            self.engine
+                .check_node_deliverables(flow_id, Some(&node_key), false)
+                .ok()
+        } else {
+            None
+        };
+
         IpcResponse::Ok {
             data: serde_json::json!({
                 "flow_id": flow.flow_id,
                 "workflow_id": flow.workflow_id,
                 "workflow_name": flow.workflow_name,
+                "workflow_goal": wf.goal,
+                "workflow_acceptance_criteria": wf.acceptance_criteria,
                 "flow_status": flow.status,
                 "caller": {
                     "role": format!("{:?}", claims.role).to_lowercase(),
@@ -1651,9 +1834,13 @@ impl EngineIpcHandler {
                 "user_request": user_request,
                 "inputs": inputs_val,
                 "node": node_rec,
+                "node_goal": nspec.and_then(|n| n.goal.clone()),
+                "node_acceptance_criteria": nspec.map(|n| n.acceptance_criteria.clone()).unwrap_or_default(),
+                "human_review": nspec.and_then(|n| n.review_gate.clone()),
                 "prompt_brief": nspec.and_then(|n| n.prompt_brief.clone()),
                 "outputs": node_rec.as_ref().map(|r| &r.outputs),
                 "declared_artifacts": declared_artifacts,
+                "deliverable_check": deliverable_check,
                 "upstream_artifacts": upstream_artifacts,
                 "open_review_threads": open_review_threads,
                 "worktree_dir": worktree_dir,
@@ -1722,6 +1909,7 @@ impl EngineIpcHandler {
 fn classify_session_exit_status(status: &str) -> (&'static str, &'static str) {
     match status {
         "completed" => ("completed", "正常结束"),
+        "incomplete_exit" => ("incomplete_exit", "未收口退出"),
         "interrupted" => ("interrupted", "人工暂停"),
         "cancelled" => ("cancelled", "已中止"),
         "failed" => ("failed", "错误中止"),

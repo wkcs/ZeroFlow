@@ -4550,9 +4550,9 @@ impl WorkbenchBackend {
             .filter(|s| !s.trim().is_empty());
         ws.max_concurrency = input.max_concurrency.max(1);
         ws.skills = dedup_vec(input.skills);
-        let mut mcps = vec!["zeroflow-core".to_string()];
+        let mut mcps = vec![zf_contracts::CORE_UI_MCP_ID.to_string()];
         for m in input.mcps {
-            if !mcps.contains(&m) {
+            if m != "zeroflow-core" && !mcps.contains(&m) {
                 mcps.push(m);
             }
         }
@@ -4625,9 +4625,9 @@ impl WorkbenchBackend {
             }
             hooks.push(h);
         }
-        let mut mcps = vec!["zeroflow-core".to_string()];
+        let mut mcps = vec![zf_contracts::CORE_UI_MCP_ID.to_string()];
         for m in input.mcps {
-            if !mcps.contains(&m) {
+            if m != "zeroflow-core" && !mcps.contains(&m) {
                 mcps.push(m);
             }
         }
@@ -4842,13 +4842,16 @@ impl WorkbenchBackend {
             source_detail: skill_sources.join(" · "),
         });
 
-        // 5. Additive MCP: zeroflow-core ∪ Workspace ∪ Workflow ∪ Agent ∪ Node
-        let mut mcps = vec!["zeroflow-core".to_string()];
-        let mut mcp_sources = vec!["Core 必启".to_string()];
+        // 5. Additive MCP: zeroflow-ui ∪ Workspace ∪ Workflow ∪ Agent ∪ Node
+        let mut mcps = vec![zf_contracts::CORE_UI_MCP_ID.to_string()];
+        let mut mcp_sources = vec!["UI 交互必启".to_string()];
         let mut push_mcps = |items: &[String], tag: &str| {
             let mut added = 0usize;
             for m in items {
                 let t = m.trim();
+                if t == "zeroflow-core" {
+                    continue;
+                }
                 if !t.is_empty() && !mcps.iter().any(|x| x == t) {
                     mcps.push(t.to_string());
                     added += 1;
@@ -5008,21 +5011,18 @@ impl WorkbenchBackend {
 
     pub async fn svc_test_shared_mcp(&self, input: SharedMcpInput) -> Result<McpTestResultDto, String> {
         let start = Instant::now();
-        if input.id.trim() == "zeroflow-core" {
+        if zf_contracts::is_core_mcp_id(input.id.trim()) {
             return Ok(McpTestResultDto {
                 ok: true,
                 latency_ms: start.elapsed().as_millis() as u64,
-                server_name: Some("zeroflow-core".into()),
+                server_name: Some(zf_contracts::CORE_UI_MCP_ID.into()),
                 server_version: Some(env!("CARGO_PKG_VERSION").into()),
                 tools: vec![
-                    McpDiscoveredToolDto { name: "zf_flow_status".into(), description: Some("查看当前工作流状态与就绪节点".into()) },
-                    McpDiscoveredToolDto { name: "zf_dispatch".into(), description: Some("异步派发或恢复节点执行".into()) },
-                    McpDiscoveredToolDto { name: "zf_dynamic_expand".into(), description: Some("按 Plan 展开动态子图".into()) },
-                    McpDiscoveredToolDto { name: "zf_artifact_register".into(), description: Some("向宿主真相金库登记交付件".into()) },
                     McpDiscoveredToolDto { name: "zf_ask".into(), description: Some("向审批中心发起结构化人类提问".into()) },
-                    McpDiscoveredToolDto { name: "zf_node_complete".into(), description: Some("验收交付件并推进节点完成".into()) },
+                    McpDiscoveredToolDto { name: "zf_review_request".into(), description: Some("主动发起交付件人工审核（Gerrit 评审台）".into()) },
+                    McpDiscoveredToolDto { name: "zf_permission_request".into(), description: Some("申请高风险或越界操作许可".into()) },
                 ],
-                message: "ZeroFlow 内置核心 MCP 服务在线（按 Token 角色动态裁剪工具集）".into(),
+                message: "ZeroFlow 极简 UI MCP 服务在线（仅 3 个强 UI 人机阻塞交互工具；编排与交付已全面切换至 zf CLI）".into(),
             });
         }
 
@@ -5366,7 +5366,7 @@ impl WorkbenchBackend {
         let now = Utc::now().to_rfc3339();
         let is_builtin = existing
             .as_ref()
-            .is_some_and(|m| m.id == "zeroflow-core" || m.source == "builtin");
+            .is_some_and(|m| zf_contracts::is_core_mcp_id(&m.id) || m.source == "builtin");
         let rec = SharedMcpRecord {
             id: id.clone(),
             name: if input.name.trim().is_empty() {
@@ -5401,8 +5401,8 @@ impl WorkbenchBackend {
     }
 
     pub fn svc_delete_shared_mcp(&self, id: &str) -> Result<(), String> {
-        if id == "zeroflow-core" {
-            return Err("`zeroflow-core` 为核心内置 MCP，不可删除".into());
+        if zf_contracts::is_core_mcp_id(id) {
+            return Err("`zeroflow-ui` 为核心内置 UI 交互 MCP，不可删除".into());
         }
         if let Some(ex) = self.store.get_shared_mcp(id).map_err(|e| e.to_string())? {
             if ex.source == "plugin" || ex.plugin_id.is_some() {
@@ -5430,7 +5430,7 @@ impl WorkbenchBackend {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
                     if let Some(map) = val.get("mcpServers").and_then(|v| v.as_object()) {
                         for (id, spec) in map {
-                            if id == "zeroflow-core" {
+                            if zf_contracts::is_core_mcp_id(id) {
                                 continue;
                             }
                             if let Some(rec) = mcp_from_json_spec(id, spec, "imported_claude", &now)
@@ -5448,7 +5448,7 @@ impl WorkbenchBackend {
             if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
                 if let Some(map) = val.get("mcp_servers").and_then(|v| v.as_table()) {
                     for (id, spec) in map {
-                        if id == "zeroflow-core" {
+                        if zf_contracts::is_core_mcp_id(id) {
                             continue;
                         }
                         if let Ok(json_spec) = serde_json::to_value(spec) {
@@ -6300,9 +6300,9 @@ fn load_flow_package_agents(pkg_root: Option<&Path>) -> Vec<AgentProfileRecord> 
         }
         .to_string();
 
-        let mut mcps = vec!["zeroflow-core".to_string()];
+        let mut mcps = vec![zf_contracts::CORE_UI_MCP_ID.to_string()];
         for m in &def.manifest.mcp {
-            if !mcps.contains(m) {
+            if m != "zeroflow-core" && !mcps.contains(m) {
                 mcps.push(m.clone());
             }
         }

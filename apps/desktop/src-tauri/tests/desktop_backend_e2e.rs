@@ -60,7 +60,7 @@ async fn desktop_backend_full_workbench_lifecycle() {
     assert!(catalog.iter().any(|c| c.id == "feature-delivery"));
     assert!(catalog.iter().any(|c| c.id == "hotfix-triage"));
 
-    // 校验 Core 仅内置 2 个基础 Agents（orchestrator / worker）与 2 个极简核心 Skills（zf-core / zf-orchestrator），
+    // 校验 Core 内置 3 个基础 Agents（orchestrator / studio-copilot / worker）与 3 个核心 Skills（zf-core / zf-orchestrator / zf-workflow-studio），
     // 且官方插件包持久化安装在 workflows/<id>/<version>/（含配套 agents/skills/templates）
     let seeded_agents = state.svc_list_agents().unwrap();
     let builtin_agent_ids: Vec<String> = seeded_agents
@@ -68,8 +68,9 @@ async fn desktop_backend_full_workbench_lifecycle() {
         .filter(|a| a.source == "builtin")
         .map(|a| a.id.clone())
         .collect();
-    assert_eq!(builtin_agent_ids.len(), 2);
+    assert_eq!(builtin_agent_ids.len(), 3);
     assert!(builtin_agent_ids.iter().any(|id| id == "orchestrator"));
+    assert!(builtin_agent_ids.iter().any(|id| id == "studio-copilot"));
     assert!(builtin_agent_ids.iter().any(|id| id == "worker"));
 
     let seeded_skills = state.svc_list_shared_skills().unwrap();
@@ -78,9 +79,10 @@ async fn desktop_backend_full_workbench_lifecycle() {
         .filter(|s| s.source == "builtin")
         .map(|s| s.id.clone())
         .collect();
-    assert_eq!(builtin_skill_ids.len(), 2);
+    assert_eq!(builtin_skill_ids.len(), 3);
     assert!(builtin_skill_ids.iter().any(|id| id == "zf-core"));
     assert!(builtin_skill_ids.iter().any(|id| id == "zf-orchestrator"));
+    assert!(builtin_skill_ids.iter().any(|id| id == "zf-workflow-studio"));
 
     // 官方工作流插件持久化安装目录保留完整领域资产（不删除）
     let fd_installed = state.workflows_dir().join("feature-delivery").join("3.0.0");
@@ -179,10 +181,22 @@ nodes:
         "running"
     );
 
-    // 6. 使用 stub runtime 通过本地 IPC 登记 PRD 并自动触发 Gerrit Review 门禁
+    // 6. 使用 stub runtime 通过本地 IPC 登记 PRD 并由节点 Agent 主动发起 Gerrit Review 人工审核
     let draft = dir.path().join("ui_prd.md");
     std::fs::write(&draft, "# PRD\n## 1. 背景\n通过桌面端触发执行\n").unwrap();
-    let prompt = format!("[SIM:REGISTER:prd:{}]", draft.display());
+    let review_ipc = serde_json::to_string(&zf_contracts::ipc::IpcCommand::ReviewSubmit {
+        artifact_key: "clarify.prd".into(),
+        patchset_version: None,
+        title: None,
+        hot_wait_ms: None,
+        wait: false,
+    })
+    .unwrap();
+    let prompt = format!(
+        "[SIM:REGISTER:prd:{}]\n[SIM:IPC:{}]",
+        draft.display(),
+        review_ipc
+    );
     state
         .svc_execute_node_with_runtime(&ws.id, "flow-ui-001", "clarify", &prompt, Some("stub"))
         .await
@@ -193,7 +207,7 @@ nodes:
     assert_eq!(detail.artifacts.len(), 1);
     assert!(detail.readme_md.contains("快速校验流"));
 
-    // 7. 审批中心通过 Gerrit Review -> 工作流完成
+    // 7. 审批中心通过 Gerrit Review（生成不可变人工审核交付件，回到 running）-> 节点主动收口并验收完成
     let pending = state.svc_list_approvals(Some("flow-ui-001")).unwrap();
     assert_eq!(pending.len(), 1);
     let diff = state
@@ -223,12 +237,30 @@ nodes:
         .await
         .unwrap();
 
+    // v5：人工审核通过仅生成人工审核交付件并恢复节点为 running，由节点 Agent 主动收口后再验收推进
+    let (eng, _) = state.get_workspace_services(&ws.id).await.unwrap();
+    assert_eq!(
+        state.store.get_node("flow-ui-001", "clarify").unwrap().status,
+        "running"
+    );
+    let report_out = eng
+        .report_node_completion(
+            "flow-ui-001",
+            "clarify",
+            "next",
+            "PRD 已通过桌面评审",
+            vec!["clarify.prd".into()],
+            serde_json::json!({}),
+        )
+        .unwrap();
+    assert!(report_out.completion.is_some());
+    eng.complete_node("flow-ui-001", "clarify").unwrap();
+
     let final_detail = state.svc_get_flow_detail(&ws.id, "flow-ui-001").await.unwrap();
     assert_eq!(final_detail.nodes.iter().find(|n| n.node_key == "clarify").unwrap().status, "completed");
     assert_eq!(final_detail.nodes.iter().find(|n| n.node_key == "end").unwrap().status, "ready");
     assert!(!final_detail.edges.is_empty());
 
-    let (eng, _) = state.get_workspace_services(&ws.id).await.unwrap();
     eng.complete_node("flow-ui-001", "end").unwrap();
     let completed_detail = state.svc_get_flow_detail(&ws.id, "flow-ui-001").await.unwrap();
     assert_eq!(completed_detail.flow.status, "completed");
@@ -391,7 +423,7 @@ nodes:
             system_prompt: "严格遵循 Rust 规范。".into(),
         })
         .unwrap();
-    assert!(saved_agent.mcps.contains(&"zeroflow-core".to_string()));
+    assert!(saved_agent.mcps.contains(&"zeroflow-ui".to_string()));
 
     let merged = state
         .svc_preview_merged_agent_config(&ws.id, "custom-dev")
@@ -402,7 +434,7 @@ nodes:
     assert!(merged.skills.contains(&"rust-strict".to_string()));
     assert!(merged.skills.contains(&"zf-core".to_string()));
     assert!(merged.mcp.contains(&"docs-mcp".to_string()));
-    assert!(merged.mcp.contains(&"zeroflow-core".to_string()));
+    assert!(merged.mcp.contains(&"zeroflow-ui".to_string()));
     assert!(merged.hooks.contains(&"protect-zeroflow-dir".to_string()));
     assert_eq!(merged.custom_hooks.len(), 1);
     assert!(merged.cli.contains(&"cargo".to_string()));
@@ -794,6 +826,7 @@ nodes:
             "_orchestrator",
             zf_contracts::model::ApprovalKind::Question,
             zf_contracts::model::ApprovalPayload::Question {
+                questions: vec![],
                 title: "故障恢复决策".into(),
                 prompt: "请选择后续处理方式".into(),
                 fields: vec![],
@@ -830,7 +863,7 @@ nodes:
     let meta: serde_json::Value = serde_json::from_str(&tool_msg.metadata_json).unwrap();
     assert_eq!(meta["approval_result"], true);
     assert_eq!(meta["approval_id"], apr.approval_id);
-    assert_eq!(meta["tool_name"], "mcp__zeroflow-core__zf_ask");
+    assert_eq!(meta["tool_name"], "mcp__zeroflow-ui__zf_ask");
     assert_eq!(meta["work_entries"][0]["entry_kind"], "tool");
     assert!(tool_msg.content.contains("暂停工作流，等待运行时维护"));
 
@@ -1108,6 +1141,7 @@ nodes:
         resume_session_id: None,
         timeout_ms: 60_000,
         semantic_inactivity_ms: 10_000,
+        node_contract: None,
     })
     .unwrap();
     let mcp_txt = std::fs::read_to_string(&prep.mcp_config_path).unwrap();

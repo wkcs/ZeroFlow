@@ -1288,7 +1288,7 @@ pub fn build_codex_mcp_overrides(mcp_json_path: &Path) -> Vec<(String, String)> 
                 format!("{prefix}.tool_timeout_sec"),
                 toml::Value::Integer(timeout_sec as i64).to_string(),
             ));
-        } else if name == "zeroflow-core" {
+        } else if name == "zeroflow-ui" || name == "zeroflow-core" {
             out.push((
                 format!("{prefix}.tool_timeout_sec"),
                 toml::Value::Integer(3600).to_string(),
@@ -1480,9 +1480,9 @@ mod tests {
             &mcp_path,
             serde_json::json!({
                 "mcpServers": {
-                    "zeroflow-core": {
+                    "zeroflow-ui": {
                         "command": "zf",
-                        "args": ["mcp"],
+                        "args": ["ui-mcp"],
                         "env": {
                             "ZF_SOCKET": "\\\\.\\pipe\\zf-test"
                         }
@@ -1496,13 +1496,13 @@ mod tests {
         let overrides = build_codex_mcp_overrides(&mcp_path);
         assert!(overrides
             .iter()
-            .any(|(k, v)| k == "mcp_servers.zeroflow-core.command" && v == "\"zf\""));
+            .any(|(k, v)| k == "mcp_servers.zeroflow-ui.command" && v == "\"zf\""));
         assert!(overrides
             .iter()
-            .any(|(k, v)| k == "mcp_servers.zeroflow-core.args" && v == "[\"mcp\"]"));
+            .any(|(k, v)| k == "mcp_servers.zeroflow-ui.args" && v == "[\"ui-mcp\"]"));
         assert!(overrides
             .iter()
-            .any(|(k, _)| k == "mcp_servers.zeroflow-core.env.ZF_SOCKET"));
+            .any(|(k, _)| k == "mcp_servers.zeroflow-ui.env.ZF_SOCKET"));
     }
 
     #[test]

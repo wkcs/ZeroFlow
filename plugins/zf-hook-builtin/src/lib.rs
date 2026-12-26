@@ -28,6 +28,8 @@ impl Interceptor for BuiltinHookImpl {
             disallow_native_ask: true,
             disallow_native_subagent: false,
             readonly_zeroflow: true,
+            allow_shell: true,
+            zf_bin: None,
         };
         match evaluate_pre_tool(&call.tool_name, &call.arguments_json, &opts) {
             PreToolVerdict::Allow => Ok(HookDecision::Allow),
@@ -62,7 +64,7 @@ impl Interceptor for BuiltinHookImpl {
     ) -> Result<HookDecision> {
         if !pending_artifacts.is_empty() && !has_open_approval {
             return Ok(HookDecision::Deny(format!(
-                "尚有必填交付件未登记 ({:?}) 且无挂起中的审批单；禁止直接停下提问或退出，请补齐 `zf_artifact_register` 或发起 `zf_ask`。",
+                "尚有必填交付件未登记 ({:?}) 且无挂起中的审批单；禁止直接停下提问或退出，请补齐 `zf artifact register` 或发起 `zf_ask`。",
                 pending_artifacts
             )));
         }

@@ -255,7 +255,7 @@ impl WorkbenchBackend {
             default_reasoning_effort: None,
             max_concurrency: 3,
             skills: Vec::new(),
-            mcps: vec!["zeroflow-core".into()],
+            mcps: vec![zf_contracts::CORE_UI_MCP_ID.into()],
             hooks: Vec::new(),
             cli_tools: vec!["zf".into()],
             env: BTreeMap::new(),
@@ -586,8 +586,11 @@ pub fn sync_asset_plugin_into_store(store: &Store, plugin: &AssetPluginRecord) -
             })
             .collect();
 
-        let mut mcps = vec!["zeroflow-core".to_string()];
+        let mut mcps = vec![zf_contracts::CORE_UI_MCP_ID.to_string()];
         for m in &def.manifest.mcp {
+            if m == "zeroflow-core" {
+                continue;
+            }
             let qm = if zf_contracts::is_core_mcp_id(m) {
                 m.clone()
             } else {
@@ -736,21 +739,27 @@ pub fn seed_builtin_shared_assets(
     store: &Store,
 ) -> Result<()> {
     let now = Utc::now().to_rfc3339();
-    if store.get_shared_mcp("zeroflow-core")?.is_none() {
+    // 清理旧版内置 `zeroflow-core` MCP 条目，迁移为极简 3 工具 `zeroflow-ui`
+    if let Ok(Some(old)) = store.get_shared_mcp("zeroflow-core") {
+        if old.source == "builtin" {
+            let _ = store.delete_shared_mcp("zeroflow-core");
+        }
+    }
+    if store.get_shared_mcp(zf_contracts::CORE_UI_MCP_ID)?.is_none() {
         store.upsert_shared_mcp(&SharedMcpRecord {
-            id: "zeroflow-core".into(),
-            name: "ZeroFlow Core MCP".into(),
-            description: "ZeroFlow 内置核心协议 MCP（交付件登记/召回、审批提问与工作流状态）".into(),
+            id: zf_contracts::CORE_UI_MCP_ID.into(),
+            name: "ZeroFlow UI MCP".into(),
+            description: "ZeroFlow 极简 UI 人机交互 MCP（仅 zf_ask / zf_review_request / zf_permission_request；编排与交付已全面切换至 zf CLI）".into(),
             transport: "stdio".into(),
             command: Some("zf".into()),
-            args: vec!["mcp".into()],
+            args: vec!["ui-mcp".into()],
             url: None,
             headers: BTreeMap::new(),
             env: BTreeMap::new(),
             source: "builtin".into(),
             plugin_id: None,
             enabled: true,
-            tags: vec!["builtin".into(), "protocol".into()],
+            tags: vec!["builtin".into(), "ui".into()],
             created_at: now.clone(),
             updated_at: now.clone(),
         })?;
@@ -965,7 +974,7 @@ pub fn load_mcps_from_disk(mcp_dir: &Path, store: &Store) -> Result<()> {
     };
     let now = Utc::now().to_rfc3339();
     for (id, spec) in map {
-        if id == "zeroflow-core" || store.get_shared_mcp(id)?.is_some() {
+        if zf_contracts::is_core_mcp_id(id) || store.get_shared_mcp(id)?.is_some() {
             continue;
         }
         let Some(obj) = spec.as_object() else {
@@ -1313,9 +1322,9 @@ fn agent_profile_from_builtin_def(
     }
     .to_string();
 
-    let mut mcps = vec!["zeroflow-core".to_string()];
+    let mut mcps = vec![zf_contracts::CORE_UI_MCP_ID.to_string()];
     for m in &def.manifest.mcp {
-        if !mcps.contains(m) {
+        if m != "zeroflow-core" && !mcps.contains(m) {
             mcps.push(m.clone());
         }
     }
