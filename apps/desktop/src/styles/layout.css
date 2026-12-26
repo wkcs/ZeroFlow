@@ -159,17 +159,9 @@
   padding: 0 8px 0 10px;
   display: flex;
   align-items: center;
-  overflow: hidden;
-}
-
-.zf-titlebar-flow-chat-inner {
-  display: flex;
-  align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-width: 100%;
-  width: max-content;
-  height: 100%;
+  overflow: hidden;
 }
 
 .zf-titlebar-flow-browser {
