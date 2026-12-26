@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/zf-contracts",
+    "crates/zf-runtime-kit",
     "crates/zf-store",
     "crates/zf-vault",
     "crates/zf-host",
@@ -59,6 +60,7 @@ zpf-sdk = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch = "main" }
 
 # ZeroFlow 内部 crate & 插件
 zf-contracts = { path = "crates/zf-contracts" }
+zf-runtime-kit = { path = "crates/zf-runtime-kit" }
 zf-store = { path = "crates/zf-store" }
 zf-vault = { path = "crates/zf-vault" }
 zf-host = { path = "crates/zf-host" }

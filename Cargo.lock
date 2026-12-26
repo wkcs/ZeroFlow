@@ -5405,6 +5405,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "zf-runtime-kit"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "toml 0.8.23",
+ "uuid",
+ "zf-contracts",
+]
+
+[[package]]
 name = "zf-runtime-opencode"
 version = "0.1.0"
 dependencies = [
