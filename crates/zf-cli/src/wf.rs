@@ -1591,9 +1591,9 @@ fn sanitize_mermaid_id(id: &str) -> String {
 /// 解析 `--deliverable <name:type:path[:req|opt][:review]>` 紧凑语法。
 pub fn parse_deliverable_spec(raw: &str) -> Result<ArtifactSpec> {
     let parts: Vec<&str> = raw.split(':').map(str::trim).collect();
-    if parts.len() < 3 {
+    if parts.len() < 2 {
         bail!(
-            "交付件参数 `{raw}` 格式错误，应为 `<name>:<markdown|code|binary>:<path>[:req|opt][:review]`"
+            "交付件参数 `{raw}` 格式错误，应为 `<name>:<markdown|code|binary>[:<path>][:req|opt][:review][:template=<tpl>][:desc=<说明>]`"
         );
     }
     let name = parts[0];
@@ -1606,26 +1606,71 @@ pub fn parse_deliverable_spec(raw: &str) -> Result<ArtifactSpec> {
         "binary" | "bin" => ArtifactType::Binary,
         other => bail!("不支持的交付件类型 `{other}`（仅支持 markdown | code | binary）"),
     };
-    let path = parts[2];
+
+    let is_modifier = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "" | "req" | "required" | "opt" | "optional" | "review" | "human_review"
+        ) || lower.starts_with("template=")
+            || lower.starts_with("desc=")
+    };
+
+    let (path, mod_start) = if parts.len() >= 3 && !is_modifier(parts[2]) {
+        (parts[2].to_string(), 3)
+    } else {
+        let default_path = match artifact_type {
+            ArtifactType::Markdown => format!("review/{name}.md"),
+            ArtifactType::Code => format!("patches/{name}.diff"),
+            ArtifactType::Binary => format!("files/{name}.bin"),
+        };
+        (default_path, 2)
+    };
     if path.is_empty() {
         bail!("交付件相对路径不能为空：`{raw}`");
     }
+
     let mut required = true;
     let mut review_required = false;
-    for flag in &parts[3..] {
-        match flag.to_ascii_lowercase().as_str() {
+    let mut template: Option<String> = None;
+    let mut description: Option<String> = None;
+    for flag in &parts[mod_start..] {
+        let lower = flag.to_ascii_lowercase();
+        if let Some(rest) = flag
+            .strip_prefix("template=")
+            .or_else(|| flag.strip_prefix("TEMPLATE="))
+        {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                template = Some(trimmed.to_string());
+            }
+            continue;
+        }
+        if let Some(rest) = flag
+            .strip_prefix("desc=")
+            .or_else(|| flag.strip_prefix("DESC="))
+        {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                description = Some(trimmed.to_string());
+            }
+            continue;
+        }
+        match lower.as_str() {
             "" | "req" | "required" => required = true,
             "opt" | "optional" => required = false,
             "review" | "human_review" => review_required = true,
-            other => bail!("未知交付件修饰符 `{other}`（支持 req | opt | review）"),
+            other => bail!(
+                "未知交付件修饰符 `{other}`（支持 req | opt | review | template=<tpl> | desc=<说明>）"
+            ),
         }
     }
     Ok(ArtifactSpec {
         name: name.to_string(),
         artifact_type,
-        description: None,
-        template: None,
-        path: path.to_string(),
+        description,
+        template,
+        path,
         required,
         review_required,
     })

@@ -1085,10 +1085,12 @@ fn run_offline_doctor() {
     }
 }
 
-/// 根据 IPC 响应计算 v5 规范退出码：
+/// 根据 IPC 响应计算 v5 规范退出码（对齐 ADR-010 §2.2）：
 /// - 0: 成功 / 已批准
-/// - 2: 业务拒绝 / 权限不足 / 状态非法 / 人类拒绝
-/// - 3: 交付件或人工审核或子节点检查失败 / 篡改检测失败
+/// - 1: 系统 / IPC 通信或内部错误
+/// - 2: 参数错误 / 业务状态非法 / 人类拒绝
+/// - 3: 交付件、人工审核或子节点客观检查失败 / 篡改检测失败
+/// - 4: RBAC 权限不足、令牌未授权或子工作流作用域越权
 /// - 5: 人工等待超时，已优雅挂起等待异步唤醒
 fn exit_code_for_ipc_response(resp: &IpcResponse) -> i32 {
     match resp {
@@ -1096,6 +1098,8 @@ fn exit_code_for_ipc_response(resp: &IpcResponse) -> i32 {
         IpcResponse::Suspended { .. } => 5,
         IpcResponse::Err { code, .. } => match code.as_str() {
             "CHECK_FAILED" | "TAMPER_DETECTED" | "MISSING_ARTIFACTS" | "REVIEW_REQUIRED" => 3,
+            "FORBIDDEN" | "UNAUTHORIZED" | "OUT_OF_SCOPE" | "SCOPE_VIOLATION" => 4,
+            "INTERNAL_ERROR" | "IPC_TRANSPORT_ERROR" => 1,
             _ => 2,
         },
     }
@@ -2063,7 +2067,7 @@ async fn main() -> Result<()> {
             } else {
                 eprintln!("[ERROR:IPC_TRANSPORT_ERROR] {err:#}");
             }
-            std::process::exit(4);
+            std::process::exit(1);
         }
     };
     print_ipc_response(&resp, cli.format)?;
