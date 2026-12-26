@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type { FlowOverview, WorkspaceRecord } from "../types";
 import { useI18n } from "../i18n";
+import { useImeCompositionGuard } from "../utils/ime";
 import { Badge, Kbd, StatusBadge } from "./ui";
 
 export interface CommandPaletteAction {
@@ -67,6 +68,7 @@ export function CommandPalette({
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const ime = useImeCompositionGuard();
 
   useEffect(() => {
     if (!open) return;
@@ -218,6 +220,7 @@ export function CommandPalette({
         aria-label="全局命令面板"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
+          if (ime.isImeEvent(e)) return;
           if (e.key === "Escape") {
             e.preventDefault();
             onClose();
@@ -242,6 +245,8 @@ export function CommandPalette({
             placeholder={t("cmdk.placeholder")}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            onCompositionStart={ime.onCompositionStart}
+            onCompositionEnd={ime.onCompositionEnd}
           />
           <kbd className="zf-kbd">ESC</kbd>
         </div>

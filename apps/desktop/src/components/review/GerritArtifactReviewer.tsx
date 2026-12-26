@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import type { DraftInlineComment, InlineCommentThread } from "../../types";
 import { highlightLineToHtml, inferHighlightLanguage } from "../../utils/highlight";
+import { isImeKeyEvent } from "../../utils/ime";
 import { MarkdownContent, type MarkdownBlockMeta } from "../chat/MarkdownContent";
 import { Badge, Button, EmptyState, Input, SegmentedControl, Select, StatusBadge, Textarea } from "../ui";
 
@@ -491,6 +492,7 @@ export function GerritArtifactReviewer({
           value={composerBody}
           onChange={(e) => setComposerBody(e.target.value)}
           onKeyDown={(e) => {
+            if (isImeKeyEvent(e)) return;
             if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
               e.preventDefault();
               submitDraft();
@@ -608,6 +610,7 @@ export function GerritArtifactReviewer({
               disabled={replySubmitting}
               onChange={(e) => setReplyBody(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeKeyEvent(e)) return;
                 if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                   e.preventDefault();
                   void submitReply(t.thread_id);
@@ -714,6 +717,7 @@ export function GerritArtifactReviewer({
               value={editingDraftBody}
               onChange={(e) => setEditingDraftBody(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeKeyEvent(e)) return;
                 if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && editingDraftBody.trim()) {
                   e.preventDefault();
                   onEditDraft(draftIdx, {

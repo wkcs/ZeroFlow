@@ -30,6 +30,7 @@ import {
   X,
 } from "lucide-react";
 import { formatModCombo, formatShortcut, matchesModKey, matchesShortcut } from "../../platform";
+import { useImeCompositionGuard } from "../../utils/ime";
 import type {
   ModelDescriptor,
   RuntimeStatus,
@@ -391,6 +392,7 @@ export function ChatComposer({
   const [sending, setSending] = useState(false);
   const [queueExpanded, setQueueExpanded] = useState(true);
   const [previewAtt, setPreviewAtt] = useState<ChatAttachment | null>(null);
+  const ime = useImeCompositionGuard();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -885,7 +887,7 @@ export function ChatComposer({
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing) return;
+    if (ime.isImeEvent(e)) return;
 
     if (slashOpen && filteredCommands.length > 0) {
       if (e.key === "ArrowDown") {
@@ -1349,6 +1351,8 @@ export function ChatComposer({
             onKeyUp={(e) => {
               setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
             }}
+            onCompositionStart={ime.onCompositionStart}
+            onCompositionEnd={ime.onCompositionEnd}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
           />

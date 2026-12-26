@@ -13,6 +13,7 @@ import {
   XCircle,
 } from "lucide-react";
 import type { AgentSessionRecord } from "../../types";
+import { useImeCompositionGuard } from "../../utils/ime";
 
 interface Props {
   sessions: AgentSessionRecord[];
@@ -79,6 +80,7 @@ export function DispatchedAgentsBar({
   const [replyRunId, setReplyRunId] = useState<string | null>(null);
   const [replyText, setReplyText] = useState("");
   const [sending, setSending] = useState(false);
+  const ime = useImeCompositionGuard();
 
   const dispatched = sessions.filter((s) => s.node_key !== "_orchestrator");
   if (dispatched.length === 0) return null;
@@ -242,7 +244,10 @@ export function DispatchedAgentsBar({
             placeholder="输入要发给该 Agent 会话的消息，回车发送..."
             value={replyText}
             onChange={(e) => setReplyText(e.target.value)}
+            onCompositionStart={ime.onCompositionStart}
+            onCompositionEnd={ime.onCompositionEnd}
             onKeyDown={(e) => {
+              if (ime.isImeEvent(e)) return;
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
                 void handleSendQuick();

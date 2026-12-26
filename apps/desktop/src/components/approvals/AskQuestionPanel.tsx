@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, CheckCircle2, ChevronLeft, ChevronRight, PenLine } from "lucide-react";
+import { Check, CheckCircle2, ChevronLeft, ChevronRight, MessageSquarePlus, PenLine } from "lucide-react";
 import type { ApprovalPayload, AskOption, QuestionField } from "../../types";
+import { useImeCompositionGuard } from "../../utils/ime";
 
 export type QuestionPayload = Extract<ApprovalPayload, { kind: "question" }>;
 
@@ -240,11 +241,15 @@ export function AskQuestionPanel({
     buildInitialDrafts(items, savedAnswers, savedNotes)
   );
   const [hoveredOptIdx, setHoveredOptIdx] = useState<number | null>(null);
+  const [expandedNotes, setExpandedNotes] = useState<Record<string, boolean>>({});
   const customInputRef = useRef<HTMLInputElement | null>(null);
+  const noteInputRef = useRef<HTMLInputElement | null>(null);
+  const ime = useImeCompositionGuard();
 
   useEffect(() => {
     setActiveIdx(0);
     setHoveredOptIdx(null);
+    setExpandedNotes({});
     setDrafts(buildInitialDrafts(items, savedAnswers, savedNotes));
   }, [approvalId, items, savedAnswers, savedNotes]);
 
@@ -380,6 +385,7 @@ export function AskQuestionPanel({
   );
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (ime.isImeEvent(e)) return;
     if (readOnly || !current) return;
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && onSubmit && answeredCount > 0) {
       e.preventDefault();
@@ -388,6 +394,19 @@ export function AskQuestionPanel({
     }
     const target = e.target as HTMLElement | null;
     if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) {
+      return;
+    }
+    // 借鉴 Codex 多题卡片：非输入焦点下支持左右方向键切换题目
+    if (items.length > 1 && e.key === "ArrowLeft") {
+      e.preventDefault();
+      setActiveIdx((i) => Math.max(0, i - 1));
+      setHoveredOptIdx(null);
+      return;
+    }
+    if (items.length > 1 && e.key === "ArrowRight") {
+      e.preventDefault();
+      setActiveIdx((i) => Math.min(items.length - 1, i + 1));
+      setHoveredOptIdx(null);
       return;
     }
     if (/^[1-9]$/.test(e.key)) {
@@ -424,10 +443,18 @@ export function AskQuestionPanel({
     return d.selectedLabels.length > 0 || (d.useCustom && d.customText.trim().length > 0);
   };
 
+  const isNoteVisible =
+    current.options.length > 0 &&
+    (readOnly
+      ? Boolean(currentDraft.note.trim())
+      : !compact || Boolean(expandedNotes[current.answerKey]) || Boolean(currentDraft.note.trim()));
+
   return (
     <div
       className={`zf-ask-panel ${compact ? "is-compact" : ""} ${readOnly ? "is-readonly" : ""}`}
       tabIndex={-1}
+      onCompositionStart={ime.onCompositionStart}
+      onCompositionEnd={ime.onCompositionEnd}
       onKeyDown={handleKeyDown}
     >
       {/* 多题横向标签切换条 */}
@@ -540,20 +567,25 @@ export function AskQuestionPanel({
                   activateCustom(current);
                 }
               }}
+              onCompositionStart={ime.onCompositionStart}
+              onCompositionEnd={ime.onCompositionEnd}
               onChange={(e) => updateCustomText(current, e.target.value)}
             />
           </div>
 
-          {/* 选中预设选项时的可选补充备注（例如：选 JWT，但有效期设为 2 小时） */}
-          {current.options.length > 0 && (!readOnly || Boolean(currentDraft.note.trim())) && (
+          {/* 选中预设选项时的可选补充备注（compact 模式下按需展开，减少视觉占用） */}
+          {isNoteVisible && (
             <div className="zf-ask-note-row">
               <span className="zf-ask-note-label">备注</span>
               <input
+                ref={noteInputRef}
                 type="text"
                 className="zf-ask-note-input"
                 disabled={readOnly}
-                placeholder="补充说明或约束条件（可选），随选项一并回传给 AI…"
+                placeholder="补充说明或约束条件（可选），随选项一并回传…"
                 value={currentDraft.note}
+                onCompositionStart={ime.onCompositionStart}
+                onCompositionEnd={ime.onCompositionEnd}
                 onChange={(e) => updateNoteText(current, e.target.value)}
               />
             </div>
@@ -594,6 +626,23 @@ export function AskQuestionPanel({
                   下一题 <ChevronRight size={13} strokeWidth={1.5} />
                 </button>
               </>
+            )}
+            {compact && current.options.length > 0 && (
+              <button
+                type="button"
+                className="zf-inline-act-btn is-ghost"
+                onClick={() => {
+                  const key = current.answerKey;
+                  const nextOpen = !isNoteVisible;
+                  setExpandedNotes((prev) => ({ ...prev, [key]: nextOpen }));
+                  if (nextOpen) {
+                    requestAnimationFrame(() => noteInputRef.current?.focus());
+                  }
+                }}
+              >
+                <MessageSquarePlus size={12} strokeWidth={1.5} />
+                {isNoteVisible ? "收起备注" : "备注"}
+              </button>
             )}
             {!compact && (
               <span className="zf-ask-kbd-hint">按 1–{current.options.length + 1} 快捷选择 · ⌘Enter 提交</span>

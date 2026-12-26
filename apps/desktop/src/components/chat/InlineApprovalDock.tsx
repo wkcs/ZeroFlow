@@ -144,6 +144,13 @@ export function InlineApprovalDock({
       : active.payload.title;
 
   const meta = KIND_META[active.kind] ?? { label: active.kind, tone: "info" };
+  const hasQuestionPreview =
+    active.payload.kind === "question" &&
+    Boolean(
+      active.payload.questions?.some((q) =>
+        q.options?.some((o) => Boolean(o.preview?.trim()))
+      )
+    );
 
   const submit = async (verdict: ApprovalVerdict) => {
     setSubmitting(true);
@@ -183,76 +190,86 @@ export function InlineApprovalDock({
   };
 
   return (
-    <div className={`zf-inline-approval-dock is-tone-${meta.tone}`} role="region" aria-label="快捷审批">
+    <div className="zf-inline-approval-overlay">
       <div
-        className="zf-inline-approval-head"
-        style={{ cursor: "pointer", borderBottom: collapsed ? "none" : undefined }}
-        onClick={() => setCollapsed((prev) => !prev)}
+        className={`zf-inline-approval-dock is-tone-${meta.tone}${
+          collapsed ? " is-collapsed" : ""
+        }${hasQuestionPreview && !collapsed ? " has-preview" : ""}`}
+        role="region"
+        aria-label="快捷审批"
       >
-        <div className="zf-inline-approval-head-left">
-          {active.kind === "question" ? (
-            <HelpCircle size={14} strokeWidth={1.5} />
-          ) : active.kind === "permission" ? (
-            <ShieldAlert size={14} strokeWidth={1.5} />
-          ) : active.kind === "plan_gate" ? (
-            <GitBranch size={14} strokeWidth={1.5} />
-          ) : (
-            <FileCode2 size={14} strokeWidth={1.5} />
-          )}
-          <span className="zf-inline-approval-kind">{meta.label}</span>
-          <code className="zf-inline-approval-node">{active.node_key}</code>
-          {collapsed && (
-            <span className="zf-text-xs zf-text-muted zf-truncate" style={{ maxWidth: 160 }}>
-              {activeTitle}
-            </span>
-          )}
-        </div>
-
-        <div className="zf-inline-approval-head-right" onClick={(e) => e.stopPropagation()}>
-          {pending.length > 1 && (
-            <div className="zf-inline-approval-pager">
-              <button
-                type="button"
-                className="zf-inline-pager-btn"
-                disabled={safeIndex === 0}
-                onClick={() => setIndex((i) => Math.max(0, i - 1))}
-                aria-label="上一项审批"
-              >
-                <ChevronLeft size={12} />
-              </button>
-              <span className="zf-tabular">
-                {safeIndex + 1} / {pending.length}
+        <div
+          className="zf-inline-approval-head"
+          style={{ cursor: "pointer", borderBottom: collapsed ? "none" : undefined }}
+          onClick={() => setCollapsed((prev) => !prev)}
+        >
+          <div className="zf-inline-approval-head-left">
+            {active.kind === "question" ? (
+              <HelpCircle size={13} strokeWidth={1.5} />
+            ) : active.kind === "permission" ? (
+              <ShieldAlert size={13} strokeWidth={1.5} />
+            ) : active.kind === "plan_gate" ? (
+              <GitBranch size={13} strokeWidth={1.5} />
+            ) : (
+              <FileCode2 size={13} strokeWidth={1.5} />
+            )}
+            <span className="zf-inline-approval-kind">{meta.label}</span>
+            <code className="zf-inline-approval-node">{active.node_key}</code>
+            {collapsed && (
+              <span className="zf-inline-approval-collapsed-title zf-truncate">
+                {activeTitle}
               </span>
-              <button
-                type="button"
-                className="zf-inline-pager-btn"
-                disabled={safeIndex >= pending.length - 1}
-                onClick={() => setIndex((i) => Math.min(pending.length - 1, i + 1))}
-                aria-label="下一项审批"
-              >
-                <ChevronRight size={12} />
-              </button>
-            </div>
-          )}
-          <button
-            type="button"
-            className="zf-inline-open-center"
-            onClick={onOpenApprovalCenter}
-            title="打开决策收件箱"
-          >
-            收件箱 <ExternalLink size={11} />
-          </button>
-          <button
-            type="button"
-            className="zf-inline-pager-btn"
-            aria-label={collapsed ? "展开审批面板" : "收起审批面板"}
-            title={collapsed ? "展开" : "收起"}
-            onClick={() => setCollapsed((prev) => !prev)}
-          >
-            {collapsed ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-          </button>
+            )}
+          </div>
+
+          <div className="zf-inline-approval-head-right" onClick={(e) => e.stopPropagation()}>
+            {pending.length > 1 && (
+              <div className="zf-inline-approval-pager">
+                <button
+                  type="button"
+                  className="zf-inline-pager-btn"
+                  disabled={safeIndex === 0}
+                  onClick={() => setIndex((i) => Math.max(0, i - 1))}
+                  aria-label="上一项审批"
+                  title="上一项审批"
+                >
+                  <ChevronLeft size={12} />
+                </button>
+                <span className="zf-tabular">
+                  {safeIndex + 1}/{pending.length}
+                </span>
+                <button
+                  type="button"
+                  className="zf-inline-pager-btn"
+                  disabled={safeIndex >= pending.length - 1}
+                  onClick={() => setIndex((i) => Math.min(pending.length - 1, i + 1))}
+                  aria-label="下一项审批"
+                  title="下一项审批"
+                >
+                  <ChevronRight size={12} />
+                </button>
+              </div>
+            )}
+            <button
+              type="button"
+              className="zf-inline-pager-btn"
+              onClick={onOpenApprovalCenter}
+              title="打开决策收件箱"
+              aria-label="打开决策收件箱"
+            >
+              <ExternalLink size={12} />
+            </button>
+            <button
+              type="button"
+              className="zf-inline-pager-btn"
+              aria-label={collapsed ? "展开审批面板" : "收起审批面板"}
+              title={collapsed ? "展开" : "收起"}
+              onClick={() => setCollapsed((prev) => !prev)}
+            >
+              {collapsed ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+            </button>
+          </div>
         </div>
-      </div>
 
       {!collapsed && <div className="zf-inline-approval-body">
         {active.payload.kind === "question" && (
@@ -638,6 +655,7 @@ export function InlineApprovalDock({
           </Modal>,
           document.body
         )}
+      </div>
     </div>
   );
 }

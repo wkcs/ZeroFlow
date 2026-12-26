@@ -6541,16 +6541,40 @@
 }
 
 /* ============================================================================
-   Inline T3Code/Codex-style Approval & Question Selector Dock
+   Floating Codex-style Approval & Question Card Overlay
    ============================================================================ */
 
+.zf-inline-approval-overlay {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 10px;
+  z-index: 20;
+  pointer-events: none;
+  display: flex;
+  justify-content: center;
+  padding: 0 12px;
+}
+
 .zf-inline-approval-dock {
-  margin: 8px 12px 8px;
+  pointer-events: auto;
+  width: min(480px, 100%);
+  margin: 0;
   border: 1px solid var(--zf-border-default);
   border-radius: var(--zf-radius-lg);
   background: var(--zf-bg-elevated);
+  box-shadow: var(--zf-shadow-lg);
   overflow: hidden;
   flex-shrink: 0;
+}
+
+.zf-inline-approval-dock.has-preview {
+  width: min(600px, 100%);
+}
+
+.zf-inline-approval-dock.is-collapsed {
+  width: fit-content;
+  max-width: min(440px, 100%);
 }
 
 .zf-inline-approval-dock.is-tone-warn {
@@ -6558,7 +6582,7 @@
 }
 
 .zf-inline-approval-dock.is-tone-accent {
-  border-color: var(--zf-accent);
+  border-color: var(--zf-accent-border);
 }
 
 .zf-inline-approval-head {
@@ -6566,8 +6590,8 @@
   align-items: center;
   justify-content: space-between;
   flex-wrap: nowrap;
-  gap: 8px;
-  padding: 8px 12px;
+  gap: 6px;
+  padding: 6px 10px;
   border-bottom: 1px solid var(--zf-border-subtle);
   background: var(--zf-bg-subtle);
 }
@@ -6589,9 +6613,16 @@
   flex-shrink: 0;
 }
 
+.zf-inline-approval-collapsed-title {
+  font-size: var(--zf-text-xs);
+  font-weight: 400;
+  color: var(--zf-text-muted);
+  max-width: 180px;
+}
+
 .zf-inline-approval-node {
   font-family: var(--zf-font-mono);
-  font-size: 11px;
+  font-size: var(--zf-text-2xs);
   font-weight: 500;
   color: var(--zf-text-muted);
   background: var(--zf-bg-inset);
@@ -6604,7 +6635,7 @@
 .zf-inline-approval-head-right {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
   flex-shrink: 0;
 }
 
@@ -6612,8 +6643,9 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 11px;
+  font-size: var(--zf-text-2xs);
   color: var(--zf-text-muted);
+  margin-right: 2px;
 }
 
 .zf-inline-pager-btn {
@@ -6660,12 +6692,13 @@
 }
 
 .zf-inline-approval-body {
-  padding: 10px 12px 12px;
+  padding: 8px 10px 10px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  max-height: 220px;
+  gap: 6px;
+  max-height: min(320px, 46vh);
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .zf-inline-approval-title {
@@ -6888,15 +6921,19 @@
 .zf-inline-act-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 11px;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px;
   border-radius: var(--zf-radius-sm);
   border: 1px solid var(--zf-border-subtle);
-  font-size: 12px;
+  font-size: var(--zf-text-xs);
   font-weight: 500;
   cursor: pointer;
-  transition: opacity var(--zf-duration-fast) var(--zf-ease), background var(--zf-duration-fast) var(--zf-ease);
+  touch-action: manipulation;
+  transition: opacity var(--zf-duration-fast) var(--zf-ease),
+    background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
 }
 
 .zf-inline-act-btn:disabled {
@@ -6911,9 +6948,13 @@
 }
 
 .zf-inline-act-btn.is-success {
-  background: var(--zf-ok);
+  background: var(--zf-ok-soft);
+  border-color: var(--zf-ok-border);
+  color: var(--zf-ok-fg);
+}
+
+.zf-inline-act-btn.is-success:hover:not(:disabled) {
   border-color: var(--zf-ok);
-  color: #fff;
 }
 
 .zf-inline-act-btn.is-danger {
@@ -10129,6 +10170,16 @@ button.zf-telemetry-cell:hover {
 }
 
 .zf-codex-chat-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* 对话输出主舞台：悬浮审批/提问弹窗仅覆盖其上层，绝不挤占时间线高度 */
+.zf-codex-chat-stage {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;

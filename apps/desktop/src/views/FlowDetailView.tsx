@@ -1947,41 +1947,45 @@ export function FlowDetailView({
             </div>
           </div>
 
-          <T3MessagesTimeline
-            items={centerOrchMessages}
-            liveTurn={centerOrchLiveTurn}
-            emptyTitle="该工作流节点的编排 Agent 暂未产生会话轨迹"
-            workspaceId={workspaceId}
-            flowId={flowId}
-            readOnly
-          />
+          <div className="zf-codex-chat-stage">
+            <T3MessagesTimeline
+              items={centerOrchMessages}
+              liveTurn={centerOrchLiveTurn}
+              emptyTitle="该工作流节点的编排 Agent 暂未产生会话轨迹"
+              workspaceId={workspaceId}
+              flowId={flowId}
+              readOnly
+            />
 
-          <InlineApprovalDock
-            workspaceId={workspaceId}
-            approvals={detail.approvals}
-            onResolved={loadAll}
-            onOpenApprovalCenter={onOpenApprovals}
-          />
+            <InlineApprovalDock
+              workspaceId={workspaceId}
+              approvals={detail.approvals}
+              onResolved={loadAll}
+              onOpenApprovalCenter={onOpenApprovals}
+            />
+          </div>
         </>
       ) : (
         <>
-          <T3MessagesTimeline
-            items={displayedOrchMessages}
-            liveTurn={liveTurn}
-            workspaceId={workspaceId}
-            flowId={flowId}
-            onEditHumanTurn={handleEditHumanTurn}
-            onForkTurn={handleForkTurn}
-            onUndoAssistantTurn={handleUndoAssistantTurn}
-            onMessageLinkCopied={handleMessageLinkCopied}
-          />
+          <div className="zf-codex-chat-stage">
+            <T3MessagesTimeline
+              items={displayedOrchMessages}
+              liveTurn={liveTurn}
+              workspaceId={workspaceId}
+              flowId={flowId}
+              onEditHumanTurn={handleEditHumanTurn}
+              onForkTurn={handleForkTurn}
+              onUndoAssistantTurn={handleUndoAssistantTurn}
+              onMessageLinkCopied={handleMessageLinkCopied}
+            />
 
-          <InlineApprovalDock
-            workspaceId={workspaceId}
-            approvals={detail.approvals}
-            onResolved={loadAll}
-            onOpenApprovalCenter={onOpenApprovals}
-          />
+            <InlineApprovalDock
+              workspaceId={workspaceId}
+              approvals={detail.approvals}
+              onResolved={loadAll}
+              onOpenApprovalCenter={onOpenApprovals}
+            />
+          </div>
 
           <ChatComposer
             runtimeConfigs={runtimeConfigs}
