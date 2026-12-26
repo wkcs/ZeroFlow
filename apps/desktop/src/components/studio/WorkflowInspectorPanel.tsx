@@ -1,12 +1,34 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Lock, Plus, Trash2 } from "lucide-react";
-import type { AgentProfile, RuntimeView } from "../../types";
-import { Button, Field, Input, NoticeBanner, Select, SwitchRow, Textarea } from "../ui";
+import type {
+  AgentHookConfig,
+  AgentProfile,
+  RuntimeView,
+  SharedMcpServer,
+  SharedSkill,
+} from "../../types";
+import { AssetPickerList, type AssetPickerItem } from "../config/AssetPickerList";
+import {
+  Badge,
+  Button,
+  Field,
+  Input,
+  NoticeBanner,
+  Select,
+  Switch,
+  SwitchRow,
+  Textarea,
+} from "../ui";
 import { AgentInheritanceSummary } from "./AgentInheritanceSummary";
 import {
+  isValidForbiddenWritePath,
   isValidSlug,
   normalizeAgentId,
   type StudioInputSpec,
+  type StudioReminderTrigger,
+  type StudioSecurityFloor,
+  type StudioSessionReminder,
+  type StudioSharedConfig,
   type StudioWorkflowDoc,
   type WorkflowInputType,
 } from "./studioModel";
@@ -16,6 +38,8 @@ interface Props {
   doc: StudioWorkflowDoc;
   agents: AgentProfile[];
   runtimeConfigs: RuntimeView[];
+  sharedSkills?: SharedSkill[];
+  sharedMcps?: SharedMcpServer[];
   isBuiltinWorkflow?: boolean;
   readOnly?: boolean;
   pluginLabel?: string | null;
@@ -30,6 +54,87 @@ const INPUT_TYPES: Array<{ value: WorkflowInputType; label: string }> = [
   { value: "boolean", label: "boolean" },
   { value: "json", label: "json" },
 ];
+
+/** 内核强制自动挂载的 Skill 标识，不重复出现在工作流共享候选列表中 */
+const CORE_SKILL_IDS = new Set(["zf-core", "zf-orchestrator", "zf-workflow-studio"]);
+
+/** 内核自动挂载的 MCP 标识，不重复出现在工作流共享候选列表中 */
+const CORE_MCP_IDS = new Set(["zeroflow-ui", "zeroflow-core"]);
+
+const HOOK_EVENTS = [
+  "PreToolUse",
+  "PostToolUse",
+  "SessionStart",
+  "PreCompact",
+  "Stop",
+] as const;
+
+const REMINDER_WHEN_OPTIONS: Array<{ value: StudioReminderTrigger; label: string }> = [
+  { value: "always", label: "始终生效" },
+  { value: "recovery_only", label: "仅压缩或恢复时" },
+];
+
+const REMINDER_ROLE_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "", label: "全角色" },
+  { value: "executor", label: "仅执行节点" },
+  { value: "orchestrator", label: "仅编排器" },
+];
+
+function parseLines(raw: string): string[] {
+  return Array.from(
+    new Set(
+      raw
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
+}
+
+function parseNodeList(raw: string): string[] {
+  return Array.from(
+    new Set(
+      raw
+        .split(/[,\uFF0C]/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
+}
+
+function serializeReminderRole(roles?: string[]): string {
+  if (!Array.isArray(roles) || roles.length === 0) return "";
+  const norm = Array.from(
+    new Set(roles.map((r) => String(r ?? "").trim().toLowerCase()).filter(Boolean))
+  );
+  if (norm.length === 1 && (norm[0] === "executor" || norm[0] === "orchestrator")) {
+    return norm[0];
+  }
+  return "";
+}
+
+function nextWorkflowHookId(existing: AgentHookConfig[]): string {
+  const used = new Set(existing.map((h) => (h.id ?? "").trim()).filter(Boolean));
+  let n = 1;
+  while (used.has(`wf-hook-${n}`)) {
+    n += 1;
+  }
+  return `wf-hook-${n}`;
+}
+
+function formatTimeoutMs(timeoutMs?: number | null): string {
+  return typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? String(Math.round(timeoutMs))
+    : "";
+}
+
+function parsePositiveInt(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  return Math.round(num);
+}
 
 function formatDefaultInput(spec: StudioInputSpec): string {
   if (spec.default === undefined || spec.default === null) return "";
@@ -132,10 +237,11 @@ function WorkflowInputRow({
           <button
             type="button"
             className="zf-compact-item-del"
+            title="删除参数"
             aria-label="删除参数"
             onClick={onDelete}
           >
-            <Trash2 size={14} strokeWidth={1.6} />
+            <Trash2 size={14} strokeWidth={1.5} />
           </button>
         )}
       </div>
@@ -264,24 +370,468 @@ function WorkflowInputRow({
   );
 }
 
+/** 单条工作流级 Hook 配置卡片（兼容 command 与历史 builtin 条目，不静默改写 kind） */
+function WorkflowCustomHookCard({
+  docId,
+  index,
+  hook,
+  readOnly,
+  onUpdate,
+  onDelete,
+}: {
+  docId: string;
+  index: number;
+  hook: AgentHookConfig;
+  readOnly: boolean;
+  onUpdate: (next: AgentHookConfig) => void;
+  onDelete: () => void;
+}) {
+  const externalMatcher = hook.matcher ?? "";
+  const externalCommand = hook.command ?? "";
+  const externalTimeoutStr = formatTimeoutMs(hook.timeout_ms);
+
+  const [matcherDraft, setMatcherDraft] = useState(externalMatcher);
+  const [commandDraft, setCommandDraft] = useState(externalCommand);
+  const [timeoutDraft, setTimeoutDraft] = useState(externalTimeoutStr);
+  const prevSyncKeyRef = useRef(`${docId}:${hook.id}`);
+
+  // 切换工作流或外部 YAML 修改时同步草稿，输入空格或数字中间态时不跳光标
+  useEffect(() => {
+    const syncKey = `${docId}:${hook.id}`;
+    const targetChanged = prevSyncKeyRef.current !== syncKey;
+    prevSyncKeyRef.current = syncKey;
+
+    setMatcherDraft((prev) =>
+      targetChanged || prev.trim() !== externalMatcher.trim() ? externalMatcher : prev
+    );
+    setCommandDraft((prev) =>
+      targetChanged || prev.trim() !== externalCommand.trim() ? externalCommand : prev
+    );
+    setTimeoutDraft((prev) => {
+      if (targetChanged) return externalTimeoutStr;
+      const parsedPrev = formatTimeoutMs(parsePositiveInt(prev));
+      return parsedPrev !== externalTimeoutStr ? externalTimeoutStr : prev;
+    });
+  }, [docId, hook.id, externalMatcher, externalCommand, externalTimeoutStr]);
+
+  const isBuiltin = hook.kind === "builtin";
+  const enabled = hook.enabled !== false;
+  const hookEvent = (hook.event ?? "").trim() || "PostToolUse";
+  const hasUnknownEvent =
+    hookEvent.length > 0 && !HOOK_EVENTS.includes(hookEvent as (typeof HOOK_EVENTS)[number]);
+
+  return (
+    <div className="zf-hook-row">
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+        }}
+      >
+        <div
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 6,
+            minWidth: 0,
+          }}
+        >
+          <code className="zf-mono zf-studio-id-chip" title={hook.id || `wf-hook-${index + 1}`}>
+            {hook.id || `wf-hook-${index + 1}`}
+          </code>
+          {isBuiltin && <Badge variant="neutral">内置</Badge>}
+        </div>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <Switch
+            checked={enabled}
+            disabled={readOnly}
+            ariaLabel={`启用 Hook ${hook.id || index + 1}`}
+            title={enabled ? "已启用" : "已禁用"}
+            onChange={(checked) => {
+              if (readOnly) return;
+              onUpdate({ ...hook, enabled: checked });
+            }}
+          />
+          {!readOnly && (
+            <button
+              type="button"
+              className="zf-compact-item-del"
+              title="删除 Hook"
+              aria-label="删除 Hook"
+              onClick={onDelete}
+            >
+              <Trash2 size={14} strokeWidth={1.5} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {isBuiltin ? (
+        <div className="zf-studio-empty-hint zf-mono">
+          {hook.event || "内置 Hook"}
+          {hook.matcher ? ` · ${hook.matcher}` : ""}
+        </div>
+      ) : (
+        <>
+          <Field label="触发事件">
+            <Select
+              value={hookEvent}
+              disabled={readOnly}
+              onChange={(e) => {
+                if (readOnly) return;
+                onUpdate({ ...hook, event: e.target.value });
+              }}
+            >
+              {hasUnknownEvent && <option value={hookEvent}>{hookEvent}</option>}
+              {HOOK_EVENTS.map((ev) => (
+                <option key={ev} value={ev}>
+                  {ev}
+                </option>
+              ))}
+            </Select>
+          </Field>
+
+          <div className="zf-form-grid-2">
+            <Field label="匹配器">
+              <Input
+                className="zf-mono"
+                value={matcherDraft}
+                disabled={readOnly}
+                placeholder="* / Write|Edit / Bash"
+                onChange={(e) => {
+                  if (readOnly) return;
+                  const val = e.target.value;
+                  setMatcherDraft(val);
+                  onUpdate({ ...hook, matcher: val });
+                }}
+              />
+            </Field>
+
+            <Field label="超时 (ms)">
+              <Input
+                className="zf-mono"
+                type="number"
+                min={100}
+                step={500}
+                value={timeoutDraft}
+                disabled={readOnly}
+                placeholder="10000"
+                onChange={(e) => {
+                  if (readOnly) return;
+                  const val = e.target.value;
+                  setTimeoutDraft(val);
+                  const parsed = parsePositiveInt(val);
+                  onUpdate({ ...hook, timeout_ms: parsed });
+                }}
+              />
+            </Field>
+          </div>
+
+          <Field
+            label="执行命令"
+            hint={enabled && !commandDraft.trim() ? "不能为空" : undefined}
+          >
+            <Input
+              className="zf-mono"
+              value={commandDraft}
+              disabled={readOnly}
+              placeholder="例如：echo '[hook] post-write check ok'"
+              onChange={(e) => {
+                if (readOnly) return;
+                const val = e.target.value;
+                setCommandDraft(val);
+                onUpdate({ ...hook, command: val });
+              }}
+            />
+          </Field>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** 单条工作流级会话恢复提醒折叠行 */
+function WorkflowReminderRow({
+  docId,
+  reminder,
+  expanded,
+  readOnly,
+  onToggle,
+  onUpdate,
+  onDelete,
+}: {
+  docId: string;
+  reminder: StudioSessionReminder;
+  expanded: boolean;
+  readOnly: boolean;
+  onToggle: () => void;
+  onUpdate: (next: StudioSessionReminder) => void;
+  onDelete: () => void;
+}) {
+  const externalTitle = reminder.title ?? "";
+  const externalNodesJoined = (Array.isArray(reminder.nodes) ? reminder.nodes : []).join(", ");
+  const externalContent = reminder.content ?? "";
+
+  const [titleDraft, setTitleDraft] = useState(externalTitle);
+  const [nodesDraft, setNodesDraft] = useState(externalNodesJoined);
+  const [contentDraft, setContentDraft] = useState(externalContent);
+  const prevDocIdRef = useRef(docId);
+
+  // 仅在切换工作流或外部归一化值变化时覆盖草稿，避免编辑尾部逗号、空格与换行时光标跳动
+  useEffect(() => {
+    const docChanged = prevDocIdRef.current !== docId;
+    prevDocIdRef.current = docId;
+
+    setTitleDraft((prev) =>
+      docChanged || prev.trim() !== externalTitle.trim() ? externalTitle : prev
+    );
+    setNodesDraft((prev) =>
+      docChanged || parseNodeList(prev).join(", ") !== externalNodesJoined
+        ? externalNodesJoined
+        : prev
+    );
+    setContentDraft((prev) =>
+      docChanged || prev.trim() !== externalContent.trim() ? externalContent : prev
+    );
+  }, [docId, externalTitle, externalNodesJoined, externalContent]);
+
+  const whenValue: StudioReminderTrigger =
+    reminder.when === "recovery_only" ? "recovery_only" : "always";
+  const roleValue = serializeReminderRole(reminder.roles);
+  const displayTitle = externalTitle.trim() || "工作流纪律提醒";
+  const scopeMeta = externalNodesJoined || externalContent.trim();
+
+  return (
+    <div className="zf-compact-item">
+      <div className="zf-compact-item-head">
+        <button
+          type="button"
+          className="zf-compact-item-toggle"
+          aria-expanded={expanded}
+          onClick={onToggle}
+        >
+          {expanded ? (
+            <ChevronDown size={14} strokeWidth={1.5} />
+          ) : (
+            <ChevronRight size={14} strokeWidth={1.5} />
+          )}
+          <span className="zf-compact-item-name" title={displayTitle}>
+            {displayTitle}
+          </span>
+          {scopeMeta && (
+            <span className="zf-compact-item-meta" title={scopeMeta}>
+              {scopeMeta}
+            </span>
+          )}
+          <span className="zf-compact-item-tag">
+            {whenValue === "recovery_only" ? "仅恢复" : "始终"}
+          </span>
+        </button>
+        {!readOnly && (
+          <button
+            type="button"
+            className="zf-compact-item-del"
+            title="删除提醒"
+            aria-label="删除提醒"
+            onClick={onDelete}
+          >
+            <Trash2 size={14} strokeWidth={1.5} />
+          </button>
+        )}
+      </div>
+
+      {expanded && (
+        <div className="zf-compact-item-body">
+          <Field label="标题">
+            <Input
+              value={titleDraft}
+              disabled={readOnly}
+              placeholder="工作流纪律提醒"
+              onChange={(e) => {
+                if (readOnly) return;
+                const val = e.target.value;
+                setTitleDraft(val);
+                onUpdate({
+                  ...reminder,
+                  title: val.trim() ? val : undefined,
+                });
+              }}
+            />
+          </Field>
+
+          <div className="zf-form-grid-2">
+            <Field label="触发时机">
+              <Select
+                value={whenValue}
+                disabled={readOnly}
+                onChange={(e) => {
+                  if (readOnly) return;
+                  const nextWhen: StudioReminderTrigger =
+                    e.target.value === "recovery_only" ? "recovery_only" : "always";
+                  onUpdate({
+                    ...reminder,
+                    when: nextWhen,
+                  });
+                }}
+              >
+                {REMINDER_WHEN_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+
+            <Field label="适用角色">
+              <Select
+                value={roleValue}
+                disabled={readOnly}
+                onChange={(e) => {
+                  if (readOnly) return;
+                  const nextRole = e.target.value;
+                  onUpdate({
+                    ...reminder,
+                    roles: nextRole ? [nextRole] : undefined,
+                  });
+                }}
+              >
+                {REMINDER_ROLE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          </div>
+
+          <Field label="适用节点" hint="逗号分隔，留空表示全节点">
+            <Input
+              className="zf-mono"
+              value={nodesDraft}
+              disabled={readOnly}
+              placeholder="例如：brainstorm, implement"
+              onChange={(e) => {
+                if (readOnly) return;
+                const val = e.target.value;
+                setNodesDraft(val);
+                const nodes = parseNodeList(val);
+                onUpdate({
+                  ...reminder,
+                  nodes: nodes.length > 0 ? nodes : undefined,
+                });
+              }}
+            />
+          </Field>
+
+          <Field label="提醒正文" hint={!contentDraft.trim() ? "正文不能为空" : undefined}>
+            <Textarea
+              rows={3}
+              value={contentDraft}
+              disabled={readOnly}
+              placeholder="输入注入到会话上下文的提醒正文"
+              onChange={(e) => {
+                if (readOnly) return;
+                const val = e.target.value;
+                setContentDraft(val);
+                // 正文为空时暂留本地草稿避免被 sanitize 瞬间移除整条卡片
+                if (val.trim()) {
+                  onUpdate({
+                    ...reminder,
+                    content: val,
+                  });
+                }
+              }}
+            />
+          </Field>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function WorkflowInspectorPanel({
   doc,
   agents,
   runtimeConfigs,
+  sharedSkills = [],
+  sharedMcps = [],
   isBuiltinWorkflow = false,
   readOnly = false,
   pluginLabel,
   onUpdateDoc,
 }: Props) {
+  const sharedObj =
+    doc.shared && typeof doc.shared === "object" && !Array.isArray(doc.shared)
+      ? doc.shared
+      : undefined;
+  const sharedSkillsList = Array.isArray(sharedObj?.skills) ? sharedObj.skills : [];
+  const sharedMcpsList = Array.isArray(sharedObj?.mcp) ? sharedObj.mcp : [];
+  const sharedCustomHooks = Array.isArray(sharedObj?.custom_hooks) ? sharedObj.custom_hooks : [];
+  const reminders = Array.isArray(doc.session_reminders) ? doc.session_reminders : [];
+  const rawSecurityFloor =
+    doc.security_floor &&
+    typeof doc.security_floor === "object" &&
+    !Array.isArray(doc.security_floor)
+      ? doc.security_floor
+      : undefined;
+  const forbiddenPathsList = Array.isArray(rawSecurityFloor?.forbidden_write_paths)
+    ? rawSecurityFloor.forbidden_write_paths
+    : [];
+
+  const criteriaJoined = (doc.acceptance_criteria ?? []).join("\n");
+  const forbiddenPathsJoined = forbiddenPathsList.join("\n");
+
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
-  const [criteriaDraft, setCriteriaDraft] = useState(() =>
-    (doc.acceptance_criteria ?? []).join("\n")
-  );
+  const [expandedReminderIdx, setExpandedReminderIdx] = useState<number | null>(null);
+  const [reminderOpenEpoch, setReminderOpenEpoch] = useState(0);
+  const [criteriaDraft, setCriteriaDraft] = useState(criteriaJoined);
+  const [forbiddenPathsDraft, setForbiddenPathsDraft] = useState(forbiddenPathsJoined);
+  const prevDocIdRef = useRef(doc.id);
 
   // 切换工作流或外部修改时同步验收标准草稿，避免编辑换行时光标跳动
   useEffect(() => {
-    setCriteriaDraft((doc.acceptance_criteria ?? []).join("\n"));
-  }, [doc.id, (doc.acceptance_criteria ?? []).join("\n")]);
+    setCriteriaDraft(criteriaJoined);
+  }, [doc.id, criteriaJoined]);
+
+  // 切换工作流或外部修改时同步禁止写入路径草稿与展开状态，编辑尾部换行时不吞字符
+  useEffect(() => {
+    const docChanged = prevDocIdRef.current !== doc.id;
+    prevDocIdRef.current = doc.id;
+    if (docChanged) {
+      setExpandedKey(null);
+      setExpandedReminderIdx(null);
+      setReminderOpenEpoch(0);
+    }
+    setForbiddenPathsDraft((prev) =>
+      docChanged || parseLines(prev).join("\n") !== forbiddenPathsJoined
+        ? forbiddenPathsJoined
+        : prev
+    );
+  }, [doc.id, forbiddenPathsJoined]);
+
+  const skillPickerItems = useMemo<AssetPickerItem[]>(() => {
+    return sharedSkills
+      .filter((sk) => !CORE_SKILL_IDS.has(sk.id))
+      .map((sk) => ({
+        id: sk.id,
+        name: sk.name,
+        meta: sk.id,
+        badge: sk.plugin_id ?? undefined,
+      }));
+  }, [sharedSkills]);
+
+  const mcpPickerItems = useMemo<AssetPickerItem[]>(() => {
+    return sharedMcps
+      .filter((m) => !CORE_MCP_IDS.has(m.id))
+      .map((m) => ({
+        id: m.id,
+        name: m.name,
+        meta: m.id,
+        badge: m.plugin_id ?? (m.transport || undefined),
+      }));
+  }, [sharedMcps]);
 
   const idValid = isValidSlug(doc.id ?? "");
   const orchAgentNorm = normalizeAgentId(doc.orchestrator?.agent);
@@ -296,12 +846,51 @@ export function WorkflowInspectorPanel({
   const inputEntries = Object.entries(doc.inputs ?? {});
   const existingInputKeys = inputEntries.map(([k]) => k);
 
+  const sharedTotalCount =
+    sharedSkillsList.length + sharedMcpsList.length + sharedCustomHooks.length;
+
   const securityFloor = {
     readonly_zeroflow: true,
     disallow_native_ask: true,
-    disallow_native_subagent: Boolean(doc.security_floor?.disallow_native_subagent),
-    allow_orchestrator_patch: Boolean(doc.security_floor?.allow_orchestrator_patch),
-    require_approval_for_patch: doc.security_floor?.require_approval_for_patch ?? true,
+    disallow_native_subagent: Boolean(rawSecurityFloor?.disallow_native_subagent),
+    allow_orchestrator_patch: Boolean(rawSecurityFloor?.allow_orchestrator_patch),
+    require_approval_for_patch: rawSecurityFloor?.require_approval_for_patch ?? true,
+    protect_secrets: rawSecurityFloor?.protect_secrets ?? true,
+  };
+
+  const invalidForbiddenPaths = forbiddenPathsList.filter((p) => !isValidForbiddenWritePath(p));
+
+  /** 合并更新 doc.shared，完整保留 runtime / model / reasoning_effort / hooks / env 等既有字段 */
+  const updateShared = (updater: (cur: StudioSharedConfig) => StudioSharedConfig) => {
+    if (readOnly) return;
+    onUpdateDoc((d) => {
+      const cur =
+        d.shared && typeof d.shared === "object" && !Array.isArray(d.shared) ? d.shared : {};
+      d.shared = updater({ ...cur });
+    });
+  };
+
+  /** 合并更新 doc.security_floor，完整保留 protect_secrets / forbidden_write_paths 及既有开关 */
+  const updateSecurityFloor = (patch: Partial<StudioSecurityFloor>) => {
+    if (readOnly) return;
+    onUpdateDoc((d) => {
+      const cur =
+        d.security_floor &&
+        typeof d.security_floor === "object" &&
+        !Array.isArray(d.security_floor)
+          ? d.security_floor
+          : {};
+      d.security_floor = {
+        ...cur,
+        readonly_zeroflow: true,
+        disallow_native_ask: true,
+        disallow_native_subagent: Boolean(cur.disallow_native_subagent),
+        allow_orchestrator_patch: Boolean(cur.allow_orchestrator_patch),
+        require_approval_for_patch: cur.require_approval_for_patch ?? true,
+        protect_secrets: cur.protect_secrets ?? true,
+        ...patch,
+      };
+    });
   };
 
   const handleAddInput = () => {
@@ -320,6 +909,95 @@ export function WorkflowInspectorPanel({
       };
     });
     setExpandedKey(candidate);
+  };
+
+  const handleAddSharedHook = () => {
+    if (readOnly) return;
+    updateShared((cur) => {
+      const list = Array.isArray(cur.custom_hooks) ? [...cur.custom_hooks] : [];
+      list.push({
+        id: nextWorkflowHookId(list),
+        kind: "command",
+        event: "PostToolUse",
+        matcher: "*",
+        command: "",
+        timeout_ms: 10000,
+        enabled: true,
+      });
+      return {
+        ...cur,
+        custom_hooks: list,
+      };
+    });
+  };
+
+  const handleUpdateSharedHook = (idx: number, nextHook: AgentHookConfig) => {
+    if (readOnly) return;
+    updateShared((cur) => {
+      const list = Array.isArray(cur.custom_hooks) ? [...cur.custom_hooks] : [];
+      list[idx] = nextHook;
+      return {
+        ...cur,
+        custom_hooks: list,
+      };
+    });
+  };
+
+  const handleDeleteSharedHook = (idx: number) => {
+    if (readOnly) return;
+    updateShared((cur) => {
+      const list = (Array.isArray(cur.custom_hooks) ? cur.custom_hooks : []).filter(
+        (_, i) => i !== idx
+      );
+      return {
+        ...cur,
+        custom_hooks: list.length > 0 ? list : undefined,
+      };
+    });
+  };
+
+  const handleAddReminder = () => {
+    if (readOnly) return;
+    const nextIdx = reminders.length;
+    if (reminders.length === 0) {
+      setReminderOpenEpoch((n) => n + 1);
+    }
+    onUpdateDoc((d) => {
+      const list = Array.isArray(d.session_reminders) ? [...d.session_reminders] : [];
+      list.push({
+        when: "always",
+        content: "请遵循本工作流的执行规范与交付要求。",
+      });
+      d.session_reminders = list;
+    });
+    setExpandedReminderIdx(nextIdx);
+  };
+
+  const handleUpdateReminder = (idx: number, nextReminder: StudioSessionReminder) => {
+    if (readOnly) return;
+    onUpdateDoc((d) => {
+      const list = Array.isArray(d.session_reminders) ? [...d.session_reminders] : [];
+      list[idx] = nextReminder;
+      d.session_reminders = list;
+    });
+  };
+
+  const handleDeleteReminder = (idx: number) => {
+    if (readOnly) return;
+    setExpandedReminderIdx((prev) => {
+      if (prev === null) return null;
+      if (prev === idx) return null;
+      return prev > idx ? prev - 1 : prev;
+    });
+    onUpdateDoc((d) => {
+      if (!Array.isArray(d.session_reminders)) return;
+      const list = d.session_reminders.filter((_, i) => i !== idx);
+      if (list.length > 0) {
+        d.session_reminders = list;
+      } else {
+        delete d.session_reminders;
+      }
+    });
   };
 
   const showReadonlyBanner = isBuiltinWorkflow || readOnly;
@@ -461,16 +1139,107 @@ export function WorkflowInspectorPanel({
       </StudioSection>
 
       <StudioSection
+        key={`shared-${doc.id}`}
+        title="工作流共享配置"
+        badge={
+          sharedTotalCount > 0 ? (
+            <span className="zf-subtab-count zf-tabular">{sharedTotalCount}</span>
+          ) : undefined
+        }
+        defaultOpen={sharedTotalCount > 0}
+      >
+        <Field
+          label={<span style={{ whiteSpace: "nowrap", flexShrink: 0 }}>共享 Skills</span>}
+          hint="全流程所有节点与编排角色自动继承"
+        >
+          <AssetPickerList
+            compact
+            label="已选 Skills"
+            items={skillPickerItems}
+            selectedIds={sharedSkillsList}
+            disabled={readOnly}
+            searchPlaceholder="搜索 Skill"
+            emptyText="暂未配置共享 Skill"
+            onChange={(next) => {
+              updateShared((cur) => ({
+                ...cur,
+                skills: next.length > 0 ? next : undefined,
+              }));
+            }}
+          />
+        </Field>
+
+        <Field
+          label={<span style={{ whiteSpace: "nowrap", flexShrink: 0 }}>共享 MCP 服务</span>}
+          hint="全流程统一挂载的外部 MCP 工具"
+        >
+          <AssetPickerList
+            compact
+            label="已选 MCP"
+            items={mcpPickerItems}
+            selectedIds={sharedMcpsList}
+            disabled={readOnly}
+            searchPlaceholder="搜索 MCP 服务"
+            emptyText="暂未配置共享 MCP"
+            onChange={(next) => {
+              updateShared((cur) => ({
+                ...cur,
+                mcp: next.length > 0 ? next : undefined,
+              }));
+            }}
+          />
+        </Field>
+
+        <div className="zf-asset-picker is-compact">
+          <div className="zf-asset-picker-head">
+            <div className="zf-asset-picker-title-group">
+              <span className="zf-asset-picker-label">工作流级 Hooks</span>
+              <span className="zf-asset-picker-count zf-mono zf-tabular">
+                {sharedCustomHooks.length}
+              </span>
+            </div>
+            {!readOnly && (
+              <Button variant="ghost" size="xs" onClick={handleAddSharedHook}>
+                <Plus size={14} strokeWidth={1.5} /> 添加
+              </Button>
+            )}
+          </div>
+
+          <div className="zf-studio-empty-hint">
+            内核安全与恢复 Hook 由运行时自动启用
+          </div>
+
+          {sharedCustomHooks.length === 0 ? (
+            <div className="zf-asset-picker-empty-inline">暂无自定义 Hook</div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {sharedCustomHooks.map((hook, idx) => (
+                <WorkflowCustomHookCard
+                  key={`${hook.id || "hook"}-${idx}`}
+                  docId={doc.id}
+                  index={idx}
+                  hook={hook}
+                  readOnly={readOnly}
+                  onUpdate={(nextHook) => handleUpdateSharedHook(idx, nextHook)}
+                  onDelete={() => handleDeleteSharedHook(idx)}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      </StudioSection>
+
+      <StudioSection
         title="输入参数"
         badge={
           inputEntries.length > 0 ? (
-            <span className="zf-subtab-count">{inputEntries.length}</span>
+            <span className="zf-subtab-count zf-tabular">{inputEntries.length}</span>
           ) : undefined
         }
         action={
           !readOnly ? (
             <Button variant="ghost" size="xs" onClick={handleAddInput}>
-              <Plus size={14} strokeWidth={1.6} /> 添加
+              <Plus size={14} strokeWidth={1.5} /> 添加
             </Button>
           ) : undefined
         }
@@ -522,6 +1291,45 @@ export function WorkflowInspectorPanel({
         )}
       </StudioSection>
 
+      <StudioSection
+        key={`reminders-${doc.id}-${reminderOpenEpoch}`}
+        title="会话恢复提醒"
+        badge={
+          reminders.length > 0 ? (
+            <span className="zf-subtab-count zf-tabular">{reminders.length}</span>
+          ) : undefined
+        }
+        action={
+          !readOnly ? (
+            <Button variant="ghost" size="xs" onClick={handleAddReminder}>
+              <Plus size={14} strokeWidth={1.5} /> 添加
+            </Button>
+          ) : undefined
+        }
+        defaultOpen={reminders.length > 0 || reminderOpenEpoch > 0}
+      >
+        {reminders.length === 0 ? (
+          <div className="zf-studio-empty-hint">暂无会话恢复提醒</div>
+        ) : (
+          <div className="zf-compact-list">
+            {reminders.map((rem, idx) => (
+              <WorkflowReminderRow
+                key={`${doc.id}-rem-${idx}`}
+                docId={doc.id}
+                reminder={rem}
+                expanded={expandedReminderIdx === idx}
+                readOnly={readOnly}
+                onToggle={() =>
+                  setExpandedReminderIdx((prev) => (prev === idx ? null : idx))
+                }
+                onUpdate={(nextReminder) => handleUpdateReminder(idx, nextReminder)}
+                onDelete={() => handleDeleteReminder(idx)}
+              />
+            ))}
+          </div>
+        )}
+      </StudioSection>
+
       <StudioSection title="安全策略" defaultOpen={false}>
         <div className="zf-studio-empty-hint">
           金库只读与原生提问拦截由内核强制启用
@@ -529,16 +1337,20 @@ export function WorkflowInspectorPanel({
 
         <div className="zf-studio-security-list">
           <SwitchRow
+            label="敏感凭证保护（禁止读取 .env / 私钥）"
+            checked={securityFloor.protect_secrets}
+            disabled={readOnly}
+            onChange={(checked) => {
+              updateSecurityFloor({ protect_secrets: checked });
+            }}
+          />
+
+          <SwitchRow
             label="禁止原生子代理"
             checked={securityFloor.disallow_native_subagent}
             disabled={readOnly}
             onChange={(checked) => {
-              onUpdateDoc((d) => {
-                d.security_floor = {
-                  ...securityFloor,
-                  disallow_native_subagent: checked,
-                };
-              });
+              updateSecurityFloor({ disallow_native_subagent: checked });
             }}
           />
 
@@ -547,12 +1359,7 @@ export function WorkflowInspectorPanel({
             checked={securityFloor.allow_orchestrator_patch}
             disabled={readOnly}
             onChange={(checked) => {
-              onUpdateDoc((d) => {
-                d.security_floor = {
-                  ...securityFloor,
-                  allow_orchestrator_patch: checked,
-                };
-              });
+              updateSecurityFloor({ allow_orchestrator_patch: checked });
             }}
           />
 
@@ -561,15 +1368,37 @@ export function WorkflowInspectorPanel({
             checked={securityFloor.require_approval_for_patch}
             disabled={readOnly || !securityFloor.allow_orchestrator_patch}
             onChange={(checked) => {
-              onUpdateDoc((d) => {
-                d.security_floor = {
-                  ...securityFloor,
-                  require_approval_for_patch: checked,
-                };
-              });
+              updateSecurityFloor({ require_approval_for_patch: checked });
             }}
           />
         </div>
+
+        <Field
+          label={<span style={{ whiteSpace: "nowrap", flexShrink: 0 }}>禁止写入路径</span>}
+          hint="每行一个相对工作区的路径前缀，由 PreToolUse Hook 自动拦截写入"
+        >
+          <Textarea
+            rows={2}
+            className="zf-mono"
+            value={forbiddenPathsDraft}
+            disabled={readOnly}
+            placeholder={"例如：\ndocs/tmp-drafts\n.scratch"}
+            onChange={(e) => {
+              if (readOnly) return;
+              const val = e.target.value;
+              setForbiddenPathsDraft(val);
+              const lines = parseLines(val);
+              updateSecurityFloor({
+                forbidden_write_paths: lines.length > 0 ? lines : undefined,
+              });
+            }}
+          />
+        </Field>
+        {invalidForbiddenPaths.length > 0 && (
+          <div className="zf-studio-empty-hint" style={{ color: "var(--zf-err-fg)" }}>
+            路径前缀不合法：{invalidForbiddenPaths.join("、")}（须为相对路径，禁止绝对路径、. 或 ..）
+          </div>
+        )}
       </StudioSection>
     </div>
   );
