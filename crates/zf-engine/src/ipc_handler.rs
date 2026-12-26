@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use zf_contracts::dsl::{find_node_spec, parse_workflow_yaml, NodeSpec};
 use zf_contracts::ipc::{IpcCommand, IpcResponse};
-use zf_contracts::model::{ApprovalKind, ApprovalStatus, RunTokenClaims};
+use zf_contracts::model::{ApprovalKind, ApprovalPayload, ApprovalStatus, RunTokenClaims};
 use zf_host::IpcCommandHandler;
 
 use crate::approval::WaitOutcome;
@@ -483,6 +483,10 @@ impl EngineIpcHandler {
                     },
                 }
             }
+            IpcCommand::ReviewStatus {
+                artifact,
+                target_node,
+            } => self.handle_review_status(claims, artifact.as_deref(), target_node.as_deref()),
             IpcCommand::ApprovalStatus { approval_id } => {
                 match self.engine.store().get_approval(&approval_id) {
                     Ok(apr) => IpcResponse::Ok {
@@ -1537,6 +1541,238 @@ impl EngineIpcHandler {
 
         IpcResponse::Ok {
             data: serde_json::json!({ "decision": "allow" }),
+        }
+    }
+
+    fn handle_review_status(
+        &self,
+        claims: &RunTokenClaims,
+        artifact_filter: Option<&str>,
+        target_node: Option<&str>,
+    ) -> IpcResponse {
+        let flow_id = &claims.flow_id;
+        let resolved_node = target_node
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| claims.node_key.clone());
+
+        let check = match self.engine.check_node_deliverables(
+            flow_id,
+            resolved_node.as_deref(),
+            false,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                return IpcResponse::Err {
+                    code: "REVIEW_STATUS_FAILED".into(),
+                    message: e.to_string(),
+                }
+            }
+        };
+
+        let all_reviews = self
+            .engine
+            .vault()
+            .list_review_deliverables(flow_id)
+            .unwrap_or_default();
+        let all_approvals = self
+            .engine
+            .store()
+            .list_approvals(flow_id)
+            .unwrap_or_default();
+        let all_threads = self
+            .engine
+            .store()
+            .list_review_threads(flow_id, None)
+            .unwrap_or_default();
+        let all_versions = self
+            .engine
+            .store()
+            .list_artifact_versions(flow_id)
+            .unwrap_or_default();
+
+        // 归一化过滤键（支持短名如 prd 或完整键名如 clarify.prd）
+        let trimmed_filter = artifact_filter.map(str::trim).filter(|s| !s.is_empty());
+        let matches_filter = |key: &str| -> bool {
+            let Some(f) = trimmed_filter else {
+                return true;
+            };
+            key == f || key.rsplit('.').next() == Some(f)
+        };
+
+        let mut items: Vec<serde_json::Value> = Vec::new();
+        let mut seen_keys = std::collections::HashSet::new();
+
+        for rc in &check.review_checks {
+            if !matches_filter(&rc.artifact_key) {
+                continue;
+            }
+            seen_keys.insert(rc.artifact_key.clone());
+            let pending_approval_id = all_approvals
+                .iter()
+                .find(|a| {
+                    a.status == ApprovalStatus::Pending
+                        && matches!(
+                            &a.payload,
+                            ApprovalPayload::ArtifactReview { artifact_key, .. }
+                                if artifact_key == &rc.artifact_key
+                        )
+                })
+                .map(|a| a.approval_id.clone());
+
+            let open_threads_count = all_threads
+                .iter()
+                .filter(|t| {
+                    t.artifact_key == rc.artifact_key
+                        && format!("{:?}", t.status).eq_ignore_ascii_case("Open")
+                })
+                .count();
+
+            // 若当前存在待处理审批单且尚未获得有效 approved，状态直观呈现 pending
+            let normalized_status = match rc.status.as_str() {
+                "rejected" => "request_changes",
+                "approved" => "approved",
+                "stale" if pending_approval_id.is_some() => "pending",
+                "missing" if pending_approval_id.is_some() => "pending",
+                other => other,
+            };
+
+            items.push(serde_json::json!({
+                "artifact_key": rc.artifact_key,
+                "source_node_key": rc.source_node_key,
+                "required": rc.required,
+                "latest_version": rc.latest_artifact_version,
+                "latest_blake3": rc.latest_artifact_blake3,
+                "reviewed_version": rc.reviewed_version,
+                "round": rc.round,
+                "status": normalized_status,
+                "latest_review_path": rc.review_deliverable_path,
+                "pending_approval_id": pending_approval_id,
+                "open_threads_count": open_threads_count,
+                "open_blockers_count": rc.open_blockers_count,
+                "reason": rc.reason,
+            }));
+        }
+
+        // 若显式查询某个非必填审核交付件（例如节点自愿发起评审的产物），也一并返回其状态
+        if trimmed_filter.is_some() || !all_reviews.is_empty() || all_approvals.iter().any(|a| matches!(a.payload, ApprovalPayload::ArtifactReview { .. })) {
+            let mut candidate_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            for rv in &all_reviews {
+                if resolved_node
+                    .as_deref()
+                    .is_none_or(|n| rv.node_key == n || rv.node_key.starts_with(&format!("{n}/")))
+                {
+                    candidate_keys.insert(rv.artifact_key.clone());
+                }
+            }
+            for apr in &all_approvals {
+                if let ApprovalPayload::ArtifactReview { artifact_key, .. } = &apr.payload {
+                    if resolved_node
+                        .as_deref()
+                        .is_none_or(|n| apr.node_key == n || apr.node_key.starts_with(&format!("{n}/")))
+                    {
+                        candidate_keys.insert(artifact_key.clone());
+                    }
+                }
+            }
+            for ver in &all_versions {
+                if trimmed_filter.is_some()
+                    && resolved_node.as_deref().is_none_or(|n| ver.node_key == n)
+                {
+                    candidate_keys.insert(ver.artifact_key.clone());
+                }
+            }
+
+            for key in candidate_keys {
+                if seen_keys.contains(&key) || !matches_filter(&key) {
+                    continue;
+                }
+                let latest_ver = all_versions
+                    .iter()
+                    .filter(|v| v.artifact_key == key)
+                    .max_by_key(|v| v.version);
+                let latest_rv = all_reviews
+                    .iter()
+                    .filter(|r| r.artifact_key == key)
+                    .max_by_key(|r| (r.reviewed_version, r.round));
+                let pending_approval_id = all_approvals
+                    .iter()
+                    .find(|a| {
+                        a.status == ApprovalStatus::Pending
+                            && matches!(
+                                &a.payload,
+                                ApprovalPayload::ArtifactReview { artifact_key, .. }
+                                    if artifact_key == &key
+                            )
+                    })
+                    .map(|a| a.approval_id.clone());
+                let open_threads_count = all_threads
+                    .iter()
+                    .filter(|t| {
+                        t.artifact_key == key
+                            && format!("{:?}", t.status).eq_ignore_ascii_case("Open")
+                    })
+                    .count();
+                let open_blockers_count = all_threads
+                    .iter()
+                    .filter(|t| {
+                        t.artifact_key == key
+                            && format!("{:?}", t.status).eq_ignore_ascii_case("Open")
+                            && format!("{:?}", t.severity).eq_ignore_ascii_case("Blocker")
+                    })
+                    .count();
+
+                let status = if let Some(rv) = latest_rv {
+                    if let Some(lv) = latest_ver {
+                        if rv.reviewed_version != lv.version || rv.reviewed_blake3 != lv.blake3 {
+                            if pending_approval_id.is_some() {
+                                "pending"
+                            } else {
+                                "stale"
+                            }
+                        } else if rv.verdict == "approved" {
+                            "approved"
+                        } else if rv.verdict == "request_changes" {
+                            "request_changes"
+                        } else {
+                            "commented"
+                        }
+                    } else {
+                        rv.verdict.as_str()
+                    }
+                } else if pending_approval_id.is_some() {
+                    "pending"
+                } else {
+                    "missing"
+                };
+
+                items.push(serde_json::json!({
+                    "artifact_key": key,
+                    "source_node_key": latest_ver.map(|v| v.node_key.clone()).or_else(|| resolved_node.clone()),
+                    "required": false,
+                    "latest_version": latest_ver.map(|v| v.version),
+                    "latest_blake3": latest_ver.map(|v| v.blake3.clone()),
+                    "reviewed_version": latest_rv.map(|r| r.reviewed_version),
+                    "round": latest_rv.map(|r| r.round),
+                    "status": status,
+                    "latest_review_path": latest_rv.map(|r| r.relative_path.clone()),
+                    "pending_approval_id": pending_approval_id,
+                    "open_threads_count": open_threads_count,
+                    "open_blockers_count": open_blockers_count,
+                    "reason": serde_json::Value::Null,
+                }));
+            }
+        }
+
+        IpcResponse::Ok {
+            data: serde_json::json!({
+                "flow_id": flow_id,
+                "target_node": resolved_node,
+                "items": items,
+                "missing_reviews": check.missing_reviews,
+                "stale_reviews": check.stale_reviews,
+            }),
         }
     }
 

@@ -43,9 +43,9 @@ struct Cli {
     #[arg(long, global = true)]
     token: Option<String>,
 
-    /// 输出格式：json（默认，稳定结构化输出）或 text（人类可读摘要）
-    #[arg(long, value_enum, global = true, default_value = "json")]
-    format: CliOutputFormat,
+    /// 输出格式：未显式指定时，若存在 ZF_RUN_TOKEN 或非 TTY 管道则默认 json，人类交互终端默认 text
+    #[arg(long, value_enum, global = true)]
+    format: Option<CliOutputFormat>,
 
     #[command(subcommand)]
     cmd: TopCmd,
@@ -771,6 +771,15 @@ enum ReviewCmd {
         #[arg(long)]
         no_wait: bool,
     },
+    /// 查询人工审核交付件及版本/BLAKE3 绑定有效性（approved / stale / pending / missing）
+    Status {
+        /// 交付件短名（如 prd）或完整键名（如 clarify.prd），缺省查询当前节点全部待审交付件
+        #[arg(long)]
+        artifact: Option<String>,
+        /// 目标节点 key（缺省为当前节点）
+        #[arg(long)]
+        target: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1394,12 +1403,27 @@ fn run_wf_command(sub: &WfCmd, format: CliOutputFormat) -> Result<i32> {
     }
 }
 
+fn resolve_output_format(explicit: Option<CliOutputFormat>) -> CliOutputFormat {
+    if let Some(fmt) = explicit {
+        return fmt;
+    }
+    let has_run_token = std::env::var("ZF_RUN_TOKEN")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    if has_run_token || !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        CliOutputFormat::Json
+    } else {
+        CliOutputFormat::Text
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let output_format = resolve_output_format(cli.format);
 
     if let TopCmd::Wf { sub } = &cli.cmd {
-        let code = run_wf_command(sub, cli.format)?;
+        let code = run_wf_command(sub, output_format)?;
         if code != 0 {
             std::process::exit(code);
         }
@@ -1933,38 +1957,41 @@ async fn main() -> Result<()> {
                 resume_session_id: None,
             }
         }
-        TopCmd::Review {
-            sub:
-                ReviewCmd::Request {
-                    artifact,
-                    version,
-                    title,
-                    message,
-                    hot_wait_ms,
-                    no_wait,
-                },
-        } => {
-            let trimmed = artifact.trim();
-            let artifact_key = if trimmed.contains('.') {
-                trimmed.to_string()
-            } else if let Ok(node_id) = std::env::var("ZF_NODE_ID") {
-                let nid = node_id.trim();
-                if !nid.is_empty() && nid != "_orchestrator" {
-                    format!("{nid}.{trimmed}")
+        TopCmd::Review { sub } => match sub {
+            ReviewCmd::Request {
+                artifact,
+                version,
+                title,
+                message,
+                hot_wait_ms,
+                no_wait,
+            } => {
+                let trimmed = artifact.trim();
+                let artifact_key = if trimmed.contains('.') {
+                    trimmed.to_string()
+                } else if let Ok(node_id) = std::env::var("ZF_NODE_ID") {
+                    let nid = node_id.trim();
+                    if !nid.is_empty() && nid != "_orchestrator" {
+                        format!("{nid}.{trimmed}")
+                    } else {
+                        trimmed.to_string()
+                    }
                 } else {
                     trimmed.to_string()
+                };
+                IpcCommand::ReviewSubmit {
+                    artifact_key,
+                    patchset_version: version,
+                    title: title.or(message),
+                    hot_wait_ms: resolve_hot_wait_ms(hot_wait_ms),
+                    wait: !no_wait,
                 }
-            } else {
-                trimmed.to_string()
-            };
-            IpcCommand::ReviewSubmit {
-                artifact_key,
-                patchset_version: version,
-                title: title.or(message),
-                hot_wait_ms: resolve_hot_wait_ms(hot_wait_ms),
-                wait: !no_wait,
             }
-        }
+            ReviewCmd::Status { artifact, target } => IpcCommand::ReviewStatus {
+                artifact,
+                target_node: target,
+            },
+        },
         TopCmd::Approval { sub } => match sub {
             ApprovalCmd::Status { id } => IpcCommand::ApprovalStatus { approval_id: id },
             ApprovalCmd::List { pending_only } => IpcCommand::ApprovalList { pending_only },
@@ -2057,7 +2084,7 @@ async fn main() -> Result<()> {
     let resp = match send_ipc_request(&socket, &IpcEnvelope { token, command }).await {
         Ok(r) => r,
         Err(err) => {
-            if cli.format == CliOutputFormat::Json {
+            if output_format == CliOutputFormat::Json {
                 let err_json = serde_json::json!({
                     "status": "err",
                     "code": "IPC_TRANSPORT_ERROR",
@@ -2070,7 +2097,7 @@ async fn main() -> Result<()> {
             std::process::exit(1);
         }
     };
-    print_ipc_response(&resp, cli.format)?;
+    print_ipc_response(&resp, output_format)?;
     let code = exit_code_for_ipc_response(&resp);
     if code != 0 {
         std::process::exit(code);

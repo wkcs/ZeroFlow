@@ -219,6 +219,13 @@ pub enum IpcCommand {
         #[serde(default = "default_true")]
         wait: bool,
     },
+    /// 查询人工审核交付件状态及版本/BLAKE3 绑定有效性（approved / stale / pending / missing / request_changes / commented）
+    ReviewStatus {
+        #[serde(default)]
+        artifact: Option<String>,
+        #[serde(default)]
+        target_node: Option<String>,
+    },
     ApprovalStatus {
         approval_id: String,
     },
@@ -405,10 +412,14 @@ pub fn check_rbac(claims: &RunTokenClaims, cmd: &IpcCommand) -> Result<(), Strin
                 IpcCommand::ArtifactRegister {
                     target_node: Some(tn),
                     ..
+                }
+                | IpcCommand::ReviewStatus {
+                    target_node: Some(tn),
+                    ..
                 } => {
                     if tn != scope && !is_descendant_of(scope, tn) {
                         return Err(format!(
-                            "作用域拒绝: 子工作流编排 Agent (`{scope}`) 无权为外部节点 `{tn}` 登记交付件"
+                            "作用域拒绝: 子工作流编排 Agent (`{scope}`) 无权访问外部节点 `{tn}` 的交付件或审核状态"
                         ));
                     }
                     Ok(())
@@ -465,6 +476,17 @@ pub fn check_rbac(claims: &RunTokenClaims, cmd: &IpcCommand) -> Result<(), Strin
                     return Err(format!(
                         "权限拒绝: executor 仅可为自身节点交付件发起评审，不能操作 `{artifact_key}`"
                     ));
+                }
+                Ok(())
+            }
+            IpcCommand::ReviewStatus { target_node, .. } => {
+                if let Some(tn) = target_node {
+                    if claims.node_key.as_deref() != Some(tn.as_str()) {
+                        return Err(format!(
+                            "权限拒绝: executor 仅可查询自身节点 `{}` 的审核状态，不能越权查询 `{tn}`",
+                            claims.node_key.as_deref().unwrap_or("")
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -525,6 +547,7 @@ pub fn cmd_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::Ask { .. } => "approval.ask",
         IpcCommand::PermissionRequest { .. } => "approval.permission",
         IpcCommand::ReviewSubmit { .. } => "approval.review_submit",
+        IpcCommand::ReviewStatus { .. } => "approval.review_status",
         IpcCommand::ApprovalStatus { .. } => "approval.status",
         IpcCommand::ApprovalList { .. } => "approval.list",
         IpcCommand::DispatchRun { .. } => "dispatch.run",

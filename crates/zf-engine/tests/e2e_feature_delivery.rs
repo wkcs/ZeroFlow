@@ -1865,8 +1865,8 @@ fn time_travel_fork_from_node_preserves_upstream_artifacts_and_resets_downstream
     assert_eq!(store.list_artifact_versions(src_flow_id).unwrap().len(), 2);
 }
 
-#[test]
-fn v5_node_finish_review_deliverable_stale_invalidation_and_recursive_child_check() {
+#[tokio::test]
+async fn v5_node_finish_review_deliverable_stale_invalidation_and_recursive_child_check() {
     let dir = tempfile::tempdir().unwrap();
     let root = repo_root();
     let store = Store::open(&dir.path().join("v5_gate.db")).unwrap();
@@ -1942,9 +1942,67 @@ fn v5_node_finish_review_deliverable_stale_invalidation_and_recursive_child_chec
     }
 
     // 3. 节点主动发起审核 + 人类批准 -> 落盘 .zf-reviews/prd.review.v1.r1.md 且节点停留在 running
+    let handler = zf_engine::EngineIpcHandler {
+        engine: engine.clone(),
+    };
+    let exec_claims = zf_contracts::model::RunTokenClaims {
+        token_id: "tok-clarify".into(),
+        role: zf_contracts::model::RunRole::Executor,
+        workspace_id: "ws1".into(),
+        flow_id: flow_id.into(),
+        node_key: Some("clarify".into()),
+        agent_run_id: None,
+        parent_run_id: None,
+        allowed_artifacts: vec!["prd".into()],
+        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+    };
+    // 越权查询其他节点审核状态应被 RBAC 拦截
+    assert!(zf_contracts::ipc::check_rbac(
+        &exec_claims,
+        &zf_contracts::ipc::IpcCommand::ReviewStatus {
+            artifact: None,
+            target_node: Some("design".into()),
+        },
+    )
+    .is_err());
+    let missing_resp = handler
+        .handle_with_notifier(
+            &exec_claims,
+            zf_contracts::ipc::IpcCommand::ReviewStatus {
+                artifact: Some("prd".into()),
+                target_node: None,
+            },
+            None,
+        )
+        .await;
+    match missing_resp {
+        zf_contracts::ipc::IpcResponse::Ok { data } => {
+            assert_eq!(data["items"][0]["status"], "missing");
+        }
+        other => panic!("期望 ReviewStatus Ok(missing)，实际: {other:?}"),
+    }
+
     let apr1 = engine
         .request_artifact_review(flow_id, "clarify", "clarify.prd", Some(1), None)
         .unwrap();
+    let pending_resp = handler
+        .handle_with_notifier(
+            &exec_claims,
+            zf_contracts::ipc::IpcCommand::ReviewStatus {
+                artifact: Some("prd".into()),
+                target_node: None,
+            },
+            None,
+        )
+        .await;
+    match pending_resp {
+        zf_contracts::ipc::IpcResponse::Ok { data } => {
+            assert_eq!(data["items"][0]["status"], "pending");
+            assert_eq!(data["items"][0]["pending_approval_id"], apr1.approval_id);
+        }
+        other => panic!("期望 ReviewStatus Ok(pending)，实际: {other:?}"),
+    }
+
     engine
         .submit_approval(
             &apr1.approval_id,
@@ -1955,6 +2013,24 @@ fn v5_node_finish_review_deliverable_stale_invalidation_and_recursive_child_chec
         .unwrap();
     assert_eq!(store.get_node(flow_id, "clarify").unwrap().status, "running");
     assert!(flow_dir.join("01-clarify/.zf-reviews/prd.review.v1.r1.md").is_file());
+
+    let approved_resp = handler
+        .handle_with_notifier(
+            &exec_claims,
+            zf_contracts::ipc::IpcCommand::ReviewStatus {
+                artifact: Some("prd".into()),
+                target_node: None,
+            },
+            None,
+        )
+        .await;
+    match approved_resp {
+        zf_contracts::ipc::IpcResponse::Ok { data } => {
+            assert_eq!(data["items"][0]["status"], "approved");
+            assert_eq!(data["items"][0]["reviewed_version"], 1);
+        }
+        other => panic!("期望 ReviewStatus Ok(approved)，实际: {other:?}"),
+    }
 
     // 4. 登记 v2 覆盖 v1 -> v1 审核自动标为 stale -> CheckFailed
     let prd_v2 = stage.join("prd_v2.md");
@@ -1973,6 +2049,25 @@ fn v5_node_finish_review_deliverable_stale_invalidation_and_recursive_child_chec
             registered_by: "analyst",
         })
         .unwrap();
+    let stale_resp = handler
+        .handle_with_notifier(
+            &exec_claims,
+            zf_contracts::ipc::IpcCommand::ReviewStatus {
+                artifact: Some("prd".into()),
+                target_node: None,
+            },
+            None,
+        )
+        .await;
+    match stale_resp {
+        zf_contracts::ipc::IpcResponse::Ok { data } => {
+            assert_eq!(data["items"][0]["status"], "stale");
+            assert_eq!(data["items"][0]["latest_version"], 2);
+            assert_eq!(data["items"][0]["reviewed_version"], 1);
+        }
+        other => panic!("期望 ReviewStatus Ok(stale)，实际: {other:?}"),
+    }
+
     let err_stale = engine
         .report_node_completion(
             flow_id,
