@@ -5,10 +5,14 @@ import {
   ChevronUp,
   Code2,
   Eye,
+  EyeOff,
   GitCompare,
   MessageSquare,
   MessageSquarePlus,
+  Pencil,
   Plus,
+  Reply,
+  RotateCcw,
   Trash2,
 } from "lucide-react";
 import type { DraftInlineComment, InlineCommentThread } from "../../types";
@@ -205,7 +209,10 @@ export interface GerritArtifactReviewerProps {
   annotatable?: boolean;
   onAddDraft?: (draft: DraftInlineComment) => void;
   onRemoveDraft?: (index: number) => void;
+  onEditDraft?: (index: number, next: DraftInlineComment) => void;
   onResolveThread?: (threadId: string) => void | Promise<void>;
+  onReopenThread?: (threadId: string) => void | Promise<void>;
+  onReplyThread?: (threadId: string, body: string) => void | Promise<void>;
   /** 初始视图模式覆盖 */
   defaultViewMode?: ReviewerViewMode;
   /** 视图切换回调（供外层按需加载 Diff 或同步复制源） */
@@ -247,7 +254,10 @@ export function GerritArtifactReviewer({
   annotatable = true,
   onAddDraft,
   onRemoveDraft,
+  onEditDraft,
   onResolveThread,
+  onReopenThread,
+  onReplyThread,
   defaultViewMode,
   onViewModeChange,
 }: GerritArtifactReviewerProps) {
@@ -269,6 +279,15 @@ export function GerritArtifactReviewer({
   const [activeAnchorIdx, setActiveAnchorIdx] = useState<number>(-1);
   const [flashAnchorId, setFlashAnchorId] = useState<string | null>(null);
   const [selectionCta, setSelectionCta] = useState<SelectionCtaState | null>(null);
+  const [collapsedAnnotations, setCollapsedAnnotations] = useState(false);
+  const [replyingThreadId, setReplyingThreadId] = useState<string | null>(null);
+  const [replyBody, setReplyBody] = useState("");
+  const [replySubmitting, setReplySubmitting] = useState(false);
+  const [editingDraftIdx, setEditingDraftIdx] = useState<number | null>(null);
+  const [editingDraftBody, setEditingDraftBody] = useState("");
+  const [editingDraftSeverity, setEditingDraftSeverity] = useState<"blocker" | "suggestion" | "info">(
+    "suggestion"
+  );
   const lastClickedLineRef = useRef<{ line: number; side: "old" | "new" } | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
 
@@ -280,6 +299,10 @@ export function GerritArtifactReviewer({
     setComposerBody("");
     setActiveAnchorIdx(-1);
     setSelectionCta(null);
+    setReplyingThreadId(null);
+    setReplyBody("");
+    setEditingDraftIdx(null);
+    setEditingDraftBody("");
   }, [artifactKey, isMarkdown, defaultViewMode]);
 
   useEffect(() => {
@@ -494,10 +517,26 @@ export function GerritArtifactReviewer({
     );
   };
 
+  const submitReply = useCallback(
+    async (threadId: string) => {
+      if (!onReplyThread || !replyBody.trim() || replySubmitting) return;
+      setReplySubmitting(true);
+      try {
+        await onReplyThread(threadId, replyBody.trim());
+        setReplyingThreadId(null);
+        setReplyBody("");
+      } finally {
+        setReplySubmitting(false);
+      }
+    },
+    [onReplyThread, replyBody, replySubmitting]
+  );
+
   const renderThreadCard = (t: InlineCommentThread) => {
     const anchorId = `thread-${t.thread_id}`;
     const lineRange =
       t.line_start === t.line_end ? `L${t.line_start}` : `L${t.line_start}–L${t.line_end}`;
+    const isReplying = replyingThreadId === t.thread_id;
     return (
       <div
         key={t.thread_id}
@@ -512,15 +551,38 @@ export function GerritArtifactReviewer({
               {lineRange} · v{t.patchset_version}
             </span>
           </div>
-          {t.status === "open" && onResolveThread && (
-            <Button
-              variant="outline"
-              size="xs"
-              onClick={() => void onResolveThread(t.thread_id)}
-            >
-              <CheckCircle2 size={12} strokeWidth={1.5} /> 标记已解决
-            </Button>
-          )}
+          <div className="zf-gerrit-inline-actions">
+            {onReplyThread && (
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => {
+                  setReplyingThreadId((cur) => (cur === t.thread_id ? null : t.thread_id));
+                  setReplyBody("");
+                }}
+              >
+                <Reply size={12} strokeWidth={1.5} /> 回复
+              </Button>
+            )}
+            {t.status === "open" && onResolveThread && (
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={() => void onResolveThread(t.thread_id)}
+              >
+                <CheckCircle2 size={12} strokeWidth={1.5} /> 标记已解决
+              </Button>
+            )}
+            {t.status === "resolved" && onReopenThread && (
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={() => void onReopenThread(t.thread_id)}
+              >
+                <RotateCcw size={12} strokeWidth={1.5} /> 重新打开
+              </Button>
+            )}
+          </div>
         </div>
         {t.quoted_snippet && (
           <div className="zf-gerrit-quoted">{t.quoted_snippet}</div>
@@ -536,6 +598,49 @@ export function GerritArtifactReviewer({
             </div>
           ))}
         </div>
+        {isReplying && onReplyThread && (
+          <div className="zf-gerrit-reply-box">
+            <Textarea
+              autoFocus
+              rows={2}
+              placeholder="输入行内回复（⌘Enter 发送，Esc 取消）…"
+              value={replyBody}
+              disabled={replySubmitting}
+              onChange={(e) => setReplyBody(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  void submitReply(t.thread_id);
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  setReplyingThreadId(null);
+                  setReplyBody("");
+                }
+              }}
+            />
+            <div className="zf-gerrit-composer-actions">
+              <Button
+                variant="primary"
+                size="xs"
+                disabled={!replyBody.trim() || replySubmitting}
+                onClick={() => void submitReply(t.thread_id)}
+              >
+                {replySubmitting ? "发送中…" : "发送回复"}
+              </Button>
+              <Button
+                variant="ghost"
+                size="xs"
+                disabled={replySubmitting}
+                onClick={() => {
+                  setReplyingThreadId(null);
+                  setReplyBody("");
+                }}
+              >
+                取消
+              </Button>
+            </div>
+          </div>
+        )}
       </div>
     );
   };
@@ -544,6 +649,7 @@ export function GerritArtifactReviewer({
     const anchorId = `draft-${draftIdx}`;
     const lineRange =
       d.line_start === d.line_end ? `L${d.line_start}` : `L${d.line_start}–L${d.line_end}`;
+    const isEditing = editingDraftIdx === draftIdx;
     return (
       <div
         key={anchorId}
@@ -556,19 +662,96 @@ export function GerritArtifactReviewer({
             <Badge variant="accent">待提交草稿</Badge>
             <span className="zf-mono zf-tabular zf-gerrit-line-tag">{lineRange}</span>
           </div>
-          {onRemoveDraft && (
-            <Button
-              variant="ghost"
-              size="xs"
-              title="删除此草稿批注"
-              aria-label="删除此草稿批注"
-              onClick={() => onRemoveDraft(draftIdx)}
-            >
-              <Trash2 size={12} strokeWidth={1.5} />
-            </Button>
-          )}
+          <div className="zf-gerrit-inline-actions">
+            {onEditDraft && !isEditing && (
+              <Button
+                variant="ghost"
+                size="xs"
+                title="编辑此草稿批注"
+                aria-label="编辑此草稿批注"
+                onClick={() => {
+                  setEditingDraftIdx(draftIdx);
+                  setEditingDraftBody(d.body);
+                  setEditingDraftSeverity(d.severity);
+                }}
+              >
+                <Pencil size={12} strokeWidth={1.5} />
+              </Button>
+            )}
+            {onRemoveDraft && (
+              <Button
+                variant="ghost"
+                size="xs"
+                title="删除此草稿批注"
+                aria-label="删除此草稿批注"
+                onClick={() => {
+                  if (editingDraftIdx === draftIdx) setEditingDraftIdx(null);
+                  onRemoveDraft(draftIdx);
+                }}
+              >
+                <Trash2 size={12} strokeWidth={1.5} />
+              </Button>
+            )}
+          </div>
         </div>
-        <div className="zf-gerrit-comment-body">{d.body}</div>
+        {isEditing && onEditDraft ? (
+          <div className="zf-gerrit-draft-edit">
+            <div style={{ width: 170 }}>
+              <Select
+                value={editingDraftSeverity}
+                onChange={(e) =>
+                  setEditingDraftSeverity(e.target.value as "blocker" | "suggestion" | "info")
+                }
+              >
+                <option value="blocker">Blocker（阻塞）</option>
+                <option value="suggestion">Suggestion（建议）</option>
+                <option value="info">Info（备注）</option>
+              </Select>
+            </div>
+            <Textarea
+              autoFocus
+              rows={2}
+              value={editingDraftBody}
+              onChange={(e) => setEditingDraftBody(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && editingDraftBody.trim()) {
+                  e.preventDefault();
+                  onEditDraft(draftIdx, {
+                    ...d,
+                    severity: editingDraftSeverity,
+                    body: editingDraftBody.trim(),
+                  });
+                  setEditingDraftIdx(null);
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  setEditingDraftIdx(null);
+                }
+              }}
+            />
+            <div className="zf-gerrit-composer-actions">
+              <Button
+                variant="primary"
+                size="xs"
+                disabled={!editingDraftBody.trim()}
+                onClick={() => {
+                  onEditDraft(draftIdx, {
+                    ...d,
+                    severity: editingDraftSeverity,
+                    body: editingDraftBody.trim(),
+                  });
+                  setEditingDraftIdx(null);
+                }}
+              >
+                保存修改
+              </Button>
+              <Button variant="ghost" size="xs" onClick={() => setEditingDraftIdx(null)}>
+                取消
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="zf-gerrit-comment-body">{d.body}</div>
+        )}
       </div>
     );
   };
@@ -681,17 +864,40 @@ export function GerritArtifactReviewer({
             <div className="zf-gerrit-md-content">{children}</div>
           </div>
 
-          {(matchedThreads.length > 0 || matchedDrafts.length > 0 || isComposingHere) && (
+          {((!collapsedAnnotations && (matchedThreads.length > 0 || matchedDrafts.length > 0)) || isComposingHere) && (
             <div className="zf-gerrit-md-attachments">
-              {matchedThreads.map(renderThreadCard)}
-              {matchedDrafts.map(({ d, idx }) => renderDraftCard(d, idx))}
+              {!collapsedAnnotations && matchedThreads.map(renderThreadCard)}
+              {!collapsedAnnotations && matchedDrafts.map(({ d, idx }) => renderDraftCard(d, idx))}
               {isComposingHere && renderInlineComposer()}
             </div>
           )}
         </div>
       );
     },
-    [annotatable, composer, drafts, openComposer, threads, flashAnchorId, composerBody, composerSeverity, viewMode]
+    [
+      annotatable,
+      composer,
+      drafts,
+      openComposer,
+      threads,
+      flashAnchorId,
+      composerBody,
+      composerSeverity,
+      viewMode,
+      collapsedAnnotations,
+      replyingThreadId,
+      replyBody,
+      replySubmitting,
+      editingDraftIdx,
+      editingDraftBody,
+      editingDraftSeverity,
+      onEditDraft,
+      onReopenThread,
+      onReplyThread,
+      onResolveThread,
+      onRemoveDraft,
+      submitReply,
+    ]
   );
 
   return (
@@ -788,9 +994,29 @@ export function GerritArtifactReviewer({
               <Button
                 variant="outline"
                 size="xs"
+                title={collapsedAnnotations ? "展开全部批注" : "收起全部批注"}
+                aria-label={collapsedAnnotations ? "展开全部批注" : "收起全部批注"}
+                onClick={() => setCollapsedAnnotations((prev) => !prev)}
+              >
+                {collapsedAnnotations ? (
+                  <>
+                    <Eye size={12} strokeWidth={1.5} /> 展开批注
+                  </>
+                ) : (
+                  <>
+                    <EyeOff size={12} strokeWidth={1.5} /> 收起批注
+                  </>
+                )}
+              </Button>
+              <Button
+                variant="outline"
+                size="xs"
                 title="上一条批注 (P)"
                 aria-label="上一条批注"
-                onClick={() => jumpToAnchor(-1)}
+                onClick={() => {
+                  setCollapsedAnnotations(false);
+                  jumpToAnchor(-1);
+                }}
               >
                 <ChevronUp size={12} strokeWidth={1.5} />
               </Button>
@@ -799,7 +1025,10 @@ export function GerritArtifactReviewer({
                 size="xs"
                 title="下一条批注 (N)"
                 aria-label="下一条批注"
-                onClick={() => jumpToAnchor(1)}
+                onClick={() => {
+                  setCollapsedAnnotations(false);
+                  jumpToAnchor(1);
+                }}
               >
                 <ChevronDown size={12} strokeWidth={1.5} />
               </Button>
@@ -834,7 +1063,7 @@ export function GerritArtifactReviewer({
         </div>
       ) : viewMode === "rendered" && isMarkdown ? (
         <div className="zf-gerrit-md-surface">
-          {frontmatterOrOrphanThreads.length > 0 && (
+          {!collapsedAnnotations && frontmatterOrOrphanThreads.length > 0 && (
             <div className="zf-gerrit-orphan-box">
               {frontmatterOrOrphanThreads.map(renderThreadCard)}
             </div>
@@ -886,10 +1115,10 @@ export function GerritArtifactReviewer({
                     dangerouslySetInnerHTML={{ __html: html }}
                   />
                 </div>
-                {(matchedThreads.length > 0 || matchedDrafts.length > 0 || isComposingHere) && (
+                {((!collapsedAnnotations && (matchedThreads.length > 0 || matchedDrafts.length > 0)) || isComposingHere) && (
                   <div className="zf-gerrit-line-attachments">
-                    {matchedThreads.map(renderThreadCard)}
-                    {matchedDrafts.map(({ d, idx: di }) => renderDraftCard(d, di))}
+                    {!collapsedAnnotations && matchedThreads.map(renderThreadCard)}
+                    {!collapsedAnnotations && matchedDrafts.map(({ d, idx: di }) => renderDraftCard(d, di))}
                     {isComposingHere && renderInlineComposer()}
                   </div>
                 )}
@@ -1001,10 +1230,10 @@ export function GerritArtifactReviewer({
                   )}
                 </div>
 
-                {(matchedThreads.length > 0 || matchedDrafts.length > 0 || isComposingHere) && (
+                {((!collapsedAnnotations && (matchedThreads.length > 0 || matchedDrafts.length > 0)) || isComposingHere) && (
                   <div className="zf-gerrit-line-attachments">
-                    {matchedThreads.map(renderThreadCard)}
-                    {matchedDrafts.map(({ d, idx: di }) => renderDraftCard(d, di))}
+                    {!collapsedAnnotations && matchedThreads.map(renderThreadCard)}
+                    {!collapsedAnnotations && matchedDrafts.map(({ d, idx: di }) => renderDraftCard(d, di))}
                     {isComposingHere && renderInlineComposer()}
                   </div>
                 )}

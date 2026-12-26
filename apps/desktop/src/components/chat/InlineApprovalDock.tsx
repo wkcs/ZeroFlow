@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   CheckCircle2,
   ChevronDown,
@@ -9,6 +10,8 @@ import {
   FileCode2,
   GitBranch,
   HelpCircle,
+  Maximize2,
+  MessageSquare,
   ShieldAlert,
   XCircle,
 } from "lucide-react";
@@ -17,11 +20,15 @@ import type {
   ApprovalKind,
   ApprovalRecord,
   ApprovalVerdict,
+  DraftInlineComment,
+  InlineCommentThread,
 } from "../../types";
 import {
   AskQuestionPanel,
   getQuestionDisplayTitle,
 } from "../approvals/AskQuestionPanel";
+import { GerritArtifactReviewer } from "../review/GerritArtifactReviewer";
+import { Button, Input, Modal } from "../ui";
 
 interface Props {
   workspaceId: string;
@@ -52,6 +59,16 @@ export function InlineApprovalDock({
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
+  const [reviewModalOpen, setReviewModalOpen] = useState(false);
+  const [modalLoading, setModalLoading] = useState(false);
+  const [modalContent, setModalContent] = useState("");
+  const [modalFilePath, setModalFilePath] = useState("");
+  const [modalMime, setModalMime] = useState("");
+  const [modalDiff, setModalDiff] = useState("");
+  const [modalFromVer, setModalFromVer] = useState(0);
+  const [modalToVer, setModalToVer] = useState(1);
+  const [modalThreads, setModalThreads] = useState<InlineCommentThread[]>([]);
+  const [modalDrafts, setModalDrafts] = useState<DraftInlineComment[]>([]);
 
   const safeIndex = pending.length > 0 ? Math.min(index, pending.length - 1) : 0;
   const active = pending[safeIndex] ?? null;
@@ -62,9 +79,64 @@ export function InlineApprovalDock({
     setReviewComment("");
     setShowDiff(false);
     setDiffText(null);
+    setReviewModalOpen(false);
+    setModalDrafts([]);
   }, [active?.approval_id]);
 
+  // 打开增强评审弹窗时并行加载原文、Diff 与评审线程
+  useEffect(() => {
+    if (!reviewModalOpen || !active || active.payload.kind !== "artifact_review") return;
+    let cancelled = false;
+    const p = active.payload;
+    const fv = p.compare_from_version ?? 0;
+    const tv = p.patchset_version;
+    setModalFromVer(fv);
+    setModalToVer(tv);
+    setModalLoading(true);
+    void Promise.all([
+      api.getArtifactPreview(workspaceId, active.flow_id, p.artifact_key, tv).catch(() => null),
+      api.getArtifactDiff(workspaceId, active.flow_id, p.artifact_key, fv, tv).catch(() => ""),
+      api.listReviewThreads(active.flow_id, p.artifact_key).catch(() => [] as InlineCommentThread[]),
+    ]).then(([preview, diff, threadList]) => {
+      if (cancelled) return;
+      setModalContent(preview && preview.encoding === "utf8" ? preview.content : "");
+      setModalFilePath(preview?.relative_path ?? p.artifact_key);
+      setModalMime(preview?.mime ?? "");
+      setModalDiff(diff);
+      setModalThreads(threadList);
+      setModalLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [reviewModalOpen, active?.approval_id, workspaceId]);
+
   if (!active) return null;
+
+  const reloadModalDiff = async (fv: number, tv: number) => {
+    if (!active || active.payload.kind !== "artifact_review") return;
+    const key = active.payload.artifact_key;
+    const prevTo = modalToVer;
+    setModalFromVer(fv);
+    setModalToVer(tv);
+    setModalLoading(true);
+    try {
+      const [d, preview] = await Promise.all([
+        api.getArtifactDiff(workspaceId, active.flow_id, key, fv, tv).catch(() => ""),
+        tv !== prevTo
+          ? api.getArtifactPreview(workspaceId, active.flow_id, key, tv).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      setModalDiff(d);
+      if (preview) {
+        setModalContent(preview.encoding === "utf8" ? preview.content : "");
+        setModalFilePath(preview.relative_path);
+        setModalMime(preview.mime);
+      }
+    } finally {
+      setModalLoading(false);
+    }
+  };
 
   const activeTitle =
     active.payload.kind === "question"
@@ -353,10 +425,17 @@ export function InlineApprovalDock({
               </button>
               <button
                 type="button"
+                className="zf-inline-act-btn is-secondary"
+                onClick={() => setReviewModalOpen(true)}
+              >
+                <Maximize2 size={13} /> 增强评审弹窗
+              </button>
+              <button
+                type="button"
                 className="zf-inline-act-btn is-ghost"
                 onClick={onOpenApprovalCenter}
               >
-                行级 Gerrit 评审
+                前往收件箱
               </button>
             </div>
           </>
@@ -410,6 +489,149 @@ export function InlineApprovalDock({
 
         {errorMsg && <div className="zf-inline-approval-err">{errorMsg}</div>}
       </div>}
+
+      {reviewModalOpen &&
+        active.payload.kind === "artifact_review" &&
+        createPortal(
+          <Modal
+            open
+            size="xl"
+            onClose={() => setReviewModalOpen(false)}
+            title={active.payload.title}
+            subtitle={`交付件 ${active.payload.artifact_key} · v${active.payload.patchset_version}`}
+            footer={
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                  width: "100%",
+                }}
+              >
+                <Input
+                  placeholder="评审总结意见（可选，提交后将固化至人工审核交付件）"
+                  value={reviewComment}
+                  onChange={(e) => setReviewComment(e.target.value)}
+                />
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
+                    {modalDrafts.length > 0
+                      ? `待随本次提交的草稿批注 ${modalDrafts.length} 条`
+                      : "可在原文块/行号处直接添加批注或回复已有线程"}
+                  </span>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={submitting}
+                      onClick={async () => {
+                        await submit({
+                          verdict: "comment",
+                          summary: reviewComment.trim() || "评审备注",
+                          comments: modalDrafts,
+                        });
+                        setReviewModalOpen(false);
+                      }}
+                    >
+                      <MessageSquare size={13} strokeWidth={1.5} /> 仅评论
+                      {modalDrafts.length > 0 ? ` (${modalDrafts.length})` : ""}
+                    </Button>
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      disabled={submitting}
+                      onClick={async () => {
+                        await submit({
+                          verdict: "request_changes",
+                          summary: reviewComment.trim() || "请按行级批注修改后重提交",
+                          comments: modalDrafts,
+                        });
+                        setReviewModalOpen(false);
+                      }}
+                    >
+                      <XCircle size={13} strokeWidth={1.5} /> 要求修改
+                      {modalDrafts.length > 0 ? ` (${modalDrafts.length})` : ""}
+                    </Button>
+                    <Button
+                      variant="success"
+                      size="sm"
+                      disabled={submitting}
+                      onClick={async () => {
+                        await submit({
+                          verdict: "approve",
+                          summary: reviewComment.trim() || undefined,
+                        });
+                        setReviewModalOpen(false);
+                      }}
+                    >
+                      <CheckCircle2 size={13} strokeWidth={1.5} /> 通过评审
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            }
+          >
+            <GerritArtifactReviewer
+              artifactKey={active.payload.artifact_key}
+              artifactType={active.payload.artifact_type}
+              filePath={modalFilePath || active.payload.artifact_key}
+              mime={modalMime || undefined}
+              content={modalContent}
+              diffText={modalDiff}
+              loading={modalLoading}
+              latestVersion={active.payload.patchset_version}
+              fromVersion={modalFromVer}
+              toVersion={modalToVer}
+              onChangeCompareVersions={(fv, tv) => void reloadModalDiff(fv, tv)}
+              threads={modalThreads}
+              drafts={modalDrafts}
+              annotatable
+              onAddDraft={(draft) => setModalDrafts((prev) => [...prev, draft])}
+              onRemoveDraft={(idx) =>
+                setModalDrafts((prev) => prev.filter((_, i) => i !== idx))
+              }
+              onEditDraft={(idx, next) =>
+                setModalDrafts((prev) => prev.map((d, i) => (i === idx ? next : d)))
+              }
+              onResolveThread={async (threadId) => {
+                if (active.payload.kind !== "artifact_review") return;
+                await api.resolveReviewThread(workspaceId, active.flow_id, threadId);
+                const updated = await api.listReviewThreads(
+                  active.flow_id,
+                  active.payload.artifact_key
+                );
+                setModalThreads(updated);
+              }}
+              onReopenThread={async (threadId) => {
+                if (active.payload.kind !== "artifact_review") return;
+                await api.reopenReviewThread(workspaceId, active.flow_id, threadId);
+                const updated = await api.listReviewThreads(
+                  active.flow_id,
+                  active.payload.artifact_key
+                );
+                setModalThreads(updated);
+              }}
+              onReplyThread={async (threadId, body) => {
+                if (active.payload.kind !== "artifact_review") return;
+                await api.replyReviewThread(workspaceId, active.flow_id, threadId, body);
+                const updated = await api.listReviewThreads(
+                  active.flow_id,
+                  active.payload.artifact_key
+                );
+                setModalThreads(updated);
+              }}
+            />
+          </Modal>,
+          document.body
+        )}
     </div>
   );
 }

@@ -634,9 +634,30 @@ export function ApprovalCenterView({
                   onRemoveDraft={(idx) =>
                     setDrafts((prev) => prev.filter((_, i) => i !== idx))
                   }
+                  onEditDraft={(idx, next) =>
+                    setDrafts((prev) => prev.map((d, i) => (i === idx ? next : d)))
+                  }
                   onResolveThread={async (threadId) => {
                     if (!activeWsId || selected.payload.kind !== "artifact_review") return;
                     await api.resolveReviewThread(activeWsId, selected.flow_id, threadId);
+                    const updated = await api.listReviewThreads(
+                      selected.flow_id,
+                      selected.payload.artifact_key
+                    );
+                    setThreads(updated);
+                  }}
+                  onReopenThread={async (threadId) => {
+                    if (!activeWsId || selected.payload.kind !== "artifact_review") return;
+                    await api.reopenReviewThread(activeWsId, selected.flow_id, threadId);
+                    const updated = await api.listReviewThreads(
+                      selected.flow_id,
+                      selected.payload.artifact_key
+                    );
+                    setThreads(updated);
+                  }}
+                  onReplyThread={async (threadId, body) => {
+                    if (!activeWsId || selected.payload.kind !== "artifact_review") return;
+                    await api.replyReviewThread(activeWsId, selected.flow_id, threadId, body);
                     const updated = await api.listReviewThreads(
                       selected.flow_id,
                       selected.payload.artifact_key
