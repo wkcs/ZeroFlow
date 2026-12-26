@@ -406,15 +406,18 @@ const VALID_HOOK_EVENTS = new Set([
   "Stop",
 ]);
 
+const VALID_REMINDER_TRIGGERS = new Set(["always", "recovery_only"]);
+
 /** 规范化自定义 Hook 列表，完整保留 AgentHookConfig 的全部合法字段。 */
 export function sanitizeCustomHooks(items?: AgentHookConfig[]): AgentHookConfig[] {
   if (!Array.isArray(items) || items.length === 0) return [];
   const out: AgentHookConfig[] = [];
   for (const raw of items) {
-    if (!raw || typeof raw !== "object") continue;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
     const entry: AgentHookConfig = {
       id: typeof raw.id === "string" ? raw.id.trim() : "",
-      kind: raw.kind === "builtin" ? "builtin" : "command",
+      // 与后端 AgentHookKind::default() 及 lintCustomHooks 保持一致：仅显式 "command" 为命令型，缺省为 "builtin"
+      kind: raw.kind === "command" ? "command" : "builtin",
       event: typeof raw.event === "string" ? raw.event.trim() : "",
       matcher: typeof raw.matcher === "string" ? raw.matcher.trim() : "",
       command: typeof raw.command === "string" ? raw.command.trim() : "",
@@ -437,7 +440,7 @@ export function sanitizeSharedConfig(shared?: StudioSharedConfig): {
     return { shared: undefined, strippedCount: 0 };
   }
   let strippedCount = 0;
-  if ("cli" in shared) {
+  if ("cli" in shared && shared.cli !== undefined) {
     strippedCount += 1;
   }
   const clean: StudioSharedConfig = {};
@@ -451,15 +454,21 @@ export function sanitizeSharedConfig(shared?: StudioSharedConfig): {
     clean.reasoning_effort = shared.reasoning_effort.trim();
   }
   if (Array.isArray(shared.skills) && shared.skills.length > 0) {
-    const list = Array.from(new Set(shared.skills.map((s) => String(s).trim()).filter(Boolean)));
+    const list = Array.from(
+      new Set(shared.skills.map((s) => String(s ?? "").trim()).filter(Boolean))
+    );
     if (list.length > 0) clean.skills = list;
   }
   if (Array.isArray(shared.mcp) && shared.mcp.length > 0) {
-    const list = Array.from(new Set(shared.mcp.map((s) => String(s).trim()).filter(Boolean)));
+    const list = Array.from(
+      new Set(shared.mcp.map((s) => String(s ?? "").trim()).filter(Boolean))
+    );
     if (list.length > 0) clean.mcp = list;
   }
   if (Array.isArray(shared.hooks) && shared.hooks.length > 0) {
-    const list = Array.from(new Set(shared.hooks.map((s) => String(s).trim()).filter(Boolean)));
+    const list = Array.from(
+      new Set(shared.hooks.map((s) => String(s ?? "").trim()).filter(Boolean))
+    );
     if (list.length > 0) clean.hooks = list;
   }
   const customHooks = sanitizeCustomHooks(shared.custom_hooks);
@@ -808,7 +817,7 @@ export function sanitizeWorkflowDoc(doc: StudioWorkflowDoc): {
     }
   }
 
-  if (doc.security_floor) {
+  if (doc.security_floor && typeof doc.security_floor === "object" && !Array.isArray(doc.security_floor)) {
     const forbiddenWritePaths = Array.isArray(doc.security_floor.forbidden_write_paths)
       ? Array.from(
           new Set(
@@ -844,7 +853,7 @@ export function sanitizeWorkflowDoc(doc: StudioWorkflowDoc): {
   if (Array.isArray(doc.session_reminders) && doc.session_reminders.length > 0) {
     const cleanReminders: StudioSessionReminder[] = [];
     for (const rawRem of doc.session_reminders) {
-      if (!rawRem || typeof rawRem !== "object") continue;
+      if (!rawRem || typeof rawRem !== "object" || Array.isArray(rawRem)) continue;
       const content = typeof rawRem.content === "string" ? rawRem.content.trim() : "";
       if (!content) continue;
       const entry: StudioSessionReminder = {
@@ -926,69 +935,171 @@ export function lintWorkflowDoc(
     });
   }
 
-  // 校验安全底线禁止写入路径（与后端 validate_forbidden_write_path 对齐）
-  for (const [idx, rawPath] of (doc.security_floor?.forbidden_write_paths ?? []).entries()) {
-    const pathStr = typeof rawPath === "string" ? rawPath : String(rawPath ?? "");
-    if (!isValidForbiddenWritePath(pathStr)) {
+  // 校验安全底线禁止写入路径（与后端 validate_forbidden_write_path 对齐，容忍实时 YAML 编辑非数组中间态）
+  const rawForbiddenPaths: unknown =
+    doc.security_floor && typeof doc.security_floor === "object" && !Array.isArray(doc.security_floor)
+      ? doc.security_floor.forbidden_write_paths
+      : undefined;
+  if (rawForbiddenPaths !== undefined && rawForbiddenPaths !== null) {
+    if (!Array.isArray(rawForbiddenPaths)) {
       diags.push({
-        id: `wf-forbidden-path:${idx}`,
+        id: "wf-forbidden-path:type",
         severity: "error",
         scopePath: [],
         field: "security_floor.forbidden_write_paths",
-        message: `禁止写入路径 "${pathStr || "(空)"}" 不合法（须为安全相对路径，禁止空值、绝对路径、盘符、空路径段、. 或 ..）`,
+        message: "安全底线 forbidden_write_paths 须为列表",
       });
+    } else {
+      for (const [idx, rawPath] of rawForbiddenPaths.entries()) {
+        const pathStr = typeof rawPath === "string" ? rawPath : String(rawPath ?? "");
+        if (!isValidForbiddenWritePath(pathStr)) {
+          diags.push({
+            id: `wf-forbidden-path:${idx}`,
+            severity: "error",
+            scopePath: [],
+            field: "security_floor.forbidden_write_paths",
+            message: `禁止写入路径 "${pathStr || "(空)"}" 不合法（须为安全相对路径，禁止空值、绝对路径、盘符、空路径段、. 或 ..）`,
+          });
+        }
+      }
     }
   }
 
-  // 校验工作流级声明式会话提醒（与后端 validate_session_reminders 对齐）
-  for (const [idx, rem] of (doc.session_reminders ?? []).entries()) {
-    if (!rem || typeof rem !== "object" || !String(rem.content ?? "").trim()) {
+  // 校验工作流级声明式会话提醒（与后端 validate_session_reminders 对齐，容忍实时 YAML 编辑中间态）
+  const rawReminders: unknown = doc.session_reminders;
+  if (rawReminders !== undefined && rawReminders !== null) {
+    if (!Array.isArray(rawReminders)) {
       diags.push({
-        id: `wf-reminder:${idx}:content`,
+        id: "wf-reminder:type",
         severity: "error",
         scopePath: [],
         field: "session_reminders",
-        message: `第 ${idx + 1} 条会话提醒的正文 content 不能为空`,
+        message: "工作流会话提醒 session_reminders 须为列表",
       });
-      continue;
-    }
-    for (const [rIdx, role] of (rem.roles ?? []).entries()) {
-      const norm = String(role ?? "").trim().toLowerCase();
-      if (norm !== "executor" && norm !== "orchestrator") {
-        diags.push({
-          id: `wf-reminder:${idx}:role:${rIdx}`,
-          severity: "error",
-          scopePath: [],
-          field: "session_reminders",
-          message: `第 ${idx + 1} 条会话提醒的 roles 仅允许 executor 或 orchestrator，实际为 "${role}"`,
-        });
-      }
-    }
-    for (const [nIdx, nodeRef] of (rem.nodes ?? []).entries()) {
-      if (!String(nodeRef ?? "").trim()) {
-        diags.push({
-          id: `wf-reminder:${idx}:node:${nIdx}`,
-          severity: "error",
-          scopePath: [],
-          field: "session_reminders",
-          message: `第 ${idx + 1} 条会话提醒的 nodes 中不可包含空节点 ID`,
-        });
+    } else {
+      for (const [idx, rem] of rawReminders.entries()) {
+        if (!rem || typeof rem !== "object" || Array.isArray(rem)) {
+          diags.push({
+            id: `wf-reminder:${idx}:content`,
+            severity: "error",
+            scopePath: [],
+            field: "session_reminders",
+            message: `第 ${idx + 1} 条会话提醒须为对象配置且正文 content 不能为空`,
+          });
+          continue;
+        }
+        const remObj = rem as Record<string, unknown>;
+        if (!String(remObj.content ?? "").trim()) {
+          diags.push({
+            id: `wf-reminder:${idx}:content`,
+            severity: "error",
+            scopePath: [],
+            field: "session_reminders",
+            message: `第 ${idx + 1} 条会话提醒的正文 content 不能为空`,
+          });
+        }
+        const rawWhen = remObj.when;
+        if (rawWhen !== undefined && rawWhen !== null && rawWhen !== "") {
+          const whenStr = typeof rawWhen === "string" ? rawWhen.trim() : String(rawWhen);
+          if (typeof rawWhen !== "string" || !VALID_REMINDER_TRIGGERS.has(whenStr)) {
+            diags.push({
+              id: `wf-reminder:${idx}:when`,
+              severity: "error",
+              scopePath: [],
+              field: "session_reminders",
+              message: `第 ${idx + 1} 条会话提醒的 when 仅允许 always 或 recovery_only，实际为 "${whenStr}"`,
+            });
+          }
+        }
+        const rawRoles = remObj.roles;
+        if (rawRoles !== undefined && rawRoles !== null) {
+          if (!Array.isArray(rawRoles)) {
+            diags.push({
+              id: `wf-reminder:${idx}:roles-type`,
+              severity: "error",
+              scopePath: [],
+              field: "session_reminders",
+              message: `第 ${idx + 1} 条会话提醒的 roles 须为列表`,
+            });
+          } else {
+            for (const [rIdx, role] of rawRoles.entries()) {
+              const norm = String(role ?? "").trim().toLowerCase();
+              if (norm !== "executor" && norm !== "orchestrator") {
+                diags.push({
+                  id: `wf-reminder:${idx}:role:${rIdx}`,
+                  severity: "error",
+                  scopePath: [],
+                  field: "session_reminders",
+                  message: `第 ${idx + 1} 条会话提醒的 roles 仅允许 executor 或 orchestrator，实际为 "${role ?? ""}"`,
+                });
+              }
+            }
+          }
+        }
+        const rawNodes = remObj.nodes;
+        if (rawNodes !== undefined && rawNodes !== null) {
+          if (!Array.isArray(rawNodes)) {
+            diags.push({
+              id: `wf-reminder:${idx}:nodes-type`,
+              severity: "error",
+              scopePath: [],
+              field: "session_reminders",
+              message: `第 ${idx + 1} 条会话提醒的 nodes 须为列表`,
+            });
+          } else {
+            for (const [nIdx, nodeRef] of rawNodes.entries()) {
+              if (!String(nodeRef ?? "").trim()) {
+                diags.push({
+                  id: `wf-reminder:${idx}:node:${nIdx}`,
+                  severity: "error",
+                  scopePath: [],
+                  field: "session_reminders",
+                  message: `第 ${idx + 1} 条会话提醒的 nodes 中不可包含空节点 ID`,
+                });
+              }
+            }
+          }
+        }
       }
     }
   }
 
-  // 校验共享层与节点级自定义命令 Hook（与后端 validate_custom_hooks 对齐）
+  // 校验共享层与节点级自定义命令 Hook（与后端 validate_custom_hooks 对齐，容忍实时 YAML 编辑中间态）
   const lintCustomHooks = (
-    hooks: AgentHookConfig[] | undefined,
+    hooks: unknown,
     scopePath: string[],
     nodeId?: string,
     nodeName?: string
   ) => {
+    if (hooks === undefined || hooks === null) return;
     const prefix = nodeId ? `${scopePath.join("/")}/${nodeId}:custom-hook` : "wf-shared-hook";
     const label = nodeId ? `节点「${nodeName || nodeId}」的` : "工作流共享层";
     const field = nodeId ? "custom_hooks" : "shared.custom_hooks";
-    for (const [idx, h] of (hooks ?? []).entries()) {
-      if (!h || h.enabled === false || h.kind !== "command") continue;
+    if (!Array.isArray(hooks)) {
+      diags.push({
+        id: `${prefix}:type`,
+        severity: "error",
+        scopePath,
+        nodeId,
+        field,
+        message: `${label}自定义 Hook 配置 custom_hooks 须为列表`,
+      });
+      return;
+    }
+    for (const [idx, rawHook] of hooks.entries()) {
+      if (!rawHook || typeof rawHook !== "object" || Array.isArray(rawHook)) {
+        diags.push({
+          id: `${prefix}:${idx}:type`,
+          severity: "error",
+          scopePath,
+          nodeId,
+          field,
+          message: `${label}第 ${idx + 1} 条自定义 Hook 须为对象配置`,
+        });
+        continue;
+      }
+      const h = rawHook as Record<string, unknown>;
+      if (h.enabled === false || h.kind !== "command") continue;
       const hid = typeof h.id === "string" ? h.id.trim() : "";
       if (!hid) {
         diags.push({
@@ -1024,7 +1135,11 @@ export function lintWorkflowDoc(
     }
   };
 
-  lintCustomHooks(doc.shared?.custom_hooks, []);
+  const sharedCustomHooks: unknown =
+    doc.shared && typeof doc.shared === "object" && !Array.isArray(doc.shared)
+      ? doc.shared.custom_hooks
+      : undefined;
+  lintCustomHooks(sharedCustomHooks, []);
 
   const allArtRefs = new Set(collectAllArtifactRefs(doc).map((r) => r.ref));
 
