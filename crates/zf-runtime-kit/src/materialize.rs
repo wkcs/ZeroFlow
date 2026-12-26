@@ -29,15 +29,42 @@ fn shell_quote_token(tok: &str) -> String {
     }
     #[cfg(windows)]
     {
-        if tok.is_empty()
+        // 遵循 Windows CommandLineToArgvW 规则对反斜杠和双引号进行转义
+        let needs_quotes = tok.is_empty()
             || tok
                 .chars()
-                .any(|c| c.is_whitespace() || matches!(c, '"' | '&' | '|' | '<' | '>' | '^'))
-        {
-            format!("\"{}\"", tok.replace('"', r#"\""#))
-        } else {
-            tok.to_string()
+                .any(|c| c.is_whitespace() || matches!(c, '"' | '&' | '|' | '<' | '>' | '^'));
+        if !needs_quotes {
+            return tok.to_string();
         }
+
+        let mut res = String::with_capacity(tok.len() + 2);
+        res.push('"');
+        let mut backslashes = 0;
+        for c in tok.chars() {
+            if c == '\\' {
+                backslashes += 1;
+            } else if c == '"' {
+                // 每个反斜杠需要翻倍，外加转义双引号本身的一个反斜杠
+                for _ in 0..(backslashes * 2 + 1) {
+                    res.push('\\');
+                }
+                backslashes = 0;
+                res.push('"');
+            } else {
+                for _ in 0..backslashes {
+                    res.push('\\');
+                }
+                backslashes = 0;
+                res.push(c);
+            }
+        }
+        // 闭合引号前的反斜杠需要翻倍
+        for _ in 0..(backslashes * 2) {
+            res.push('\\');
+        }
+        res.push('"');
+        res
     }
 }
 
@@ -215,22 +242,23 @@ pub fn render_codex_mcp_cli_overrides(
                 let mut normal_headers = toml::map::Map::new();
                 for kv in &srv.headers {
                     if kv.key.eq_ignore_ascii_case("authorization") {
-                        if let Some(token) = kv
-                            .value
-                            .strip_prefix("Bearer ")
-                            .or_else(|| kv.value.strip_prefix("bearer "))
-                        {
-                            let env_var = format!(
-                                "ZF_MCP_TOKEN_{}",
-                                key.to_ascii_uppercase().replace('-', "_")
-                            );
-                            extra_env.push((env_var.clone(), token.trim().to_string()));
-                            cli_args.push("-c".into());
-                            cli_args.push(format!(
-                                "{prefix}.bearer_token_env_var={}",
-                                toml::Value::String(env_var)
-                            ));
-                            continue;
+                        let trimmed_val = kv.value.trim();
+                        let parts: Vec<&str> = trimmed_val.splitn(2, |c: char| c.is_ascii_whitespace()).collect();
+                        if parts.len() == 2 && parts[0].eq_ignore_ascii_case("bearer") {
+                            let token = parts[1].trim();
+                            if !token.is_empty() {
+                                let env_var = format!(
+                                    "ZF_MCP_TOKEN_{}",
+                                    key.to_ascii_uppercase().replace('-', "_")
+                                );
+                                extra_env.push((env_var.clone(), token.to_string()));
+                                cli_args.push("-c".into());
+                                cli_args.push(format!(
+                                    "{prefix}.bearer_token_env_var={}",
+                                    toml::Value::String(env_var)
+                                ));
+                                continue;
+                            }
                         }
                     }
                     normal_headers.insert(kv.key.clone(), toml::Value::String(kv.value.clone()));
@@ -248,26 +276,33 @@ pub fn render_codex_mcp_cli_overrides(
     (cli_args, extra_env)
 }
 
+/// 构造单个 Codex Hook Group 对象（包含可选 matcher 与 hooks 数组）。
+/// 用于保证 `render_codex_hooks_json` 与 `compute_codex_hook_trust_entries` 的对象构建完全一致。
+fn build_codex_hook_group(h: &HookSpec) -> Map<String, Value> {
+    let cmd_line = shell_join_command(&h.command, &h.args);
+    let timeout_sec = u64::from(h.timeout_secs.max(1));
+    let mut group = Map::new();
+    if let Some(m) = h.matcher.as_deref().filter(|s| !s.trim().is_empty()) {
+        group.insert("matcher".into(), Value::String(m.to_string()));
+    }
+    group.insert(
+        "hooks".into(),
+        json!([{
+            "type": "command",
+            "command": cmd_line,
+            "timeout": timeout_sec,
+            "async": false,
+        }]),
+    );
+    group
+}
+
 /// 渲染 Codex Overlay `hooks.json`（匹配 `codex-rs/config/src/hook_config.rs` 的 `HooksFile`）。
 pub fn render_codex_hooks_json(hooks: &[HookSpec]) -> Value {
     let mut events_map: Map<String, Value> = Map::new();
     for h in hooks {
         let ev_name = claude_or_codex_event_name(h.event);
-        let cmd_line = shell_join_command(&h.command, &h.args);
-        let timeout_sec = u64::from(h.timeout_secs.max(1));
-        let mut group = Map::new();
-        if let Some(m) = h.matcher.as_deref().filter(|s| !s.trim().is_empty()) {
-            group.insert("matcher".into(), Value::String(m.to_string()));
-        }
-        group.insert(
-            "hooks".into(),
-            json!([{
-                "type": "command",
-                "command": cmd_line,
-                "timeout": timeout_sec,
-                "async": false,
-            }]),
-        );
+        let group = build_codex_hook_group(h);
         events_map
             .entry(ev_name.to_string())
             .or_insert_with(|| Value::Array(Vec::new()))
@@ -315,23 +350,9 @@ pub fn compute_codex_hook_trust_entries(
             cur
         };
         let handler_idx = 0usize;
-        let cmd_line = shell_join_command(&h.command, &h.args);
-        let timeout_sec = u64::from(h.timeout_secs.max(1));
 
-        let mut identity = Map::new();
+        let mut identity = build_codex_hook_group(h);
         identity.insert("event_name".into(), Value::String(label.to_string()));
-        if let Some(m) = h.matcher.as_deref().filter(|s| !s.trim().is_empty()) {
-            identity.insert("matcher".into(), Value::String(m.to_string()));
-        }
-        identity.insert(
-            "hooks".into(),
-            json!([{
-                "type": "command",
-                "command": cmd_line,
-                "timeout": timeout_sec,
-                "async": false,
-            }]),
-        );
 
         let canonical = canonicalize_json_value(&Value::Object(identity));
         let serialized = serde_json::to_vec(&canonical).unwrap_or_default();
@@ -348,11 +369,22 @@ pub fn merge_codex_config_toml(
     user_config_raw: Option<&str>,
     trust_entries: &[(String, String)],
 ) -> Result<String> {
+    if trust_entries.is_empty() {
+        return match user_config_raw {
+            Some(raw) if !raw.trim().is_empty() => {
+                // 校验原配置合法性并规整格式返回
+                let root: toml::Value = toml::from_str(raw)?;
+                Ok(toml::to_string_pretty(&root)?)
+            }
+            _ => Ok(String::new()),
+        };
+    }
+
     let mut root: toml::map::Map<String, toml::Value> = match user_config_raw {
         Some(raw) if !raw.trim().is_empty() => toml::from_str::<toml::Value>(raw)?
             .as_table()
             .cloned()
-            .unwrap_or_default(),
+            .ok_or_else(|| anyhow::anyhow!("config.toml 根不是合法 TOML 表"))?,
         _ => toml::map::Map::new(),
     };
 
@@ -619,16 +651,16 @@ mod tests {
                 "session-start",
             ),
             sample_hook(HookEventKind::Stop, None, "stop"),
+            // 补充同事件多条 Hook，验证 group_idx 递增（:1:0）
+            sample_hook(HookEventKind::Stop, None, "stop-second"),
         ];
         let path = PathBuf::from(r#"/private/tmp/ov-"quoted"/hooks.json"#);
         let entries = compute_codex_hook_trust_entries(&path, &hooks);
-        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.len(), 4);
 
-        // 黄金样本手算校验（与 codex-rs/hooks/src/engine/discovery.rs 完全一致）：
-        // Stop 事件无 matcher 字段，canonical JSON 按字段字典序排列：
-        // {"event_name":"stop","hooks":[{"async":false,"command":"...","timeout":5,"type":"command"}]}
+        // 1. 验证 Stop 事件（无 matcher 字段）
         let stop_cmd = shell_join_command(&hooks[2].command, &hooks[2].args);
-        let expected_canonical = serde_json::json!({
+        let expected_canonical_stop = serde_json::json!({
             "event_name": "stop",
             "hooks": [{
                 "async": false,
@@ -637,16 +669,39 @@ mod tests {
                 "type": "command"
             }]
         });
-        let expected_bytes = serde_json::to_vec(&expected_canonical).unwrap();
-        let expected_digest = ring::digest::digest(&ring::digest::SHA256, &expected_bytes);
-        let expected_hash = format!("sha256:{}", hex::encode(expected_digest.as_ref()));
+        let expected_bytes_stop = serde_json::to_vec(&expected_canonical_stop).unwrap();
+        let expected_digest_stop = ring::digest::digest(&ring::digest::SHA256, &expected_bytes_stop);
+        let expected_hash_stop = format!("sha256:{}", hex::encode(expected_digest_stop.as_ref()));
 
         assert_eq!(
             entries[2].0,
             format!("{}:stop:0:0", path.display()),
             "key 不应含 file: 前缀且应为 canonical_path:event_label:group:handler"
         );
-        assert_eq!(entries[2].1, expected_hash);
+        assert_eq!(entries[2].1, expected_hash_stop);
+
+        // 验证同事件第二条的 group_idx 递增
+        assert_eq!(entries[3].0, format!("{}:stop:1:0", path.display()));
+
+        // 2. 验证带 matcher 时的 canonical JSON 键序与哈希手算对拍
+        // 字典序应为: event_name, hooks, matcher
+        let pre_cmd = shell_join_command(&hooks[0].command, &hooks[0].args);
+        let expected_canonical_pre = serde_json::json!({
+            "event_name": "pre_tool_use",
+            "hooks": [{
+                "async": false,
+                "command": pre_cmd,
+                "timeout": 5u64,
+                "type": "command"
+            }],
+            "matcher": "*"
+        });
+        let expected_bytes_pre = serde_json::to_vec(&expected_canonical_pre).unwrap();
+        let expected_digest_pre = ring::digest::digest(&ring::digest::SHA256, &expected_bytes_pre);
+        let expected_hash_pre = format!("sha256:{}", hex::encode(expected_digest_pre.as_ref()));
+
+        assert_eq!(entries[0].0, format!("{}:pre_tool_use:0:0", path.display()));
+        assert_eq!(entries[0].1, expected_hash_pre);
 
         // 验证合并到用户 config.toml 时保留用户字段并正确转义引号键
         let merged = merge_codex_config_toml(
@@ -659,7 +714,47 @@ mod tests {
         let state_tbl = parsed["hooks"]["state"].as_table().unwrap();
         let stop_entry = state_tbl.get(&entries[2].0).unwrap().as_table().unwrap();
         assert_eq!(stop_entry["enabled"].as_bool(), Some(true));
-        assert_eq!(stop_entry["trusted_hash"].as_str(), Some(expected_hash.as_str()));
+        assert_eq!(stop_entry["trusted_hash"].as_str(), Some(expected_hash_stop.as_str()));
+    }
+
+    #[test]
+    fn merge_codex_config_toml_edge_cases() {
+        // 1. trust_entries 为空且原配置为 None 时返回空字符串
+        let empty_res = merge_codex_config_toml(None, &[]).unwrap();
+        assert_eq!(empty_res, "");
+
+        // 2. trust_entries 为空但有原配置时，保留原配置格式并不写入空 hooks.state
+        let raw_user = "model = \"gpt-4o\"\n";
+        let res_no_change = merge_codex_config_toml(Some(raw_user), &[]).unwrap();
+        let parsed_no_change: toml::Value = toml::from_str(&res_no_change).unwrap();
+        assert_eq!(parsed_no_change["model"].as_str(), Some("gpt-4o"));
+        assert!(parsed_no_change.get("hooks").is_none());
+
+        // 3. user_config_raw 为 None 但有 trust_entries 时，正确创建 [hooks.state] 表
+        let single_entry = vec![("p:stop:0:0".to_string(), "sha256:abc".to_string())];
+        let res_from_none = merge_codex_config_toml(None, &single_entry).unwrap();
+        let parsed_from_none: toml::Value = toml::from_str(&res_from_none).unwrap();
+        assert_eq!(
+            parsed_from_none["hooks"]["state"]["p:stop:0:0"]["trusted_hash"].as_str(),
+            Some("sha256:abc")
+        );
+
+        // 4. 保留既有 [hooks.state] 其他条目
+        let existing_state = "[hooks.state.\"p:old:0:0\"]\nenabled = false\ntrusted_hash = \"sha256:old\"\n";
+        let merged_existing = merge_codex_config_toml(Some(existing_state), &single_entry).unwrap();
+        let parsed_existing: toml::Value = toml::from_str(&merged_existing).unwrap();
+        assert_eq!(
+            parsed_existing["hooks"]["state"]["p:old:0:0"]["enabled"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            parsed_existing["hooks"]["state"]["p:stop:0:0"]["enabled"].as_bool(),
+            Some(true)
+        );
+
+        // 5. hooks 字段不是 Table 时报错
+        let invalid_hooks = "hooks = \"not a table\"\n";
+        assert!(merge_codex_config_toml(Some(invalid_hooks), &single_entry).is_err());
     }
 
     #[test]
@@ -669,7 +764,7 @@ mod tests {
                 id: "zeroflow-ui".into(),
                 transport: McpTransport::Stdio,
                 command: Some("/bin/zf".into()),
-                args: vec!["ui-mcp".into()],
+                args: vec!["ui-mcp".into(), "--debug".into()],
                 url: None,
                 headers: vec![],
                 env: vec![EnvPair {
@@ -684,10 +779,17 @@ mod tests {
                 command: None,
                 args: vec![],
                 url: Some("https://mcp.example.com".into()),
-                headers: vec![EnvPair {
-                    key: "Authorization".into(),
-                    value: "Bearer super-secret-token".into(),
-                }],
+                headers: vec![
+                    EnvPair {
+                        key: "Authorization".into(),
+                        // 测试前置空白与混合大小写 BEARER
+                        value: "  BEARER   super-secret-token  ".into(),
+                    },
+                    EnvPair {
+                        key: "X-Custom".into(),
+                        value: "CustomHeaderValue".into(),
+                    },
+                ],
                 env: vec![],
                 priority: false,
             },
@@ -708,13 +810,125 @@ mod tests {
             &["zeroflow-ui".into(), "user-existing".into()],
         );
         let joined = args.join(" ");
-        // priority=true 即使重名也强制注入；非 priority 重名则避让跳过
-        assert!(joined.contains("mcp_servers.zeroflow-ui.command"));
+
+        // priority=true 即使重名也强制注入
+        assert!(joined.contains("mcp_servers.zeroflow-ui.command=\"/bin/zf\""));
+        assert!(joined.contains("mcp_servers.zeroflow-ui.args=[\"ui-mcp\", \"--debug\"]"));
+        assert!(joined.contains("mcp_servers.zeroflow-ui.env={ ZF_FLOW_ID = \"f1\" }"));
+        assert!(joined.contains("mcp_servers.zeroflow-ui.tool_timeout_sec=3600"));
+
+        // 非 priority 重名则避让跳过
         assert!(!joined.contains("user-existing"));
+
         // Bearer Token 严禁以明文出现在 CLI 参数中，必须转交 bearer_token_env_var
         assert!(!joined.contains("super-secret-token"));
-        assert!(joined.contains("bearer_token_env_var"));
-        assert!(extra_env.iter().any(|(_, v)| v == "super-secret-token"));
+        assert!(joined.contains("bearer_token_env_var=\"ZF_MCP_TOKEN_MY_HTTP\""));
+        assert_eq!(
+            extra_env,
+            vec![("ZF_MCP_TOKEN_MY_HTTP".to_string(), "super-secret-token".to_string())]
+        );
+
+        // 其余普通 Header 正确进入 http_headers
+        assert!(joined.contains("mcp_servers.my-http.http_headers={ X-Custom = \"CustomHeaderValue\" }"));
+    }
+
+    #[test]
+    fn render_claude_mcp_json_full_dialects() {
+        let servers = vec![
+            McpServerSpec {
+                id: "local_stdio".into(),
+                transport: McpTransport::Stdio,
+                command: Some("python3".into()),
+                args: vec!["server.py".into()],
+                url: None,
+                headers: vec![],
+                env: vec![EnvPair {
+                    key: "ENV_A".into(),
+                    value: "1".into(),
+                }],
+                priority: true,
+            },
+            McpServerSpec {
+                id: "remote_sse".into(),
+                transport: McpTransport::Sse,
+                command: None,
+                args: vec![],
+                url: Some("https://sse.example.com/stream".into()),
+                headers: vec![EnvPair {
+                    key: "X-Key".into(),
+                    value: "val".into(),
+                }],
+                env: vec![],
+                priority: false,
+            },
+            McpServerSpec {
+                id: "remote_http".into(),
+                transport: McpTransport::Http,
+                command: None,
+                args: vec![],
+                url: Some("https://http.example.com/mcp".into()),
+                headers: vec![],
+                env: vec![],
+                priority: false,
+            },
+        ];
+
+        let val = render_claude_mcp_json(&servers);
+        let mcp = &val["mcpServers"];
+
+        assert_eq!(mcp["local_stdio"]["command"], "python3");
+        assert_eq!(mcp["local_stdio"]["args"][0], "server.py");
+        assert_eq!(mcp["local_stdio"]["env"]["ENV_A"], "1");
+
+        assert_eq!(mcp["remote_sse"]["type"], "sse");
+        assert_eq!(mcp["remote_sse"]["url"], "https://sse.example.com/stream");
+        assert_eq!(mcp["remote_sse"]["headers"]["X-Key"], "val");
+
+        assert_eq!(mcp["remote_http"]["type"], "http");
+        assert_eq!(mcp["remote_http"]["url"], "https://http.example.com/mcp");
+    }
+
+    #[test]
+    fn render_codex_hooks_json_matcher_and_timeout() {
+        let hooks = vec![
+            HookSpec {
+                event: HookEventKind::PreToolUse,
+                matcher: Some("Bash".into()),
+                command: "/bin/zf".into(),
+                args: vec!["h1".into()],
+                timeout_secs: 0, // 应当自动提升到 max(1) = 1
+            },
+            HookSpec {
+                event: HookEventKind::PreToolUse,
+                matcher: Some("  ".into()), // 空白 matcher 应当等同于 None
+                command: "/bin/zf".into(),
+                args: vec!["h2".into()],
+                timeout_secs: 10,
+            },
+            HookSpec {
+                event: HookEventKind::SessionStart,
+                matcher: None,
+                command: "/bin/zf".into(),
+                args: vec!["h3".into()],
+                timeout_secs: 3,
+            },
+        ];
+
+        let json_val = render_codex_hooks_json(&hooks);
+        let pre_groups = json_val["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre_groups.len(), 2);
+        assert_eq!(pre_groups[0]["matcher"], "Bash");
+        assert_eq!(pre_groups[0]["hooks"][0]["timeout"], 1);
+        assert_eq!(pre_groups[0]["hooks"][0]["async"], false);
+
+        // 第二条 matcher 为空白字符串，不应包含 matcher 键
+        assert!(pre_groups[1].get("matcher").is_none());
+        assert_eq!(pre_groups[1]["hooks"][0]["timeout"], 10);
+
+        let start_groups = json_val["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(start_groups.len(), 1);
+        assert!(start_groups[0].get("matcher").is_none());
+        assert_eq!(start_groups[0]["hooks"][0]["timeout"], 3);
     }
 
     #[test]
@@ -735,6 +949,17 @@ mod tests {
             plugin_dir: "/tmp/stage/plugin".into(),
         }];
 
+        // 1. cli_version = None 降级为 1.x 规范，且不注入 skills
+        let v_none = render_opencode_config_content(
+            std::slice::from_ref(&srv),
+            &roots,
+            None,
+            None,
+        );
+        assert!(v_none["mcp"]["zeroflow-ui"].is_object());
+        assert!(v_none.get("skills").is_none());
+
+        // 2. cli_version = 1.9.0 规范
         let v1 = render_opencode_config_content(
             std::slice::from_ref(&srv),
             &roots,
@@ -745,14 +970,25 @@ mod tests {
         assert!(v1.get("skills").is_none());
         assert_eq!(v1["instructions"][0], "/tmp/stage/system-prompt.md");
 
-        let v2 = render_opencode_config_content(
-            &[srv],
+        // 3. cli_version = 2.0.13 (支持 mcp.servers，但小于 2.0.14 不支持 skills.paths)
+        let v2_pre_skills = render_opencode_config_content(
+            std::slice::from_ref(&srv),
+            &roots,
+            Some(SemVer { major: 2, minor: 0, patch: 13 }),
+            None,
+        );
+        assert!(v2_pre_skills["mcp"]["servers"]["zeroflow-ui"].is_object());
+        assert!(v2_pre_skills.get("skills").is_none());
+
+        // 4. cli_version = 2.0.14 (支持 skills.paths)
+        let v2_skills = render_opencode_config_content(
+            std::slice::from_ref(&srv),
             &roots,
             Some(SemVer { major: 2, minor: 0, patch: 14 }),
             None,
         );
-        assert!(v2["mcp"]["servers"]["zeroflow-ui"].is_object());
-        assert_eq!(v2["skills"]["paths"][0], "/tmp/stage/flat");
+        assert!(v2_skills["mcp"]["servers"]["zeroflow-ui"].is_object());
+        assert_eq!(v2_skills["skills"]["paths"][0], "/tmp/stage/flat");
     }
 
     #[test]
