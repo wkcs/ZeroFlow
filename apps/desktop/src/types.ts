@@ -1184,6 +1184,55 @@ export interface StudioCopilotResult {
   warnings: string[];
 }
 
+export interface StudioCopilotAttachment {
+  name: string;
+  mime_type: string;
+  content_base64?: string | null;
+  text_preview?: string | null;
+  path?: string | null;
+}
+
+export interface StudioCopilotChatRequest {
+  session_id: string;
+  message: string;
+  current_yaml?: string | null;
+  runtime_id?: string | null;
+  model_id?: string | null;
+  reasoning_effort?: string | null;
+  attachments?: StudioCopilotAttachment[];
+}
+
+export interface StudioCopilotDeltaPayload {
+  session_id: string;
+  role: string;
+  runtime_id: string;
+  model_id?: string | null;
+  call_id?: string | null;
+  tool_name?: string | null;
+  is_error?: boolean | null;
+  content: string;
+}
+
+export interface StudioCopilotChatResponse {
+  session_id: string;
+  reply_markdown: string;
+  thinking?: string | null;
+  thinking_duration_s?: number | null;
+  tool_calls: unknown[];
+  work_entries: unknown[];
+  runtime_id: string;
+  model_id?: string | null;
+  duration_ms: number;
+  interrupted: boolean;
+  workspace_dir: string;
+  proposed_yaml?: string | null;
+  proposal_valid: boolean;
+  proposal_error?: string | null;
+  changes: string[];
+  warnings: string[];
+  engine_used: string;
+}
+
 export interface FsFileContent {
   path: string;
   name: string;

@@ -28,6 +28,7 @@ import {
   EmptyState,
   Field,
   Input,
+  ListItem,
   PageHeader,
   Panel,
   PanelBody,
@@ -346,7 +347,7 @@ export function OpsConsoleView({
   const enabledChannelsCount = channels.filter((c) => c.enabled).length;
 
   return (
-    <div className="zf-ops-root">
+    <div className={section === "notifications" ? "zf-ops-root is-full-bleed" : "zf-ops-root"}>
       {/* 单行工具栏上移融入窗口顶栏 */}
       <TitlebarPortal>
         <div className="zf-titlebar-page-bar" data-tauri-drag-region>
@@ -743,7 +744,7 @@ export function OpsConsoleView({
         <div className="zf-config-split">
           <Panel>
             <PanelHeader title="已配置通道" icon={<Bell size={14} strokeWidth={1.5} />} />
-            <PanelBody style={{ gap: 8 }}>
+            <PanelBody className="zf-market-list-body">
               {channels.length === 0 ? (
                 <EmptyState
                   icon={<Bell size={18} strokeWidth={1.5} />}
@@ -752,29 +753,28 @@ export function OpsConsoleView({
                 />
               ) : (
                 channels.map((ch) => (
-                  <Card
+                  <ListItem
                     key={ch.id}
-                    variant="interactive"
-                    padding="sm"
+                    bordered
                     selected={selectedChId === ch.id}
                     onClick={() => selectChannelForEdit(ch)}
-                    style={{ display: "flex", flexDirection: "column", gap: 6 }}
-                  >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                      <strong className="zf-text-sm">{ch.name}</strong>
-                      <Badge variant={ch.enabled ? "ok" : "neutral"} dot>
-                        {ch.enabled ? "已启用" : "已停用"}
-                      </Badge>
-                    </div>
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                      <Badge variant="accent" mono>
-                        {ch.kind}
-                      </Badge>
+                    title={ch.name}
+                    subtitle={
                       <span className="zf-text-2xs zf-text-muted">
                         {ch.events.length > 0 ? `${ch.events.length} 类订阅事件` : "全部事件"}
                       </span>
-                    </div>
-                  </Card>
+                    }
+                    trailing={
+                      <Badge variant={ch.enabled ? "ok" : "neutral"} dot>
+                        {ch.enabled ? "已启用" : "已停用"}
+                      </Badge>
+                    }
+                    tags={
+                      <Badge variant="accent" mono>
+                        {ch.kind}
+                      </Badge>
+                    }
+                  />
                 ))
               )}
             </PanelBody>

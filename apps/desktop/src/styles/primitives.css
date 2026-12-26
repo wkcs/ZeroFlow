@@ -1709,6 +1709,23 @@
   background: var(--zf-bg-hover);
 }
 
+.zf-list-item.is-bordered {
+  background: var(--zf-bg-surface);
+  border-color: var(--zf-border-default);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+}
+
+.zf-list-item.is-bordered.is-interactive:hover {
+  border-color: var(--zf-border-strong);
+  background: var(--zf-bg-elevated);
+}
+
+.zf-list-item.is-bordered.is-selected {
+  border-color: var(--zf-accent);
+  background: var(--zf-accent-soft);
+  box-shadow: 0 0 0 1px var(--zf-accent-border);
+}
+
 .zf-list-item.is-selected {
   background: var(--zf-bg-elevated);
   border-color: var(--zf-accent-border);

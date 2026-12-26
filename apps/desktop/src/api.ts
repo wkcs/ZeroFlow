@@ -59,6 +59,9 @@ import type {
   SharedMcpInput,
   SharedMcpServer,
   SharedSkill,
+  StudioCopilotChatRequest,
+  StudioCopilotChatResponse,
+  StudioCopilotDeltaPayload,
   StudioCopilotRequest,
   PtyOpenResult,
   StudioCopilotResult,
@@ -671,6 +674,26 @@ export const api = {
     isTauriEnv()
       ? call<StudioCopilotResult>("studio_copilot_generate", { request })
       : mockBackend.studioCopilotGenerate(request),
+
+  studioCopilotChat: (request: StudioCopilotChatRequest) =>
+    isTauriEnv()
+      ? call<StudioCopilotChatResponse>("studio_copilot_chat", { request })
+      : mockBackend.studioCopilotChat(request),
+
+  studioCopilotInterrupt: (sessionId: string) =>
+    isTauriEnv()
+      ? call<void>("studio_copilot_interrupt", { sessionId })
+      : mockBackend.studioCopilotInterrupt(sessionId),
+
+  studioCopilotReset: (sessionId: string) =>
+    isTauriEnv()
+      ? call<void>("studio_copilot_reset", { sessionId })
+      : mockBackend.studioCopilotReset(sessionId),
+
+  onStudioCopilotDelta: (handler: (payload: StudioCopilotDeltaPayload) => void) =>
+    isTauriEnv()
+      ? subscribeTauriEvent<StudioCopilotDeltaPayload>("zeroflow://studio-copilot-delta", handler)
+      : Promise.resolve(mockBackend.subscribeStudioCopilotDelta(handler)),
 
   assetMarketCatalog: (query = "") =>
     isTauriEnv()

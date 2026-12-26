@@ -63,6 +63,9 @@ import type {
   SharedMcpInput,
   SharedMcpServer,
   SharedSkill,
+  StudioCopilotChatRequest,
+  StudioCopilotChatResponse,
+  StudioCopilotDeltaPayload,
   StudioCopilotRequest,
   PtyOpenResult,
   StudioCopilotResult,
@@ -3614,6 +3617,138 @@ export const mockBackend = {
       engine_used: "mock_synthesizer",
       changes: ["全新生成工作流（3 个节点、2 条边）"],
       warnings: [],
+    };
+  },
+
+  subscribeStudioCopilotDelta: (handler: (payload: StudioCopilotDeltaPayload) => void) => {
+    const fn = (ev: Event) => {
+      handler((ev as CustomEvent<StudioCopilotDeltaPayload>).detail);
+    };
+    window.addEventListener("zf-mock-studio-copilot-delta", fn);
+    return () => window.removeEventListener("zf-mock-studio-copilot-delta", fn);
+  },
+
+  studioCopilotInterrupt: async (_sessionId: string): Promise<void> => {},
+
+  studioCopilotReset: async (_sessionId: string): Promise<void> => {},
+
+  studioCopilotChat: async (request: StudioCopilotChatRequest): Promise<StudioCopilotChatResponse> => {
+    const emit = (payload: StudioCopilotDeltaPayload) => {
+      window.dispatchEvent(new CustomEvent("zf-mock-studio-copilot-delta", { detail: payload }));
+    };
+    const sleep = (ms: number) => new Promise((r) => window.setTimeout(r, ms));
+    const rtId = request.runtime_id || "claude-code";
+    const modelId = request.model_id || "claude-sonnet-4-6";
+
+    emit({
+      session_id: request.session_id,
+      role: "thinking",
+      runtime_id: rtId,
+      model_id: modelId,
+      content:
+        "正在读取内置工作区中的 `draft.workflow.yaml` 与 `reference/available-assets.json`，规划符合 `zeroflow/v1` DAG 校验规范的增量变更...",
+    });
+    await sleep(160);
+
+    emit({
+      session_id: request.session_id,
+      role: "tool_call",
+      runtime_id: rtId,
+      model_id: modelId,
+      call_id: "mock-read-1",
+      tool_name: "Read",
+      content: "draft.workflow.yaml",
+    });
+    await sleep(120);
+    emit({
+      session_id: request.session_id,
+      role: "tool_result",
+      runtime_id: rtId,
+      model_id: modelId,
+      call_id: "mock-read-1",
+      is_error: false,
+      content: "已读取当前工作流草稿",
+    });
+
+    const gen = await mockBackend.studioCopilotGenerate({
+      instruction: request.message,
+      current_yaml: request.current_yaml,
+      runtime_id: rtId,
+      model_id: modelId,
+      prefer_llm: false,
+    });
+
+    emit({
+      session_id: request.session_id,
+      role: "tool_call",
+      runtime_id: rtId,
+      model_id: modelId,
+      call_id: "mock-write-1",
+      tool_name: "Write",
+      content: "draft.workflow.yaml",
+    });
+    await sleep(120);
+    emit({
+      session_id: request.session_id,
+      role: "tool_result",
+      runtime_id: rtId,
+      model_id: modelId,
+      call_id: "mock-write-1",
+      is_error: false,
+      content: "已写入并通过 DAG 静态校验",
+    });
+
+    const reply = `${gen.summary}（已在内置编排工作区完成更新）。\n\n**变更摘要：**\n${gen.changes
+      .map((c) => `- ${c}`)
+      .join("\n")}\n\n请查看下方提案卡片，确认无误后点击「应用到画布」。`;
+
+    emit({
+      session_id: request.session_id,
+      role: "assistant",
+      runtime_id: rtId,
+      model_id: modelId,
+      content: reply,
+    });
+
+    return {
+      session_id: request.session_id,
+      reply_markdown: reply,
+      thinking:
+        "正在读取内置工作区中的 `draft.workflow.yaml` 与 `reference/available-assets.json`，规划符合 `zeroflow/v1` DAG 校验规范的增量变更...",
+      thinking_duration_s: 0.4,
+      tool_calls: [
+        { id: "mock-read-1", kind: "read", title: "Read", target: "draft.workflow.yaml", status: "done", duration_ms: 120 },
+        { id: "mock-write-1", kind: "edit", title: "Write", target: "draft.workflow.yaml", status: "done", duration_ms: 120 },
+      ],
+      work_entries: [
+        {
+          entry_kind: "thinking",
+          id: "th-1",
+          content:
+            "正在读取内置工作区中的 `draft.workflow.yaml` 与 `reference/available-assets.json`，规划符合 `zeroflow/v1` DAG 校验规范的增量变更...",
+          duration_s: 0.4,
+        },
+        {
+          entry_kind: "tool",
+          tool: { id: "mock-read-1", kind: "read", title: "Read", target: "draft.workflow.yaml", status: "done", duration_ms: 120 },
+        },
+        {
+          entry_kind: "tool",
+          tool: { id: "mock-write-1", kind: "edit", title: "Write", target: "draft.workflow.yaml", status: "done", duration_ms: 120 },
+        },
+        { entry_kind: "text", id: "txt-1", content: reply },
+      ],
+      runtime_id: rtId,
+      model_id: modelId,
+      duration_ms: 520,
+      interrupted: false,
+      workspace_dir: "~/.zeroflow/studio_workspace/sessions/studio-default",
+      proposed_yaml: gen.proposed_yaml,
+      proposal_valid: true,
+      proposal_error: null,
+      changes: gen.changes,
+      warnings: gen.warnings,
+      engine_used: "mock:studio-copilot",
     };
   },
 

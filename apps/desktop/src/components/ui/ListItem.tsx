@@ -3,6 +3,7 @@ import type { HTMLAttributes, ReactNode } from "react";
 export interface ListItemProps extends Omit<HTMLAttributes<HTMLDivElement>, "title"> {
   selected?: boolean;
   muted?: boolean;
+  bordered?: boolean;
   leading?: ReactNode;
   title: ReactNode;
   subtitle?: ReactNode;
@@ -16,6 +17,7 @@ export interface ListItemProps extends Omit<HTMLAttributes<HTMLDivElement>, "tit
 export function ListItem({
   selected = false,
   muted = false,
+  bordered = false,
   leading,
   title,
   subtitle,
@@ -36,9 +38,9 @@ export function ListItem({
       tabIndex={interactive ? 0 : undefined}
       aria-disabled={disabled || undefined}
       aria-current={selected ? "true" : undefined}
-      className={`zf-list-item ${selected ? "is-selected" : ""} ${muted ? "is-muted" : ""} ${
-        interactive ? "is-interactive" : ""
-      } ${disabled ? "is-disabled" : ""} ${className}`.trim()}
+      className={`zf-list-item ${bordered ? "is-bordered" : ""} ${selected ? "is-selected" : ""} ${
+        muted ? "is-muted" : ""
+      } ${interactive ? "is-interactive" : ""} ${disabled ? "is-disabled" : ""} ${className}`.trim()}
       onClick={(e) => {
         if (disabled) return;
         onClick?.(e);

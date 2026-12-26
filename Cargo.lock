@@ -5481,6 +5481,8 @@ dependencies = [
  "zf-orchestrator",
  "zf-store",
  "zf-vault",
+ "zpf-codec",
+ "zpf-sdk",
 ]
 
 [[package]]

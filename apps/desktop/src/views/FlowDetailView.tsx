@@ -1653,7 +1653,7 @@ export function FlowDetailView({
   }, [modalArtifactGroup, artifactModalTarget]);
 
   const effectiveRightPaneWidth = useMemo(
-    () => computeEffectiveRightPaneWidth(rightPaneWidth, splitContainerWidth),
+    () => Math.round(computeEffectiveRightPaneWidth(rightPaneWidth, splitContainerWidth)),
     [rightPaneWidth, splitContainerWidth]
   );
 

@@ -2382,6 +2382,64 @@ pub async fn studio_copilot_generate(
 }
 
 #[tauri::command]
+pub async fn studio_copilot_chat(
+    window: Window,
+    router: State<'_, AppRouter>,
+    request: zf_workbench::copilot::StudioCopilotChatRequest,
+) -> Result<zf_workbench::copilot::StudioCopilotChatResponse, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_studio_copilot_chat(&request).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "studio_copilot_chat",
+                serde_json::json!({ "request": request }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn studio_copilot_interrupt(
+    window: Window,
+    router: State<'_, AppRouter>,
+    session_id: String,
+) -> Result<(), String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_studio_copilot_interrupt(&session_id).await,
+        WindowBackend::Remote(sess) => {
+            let _: serde_json::Value = sess
+                .call_typed(
+                    "studio_copilot_interrupt",
+                    serde_json::json!({ "session_id": session_id }),
+                )
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn studio_copilot_reset(
+    window: Window,
+    router: State<'_, AppRouter>,
+    session_id: String,
+) -> Result<(), String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_studio_copilot_reset(&session_id).await,
+        WindowBackend::Remote(sess) => {
+            let _: serde_json::Value = sess
+                .call_typed(
+                    "studio_copilot_reset",
+                    serde_json::json!({ "session_id": session_id }),
+                )
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+#[tauri::command]
 pub async fn asset_market_catalog(
     window: Window,
     router: State<'_, AppRouter>,

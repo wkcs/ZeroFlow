@@ -239,6 +239,52 @@ export function MarketView({
   const [query, setQuery] = useState("");
   const [pluginFilter, setPluginFilter] = useState<string>("all");
 
+  // 左右分栏拖拽宽度持久化
+  const [leftPaneWidth, setLeftPaneWidth] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem("zf.market.leftPaneWidth"));
+      if (Number.isFinite(saved) && saved >= 260 && saved <= 620) return saved;
+    } catch {
+      // 忽略本地存储异常
+    }
+    return 360;
+  });
+  const [resizingSplit, setResizingSplit] = useState(false);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("zf.market.leftPaneWidth", String(Math.round(leftPaneWidth)));
+    } catch {
+      // 忽略本地存储异常
+    }
+  }, [leftPaneWidth]);
+
+  const handleResizeStart = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startW = leftPaneWidth;
+      setResizingSplit(true);
+      document.body.style.cursor = "col-resize";
+      document.body.style.userSelect = "none";
+
+      const onMove = (ev: MouseEvent) => {
+        const next = Math.max(260, Math.min(620, startW + (ev.clientX - startX)));
+        setLeftPaneWidth(next);
+      };
+      const onUp = () => {
+        setResizingSplit(false);
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [leftPaneWidth]
+  );
+
   // Workflow preview state
   const [previewWfKey, setPreviewWfKey] = useState("");
   const [previewYaml, setPreviewYaml] = useState<string | null>(null);
@@ -656,10 +702,13 @@ export function MarketView({
       </TitlebarPortal>
 
       {assetTab === "workflows" ? (
-        <div className="zf-market-grid">
-          <Panel>
+        <div className={`zf-market-split ${resizingSplit ? "is-resizing" : ""}`.trim()}>
+          <Panel
+            className="zf-market-list-panel"
+            style={{ flex: `0 0 ${leftPaneWidth}px`, width: leftPaneWidth }}
+          >
             <PanelHeader title="列表" icon={<Workflow size={14} strokeWidth={1.5} />} />
-            <PanelBody>
+            <PanelBody className="zf-market-list-body">
               {visibleWorkflows.length === 0 ? (
                 <EmptyState icon={<Workflow size={18} strokeWidth={1.5} />} title="无匹配工作流" />
               ) : (
@@ -668,6 +717,7 @@ export function MarketView({
                   return (
                     <ListItem
                       key={w.entry_key}
+                      bordered
                       selected={isSelected}
                       onClick={() => void loadWorkflowPreview(w)}
                       title={
@@ -737,7 +787,16 @@ export function MarketView({
             </PanelBody>
           </Panel>
 
-          <Panel>
+          <div
+            className={`zf-codex-resizer ${resizingSplit ? "is-dragging" : ""}`.trim()}
+            role="separator"
+            aria-orientation="vertical"
+            title="拖拽调整宽度（双击重置）"
+            onMouseDown={handleResizeStart}
+            onDoubleClick={() => setLeftPaneWidth(360)}
+          />
+
+          <Panel className="zf-market-preview-panel">
             <PanelHeader
               title={previewWf ? previewWf.name : "预览"}
               icon={<Workflow size={14} strokeWidth={1.5} />}
@@ -892,10 +951,13 @@ export function MarketView({
           </Panel>
         </div>
       ) : (
-        <div className="zf-market-grid">
-          <Panel>
+        <div className={`zf-market-split ${resizingSplit ? "is-resizing" : ""}`.trim()}>
+          <Panel
+            className="zf-market-list-panel"
+            style={{ flex: `0 0 ${leftPaneWidth}px`, width: leftPaneWidth }}
+          >
             <PanelHeader title="列表" icon={<Bot size={14} strokeWidth={1.5} />} />
-            <PanelBody>
+            <PanelBody className="zf-market-list-body">
               {visibleAgents.length === 0 ? (
                 <EmptyState icon={<Bot size={18} strokeWidth={1.5} />} title="无匹配智能体" />
               ) : (
@@ -904,6 +966,7 @@ export function MarketView({
                   return (
                     <ListItem
                       key={a.id}
+                      bordered
                       selected={isSelected}
                       onClick={() => setPreviewAgentId(a.id)}
                       title={a.name}
@@ -947,7 +1010,16 @@ export function MarketView({
             </PanelBody>
           </Panel>
 
-          <Panel>
+          <div
+            className={`zf-codex-resizer ${resizingSplit ? "is-dragging" : ""}`.trim()}
+            role="separator"
+            aria-orientation="vertical"
+            title="拖拽调整宽度（双击重置）"
+            onMouseDown={handleResizeStart}
+            onDoubleClick={() => setLeftPaneWidth(360)}
+          />
+
+          <Panel className="zf-market-preview-panel">
             <PanelHeader
               title={previewAgent ? previewAgent.name : "预览"}
               icon={<Bot size={14} strokeWidth={1.5} />}

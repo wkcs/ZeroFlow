@@ -5869,6 +5869,67 @@ impl WorkbenchBackend {
         }
         crate::copilot::synthesize_workflow_deterministic(req, fallback_warnings)
     }
+
+    /// 编排助手多轮流式对话（在 ZeroFlow 内置工作区 `$ZEROFLOW_HOME/studio_workspace/` 中运行）。
+    pub async fn svc_studio_copilot_chat(
+        &self,
+        req: &crate::copilot::StudioCopilotChatRequest,
+    ) -> Result<crate::copilot::StudioCopilotChatResponse, String> {
+        crate::copilot::run_studio_copilot_chat(
+            &self.data_dir,
+            &self.builtins_root,
+            &self.store,
+            &self.zpf_host,
+            &self.event_tx,
+            &self.studio_copilot_sessions,
+            req,
+        )
+        .await
+    }
+
+    /// 中断正在执行的编排助手会话。
+    pub async fn svc_studio_copilot_interrupt(&self, session_id: &str) -> Result<(), String> {
+        let (cancel_opt, rt_opt) = {
+            let map = self.studio_copilot_sessions.lock().await;
+            match map.get(session_id) {
+                Some(st) => (
+                    st.active_cancel.clone(),
+                    st.active_runtime_session.clone(),
+                ),
+                None => (None, None),
+            }
+        };
+        if let Some(cancel) = cancel_opt {
+            let _ = cancel.send(true);
+        }
+        if let Some(rt) = rt_opt {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                rt.interrupt(zpf_sdk::InvokeOpts::default()),
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    /// 重置编排助手会话（清理上下文恢复 ID 与临时会话目录）。
+    pub async fn svc_studio_copilot_reset(&self, session_id: &str) -> Result<(), String> {
+        self.svc_studio_copilot_interrupt(session_id).await?;
+        {
+            let mut map = self.studio_copilot_sessions.lock().await;
+            map.remove(session_id);
+        }
+        let safe_sid = crate::copilot::sanitize_session_id(session_id);
+        let dir = self
+            .data_dir
+            .join("studio_workspace")
+            .join("sessions")
+            .join(safe_sid);
+        if dir.is_dir() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
 }
 
 fn strip_windows_verbatim_prefix(path: &Path) -> String {

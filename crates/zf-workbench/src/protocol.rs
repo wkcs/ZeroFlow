@@ -1071,6 +1071,32 @@ pub async fn dispatch_rpc(
             let p: P = parse_params(params)?;
             to_json(backend.svc_studio_copilot_generate(&p.request).await?)
         }
+        "studio_copilot_chat" => {
+            #[derive(Deserialize)]
+            struct P {
+                request: crate::copilot::StudioCopilotChatRequest,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_studio_copilot_chat(&p.request).await?)
+        }
+        "studio_copilot_interrupt" => {
+            #[derive(Deserialize)]
+            struct P {
+                session_id: String,
+            }
+            let p: P = parse_params(params)?;
+            backend.svc_studio_copilot_interrupt(&p.session_id).await?;
+            to_json(serde_json::json!({ "ok": true }))
+        }
+        "studio_copilot_reset" => {
+            #[derive(Deserialize)]
+            struct P {
+                session_id: String,
+            }
+            let p: P = parse_params(params)?;
+            backend.svc_studio_copilot_reset(&p.session_id).await?;
+            to_json(serde_json::json!({ "ok": true }))
+        }
         "asset_market_catalog" => {
             #[derive(Deserialize)]
             struct P {

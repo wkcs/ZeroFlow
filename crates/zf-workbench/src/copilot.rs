@@ -886,4 +886,1026 @@ mod tests {
         let impl_node = wf.nodes.iter().find(|n| n.id == "implement").unwrap();
         assert!(impl_node.dynamic);
     }
+
+    #[test]
+    fn prepares_builtin_studio_workspace_with_skill_and_draft() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let store = zf_store::Store::open(&data_dir.join("desktop.db")).unwrap();
+
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let builtins_root = manifest_dir.parent().unwrap().parent().unwrap();
+        let draft = "schema: zeroflow/v1\nid: demo\nname: Demo\nversion: 1.0.0\nnodes:\n  - id: start\n    name: 开始\n    kind: start\n  - id: end\n    name: 结束\n    kind: end\nedges:\n  - id: e1\n    source: start\n    source_output: next\n    target: end\n";
+
+        let ws = prepare_studio_workspace(
+            &data_dir,
+            builtins_root,
+            &store,
+            "session-test/01",
+            Some(draft),
+        )
+        .expect("prepare studio workspace");
+
+        assert!(ws.workspace_root.join(".agents/skills/zf-workflow-studio/SKILL.md").is_file());
+        assert!(ws.workspace_root.join(".claude/skills/zf-workflow-studio/SKILL.md").is_file());
+        assert!(ws.session_dir.join("AGENTS.md").is_file());
+        assert!(ws.session_dir.join("CLAUDE.md").is_file());
+        assert!(ws.session_dir.join("reference/available-assets.json").is_file());
+        assert!(ws.draft_path.is_file());
+        assert_eq!(std::fs::read_to_string(&ws.draft_path).unwrap(), draft);
+    }
+}
+
+// ============================================================================
+// 内置编排工作区 + 多轮流式 Studio Copilot 会话引擎
+// ============================================================================
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, watch};
+use zf_contracts::zeroflow_runtime::adapter::AgentSession;
+use zf_contracts::zeroflow_runtime::types::{AgentEvent, AttachmentItem, EnvPair, ExecRequest};
+use zf_host::ZeroFlowZpfHost;
+use zf_orchestrator::watchdog::drain_events_with_watchdog_cancelable;
+use zf_orchestrator::{RecordedToolCall, RecordedWorkEntry, WatchdogError};
+use zf_store::Store;
+use zpf_codec::WitResult;
+use zpf_sdk::InvokeOpts;
+
+use crate::state::{copy_dir_recursive, WorkbenchEvent};
+
+/// 编排助手对话附件输入。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StudioCopilotAttachment {
+    pub name: String,
+    pub mime_type: String,
+    #[serde(default)]
+    pub content_base64: Option<String>,
+    #[serde(default)]
+    pub text_preview: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// 编排助手多轮流式对话请求。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioCopilotChatRequest {
+    pub session_id: String,
+    pub message: String,
+    #[serde(default)]
+    pub current_yaml: Option<String>,
+    #[serde(default)]
+    pub runtime_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<StudioCopilotAttachment>,
+}
+
+/// 编排助手实时流式增量事件载荷（事件名：`zeroflow://studio-copilot-delta`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioCopilotDeltaPayload {
+    pub session_id: String,
+    pub role: String,
+    pub runtime_id: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub call_id: Option<String>,
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    #[serde(default)]
+    pub is_error: Option<bool>,
+    pub content: String,
+}
+
+/// 编排助手单轮对话响应。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioCopilotChatResponse {
+    pub session_id: String,
+    pub reply_markdown: String,
+    #[serde(default)]
+    pub thinking: Option<String>,
+    #[serde(default)]
+    pub thinking_duration_s: Option<f64>,
+    #[serde(default)]
+    pub tool_calls: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub work_entries: Vec<serde_json::Value>,
+    pub runtime_id: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    pub duration_ms: u64,
+    pub interrupted: bool,
+    pub workspace_dir: String,
+    #[serde(default)]
+    pub proposed_yaml: Option<String>,
+    pub proposal_valid: bool,
+    #[serde(default)]
+    pub proposal_error: Option<String>,
+    #[serde(default)]
+    pub changes: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    pub engine_used: String,
+}
+
+/// 单个编排助手会话的运行时状态（支持真正多轮上下文续接与实时中断）。
+#[derive(Default)]
+pub struct StudioCopilotSessionState {
+    pub runtime_id: Option<String>,
+    pub vendor_session_id: Option<String>,
+    pub active_cancel: Option<Arc<watch::Sender<bool>>>,
+    pub active_runtime_session: Option<Arc<AgentSession>>,
+}
+
+/// 已准备好的 ZeroFlow 内置编排工作区上下文。
+pub struct PreparedStudioWorkspace {
+    pub workspace_root: PathBuf,
+    pub session_dir: PathBuf,
+    pub skills_root: PathBuf,
+    pub draft_path: PathBuf,
+    pub before_yaml: Option<String>,
+    pub before_hash: Option<String>,
+    pub system_prompt: String,
+}
+
+pub fn sanitize_session_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "default".into()
+    } else {
+        cleaned
+    }
+}
+
+/// 在 `$ZEROFLOW_HOME/studio_workspace/` 幂等准备 ZeroFlow 内置编排工作区、
+/// 内置工作流编排技能（`zf-workflow-studio`）、资产清单快照与当前会话的 `draft.workflow.yaml`。
+pub fn prepare_studio_workspace(
+    data_dir: &Path,
+    builtins_root: &Path,
+    store: &Store,
+    session_id: &str,
+    current_yaml: Option<&str>,
+) -> Result<PreparedStudioWorkspace, String> {
+    let ws_root = data_dir.join("studio_workspace");
+    let safe_sid = sanitize_session_id(session_id);
+    let session_dir = ws_root.join("sessions").join(&safe_sid);
+    let skills_root = ws_root.join(".agents").join("skills");
+    let claude_skills_root = ws_root.join(".claude").join("skills");
+    let session_ref_dir = session_dir.join("reference");
+    let root_ref_dir = ws_root.join("reference");
+    let session_agents_skills = session_dir.join(".agents").join("skills");
+    let session_claude_skills = session_dir.join(".claude").join("skills");
+
+    for dir in [
+        &ws_root,
+        &session_dir,
+        &skills_root,
+        &claude_skills_root,
+        &session_ref_dir,
+        &root_ref_dir,
+        &session_agents_skills,
+        &session_claude_skills,
+    ] {
+        fs::create_dir_all(dir).map_err(|e| format!("创建内置编排工作区目录失败: {e}"))?;
+    }
+
+    // 同步内置 zf-workflow-studio 技能到工作区根目录与会话目录（兼容 Claude / Codex / OpenCode / Cursor）
+    let src_skill_dir = builtins_root
+        .join("builtins")
+        .join("skills")
+        .join("zf-workflow-studio");
+    if src_skill_dir.is_dir() {
+        for dst in [
+            skills_root.join("zf-workflow-studio"),
+            claude_skills_root.join("zf-workflow-studio"),
+            session_agents_skills.join("zf-workflow-studio"),
+            session_claude_skills.join("zf-workflow-studio"),
+        ] {
+            let _ = copy_dir_recursive(&src_skill_dir, &dst);
+        }
+        let spec_src = src_skill_dir.join("references").join("dsl-spec.md");
+        if spec_src.is_file() {
+            let _ = fs::copy(&spec_src, root_ref_dir.join("dsl-spec.md"));
+            let _ = fs::copy(&spec_src, session_ref_dir.join("dsl-spec.md"));
+        }
+    }
+
+    // 导出当前环境真实可用的 Agent / Skill / MCP / Runtime 清单快照
+    let assets_json = build_available_assets_snapshot(store);
+    let assets_bytes = serde_json::to_string_pretty(&assets_json).unwrap_or_else(|_| "{}".into());
+    let _ = fs::write(root_ref_dir.join("available-assets.json"), &assets_bytes);
+    let _ = fs::write(session_ref_dir.join("available-assets.json"), &assets_bytes);
+
+    // 写入 AGENTS.md 与 CLAUDE.md 工作区引导
+    let guide_md = "\
+# ZeroFlow 内置编排工作区\n\n\
+你是 ZeroFlow 编排工坊内置的智能体助手，当前目录是 ZeroFlow 专用工作区（不是用户的业务代码仓库）。\n\n\
+## 文件说明\n\
+- `draft.workflow.yaml`：当前编排工坊画布的实时草稿文件，可直接读取和编辑。\n\
+- `reference/dsl-spec.md`：`zeroflow/v1` DSL 字段规范与示例。\n\
+- `reference/available-assets.json`：当前 ZeroFlow 环境中真实可用的 Agent、Skill、MCP、Runtime 清单。\n\
+- `.agents/skills/zf-workflow-studio/SKILL.md`：内置工作流编排技能。\n\n\
+## 修改规范\n\
+1. 优先读取 `draft.workflow.yaml`，修改时保留无关节点、连线、门禁与配置。\n\
+2. 需要改动画布时，直接更新 `draft.workflow.yaml`；若无文件写入权限，请在回复中给出唯一一个完整的 ```yaml 代码块。\n\
+3. 严禁修改工作区外的文件，使用清晰的中文回复。\n";
+    for target_dir in [&ws_root, &session_dir] {
+        let _ = fs::write(target_dir.join("AGENTS.md"), guide_md);
+        let _ = fs::write(target_dir.join("CLAUDE.md"), guide_md);
+    }
+
+    // 同步前端当前画布 YAML 到会话专属 draft.workflow.yaml
+    let draft_path = session_dir.join("draft.workflow.yaml");
+    let before_yaml = current_yaml
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let before_hash = if let Some(ref y) = before_yaml {
+        let full = format!("{y}\n");
+        fs::write(&draft_path, &full).map_err(|e| format!("写入草稿 YAML 失败: {e}"))?;
+        Some(blake3::hash(full.as_bytes()).to_hex().to_string())
+    } else {
+        if draft_path.is_file() {
+            let _ = fs::remove_file(&draft_path);
+        }
+        None
+    };
+
+    // 组装系统提示词：内置 Agent 档案 + 内置 zf-workflow-studio 技能
+    let agent_md = fs::read_to_string(
+        builtins_root
+            .join("builtins")
+            .join("agents")
+            .join("studio-copilot.md"),
+    )
+    .unwrap_or_default();
+    let skill_md = fs::read_to_string(src_skill_dir.join("SKILL.md")).unwrap_or_default();
+    let system_prompt = format!(
+        "{}\n\n---\n\n{}\n\n---\n当前会话工作区：{}\n实时草稿文件：{}\n",
+        strip_frontmatter(&agent_md).trim(),
+        strip_frontmatter(&skill_md).trim(),
+        session_dir.display(),
+        draft_path.display()
+    );
+
+    Ok(PreparedStudioWorkspace {
+        workspace_root: ws_root,
+        session_dir,
+        skills_root: session_agents_skills,
+        draft_path,
+        before_yaml,
+        before_hash,
+        system_prompt,
+    })
+}
+
+fn strip_frontmatter(md: &str) -> &str {
+    let trimmed = md.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("---") {
+        if let Some(end) = rest.find("\n---") {
+            let after = &rest[end + 4..];
+            return after.strip_prefix('\r').unwrap_or(after);
+        }
+    }
+    md
+}
+
+fn build_available_assets_snapshot(store: &Store) -> serde_json::Value {
+    let agents: Vec<serde_json::Value> = store
+        .list_agents()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| {
+            serde_json::json!({
+                "id": a.id,
+                "name": a.name,
+                "role_kind": a.role_kind,
+                "description": a.description,
+                "skills": a.skills,
+                "mcps": a.mcps,
+            })
+        })
+        .collect();
+    let skills: Vec<serde_json::Value> = store
+        .list_shared_skills()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| {
+            serde_json::json!({
+                "id": s.id,
+                "name": s.name,
+                "description": s.description,
+            })
+        })
+        .collect();
+    let mcps: Vec<serde_json::Value> = store
+        .list_shared_mcps()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| m.enabled)
+        .map(|m| {
+            serde_json::json!({
+                "id": m.id,
+                "name": m.name,
+                "transport": m.transport,
+            })
+        })
+        .collect();
+    let runtimes: Vec<serde_json::Value> = store
+        .list_runtime_configs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.enabled)
+        .map(|r| {
+            serde_json::json!({
+                "runtime_id": r.runtime_id,
+                "adapter_id": r.adapter_id,
+                "default_model": r.default_model,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "agents": agents,
+        "skills": skills,
+        "mcps": mcps,
+        "runtimes": runtimes,
+    })
+}
+
+fn parse_copilot_tool_spec(spec: &str) -> (String, String, Option<String>) {
+    let (raw_title, raw_rest) = match spec.split_once(':') {
+        Some((t, r)) => (t.trim(), Some(r.trim())),
+        None => (spec.trim(), None),
+    };
+    let lower = raw_title.to_ascii_lowercase();
+    let kind = if lower.contains("read") || lower.contains("view") || lower.contains("cat") {
+        "read"
+    } else if lower.contains("edit") || lower.contains("write") || lower.contains("patch") {
+        "edit"
+    } else if lower.contains("grep")
+        || lower.contains("glob")
+        || lower.contains("search")
+        || lower.contains("find")
+    {
+        "search"
+    } else {
+        "command"
+    };
+    let target = raw_rest.and_then(|rest| {
+        if rest.is_empty() || rest == "{}" {
+            return None;
+        }
+        if rest.starts_with('{') {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(rest) {
+                for key in ["file_path", "path", "command", "pattern", "query"] {
+                    if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+                        return Some(s.chars().take(120).collect());
+                    }
+                }
+            }
+        }
+        Some(rest.chars().take(120).collect())
+    });
+    (kind.to_string(), raw_title.to_string(), target)
+}
+
+fn emit_copilot_delta(
+    event_tx: &broadcast::Sender<WorkbenchEvent>,
+    payload: StudioCopilotDeltaPayload,
+) {
+    if let Ok(val) = serde_json::to_value(payload) {
+        let _ = event_tx.send(WorkbenchEvent {
+            event: "zeroflow://studio-copilot-delta".into(),
+            payload: val,
+        });
+    }
+}
+
+/// 解析候选 YAML（优先检测草稿文件是否被 Agent 改写，否则提取回复中的 ```yaml 代码块）。
+fn resolve_candidate_yaml(
+    ws: &PreparedStudioWorkspace,
+    reply_markdown: &str,
+) -> (Option<String>, bool, Option<String>, Vec<String>) {
+    let file_candidate = fs::read_to_string(&ws.draft_path).ok().and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let hash = blake3::hash(raw.as_bytes()).to_hex().to_string();
+        if ws.before_hash.as_deref() == Some(hash.as_str()) {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    });
+
+    let candidate = file_candidate.or_else(|| extract_yaml_block(reply_markdown));
+    let Some(raw_yaml) = candidate else {
+        return (None, true, None, Vec::new());
+    };
+
+    match parse_workflow_yaml(&raw_yaml) {
+        Ok(wf) => match validate_workflow(&wf) {
+            Ok(()) => {
+                let normalized = serialize_workflow_yaml(&wf).unwrap_or(raw_yaml);
+                let before_wf = ws
+                    .before_yaml
+                    .as_deref()
+                    .and_then(|y| parse_workflow_yaml(y).ok());
+                let changes = summarize_spec_changes(before_wf.as_ref(), &wf);
+                (Some(normalized), true, None, changes)
+            }
+            Err(e) => (Some(raw_yaml), false, Some(e.to_string()), Vec::new()),
+        },
+        Err(e) => (Some(raw_yaml), false, Some(e.to_string()), Vec::new()),
+    }
+}
+
+/// 使用 ZeroFlow 内置编排工作区与流式 Runtime 执行一轮编排助手对话；
+/// 若当前无可用 Runtime CLI 或启动失败，自动降级为确定性工程编排引擎。
+#[allow(clippy::too_many_arguments)]
+pub async fn run_studio_copilot_chat(
+    data_dir: &Path,
+    builtins_root: &Path,
+    store: &Store,
+    zpf_host: &ZeroFlowZpfHost,
+    event_tx: &broadcast::Sender<WorkbenchEvent>,
+    sessions: &tokio::sync::Mutex<std::collections::HashMap<String, StudioCopilotSessionState>>,
+    req: &StudioCopilotChatRequest,
+) -> Result<StudioCopilotChatResponse, String> {
+    let t0 = Instant::now();
+    let msg = req.message.trim();
+    if msg.is_empty() {
+        return Err("请输入编排需求或问题".into());
+    }
+
+    let ws = prepare_studio_workspace(
+        data_dir,
+        builtins_root,
+        store,
+        &req.session_id,
+        req.current_yaml.as_deref(),
+    )?;
+
+    // 选取可用 Runtime 配置
+    let rt_cfg = if let Some(ref rid) = req.runtime_id {
+        store
+            .get_runtime_config(rid)
+            .ok()
+            .flatten()
+            .filter(|c| c.enabled && zpf_host.runtime_adapter(&c.adapter_id).is_ok())
+    } else {
+        store
+            .list_runtime_configs()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| {
+                c.enabled
+                    && c.binary_path.as_deref().is_some_and(|b| !b.trim().is_empty())
+                    && zpf_host.runtime_adapter(&c.adapter_id).is_ok()
+            })
+    };
+
+    let Some(cfg) = rt_cfg else {
+        return fallback_deterministic_chat(event_tx, &ws, req, t0, "未检测到已就绪且启用的本地运行时，已使用内置确定性工作流编排引擎生成建议".into()).await;
+    };
+
+    let adapter = match zpf_host.runtime_adapter(&cfg.adapter_id) {
+        Ok(a) => a,
+        Err(err) => {
+            return fallback_deterministic_chat(
+                event_tx,
+                &ws,
+                req,
+                t0,
+                format!("运行时适配器 `{}` 不可用，已降级为确定性引擎（{err}）", cfg.adapter_id),
+            )
+            .await;
+        }
+    };
+
+    // 构建 ExecRequest，复用同一会话的 vendor_session_id 以支持多轮上下文
+    let model = req
+        .model_id
+        .clone()
+        .or_else(|| cfg.default_model.clone())
+        .unwrap_or_default();
+    let effort = req
+        .reasoning_effort
+        .clone()
+        .or_else(|| cfg.default_reasoning_effort.clone());
+
+    let prev_resume_id = {
+        let map = sessions.lock().await;
+        map.get(&req.session_id).and_then(|s| {
+            if s.runtime_id.as_deref() == Some(cfg.runtime_id.as_str()) {
+                s.vendor_session_id.clone()
+            } else {
+                None
+            }
+        })
+    };
+
+    // 将附件写入会话 attachments 目录并在 prompt 中提供路径引用
+    let mut prompt_text = msg.to_string();
+    let mut exec_attachments = Vec::new();
+    if !req.attachments.is_empty() {
+        let att_dir = ws.session_dir.join("attachments");
+        let _ = fs::create_dir_all(&att_dir);
+        prompt_text.push_str("\n\n附件：\n");
+        for (idx, att) in req.attachments.iter().enumerate() {
+            let safe_name: String = att
+                .name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            if let Some(ref b64) = att.content_base64 {
+                if let Ok(bytes) = base64_decode_simple(b64) {
+                    let size_bytes = bytes.len() as u64;
+                    let target = att_dir.join(format!("{}-{safe_name}", idx + 1));
+                    let _ = fs::write(&target, bytes);
+                    prompt_text.push_str(&format!("- {} ({})\n", att.name, target.display()));
+                    exec_attachments.push(AttachmentItem {
+                        path: target.display().to_string(),
+                        mime: att.mime_type.clone(),
+                        name: att.name.clone(),
+                        is_image: att.mime_type.starts_with("image/"),
+                        size_bytes,
+                    });
+                    continue;
+                }
+            }
+            if let Some(ref txt) = att.text_preview {
+                let target = att_dir.join(format!("{}-{safe_name}", idx + 1));
+                let _ = fs::write(&target, txt);
+                prompt_text.push_str(&format!("- {} ({})\n", att.name, target.display()));
+            } else if let Some(ref p) = att.path {
+                prompt_text.push_str(&format!("- {} ({p})\n", att.name));
+            }
+        }
+    }
+
+    let env: Vec<EnvPair> = cfg
+        .env
+        .iter()
+        .map(|(key, value)| EnvPair {
+            key: key.clone(),
+            value: value.clone(),
+        })
+        .collect();
+
+    let exec_req = ExecRequest {
+        cwd: ws.session_dir.display().to_string(),
+        model: model.clone(),
+        reasoning_effort: effort,
+        binary_path: cfg.binary_path.clone(),
+        extra_args: cfg.extra_args.clone(),
+        system_prompt: ws.system_prompt.clone(),
+        prompt: prompt_text,
+        attachments: exec_attachments,
+        env,
+        mcp_config_path: None,
+        hooks_config_path: None,
+        skills_dirs: vec![ws.skills_root.display().to_string()],
+        disallowed_tools: Vec::new(),
+        resume_session_id: prev_resume_id,
+        timeout_ms: 180_000,
+        semantic_inactivity_ms: 90_000,
+    };
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let cancel_tx = Arc::new(cancel_tx);
+
+    let session = match adapter.execute(exec_req, InvokeOpts::default()).await {
+        Ok(WitResult::Ok(s)) => Arc::new(s),
+        Ok(WitResult::Err(err)) => {
+            return fallback_deterministic_chat(
+                event_tx,
+                &ws,
+                req,
+                t0,
+                format!("运行时 `{}` 执行失败，已降级为确定性引擎（{err}）", cfg.runtime_id),
+            )
+            .await;
+        }
+        Err(err) => {
+            return fallback_deterministic_chat(
+                event_tx,
+                &ws,
+                req,
+                t0,
+                format!("启动运行时 `{}` 失败，已降级为确定性引擎（{err}）", cfg.runtime_id),
+            )
+            .await;
+        }
+    };
+
+    // 注册活跃会话以支持中断
+    {
+        let mut map = sessions.lock().await;
+        let entry = map.entry(req.session_id.clone()).or_default();
+        entry.runtime_id = Some(cfg.runtime_id.clone());
+        entry.active_cancel = Some(Arc::clone(&cancel_tx));
+        entry.active_runtime_session = Some(Arc::clone(&session));
+    }
+
+    let rx = match session.events(InvokeOpts::default()).await {
+        Ok(r) => r,
+        Err(err) => {
+            let mut map = sessions.lock().await;
+            if let Some(entry) = map.get_mut(&req.session_id) {
+                entry.active_cancel = None;
+                entry.active_runtime_session = None;
+            }
+            return Err(format!("订阅运行时事件流失败: {err}"));
+        }
+    };
+
+    let mut reply_buf = String::new();
+    let mut final_summary: Option<String> = None;
+    let mut thinking_buf = String::new();
+    let mut thinking_started_at: Option<Instant> = None;
+    let mut thinking_ended_at: Option<Instant> = None;
+    let mut active_work_thinking_started: Option<Instant> = None;
+    let mut recorded_tools: Vec<RecordedToolCall> = Vec::new();
+    let mut recorded_work: Vec<RecordedWorkEntry> = Vec::new();
+    let mut tool_start_times: std::collections::HashMap<String, Instant> =
+        std::collections::HashMap::new();
+    let mut new_vendor_sid: Option<String> = None;
+    let mut runtime_failure: Option<String> = None;
+
+    let session_id_owned = req.session_id.clone();
+    let runtime_id_owned = cfg.runtime_id.clone();
+    let model_id_opt = if model.is_empty() {
+        None
+    } else {
+        Some(model.clone())
+    };
+
+    let drain_res = drain_events_with_watchdog_cancelable(
+        &session,
+        rx,
+        std::time::Duration::from_secs(90),
+        std::time::Duration::from_secs(300),
+        cancel_rx.clone(),
+        |ev| match ev {
+            AgentEvent::SessionBound(sid) => {
+                new_vendor_sid = Some(sid.clone());
+            }
+            AgentEvent::ThinkingDelta(t) => {
+                if thinking_started_at.is_none() {
+                    thinking_started_at = Some(Instant::now());
+                }
+                thinking_buf.push_str(t);
+                if let Some(RecordedWorkEntry::Thinking { content, .. }) = recorded_work.last_mut()
+                {
+                    content.push_str(t);
+                } else {
+                    active_work_thinking_started = Some(Instant::now());
+                    recorded_work.push(RecordedWorkEntry::Thinking {
+                        id: format!("th-{}", recorded_work.len() + 1),
+                        content: t.clone(),
+                        duration_s: None,
+                    });
+                }
+                emit_copilot_delta(
+                    event_tx,
+                    StudioCopilotDeltaPayload {
+                        session_id: session_id_owned.clone(),
+                        role: "thinking".into(),
+                        runtime_id: runtime_id_owned.clone(),
+                        model_id: model_id_opt.clone(),
+                        call_id: None,
+                        tool_name: None,
+                        is_error: None,
+                        content: t.clone(),
+                    },
+                );
+            }
+            AgentEvent::TextDelta(t) => {
+                if thinking_started_at.is_some() && thinking_ended_at.is_none() {
+                    thinking_ended_at = Some(Instant::now());
+                }
+                if let Some(RecordedWorkEntry::Thinking { duration_s, .. }) =
+                    recorded_work.last_mut()
+                {
+                    if duration_s.is_none() {
+                        if let Some(st) = active_work_thinking_started.take() {
+                            *duration_s = Some(st.elapsed().as_secs_f64());
+                        }
+                    }
+                }
+                reply_buf.push_str(t);
+                if let Some(RecordedWorkEntry::Text { content, .. }) = recorded_work.last_mut() {
+                    content.push_str(t);
+                } else {
+                    recorded_work.push(RecordedWorkEntry::Text {
+                        id: format!("txt-{}", recorded_work.len() + 1),
+                        content: t.clone(),
+                    });
+                }
+                emit_copilot_delta(
+                    event_tx,
+                    StudioCopilotDeltaPayload {
+                        session_id: session_id_owned.clone(),
+                        role: "assistant".into(),
+                        runtime_id: runtime_id_owned.clone(),
+                        model_id: model_id_opt.clone(),
+                        call_id: None,
+                        tool_name: None,
+                        is_error: None,
+                        content: t.clone(),
+                    },
+                );
+            }
+            AgentEvent::ToolStarted((cid, spec)) => {
+                if let Some(RecordedWorkEntry::Thinking { duration_s, .. }) =
+                    recorded_work.last_mut()
+                {
+                    if duration_s.is_none() {
+                        if let Some(st) = active_work_thinking_started.take() {
+                            *duration_s = Some(st.elapsed().as_secs_f64());
+                        }
+                    }
+                }
+                let (kind, title, target_str) = parse_copilot_tool_spec(spec);
+                tool_start_times.insert(cid.clone(), Instant::now());
+                let tc = RecordedToolCall {
+                    id: cid.clone(),
+                    kind,
+                    title: title.clone(),
+                    target: target_str.clone(),
+                    status: "running".into(),
+                    duration_ms: None,
+                    output: None,
+                };
+                recorded_tools.push(tc.clone());
+                recorded_work.push(RecordedWorkEntry::Tool { tool: tc });
+                emit_copilot_delta(
+                    event_tx,
+                    StudioCopilotDeltaPayload {
+                        session_id: session_id_owned.clone(),
+                        role: "tool_call".into(),
+                        runtime_id: runtime_id_owned.clone(),
+                        model_id: model_id_opt.clone(),
+                        call_id: Some(cid.clone()),
+                        tool_name: Some(title),
+                        is_error: None,
+                        content: target_str.unwrap_or_else(|| spec.clone()),
+                    },
+                );
+            }
+            AgentEvent::ToolFinished((cid, is_err, out)) => {
+                let dur_ms = tool_start_times
+                    .remove(cid.as_str())
+                    .map(|t| t.elapsed().as_millis() as u64);
+                let clipped: String = out.chars().take(4000).collect();
+                let status = if *is_err { "error" } else { "done" }.to_string();
+                if let Some(tc) = recorded_tools.iter_mut().rev().find(|t| t.id == *cid) {
+                    tc.status = status.clone();
+                    tc.duration_ms = dur_ms;
+                    if !clipped.trim().is_empty() {
+                        tc.output = Some(clipped.clone());
+                    }
+                }
+                if let Some(RecordedWorkEntry::Tool { tool: tc }) = recorded_work
+                    .iter_mut()
+                    .rev()
+                    .find(|w| matches!(w, RecordedWorkEntry::Tool { tool } if tool.id == *cid))
+                {
+                    tc.status = status;
+                    tc.duration_ms = dur_ms;
+                    if !clipped.trim().is_empty() {
+                        tc.output = Some(clipped.clone());
+                    }
+                }
+                emit_copilot_delta(
+                    event_tx,
+                    StudioCopilotDeltaPayload {
+                        session_id: session_id_owned.clone(),
+                        role: "tool_result".into(),
+                        runtime_id: runtime_id_owned.clone(),
+                        model_id: model_id_opt.clone(),
+                        call_id: Some(cid.clone()),
+                        tool_name: None,
+                        is_error: Some(*is_err),
+                        content: clipped,
+                    },
+                );
+            }
+            AgentEvent::Completed(sum) => {
+                final_summary = sum.clone();
+            }
+            AgentEvent::Failed(f) => {
+                runtime_failure = Some(f.clone());
+            }
+            _ => {}
+        },
+    )
+    .await;
+
+    let interrupted = matches!(drain_res, Err(WatchdogError::Cancelled)) || *cancel_rx.borrow();
+
+    // 清理活跃句柄并保存最新 vendor_session_id
+    {
+        let mut map = sessions.lock().await;
+        if let Some(entry) = map.get_mut(&req.session_id) {
+            entry.active_cancel = None;
+            entry.active_runtime_session = None;
+            if let Some(sid) = new_vendor_sid {
+                entry.vendor_session_id = Some(sid);
+            }
+        }
+    }
+
+    if reply_buf.trim().is_empty() {
+        if let Some(sum) = final_summary.as_deref().filter(|s| !s.trim().is_empty()) {
+            reply_buf = sum.to_string();
+            recorded_work.push(RecordedWorkEntry::Text {
+                id: format!("txt-{}", recorded_work.len() + 1),
+                content: reply_buf.clone(),
+            });
+        }
+    }
+
+    let mut warnings = Vec::new();
+    if let Err(e) = drain_res {
+        if !interrupted {
+            warnings.push(e.to_string());
+        }
+    }
+    if let Some(f) = runtime_failure {
+        warnings.push(format!("运行时返回错误: {f}"));
+    }
+
+    let (proposed_yaml, proposal_valid, proposal_error, changes) =
+        resolve_candidate_yaml(&ws, &reply_buf);
+
+    if reply_buf.trim().is_empty() && proposed_yaml.is_some() {
+        reply_buf = if proposal_valid {
+            "已直接更新内置工作区草稿 `draft.workflow.yaml`，并通过静态 DAG 校验。".into()
+        } else {
+            "已更新 `draft.workflow.yaml`，但校验发现问题，请点击「让助手修复」。".into()
+        };
+    }
+
+    let thinking_duration_s = thinking_started_at.map(|st| {
+        let end = thinking_ended_at.unwrap_or_else(Instant::now);
+        end.saturating_duration_since(st).as_secs_f64()
+    });
+
+    Ok(StudioCopilotChatResponse {
+        session_id: req.session_id.clone(),
+        reply_markdown: reply_buf,
+        thinking: if thinking_buf.trim().is_empty() {
+            None
+        } else {
+            Some(thinking_buf)
+        },
+        thinking_duration_s,
+        tool_calls: recorded_tools
+            .into_iter()
+            .filter_map(|t| serde_json::to_value(t).ok())
+            .collect(),
+        work_entries: recorded_work
+            .into_iter()
+            .filter_map(|w| serde_json::to_value(w).ok())
+            .collect(),
+        runtime_id: cfg.runtime_id.clone(),
+        model_id: model_id_opt,
+        duration_ms: t0.elapsed().as_millis() as u64,
+        interrupted,
+        workspace_dir: ws.session_dir.display().to_string(),
+        proposed_yaml,
+        proposal_valid,
+        proposal_error,
+        changes,
+        warnings,
+        engine_used: format!("runtime:{}", cfg.runtime_id),
+    })
+}
+
+async fn fallback_deterministic_chat(
+    event_tx: &broadcast::Sender<WorkbenchEvent>,
+    ws: &PreparedStudioWorkspace,
+    req: &StudioCopilotChatRequest,
+    t0: Instant,
+    warning_msg: String,
+) -> Result<StudioCopilotChatResponse, String> {
+    let synth_req = StudioCopilotRequest {
+        instruction: req.message.clone(),
+        current_yaml: req.current_yaml.clone(),
+        runtime_id: req.runtime_id.clone(),
+        model_id: req.model_id.clone(),
+        prefer_llm: false,
+    };
+    let det = synthesize_workflow_deterministic(&synth_req, vec![warning_msg])?;
+    let _ = fs::write(&ws.draft_path, &det.proposed_yaml);
+
+    let mut reply = format!("{}。\n", det.summary);
+    if !det.changes.is_empty() {
+        reply.push_str("\n**主要变更：**\n");
+        for c in &det.changes {
+            reply.push_str(&format!("- {c}\n"));
+        }
+    }
+
+    emit_copilot_delta(
+        event_tx,
+        StudioCopilotDeltaPayload {
+            session_id: req.session_id.clone(),
+            role: "assistant".into(),
+            runtime_id: "deterministic".into(),
+            model_id: None,
+            call_id: None,
+            tool_name: None,
+            is_error: None,
+            content: reply.clone(),
+        },
+    );
+
+    Ok(StudioCopilotChatResponse {
+        session_id: req.session_id.clone(),
+        reply_markdown: reply.clone(),
+        thinking: None,
+        thinking_duration_s: None,
+        tool_calls: Vec::new(),
+        work_entries: vec![serde_json::json!({
+            "type": "text",
+            "id": "txt-1",
+            "content": reply,
+        })],
+        runtime_id: "deterministic".into(),
+        model_id: None,
+        duration_ms: t0.elapsed().as_millis() as u64,
+        interrupted: false,
+        workspace_dir: ws.session_dir.display().to_string(),
+        proposed_yaml: Some(det.proposed_yaml),
+        proposal_valid: true,
+        proposal_error: None,
+        changes: det.changes,
+        warnings: det.warnings,
+        engine_used: det.engine_used,
+    })
+}
+
+fn base64_decode_simple(input: &str) -> Result<Vec<u8>, ()> {
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.len() % 4 != 0 {
+        return Err(());
+    }
+    let val = |b: u8| -> Result<u8, ()> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(()),
+        }
+    };
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    for chunk in cleaned.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
 }

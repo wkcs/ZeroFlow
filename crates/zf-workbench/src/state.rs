@@ -51,6 +51,8 @@ pub struct WorkbenchBackend {
     engines: Mutex<HashMap<String, CachedWorkspace>>,
     pub(crate) runtime_commands_cache: Mutex<HashMap<(String, String), CachedRuntimeCommands>>,
     pub(crate) terminals: Mutex<HashMap<String, Arc<Mutex<crate::terminal::TerminalSession>>>>,
+    pub(crate) studio_copilot_sessions:
+        Mutex<HashMap<String, crate::copilot::StudioCopilotSessionState>>,
     pub(crate) event_tx: broadcast::Sender<WorkbenchEvent>,
     notify_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -175,6 +177,7 @@ impl WorkbenchBackend {
             engines: Mutex::new(HashMap::new()),
             runtime_commands_cache: Mutex::new(HashMap::new()),
             terminals: Mutex::new(HashMap::new()),
+            studio_copilot_sessions: Mutex::new(HashMap::new()),
             event_tx,
             notify_task: Mutex::new(Some(notify_task)),
         })

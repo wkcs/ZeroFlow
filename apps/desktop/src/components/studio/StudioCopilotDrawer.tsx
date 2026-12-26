@@ -1,29 +1,51 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import yaml from "js-yaml";
 import {
   AlertTriangle,
   ArrowRight,
   Bot,
   Check,
+  ChevronDown,
+  ChevronUp,
   Code2,
-  Cpu,
+  FolderGit2,
   GitCompare,
+  Loader2,
+  Maximize2,
+  Minimize2,
   Minus,
   Plus,
-  RefreshCw,
-  Wand2,
+  RotateCcw,
+  Sparkles,
+  Wrench,
   X,
 } from "lucide-react";
 import { api } from "../../api";
-import { formatShortcut, matchesShortcut } from "../../platform";
-import { Badge, Button, Checkbox, SegmentedControl, Select, Textarea, toast } from "../ui";
-import type { RuntimeView, StudioCopilotResult } from "../../types";
+import type {
+  RuntimeView,
+  SharedSkill,
+  StudioCopilotAttachment,
+  StudioCopilotDeltaPayload,
+  TranscriptItemRecord,
+} from "../../types";
+import { ChatComposer } from "../chat/ChatComposer";
+import { T3MessagesTimeline } from "../chat/T3MessagesTimeline";
+import {
+  inferToolKind,
+  type ChatAttachment,
+  type LiveStreamingTurn,
+  type ToolCallItem,
+} from "../chat/chatTypes";
+import { Badge, Button, toast } from "../ui";
 import type { StudioEdgeData, StudioNodeData, StudioWorkflowDoc } from "./studioModel";
 
 interface Props {
   open: boolean;
   currentYaml: string;
   runtimeConfigs: RuntimeView[];
+  sharedSkills?: SharedSkill[];
+  readOnly?: boolean;
+  onToggleOpen: (open: boolean) => void;
   onClose: () => void;
   onApplyYaml: (nextYaml: string, mode: "mutate" | "replace") => void;
 }
@@ -52,31 +74,34 @@ interface GraphDiffSummary {
   removedCount: number;
 }
 
-const QUICK_PROMPTS: { label: string; prompt: string; mode: "mutate" | "fresh" }[] = [
+interface CopilotProposal {
+  id: number;
+  proposedYaml: string;
+  baseYaml: string | null;
+  valid: boolean;
+  error: string | null;
+  changes: string[];
+  warnings: string[];
+  engineUsed: string;
+  applied: boolean;
+}
+
+const QUICK_PROMPTS: { label: string; prompt: string }[] = [
   {
     label: "安全边界审计 + 门禁",
     prompt: "在交付前新增安全边界审计与合规门禁节点，要求强制人工评审通过后才可结束",
-    mode: "mutate",
   },
   {
     label: "开发节点升级动态并行",
     prompt: "将核心开发实现节点升级为动态并行裂化，开启 Worktree 隔离与 PlanGate 审批",
-    mode: "mutate",
   },
   {
     label: "开启过夜无人值守自愈",
     prompt: "开启无人值守过夜自愈策略，支持自动退避重试、备用模型降级与阻塞外部告警",
-    mode: "mutate",
-  },
-  {
-    label: "性能压测 + 灰度发布",
-    prompt: "补充自动化测试验收、性能压测基准验证与灰度发布回滚校验节点",
-    mode: "mutate",
   },
   {
     label: "从零生成微服务交付流",
     prompt: "从零生成微服务工程交付流，包含技术方案设计、并发实现、安全边界审计、自动化测试与灰度发布",
-    mode: "fresh",
   },
 ];
 
@@ -123,9 +148,7 @@ function computeVisualGraphDiff(
       nodeDiffs.push({ id, name: n.name || id, kind: "added", details });
     } else {
       const details: string[] = [];
-      if ((prev.name || "") !== (n.name || "")) {
-        details.push(`名称: ${prev.name} → ${n.name}`);
-      }
+      if ((prev.name || "") !== (n.name || "")) details.push(`名称: ${prev.name} → ${n.name}`);
       if (Boolean(prev.dynamic) !== Boolean(n.dynamic)) {
         details.push(`动态裂化: ${prev.dynamic ? "开" : "关"} → ${n.dynamic ? "开" : "关"}`);
       }
@@ -206,10 +229,7 @@ function computeVisualGraphDiff(
 
   const afterRes = afterObj?.resilience as Record<string, unknown> | undefined;
   const beforeRes = beforeObj?.resilience as Record<string, unknown> | undefined;
-  if (
-    afterRes &&
-    JSON.stringify(beforeRes ?? {}) !== JSON.stringify(afterRes ?? {})
-  ) {
+  if (afterRes && JSON.stringify(beforeRes ?? {}) !== JSON.stringify(afterRes ?? {})) {
     metaChanges.push(
       `容错自愈：重试 ${String(afterRes.max_auto_retries ?? 0)} 次 · 失活 ${String(
         afterRes.stall_timeout_secs ?? 300
@@ -227,280 +247,658 @@ function computeVisualGraphDiff(
   };
 }
 
+/** 将后端流式增量合并到与项目对话一致的 LiveStreamingTurn 状态中 */
+function applyStudioDelta(
+  prev: LiveStreamingTurn | null,
+  d: StudioCopilotDeltaPayload
+): LiveStreamingTurn {
+  const next: LiveStreamingTurn = prev
+    ? {
+        ...prev,
+        tool_calls: prev.tool_calls.map((t) => ({ ...t })),
+        child_nodes: [...prev.child_nodes],
+        work_entries: prev.work_entries.map((w) =>
+          w.kind === "tool" ? { ...w, tool: { ...w.tool } } : { ...w }
+        ),
+        warnings: [...prev.warnings],
+      }
+    : {
+        runtime_id: d.runtime_id,
+        model_id: d.model_id ?? null,
+        startedAt: Date.now(),
+        thinking: "",
+        thinkingStartedAt: null,
+        thinkingDoneAt: null,
+        tool_calls: [],
+        child_nodes: [],
+        work_entries: [],
+        content: "",
+        statusText: null,
+        warnings: [],
+      };
+
+  if (d.model_id) next.model_id = d.model_id;
+
+  if (d.role === "thinking") {
+    if (next.thinkingStartedAt == null) next.thinkingStartedAt = Date.now();
+    next.thinking += d.content;
+    const last = next.work_entries[next.work_entries.length - 1];
+    if (last && last.kind === "thinking") {
+      last.content += d.content;
+    } else {
+      next.work_entries.push({
+        kind: "thinking",
+        id: `th-${next.work_entries.length + 1}`,
+        content: d.content,
+        startedAt: Date.now(),
+      });
+    }
+  } else if (d.role === "assistant") {
+    if (next.thinkingStartedAt != null && next.thinkingDoneAt == null) {
+      next.thinkingDoneAt = Date.now();
+    }
+    const last = next.work_entries[next.work_entries.length - 1];
+    if (last && last.kind === "thinking" && !last.duration_s && last.startedAt) {
+      last.doneAt = Date.now();
+      last.duration_s = Math.max(0.1, (last.doneAt - last.startedAt) / 1000);
+    }
+    next.content += d.content;
+    const tail = next.work_entries[next.work_entries.length - 1];
+    if (tail && tail.kind === "text") {
+      tail.content += d.content;
+    } else {
+      next.work_entries.push({
+        kind: "text",
+        id: `txt-${next.work_entries.length + 1}`,
+        content: d.content,
+      });
+    }
+  } else if (d.role === "tool_call") {
+    const last = next.work_entries[next.work_entries.length - 1];
+    if (last && last.kind === "thinking" && !last.duration_s && last.startedAt) {
+      last.doneAt = Date.now();
+      last.duration_s = Math.max(0.1, (last.doneAt - last.startedAt) / 1000);
+    }
+    const callId = d.call_id || `tool-${next.tool_calls.length + 1}`;
+    const title = d.tool_name || "Tool";
+    const tool: ToolCallItem = {
+      id: callId,
+      kind: inferToolKind(title),
+      title,
+      target: d.content || undefined,
+      status: "running",
+    };
+    next.tool_calls.push(tool);
+    next.work_entries.push({ kind: "tool", id: callId, tool });
+  } else if (d.role === "tool_result") {
+    const callId = d.call_id;
+    const status = d.is_error ? "error" : "done";
+    const found = [...next.tool_calls].reverse().find((t) => !callId || t.id === callId);
+    if (found) {
+      found.status = status;
+      if (d.content) found.output = d.content;
+    }
+    const entry = [...next.work_entries]
+      .reverse()
+      .find((w) => w.kind === "tool" && (!callId || w.tool.id === callId));
+    if (entry && entry.kind === "tool") {
+      entry.tool.status = status;
+      if (d.content) entry.tool.output = d.content;
+    }
+  }
+
+  return next;
+}
+
+/** 将后端返回的 work_entries 归一化为 T3MessagesTimeline 支持的 entry_kind 结构 */
+function normalizeRawWorkEntries(raw: unknown[]): unknown[] {
+  return raw
+    .map((item, idx) => {
+      if (!item || typeof item !== "object") return null;
+      const obj = item as Record<string, unknown>;
+      const kind = String(obj.entry_kind ?? obj.type ?? "");
+      if (kind === "thinking") {
+        return {
+          entry_kind: "thinking",
+          id: obj.id ?? `th-${idx + 1}`,
+          content: String(obj.content ?? ""),
+          duration_s: typeof obj.duration_s === "number" ? obj.duration_s : undefined,
+        };
+      }
+      if (kind === "tool" && obj.tool && typeof obj.tool === "object") {
+        return { entry_kind: "tool", tool: obj.tool };
+      }
+      if (kind === "text") {
+        return {
+          entry_kind: "text",
+          id: obj.id ?? `txt-${idx + 1}`,
+          content: String(obj.content ?? ""),
+        };
+      }
+      if (kind === "system") {
+        return {
+          entry_kind: "system",
+          id: obj.id ?? `sys-${idx + 1}`,
+          content: String(obj.content ?? ""),
+          is_error: Boolean(obj.is_error),
+        };
+      }
+      return null;
+    })
+    .filter(Boolean);
+}
+
+/**
+ * 编排工坊右下角悬浮智能体气泡 + 类项目对话悬浮窗口。
+ * 后端在 ZeroFlow 内置工作区（`$ZEROFLOW_HOME/studio_workspace/`）中携带内置 `zf-workflow-studio` 技能运行。
+ */
 export function StudioCopilotDrawer({
   open,
   currentYaml,
   runtimeConfigs,
+  sharedSkills = [],
+  readOnly = false,
+  onToggleOpen,
   onClose,
   onApplyYaml,
 }: Props) {
-  const [instruction, setInstruction] = useState("");
-  const [mode, setMode] = useState<"mutate" | "fresh">("mutate");
-  const [preferLlm, setPreferLlm] = useState(false);
+  const [sessionId, setSessionId] = useState(() => `studio-${Date.now().toString(36)}`);
+  const [expanded, setExpanded] = useState(false);
+  const [messages, setMessages] = useState<TranscriptItemRecord[]>([]);
+  const [liveTurn, setLiveTurn] = useState<LiveStreamingTurn | null>(null);
+  const [isBusy, setIsBusy] = useState(false);
+  const [workspaceDir, setWorkspaceDir] = useState<string>(
+    "~/.zeroflow/studio_workspace"
+  );
+  const [proposal, setProposal] = useState<CopilotProposal | null>(null);
+  const [proposalExpanded, setProposalExpanded] = useState(false);
+  const [showYamlPreview, setShowYamlPreview] = useState(false);
+  const [hasUnreadProposal, setHasUnreadProposal] = useState(false);
+  const nextMsgIdRef = useRef(1);
+  const openRef = useRef(open);
+  openRef.current = open;
+
   const readyRuntimes = useMemo(
     () => runtimeConfigs.filter((r) => r.enabled && r.status === "ready"),
     [runtimeConfigs]
   );
-  const [selectedRuntime, setSelectedRuntime] = useState<string>(
-    readyRuntimes[0]?.runtime_id ?? ""
+
+  const [selectedRuntimeId, setSelectedRuntimeId] = useState<string>(
+    () => readyRuntimes[0]?.runtime_id ?? runtimeConfigs[0]?.runtime_id ?? ""
   );
-  const [generating, setGenerating] = useState(false);
-  const [result, setResult] = useState<StudioCopilotResult | null>(null);
-  const [showYamlPreview, setShowYamlPreview] = useState(false);
+  const [selectedModelId, setSelectedModelId] = useState<string>(
+    () =>
+      readyRuntimes[0]?.default_model ??
+      readyRuntimes[0]?.scan?.models?.[0]?.id ??
+      runtimeConfigs[0]?.default_model ??
+      ""
+  );
+  const [selectedEffort, setSelectedEffort] = useState<string>(
+    () => readyRuntimes[0]?.default_reasoning_effort ?? ""
+  );
+
+  // 当运行时列表首次就绪且尚未选择时自动补默认
+  useEffect(() => {
+    if (!selectedRuntimeId && readyRuntimes.length > 0) {
+      const first = readyRuntimes[0];
+      setSelectedRuntimeId(first.runtime_id);
+      setSelectedModelId(first.default_model ?? first.scan?.models?.[0]?.id ?? "");
+      setSelectedEffort(first.default_reasoning_effort ?? "");
+    }
+  }, [readyRuntimes, selectedRuntimeId]);
+
+  // 订阅流式增量事件
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void api
+      .onStudioCopilotDelta((payload) => {
+        if (disposed || payload.session_id !== sessionId) return;
+        setLiveTurn((prev) => applyStudioDelta(prev, payload));
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [sessionId]);
 
   const graphDiff = useMemo(() => {
-    if (!result) return null;
-    return computeVisualGraphDiff(mode === "mutate" ? currentYaml : null, result.proposed_yaml);
-  }, [currentYaml, mode, result]);
+    if (!proposal || !proposal.valid) return null;
+    return computeVisualGraphDiff(proposal.baseYaml, proposal.proposedYaml);
+  }, [proposal]);
 
-  if (!open) return null;
+  const appendMessage = useCallback(
+    (role: "human" | "assistant" | "system", content: string, metadata: Record<string, unknown>, runtimeId?: string, modelId?: string | null) => {
+      const id = nextMsgIdRef.current++;
+      const rec: TranscriptItemRecord = {
+        id,
+        flow_id: sessionId,
+        channel: "studio_copilot",
+        node_key: null,
+        attempt: 1,
+        role,
+        runtime_id: runtimeId ?? null,
+        model_id: modelId ?? null,
+        content,
+        metadata_json: JSON.stringify(metadata),
+        created_at: new Date().toISOString(),
+      };
+      setMessages((prev) => [...prev, rec]);
+    },
+    [sessionId]
+  );
 
-  const handleGenerate = async (overridePrompt?: string, overrideMode?: "mutate" | "fresh") => {
-    const promptText = (overridePrompt ?? instruction).trim();
-    const targetMode = overrideMode ?? mode;
-    if (!promptText) {
-      toast.warn("请输入编排指令或点击下方工程模板快捷词");
+  const handleSend = useCallback(
+    async ({ text, attachments }: { text: string; attachments: ChatAttachment[] }) => {
+      const trimmed = text.trim();
+      if (!trimmed || isBusy) return;
+
+      appendMessage("human", trimmed, { attachments });
+      setIsBusy(true);
+      setLiveTurn({
+        runtime_id: selectedRuntimeId || "studio-copilot",
+        model_id: selectedModelId || null,
+        startedAt: Date.now(),
+        thinking: "",
+        thinkingStartedAt: null,
+        thinkingDoneAt: null,
+        tool_calls: [],
+        child_nodes: [],
+        work_entries: [],
+        content: "",
+        statusText: null,
+        warnings: [],
+      });
+
+      const wireAttachments: StudioCopilotAttachment[] = attachments.map((a) => ({
+        name: a.name,
+        mime_type: a.mime || "application/octet-stream",
+        content_base64: a.dataBase64 ?? null,
+        text_preview: a.textPreview ?? null,
+        path: a.relative_path ?? null,
+      }));
+
+      try {
+        const res = await api.studioCopilotChat({
+          session_id: sessionId,
+          message: trimmed,
+          current_yaml: currentYaml,
+          runtime_id: selectedRuntimeId || null,
+          model_id: selectedModelId || null,
+          reasoning_effort: selectedEffort || null,
+          attachments: wireAttachments,
+        });
+
+        setWorkspaceDir(res.workspace_dir);
+        setLiveTurn(null);
+
+        const metadata: Record<string, unknown> = {
+          model_id: res.model_id ?? undefined,
+          duration_ms: res.duration_ms,
+          interrupted: res.interrupted,
+          tool_calls: res.tool_calls,
+          work_entries: normalizeRawWorkEntries(res.work_entries),
+          thinking: res.thinking
+            ? {
+                content: res.thinking,
+                duration_s: res.thinking_duration_s ?? undefined,
+              }
+            : undefined,
+        };
+        appendMessage(
+          "assistant",
+          res.reply_markdown || (res.interrupted ? "已中止本轮编排推理。" : ""),
+          metadata,
+          res.runtime_id,
+          res.model_id
+        );
+
+        if (res.proposed_yaml) {
+          setProposal({
+            id: Date.now(),
+            proposedYaml: res.proposed_yaml,
+            baseYaml: currentYaml,
+            valid: res.proposal_valid,
+            error: res.proposal_error ?? null,
+            changes: res.changes,
+            warnings: res.warnings,
+            engineUsed: res.engine_used,
+            applied: false,
+          });
+          setProposalExpanded(true);
+          if (!openRef.current) setHasUnreadProposal(true);
+        } else if (res.warnings.length > 0) {
+          toast.warn(res.warnings[0]);
+        }
+      } catch (err) {
+        setLiveTurn(null);
+        appendMessage(
+          "system",
+          `编排助手调用失败：${String(err)}`,
+          { is_error: true },
+          selectedRuntimeId || undefined,
+          selectedModelId || null
+        );
+      } finally {
+        setIsBusy(false);
+      }
+    },
+    [appendMessage, currentYaml, isBusy, selectedEffort, selectedModelId, selectedRuntimeId, sessionId]
+  );
+
+  const handleInterrupt = useCallback(() => {
+    void api.studioCopilotInterrupt(sessionId).catch(() => {});
+  }, [sessionId]);
+
+  const handleResetSession = useCallback(async () => {
+    await api.studioCopilotReset(sessionId).catch(() => {});
+    setMessages([]);
+    setLiveTurn(null);
+    setProposal(null);
+    setProposalExpanded(false);
+    setShowYamlPreview(false);
+    setHasUnreadProposal(false);
+    setIsBusy(false);
+    setSessionId(`studio-${Date.now().toString(36)}`);
+    toast.info("已开启新的编排助手会话");
+  }, [sessionId]);
+
+  const handleApplyProposal = useCallback(() => {
+    if (!proposal || !proposal.valid) return;
+    if (readOnly) {
+      toast.warn("当前为只读内置模板，请先在顶栏点击「派生副本」后再应用修改");
       return;
     }
-    setGenerating(true);
-    try {
-      const res = await api.studioCopilotGenerate({
-        instruction: promptText,
-        current_yaml: targetMode === "mutate" ? currentYaml : null,
-        runtime_id: preferLlm && selectedRuntime ? selectedRuntime : null,
-        prefer_llm: preferLlm,
-      });
-      setResult(res);
-      toast.ok("已生成工作流图变更提案，请预览 Diff 后应用");
-    } catch (e) {
-      toast.err(`AI 编排提案生成失败：${String(e)}`);
-    } finally {
-      setGenerating(false);
-    }
-  };
+    onApplyYaml(proposal.proposedYaml, "mutate");
+    setProposal((prev) => (prev ? { ...prev, applied: true } : null));
+    setProposalExpanded(false);
+    toast.ok("已将提案应用到画布（支持撤销）");
+  }, [onApplyYaml, proposal, readOnly]);
 
-  const handleApply = () => {
-    if (!result) return;
-    onApplyYaml(result.proposed_yaml, mode === "fresh" ? "replace" : "mutate");
-    toast.ok(`已应用编排变更到画布（可按 ${formatShortcut("studioUndo")} 撤销）`);
-    setResult(null);
-    onClose();
+  const handleToggleBubble = () => {
+    const next = !open;
+    if (next) setHasUnreadProposal(false);
+    onToggleOpen(next);
   };
 
   return (
-    <div className="zf-copilot-drawer" role="region" aria-label="编排助手">
-      <div className="zf-copilot-head">
-        <div className="zf-copilot-title-row">
-          <Bot size={15} strokeWidth={1.5} />
-          <strong>编排助手</strong>
-        </div>
-        <Button variant="ghost" size="icon" aria-label="关闭编排助手" onClick={onClose}>
-          <X size={14} strokeWidth={1.5} />
-        </Button>
-      </div>
-
-      <div className="zf-copilot-body">
-        <div className="zf-copilot-mode-bar">
-          <SegmentedControl<"mutate" | "fresh">
-            value={mode}
-            onChange={setMode}
-            options={[
-              { value: "mutate", label: "演化当前图" },
-              { value: "fresh", label: "从零生成" },
-            ]}
-          />
-
-          <Checkbox
-            checked={preferLlm}
-            onChange={setPreferLlm}
-            label={
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                <Cpu size={12} strokeWidth={1.5} />
-                <span>使用本地模型</span>
+    <>
+      {/* 悬浮智能体对话窗口 */}
+      {open && (
+        <div
+          className={`zf-studio-copilot-popover zf-popover-in ${expanded ? "is-expanded" : ""}`.trim()}
+          role="dialog"
+          aria-label="编排工坊智能体助手"
+        >
+          <div className="zf-studio-copilot-header">
+            <div className="zf-studio-copilot-header-left">
+              <span className="zf-studio-copilot-avatar">
+                <Bot size={14} strokeWidth={1.7} />
               </span>
-            }
-          />
-        </div>
-
-        {preferLlm && (
-          <div className="zf-copilot-runtime-row">
-            <span className="zf-copilot-hint">推理 Runtime：</span>
-            <Select
-              value={selectedRuntime}
-              onChange={(e) => setSelectedRuntime(e.target.value)}
-            >
-              <option value="">自动选择就绪 CLI（Claude / Codex）</option>
-              {readyRuntimes.map((rt) => (
-                <option key={rt.runtime_id} value={rt.runtime_id}>
-                  {rt.display_name} ({rt.runtime_id})
-                </option>
-              ))}
-            </Select>
-          </div>
-        )}
-
-        <div className="zf-copilot-chips">
-          {QUICK_PROMPTS.map((qp) => (
-            <button
-              key={qp.label}
-              type="button"
-              className="zf-copilot-chip"
-              onClick={() => {
-                setInstruction(qp.prompt);
-                setMode(qp.mode);
-              }}
-            >
-              <Wand2 size={11} />
-              <span>{qp.label}</span>
-            </button>
-          ))}
-        </div>
-
-        <Textarea
-          rows={3}
-          placeholder="描述要调整或新增的流程节点"
-          value={instruction}
-          onChange={(e) => setInstruction(e.target.value)}
-          onKeyDown={(e) => {
-            if (matchesShortcut(e, "copilotGenerate")) {
-              e.preventDefault();
-              void handleGenerate();
-            }
-          }}
-        />
-
-        <div className="zf-copilot-action-row">
-          <span className="zf-copilot-hint">{formatShortcut("copilotGenerate")} 生成</span>
-          <Button
-            variant="primary"
-            size="md"
-            disabled={generating || !instruction.trim()}
-            onClick={() => void handleGenerate()}
-          >
-            {generating ? <RefreshCw size={14} strokeWidth={1.5} className="zf-spin" /> : <Bot size={14} strokeWidth={1.5} />}
-            {generating ? "生成中..." : "生成变更"}
-          </Button>
-        </div>
-
-        {result && graphDiff && (
-          <div className="zf-copilot-diff-card">
-            <div className="zf-copilot-diff-header">
-              <div className="zf-copilot-diff-title">
-                <GitCompare size={14} style={{ color: "var(--zf-accent)" }} />
-                <span>可视化拓扑 Diff 预览</span>
-                <Badge variant="neutral">{result.engine_used}</Badge>
-              </div>
-              <div className="zf-copilot-diff-badges">
-                {graphDiff.addedCount > 0 && (
-                  <Badge variant="ok">+{graphDiff.addedCount} 节点</Badge>
-                )}
-                {graphDiff.modifiedCount > 0 && (
-                  <Badge variant="warn">~{graphDiff.modifiedCount} 修改</Badge>
-                )}
-                {graphDiff.removedCount > 0 && (
-                  <Badge variant="err">-{graphDiff.removedCount} 删除</Badge>
-                )}
-                {graphDiff.edges.length > 0 && (
-                  <Badge variant="info">{graphDiff.edges.length} 边变更</Badge>
-                )}
-              </div>
+              <strong>编排助手</strong>
+              <Badge variant="accent">zf-workflow-studio</Badge>
+              <span
+                className="zf-studio-copilot-ws-pill zf-mono"
+                title={`内置编排工作区：${workspaceDir}`}
+              >
+                <FolderGit2 size={11} />
+                内置工作区
+              </span>
             </div>
-
-            <div className="zf-copilot-diff-summary">{result.summary}</div>
-
-            {result.warnings.length > 0 && (
-              <div className="zf-copilot-warnings">
-                {result.warnings.map((w, i) => (
-                  <div key={i} className="zf-copilot-warning-item">
-                    <AlertTriangle size={12} />
-                    <span>{w}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {graphDiff.metaChanges.length > 0 && (
-              <div className="zf-copilot-meta-diffs">
-                {graphDiff.metaChanges.map((m, i) => (
-                  <div key={i} className="zf-copilot-meta-pill">
-                    <GitCompare size={11} />
-                    <span>{m}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {graphDiff.nodes.length > 0 && (
-              <div className="zf-copilot-diff-list">
-                {graphDiff.nodes.map((nd) => (
-                  <div key={`${nd.kind}-${nd.id}`} className={`zf-copilot-diff-node is-${nd.kind}`}>
-                    <div className="zf-copilot-diff-node-head">
-                      <span className="zf-copilot-diff-op">
-                        {nd.kind === "added" ? (
-                          <Plus size={12} />
-                        ) : nd.kind === "removed" ? (
-                          <Minus size={12} />
-                        ) : (
-                          <span>~</span>
-                        )}
-                      </span>
-                      <strong>{nd.name}</strong>
-                      <code className="zf-mono zf-studio-id-chip">{nd.id}</code>
-                    </div>
-                    {nd.details.length > 0 && (
-                      <div className="zf-copilot-diff-node-details">
-                        {nd.details.map((d, idx) => (
-                          <span key={idx} className="zf-copilot-detail-tag">
-                            {d}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {graphDiff.edges.length > 0 && (
-              <div className="zf-copilot-edge-diffs">
-                {graphDiff.edges.map((ed) => (
-                  <div key={`${ed.kind}-${ed.key}`} className={`zf-copilot-edge-item is-${ed.kind}`}>
-                    <span className="zf-copilot-edge-sign">{ed.kind === "added" ? "+" : "-"}</span>
-                    <code className="zf-mono">{ed.source}</code>
-                    <ArrowRight size={11} />
-                    <code className="zf-mono">{ed.target}</code>
-                    {ed.output !== "next" && <Badge variant="neutral">{ed.output}</Badge>}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <div className="zf-copilot-yaml-toggle-row">
+            <div className="zf-studio-copilot-header-actions">
               <Button
                 variant="ghost"
-                size="xs"
-                onClick={() => setShowYamlPreview((v) => !v)}
+                size="icon"
+                title="新对话（清空内置会话上下文）"
+                aria-label="新对话"
+                disabled={isBusy}
+                onClick={() => void handleResetSession()}
               >
-                <Code2 size={12} />
-                {showYamlPreview ? "收起生成 YAML" : "展开查看完整 YAML"}
+                <RotateCcw size={13} strokeWidth={1.6} />
               </Button>
-            </div>
-
-            {showYamlPreview && (
-              <pre className="zf-copilot-yaml-pre zf-mono">{result.proposed_yaml}</pre>
-            )}
-
-            <div className="zf-copilot-diff-footer">
-              <Button variant="ghost" size="sm" onClick={() => setResult(null)}>
-                丢弃提案
+              <Button
+                variant="ghost"
+                size="icon"
+                title={expanded ? "还原尺寸" : "放大窗口"}
+                aria-label={expanded ? "还原尺寸" : "放大窗口"}
+                onClick={() => setExpanded((v) => !v)}
+              >
+                {expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
               </Button>
-              <Button variant="primary" size="sm" onClick={handleApply}>
-                <Check size={14} /> 应用到画布 ({formatShortcut("studioUndo")})
+              <Button
+                variant="ghost"
+                size="icon"
+                title="收起到气泡"
+                aria-label="收起"
+                onClick={onClose}
+              >
+                <X size={14} />
               </Button>
             </div>
           </div>
+
+          {/* 对话时间线（与项目会话共用 T3MessagesTimeline） */}
+          <div className="zf-studio-copilot-timeline">
+            {messages.length === 0 && !liveTurn ? (
+              <div className="zf-studio-copilot-empty">
+                <div className="zf-studio-copilot-empty-icon">
+                  <Sparkles size={18} strokeWidth={1.6} />
+                </div>
+                <div className="zf-studio-copilot-empty-title">在内置编排工作区中编辑画布</div>
+                <div className="zf-studio-copilot-empty-desc">
+                  助手持有 <code>zf-workflow-studio</code> 技能与当前环境资产清单，可直接读取并修改{" "}
+                  <code>draft.workflow.yaml</code>。
+                </div>
+                <div className="zf-studio-copilot-quick-grid">
+                  {QUICK_PROMPTS.map((q) => (
+                    <button
+                      key={q.label}
+                      type="button"
+                      className="zf-copilot-chip"
+                      disabled={isBusy}
+                      onClick={() => void handleSend({ text: q.prompt, attachments: [] })}
+                    >
+                      {q.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <T3MessagesTimeline
+                items={messages}
+                liveTurn={liveTurn}
+                emptyTitle="开始编排对话"
+                readOnly
+              />
+            )}
+          </div>
+
+          {/* 可视化画布变更提案停靠卡片 */}
+          {proposal && (
+            <div
+              className={`zf-studio-copilot-proposal ${!proposal.valid ? "is-invalid" : ""} ${
+                proposal.applied ? "is-applied" : ""
+              }`.trim()}
+            >
+              <button
+                type="button"
+                className="zf-studio-copilot-proposal-bar"
+                onClick={() => setProposalExpanded((v) => !v)}
+              >
+                <span className="zf-copilot-diff-title">
+                  {!proposal.valid ? (
+                    <AlertTriangle size={13} style={{ color: "var(--zf-err)" }} />
+                  ) : proposal.applied ? (
+                    <Check size={13} style={{ color: "var(--zf-ok)" }} />
+                  ) : (
+                    <GitCompare size={13} style={{ color: "var(--zf-accent)" }} />
+                  )}
+                  <span>
+                    {!proposal.valid
+                      ? "草稿校验未通过"
+                      : proposal.applied
+                      ? "提案已应用到画布"
+                      : "工作流变更提案"}
+                  </span>
+                </span>
+                <span className="zf-copilot-diff-badges">
+                  {proposal.valid && graphDiff && (
+                    <>
+                      {graphDiff.addedCount > 0 && <Badge variant="ok">+{graphDiff.addedCount}</Badge>}
+                      {graphDiff.modifiedCount > 0 && <Badge variant="warn">~{graphDiff.modifiedCount}</Badge>}
+                      {graphDiff.removedCount > 0 && <Badge variant="err">-{graphDiff.removedCount}</Badge>}
+                    </>
+                  )}
+                  {proposalExpanded ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+                </span>
+              </button>
+
+              {proposalExpanded && (
+                <div className="zf-studio-copilot-proposal-body">
+                  {!proposal.valid && proposal.error && (
+                    <div className="zf-copilot-warning-item">
+                      <AlertTriangle size={12} />
+                      <span>{proposal.error}</span>
+                    </div>
+                  )}
+                  {proposal.warnings.length > 0 && (
+                    <div className="zf-copilot-warnings">
+                      {proposal.warnings.map((w, i) => (
+                        <div key={i} className="zf-copilot-warning-item">
+                          <AlertTriangle size={12} />
+                          <span>{w}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {graphDiff && graphDiff.nodes.length > 0 && (
+                    <div className="zf-copilot-diff-list">
+                      {graphDiff.nodes.map((nd) => (
+                        <div key={`${nd.kind}-${nd.id}`} className={`zf-copilot-diff-node is-${nd.kind}`}>
+                          <div className="zf-copilot-diff-node-head">
+                            <span className="zf-copilot-diff-op">
+                              {nd.kind === "added" ? <Plus size={12} /> : nd.kind === "removed" ? <Minus size={12} /> : "~"}
+                            </span>
+                            <strong>{nd.name}</strong>
+                            <code className="zf-mono zf-studio-id-chip">{nd.id}</code>
+                          </div>
+                          {nd.details.length > 0 && (
+                            <div className="zf-copilot-diff-node-details">
+                              {nd.details.map((d, idx) => (
+                                <span key={idx} className="zf-copilot-detail-tag">
+                                  {d}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {graphDiff && graphDiff.edges.length > 0 && (
+                    <div className="zf-copilot-edge-diffs">
+                      {graphDiff.edges.slice(0, 8).map((ed) => (
+                        <div key={`${ed.kind}-${ed.key}`} className={`zf-copilot-edge-item is-${ed.kind}`}>
+                          <span className="zf-copilot-edge-sign">{ed.kind === "added" ? "+" : "-"}</span>
+                          <code className="zf-mono">{ed.source}</code>
+                          <ArrowRight size={11} />
+                          <code className="zf-mono">{ed.target}</code>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="zf-copilot-yaml-toggle-row">
+                    <Button variant="ghost" size="xs" onClick={() => setShowYamlPreview((v) => !v)}>
+                      <Code2 size={12} />
+                      {showYamlPreview ? "收起 YAML" : "查看 YAML"}
+                    </Button>
+                    <Badge variant="neutral" mono>
+                      {proposal.engineUsed}
+                    </Badge>
+                  </div>
+                  {showYamlPreview && (
+                    <pre className="zf-copilot-yaml-pre zf-mono">{proposal.proposedYaml}</pre>
+                  )}
+
+                  <div className="zf-copilot-diff-footer">
+                    <Button variant="ghost" size="xs" onClick={() => setProposal(null)}>
+                      关闭提案
+                    </Button>
+                    {proposal.valid ? (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={proposal.applied}
+                        onClick={handleApplyProposal}
+                      >
+                        <Check size={13} /> {proposal.applied ? "已应用" : "应用到画布"}
+                      </Button>
+                    ) : (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={isBusy}
+                        onClick={() =>
+                          void handleSend({
+                            text: `刚才的 draft.workflow.yaml 静态校验失败，错误信息如下，请修正使其通过 zeroflow/v1 校验：\n${proposal.error ?? "未知错误"}`,
+                            attachments: [],
+                          })
+                        }
+                      >
+                        <Wrench size={13} /> 让助手修复
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 底部输入区（与项目会话共用 ChatComposer） */}
+          <div className="zf-studio-copilot-composer">
+            <ChatComposer
+              runtimeConfigs={runtimeConfigs}
+              selectedRuntimeId={selectedRuntimeId}
+              selectedModelId={selectedModelId}
+              selectedEffort={selectedEffort}
+              sharedSkills={sharedSkills}
+              onSelectModel={(rt, model, eff) => {
+                setSelectedRuntimeId(rt);
+                setSelectedModelId(model);
+                if (eff !== undefined) setSelectedEffort(eff);
+              }}
+              onSelectEffort={setSelectedEffort}
+              onSend={handleSend}
+              onClearSession={handleResetSession}
+              onInterrupt={handleInterrupt}
+              isBusy={isBusy}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* 画布右下角悬浮智能体气泡 */}
+      <button
+        type="button"
+        className={`zf-studio-copilot-fab ${open ? "is-open" : ""} ${isBusy ? "is-busy" : ""}`.trim()}
+        title={open ? "收起编排助手" : "打开编排助手（在内置工作区中编辑画布）"}
+        aria-label="编排助手"
+        onClick={handleToggleBubble}
+      >
+        {isBusy ? (
+          <Loader2 size={20} strokeWidth={1.8} className="zf-spin" />
+        ) : open ? (
+          <ChevronDown size={20} strokeWidth={1.8} />
+        ) : (
+          <Bot size={20} strokeWidth={1.8} />
         )}
-      </div>
-    </div>
+        {hasUnreadProposal && !open && <span className="zf-studio-copilot-fab-dot" aria-hidden="true" />}
+      </button>
+    </>
   );
 }

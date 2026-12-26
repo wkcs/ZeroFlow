@@ -1292,7 +1292,11 @@ export function App() {
       </aside>
 
       <main className="zf-main-shell">
-        <div className={`zf-content-viewport ${tab === "flow" ? "is-flow-viewport" : ""}`.trim()}>
+        <div
+          className={`zf-content-viewport ${
+            tab === "flow" || tab === "studio" ? "is-flow-viewport" : ""
+          }`.trim()}
+        >
           {tab === "tower" && (
             <div key="tower" className="zf-view-enter">
             <ControlTowerView
