@@ -1294,14 +1294,7 @@ export function App() {
       <main className="zf-main-shell">
         <div
           className={`zf-content-viewport ${
-            tab === "flow" ||
-            tab === "studio" ||
-            tab === "approvals" ||
-            tab === "market" ||
-            tab === "settings" ||
-            tab === "ops"
-              ? "is-flow-viewport"
-              : ""
+            tab === "flow" || tab === "studio" ? "is-flow-viewport" : ""
           }`.trim()}
         >
           {tab === "tower" && (

@@ -42,8 +42,8 @@
   --zf-card-pad: 16px;
   --zf-panel-pad-x: 16px;
   --zf-panel-pad-y: 12px;
-  --zf-content-pad: 20px;
-  --zf-gap: 12px;
+  --zf-content-pad: 8px;
+  --zf-gap: 8px;
 
   /* 统一动效曲线 */
   --zf-ease: cubic-bezier(0.22, 1, 0.36, 1);
@@ -63,8 +63,8 @@
   --zf-card-pad: 12px;
   --zf-panel-pad-x: 12px;
   --zf-panel-pad-y: 8px;
-  --zf-content-pad: 16px;
-  --zf-gap: 8px;
+  --zf-content-pad: 6px;
+  --zf-gap: 6px;
 }
 
 [data-os="macos"][data-density="compact"] {

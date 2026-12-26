@@ -1,28 +1,30 @@
-# 05 核心内置 Agent、Skills、MCP、CLI 与 Hook 规范
+# 05 核心内置 Agent、Skills、CLI、极简 UI MCP 与 Hook 规范
 
-> **v3 设计原则（[ADR-009](../adr/ADR-009-极简内置核心与工作流插件资产边界.md)）**：
-> 1. **极简内置，全员默认启用**：ZeroFlow Core **只内置支撑工作流运行与编排的最基础 MCP、Skill、Hook 与基础 Agent**；内置 MCP、核心 Skill 与强制 Hook 对**所有 Agent 自动默认启用**，无需在工作流或自定义 Agent 中重复声明；
-> 2. **领域能力全量插件化**：所有特定领域工作流（如软件研发流 `feature-delivery`、`hotfix-triage`）、领域角色 Agent（`analyst`/`developer`/`reviewer` 等）、方法论 Skill（`sp-*`）与模板，全部随 **工作流插件包（`.zfw`）** 提供；
-> 3. **好用、可靠、稳定，拒绝假大空**：MCP 工具精简正交、按角色裁剪并带完整 JSON Schema；Hook 全部原生实时拦截；Skill 借鉴 `obra/superpowers` 实现轻量常驻 + 渐进披露 + 单一真相源。
+> **v5.0 设计原则（[ADR-009](../adr/ADR-009-极简内置核心与工作流插件资产边界.md)、[ADR-010](../adr/ADR-010-CLI优先编排与极简UIMCP及目标交付件闭环.md) 方案 A）**：
+> 1. **CLI 优先 + 极简 3 工具 UI MCP**：ZeroFlow Core **彻底移除旧版 14 工具内置 `zeroflow-core` MCP（`zf mcp`）**。工作流编排设计、运行调度、上下文查询、交付件管理与节点收口 **100% 通过 `zf` CLI 完成**；仅针对强 UI 人机阻塞交互保留极简 3 工具 **`zeroflow-ui` MCP（`zf ui-mcp`：`zf_ask` / `zf_review_request` / `zf_permission_request`）**，并保留第三方外部 MCP（GitHub、数据库、浏览器等）的挂载能力。
+> 2. **极简内置核心，领域能力全量插件化**：内置 3 个基础 Agent、3 个核心 Skill 与 4 个原生实时 Hook；核心 CLI 能力、核心 Skill 与强制 Hook 对**所有 Agent（含自定义 Agent）自动默认启用**。
+> 3. **目标导向与契约末尾追加**：执行任何节点时，ZeroFlow 自动保留选定 Agent 的原始系统提示词，并在末尾统一追加 `<zeroflow_node_contract>` 节点要求。
 
 ---
 
 ## 1. ZeroFlow 内置核心 vs 工作流插件边界总览
 
-| 维度 | ZeroFlow Core 唯一内置（全员自动生效） | 工作流插件包（`.zfw`）提供 |
+| 维度 | ZeroFlow Core 唯一内置（全员自动生效） | 工作流插件包（`.zfw`）/ 用户扩展提供 |
 | --- | --- | --- |
-| **MCP** | `zeroflow-core`（`zf mcp`，按 Token 角色动态过滤暴露工具） | 领域扩展 MCP（如 GitHub、Jira、数据库、浏览器等） |
-| **Hook** | `zf hook pre-tool`（禁原生 Ask + 精准拦截 `.zeroflow/` 直写）<br>`zf hook session-start`（新会话/恢复/压缩后轻量激活核心协议）<br>`zf hook stop`（退出前检查必选交付件与上报状态） | 插件或 Agent 自定义的 `custom_hooks`（如 Lint、安全扫描、格式校验） |
-| **Skill** | `zf-core`（≤300 词，**所有 Agent 默认启用**）<br>`zf-orchestrator`（≤400 词，**所有编排角色默认启用**） | 领域工程方法论 Skill（如官方研发插件包提供的 `sp-brainstorming`、`sp-tdd`、`sp-code-review`、`sp-systematic-debugging` 等） |
-| **Agent** | `zf.core/orchestrator`（统一编排 Agent，按 Token `scope` 自动切换顶层/子流模式）<br>`zf.core/worker`（极简通用兜底执行 Agent） | 所有领域角色 Agent（如 `analyst`、`architect`、`planner`、`developer`、`reviewer`、`tester`、`debugger`、运维/数据/文档专家等） |
+| **CLI（主干）** | **`zf` 全链路 CLI**：<br>- 编排设计期：`zf wf init / inspect / assets / node / edge / lint / dry-run`<br>- 运行执行期：`zf context` / `artifact` / `node check\|finish\|accept\|rework` / `flow` / `dispatch` / `dynamic` / `graph` / `review status`<br>- UI 交互同源兜底：`zf ask` / `zf review request` / `zf permission request` | 自定义工具 CLI（经 `cli` 列表与工作区环境注入） |
+| **MCP** | **`zeroflow-ui`（`zf ui-mcp`）**：仅 3 个全员通用强 UI 阻塞交互工具（`zf_ask`、`zf_review_request`、`zf_permission_request`），无角色差异、无需裁剪（支持 MCP 的 Runtime 默认注入；Cursor CLI 回退同源 CLI） | 第三方外部 MCP Server（如 GitHub、Jira、数据库、浏览器等，经 `resolved_mcps` 正常托管） |
+| **Hook** | **`zf hook` 原生实时钩子（4 事件）**：<br>- `pre-tool`（禁原生 Ask + 精准保护 `.zeroflow/` + **`allow_shell=false` 时的 `zf-only` 词法白名单** + 可选禁原生子代理 + 转发 ZPF Hook）<br>- `session-start`（启动/恢复/压缩后轻量激活核心协议与节点状态）<br>- `stop`（退出前检查是否已通过 `zf node finish`，活跃审批挂起时放行）<br>- `post-tool`（旁路错误审计） | 插件或 Agent 自定义的 `custom_hooks`（如 Lint、安全扫描、格式校验） |
+| **Skill** | `zf-core`（≤350 词，**所有 Agent 默认启用**）<br>`zf-orchestrator`（≤450 词，**所有编排角色默认启用**）<br>`zf-workflow-studio`（编排工坊设计期专用，含 `references/dsl-spec.md` 与 `references/goal-to-workflow-patterns.md`） | 领域工程方法论 Skill（如官方研发插件包提供的 `sp-brainstorming`、`sp-test-driven-development`、`sp-code-review`、`sp-systematic-debugging` 等） |
+| **Agent** | `zf.core/orchestrator`（统一编排 Agent，`allow_shell: false` 走 `zf-only` + `allow_file_write: false`）<br>`zf.core/worker`（极简通用兜底执行 Agent）<br>`zf.core/studio-copilot`（编排工坊内置工作流设计助手） | 所有领域角色 Agent（如 `analyst`、`architect`、`planner`、`developer`、`reviewer`、`tester`、运维/数据/文档专家等） |
 | **Templates / Workflows** | **无**（Core 不内置任何行业文档模板或行业工作流） | 官方预置插件包（`official-feature-delivery.zfw`、`official-hotfix-triage.zfw`）与社区/团队工作流包 |
 
 ---
 
-## 2. `agent.md` 规范与内置 2 类基础 Agent
+## 2. `agent.md` 规范、3 个内置 Agent 与自定义 Agent 追加协议
 
 ### 2.1 `agent.md` 文件格式（标准 YAML Frontmatter）
-每个 Agent（无论核心内置还是插件提供）均以标准 Markdown 定义，顶部必须是**规范 YAML Frontmatter**（磁盘持久化同样必须输出标准 YAML，禁止输出 JSON 块），正文为精简的系统提示词：
+
+每个 Agent（无论核心内置、插件提供还是用户自定义）均以标准 Markdown 定义，顶部必须是**规范 YAML Frontmatter**，正文为精简的系统提示词：
 
 ```markdown
 ---
@@ -31,121 +33,187 @@ id: developer
 name: 工程实现 Agent
 description: 遵循 TDD 实现子任务并登记代码 PatchSet 交付件
 role_kind: executor                      # orchestrator | executor
-# default_runtime / default_model 默认省略，继承 Workspace / Runtime 真实配置，禁止硬编码易过期模型名
+# default_runtime / default_model 默认省略，继承 Workspace / Runtime 真实配置
 skills:
   - sp-test-driven-development
   - sp-verification-before-completion
 tools_policy:
-  allow_shell: true
+  allow_shell: true                      # 设为 false 时自动启用 zf-only 细粒度放行（仍可调用 zf CLI）
   allow_file_write: true
   worktree_isolation: isolated           # inherit | isolated | none
 ---
 你是本工作流中的工程实现 Agent...
 ```
 
-> 注意：Agent 无需在 Frontmatter 中手写 `zeroflow-core`、`zf-core`、`zf-orchestrator` 或内核强制 Hooks——这些由 ZeroFlow Core 在执行装配期自动注入且不可移除。
+> 无需在 Frontmatter 中手写 `zeroflow-ui`、`zf-core`、`zf-orchestrator` 或内核强制 Hooks——这些由 ZeroFlow Core 在执行装配期自动注入且不可移除。
 
 ### 2.2 Agent 解析顺序与 ID 规范化
 - 查找 Agent 时统一调用 `normalize_agent_id` 兼容路径引用（`agents/developer.md`）、命名空间引用（`zf.core/orchestrator`）与纯 ID（`developer`）；
-- 解析优先级：**Flow 实例插件包 `package_root` 显式路径 > SQLite 用户针对该 ID 的覆写配置 > `$ZF_HOME/agents/` > ZeroFlow Core 内置**（彻底修复历史版本因未规范化 ID 导致用户编辑配置失效的 Bug）。
+- 解析优先级：**Flow 实例插件包 `package_root` 显式路径 > SQLite 用户针对该 ID 的覆写配置 > `$ZF_HOME/agents/` > ZeroFlow Core 内置**。
 
-### 2.3 ZeroFlow Core 仅内置的 2 个基础 Agent
+### 2.3 ZeroFlow Core 内置的 3 个基础 Agent
 
-| ID | 角色名称 | `role_kind` | 核心职责与设计说明 |
-| --- | --- | --- | --- |
-| `zf.core/orchestrator` | **统一编排 Agent** | `orchestrator` | **合并原 `orchestrator` 与 `sub-orchestrator`**，消除两份 80% 重复的提示词。通过 `zf_flow_status` 返回的 `caller.scope` 自动确定权限边界：<br>- `scope == null`（顶层总编排）：管理顶层节点、作为人类主对话入口，终结 `end` 后调用 `zf_flow_archive` 归档；<br>- `scope == "<wf_key>"`（子工作流编排）：严格隔离在 `<scope>/*` 内，对 `dynamic: true` 执行 `zf_dynamic_expand`，内部 `<scope>/end` 收敛后仅通过 `zf_node_report` 向直接上级汇报。 |
-| `zf.core/worker` | **通用执行 Agent** | `executor` | 当用户在画布中新建一个 `kind: task` 节点且未指定领域 Agent 时的开箱兜底角色：读取 `zf_context` 与上游产物、完成 `prompt_brief` 目标、登记声明交付件并通过 `zf_node_report` 选择出口回报。 |
+| ID | 角色名称 | `role_kind` | 工具策略 | 核心职责与设计说明 |
+| --- | --- | --- | --- | --- |
+| `zf.core/orchestrator` | **统一编排 Agent** | `orchestrator` | `allow_shell: false`（`zf-only`）<br>`allow_file_write: false` | 通过 `zf flow status` 返回的 `caller.scope` 自动确定权限边界：<br>- `scope == null`（顶层总编排）：管理顶层节点、作为人类主对话入口，审阅子节点 `.zf-completion.md` 后自主决策 `zf node accept` 或 `zf node rework`，终结 `end` 后调用 `zf flow archive` 归档；<br>- `scope == "<wf_key>"`（子工作流编排）：严格隔离在 `<scope>/*` 内，对 `dynamic: true` 执行 `zf dynamic expand`，内部收敛后通过 **`zf node finish`** 触发递归检查并向直接上级提交标准完成交付件。 |
+| `zf.core/worker` | **通用执行 Agent** | `executor` | `allow_shell: true`<br>`allow_file_write: true` | 未指定领域 Agent 时的开箱兜底角色：运行 `zf context` 理解目标与交付件要求 → 完成任务 → `zf artifact register` 登记 →（如需审核）主动调用 `zf_review_request` → 调用 `zf node finish` 触发完成检查并产出标准完成交付件。 |
+| `zf.core/studio-copilot` | **编排工坊助手** | `orchestrator` | `allow_shell: false`（`zf-only`）<br>`allow_file_write: true` | 运行在 ZeroFlow 内置编排工作区，持有 `zf-workflow-studio` 技能，使用 `zf wf *` CLI（`init`/`inspect`/`assets`/`node`/`edge`/`lint`/`dry-run`）协助用户将日常工作快速落地为可校验的 `zeroflow/v1` 工作流。 |
+
+### 2.4 自定义 Agent 系统提示词自动追加协议（`<zeroflow_node_contract>`）
+
+用户在节点上选择任意自定义 Agent、插件 Agent 或内置 Agent 时，`execenv` 必须按**三段式严格顺序**装配 `system_prompt`，绝不覆盖用户原提示词：
+
+1. **第一段（原样前置）**：选定 Agent 的原始 `system_prompt`（完整保留其专业角色定义、风格与领域规则）；
+2. **第二段（领域增强）**：显式绑定的 L1 Skills 正文与 `<available_skills>` 渐进披露索引；
+3. **第三段（末尾强制追加 `<zeroflow_node_contract>`）**：由 ZeroFlow 运行期自动生成并追加到系统提示词最后，确保最高指令遵循度：
+
+```markdown
+<zeroflow_node_contract>
+## 节点身份
+- flow_id: `<flow_id>` | node_key: `<node_key>` | kind: `task | workflow` | 角色: `executor | sub_orchestrator | root_orchestrator`
+
+## 节点目标与验收标准
+- goal: <NodeSpec.goal>
+- acceptance_criteria:
+  - <逐条列出>
+- prompt_brief: <NodeSpec.prompt_brief>
+
+## 声明交付件清单与登记方式
+- `<name>` (`markdown|code|binary`, required/optional, review_required): <description>
+  - 目标路径：`<path>` | 模板：`<template_path_or_none>`
+  - 登记命令：`zf artifact register --name <name> (--from <file> | --stdin | --from-git)`
+
+## 人工审核要求（如有）
+- 需人工审核交付件：`<artifact_names>`
+- 必须由你主动调用 `zf_review_request`（或 `zf review request`）发起审核并获得 `approved` 审核交付件，工具不会自动发起。
+
+## 合法出口
+- `<output.id>` (`<output.kind>`): <output.label>
+
+## 上游可召回交付件 / 未关闭返工批注
+- <动态注入清单与 `zf artifact read` 提示>
+
+## 核心执行铁律与收口命令
+- 详见自动加载的 `zf-core`（及编排角色 `zf-orchestrator`）技能。
+- 完成后必须主动执行 `zf node finish --output <id> --summary "<总结>"`；检查未通过将返回退出码 `3` 并打回补齐。
+</zeroflow_node_contract>
+```
 
 ---
 
-## 3. Skills 架构规范（深度借鉴 `obra/superpowers`）
-
-ZeroFlow 彻底摒弃“把所有 `SKILL.md` 全文暴力拼进 System Prompt（25KB+ 重复 4 遍）”的反模式，全面采用 `obra/superpowers` 经实战验证的四项工程机制：
+## 3. Skills 架构规范（借鉴 `obra/superpowers` 渐进披露）
 
 ### 3.1 四项核心设计准则
-1. **L0 / L1 双层渐进披露（Progressive Disclosure）**：
-   - **L0 必载核心层（全员默认启用，总预算 ≤700 词）**：仅包含 `zf-core`（≤300 词）与编排专用 `zf-orchestrator`（≤400 词），并经 `zf hook session-start` 在 `startup|resume|compact` 时自动保活，确保长会话压缩后不失忆；
-   - **L1 挂载技能层**：
-     - 节点直接显式绑定的 1~2 个核心方法论 Skill：正文严格控制在 **≤500 词**（长范例、模板、排错手册拆到同目录 `references/` 一级子文件按需读取），随节点激活；
-     - 工作空间或插件挂载的可选技能池：仅向上下文注入极轻量的 `<available_skills>` 触发索引清单（`id` + `description` + 路径），命中触发条件时再按需读取对应 `SKILL.md`。
-2. **CSO 触发描述规范（Claude Search Optimization）**：
-   - 每个 `SKILL.md` 的 YAML Frontmatter `description` 必须严格以 **`Use when ...` / `当……时必须使用`** 开头，**只写触发条件与症状，严禁剧透或概括执行步骤**（防止模型看了摘要直接跳过完整技能）。
-3. **单一真相源（Single Source of Truth）**：
-   - 协议规则**只写在 Core Skill 里一次**，严禁在 `agent.md`、`execenv.rs` 硬编码约束与每次 `prompt` 中重复复制粘贴；
-   - MCP 工具参数规范以 MCP `inputSchema` 为唯一真相源，CLI 用法指路 `zf <cmd> --help`，**Skill 正文禁止手抄冗长的 CLI 参数大全与原始 JSON 示例**。
-4. **插件技能与具体路径解耦**：
-   - 插件包内的领域 Skill（如研发插件的 `sp-brainstorming`）**严禁写死 `builtins/templates/prd.md` 或特定节点名**，一律引导 Agent 从 `zf_context` 动态读取当前节点声明的 `artifacts[].template` 与 `outputs`。
+1. **L0 / L1 双层渐进披露**：
+   - **L0 必载核心层**：`zf-core`（≤350 词，全员默认启用）与 `zf-orchestrator`（≤450 词，编排角色默认启用），经 `zf hook session-start` 在 `startup|resume|compact` 时保活；
+   - **L1 挂载技能层**：节点直绑的 1~2 个核心方法论 Skill 正文 ≤500 词（参考手册外置 `references/`）；扩展技能池仅注入 `<available_skills>` 触发索引清单（`id` + `description` + 路径），按需读取。
+2. **CSO 触发描述规范**：每个 `SKILL.md` Frontmatter `description` 必须以 `Use when ...` / `当……时必须使用` 开头，只写触发条件与症状，不剧透执行步骤。
+3. **单一真相源**：协议纪律只写在 Core Skill 一次，避免在多个文件复制粘贴冗长参数手册；CLI 详细参数以 `zf <cmd> --help` 为准，3 个 UI MCP 工具以 `inputSchema` 为准。
+4. **插件技能路径解耦**：领域 Skill 禁止硬编码 `builtins/templates/...` 或特定节点名，一律引导从 `zf context` 动态获取当前节点目标、交付件、模板与合法出口。
 
-### 3.2 内置 2 个极简核心 Skill 规范
+### 3.2 内置 3 个核心 Skill 规范
 
-| Skill ID | 启用范围 | Token 预算 | 核心内容（无废话、无命令手册抄写） |
+| Skill ID | 启用范围 | 预算 | 核心内容（纯 `zf` CLI + 极简 3 工具 `zeroflow-ui` MCP） |
 | --- | --- | --- | --- |
-| **`zf-core`** | **所有 Agent 默认自动启用** | ≤300 词 | 4 条不可违背的铁律 + 极简反借口表：<br>1. 启动先调 `zf_context` 核对当前节点目标、必填交付件与合法出口；<br>2. 严禁直接修改 `.zeroflow/`，所有交付件经 `zf_artifact_register` 登记；<br>3. 严禁在文本中停下来提问或调原生 Ask，人工确认一律走 `zf_ask` / `zf_permission_request`（若返回 `suspended_waiting_human`，**立刻正常结束本回合等待唤醒，严禁走 `error` 出口**）；<br>4. 节点内可按需用原生子代理加速调研/自审，但收口必须由本人登记交付件并调用 `zf_node_report` 上报所选出口。 |
-| **`zf-orchestrator`** | **所有 `orchestrator` 角色默认自动启用** | ≤400 词 | 编排监督铁律 + 状态核对防错门 + 极简反借口表（详细 `zeroflow-plan/v1` 规范外置 `references/plan-schema.md`）：<br>1. 引擎已自动初始化 `start` 与原始需求，直接调 `zf_flow_status` 按 `ready_nodes` 通过 `zf_dispatch(action="run")` 异步派发；<br>2. 被子节点唤醒后**第一步核对 `exit_status`**：`failed`/`interrupted` **绝对禁止调用 `zf_node_complete`**（哪怕该节点无必填产物也严禁误判完成）；<br>3. `completed` 时只看工具自动验收的 `deliverable_check` 齐全性，**不评审内容质量**：缺失必须 `zf_dispatch(action="resume")` 唤醒原会话补齐，齐全则调用 `zf_node_complete` 推进路由；<br>4. 严格遵循 `scope` 隔离：顶层完成 `end` 后调用 `zf_flow_archive`；子编排完成 `<scope>/end` 后仅调用 `zf_node_report` 向直接上级回报。 |
+| **`zf-core`** | **所有 Agent 默认自动启用** | ≤350 词 | 4 条铁律 + 反借口表：<br>1. 启动先执行 `zf context` 核对节点目标、验收标准、交付件清单、审核要求与合法出口；<br>2. `.zeroflow/` 严格只读，所有交付件必须经 `zf artifact register` 登记；<br>3. 严禁文本提问或调用原生 Ask，人类提问/审核/权限统一走 `zf_ask` / `zf_review_request` / `zf_permission_request`（Cursor 等无 MCP 环境改用 `zf ask` / `zf review request` / `zf permission request`）；**遇到 `suspended_waiting_human`（CLI 退出码 `5`）立刻正常结束本回合等待自动唤醒，严禁走 `error` 出口**；<br>4. 涉及人工审核必须主动发起并取得匹配最新版本的 `approved` 审核交付件；任务完成后必须主动调用 **`zf node finish`** 触发客观检查与标准完成交付件生成，退出码 `3` 时当场补齐重试。 |
+| **`zf-orchestrator`** | **所有 `orchestrator` 角色默认自动启用** | ≤450 词 | 编排监督铁律 + 反借口表（`zeroflow-plan/v1` 外置 `references/plan-schema.md`）：<br>1. 启动先运行 `zf flow status` 确认 `caller.scope` 与 `ready_nodes`，通过 `zf dispatch run --target <n>` 异步派发；<br>2. 收到子节点唤醒后**先核对退出与完成状态**：`failed` / `interrupted` / `incomplete_exit` **绝对禁止调用 `zf node accept`**；<br>3. 仅当子节点通过 `zf node finish` 并提交标准完成交付件（`.zf-completion.md`）后，审阅其总结、交付件清单、人工审核记录、工具检查结果与所选出口，自主决定调用 `zf node accept` 推进路由、`zf node rework` 定向返工或 `zf dispatch resume` 续跑；<br>4. 严禁越权操作 `scope` 外节点：子工作流收敛后运行 **`zf node finish`** 触发递归检查并向直接上级回报；仅顶层总编排在顶层 `end` 完成后调用 `zf flow archive`。 |
+| **`zf-workflow-studio`** | 编排设计期专用（`zf.core/studio-copilot`） | ≤450 词 | 附 `references/dsl-spec.md` 与 **`references/goal-to-workflow-patterns.md`**：指导 AI 按「明确总目标 → 拆分里程碑节点与交付件契约 → 设计人工审核点与异常返工出口 → 用 `zf wf assets` 复用真实资产 → 用 `zf wf node/edge` 原子改图 → 用 `zf wf lint` 与 `zf wf dry-run` 五维校验与预演」将日常工作工程化。 |
 
 ---
 
-## 4. `zeroflow-core` MCP 与 `zf` CLI 同源规范（31 → 14 正交工具）
+## 4. `zf` CLI 双域规范与极简 3 工具 `zeroflow-ui` MCP
 
-### 4.1 设计原则：精简正交、角色裁剪、严格 Schema、零转义痛点
-- **首选通道**：所有支持 MCP 的 Runtime 优先使用 `zeroflow-core` MCP（免 Shell 引号转义、天然支持中文与多行 Markdown、强类型校验）；
-- **动态按角色裁剪 `tools/list`**：`zf mcp` 依据当前 `ZF_RUN_TOKEN` 绑定的角色与能力位，**只向 LLM 暴露其有权调用的工具**（普通 `executor` 仅见 **6 个工具**，子编排见 **12 个**，顶层编排见 **13~14 个**），既省 Token 又从源头消除越权尝试；
-- **完整严格 JSON Schema**：彻底消除无 `items` / 无 `properties` 的盲盒参数（如旧版 `zf_ask.fields`、`zf_dynamic_split.items`），并彻底去除泄露 Rust 内部 enum tag 的冗余 `"kind"` 字段；
-- **稳健 MCP 协议实现**：
-  - `initialize` 支持与客户端协商 `protocolVersion`（兼容 `2024-11-05`、`2025-03-26`、`2025-06-18`）；
-  - 阻塞等待人类审批/评审期间，每 15s 发送 `notifications/progress` 保活心跳，并正确响应 `notifications/cancelled` 回收后台任务；
-  - 运行期令牌绑定活跃 `agent_run_id` 生命周期（支持会话内自动续期），根除 2 小时硬过期断连。
+### 4.1 统一输出、退出码与角色感知帮助
+- **输出格式**：全局 `--format json|text`；检测到 `ZF_RUN_TOKEN` 或非 TTY 时**默认紧凑 JSON**，人机终端默认可读文本。
+- **确定性退出码**：
+  - `0`：成功
+  - `1`：系统/IPC 故障或内部错误
+  - `2`：参数/语法错误
+  - `3`：检查未通过 / 被打回（`zf node finish` 缺件或审核失效、`zf wf lint` 报错）
+  - `4`：RBAC 权限或作用域越权拒绝
+  - `5`：长时审批挂起（`suspended_waiting_human`）
+- **角色感知帮助**：`zf help` 检测到 `ZF_RUN_TOKEN` 时，优先展示当前角色可调用的子命令清单。
 
-### 4.2 核心工具集与角色权限矩阵（共 14 个工具，CLI 与 MCP 1:1 同名对齐）
+### 4.2 域 A：工作流编排设计期 CLI（`zf wf *`，离线/工坊可用）
+
+| 命令 | 关键参数 | 说明 |
+| --- | --- | --- |
+| `zf wf init <file>` | `--id <id> --name <name> --goal <goal> [--pattern linear\|parallel\|review-loop]` | 生成目标导向 `zeroflow/v1` 工作流骨架 |
+| `zf wf inspect <file>` | `[--format json\|tree\|mermaid]` | 查看拓扑、节点目标、交付件、审核点与出口 |
+| `zf wf assets` | `[--workspace <dir>] [--kind agent\|skill\|runtime\|template\|mcp]` | 列出真实可用资产，杜绝编造 ID |
+| `zf wf node add <file>` | `--id <id> --name <name> --goal <goal> [--kind task\|workflow] [--agent <id>] [--after <n>] [--before <n>] [--deliverable <name:type:path[:req][:review]>] [--output <id:label:kind>] [--dynamic] [--worktree isolated]` | 原子新增节点并自动维护拓扑边与 `order` |
+| `zf wf node update <file>` | `--id <id> [--goal ...] [--agent ...] [--add-deliverable ...] [--require-review <art>] [--prompt-brief ...]` | 增量更新单节点配置 |
+| `zf wf node remove <file>` | `--id <id> [--rewire]` | 删除节点并可选自动桥接上下游连线 |
+| `zf wf edge add\|remove <file>` | `--from <src>[:<output>] --to <dst> [--label <lbl>]` | 维护出口连线并即时环检测 |
+| `zf wf lint <path>` | 兼容 `zf validate`，支持 `.zf.yaml` 或 `.zfw` 目录 | 五维检查：Schema/DAG 无环、目标完备性、交付件/模板/审核闭环、出口连通性、资产引用真实性 |
+| `zf wf dry-run <file>` | `[--inputs <json>]` | 静态模拟执行阶段、并发组、交付件传递与人工审核卡点 |
+
+### 4.3 域 B：工作流运行执行期 CLI（需 `ZF_SOCKET` + `ZF_RUN_TOKEN`）
 
 > 角色简写：`Exec` = 执行节点（`executor`）；`Sub` = 子工作流编排（`orchestrator` with `scope`）；`Root` = 顶层总编排（`orchestrator` root）。
 
-| # | MCP 工具名 | 1:1 对应 CLI 命令 | 核心语义与关键 Schema 约束 | `Exec` | `Sub` | `Root` |
-| --- | --- | --- | --- | --- | --- | --- |
-| 1 | `zf_context` | `zf context` | **执行节点启动首选**：一次返回当前节点任务目标、原始需求、必填交付件（含模板内容/路径）、合法出口列表、上游已登记产物清单与未关闭返工批注 | 允许（仅自身） | 允许（仅 `<scope>`） | 允许 |
-| 2 | `zf_artifact_register` | `zf artifact register` | 登记交付件至宿主真相库并单向镜像至 `.zeroflow/`。支持三选一源：`content`（直接传 Markdown 文本，免写临时文件）、`from_path`（文件路径）、`from_git: true`（自动捕获节点 Worktree/工作区代码 PatchSet） | 仅自身声明产物 | 仅 `<scope>/*` | 允许 |
-| 3 | `zf_artifact_read` | `zf artifact read` | 渐进式只读查询交付件（合并原 `list`/`inspect`/`recall`/`diff`）：`mode: "list" \| "summary" \| "section" \| "full" \| "diff"`，按需传入 `target`、`section`、`offset/limit`、`from_version/to_version` | 允许（只读） | 允许（只读） | 允许（只读） |
-| 4 | `zf_ask` | `zf ask` | 向审批中心发起结构化人类提问（保活热等待 + 超窗优雅挂起唤醒）。**无需传 `kind`**；`questions[]` 具备完整严格 JSON Schema（见 4.3） | 允许 | 允许 | 允许 |
-| 5 | `zf_permission_request` | `zf permission request` | 申请高风险/越界操作许可（`title`, `action`, `resource`, `reason`；无需传 `kind`），阻塞/挂起等待人类裁决 | 允许 | 允许 | 允许 |
-| 6 | `zf_node_report` | `zf node report` | **唯一**的节点完成上报通道（`output`, `summary`, `artifacts?`）：自动校验本节点必填交付件并在返回值中带回 `deliverable_check`；自动通知直接上级编排并抑制退出重复自动通知 | 仅自身节点 | 仅自身 `<scope>` | **不暴露** |
-| 7 | `zf_flow_status` | `zf flow status` | 查询当前作用域的 DAG 拓扑、`ready_nodes`、各已派发 Agent 会话状态（含 `exit_status`）、交付件摘要、节点上报与待处理审批 | **不暴露** | 仅 `<scope>/*` | 全部允许 |
-| 8 | `zf_dispatch` | `zf dispatch` | **统一调度工具**（合并原 `dispatch_run`/`node_resume`/`node_send`/`dispatch_cancel`）：`action: "run" \| "resume" \| "cancel"`，`target`、`brief?`、`message?`、`session_id?`；异步立即返回 `run_id` | **不暴露** | 仅 `<scope>/*` | 允许 |
-| 9 | `zf_node_complete` | `zf node complete` | 确认节点正常结束且交付件齐全后提交节点完成、刷新 `README.md` 并按 `output` 路由（命中 `review_gate` 时触发审批等待并返回裁决与解锁的 `ready_nodes`） | **不暴露** | 仅 `<scope>/*` | 允许 |
-| 10 | `zf_node_rework` | `zf node rework` | 对作用域内指定节点（或动态子任务）触发定向局部返工（`target`, `reason`） | **不暴露** | 仅 `<scope>/*` | 允许 |
-| 11 | `zf_dynamic_expand` | `zf dynamic expand` | 展开 `dynamic: true` 节点（合并原 `dynamic_expand` + `dynamic_split`）：省略 `items` 时自动解析上游 `plan_source`；显式传入 `items[]` + `edges[]`（带完整 JSON Schema）时直接裂化 | **不暴露** | 仅 `<scope>` 及内部 | 允许 |
-| 12 | `zf_flow_note` | `zf flow note` | 向 `README.md` 编排决策备注区追加记录（`append`） | **不暴露** | 允许 | 允许 |
-| 13 | `zf_flow_archive` | `zf flow archive` | 顶层 `end` 节点完成后，打包归档整个工作流至 `.zeroflow/archives/<id>.tar.zst` + `.manifest.json`（`summary?`, `out_path?`） | **不暴露** | **不暴露** | 允许 |
-| 14 | `zf_graph_patch` | `zf graph patch` | 仅当 `security_floor.allow_orchestrator_patch == true` 时向顶层编排暴露，附完整扁平 `node` + `edges` Schema，默认走人工确认门禁 | **不暴露** | **不暴露** | 仅显式开启时暴露 |
+| # | CLI 命令 | 核心语义与关键参数 | `Exec` | `Sub` | `Root` |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `zf context` | `[--target <node>]` 获取节点目标、验收标准、交付件清单（含模板）、审核要求、合法出口、上游产物与返工批注 | 仅自身 | 仅 `<scope>` | 全部 |
+| 2 | `zf artifact register` | `--name <n> (--from <file> \| --stdin \| --content <txt> \| --from-git) [--target-node <node>]` 登记交付件至真相库并单向镜像 | 仅自身 | 仅 `<scope>/*` | 全部 |
+| 3 | `zf artifact read` | `--mode list\|summary\|section\|full\|diff [--target <node.art>] [--section ...] [--offset/--limit] [--from-version/--to-version]` 渐进只读查询 | 允许 | 允许 | 允许 |
+| 4 | `zf review status` | `[--artifact <name>] [--target <node>]` 查询人工审核交付件及版本绑定有效性（`approved`/`stale`/`pending`/`missing`） | 仅自身 | 仅 `<scope>/*` | 全部 |
+| 5 | `zf node check` | `[--target <node>]` 只读预检查交付件、子工作流与审核件完备性（不生成完成件、不通知上级） | 仅自身 | 仅 `<scope>` | 全部 |
+| 6 | **`zf node finish`** | `--output <exit> (--summary <txt> \| --summary-file <p> \| --summary-stdin)` 主动触发检查；失败返回退出码 `3` 打回，通过则生成 `.zf-completion.md/.json` 并通知上级编排 | 仅自身 | 仅自身 `<scope>` | 拒绝 |
+| 7 | `zf flow status` | `[--scope <wf>] [--events <n>]` 查询拓扑、`ready_nodes`、会话 `exit_status`、完成交付件摘要与待办审批 | 拒绝 | 仅 `<scope>/*` | 全部 |
+| 8 | `zf flow note` | `--append <txt>` 向 `README.md` 编排决策备注区追加记录 | 拒绝 | 允许 | 允许 |
+| 9 | `zf dispatch run\|resume\|cancel` | `--target <node> [--brief / --message / --session]` 异步派发、唤醒续跑或中止节点 | 拒绝 | 仅 `<scope>/*` | 全部 |
+| 10 | **`zf node accept`** | `--target <node> --output <exit> [--summary <txt>]`（保留 `zf node complete` 别名）编排审阅完成交付件后决定放行并路由（**不再自动拉起 `review_gate`**） | 拒绝 | 仅 `<scope>/*` | 全部 |
+| 11 | `zf node rework` | `--target <node> --reason <txt>` 触发定向返工 | 拒绝 | 仅 `<scope>/*` | 全部 |
+| 12 | `zf dynamic expand` | `--target <node> [--from-file <p> \| --stdin]` 展开 `dynamic: true` 节点 | 拒绝 | 仅 `<scope>` 内 | 全部 |
+| 13 | `zf flow archive` | `[--summary <txt>] [--out <path>]` 顶层 `end` 完成后打包归档工作流 | 拒绝 | 拒绝 | 允许 |
+| 14 | `zf graph patch` | `[--from-file <p> \| --stdin]` 运行期受控热改图（需 `security_floor.allow_orchestrator_patch == true`） | 拒绝 | 拒绝 | 按开关 |
+| 15 | `zf ask` / `zf review request` / `zf permission request` | 与 `zeroflow-ui` MCP 1:1 同源的 CLI 入口（供不支持 MCP 的 Cursor CLI 兜底与终端调试；超窗返回退出码 `5`） | 允许 | 允许 | 允许 |
 
-> **已移除的冗余/危险工具（v3 清理清单）**：
-> - 移除 `zf_flow_init`：引擎在启动 Flow 或进入子工作流时自动将原始需求写入真相库/README 并完成 `start` 节点，绝不让 LLM 手工转抄用户需求；
-> - 移除 `zf_flow_update`：严禁 LLM 绕过确定性状态机直接覆写 `flow.status`；
-> - 移除 `zf_agent_send` / `zf_node_send` / `zf_agent_list` / `zf_agent_inspect` / `zf_approval_status` / `zf_approval_list` / `zf_review_submit` / `zf_artifact_verify` / `zf_flow_events` 等重复或极少使用的外露工具：其核心信息已整合进 `zf_context`、`zf_flow_status`、`zf_node_report` 与 `zf_dispatch`（人工 UI 与开发者 CLI 仍可按需查看完整事件与会话列表）。
+> 同时保留离线运维命令：`zf doctor`（探测本机 Runtime CLI、版本与真实能力分级）与 `zf market keygen | pack | publish | search | install | verify`（`.zfw` 签名市场工具）。
 
-### 4.3 严格 JSON Schema 示例（以 `zf_ask` 为例）
-彻底杜绝残缺 `"type": "array"`，LLM 直接看 Schema 即可一次调用成功：
+### 4.4 极简 3 工具 `zeroflow-ui` MCP（`zf ui-mcp`）
+
+`zf ui-mcp` 是 ~200 行的薄 stdio JSON-RPC 2.0 转发层（支持协议版本 `2024-11-05` / `2025-03-26` / `2025-06-18` 协商、每 15s 发送 `notifications/progress` 保活心跳、响应 `notifications/cancelled` 回收任务），**无角色差异、无需动态裁剪**，仅暴露以下 3 个工具：
+
+| MCP 工具名 | 1:1 同源 CLI | 核心用途与关键参数 |
+| --- | --- | --- |
+| **`zf_ask`** | `zf ask` | 类 Claude Code `AskUserQuestion` 结构化提问（无需传 `kind`、`title`、`prompt`） |
+| **`zf_review_request`** | `zf review request` | 节点 Agent 主动发起交付件人工审核，阻塞/保活等待 Gerrit 评审裁决与原文批注，裁决后固化不可变审核交付件 |
+| **`zf_permission_request`** | `zf permission request` | 高风险/越界操作权限申请（`action`, `resource`, `reason`, `title?`） |
+
+#### `zf_ask` 严格 JSON Schema（类 Claude Code 极简设计）
 
 ```json
 {
   "type": "object",
-  "required": ["title", "prompt", "questions"],
+  "required": ["questions"],
   "properties": {
-    "title": { "type": "string", "description": "提问标题（简明概括决策点）" },
-    "prompt": { "type": "string", "description": "背景说明与取舍上下文" },
     "questions": {
       "type": "array",
       "minItems": 1,
       "maxItems": 4,
       "items": {
         "type": "object",
-        "required": ["key", "label", "type"],
+        "required": ["header", "question", "options"],
         "properties": {
-          "key": { "type": "string", "description": "字段稳定键名（如 auth_mode）" },
-          "label": { "type": "string", "description": "面向人类的清晰问题标签" },
-          "type": { "type": "string", "enum": ["single_select", "multi_select", "text", "confirm"] },
-          "required": { "type": "boolean", "default": true },
-          "options": { "type": "array", "items": { "type": "string" }, "description": "选择题选项（推荐项放首位）" },
-          "default_value": { "description": "推荐默认值" }
+          "header": { "type": "string", "maxLength": 12, "description": "短标签芯片（≤12 字，如：鉴权方式）" },
+          "question": { "type": "string", "description": "完整清晰的问题（以问号结尾）" },
+          "multi_select": { "type": "boolean", "default": false, "description": "是否允许多选" },
+          "options": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 4,
+            "items": {
+              "type": "object",
+              "required": ["label", "description"],
+              "properties": {
+                "label": { "type": "string", "description": "简短选项标题（推荐项放首位并标“(推荐)”）" },
+                "description": { "type": "string", "description": "一句话说明取舍与影响" },
+                "preview": { "type": "string", "description": "可选：代码/结构/配置预览片段" }
+              }
+            }
+          }
         }
       }
     }
@@ -153,36 +221,22 @@ ZeroFlow 彻底摒弃“把所有 `SKILL.md` 全文暴力拼进 System Prompt（
 }
 ```
 
-### 4.4 `zf` CLI 实用化设计（告别 Windows 引号转义噩梦）
-除与上述 14 个 MCP 工具 1:1 对齐的 IPC 子命令外，`zf` 二进制提供三类核心入口：
-1. **运行时协议与钩子引擎**：
-   - `zf mcp`：stdio MCP Server（内置角色过滤 + 15s progress 心跳 + 取消回收）；
-   - `zf hook pre-tool` / `zf hook session-start` / `zf hook stop` / `zf hook post-tool`：单文件跨平台原生 Hook 执行器（<5ms 启动，零 Bash/Node/Python 依赖）。
-2. **友好输入方式（全面支持 `--from-file` / `--stdin` 与常用扁平 Flag）**：
-   - 所有复杂 JSON 入参命令（`zf ask`、`zf dynamic expand`、`zf graph patch`）均支持 `--from-file <path>` 或 `--json -`（从 stdin 读取）；
-   - 高频提问支持免 JSON 扁平写法：
-     ```powershell
-     zf ask --title "鉴权方案确认" --prompt "请选择新接口鉴权方式" --choice "无状态 JWT (推荐)" --choice "Session Cookie"
-     ```
-3. **工作流包开发与环境排障工具（离线，无需 `ZF_SOCKET`）**：
-   - `zf validate <workflow.zf.yaml | pkg_dir>`：完整校验 DSL、DAG 无环性、以及包内引用的所有 `agents/`、`skills/`、`templates/` 文件存在性与格式合法性；
-   - `zf doctor`：一键检测本机已安装 Runtime CLI、版本、登录态与能力分级；
-   - `zf market keygen | pack | publish | search | install | verify`：工作流插件包签名与本地市场管理。
+#### `zf_review_request` 与 `zf_permission_request` Schema 要点
+- `zf_review_request`：`{ artifact: string, version?: number, title?: string, message?: string, no_wait?: boolean }`（默认热等待并在 15s 间隔发 progress 心跳；若 `no_wait=true` 则立即返回 `approval_id`）；
+- `zf_permission_request`：`{ action: string, resource: string, reason: string, title?: string }`。
 
 ---
 
-## 5. 原生实时 Hooks 流水线规范
+## 5. 原生实时 Hooks 流水线规范（4 事件）
 
-> **核心变更（v3）**：彻底废弃“等外部子进程退出后再事后跑 `before_tool`”的虚假拦截机制，所有强制 Hook 均通过单文件原生二进制 **`zf hook <event>`** 接入 Runtime 原生钩子实现**执行前实时同步决策**。
+所有强制 Hook 通过单文件原生二进制 **`zf hook <event>`** 接入 Runtime 原生钩子，零 Bash/Python/Node 依赖，启动延迟 <5ms：
 
-### 5.1 内置强制 Hook（所有 Agent 自动启用，不可关闭）
-
-| Hook 命令 | 挂载的原生事件 | 真实实时行为 | 关键防误杀与可靠性设计 |
+| Hook 命令 | 挂载事件 | 实时行为 | 关键可靠性与防误杀设计 |
 | --- | --- | --- | --- |
-| **`zf hook pre-tool`** | `PreToolUse` (`*`) | 1. 拦截原生交互提问工具（`AskUserQuestion`、`ask_user`、`question`），强制引导走 `zf_ask`；<br>2. 若工作流开启 `security_floor.disallow_native_subagent: true`，拦截原生子代理工具（`Agent`、`Task`、`spawn_agent`）；<br>3. 拦截对 `.zeroflow/` 的直接写入/删除/重命名，引导走 `zf_artifact_register`；<br>4. 若挂载了第三方 ZPF `zeroflow:hook` 扩展插件，通过本地 IPC 同步转发其 `before_tool` 裁决。 | **严格区分路径与正文（根除误杀）**：对 `Write`/`Edit`/`MultiEdit`/`NotebookEdit` 等文件写工具，**只校验目标路径字段**（`file_path`、`path`、`target_file`、`paths`），规范化路径后判断是否落入 `$ZF_WORKSPACE/.zeroflow/`，**绝不扫描文件内容 `content`/`new_string`**！对 Shell 工具解析目标重定向/破坏操作；且底层始终有宿主真相金库兜底。 |
-| **`zf hook session-start`** | `SessionStart` (`startup\|resume\|compact`) | 借鉴 `obra/superpowers`：在会话启动、恢复或上下文压缩（Compaction）后，实时查询本地 IPC 获取当前节点状态（`node_key`、缺失必填交付件、待处理返工批注），输出极简（≤200 词）状态提醒与 `zf-core` 铁律注入上下文。 | 彻底解决长会话上下文压缩后模型遗忘 ZeroFlow 协议、忘记登记交付件或误调原生工具的顽疾。 |
-| **`zf hook stop`** | `Stop` (`*`) | 当执行节点准备结束回合时，实时查询本地 IPC：<br>- 若存在活跃 `Pending` 审批挂起（`WaitingForApproval`），立即放行允许优雅挂起；<br>- 若仍有必填交付件未登记或尚未调用 `zf_node_report`，返回原生阻断提示（附确切缺失清单）让模型在当前回合当场补齐；<br>- 附带单会话最大阻断计数（默认 2 次），防止极端故障下死循环卡死。 | 将原来需要“子 Agent 退出 → 唤醒编排 Agent → 编排 Agent 查缺失 → 再次唤醒子 Agent”的多次昂贵 LLM 往返压缩为一次原生当场纠正。 |
-| **`zf hook post-tool`** | `PostToolUse`（按需审计） | 将工具执行结果摘要与错误事件同步脱敏上报至 Core 审计追踪流（真正打通原设计中空转的 `after_tool` / `audit-and-telemetry`）。 | 旁路非阻断，执行超时上限 2s，绝不拖慢主执行链路。 |
+| **`zf hook pre-tool`** | `PreToolUse` (`*`) | 1. 硬拦截原生交互提问工具（`AskUserQuestion`、`ask_user`、`question` 等），引导走 `zf_ask` / `zf ask`；<br>2. 若 `security_floor.disallow_native_subagent == true`，拦截原生子代理工具；<br>3. 精准拦截对 `.zeroflow/` 的直接写入/删除/重命名，引导走 `zf artifact register`；<br>4. **`allow_shell == false` 时启用 `zf-only` 词法白名单**：仅放行唯一可执行程序为 `zf`（或 `$ZF_BIN`）及带单引号定界符安全 heredoc（`<< 'EOF'`），严禁 `; \| \|\| & ` $() > >>` 链式或重定向绕过；<br>5. 若挂载第三方 ZPF `zeroflow:hook` 扩展插件，通过本地 IPC 同步转发裁决。 | 文件写/编辑工具**仅检查路径字段**，绝不扫描 `content`/`new_string` 正文；`ZF_ALLOW_SHELL` 经宿主 IPC 复核节点真实 `ToolsPolicy`，防子进程伪造环境变量。 |
+| **`zf hook session-start`** | `SessionStart` (`startup\|resume\|compact`) | 在会话启动、恢复或上下文压缩后，从宿主 IPC 动态读取当前节点目标、缺失交付件、待通过人工审核交付件及未关闭 Gerrit 批注，注入 ≤200 词轻量状态提醒、`zf-core` 铁律与关键 `zf` 命令速查。 | 根除长会话压缩后遗忘 ZeroFlow 收口协议与人工审核要求的问题。 |
+| **`zf hook stop`** | `Stop` (`*`) | 当执行节点或子工作流编排准备结束回合时：<br>- 若存在活跃 `Pending` 审批挂起（`WaitingForApproval` / `WaitingReview`），立即放行允许优雅挂起；<br>- 否则检查本轮是否已通过 **`zf node finish`** 生成标准完成交付件；未通过则返回阻断提示（附精确缺失交付件/未过审核项/子节点未完成清单），要求模型当场补齐；<br>- 单会话最大阻断次数默认 2 次，防止故障场景死循环。 | 与宿主「无原生 Stop Hook 时最多提醒 1 次、否则标 `incomplete_exit`」协同，彻底消除静默退出误判完成。 |
+| **`zf hook post-tool`** | `PostToolUse` | 将 `zf` CLI 及工具调用错误摘要脱敏异步上报 Core 审计追踪流。 | 旁路非阻断，执行超时上限 2s。 |
 
-### 5.2 Hook 决策封闭语义（对齐 ZeroPluginFW ADR-015）
-无论原生 `zf hook` 还是扩展 ZPF `zeroflow:hook` 插件，返回的 `hook-decision` 变体严格保持**封闭（非 `@open`）**：仅包含 `allow`、`deny(reason)`、`rewrite(payload)`、`require-approval(reason)`，防止未知变体被误放行。
+### Hook 决策封闭语义（对齐 ZeroPluginFW ADR-015）
+无论原生 `zf hook` 还是扩展 ZPF `zeroflow:hook` 插件，返回的 `hook-decision` 变体严格封闭：仅包含 `allow`、`deny(reason)`、`rewrite(payload)`、`require-approval(reason)`，防止未知变体被误放行。

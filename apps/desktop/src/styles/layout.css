@@ -707,7 +707,7 @@
 .zf-settings-shell {
   display: flex;
   flex-direction: column;
-  gap: 0;
+  gap: var(--zf-gap);
   flex: 1;
   min-height: 0;
 }
@@ -779,9 +779,6 @@
 .zf-settings-appearance-wrap > .zf-panel {
   flex: 1;
   min-height: 0;
-  border: none;
-  border-radius: 0;
-  box-shadow: none;
 }
 
 .zf-settings-appearance-controls {
@@ -811,7 +808,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 12px 16px 16px;
+  padding: var(--zf-content-pad);
   display: flex;
   flex-direction: column;
   gap: var(--zf-gap);
@@ -2163,24 +2160,14 @@
   color: var(--zf-text-muted);
 }
 
-/* Approval Center：贴边无缝分栏 */
+/* Approval Center：紧凑独立圆角卡片分栏 */
 .zf-approval-grid {
   display: grid;
   grid-template-columns: minmax(260px, 320px) minmax(0, 1fr);
-  gap: 0;
+  gap: var(--zf-gap);
   flex: 1;
   min-height: 0;
   overflow: hidden;
-}
-
-.zf-approval-grid > .zf-panel {
-  border: none;
-  border-radius: 0;
-  box-shadow: none;
-}
-
-.zf-approval-grid > .zf-panel:first-child {
-  border-right: 1px solid var(--zf-border-subtle);
 }
 
 /* Workflow Studio（属性看板延伸至顶栏、画布与看板宽度可拖拽） */
@@ -3668,12 +3655,6 @@
   gap: 0;
 }
 
-.zf-market-split > .zf-panel {
-  border: none;
-  border-radius: 0;
-  box-shadow: none;
-}
-
 .zf-market-split.is-resizing {
   user-select: none;
   cursor: col-resize;
@@ -4019,11 +4000,6 @@
   .zf-market-grid > .zf-panel {
     min-height: 380px;
   }
-
-  .zf-approval-grid > .zf-panel:first-child {
-    border-right: none;
-    border-bottom: 1px solid var(--zf-border-subtle);
-  }
 }
 
 /* Runtimes, Agents, Shared Assets & Plugins */
@@ -4089,20 +4065,10 @@
 .zf-config-split {
   display: grid;
   grid-template-columns: minmax(248px, 296px) minmax(0, 1fr);
-  gap: 0;
+  gap: var(--zf-gap);
   flex: 1;
   min-height: 0;
   overflow: hidden;
-}
-
-.zf-config-split > .zf-panel {
-  border: none;
-  border-radius: 0;
-  box-shadow: none;
-}
-
-.zf-config-split > .zf-panel:first-child {
-  border-right: 1px solid var(--zf-border-subtle);
 }
 
 @media (max-width: 1060px) {
@@ -4113,11 +4079,6 @@
 
   .zf-config-split > .zf-panel {
     min-height: 360px;
-  }
-
-  .zf-config-split > .zf-panel:first-child {
-    border-right: none;
-    border-bottom: 1px solid var(--zf-border-subtle);
   }
 }
 
@@ -7583,11 +7544,11 @@
   white-space: nowrap;
 }
 
-/* Control Tower View (运行态势总览) — 消除双重 padding */
+/* Control Tower View (运行态势总览) — 紧凑间距 */
 .zf-tower-root {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 10px;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -8619,7 +8580,7 @@ button.zf-telemetry-cell:hover {
 .zf-ops-root {
   display: flex;
   flex-direction: column;
-  gap: 0;
+  gap: var(--zf-gap);
   flex: 1;
   height: 100%;
   min-height: 0;
@@ -8630,11 +8591,10 @@ button.zf-telemetry-cell:hover {
 .zf-ops-list-stream {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: var(--zf-gap);
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 12px 16px 16px;
 }
 
 .zf-ops-metrics-grid {
@@ -10128,6 +10088,33 @@ button.zf-telemetry-cell:hover {
 .zf-codex-resizer:focus-visible::before,
 .zf-codex-resizer.is-dragging::before {
   left: -0.5px;
+  width: 2px;
+  background: var(--zf-accent);
+}
+
+/* 资产集市独立圆角卡片之间的紧凑透明可拖拽间隙 */
+.zf-market-split > .zf-codex-resizer {
+  flex: 0 0 var(--zf-gap);
+  width: var(--zf-gap);
+}
+
+.zf-market-split > .zf-codex-resizer::after {
+  left: 0;
+  width: 100%;
+}
+
+.zf-market-split > .zf-codex-resizer::before {
+  left: 50%;
+  transform: translateX(-50%);
+  width: 1px;
+  background: transparent;
+}
+
+.zf-market-split > .zf-codex-resizer:hover::before,
+.zf-market-split > .zf-codex-resizer:focus-visible::before,
+.zf-market-split > .zf-codex-resizer.is-dragging::before {
+  left: 50%;
+  transform: translateX(-50%);
   width: 2px;
   background: var(--zf-accent);
 }
