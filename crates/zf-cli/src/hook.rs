@@ -122,6 +122,7 @@ impl HookEnvContext {
                 allow_shell,
                 zf_bin,
                 protect_secrets,
+                forbidden_write_paths: Vec::new(),
             },
             runtime,
         }
@@ -702,6 +703,7 @@ mod tests {
                 allow_shell: true,
                 zf_bin: None,
                 protect_secrets: true,
+                forbidden_write_paths: Vec::new(),
             },
             runtime: HookRuntimeDialect::Claude,
         }

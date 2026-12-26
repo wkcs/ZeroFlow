@@ -31,6 +31,7 @@ impl Interceptor for BuiltinHookImpl {
             protect_secrets: true,
             allow_shell: true,
             zf_bin: None,
+            forbidden_write_paths: Vec::new(),
         };
         match evaluate_pre_tool(&call.tool_name, &call.arguments_json, &opts) {
             PreToolVerdict::Allow => Ok(HookDecision::Allow),

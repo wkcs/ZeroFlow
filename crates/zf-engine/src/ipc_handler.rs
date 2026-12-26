@@ -1559,6 +1559,7 @@ impl EngineIpcHandler {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
             protect_secrets: floor.protect_secrets,
+            forbidden_write_paths: Vec::new(),
         };
         match zf_contracts::hook_rules::evaluate_pre_tool(tool_name, arguments_json, &opts) {
             zf_contracts::hook_rules::PreToolVerdict::Allow => IpcResponse::Ok {
