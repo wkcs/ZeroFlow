@@ -2,13 +2,13 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
 use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
@@ -320,9 +320,11 @@ pub fn prepare_opencode_overlay(
     if !zf_bin.is_empty() && !has_non_empty_env_case_insensitive(&env, "ZF_BIN") {
         upsert_env_case_insensitive(&mut env, "ZF_BIN".into(), zf_bin.to_string());
     }
-    // 若策略禁用 Shell 且未显式设置 ZF_ALLOW_SHELL，补齐 ZF_ALLOW_SHELL=0 供 `zf hook pre-tool` 拦截
-    if !req.tool_policy.allow_shell && !has_non_empty_env_case_insensitive(&env, "ZF_ALLOW_SHELL") {
+    // 策略强制禁用 Shell 时始终覆写 ZF_ALLOW_SHELL=0 防上游绕过；允许 Shell 且未显式设置时补齐 ZF_ALLOW_SHELL=1
+    if !req.tool_policy.allow_shell {
         upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "0".into());
+    } else if !has_non_empty_env_case_insensitive(&env, "ZF_ALLOW_SHELL") {
+        upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "1".into());
     }
 
     Ok(PreparedOpenCodeEnv {
@@ -350,13 +352,20 @@ async fn read_capped_and_drain<R: AsyncRead + Unpin>(mut reader: R, limit: usize
     buf
 }
 
-/// 在隔离进程组下运行带短超时的探测命令；超时即整树回收子进程，避免残留孤儿。
+/// 在隔离进程组下运行带短超时与可选取消信号的探测命令；超时或取消即整树回收子进程，避免残留孤儿。
 async fn run_isolated_probe_command(
     bin: &Path,
     args: &[&str],
     env: &[(String, String)],
     timeout: Duration,
+    cancel: Option<(&AtomicBool, &Notify)>,
 ) -> Option<(std::process::ExitStatus, String, String)> {
+    if let Some((flag, _)) = cancel {
+        if flag.load(Ordering::SeqCst) {
+            return None;
+        }
+    }
+
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -377,7 +386,27 @@ async fn run_isolated_probe_command(
         .take()
         .map(|s| tokio::spawn(read_capped_and_drain(s, 16_384)));
 
-    match tokio::time::timeout(timeout, child.wait()).await {
+    let wait_res = if let Some((flag, notify)) = cancel {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if flag.load(Ordering::SeqCst) {
+            kill_process_tree(&mut child).await;
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut notified => {
+                kill_process_tree(&mut child).await;
+                return None;
+            }
+            res = tokio::time::timeout(timeout, child.wait()) => res,
+        }
+    } else {
+        tokio::time::timeout(timeout, child.wait()).await
+    };
+
+    match wait_res {
         Ok(Ok(status)) => {
             let stdout_bytes = match stdout_task {
                 Some(h) => tokio::time::timeout(Duration::from_millis(200), h)
@@ -410,8 +439,17 @@ async fn run_isolated_probe_command(
 
 /// 带进程隔离与短超时探测 `opencode acp --help`，判定本机 OpenCode CLI 是否支持 ACP 长连接。
 pub async fn probe_acp_support(bin: &Path, env: &[(String, String)], timeout: Duration) -> bool {
+    probe_acp_support_cancellable(bin, env, timeout, None).await
+}
+
+async fn probe_acp_support_cancellable(
+    bin: &Path,
+    env: &[(String, String)],
+    timeout: Duration,
+    cancel: Option<(&AtomicBool, &Notify)>,
+) -> bool {
     let Some((status, stdout, stderr)) =
-        run_isolated_probe_command(bin, &["acp", "--help"], env, timeout).await
+        run_isolated_probe_command(bin, &["acp", "--help"], env, timeout, cancel).await
     else {
         return false;
     };
@@ -419,9 +457,11 @@ pub async fn probe_acp_support(bin: &Path, env: &[(String, String)], timeout: Du
         return false;
     }
     let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
-    !(combined.contains("unknown command")
+    let has_unsupported_err = combined.contains("unknown command")
         || combined.contains("unrecognized subcommand")
-        || combined.contains("unexpected argument"))
+        || combined.contains("unexpected argument");
+    // 确认帮助文本实际提及 `acp` 且不含未知子命令错误，避免旧版 CLI 兜底打印主帮助误判
+    !has_unsupported_err && combined.contains("acp")
 }
 
 /// 异步读取 `opencode --version` 原始输出并尝试解析 `SemVer`。
@@ -429,9 +469,10 @@ async fn read_opencode_version(
     bin: &Path,
     env: &[(String, String)],
     timeout: Duration,
+    cancel: Option<(&AtomicBool, &Notify)>,
 ) -> Option<(String, Option<SemVer>)> {
     let (status, stdout, stderr) =
-        run_isolated_probe_command(bin, &["--version"], env, timeout).await?;
+        run_isolated_probe_command(bin, &["--version"], env, timeout, cancel).await?;
     if !status.success() {
         return None;
     }
@@ -455,7 +496,7 @@ async fn read_opencode_models(
     timeout: Duration,
 ) -> Vec<ModelDescriptor> {
     let Some((status, stdout, _)) =
-        run_isolated_probe_command(bin, &["models"], env, timeout).await
+        run_isolated_probe_command(bin, &["models"], env, timeout, None).await
     else {
         return Vec::new();
     };
@@ -505,31 +546,81 @@ impl EventSink {
     }
 }
 
-/// 对在途 ACP 回合数做饱和减一，返回扣减前的旧值。
-fn decrement_pending_turns(counter: &AtomicUsize) -> usize {
-    loop {
-        let cur = counter.load(Ordering::SeqCst);
-        let next = cur.saturating_sub(1);
-        if counter
-            .compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            return cur;
+/// ACP 长连接回合与关闭状态机：由单一同步互斥锁保护，彻底消除 `send_followup` 与 `Completed` 间的并发竞态。
+struct AcpTurnState {
+    pending_turns: usize,
+    closing: bool,
+    deferred_completed: Option<AgentEvent>,
+    handle: Option<Arc<AcpSessionHandle>>,
+}
+
+impl AcpTurnState {
+    fn new() -> Self {
+        Self {
+            pending_turns: 0,
+            closing: false,
+            deferred_completed: None,
+            handle: None,
         }
     }
+}
+
+/// 检查是否存在因 `send_prompt` 失败回滚而就绪的延后 `Completed` 事件；若就绪则在同一临界区关闭会话并返回该事件。
+fn take_ready_deferred_completed(acp_state: &std::sync::Mutex<AcpTurnState>) -> Option<AgentEvent> {
+    let mut st = acp_state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.pending_turns == 0 && st.deferred_completed.is_some() {
+        st.closing = true;
+        st.handle = None;
+        return st.deferred_completed.take();
+    }
+    None
+}
+
+/// 在单一临界区内处理 ACP 收到的 `Completed` 事件：
+/// - 减为 0 时立刻置 `closing = true`、`handle = None` 并返回 `Some(ev)` 供下游发射后退出；
+/// - 仍 > 0 时缓存至 `deferred_completed` 并返回 `None` 继续等待后续回合。
+fn handle_acp_completed_event(
+    acp_state: &std::sync::Mutex<AcpTurnState>,
+    ev: AgentEvent,
+) -> Option<AgentEvent> {
+    let mut st = acp_state.lock().unwrap_or_else(|e| e.into_inner());
+    st.pending_turns = st.pending_turns.saturating_sub(1);
+    if st.pending_turns == 0 {
+        st.closing = true;
+        st.handle = None;
+        st.deferred_completed = None;
+        Some(ev)
+    } else {
+        st.deferred_completed = Some(ev);
+        None
+    }
+}
+
+/// `send_prompt` 失败时在单一临界区回滚 `pending_turns`；若归零且存在被延后的 `Completed`，
+/// 立刻关闭会话并返回 `true` 通知调用方唤醒 `run_acp_session` 避免挂死。
+fn rollback_failed_followup(acp_state: &std::sync::Mutex<AcpTurnState>) -> bool {
+    let mut st = acp_state.lock().unwrap_or_else(|e| e.into_inner());
+    st.pending_turns = st.pending_turns.saturating_sub(1);
+    if st.pending_turns == 0 && st.deferred_completed.is_some() {
+        st.closing = true;
+        st.handle = None;
+        return true;
+    }
+    false
 }
 
 struct OpenCodeSession {
     req: ExecRequest,
     binary: PathBuf,
-    acp_handle: Arc<Mutex<Option<Arc<AcpSessionHandle>>>>,
-    cli_child: Arc<Mutex<Option<tokio::process::Child>>>,
-    /// 记录 ACP 长连接模式下未决的 `session/prompt` 回合数（首轮为 1，每次 `send_followup` 加 1）
-    pending_acp_turns: Arc<AtomicUsize>,
-    /// 中断/释放标记，防止 `interrupt` 与 `spawn` 并发竞态导致残留子进程
+    /// 受单一同步锁保护的 ACP 回合与句柄状态机
+    acp_state: Arc<std::sync::Mutex<AcpTurnState>>,
+    /// 当 `send_followup` 回滚导致延后 `Completed` 就绪时唤醒 `run_acp_session`
+    state_notify: Arc<Notify>,
+    /// 串行化 ACP 子进程树关闭，确保 `run_events` 在 `interrupt` 触发的 `shutdown` 彻底完成后再释放 Overlay
+    acp_reap_gate: Arc<AsyncMutex<()>>,
+    /// 中断/释放标记与即时唤醒通道（`interrupt` / `on_release` 绝不抢先释放 Overlay）
     cancelled: Arc<AtomicBool>,
-    /// 托管当前会话的 `PreparedOpenCodeEnv`（声明在子进程句柄之后，保证 Drop 时先回收子进程再清理 Overlay）
-    prepared: Arc<Mutex<Option<PreparedOpenCodeEnv>>>,
+    cancel_notify: Arc<Notify>,
 }
 
 impl OpenCodeSession {
@@ -537,32 +628,88 @@ impl OpenCodeSession {
         Self {
             req,
             binary,
-            acp_handle: Arc::new(Mutex::new(None)),
-            cli_child: Arc::new(Mutex::new(None)),
-            pending_acp_turns: Arc::new(AtomicUsize::new(0)),
+            acp_state: Arc::new(std::sync::Mutex::new(AcpTurnState::new())),
+            state_notify: Arc::new(Notify::new()),
+            acp_reap_gate: Arc::new(AsyncMutex::new(())),
             cancelled: Arc::new(AtomicBool::new(false)),
-            prepared: Arc::new(Mutex::new(None)),
+            cancel_notify: Arc::new(Notify::new()),
         }
     }
 
-    /// 回收当前活跃子进程（ACP 或 CLI 回退）并随后释放受管 Overlay。
-    async fn cleanup_processes_then_overlay(&self) {
-        if let Some(handle) = self.acp_handle.lock().await.take() {
-            handle.shutdown().await;
+    /// 串行化回收 ACP 子进程，保证无论是事件循环正常退出还是外部 `interrupt` 并发触发，子进程均已完全退出。
+    async fn reap_acp_handle(&self, fallback_handle: Option<Arc<AcpSessionHandle>>) {
+        let _gate = self.acp_reap_gate.lock().await;
+        let handle = {
+            let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.closing = true;
+            st.pending_turns = 0;
+            st.deferred_completed = None;
+            st.handle.take()
         }
-        if let Some(mut child) = self.cli_child.lock().await.take() {
-            kill_process_tree(&mut child).await;
+        .or(fallback_handle);
+        if let Some(h) = handle {
+            h.shutdown().await;
         }
-        let _ = self.prepared.lock().await.take();
     }
 
-    /// 核心会话执行流程：版本与 ACP 探测 -> 准备受管 Overlay -> ACP 优先或 CLI 回退执行 -> 彻底回收。
+    /// 在单一临界区内为 `send_followup` 预留回合计数并获取当前活跃 ACP 句柄。
+    fn reserve_acp_followup(&self) -> std::result::Result<Arc<AcpSessionHandle>, String> {
+        let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closing || st.pending_turns == 0 {
+            return Err(
+                "OpenCode 会话已结束或未处于活跃 ACP 模式，请通过 `--session` 恢复".into(),
+            );
+        }
+        let Some(handle) = st.handle.clone() else {
+            return Err("OpenCode 当前处于单轮 CLI 模式或尚未就绪，请通过 `--session` 恢复".into());
+        };
+        st.pending_turns += 1;
+        Ok(handle)
+    }
+
+    /// `send_prompt` 失败后的回滚与唤醒封装。
+    fn on_acp_followup_failed(&self) {
+        if rollback_failed_followup(&self.acp_state) {
+            self.state_notify.notify_waiters();
+        }
+    }
+
+    /// 核心会话执行流程：取消早退 -> 版本与 ACP 探测 -> 栈上独占持有 Overlay -> ACP 优先或 CLI 回退 -> 子进程彻底回收后释放 Overlay。
     async fn run_events(&self, sink: EventSink) {
-        let probe_env = dedup_env_pairs(&self.req.env);
-        let cli_ver = read_opencode_version(&self.binary, &probe_env, Duration::from_secs(3))
-            .await
-            .and_then(|(_, sv)| sv);
+        if self.cancelled.load(Ordering::SeqCst) {
+            sink.end();
+            return;
+        }
 
+        let probe_env = dedup_env_pairs(&self.req.env);
+        let cancel_pair = (self.cancelled.as_ref(), self.cancel_notify.as_ref());
+
+        let cli_ver = read_opencode_version(
+            &self.binary,
+            &probe_env,
+            Duration::from_secs(3),
+            Some(cancel_pair),
+        )
+        .await
+        .and_then(|(_, sv)| sv);
+        if self.cancelled.load(Ordering::SeqCst) {
+            sink.end();
+            return;
+        }
+
+        let supports_acp = probe_acp_support_cancellable(
+            &self.binary,
+            &probe_env,
+            Duration::from_secs(3),
+            Some(cancel_pair),
+        )
+        .await;
+        if self.cancelled.load(Ordering::SeqCst) {
+            sink.end();
+            return;
+        }
+
+        // `prepared` 仅在 `run_events` 栈上独占持有，确保任何并发 `interrupt`/`on_release` 均不会在子进程退出前提前清理 Overlay
         let prepared = match prepare_opencode_overlay(&self.req, None, cli_ver) {
             Ok(p) => p,
             Err(e) => {
@@ -576,15 +723,7 @@ impl OpenCodeSession {
             }
         };
         let child_env = prepared.env.clone();
-        *self.prepared.lock().await = Some(prepared);
 
-        let supports_acp =
-            probe_acp_support(&self.binary, &probe_env, Duration::from_secs(3)).await;
-        if self.cancelled.load(Ordering::SeqCst) {
-            self.cleanup_processes_then_overlay().await;
-            sink.end();
-            return;
-        }
         if supports_acp {
             self.run_acp_session(child_env, &sink).await;
         } else {
@@ -596,11 +735,17 @@ impl OpenCodeSession {
             self.run_cli_fallback_session(child_env, &sink).await;
         }
 
+        // 此时 ACP / CLI 子进程均已 100% 退出，安全销毁受管 Overlay 与兜底临时目录
+        drop(prepared);
         sink.end();
     }
 
     /// ACP 长连接主路径：通过 `AcpSessionHandle::spawn` 启动 `opencode acp`，支持热续话与权限桥接。
     async fn run_acp_session(&self, child_env: Vec<(String, String)>, sink: &EventSink) {
+        if self.cancelled.load(Ordering::SeqCst) {
+            return;
+        }
+
         let mut args = vec!["acp".to_string()];
         for arg in &self.req.extra_args {
             if !arg.trim().is_empty() {
@@ -615,6 +760,13 @@ impl OpenCodeSession {
                 None
             }
         };
+        let resume_session_id = self
+            .req
+            .resume_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
 
         let cfg = AcpLaunchConfig {
             binary: self.binary.clone(),
@@ -624,13 +776,11 @@ impl OpenCodeSession {
             runtime_name: "opencode".into(),
             mcp_servers: self.req.mcp_servers.clone(),
             tool_policy: self.req.tool_policy.clone(),
-            resume_session_id: self.req.resume_session_id.clone(),
+            resume_session_id,
             model,
         };
 
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
-        self.pending_acp_turns.store(1, Ordering::SeqCst);
-
         let handle = match AcpSessionHandle::spawn(
             cfg,
             None,
@@ -642,8 +792,6 @@ impl OpenCodeSession {
         {
             Ok(h) => Arc::new(h),
             Err(e) => {
-                self.pending_acp_turns.store(0, Ordering::SeqCst);
-                self.cleanup_processes_then_overlay().await;
                 let _ = sink
                     .send(&AgentEvent::Failed(format!(
                         "启动 OpenCode ACP 会话失败: {e}"
@@ -653,44 +801,101 @@ impl OpenCodeSession {
             }
         };
 
-        if self.cancelled.load(Ordering::SeqCst) {
-            handle.shutdown().await;
-            self.cleanup_processes_then_overlay().await;
+        // 在单一临界区注册活跃句柄与首轮回合计数；若启动期间已被取消则立刻回收子进程
+        let registered = {
+            let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.cancelled.load(Ordering::SeqCst) || st.closing {
+                st.closing = true;
+                false
+            } else {
+                st.pending_turns = 1;
+                st.closing = false;
+                st.deferred_completed = None;
+                st.handle = Some(Arc::clone(&handle));
+                true
+            }
+        };
+        if !registered {
+            self.reap_acp_handle(Some(handle)).await;
             return;
         }
-        *self.acp_handle.lock().await = Some(Arc::clone(&handle));
 
         let mut terminal_sent = false;
-        while let Some(ev) = ev_rx.recv().await {
-            match &ev {
-                AgentEvent::Completed(_) => {
-                    let prev = decrement_pending_turns(&self.pending_acp_turns);
-                    if prev > 1 {
-                        // 仍有通过 `send_followup` 注入的在途回合，暂不终结事件流
-                        continue;
-                    }
-                    let _ = sink.send(&ev).await;
-                    terminal_sent = true;
+        loop {
+            if let Some(deferred) = take_ready_deferred_completed(&self.acp_state) {
+                let _ = sink.send(&deferred).await;
+                terminal_sent = true;
+                break;
+            }
+
+            let state_notified = self.state_notify.notified();
+            tokio::pin!(state_notified);
+            state_notified.as_mut().enable();
+
+            let cancel_notified = self.cancel_notify.notified();
+            tokio::pin!(cancel_notified);
+            cancel_notified.as_mut().enable();
+
+            // enable 后二次检查，彻底消除通知丢失窗口
+            if let Some(deferred) = take_ready_deferred_completed(&self.acp_state) {
+                let _ = sink.send(&deferred).await;
+                terminal_sent = true;
+                break;
+            }
+            if self.cancelled.load(Ordering::SeqCst) {
+                break;
+            }
+
+            tokio::select! {
+                biased;
+                _ = &mut cancel_notified => {
                     break;
                 }
-                AgentEvent::Failed(_) => {
-                    self.pending_acp_turns.store(0, Ordering::SeqCst);
-                    let _ = sink.send(&ev).await;
-                    terminal_sent = true;
-                    break;
+                _ = &mut state_notified => {
+                    continue;
                 }
-                _ => {
-                    if !sink.send(&ev).await {
+                maybe_ev = ev_rx.recv() => {
+                    let Some(ev) = maybe_ev else {
+                        if let Some(deferred) = take_ready_deferred_completed(&self.acp_state) {
+                            let _ = sink.send(&deferred).await;
+                            terminal_sent = true;
+                        }
                         break;
+                    };
+                    match &ev {
+                        AgentEvent::Completed(_) => {
+                            if let Some(final_ev) = handle_acp_completed_event(&self.acp_state, ev) {
+                                let _ = sink.send(&final_ev).await;
+                                terminal_sent = true;
+                                break;
+                            }
+                        }
+                        AgentEvent::Failed(_) => {
+                            {
+                                let mut st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.pending_turns = 0;
+                                st.closing = true;
+                                st.handle = None;
+                                st.deferred_completed = None;
+                            }
+                            let _ = sink.send(&ev).await;
+                            terminal_sent = true;
+                            break;
+                        }
+                        _ => {
+                            if !sink.send(&ev).await {
+                                break;
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // 先彻底关闭 ACP 子进程树，再释放受管 Overlay 目录
-        self.cleanup_processes_then_overlay().await;
+        // 先彻底关闭 ACP 子进程树（与并发 interrupt 串行化），确保返回 `run_events` 释放 Overlay 时子进程已完全退出
+        self.reap_acp_handle(Some(handle)).await;
 
-        if !terminal_sent {
+        if !terminal_sent && !self.cancelled.load(Ordering::SeqCst) {
             let _ = sink
                 .send(&AgentEvent::Failed(
                     "OpenCode ACP 会话提前结束（未收到完成事件）".into(),
@@ -699,8 +904,12 @@ impl OpenCodeSession {
         }
     }
 
-    /// 旧版 CLI 平滑回退路径：`opencode run --format json`，沿用受管 `OPENCODE_CONFIG_DIR` Overlay 与进程树隔离回收。
+    /// 旧版 CLI 平滑回退路径：`opencode run --format json`，由本函数独占管理子进程与退出回收，确保 Overlay 在子进程退出后才销毁。
     async fn run_cli_fallback_session(&self, child_env: Vec<(String, String)>, sink: &EventSink) {
+        if self.cancelled.load(Ordering::SeqCst) {
+            return;
+        }
+
         let mut cmd = Command::new(&self.binary);
         cmd.current_dir(&self.req.cwd)
             .args(["run", "--format", "json"]);
@@ -739,7 +948,6 @@ impl OpenCodeSession {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                self.cleanup_processes_then_overlay().await;
                 let _ = sink
                     .send(&AgentEvent::Failed(format!("启动 `opencode` 失败: {e}")))
                     .await;
@@ -747,9 +955,13 @@ impl OpenCodeSession {
             }
         };
 
+        if self.cancelled.load(Ordering::SeqCst) {
+            kill_process_tree(&mut child).await;
+            return;
+        }
+
         let Some(stdout) = child.stdout.take() else {
             kill_process_tree(&mut child).await;
-            self.cleanup_processes_then_overlay().await;
             let _ = sink
                 .send(&AgentEvent::Failed("opencode stdout 不可用".into()))
                 .await;
@@ -761,19 +973,29 @@ impl OpenCodeSession {
                 String::from_utf8_lossy(&bytes).trim().to_string()
             })
         });
-        if self.cancelled.load(Ordering::SeqCst) {
-            kill_process_tree(&mut child).await;
-            self.cleanup_processes_then_overlay().await;
-            return;
-        }
-        *self.cli_child.lock().await = Some(child);
 
         let mut lines = BufReader::new(stdout).lines();
         let mut completed_sent = false;
         let mut last_error: Option<String> = None;
         let mut bound_session: Option<String> = None;
 
-        while let Ok(Some(line)) = lines.next_line().await {
+        loop {
+            let cancel_notified = self.cancel_notify.notified();
+            tokio::pin!(cancel_notified);
+            cancel_notified.as_mut().enable();
+            if self.cancelled.load(Ordering::SeqCst) {
+                break;
+            }
+
+            let line = tokio::select! {
+                biased;
+                _ = &mut cancel_notified => break,
+                res = lines.next_line() => match res {
+                    Ok(Some(l)) => l,
+                    Ok(None) | Err(_) => break,
+                },
+            };
+
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -840,21 +1062,35 @@ impl OpenCodeSession {
             }
         }
 
-        // 等待子进程自然退出并加短超时保护，超时立即整树回收防止挂起或孤儿残留
-        let exit_status = if let Some(mut c) = self.cli_child.lock().await.take() {
-            match tokio::time::timeout(Duration::from_secs(3), c.wait()).await {
-                Ok(Ok(status)) => Some(status),
-                Ok(Err(_)) => {
-                    kill_process_tree(&mut c).await;
-                    None
-                }
-                Err(_) => {
-                    kill_process_tree(&mut c).await;
-                    None
+        // 同时监听取消信号与 3s 宽限退出超时；触发取消或超时立即整树回收，保证返回释放 Overlay 前子进程已彻底退出
+        let exit_status = if self.cancelled.load(Ordering::SeqCst) {
+            kill_process_tree(&mut child).await;
+            None
+        } else {
+            let cancel_notified = self.cancel_notify.notified();
+            tokio::pin!(cancel_notified);
+            cancel_notified.as_mut().enable();
+            if self.cancelled.load(Ordering::SeqCst) {
+                kill_process_tree(&mut child).await;
+                None
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel_notified => {
+                        kill_process_tree(&mut child).await;
+                        None
+                    }
+                    res = tokio::time::timeout(Duration::from_secs(3), child.wait()) => {
+                        match res {
+                            Ok(Ok(status)) => Some(status),
+                            Ok(Err(_)) | Err(_) => {
+                                kill_process_tree(&mut child).await;
+                                None
+                            }
+                        }
+                    }
                 }
             }
-        } else {
-            None
         };
         let exit_ok = exit_status.map(|s| s.success()).unwrap_or(false);
         let stderr_text = match stderr_handle {
@@ -866,10 +1102,7 @@ impl OpenCodeSession {
             None => String::new(),
         };
 
-        // 确保 Overlay 守卫存活至子进程与 stderr 彻底回收之后再释放
-        let _ = self.prepared.lock().await.take();
-
-        if !completed_sent {
+        if !completed_sent && !self.cancelled.load(Ordering::SeqCst) {
             if exit_ok && last_error.is_none() {
                 let _ = sink.send(&AgentEvent::Completed(None)).await;
             } else {
@@ -900,16 +1133,15 @@ impl AgentSessionResource for OpenCodeSession {
         message: String,
         attachments: Vec<AttachmentItem>,
     ) -> Result<WitResult<(), String>> {
-        let Some(handle) = self.acp_handle.lock().await.clone() else {
-            return Ok(WitResult::Err(
-                "OpenCode 当前处于单轮 CLI 模式或尚未就绪，请通过 `--session` 恢复".into(),
-            ));
+        let handle = match self.reserve_acp_followup() {
+            Ok(h) => h,
+            Err(err) => return Ok(WitResult::Err(err)),
         };
-        self.pending_acp_turns.fetch_add(1, Ordering::SeqCst);
+
         match handle.send_prompt(message, attachments).await {
             Ok(()) => Ok(WitResult::Ok(())),
             Err(e) => {
-                decrement_pending_turns(&self.pending_acp_turns);
+                self.on_acp_followup_failed();
                 Ok(WitResult::Err(e))
             }
         }
@@ -917,15 +1149,15 @@ impl AgentSessionResource for OpenCodeSession {
 
     async fn interrupt(&self) -> Result<WitResult<(), String>> {
         self.cancelled.store(true, Ordering::SeqCst);
-        self.pending_acp_turns.store(0, Ordering::SeqCst);
-        self.cleanup_processes_then_overlay().await;
+        self.cancel_notify.notify_waiters();
+        self.reap_acp_handle(None).await;
         Ok(WitResult::Ok(()))
     }
 
     async fn on_release(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        self.pending_acp_turns.store(0, Ordering::SeqCst);
-        self.cleanup_processes_then_overlay().await;
+        self.cancel_notify.notify_waiters();
+        self.reap_acp_handle(None).await;
     }
 }
 
@@ -945,7 +1177,7 @@ impl Adapter for OpenCodeRuntimeImpl {
         let env_pairs = dedup_env_pairs(&env);
         let bin = find_binary(binary_path.as_deref(), &["opencode"], &env_pairs);
         let ver_info = match bin.as_deref() {
-            Some(b) => read_opencode_version(b, &env_pairs, Duration::from_secs(3)).await,
+            Some(b) => read_opencode_version(b, &env_pairs, Duration::from_secs(3), None).await,
             None => None,
         };
         let (cli_version_raw, semver) = match ver_info {
@@ -1211,6 +1443,10 @@ mod tests {
                 .env
                 .iter()
                 .any(|(k, v)| k == "ZF_RUNTIME" && v == "opencode"));
+            assert!(prep
+                .env
+                .iter()
+                .any(|(k, v)| k == "ZF_ALLOW_SHELL" && v == "1"));
         }
 
         // Drop 后用户原 AGENTS.md 与 auth.json 完全不变
@@ -1300,7 +1536,7 @@ mod tests {
     }
 
     #[test]
-    fn opencode_overlay_dedups_env_injects_zf_bin_and_allow_shell_and_cleans_fallback_stage() {
+    fn opencode_overlay_dedups_env_enforces_allow_shell_and_cleans_fallback_stage() {
         let tmp = tempfile::tempdir().unwrap();
         let user_cfg = tmp.path().join("user-opencode");
         std::fs::create_dir_all(&user_cfg).unwrap();
@@ -1309,7 +1545,7 @@ mod tests {
         let mut req = base_exec_request(tmp.path(), "");
         req.tool_policy.allow_shell = false;
         req.tool_policy.zf_bin_path = "/opt/zeroflow/bin/zf".into();
-        // 注入大小写变体冲突项，验证被强制去重覆盖
+        // 注入大小写变体冲突项与试图绕过 allow_shell=false 的 ZF_ALLOW_SHELL=1
         req.env = vec![
             EnvPair {
                 key: "opencode_config_dir".into(),
@@ -1318,6 +1554,10 @@ mod tests {
             EnvPair {
                 key: "zf_runtime".into(),
                 value: "wrong".into(),
+            },
+            EnvPair {
+                key: "zf_allow_shell".into(),
+                value: "1".into(),
             },
             EnvPair {
                 key: "CUSTOM_KEY".into(),
@@ -1380,6 +1620,7 @@ mod tests {
             assert_eq!(get_val("OPENCODE_CONFIG_DIR"), Some(ov.display().to_string()));
             assert_eq!(get_val("ZF_RUNTIME").as_deref(), Some("opencode"));
             assert_eq!(get_val("ZF_BIN").as_deref(), Some("/opt/zeroflow/bin/zf"));
+            // allow_shell=false 必须强制覆写为 "0"，防止上游 env 绕过
             assert_eq!(get_val("ZF_ALLOW_SHELL").as_deref(), Some("0"));
             assert_eq!(get_val("CUSTOM_KEY").as_deref(), Some("v2"));
         }
@@ -1391,21 +1632,21 @@ mod tests {
             "secret"
         );
 
-        // 若 req.env 显式设置了 ZF_BIN 与 ZF_ALLOW_SHELL，应尊重显式配置而不强行改写
-        let mut req_explicit = base_exec_request(tmp.path(), "");
-        req_explicit.tool_policy.allow_shell = false;
-        req_explicit.tool_policy.zf_bin_path = "/default/zf".into();
-        req_explicit.env = vec![
+        // allow_shell=true 且未设置 ZF_ALLOW_SHELL 时写入 "1"，显式设置了 ZF_BIN / ZF_ALLOW_SHELL 时尊重显式值
+        let mut req_allow = base_exec_request(tmp.path(), "");
+        req_allow.tool_policy.allow_shell = true;
+        req_allow.tool_policy.zf_bin_path = "/default/zf".into();
+        req_allow.env = vec![
             EnvPair {
                 key: "zf_bin".into(),
                 value: "/custom/zf".into(),
             },
             EnvPair {
                 key: "zf_allow_shell".into(),
-                value: "1".into(),
+                value: "0".into(),
             },
         ];
-        let prep2 = prepare_opencode_overlay(&req_explicit, Some(user_cfg), None).unwrap();
+        let prep2 = prepare_opencode_overlay(&req_allow, Some(user_cfg), None).unwrap();
         assert_eq!(
             prep2
                 .env
@@ -1420,7 +1661,7 @@ mod tests {
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("ZF_ALLOW_SHELL"))
                 .map(|(_, v)| v.as_str()),
-            Some("1")
+            Some("0")
         );
     }
 
@@ -1565,9 +1806,10 @@ if args and args[0] == "acp":
             );
             assert_eq!(info.models.len(), 2);
 
-            // 2. 验证 OpenCodeSession 走 ACP 主路径 + 热续话 + Overlay 零污染
+            // 2. 验证 OpenCodeSession 走 ACP 主路径 + 热续话 + 空白 resume_session_id 自动过滤 + Overlay 零污染
             let mut req = base_exec_request(tmp.path(), &stage.display().to_string());
             req.prompt = "first-turn".into();
+            req.resume_session_id = Some("   ".into());
             req.tool_policy.allow_shell = false;
             req.env = vec![EnvPair {
                 key: "OPENCODE_CONFIG_DIR".into(),
@@ -1615,6 +1857,17 @@ if args and args[0] == "acp":
                     _ => {}
                 }
             }
+
+            // 末轮 Completed 发射后，即使 run_task 尚未退出或已退出，后续 send_followup 必须立刻被拒绝（绝不假成功）
+            let late_followup = session
+                .send_followup("too-late".into(), vec![])
+                .await
+                .unwrap();
+            assert!(
+                matches!(late_followup, WitResult::Err(_)),
+                "末轮 Completed 之后 send_followup 必须被拒绝"
+            );
+
             run_task.await.unwrap();
 
             assert_eq!(bound_sid.as_deref(), Some("oc-acp-1"));
@@ -1637,6 +1890,130 @@ if args and args[0] == "acp":
                 std::fs::read_to_string(user_cfg.join("AGENTS.md")).unwrap(),
                 "# User ACP Rules\n"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_followup_failure_rollback_after_first_completed_wakes_stream_without_hanging() {
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let user_cfg = tmp.path().join("user-opencode-rollback");
+            std::fs::create_dir_all(&user_cfg).unwrap();
+            std::fs::write(user_cfg.join("auth.json"), "auth-rb").unwrap();
+
+            let stage = tmp.path().join("stage-rollback");
+            let release_file = tmp.path().join("release-first-turn.flag");
+            let fake_opencode = tmp.path().join("fake-opencode-rollback");
+            write_executable(
+                &fake_opencode,
+                &format!(
+                    r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+release_file = {release:?}
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("opencode 2.0.14")
+    sys.exit(0)
+if args == ["acp", "--help"]:
+    print("Usage: opencode acp")
+    sys.exit(0)
+if args and args[0] == "acp":
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        mid = msg.get("id")
+        method = msg.get("method")
+        if method == "initialize":
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
+        elif method == "session/new":
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"oc-rb-1"}}}}), flush=True)
+        elif method == "session/set_model":
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}), flush=True)
+        elif method == "session/prompt":
+            while not os.path.exists(release_file):
+                time.sleep(0.02)
+            print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"oc-rb-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"turn1-done"}}}}}}}}), flush=True)
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+            # 保持进程存活以验证回滚路径不依赖进程退出也能主动唤醒事件流
+            time.sleep(30)
+"#,
+                    release = release_file.display().to_string()
+                ),
+            );
+
+            let mut req = base_exec_request(tmp.path(), &stage.display().to_string());
+            req.env = vec![EnvPair {
+                key: "OPENCODE_CONFIG_DIR".into(),
+                value: user_cfg.display().to_string(),
+            }];
+            let session = Arc::new(OpenCodeSession::new(req, fake_opencode));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let sess_for_run = Arc::clone(&session);
+            let run_task = tokio::spawn(async move {
+                sess_for_run.run_events(EventSink::Channel(tx)).await;
+            });
+
+            // 1. 等到会话绑定就绪
+            let bound = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("等待 SessionBound 超时")
+                .expect("通道提前关闭");
+            assert!(matches!(bound, AgentEvent::SessionBound(ref s) if s == "oc-rb-1"));
+
+            // 2. 精确模拟 `send_followup` 已预留 pending_turns=2 但尚未完成 `send_prompt` 的交错窗口
+            let _reserved = session.reserve_acp_followup().expect("活跃会话应允许预留 followup");
+
+            // 3. 放行首轮 Completed：此时 pending_turns 减为 1，Completed 被暂存到 deferred_completed
+            std::fs::write(&release_file, "go").unwrap();
+            let delta = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("等待首轮文本超时")
+                .expect("通道提前关闭");
+            assert!(matches!(delta, AgentEvent::TextDelta(ref t) if t == "turn1-done"));
+
+            // 等待 run_acp_session 处理完首轮 Completed 并将其写入 deferred_completed
+            let deferred_ready = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    {
+                        let st = session.acp_state.lock().unwrap();
+                        if st.deferred_completed.is_some() && st.pending_turns == 1 {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await;
+            assert!(
+                deferred_ready.is_ok(),
+                "首轮 Completed 应已被暂存至 deferred_completed"
+            );
+
+            // 4. 模拟 `handle.send_prompt` 失败回滚：应立即唤醒事件流并发射被延后的 Completed，绝不挂死
+            session.on_acp_followup_failed();
+
+            let completed = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("回滚后事件流不得挂死")
+                .expect("应收到被延后的 Completed 事件");
+            assert!(matches!(completed, AgentEvent::Completed(_)));
+
+            // 5. 会话已关闭，后续 send_followup 必须被拒，且 run_task 迅速回收子进程与 Overlay
+            let post_res = session
+                .send_followup("after-rollback".into(), vec![])
+                .await
+                .unwrap();
+            assert!(matches!(post_res, WitResult::Err(_)));
+
+            tokio::time::timeout(Duration::from_secs(5), run_task)
+                .await
+                .expect("回滚收尾后 run_task 应迅速退出")
+                .unwrap();
+            assert!(!stage.join("overlay-opencode").exists());
         }
     }
 
@@ -1768,10 +2145,22 @@ sys.exit(2)
     }
 
     #[tokio::test]
-    async fn probe_acp_support_times_out_cleanly_and_kills_hanging_process() {
+    async fn probe_acp_support_rejects_root_help_fallback_and_kills_hanging_process() {
         #[cfg(unix)]
         {
             let tmp = tempfile::tempdir().unwrap();
+            // 1. 某些旧 CLI 对未知子命令返回 exit 0 但仅回显不含 acp 的主帮助
+            let root_help = tmp.path().join("root-help-opencode");
+            write_executable(
+                &root_help,
+                "#!/bin/sh\necho 'Usage: opencode run [options]'\nexit 0\n",
+            );
+            assert!(
+                !probe_acp_support(&root_help, &[], Duration::from_secs(2)).await,
+                "不含 acp 字样的主帮助兜底输出不得被误判为支持 ACP"
+            );
+
+            // 2. 超时探测必须立即整树回收
             let hanging = tmp.path().join("hanging-opencode");
             write_executable(&hanging, "#!/bin/sh\nsleep 30 & wait\n");
 
@@ -1786,7 +2175,7 @@ sys.exit(2)
     }
 
     #[tokio::test]
-    async fn opencode_session_interrupt_shuts_down_acp_and_cleans_overlay() {
+    async fn opencode_session_interrupt_shuts_down_acp_and_cli_without_premature_overlay_drop() {
         #[cfg(unix)]
         {
             let tmp = tempfile::tempdir().unwrap();
@@ -1794,10 +2183,11 @@ sys.exit(2)
             std::fs::create_dir_all(&user_cfg).unwrap();
             std::fs::write(user_cfg.join("auth.json"), "auth-int").unwrap();
 
-            let stage = tmp.path().join("stage-int");
-            let fake_opencode = tmp.path().join("fake-opencode-int");
+            // 1. ACP 运行中 interrupt：回收进程树并在结束后清理 Overlay
+            let stage_acp = tmp.path().join("stage-int-acp");
+            let fake_acp = tmp.path().join("fake-opencode-int-acp");
             write_executable(
-                &fake_opencode,
+                &fake_acp,
                 r#"#!/usr/bin/env python3
 import json, sys, time
 
@@ -1823,40 +2213,120 @@ if args and args[0] == "acp":
         elif method == "session/set_model":
             print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
         elif method == "session/prompt":
-            # 模拟长时间挂起，等待宿主调用 interrupt
             time.sleep(30)
 "#,
             );
 
-            let mut req = base_exec_request(tmp.path(), &stage.display().to_string());
+            let mut req = base_exec_request(tmp.path(), &stage_acp.display().to_string());
             req.env = vec![EnvPair {
                 key: "OPENCODE_CONFIG_DIR".into(),
                 value: user_cfg.display().to_string(),
             }];
-            let session = Arc::new(OpenCodeSession::new(req, fake_opencode));
+            let session = Arc::new(OpenCodeSession::new(req, fake_acp));
             let (tx, mut rx) = mpsc::unbounded_channel();
             let sess_for_run = Arc::clone(&session);
             let run_task = tokio::spawn(async move {
                 sess_for_run.run_events(EventSink::Channel(tx)).await;
             });
 
-            // 等到 SessionBound 后主动 interrupt
             let bound = tokio::time::timeout(Duration::from_secs(5), rx.recv())
                 .await
                 .expect("等待 SessionBound 超时")
                 .expect("通道意外关闭");
             assert!(matches!(bound, AgentEvent::SessionBound(ref s) if s == "oc-int-1"));
-            assert!(stage.join("overlay-opencode").exists());
+            assert!(stage_acp.join("overlay-opencode").exists());
 
             let started = std::time::Instant::now();
             let res = session.interrupt().await.unwrap();
             assert!(matches!(res, WitResult::Ok(())));
             tokio::time::timeout(Duration::from_secs(5), run_task)
                 .await
-                .expect("interrupt 后事件循环应迅速结束")
+                .expect("interrupt 后 ACP 事件循环应迅速结束")
                 .unwrap();
             assert!(started.elapsed() < Duration::from_secs(4));
-            assert!(!stage.join("overlay-opencode").exists());
+            assert!(!stage_acp.join("overlay-opencode").exists());
+
+            // 2. CLI 回退运行中 interrupt：通过 cancel_notify 立即整树回收子进程且在退出后才清理 Overlay
+            let stage_cli = tmp.path().join("stage-int-cli");
+            let cli_overlay_ok_on_term = tmp.path().join("cli-overlay-ok.txt");
+            let fake_cli = tmp.path().join("fake-opencode-int-cli");
+            write_executable(
+                &fake_cli,
+                &format!(
+                    r#"#!/usr/bin/env python3
+import json, os, signal, sys, time
+
+flag = {flag:?}
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("opencode 1.8.0")
+    sys.exit(0)
+if args == ["acp", "--help"]:
+    sys.exit(1)
+if args and args[0] == "run":
+    cfg_dir = os.environ.get("OPENCODE_CONFIG_DIR", "")
+    def on_term(_sig, _frame):
+        # 收到 SIGTERM 时 Overlay 必须仍然完好存在（未被 interrupt 抢先释放）
+        if os.path.isdir(cfg_dir):
+            with open(flag, "w") as f:
+                f.write("overlay-alive-on-term")
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, on_term)
+    print(json.dumps({{"sessionID":"oc-cli-int","type":"text","part":{{"text":"running"}}}}), flush=True)
+    time.sleep(30)
+"#,
+                    flag = cli_overlay_ok_on_term.display().to_string()
+                ),
+            );
+
+            let mut req_cli = base_exec_request(tmp.path(), &stage_cli.display().to_string());
+            req_cli.env = vec![EnvPair {
+                key: "OPENCODE_CONFIG_DIR".into(),
+                value: user_cfg.display().to_string(),
+            }];
+            let cli_session = Arc::new(OpenCodeSession::new(req_cli, fake_cli.clone()));
+            let (tx2, mut rx2) = mpsc::unbounded_channel();
+            let cli_for_run = Arc::clone(&cli_session);
+            let cli_task = tokio::spawn(async move {
+                cli_for_run.run_events(EventSink::Channel(tx2)).await;
+            });
+
+            // 等到收到 SessionBound 说明 CLI 子进程已就绪
+            loop {
+                let ev = tokio::time::timeout(Duration::from_secs(5), rx2.recv())
+                    .await
+                    .expect("等待 CLI 启动事件超时")
+                    .expect("通道意外关闭");
+                if matches!(ev, AgentEvent::SessionBound(ref s) if s == "oc-cli-int") {
+                    break;
+                }
+            }
+
+            let res2 = cli_session.interrupt().await.unwrap();
+            assert!(matches!(res2, WitResult::Ok(())));
+            tokio::time::timeout(Duration::from_secs(5), cli_task)
+                .await
+                .expect("interrupt 后 CLI 事件循环应迅速结束")
+                .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&cli_overlay_ok_on_term).unwrap(),
+                "overlay-alive-on-term",
+                "CLI 子进程收到 SIGTERM 时 Overlay 必须仍然存活，绝不可被 interrupt 提前销毁"
+            );
+            assert!(!stage_cli.join("overlay-opencode").exists());
+
+            // 3. 启动前已取消：run_events 直接早退，不创建 Overlay
+            let stage_pre = tmp.path().join("stage-pre-cancel");
+            let req_pre = base_exec_request(tmp.path(), &stage_pre.display().to_string());
+            let pre_session = OpenCodeSession::new(req_pre, fake_cli);
+            let _ = pre_session.interrupt().await.unwrap();
+            let (tx3, _rx3) = mpsc::unbounded_channel();
+            pre_session.run_events(EventSink::Channel(tx3)).await;
+            assert!(
+                !stage_pre.exists(),
+                "取消后再进入 run_events 应早退且不创建 stage/Overlay 目录"
+            );
+
             assert_eq!(
                 std::fs::read_to_string(user_cfg.join("auth.json")).unwrap(),
                 "auth-int"
