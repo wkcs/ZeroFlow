@@ -6,7 +6,7 @@
 2. `zf flow status`：核对 `caller.scope` 与每个节点的实时状态；
 3. 对已完成节点**绝不重新派发**；对处于 `interrupted` 或 `failed` 的节点先读失败摘要与账本，决定 `zf dispatch resume`、`zf node rework` 还是向人类升级。
 
-## 2. 分轮次返工升级（借鉴 Superpowers `fix-loop`）
+## 2. 分轮次返工升级（有界修复循环）
 - **常规返工（第 1 ~ `escalation_after - 1` 轮）**：可沿原会话上下文补齐缺失项或按具体 `file:line` 修复问题；每次打回必须给出**可检验的失败证据**（测试输出、行级批注、规格偏差项）。
 - **升级切换（第 `escalation_after` 轮起）**：引擎自动清除 `resume_session_id` 并按需切换 `escalation_model`（自动写入 `Escalation` 账本）。编排器必须在 `--brief` 中要求新会话：“**先独立阅读当前代码与规格，从零验证根因，不要沿用上一轮假设**。”
 - **硬熔断（达到 `max_reworks`）**：立即停止返工循环；若属非破坏性设计权衡且有明确 Spec 依据，可记账裁决 `Ruling:` 并标注待终审关注；若属核心缺陷或路径不明，立即 `zf_ask` 请求人类拍板。

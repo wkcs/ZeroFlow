@@ -4,7 +4,7 @@
 //! - **Darwin Gödel Machine (DGM) / SICA**：外层评估门禁与可回滚版本化演进档案；
 //! - **Agentic Context Engineering (ACE)**：Generator → Reflector → Curator 增量 Playbook 更新，防止上下文坍缩；
 //! - **Regularized RSI (RRSI)**：Critic/Pruner 过滤无证据、过长膨胀、单案过拟合与重复补丁；
-//! - **Superpowers `diagnosing-superpowers`**：7 维度确定性轨迹分析，强制 `span:`/`event:`/`thread:`/`node:` 证据引用。
+//! - **7 维度确定性轨迹诊断**：基于执行链路日志做结构化根因分析，强制 `span:`/`event:`/`thread:`/`node:` 证据引用。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

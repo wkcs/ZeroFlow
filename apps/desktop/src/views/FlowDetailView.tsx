@@ -2773,7 +2773,7 @@ export function FlowDetailView({
               <Input
                 value={pbId}
                 onChange={(e) => setPbId(e.target.value)}
-                placeholder="superpowers-playbook"
+                placeholder="my-delivery-playbook"
               />
             </Field>
             <Field label="版本">

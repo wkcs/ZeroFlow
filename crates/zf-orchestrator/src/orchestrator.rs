@@ -2788,7 +2788,7 @@ impl OrchestratorService {
         let mut pending_pre_registered = pre_registered;
         let mut retries_used: u32 = 0;
         let mut fallback_used = false;
-        // Loop 工程升级策略（借鉴 Superpowers fix-loop Rounds 4-5）：
+        // Loop 工程升级策略（有界修复循环）：
         // 达到 escalation_after 返工轮次时自动切换新鲜会话上下文打破思维定势，并优先切换升级模型
         let escalation_after = nspec
             .on_failure
@@ -8305,7 +8305,7 @@ fn resolve_shared_assets(
         }
     }
 
-    // Superpowers L1 渐进披露：收集插件包与共享池中未直接绑定到当前节点的扩展技能索引（仅 id + CSO description + 路径）
+    // L1 渐进披露：收集插件包与共享池中未直接绑定到当前节点的扩展技能索引（仅 id + CSO description + 路径）
     let mut extra_hints = Vec::new();
     for pkg in [agent_pkg_root, flow_pkg_root].into_iter().flatten() {
         let pkg_skills_dir = pkg.join("skills");

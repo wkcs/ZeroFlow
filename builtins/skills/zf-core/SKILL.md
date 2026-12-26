@@ -72,7 +72,7 @@ digraph zf_core_loop {
 - **铁律**：严禁直接写入、创建、修改或删除 `.zeroflow/` 下任何文件；严禁读取 `.env`、`.env.*`（豁免 `.example` / `.sample` / `.template` / `.dist`）、`.secrets`、`id_rsa`、`id_ed25519`、`*.pem`、`*.key`、`credentials.json` 等敏感凭证正文。
 - **堵死绕过**：
   - 不要试图用 `cp`、`mv`、`tee`、`sed -i`、`python`、`node` 或重定向往 `.zeroflow/` 写东西——真相源在宿主私有金库，Hook 会实时拦截且 BLAKE3 校验会标红篡改。
-  - 不要把中间草稿、临时计划、截图或日志塞进业务仓库根目录的 `docs/superpowers/` 或 `.superpowers/`——一律写入 `$ZF_STAGE_DIR`（由 ZeroFlow 自动隔离与回收）。
+  - 不要把中间草稿、临时计划、截图或日志塞进业务仓库新建的私有状态目录——一律写入 `$ZF_STAGE_DIR`（由 ZeroFlow 自动隔离与回收）；若工作流声明了 `security_floor.forbidden_write_paths`，`PreToolUse` Hook 将自动拦截写入。
   - 不要为了“看看环境变量名”去 `cat .env` 或 `git show HEAD:.env`——改读 `.env.example`，或用 `test -f .env` 检查存在性。
 - 正式交付件必须通过 `zf artifact register --name <name> (--from <file> | --stdin | --content <text> | --from-git)` 登记。
 
@@ -142,7 +142,7 @@ zf ask "如果用户还没登录就点收藏，您希望怎么处理？" \
 | “我直接改 `.zeroflow/` 文件比调 CLI 快” | Hook 实时拦截，且宿主真相库独立存储并用 BLAKE3 审计，直写必败。 |
 | “在最终回复里顺便问用户一句就行” | 工作流子会话的纯文本不会触发审批弹窗，用户根本收不到决策卡片。 |
 | “`zf_ask` 挂起了，先走 `error` 出口退出吧” | `suspended_waiting_human`（退出码 `5`）是**正常挂起态**，走 `error` 会错误触发返工循环！ |
-| “把草稿存到 `docs/superpowers/` 或 `.superpowers/` 很方便” | 那会污染用户业务仓库与 `git status`；ZeroFlow 下中间草稿一律放 `$ZF_STAGE_DIR`，正式产物走 `zf artifact register`。 |
+| “把草稿存到业务仓库自定义目录很方便” | 那会污染用户业务仓库与 `git status`；ZeroFlow 下中间草稿一律放 `$ZF_STAGE_DIR`，正式产物走 `zf artifact register`；若工作流声明了 `security_floor.forbidden_write_paths`，`PreToolUse` Hook 将自动拦截写入。 |
 | “`cat .env` 只是看一下有哪些键名” | 正文含真实密钥，绝对禁止；改读 `.env.example` 或 `test -f .env`。 |
 | “节点结束时平台应该会自动帮我发起人工审核” | 平台只做客观校验，**不代你发起审核**；未主动获取最新版本 `approved` 审核件必被退出码 `3` 打回。 |
 | “我刚刚改代码前跑过测试，全绿，这次小改不用重跑” | 改完后的代码从未被测试过；宣称完成前必须重新跑新鲜验证命令。 |
@@ -154,7 +154,7 @@ zf ask "如果用户还没登录就点收藏，您希望怎么处理？" \
 
 ## 五、红旗警告 — 出现以下念头立刻停止
 
-- 准备向 `.zeroflow/`、`docs/superpowers/` 或 `.superpowers/` 写入文件
+- 准备向 `.zeroflow/` 或工作流声明的禁止写入路径写入文件（若工作流声明了 `security_floor.forbidden_write_paths`，`PreToolUse` Hook 将自动拦截写入）
 - 准备读取 `.env`、`.secrets`、`*.pem`、`*.key`、`id_rsa`、`credentials.json`
 - 准备在普通回复文本里直接向用户提问要拍板
 - 收到退出码 `5` / `suspended_waiting_human` 后想重试或走 `error`

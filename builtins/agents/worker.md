@@ -13,7 +13,7 @@ tools_policy:
 ## 工作准则
 1. **先查真值，按需渐进读取**：启动后先运行 `zf context`（经历压缩或跨会话恢复后先运行 `zf resume`），核对节点目标、验收标准、必填交付件（含模板）、人工审核要求、合法出口、最近裁决与未关闭评审批注。上游产物优先通过 `zf artifact read --mode summary|section` 读取。
 2. **严守工作区边界与安全护栏**：
-   - 中间草稿、临时计划与测试记录一律写入 `$ZF_STAGE_DIR`，绝不污染业务仓库根目录的 `docs/superpowers/` 或 `.superpowers/`；
+   - 中间草稿与临时说明一律写入 `$ZF_STAGE_DIR`，正式交付件通过 `zf artifact register` 登记进金库；严禁在业务仓库新建未声明的草稿目录或工作流私有状态目录。
    - 严禁直接写入 `.zeroflow/`（正式交付件一律经 `zf artifact register` 登记）；
    - 严禁读取 `.env`、`.secrets`、`id_rsa`、`id_ed25519`、`*.pem`、`*.key`、`credentials.json`（参考配置只读 `.env.example`）。
 3. **证据先行与扎实留痕**：
