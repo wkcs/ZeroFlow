@@ -1645,7 +1645,8 @@ fn first_effective_cmd_with_index(tokens: &[String]) -> Option<(&str, usize)> {
             .rsplit(['/', '\\'])
             .next()
             .unwrap_or(tok.as_str());
-        let trimmed_exe = if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe")
+        let trimmed_exe = if base.len() > 4
+            && base.as_bytes()[base.len() - 4..].eq_ignore_ascii_case(b".exe")
         {
             &base[..base.len() - 4]
         } else {
@@ -1676,7 +1677,9 @@ fn is_mutating_shell_cmd(cmd: &str, tokens: &[String]) -> bool {
         | "copy" | "xcopy" | "robocopy" | "set-content" | "add-content" | "out-file"
         | "new-item" | "remove-item" | "move-item" | "copy-item" | "rename-item"
         | "clear-content" | "set-itemproperty" | "ri" | "ni" | "sc" | "ac" | "clc" => true,
-        "sed" => tokens.iter().any(|t| t == "-i" || t.starts_with("-i")),
+        "sed" => tokens
+            .iter()
+            .any(|t| t.starts_with("-i") || t.starts_with("-I")),
         "git" => true,
         _ => false,
     }
@@ -2532,11 +2535,27 @@ mod tests {
             r#"{"command":"FOO=1 sudo git -C . commit -m \"docs/superpowers\""}"#,
             r#"{"command":"cd docs/superpowers && git status"}"#,
             r#"{"command":"git -C /var/tmp/zf-stage-123 rm docs/superpowers/a.md"}"#,
+            r##"{"command":"#说明：检查\nls docs/superpowers"}"##,
+            r#"{"command":"测试 && ls docs/superpowers"}"#,
         ] {
             assert_eq!(
                 evaluate_pre_tool("Bash", ok_cmd, &opts),
                 PreToolVerdict::Allow,
-                "expected allow for safe git command {ok_cmd}"
+                "expected allow for safe git/utf8 command {ok_cmd}"
+            );
+        }
+
+        // UTF-8 多字节首词元 / 中文注释行不 panic 且继续拦截写操作 + BSD `sed -I` + 大写 `.EXE` 后缀
+        for bad_cmd in [
+            r##"{"command":"#说明：检查\ntouch docs/superpowers/a.md"}"##,
+            r#"{"command":"测试 && touch docs/superpowers/a.md"}"#,
+            r#"{"command":"sed -I '' 's/a/b/g' docs/superpowers/a.md"}"#,
+            r#"{"command":"sed -I.bak 's/a/b/g' docs/superpowers/a.md"}"#,
+            r#"{"command":"GIT.EXE rm docs/superpowers/a.md"}"#,
+        ] {
+            assert!(
+                matches!(evaluate_pre_tool("Bash", bad_cmd, &opts), PreToolVerdict::Deny(_)),
+                "expected deny for utf8/bsd-sed/exe command {bad_cmd}"
             );
         }
     }
