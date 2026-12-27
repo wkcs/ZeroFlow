@@ -80,6 +80,16 @@ const REMINDER_ROLE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "orchestrator", label: "仅编排器" },
 ];
 
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v && typeof v === "object" && !Array.isArray(v));
+}
+
+function asSafeString(v: unknown): string {
+  if (typeof v === "string") return v;
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  return "";
+}
+
 function parseLines(raw: string): string[] {
   return Array.from(
     new Set(
@@ -102,10 +112,10 @@ function parseNodeList(raw: string): string[] {
   );
 }
 
-function serializeReminderRole(roles?: string[]): string {
+function serializeReminderRole(roles?: unknown): string {
   if (!Array.isArray(roles) || roles.length === 0) return "";
   const norm = Array.from(
-    new Set(roles.map((r) => String(r ?? "").trim().toLowerCase()).filter(Boolean))
+    new Set(roles.map((r) => asSafeString(r).trim().toLowerCase()).filter(Boolean))
   );
   if (norm.length === 1 && (norm[0] === "executor" || norm[0] === "orchestrator")) {
     return norm[0];
@@ -113,8 +123,13 @@ function serializeReminderRole(roles?: string[]): string {
   return "";
 }
 
-function nextWorkflowHookId(existing: AgentHookConfig[]): string {
-  const used = new Set(existing.map((h) => (h.id ?? "").trim()).filter(Boolean));
+function nextWorkflowHookId(existing: unknown[]): string {
+  const used = new Set(
+    existing
+      .filter(isPlainRecord)
+      .map((h) => asSafeString(h.id).trim())
+      .filter(Boolean)
+  );
   let n = 1;
   while (used.has(`wf-hook-${n}`)) {
     n += 1;
@@ -370,7 +385,7 @@ function WorkflowInputRow({
   );
 }
 
-/** 单条工作流级 Hook 配置卡片（兼容 command 与历史 builtin 条目，不静默改写 kind） */
+/** 单条工作流级 Hook 配置卡片（兼容 command 与缺省/builtin 条目，不静默改写 kind） */
 function WorkflowCustomHookCard({
   docId,
   index,
@@ -386,18 +401,22 @@ function WorkflowCustomHookCard({
   onUpdate: (next: AgentHookConfig) => void;
   onDelete: () => void;
 }) {
-  const externalMatcher = hook.matcher ?? "";
-  const externalCommand = hook.command ?? "";
-  const externalTimeoutStr = formatTimeoutMs(hook.timeout_ms);
+  const hookRecord = hook as unknown as Record<string, unknown>;
+  const safeId = asSafeString(hookRecord.id).trim();
+  const externalMatcher = asSafeString(hookRecord.matcher);
+  const externalCommand = asSafeString(hookRecord.command);
+  const externalTimeoutStr = formatTimeoutMs(
+    typeof hookRecord.timeout_ms === "number" ? hookRecord.timeout_ms : undefined
+  );
 
   const [matcherDraft, setMatcherDraft] = useState(externalMatcher);
   const [commandDraft, setCommandDraft] = useState(externalCommand);
   const [timeoutDraft, setTimeoutDraft] = useState(externalTimeoutStr);
-  const prevSyncKeyRef = useRef(`${docId}:${hook.id}`);
+  const prevSyncKeyRef = useRef(`${docId}:${safeId}`);
 
   // 切换工作流或外部 YAML 修改时同步草稿，输入空格或数字中间态时不跳光标
   useEffect(() => {
-    const syncKey = `${docId}:${hook.id}`;
+    const syncKey = `${docId}:${safeId}`;
     const targetChanged = prevSyncKeyRef.current !== syncKey;
     prevSyncKeyRef.current = syncKey;
 
@@ -412,11 +431,13 @@ function WorkflowCustomHookCard({
       const parsedPrev = formatTimeoutMs(parsePositiveInt(prev));
       return parsedPrev !== externalTimeoutStr ? externalTimeoutStr : prev;
     });
-  }, [docId, hook.id, externalMatcher, externalCommand, externalTimeoutStr]);
+  }, [docId, safeId, externalMatcher, externalCommand, externalTimeoutStr]);
 
-  const isBuiltin = hook.kind === "builtin";
-  const enabled = hook.enabled !== false;
-  const hookEvent = (hook.event ?? "").trim() || "PostToolUse";
+  // 与 studioModel.ts 及后端 AgentHookKind::default() 保持一致：仅显式 "command" 为命令型，缺省视作内置 Hook
+  const isBuiltin = hookRecord.kind !== "command";
+  const enabled = hookRecord.enabled !== false;
+  const rawEvent = asSafeString(hookRecord.event).trim();
+  const hookEvent = rawEvent || "PostToolUse";
   const hasUnknownEvent =
     hookEvent.length > 0 && !HOOK_EVENTS.includes(hookEvent as (typeof HOOK_EVENTS)[number]);
 
@@ -438,8 +459,8 @@ function WorkflowCustomHookCard({
             minWidth: 0,
           }}
         >
-          <code className="zf-mono zf-studio-id-chip" title={hook.id || `wf-hook-${index + 1}`}>
-            {hook.id || `wf-hook-${index + 1}`}
+          <code className="zf-mono zf-studio-id-chip" title={safeId || `wf-hook-${index + 1}`}>
+            {safeId || `wf-hook-${index + 1}`}
           </code>
           {isBuiltin && <Badge variant="neutral">内置</Badge>}
         </div>
@@ -447,7 +468,7 @@ function WorkflowCustomHookCard({
           <Switch
             checked={enabled}
             disabled={readOnly}
-            ariaLabel={`启用 Hook ${hook.id || index + 1}`}
+            ariaLabel={`启用 Hook ${safeId || index + 1}`}
             title={enabled ? "已启用" : "已禁用"}
             onChange={(checked) => {
               if (readOnly) return;
@@ -470,8 +491,8 @@ function WorkflowCustomHookCard({
 
       {isBuiltin ? (
         <div className="zf-studio-empty-hint zf-mono">
-          {hook.event || "内置 Hook"}
-          {hook.matcher ? ` · ${hook.matcher}` : ""}
+          {rawEvent || "内置 Hook"}
+          {externalMatcher.trim() ? ` · ${externalMatcher.trim()}` : ""}
         </div>
       ) : (
         <>
@@ -570,9 +591,12 @@ function WorkflowReminderRow({
   onUpdate: (next: StudioSessionReminder) => void;
   onDelete: () => void;
 }) {
-  const externalTitle = reminder.title ?? "";
-  const externalNodesJoined = (Array.isArray(reminder.nodes) ? reminder.nodes : []).join(", ");
-  const externalContent = reminder.content ?? "";
+  const remRecord = reminder as unknown as Record<string, unknown>;
+  const externalTitle = asSafeString(remRecord.title);
+  const externalNodesJoined = Array.isArray(remRecord.nodes)
+    ? remRecord.nodes.map((n) => asSafeString(n).trim()).filter(Boolean).join(", ")
+    : "";
+  const externalContent = asSafeString(remRecord.content);
 
   const [titleDraft, setTitleDraft] = useState(externalTitle);
   const [nodesDraft, setNodesDraft] = useState(externalNodesJoined);
@@ -598,8 +622,8 @@ function WorkflowReminderRow({
   }, [docId, externalTitle, externalNodesJoined, externalContent]);
 
   const whenValue: StudioReminderTrigger =
-    reminder.when === "recovery_only" ? "recovery_only" : "always";
-  const roleValue = serializeReminderRole(reminder.roles);
+    remRecord.when === "recovery_only" ? "recovery_only" : "always";
+  const roleValue = serializeReminderRole(remRecord.roles);
   const displayTitle = externalTitle.trim() || "工作流纪律提醒";
   const scopeMeta = externalNodesJoined || externalContent.trim();
 
@@ -725,7 +749,10 @@ function WorkflowReminderRow({
             />
           </Field>
 
-          <Field label="提醒正文" hint={!contentDraft.trim() ? "正文不能为空" : undefined}>
+          <Field
+            label="提醒正文"
+            hint={!contentDraft.trim() ? "正文不能为空，留空失焦将恢复原内容" : undefined}
+          >
             <Textarea
               rows={3}
               value={contentDraft}
@@ -735,12 +762,17 @@ function WorkflowReminderRow({
                 if (readOnly) return;
                 const val = e.target.value;
                 setContentDraft(val);
-                // 正文为空时暂留本地草稿避免被 sanitize 瞬间移除整条卡片
+                // 正文为空时暂留本地草稿避免被 sanitize 瞬间移除整条卡片，失焦自动恢复
                 if (val.trim()) {
                   onUpdate({
                     ...reminder,
                     content: val,
                   });
+                }
+              }}
+              onBlur={() => {
+                if (!contentDraft.trim()) {
+                  setContentDraft(externalContent);
                 }
               }}
             />
@@ -762,54 +794,74 @@ export function WorkflowInspectorPanel({
   pluginLabel,
   onUpdateDoc,
 }: Props) {
-  const sharedObj =
-    doc.shared && typeof doc.shared === "object" && !Array.isArray(doc.shared)
-      ? doc.shared
-      : undefined;
-  const sharedSkillsList = Array.isArray(sharedObj?.skills) ? sharedObj.skills : [];
-  const sharedMcpsList = Array.isArray(sharedObj?.mcp) ? sharedObj.mcp : [];
-  const sharedCustomHooks = Array.isArray(sharedObj?.custom_hooks) ? sharedObj.custom_hooks : [];
-  const reminders = Array.isArray(doc.session_reminders) ? doc.session_reminders : [];
-  const rawSecurityFloor =
-    doc.security_floor &&
-    typeof doc.security_floor === "object" &&
-    !Array.isArray(doc.security_floor)
-      ? doc.security_floor
-      : undefined;
+  const docIdSafe = asSafeString(doc.id);
+  const sharedObj = isPlainRecord(doc.shared) ? (doc.shared as StudioSharedConfig) : undefined;
+  const sharedSkillsList = Array.isArray(sharedObj?.skills)
+    ? Array.from(new Set(sharedObj.skills.map((item) => asSafeString(item).trim()).filter(Boolean)))
+    : [];
+  const sharedMcpsList = Array.isArray(sharedObj?.mcp)
+    ? Array.from(new Set(sharedObj.mcp.map((item) => asSafeString(item).trim()).filter(Boolean)))
+    : [];
+  const rawSharedHooks: unknown[] = Array.isArray(sharedObj?.custom_hooks)
+    ? sharedObj.custom_hooks
+    : [];
+  const sharedCustomHookEntries = rawSharedHooks
+    .map((item, rawIdx) => ({ item, rawIdx }))
+    .filter(
+      (entry): entry is { item: AgentHookConfig; rawIdx: number } => isPlainRecord(entry.item)
+    );
+  const rawReminders: unknown[] = Array.isArray(doc.session_reminders) ? doc.session_reminders : [];
+  const reminderEntries = rawReminders
+    .map((item, rawIdx) => ({ item, rawIdx }))
+    .filter(
+      (entry): entry is { item: StudioSessionReminder; rawIdx: number } =>
+        isPlainRecord(entry.item)
+    );
+  const rawSecurityFloor = isPlainRecord(doc.security_floor)
+    ? (doc.security_floor as StudioSecurityFloor)
+    : undefined;
   const forbiddenPathsList = Array.isArray(rawSecurityFloor?.forbidden_write_paths)
     ? rawSecurityFloor.forbidden_write_paths
+        .map((item) => asSafeString(item).trim())
+        .filter(Boolean)
     : [];
 
-  const criteriaJoined = (doc.acceptance_criteria ?? []).join("\n");
+  const criteriaJoined = Array.isArray(doc.acceptance_criteria)
+    ? doc.acceptance_criteria.map((item) => asSafeString(item)).join("\n")
+    : "";
   const forbiddenPathsJoined = forbiddenPathsList.join("\n");
 
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [expandedReminderIdx, setExpandedReminderIdx] = useState<number | null>(null);
   const [reminderOpenEpoch, setReminderOpenEpoch] = useState(0);
+  const [hookListEpoch, setHookListEpoch] = useState(0);
+  const [reminderListEpoch, setReminderListEpoch] = useState(0);
   const [criteriaDraft, setCriteriaDraft] = useState(criteriaJoined);
   const [forbiddenPathsDraft, setForbiddenPathsDraft] = useState(forbiddenPathsJoined);
-  const prevDocIdRef = useRef(doc.id);
+  const prevDocIdRef = useRef(docIdSafe);
 
   // 切换工作流或外部修改时同步验收标准草稿，避免编辑换行时光标跳动
   useEffect(() => {
     setCriteriaDraft(criteriaJoined);
-  }, [doc.id, criteriaJoined]);
+  }, [docIdSafe, criteriaJoined]);
 
   // 切换工作流或外部修改时同步禁止写入路径草稿与展开状态，编辑尾部换行时不吞字符
   useEffect(() => {
-    const docChanged = prevDocIdRef.current !== doc.id;
-    prevDocIdRef.current = doc.id;
+    const docChanged = prevDocIdRef.current !== docIdSafe;
+    prevDocIdRef.current = docIdSafe;
     if (docChanged) {
       setExpandedKey(null);
       setExpandedReminderIdx(null);
       setReminderOpenEpoch(0);
+      setHookListEpoch(0);
+      setReminderListEpoch(0);
     }
     setForbiddenPathsDraft((prev) =>
       docChanged || parseLines(prev).join("\n") !== forbiddenPathsJoined
         ? forbiddenPathsJoined
         : prev
     );
-  }, [doc.id, forbiddenPathsJoined]);
+  }, [docIdSafe, forbiddenPathsJoined]);
 
   const skillPickerItems = useMemo<AssetPickerItem[]>(() => {
     return sharedSkills
@@ -833,8 +885,10 @@ export function WorkflowInspectorPanel({
       }));
   }, [sharedMcps]);
 
-  const idValid = isValidSlug(doc.id ?? "");
-  const orchAgentNorm = normalizeAgentId(doc.orchestrator?.agent);
+  const idValid = isValidSlug(docIdSafe);
+  const orchAgentNorm = normalizeAgentId(
+    isPlainRecord(doc.orchestrator) ? asSafeString(doc.orchestrator.agent) : ""
+  );
 
   const sortedAgents = [...agents].sort((a, b) => {
     const pa = a.role_kind === "orchestrator" ? 0 : 1;
@@ -847,7 +901,7 @@ export function WorkflowInspectorPanel({
   const existingInputKeys = inputEntries.map(([k]) => k);
 
   const sharedTotalCount =
-    sharedSkillsList.length + sharedMcpsList.length + sharedCustomHooks.length;
+    sharedSkillsList.length + sharedMcpsList.length + sharedCustomHookEntries.length;
 
   const securityFloor = {
     readonly_zeroflow: true,
@@ -864,8 +918,7 @@ export function WorkflowInspectorPanel({
   const updateShared = (updater: (cur: StudioSharedConfig) => StudioSharedConfig) => {
     if (readOnly) return;
     onUpdateDoc((d) => {
-      const cur =
-        d.shared && typeof d.shared === "object" && !Array.isArray(d.shared) ? d.shared : {};
+      const cur = isPlainRecord(d.shared) ? (d.shared as StudioSharedConfig) : {};
       d.shared = updater({ ...cur });
     });
   };
@@ -874,12 +927,9 @@ export function WorkflowInspectorPanel({
   const updateSecurityFloor = (patch: Partial<StudioSecurityFloor>) => {
     if (readOnly) return;
     onUpdateDoc((d) => {
-      const cur =
-        d.security_floor &&
-        typeof d.security_floor === "object" &&
-        !Array.isArray(d.security_floor)
-          ? d.security_floor
-          : {};
+      const cur = isPlainRecord(d.security_floor)
+        ? (d.security_floor as StudioSecurityFloor)
+        : {};
       d.security_floor = {
         ...cur,
         readonly_zeroflow: true,
@@ -931,11 +981,11 @@ export function WorkflowInspectorPanel({
     });
   };
 
-  const handleUpdateSharedHook = (idx: number, nextHook: AgentHookConfig) => {
+  const handleUpdateSharedHook = (rawIdx: number, nextHook: AgentHookConfig) => {
     if (readOnly) return;
     updateShared((cur) => {
       const list = Array.isArray(cur.custom_hooks) ? [...cur.custom_hooks] : [];
-      list[idx] = nextHook;
+      list[rawIdx] = nextHook;
       return {
         ...cur,
         custom_hooks: list,
@@ -943,11 +993,12 @@ export function WorkflowInspectorPanel({
     });
   };
 
-  const handleDeleteSharedHook = (idx: number) => {
+  const handleDeleteSharedHook = (rawIdx: number) => {
     if (readOnly) return;
+    setHookListEpoch((n) => n + 1);
     updateShared((cur) => {
       const list = (Array.isArray(cur.custom_hooks) ? cur.custom_hooks : []).filter(
-        (_, i) => i !== idx
+        (_, i) => i !== rawIdx
       );
       return {
         ...cur,
@@ -958,10 +1009,11 @@ export function WorkflowInspectorPanel({
 
   const handleAddReminder = () => {
     if (readOnly) return;
-    const nextIdx = reminders.length;
-    if (reminders.length === 0) {
-      setReminderOpenEpoch((n) => n + 1);
-    }
+    // 经 sanitizeWorkflowDoc 过滤掉空项后，新增提醒将落在有效提醒末尾
+    const nextIdx = reminderEntries.filter(
+      (entry) => asSafeString((entry.item as unknown as Record<string, unknown>).content).trim().length > 0
+    ).length;
+    setReminderOpenEpoch((n) => n + 1);
     onUpdateDoc((d) => {
       const list = Array.isArray(d.session_reminders) ? [...d.session_reminders] : [];
       list.push({
@@ -973,25 +1025,36 @@ export function WorkflowInspectorPanel({
     setExpandedReminderIdx(nextIdx);
   };
 
-  const handleUpdateReminder = (idx: number, nextReminder: StudioSessionReminder) => {
+  const handleUpdateReminder = (rawIdx: number, nextReminder: StudioSessionReminder) => {
     if (readOnly) return;
     onUpdateDoc((d) => {
       const list = Array.isArray(d.session_reminders) ? [...d.session_reminders] : [];
-      list[idx] = nextReminder;
+      list[rawIdx] = nextReminder;
       d.session_reminders = list;
     });
   };
 
-  const handleDeleteReminder = (idx: number) => {
+  const handleDeleteReminder = (rawIdx: number) => {
     if (readOnly) return;
+    setReminderListEpoch((n) => n + 1);
     setExpandedReminderIdx((prev) => {
-      if (prev === null) return null;
-      if (prev === idx) return null;
-      return prev > idx ? prev - 1 : prev;
+      if (prev === null || prev === rawIdx) return null;
+      // 对齐 sanitizeWorkflowDoc 过滤掉空项后的实际下标，避免删项后展开错位
+      let mappedIdx = 0;
+      for (const entry of reminderEntries) {
+        if (entry.rawIdx === rawIdx) continue;
+        const hasContent =
+          asSafeString((entry.item as unknown as Record<string, unknown>).content).trim().length >
+          0;
+        if (!hasContent) continue;
+        if (entry.rawIdx === prev) return mappedIdx;
+        mappedIdx += 1;
+      }
+      return null;
     });
     onUpdateDoc((d) => {
       if (!Array.isArray(d.session_reminders)) return;
-      const list = d.session_reminders.filter((_, i) => i !== idx);
+      const list = d.session_reminders.filter((_, i) => i !== rawIdx);
       if (list.length > 0) {
         d.session_reminders = list;
       } else {
@@ -1139,7 +1202,7 @@ export function WorkflowInspectorPanel({
       </StudioSection>
 
       <StudioSection
-        key={`shared-${doc.id}`}
+        key={`shared-${docIdSafe}`}
         title="工作流共享配置"
         badge={
           sharedTotalCount > 0 ? (
@@ -1195,7 +1258,7 @@ export function WorkflowInspectorPanel({
             <div className="zf-asset-picker-title-group">
               <span className="zf-asset-picker-label">工作流级 Hooks</span>
               <span className="zf-asset-picker-count zf-mono zf-tabular">
-                {sharedCustomHooks.length}
+                {sharedCustomHookEntries.length}
               </span>
             </div>
             {!readOnly && (
@@ -1209,19 +1272,19 @@ export function WorkflowInspectorPanel({
             内核安全与恢复 Hook 由运行时自动启用
           </div>
 
-          {sharedCustomHooks.length === 0 ? (
+          {sharedCustomHookEntries.length === 0 ? (
             <div className="zf-asset-picker-empty-inline">暂无自定义 Hook</div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {sharedCustomHooks.map((hook, idx) => (
+              {sharedCustomHookEntries.map(({ item: hook, rawIdx }, displayIdx) => (
                 <WorkflowCustomHookCard
-                  key={`${hook.id || "hook"}-${idx}`}
-                  docId={doc.id}
-                  index={idx}
+                  key={`${docIdSafe}-hook-${hookListEpoch}-${rawIdx}`}
+                  docId={docIdSafe}
+                  index={displayIdx}
                   hook={hook}
                   readOnly={readOnly}
-                  onUpdate={(nextHook) => handleUpdateSharedHook(idx, nextHook)}
-                  onDelete={() => handleDeleteSharedHook(idx)}
+                  onUpdate={(nextHook) => handleUpdateSharedHook(rawIdx, nextHook)}
+                  onDelete={() => handleDeleteSharedHook(rawIdx)}
                 />
               ))}
             </div>
@@ -1292,11 +1355,11 @@ export function WorkflowInspectorPanel({
       </StudioSection>
 
       <StudioSection
-        key={`reminders-${doc.id}-${reminderOpenEpoch}`}
+        key={`reminders-${docIdSafe}-${reminderOpenEpoch}`}
         title="会话恢复提醒"
         badge={
-          reminders.length > 0 ? (
-            <span className="zf-subtab-count zf-tabular">{reminders.length}</span>
+          reminderEntries.length > 0 ? (
+            <span className="zf-subtab-count zf-tabular">{reminderEntries.length}</span>
           ) : undefined
         }
         action={
@@ -1306,24 +1369,24 @@ export function WorkflowInspectorPanel({
             </Button>
           ) : undefined
         }
-        defaultOpen={reminders.length > 0 || reminderOpenEpoch > 0}
+        defaultOpen={reminderEntries.length > 0 || reminderOpenEpoch > 0}
       >
-        {reminders.length === 0 ? (
+        {reminderEntries.length === 0 ? (
           <div className="zf-studio-empty-hint">暂无会话恢复提醒</div>
         ) : (
           <div className="zf-compact-list">
-            {reminders.map((rem, idx) => (
+            {reminderEntries.map(({ item: rem, rawIdx }) => (
               <WorkflowReminderRow
-                key={`${doc.id}-rem-${idx}`}
-                docId={doc.id}
+                key={`${docIdSafe}-rem-${reminderListEpoch}-${rawIdx}`}
+                docId={docIdSafe}
                 reminder={rem}
-                expanded={expandedReminderIdx === idx}
+                expanded={expandedReminderIdx === rawIdx}
                 readOnly={readOnly}
                 onToggle={() =>
-                  setExpandedReminderIdx((prev) => (prev === idx ? null : idx))
+                  setExpandedReminderIdx((prev) => (prev === rawIdx ? null : rawIdx))
                 }
-                onUpdate={(nextReminder) => handleUpdateReminder(idx, nextReminder)}
-                onDelete={() => handleDeleteReminder(idx)}
+                onUpdate={(nextReminder) => handleUpdateReminder(rawIdx, nextReminder)}
+                onDelete={() => handleDeleteReminder(rawIdx)}
               />
             ))}
           </div>
