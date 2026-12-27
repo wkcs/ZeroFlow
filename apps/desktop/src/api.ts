@@ -742,6 +742,12 @@ export const api = {
       ? call<AssetPluginExportResult>("export_custom_asset_plugin", { input })
       : mockBackend.exportCustomAssetPlugin(input),
 
+  /** 将前端导出的图片（十六进制字符串）写入本机路径，返回实际保存路径 */
+  saveExportImage: (path: string, dataHex: string) =>
+    isTauriEnv()
+      ? call<string>("save_export_image", { path, dataHex })
+      : Promise.reject(new Error("当前环境不支持指定路径保存图片")),
+
   toggleAssetPlugin: (pluginId: string, enabled: boolean) =>
     isTauriEnv()
       ? call<AssetPluginSummary>("toggle_asset_plugin", { pluginId, enabled })
@@ -761,4 +767,9 @@ export const api = {
     isTauriEnv()
       ? call<void>("delete_shared_template", { id })
       : mockBackend.deleteSharedTemplate(id),
+
+  importTemplateFromPath: (sourcePath: string) =>
+    isTauriEnv()
+      ? call<AssetTemplate[]>("import_template_from_path", { sourcePath })
+      : mockBackend.importTemplateFromPath(sourcePath),
 };

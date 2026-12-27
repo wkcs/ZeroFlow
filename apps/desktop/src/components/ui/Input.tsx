@@ -9,23 +9,30 @@ export { Select, type SelectChangeEvent, type SelectOption, type SelectOptionGro
 export function Field({
   label,
   hint,
+  hintPlacement = "inline",
   invalid = false,
   children,
 }: {
   label: ReactNode;
   hint?: ReactNode;
+  /** 说明文字位置：inline 与标签同行（默认），below 置于控件下方避免长说明挤压标签 */
+  hintPlacement?: "inline" | "below";
   invalid?: boolean;
   children: ReactNode;
 }) {
+  const hintClass = `zf-field-hint${invalid ? " is-invalid" : ""}`;
   return (
     <div className={`zf-field${invalid ? " is-invalid" : ""}`}>
       <div className="zf-field-label">
         <span>{label}</span>
-        {hint && (
-          <span className={`zf-field-hint${invalid ? " is-invalid" : ""}`}>{hint}</span>
+        {hint && hintPlacement === "inline" && (
+          <span className={hintClass}>{hint}</span>
         )}
       </div>
       {children}
+      {hint && hintPlacement === "below" && (
+        <span className={`${hintClass} zf-field-hint-below`}>{hint}</span>
+      )}
     </div>
   );
 }

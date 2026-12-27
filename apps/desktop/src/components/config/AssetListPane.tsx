@@ -36,6 +36,12 @@ interface AssetListPaneProps<T> {
   /** 来源筛选状态 */
   originFilter: AssetOriginFilter;
   onOriginFilterChange: (next: AssetOriginFilter) => void;
+  /** 可选：即使当前数量为 0 也始终展示在来源分段条中的来源列表 */
+  alwaysShowOrigins?: readonly AssetOrigin[];
+  /** 可选：置于来源筛选条下方的附加筛选/分组插槽（例如模板类型筛选） */
+  extraFilterSlot?: ReactNode;
+  /** 可选：自定义分组覆盖（如模板按业务类型分组） */
+  customSections?: Array<{ key: string; title: string; items: T[] }>;
   /** 判定条目的统一来源层与插件 ID */
   getOrigin: (item: T) => AssetOrigin;
   getPluginId: (item: T) => string | null;
@@ -55,8 +61,8 @@ interface AssetListPaneProps<T> {
 
 /**
  * 统一资产控制面板：
- * 角色列表、技能库列表、MCP 列表、工作流列表共享完全一致的
- *「标题操作栏 + 搜索框 + 四层来源筛选 + 分组整理（插件按包二级归组）」结构。
+ * 角色列表、技能库列表、MCP 列表、工作流列表、模板列表共享完全一致的
+ *「标题操作栏 + 搜索框 + 四层来源筛选 + 分组整理（支持按来源/按类型）」结构。
  */
 export function AssetListPane<T>({
   title,
@@ -69,6 +75,9 @@ export function AssetListPane<T>({
   matchesQuery,
   originFilter,
   onOriginFilterChange,
+  alwaysShowOrigins,
+  extraFilterSlot,
+  customSections,
   getOrigin,
   getPluginId,
   originLabels,
@@ -91,12 +100,13 @@ export function AssetListPane<T>({
     ];
     for (const origin of ASSET_ORIGIN_ORDER) {
       const count = counts[origin];
-      if (count > 0 || originFilter === origin) {
+      const forceShow = alwaysShowOrigins?.includes(origin) ?? false;
+      if (count > 0 || originFilter === origin || forceShow) {
         opts.push({ value: origin, label: originLabels[origin], count });
       }
     }
     return opts;
-  }, [counts, items.length, originFilter, originLabels]);
+  }, [alwaysShowOrigins, counts, items.length, originFilter, originLabels]);
 
   const queryMatched = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -104,25 +114,32 @@ export function AssetListPane<T>({
     return items.filter((item) => matchesQuery(item, q));
   }, [items, query, matchesQuery]);
 
-  const sections = useMemo(
-    () =>
-      groupAssetsByOrigin(
-        queryMatched,
-        originFilter,
-        getOrigin,
-        getPluginId,
-        originLabels
-      ),
-    [queryMatched, originFilter, getOrigin, getPluginId, originLabels]
-  );
+  const sections = useMemo(() => {
+    if (customSections) {
+      return customSections.map((sec) => ({
+        key: sec.key,
+        origin: "custom" as AssetOrigin,
+        title: sec.title,
+        items: sec.items,
+      }));
+    }
+    return groupAssetsByOrigin(
+      queryMatched,
+      originFilter,
+      getOrigin,
+      getPluginId,
+      originLabels
+    );
+  }, [customSections, queryMatched, originFilter, getOrigin, getPluginId, originLabels]);
 
   const totalVisible = useMemo(
     () => sections.reduce((sum, sec) => sum + sec.items.length, 0),
     [sections]
   );
 
-  // 单选非插件来源时不再套多余的一层同名分组标题，保持清爽
-  const flatSingleOrigin = originFilter !== "all" && originFilter !== "plugin";
+  // 仅按来源单选非插件来源时平铺展示；使用自定义类型分组时始终展示分组标题
+  const flatSingleOrigin = !customSections && originFilter !== "all" && originFilter !== "plugin";
+  const showOriginBar = alwaysShowOrigins ? filterOptions.length >= 2 : filterOptions.length > 2;
 
   return (
     <Panel className={panelClassName} style={panelStyle}>
@@ -144,7 +161,7 @@ export function AssetListPane<T>({
           onChange={(e) => onQueryChange(e.target.value)}
         />
 
-        {filterOptions.length > 2 && (
+        {showOriginBar && (
           <SegmentedControl<AssetOriginFilter>
             fullWidth
             size="sm"
@@ -153,6 +170,8 @@ export function AssetListPane<T>({
             options={filterOptions.map(({ value, label }) => ({ value, label }))}
           />
         )}
+
+        {extraFilterSlot}
 
         {totalVisible === 0 ? (
           <EmptyState
@@ -163,14 +182,14 @@ export function AssetListPane<T>({
         ) : flatSingleOrigin ? (
           <div className="zf-agent-list">
             {sections.flatMap((sec) =>
-              sec.items.map((item) => renderItem(item, sec.origin))
+              sec.items.map((item) => renderItem(item, getOrigin(item)))
             )}
           </div>
         ) : (
           <div className="zf-skill-groups">
             {sections.map((sec) => (
               <ListGroup key={sec.key} title={sec.title} count={sec.items.length}>
-                {sec.items.map((item) => renderItem(item, sec.origin))}
+                {sec.items.map((item) => renderItem(item, getOrigin(item)))}
               </ListGroup>
             ))}
           </div>

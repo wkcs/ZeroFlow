@@ -653,11 +653,19 @@ export interface AssetAgent {
   profile: AgentProfile;
 }
 
+export type TemplateCategory =
+  | "planning"
+  | "design"
+  | "verification"
+  | "retrospect"
+  | "general";
+
 export interface AssetTemplate {
   id: string;
   local_id: string;
   name: string;
   description: string;
+  category: TemplateCategory | string;
   rel_path: string;
   source_kind: "official_plugin" | "imported_plugin" | "builtin" | "custom" | string;
   plugin_id: string | null;

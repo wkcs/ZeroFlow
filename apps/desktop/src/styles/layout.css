@@ -4005,13 +4005,83 @@
   gap: 8px;
 }
 
+/* 资产包打包导出弹窗：包信息 + 打包内容清单 */
+.zf-export-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.zf-export-form .zf-form-grid-2 {
+  gap: 12px;
+}
+
+.zf-export-form .zf-section-body {
+  gap: 12px;
+}
+
+.zf-export-note {
+  margin: 0;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-muted);
+  line-height: 1.5;
+}
+
+.zf-export-total {
+  font-family: var(--zf-font-mono);
+  font-size: var(--zf-text-2xs);
+  font-weight: 400;
+  color: var(--zf-text-faint);
+}
+
+.zf-export-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 620px) {
+  .zf-export-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.zf-export-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.zf-export-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  min-height: 18px;
+}
+
+.zf-export-picker-label {
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  color: var(--zf-text-secondary);
+}
+
+.zf-export-picker-count {
+  font-family: var(--zf-font-mono);
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-faint);
+}
+
 .zf-export-check-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  max-height: 140px;
+  gap: 2px;
+  max-height: 132px;
   overflow-y: auto;
-  padding: 6px 8px;
+  overscroll-behavior: contain;
+  padding: 4px;
   border-radius: var(--zf-radius-md);
   border: 1px solid var(--zf-border-default);
   background: var(--zf-bg-subtle);
@@ -4020,10 +4090,101 @@
 .zf-export-check-row {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
+  min-height: 28px;
+  padding: 2px 6px;
+  border-radius: var(--zf-radius-sm);
   font-size: var(--zf-text-xs);
   color: var(--zf-text-primary);
-  cursor: pointer;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-export-check-row:hover {
+  background: var(--zf-bg-hover);
+}
+
+.zf-export-check-row .zf-checkbox {
+  flex: 1;
+  min-width: 0;
+}
+
+.zf-export-check-row .zf-checkbox-label {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-export-check-meta {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 55%;
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-faint);
+  text-align: right;
+}
+
+.zf-export-empty {
+  padding: 4px 2px;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-muted);
+}
+
+.zf-export-hint {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+  line-height: 1.5;
+}
+
+.zf-export-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.zf-export-summary-desc {
+  margin: 0;
+  font-size: var(--zf-text-xs);
+  color: var(--zf-text-secondary);
+  line-height: 1.5;
+}
+
+.zf-export-counts {
+  display: flex;
+  align-items: stretch;
+}
+
+.zf-export-count {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 10px;
+  border-left: 1px solid var(--zf-border-subtle);
+}
+
+.zf-export-count:first-child {
+  padding-left: 0;
+  border-left: none;
+}
+
+.zf-export-count-label {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+  white-space: nowrap;
+}
+
+.zf-export-count-value {
+  font-size: var(--zf-text-sm);
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--zf-text-primary);
+}
+
+.zf-export-count-value.is-zero {
+  color: var(--zf-text-faint);
 }
 
 @media (max-width: 900px) {
@@ -7274,18 +7435,56 @@
   font-weight: 600;
 }
 
-/* Remote Connect Modal */
+/* Remote Connect Modal：统一 4px 节奏，发丝线分隔，元信息用等宽 + 状态点 */
 .zf-remote-modal {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
+}
+
+.zf-remote-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.zf-remote-toolbar > .zf-btn {
+  flex-shrink: 0;
+}
+
+.zf-remote-search {
+  flex: 1;
+  min-width: 0;
 }
 
 .zf-remote-current-banner {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
+}
+
+.zf-remote-current-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.zf-remote-current-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: var(--zf-text-sm);
+  font-weight: 500;
+  color: var(--zf-text-primary);
+}
+
+.zf-remote-current-kind {
+  min-width: 0;
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
 }
 
 .zf-remote-section {
@@ -7295,31 +7494,57 @@
 }
 
 .zf-remote-section-title {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+  padding-left: 2px;
   font-size: var(--zf-text-xs);
-  font-weight: 600;
+  font-weight: 500;
   color: var(--zf-text-muted);
+}
+
+.zf-remote-section-count {
+  font-family: var(--zf-font-mono);
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-faint);
 }
 
 .zf-remote-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
 }
 
 .zf-remote-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
+  padding: 8px 12px;
 }
 
 .zf-remote-row-main {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.zf-remote-row-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  color: var(--zf-text-muted);
+}
+
+.zf-remote-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   min-width: 0;
   flex: 1;
 }
@@ -7327,11 +7552,52 @@
 .zf-remote-row-title {
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
   font-size: var(--zf-text-sm);
-  font-weight: 600;
+  font-weight: 500;
   color: var(--zf-text-primary);
+}
+
+.zf-remote-row-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-remote-row-tag {
+  flex-shrink: 0;
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-faint);
+  white-space: nowrap;
+}
+
+.zf-remote-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font-size: var(--zf-text-2xs);
+  font-weight: 400;
+  color: var(--zf-text-muted);
+  white-space: nowrap;
+}
+
+.zf-remote-state-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--zf-text-faint);
+}
+
+.zf-remote-state-dot.is-ok {
+  background: var(--zf-ok);
+}
+
+.zf-remote-state-dot.is-warn {
+  background: var(--zf-warn);
 }
 
 .zf-remote-row-sub {
@@ -7349,35 +7615,32 @@
   flex-shrink: 0;
 }
 
-.zf-remote-icon-ssh {
-  color: var(--zf-info);
-  flex-shrink: 0;
-}
-
-.zf-remote-icon-wsl {
-  color: var(--zf-ok);
-  flex-shrink: 0;
-}
-
 .zf-remote-empty-hint {
   font-size: var(--zf-text-xs);
   color: var(--zf-text-muted);
-  padding: 6px 2px;
+  padding: 4px 2px;
 }
 
-/* 探测结果卡：背景与边框由统一 Card 控件的 tone 提供 */
-.zf-remote-probe-result {
-  color: var(--zf-card-tone-fg, var(--zf-text-primary));
-}
-
-.zf-remote-footer-tip {
+.zf-remote-footer-meta {
+  min-width: 0;
   font-size: var(--zf-text-2xs);
   color: var(--zf-text-faint);
-  padding-top: 6px;
-  border-top: 1px solid var(--zf-border-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .zf-remote-form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.zf-remote-form .zf-form-grid-2 {
+  gap: 12px;
+}
+
+.zf-remote-advanced {
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -7388,17 +7651,26 @@
   align-items: center;
   gap: 6px;
   border: none;
+  border-radius: var(--zf-radius-xs);
   background: transparent;
-  padding: 4px 0;
+  padding: 4px 2px;
   color: var(--zf-text-secondary);
   font-size: var(--zf-text-xs);
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
   align-self: flex-start;
+  transition: color var(--zf-duration-fast) var(--zf-ease),
+    background-color var(--zf-duration-fast) var(--zf-ease);
 }
 
 .zf-remote-advanced-toggle:hover {
   color: var(--zf-text-primary);
+  background: var(--zf-bg-hover);
+}
+
+.zf-remote-advanced-toggle:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--zf-focus-ring);
 }
 
 /* Remote Window Connecting / Error Overlay */

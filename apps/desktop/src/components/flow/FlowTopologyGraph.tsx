@@ -3,6 +3,7 @@ import yaml from "js-yaml";
 import {
   Background,
   BackgroundVariant,
+  ControlButton,
   Controls,
   MarkerType,
   ReactFlow,
@@ -21,7 +22,9 @@ import {
   GitBranch,
   GitFork,
   History,
+  ImageDown,
   Layers,
+  Loader2,
   Lock,
   Maximize2,
   Pencil,
@@ -32,6 +35,7 @@ import {
   X,
 } from "lucide-react";
 import { useTheme } from "../../theme/ThemeProvider";
+import { exportFlowCanvasImage } from "../../utils/canvasImageExport";
 import type {
   AgentProfile,
   AgentSessionRecord,
@@ -496,6 +500,7 @@ export function FlowTopologyGraph({
   const [expandingKey, setExpandingKey] = useState<string | null>(null);
   const [configNodeKey, setConfigNodeKey] = useState<string | null>(null);
   const [savingAgent, setSavingAgent] = useState<boolean>(false);
+  const [exportingImage, setExportingImage] = useState<boolean>(false);
   const [overrideRuntime, setOverrideRuntime] = useState<string>("");
   const [overrideModel, setOverrideModel] = useState<string>("");
   const [overrideBrief, setOverrideBrief] = useState<string>("");
@@ -1446,6 +1451,25 @@ export function FlowTopologyGraph({
   const canHotMutate =
     Boolean(onApplyGraphPatch) && !isTemplateScope && flowStatus !== "archived" && flowStatus !== "cancelled";
 
+  /** 导出当前作用域画布为 PNG 图片（覆盖全部节点、连线与连线标签） */
+  const handleExportCanvasImage = async () => {
+    if (exportingImage) return;
+    setExportingImage(true);
+    try {
+      const res = await exportFlowCanvasImage({
+        container: canvasHostRef.current,
+        fileName: `${flowId}-canvas`,
+      });
+      if (res.saved) {
+        toast.ok(res.path ? `已导出画布图片：${res.path}` : "已导出画布图片");
+      }
+    } catch (e) {
+      toast.err(`导出画布图片失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setExportingImage(false);
+    }
+  };
+
   return (
     <div className="zf-topo-shell">
       {/* 待确认动态展开计划提示条（单行紧凑） */}
@@ -1671,7 +1695,21 @@ export function FlowTopologyGraph({
               size={1.1}
               color="var(--zf-border-default)"
             />
-            <Controls showInteractive={false} />
+            <Controls showInteractive={false}>
+              <ControlButton
+                className="zf-controls-export-btn"
+                title="导出当前画布为 PNG 图片"
+                aria-label="导出当前画布为 PNG 图片"
+                disabled={exportingImage}
+                onClick={() => void handleExportCanvasImage()}
+              >
+                {exportingImage ? (
+                  <Loader2 size={12} className="zf-spin" />
+                ) : (
+                  <ImageDown size={12} />
+                )}
+              </ControlButton>
+            </Controls>
           </ReactFlow>
         </div>
       </div>

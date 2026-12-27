@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
+  AlertCircle,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -8,15 +9,14 @@ import {
   FolderOpen,
   Laptop,
   Pencil,
-  Plug,
   Plus,
   RefreshCw,
   Search,
   Server,
-  Star,
   Terminal,
   Trash2,
   Wifi,
+  XCircle,
 } from "lucide-react";
 import { api, isTauriEnv } from "../../api";
 import type {
@@ -31,13 +31,13 @@ import type {
   WslDistroInfo,
 } from "../../types";
 import {
-  Badge,
   Button,
   Card,
   EmptyState,
   Field,
   Input,
   Modal,
+  NoticeBanner,
   SegmentedControl,
   toast,
 } from "../ui";
@@ -204,6 +204,50 @@ function draftToTarget(d: ProfileDraft): RemoteTarget {
     default_workspace_path: input.default_workspace_path,
     bootstrap_command: input.bootstrap_command,
   };
+}
+
+/** WSL 发行版状态文案（统一中文展示，状态点只表达是否运行中） */
+function describeWslState(state: string): { label: string; running: boolean } {
+  switch (state.trim().toLowerCase()) {
+    case "running":
+      return { label: "运行中", running: true };
+    case "stopped":
+      return { label: "已停止", running: false };
+    case "installing":
+      return { label: "安装中", running: false };
+    case "uninstalling":
+      return { label: "卸载中", running: false };
+    case "converting":
+      return { label: "转换中", running: false };
+    default:
+      return { label: state || "未知", running: false };
+  }
+}
+
+/** 探测结果条的三态：可达且带 zf 为成功；可达但缺 zf 为警告；不可达为错误 */
+function probeNoticeTone(res: RemoteProbeResult): "ok" | "warn" | "err" {
+  if (!res.reachable) return "err";
+  return res.zf_binary ? "ok" : "warn";
+}
+
+function ProbeNotice({ result }: { result: RemoteProbeResult }) {
+  const tone = probeNoticeTone(result);
+  return (
+    <NoticeBanner
+      tone={tone}
+      icon={
+        tone === "ok" ? (
+          <CheckCircle2 size={14} strokeWidth={1.5} />
+        ) : tone === "warn" ? (
+          <AlertCircle size={14} strokeWidth={1.5} />
+        ) : (
+          <XCircle size={14} strokeWidth={1.5} />
+        )
+      }
+    >
+      {result.message}
+    </NoticeBanner>
+  );
 }
 
 export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Props) {
@@ -427,58 +471,67 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
       open={isOpen}
       onClose={onClose}
       size="lg"
-      title={
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-          <Plug size={16} />
-          <span>{view === "list" ? "远程开发 · SSH / WSL" : "配置远端主机"}</span>
-        </span>
-      }
+      title={view === "list" ? "远程连接" : "配置远端主机"}
       subtitle={
         view === "list"
-          ? "连接后会直接打开一个全新的 ZeroFlow 窗口，该窗口全部工作空间、运行时、Agent、Skills 与 MCP 均独立运行在远端机器上。"
-          : "配置 SSH 主机或 WSL 发行版的连接参数与远端 zf 服务路径。"
+          ? "连接远端 SSH 主机或 WSL 发行版，在独立窗口中打开 ZeroFlow"
+          : "配置 SSH 主机或 WSL 发行版的连接参数"
       }
       footer={
         view === "form" ? (
-          <>
+          <div className="zf-modal-footer-split">
             <Button variant="ghost" onClick={() => setView("list")}>
-              返回列表
+              返回
             </Button>
-            <Button
-              variant="secondary"
-              disabled={testingId !== null}
-              onClick={() => void handleTestTarget(draftToTarget(draft))}
-            >
-              <Wifi size={13} /> {testingId ? "测试中..." : "测试连接"}
-            </Button>
-            <Button variant="secondary" onClick={() => void handleSaveDraft(false)}>
-              仅保存
-            </Button>
-            <Button variant="primary" onClick={() => void handleSaveDraft(true)}>
-              <ExternalLink size={13} /> 保存并打开新窗口
-            </Button>
-          </>
-        ) : (
-          <>
-            {isRemoteWindow && (
+            <div className="zf-modal-footer-actions">
               <Button
-                variant="secondary"
-                onClick={async () => {
-                  try {
-                    await api.remoteOpenLocalWindow();
-                    onClose();
-                  } catch (e) {
-                    toast.err(String(e));
-                  }
-                }}
+                variant="ghost"
+                disabled={testingId !== null}
+                onClick={() => void handleTestTarget(draftToTarget(draft))}
               >
-                <Laptop size={13} /> 打开本地窗口
+                <Wifi size={14} strokeWidth={1.5} /> {testingId ? "测试中…" : "测试连接"}
               </Button>
+              <Button variant="secondary" onClick={() => void handleSaveDraft(false)}>
+                仅保存
+              </Button>
+              <Button variant="primary" onClick={() => void handleSaveDraft(true)}>
+                <ExternalLink size={14} strokeWidth={1.5} /> 保存并打开新窗口
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="zf-modal-footer-split">
+            {inventory?.local_remote_bins_dir ? (
+              <span
+                className="zf-remote-footer-meta zf-mono zf-truncate"
+                title={`自动部署二进制缓存目录：${inventory.local_remote_bins_dir}`}
+              >
+                二进制缓存 {inventory.local_remote_bins_dir}
+              </span>
+            ) : (
+              <span />
             )}
-            <Button variant="ghost" onClick={onClose}>
-              关闭
-            </Button>
-          </>
+            <div className="zf-modal-footer-actions">
+              {isRemoteWindow && (
+                <Button
+                  variant="secondary"
+                  onClick={async () => {
+                    try {
+                      await api.remoteOpenLocalWindow();
+                      onClose();
+                    } catch (e) {
+                      toast.err(String(e));
+                    }
+                  }}
+                >
+                  <Laptop size={14} strokeWidth={1.5} /> 打开本地窗口
+                </Button>
+              )}
+              <Button variant="ghost" onClick={onClose}>
+                关闭
+              </Button>
+            </div>
+          </div>
         )
       }
     >
@@ -487,59 +540,59 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
           {/* 当前远端窗口状态条 */}
           {isRemoteWindow && windowContext?.target && (
             <Card variant="subtle" padding="sm" className="zf-remote-current-banner">
-              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+              <span className="zf-remote-row-icon">
                 {windowContext.target.kind === "wsl" ? (
-                  <Terminal size={15} />
+                  <Terminal size={16} strokeWidth={1.5} />
                 ) : (
-                  <Server size={15} />
+                  <Server size={16} strokeWidth={1.5} />
                 )}
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: "var(--zf-text-sm)", fontWeight: 600 }}>
-                    当前窗口运行于远端：{windowContext.target.kind.toUpperCase()} ·{" "}
-                    {windowContext.target.label}
-                  </div>
-                  {windowContext.host_info && (
-                    <div
-                      className="zf-mono zf-truncate"
-                      style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
-                    >
-                      {windowContext.host_info.username}@{windowContext.host_info.hostname} ·{" "}
-                      {windowContext.host_info.os}/{windowContext.host_info.arch} ·{" "}
-                      {windowContext.host_info.zeroflow_home}
-                    </div>
-                  )}
+              </span>
+              <div className="zf-remote-current-main">
+                <div className="zf-remote-current-title">
+                  <span>当前窗口</span>
+                  <span className="zf-remote-current-kind zf-mono zf-truncate">
+                    {windowContext.target.kind.toUpperCase()} · {windowContext.target.label}
+                  </span>
                 </div>
+                {windowContext.host_info && (
+                  <div className="zf-remote-row-sub zf-mono zf-truncate">
+                    {windowContext.host_info.username}@{windowContext.host_info.hostname} ·{" "}
+                    {windowContext.host_info.os}/{windowContext.host_info.arch} ·{" "}
+                    {windowContext.host_info.zeroflow_home}
+                  </div>
+                )}
               </div>
-              <Badge
-                variant={windowContext.status.phase === "connected" ? "ok" : "warn"}
-                dot
-              >
+              <span className="zf-remote-state">
+                <span
+                  className={`zf-remote-state-dot ${
+                    windowContext.status.phase === "connected" ? "is-ok" : "is-warn"
+                  }`}
+                />
                 {windowContext.status.phase === "connected" ? "已连接" : windowContext.status.phase}
-              </Badge>
+              </span>
             </Card>
           )}
 
           {/* 搜索与操作栏 */}
-          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            <div style={{ flex: 1 }}>
+          <div className="zf-remote-toolbar">
+            <div className="zf-remote-search">
               <Input
-                leftIcon={<Search size={13} />}
-                placeholder="筛选 SSH 主机或 WSL 发行版..."
+                leftIcon={<Search size={14} strokeWidth={1.5} />}
+                placeholder="筛选主机或发行版"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
             </div>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={loading}
-              onClick={() => void loadInventory()}
-            >
-              <RefreshCw size={13} className={loading ? "zf-spin" : ""} /> 刷新
+            <Button variant="secondary" disabled={loading} onClick={() => void loadInventory()}>
+              <RefreshCw
+                size={14}
+                strokeWidth={1.5}
+                className={loading ? "zf-spin" : ""}
+              />{" "}
+              刷新
             </Button>
             <Button
               variant="primary"
-              size="sm"
               onClick={() => {
                 setDraft(emptyDraft("ssh"));
                 setAdvancedOpen(false);
@@ -547,162 +600,102 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
                 setView("form");
               }}
             >
-              <Plus size={13} /> 添加 SSH 主机
+              <Plus size={14} strokeWidth={1.5} /> 添加主机
             </Button>
           </div>
 
-          {probeResult && (
-            <Card
-              variant="subtle"
-              tone={probeResult.reachable ? "ok" : "err"}
-              padding="sm"
-              className="zf-remote-probe-result"
-            >
-              <div style={{ fontSize: "var(--zf-text-xs)", fontWeight: 500 }}>
-                {probeResult.message}
-              </div>
-            </Card>
-          )}
+          {probeResult && <ProbeNotice result={probeResult} />}
 
           {/* 已打开的远端窗口 */}
           {(inventory?.open_windows.length ?? 0) > 0 && (
             <div className="zf-remote-section">
               <div className="zf-remote-section-title">
-                已打开的远端窗口 ({inventory?.open_windows.length})
+                <span>已打开的远端窗口</span>
+                <span className="zf-remote-section-count zf-tabular">
+                  {inventory?.open_windows.length}
+                </span>
               </div>
               <div className="zf-remote-list">
                 {inventory?.open_windows.map((w) => (
-                  <Card key={w.window_label} variant="subtle" padding="sm" className="zf-remote-row">
+                  <Card
+                    key={w.window_label}
+                    variant="subtle"
+                    padding="xs"
+                    className="zf-remote-row"
+                  >
                     <div className="zf-remote-row-main">
-                      {w.target.kind === "wsl" ? <Terminal size={14} /> : <Server size={14} />}
-                      <div style={{ minWidth: 0 }}>
+                      <span className="zf-remote-row-icon">
+                        {w.target.kind === "wsl" ? (
+                          <Terminal size={16} strokeWidth={1.5} />
+                        ) : (
+                          <Server size={16} strokeWidth={1.5} />
+                        )}
+                      </span>
+                      <div className="zf-remote-row-text">
                         <div className="zf-remote-row-title">
-                          <span>{w.target.label}</span>
-                          <Badge variant={w.status.phase === "connected" ? "ok" : "warn"} dot>
+                          <span className="zf-remote-row-name">{w.target.label}</span>
+                          <span className="zf-remote-state">
+                            <span
+                              className={`zf-remote-state-dot ${
+                                w.status.phase === "connected" ? "is-ok" : "is-warn"
+                              }`}
+                            />
                             {w.status.phase === "connected" ? "已连接" : w.status.phase}
-                          </Badge>
+                          </span>
                         </div>
-                        <div className="zf-remote-row-sub zf-mono">{w.window_label}</div>
+                        <div className="zf-remote-row-sub zf-mono zf-truncate">
+                          {w.window_label}
+                        </div>
                       </div>
                     </div>
-                    <Button
-                      variant="secondary"
-                      size="xs"
-                      onClick={() => {
-                        void api.remoteFocusWindow(w.window_label);
-                        onClose();
-                      }}
-                    >
-                      聚焦窗口
-                    </Button>
+                    <div className="zf-remote-row-actions">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                          void api.remoteFocusWindow(w.window_label);
+                          onClose();
+                        }}
+                      >
+                        聚焦窗口
+                      </Button>
+                    </div>
                   </Card>
                 ))}
               </div>
             </div>
           )}
 
-          {/* WSL 发行版 */}
-          {inventory?.wsl_supported && (
-            <div className="zf-remote-section">
-              <div className="zf-remote-section-title">
-                <Terminal size={13} /> WSL 发行版 ({filteredWsl.length})
-              </div>
-              {filteredWsl.length === 0 ? (
-                <div className="zf-remote-empty-hint">未检测到可用的 WSL 发行版</div>
-              ) : (
-                <div className="zf-remote-list">
-                  {filteredWsl.map((d) => {
-                    const saved = savedById.get(`wsl:${d.name}`);
-                    const target = saved ? profileToTarget(saved) : wslDistroToTarget(d);
-                    const isRunning = d.state.toLowerCase() === "running";
-                    return (
-                      <Card key={d.name} variant="subtle" padding="sm" className="zf-remote-row">
-                        <div className="zf-remote-row-main">
-                          <Terminal size={15} className="zf-remote-icon-wsl" />
-                          <div style={{ minWidth: 0 }}>
-                            <div className="zf-remote-row-title">
-                              <span>{d.name}</span>
-                              <Badge variant={isRunning ? "ok" : "neutral"} dot>
-                                {d.state}
-                              </Badge>
-                              <Badge variant="neutral" mono>
-                                WSL {d.version}
-                              </Badge>
-                              {d.is_default && (
-                                <Badge variant="accent">
-                                  <Star size={10} /> 默认
-                                </Badge>
-                              )}
-                            </div>
-                            <div className="zf-remote-row-sub zf-mono">
-                              wsl.exe -d {d.name}
-                              {saved?.default_workspace_path
-                                ? ` · ${saved.default_workspace_path}`
-                                : ""}
-                            </div>
-                          </div>
-                        </div>
-                        <div className="zf-remote-row-actions">
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            title="测试 WSL 连接与 zf 服务"
-                            disabled={testingId === target.id}
-                            onClick={() => void handleTestTarget(target)}
-                          >
-                            <Wifi size={13} />
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            title="配置 WSL 远端选项"
-                            onClick={() => openEditWslDistro(d)}
-                          >
-                            <Pencil size={13} />
-                          </Button>
-                          <Button
-                            variant="primary"
-                            size="xs"
-                            disabled={openingId === target.id}
-                            onClick={() => void openTargetInNewWindow(target)}
-                          >
-                            <ExternalLink size={12} /> 新窗口打开
-                          </Button>
-                        </div>
-                      </Card>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-
           {/* SSH 主机（已保存 + ~/.ssh/config 自动发现） */}
           <div className="zf-remote-section">
             <div className="zf-remote-section-title">
-              <Server size={13} /> SSH 主机 ({savedSshProfiles.length + unsavedSshConfigHosts.length})
+              <span>SSH 主机</span>
+              <span className="zf-remote-section-count zf-tabular">
+                {savedSshProfiles.length + unsavedSshConfigHosts.length}
+              </span>
             </div>
 
             {savedSshProfiles.length === 0 && unsavedSshConfigHosts.length === 0 ? (
               <EmptyState
-                icon={<Server size={18} />}
+                icon={<Server size={18} strokeWidth={1.5} />}
                 title="暂无 SSH 主机"
-                description="可点击右上角「添加 SSH 主机」，或在 ~/.ssh/config 中配置 Host 后点击刷新自动发现。"
+                description="点击「添加主机」，或在 ~/.ssh/config 配置 Host 后刷新自动发现。"
               />
             ) : (
               <div className="zf-remote-list">
                 {savedSshProfiles.map((p) => {
                   const target = profileToTarget(p);
                   return (
-                    <Card key={p.id} variant="subtle" padding="sm" className="zf-remote-row">
+                    <Card key={p.id} variant="subtle" padding="xs" className="zf-remote-row">
                       <div className="zf-remote-row-main">
-                        <Server size={15} className="zf-remote-icon-ssh" />
-                        <div style={{ minWidth: 0 }}>
+                        <span className="zf-remote-row-icon">
+                          <Server size={16} strokeWidth={1.5} />
+                        </span>
+                        <div className="zf-remote-row-text">
                           <div className="zf-remote-row-title">
-                            <span>{p.name}</span>
-                            <Badge variant="info">已保存</Badge>
+                            <span className="zf-remote-row-name">{p.name}</span>
                           </div>
-                          <div className="zf-remote-row-sub zf-mono">
+                          <div className="zf-remote-row-sub zf-mono zf-truncate">
                             {p.ssh_user ? `${p.ssh_user}@` : ""}
                             {p.ssh_host}
                             {p.ssh_port && p.ssh_port !== 22 ? `:${p.ssh_port}` : ""}
@@ -715,34 +708,37 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
                           variant="ghost"
                           size="icon"
                           title="测试 SSH 连接"
+                          aria-label="测试 SSH 连接"
                           disabled={testingId === target.id}
                           onClick={() => void handleTestTarget(target)}
                         >
-                          <Wifi size={13} />
+                          <Wifi size={14} strokeWidth={1.5} />
                         </Button>
                         <Button
                           variant="ghost"
                           size="icon"
                           title="编辑配置"
+                          aria-label="编辑配置"
                           onClick={() => openEditProfile(p)}
                         >
-                          <Pencil size={13} />
+                          <Pencil size={14} strokeWidth={1.5} />
                         </Button>
                         <Button
                           variant="ghost"
                           size="icon"
                           title="删除配置"
+                          aria-label="删除配置"
                           onClick={() => void handleDeleteProfile(p.id, p.name)}
                         >
-                          <Trash2 size={13} />
+                          <Trash2 size={14} strokeWidth={1.5} />
                         </Button>
                         <Button
-                          variant="primary"
-                          size="xs"
+                          variant="outline"
+                          size="sm"
                           disabled={openingId === target.id}
                           onClick={() => void openTargetInNewWindow(target)}
                         >
-                          <ExternalLink size={12} /> 新窗口打开
+                          <ExternalLink size={12} strokeWidth={1.5} /> 新窗口打开
                         </Button>
                       </div>
                     </Card>
@@ -752,17 +748,17 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
                 {unsavedSshConfigHosts.map((h) => {
                   const target = sshHostToTarget(h);
                   return (
-                    <Card key={h.alias} variant="subtle" padding="sm" className="zf-remote-row">
+                    <Card key={h.alias} variant="subtle" padding="xs" className="zf-remote-row">
                       <div className="zf-remote-row-main">
-                        <Server size={15} className="zf-remote-icon-ssh" />
-                        <div style={{ minWidth: 0 }}>
+                        <span className="zf-remote-row-icon">
+                          <Server size={16} strokeWidth={1.5} />
+                        </span>
+                        <div className="zf-remote-row-text">
                           <div className="zf-remote-row-title">
-                            <span>{h.alias}</span>
-                            <Badge variant="neutral" mono>
-                              ~/.ssh/config
-                            </Badge>
+                            <span className="zf-remote-row-name">{h.alias}</span>
+                            <span className="zf-remote-row-tag zf-mono">~/.ssh/config</span>
                           </div>
-                          <div className="zf-remote-row-sub zf-mono">
+                          <div className="zf-remote-row-sub zf-mono zf-truncate">
                             {h.user ? `${h.user}@` : ""}
                             {h.hostname ?? h.alias}
                             {h.port && h.port !== 22 ? `:${h.port}` : ""}
@@ -775,26 +771,28 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
                           variant="ghost"
                           size="icon"
                           title="测试 SSH 连接"
+                          aria-label="测试 SSH 连接"
                           disabled={testingId === target.id}
                           onClick={() => void handleTestTarget(target)}
                         >
-                          <Wifi size={13} />
+                          <Wifi size={14} strokeWidth={1.5} />
                         </Button>
                         <Button
                           variant="ghost"
                           size="icon"
                           title="自定义 ZeroFlow 远端参数"
+                          aria-label="自定义 ZeroFlow 远端参数"
                           onClick={() => openEditSshConfigHost(h)}
                         >
-                          <Pencil size={13} />
+                          <Pencil size={14} strokeWidth={1.5} />
                         </Button>
                         <Button
-                          variant="primary"
-                          size="xs"
+                          variant="outline"
+                          size="sm"
                           disabled={openingId === target.id}
                           onClick={() => void openTargetInNewWindow(target)}
                         >
-                          <ExternalLink size={12} /> 新窗口打开
+                          <ExternalLink size={12} strokeWidth={1.5} /> 新窗口打开
                         </Button>
                       </div>
                     </Card>
@@ -804,10 +802,80 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
             )}
           </div>
 
-          {inventory?.local_remote_bins_dir && (
-            <div className="zf-remote-footer-tip zf-mono">
-              自动部署二进制缓存目录：{inventory.local_remote_bins_dir}（例如{" "}
-              <code>zf-linux-x86_64</code>）
+          {/* WSL 发行版 */}
+          {inventory?.wsl_supported && (
+            <div className="zf-remote-section">
+              <div className="zf-remote-section-title">
+                <span>WSL 发行版</span>
+                <span className="zf-remote-section-count zf-tabular">{filteredWsl.length}</span>
+              </div>
+              {filteredWsl.length === 0 ? (
+                <div className="zf-remote-empty-hint">未检测到可用的 WSL 发行版</div>
+              ) : (
+                <div className="zf-remote-list">
+                  {filteredWsl.map((d) => {
+                    const saved = savedById.get(`wsl:${d.name}`);
+                    const target = saved ? profileToTarget(saved) : wslDistroToTarget(d);
+                    const state = describeWslState(d.state);
+                    return (
+                      <Card key={d.name} variant="subtle" padding="xs" className="zf-remote-row">
+                        <div className="zf-remote-row-main">
+                          <span className="zf-remote-row-icon">
+                            <Terminal size={16} strokeWidth={1.5} />
+                          </span>
+                          <div className="zf-remote-row-text">
+                            <div className="zf-remote-row-title">
+                              <span className="zf-remote-row-name">{d.name}</span>
+                              <span className="zf-remote-state">
+                                <span
+                                  className={`zf-remote-state-dot ${state.running ? "is-ok" : ""}`}
+                                />
+                                {state.label}
+                              </span>
+                            </div>
+                            <div className="zf-remote-row-sub zf-mono zf-truncate">
+                              wsl.exe -d {d.name} · WSL {d.version}
+                              {d.is_default ? " · 默认" : ""}
+                              {saved?.default_workspace_path
+                                ? ` · ${saved.default_workspace_path}`
+                                : ""}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="zf-remote-row-actions">
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            title="测试 WSL 连接与 zf 服务"
+                            aria-label="测试 WSL 连接与 zf 服务"
+                            disabled={testingId === target.id}
+                            onClick={() => void handleTestTarget(target)}
+                          >
+                            <Wifi size={14} strokeWidth={1.5} />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            title="配置 WSL 远端选项"
+                            aria-label="配置 WSL 远端选项"
+                            onClick={() => openEditWslDistro(d)}
+                          >
+                            <Pencil size={14} strokeWidth={1.5} />
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={openingId === target.id}
+                            onClick={() => void openTargetInNewWindow(target)}
+                          >
+                            <ExternalLink size={12} strokeWidth={1.5} /> 新窗口打开
+                          </Button>
+                        </div>
+                      </Card>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -820,15 +888,15 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
               value={draft.kind}
               onChange={(kind) => setDraft((prev) => ({ ...prev, kind }))}
               options={[
-                { value: "ssh", label: "SSH 远程主机", icon: <Server size={13} /> },
-                { value: "wsl", label: "WSL 发行版", icon: <Terminal size={13} /> },
+                { value: "ssh", label: "SSH 主机", icon: <Server size={14} strokeWidth={1.5} /> },
+                { value: "wsl", label: "WSL 发行版", icon: <Terminal size={14} strokeWidth={1.5} /> },
               ]}
             />
           </Field>
 
           <Field label="显示名称">
             <Input
-              placeholder={draft.kind === "ssh" ? "例如：prod-dev" : "例如：Arch"}
+              placeholder={draft.kind === "ssh" ? "prod-dev" : "Arch"}
               value={draft.name}
               onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
             />
@@ -837,18 +905,22 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
           {draft.kind === "ssh" ? (
             <>
               <div className="zf-form-grid-2">
-                <Field label="主机地址 / SSH Config 别名">
+                <Field
+                  label="主机地址"
+                  hint="支持 IP、域名或 ~/.ssh/config 中的 Host 别名"
+                  hintPlacement="below"
+                >
                   <Input
                     className="zf-mono"
-                    placeholder="10.0.0.42 或 my-dev-host"
+                    placeholder="10.0.0.42"
                     value={draft.ssh_host}
                     onChange={(e) => setDraft((prev) => ({ ...prev, ssh_host: e.target.value }))}
                   />
                 </Field>
-                <Field label="用户名（可选）">
+                <Field label="用户名">
                   <Input
                     className="zf-mono"
-                    placeholder="留空沿用 ~/.ssh/config"
+                    placeholder="沿用 ~/.ssh/config"
                     value={draft.ssh_user}
                     onChange={(e) => setDraft((prev) => ({ ...prev, ssh_user: e.target.value }))}
                   />
@@ -856,7 +928,7 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
               </div>
 
               <div className="zf-form-grid-2">
-                <Field label="端口（可选）">
+                <Field label="端口">
                   <Input
                     className="zf-mono"
                     placeholder="22"
@@ -864,7 +936,7 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
                     onChange={(e) => setDraft((prev) => ({ ...prev, ssh_port: e.target.value }))}
                   />
                 </Field>
-                <Field label="ProxyJump 跳板机（可选）">
+                <Field label="ProxyJump 跳板机">
                   <Input
                     className="zf-mono"
                     placeholder="bastion-host"
@@ -876,7 +948,7 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
                 </Field>
               </div>
 
-              <Field label="私钥文件 IdentityFile（可选）">
+              <Field label="私钥 IdentityFile">
                 <div style={{ display: "flex", gap: 8 }}>
                   <Input
                     className="zf-mono"
@@ -895,15 +967,15 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
                       )
                     }
                   >
-                    <FolderOpen size={14} /> 浏览
+                    <FolderOpen size={14} strokeWidth={1.5} /> 浏览
                   </Button>
                 </div>
               </Field>
 
-              <Field label="额外 SSH 参数（可选）">
+              <Field label="额外 SSH 参数" hint="多个参数用空格分隔" hintPlacement="below">
                 <Input
                   className="zf-mono"
-                  placeholder="空格分隔，例如：-o ForwardAgent=yes"
+                  placeholder="-o ForwardAgent=yes"
                   value={draft.ssh_extra_args}
                   onChange={(e) =>
                     setDraft((prev) => ({ ...prev, ssh_extra_args: e.target.value }))
@@ -913,18 +985,18 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
             </>
           ) : (
             <div className="zf-form-grid-2">
-              <Field label="WSL 发行版名称">
+              <Field label="WSL 发行版">
                 <Input
                   className="zf-mono"
-                  placeholder="Ubuntu-24.04 / Arch"
+                  placeholder="Ubuntu-24.04 或 Arch"
                   value={draft.wsl_distro}
                   onChange={(e) => setDraft((prev) => ({ ...prev, wsl_distro: e.target.value }))}
                 />
               </Field>
-              <Field label="Linux 用户名（可选）">
+              <Field label="Linux 用户名">
                 <Input
                   className="zf-mono"
-                  placeholder="留空使用发行版默认用户"
+                  placeholder="发行版默认用户"
                   value={draft.wsl_user}
                   onChange={(e) => setDraft((prev) => ({ ...prev, wsl_user: e.target.value }))}
                 />
@@ -935,17 +1007,23 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
           <button
             type="button"
             className="zf-remote-advanced-toggle"
+            aria-expanded={advancedOpen}
             onClick={() => setAdvancedOpen((prev) => !prev)}
           >
-            {advancedOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-            <span>高级 · 远端 ZeroFlow 服务与初始目录</span>
+            {advancedOpen ? (
+              <ChevronDown size={14} strokeWidth={1.5} />
+            ) : (
+              <ChevronRight size={14} strokeWidth={1.5} />
+            )}
+            <span>高级 · 远端服务与目录</span>
           </button>
 
           {advancedOpen && (
-            <Card variant="subtle" padding="sm" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <Card variant="subtle" padding="sm" className="zf-remote-advanced">
               <Field
-                label="远端 zf 可执行路径（可选）"
-                hint="留空时自动检测 ~/.zeroflow-server/bin/zf、~/.cargo/bin/zf 及远端 PATH"
+                label="远端 zf 可执行路径"
+                hint="留空时自动检测 ~/.zeroflow-server/bin/zf、~/.cargo/bin/zf 与远端 PATH"
+                hintPlacement="below"
               >
                 <Input
                   className="zf-mono"
@@ -958,13 +1036,14 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
               </Field>
 
               <Field
-                label="本机预编译远端 zf 二进制（可选，缺失时自动上传）"
-                hint="当远端尚未安装 zf 时，将自动通过 SSH/WSL 流式推送至 ~/.zeroflow-server/bin/zf"
+                label="预编译 zf 二进制"
+                hint="远端未安装 zf 时，通过 SSH / WSL 推送至 ~/.zeroflow-server/bin/zf"
+                hintPlacement="below"
               >
                 <div style={{ display: "flex", gap: 8 }}>
                   <Input
                     className="zf-mono"
-                    placeholder="选择对应远端平台的 zf 二进制文件..."
+                    placeholder="本地 zf 二进制路径"
                     value={draft.local_server_binary}
                     onChange={(e) =>
                       setDraft((prev) => ({ ...prev, local_server_binary: e.target.value }))
@@ -979,23 +1058,23 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
                       )
                     }
                   >
-                    <FolderOpen size={14} /> 浏览
+                    <FolderOpen size={14} strokeWidth={1.5} /> 浏览
                   </Button>
                 </div>
               </Field>
 
               <div className="zf-form-grid-2">
-                <Field label="远端 ZEROFLOW_HOME（可选）">
+                <Field label="远端 ZEROFLOW_HOME">
                   <Input
                     className="zf-mono"
-                    placeholder="默认 ~/.zeroflow"
+                    placeholder="~/.zeroflow"
                     value={draft.remote_data_dir}
                     onChange={(e) =>
                       setDraft((prev) => ({ ...prev, remote_data_dir: e.target.value }))
                     }
                   />
                 </Field>
-                <Field label="连接后自动打开远端项目路径（可选）">
+                <Field label="连接后打开的项目路径">
                   <Input
                     className="zf-mono"
                     placeholder="/home/user/projects/app"
@@ -1007,10 +1086,14 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
                 </Field>
               </div>
 
-              <Field label="自定义远端初始化/安装命令（可选）">
+              <Field
+                label="远端初始化命令"
+                hint="远端缺少 zf 时自动执行的 shell 命令"
+                hintPlacement="below"
+              >
                 <Input
                   className="zf-mono"
-                  placeholder="远端缺少 zf 时自动执行的 shell 命令"
+                  placeholder="安装或初始化命令"
                   value={draft.bootstrap_command}
                   onChange={(e) =>
                     setDraft((prev) => ({ ...prev, bootstrap_command: e.target.value }))
@@ -1020,19 +1103,7 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
             </Card>
           )}
 
-          {probeResult && (
-            <Card
-              variant="subtle"
-              tone={probeResult.reachable ? "ok" : "err"}
-              padding="sm"
-              className="zf-remote-probe-result"
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "var(--zf-text-xs)" }}>
-                {probeResult.reachable && <CheckCircle2 size={13} />}
-                <span>{probeResult.message}</span>
-              </div>
-            </Card>
-          )}
+          {probeResult && <ProbeNotice result={probeResult} />}
         </div>
       )}
     </Modal>

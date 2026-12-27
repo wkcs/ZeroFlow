@@ -8,7 +8,6 @@ import {
   FileText,
   FolderInput,
   Globe,
-  Layers,
   Lock,
   Package,
   Plug,
@@ -38,6 +37,7 @@ import {
   PageHeader,
   Panel,
   PanelBody,
+  Section,
   SegmentedControl,
   Select,
   Textarea,
@@ -67,6 +67,77 @@ interface Props {
 type PackageSubTab = "installed" | "discover";
 type OriginFilter = "all" | "official" | "imported";
 type ExportModeTab = "plugin" | "custom";
+
+interface ExportCheckItem {
+  id: string;
+  name: string;
+  meta?: string;
+}
+
+/** 导出弹窗内的单个资产分组：标题行 + 已选/总数元信息 */
+function ExportPicker({
+  label,
+  selected,
+  total,
+  hint,
+  children,
+}: {
+  label: string;
+  selected: number;
+  total: number;
+  hint?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="zf-export-picker">
+      <div className="zf-export-picker-head">
+        <span className="zf-export-picker-label">{label}</span>
+        {total > 0 && (
+          <span className="zf-export-picker-count zf-tabular">
+            {selected}/{total}
+          </span>
+        )}
+      </div>
+      {children}
+      {hint && <span className="zf-export-hint">{hint}</span>}
+    </div>
+  );
+}
+
+/** 导出弹窗资产勾选列表：空态只留安静文案，非空时为带发丝线的紧凑滚动列表 */
+function ExportCheckList({
+  items,
+  selectedIds,
+  onToggle,
+  emptyText,
+}: {
+  items: ExportCheckItem[];
+  selectedIds: string[];
+  onToggle: (id: string) => void;
+  emptyText: string;
+}) {
+  if (items.length === 0) {
+    return <div className="zf-export-empty">{emptyText}</div>;
+  }
+  return (
+    <div className="zf-export-check-list">
+      {items.map((item) => (
+        <div key={item.id} className="zf-export-check-row">
+          <Checkbox
+            checked={selectedIds.includes(item.id)}
+            onChange={() => onToggle(item.id)}
+            label={item.name}
+          />
+          {item.meta && (
+            <code className="zf-export-check-meta zf-mono zf-truncate" title={item.meta}>
+              {item.meta}
+            </code>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
 
 /**
  * 资产包管理与在线市场承接页：
@@ -371,6 +442,13 @@ export function AssetPackagesView({
 
   const officialCount = catalog.plugins.filter((p) => p.origin === "official").length;
   const importedCount = catalog.plugins.length - officialCount;
+  const exportPluginSummary = pluginMap.get(exportPluginId);
+  const exportSelectedTotal =
+    expWfIds.length +
+    expAgentIds.length +
+    expSkillIds.length +
+    expMcpIds.length +
+    expTemplateIds.length;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0, overflowY: "auto" }}>
@@ -727,13 +805,13 @@ export function AssetPackagesView({
         </div>
       </Modal>
 
-      {/* 导出 / 自定义打包 Modal */}
+      {/* 打包导出 / 自定义打包 Modal */}
       <Modal
         open={exportModalOpen}
         onClose={() => !busy && setExportModalOpen(false)}
-        title="导出自包含资产包 (.zfw)"
-        subtitle="导出的 .zfw 包完整自包含 workflow / agent / skill / mcp / hook / template，可在任意 ZeroFlow 实例离线导入运行"
-        size="md"
+        title="打包导出"
+        subtitle="导出为自包含的 .zfw 文件，可在任意 ZeroFlow 实例离线导入"
+        size="lg"
         footer={
           <>
             <Button variant="ghost" disabled={busy} onClick={() => setExportModalOpen(false)}>
@@ -753,7 +831,7 @@ export function AssetPackagesView({
                   : handleExecuteExportCustom())
               }
             >
-              <Upload size={13} strokeWidth={1.5} /> {busy ? "导出中…" : "选择保存路径并导出"}
+              <Upload size={14} strokeWidth={1.5} /> {busy ? "导出中…" : "选择保存路径并导出"}
             </Button>
           </>
         }
@@ -763,14 +841,14 @@ export function AssetPackagesView({
           value={exportMode}
           onChange={setExportMode}
           options={[
-            { value: "custom", label: "自定义资产打包导出", icon: <Layers size={12} /> },
-            { value: "plugin", label: "导出已安装资产包", icon: <Package size={12} /> },
+            { value: "custom", label: "自定义打包" },
+            { value: "plugin", label: "已安装资产包" },
           ]}
         />
 
         {exportMode === "plugin" ? (
-          <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 8 }}>
-            <Field label="选择资产包">
+          <div className="zf-export-form">
+            <Field label="资产包">
               <Select value={exportPluginId} onChange={(e) => setExportPluginId(e.target.value)}>
                 {catalog.plugins.map((p) => (
                   <option key={p.plugin_id} value={p.plugin_id}>
@@ -779,26 +857,43 @@ export function AssetPackagesView({
                 ))}
               </Select>
             </Field>
-            {pluginMap.get(exportPluginId) && (() => {
-              const p = pluginMap.get(exportPluginId)!;
-              return (
-                <Card variant="subtle" padding="sm">
-                  <div className="zf-asset-counts-row">
-                    <Badge variant="neutral">工作流 {p.workflow_count}</Badge>
-                    <Badge variant="neutral">智能体 {p.agent_count}</Badge>
-                    <Badge variant="neutral">技能 {p.skill_count}</Badge>
-                    <Badge variant="neutral">MCP {p.mcp_count}</Badge>
-                    <Badge variant="neutral">Hook {p.hook_count}</Badge>
-                    <Badge variant="neutral">模板 {p.template_count}</Badge>
-                  </div>
-                </Card>
-              );
-            })()}
+            {exportPluginSummary && (
+              <Card variant="subtle" padding="sm" className="zf-export-summary">
+                {exportPluginSummary.description && (
+                  <p className="zf-export-summary-desc">{exportPluginSummary.description}</p>
+                )}
+                <div className="zf-export-counts">
+                  {[
+                    { label: "工作流", value: exportPluginSummary.workflow_count },
+                    { label: "智能体", value: exportPluginSummary.agent_count },
+                    { label: "技能", value: exportPluginSummary.skill_count },
+                    { label: "MCP", value: exportPluginSummary.mcp_count },
+                    { label: "Hook", value: exportPluginSummary.hook_count },
+                    { label: "模板", value: exportPluginSummary.template_count },
+                  ].map((item) => (
+                    <div key={item.label} className="zf-export-count">
+                      <span className="zf-export-count-label">{item.label}</span>
+                      <span
+                        className={`zf-export-count-value zf-mono zf-tabular ${
+                          item.value === 0 ? "is-zero" : ""
+                        }`.trim()}
+                      >
+                        {item.value}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </Card>
+            )}
           </div>
         ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 8 }}>
+          <div className="zf-export-form">
             <div className="zf-form-grid-2">
-              <Field label="资产包 ID（命名空间前缀）">
+              <Field
+                label="资产包 ID"
+                hint="小写字母开头，仅含小写字母、数字、- 或 _"
+                hintPlacement="below"
+              >
                 <Input
                   className="zf-mono"
                   value={expId}
@@ -827,122 +922,96 @@ export function AssetPackagesView({
                 rows={2}
                 value={expDesc}
                 onChange={(e) => setExpDesc(e.target.value)}
-                placeholder="导出时自动递归收集依赖的智能体 / Skill / MCP / Hook / 模板，确保自包含"
+                placeholder="一句话说明这个资产包的用途"
               />
             </Field>
 
-            <Field label={`勾选工作流 (${expWfIds.length})`}>
-              <div className="zf-export-check-list">
-                {customWorkflowsForExport.length === 0 ? (
-                  <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                    暂无本地自定义工作流
-                  </span>
-                ) : (
-                  customWorkflowsForExport.map((w) => (
-                    <div key={w.id} className="zf-export-check-row">
-                      <Checkbox
-                        checked={expWfIds.includes(w.id)}
-                        onChange={() => toggleId(setExpWfIds, w.id)}
-                        label={w.name}
-                      />
-                      <code className="zf-mono" style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
-                        {w.id}@{w.version}
-                      </code>
-                    </div>
-                  ))
-                )}
-              </div>
-            </Field>
-
-            <Field label={`勾选智能体 (${expAgentIds.length})`}>
-              <div className="zf-export-check-list">
-                {customAgentsForExport.length === 0 ? (
-                  <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                    暂无本地自定义智能体
-                  </span>
-                ) : (
-                  customAgentsForExport.map((a) => (
-                    <div key={a.id} className="zf-export-check-row">
-                      <Checkbox
-                        checked={expAgentIds.includes(a.id)}
-                        onChange={() => toggleId(setExpAgentIds, a.id)}
-                        label={a.name}
-                      />
-                      <code className="zf-mono" style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
-                        {a.id}
-                      </code>
-                    </div>
-                  ))
-                )}
-              </div>
-            </Field>
-
-            <div className="zf-form-grid-2">
-              <Field label={`附加技能 (${expSkillIds.length})`}>
-                <div className="zf-export-check-list">
-                  {customSkillsForExport.length === 0 ? (
-                    <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                      暂无本地自定义技能
-                    </span>
-                  ) : (
-                    customSkillsForExport.map((s) => (
-                      <div key={s.id} className="zf-export-check-row">
-                        <Checkbox
-                          checked={expSkillIds.includes(s.id)}
-                          onChange={() => toggleId(setExpSkillIds, s.id)}
-                          label={s.name}
-                        />
-                      </div>
-                    ))
-                  )}
-                </div>
-              </Field>
-              <Field label={`附加 MCP (${expMcpIds.length})`}>
-                <div className="zf-export-check-list">
-                  {customMcpsForExport.length === 0 ? (
-                    <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                      暂无本地自定义 MCP
-                    </span>
-                  ) : (
-                    customMcpsForExport.map((m) => (
-                      <div key={m.id} className="zf-export-check-row">
-                        <Checkbox
-                          checked={expMcpIds.includes(m.id)}
-                          onChange={() => toggleId(setExpMcpIds, m.id)}
-                          label={m.name}
-                        />
-                      </div>
-                    ))
-                  )}
-                </div>
-              </Field>
-            </div>
-
-            <Field
-              label={`附加交付模板 (${expTemplateIds.length})`}
-              hint="所选工作流节点已引用的模板会自动打包，此处可额外附带独立交付模板"
+            <Section
+              title="打包内容"
+              collapsible={false}
+              action={
+                <span className="zf-export-total zf-tabular">{exportSelectedTotal} 项已选</span>
+              }
             >
-              <div className="zf-export-check-list">
-                {templatesForExport.length === 0 ? (
-                  <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                    暂无可选交付模板，可先在「资产中心 → 模板」中创建
-                  </span>
-                ) : (
-                  templatesForExport.map((tpl) => (
-                    <div key={tpl.id} className="zf-export-check-row">
-                      <Checkbox
-                        checked={expTemplateIds.includes(tpl.id)}
-                        onChange={() => toggleId(setExpTemplateIds, tpl.id)}
-                        label={tpl.name}
-                      />
-                      <code className="zf-mono" style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
-                        {tpl.id}
-                      </code>
-                    </div>
-                  ))
-                )}
+              <p className="zf-export-note">
+                导出时自动收集所选工作流与智能体依赖的智能体 / Skill / MCP / Hook / 模板，确保包自包含。
+              </p>
+              <div className="zf-export-grid">
+                <ExportPicker
+                  label="工作流"
+                  selected={expWfIds.length}
+                  total={customWorkflowsForExport.length}
+                >
+                  <ExportCheckList
+                    items={customWorkflowsForExport.map((w) => ({
+                      id: w.id,
+                      name: w.name,
+                      meta: `${w.id}@${w.version}`,
+                    }))}
+                    selectedIds={expWfIds}
+                    onToggle={(id) => toggleId(setExpWfIds, id)}
+                    emptyText="暂无本地自定义工作流"
+                  />
+                </ExportPicker>
+                <ExportPicker
+                  label="智能体"
+                  selected={expAgentIds.length}
+                  total={customAgentsForExport.length}
+                >
+                  <ExportCheckList
+                    items={customAgentsForExport.map((a) => ({
+                      id: a.id,
+                      name: a.name,
+                      meta: a.id,
+                    }))}
+                    selectedIds={expAgentIds}
+                    onToggle={(id) => toggleId(setExpAgentIds, id)}
+                    emptyText="暂无本地自定义智能体"
+                  />
+                </ExportPicker>
+                <ExportPicker
+                  label="技能"
+                  selected={expSkillIds.length}
+                  total={customSkillsForExport.length}
+                >
+                  <ExportCheckList
+                    items={customSkillsForExport.map((s) => ({ id: s.id, name: s.name }))}
+                    selectedIds={expSkillIds}
+                    onToggle={(id) => toggleId(setExpSkillIds, id)}
+                    emptyText="暂无本地自定义技能"
+                  />
+                </ExportPicker>
+                <ExportPicker
+                  label="MCP"
+                  selected={expMcpIds.length}
+                  total={customMcpsForExport.length}
+                >
+                  <ExportCheckList
+                    items={customMcpsForExport.map((m) => ({ id: m.id, name: m.name }))}
+                    selectedIds={expMcpIds}
+                    onToggle={(id) => toggleId(setExpMcpIds, id)}
+                    emptyText="暂无本地自定义 MCP"
+                  />
+                </ExportPicker>
               </div>
-            </Field>
+              <ExportPicker
+                label="附加交付模板"
+                selected={expTemplateIds.length}
+                total={templatesForExport.length}
+                hint="所选工作流引用的模板会自动打包，此处可额外附带独立模板"
+              >
+                <ExportCheckList
+                  items={templatesForExport.map((tpl) => ({
+                    id: tpl.id,
+                    name: tpl.name,
+                    meta: tpl.id,
+                  }))}
+                  selectedIds={expTemplateIds}
+                  onToggle={(id) => toggleId(setExpTemplateIds, id)}
+                  emptyText="暂无可选交付模板，可在「资产中心 → 模板」中创建"
+                />
+              </ExportPicker>
+            </Section>
           </div>
         )}
       </Modal>

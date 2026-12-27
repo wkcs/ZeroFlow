@@ -165,6 +165,20 @@
   fill: currentColor;
 }
 
+/* 导出图片按钮：使用线性图标，覆盖 Controls 默认的实心路径填充 */
+.zf-studio-canvas .react-flow__controls-button.zf-controls-export-btn svg,
+.zf-topo-canvas .react-flow__controls-button.zf-controls-export-btn svg {
+  fill: none;
+  stroke: currentColor;
+}
+
+.zf-studio-canvas .react-flow__controls-button.zf-controls-export-btn svg *,
+.zf-topo-canvas .react-flow__controls-button.zf-controls-export-btn svg * {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+}
+
 .zf-studio-canvas .react-flow__attribution,
 .zf-topo-canvas .react-flow__attribution {
   display: none;

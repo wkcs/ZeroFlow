@@ -1057,8 +1057,23 @@ nodes:
         })
         .unwrap();
     assert_eq!(created_tpl.id, "sec-report");
+    assert_eq!(created_tpl.category, "verification");
     assert_eq!(created_tpl.required_frontmatter, vec!["title", "status"]);
     assert_eq!(created_tpl.required_sections, vec!["## 1. 风险清单"]);
+
+    // 校验从本地文件导入模板
+    let import_tpl_file = dir.path().join("arch-adr.md");
+    std::fs::write(
+        &import_tpl_file,
+        "---\ntitle: 架构决策记录 (ADR)\ncategory: design\n---\n# ADR\n",
+    )
+    .unwrap();
+    let imported_tpls = state_a
+        .svc_import_template_from_path(&import_tpl_file.display().to_string())
+        .unwrap();
+    assert_eq!(imported_tpls.len(), 1);
+    assert_eq!(imported_tpls[0].id, "arch-adr");
+    assert_eq!(imported_tpls[0].category, "design");
 
     let exported_path = dir.path().join("sec-suite-1.0.0.zfw");
     let export_res = state_a

@@ -2210,6 +2210,7 @@ const mockCustomTemplates: AssetTemplate[] = [
     local_id: "prd",
     name: "产品需求规格说明书 (PRD)",
     description: "标准特性研发的需求背景、用户场景与验收标准模板",
+    category: "planning",
     rel_path: "templates/prd.md",
     source_kind: "custom",
     plugin_id: null,
@@ -2246,6 +2247,7 @@ const MOCK_PLUGIN_TEMPLATES: AssetTemplate[] = [
     local_id: "design-spec",
     name: "设计规格说明书",
     description: "背景意图、非目标、方案对比、架构设计与 WHEN/THEN 场景",
+    category: "design",
     rel_path: "templates/design-spec.md",
     source_kind: "official_plugin",
     plugin_id: "superpowers",
@@ -2283,6 +2285,7 @@ status: draft
     local_id: "impl-plan",
     name: "实施计划书",
     description: "拆解原子任务、依赖关系、验证命令与回滚策略",
+    category: "planning",
     rel_path: "templates/impl-plan.md",
     source_kind: "official_plugin",
     plugin_id: "superpowers",
@@ -2311,6 +2314,7 @@ status: draft
     local_id: "review-report",
     name: "代码审查报告",
     description: "按阻塞/建议/提示分级的结构化代码审查结论",
+    category: "verification",
     rel_path: "templates/review-report.md",
     source_kind: "official_plugin",
     plugin_id: "superpowers",
@@ -2339,6 +2343,7 @@ status: draft
     local_id: "root-cause",
     name: "根因分析报告",
     description: "故障现象、复现路径、根因证据链与最小修复方案",
+    category: "retrospect",
     rel_path: "templates/root-cause.md",
     source_kind: "official_plugin",
     plugin_id: "superpowers",
@@ -2367,6 +2372,7 @@ status: draft
     local_id: "verify-finish",
     name: "交付验收报告",
     description: "最终验证命令输出、回归检查清单与交付结论",
+    category: "verification",
     rel_path: "templates/verify-finish.md",
     source_kind: "official_plugin",
     plugin_id: "superpowers",
@@ -2393,6 +2399,7 @@ status: draft
     local_id: "triage",
     name: "需求与问题分诊单",
     description: "任务类型判定、复杂度评估与推荐执行路径",
+    category: "planning",
     rel_path: "templates/triage.md",
     source_kind: "official_plugin",
     plugin_id: "superpowers",
@@ -2419,6 +2426,7 @@ status: draft
     local_id: "rsi-retrospect",
     name: "RSI 复盘进化单",
     description: "提炼本次交付中的失败模式、可沉淀规则与流程改进点",
+    category: "retrospect",
     rel_path: "templates/rsi-retrospect.md",
     source_kind: "official_plugin",
     plugin_id: "superpowers",
@@ -4564,11 +4572,13 @@ export const mockBackend = {
       cleanId;
     const descMatch =
       input.content_md.match(/^description:\s*(.+)$/m)?.[1]?.trim() || "自定义交付模板";
+    const catMatch = input.content_md.match(/^category:\s*(.+)$/m)?.[1]?.trim().replace(/^["']|["']$/g, "");
     const rec: AssetTemplate = {
       id: cleanId,
       local_id: cleanId,
       name: titleMatch.replace(/^["']|["']$/g, ""),
       description: descMatch.replace(/^["']|["']$/g, ""),
+      category: catMatch || "general",
       rel_path: `templates/${cleanId}.md`,
       source_kind: "custom",
       plugin_id: null,
@@ -4590,6 +4600,22 @@ export const mockBackend = {
   deleteSharedTemplate: async (id: string): Promise<void> => {
     const idx = mockCustomTemplates.findIndex((t) => t.id === id);
     if (idx >= 0) mockCustomTemplates.splice(idx, 1);
+  },
+
+  importTemplateFromPath: async (sourcePath: string): Promise<AssetTemplate[]> => {
+    const base =
+      sourcePath
+        .split(/[\\/]/)
+        .pop()
+        ?.replace(/\.(md|markdown)$/i, "")
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "-")
+        .replace(/^-+|-+$/g, "") || "imported-template";
+    const saved = await mockBackend.upsertSharedTemplate({
+      id: base,
+      content_md: `---\ntitle: ${base}（已导入）\ncategory: general\ndescription: 从 ${sourcePath} 导入的交付模板\n---\n\n# ${base}\n\n## 1. 背景与目标\n`,
+    });
+    return [saved];
   },
 
   fsReadFile: async (path: string): Promise<FsFileContent> => ({

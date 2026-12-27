@@ -2595,6 +2595,28 @@ pub async fn export_custom_asset_plugin(
     }
 }
 
+/// 将前端渲染好的导出图片（PNG 二进制以十六进制字符串传入）写入用户选择的本机路径。
+/// 图片内容由前端画布即时生成，不依赖远端会话，始终保存在本机。
+#[tauri::command]
+pub fn save_export_image(path: String, data_hex: String) -> Result<String, String> {
+    let target = path.trim();
+    if target.is_empty() {
+        return Err("导出路径不能为空".into());
+    }
+    let bytes = hex::decode(data_hex.trim()).map_err(|e| format!("解析导出图片数据失败：{e}"))?;
+    if bytes.is_empty() {
+        return Err("导出图片数据为空".into());
+    }
+    let target_path = std::path::Path::new(target);
+    if let Some(parent) = target_path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建导出目录失败：{e}"))?;
+        }
+    }
+    std::fs::write(target_path, &bytes).map_err(|e| format!("写入导出图片失败：{e}"))?;
+    Ok(target.to_string())
+}
+
 #[tauri::command]
 pub async fn toggle_asset_plugin(
     window: Window,
@@ -2666,5 +2688,49 @@ pub async fn delete_shared_template(
                 .await?;
             Ok(())
         }
+    }
+}
+
+#[tauri::command]
+pub async fn import_template_from_path(
+    window: Window,
+    router: State<'_, AppRouter>,
+    source_path: String,
+) -> Result<Vec<zf_workbench::AssetTemplateDto>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_import_template_from_path(&source_path),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "import_template_from_path",
+                serde_json::json!({ "source_path": source_path }),
+            )
+            .await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::save_export_image;
+
+    #[test]
+    fn save_export_image_writes_png_bytes_to_target_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nested").join("canvas.png");
+        let saved = save_export_image(
+            target.to_string_lossy().to_string(),
+            "89504e470d0a1a0a".to_string(),
+        )
+        .unwrap();
+        assert_eq!(saved, target.to_string_lossy());
+        let bytes = std::fs::read(&target).unwrap();
+        assert_eq!(bytes, vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    }
+
+    #[test]
+    fn save_export_image_rejects_invalid_input() {
+        assert!(save_export_image("   ".to_string(), "00".to_string()).is_err());
+        assert!(save_export_image("/tmp/zeroflow-invalid.png".to_string(), "zz".to_string()).is_err());
+        assert!(save_export_image("/tmp/zeroflow-empty.png".to_string(), "".to_string()).is_err());
     }
 }

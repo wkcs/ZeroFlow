@@ -10,6 +10,7 @@ import {
 import {
   Background,
   BackgroundVariant,
+  ControlButton,
   Controls,
   MarkerType,
   MiniMap,
@@ -37,8 +38,10 @@ import {
   FilePlus2,
   FolderTree,
   GitBranch,
+  ImageDown,
   Layers,
   LayoutGrid,
+  Loader2,
   Lock,
   Package,
   Play,
@@ -127,6 +130,7 @@ import {
   toast,
 } from "../components/ui";
 import { useTheme } from "../theme/ThemeProvider";
+import { exportFlowCanvasImage } from "../utils/canvasImageExport";
 import type {
   AgentProfile,
   AssetPluginSummary,
@@ -250,6 +254,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       "workflow"
     );
     const [copilotOpen, setCopilotOpen] = useState(false);
+    const [exportingImage, setExportingImage] = useState(false);
 
     // 属性看板宽度（持久化 + 拖拽调整 + 视口自适应钳制）
     const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
@@ -263,6 +268,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     });
     const [resizingInspector, setResizingInspector] = useState(false);
     const studioRootRef = useRef<HTMLDivElement | null>(null);
+    const canvasHostRef = useRef<HTMLDivElement | null>(null);
     const [studioContainerWidth, setStudioContainerWidth] = useState<number>(1280);
 
     useEffect(() => {
@@ -1491,6 +1497,25 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     const warnCount = diagnostics.filter((d) => d.severity === "warn").length;
     const workflowInputKeys = useMemo(() => Object.keys(doc?.inputs ?? {}), [doc]);
 
+    /** 导出当前作用域画布为 PNG 图片（覆盖全部节点、连线与连线标签） */
+    const handleExportCanvasImage = async () => {
+      if (exportingImage) return;
+      setExportingImage(true);
+      try {
+        const res = await exportFlowCanvasImage({
+          container: canvasHostRef.current,
+          fileName: `${doc?.id || "workflow"}-canvas`,
+        });
+        if (res.saved) {
+          toast.ok(res.path ? `已导出画布图片：${res.path}` : "已导出画布图片");
+        }
+      } catch (e) {
+        toast.err(`导出画布图片失败：${e instanceof Error ? e.message : String(e)}`);
+      } finally {
+        setExportingImage(false);
+      }
+    };
+
     const handleOpenQuickRun = () => {
       if (workspaces.length === 0) {
         toast.warn("请先在左侧添加至少一个本地或远端项目，再试跑工作流");
@@ -1821,7 +1846,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         {/* 主体：画布 + 拖拽分隔条 + 右侧属性检查器（延伸至顶栏） */}
         <div className={`zf-studio-split ${resizingInspector ? "is-resizing" : ""}`.trim()}>
           <div className="zf-studio-canvas-col">
-            <div className="zf-studio-canvas">
+            <div className="zf-studio-canvas" ref={canvasHostRef}>
               {scopePath.length > 0 && scopeContainer && (
                 <>
                   <div className="zf-studio-canvas-scope-bar">
@@ -1920,7 +1945,21 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   size={1.2}
                   color="var(--zf-border-default)"
                 />
-                <Controls />
+                <Controls>
+                  <ControlButton
+                    className="zf-controls-export-btn"
+                    title="导出当前画布为 PNG 图片"
+                    aria-label="导出当前画布为 PNG 图片"
+                    disabled={exportingImage}
+                    onClick={() => void handleExportCanvasImage()}
+                  >
+                    {exportingImage ? (
+                      <Loader2 size={12} className="zf-spin" />
+                    ) : (
+                      <ImageDown size={12} />
+                    )}
+                  </ControlButton>
+                </Controls>
                 <MiniMap
                   position="top-right"
                   pannable

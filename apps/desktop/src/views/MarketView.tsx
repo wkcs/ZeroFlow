@@ -873,6 +873,8 @@ export function MarketView({
           <TemplatesView
             templates={catalog.templates}
             onRefreshAssets={onRefreshAssets}
+            isRemote={isRemote}
+            remoteLabel={remoteLabel}
             initialQuery={jumpQuery.templates}
             initialOriginFilter={jumpOrigin.templates}
             onInspectPlugin={handleInspectPlugin}

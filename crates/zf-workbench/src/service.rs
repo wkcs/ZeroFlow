@@ -133,6 +133,8 @@ pub struct AssetTemplateDto {
     pub local_id: String,
     pub name: String,
     pub description: String,
+    /// 模板业务类型分类：`"planning"` | `"design"` | `"verification"` | `"retrospect"` | `"general"`
+    pub category: String,
     /// 工作流节点引用路径（如 `templates/design-spec.md`）
     pub rel_path: String,
     /// `"official_plugin"` | `"imported_plugin"` | `"builtin"` | `"custom"`
@@ -3296,6 +3298,7 @@ impl WorkbenchBackend {
                     local_id,
                     name: meta.name,
                     description: meta.description,
+                    category: meta.category,
                     rel_path: tpl_rel,
                     source_kind: source_kind.into(),
                     plugin_id: Some(plugin.plugin_id.clone()),
@@ -3432,6 +3435,7 @@ impl WorkbenchBackend {
                     local_id,
                     name: meta.name,
                     description: meta.description,
+                    category: meta.category,
                     rel_path,
                     source_kind: source_kind.into(),
                     plugin_id: None,
@@ -3485,6 +3489,7 @@ impl WorkbenchBackend {
             local_id: clean_id,
             name: meta.name,
             description: meta.description,
+            category: meta.category,
             rel_path,
             source_kind: "custom".into(),
             plugin_id: None,
@@ -3497,6 +3502,55 @@ impl WorkbenchBackend {
             source_path: Some(target.display().to_string()),
             updated_at,
         })
+    }
+
+    /// 从本地单个 `.md` 模板文件或模板目录批量导入自定义交付模板到 `$ZEROFLOW_HOME/templates/`。
+    pub fn svc_import_template_from_path(
+        &self,
+        source_path: &str,
+    ) -> Result<Vec<AssetTemplateDto>, String> {
+        let src = expand_tilde(source_path.trim());
+        if !src.exists() {
+            return Err(format!("所选路径不存在：{}", src.display()));
+        }
+
+        let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+        if src.is_file() {
+            let ext = src
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            if !matches!(ext.as_deref(), Some("md") | Some("markdown")) {
+                return Err("仅支持导入 `.md` 或 `.markdown` 格式的交付模板文件".into());
+            }
+            let stem = src
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .unwrap_or("imported-template");
+            let id = sanitize_template_id_segments(stem)?;
+            candidates.push((id, src.clone()));
+        } else if src.is_dir() {
+            let files = collect_markdown_files_sorted(&src);
+            if files.is_empty() {
+                return Err(format!("所选目录中未找到 `.md` 模板文件：{}", src.display()));
+            }
+            for (rel, full) in files {
+                let raw_id = template_local_id_from_rel(&rel);
+                let id = sanitize_template_id_segments(&raw_id)?;
+                candidates.push((id, full));
+            }
+        } else {
+            return Err(format!("不支持的路径类型：{}", src.display()));
+        }
+
+        let mut imported = Vec::with_capacity(candidates.len());
+        for (id, file_path) in candidates {
+            let content_md = fs::read_to_string(&file_path)
+                .map_err(|e| format!("读取模板文件 `{}` 失败：{e}", file_path.display()))?;
+            let saved = self.svc_upsert_shared_template(SharedTemplateInput { id, content_md })?;
+            imported.push(saved);
+        }
+        Ok(imported)
     }
 
     /// 删除自定义共享交付模板（插件或核心内置模板严格只读，不可删除）。
@@ -7129,8 +7183,112 @@ fn compute_watchdog_elapsed_secs(
 struct ParsedTemplateMeta {
     name: String,
     description: String,
+    category: String,
     required_frontmatter: Vec<String>,
     required_sections: Vec<String>,
+}
+
+/// 将导入文件名或相对路径清洗为合法自定义模板 ID（支持子目录，每段转为小写 slug）。
+fn sanitize_template_id_segments(raw: &str) -> Result<String, String> {
+    let mut parts = Vec::new();
+    for seg in raw.replace('\\', "/").split('/') {
+        let cleaned = seg
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>();
+        let trimmed = cleaned.trim_matches(['-', '_']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let valid_seg = if trimmed.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+            trimmed.to_string()
+        } else {
+            format!("tpl-{trimmed}")
+        };
+        parts.push(valid_seg);
+    }
+    if parts.is_empty() {
+        return Err(format!("无法从 `{raw}` 提取有效模板 ID"));
+    }
+    normalize_custom_template_id(&parts.join("/"))
+}
+
+/// 标准化模板业务类型枚举（兼容中英文别名与 Frontmatter 写法）。
+fn normalize_template_category(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "planning" | "plan" | "prd" | "requirement" | "triage" | "需求规划" | "需求与规划" => {
+            Some("planning")
+        }
+        "design" | "spec" | "architecture" | "tech-spec" | "adr" | "架构设计" | "架构与设计" => {
+            Some("design")
+        }
+        "verification" | "verify" | "review" | "test" | "qa" | "audit" | "审查验收" | "审查与验收" => {
+            Some("verification")
+        }
+        "retrospect" | "retro" | "debug" | "root-cause" | "incident" | "postmortem" | "排障复盘" | "排障与复盘" => {
+            Some("retrospect")
+        }
+        "general" | "other" | "通用" | "其他" => Some("general"),
+        _ => None,
+    }
+}
+
+/// 根据模板 ID 与标题自动推断模板业务类型。
+fn infer_template_category(local_id: &str, name: &str) -> &'static str {
+    let hay = format!("{} {}", local_id.to_ascii_lowercase(), name.to_ascii_lowercase());
+    if hay.contains("design")
+        || hay.contains("tech-spec")
+        || hay.contains("arch")
+        || hay.contains("adr")
+        || hay.contains("设计")
+        || hay.contains("架构")
+    {
+        return "design";
+    }
+    if hay.contains("review")
+        || hay.contains("verify")
+        || hay.contains("test")
+        || hay.contains("audit")
+        || hay.contains("审查")
+        || hay.contains("审计")
+        || hay.contains("验收")
+        || hay.contains("终审")
+        || hay.contains("测试")
+    {
+        return "verification";
+    }
+    if hay.contains("root-cause")
+        || hay.contains("retro")
+        || hay.contains("rsi")
+        || hay.contains("debug")
+        || hay.contains("postmortem")
+        || hay.contains("根因")
+        || hay.contains("复盘")
+        || hay.contains("排障")
+        || hay.contains("诊断")
+    {
+        return "retrospect";
+    }
+    if hay.contains("prd")
+        || hay.contains("plan")
+        || hay.contains("triage")
+        || hay.contains("requirement")
+        || hay.contains("需求")
+        || hay.contains("计划")
+        || hay.contains("分诊")
+        || hay.contains("规划")
+    {
+        return "planning";
+    }
+    "general"
 }
 
 /// 将相对路径（如 `templates/design-spec.md` 或 `docs/adr.md`）提取为标准模板本地 ID（如 `design-spec` / `docs/adr`）。
@@ -7200,11 +7358,12 @@ fn validate_template_frontmatter(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 解析 Markdown 模板的标题、摘要与 `zf_template` 结构校验字段。
+/// 解析 Markdown 模板的标题、摘要、分类与 `zf_template` 结构校验字段。
 fn parse_template_metadata(local_id: &str, raw: &str) -> ParsedTemplateMeta {
     let normalized = raw.replace("\r\n", "\n");
     let mut name: Option<String> = None;
     let mut description: Option<String> = None;
+    let mut explicit_category: Option<&'static str> = None;
     let mut required_frontmatter: Vec<String> = Vec::new();
     let mut required_sections: Vec<String> = Vec::new();
 
@@ -7231,7 +7390,24 @@ fn parse_template_metadata(local_id: &str, raw: &str) -> ParsedTemplateMeta {
                 {
                     description = Some(d.to_string());
                 }
+                if let Some(c) = val
+                    .get("category")
+                    .or_else(|| val.get("type"))
+                    .and_then(|v| v.as_str())
+                    .and_then(normalize_template_category)
+                {
+                    explicit_category = Some(c);
+                }
                 if let Some(zf_tpl) = val.get("zf_template").and_then(|v| v.as_object()) {
+                    if explicit_category.is_none() {
+                        if let Some(c) = zf_tpl
+                            .get("category")
+                            .and_then(|v| v.as_str())
+                            .and_then(normalize_template_category)
+                        {
+                            explicit_category = Some(c);
+                        }
+                    }
                     if let Some(arr) = zf_tpl
                         .get("required_frontmatter")
                         .and_then(|v| v.as_array())
@@ -7292,9 +7468,15 @@ fn parse_template_metadata(local_id: &str, raw: &str) -> ParsedTemplateMeta {
         }
     }
 
+    let final_name = name.unwrap_or_else(|| local_id.to_string());
+    let category = explicit_category
+        .unwrap_or_else(|| infer_template_category(local_id, &final_name))
+        .to_string();
+
     ParsedTemplateMeta {
-        name: name.unwrap_or_else(|| local_id.to_string()),
+        name: final_name,
         description: description.unwrap_or_default(),
+        category,
         required_frontmatter,
         required_sections,
     }

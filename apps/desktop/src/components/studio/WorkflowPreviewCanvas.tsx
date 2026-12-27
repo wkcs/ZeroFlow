@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
   BackgroundVariant,
+  ControlButton,
   Controls,
   MarkerType,
   ReactFlow,
@@ -20,15 +21,18 @@ import {
   FileText,
   FolderTree,
   GitBranch,
+  ImageDown,
   Layers,
+  Loader2,
   Maximize2,
   RotateCcw,
   ShieldCheck,
   X,
 } from "lucide-react";
 import { useTheme } from "../../theme/ThemeProvider";
+import { exportFlowCanvasImage } from "../../utils/canvasImageExport";
 import type { AgentProfile } from "../../types";
-import { Badge, Button } from "../ui";
+import { Badge, Button, toast } from "../ui";
 import { StudioFlowEdge, type StudioFlowEdgeData } from "./StudioFlowEdge";
 import { computeStudioLayout, type LayoutNodeInput } from "./studioLayout";
 import {
@@ -109,6 +113,7 @@ function WorkflowPreviewCanvasInner({
   const { resolvedMode } = useTheme();
   const [scopePath, setScopePath] = useState<string[]>([]);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [exportingImage, setExportingImage] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [containerReady, setContainerReady] = useState(false);
   const { fitView } = useReactFlow<Node<StudioFlowNodeData>, Edge<StudioFlowEdgeData>>();
@@ -383,6 +388,25 @@ function WorkflowPreviewCanvasInner({
       : scopeContainer?.breadcrumbs[scopeContainer.breadcrumbs.length - 2]?.name ??
         scopePath[scopePath.length - 2];
 
+  /** 导出当前作用域画布为 PNG 图片（覆盖全部节点、连线与连线标签） */
+  const handleExportCanvasImage = async () => {
+    if (exportingImage) return;
+    setExportingImage(true);
+    try {
+      const res = await exportFlowCanvasImage({
+        container: containerRef.current,
+        fileName: `${doc.id || "workflow"}-preview`,
+      });
+      if (res.saved) {
+        toast.ok(res.path ? `已导出画布图片：${res.path}` : "已导出画布图片");
+      }
+    } catch (e) {
+      toast.err(`导出画布图片失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setExportingImage(false);
+    }
+  };
+
   return (
     <div ref={containerRef} className="zf-studio-canvas zf-market-preview-canvas">
       {scopePath.length > 0 && scopeContainer && (
@@ -468,7 +492,21 @@ function WorkflowPreviewCanvasInner({
           size={1.2}
           color="var(--zf-border-default)"
         />
-        <Controls showInteractive={false} />
+        <Controls showInteractive={false}>
+          <ControlButton
+            className="zf-controls-export-btn"
+            title="导出当前画布为 PNG 图片"
+            aria-label="导出当前画布为 PNG 图片"
+            disabled={exportingImage}
+            onClick={() => void handleExportCanvasImage()}
+          >
+            {exportingImage ? (
+              <Loader2 size={12} className="zf-spin" />
+            ) : (
+              <ImageDown size={12} />
+            )}
+          </ControlButton>
+        </Controls>
       </ReactFlow>
 
       {selectedNode && selectedKind && (

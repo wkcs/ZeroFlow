@@ -1209,6 +1209,14 @@ pub async fn dispatch_rpc(
             backend.svc_delete_shared_template(&p.id)?;
             Ok(serde_json::Value::Null)
         }
+        "import_template_from_path" => {
+            #[derive(Deserialize)]
+            struct P {
+                source_path: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_import_template_from_path(&p.source_path)?)
+        }
         other => Err(format!("未知远端 RPC 方法: `{other}`")),
     }
 }

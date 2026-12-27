@@ -726,6 +726,13 @@ a.zf-card:focus-visible {
   color: var(--zf-err-fg);
 }
 
+/* 控件下方辅助说明：独立成行，不与标签挤在同一行 */
+.zf-field-hint-below {
+  display: block;
+  font-size: var(--zf-text-2xs);
+  line-height: 1.5;
+}
+
 .zf-field.is-invalid .zf-input,
 .zf-field.is-invalid .zf-textarea,
 .zf-field.is-invalid .zf-select-trigger {
@@ -1264,6 +1271,24 @@ a.zf-card:focus-visible {
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
+}
+
+/* 左右分置的弹窗页脚：左侧安静元信息，右侧操作按钮组 */
+.zf-modal-footer-split {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+}
+
+.zf-modal-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  margin-left: auto;
 }
 
 /* Empty State */

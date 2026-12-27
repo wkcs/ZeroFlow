@@ -283,10 +283,12 @@ pub fn run() {
             commands::import_asset_plugin,
             commands::export_asset_plugin,
             commands::export_custom_asset_plugin,
+            commands::save_export_image,
             commands::toggle_asset_plugin,
             commands::uninstall_asset_plugin,
             commands::upsert_shared_template,
             commands::delete_shared_template,
+            commands::import_template_from_path,
         ])
         .run(tauri::generate_context!())
         .expect("启动 ZeroFlow Tauri 桌面工作台失败");

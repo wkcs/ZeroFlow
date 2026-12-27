@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
 import {
   Check,
   Copy,
   FileText,
+  FolderInput,
   Lock,
   Package,
   Pencil,
@@ -12,7 +14,7 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react";
-import { api } from "../api";
+import { api, isTauriEnv } from "../api";
 import { MarkdownContent } from "../components/chat/MarkdownContent";
 import { AssetListPane } from "../components/config/AssetListPane";
 import {
@@ -21,9 +23,11 @@ import {
   isReadonlyOrigin,
   renderNamespacedId,
   resolveAssetPluginId,
+  type AssetOrigin,
   type AssetOriginFilter,
   type AssetOriginLabels,
 } from "../components/config/assetOrigin";
+import { RemotePathPickerModal } from "../components/remote/RemotePathPickerModal";
 import { splitNamespacedId } from "../components/studio/studioModel";
 import {
   Badge,
@@ -42,60 +46,134 @@ import {
   PanelFooter,
   PanelHeader,
   SegmentedControl,
+  Select,
   Textarea,
   toast,
 } from "../components/ui";
 import { useI18n } from "../i18n";
 import { formatShortcut, matchesShortcut } from "../platform";
-import type { AssetTemplate } from "../types";
+import type { AssetTemplate, TemplateCategory } from "../types";
 
 interface Props {
   templates: AssetTemplate[];
   onRefreshAssets: () => Promise<void>;
+  isRemote?: boolean;
+  remoteLabel?: string | null;
   initialQuery?: string;
   initialOriginFilter?: AssetOriginFilter;
   onInspectPlugin?: (pluginId: string) => void;
+}
+
+type TemplateCategoryFilter = "all" | TemplateCategory;
+type TemplateGroupMode = "category" | "origin";
+
+const TEMPLATE_CATEGORY_ORDER: readonly TemplateCategory[] = [
+  "planning",
+  "design",
+  "verification",
+  "retrospect",
+  "general",
+];
+
+const TEMPLATE_CATEGORY_META: Record<
+  TemplateCategory,
+  { label: string; badgeVariant: "info" | "accent" | "ok" | "warn" | "neutral" }
+> = {
+  planning: { label: "需求规划", badgeVariant: "info" },
+  design: { label: "架构设计", badgeVariant: "accent" },
+  verification: { label: "审查验收", badgeVariant: "ok" },
+  retrospect: { label: "排障复盘", badgeVariant: "warn" },
+  general: { label: "通用模板", badgeVariant: "neutral" },
+};
+
+const TEMPLATE_ALWAYS_SHOWN_ORIGINS: readonly AssetOrigin[] = ["custom", "plugin", "builtin"];
+
+function normalizeTemplateCategory(raw?: string | null): TemplateCategory {
+  switch ((raw ?? "").trim().toLowerCase()) {
+    case "planning":
+      return "planning";
+    case "design":
+      return "design";
+    case "verification":
+      return "verification";
+    case "retrospect":
+      return "retrospect";
+    default:
+      return "general";
+  }
+}
+
+/** 将所选模板分类写回 Markdown Frontmatter 的 `category:` 字段，便于持久化与重新加载。 */
+function applyCategoryToFrontmatter(markdown: string, nextCategory: TemplateCategory): string {
+  const normalized = markdown.replace(/\r\n/g, "\n");
+  if (normalized.startsWith("---\n")) {
+    const endIdx = normalized.indexOf("\n---\n", 4);
+    const eofEndIdx = endIdx === -1 && normalized.endsWith("\n---") ? normalized.length - 4 : endIdx;
+    if (eofEndIdx !== -1) {
+      const fm = normalized.slice(4, eofEndIdx);
+      const rest = normalized.slice(eofEndIdx);
+      const nextFm = /^category:\s*.+$/m.test(fm)
+        ? fm.replace(/^category:\s*.+$/m, `category: ${nextCategory}`)
+        : `${fm}\ncategory: ${nextCategory}`;
+      return `---\n${nextFm}${rest}`;
+    }
+  }
+  return `---\ncategory: ${nextCategory}\n---\n\n${normalized}`;
 }
 
 const TEMPLATE_STARTERS: Array<{
   key: string;
   label: string;
   id: string;
+  category: TemplateCategory;
   body: string;
 }> = [
   {
     key: "blank",
     label: "空白",
     id: "",
-    body: `---\ntitle: 交付文档模板\ndescription: 描述该模板适用的交付阶段与校验目标\n---\n\n# 交付文档标题\n\n## 1. 背景与目标\n\n## 2. 核心内容\n`,
+    category: "general",
+    body: `---\ntitle: 交付文档模板\ncategory: general\ndescription: 描述该模板适用的交付阶段与校验目标\n---\n\n# 交付文档标题\n\n## 1. 背景与目标\n\n## 2. 核心内容\n`,
   },
   {
     key: "prd",
     label: "需求规格 PRD",
     id: "prd",
-    body: `---\ntitle: 产品需求规格说明书 (PRD)\ndescription: 规范需求背景、用户故事、范围边界与验收标准\nzf_template:\n  required_frontmatter: [title, status]\n  required_sections:\n    - "## 1. 背景与目标"\n    - "## 2. 需求范围"\n    - "## 3. 验收标准"\n---\n\n# 产品需求规格说明书\n\n## 1. 背景与目标\n\n## 2. 需求范围\n- 纳入范围：\n- 明确不做：\n\n## 3. 验收标准\n- [ ] 核心路径通过验收\n`,
+    category: "planning",
+    body: `---\ntitle: 产品需求规格说明书 (PRD)\ncategory: planning\ndescription: 规范需求背景、用户故事、范围边界与验收标准\nzf_template:\n  required_frontmatter: [title, status]\n  required_sections:\n    - "## 1. 背景与目标"\n    - "## 2. 需求范围"\n    - "## 3. 验收标准"\n---\n\n# 产品需求规格说明书\n\n## 1. 背景与目标\n\n## 2. 需求范围\n- 纳入范围：\n- 明确不做：\n\n## 3. 验收标准\n- [ ] 核心路径通过验收\n`,
   },
   {
     key: "design-spec",
     label: "技术设计方案",
     id: "design-spec",
-    body: `---\ntitle: 技术设计方案\ndescription: 方案选型对比、接口契约、数据模型与风险缓解\nzf_template:\n  required_frontmatter: [title, status]\n  required_sections:\n    - "## 1. 架构与接口设计"\n    - "## 2. 风险与回滚策略"\n---\n\n# 技术设计方案\n\n## 1. 架构与接口设计\n\n## 2. 风险与回滚策略\n`,
+    category: "design",
+    body: `---\ntitle: 技术设计方案\ncategory: design\ndescription: 方案选型对比、接口契约、数据模型与风险缓解\nzf_template:\n  required_frontmatter: [title, status]\n  required_sections:\n    - "## 1. 架构与接口设计"\n    - "## 2. 风险与回滚策略"\n---\n\n# 技术设计方案\n\n## 1. 架构与接口设计\n\n## 2. 风险与回滚策略\n`,
   },
   {
     key: "verify-report",
     label: "交付验收报告",
     id: "verify-report",
-    body: `---\ntitle: 交付验收报告\ndescription: 汇总测试命令、验收证据、回归结果与残留风险\nzf_template:\n  required_frontmatter: [title, verdict]\n  required_sections:\n    - "## 1. 验证命令与输出"\n    - "## 2. 验收结论"\n---\n\n# 交付验收报告\n\n## 1. 验证命令与输出\n\n## 2. 验收结论\n`,
+    category: "verification",
+    body: `---\ntitle: 交付验收报告\ncategory: verification\ndescription: 汇总测试命令、验收证据、回归结果与残留风险\nzf_template:\n  required_frontmatter: [title, verdict]\n  required_sections:\n    - "## 1. 验证命令与输出"\n    - "## 2. 验收结论"\n---\n\n# 交付验收报告\n\n## 1. 验证命令与输出\n\n## 2. 验收结论\n`,
+  },
+  {
+    key: "root-cause",
+    label: "根因排障报告",
+    id: "root-cause",
+    category: "retrospect",
+    body: `---\ntitle: 故障根因分析报告\ncategory: retrospect\ndescription: 记录故障复现步骤、根因证据链、最小修复方案与防回归措施\nzf_template:\n  required_frontmatter: [title, severity]\n  required_sections:\n    - "## 1. 现象与复现"\n    - "## 2. 根因定位"\n    - "## 3. 修复与防回归"\n---\n\n# 故障根因分析报告\n\n## 1. 现象与复现\n\n## 2. 根因定位\n\n## 3. 修复与防回归\n`,
   },
 ];
 
 /**
  * 资产中心 · 交付模板库：
- * 统一四层来源分组 + Markdown 预览/分屏编辑 + `zf_template` 结构校验规则展示 + 只读模板一键派生副本。
+ * 统一来源筛选（全部 / 自定义 / 插件 / 内置）+ 按业务类型分类与分组 + 本地/远端导入（单文件/目录）+ Markdown 预览/分屏编辑 + 只读派生副本。
  */
 export function TemplatesView({
   templates,
   onRefreshAssets,
+  isRemote = false,
+  remoteLabel,
   initialQuery = "",
   initialOriginFilter = "all",
   onInspectPlugin,
@@ -103,14 +181,19 @@ export function TemplatesView({
   const { t } = useI18n();
   const [query, setQuery] = useState(initialQuery);
   const [originFilter, setOriginFilter] = useState<AssetOriginFilter>(initialOriginFilter);
+  const [categoryFilter, setCategoryFilter] = useState<TemplateCategoryFilter>("all");
+  const [groupMode, setGroupMode] = useState<TemplateGroupMode>("category");
   const [selectedId, setSelectedId] = useState<string>(templates[0]?.id ?? "");
   const [isNew, setIsNew] = useState(false);
   const [viewMode, setViewMode] = useState<"rendered" | "split" | "source">("rendered");
   const [busy, setBusy] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<AssetTemplate | null>(null);
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [remotePickerMode, setRemotePickerMode] = useState<"file" | "directory" | null>(null);
   const [copiedKey, setCopiedKey] = useState<"rel" | "path" | null>(null);
 
   const [draftId, setDraftId] = useState("");
+  const [draftCategory, setDraftCategory] = useState<TemplateCategory>("general");
   const [draftContent, setDraftContent] = useState("");
 
   useEffect(() => {
@@ -128,8 +211,9 @@ export function TemplatesView({
   useEffect(() => {
     if (isNew || !selected) return;
     setDraftId(selected.id);
+    setDraftCategory(normalizeTemplateCategory(selected.category));
     setDraftContent(selected.content_md);
-  }, [selected?.id, selected?.updated_at, selected?.content_md, isNew]);
+  }, [selected?.id, selected?.updated_at, selected?.content_md, selected?.category, isNew]);
 
   const selectedOrigin = !isNew && selected ? getTemplateOrigin(selected) : "custom";
   const selectedPluginId = selected ? resolveAssetPluginId(selected.id, selected.plugin_id) : null;
@@ -148,8 +232,80 @@ export function TemplatesView({
     [t]
   );
 
+  const matchesTemplateQuery = useCallback(
+    (tpl: AssetTemplate, q: string) => {
+      const cat = normalizeTemplateCategory(tpl.category);
+      const catLabel = TEMPLATE_CATEGORY_META[cat].label.toLowerCase();
+      return (
+        tpl.id.toLowerCase().includes(q) ||
+        tpl.name.toLowerCase().includes(q) ||
+        tpl.description.toLowerCase().includes(q) ||
+        tpl.rel_path.toLowerCase().includes(q) ||
+        cat.includes(q) ||
+        catLabel.includes(q) ||
+        (tpl.plugin_id ?? "").toLowerCase().includes(q)
+      );
+    },
+    []
+  );
+
+  // 先按来源与关键词收敛，再统计各业务类型数量，便于类型 Chip 准确反馈当前命中数
+  const originAndQueryFiltered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return templates.filter((tpl) => {
+      if (originFilter !== "all" && getTemplateOrigin(tpl) !== originFilter) return false;
+      if (q && !matchesTemplateQuery(tpl, q)) return false;
+      return true;
+    });
+  }, [templates, originFilter, query, matchesTemplateQuery]);
+
+  const categoryCounts = useMemo(() => {
+    const map: Record<TemplateCategory, number> = {
+      planning: 0,
+      design: 0,
+      verification: 0,
+      retrospect: 0,
+      general: 0,
+    };
+    for (const tpl of originAndQueryFiltered) {
+      map[normalizeTemplateCategory(tpl.category)] += 1;
+    }
+    return map;
+  }, [originAndQueryFiltered]);
+
+  const fullyFilteredTemplates = useMemo(() => {
+    if (categoryFilter === "all") return originAndQueryFiltered;
+    return originAndQueryFiltered.filter(
+      (tpl) => normalizeTemplateCategory(tpl.category) === categoryFilter
+    );
+  }, [originAndQueryFiltered, categoryFilter]);
+
+  const categorySections = useMemo(() => {
+    if (groupMode !== "category") return undefined;
+    const result: Array<{ key: string; title: string; items: AssetTemplate[] }> = [];
+    for (const cat of TEMPLATE_CATEGORY_ORDER) {
+      const list = fullyFilteredTemplates.filter(
+        (tpl) => normalizeTemplateCategory(tpl.category) === cat
+      );
+      if (list.length > 0) {
+        result.push({
+          key: `cat:${cat}`,
+          title: TEMPLATE_CATEGORY_META[cat].label,
+          items: list,
+        });
+      }
+    }
+    return result;
+  }, [groupMode, fullyFilteredTemplates]);
+
+  const listItemsForPane = useMemo(() => {
+    if (categoryFilter === "all") return templates;
+    return templates.filter((tpl) => normalizeTemplateCategory(tpl.category) === categoryFilter);
+  }, [templates, categoryFilter]);
+
   const applyStarter = (starter: (typeof TEMPLATE_STARTERS)[number]) => {
     setDraftId(starter.id);
+    setDraftCategory(starter.category);
     setDraftContent(starter.body);
   };
 
@@ -165,11 +321,18 @@ export function TemplatesView({
     const baseSlug = (localId || selected.local_id || selected.id)
       .replace(/[^a-z0-9_/-]/gi, "-")
       .toLowerCase();
+    const cat = normalizeTemplateCategory(selected.category);
     setIsNew(true);
     setDraftId(`${baseSlug}-custom`);
+    setDraftCategory(cat);
     setDraftContent(selected.content_md);
     setViewMode("split");
     toast.info(`已基于「${selected.id}」创建自定义模板草稿，请确认 ID 后保存`);
+  };
+
+  const handleDraftCategoryChange = (nextCategory: TemplateCategory) => {
+    setDraftCategory(nextCategory);
+    setDraftContent((prev) => applyCategoryToFrontmatter(prev, nextCategory));
   };
 
   const hasUnsaved = isNew || (selected !== null && draftContent !== selected.content_md);
@@ -219,6 +382,59 @@ export function TemplatesView({
     }
   };
 
+  const doImportTemplatePath = async (sourcePath: string) => {
+    setBusy(true);
+    try {
+      const imported = await api.importTemplateFromPath(sourcePath);
+      await onRefreshAssets();
+      setImportModalOpen(false);
+      if (imported.length > 0) {
+        setIsNew(false);
+        setSelectedId(imported[0].id);
+        setOriginFilter("all");
+        setCategoryFilter("all");
+      }
+      toast.ok(
+        imported.length === 1
+          ? `已导入交付模板「${imported[0].name}」（${imported[0].rel_path}）`
+          : `已批量导入 ${imported.length} 个交付模板`
+      );
+    } catch (e) {
+      toast.err(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePickImport = async (mode: "file" | "directory") => {
+    if (isRemote) {
+      setImportModalOpen(false);
+      setRemotePickerMode(mode);
+      return;
+    }
+    if (!isTauriEnv()) {
+      toast.warn("请在桌面端中选择本地 Markdown 模板文件或目录");
+      return;
+    }
+    try {
+      const picked = await open(
+        mode === "directory"
+          ? { directory: true, multiple: false, title: "选择包含 .md 模板的目录" }
+          : {
+              directory: false,
+              multiple: false,
+              title: "选择 Markdown 交付模板文件 (.md)",
+              filters: [{ name: "Markdown 交付模板", extensions: ["md", "markdown"] }],
+            }
+      );
+      if (typeof picked === "string" && picked.trim()) {
+        await doImportTemplatePath(picked);
+      }
+    } catch (e) {
+      toast.err(String(e));
+    }
+  };
+
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
     setBusy(true);
@@ -248,19 +464,11 @@ export function TemplatesView({
     }
   };
 
-  const matchesTemplateQuery = useCallback(
-    (tpl: AssetTemplate, q: string) =>
-      tpl.id.toLowerCase().includes(q) ||
-      tpl.name.toLowerCase().includes(q) ||
-      tpl.description.toLowerCase().includes(q) ||
-      tpl.rel_path.toLowerCase().includes(q) ||
-      (tpl.plugin_id ?? "").toLowerCase().includes(q),
-    []
-  );
-
   const previewRefPath = draftId.trim()
     ? `templates/${draftId.trim().replace(/^templates\//, "").replace(/\.md$/, "")}.md`
     : "templates/<id>.md";
+
+  const selectedCategory = selected ? normalizeTemplateCategory(selected.category) : draftCategory;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
@@ -280,27 +488,84 @@ export function TemplatesView({
               >
                 <RefreshCw size={13} strokeWidth={1.5} className={busy ? "zf-spin" : ""} />
               </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                disabled={busy}
+                title="导入本地模板 (.md / 目录)"
+                aria-label="导入本地模板"
+                onClick={() => setImportModalOpen(true)}
+              >
+                <FolderInput size={13} strokeWidth={1.5} />
+              </Button>
               <Button variant="primary" size="sm" disabled={busy} onClick={handleStartNew}>
                 <Plus size={13} strokeWidth={1.5} /> 新建模板
               </Button>
             </div>
           }
-          items={templates}
+          items={listItemsForPane}
           query={query}
           onQueryChange={setQuery}
-          searchPlaceholder="搜索模板名称、ID 或路径…"
+          searchPlaceholder="搜索模板名称、ID、类型或路径…"
           matchesQuery={matchesTemplateQuery}
           originFilter={originFilter}
           onOriginFilterChange={setOriginFilter}
+          alwaysShowOrigins={TEMPLATE_ALWAYS_SHOWN_ORIGINS}
+          customSections={categorySections}
+          extraFilterSlot={
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 6,
+                }}
+              >
+                <span className="zf-text-2xs zf-text-muted">按类型筛选</span>
+                <SegmentedControl<TemplateGroupMode>
+                  size="sm"
+                  value={groupMode}
+                  onChange={setGroupMode}
+                  options={[
+                    { value: "category", label: "按类型" },
+                    { value: "origin", label: "按来源" },
+                  ]}
+                />
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                <Chip
+                  active={categoryFilter === "all"}
+                  onClick={() => setCategoryFilter("all")}
+                >
+                  全部 {originAndQueryFiltered.length}
+                </Chip>
+                {TEMPLATE_CATEGORY_ORDER.map((cat) => {
+                  const cnt = categoryCounts[cat];
+                  if (cnt === 0 && categoryFilter !== cat) return null;
+                  return (
+                    <Chip
+                      key={cat}
+                      active={categoryFilter === cat}
+                      onClick={() => setCategoryFilter(cat)}
+                    >
+                      {TEMPLATE_CATEGORY_META[cat].label} {cnt}
+                    </Chip>
+                  );
+                })}
+              </div>
+            </div>
+          }
           getOrigin={getTemplateOrigin}
           getPluginId={(tpl) => resolveAssetPluginId(tpl.id, tpl.plugin_id)}
           originLabels={originLabels}
           emptyIcon={<FileText size={18} strokeWidth={1.5} />}
-          emptyTitle="暂无交付模板"
-          emptyDescription="交付模板用于约束工作流节点的 Markdown 交付产物结构，并支持随资产包一并导出分发。"
+          emptyTitle="暂无匹配交付模板"
+          emptyDescription="可点击右上角导入本地 .md 模板或新建模板，用于规范工作流节点交付文档结构。"
           renderItem={(tpl, origin) => {
             const active = !isNew && selected?.id === tpl.id;
             const readonly = tpl.readonly || isReadonlyOrigin(origin);
+            const cat = normalizeTemplateCategory(tpl.category);
             return (
               <ListItem
                 key={tpl.id}
@@ -311,7 +576,14 @@ export function TemplatesView({
                   setSelectedId(tpl.id);
                 }}
                 title={tpl.name}
-                subtitle={renderNamespacedId(tpl.id)}
+                subtitle={
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+                    {renderNamespacedId(tpl.id)}
+                    {groupMode === "origin" && (
+                      <span>· {TEMPLATE_CATEGORY_META[cat].label}</span>
+                    )}
+                  </span>
+                }
                 trailing={
                   readonly ? (
                     <Lock size={12} strokeWidth={1.6} style={{ color: "var(--zf-text-faint)" }} />
@@ -327,12 +599,17 @@ export function TemplatesView({
             <PanelBody>
               <EmptyState
                 icon={<FileText size={18} strokeWidth={1.5} />}
-                title="选择或新建交付模板"
-                description="支持在 YAML Frontmatter 中声明 zf_template.required_frontmatter 与 required_sections，自动校验节点交付文档。"
+                title="选择、导入或新建交付模板"
+                description="支持在 YAML Frontmatter 中声明 category 与 zf_template 校验规则，并在节点产物登记时自动结构校验。"
                 action={
-                  <Button variant="primary" size="md" onClick={handleStartNew}>
-                    <Plus size={14} strokeWidth={1.5} /> 新建模板
-                  </Button>
+                  <div style={{ display: "inline-flex", gap: 8 }}>
+                    <Button variant="secondary" size="md" onClick={() => setImportModalOpen(true)}>
+                      <FolderInput size={14} strokeWidth={1.5} /> 导入模板
+                    </Button>
+                    <Button variant="primary" size="md" onClick={handleStartNew}>
+                      <Plus size={14} strokeWidth={1.5} /> 新建模板
+                    </Button>
+                  </div>
                 }
               />
             </PanelBody>
@@ -344,6 +621,9 @@ export function TemplatesView({
                     <span className="zf-truncate">
                       {isNew ? "新建交付模板" : selected?.name ?? draftId}
                     </span>
+                    <Badge variant={TEMPLATE_CATEGORY_META[selectedCategory].badgeVariant}>
+                      {TEMPLATE_CATEGORY_META[selectedCategory].label}
+                    </Badge>
                     {!isNew && hasUnsaved && <Badge variant="warn">{t("common.unsaved")}</Badge>}
                   </span>
                 }
@@ -419,36 +699,21 @@ export function TemplatesView({
                       />
                     </Field>
                     <Field
-                      label="结构校验提示"
-                      hint="在顶部 Frontmatter 配置 zf_template 可在产物登记时自动校验必填字段与章节"
+                      label="模板类型"
+                      hint="自动同步至 YAML Frontmatter 的 category 字段用于分类筛选"
                     >
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 6,
-                          height: 32,
-                          padding: "0 10px",
-                          borderRadius: "var(--zf-radius-md)",
-                          border: "1px solid var(--zf-border-subtle)",
-                          background: "var(--zf-bg-subtle)",
-                          fontSize: "var(--zf-text-xs)",
-                          color: "var(--zf-text-secondary)",
-                        }}
+                      <Select
+                        value={draftCategory}
+                        onChange={(e) =>
+                          handleDraftCategoryChange(normalizeTemplateCategory(e.target.value))
+                        }
                       >
-                        <code className="zf-mono zf-truncate" style={{ flex: 1 }}>
-                          {previewRefPath}
-                        </code>
-                        <button
-                          type="button"
-                          className="zf-sidebar-icon-btn"
-                          title="复制引用路径"
-                          aria-label="复制引用路径"
-                          onClick={() => void handleCopyText(previewRefPath, "rel")}
-                        >
-                          {copiedKey === "rel" ? <Check size={12} /> : <Copy size={12} />}
-                        </button>
-                      </div>
+                        {TEMPLATE_CATEGORY_ORDER.map((cat) => (
+                          <option key={cat} value={cat}>
+                            {TEMPLATE_CATEGORY_META[cat].label} ({cat})
+                          </option>
+                        ))}
+                      </Select>
                     </Field>
                   </div>
                 ) : (
@@ -602,6 +867,34 @@ export function TemplatesView({
         </Panel>
       </div>
 
+      {/* 导入本地模板 Modal */}
+      <Modal
+        open={importModalOpen}
+        onClose={() => !busy && setImportModalOpen(false)}
+        title="导入交付模板"
+        subtitle="支持导入单个 Markdown 模板文件 (.md) 或整个模板目录（递归导入全部 .md 文件到自定义模板库）"
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <Button
+            variant="primary"
+            size="md"
+            disabled={busy}
+            onClick={() => void handlePickImport("file")}
+          >
+            <FileText size={14} strokeWidth={1.5} /> 导入单个模板文件 (.md)
+          </Button>
+          <Button
+            variant="secondary"
+            size="md"
+            disabled={busy}
+            onClick={() => void handlePickImport("directory")}
+          >
+            <FolderInput size={14} strokeWidth={1.5} /> 导入模板目录（批量导入）
+          </Button>
+        </div>
+      </Modal>
+
+      {/* 删除自定义模板确认 Modal */}
       <Modal
         open={Boolean(deleteTarget)}
         onClose={() => setDeleteTarget(null)}
@@ -621,6 +914,24 @@ export function TemplatesView({
           确定删除自定义交付模板 <strong className="zf-mono">{deleteTarget?.rel_path}</strong>？
         </div>
       </Modal>
+
+      {isRemote && remotePickerMode && (
+        <RemotePathPickerModal
+          open={true}
+          onClose={() => setRemotePickerMode(null)}
+          mode={remotePickerMode}
+          title={
+            remotePickerMode === "directory"
+              ? "选择远端模板目录（包含 .md 文件）"
+              : "选择远端 Markdown 模板文件 (.md)"
+          }
+          hostLabel={remoteLabel ?? undefined}
+          onSelect={(picked) => {
+            setRemotePickerMode(null);
+            void doImportTemplatePath(picked);
+          }}
+        />
+      )}
     </div>
   );
 }
