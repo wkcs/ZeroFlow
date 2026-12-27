@@ -144,6 +144,14 @@ id: superpowers
 name: Superpowers 工程研发交付流
 version: 6.0.0
 description: 智能分诊 -> 特性开发/系统化调试/小改动快车道三分支 -> 整分支终审与安全交付 -> 7 维度开发复盘与 RSI 进化
+inputs:
+  user_request:
+    type: markdown
+    required: true
+    label: 请用大白话描述你想做什么、想改什么或遇到了什么问题
+  target_branch:
+    type: string
+    default: main
 orchestrator:
   agent: zf.core/orchestrator
   runtime: claude-code

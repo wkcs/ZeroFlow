@@ -15,6 +15,8 @@ import {
   FlowLaunchForm,
   buildDefaultInputValues,
   extractWorkflowInputs,
+  findMissingRequiredInputs,
+  formatMissingRequiredInputs,
   serializeLaunchInputs,
 } from "../components/flow/FlowLaunchForm";
 import {
@@ -125,6 +127,8 @@ export function ControlTowerView({
   );
   const [launchYaml, setLaunchYaml] = useState<string | null>(null);
   const [launchInputs, setLaunchInputs] = useState<Record<string, unknown>>({});
+  // 必填项校验未通过时高亮展示的字段 key 列表
+  const [launchInvalidKeys, setLaunchInvalidKeys] = useState<string[]>([]);
   const [launchCustomId, setLaunchCustomId] = useState("");
   const [launching, setLaunching] = useState(false);
 
@@ -142,6 +146,10 @@ export function ControlTowerView({
     if (!launchOpen || !launchMarketKey) return;
     const [id, ver] = launchMarketKey.split("@");
     let active = true;
+    // 切换工作流模板时立即清空旧 YAML 与输入，避免加载期间用旧输入误启动
+    setLaunchYaml(null);
+    setLaunchInputs({});
+    setLaunchInvalidKeys([]);
     void api
       .marketGetYaml(id, ver)
       .then((raw) => {
@@ -151,7 +159,9 @@ export function ControlTowerView({
         setLaunchInputs(buildDefaultInputValues(fields));
       })
       .catch(() => {
-        if (active) setLaunchYaml(null);
+        if (!active) return;
+        setLaunchYaml(null);
+        toast.err("加载工作流配置失败，请重新选择工作流模板");
       });
     return () => {
       active = false;
@@ -250,13 +260,24 @@ export function ControlTowerView({
   const handleQuickLaunch = async () => {
     if (!launchWsId || !launchMarketKey) return;
     const [mid, ver] = launchMarketKey.split("@");
+    if (launchYaml === null) {
+      toast.warn("工作流配置加载中，请稍候再试");
+      return;
+    }
+    const fields = extractWorkflowInputs(launchYaml);
+    const missing = findMissingRequiredInputs(fields, launchInputs);
+    if (missing.length > 0) {
+      setLaunchInvalidKeys(missing.map((m) => m.key));
+      toast.err(formatMissingRequiredInputs(missing));
+      return;
+    }
     setLaunching(true);
     try {
-      const fields = extractWorkflowInputs(launchYaml);
       const inputs = serializeLaunchInputs(fields, launchInputs);
       await onStartFlow(launchWsId, mid, ver, inputs, launchCustomId.trim() || undefined);
       setLaunchOpen(false);
       setLaunchCustomId("");
+      setLaunchInvalidKeys([]);
       toast.ok("工作流已启动，正在打开运行画布");
     } catch (e) {
       toast.err(`启动失败：${String(e)}`);
@@ -416,7 +437,11 @@ export function ControlTowerView({
               compact
               workflowYaml={launchYaml}
               values={launchInputs}
-              onChangeValues={setLaunchInputs}
+              onChangeValues={(next) => {
+                setLaunchInputs(next);
+                if (launchInvalidKeys.length > 0) setLaunchInvalidKeys([]);
+              }}
+              invalidKeys={launchInvalidKeys}
               customFlowId={launchCustomId}
               onChangeCustomFlowId={setLaunchCustomId}
             />

@@ -9,17 +9,21 @@ export { Select, type SelectChangeEvent, type SelectOption, type SelectOptionGro
 export function Field({
   label,
   hint,
+  invalid = false,
   children,
 }: {
   label: ReactNode;
   hint?: ReactNode;
+  invalid?: boolean;
   children: ReactNode;
 }) {
   return (
-    <div className="zf-field">
+    <div className={`zf-field${invalid ? " is-invalid" : ""}`}>
       <div className="zf-field-label">
         <span>{label}</span>
-        {hint && <span className="zf-field-hint">{hint}</span>}
+        {hint && (
+          <span className={`zf-field-hint${invalid ? " is-invalid" : ""}`}>{hint}</span>
+        )}
       </div>
       {children}
     </div>

@@ -12,7 +12,7 @@ use zf_contracts::agent::{
 };
 use zf_contracts::dsl::{
     default_outputs_for_kind, parse_workflow_yaml, serialize_workflow_yaml, validate_workflow,
-    EdgeSpec, NodeKind, NodeSpec,
+    EdgeSpec, InputSpec, NodeKind, NodeSpec,
 };
 use zf_contracts::model::{
     ApprovalVerdict, InlineCommentThread, PackageFileContent, PackageFileEntry,
@@ -1138,6 +1138,39 @@ impl WorkbenchBackend {
             .map_err(|e| e.to_string())
     }
 
+    /// 校验工作流声明的必填输入项已填写且非空（布尔项始终有隐式 false 取值，不参与校验）。
+    fn validate_required_inputs(
+        specs: &BTreeMap<String, InputSpec>,
+        inputs: &serde_json::Value,
+    ) -> Result<(), String> {
+        let mut missing = Vec::new();
+        for (key, spec) in specs {
+            if !spec.required || spec.input_type == "boolean" {
+                continue;
+            }
+            let value = inputs.get(key).or(spec.default.as_ref());
+            let is_empty = match value {
+                None | Some(serde_json::Value::Null) => true,
+                Some(serde_json::Value::String(s)) => s.trim().is_empty(),
+                _ => false,
+            };
+            if is_empty {
+                let label = spec
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(key.as_str());
+                missing.push(label.to_string());
+            }
+        }
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("请填写必填项：{}", missing.join("、")))
+        }
+    }
+
     pub async fn svc_start_flow(
         &self,
         workspace_id: &str,
@@ -1145,6 +1178,8 @@ impl WorkbenchBackend {
         inputs: serde_json::Value,
         flow_id: Option<String>,
     ) -> Result<FlowRecord, String> {
+        let wf = parse_workflow_yaml(workflow_yaml).map_err(|e| e.to_string())?;
+        Self::validate_required_inputs(&wf.inputs, &inputs)?;
         let (engine, _) = self
             .get_workspace_services(workspace_id)
             .await
@@ -6853,6 +6888,49 @@ mod tests {
         assert!(sanitize_skill_id("../escape").is_err());
         assert!(sanitize_skill_id("a/b").is_err());
         assert!(sanitize_skill_id("  ").is_err());
+    }
+
+    #[test]
+    fn validates_required_workflow_inputs() {
+        let yaml = r#"
+schema: zeroflow/v1
+id: input-check
+name: 输入校验流
+version: 1.0.0
+inputs:
+  user_request:
+    type: markdown
+    required: true
+    label: 原始需求
+  target_branch:
+    type: string
+    default: main
+  dry_run:
+    type: boolean
+    required: true
+nodes:
+  - id: start
+    order: 0
+    name: 开始
+    kind: start
+"#;
+        let wf = parse_workflow_yaml(yaml).unwrap();
+        // 缺少必填输入项时给出中文标签提示
+        let err = WorkbenchBackend::validate_required_inputs(&wf.inputs, &serde_json::json!({}))
+            .unwrap_err();
+        assert!(err.contains("原始需求"));
+        // 空白字符串同样视为未填写
+        assert!(WorkbenchBackend::validate_required_inputs(
+            &wf.inputs,
+            &serde_json::json!({ "user_request": "   " })
+        )
+        .is_err());
+        // 填写后通过（布尔项不参与必填校验）
+        assert!(WorkbenchBackend::validate_required_inputs(
+            &wf.inputs,
+            &serde_json::json!({ "user_request": "实现登录" })
+        )
+        .is_ok());
     }
 
     #[tokio::test]

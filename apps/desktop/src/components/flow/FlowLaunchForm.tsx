@@ -38,6 +38,28 @@ export function buildDefaultInputValues(
   return out;
 }
 
+// 检查工作流声明的必填输入项是否已填写，返回缺失字段列表（布尔项始终有明确取值，不参与校验）
+export function findMissingRequiredInputs(
+  fields: ParsedWorkflowInputField[],
+  values: Record<string, unknown>
+): ParsedWorkflowInputField[] {
+  return fields.filter(({ key, spec }) => {
+    if (!spec.required) return false;
+    if (spec.type === "boolean") return false;
+    const raw = values[key];
+    if (raw === undefined || raw === null) return true;
+    if (typeof raw === "string") return raw.trim() === "";
+    if (typeof raw === "number") return Number.isNaN(raw);
+    return false;
+  });
+}
+
+// 将缺失的必填字段格式化为提示文案
+export function formatMissingRequiredInputs(missing: ParsedWorkflowInputField[]): string {
+  const labels = missing.map(({ key, spec }) => spec.label?.trim() || key).join("、");
+  return `请填写必填项：${labels}`;
+}
+
 export function serializeLaunchInputs(
   fields: ParsedWorkflowInputField[],
   values: Record<string, unknown>
@@ -81,6 +103,8 @@ interface Props {
   onChangeValues: (next: Record<string, unknown>) => void;
   customFlowId: string;
   onChangeCustomFlowId: (val: string) => void;
+  // 校验未通过时高亮展示的必填字段 key 列表
+  invalidKeys?: string[];
   compact?: boolean;
 }
 
@@ -90,9 +114,11 @@ export function FlowLaunchForm({
   onChangeValues,
   customFlowId,
   onChangeCustomFlowId,
+  invalidKeys,
   compact = false,
 }: Props) {
   const fields = useMemo(() => extractWorkflowInputs(workflowYaml), [workflowYaml]);
+  const invalidKeySet = useMemo(() => new Set(invalidKeys ?? []), [invalidKeys]);
   const [showAdvanced, setShowAdvanced] = useState(false);
 
   useEffect(() => {
@@ -130,11 +156,12 @@ export function FlowLaunchForm({
         fields.map(({ key, spec }) => {
           const label = spec.label?.trim() || key;
           const val = values[key];
-          const hint = spec.required ? "必填" : "可选";
+          const isInvalid = invalidKeySet.has(key);
+          const hint = isInvalid ? "必填项未填写" : spec.required ? "必填" : "可选";
 
           if (spec.type === "boolean") {
             return (
-              <Field key={key} label={label} hint={hint}>
+              <Field key={key} label={label} hint={hint} invalid={isInvalid}>
                 <Select
                   value={val === true ? "true" : "false"}
                   onChange={(e) => setField(key, e.target.value === "true")}
@@ -154,10 +181,11 @@ export function FlowLaunchForm({
                 ? JSON.stringify(val, null, 2)
                 : "";
             return (
-              <Field key={key} label={label} hint={hint}>
+              <Field key={key} label={label} hint={hint} invalid={isInvalid}>
                 <Textarea
                   rows={compact ? 3 : 4}
                   className={spec.type === "json" ? "zf-mono" : undefined}
+                  aria-invalid={isInvalid || undefined}
                   placeholder={
                     spec.type === "json"
                       ? '{ "key": "value" }'
@@ -171,10 +199,11 @@ export function FlowLaunchForm({
           }
 
           return (
-            <Field key={key} label={label} hint={hint}>
+            <Field key={key} label={label} hint={hint} invalid={isInvalid}>
               <Input
                 type={spec.type === "number" ? "number" : "text"}
                 className={spec.type === "number" ? "zf-mono" : undefined}
+                aria-invalid={isInvalid || undefined}
                 placeholder={
                   spec.default !== undefined && spec.default !== null
                     ? String(spec.default)

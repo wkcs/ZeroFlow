@@ -56,6 +56,8 @@ import {
   FlowLaunchForm,
   buildDefaultInputValues,
   extractWorkflowInputs,
+  findMissingRequiredInputs,
+  formatMissingRequiredInputs,
   serializeLaunchInputs,
 } from "../components/flow/FlowLaunchForm";
 import { EdgeInspectorPanel } from "../components/studio/EdgeInspectorPanel";
@@ -347,6 +349,8 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       activeWorkspaceId ?? workspaces[0]?.id ?? ""
     );
     const [runInputs, setRunInputs] = useState<Record<string, unknown>>({});
+    // 必填项校验未通过时高亮展示的字段 key 列表
+    const [runInvalidKeys, setRunInvalidKeys] = useState<string[]>([]);
     const [runCustomFlowId, setRunCustomFlowId] = useState("");
     const [runningDraft, setRunningDraft] = useState(false);
     const [agentDrawer, setAgentDrawer] = useState<{
@@ -1501,6 +1505,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       setRunWorkspaceId(targetWs);
       const parsedFields = extractWorkflowInputs(yamlText);
       setRunInputs(buildDefaultInputValues(parsedFields));
+      setRunInvalidKeys([]);
       setRunCustomFlowId("");
       setRunModalOpen(true);
     };
@@ -1512,9 +1517,15 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         toast.err("YAML 语法无效，无法启动试跑");
         return;
       }
+      const fields = extractWorkflowInputs(cleaned.yaml);
+      const missing = findMissingRequiredInputs(fields, runInputs);
+      if (missing.length > 0) {
+        setRunInvalidKeys(missing.map((m) => m.key));
+        toast.err(formatMissingRequiredInputs(missing));
+        return;
+      }
       setRunningDraft(true);
       try {
-        const fields = extractWorkflowInputs(cleaned.yaml);
         const payload = serializeLaunchInputs(fields, runInputs);
         await onRunWorkflowYaml(
           runWorkspaceId,
@@ -1523,6 +1534,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           runCustomFlowId.trim() || undefined
         );
         setRunModalOpen(false);
+        setRunInvalidKeys([]);
         toast.ok("已启动试跑并打开运行画布");
       } catch (e) {
         toast.err(`启动试跑失败：${String(e)}`);
@@ -2443,7 +2455,11 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             <FlowLaunchForm
               workflowYaml={yamlText}
               values={runInputs}
-              onChangeValues={setRunInputs}
+              onChangeValues={(next) => {
+                setRunInputs(next);
+                if (runInvalidKeys.length > 0) setRunInvalidKeys([]);
+              }}
+              invalidKeys={runInvalidKeys}
               customFlowId={runCustomFlowId}
               onChangeCustomFlowId={setRunCustomFlowId}
             />

@@ -722,6 +722,16 @@ a.zf-card:focus-visible {
   color: var(--zf-text-muted);
 }
 
+.zf-field-hint.is-invalid {
+  color: var(--zf-err-fg);
+}
+
+.zf-field.is-invalid .zf-input,
+.zf-field.is-invalid .zf-textarea,
+.zf-field.is-invalid .zf-select-trigger {
+  border-color: var(--zf-err-border);
+}
+
 .zf-input-wrap {
   position: relative;
   display: flex;

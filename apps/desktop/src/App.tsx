@@ -34,6 +34,8 @@ import {
   FlowLaunchForm,
   buildDefaultInputValues,
   extractWorkflowInputs,
+  findMissingRequiredInputs,
+  formatMissingRequiredInputs,
   serializeLaunchInputs,
 } from "./components/flow/FlowLaunchForm";
 import { RemoteConnectModal } from "./components/remote/RemoteConnectModal";
@@ -254,6 +256,8 @@ export function App() {
   const [selectedMarketKey, setSelectedMarketKey] = useState("");
   const [newSessionYaml, setNewSessionYaml] = useState<string | null>(null);
   const [newSessionInputs, setNewSessionInputs] = useState<Record<string, unknown>>({});
+  // 必填项校验未通过时高亮展示的字段 key 列表
+  const [newSessionInvalidKeys, setNewSessionInvalidKeys] = useState<string[]>([]);
   const [customFlowId, setCustomFlowId] = useState("");
   const [creatingSession, setCreatingSession] = useState(false);
 
@@ -299,6 +303,10 @@ export function App() {
     }
     const [mid, ver] = selectedMarketKey.split("@");
     let active = true;
+    // 切换工作流模板时立即清空旧 YAML 与输入，避免加载期间用旧输入误创建会话
+    setNewSessionYaml(null);
+    setNewSessionInputs({});
+    setNewSessionInvalidKeys([]);
     void api
       .marketGetYaml(mid, ver)
       .then((raw) => {
@@ -307,7 +315,9 @@ export function App() {
         setNewSessionInputs(buildDefaultInputValues(extractWorkflowInputs(raw)));
       })
       .catch(() => {
-        if (active) setNewSessionYaml(null);
+        if (!active) return;
+        setNewSessionYaml(null);
+        toast.err("加载工作流配置失败，请重新选择工作流模板");
       });
     return () => {
       active = false;
@@ -716,6 +726,7 @@ export function App() {
       ) {
         setSelectedMarketKey(marketOptionKey(sortedMarketEntries[0]));
       }
+      setNewSessionInvalidKeys([]);
       setNewSessionWsId(wsId);
     });
   };
@@ -726,9 +737,19 @@ export function App() {
       sortedMarketEntries.find((m) => marketOptionKey(m) === selectedMarketKey) ??
       sortedMarketEntries[0];
     if (!chosenEntry) return;
+    if (newSessionYaml === null) {
+      toast.warn("工作流配置加载中，请稍候再试");
+      return;
+    }
+    const fields = extractWorkflowInputs(newSessionYaml);
+    const missing = findMissingRequiredInputs(fields, newSessionInputs);
+    if (missing.length > 0) {
+      setNewSessionInvalidKeys(missing.map((m) => m.key));
+      toast.err(formatMissingRequiredInputs(missing));
+      return;
+    }
     setCreatingSession(true);
     try {
-      const fields = extractWorkflowInputs(newSessionYaml);
       const inputs = serializeLaunchInputs(fields, newSessionInputs);
       await handleStartFromMarket(
         newSessionWsId,
@@ -739,6 +760,7 @@ export function App() {
       );
       setNewSessionWsId(null);
       setNewSessionInputs({});
+      setNewSessionInvalidKeys([]);
       setCustomFlowId("");
       toast.ok("已启动工程工作流");
     } catch (e) {
@@ -1656,7 +1678,11 @@ export function App() {
         <FlowLaunchForm
           workflowYaml={newSessionYaml}
           values={newSessionInputs}
-          onChangeValues={setNewSessionInputs}
+          onChangeValues={(next) => {
+            setNewSessionInputs(next);
+            if (newSessionInvalidKeys.length > 0) setNewSessionInvalidKeys([]);
+          }}
+          invalidKeys={newSessionInvalidKeys}
           customFlowId={customFlowId}
           onChangeCustomFlowId={setCustomFlowId}
         />
