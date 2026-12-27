@@ -113,7 +113,7 @@ const AGENT_TEMPLATES: AgentTemplate[] = [
     allowShell: true,
     allowFileWrite: true,
     worktreeIsolation: "",
-    prompt: "# 角色职责与交付准则\n\n",
+    prompt: "",
   },
   {
     key: "architect",
@@ -887,7 +887,13 @@ export function AgentsView({
                             }}
                           >
                             <option value="">
-                              {t("agents.followDefault")}{boundRt?.default_model ? ` · ${boundRt.default_model}` : ""}
+                              {t("agents.followDefault")}
+                              {boundRt?.default_model
+                                ? ` · ${
+                                    scannedModels.find((m) => m.id === boundRt.default_model)
+                                      ?.display_name || boundRt.default_model
+                                  }`
+                                : ""}
                             </option>
                             {hasMissingModelFallback && <option value={modelId}>{modelId}</option>}
                             {scannedModels.map((m) => (

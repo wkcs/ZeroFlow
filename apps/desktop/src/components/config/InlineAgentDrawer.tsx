@@ -123,7 +123,7 @@ export function InlineAgentDrawer({
       setMcps(["zeroflow-ui"]);
       setAllowShell(true);
       setAllowFileWrite(true);
-      setSystemPrompt("# 角色职责\n\n");
+      setSystemPrompt("");
     }
   }, [open, activeMode, sourceAgent, defaultRoleKind]);
 
@@ -372,7 +372,13 @@ export function InlineAgentDrawer({
                       }}
                     >
                       <option value="">
-                        跟随会话{boundRt?.default_model ? ` · ${boundRt.default_model}` : ""}
+                        跟随会话
+                        {boundRt?.default_model
+                          ? ` · ${
+                              scannedModels.find((m) => m.id === boundRt.default_model)
+                                ?.display_name || boundRt.default_model
+                            }`
+                          : ""}
                       </option>
                       {modelId && !scannedModels.some((m) => m.id === modelId) && (
                         <option value={modelId}>{modelId}</option>

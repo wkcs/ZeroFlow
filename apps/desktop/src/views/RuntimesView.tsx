@@ -246,6 +246,11 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
                 const isSelected = selected?.runtime_id === rt.runtime_id;
                 const modelCount = rt.scan?.models.length ?? 0;
                 const isToggling = togglingId === rt.runtime_id;
+                // 从扫描模型列表反查默认模型的友好展示名，找不到时回退原始 ID
+                const defaultModelInfo = rt.default_model
+                  ? rt.scan?.models.find((m) => m.id === rt.default_model)
+                  : undefined;
+                const defaultModelLabel = defaultModelInfo?.display_name || rt.default_model;
                 return (
                   <ListItem
                     key={rt.runtime_id}
@@ -277,8 +282,17 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
                     tags={
                       rt.default_model ? (
                         <>
-                          <Badge variant="accent" mono>
-                            {rt.default_model}
+                          <Badge
+                            variant="accent"
+                            mono={!defaultModelInfo?.display_name}
+                            title={
+                              defaultModelInfo?.display_name &&
+                              defaultModelInfo.display_name !== rt.default_model
+                                ? `${defaultModelInfo.display_name} (${rt.default_model})`
+                                : rt.default_model
+                            }
+                          >
+                            {defaultModelLabel}
                           </Badge>
                           {rt.default_reasoning_effort && (
                             <Badge variant="neutral" mono>

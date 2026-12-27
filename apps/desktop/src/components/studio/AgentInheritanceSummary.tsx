@@ -33,7 +33,10 @@ export function AgentInheritanceSummary({
     ? runtimeConfigs.find((r) => r.runtime_id === agent.runtime_id)
     : null;
   const runtimeLabel = rtObj?.display_name ?? agent.runtime_id ?? "跟随会话";
-  const modelLabel = agent.model_id ?? rtObj?.default_model ?? "跟随会话";
+  const rawModelId = agent.model_id ?? rtObj?.default_model ?? null;
+  const modelLabel = rawModelId
+    ? (rtObj?.scan?.models.find((m) => m.id === rawModelId)?.display_name ?? rawModelId)
+    : "跟随会话";
   const effortLabel = agent.reasoning_effort ?? rtObj?.default_reasoning_effort ?? null;
   const envCount = Object.keys(agent.env ?? {}).length;
   const enabledHooksCount = (agent.hooks ?? []).filter((h) => h.enabled).length;
