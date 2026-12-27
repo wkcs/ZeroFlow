@@ -150,11 +150,11 @@ function isOpaqueColor(value: string): boolean {
   return true;
 }
 
-/** 解析导出图片的背景色：优先画布容器实际背景，再回退到主题表面令牌 */
+/** 解析导出图片的背景色：优先画布本体（.react-flow）背景，再回退到宿主容器与主题表面令牌 */
 function resolveCanvasBackground(container: HTMLElement, flowRoot: HTMLElement): string {
   const candidates = [
-    getComputedStyle(container).backgroundColor,
     getComputedStyle(flowRoot).backgroundColor,
+    getComputedStyle(container).backgroundColor,
     getComputedStyle(document.documentElement).getPropertyValue("--zf-bg-inset"),
     getComputedStyle(document.body).backgroundColor,
   ];
@@ -170,6 +170,49 @@ function isSingleLineChildren(el: Element): boolean {
   if (children.length < 2) return false;
   const firstTop = children[0].offsetTop;
   return children.every((child) => Math.abs(child.offsetTop - firstTop) <= 1);
+}
+
+/** 判断元素是否为单行纯文本（无元素子节点且实际高度仅占一行） */
+function isSingleLinePlainText(el: Element): boolean {
+  if (el.children.length > 0) return false;
+  if (!el.textContent || !el.textContent.trim()) return false;
+  const computed = getComputedStyle(el);
+  if (computed.whiteSpace === "nowrap" || computed.whiteSpace === "pre") return false;
+  const lineHeight = Number.parseFloat(computed.lineHeight);
+  const fontSize = Number.parseFloat(computed.fontSize) || 12;
+  const effectiveLineHeight = Number.isFinite(lineHeight) ? lineHeight : fontSize * 1.4;
+  const padY =
+    (Number.parseFloat(computed.paddingTop) || 0) + (Number.parseFloat(computed.paddingBottom) || 0);
+  const borderY =
+    (Number.parseFloat(computed.borderTopWidth) || 0) +
+    (Number.parseFloat(computed.borderBottomWidth) || 0);
+  const contentHeight = (el as HTMLElement).clientHeight - padY - borderY;
+  return contentHeight > 0 && contentHeight <= effectiveLineHeight * 1.5;
+}
+
+/** 计算连线标签层（EdgeLabelRenderer）在逻辑坐标系中的包围范围 */
+function collectEdgeLabelBounds(
+  viewport: HTMLElement
+): { minX: number; minY: number; maxX: number; maxY: number } | null {
+  const labelRoot = viewport.querySelector<HTMLElement>(".react-flow__edgelabel-renderer");
+  if (!labelRoot) return null;
+  const viewportRect = viewport.getBoundingClientRect();
+  const zoom = viewport.offsetWidth > 0 ? viewportRect.width / viewport.offsetWidth : 1;
+  if (!Number.isFinite(zoom) || zoom <= 0) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  labelRoot.querySelectorAll<HTMLElement>(".zf-studio-edge-overlay").forEach((el) => {
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    minX = Math.min(minX, (rect.left - viewportRect.left) / zoom);
+    minY = Math.min(minY, (rect.top - viewportRect.top) / zoom);
+    maxX = Math.max(maxX, (rect.right - viewportRect.left) / zoom);
+    maxY = Math.max(maxY, (rect.bottom - viewportRect.top) / zoom);
+  });
+  if (!Number.isFinite(minX)) return null;
+  return { minX, minY, maxX, maxY };
 }
 
 function inlineElementTree(source: Element, target: Element) {
@@ -196,6 +239,27 @@ function inlineElementTree(source: Element, target: Element) {
       isSingleLineChildren(source)
     ) {
       style.setProperty("flex-wrap", "nowrap");
+    }
+    // 单行纯文本在 WebKit 与 Chrome 字体度量略有差异时可能被挤成两行，强制不换行
+    if (isSingleLinePlainText(source)) {
+      style.setProperty("white-space", "nowrap");
+    }
+    // 源中未发生截断的单行省略号文本在克隆中放宽为内容宽度，避免字体度量差异导致误截断
+    // （必须附带 nowrap 条件，排除卡片等自身有固定宽度且 text-overflow 继承为 ellipsis 的容器）
+    const sourceWidth = (source as HTMLElement).scrollWidth;
+    const sourceClientWidth = (source as HTMLElement).clientWidth;
+    const whiteSpace = computed.getPropertyValue("white-space");
+    if (
+      typeof sourceWidth === "number" &&
+      typeof sourceClientWidth === "number" &&
+      computed.getPropertyValue("text-overflow") === "ellipsis" &&
+      computed.getPropertyValue("overflow-x") === "hidden" &&
+      (whiteSpace === "nowrap" || whiteSpace === "pre") &&
+      sourceWidth <= sourceClientWidth + 1
+    ) {
+      style.setProperty("width", "max-content");
+      style.setProperty("max-width", "none");
+      style.setProperty("flex-shrink", "0");
     }
   }
   const srcChildren = source.children;
@@ -333,6 +397,14 @@ export async function exportFlowCanvasImage(
         // 忽略不可测量的边
       }
     });
+  // 连线标签（条件/回环标签等）可能超出节点与连线包围盒，一并纳入导出范围
+  const labelBounds = collectEdgeLabelBounds(viewport);
+  if (labelBounds) {
+    minX = Math.min(minX, labelBounds.minX);
+    minY = Math.min(minY, labelBounds.minY);
+    maxX = Math.max(maxX, labelBounds.maxX);
+    maxY = Math.max(maxY, labelBounds.maxY);
+  }
 
   const padding = Math.max(0, options.padding ?? 48);
   const offsetX = minX - padding;
@@ -414,16 +486,21 @@ export async function exportFlowCanvasImage(
 
   const outputWidth = Math.max(1, Math.round(width * scale));
   const outputHeight = Math.max(1, Math.round(height * scale));
+  // 不在 SVG viewBox 上做缩放：WebKit（Tauri macOS WKWebView）不会把 foreignObject 内的 HTML 按 viewBox 缩放，
+  // 会导致导出内容挤在左上角且只剩 1x。改为在 foreignObject 外部 1:1 渲染，用 CSS transform 放大内容层。
+  const exportRatio = outputWidth / width;
+  root.style.transformOrigin = "0 0";
+  root.style.transform = `scale(${exportRatio})`;
 
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("width", String(outputWidth));
   svg.setAttribute("height", String(outputHeight));
-  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("viewBox", `0 0 ${outputWidth} ${outputHeight}`);
   const foreignObject = document.createElementNS(SVG_NS, "foreignObject");
   foreignObject.setAttribute("x", "0");
   foreignObject.setAttribute("y", "0");
-  foreignObject.setAttribute("width", String(width));
-  foreignObject.setAttribute("height", String(height));
+  foreignObject.setAttribute("width", String(outputWidth));
+  foreignObject.setAttribute("height", String(outputHeight));
   foreignObject.appendChild(root);
   svg.appendChild(foreignObject);
 
