@@ -934,6 +934,8 @@ impl AgentSessionResource for CodexSession {
                     }
                 }
                 "turn/completed" => {
+                    // 回合结束后立即清空 turn_id，避免后续 send_followup 向已结束回合发送无效 steer
+                    *self.turn_id.lock().await = None;
                     let status_s = params
                         .pointer("/turn/status")
                         .and_then(|v| v.as_str())
@@ -988,6 +990,7 @@ impl AgentSessionResource for CodexSession {
 
         // 关闭 stdin、唤醒所有挂起的 steer 等待者并给予短宽限等待常驻 app-server 收敛，超时则整树强杀防挂起与孤儿进程
         self.pending_steers.lock().await.clear();
+        *self.turn_id.lock().await = None;
         let _ = self.stdin.lock().await.take();
         if let Some(mut c) = self.child.lock().await.take() {
             if tokio::time::timeout(Duration::from_millis(300), c.wait())
@@ -1083,6 +1086,7 @@ impl AgentSessionResource for CodexSession {
             )
             .await;
         }
+        *self.turn_id.lock().await = None;
         let _ = self.stdin.lock().await.take();
         if let Some(mut c) = self.child.lock().await.take() {
             kill_process_tree(&mut c).await;
@@ -1092,6 +1096,7 @@ impl AgentSessionResource for CodexSession {
 
     async fn on_release(&self) {
         self.pending_steers.lock().await.clear();
+        *self.turn_id.lock().await = None;
         let _ = self.stdin.lock().await.take();
         if let Some(mut c) = self.child.lock().await.take() {
             kill_process_tree(&mut c).await;
@@ -2559,5 +2564,15 @@ done
             .iter()
             .any(|e| matches!(e, AgentEvent::TextDelta(t) if t == "-steered-ok")));
         assert!(rest.iter().any(|e| matches!(e, AgentEvent::Completed(_))));
+
+        // 3. 回合已结束后再插入应返回明确错误，提示调用方降级到下一轮发送
+        let late = session
+            .send_followup("late-steer".into(), vec![])
+            .await
+            .unwrap();
+        assert!(
+            matches!(late, WitResult::Err(_)),
+            "回合结束后 send_followup 应返回 Err，实际: {late:?}"
+        );
     }
 }

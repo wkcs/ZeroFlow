@@ -1,7 +1,7 @@
 //! Claude Code CLI Runtime 适配器（`claude -p --output-format stream-json --verbose`）。
 //! 强制禁用原生 `AskUserQuestion` 工具，允许节点内按需使用子代理，封闭交互 stdin，并挂载 ZeroFlow MCP 与 Hooks。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -33,8 +33,24 @@ const CLAUDE_INLINE_SYSTEM_PROMPT_MAX_BYTES: usize = 32_768;
 /// Claude Code 长连接单轮/多轮 stdin 状态机（单一互斥锁保护，确保 `send_followup` 与 `result` 终结无竞态）。
 struct ClaudeTurnState {
     stdin: Option<tokio::process::ChildStdin>,
+    /// 旧版 CLI 的兜底计数：按发送的用户消息次数预估还需等待的 result 数量
     pending_turns: usize,
+    /// 已发送但尚未出现在任何 `result.user_message_uuids` 中的用户消息 uuid
+    outstanding_prompts: HashSet<String>,
+    /// 是否采用 `result.user_message_uuids` 精确记账（None=尚未收到首个 result；Some(false)=旧版 CLI 退回计数模式）
+    use_result_uuid_accounting: Option<bool>,
     closed: bool,
+}
+
+impl ClaudeTurnState {
+    /// 关闭当前回合状态并释放 stdin，同时清空待回显消息记录。
+    fn close(&mut self) {
+        self.closed = true;
+        self.pending_turns = 0;
+        self.outstanding_prompts.clear();
+        self.use_result_uuid_accounting = Some(false);
+        let _ = self.stdin.take();
+    }
 }
 
 struct ClaudeSession {
@@ -66,6 +82,8 @@ pub struct PreparedClaudeLaunch {
     pub use_stream_json_input: bool,
     /// 通过 stdin 写入的完整提示词或 stream-json 多模态载荷
     pub stdin_bytes: Vec<u8>,
+    /// stream-json 模式下为首条用户消息生成的 uuid，用于对齐 `result.user_message_uuids` 精确记账
+    pub initial_prompt_uuid: Option<String>,
     /// 若 `mcp_servers` 非空，写入的 `<stage_dir>/claude-mcp.json` 路径
     pub mcp_config_path: Option<PathBuf>,
     /// 写入的 `<stage_dir>/claude-settings.json` 路径
@@ -153,10 +171,16 @@ pub fn prepare_claude_launch(req: &ExecRequest) -> std::result::Result<PreparedC
     // 普通对话默认开启 `--input-format stream-json` 以支持运行中 `send_followup` 实时追加消息；
     // 原生斜杠命令（如 `/compact`）在无图片附件时继续使用纯文本 stdin，避免影响 CLI 内部命令解析。
     let is_native_slash = req.prompt.trim_start().starts_with('/');
-    let (use_stream_json_input, stdin_bytes) = if is_native_slash && req.attachments.is_empty() {
-        build_claude_stdin_payload(&req.prompt, &req.attachments)
+    let (use_stream_json_input, stdin_bytes, initial_prompt_uuid) = if is_native_slash
+        && req.attachments.is_empty()
+    {
+        let (has_image_payload, bytes) = build_claude_stdin_payload(&req.prompt, &req.attachments);
+        (has_image_payload, bytes, None)
     } else {
-        (true, build_claude_stream_json_user_line(&req.prompt, &req.attachments))
+        let prompt_uuid = uuid::Uuid::new_v4().to_string();
+        let bytes =
+            build_claude_stream_json_user_line(&req.prompt, &req.attachments, &prompt_uuid, None);
+        (true, bytes, Some(prompt_uuid))
     };
 
     let mut args: Vec<String> = vec![
@@ -388,6 +412,7 @@ pub fn prepare_claude_launch(req: &ExecRequest) -> std::result::Result<PreparedC
         env,
         use_stream_json_input,
         stdin_bytes,
+        initial_prompt_uuid,
         mcp_config_path,
         settings_path,
         system_prompt_path,
@@ -447,6 +472,11 @@ impl AgentSessionResource for ClaudeSession {
                 let mut state = self.turn_state.lock().await;
                 state.stdin = Some(stdin);
                 state.pending_turns = 1;
+                state.outstanding_prompts.clear();
+                if let Some(uuid) = &launch.initial_prompt_uuid {
+                    state.outstanding_prompts.insert(uuid.clone());
+                }
+                state.use_result_uuid_accounting = None;
                 state.closed = false;
             }
         } else if let Some(mut stdin) = spawned.stdin.take() {
@@ -765,23 +795,49 @@ impl AgentSessionResource for ClaudeSession {
                                     format!("Claude Code 执行失败 ({subtype})")
                                 }
                             });
-                        {
-                            let mut state = self.turn_state.lock().await;
-                            state.closed = true;
-                            state.pending_turns = 0;
-                            let _ = state.stdin.take();
-                        }
+                        self.turn_state.lock().await.close();
                         last_error = Some(fail_msg.clone());
                         let _ = out.send(&AgentEvent::Failed(fail_msg)).await;
                         completed_sent = true;
                         break;
                     }
 
-                    // stream-json 模式下检查是否已有运行中追加的 followup 轮次等待处理
+                    // stream-json 模式下判断是否还有由后续用户消息引发的回合等待处理：
+                    // - 新版 Claude Code 在 `result.user_message_uuids` 中回显本轮已并入的用户消息 uuid（含运行中 steering 合并），
+                    //   据此移除已消费消息；若仍有未回显的用户消息则继续等待后续 result；
+                    // - 旧版 CLI 不回显该字段时退回按发送次数计数。
                     let has_more_turns = if launch.use_stream_json_input {
                         let mut state = self.turn_state.lock().await;
-                        state.pending_turns = state.pending_turns.saturating_sub(1);
-                        if state.pending_turns > 0 {
+                        let result_uuids: Option<Vec<String>> = v
+                            .get("user_message_uuids")
+                            .and_then(|x| x.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|u| u.as_str().map(ToString::to_string))
+                                    .collect()
+                            });
+                        let use_uuid_accounting = match state.use_result_uuid_accounting {
+                            Some(flag) => flag,
+                            None => {
+                                let matched = result_uuids.as_ref().is_some_and(|arr| {
+                                    arr.iter().any(|u| state.outstanding_prompts.contains(u))
+                                });
+                                state.use_result_uuid_accounting = Some(matched);
+                                matched
+                            }
+                        };
+                        let more = if use_uuid_accounting {
+                            if let Some(arr) = result_uuids.as_ref() {
+                                for u in arr {
+                                    state.outstanding_prompts.remove(u);
+                                }
+                            }
+                            !state.outstanding_prompts.is_empty()
+                        } else {
+                            state.pending_turns = state.pending_turns.saturating_sub(1);
+                            state.pending_turns > 0
+                        };
+                        if more {
                             true
                         } else {
                             state.closed = true;
@@ -814,12 +870,7 @@ impl AgentSessionResource for ClaudeSession {
         }
 
         // 确保退出循环后关闭 stdin，避免子进程阻塞等待输入
-        {
-            let mut state = self.turn_state.lock().await;
-            state.closed = true;
-            state.pending_turns = 0;
-            let _ = state.stdin.take();
-        }
+        self.turn_state.lock().await.close();
 
         let exit_status = if let Some(mut c) = self.child.lock().await.take() {
             // 给予子进程短暂宽限期正常收敛，超时则整树回收防止挂起的 MCP 进程卡死
@@ -863,7 +914,15 @@ impl AgentSessionResource for ClaudeSession {
         message: String,
         attachments: Vec<AttachmentItem>,
     ) -> Result<WitResult<(), String>> {
-        let payload = build_claude_stream_json_user_line(&message, &attachments);
+        // `priority: "next"` 表示当前回合正在执行工具调用时，在下一个工具边界把消息注入当前回合（不清断回合）；
+        // 若回合在此前已结束，则该消息自动作为下一回合执行。
+        let followup_uuid = uuid::Uuid::new_v4().to_string();
+        let payload = build_claude_stream_json_user_line(
+            &message,
+            &attachments,
+            &followup_uuid,
+            Some("next"),
+        );
         let mut state = self.turn_state.lock().await;
         if state.closed {
             return Ok(WitResult::Err("Claude Code 当前回合已结束".into()));
@@ -880,16 +939,12 @@ impl AgentSessionResource for ClaudeSession {
             return Ok(WitResult::Err(format!("刷新 Claude 追加消息失败: {e}")));
         }
         state.pending_turns += 1;
+        state.outstanding_prompts.insert(followup_uuid);
         Ok(WitResult::Ok(()))
     }
 
     async fn interrupt(&self) -> Result<WitResult<(), String>> {
-        {
-            let mut state = self.turn_state.lock().await;
-            state.closed = true;
-            state.pending_turns = 0;
-            let _ = state.stdin.take();
-        }
+        self.turn_state.lock().await.close();
         if let Some(mut c) = self.child.lock().await.take() {
             kill_process_tree(&mut c).await;
         }
@@ -897,12 +952,7 @@ impl AgentSessionResource for ClaudeSession {
     }
 
     async fn on_release(&self) {
-        {
-            let mut state = self.turn_state.lock().await;
-            state.closed = true;
-            state.pending_turns = 0;
-            let _ = state.stdin.take();
-        }
+        self.turn_state.lock().await.close();
         if let Some(mut c) = self.child.lock().await.take() {
             kill_process_tree(&mut c).await;
         }
@@ -955,6 +1005,8 @@ impl Adapter for ClaudeRuntimeImpl {
             turn_state: Arc::new(Mutex::new(ClaudeTurnState {
                 stdin: None,
                 pending_turns: 0,
+                outstanding_prompts: HashSet::new(),
+                use_result_uuid_accounting: None,
                 closed: false,
             })),
         });
@@ -1523,7 +1575,14 @@ fn encode_base64(bytes: &[u8]) -> String {
 }
 
 /// 构造单行 Claude Code `--input-format stream-json` 用户消息（纯文本与图片附件统一封装为 NDJSON 行）。
-fn build_claude_stream_json_user_line(prompt: &str, attachments: &[AttachmentItem]) -> Vec<u8> {
+/// - `message_uuid` 随消息发送，供新版 CLI 在 `result.user_message_uuids` 中回显，用于精确判定消息是否被 steering 合并进当前回合；
+/// - `priority` 为 `Some("next")` 时，运行中发送的消息会在当前回合下一个工具调用边界注入，若回合先结束则开启下一回合。
+fn build_claude_stream_json_user_line(
+    prompt: &str,
+    attachments: &[AttachmentItem],
+    message_uuid: &str,
+    priority: Option<&str>,
+) -> Vec<u8> {
     let mut blocks: Vec<Value> = Vec::new();
     for att in attachments {
         let Some(media_type) = normalize_claude_image_mime(att) else {
@@ -1552,13 +1611,18 @@ fn build_claude_stream_json_user_line(prompt: &str, attachments: &[AttachmentIte
         "type": "text",
         "text": prompt,
     }));
-    let envelope = json!({
+    let mut envelope = json!({
         "type": "user",
+        "uuid": message_uuid,
+        "parent_tool_use_id": null,
         "message": {
             "role": "user",
             "content": blocks,
         }
     });
+    if let Some(priority) = priority {
+        envelope["priority"] = json!(priority);
+    }
     let mut bytes = serde_json::to_vec(&envelope).unwrap_or_else(|_| prompt.as_bytes().to_vec());
     bytes.push(b'\n');
     bytes
@@ -2289,6 +2353,8 @@ done
             turn_state: Arc::new(Mutex::new(ClaudeTurnState {
                 stdin: None,
                 pending_turns: 0,
+                outstanding_prompts: HashSet::new(),
+                use_result_uuid_accounting: None,
                 closed: false,
             })),
         });
@@ -2337,6 +2403,125 @@ done
         assert!(
             written.contains("追加补充要求"),
             "子进程 stdin 应收到 stream-json 格式的追加消息，实际: {written:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_steering_merges_into_single_result_without_hanging() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mock_bin = tmp.path().join("mock-claude-steer-merge");
+        let captured_followup = tmp.path().join("captured-steer.txt");
+        // 模拟新版 Claude Code 的回合内 steering 合并：
+        // 读取首条 prompt 后流式输出，随后阻塞等待运行中追加的第二条消息，
+        // 最终仅输出单个 result，并在 user_message_uuids 中同时回显两条消息的 uuid。
+        let script = r#"#!/bin/sh
+IFS= read -r first
+uuid1=$(printf '%s' "$first" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+printf '{"type":"system","subtype":"init","session_id":"claude-steer-1"}\n'
+printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"first-part"}}}\n'
+IFS= read -r second
+printf '%s\n' "$second" > "__CAPTURED__"
+uuid2=$(printf '%s' "$second" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"merged-steer"}}}\n'
+printf '{"type":"result","subtype":"success","is_error":false,"result":"merged-done","user_message_uuid":"%s","user_message_uuids":["%s","%s"]}\n' "$uuid1" "$uuid1" "$uuid2"
+"#
+            .replace("__CAPTURED__", &captured_followup.display().to_string());
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut req = base_exec_request(tmp.path());
+        req.prompt = "开始执行".into();
+
+        let session = Arc::new(ClaudeSession {
+            req,
+            binary: mock_bin.display().to_string(),
+            child: Arc::new(Mutex::new(None)),
+            turn_state: Arc::new(Mutex::new(ClaudeTurnState {
+                stdin: None,
+                pending_turns: 0,
+                outstanding_prompts: HashSet::new(),
+                use_result_uuid_accounting: None,
+                closed: false,
+            })),
+        });
+
+        let (tx, mut rx) = zpf_sdk::contract::in_process::<AgentEvent>("events");
+        let events_session = Arc::clone(&session);
+        let events_task = tokio::spawn(async move { events_session.events(tx).await });
+
+        let saw_first = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev.unwrap(), AgentEvent::TextDelta(ref t) if t == "first-part") {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("等待首轮流式文本超时");
+        assert!(saw_first, "应先收到首轮流式文本");
+
+        let followup_res = session
+            .send_followup("追加补充要求".into(), vec![])
+            .await
+            .unwrap();
+        assert!(
+            matches!(followup_res, WitResult::Ok(())),
+            "Claude stream-json 会话运行中应接受 send_followup，实际: {followup_res:?}"
+        );
+
+        // 合并场景只产生一个 result：必须依据 user_message_uuids 判定两条消息均已消费，
+        // 立即发出 Completed 并结束事件流，绝不能因 pending_turns=2 而永久挂起。
+        let rest = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut events = Vec::new();
+            while let Some(ev) = rx.recv().await {
+                events.push(ev.unwrap());
+            }
+            events
+        })
+        .await
+        .expect("steering 合并为单个 result 后应正常结束事件流，不能挂死");
+        tokio::time::timeout(Duration::from_secs(10), events_task)
+            .await
+            .expect("events 任务应在合并 result 后退出")
+            .unwrap()
+            .unwrap();
+
+        assert!(
+            rest.iter()
+                .any(|e| matches!(e, AgentEvent::TextDelta(t) if t == "merged-steer")),
+            "steering 追加消息的回复必须被流式收到，实际: {rest:?}"
+        );
+        assert!(
+            rest.iter().any(|e| matches!(e, AgentEvent::Completed(_))),
+            "合并结果后应正常发射 Completed"
+        );
+        assert!(
+            !rest.iter().any(|e| matches!(e, AgentEvent::Failed(_))),
+            "正常合并场景不应出现 Failed 事件，实际: {rest:?}"
+        );
+
+        let written = std::fs::read_to_string(&captured_followup).unwrap_or_default();
+        let captured: Value = serde_json::from_str(written.trim())
+            .unwrap_or_else(|e| panic!("追加消息应为合法 stream-json 用户行，实际: {written:?} ({e})"));
+        assert_eq!(captured["type"], "user");
+        assert_eq!(
+            captured["priority"], "next",
+            "运行中追加消息必须携带 priority=next 以在工具边界注入当前回合"
+        );
+        assert!(
+            captured["uuid"].as_str().is_some_and(|u| !u.is_empty()),
+            "追加消息必须携带客户端 uuid 以便 result.user_message_uuids 精确记账"
+        );
+        assert!(
+            captured
+                .pointer("/message/content/0/text")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| t.contains("追加补充要求")),
+            "追加消息内容应完整写入 stream-json 载荷，实际: {captured:?}"
         );
     }
 }
