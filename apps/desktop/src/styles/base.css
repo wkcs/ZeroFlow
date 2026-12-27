@@ -93,8 +93,8 @@ pre,
   background: var(--zf-border-strong);
 }
 
-/* 统一超长文本自动滚动策略：useEllipsisScroll 为被省略号截断且实际溢出的单行文本
-   自动挂上该类，去掉省略号并隐藏滚动条，由脚本持续驱动左右往返滚动 */
+/* 统一超长文本悬停滚动策略：指针悬停时由 useEllipsisScroll 给被省略号截断且实际溢出
+   的单行文本挂上该类，去掉省略号并隐藏滚动条，移出后自动还原省略号外观 */
 .zf-ellipsis-scrolling {
   overflow-x: auto !important;
   overflow-y: hidden !important;
