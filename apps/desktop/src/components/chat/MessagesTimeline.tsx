@@ -23,7 +23,7 @@ import {
 } from "lucide-react";
 import { formatShortcut, matchesShortcut } from "../../platform";
 import type { TranscriptItemRecord } from "../../types";
-import { EmptyState } from "../ui";
+import { Card, EmptyState } from "../ui";
 import { HumanMessageAttachments } from "./ChatAttachmentChips";
 import { ChatAttachmentPreviewModal } from "./ChatAttachmentPreviewModal";
 import { MarkdownContent } from "./MarkdownContent";
@@ -445,14 +445,20 @@ function SystemTimelineRow({
   isError?: boolean;
 }) {
   return (
-    <div className={`zf-tl-system-entry ${isError ? "is-error" : ""}`.trim()}>
+    <Card
+      variant="subtle"
+      tone={isError ? "err" : "neutral"}
+      padding="xs"
+      radius="md"
+      className={`zf-tl-system-entry ${isError ? "is-error" : ""}`.trim()}
+    >
       <span className="zf-tl-system-icon">
         {isError ? <AlertTriangle size={13} /> : <Bell size={13} />}
       </span>
       <div className="zf-tl-system-body">
         <MarkdownContent content={content} compact />
       </div>
-    </div>
+    </Card>
   );
 }
 

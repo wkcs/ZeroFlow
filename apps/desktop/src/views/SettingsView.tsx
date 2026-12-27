@@ -15,6 +15,7 @@ import {
 import {
   Badge,
   Button,
+  Card,
   Field,
   Kbd,
   Panel,
@@ -226,10 +227,14 @@ export function SettingsView({
                       const active = preset.id === theme;
                       const sw = preset.preview[resolvedMode];
                       return (
-                        <button
+                        <Card
                           key={preset.id}
-                          type="button"
-                          className={`zf-theme-option ${active ? "is-active" : ""}`.trim()}
+                          as="button"
+                          variant="subtle"
+                          padding="sm"
+                          selected={active}
+                          interactive
+                          className="zf-theme-option"
                           onClick={() => setTheme(preset.id)}
                         >
                           <div
@@ -314,7 +319,7 @@ export function SettingsView({
                               <span style={{ width: 24, height: 20, flexShrink: 0 }} aria-hidden="true" />
                             )}
                           </div>
-                        </button>
+                        </Card>
                       );
                     })}
                   </div>

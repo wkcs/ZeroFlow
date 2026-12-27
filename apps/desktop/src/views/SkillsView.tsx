@@ -21,6 +21,7 @@ import { formatShortcut, matchesShortcut } from "../platform";
 import {
   Badge,
   Button,
+  Card,
   Chip,
   ChipGroup,
   EmptyState,
@@ -308,6 +309,7 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
     return (
       <ListItem
         key={s.id}
+        bordered
         selected={active}
         onClick={() => {
           setIsNew(false);
@@ -469,7 +471,7 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
                     </Field>
                   </>
                 ) : (
-                  <div className="zf-skill-meta-strip">
+                  <Card variant="subtle" padding="sm" radius="md" className="zf-skill-meta-strip">
                     <div className="zf-skill-meta-top">
                       <code className="zf-inline-code">{selected?.id}</code>
                       {selected?.description && (
@@ -492,7 +494,7 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
                         </button>
                       </div>
                     )}
-                  </div>
+                  </Card>
                 )}
 
                 <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>

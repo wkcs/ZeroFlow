@@ -554,8 +554,9 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
           {probeResult && (
             <Card
               variant="subtle"
+              tone={probeResult.reachable ? "ok" : "err"}
               padding="sm"
-              className={`zf-remote-probe-result ${probeResult.reachable ? "is-ok" : "is-err"}`}
+              className="zf-remote-probe-result"
             >
               <div style={{ fontSize: "var(--zf-text-xs)", fontWeight: 500 }}>
                 {probeResult.message}
@@ -1022,8 +1023,9 @@ export function RemoteConnectModal({ open: isOpen, onClose, windowContext }: Pro
           {probeResult && (
             <Card
               variant="subtle"
+              tone={probeResult.reachable ? "ok" : "err"}
               padding="sm"
-              className={`zf-remote-probe-result ${probeResult.reachable ? "is-ok" : "is-err"}`}
+              className="zf-remote-probe-result"
             >
               <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "var(--zf-text-xs)" }}>
                 {probeResult.reachable && <CheckCircle2 size={13} />}

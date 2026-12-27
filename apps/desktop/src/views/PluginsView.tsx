@@ -12,7 +12,19 @@ import {
 } from "lucide-react";
 import { api, isTauriEnv } from "../api";
 import { RemotePathPickerModal } from "../components/remote/RemotePathPickerModal";
-import { Badge, Button, Card, EmptyState, Modal, PageHeader, SegmentedControl, toast } from "../components/ui";
+import {
+  Badge,
+  Button,
+  Card,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  EmptyState,
+  Modal,
+  PageHeader,
+  SegmentedControl,
+  toast,
+} from "../components/ui";
 import type { PluginDescriptor } from "../types";
 
 interface Props {
@@ -246,21 +258,21 @@ export function PluginsView({
                 padding="md"
                 className="zf-plugin-card"
               >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                  <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
-                    <strong style={{ fontSize: "var(--zf-text-sm)" }}>{displayName}</strong>
-                    {displayName !== p.name && (
-                      <code className="zf-mono" style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
-                        {p.name}
-                      </code>
-                    )}
-                  </div>
-                  <Badge variant={isActive ? "ok" : "warn"} dot>
-                    {p.state}
-                  </Badge>
-                </div>
+                <CardHeader
+                  title={displayName}
+                  subtitle={
+                    displayName !== p.name ? (
+                      <code className="zf-mono">{p.name}</code>
+                    ) : undefined
+                  }
+                  actions={
+                    <Badge variant={isActive ? "ok" : "warn"} dot>
+                      {p.state}
+                    </Badge>
+                  }
+                />
 
-                <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                <div className="zf-plugin-card-tags">
                   <Badge variant="accent">
                     {CATEGORY_LABELS[p.category] ?? p.category}
                   </Badge>
@@ -274,11 +286,11 @@ export function PluginsView({
                   )}
                 </div>
 
-                <div className="zf-plugin-card-desc">
+                <CardDescription className="zf-plugin-card-desc">
                   {p.description}
-                </div>
+                </CardDescription>
 
-                <div style={{ display: "flex", gap: 5, flexWrap: "wrap", paddingTop: 6, borderTop: "1px solid var(--zf-border-subtle)" }}>
+                <div className="zf-plugin-card-ifaces">
                   {p.interfaces.map((iface) => (
                     <Badge key={iface} variant="neutral" mono>
                       {iface}
@@ -287,7 +299,7 @@ export function PluginsView({
                 </div>
 
                 {isAsset && (
-                  <div className="zf-plugin-card-actions">
+                  <CardFooter className="zf-plugin-card-actions">
                     <Button
                       variant="secondary"
                       size="xs"
@@ -314,7 +326,7 @@ export function PluginsView({
                         <Trash2 size={12} /> 卸载
                       </Button>
                     )}
-                  </div>
+                  </CardFooter>
                 )}
               </Card>
             );

@@ -1401,7 +1401,7 @@
 .zf-md-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12.5px;
+  font-size: var(--zf-text-xs);
 }
 
 .zf-md-table th,
@@ -1745,10 +1745,6 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 14px;
-  border-radius: var(--zf-radius-lg);
-  border: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-inset);
 }
 
 .zf-binary-meta-head {
@@ -2931,37 +2927,6 @@
   background: var(--zf-err-soft);
 }
 
-/* 保留兼容别名给非本次重构视图 */
-.zf-studio-subcard-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.zf-studio-subcard {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 12px;
-  border-radius: var(--zf-radius-md);
-  border: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-subtle);
-}
-
-.zf-studio-subcard-row {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.zf-studio-subcard-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding-top: 4px;
-}
-
 .zf-studio-check-label {
   display: inline-flex;
   align-items: center;
@@ -3483,7 +3448,7 @@
 .zf-agent-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
 }
 
 .zf-agent-list-row {
@@ -3759,30 +3724,6 @@
   min-height: 0;
 }
 
-.zf-market-card {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  flex-shrink: 0;
-  outline: none;
-}
-
-.zf-market-card-desc {
-  font-size: var(--zf-text-xs);
-  color: var(--zf-text-muted);
-  line-height: 1.45;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  min-height: 2.9em;
-}
-
-.zf-market-card:focus-visible {
-  border-color: var(--zf-accent);
-  box-shadow: 0 0 0 2px var(--zf-accent-soft);
-}
-
 .zf-market-preview-meta {
   display: flex;
   align-items: flex-start;
@@ -3934,10 +3875,6 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 8px 10px;
-  border-radius: var(--zf-radius-md);
-  border: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-surface);
 }
 
 .zf-market-node-item-head {
@@ -4040,11 +3977,8 @@
 }
 
 .zf-plugin-card-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding-top: 8px;
-  border-top: 1px solid var(--zf-border-subtle);
+  justify-content: flex-start;
+  gap: 8px;
 }
 
 .zf-export-check-list {
@@ -4098,20 +4032,26 @@
   height: 100%;
 }
 
+.zf-plugin-card-tags,
+.zf-plugin-card-ifaces {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.zf-plugin-card-ifaces {
+  padding-top: 8px;
+  border-top: 1px solid var(--zf-border-subtle);
+}
+
 .zf-plugin-card-desc {
   flex: 1;
-  font-size: var(--zf-text-xs);
-  color: var(--zf-text-secondary);
-  line-height: 1.5;
 }
 
 .zf-model-list {
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--zf-border-subtle);
-  border-radius: var(--zf-radius-md);
-  background: var(--zf-bg-subtle);
-  overflow: hidden;
+  gap: 4px;
 }
 
 .zf-model-row {
@@ -4121,26 +4061,7 @@
   gap: 12px;
   width: 100%;
   min-height: 44px;
-  padding: 8px 12px;
-  border: none;
-  border-bottom: 1px solid var(--zf-border-subtle);
-  background: transparent;
-  color: var(--zf-text-primary);
   text-align: left;
-  cursor: pointer;
-  transition: background-color var(--zf-duration-fast) var(--zf-ease);
-}
-
-.zf-model-row:last-child {
-  border-bottom: none;
-}
-
-.zf-model-row:hover {
-  background: var(--zf-bg-hover);
-}
-
-.zf-model-row.is-default {
-  background: var(--zf-accent-soft);
 }
 
 .zf-config-split {
@@ -4169,28 +4090,11 @@
   gap: 8px;
 }
 
+/* 选择卡：视觉由统一 Card 控件提供，此处只保留布局 */
 .zf-picker-card {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 9px 10px;
-  border-radius: var(--zf-radius-md);
-  border: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-subtle);
-  cursor: pointer;
-  text-align: left;
-  transition: border-color var(--zf-duration-fast) var(--zf-ease),
-    background-color var(--zf-duration-fast) var(--zf-ease);
-}
-
-.zf-picker-card:hover {
-  border-color: var(--zf-border-strong);
-  background: var(--zf-bg-elevated);
-}
-
-.zf-picker-card.is-checked {
-  border-color: var(--zf-accent-border);
-  background: var(--zf-accent-soft);
 }
 
 .zf-kv-row {
@@ -4200,14 +4104,11 @@
   align-items: center;
 }
 
+/* Hook 配置卡：视觉由统一 Card 控件提供，此处只保留布局 */
 .zf-hook-row {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px;
-  border-radius: var(--zf-radius-md);
-  border: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-subtle);
 }
 
 .zf-form-grid-2 {
@@ -4362,27 +4263,14 @@
   gap: 8px;
 }
 
+/* 图片附件块：视觉由统一 Card 控件提供，此处只保留布局 */
 .zf-human-img-tile {
   position: relative;
   width: 68px;
   height: 68px;
-  padding: 0;
-  border-radius: 12px;
-  overflow: hidden;
-  border: 1px solid var(--zf-border-default);
-  background: var(--zf-bg-surface);
-  box-shadow: var(--zf-shadow-sm);
-  cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: border-color var(--zf-duration-fast) var(--zf-ease),
-    background-color var(--zf-duration-fast) var(--zf-ease);
-}
-
-.zf-human-img-tile:hover {
-  border-color: var(--zf-border-strong);
-  background: var(--zf-bg-elevated);
 }
 
 .zf-human-img-thumb {
@@ -4423,6 +4311,7 @@
   max-width: 100%;
 }
 
+/* 附件文件卡：视觉由统一 Card 控件提供，此处只保留布局 */
 .zf-human-file-card {
   display: inline-flex;
   align-items: center;
@@ -4430,22 +4319,7 @@
   max-width: 240px;
   height: 40px;
   padding: 4px 12px 4px 6px;
-  border-radius: 12px;
-  border: 1px solid var(--zf-border-default);
-  background: var(--zf-bg-surface);
-  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
   color: var(--zf-text-primary);
-  text-align: left;
-  cursor: pointer;
-  transition: border-color var(--zf-duration-fast) var(--zf-ease),
-    background-color var(--zf-duration-fast) var(--zf-ease),
-    transform var(--zf-duration-fast) var(--zf-ease);
-}
-
-.zf-human-file-card:hover {
-  border-color: var(--zf-border-strong);
-  background: var(--zf-bg-elevated);
-  transform: translateY(-1px);
 }
 
 .zf-human-file-info {
@@ -4886,17 +4760,11 @@
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 8px 11px;
-  border-radius: var(--zf-radius-md);
-  border: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-subtle);
   color: var(--zf-text-secondary);
-  font-size: 12.5px;
+  font-size: var(--zf-text-xs);
 }
 
 .zf-tl-system-entry.is-error {
-  border-color: var(--zf-err-border);
-  background: var(--zf-err-soft);
   color: var(--zf-err-fg);
 }
 
@@ -5319,17 +5187,11 @@
   background: var(--zf-err-soft);
 }
 
-/* 输入框卡片：移除双色流动光条，改为克制纯色顶部进度指示线 */
+/* 输入框卡片：视觉由统一 Card 控件提供，此处只保留布局与交互状态 */
 .zf-tl-composer-card {
   position: relative;
-  padding: 0;
-  border-radius: var(--zf-radius-xl);
-  border: 1px solid var(--zf-border-default);
-  background: var(--zf-bg-surface);
-  box-shadow: var(--zf-shadow-sm);
   display: flex;
   flex-direction: column;
-  transition: border-color var(--zf-duration-fast) var(--zf-ease);
 }
 
 .zf-tl-composer-card.is-busy::before {
@@ -5358,7 +5220,7 @@
 .zf-composer-drop-overlay {
   position: absolute;
   inset: 0;
-  border-radius: 19px;
+  border-radius: calc(var(--zf-radius-xl) - 1px);
   background: var(--zf-bg-surface);
   opacity: 0.94;
   border: 1.5px dashed var(--zf-accent);
@@ -5390,24 +5252,14 @@
   flex-shrink: 0;
 }
 
+/* 输入区附件缩略图卡 / 文件卡：视觉由统一 Card 控件提供，此处只保留布局 */
 .zf-composer-img-card {
   width: 52px;
   height: 52px;
-  padding: 0;
-  border-radius: 10px;
-  overflow: hidden;
-  border: 1px solid var(--zf-border-default);
-  background: var(--zf-bg-inset);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: var(--zf-text-muted);
-  cursor: pointer;
-  transition: border-color var(--zf-duration-fast) var(--zf-ease);
-}
-
-.zf-composer-img-card:hover {
-  border-color: var(--zf-border-strong);
 }
 
 .zf-composer-img-thumb {
@@ -5420,22 +5272,10 @@
 .zf-composer-file-card {
   height: 52px;
   max-width: 220px;
-  padding: 0 11px 0 9px;
-  border-radius: 10px;
-  border: 1px solid var(--zf-border-default);
-  background: var(--zf-bg-subtle);
+  padding: 0 12px 0 8px;
   display: inline-flex;
   align-items: center;
-  gap: 9px;
-  text-align: left;
-  cursor: pointer;
-  transition: border-color var(--zf-duration-fast) var(--zf-ease),
-    background-color var(--zf-duration-fast) var(--zf-ease);
-}
-
-.zf-composer-file-card:hover {
-  border-color: var(--zf-border-strong);
-  background: var(--zf-bg-elevated);
+  gap: 8px;
 }
 
 .zf-composer-file-info {
@@ -5950,20 +5790,16 @@
   color: var(--zf-accent);
 }
 
+/* 模型选择浮层卡（Popover）：统一使用主题令牌调色与阴影 */
 .zf-mp3-card {
   width: min(560px, calc(100vw - 16px));
   border-radius: var(--zf-radius-xl);
   border: 1px solid var(--zf-border-default);
-  background: var(--zf-bg-surface);
-  box-shadow: 0 14px 38px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.06);
+  background: var(--zf-bg-elevated);
+  box-shadow: var(--zf-shadow-lg);
   display: flex;
   flex-direction: column;
   overflow: hidden;
-}
-
-[data-mode="dark"] .zf-mp3-card {
-  background: var(--zf-bg-elevated);
-  box-shadow: var(--zf-shadow-lg);
 }
 
 .zf-mp3-body {
@@ -6556,14 +6392,10 @@
   flex-shrink: 0;
 }
 
+/* 快捷审批浮动卡：视觉由统一 Card 控件提供，此处只保留布局与色调描边 */
 .zf-inline-approval-dock {
   width: 100%;
   margin: 0;
-  border: 1px solid var(--zf-border-default);
-  border-radius: var(--zf-radius-lg);
-  background: var(--zf-bg-elevated);
-  box-shadow: var(--zf-shadow-sm);
-  overflow: hidden;
 }
 
 .zf-inline-approval-dock.is-tone-warn {
@@ -7283,16 +7115,9 @@
   padding: 6px 2px;
 }
 
-.zf-remote-probe-result.is-ok {
-  border-color: var(--zf-ok-border);
-  background: var(--zf-ok-soft);
-  color: var(--zf-ok-fg);
-}
-
-.zf-remote-probe-result.is-err {
-  border-color: var(--zf-err-border);
-  background: var(--zf-err-soft);
-  color: var(--zf-err-fg);
+/* 探测结果卡：背景与边框由统一 Card 控件的 tone 提供 */
+.zf-remote-probe-result {
+  color: var(--zf-card-tone-fg, var(--zf-text-primary));
 }
 
 .zf-remote-footer-tip {
@@ -7441,17 +7266,11 @@
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 10px 12px;
-  border-radius: var(--zf-radius-md);
-  border: 1px solid var(--zf-border-default);
-  background: var(--zf-bg-subtle);
   font-size: var(--zf-text-sm);
   color: var(--zf-text-secondary);
 }
 
 .zf-remote-status-box.is-err {
-  border-color: var(--zf-err-border);
-  background: var(--zf-err-soft);
   color: var(--zf-err-fg);
 }
 
@@ -7672,14 +7491,10 @@
   padding: 0;
 }
 
-/* 一体式精密遥测指标带：替代四张均质浮空卡片 */
+/* 一体式精密遥测指标带：作为统一 Card 控件的分格变体 */
 .zf-telemetry-strip {
   display: grid;
   grid-template-columns: 1.2fr repeat(3, minmax(0, 1fr));
-  border-radius: var(--zf-radius-lg);
-  border: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-surface);
-  overflow: hidden;
   flex-shrink: 0;
 }
 
@@ -7714,27 +7529,6 @@ button.zf-telemetry-cell {
 
 button.zf-telemetry-cell:hover {
   background: var(--zf-bg-hover);
-}
-
-.zf-tower-kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--zf-gap);
-  flex-shrink: 0;
-}
-
-@media (max-width: 960px) {
-  .zf-tower-kpi-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-.zf-tower-kpi-card {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 16px 20px;
-  background: var(--zf-bg-surface);
 }
 
 .zf-tower-kpi-label {
@@ -7827,16 +7621,10 @@ button.zf-telemetry-cell:hover {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 16px 20px;
-  cursor: pointer;
-  background: var(--zf-bg-surface);
-  transition: border-color var(--zf-duration-fast) var(--zf-ease),
-    background-color var(--zf-duration-fast) var(--zf-ease);
 }
 
-.zf-tower-flow-card:hover {
-  border-color: var(--zf-border-strong);
-  background: var(--zf-bg-elevated);
+.zf-tower-flow-card.is-attention {
+  border-left: 2px solid var(--zf-warn);
 }
 
 .zf-tower-flow-head {
@@ -9028,16 +8816,6 @@ button.zf-telemetry-cell:hover {
   color: var(--zf-text-muted);
 }
 
-.zf-copilot-diff-card {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  padding: 11px;
-  border-radius: var(--zf-radius-md);
-  border: 1px solid var(--zf-border-default);
-  background: var(--zf-bg-subtle);
-}
-
 .zf-copilot-diff-header {
   display: flex;
   align-items: center;
@@ -9420,10 +9198,7 @@ button.zf-telemetry-cell:hover {
 .zf-studio-copilot-proposal {
   flex-shrink: 0;
   margin: 0 10px 6px;
-  border: 1px solid var(--zf-accent-border);
-  border-radius: var(--zf-radius-md);
-  background: var(--zf-bg-subtle);
-  overflow: hidden;
+  border-color: var(--zf-accent-border);
 }
 
 .zf-studio-copilot-proposal.is-invalid {
@@ -9811,10 +9586,6 @@ button.zf-telemetry-cell:hover {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 6px 8px;
-  border-radius: var(--zf-radius-sm);
-  background: var(--zf-bg-subtle);
-  border: 1px solid var(--zf-border-subtle);
 }
 
 .zf-mcp-tool-name {
@@ -9849,14 +9620,11 @@ button.zf-telemetry-cell:hover {
   padding: 0 4px;
 }
 
+/* Skills 元信息卡：视觉由统一 Card 控件提供，此处只保留布局 */
 .zf-skill-meta-strip {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px 12px;
-  border-radius: var(--zf-radius-md);
-  border: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-subtle);
 }
 
 .zf-skill-meta-top {
@@ -9979,29 +9747,6 @@ button.zf-telemetry-cell:hover {
   flex-direction: column;
   align-items: flex-start;
   gap: 4px;
-  padding: 10px 12px;
-  border-radius: var(--zf-radius-md);
-  border: 1px solid var(--zf-border-default);
-  background: var(--zf-bg-subtle);
-  text-align: left;
-  cursor: pointer;
-  transition: border-color var(--zf-duration-fast) var(--zf-ease),
-    background-color var(--zf-duration-fast) var(--zf-ease);
-}
-
-.zf-permission-preset-card:hover:not(:disabled) {
-  border-color: var(--zf-border-strong);
-  background: var(--zf-bg-hover);
-}
-
-.zf-permission-preset-card.is-active {
-  border-color: var(--zf-accent);
-  background: var(--zf-accent-soft);
-}
-
-.zf-permission-preset-card:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
 }
 
 .zf-permission-preset-top {
@@ -11112,28 +10857,15 @@ button.zf-telemetry-cell:hover {
   gap: 10px;
 }
 
+/* 新标签页入口卡：视觉由统一 Card 控件提供，此处只保留布局 */
 .zf-nt-card {
   height: 78px;
-  padding: 12px 14px;
-  border-radius: var(--zf-radius-lg);
-  border: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-subtle);
-  color: var(--zf-text-primary);
   font-size: var(--zf-text-xs);
   font-weight: 500;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   align-items: flex-start;
-  text-align: left;
-  cursor: pointer;
-  transition: background-color var(--zf-duration-fast) var(--zf-ease),
-    border-color var(--zf-duration-fast) var(--zf-ease);
-}
-
-.zf-nt-card:hover {
-  background: var(--zf-bg-elevated);
-  border-color: var(--zf-border-strong);
 }
 
 .zf-nt-card-top {

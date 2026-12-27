@@ -20,7 +20,7 @@ import {
 } from "lucide-react";
 import type { NodeRecord, OutputPortSpec } from "../../types";
 import { computeNodeCardWidth } from "../studio/studioLayout";
-import { Badge, StatusBadge, resolveNodeDisplayStatus } from "../ui";
+import { Badge, Card, StatusBadge, resolveNodeDisplayStatus } from "../ui";
 
 export const TOPO_NODE_BASE_WIDTH = 280;
 export const TOPO_NODE_HEIGHT = 136;
@@ -145,7 +145,11 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
 
   if (isControl) {
     return (
-      <div
+      <Card
+        variant="elevated"
+        padding="none"
+        radius="pill"
+        overflow="visible"
         className={[
           "zf-topo-control-node",
           `is-${node.kind}`,
@@ -178,7 +182,7 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
             className="zf-port-handle is-next"
           />
         )}
-      </div>
+      </Card>
     );
   }
 
@@ -222,7 +226,10 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
     : node.title;
 
   return (
-    <div
+    <Card
+      variant="floating"
+      padding="none"
+      overflow="visible"
       style={{ width: cardWidth }}
       title={cardTooltip}
       className={[
@@ -415,6 +422,6 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
           );
         })}
       </div>
-    </div>
+    </Card>
   );
 });

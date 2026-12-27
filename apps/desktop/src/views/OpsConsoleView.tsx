@@ -639,7 +639,7 @@ export function OpsConsoleView({
         <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0, overflowY: "auto" }}>
           {metrics && (
             <>
-              <div className="zf-telemetry-strip">
+              <Card padding="none" radius="lg" className="zf-telemetry-strip">
                 <div className="zf-telemetry-cell">
                   <span className="zf-tower-kpi-label">一次通过率</span>
                   <strong className="zf-tower-kpi-val zf-tabular" style={{ color: "var(--zf-ok-fg)" }}>
@@ -679,7 +679,7 @@ export function OpsConsoleView({
                     输入 {formatTokens(metrics.total_input_tokens)} · 输出 {formatTokens(metrics.total_output_tokens)}
                   </span>
                 </div>
-              </div>
+              </Card>
 
               <div className="zf-ops-metrics-grid">
                 <Panel>

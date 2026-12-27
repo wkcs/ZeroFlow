@@ -160,6 +160,8 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
   height: 20px;
   padding: 0 6px;
   border-radius: var(--zf-radius-sm);
@@ -169,6 +171,17 @@
   font-size: var(--zf-text-2xs);
   font-weight: 500;
   line-height: 1;
+  white-space: nowrap;
+}
+
+.zf-badge > svg {
+  flex-shrink: 0;
+}
+
+.zf-badge-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -231,50 +244,206 @@
   animation: zf-pulse 1.5s ease-in-out infinite;
 }
 
-/* Cards */
+/* ==========================================================================
+   Card — 统一卡片控件
+   变体：default / subtle / elevated / inset / interactive / floating / dashed /
+         outline / ghost
+   色调：accent / ok / warn / err / info / dynamic
+   颜色全部取自 tokens.css 的 --zf-card-* 与语义令牌，随主题与亮暗模式自动换色
+   内置防溢出约束：min-width:0、max-width:100%、overflow:hidden、长词断行、
+   子项收缩、标题省略、描述行数截断
+   ========================================================================== */
 .zf-card {
-  background: var(--zf-bg-surface);
-  border: 1px solid var(--zf-border-subtle);
-  border-radius: var(--zf-radius-lg);
-  padding: var(--zf-card-pad);
+  position: relative;
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  background: var(--zf-card-bg);
+  border: 1px solid var(--zf-card-border);
+  border-radius: var(--zf-card-radius);
+  color: var(--zf-card-fg);
   transition: border-color var(--zf-duration-fast) var(--zf-ease),
     background-color var(--zf-duration-fast) var(--zf-ease),
     box-shadow var(--zf-duration-fast) var(--zf-ease);
 }
 
+.zf-card > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.zf-card img,
+.zf-card svg,
+.zf-card canvas,
+.zf-card video {
+  max-width: 100%;
+}
+
+.zf-card-overflow-visible {
+  overflow: visible;
+}
+
+/* 视觉变体 */
 .zf-card-subtle {
-  background: var(--zf-bg-subtle);
-  border-color: var(--zf-border-subtle);
+  background: var(--zf-card-bg-subtle);
+  border-color: var(--zf-card-border);
 }
 
 .zf-card-elevated {
-  background: var(--zf-bg-elevated);
-  border-color: var(--zf-border-default);
-  box-shadow: var(--zf-shadow-sm);
+  background: var(--zf-card-bg-elevated);
+  border-color: var(--zf-card-border-strong);
+  box-shadow: var(--zf-card-shadow);
 }
 
+.zf-card-inset {
+  background: var(--zf-card-bg-inset);
+  border-color: var(--zf-card-border);
+}
+
+.zf-card-outline {
+  background: transparent;
+  border-color: var(--zf-card-border-strong);
+}
+
+.zf-card-ghost {
+  background: transparent;
+  border-color: transparent;
+}
+
+.zf-card-dashed {
+  background: var(--zf-card-bg);
+  border-style: dashed;
+  border-color: var(--zf-card-border-hover);
+  box-shadow: var(--zf-card-shadow-float);
+}
+
+.zf-card-floating {
+  background: var(--zf-card-bg);
+  border-color: var(--zf-card-border-strong);
+  box-shadow: var(--zf-card-shadow-float);
+}
+
+/* 交互态：hover / 键盘焦点 / 禁用 */
 .zf-card-interactive {
   cursor: pointer;
-  box-shadow: var(--zf-shadow-sm);
+  touch-action: manipulation;
+  box-shadow: var(--zf-card-shadow);
 }
 
 .zf-card-interactive:hover {
-  background: var(--zf-bg-elevated);
-  border-color: var(--zf-border-strong);
+  background: var(--zf-card-bg-hover);
+  border-color: var(--zf-card-border-hover);
+}
+
+.zf-card-ghost.zf-card-interactive:hover {
+  background: var(--zf-bg-hover);
+  border-color: transparent;
+}
+
+button.zf-card,
+a.zf-card {
+  appearance: none;
+  -webkit-appearance: none;
+  font: inherit;
+  color: var(--zf-card-fg);
+  text-align: left;
+  text-decoration: none;
+}
+
+button.zf-card {
+  cursor: pointer;
+}
+
+button.zf-card:disabled,
+.zf-card.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.zf-card-interactive:focus-visible,
+button.zf-card:focus-visible,
+a.zf-card:focus-visible {
+  outline: none;
+  border-color: var(--zf-card-border-accent);
+  box-shadow: 0 0 0 2px var(--zf-card-ring);
+}
+
+/* 语义色调 */
+.zf-card-tone-accent {
+  --zf-card-tone-bg: var(--zf-accent-soft);
+  --zf-card-tone-border: var(--zf-accent-border);
+  --zf-card-tone-fg: var(--zf-accent);
+}
+
+.zf-card-tone-ok {
+  --zf-card-tone-bg: var(--zf-ok-soft);
+  --zf-card-tone-border: var(--zf-ok-border);
+  --zf-card-tone-fg: var(--zf-ok);
+}
+
+.zf-card-tone-warn {
+  --zf-card-tone-bg: var(--zf-warn-soft);
+  --zf-card-tone-border: var(--zf-warn-border);
+  --zf-card-tone-fg: var(--zf-warn);
+}
+
+.zf-card-tone-err {
+  --zf-card-tone-bg: var(--zf-err-soft);
+  --zf-card-tone-border: var(--zf-err-border);
+  --zf-card-tone-fg: var(--zf-err);
+}
+
+.zf-card-tone-info {
+  --zf-card-tone-bg: var(--zf-info-soft);
+  --zf-card-tone-border: var(--zf-info-border);
+  --zf-card-tone-fg: var(--zf-info);
+}
+
+.zf-card-tone-dynamic {
+  --zf-card-tone-bg: var(--zf-dynamic-soft);
+  --zf-card-tone-border: var(--zf-dynamic-border);
+  --zf-card-tone-fg: var(--zf-dynamic);
+}
+
+.zf-card.zf-card-tone-accent,
+.zf-card.zf-card-tone-ok,
+.zf-card.zf-card-tone-warn,
+.zf-card.zf-card-tone-err,
+.zf-card.zf-card-tone-info,
+.zf-card.zf-card-tone-dynamic {
+  background: var(--zf-card-tone-bg);
+  border-color: var(--zf-card-tone-border);
+}
+
+.zf-card.zf-card-tone-accent.zf-card-interactive:hover,
+.zf-card.zf-card-tone-ok.zf-card-interactive:hover,
+.zf-card.zf-card-tone-warn.zf-card-interactive:hover,
+.zf-card.zf-card-tone-err.zf-card-interactive:hover,
+.zf-card.zf-card-tone-info.zf-card-interactive:hover,
+.zf-card.zf-card-tone-dynamic.zf-card-interactive:hover {
+  background: var(--zf-card-tone-bg);
+  border-color: var(--zf-card-tone-fg);
 }
 
 .zf-card.is-selected {
-  border-color: var(--zf-accent-border);
-  background: var(--zf-bg-elevated);
-  box-shadow: 0 0 0 1px var(--zf-accent-border);
+  border-color: var(--zf-card-border-accent);
+  background: var(--zf-card-bg-elevated);
+  box-shadow: 0 0 0 1px var(--zf-card-border-accent);
 }
 
+/* 内边距与圆角档位 */
 .zf-card-pad-none {
   padding: 0;
 }
 
+.zf-card-pad-xs {
+  padding: var(--zf-card-pad-xs);
+}
+
 .zf-card-pad-sm {
-  padding: 12px;
+  padding: var(--zf-card-pad-sm);
 }
 
 .zf-card-pad-md {
@@ -282,14 +451,180 @@
 }
 
 .zf-card-pad-lg {
-  padding: 20px;
+  padding: var(--zf-card-pad-lg);
 }
 
-/* Panels */
-.zf-panel {
-  background: var(--zf-bg-surface);
-  border: 1px solid var(--zf-border-subtle);
+.zf-card-radius-sm {
+  border-radius: var(--zf-radius-sm);
+}
+
+.zf-card-radius-md {
+  border-radius: var(--zf-radius-md);
+}
+
+.zf-card-radius-lg {
+  border-radius: var(--zf-radius-lg);
+}
+
+.zf-card-radius-xl {
   border-radius: var(--zf-radius-xl);
+}
+
+.zf-card-radius-pill {
+  border-radius: var(--zf-radius-pill);
+}
+
+/* 卡片内部子组件：头部 / 标题 / 描述 / 主体 / 页脚 */
+.zf-card-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.zf-card-header.is-wrap {
+  flex-wrap: wrap;
+}
+
+.zf-card-header-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.zf-card-icon {
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--zf-card-fg-muted);
+}
+
+.zf-card-heading {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.zf-card-title {
+  min-width: 0;
+  max-width: 100%;
+  font-size: var(--zf-text-sm);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--zf-card-fg);
+}
+
+.zf-card-subtitle {
+  min-width: 0;
+  max-width: 100%;
+  font-size: var(--zf-text-2xs);
+  line-height: 1.4;
+  color: var(--zf-card-fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zf-card-desc {
+  min-width: 0;
+  max-width: 100%;
+  font-size: var(--zf-text-xs);
+  line-height: 1.55;
+  color: var(--zf-card-fg-secondary);
+  overflow-wrap: anywhere;
+}
+
+.zf-card-clamp-1,
+.zf-card-clamp-2,
+.zf-card-clamp-3,
+.zf-card-clamp-4 {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.zf-card-clamp-1 {
+  -webkit-line-clamp: 1;
+}
+
+.zf-card-clamp-2 {
+  -webkit-line-clamp: 2;
+}
+
+.zf-card-clamp-3 {
+  -webkit-line-clamp: 3;
+}
+
+.zf-card-clamp-4 {
+  -webkit-line-clamp: 4;
+}
+
+.zf-card-wrap {
+  display: block;
+  white-space: normal;
+  overflow: visible;
+  overflow-wrap: anywhere;
+}
+
+.zf-card-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
+.zf-card-header.is-wrap .zf-card-actions {
+  flex-shrink: 1;
+}
+
+.zf-card-body {
+  flex: 1;
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.zf-card-body > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.zf-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  padding-top: 8px;
+  border-top: 1px solid var(--zf-card-border);
+}
+
+.zf-card-header + .zf-card-body,
+.zf-card-header + .zf-card-footer,
+.zf-card-body + .zf-card-footer {
+  margin-top: 8px;
+}
+
+/* Panels：复用卡片控制层，此处仅保留面板布局 */
+.zf-panel {
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -345,6 +680,11 @@
   flex-direction: column;
   gap: 8px;
   min-height: 0;
+}
+
+/* 滚动容器内的卡片不参与 flex 压缩，空间不足时改为滚动而不是裁切内容 */
+.zf-panel-body > .zf-card {
+  flex-shrink: 0;
 }
 
 .zf-panel-footer {
@@ -1276,18 +1616,12 @@
   }
 }
 
+/* 主题预设卡：视觉由统一 Card 控件提供，此处只保留布局 */
 .zf-theme-option {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 12px;
-  border-radius: var(--zf-radius-lg);
-  border: 1px solid var(--zf-border-default);
-  background: var(--zf-bg-subtle);
-  cursor: pointer;
-  text-align: left;
-  transition: border-color var(--zf-duration-fast) var(--zf-ease),
-    background-color var(--zf-duration-fast) var(--zf-ease);
+  height: 100%;
 }
 
 .zf-theme-option-meta {
@@ -1296,17 +1630,6 @@
   justify-content: space-between;
   gap: 8px;
   min-height: 22px;
-}
-
-.zf-theme-option:hover {
-  border-color: var(--zf-border-strong);
-  background: var(--zf-bg-elevated);
-}
-
-.zf-theme-option.is-active {
-  border-color: var(--zf-accent-border);
-  background: var(--zf-bg-elevated);
-  box-shadow: 0 0 0 1px var(--zf-accent-border);
 }
 
 .zf-theme-preview {
@@ -1688,59 +2011,22 @@
   gap: 4px;
 }
 
+/* 列表项：基于 Card 渲染，仅保留内部排布与防溢出截断 */
 .zf-list-item {
   width: 100%;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 9px 10px;
-  border-radius: var(--zf-radius-md);
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--zf-text-primary);
   text-align: left;
-  transition: background-color var(--zf-duration-fast) var(--zf-ease),
-    border-color var(--zf-duration-fast) var(--zf-ease);
-}
-
-.zf-list-item.is-interactive {
-  cursor: pointer;
-}
-
-.zf-list-item.is-interactive:hover {
-  background: var(--zf-bg-hover);
 }
 
 .zf-list-item.is-bordered {
-  background: var(--zf-bg-surface);
-  border-color: var(--zf-border-default);
-  box-shadow: var(--zf-shadow-sm);
-}
-
-.zf-list-item.is-bordered.is-interactive:hover {
-  border-color: var(--zf-border-strong);
-  background: var(--zf-bg-elevated);
-}
-
-.zf-list-item.is-bordered.is-selected {
-  border-color: var(--zf-accent);
-  background: var(--zf-accent-soft);
-  box-shadow: 0 0 0 1px var(--zf-accent-border);
-}
-
-.zf-list-item.is-selected {
-  background: var(--zf-bg-elevated);
-  border-color: var(--zf-accent-border);
-  box-shadow: 0 0 0 1px var(--zf-accent-border);
+  /* 卡片边界使用比默认发丝线更清晰的描边令牌，选中态与 hover 仍由 Card 接管 */
+  --zf-card-border: var(--zf-card-border-strong);
 }
 
 .zf-list-item.is-muted {
   opacity: 0.65;
-}
-
-.zf-list-item.is-disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
 }
 
 .zf-list-item-row {
@@ -1773,6 +2059,8 @@
 }
 
 .zf-list-item-title {
+  flex: 1;
+  min-width: 0;
   font-size: var(--zf-text-sm);
   font-weight: 500;
   color: var(--zf-text-primary);
@@ -1794,15 +2082,25 @@
 }
 
 .zf-list-item-subtitle {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: var(--zf-text-2xs);
   color: var(--zf-text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.zf-list-item-subtitle > * {
   min-width: 0;
+  max-width: 100%;
 }
 
 .zf-list-item-meta {
+  max-width: 45%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: var(--zf-text-2xs);
   color: var(--zf-text-faint);
   white-space: nowrap;
@@ -1814,6 +2112,12 @@
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  min-width: 0;
+  max-width: 55%;
+}
+
+.zf-list-item-trailing > * {
+  min-width: 0;
 }
 
 .zf-list-item-tags {
@@ -1821,6 +2125,13 @@
   align-items: center;
   gap: 5px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.zf-list-item-tags > * {
+  min-width: 0;
+  max-width: 100%;
 }
 
 /* Unified Section (Flat Hairline Group) */

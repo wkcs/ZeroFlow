@@ -18,6 +18,7 @@ import { isReadonlyPluginAgent, splitNamespacedId } from "../components/studio/s
 import {
   Badge,
   Button,
+  Card,
   Chip,
   ChipGroup,
   EmptyState,
@@ -703,6 +704,7 @@ export function AgentsView({
                   return (
                     <ListItem
                       key={a.id}
+                      bordered
                       selected={isSelected}
                       onClick={() => {
                         setIsNew(false);
@@ -962,13 +964,16 @@ export function AgentsView({
                             },
                           ] as const
                         ).map((preset) => (
-                          <button
+                          <Card
                             key={preset.id}
-                            type="button"
+                            as="button"
+                            variant="subtle"
+                            tone={activePermissionPreset === preset.id ? "accent" : "neutral"}
+                            padding="sm"
+                            radius="md"
+                            interactive
                             disabled={isPluginReadonly}
-                            className={`zf-permission-preset-card ${
-                              activePermissionPreset === preset.id ? "is-active" : ""
-                            }`.trim()}
+                            className="zf-permission-preset-card"
                             onClick={() => applyPermissionPreset(preset.id)}
                           >
                             <span className="zf-permission-preset-top">
@@ -976,7 +981,7 @@ export function AgentsView({
                               <span>{preset.title}</span>
                             </span>
                             <span className="zf-permission-preset-desc">{preset.desc}</span>
-                          </button>
+                          </Card>
                         ))}
                       </div>
                     </div>

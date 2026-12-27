@@ -28,7 +28,7 @@ import {
   getQuestionDisplayTitle,
 } from "../approvals/AskQuestionPanel";
 import { GerritArtifactReviewer } from "../review/GerritArtifactReviewer";
-import { Button, Input, Modal } from "../ui";
+import { Button, Card, Input, Modal } from "../ui";
 
 interface Props {
   workspaceId: string;
@@ -184,7 +184,10 @@ export function InlineApprovalDock({
 
   return (
     <div className="zf-inline-approval-shell">
-      <div
+      <Card
+        variant="elevated"
+        padding="none"
+        radius="lg"
         className={`zf-inline-approval-dock is-tone-${meta.tone}${
           collapsed ? " is-collapsed" : ""
         }`}
@@ -641,7 +644,7 @@ export function InlineApprovalDock({
           </Modal>,
           document.body
         )}
-      </div>
+      </Card>
     </div>
   );
 }

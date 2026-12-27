@@ -1,6 +1,21 @@
-import type { HTMLAttributes, ReactNode } from "react";
+import type { HTMLAttributes, KeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode } from "react";
+import {
+  Card,
+  type CardPadding,
+  type CardRadius,
+  type CardTone,
+  type CardVariant,
+} from "./Card";
 
 export interface ListItemProps extends Omit<HTMLAttributes<HTMLDivElement>, "title"> {
+  /** 卡片视觉变体；缺省时有 bordered 用 subtle，否则用 ghost */
+  variant?: CardVariant;
+  /** 语义色调，映射主题态 */
+  tone?: CardTone;
+  /** 内边距档位 */
+  padding?: CardPadding;
+  /** 圆角档位 */
+  radius?: CardRadius;
   selected?: boolean;
   muted?: boolean;
   bordered?: boolean;
@@ -13,8 +28,12 @@ export interface ListItemProps extends Omit<HTMLAttributes<HTMLDivElement>, "tit
   disabled?: boolean;
 }
 
-/** 统一主从分栏列表项，保证各页面左侧列表的圆角、密度与选中态完全一致 */
+/** 统一主从分栏列表项：基于 Card 控件，自带防溢出与主题换色 */
 export function ListItem({
+  variant,
+  tone = "neutral",
+  padding = "xs",
+  radius = "md",
   selected = false,
   muted = false,
   bordered = false,
@@ -31,26 +50,34 @@ export function ListItem({
   ...rest
 }: ListItemProps) {
   const interactive = Boolean(onClick) && !disabled;
+  const resolvedVariant: CardVariant = variant ?? (bordered ? "subtle" : "ghost");
 
   return (
-    <div
+    <Card
+      as="div"
+      variant={resolvedVariant}
+      tone={tone}
+      padding={padding}
+      radius={radius}
+      selected={selected}
+      interactive={interactive}
+      disabled={disabled}
       role={interactive ? "button" : undefined}
       tabIndex={interactive ? 0 : undefined}
-      aria-disabled={disabled || undefined}
       aria-current={selected ? "true" : undefined}
-      className={`zf-list-item ${bordered ? "is-bordered" : ""} ${selected ? "is-selected" : ""} ${
-        muted ? "is-muted" : ""
-      } ${interactive ? "is-interactive" : ""} ${disabled ? "is-disabled" : ""} ${className}`.trim()}
+      className={`zf-list-item ${bordered ? "is-bordered" : ""} ${muted ? "is-muted" : ""} ${className}`
+        .replace(/\s+/g, " ")
+        .trim()}
       onClick={(e) => {
         if (disabled) return;
-        onClick?.(e);
+        onClick?.(e as unknown as ReactMouseEvent<HTMLDivElement>);
       }}
       onKeyDown={(e) => {
         if (disabled) return;
-        onKeyDown?.(e);
+        onKeyDown?.(e as unknown as KeyboardEvent<HTMLDivElement>);
         if (interactive && (e.key === "Enter" || e.key === " ")) {
           e.preventDefault();
-          (e.currentTarget as HTMLDivElement).click();
+          e.currentTarget.click();
         }
       }}
       {...rest}
@@ -75,7 +102,7 @@ export function ListItem({
         )}
       </div>
       {tags && <div className="zf-list-item-tags">{tags}</div>}
-    </div>
+    </Card>
   );
 }
 

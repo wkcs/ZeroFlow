@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Check, Lock, Plus, Save, Trash2 } from "lucide-react";
 import { api } from "../api";
-import { Badge, Button, Field, Input, Modal, toast } from "../components/ui";
+import { Badge, Button, Card, Field, Input, Modal, toast } from "../components/ui";
 import type {
   SharedMcpServer,
   SharedSkill,
@@ -108,10 +108,16 @@ export function WorkspaceConfigModal({
               const locked = mcp.id === "zeroflow-ui" || mcp.id === "zeroflow-core";
               const checked = locked || mcps.includes(mcp.id);
               return (
-                <button
+                <Card
                   key={mcp.id}
-                  type="button"
-                  className={`zf-picker-card ${checked ? "is-checked" : ""}`.trim()}
+                  as="button"
+                  variant="subtle"
+                  tone={checked ? "accent" : "neutral"}
+                  padding="sm"
+                  radius="md"
+                  interactive
+                  disabled={locked}
+                  className="zf-picker-card"
                   onClick={() => {
                     if (locked) return;
                     setMcps((prev) =>
@@ -147,7 +153,7 @@ export function WorkspaceConfigModal({
                       {mcp.id}
                     </code>
                   </span>
-                </button>
+                </Card>
               );
             })}
           </div>

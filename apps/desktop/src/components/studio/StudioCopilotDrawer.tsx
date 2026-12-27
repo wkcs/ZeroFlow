@@ -37,7 +37,7 @@ import {
   type QueuedFollowupItem,
   type ToolCallItem,
 } from "../chat/chatTypes";
-import { Badge, Button, toast } from "../ui";
+import { Badge, Button, Card, toast } from "../ui";
 import type { StudioEdgeData, StudioNodeData, StudioWorkflowDoc } from "./studioModel";
 
 interface Props {
@@ -750,7 +750,10 @@ export function StudioCopilotDrawer({
 
           {/* 可视化画布变更提案停靠卡片 */}
           {proposal && (
-            <div
+            <Card
+              variant="subtle"
+              padding="none"
+              radius="md"
               className={`zf-studio-copilot-proposal ${!proposal.valid ? "is-invalid" : ""} ${
                 proposal.applied ? "is-applied" : ""
               }`.trim()}
@@ -887,7 +890,7 @@ export function StudioCopilotDrawer({
                   </div>
                 </div>
               )}
-            </div>
+            </Card>
           )}
 
           {/* 底部输入区（与项目会话共用 ChatComposer） */}

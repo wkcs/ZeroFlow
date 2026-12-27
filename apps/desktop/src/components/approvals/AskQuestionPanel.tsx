@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, CheckCircle2, ChevronLeft, ChevronRight, MessageSquarePlus, PenLine } from "lucide-react";
 import type { ApprovalPayload, AskOption, QuestionField } from "../../types";
+import { Card } from "../ui";
 import { useImeCompositionGuard } from "../../utils/ime";
 
 export type QuestionPayload = Extract<ApprovalPayload, { kind: "question" }>;
@@ -513,11 +514,16 @@ export function AskQuestionPanel({
           {current.options.map((opt, idx) => {
             const selected = currentDraft.selectedLabels.includes(opt.label);
             return (
-              <button
+              <Card
                 key={`${opt.label}-${idx}`}
-                type="button"
+                as="button"
+                variant="default"
+                padding="xs"
+                radius="md"
+                interactive
+                selected={selected}
                 disabled={readOnly}
-                className={`zf-ask-option ${selected ? "is-selected" : ""}`}
+                className="zf-ask-option"
                 onClick={() => selectOption(current, opt.label)}
                 onMouseEnter={() => setHoveredOptIdx(idx)}
                 onMouseLeave={() => setHoveredOptIdx(null)}
@@ -532,7 +538,7 @@ export function AskQuestionPanel({
                 <span className={`zf-ask-option-indicator ${current.multiSelect ? "is-multi" : ""}`}>
                   {selected && <Check size={12} strokeWidth={2} />}
                 </span>
-              </button>
+              </Card>
             );
           })}
 

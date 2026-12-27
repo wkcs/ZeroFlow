@@ -17,7 +17,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import type { NodeKind, OutputPortSpec } from "../../types";
-import { Badge } from "../ui";
+import { Badge, Card } from "../ui";
 
 export interface StudioFlowNodeData extends Record<string, unknown> {
   nodeId: string;
@@ -71,7 +71,7 @@ export const StudioFlowNode = memo(function StudioFlowNode({
     updateNodeInternals(id);
   }, [id, data.kind, outputsSignature, updateNodeInternals]);
 
-  const handleCardPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+  const handleCardPointerDown = (e: React.PointerEvent<HTMLElement>) => {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement | null;
     if (target?.closest(".react-flow__handle, .zf-studio-subflow-icon-btn")) return;
@@ -80,7 +80,11 @@ export const StudioFlowNode = memo(function StudioFlowNode({
 
   if (isControl) {
     return (
-      <div
+      <Card
+        variant="elevated"
+        padding="none"
+        radius="pill"
+        overflow="visible"
         className={`zf-studio-control-node is-${data.kind} ${selected ? "is-selected" : ""}`.trim()}
         onPointerDown={handleCardPointerDown}
       >
@@ -96,7 +100,7 @@ export const StudioFlowNode = memo(function StudioFlowNode({
             className="zf-port-handle is-next"
           />
         )}
-      </div>
+      </Card>
     );
   }
 
@@ -108,7 +112,10 @@ export const StudioFlowNode = memo(function StudioFlowNode({
     Boolean(data.hasFailurePolicy);
 
   return (
-    <div
+    <Card
+      variant="floating"
+      padding="none"
+      overflow="visible"
       className={[
         "zf-flow-node",
         "zf-studio-card",
@@ -224,6 +231,6 @@ export const StudioFlowNode = memo(function StudioFlowNode({
           );
         })}
       </div>
-    </div>
+    </Card>
   );
 });

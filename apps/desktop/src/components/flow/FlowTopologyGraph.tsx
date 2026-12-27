@@ -49,6 +49,7 @@ import { EffectiveConfigWaterfall } from "../config/EffectiveConfigWaterfall";
 import {
   Badge,
   Button,
+  Card,
   Field,
   Input,
   Modal,
@@ -1535,7 +1536,7 @@ export function FlowTopologyGraph({
         )}
         {scopeKey !== null && scopeNodes.length === 0 && (
           <div className="zf-topo-empty-scope">
-            <div className="zf-topo-empty-scope-card">
+            <Card variant="dashed" padding="lg" radius="md" className="zf-topo-empty-scope-card">
               <div className="zf-topo-empty-scope-head">
                 <Badge variant="dynamic">
                   <Layers size={10} /> 动态节点
@@ -1602,7 +1603,7 @@ export function FlowTopologyGraph({
                     )}
                   </div>
                 )}
-            </div>
+            </Card>
           </div>
         )}
         <div className="zf-topo-canvas">
@@ -1858,7 +1859,7 @@ export function FlowTopologyGraph({
                 <Field
                   label={isConfigWorkflow ? "子工作流编排 Agent" : "节点执行 Agent"}
                   hint={
-                    <code className="zf-mono" style={{ fontSize: 10.5 }}>
+                    <code className="zf-mono" style={{ fontSize: "var(--zf-text-2xs)" }}>
                       {configNode.node_key}
                     </code>
                   }

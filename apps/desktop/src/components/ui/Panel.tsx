@@ -1,14 +1,23 @@
 import type { HTMLAttributes, ReactNode } from "react";
+import { Card } from "./Card";
 
 export function Panel({
   className = "",
   children,
   ...rest
 }: HTMLAttributes<HTMLElement>) {
+  // Panel 复用统一卡片控件：保留 .zf-panel 类名以兼容既有布局选择器
   return (
-    <section className={`zf-panel ${className}`.trim()} {...rest}>
+    <Card
+      as="section"
+      variant="default"
+      radius="xl"
+      padding="none"
+      className={`zf-panel ${className}`.trim()}
+      {...rest}
+    >
       {children}
-    </section>
+    </Card>
   );
 }
 

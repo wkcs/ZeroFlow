@@ -38,7 +38,7 @@ import type {
   SharedSkill,
   SlashCommandDescriptor,
 } from "../../types";
-import { Popover } from "../ui";
+import { Card, Popover } from "../ui";
 import { AttachmentFileIcon, classifyAttachment } from "./ChatAttachmentChips";
 import { ChatAttachmentPreviewModal } from "./ChatAttachmentPreviewModal";
 import {
@@ -959,13 +959,13 @@ export function ChatComposer({
     }
   };
 
-  const handleDragEnter = (e: DragEvent<HTMLDivElement>) => {
+  const handleDragEnter = (e: DragEvent<HTMLElement>) => {
     e.preventDefault();
     dragDepthRef.current += 1;
     setDragging(true);
   };
 
-  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+  const handleDragLeave = (e: DragEvent<HTMLElement>) => {
     e.preventDefault();
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
     if (dragDepthRef.current === 0) {
@@ -973,7 +973,7 @@ export function ChatComposer({
     }
   };
 
-  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+  const handleDrop = (e: DragEvent<HTMLElement>) => {
     e.preventDefault();
     dragDepthRef.current = 0;
     setDragging(false);
@@ -1137,7 +1137,11 @@ export function ChatComposer({
         </div>
       )}
 
-      <div
+      <Card
+        variant="elevated"
+        padding="none"
+        radius="xl"
+        overflow="visible"
         className={`zf-tl-composer-card ${dragging ? "is-dragging" : ""} ${
           isBusy ? "is-busy" : ""
         }`.trim()}
@@ -1229,8 +1233,12 @@ export function ChatComposer({
               if (isImg) {
                 return (
                   <div key={att.id} className="zf-composer-img-item">
-                    <button
-                      type="button"
+                    <Card
+                      as="button"
+                      variant="inset"
+                      padding="none"
+                      radius="md"
+                      interactive
                       className="zf-composer-img-card"
                       title={`预览图片：${att.name}`}
                       onClick={() => setPreviewAtt(att)}
@@ -1240,7 +1248,7 @@ export function ChatComposer({
                       ) : (
                         <ImageIcon size={18} />
                       )}
-                    </button>
+                    </Card>
                     <button
                       type="button"
                       className="zf-composer-att-x"
@@ -1257,8 +1265,12 @@ export function ChatComposer({
               const sz = formatAttachmentSize(att.size);
               return (
                 <div key={att.id} className="zf-composer-file-item">
-                  <button
-                    type="button"
+                  <Card
+                    as="button"
+                    variant="subtle"
+                    padding="none"
+                    radius="md"
+                    interactive
                     className="zf-composer-file-card"
                     title={`预览文件：${att.name}${sz ? ` (${sz})` : ""}`}
                     onClick={() => setPreviewAtt(att)}
@@ -1273,7 +1285,7 @@ export function ChatComposer({
                         {sz ? ` · ${sz}` : ""}
                       </span>
                     </span>
-                  </button>
+                  </Card>
                   <button
                     type="button"
                     className="zf-composer-att-x"
@@ -1706,7 +1718,7 @@ export function ChatComposer({
             )}
           </div>
         </div>
-      </div>
+      </Card>
 
       <ChatAttachmentPreviewModal
         attachment={previewAtt}

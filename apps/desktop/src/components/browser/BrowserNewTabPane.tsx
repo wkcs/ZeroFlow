@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 import { api } from "../../api";
 import type { FsSearchHit } from "../../types";
-import { Badge } from "../ui";
+import { Badge, Card } from "../ui";
 
 interface Props {
   rootPath: string;
@@ -100,15 +100,15 @@ export function BrowserNewTabPane({
           <div className="zf-nt-section">
             <div className="zf-nt-section-title">打开</div>
             <div className="zf-nt-grid">
-              <button type="button" className="zf-nt-card" onClick={() => onOpenCoreTab("canvas")}>
+              <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("canvas")}>
                 <Layers size={16} strokeWidth={1.5} />
                 <span>运行画布</span>
-              </button>
-              <button type="button" className="zf-nt-card" onClick={() => onOpenCoreTab("trace")}>
+              </Card>
+              <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("trace")}>
                 <Activity size={16} strokeWidth={1.5} />
                 <span>节点轨迹</span>
-              </button>
-              <button type="button" className="zf-nt-card" onClick={() => onOpenCoreTab("artifacts")}>
+              </Card>
+              <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("artifacts")}>
                 <div className="zf-nt-card-top">
                   <FileCode2 size={16} strokeWidth={1.5} />
                   {artifactCount > 0 && (
@@ -118,15 +118,15 @@ export function BrowserNewTabPane({
                   )}
                 </div>
                 <span>交付件</span>
-              </button>
-              <button type="button" className="zf-nt-card" onClick={() => onOpenCoreTab("files")}>
+              </Card>
+              <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("files")}>
                 <FolderTree size={16} strokeWidth={1.5} />
                 <span>工作区文件</span>
-              </button>
-              <button type="button" className="zf-nt-card" onClick={() => onOpenCoreTab("terminal")}>
+              </Card>
+              <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("terminal")}>
                 <Terminal size={16} strokeWidth={1.5} />
                 <span>终端</span>
-              </button>
+              </Card>
             </div>
           </div>
         )}

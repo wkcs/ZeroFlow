@@ -550,6 +550,7 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
                   return (
                     <ListItem
                       key={m.id}
+                      bordered
                       selected={active}
                       muted={!m.enabled}
                       onClick={() => {
@@ -801,12 +802,12 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
                 {activeTestResult && (
                   <Card
                     variant="subtle"
+                    tone={activeTestResult.ok ? "ok" : "err"}
                     padding="sm"
                     style={{
                       display: "flex",
                       flexDirection: "column",
                       gap: 8,
-                      borderColor: activeTestResult.ok ? "var(--zf-ok-border)" : "var(--zf-err-border)",
                     }}
                   >
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -847,12 +848,18 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
                         </div>
                         <div className="zf-mcp-tools-list">
                           {filteredTools.map((tool) => (
-                            <div key={tool.name} className="zf-mcp-tool-row">
+                            <Card
+                              key={tool.name}
+                              variant="subtle"
+                              padding="xs"
+                              radius="sm"
+                              className="zf-mcp-tool-row"
+                            >
                               <code className="zf-mono zf-mcp-tool-name">{tool.name}</code>
                               {tool.description && (
                                 <span className="zf-mcp-tool-desc">{tool.description}</span>
                               )}
-                            </div>
+                            </Card>
                           ))}
                         </div>
                       </div>
@@ -913,7 +920,7 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
               <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
                 {p.description}
               </div>
-              <code className="zf-mono zf-truncate" style={{ fontSize: "10.5px", color: "var(--zf-text-faint)" }}>
+              <code className="zf-mono zf-truncate" style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-faint)" }}>
                 {p.command} {(p.args ?? []).join(" ")}
               </code>
             </Card>

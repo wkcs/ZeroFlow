@@ -150,7 +150,7 @@ function NodeDetailList({
           ? `${resolvedAgent.name} (${resolvedAgent.id})`
           : agentNorm || "未指定";
         return (
-          <div key={`${depth}-${n.id}`} className="zf-market-node-item">
+          <Card key={`${depth}-${n.id}`} variant="default" padding="xs" radius="md" className="zf-market-node-item">
             <div className="zf-market-node-item-head">
               <div className="zf-market-node-item-title">
                 <span className="zf-flow-node-order">
@@ -201,7 +201,7 @@ function NodeDetailList({
             {isWf && n.workflow?.nodes && (
               <NodeDetailList nodes={n.workflow.nodes} agents={agents} depth={depth + 1} />
             )}
-          </div>
+          </Card>
         );
       })}
     </div>

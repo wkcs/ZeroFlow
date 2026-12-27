@@ -11,6 +11,7 @@ import { AssetPickerList, type AssetPickerItem } from "../config/AssetPickerList
 import {
   Badge,
   Button,
+  Card,
   Field,
   Input,
   NoticeBanner,
@@ -444,7 +445,7 @@ function WorkflowCustomHookCard({
     hookEvent.length > 0 && !HOOK_EVENTS.includes(hookEvent as (typeof HOOK_EVENTS)[number]);
 
   return (
-    <div className="zf-hook-row">
+    <Card variant="subtle" padding="sm" radius="md" className="zf-hook-row">
       <div
         style={{
           display: "flex",
@@ -571,7 +572,7 @@ function WorkflowCustomHookCard({
           </Field>
         </>
       )}
-    </div>
+    </Card>
   );
 }
 

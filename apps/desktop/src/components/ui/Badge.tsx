@@ -1,4 +1,11 @@
-import type { HTMLAttributes, ReactNode } from "react";
+import {
+  Children,
+  Fragment,
+  cloneElement,
+  isValidElement,
+  type HTMLAttributes,
+  type ReactNode,
+} from "react";
 
 export type BadgeVariant =
   | "neutral"
@@ -16,6 +23,39 @@ export interface BadgeProps extends HTMLAttributes<HTMLSpanElement> {
   spin?: boolean;
   mono?: boolean;
   children: ReactNode;
+}
+
+/** 将连续文本合并为一个可截断的标签容器，图标等元素保持独立伸缩项 */
+function renderBadgeContent(children: ReactNode): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  let textBuffer = "";
+  let keyIndex = 0;
+
+  const flushText = () => {
+    if (!textBuffer) return;
+    nodes.push(
+      <span key={`text-${keyIndex++}`} className="zf-badge-label">
+        {textBuffer}
+      </span>
+    );
+    textBuffer = "";
+  };
+
+  Children.forEach(children, (child) => {
+    if (child === null || child === undefined || typeof child === "boolean") return;
+    if (typeof child === "string" || typeof child === "number") {
+      textBuffer += String(child);
+      return;
+    }
+    flushText();
+    if (isValidElement(child)) {
+      nodes.push(child.key != null ? child : cloneElement(child, { key: `node-${keyIndex++}` }));
+    } else {
+      nodes.push(<Fragment key={`node-${keyIndex++}`}>{child}</Fragment>);
+    }
+  });
+  flushText();
+  return nodes;
 }
 
 export function Badge({
@@ -44,7 +84,7 @@ export function Badge({
       ) : (
         dot && <span className={`zf-dot ${pulse ? "zf-dot-pulse" : ""}`} />
       )}
-      {children}
+      {renderBadgeContent(children)}
     </span>
   );
 }

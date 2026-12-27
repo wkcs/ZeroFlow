@@ -39,6 +39,7 @@ import { computeStudioLayout } from "../studio/studioLayout";
 import {
   Badge,
   Button,
+  Card,
   Field,
   Input,
   Select,
@@ -63,7 +64,11 @@ const GhostTaskNode = memo(function GhostTaskNode({
 }: NodeProps<GhostTaskNodeType>) {
   const { task, index, wave, selected, readOnly, onSelect, onDelete } = data;
   return (
-    <div
+    <Card
+      variant="dashed"
+      padding="sm"
+      radius="lg"
+      overflow="visible"
       className={`zf-ghost-node ${selected ? "is-selected" : ""}`.trim()}
       onClick={() => onSelect(task.id)}
     >
@@ -117,7 +122,7 @@ const GhostTaskNode = memo(function GhostTaskNode({
         position={Position.Bottom}
         className="zf-port-handle is-next"
       />
-    </div>
+    </Card>
   );
 });
 
@@ -543,7 +548,7 @@ function GhostPlanGateEditorInner({
           )}
         </div>
 
-        <div className="zf-ghost-inspector">
+        <Card variant="subtle" padding="sm" radius="lg" className="zf-ghost-inspector">
           {selectedTask ? (
             <>
               <div className="zf-ghost-inspector-head">
@@ -694,7 +699,7 @@ function GhostPlanGateEditorInner({
               点击左侧画布中的任意子任务节点，可调整其 ID、标题、依赖与专属模型。
             </div>
           )}
-        </div>
+        </Card>
       </div>
 
       {/* 底部决策栏 */}

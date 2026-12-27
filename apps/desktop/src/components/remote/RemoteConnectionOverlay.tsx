@@ -193,14 +193,20 @@ export function RemoteConnectionOverlay({
           </div>
         )}
 
-        <div className={`zf-remote-status-box ${isFailed ? "is-err" : ""}`.trim()}>
+        <Card
+          variant="subtle"
+          tone={isFailed ? "err" : "neutral"}
+          padding="sm"
+          radius="md"
+          className={`zf-remote-status-box ${isFailed ? "is-err" : ""}`.trim()}
+        >
           {isFailed ? (
             <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
           ) : (
             <Loader2 size={15} className="zf-spin" style={{ flexShrink: 0, marginTop: 1 }} />
           )}
           <span>{status.message}</span>
-        </div>
+        </Card>
 
         {/* 远端缺少 zf 服务二进制时提供自动安装 / 手动指定修复面板 */}
         {isMissingBinary && (

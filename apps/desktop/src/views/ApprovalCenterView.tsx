@@ -601,7 +601,7 @@ export function ApprovalCenterView({
 
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                     {selected.payload.patch.ops.map((op, idx) => (
-                      <div key={idx} className="zf-patch-op-row">
+                      <Card key={idx} variant="default" padding="xs" radius="md" className="zf-patch-op-row">
                         <Badge
                           variant={
                             op.op === "insert_node" || op.op === "add_edge"
@@ -679,7 +679,7 @@ export function ApprovalCenterView({
                             </>
                           )}
                         </div>
-                      </div>
+                      </Card>
                     ))}
                   </div>
                 </Card>

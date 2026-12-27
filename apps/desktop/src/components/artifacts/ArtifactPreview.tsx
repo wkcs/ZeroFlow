@@ -19,7 +19,7 @@ import type {
   InlineCommentThread,
 } from "../../types";
 import { GerritArtifactReviewer, type ReviewerViewMode } from "../review/GerritArtifactReviewer";
-import { Badge, Button, EmptyState, Select } from "../ui";
+import { Badge, Button, Card, EmptyState, Select } from "../ui";
 
 export type ArtifactPreviewMode = "preview" | "source" | "diff";
 
@@ -344,7 +344,7 @@ export function ArtifactPreview({
             src={`data:application/pdf;base64,${preview.content}`}
           />
         ) : (
-          <div className="zf-binary-meta-card">
+          <Card variant="inset" padding="md" radius="lg" className="zf-binary-meta-card">
             <div className="zf-binary-meta-head">
               <File size={16} />
               <span>该二进制文件暂不支持内联预览</span>
@@ -363,7 +363,7 @@ export function ArtifactPreview({
               <dt>登记者</dt>
               <dd className="zf-mono">{artifact.registered_by}</dd>
             </dl>
-          </div>
+          </Card>
         )}
       </div>
     </div>

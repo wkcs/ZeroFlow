@@ -16,7 +16,7 @@ import {
   Square,
 } from "lucide-react";
 import type { NodeRecord, OutputPortSpec } from "../../types";
-import { Badge, StatusBadge, resolveNodeDisplayStatus } from "../ui";
+import { Badge, Card, StatusBadge, resolveNodeDisplayStatus } from "../ui";
 
 export const COMPOUND_HEADER_HEIGHT = 44;
 export const COMPOUND_PAD_X = 22;
@@ -112,7 +112,12 @@ export const CompoundGroupNode = memo(function CompoundGroupNode({
   }, [id, outputsSig, updateNodeInternals]);
 
   return (
-    <div
+    <Card
+      variant="elevated"
+      tone={node.is_dynamic ? "dynamic" : "info"}
+      padding="none"
+      radius="xl"
+      overflow="visible"
       className={[
         "zf-compound-group",
         isWorkflow ? "is-workflow" : "",
@@ -240,6 +245,6 @@ export const CompoundGroupNode = memo(function CompoundGroupNode({
           );
         })}
       </div>
-    </div>
+    </Card>
   );
 });

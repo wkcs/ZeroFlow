@@ -222,39 +222,12 @@
   gap: 6px;
 }
 
+/* 选项卡：视觉由统一 Card 控件提供，此处只保留布局 */
 .zf-ask-option {
   display: flex;
   align-items: flex-start;
   gap: 10px;
   width: 100%;
-  padding: 8px 10px;
-  text-align: left;
-  border-radius: var(--zf-radius-md);
-  border: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-surface);
-  color: var(--zf-text-primary);
-  cursor: pointer;
-  touch-action: manipulation;
-  transition: background-color 140ms var(--zf-ease), border-color 140ms var(--zf-ease);
-}
-
-.zf-ask-option:hover:not(:disabled) {
-  background: var(--zf-bg-hover);
-  border-color: var(--zf-border-default);
-}
-
-.zf-ask-option:focus-visible {
-  outline: 2px solid var(--zf-focus-ring);
-  outline-offset: 1px;
-}
-
-.zf-ask-option.is-selected {
-  background: var(--zf-accent-soft);
-  border-color: var(--zf-accent-border);
-}
-
-.zf-ask-option:disabled {
-  cursor: default;
 }
 
 .zf-ask-option-key {

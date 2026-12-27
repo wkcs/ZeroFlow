@@ -72,6 +72,33 @@
 }
 
 /* ==========================================================================
+   卡片控件语义令牌层
+   所有卡片控件（Card / Panel / 各业务卡片）只引用本层令牌；由于令牌值通过
+   var() 延迟解析，切换 data-theme 主题与 data-mode 亮暗模式时会自动联动换色
+   ========================================================================== */
+:root {
+  --zf-card-bg: var(--zf-bg-surface);
+  --zf-card-bg-subtle: var(--zf-bg-subtle);
+  --zf-card-bg-elevated: var(--zf-bg-elevated);
+  --zf-card-bg-inset: var(--zf-bg-inset);
+  --zf-card-bg-hover: var(--zf-bg-elevated);
+  --zf-card-border: var(--zf-border-subtle);
+  --zf-card-border-strong: var(--zf-border-default);
+  --zf-card-border-hover: var(--zf-border-strong);
+  --zf-card-border-accent: var(--zf-accent-border);
+  --zf-card-fg: var(--zf-text-primary);
+  --zf-card-fg-secondary: var(--zf-text-secondary);
+  --zf-card-fg-muted: var(--zf-text-muted);
+  --zf-card-radius: var(--zf-radius-lg);
+  --zf-card-shadow: var(--zf-shadow-sm);
+  --zf-card-shadow-float: var(--zf-shadow-md);
+  --zf-card-ring: var(--zf-focus-ring);
+  --zf-card-pad-xs: 8px;
+  --zf-card-pad-sm: 12px;
+  --zf-card-pad-lg: 20px;
+}
+
+/* ==========================================================================
    共享语义状态与 Diff 令牌（克制低饱和）
    ========================================================================== */
 [data-mode="dark"] {

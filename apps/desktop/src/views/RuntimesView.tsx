@@ -14,6 +14,7 @@ import { RemotePathPickerModal } from "../components/remote/RemotePathPickerModa
 import {
   Badge,
   Button,
+  Card,
   EmptyState,
   Field,
   Input,
@@ -248,6 +249,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
                 return (
                   <ListItem
                     key={rt.runtime_id}
+                    bordered
                     selected={isSelected}
                     muted={!rt.enabled}
                     onClick={() => setSelectedId(rt.runtime_id)}
@@ -315,16 +317,11 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
 
                 {/* 运行时精细能力只读徽标行：展示传输协议、Skill 挂载方式、MCP、工具策略与 5 项原生 Hook 能力 */}
                 {capabilities && (
-                  <div
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 8,
-                      padding: "8px 12px",
-                      borderRadius: "var(--zf-radius-md)",
-                      border: "1px solid var(--zf-border-subtle)",
-                      background: "var(--zf-bg-canvas)",
-                    }}
+                  <Card
+                    variant="inset"
+                    padding="sm"
+                    radius="md"
+                    style={{ display: "flex", flexDirection: "column", gap: 8 }}
                   >
                     <div
                       style={{
@@ -408,7 +405,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
                         );
                       })}
                     </div>
-                  </div>
+                  </Card>
                 )}
 
                 <Field label="可执行路径">
@@ -574,10 +571,15 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
                       {realModels.map((m) => {
                         const isDef = defaultModel === m.id;
                         return (
-                          <button
+                          <Card
                             key={m.id}
-                            type="button"
-                            className={`zf-model-row ${isDef ? "is-default" : ""}`.trim()}
+                            as="button"
+                            variant="subtle"
+                            padding="xs"
+                            radius="md"
+                            interactive
+                            selected={isDef}
+                            className="zf-model-row"
                             onClick={() => {
                               setDefaultModel(m.id);
                               if (m.supported_reasoning_efforts.length) {
@@ -608,7 +610,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
                                 <Check size={13} strokeWidth={1.5} /> 默认
                               </span>
                             )}
-                          </button>
+                          </Card>
                         );
                       })}
                     </div>

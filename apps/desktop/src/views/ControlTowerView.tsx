@@ -331,7 +331,7 @@ export function ControlTowerView({
       </TitlebarPortal>
 
       {/* 一体式遥测指标带 */}
-      <div className="zf-telemetry-strip">
+      <Card padding="none" radius="lg" className="zf-telemetry-strip">
         <div className="zf-telemetry-cell">
           <span className="zf-tower-kpi-label">运行中</span>
           <strong className="zf-tower-kpi-val zf-tabular">{stats.runningFlows}</strong>
@@ -362,7 +362,7 @@ export function ControlTowerView({
           <strong className="zf-tower-kpi-val zf-tabular">{workspaces.length}</strong>
           <span className="zf-tower-kpi-sub zf-tabular">{nonArchived.length} 条活跃流程</span>
         </div>
-      </div>
+      </Card>
 
       {/* 快捷发起面板 */}
       {launchOpen && workspaces.length > 0 && (
@@ -466,12 +466,7 @@ export function ControlTowerView({
                 key={o.flow.flow_id}
                 variant="interactive"
                 padding="md"
-                className="zf-tower-flow-card"
-                style={
-                  needsAttention
-                    ? { borderLeft: "2px solid var(--zf-warn)" }
-                    : undefined
-                }
+                className={`zf-tower-flow-card${needsAttention ? " is-attention" : ""}`}
                 onClick={() => onOpenFlow(o.workspace_id, o.flow.flow_id)}
               >
                 <div className="zf-tower-flow-head">

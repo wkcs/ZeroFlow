@@ -239,7 +239,7 @@ export function OnboardingWizardModal({
                 <BookOpen size={14} />
                 <strong>工程 Skills</strong>
               </div>
-              <div style={{ fontSize: "20px", fontWeight: 700 }} className="zf-tabular">
+              <div style={{ fontSize: "var(--zf-text-lg)", fontWeight: 600 }} className="zf-tabular">
                 {sharedSkills.length}
               </div>
               <span style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
@@ -251,7 +251,7 @@ export function OnboardingWizardModal({
                 <Plug size={14} />
                 <strong>MCP 服务</strong>
               </div>
-              <div style={{ fontSize: "20px", fontWeight: 700 }} className="zf-tabular">
+              <div style={{ fontSize: "var(--zf-text-lg)", fontWeight: 600 }} className="zf-tabular">
                 {sharedMcps.length}
               </div>
               <span style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>

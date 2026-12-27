@@ -9,6 +9,7 @@ import {
   ZoomIn,
 } from "lucide-react";
 import { fetchCachedChatAttachment } from "./ChatAttachmentPreviewModal";
+import { Card } from "../ui";
 import {
   formatAttachmentSize,
   getAttachmentExtLabel,
@@ -97,8 +98,12 @@ function ImageAttachmentTile({
   const src = directSrc || lazySrc;
 
   return (
-    <button
-      type="button"
+    <Card
+      as="button"
+      variant="elevated"
+      padding="none"
+      radius="lg"
+      interactive
       className="zf-human-img-tile"
       title={`查看图片：${att.name}`}
       aria-label={`查看图片 ${att.name}`}
@@ -114,7 +119,7 @@ function ImageAttachmentTile({
       <span className="zf-human-img-zoom" aria-hidden="true">
         <ZoomIn size={13} />
       </span>
-    </button>
+    </Card>
   );
 }
 
@@ -157,9 +162,13 @@ export function HumanMessageAttachments({
             const ext = getAttachmentExtLabel(att);
             const sz = formatAttachmentSize(att.size);
             return (
-              <button
+              <Card
                 key={att.id}
-                type="button"
+                as="button"
+                variant="default"
+                padding="none"
+                radius="lg"
+                interactive
                 className="zf-human-file-card"
                 title={`预览附件：${att.name}${sz ? ` (${sz})` : ""}`}
                 onClick={() => onPreview?.(att)}
@@ -174,7 +183,7 @@ export function HumanMessageAttachments({
                     {sz ? ` · ${sz}` : ""}
                   </span>
                 </span>
-              </button>
+              </Card>
             );
           })}
         </div>

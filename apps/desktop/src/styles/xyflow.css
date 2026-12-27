@@ -610,21 +610,13 @@
   padding-top: 2px;
 }
 
-/* Custom Studio Node Card */
+/* Custom Studio Node Card：视觉由统一 Card 控件提供，此处只保留布局与状态覆盖 */
 .zf-flow-node {
   position: relative;
   min-width: 228px;
   max-width: 300px;
-  padding: 0;
-  border-radius: var(--zf-radius-lg);
-  border: 1px solid var(--zf-border-default);
-  background: var(--zf-bg-surface);
-  color: var(--zf-text-primary);
-  box-shadow: var(--zf-shadow-md);
   display: flex;
   flex-direction: column;
-  transition: border-color var(--zf-duration-fast) var(--zf-ease),
-    box-shadow var(--zf-duration-fast) var(--zf-ease);
 }
 
 .zf-flow-node-body {
@@ -769,7 +761,6 @@
 
 .zf-flow-node.is-workflow {
   border-color: var(--zf-info-border);
-  background: var(--zf-bg-surface);
 }
 
 /* Topology Live Status Overrides on Editor-Style Node Cards */
@@ -859,23 +850,16 @@
   color: #ffffff;
 }
 
-/* Studio Control Nodes (start / end) */
+/* Studio Control Nodes (start / end)：视觉由统一 Card 控件提供，此处只保留布局 */
 .zf-studio-control-node {
   position: relative;
   min-width: 88px;
   height: 34px;
   padding: 0 20px;
-  border-radius: 999px;
-  border: 1.5px solid var(--zf-border-strong);
-  background: var(--zf-bg-surface);
-  color: var(--zf-text-primary);
-  box-shadow: var(--zf-shadow-sm);
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: border-color var(--zf-duration-fast) var(--zf-ease),
-    box-shadow var(--zf-duration-fast) var(--zf-ease);
 }
 
 .zf-studio-control-node:hover {
@@ -893,11 +877,6 @@
   width: 168px;
   height: 36px;
   padding: 0 12px;
-  border-radius: 999px;
-  border: 1.5px solid var(--zf-border-strong);
-  background: var(--zf-bg-surface);
-  color: var(--zf-text-primary);
-  box-shadow: var(--zf-shadow-sm);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1313,15 +1292,11 @@
   z-index: 4;
 }
 
+/* 动态范围空态卡：视觉由统一 Card 控件提供，此处只保留布局 */
 .zf-topo-empty-scope-card {
   pointer-events: auto;
   max-width: 360px;
   width: 100%;
-  padding: 18px 20px;
-  border-radius: var(--zf-radius-md);
-  border: 1px dashed var(--zf-border-strong);
-  background: var(--zf-bg-surface);
-  box-shadow: var(--zf-shadow-md);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1493,35 +1468,19 @@
   gap: 6px;
 }
 
-/* Compound Group Container (原地可展开复合子图) */
+/* Compound Group Container (原地可展开复合子图)：视觉由统一 Card 控件 + tone 提供，此处只保留布局与状态覆盖 */
 .zf-compound-group {
   position: relative;
   width: 100%;
   height: 100%;
-  border-radius: var(--zf-radius-xl);
-  border: 1.5px solid var(--zf-info-border);
-  background: rgba(96, 165, 250, 0.045);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), var(--zf-shadow-sm);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   box-sizing: border-box;
-  transition: border-color var(--zf-duration-fast) var(--zf-ease),
-    box-shadow var(--zf-duration-fast) var(--zf-ease);
-}
-
-[data-mode="light"] .zf-compound-group {
-  background: rgba(37, 99, 235, 0.035);
 }
 
 .zf-compound-group.is-dynamic {
   border-style: dashed;
-  border-color: var(--zf-dynamic-border);
-  background: rgba(192, 132, 252, 0.055);
-}
-
-[data-mode="light"] .zf-compound-group.is-dynamic {
-  background: rgba(124, 58, 237, 0.04);
 }
 
 .zf-compound-group.is-running {
@@ -1760,17 +1719,11 @@
 
 .zf-ghost-node {
   width: 224px;
-  padding: 9px 11px;
-  border-radius: var(--zf-radius-lg);
-  border: 1.5px dashed var(--zf-dynamic-border);
-  background: var(--zf-bg-surface);
-  box-shadow: var(--zf-shadow-sm);
   display: flex;
   flex-direction: column;
   gap: 6px;
   cursor: pointer;
-  transition: border-color var(--zf-duration-fast) var(--zf-ease),
-    box-shadow var(--zf-duration-fast) var(--zf-ease);
+  border-color: var(--zf-dynamic-border);
 }
 
 .zf-ghost-node:hover {
@@ -1858,10 +1811,6 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 12px;
-  border-radius: var(--zf-radius-lg);
-  border: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-subtle);
   overflow-y: auto;
   max-height: 450px;
 }
@@ -1915,10 +1864,6 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 8px 10px;
-  border-radius: var(--zf-radius-md);
-  border: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-surface);
   font-size: var(--zf-text-xs);
 }
 
