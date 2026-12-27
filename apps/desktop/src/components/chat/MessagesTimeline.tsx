@@ -410,6 +410,7 @@ function HumanMessageCard({
 
         {!editing && (
           <div className="zf-msg-footer is-human">
+            <MessageTimestamp iso={turn.created_at} align="right" />
             {turn.prompt_trace && (
               <button
                 type="button"
@@ -422,7 +423,6 @@ function HumanMessageCard({
                 <ScrollText size={13} strokeWidth={1.5} />
               </button>
             )}
-            <MessageTimestamp iso={turn.created_at} align="right" />
             {!readOnly && turn.id > 0 && onEdit && (
               <button
                 type="button"
