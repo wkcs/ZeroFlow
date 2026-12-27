@@ -47,35 +47,9 @@ export interface AgentStreamDeltaPayload {
   content: string;
 }
 
-export interface PromptTraceLayerBytes {
-  l1_agent_bytes: number;
-  l2_contract_bytes: number;
-  l3_skills_bytes: number;
-  l4_dynamic_bytes: number;
-}
-
-export interface PromptTraceSkill {
-  id: string;
-  mandatory?: boolean;
-  path?: string | null;
-  bundled_resources?: string[];
-}
-
 export interface PromptTrace {
   user_prompt: string;
   user_prompt_bytes?: number;
-  system_prompt?: string;
-  system_prompt_bytes?: number;
-  is_resume?: boolean;
-  resume_session_id?: string | null;
-  agent_source_path?: string;
-  skill_delivery?: string;
-  delivery_mode?: string;
-  layers?: PromptTraceLayerBytes;
-  skills?: PromptTraceSkill[];
-  mcp_servers?: string[];
-  hooks?: string[];
-  degradations?: string[];
 }
 
 export type WorkEntryItem =

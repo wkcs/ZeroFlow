@@ -322,6 +322,7 @@ function HumanMessageCard({
   };
 
   const handleStartEdit = () => {
+    setPromptOpen(false);
     setEditDraft(turn.content);
     setEditing(true);
   };
@@ -396,6 +397,8 @@ function HumanMessageCard({
               </div>
             </div>
           </div>
+        ) : promptOpen && turn.prompt_trace ? (
+          <PromptTracePanel trace={turn.prompt_trace} />
         ) : (
           (hasText || turn.steered) && (
             <div className="zf-tl-user-bubble">
@@ -411,13 +414,12 @@ function HumanMessageCard({
               <button
                 type="button"
                 className={`zf-msg-footer-btn zf-msg-prompt-toggle ${promptOpen ? "is-active" : ""}`.trim()}
-                title={promptOpen ? "收起完整提示词" : "查看发送给模型的完整提示词（含自动注入上下文）"}
-                aria-label="查看完整提示词"
-                aria-expanded={promptOpen}
+                title={promptOpen ? "切回原始消息" : "查看实际发送给 AI 的消息"}
+                aria-label={promptOpen ? "切回原始消息" : "查看实际发送给 AI 的消息"}
+                aria-pressed={promptOpen}
                 onClick={() => setPromptOpen((v) => !v)}
               >
                 <ScrollText size={13} strokeWidth={1.5} />
-                <span>完整提示词</span>
               </button>
             )}
             <MessageTimestamp iso={turn.created_at} align="right" />
@@ -454,12 +456,6 @@ function HumanMessageCard({
             )}
           </div>
         )}
-
-        {!editing && promptOpen && turn.prompt_trace && (
-          <div className="zf-msg-prompt-drawer is-human">
-            <PromptTracePanel trace={turn.prompt_trace} />
-          </div>
-        )}
       </div>
     </div>
   );
@@ -490,8 +486,6 @@ function SystemTimelineRow({
       <span className="zf-tl-system-icon">
         {isError ? (
           <AlertTriangle size={13} strokeWidth={1.5} />
-        ) : showDispatchCard ? (
-          <ScrollText size={13} strokeWidth={1.5} />
         ) : (
           <Bell size={13} strokeWidth={1.5} />
         )}
@@ -529,34 +523,32 @@ function ToolMessageCard({
       id={turn.id > 0 ? `msg-${turn.id}` : undefined}
       className={`zf-tl-assistant-turn zf-tl-tool-turn ${highlighted ? "is-highlighted" : ""}`.trim()}
     >
-      <div className="zf-tl-step-block">
-        <div className="zf-tl-step-group">
-          {toolEntries.map((entry) => (
-            <ToolActionRow key={entry.id} tool={entry.tool} childStatus={entry.childStatus} />
-          ))}
+      {promptOpen && turn.prompt_trace ? (
+        <PromptTracePanel trace={turn.prompt_trace} />
+      ) : (
+        <div className="zf-tl-step-block">
+          <div className="zf-tl-step-group">
+            {toolEntries.map((entry) => (
+              <ToolActionRow key={entry.id} tool={entry.tool} childStatus={entry.childStatus} />
+            ))}
+          </div>
         </div>
-      </div>
+      )}
       {(turn.created_at || turn.prompt_trace) && (
         <div className="zf-msg-footer is-assistant">
           {turn.prompt_trace && (
             <button
               type="button"
               className={`zf-msg-footer-btn zf-msg-prompt-toggle ${promptOpen ? "is-active" : ""}`.trim()}
-              title={promptOpen ? "收起完整提示词" : "查看此次唤醒发送给模型的完整提示词"}
-              aria-label="查看完整唤醒提示词"
-              aria-expanded={promptOpen}
+              title={promptOpen ? "切回工具调用详情" : "查看实际发送给 AI 的唤醒消息"}
+              aria-label={promptOpen ? "切回工具调用详情" : "查看实际发送给 AI 的唤醒消息"}
+              aria-pressed={promptOpen}
               onClick={() => setPromptOpen((v) => !v)}
             >
               <ScrollText size={13} strokeWidth={1.5} />
-              <span>完整唤醒提示词</span>
             </button>
           )}
           {turn.created_at && <MessageTimestamp iso={turn.created_at} align="left" />}
-        </div>
-      )}
-      {promptOpen && turn.prompt_trace && (
-        <div className="zf-msg-prompt-drawer">
-          <PromptTracePanel trace={turn.prompt_trace} />
         </div>
       )}
     </div>
@@ -807,68 +799,72 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
       id={turn.id > 0 ? `msg-${turn.id}` : undefined}
       className={`zf-tl-assistant-turn ${highlighted ? "is-highlighted" : ""}`.trim()}
     >
-      <div className="zf-tl-timeline-flow">
-        {turn.streaming && segments.length === 0 && (
-          <div className="zf-tl-step-block">
-            <div className="zf-tl-step-header is-static">
-              <span className="zf-tl-step-header-left">
-                <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
-                <span className="zf-tl-turn-meta-label">
-                  正在工作{liveDurLabel ? ` ${liveDurLabel}` : ""}
+      {!turn.streaming && promptOpen && turn.prompt_trace ? (
+        <PromptTracePanel trace={turn.prompt_trace} />
+      ) : (
+        <div className="zf-tl-timeline-flow">
+          {turn.streaming && segments.length === 0 && (
+            <div className="zf-tl-step-block">
+              <div className="zf-tl-step-header is-static">
+                <span className="zf-tl-step-header-left">
+                  <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
+                  <span className="zf-tl-turn-meta-label">
+                    正在工作{liveDurLabel ? ` ${liveDurLabel}` : ""}
+                  </span>
+                  <span className="zf-tl-turn-meta-summary">
+                    · {turn.statusText || "正在准备执行上下文..."}
+                  </span>
                 </span>
-                <span className="zf-tl-turn-meta-summary">
-                  · {turn.statusText || "正在准备执行上下文..."}
-                </span>
-              </span>
-            </div>
-          </div>
-        )}
-
-        {segments.map((seg, segIdx) => {
-          if (seg.kind === "text") {
-            return (
-              <div key={seg.key} className="zf-assistant-body zf-tl-prose zf-tl-inline-prose">
-                <MarkdownContent content={seg.entry.content} />
               </div>
-            );
-          }
-          if (seg.kind === "system") {
+            </div>
+          )}
+
+          {segments.map((seg, segIdx) => {
+            if (seg.kind === "text") {
+              return (
+                <div key={seg.key} className="zf-assistant-body zf-tl-prose zf-tl-inline-prose">
+                  <MarkdownContent content={seg.entry.content} />
+                </div>
+              );
+            }
+            if (seg.kind === "system") {
+              return (
+                <SystemTimelineRow
+                  key={seg.key}
+                  content={seg.entry.content}
+                  isError={seg.entry.isError}
+                  isDispatchBrief={seg.entry.isDispatchBrief}
+                  dispatchHeader={seg.entry.dispatchHeader}
+                  promptTrace={seg.entry.promptTrace}
+                />
+              );
+            }
+            const isStreamingSegment = turn.streaming && segIdx === lastSegIdx;
             return (
-              <SystemTimelineRow
+              <StepGroupBlock
                 key={seg.key}
-                content={seg.entry.content}
-                isError={seg.entry.isError}
-                isDispatchBrief={seg.entry.isDispatchBrief}
-                dispatchHeader={seg.entry.dispatchHeader}
-                promptTrace={seg.entry.promptTrace}
+                items={seg.items}
+                isStreamingSegment={isStreamingSegment}
+                turnStreaming={turn.streaming}
+                turnInterrupted={turn.interrupted}
+                fallbackDurationMs={stepSegmentCount === 1 ? turn.duration_ms : undefined}
+                liveElapsedMs={liveElapsedMs}
+                lastEntryIdx={lastEntryIdx}
               />
             );
-          }
-          const isStreamingSegment = turn.streaming && segIdx === lastSegIdx;
-          return (
-            <StepGroupBlock
-              key={seg.key}
-              items={seg.items}
-              isStreamingSegment={isStreamingSegment}
-              turnStreaming={turn.streaming}
-              turnInterrupted={turn.interrupted}
-              fallbackDurationMs={stepSegmentCount === 1 ? turn.duration_ms : undefined}
-              liveElapsedMs={liveElapsedMs}
-              lastEntryIdx={lastEntryIdx}
-            />
-          );
-        })}
+          })}
 
-        {turn.work.warnings.length > 0 && (
-          <div className="zf-tl-warnings">
-            {turn.work.warnings.map((w, i) => (
-              <div key={i} className="zf-tl-warning-item">
-                {w}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+          {turn.work.warnings.length > 0 && (
+            <div className="zf-tl-warnings">
+              {turn.work.warnings.map((w, i) => (
+                <div key={i} className="zf-tl-warning-item">
+                  {w}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {!turn.streaming && (turn.content.trim().length > 0 || turn.interrupted || turn.work.hasWork || turn.prompt_trace) && (
         <div className="zf-msg-footer is-assistant">
@@ -887,13 +883,12 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
             <button
               type="button"
               className={`zf-msg-footer-btn zf-msg-prompt-toggle ${promptOpen ? "is-active" : ""}`.trim()}
-              title={promptOpen ? "收起完整提示词" : "查看本轮发送给模型的完整提示词"}
-              aria-label="查看完整提示词"
-              aria-expanded={promptOpen}
+              title={promptOpen ? "切回回复内容" : "查看本轮实际发送给 AI 的消息"}
+              aria-label={promptOpen ? "切回回复内容" : "查看本轮实际发送给 AI 的消息"}
+              aria-pressed={promptOpen}
               onClick={() => setPromptOpen((v) => !v)}
             >
               <ScrollText size={13} strokeWidth={1.5} />
-              <span>完整提示词</span>
             </button>
           )}
           {!readOnly && turn.id > 0 && onFork && (
@@ -926,11 +921,6 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
           )}
           <MessageTimestamp iso={turn.created_at} align="left" />
           {turn.interrupted && <span className="zf-tl-interrupted-pill">已打断</span>}
-        </div>
-      )}
-      {!turn.streaming && promptOpen && turn.prompt_trace && (
-        <div className="zf-msg-prompt-drawer">
-          <PromptTracePanel trace={turn.prompt_trace} />
         </div>
       )}
     </div>

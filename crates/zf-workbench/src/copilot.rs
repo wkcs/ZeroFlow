@@ -1528,17 +1528,6 @@ pub async fn run_studio_copilot_chat(
     let prompt_trace_val = serde_json::json!({
         "user_prompt": prompt_text,
         "user_prompt_bytes": prompt_text.len(),
-        "system_prompt": ws.system_prompt,
-        "system_prompt_bytes": ws.system_prompt.len(),
-        "is_resume": prev_resume_id.is_some(),
-        "resume_session_id": prev_resume_id,
-        "agent_source_path": "builtins/agents/studio-copilot.md",
-        "skills": [{
-            "id": "zf-workflow-studio",
-            "mandatory": true,
-            "path": ws.skills_root.join("zf-workflow-studio").join("SKILL.md").display().to_string(),
-        }],
-        "delivery_mode": "studio_copilot",
     });
 
     let exec_req = ExecRequest {
@@ -1983,11 +1972,6 @@ async fn fallback_deterministic_chat(
         prompt_trace: Some(serde_json::json!({
             "user_prompt": req.message,
             "user_prompt_bytes": req.message.len(),
-            "system_prompt": ws.system_prompt,
-            "system_prompt_bytes": ws.system_prompt.len(),
-            "is_resume": false,
-            "agent_source_path": "deterministic",
-            "delivery_mode": "deterministic_fallback",
         })),
     })
 }

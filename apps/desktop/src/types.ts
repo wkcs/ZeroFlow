@@ -1259,28 +1259,6 @@ export interface StudioCopilotChatResponse {
   prompt_trace?: {
     user_prompt: string;
     user_prompt_bytes?: number;
-    system_prompt?: string;
-    system_prompt_bytes?: number;
-    is_resume?: boolean;
-    resume_session_id?: string | null;
-    agent_source_path?: string;
-    skill_delivery?: string;
-    delivery_mode?: string;
-    layers?: {
-      l1_agent_bytes: number;
-      l2_contract_bytes: number;
-      l3_skills_bytes: number;
-      l4_dynamic_bytes: number;
-    };
-    skills?: Array<{
-      id: string;
-      mandatory?: boolean;
-      path?: string | null;
-      bundled_resources?: string[];
-    }>;
-    mcp_servers?: string[];
-    hooks?: string[];
-    degradations?: string[];
   } | null;
 }
 

@@ -289,7 +289,7 @@ struct ExecutionTarget<'a> {
     required_artifacts: Vec<ArtifactSpec>,
     resume_session_id: Option<String>,
     pre_registered: Option<(u64, watch::Receiver<bool>)>,
-    /// 需要回写完整 `prompt_trace`（User Prompt / System Prompt / Context Manifest）的对话记录 ID。
+    /// 需要回写实际发送给 AI 的消息全文（`prompt_trace`）的对话记录 ID。
     trace_transcript_id: Option<i64>,
 }
 
@@ -1670,8 +1670,8 @@ impl OrchestratorService {
         } else {
             format!("{clean_msg}\n\n{att_prompt_block}")
         };
-                let effective_followup_for_trace = effective_followup.clone();
-                match session
+        let effective_followup_for_trace = effective_followup.clone();
+        match session
             .send_followup(effective_followup, runtime_atts, InvokeOpts::default())
             .await
         {
@@ -1683,10 +1683,6 @@ impl OrchestratorService {
                     serde_json::json!({
                         "user_prompt": effective_followup_for_trace,
                         "user_prompt_bytes": effective_followup_for_trace.len(),
-                        "system_prompt": "",
-                        "system_prompt_bytes": 0,
-                        "is_resume": true,
-                        "delivery_mode": "live_followup",
                     }),
                 );
                 if !stored_atts.is_empty() {
@@ -2107,13 +2103,14 @@ impl OrchestratorService {
                 if !recent_history.is_empty() && existing_session_id.is_none() {
                     history_block.push_str("\n\n近期对话上下文：\n");
                     for h in &recent_history {
+                        let snippet: String = h.content.chars().take(600).collect();
                         let att_note = extract_history_attachment_note(&h.metadata_json);
                         if att_note.is_empty() {
-                            history_block.push_str(&format!("[{}] {}\n", h.role, h.content));
-                        } else if h.content.trim().is_empty() {
+                            history_block.push_str(&format!("[{}] {}\n", h.role, snippet));
+                        } else if snippet.trim().is_empty() {
                             history_block.push_str(&format!("[{}] {}\n", h.role, att_note));
                         } else {
-                            history_block.push_str(&format!("[{}] {} {}\n", h.role, h.content, att_note));
+                            history_block.push_str(&format!("[{}] {} {}\n", h.role, snippet, att_note));
                         }
                     }
                 }
@@ -3371,10 +3368,6 @@ impl OrchestratorService {
                         "prompt_trace": {
                             "user_prompt": message,
                             "user_prompt_bytes": message.len(),
-                            "system_prompt": "",
-                            "system_prompt_bytes": 0,
-                            "is_resume": true,
-                            "delivery_mode": "live_followup",
                         },
                     }),
                 })?;
@@ -4025,8 +4018,9 @@ impl OrchestratorService {
                             if !recent.is_empty() {
                                 let mut history_block = String::from("\n\n近期对话上下文：\n");
                                 for h in &recent {
+                                    let snippet: String = h.content.chars().take(600).collect();
                                     history_block
-                                        .push_str(&format!("[{}] {}\n", h.role, h.content));
+                                        .push_str(&format!("[{}] {}\n", h.role, snippet));
                                 }
                                 final_prompt.push_str(&history_block);
                             }
@@ -5460,10 +5454,6 @@ impl OrchestratorService {
                                 "prompt_trace": {
                                     "user_prompt": formatted,
                                     "user_prompt_bytes": formatted.len(),
-                                    "system_prompt": "",
-                                    "system_prompt_bytes": 0,
-                                    "is_resume": true,
-                                    "delivery_mode": "live_followup",
                                 },
                             }),
                         });
@@ -5926,10 +5916,6 @@ impl OrchestratorService {
                         "prompt_trace": {
                             "user_prompt": message,
                             "user_prompt_bytes": message.len(),
-                            "system_prompt": "",
-                            "system_prompt_bytes": 0,
-                            "is_resume": true,
-                            "delivery_mode": "live_followup",
                         },
                     }),
                 })?;
@@ -6795,7 +6781,7 @@ impl OrchestratorService {
             resume_session_id: target.resume_session_id,
         })?;
 
-        // 立即将实际发送给模型的完整 prompt 与 system_prompt 透明写入对应对话卡片与 dev_trace
+        // 立即将实际发送给模型的消息全文回写到对应对话卡片（仅 user prompt，不附带系统提示词）
         let prompt_trace_val = build_prompt_trace_json(&prepared);
         if let Some(tid) = target.trace_transcript_id {
             let _ = store.patch_transcript_item_metadata(
@@ -6834,9 +6820,8 @@ impl OrchestratorService {
                     output_tokens: 0,
                     estimated_cost_usd: 0.0,
                     input_summary: Some(format!(
-                        "agent={} prompt_bytes={} system_prompt_bytes={} skill_delivery={}",
+                        "agent={} prompt_bytes={} skill_delivery={}",
                         prepared.manifest.agent_source_path,
-                        prepared.request.prompt.len(),
                         prepared.manifest.system_prompt_bytes,
                         prepared.manifest.skill_delivery,
                     )),
@@ -6845,13 +6830,10 @@ impl OrchestratorService {
                     evidence_json: serde_json::json!({
                         "agent_source_path": prepared.manifest.agent_source_path,
                         "system_prompt_bytes": prepared.manifest.system_prompt_bytes,
-                        "user_prompt_bytes": prepared.request.prompt.len(),
                         "skill_delivery": prepared.manifest.skill_delivery,
                         "layers": prepared.manifest.layers,
                         "manifest_path": prepared.manifest_path.display().to_string(),
                         "manifest": serde_json::to_value(&prepared.manifest).unwrap_or_default(),
-                        "user_prompt": prepared.request.prompt,
-                        "system_prompt": prepared.request.system_prompt,
                     }),
                     started_at: manifest_now_iso.clone(),
                     ended_at: manifest_now_iso,
@@ -7263,8 +7245,6 @@ impl OrchestratorService {
                     "session_id": outcome.session_id,
                     "tool_calls_count": outcome.tool_calls.len(),
                     "user_prompt": prepared.request.prompt,
-                    "system_prompt": prepared.request.system_prompt,
-                    "final_summary": outcome.final_summary,
                 }),
                 started_at: span_start_iso.clone(),
                 ended_at: span_end_iso.clone(),
@@ -8622,53 +8602,11 @@ fn parse_tool_spec(spec: &str) -> (String, String, Option<String>) {
     (kind.to_string(), raw_title.to_string(), target)
 }
 
-/// 构造完整的提示词透明追踪快照（零截断），供前端对话卡片直接展示。
+/// 构造实际发送给模型的消息快照（仅包含本轮 user prompt，不附带系统提示词或装配清单）。
 fn build_prompt_trace_json(prepared: &crate::execenv::PreparedExecEnv) -> serde_json::Value {
-    let skills: Vec<serde_json::Value> = prepared
-        .manifest
-        .skills
-        .iter()
-        .map(|sk| {
-            serde_json::json!({
-                "id": sk.id,
-                "mandatory": sk.mandatory,
-                "path": sk.skill_md_path,
-                "bundled_resources": sk.bundled_resources,
-            })
-        })
-        .collect();
-    let hooks: Vec<String> = prepared
-        .manifest
-        .hooks
-        .iter()
-        .map(|h| {
-            let matcher = h
-                .matcher
-                .as_deref()
-                .map(|m| format!(" [{m}]"))
-                .unwrap_or_default();
-            let args = if h.args.is_empty() {
-                String::new()
-            } else {
-                format!(" {}", h.args.join(" "))
-            };
-            format!("{}{matcher}: {}{args}", h.event, h.command)
-        })
-        .collect();
     serde_json::json!({
         "user_prompt": prepared.request.prompt,
         "user_prompt_bytes": prepared.request.prompt.len(),
-        "system_prompt": prepared.request.system_prompt,
-        "system_prompt_bytes": prepared.request.system_prompt.len(),
-        "is_resume": prepared.manifest.is_resume,
-        "resume_session_id": prepared.request.resume_session_id,
-        "agent_source_path": prepared.manifest.agent_source_path,
-        "skill_delivery": prepared.manifest.skill_delivery,
-        "layers": prepared.manifest.layers,
-        "skills": skills,
-        "mcp_servers": prepared.manifest.mcp_servers,
-        "hooks": hooks,
-        "degradations": prepared.manifest.degradations,
     })
 }
 

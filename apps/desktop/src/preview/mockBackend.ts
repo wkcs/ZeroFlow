@@ -1387,27 +1387,6 @@ const state: {
           user_prompt:
             "工作流 `ZeroFlow 桌面工作台升级` (20261205-001) 状态：`running`；本编排会话：`zfa-orch-001`；就绪节点：[\"dev-tasks/auth-token\"]；待审批：[]。\n请先在终端执行 `zf flow status` 核对状态，按 `zf-orchestrator` 规范通过 `zf dispatch run` / `zf node accept` / `zf node rework` / `zf flow archive` 推进；需向人类提问时调用 `zf_ask`（或 `zf ask`）。\n\n用户消息：\n把拓扑图改成带流动箭头的流程图，对话区域重构并支持打断、退回和追加。\n\n[上传附件]\n- chat-ui-spec.md (3.8 KB, text/markdown) -> .zeroflow/flows/20261205-001/attachments/chat-ui-spec.md",
           user_prompt_bytes: 582,
-          system_prompt:
-            "你是 ZeroFlow Core 内置编排 Agent，严格按 zf-orchestrator 规范监督派发与验收。\n\n<zeroflow_node_contract>\n## 节点身份\n- flow_id: `20261205-001` | node_key: `_orchestrator` (顶层总编排) | kind: `workflow` | 角色: `root_orchestrator`\n## 人机交互通道\n- 优先通过 `zeroflow-ui MCP` 工具与人交互；交付件登记与节点收口使用 `zf artifact register` 与 `zf node finish`。\n</zeroflow_node_contract>\n\n<zeroflow_skills>\n### 本节点必遵技能（开始执行前必须先 Read）\n- `zf-orchestrator`: 总编排监督与调度技能 | SKILL.md: `/builtins/skills/zf-orchestrator/SKILL.md`\n</zeroflow_skills>",
-          system_prompt_bytes: 668,
-          is_resume: false,
-          agent_source_path: "builtins/agents/orchestrator.md",
-          skill_delivery: "native-roots",
-          layers: {
-            l1_agent_bytes: 94,
-            l2_contract_bytes: 342,
-            l3_skills_bytes: 232,
-            l4_dynamic_bytes: 0,
-          },
-          skills: [
-            {
-              id: "zf-orchestrator",
-              mandatory: true,
-              path: "/builtins/skills/zf-orchestrator/SKILL.md",
-            },
-          ],
-          mcp_servers: ["zeroflow-ui"],
-          hooks: ["PreToolUse [Bash]: zf hook guard"],
         },
       }),
       created_at: "2026-12-05T11:25:00Z",
@@ -1477,27 +1456,6 @@ const state: {
           user_prompt:
             "请负责 `dev-tasks` 并行研发子工作流内部节点编排，依次完成设计 Token 引擎、UI 原语组件库与视觉回归校验，并向总编排汇报。\n\n---\n### ZeroFlow 子工作流编排上下文\n- **负责工作流节点**：`dev-tasks` (并行研发子工作流)\n- **本子编排会话 ID (`run_id`)**：`zfa-001-4`\n- **上一级编排 Agent（唯一回报对象）**：`_orchestrator`（会话 ID：`zfa-orch-001`）\n- **动态拆分模式**：`true`（上游计划来源：`task-split.plan`）\n- **用户原始任务要求**：\n  完成 ZeroFlow 桌面工作台 Modern UI 重构与全链路透明化。\n- **内部子节点列表**：\n  - `dev-tasks/token-layer` (设计 Token 引擎, kind=`task`, status=`completed`)\n  - `dev-tasks/auth-token` (UI 原语与令牌接入, kind=`task`, status=`running`)\n  - `dev-tasks/e2e-verify` (视觉回归校验, kind=`task`, status=`pending`)\n- **内部路由边**：\n  - `dev-tasks/start`:[next] -> `dev-tasks/token-layer`\n  - `dev-tasks/token-layer`:[done] -> `dev-tasks/auth-token`\n  - `dev-tasks/auth-token`:[done] -> `dev-tasks/e2e-verify`\n- **子工作流作用域与收口提示**：仅编排 `dev-tasks` 内部子节点；仅当内部 `dev-tasks/end` 全部完成时，执行 `zf node finish --output done --summary \"...\"` 向直接上级 `_orchestrator` 回报。",
           user_prompt_bytes: 1126,
-          system_prompt:
-            "你是 ZeroFlow 内置子工作流编排 Agent。\n\n<zeroflow_node_contract>\n## 节点身份\n- flow_id: `20261205-001` | node_key: `dev-tasks` (并行研发子工作流) | kind: `workflow` | 角色: `sub_orchestrator`\n- 当前节点目标：完成并行子任务拆解、派发与验收\n## 合法出口\n- `done` (完成, kind=`normal`)\n## 人机交互通道\n- 优先通过 `zeroflow-ui MCP` 工具与人交互；交付件登记与节点收口使用 `zf artifact register` 与 `zf node finish`。\n</zeroflow_node_contract>\n\n<zeroflow_skills>\n### 本节点必遵技能（开始执行前必须先 Read）\n- `zf-orchestrator`: 总编排监督与调度技能 | SKILL.md: `/builtins/skills/zf-orchestrator/SKILL.md`\n</zeroflow_skills>\n\n<zeroflow_dynamic_context>\n## 上游节点召回提示\n- task-split.plan (v1, markdown): 并行研发任务拆分计划\n- 读取：`zf artifact read --mode summary|section|full|diff --target <node.artifact>`\n</zeroflow_dynamic_context>",
-          system_prompt_bytes: 984,
-          is_resume: false,
-          agent_source_path: "builtins/agents/sub-orchestrator.md",
-          skill_delivery: "native-roots",
-          layers: {
-            l1_agent_bytes: 58,
-            l2_contract_bytes: 432,
-            l3_skills_bytes: 238,
-            l4_dynamic_bytes: 256,
-          },
-          skills: [
-            {
-              id: "zf-orchestrator",
-              mandatory: true,
-              path: "/builtins/skills/zf-orchestrator/SKILL.md",
-            },
-          ],
-          mcp_servers: ["zeroflow-ui"],
-          hooks: ["PreToolUse [Bash]: zf hook guard"],
         },
       }),
       created_at: "2026-12-05T10:50:02Z",
