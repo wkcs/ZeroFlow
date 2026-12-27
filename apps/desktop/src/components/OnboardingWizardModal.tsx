@@ -4,7 +4,6 @@ import {
   ArrowRight,
   BookOpen,
   CheckCircle2,
-  Cpu,
   Download,
   FolderOpen,
   FolderPlus,
@@ -20,7 +19,7 @@ import type {
   SharedSkill,
   WorkspaceRecord,
 } from "../types";
-import { Badge, Button, Card, Field, Input, Modal, toast } from "./ui";
+import { Badge, Button, Card, Field, Input, Modal, RuntimeBrandIcon, toast } from "./ui";
 
 interface Props {
   open: boolean;
@@ -39,7 +38,12 @@ const LOGIN_HINTS: Record<string, string> = {
   "claude-code": "终端执行: claude login",
   codex: "终端执行: codex login",
   opencode: "终端执行: opencode auth login",
-  cursor: "终端执行: cursor-agent login",
+  agy: "终端执行: agy login",
+  qoder: "终端执行: qodercli login",
+  codebuddy: "终端执行: codebuddy login",
+  pi: "终端执行: pi auth login",
+  "grok-build": "终端执行: grok login",
+  dsh: "终端执行: dsh 配置模型供应商凭证",
 };
 
 export function OnboardingWizardModal({
@@ -181,7 +185,7 @@ export function OnboardingWizardModal({
                 >
                   <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                      <Cpu size={13} />
+                      <RuntimeBrandIcon runtimeId={rt.runtime_id} size={14} />
                       <strong style={{ fontSize: "var(--zf-text-sm)" }}>{rt.display_name}</strong>
                       <Badge
                         variant={

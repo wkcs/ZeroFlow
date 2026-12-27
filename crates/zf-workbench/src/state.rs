@@ -1801,7 +1801,17 @@ fn agent_profile_from_builtin_def(
 }
 
 pub fn seed_default_runtime_configs(store: &Store) -> Result<()> {
-    const KNOWN_ADAPTERS: &[&str] = &["claude-code", "codex", "opencode", "cursor"];
+    const KNOWN_ADAPTERS: &[&str] = &[
+        "claude-code",
+        "codex",
+        "opencode",
+        "agy",
+        "qoder",
+        "codebuddy",
+        "pi",
+        "grok-build",
+        "dsh",
+    ];
     if let Ok(existing) = store.list_runtime_configs() {
         for cfg in existing {
             if !KNOWN_ADAPTERS.contains(&cfg.adapter_id.as_str()) {
@@ -1841,7 +1851,12 @@ pub fn seed_default_runtime_configs(store: &Store) -> Result<()> {
         ("claude-code", "Claude Code CLI", "claude-code", None::<&str>),
         ("codex", "OpenAI Codex CLI", "codex", None::<&str>),
         ("opencode", "OpenCode CLI", "opencode", None::<&str>),
-        ("cursor", "Cursor Agent CLI", "cursor", None::<&str>),
+        ("agy", "Antigravity CLI", "agy", None::<&str>),
+        ("qoder", "Qoder CLI", "qoder", None::<&str>),
+        ("codebuddy", "CodeBuddy CLI", "codebuddy", None::<&str>),
+        ("pi", "Pi CLI", "pi", None::<&str>),
+        ("grok-build", "Grok Build CLI", "grok-build", None::<&str>),
+        ("dsh", "DeepSeek Harness (dsh)", "dsh", None::<&str>),
     ];
     for (id, display, adapter, def_model) in defaults {
         if store.get_runtime_config(id)?.is_none() {

@@ -149,7 +149,7 @@ export const zhHans = {
   "runtimes.availableModels": "可用模型 ({count})",
   "runtimes.default": "默认",
   "runtimes.empty": "未检测到可用运行时",
-  "runtimes.emptyDesc": "支持 Claude Code、Codex、OpenCode 与 Cursor。",
+  "runtimes.emptyDesc": "支持 Claude Code、Codex、OpenCode、Antigravity、Qoder、CodeBuddy、Pi、Grok Build 与 DeepSeek Harness (dsh)。",
   "runtimes.selectHint": "选择运行时",
 
   // 智能体配置

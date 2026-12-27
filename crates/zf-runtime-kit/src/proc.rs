@@ -98,8 +98,22 @@ pub fn find_binary(
         search_dirs.push(home.join(".bun/bin"));
         search_dirs.push(home.join(".npm-global/bin"));
         search_dirs.push(home.join(".opencode/bin"));
+        search_dirs.push(home.join(".grok/bin"));
+        search_dirs.push(home.join(".pi/agent/bin"));
+        search_dirs.push(home.join(".qoder/bin"));
+        search_dirs.push(home.join(".antigravity/antigravity/bin"));
+        #[cfg(target_os = "macos")]
+        {
+            search_dirs.push(home.join("Library/Application Support/Antigravity/bin"));
+        }
         #[cfg(windows)]
         search_dirs.push(home.join("AppData/Roaming/npm"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        search_dirs.push(PathBuf::from(
+            "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin",
+        ));
     }
     #[cfg(unix)]
     {
@@ -172,6 +186,120 @@ extern "C" {
     fn libc_setsid() -> i32;
     #[link_name = "kill"]
     fn libc_kill(pid: i32, sig: i32) -> i32;
+}
+
+/// 有限读取异步流前 `limit` 字节，同时排空剩余字节以防子进程写满管道缓冲阻塞。
+async fn read_capped_and_drain<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        if buf.len() < limit {
+            let remain = limit - buf.len();
+            buf.extend_from_slice(&chunk[..n.min(remain)]);
+        }
+    }
+    buf
+}
+
+/// 在隔离进程组下运行带短超时的探测命令（如 `--version` / `models`）；超时即整树回收子进程。
+pub async fn run_isolated_probe_command(
+    bin: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    timeout: Duration,
+) -> Option<(std::process::ExitStatus, String, String)> {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_isolated_command(&mut cmd);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|s| tokio::spawn(read_capped_and_drain(s, 131_072)));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|s| tokio::spawn(read_capped_and_drain(s, 16_384)));
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            let stdout_bytes = match stdout_task {
+                Some(mut h) => match tokio::time::timeout(Duration::from_millis(200), &mut h).await
+                {
+                    Ok(Ok(b)) => b,
+                    _ => {
+                        h.abort();
+                        Vec::new()
+                    }
+                },
+                None => Vec::new(),
+            };
+            let stderr_bytes = match stderr_task {
+                Some(mut h) => match tokio::time::timeout(Duration::from_millis(200), &mut h).await
+                {
+                    Ok(Ok(b)) => b,
+                    _ => {
+                        h.abort();
+                        Vec::new()
+                    }
+                },
+                None => Vec::new(),
+            };
+            Some((
+                status,
+                String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                String::from_utf8_lossy(&stderr_bytes).into_owned(),
+            ))
+        }
+        _ => {
+            kill_process_tree(&mut child).await;
+            if let Some(h) = stdout_task {
+                h.abort();
+            }
+            if let Some(h) = stderr_task {
+                h.abort();
+            }
+            None
+        }
+    }
+}
+
+/// 异步读取 CLI 原始版本输出字符串（带进程隔离与超时回收）。
+pub async fn read_cli_version_raw(
+    bin: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    timeout: Duration,
+) -> Option<String> {
+    let (status, stdout, stderr) = run_isolated_probe_command(bin, args, env, timeout).await?;
+    if !status.success() {
+        return None;
+    }
+    let raw_out = stdout.trim();
+    let raw = if !raw_out.is_empty() {
+        raw_out.to_string()
+    } else {
+        stderr.trim().to_string()
+    };
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw)
+    }
 }
 
 /// 跨平台彻底回收子进程树，避免 ZeroPluginFW `$release` 遗留孤儿进程。

@@ -36,6 +36,7 @@ export { NoticeBanner, type NoticeBannerProps, type NoticeTone } from "./NoticeB
 export { PageHeader, type PageHeaderProps } from "./PageHeader";
 export { Panel, PanelBody, PanelFooter, PanelHeader } from "./Panel";
 export { Popover, type PopoverProps } from "./Popover";
+export { RuntimeBrandIcon, type RuntimeBrandIconProps } from "./RuntimeBrandIcon";
 export {
   Select,
   type SelectChangeEvent,

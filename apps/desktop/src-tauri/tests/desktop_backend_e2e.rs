@@ -29,21 +29,31 @@ async fn desktop_backend_full_workbench_lifecycle() {
     let ws_dir = dir.path().join("my_project");
     std::fs::create_dir_all(&ws_dir).unwrap();
 
-    // 0. 生产引导仅加载 4 个真实 CLI Runtime（claude-code / codex / opencode / cursor）
+    // 0. 生产引导加载全部 9 个官方 CLI Runtime（已移除 cursor，新增 agy / qoder / codebuddy / pi / grok-build / dsh）
     let clean_state = DesktopAppState::boot(clean_data, repo_root()).await.unwrap();
     let clean_rts = clean_state.svc_probe_runtimes().await.unwrap();
-    assert_eq!(clean_rts.len(), 4);
-    assert!(clean_rts.iter().any(|r| r.id == "claude-code"));
-    assert!(clean_rts.iter().any(|r| r.id == "codex"));
-    assert!(clean_rts.iter().any(|r| r.id == "opencode"));
-    assert!(clean_rts.iter().any(|r| r.id == "cursor"));
+    assert_eq!(clean_rts.len(), 9);
+    for expected in [
+        "claude-code",
+        "codex",
+        "opencode",
+        "agy",
+        "qoder",
+        "codebuddy",
+        "pi",
+        "grok-build",
+        "dsh",
+    ] {
+        assert!(clean_rts.iter().any(|r| r.id == expected));
+    }
+    assert!(!clean_rts.iter().any(|r| r.id == "cursor"));
     let clean_plugins = clean_state.svc_list_plugins();
     assert_eq!(
         clean_plugins
             .iter()
             .filter(|p| p.name.starts_with("zf.runtime."))
             .count(),
-        4
+        9
     );
     clean_state.shutdown().await;
 
@@ -527,7 +537,11 @@ async fn live_local_runtimes_real_scan_smoke() {
                 rt.runtime_id
             );
         }
-        if matches!(rt.runtime_id.as_str(), "cursor" | "opencode") && rt.status == "offline" {
+        if matches!(
+            rt.runtime_id.as_str(),
+            "opencode" | "agy" | "qoder" | "codebuddy" | "pi" | "grok-build" | "dsh"
+        ) && rt.status == "offline"
+        {
             assert!(
                 scan.map(|s| s.models.is_empty()).unwrap_or(true),
                 "offline runtime {} must not fabricate models",

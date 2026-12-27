@@ -1,6 +1,7 @@
 //! 轻量通用 ACP (Agent Client Protocol) JSON-RPC 2.0 stdio 引擎。
-//! 供 OpenCode 与 Cursor 插件共用，支持原生 mcpServers 注入、around_session_open 瞬时规则清理、
-//! session/request_permission 桥接 `zf hook pre-tool` 与长连接热续话。
+//! 供 OpenCode、Qoder、Grok Build、DeepSeek Harness (dsh) 等插件共用，支持原生 mcpServers 注入、
+//! around_session_open 瞬时规则清理、session/request_permission 桥接 `zf hook pre-tool`、
+//! 通用模型目录探测与长连接热续话。
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -14,7 +15,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, McpServerSpec, McpTransport, TokenUsage, ToolPolicySpec,
+    AgentEvent, AttachmentItem, McpServerSpec, McpTransport, ModelDescriptor, TokenUsage,
+    ToolPolicySpec,
 };
 
 use crate::proc::{configure_isolated_command, kill_process_tree};
@@ -400,7 +402,28 @@ impl AcpSessionHandle {
             .store(steering_supported, Ordering::SeqCst);
 
         // 2. session/new 或 session/load（由 ScopeCleanup 保证 around_session_open 无论成败均立即清理）
-        let mcp_arr = to_acp_mcp_servers(&cfg.mcp_servers);
+        // 按服务端 initialize.agentCapabilities.mcpCapabilities 过滤不兼容的远程传输（http / sse），
+        // 避免仅支持 stdio 或仅支持 http 的 ACP 运行时拒绝整个 session/new。
+        let mcp_caps = init_result.pointer("/agentCapabilities/mcpCapabilities");
+        let allow_http = mcp_caps
+            .and_then(|c| c.get("http"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let allow_sse = mcp_caps
+            .and_then(|c| c.get("sse"))
+            .and_then(Value::as_bool)
+            .unwrap_or(mcp_caps.is_none());
+        let filtered_mcps: Vec<McpServerSpec> = cfg
+            .mcp_servers
+            .iter()
+            .filter(|srv| match srv.transport {
+                McpTransport::Stdio => true,
+                McpTransport::Http => allow_http,
+                McpTransport::Sse => allow_sse,
+            })
+            .cloned()
+            .collect();
+        let mcp_arr = to_acp_mcp_servers(&filtered_mcps);
         let open_result: std::result::Result<(String, Value), String> = {
             let _cleanup = match around_session_open {
                 Some(hook) => Some(ScopeCleanup(Some(hook(&cfg.cwd)?))),
@@ -1558,6 +1581,378 @@ async fn evaluate_acp_permission(
     }
 
     pick_option(true)
+}
+
+/// 轻量 ACP 探测结果（用于运行时扫描阶段拉取真实模型目录与版本信息）。
+#[derive(Debug, Clone, Default)]
+pub struct AcpCatalogProbeResult {
+    pub agent_version: Option<String>,
+    pub models: Vec<ModelDescriptor>,
+    pub supports_load_session: bool,
+    pub supports_reasoning_effort: bool,
+}
+
+async fn acp_probe_rpc(
+    stdin: &mut ChildStdin,
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Option<Value> {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    });
+    let mut buf = serde_json::to_vec(&payload).ok()?;
+    buf.push(b'\n');
+    stdin.write_all(&buf).await.ok()?;
+    stdin.flush().await.ok()?;
+    while let Ok(Some(line)) = lines.next_line().await {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if val.get("id").and_then(Value::as_u64) == Some(id) {
+            if val.get("error").is_some_and(|e| !e.is_null()) {
+                return None;
+            }
+            return Some(val.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+    None
+}
+
+/// 递归收集 ACP `configOptions[].options`（兼容扁平数组与按供应商分组的嵌套 `options`）。
+fn collect_acp_config_model_options(
+    items: &[Value],
+    current_value: Option<&str>,
+    default_effort: Option<&str>,
+    supported_efforts: &[String],
+    out: &mut Vec<ModelDescriptor>,
+) {
+    for item in items {
+        if let Some(nested) = item.get("options").and_then(Value::as_array) {
+            collect_acp_config_model_options(
+                nested,
+                current_value,
+                default_effort,
+                supported_efforts,
+                out,
+            );
+            continue;
+        }
+        let Some(id) = item
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if out.iter().any(|existing| existing.id == id) {
+            continue;
+        }
+        let display_name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        out.push(ModelDescriptor {
+            id: id.to_string(),
+            display_name,
+            context_window: 0,
+            description,
+            is_default: current_value == Some(id),
+            default_reasoning_effort: default_effort.map(ToString::to_string),
+            supported_reasoning_efforts: supported_efforts.to_vec(),
+        });
+    }
+}
+
+/// 从 ACP `initialize` 或 `session/new` 响应中的 `availableModels` 块解析模型列表。
+fn parse_acp_available_models_block(block: &Value) -> Vec<ModelDescriptor> {
+    let current_id = block
+        .get("currentModelId")
+        .or_else(|| block.get("current_model_id"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let Some(arr) = block
+        .get("availableModels")
+        .or_else(|| block.get("available_models"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(id) = item
+            .get("modelId")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if out.iter().any(|existing: &ModelDescriptor| existing.id == id) {
+            continue;
+        }
+        let display_name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let context_window = item
+            .pointer("/_meta/totalContextTokens")
+            .or_else(|| item.get("contextWindow"))
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let default_reasoning_effort = item
+            .pointer("/_meta/reasoningEffort")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let mut supported_reasoning_efforts = Vec::new();
+        if let Some(eff_arr) = item
+            .pointer("/_meta/reasoningEfforts")
+            .and_then(Value::as_array)
+        {
+            for eff in eff_arr {
+                let val = eff
+                    .get("value")
+                    .or_else(|| eff.get("id"))
+                    .and_then(Value::as_str)
+                    .or_else(|| eff.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(v) = val {
+                    if !supported_reasoning_efforts.iter().any(|e| e == v) {
+                        supported_reasoning_efforts.push(v.to_string());
+                    }
+                }
+            }
+        }
+        out.push(ModelDescriptor {
+            id: id.to_string(),
+            display_name,
+            context_window,
+            description,
+            is_default: current_id == Some(id),
+            default_reasoning_effort,
+            supported_reasoning_efforts,
+        });
+    }
+    out
+}
+
+/// 从 ACP `session/new` 响应的 `configOptions` 解析模型列表与思考等级。
+fn parse_acp_config_options_catalog(result: &Value) -> (Vec<ModelDescriptor>, bool) {
+    let Some(cfg_opts) = result.get("configOptions").and_then(Value::as_array) else {
+        return (Vec::new(), false);
+    };
+    let (default_effort, supported_efforts) = cfg_opts
+        .iter()
+        .find(|o| o.get("category").and_then(Value::as_str) == Some("thought_level"))
+        .or_else(|| {
+            cfg_opts
+                .iter()
+                .find(|o| o.get("id").and_then(Value::as_str) == Some("effort"))
+        })
+        .map(|effort_opt| {
+            let def = effort_opt
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let mut vals = Vec::new();
+            if let Some(arr) = effort_opt.get("options").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(v) = item
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !vals.iter().any(|e| e == v) {
+                            vals.push(v.to_string());
+                        }
+                    }
+                }
+            }
+            (def, vals)
+        })
+        .unwrap_or((None, Vec::new()));
+
+    let Some(model_opt) = cfg_opts
+        .iter()
+        .find(|o| o.get("category").and_then(Value::as_str) == Some("model"))
+        .or_else(|| {
+            cfg_opts
+                .iter()
+                .find(|o| o.get("id").and_then(Value::as_str) == Some("model"))
+        })
+    else {
+        return (Vec::new(), !supported_efforts.is_empty());
+    };
+    let current_val = model_opt
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(options) = model_opt.get("options").and_then(Value::as_array) else {
+        return (Vec::new(), !supported_efforts.is_empty());
+    };
+    let mut models = Vec::new();
+    collect_acp_config_model_options(
+        options,
+        current_val,
+        default_effort.as_deref(),
+        &supported_efforts,
+        &mut models,
+    );
+    (models, !supported_efforts.is_empty())
+}
+
+/// 轻量 ACP 探测：执行 `initialize` 与（按需）`session/new` 拉取模型目录与版本信息，随后回收子进程树。
+pub async fn probe_acp_catalog(
+    bin: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    timeout: Duration,
+) -> Option<AcpCatalogProbeResult> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    configure_isolated_command(&mut cmd);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    let probe_fut = async {
+        let init_res = acp_probe_rpc(
+            &mut stdin,
+            &mut lines,
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": false, "writeTextFile": false },
+                    "terminal": false
+                }
+            }),
+        )
+        .await?;
+
+        let agent_version = init_res
+            .pointer("/agentInfo/version")
+            .or_else(|| init_res.pointer("/_meta/agentVersion"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let supports_load_session = init_res
+            .pointer("/agentCapabilities/loadSession")
+            .or_else(|| init_res.pointer("/agentCapabilities/load_session"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        // 优先从 initialize._meta.modelState 提取（如 Grok Build 直接在握手响应返回完整模型目录与思考等级）
+        let mut models = init_res
+            .pointer("/_meta/modelState")
+            .map(parse_acp_available_models_block)
+            .unwrap_or_default();
+        let mut supports_reasoning_effort = models
+            .iter()
+            .any(|m| !m.supported_reasoning_efforts.is_empty());
+
+        if models.is_empty() {
+            let probe_cwd = std::env::temp_dir().display().to_string();
+            if let Some(new_res) = acp_probe_rpc(
+                &mut stdin,
+                &mut lines,
+                2,
+                "session/new",
+                json!({
+                    "cwd": probe_cwd,
+                    "mcpServers": [],
+                }),
+            )
+            .await
+            {
+                let (cfg_models, cfg_has_effort) = parse_acp_config_options_catalog(&new_res);
+                if !cfg_models.is_empty() {
+                    models = cfg_models;
+                    supports_reasoning_effort = supports_reasoning_effort || cfg_has_effort;
+                } else if let Some(m_block) = new_res.get("models") {
+                    models = parse_acp_available_models_block(m_block);
+                    supports_reasoning_effort = supports_reasoning_effort
+                        || models
+                            .iter()
+                            .any(|m| !m.supported_reasoning_efforts.is_empty());
+                }
+                if let Some(sid) = new_res.get("sessionId").and_then(Value::as_str) {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(300),
+                        acp_probe_rpc(
+                            &mut stdin,
+                            &mut lines,
+                            3,
+                            "session/close",
+                            json!({ "sessionId": sid }),
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
+
+        Some(AcpCatalogProbeResult {
+            agent_version,
+            models,
+            supports_load_session,
+            supports_reasoning_effort,
+        })
+    };
+
+    let result = tokio::time::timeout(timeout, probe_fut)
+        .await
+        .ok()
+        .flatten();
+    drop(stdin);
+    kill_process_tree(&mut child).await;
+    result
 }
 
 #[cfg(test)]

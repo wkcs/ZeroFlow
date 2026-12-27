@@ -23,6 +23,7 @@ import {
   PanelBody,
   PanelFooter,
   PanelHeader,
+  RuntimeBrandIcon,
   Select,
   Switch,
   toast,
@@ -227,7 +228,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
               <EmptyState
                 icon={<Cpu size={18} strokeWidth={1.5} />}
                 title="未检测到可用运行时"
-                description={`支持 Claude Code、Codex、OpenCode 与 Cursor。`}
+                description="支持 Claude Code、Codex、OpenCode、Antigravity、Qoder、CodeBuddy、Pi、Grok Build 与 DeepSeek Harness (dsh)。"
                 action={
                   <Button
                     variant="primary"
@@ -258,6 +259,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
                     selected={isSelected}
                     muted={!rt.enabled}
                     onClick={() => setSelectedId(rt.runtime_id)}
+                    leading={<RuntimeBrandIcon runtimeId={rt.runtime_id} size={15} />}
                     title={rt.display_name}
                     subtitle={
                       <span className="zf-mono">
@@ -313,6 +315,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
           {selected ? (
             <>
               <PanelHeader
+                icon={<RuntimeBrandIcon runtimeId={selected.runtime_id} size={15} />}
                 title={`${selected.display_name} (${selected.runtime_id})`}
                 actions={
                   <Badge variant={STATUS_META[selected.status].variant} dot>

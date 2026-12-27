@@ -148,7 +148,7 @@ export const en = {
   "runtimes.availableModels": "Models ({count})",
   "runtimes.default": "Default",
   "runtimes.empty": "No runtimes detected",
-  "runtimes.emptyDesc": "Supports Claude Code, Codex, OpenCode, and Cursor.",
+  "runtimes.emptyDesc": "Supports Claude Code, Codex, OpenCode, Antigravity, Qoder, CodeBuddy, Pi, Grok Build, and DeepSeek Harness (dsh).",
   "runtimes.selectHint": "Select a runtime",
 
   // Agents

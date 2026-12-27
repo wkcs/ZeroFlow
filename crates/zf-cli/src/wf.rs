@@ -579,7 +579,12 @@ pub fn wf_assets(
         ("claude-code", &["claude", "claude.cmd", "claude.exe"][..]),
         ("opencode", &["opencode", "opencode.cmd", "opencode.exe"][..]),
         ("codex", &["codex", "codex.cmd", "codex.exe"][..]),
-        ("cursor-cli", &["cursor-agent", "cursor-agent.cmd", "cursor-agent.exe"][..]),
+        ("agy", &["agy", "agy.cmd", "agy.exe"][..]),
+        ("qoder", &["qodercli", "qoderclicn", "qodercli.exe"][..]),
+        ("codebuddy", &["codebuddy", "codebuddy.cmd", "codebuddy.exe"][..]),
+        ("pi", &["pi", "pi.cmd", "pi.exe"][..]),
+        ("grok-build", &["grok", "grok.cmd", "grok.exe"][..]),
+        ("dsh", &["dsh", "dsh.cmd", "dsh.exe"][..]),
     ] {
         let ready = bins.iter().any(|b| {
             std::process::Command::new(b)

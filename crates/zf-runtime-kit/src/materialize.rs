@@ -1,4 +1,4 @@
-//! 四大运行时配置与 Hook 方言纯函数翻译器，以及 Codex Hook Trust Hash 计算器。
+//! 运行时配置与 Hook 方言纯函数翻译器，以及 Codex Hook Trust Hash 计算器。
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -559,48 +559,6 @@ export default async function ZeroFlowHookPlugin() {{
     )
 }
 
-/// 渲染 Cursor `hooks.json` version 1（扁平 `{ "command": "..." }`）。
-pub fn render_cursor_hooks_json(hooks: &[HookSpec]) -> Value {
-    let mut map: Map<String, Value> = Map::new();
-    let push_cmd = |map: &mut Map<String, Value>, key: &str, cmd: String| {
-        map.entry(key.to_string())
-            .or_insert_with(|| Value::Array(Vec::new()))
-            .as_array_mut()
-            .unwrap()
-            .push(json!({ "command": cmd }));
-    };
-
-    for h in hooks {
-        let cmd = shell_join_command(&h.command, &h.args);
-        match h.event {
-            HookEventKind::PreToolUse => {
-                push_cmd(&mut map, "beforeShellExecution", cmd.clone());
-                push_cmd(&mut map, "beforeMCPExecution", cmd);
-            }
-            HookEventKind::PostToolUse => {
-                push_cmd(&mut map, "afterFileEdit", cmd);
-            }
-            HookEventKind::SessionStart => {
-                push_cmd(&mut map, "sessionStart", cmd);
-            }
-            HookEventKind::PreCompact => {}
-        }
-    }
-
-    json!({
-        "version": 1,
-        "hooks": map,
-    })
-}
-
-/// 生成 Cursor `around_session_open` 瞬时规则 `.mdc` 文件内容（打开即删）。
-pub fn render_cursor_temp_rule_mdc(system_prompt: &str) -> String {
-    format!(
-        "---\ndescription: ZeroFlow session instructions (ephemeral)\nalwaysApply: true\n---\n\n{}\n",
-        system_prompt.trim()
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -979,7 +937,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_cursor_and_opencode_hook_renderers_produce_expected_dialects() {
+    fn claude_and_opencode_hook_renderers_produce_expected_dialects() {
         let hooks = vec![
             sample_hook(HookEventKind::PreToolUse, Some("*"), "pre-tool"),
             sample_hook(
@@ -1001,19 +959,10 @@ mod tests {
         assert_eq!(claude["hooks"]["SessionStart"][0]["matcher"], "compact|resume|clear");
         assert_eq!(claude["permissions"]["deny"][0], "AskUserQuestion");
 
-        let cursor = render_cursor_hooks_json(&hooks);
-        assert_eq!(cursor["version"], 1);
-        assert!(cursor["hooks"]["beforeShellExecution"].as_array().unwrap().len() == 1);
-        assert!(cursor["hooks"].get("stop").is_none());
-
         let js = render_opencode_hook_plugin_js(&hooks);
         assert!(js.contains("execFileSync"));
         assert!(js.contains("ZF_RUNTIME: 'opencode'"));
         assert!(js.contains("tool.execute.before"));
         assert!(!js.contains("session.idle"));
-
-        let mdc = render_cursor_temp_rule_mdc("你是架构师");
-        assert!(mdc.contains("alwaysApply: true"));
-        assert!(mdc.contains("你是架构师"));
     }
 }

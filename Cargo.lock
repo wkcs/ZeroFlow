@@ -5277,10 +5277,15 @@ dependencies = [
  "zf-market-git",
  "zf-market-local",
  "zf-notifier-desktop",
+ "zf-runtime-agy",
  "zf-runtime-claude",
+ "zf-runtime-codebuddy",
  "zf-runtime-codex",
- "zf-runtime-cursor",
+ "zf-runtime-dsh",
+ "zf-runtime-grok-build",
  "zf-runtime-opencode",
+ "zf-runtime-pi",
+ "zf-runtime-qoder",
  "zf-store",
  "zf-vault",
  "zf-vcs-git",
@@ -5370,7 +5375,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "zf-runtime-agy"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "zf-contracts",
+ "zf-runtime-kit",
+ "zpf-codec",
+ "zpf-sdk",
+]
+
+[[package]]
 name = "zf-runtime-claude"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "zf-contracts",
+ "zf-runtime-kit",
+ "zpf-codec",
+ "zpf-sdk",
+]
+
+[[package]]
+name = "zf-runtime-codebuddy"
 version = "0.1.0"
 dependencies = [
  "serde_json",
@@ -5399,7 +5432,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "zf-runtime-cursor"
+name = "zf-runtime-dsh"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "zf-contracts",
+ "zf-runtime-kit",
+ "zpf-codec",
+ "zpf-sdk",
+]
+
+[[package]]
+name = "zf-runtime-grok-build"
 version = "0.1.0"
 dependencies = [
  "serde_json",
@@ -5430,6 +5477,34 @@ dependencies = [
 
 [[package]]
 name = "zf-runtime-opencode"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "zf-contracts",
+ "zf-runtime-kit",
+ "zpf-codec",
+ "zpf-sdk",
+]
+
+[[package]]
+name = "zf-runtime-pi"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "zf-contracts",
+ "zf-runtime-kit",
+ "zpf-codec",
+ "zpf-sdk",
+]
+
+[[package]]
+name = "zf-runtime-qoder"
 version = "0.1.0"
 dependencies = [
  "serde_json",

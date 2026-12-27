@@ -1,7 +1,7 @@
 schema = 1
 
 [plugin]
-name = "zf.runtime.cursor"
+name = "zf.runtime.dsh"
 version = "0.1.0"
 publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
 
@@ -13,4 +13,4 @@ loader = "native"
 
 [[provides]]
 interface = "zeroflow.runtime/adapter@2.0.0"
-attributes = { runtime = "cursor" }
+attributes = { runtime = "dsh" }

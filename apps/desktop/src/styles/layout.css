@@ -6300,20 +6300,22 @@
   z-index: calc(var(--zf-z-popover) + 10);
 }
 
+.zf-rt-brand-icon {
+  flex-shrink: 0;
+  display: inline-block;
+}
+
 .zf-rt-brand-icon.is-claude {
   color: #d97757;
 }
 
-.zf-rt-brand-icon.is-codex {
+.zf-rt-brand-icon.is-codex,
+.zf-rt-brand-icon.is-opencode,
+.zf-rt-brand-icon.is-qoder,
+.zf-rt-brand-icon.is-pi,
+.zf-rt-brand-icon.is-grok,
+.zf-rt-brand-icon.is-dsh {
   color: var(--zf-text-primary);
-}
-
-.zf-rt-brand-icon.is-cursor {
-  color: #3b82f6;
-}
-
-.zf-rt-brand-icon.is-opencode {
-  color: var(--zf-ok);
 }
 
 .zf-rt-brand-icon.is-default {

@@ -1,5 +1,5 @@
 [package]
-name = "zf-runtime-cursor"
+name = "zf-runtime-qoder"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true

@@ -1,4 +1,4 @@
-//! ZeroPluginFW 微内核嵌入宿主：加载安全 Hook、VCS、4 大 Runtime 及工作流市场插件。
+//! ZeroPluginFW 微内核嵌入宿主：加载安全 Hook、VCS、全部官方 Runtime 及工作流市场插件。
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -226,10 +226,15 @@ catalogs = ["dir:./plugins"]
 "zeroflow.notifier"   = {{ version = "^1.0", publisher = "zeroflow" }}
 "zf.hook.builtin"     = {{ version = "^0.1", publisher = "zeroflow" }}
 "zf.vcs.git"          = {{ version = "^0.1", publisher = "zeroflow" }}
-"zf.runtime.claude"   = {{ version = "^0.1", publisher = "zeroflow" }}
-"zf.runtime.codex"    = {{ version = "^0.1", publisher = "zeroflow" }}
-"zf.runtime.opencode" = {{ version = "^0.1", publisher = "zeroflow" }}
-"zf.runtime.cursor"   = {{ version = "^0.1", publisher = "zeroflow" }}
+"zf.runtime.claude"     = {{ version = "^0.1", publisher = "zeroflow" }}
+"zf.runtime.codex"      = {{ version = "^0.1", publisher = "zeroflow" }}
+"zf.runtime.opencode"   = {{ version = "^0.1", publisher = "zeroflow" }}
+"zf.runtime.agy"        = {{ version = "^0.1", publisher = "zeroflow" }}
+"zf.runtime.qoder"      = {{ version = "^0.1", publisher = "zeroflow" }}
+"zf.runtime.codebuddy"  = {{ version = "^0.1", publisher = "zeroflow" }}
+"zf.runtime.pi"         = {{ version = "^0.1", publisher = "zeroflow" }}
+"zf.runtime.grok-build" = {{ version = "^0.1", publisher = "zeroflow" }}
+"zf.runtime.dsh"        = {{ version = "^0.1", publisher = "zeroflow" }}
 "zf.market.local"     = {{ version = "^0.1", publisher = "zeroflow", config = {{ catalog_dir = "{mkt_escaped}" }} }}
 "zf.market.git"       = {{ version = "^0.1", publisher = "zeroflow", config = {{ cache_dir = "{git_mkt_escaped}" }} }}
 "zf.checker.builtin"  = {{ version = "^0.1", publisher = "zeroflow" }}
@@ -264,7 +269,12 @@ catalogs = ["dir:./plugins"]
             .static_plugin(&zf_runtime_claude::PLUGIN)
             .static_plugin(&zf_runtime_codex::PLUGIN)
             .static_plugin(&zf_runtime_opencode::PLUGIN)
-            .static_plugin(&zf_runtime_cursor::PLUGIN)
+            .static_plugin(&zf_runtime_agy::PLUGIN)
+            .static_plugin(&zf_runtime_qoder::PLUGIN)
+            .static_plugin(&zf_runtime_codebuddy::PLUGIN)
+            .static_plugin(&zf_runtime_pi::PLUGIN)
+            .static_plugin(&zf_runtime_grok_build::PLUGIN)
+            .static_plugin(&zf_runtime_dsh::PLUGIN)
             .static_plugin(&zf_market_local::PLUGIN)
             .static_plugin(&zf_market_git::PLUGIN)
             .static_plugin(&zf_checker_builtin::PLUGIN)
@@ -445,9 +455,29 @@ fn classify_plugin(name: &str) -> (&'static str, &'static str) {
             "runtime_adapter",
             "提供 OpenCode CLI 隔离适配能力（需本机安装 opencode CLI）",
         ),
-        "zf.runtime.cursor" => (
+        "zf.runtime.agy" => (
             "runtime_adapter",
-            "提供 Cursor Agent CLI 适配能力（需本机安装 cursor-agent）",
+            "提供 Google Antigravity CLI 流式适配能力（需本机安装 agy CLI）",
+        ),
+        "zf.runtime.qoder" => (
+            "runtime_adapter",
+            "提供 Qoder CLI ACP 适配能力（需本机安装 qodercli / qoderclicn）",
+        ),
+        "zf.runtime.codebuddy" => (
+            "runtime_adapter",
+            "提供腾讯 CodeBuddy CLI 流式适配能力（需本机安装 codebuddy CLI）",
+        ),
+        "zf.runtime.pi" => (
+            "runtime_adapter",
+            "提供 Pi Coding Agent RPC 适配能力（需本机安装 pi CLI）",
+        ),
+        "zf.runtime.grok-build" => (
+            "runtime_adapter",
+            "提供 xAI Grok Build CLI ACP 适配能力（需本机安装 grok CLI）",
+        ),
+        "zf.runtime.dsh" => (
+            "runtime_adapter",
+            "提供 DeepSeek Harness (dsh) ACP 适配能力（需本机安装 dsh CLI）",
         ),
         "zf.hook.builtin" => (
             "hook",
@@ -483,16 +513,29 @@ mod tests {
     use zf_contracts::zeroflow_hook::types::{HookContext, HookDecision, ToolInvocation};
 
     #[tokio::test]
-    async fn zpf_host_boots_all_four_runtimes_and_enforces_hooks() {
+    async fn zpf_host_boots_all_runtimes_and_enforces_hooks() {
         let dir = tempfile::tempdir().unwrap();
         let host = ZeroFlowZpfHost::boot(dir.path(), dir.path()).await.unwrap();
 
         let runtimes = host.probe_all_runtimes().await.unwrap();
-        assert_eq!(runtimes.len(), 4);
-        assert!(runtimes.iter().any(|r| r.id == "claude-code"));
-        assert!(runtimes.iter().any(|r| r.id == "codex"));
-        assert!(runtimes.iter().any(|r| r.id == "opencode"));
-        assert!(runtimes.iter().any(|r| r.id == "cursor"));
+        assert_eq!(runtimes.len(), 9);
+        for expected in [
+            "claude-code",
+            "codex",
+            "opencode",
+            "agy",
+            "qoder",
+            "codebuddy",
+            "pi",
+            "grok-build",
+            "dsh",
+        ] {
+            assert!(
+                runtimes.iter().any(|r| r.id == expected),
+                "缺少运行时 {expected}"
+            );
+        }
+        assert!(!runtimes.iter().any(|r| r.id == "cursor"));
         assert_eq!(host.market_clients().unwrap().len(), 2);
         assert_eq!(host.checker_clients().unwrap().len(), 1);
         assert_eq!(host.notifier_clients().unwrap().len(), 1);

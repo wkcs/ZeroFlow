@@ -13,7 +13,6 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
-  Cpu,
   Image as ImageIcon,
   Pencil,
   Plus,
@@ -24,7 +23,6 @@ import {
   SquareCode,
   SquareTerminal,
   Star,
-  Terminal,
   Trash2,
   Upload,
   X,
@@ -38,7 +36,7 @@ import type {
   SharedSkill,
   SlashCommandDescriptor,
 } from "../../types";
-import { Card, Popover } from "../ui";
+import { Card, Popover, RuntimeBrandIcon } from "../ui";
 import { AttachmentFileIcon, classifyAttachment } from "./ChatAttachmentChips";
 import { ChatAttachmentPreviewModal } from "./ChatAttachmentPreviewModal";
 import {
@@ -148,77 +146,6 @@ function formatEffortDisplay(effort: string): string {
     default:
       return effort[0].toUpperCase() + effort.slice(1);
   }
-}
-
-function RuntimeBrandIcon({ runtimeId, size = 16 }: { runtimeId: string; size?: number }) {
-  const lower = runtimeId.toLowerCase();
-  if (lower.includes("claude")) {
-    return (
-      <svg
-        width={size}
-        height={size}
-        viewBox="0 0 24 24"
-        fill="none"
-        className="zf-rt-brand-icon is-claude"
-        aria-hidden="true"
-      >
-        <path
-          d="M12 2.5v19M2.5 12h19M5.28 5.28l13.44 13.44M18.72 5.28L5.28 18.72M8.36 3.22l7.28 17.56M20.78 8.36L3.22 15.64"
-          stroke="currentColor"
-          strokeWidth="2.1"
-          strokeLinecap="round"
-        />
-      </svg>
-    );
-  }
-  if (lower.includes("codex") || lower.includes("openai")) {
-    return (
-      <svg
-        width={size}
-        height={size}
-        viewBox="0 0 24 24"
-        fill="none"
-        className="zf-rt-brand-icon is-codex"
-        aria-hidden="true"
-      >
-        <path
-          d="M12 3.2a4.4 4.4 0 0 1 3.84 2.26 4.4 4.4 0 0 1 4.1 6.08 4.4 4.4 0 0 1-2.18 6.96 4.4 4.4 0 0 1-5.76 2.3 4.4 4.4 0 0 1-5.76-2.3 4.4 4.4 0 0 1-2.18-6.96 4.4 4.4 0 0 1 4.1-6.08A4.4 4.4 0 0 1 12 3.2Z"
-          stroke="currentColor"
-          strokeWidth="1.65"
-          strokeLinejoin="round"
-        />
-        <path
-          d="M12 7.4v9.2M8 9.7l8 4.6M16 9.7l-8 4.6"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          strokeLinecap="round"
-        />
-      </svg>
-    );
-  }
-  if (lower.includes("cursor")) {
-    return (
-      <svg
-        width={size}
-        height={size}
-        viewBox="0 0 24 24"
-        fill="none"
-        className="zf-rt-brand-icon is-cursor"
-        aria-hidden="true"
-      >
-        <path
-          d="M12 3L4.5 20.5 12 16l7.5 4.5L12 3z"
-          stroke="currentColor"
-          strokeWidth="1.9"
-          strokeLinejoin="round"
-        />
-      </svg>
-    );
-  }
-  if (lower.includes("opencode")) {
-    return <Terminal size={size - 1} className="zf-rt-brand-icon is-opencode" aria-hidden="true" />;
-  }
-  return <Cpu size={size - 1} className="zf-rt-brand-icon is-default" aria-hidden="true" />;
 }
 
 function readFileAsBase64(file: File): Promise<string> {

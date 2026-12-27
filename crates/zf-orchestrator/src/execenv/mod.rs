@@ -216,21 +216,75 @@ pub fn default_capability_for_adapter(adapter_id: &str) -> RuntimeCapability {
                 pre_compact: false,
             },
         }
-    } else if norm.contains("cursor") {
+    } else if norm == "agy" || norm.contains("antigravity") {
         RuntimeCapability {
-            transport: TransportMode::OneShotCli,
+            transport: TransportMode::NativeStream,
             supports_resume: true,
             supports_followup: false,
             supports_mcp: false,
             supports_tool_policy: true,
-            supports_reasoning_effort: false,
+            supports_reasoning_effort: true,
             supports_compact: false,
             skill_delivery: SkillDeliveryMode::PromptIndexOnly,
             instructions_each_start: true,
             hooks: HookCapabilities {
-                pre_tool_use: true,
-                post_tool_use: true,
-                session_start: true,
+                pre_tool_use: false,
+                post_tool_use: false,
+                session_start: false,
+                pre_compact: false,
+            },
+        }
+    } else if norm.contains("codebuddy") {
+        RuntimeCapability {
+            transport: TransportMode::NativeStream,
+            supports_resume: true,
+            supports_followup: true,
+            supports_mcp: true,
+            supports_tool_policy: true,
+            supports_reasoning_effort: true,
+            supports_compact: false,
+            skill_delivery: SkillDeliveryMode::NativeRoots,
+            instructions_each_start: true,
+            hooks: HookCapabilities {
+                pre_tool_use: false,
+                post_tool_use: false,
+                session_start: false,
+                pre_compact: false,
+            },
+        }
+    } else if norm == "pi" {
+        RuntimeCapability {
+            transport: TransportMode::AppServer,
+            supports_resume: true,
+            supports_followup: true,
+            supports_mcp: false,
+            supports_tool_policy: true,
+            supports_reasoning_effort: true,
+            supports_compact: true,
+            skill_delivery: SkillDeliveryMode::NativeRoots,
+            instructions_each_start: true,
+            hooks: HookCapabilities {
+                pre_tool_use: false,
+                post_tool_use: false,
+                session_start: false,
+                pre_compact: false,
+            },
+        }
+    } else if norm.contains("qoder") || norm.contains("grok") || norm == "dsh" {
+        RuntimeCapability {
+            transport: TransportMode::Acp,
+            supports_resume: true,
+            supports_followup: true,
+            supports_mcp: true,
+            supports_tool_policy: true,
+            supports_reasoning_effort: norm.contains("grok"),
+            supports_compact: false,
+            skill_delivery: SkillDeliveryMode::PromptIndexOnly,
+            instructions_each_start: true,
+            hooks: HookCapabilities {
+                pre_tool_use: false,
+                post_tool_use: false,
+                session_start: false,
                 pre_compact: false,
             },
         }
@@ -857,7 +911,7 @@ mod tests {
     fn exec_spec_builder_prunes_hooks_and_mcp_strictly_by_runtime_capability() {
         let tmp = tempfile::tempdir().unwrap();
         let mut eff = zf_contracts::dsl::EffectiveNodeConfig::default();
-        eff.runtime = "cursor".into();
+        eff.runtime = "qoder".into();
         eff.custom_hooks.push(zf_contracts::agent::AgentHookConfig {
             id: "custom-pre".into(),
             kind: zf_contracts::agent::AgentHookKind::Command,
@@ -1106,19 +1160,21 @@ mod tests {
         assert!(opencode_fallback.hooks.session_start);
         assert!(!opencode_fallback.hooks.pre_compact);
 
-        let cursor_fallback = resolve_runtime_capability("cursor", None);
-        assert_eq!(cursor_fallback.transport, TransportMode::OneShotCli);
-        assert!(!cursor_fallback.supports_mcp);
-        assert!(cursor_fallback.supports_tool_policy);
+        let qoder_fallback = resolve_runtime_capability("qoder", None);
+        assert_eq!(qoder_fallback.transport, TransportMode::Acp);
+        assert!(qoder_fallback.supports_mcp);
+        assert!(qoder_fallback.supports_tool_policy);
         assert_eq!(
-            cursor_fallback.skill_delivery,
+            qoder_fallback.skill_delivery,
             SkillDeliveryMode::PromptIndexOnly
         );
-        assert!(cursor_fallback.instructions_each_start);
-        assert!(cursor_fallback.hooks.pre_tool_use);
-        assert!(cursor_fallback.hooks.post_tool_use);
-        assert!(cursor_fallback.hooks.session_start);
-        assert!(!cursor_fallback.hooks.pre_compact);
+        assert!(qoder_fallback.instructions_each_start);
+
+        let pi_fallback = resolve_runtime_capability("pi", None);
+        assert_eq!(pi_fallback.transport, TransportMode::AppServer);
+        assert!(!pi_fallback.supports_mcp);
+        assert!(pi_fallback.supports_compact);
+        assert_eq!(pi_fallback.skill_delivery, SkillDeliveryMode::NativeRoots);
 
         let unknown_fallback = resolve_runtime_capability("unknown-cli", None);
         assert!(!unknown_fallback.supports_mcp);
