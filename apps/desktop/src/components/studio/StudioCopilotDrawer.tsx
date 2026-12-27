@@ -34,6 +34,7 @@ import {
   inferToolKind,
   type ChatAttachment,
   type LiveStreamingTurn,
+  type QueuedFollowupItem,
   type ToolCallItem,
 } from "../chat/chatTypes";
 import { Badge, Button, toast } from "../ui";
@@ -156,13 +157,13 @@ function computeVisualGraphDiff(
         details.push(`人工门禁: ${prev.review_gate ? "开" : "关"} → ${n.review_gate ? "开" : "关"}`);
       }
       if ((prev.agent || "") !== (n.agent || "")) {
-        details.push(`Agent: ${prev.agent || "继承"} → ${n.agent || "继承"}`);
+        details.push(`Agent: ${prev.agent || "跟随会话"} → ${n.agent || "跟随会话"}`);
       }
       if ((prev.runtime || "") !== (n.runtime || "")) {
-        details.push(`Runtime: ${prev.runtime || "继承"} → ${n.runtime || "继承"}`);
+        details.push(`Runtime: ${prev.runtime || "跟随会话"} → ${n.runtime || "跟随会话"}`);
       }
       if ((prev.model || "") !== (n.model || "")) {
-        details.push(`Model: ${prev.model || "继承"} → ${n.model || "继承"}`);
+        details.push(`Model: ${prev.model || "跟随会话"} → ${n.model || "跟随会话"}`);
       }
       if ((prev.worktree || "inherit") !== (n.worktree || "inherit")) {
         details.push(`Worktree: ${prev.worktree || "inherit"} → ${n.worktree || "inherit"}`);
@@ -407,6 +408,8 @@ export function StudioCopilotDrawer({
   const [messages, setMessages] = useState<TranscriptItemRecord[]>([]);
   const [liveTurn, setLiveTurn] = useState<LiveStreamingTurn | null>(null);
   const [isBusy, setIsBusy] = useState(false);
+  const [queuedMessages, setQueuedMessages] = useState<QueuedFollowupItem[]>([]);
+  const interruptedByUserRef = useRef(false);
   const [workspaceDir, setWorkspaceDir] = useState<string>(
     "~/.zeroflow/studio_workspace"
   );
@@ -496,6 +499,7 @@ export function StudioCopilotDrawer({
     async ({ text, attachments }: { text: string; attachments: ChatAttachment[] }) => {
       const trimmed = text.trim();
       if (!trimmed || isBusy) return;
+      interruptedByUserRef.current = false;
 
       appendMessage("human", trimmed, { attachments });
       setIsBusy(true);
@@ -590,13 +594,40 @@ export function StudioCopilotDrawer({
     [appendMessage, currentYaml, isBusy, selectedEffort, selectedModelId, selectedRuntimeId, sessionId]
   );
 
+  // 当前轮次结束后自动发出编排助手队列中的下一条追加消息
+  useEffect(() => {
+    if (!isBusy && queuedMessages.length > 0 && !interruptedByUserRef.current) {
+      const [nextItem, ...rest] = queuedMessages;
+      setQueuedMessages(rest);
+      void handleSend({ text: nextItem.text, attachments: nextItem.attachments });
+    }
+  }, [isBusy, queuedMessages, handleSend]);
+
+  const handleQueueMessage = useCallback(
+    (payload: { text: string; attachments: ChatAttachment[] }) => {
+      interruptedByUserRef.current = false;
+      setQueuedMessages((prev) => [
+        ...prev,
+        {
+          id: `studio-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          text: payload.text,
+          attachments: payload.attachments,
+          createdAt: Date.now(),
+        },
+      ]);
+    },
+    []
+  );
+
   const handleInterrupt = useCallback(() => {
+    interruptedByUserRef.current = true;
     void api.studioCopilotInterrupt(sessionId).catch(() => {});
   }, [sessionId]);
 
   const handleResetSession = useCallback(async () => {
     await api.studioCopilotReset(sessionId).catch(() => {});
     setMessages([]);
+    setQueuedMessages([]);
     setLiveTurn(null);
     setProposal(null);
     setProposalExpanded(false);
@@ -877,6 +908,11 @@ export function StudioCopilotDrawer({
               onClearSession={handleResetSession}
               onInterrupt={handleInterrupt}
               isBusy={isBusy}
+              queuedMessages={queuedMessages}
+              onQueueMessage={handleQueueMessage}
+              onRemoveQueued={(id) =>
+                setQueuedMessages((prev) => prev.filter((q) => q.id !== id))
+              }
             />
           </div>
         </div>

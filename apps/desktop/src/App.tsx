@@ -1667,7 +1667,6 @@ export function App() {
       <WorkspaceConfigModal
         open={configWsTarget !== null}
         workspace={configWsTarget}
-        runtimeConfigs={runtimeConfigs}
         sharedSkills={sharedSkills}
         sharedMcps={sharedMcps}
         onClose={() => setConfigWsTarget(null)}

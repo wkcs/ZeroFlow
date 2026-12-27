@@ -30,10 +30,18 @@ use zpf_sdk::prelude::*;
 /// Claude Code 命令行内联 `--append-system-prompt` 字节上限；超过该上限或包含控制字符时改写文件。
 const CLAUDE_INLINE_SYSTEM_PROMPT_MAX_BYTES: usize = 32_768;
 
+/// Claude Code 长连接单轮/多轮 stdin 状态机（单一互斥锁保护，确保 `send_followup` 与 `result` 终结无竞态）。
+struct ClaudeTurnState {
+    stdin: Option<tokio::process::ChildStdin>,
+    pending_turns: usize,
+    closed: bool,
+}
+
 struct ClaudeSession {
     req: ExecRequest,
     binary: String,
     child: Arc<Mutex<Option<tokio::process::Child>>>,
+    turn_state: Arc<Mutex<ClaudeTurnState>>,
 }
 
 /// 当调用方未提供 `stage_dir` 时创建的兜底临时目录守卫，会话结束时自动回收。
@@ -143,8 +151,14 @@ pub fn prepare_claude_launch(req: &ExecRequest) -> std::result::Result<PreparedC
         (dir, guard)
     };
 
-    let (use_stream_json_input, stdin_bytes) =
-        build_claude_stdin_payload(&req.prompt, &req.attachments);
+    // 普通对话默认开启 `--input-format stream-json` 以支持运行中 `send_followup` 实时追加消息；
+    // 原生斜杠命令（如 `/compact`）在无图片附件时继续使用纯文本 stdin，避免影响 CLI 内部命令解析。
+    let is_native_slash = req.prompt.trim_start().starts_with('/');
+    let (use_stream_json_input, stdin_bytes) = if is_native_slash && req.attachments.is_empty() {
+        build_claude_stdin_payload(&req.prompt, &req.attachments)
+    } else {
+        (true, build_claude_stream_json_user_line(&req.prompt, &req.attachments))
+    };
 
     let mut args: Vec<String> = vec![
         "-p".into(),
@@ -417,9 +431,26 @@ impl AgentSessionResource for ClaudeSession {
             }
         };
 
-        // 通过 stdin 写入 prompt（含图片时采用 stream-json 多模态协议）并立即关闭，避免 Windows 32KB 命令行限制且保持非交互隔离
+        // 通过 stdin 写入首条 prompt：
+        // - stream-json 模式：保持 stdin 打开交由 `turn_state` 管理，支持运行中通过 `send_followup` 实时追加消息；
+        // - 纯文本模式（如原生斜杠命令）：写完立即关闭 stdin 触发单轮执行。
         let stdin_bytes = launch.stdin_bytes;
-        if let Some(mut stdin) = spawned.stdin.take() {
+        if launch.use_stream_json_input {
+            if let Some(mut stdin) = spawned.stdin.take() {
+                if let Err(e) = stdin.write_all(&stdin_bytes).await {
+                    let _ = out
+                        .send(&AgentEvent::Failed(format!("写入 Claude stdin 失败: {e}")))
+                        .await;
+                    let _ = out.end();
+                    return Ok(());
+                }
+                let _ = stdin.flush().await;
+                let mut state = self.turn_state.lock().await;
+                state.stdin = Some(stdin);
+                state.pending_turns = 1;
+                state.closed = false;
+            }
+        } else if let Some(mut stdin) = spawned.stdin.take() {
             tokio::spawn(async move {
                 let _ = stdin.write_all(&stdin_bytes).await;
                 let _ = stdin.shutdown().await;
@@ -735,9 +766,42 @@ impl AgentSessionResource for ClaudeSession {
                                     format!("Claude Code 执行失败 ({subtype})")
                                 }
                             });
+                        {
+                            let mut state = self.turn_state.lock().await;
+                            state.closed = true;
+                            state.pending_turns = 0;
+                            let _ = state.stdin.take();
+                        }
                         last_error = Some(fail_msg.clone());
                         let _ = out.send(&AgentEvent::Failed(fail_msg)).await;
-                    } else if summary.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                        completed_sent = true;
+                        break;
+                    }
+
+                    // stream-json 模式下检查是否已有运行中追加的 followup 轮次等待处理
+                    let has_more_turns = if launch.use_stream_json_input {
+                        let mut state = self.turn_state.lock().await;
+                        state.pending_turns = state.pending_turns.saturating_sub(1);
+                        if state.pending_turns > 0 {
+                            true
+                        } else {
+                            state.closed = true;
+                            let _ = state.stdin.take();
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if has_more_turns {
+                        if streamed_text_in_turn {
+                            let _ = out.send(&AgentEvent::TextDelta("\n\n".to_string())).await;
+                        }
+                        streamed_text_in_turn = false;
+                        streamed_thinking_in_turn = false;
+                        continue;
+                    }
+
+                    if summary.as_deref().is_some_and(|s| !s.trim().is_empty()) {
                         let _ = out.send(&AgentEvent::Completed(summary)).await;
                     } else if saw_local_or_compact_output {
                         let _ = out.send(&AgentEvent::Completed(None)).await;
@@ -748,6 +812,14 @@ impl AgentSessionResource for ClaudeSession {
                     break;
                 }
             }
+        }
+
+        // 确保退出循环后关闭 stdin，避免子进程阻塞等待输入
+        {
+            let mut state = self.turn_state.lock().await;
+            state.closed = true;
+            state.pending_turns = 0;
+            let _ = state.stdin.take();
         }
 
         let exit_status = if let Some(mut c) = self.child.lock().await.take() {
@@ -789,15 +861,36 @@ impl AgentSessionResource for ClaudeSession {
 
     async fn send_followup(
         &self,
-        _message: String,
-        _attachments: Vec<AttachmentItem>,
+        message: String,
+        attachments: Vec<AttachmentItem>,
     ) -> Result<WitResult<(), String>> {
-        Ok(WitResult::Err(
-            "Claude Code 非交互单轮会话请通过 `--resume` 发起下一回合".into(),
-        ))
+        let payload = build_claude_stream_json_user_line(&message, &attachments);
+        let mut state = self.turn_state.lock().await;
+        if state.closed {
+            return Ok(WitResult::Err("Claude Code 当前回合已结束".into()));
+        }
+        let Some(stdin) = state.stdin.as_mut() else {
+            return Ok(WitResult::Err(
+                "Claude Code 当前会话未开启流式输入，请等待本轮结束后续跑".into(),
+            ));
+        };
+        if let Err(e) = stdin.write_all(&payload).await {
+            return Ok(WitResult::Err(format!("写入 Claude 追加消息失败: {e}")));
+        }
+        if let Err(e) = stdin.flush().await {
+            return Ok(WitResult::Err(format!("刷新 Claude 追加消息失败: {e}")));
+        }
+        state.pending_turns += 1;
+        Ok(WitResult::Ok(()))
     }
 
     async fn interrupt(&self) -> Result<WitResult<(), String>> {
+        {
+            let mut state = self.turn_state.lock().await;
+            state.closed = true;
+            state.pending_turns = 0;
+            let _ = state.stdin.take();
+        }
         if let Some(mut c) = self.child.lock().await.take() {
             kill_process_tree(&mut c).await;
         }
@@ -805,6 +898,12 @@ impl AgentSessionResource for ClaudeSession {
     }
 
     async fn on_release(&self) {
+        {
+            let mut state = self.turn_state.lock().await;
+            state.closed = true;
+            state.pending_turns = 0;
+            let _ = state.stdin.take();
+        }
         if let Some(mut c) = self.child.lock().await.take() {
             kill_process_tree(&mut c).await;
         }
@@ -854,6 +953,11 @@ impl Adapter for ClaudeRuntimeImpl {
             req,
             binary,
             child: Arc::new(Mutex::new(None)),
+            turn_state: Arc::new(Mutex::new(ClaudeTurnState {
+                stdin: None,
+                pending_turns: 0,
+                closed: false,
+            })),
         });
         Ok(WitResult::Ok(session))
     }
@@ -1417,6 +1521,48 @@ fn encode_base64(bytes: &[u8]) -> String {
         i += 3;
     }
     out
+}
+
+/// 构造单行 Claude Code `--input-format stream-json` 用户消息（纯文本与图片附件统一封装为 NDJSON 行）。
+fn build_claude_stream_json_user_line(prompt: &str, attachments: &[AttachmentItem]) -> Vec<u8> {
+    let mut blocks: Vec<Value> = Vec::new();
+    for att in attachments {
+        let Some(media_type) = normalize_claude_image_mime(att) else {
+            continue;
+        };
+        let path = Path::new(&att.path);
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CLAUDE_INLINE_IMAGE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        blocks.push(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": encode_base64(&bytes),
+            }
+        }));
+    }
+    blocks.push(json!({
+        "type": "text",
+        "text": prompt,
+    }));
+    let envelope = json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": blocks,
+        }
+    });
+    let mut bytes = serde_json::to_vec(&envelope).unwrap_or_else(|_| prompt.as_bytes().to_vec());
+    bytes.push(b'\n');
+    bytes
 }
 
 fn build_claude_stdin_payload(prompt: &str, attachments: &[AttachmentItem]) -> (bool, Vec<u8>) {
@@ -2097,5 +2243,102 @@ mod tests {
             .map(|(_, v)| v.as_str())
             .collect();
         assert_eq!(tool_search_entries, vec!["false"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_session_supports_live_send_followup_over_stream_json() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mock_bin = tmp.path().join("mock-claude-followup");
+        let gate_file = tmp.path().join("release-turn-1.gate");
+        let captured_followup = tmp.path().join("captured-followup.txt");
+        let script = format!(
+            r#"#!/bin/sh
+turn=0
+while IFS= read -r line; do
+  turn=$((turn + 1))
+  if [ "$turn" -eq 1 ]; then
+    printf '{{"type":"system","subtype":"init","session_id":"claude-live-1"}}\n'
+    printf '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"first-part"}}}}}}\n'
+    i=0
+    while [ ! -f "{gate}" ] && [ "$i" -lt 250 ]; do
+      sleep 0.02
+      i=$((i + 1))
+    done
+    printf '{{"type":"result","subtype":"success","is_error":false,"result":"first-part"}}\n'
+  else
+    printf '%s\n' "$line" > "{captured}"
+    printf '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"second-followup"}}}}}}\n'
+    printf '{{"type":"result","subtype":"success","is_error":false,"result":"second-followup"}}\n'
+  fi
+done
+"#,
+            gate = gate_file.display(),
+            captured = captured_followup.display(),
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut req = base_exec_request(tmp.path());
+        req.prompt = "开始执行".into();
+
+        let session = Arc::new(ClaudeSession {
+            req,
+            binary: mock_bin.display().to_string(),
+            child: Arc::new(Mutex::new(None)),
+            turn_state: Arc::new(Mutex::new(ClaudeTurnState {
+                stdin: None,
+                pending_turns: 0,
+                closed: false,
+            })),
+        });
+
+        let (tx, mut rx) = zpf_sdk::contract::in_process::<AgentEvent>("events");
+        let events_session = Arc::clone(&session);
+        let events_task = tokio::spawn(async move { events_session.events(tx).await });
+
+        let mut saw_first = false;
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev.unwrap(), AgentEvent::TextDelta(ref t) if t == "first-part") {
+                saw_first = true;
+                break;
+            }
+        }
+        assert!(saw_first, "应先收到首轮流式文本");
+
+        // 首轮尚未结束时在线追加第二条消息，必须成功写入且延后 Completed 至第二轮结束
+        let followup_res = session
+            .send_followup("追加补充要求".into(), vec![])
+            .await
+            .unwrap();
+        assert!(
+            matches!(followup_res, WitResult::Ok(())),
+            "Claude stream-json 会话运行中应接受 send_followup，实际: {followup_res:?}"
+        );
+
+        // 放行首轮 result，验证进程继续处理已写入 stdin 的第二轮消息
+        std::fs::write(&gate_file, "go").unwrap();
+
+        let mut rest = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            rest.push(ev.unwrap());
+        }
+        events_task.await.unwrap().unwrap();
+        assert!(
+            rest.iter()
+                .any(|e| matches!(e, AgentEvent::TextDelta(t) if t == "second-followup")),
+            "追加消息的回复必须被流式收到，实际: {rest:?}"
+        );
+        assert!(
+            rest.iter().any(|e| matches!(e, AgentEvent::Completed(_))),
+            "两轮均完成后应正常发射 Completed"
+        );
+        let written = std::fs::read_to_string(&captured_followup).unwrap_or_default();
+        assert!(
+            written.contains("追加补充要求"),
+            "子进程 stdin 应收到 stream-json 格式的追加消息，实际: {written:?}"
+        );
     }
 }

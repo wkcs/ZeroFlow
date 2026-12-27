@@ -602,7 +602,7 @@ function GhostPlanGateEditorInner({
                       }))
                     }
                   >
-                    <option value="">继承默认</option>
+                    <option value="">跟随会话</option>
                     {runtimeConfigs
                       .filter((r) => r.enabled)
                       .map((r) => (
@@ -624,7 +624,7 @@ function GhostPlanGateEditorInner({
                       }))
                     }
                   >
-                    <option value="">继承默认</option>
+                    <option value="">跟随会话</option>
                     {selectedRuntimeModels.map((m) => (
                       <option key={m.id} value={m.id}>
                         {m.display_name}

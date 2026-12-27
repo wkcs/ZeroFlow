@@ -344,7 +344,7 @@ export function InlineAgentDrawer({
                         setEffort("");
                       }}
                     >
-                      <option value="">跟随默认</option>
+                      <option value="">跟随会话</option>
                       {runtimeConfigs
                         .filter((r) => r.enabled || r.runtime_id === runtimeId)
                         .map((r) => (
@@ -364,7 +364,7 @@ export function InlineAgentDrawer({
                       }}
                     >
                       <option value="">
-                        跟随默认{boundRt?.default_model ? ` · ${boundRt.default_model}` : ""}
+                        跟随会话{boundRt?.default_model ? ` · ${boundRt.default_model}` : ""}
                       </option>
                       {modelId && !scannedModels.some((m) => m.id === modelId) && (
                         <option value={modelId}>{modelId}</option>
@@ -385,7 +385,7 @@ export function InlineAgentDrawer({
                       disabled={isReadonlyView}
                       onChange={(e) => setEffort(e.target.value)}
                     >
-                      <option value="">跟随默认</option>
+                      <option value="">跟随会话</option>
                       {supportedEfforts.map((lv) => (
                         <option key={lv} value={lv}>
                           {lv}

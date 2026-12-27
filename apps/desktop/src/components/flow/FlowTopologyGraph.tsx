@@ -1910,7 +1910,7 @@ export function FlowTopologyGraph({
                               setOverrideModel("");
                             }}
                           >
-                            <option value="">继承 Agent / 项目默认</option>
+                            <option value="">跟随会话</option>
                             {runtimeConfigs
                               .filter((r) => r.enabled || r.runtime_id === overrideRuntime)
                               .map((r) => (
@@ -1925,7 +1925,7 @@ export function FlowTopologyGraph({
                             value={overrideModel}
                             onChange={(e) => setOverrideModel(e.target.value)}
                           >
-                            <option value="">继承默认</option>
+                            <option value="">跟随会话</option>
                             {(
                               runtimeConfigs.find(
                                 (r) =>
@@ -2237,7 +2237,7 @@ export function FlowTopologyGraph({
                   setHotInsertModel("");
                 }}
               >
-                <option value="">继承默认</option>
+                <option value="">跟随会话</option>
                 {runtimeConfigs
                   .filter((r) => r.enabled)
                   .map((r) => (
@@ -2252,7 +2252,7 @@ export function FlowTopologyGraph({
           {hotInsertRuntime && (
             <Field label="模型覆写（可选）">
               <Select value={hotInsertModel} onChange={(e) => setHotInsertModel(e.target.value)}>
-                <option value="">Runtime 默认模型</option>
+                <option value="">跟随运行时默认</option>
                 {(
                   runtimeConfigs.find((r) => r.runtime_id === hotInsertRuntime)?.scan?.models ?? []
                 ).map((m) => (
@@ -2345,7 +2345,7 @@ export function FlowTopologyGraph({
                   setForkModel("");
                 }}
               >
-                <option value="">沿用原节点/默认 Runtime</option>
+                <option value="">沿用原节点/跟随会话</option>
                 {runtimeConfigs
                   .filter((r) => r.enabled)
                   .map((r) => (
@@ -2359,7 +2359,7 @@ export function FlowTopologyGraph({
 
           <Field label="模型覆写（可选，便于 A/B 切换更强模型对比效果）">
             <Select value={forkModel} onChange={(e) => setForkModel(e.target.value)}>
-              <option value="">沿用原节点/Runtime 默认模型</option>
+              <option value="">沿用原节点/跟随会话</option>
               {(
                 runtimeConfigs.find(
                   (r) => r.runtime_id === (forkRuntime || defaultRuntime || "")

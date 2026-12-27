@@ -1262,8 +1262,11 @@ impl OrchestratorService {
         let flow = store.get_flow(flow_id)?;
         let now = Utc::now().to_rfc3339();
         if let Some(mut existing) = store.latest_agent_session_for_node(flow_id, "_orchestrator")? {
+            let runtime_changed = existing.runtime_id != runtime_id;
             existing.runtime_id = runtime_id.to_string();
-            if let Some(m) = model_id {
+            if runtime_changed {
+                existing.model_id = model_id.map(ToString::to_string);
+            } else if let Some(m) = model_id {
                 existing.model_id = Some(m.to_string());
             }
             if existing.vendor_session_id.is_none() {
@@ -1363,7 +1366,9 @@ impl OrchestratorService {
         for tid in &cancel.token_ids {
             self.signer.revoke_token_id(tid);
         }
-        self.engine.approvals().release_waiters_for_flow(flow_id);
+        self.engine
+            .approvals()
+            .cancel_pending_interactive_for_flow(flow_id);
         interrupt_sessions_concurrently(cancel.sessions).await;
 
         // 二次清扫：收尾 await 期间刚落盘或刚注册的并发派发，防止子 Agent 漏停
@@ -1372,7 +1377,9 @@ impl OrchestratorService {
         for tid in &cancel_second.token_ids {
             self.signer.revoke_token_id(tid);
         }
-        self.engine.approvals().release_waiters_for_flow(flow_id);
+        self.engine
+            .approvals()
+            .cancel_pending_interactive_for_flow(flow_id);
         if !cancel_second.sessions.is_empty() {
             interrupt_sessions_concurrently(cancel_second.sessions).await;
             mark_db_sessions_interrupted();
@@ -1481,7 +1488,7 @@ impl OrchestratorService {
         }
         self.engine
             .approvals()
-            .release_waiters_for_nodes(flow_id, &target_node_keys);
+            .cancel_pending_interactive_for_nodes(flow_id, &target_node_keys);
         interrupt_sessions_concurrently(cancel.sessions).await;
 
         // 二次清扫：收尾 await 期间该子树新派发的后代节点与会话
@@ -1495,7 +1502,7 @@ impl OrchestratorService {
         }
         self.engine
             .approvals()
-            .release_waiters_for_nodes(flow_id, &target_node_keys_2);
+            .cancel_pending_interactive_for_nodes(flow_id, &target_node_keys_2);
         if !cancel_2.sessions.is_empty() {
             interrupt_sessions_concurrently(cancel_2.sessions).await;
             mark_subtree_sessions_interrupted(&target_run_ids_2);
@@ -2691,6 +2698,7 @@ impl OrchestratorService {
                 flow_id,
                 &wf,
                 nspec,
+                node_rec.parent_node_key.as_deref(),
                 agent_ref,
                 eff_rt_override,
                 eff_model_override,
@@ -3358,29 +3366,42 @@ impl OrchestratorService {
             brief.to_string()
         };
 
-        let ws_default_rt = store
-            .get_workspace(&self.workspace_id)
-            .ok()
-            .flatten()
-            .map(|w| w.default_runtime)
-            .filter(|r| self.is_registered_runtime(r));
         let valid_node_rt = node_rec
             .runtime_id
             .clone()
             .filter(|r| self.is_registered_runtime(r));
+        let inherited_sess = self.resolve_inherited_session_runtime_model(
+            flow_id,
+            node_rec.parent_node_key.as_deref(),
+        );
+        let dispatcher_valid_rt = dispatcher_sess
+            .as_ref()
+            .map(|s| s.runtime_id.clone())
+            .filter(|r| self.is_registered_runtime(r));
         let initial_rt = valid_node_rt
-            .or_else(|| {
-                if node_rec.kind == "workflow" {
+            .clone()
+            .or_else(|| dispatcher_valid_rt.clone())
+            .or_else(|| inherited_sess.as_ref().map(|(rt, _)| rt.clone()))
+            .unwrap_or_else(|| self.fallback_registered_runtime(Some(flow_id)).0);
+        let initial_model = if valid_node_rt.is_some() {
+            node_rec.model_id.clone()
+        } else {
+            node_rec
+                .model_id
+                .clone()
+                .or_else(|| {
                     dispatcher_sess
                         .as_ref()
-                        .map(|s| s.runtime_id.clone())
-                        .filter(|r| self.is_registered_runtime(r))
-                } else {
-                    None
-                }
-            })
-            .or(ws_default_rt)
-            .unwrap_or_else(|| "claude-code".to_string());
+                        .filter(|s| s.runtime_id == initial_rt)
+                        .and_then(|s| s.model_id.clone())
+                })
+                .or_else(|| {
+                    inherited_sess
+                        .as_ref()
+                        .filter(|(rt, _)| rt == &initial_rt)
+                        .and_then(|(_, m)| m.clone())
+                })
+        };
         let session_rec = AgentSessionRecord {
             run_id: run_id.clone(),
             flow_id: flow_id.to_string(),
@@ -3389,7 +3410,7 @@ impl OrchestratorService {
             title: node_rec.title.clone(),
             agent_id: node_rec.agent_id.clone(),
             runtime_id: initial_rt,
-            model_id: node_rec.model_id.clone(),
+            model_id: initial_model,
             dispatched_by_run_id: dispatched_by_run_id.clone(),
             dispatched_by_node_key: Some(dispatcher_node_key.to_string()),
             dispatched_by_session_id: dispatched_by_session_id.clone(),
@@ -3543,30 +3564,42 @@ impl OrchestratorService {
                     .ok()
                     .flatten()
             });
-        let ws_default_rt = store
-            .get_workspace(&self.workspace_id)
-            .ok()
-            .flatten()
-            .map(|w| w.default_runtime)
-            .filter(|r| self.is_registered_runtime(r));
         let valid_node_rt = node_rec
             .runtime_id
             .clone()
             .filter(|r| self.is_registered_runtime(r));
+        let inherited_sess = self.resolve_inherited_session_runtime_model(
+            flow_id,
+            node_rec.parent_node_key.as_deref(),
+        );
+        let dispatcher_valid_rt = dispatcher_sess
+            .as_ref()
+            .map(|s| s.runtime_id.clone())
+            .filter(|r| self.is_registered_runtime(r));
         let fallback_rt = valid_node_rt
             .clone()
-            .or_else(|| {
-                if node_rec.kind == "workflow" {
+            .or_else(|| dispatcher_valid_rt.clone())
+            .or_else(|| inherited_sess.as_ref().map(|(rt, _)| rt.clone()))
+            .unwrap_or_else(|| self.fallback_registered_runtime(Some(flow_id)).0);
+        let fallback_model = if valid_node_rt.is_some() {
+            node_rec.model_id.clone()
+        } else {
+            node_rec
+                .model_id
+                .clone()
+                .or_else(|| {
                     dispatcher_sess
                         .as_ref()
-                        .map(|s| s.runtime_id.clone())
-                        .filter(|r| self.is_registered_runtime(r))
-                } else {
-                    None
-                }
-            })
-            .or(ws_default_rt)
-            .unwrap_or_else(|| "claude-code".to_string());
+                        .filter(|s| s.runtime_id == fallback_rt)
+                        .and_then(|s| s.model_id.clone())
+                })
+                .or_else(|| {
+                    inherited_sess
+                        .as_ref()
+                        .filter(|(rt, _)| rt == &fallback_rt)
+                        .and_then(|(_, m)| m.clone())
+                })
+        };
 
         let session_rec = if let Some(mut sess) = existing {
             sess.status = "running".to_string();
@@ -3576,11 +3609,7 @@ impl OrchestratorService {
             sess.finished_at = None;
             if !self.is_registered_runtime(&sess.runtime_id) {
                 sess.runtime_id = fallback_rt.clone();
-                sess.model_id = if valid_node_rt.is_some() {
-                    node_rec.model_id.clone()
-                } else {
-                    None
-                };
+                sess.model_id = fallback_model.clone();
                 sess.vendor_session_id = None;
             } else if sess.vendor_session_id.is_none() {
                 sess.vendor_session_id = node_rec.resume_session_id.clone();
@@ -3605,7 +3634,7 @@ impl OrchestratorService {
                 title: node_rec.title.clone(),
                 agent_id: node_rec.agent_id.clone(),
                 runtime_id: fallback_rt,
-                model_id: node_rec.model_id.clone(),
+                model_id: fallback_model,
                 dispatched_by_run_id: dispatcher_sess
                     .as_ref()
                     .map(|s| s.run_id.clone())
@@ -5923,12 +5952,74 @@ impl OrchestratorService {
         })
     }
 
+    /// 查找节点可继承的发起会话运行时与模型：优先直接父编排节点会话，再回退顶层总编排 `_orchestrator` 会话。
+    fn resolve_inherited_session_runtime_model(
+        &self,
+        flow_id: &str,
+        parent_node_key: Option<&str>,
+    ) -> Option<(String, Option<String>)> {
+        let store = self.engine.store();
+        if let Some(pk) = parent_node_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "_orchestrator")
+        {
+            if let Ok(Some(sess)) = store.latest_agent_session_for_node(flow_id, pk) {
+                if self.is_registered_runtime(&sess.runtime_id) {
+                    let model = sess
+                        .model_id
+                        .map(|m| m.trim().to_string())
+                        .filter(|m| !m.is_empty());
+                    return Some((sess.runtime_id, model));
+                }
+            }
+        }
+        if let Ok(Some(orch_sess)) = store.latest_agent_session_for_node(flow_id, "_orchestrator") {
+            if self.is_registered_runtime(&orch_sess.runtime_id) {
+                let model = orch_sess
+                    .model_id
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty());
+                return Some((orch_sess.runtime_id, model));
+            }
+        }
+        None
+    }
+
+    /// 构造与目标运行时严格对齐的会话跟随合并层：
+    /// 工作区不再配置默认运行时/模型，仅保留项目级 skills/mcps/hooks/cli/env；
+    /// 若存在当前工作流发起会话（父编排 / 总编排）运行时与模型，则注入为默认跟随层；
+    /// 若目标运行时与会话运行时不一致，清空默认层 model 与 reasoning_effort，避免跨运行时错配模型。
+    fn align_default_merge_layer(
+        ws_layer: Option<WorkspaceMergeLayer>,
+        inherited_session: Option<&(String, Option<String>)>,
+        target_runtime: &str,
+    ) -> Option<WorkspaceMergeLayer> {
+        let mut layer = match (ws_layer, inherited_session) {
+            (Some(w), _) => w,
+            (None, Some(_)) => WorkspaceMergeLayer::default(),
+            (None, None) => return None,
+        };
+        layer.default_runtime = None;
+        layer.default_model = None;
+        layer.default_reasoning_effort = None;
+        if let Some((sess_rt, sess_model)) = inherited_session {
+            layer.default_runtime = Some(sess_rt.clone());
+            layer.default_model = sess_model.clone();
+        }
+        if layer.default_runtime.as_deref() != Some(target_runtime) {
+            layer.default_model = None;
+            layer.default_reasoning_effort = None;
+        }
+        Some(layer)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn resolve_execution_config(
         &self,
         flow_id: &str,
         wf: &WorkflowSpec,
         nspec: &NodeSpec,
+        parent_node_key: Option<&str>,
         agent_ref: Option<&str>,
         runtime_override: Option<&str>,
         model_override: Option<&str>,
@@ -5938,17 +6029,9 @@ impl OrchestratorService {
         let pkg_root = self.engine.flow_package_root(flow_id);
         let ws_layer = store
             .get_workspace(&self.workspace_id)?
-            .map(workspace_to_merge_layer)
-            .map(|mut w| {
-                if let Some(ref rt) = w.default_runtime {
-                    if !self.is_registered_runtime(rt) {
-                        w.default_runtime = None;
-                        w.default_model = None;
-                        w.default_reasoning_effort = None;
-                    }
-                }
-                w
-            });
+            .map(workspace_to_merge_layer);
+        let inherited_session =
+            self.resolve_inherited_session_runtime_model(flow_id, parent_node_key);
         let effective_agent_ref = agent_ref.or_else(|| {
             if nspec.kind == NodeKind::Task {
                 Some("zf.core/worker")
@@ -5991,12 +6074,14 @@ impl OrchestratorService {
                     .clone()
                     .filter(|r| self.is_registered_runtime(r))
             })
-            .or_else(|| ws_layer.as_ref().and_then(|w| w.default_runtime.clone()))
+            .or_else(|| inherited_session.as_ref().map(|(rt, _)| rt.clone()))
             .unwrap_or_else(|| self.fallback_registered_runtime(Some(flow_id)).0);
 
+        let aligned_default_layer =
+            Self::align_default_merge_layer(ws_layer, inherited_session.as_ref(), &prelim_rt);
         let rt_defaults = load_runtime_defaults_layer(store, &prelim_rt)?;
         let mut eff = resolve_merged_execution_config(
-            ws_layer.as_ref(),
+            aligned_default_layer.as_ref(),
             rt_defaults.as_ref(),
             wf,
             nspec,
@@ -6043,17 +6128,7 @@ impl OrchestratorService {
         let pkg_root = self.engine.flow_package_root(flow_id);
         let ws_layer = store
             .get_workspace(&self.workspace_id)?
-            .map(workspace_to_merge_layer)
-            .map(|mut w| {
-                if let Some(ref rt) = w.default_runtime {
-                    if !self.is_registered_runtime(rt) {
-                        w.default_runtime = None;
-                        w.default_model = None;
-                        w.default_reasoning_effort = None;
-                    }
-                }
-                w
-            });
+            .map(workspace_to_merge_layer);
         let (raw_agent_layer, _agent_pkg_root) = load_agent_layer(
             store,
             self.engine.template_root(),
@@ -6118,11 +6193,11 @@ impl OrchestratorService {
                     .clone()
                     .filter(|r| self.is_registered_runtime(r))
             })
-            .or_else(|| ws_layer.as_ref().and_then(|w| w.default_runtime.clone()))
             .unwrap_or_else(|| self.fallback_registered_runtime(None).0);
+        let aligned_ws_layer = Self::align_default_merge_layer(ws_layer, None, &prelim_rt);
         let rt_defaults = load_runtime_defaults_layer(store, &prelim_rt)?;
         let mut eff = resolve_merged_execution_config(
-            ws_layer.as_ref(),
+            aligned_ws_layer.as_ref(),
             rt_defaults.as_ref(),
             wf,
             &synth_node,
@@ -6167,11 +6242,6 @@ impl OrchestratorService {
                     let model = orch_sess.model_id.filter(|m| !m.trim().is_empty());
                     return (orch_sess.runtime_id, model);
                 }
-            }
-        }
-        if let Ok(Some(ws)) = store.get_workspace(&self.workspace_id) {
-            if self.is_registered_runtime(&ws.default_runtime) {
-                return (ws.default_runtime, ws.default_model);
             }
         }
         if let Ok(configs) = store.list_runtime_configs() {
@@ -6366,6 +6436,10 @@ impl OrchestratorService {
             prompt_brief: nspec.prompt_brief.clone(),
         };
 
+        let inherited_session = self.resolve_inherited_session_runtime_model(
+            flow_id,
+            node_rec.parent_node_key.as_deref(),
+        );
         let valid_rt_override = runtime_override
             .map(str::trim)
             .filter(|r| self.is_registered_runtime(r));
@@ -6374,29 +6448,21 @@ impl OrchestratorService {
             .or_else(|| synth_node.runtime.clone())
             .or_else(|| agent_layer.as_ref().and_then(|a| a.runtime_id.clone()))
             .or_else(|| valid_wf_shared_rt.clone())
+            .or_else(|| inherited_session.as_ref().map(|(rt, _)| rt.clone()))
             .or_else(|| root_orch_rt.clone())
-            .or_else(|| ws_layer.as_ref().and_then(|w| w.default_runtime.clone()))
             .unwrap_or_else(|| self.fallback_registered_runtime(Some(flow_id)).0);
+        let session_pair = inherited_session
+            .or_else(|| root_orch_rt.clone().map(|rt| (rt, root_orch_model.clone())));
+        let aligned_default_layer =
+            Self::align_default_merge_layer(ws_layer, session_pair.as_ref(), &prelim_rt);
         let rt_defaults = load_runtime_defaults_layer(store, &prelim_rt)?;
         let mut eff = resolve_merged_execution_config(
-            ws_layer.as_ref(),
+            aligned_default_layer.as_ref(),
             rt_defaults.as_ref(),
             wf,
             &synth_node,
             agent_layer.as_ref(),
         );
-        if valid_rt_override.is_none()
-            && synth_node.runtime.is_none()
-            && agent_layer.as_ref().and_then(|a| a.runtime_id.as_ref()).is_none()
-            && valid_wf_shared_rt.is_none()
-        {
-            if let Some(rt) = &root_orch_rt {
-                eff.runtime = rt.clone();
-                if eff.model.is_none() {
-                    eff.model = root_orch_model.clone();
-                }
-            }
-        }
         if let Some(rt) = valid_rt_override {
             eff.runtime = rt.to_string();
             if let Some(rt_def) = load_runtime_defaults_layer(store, rt)? {
@@ -7972,10 +8038,11 @@ fn build_rework_context(
 }
 
 fn workspace_to_merge_layer(ws: zf_store::WorkspaceRecord) -> WorkspaceMergeLayer {
+    // 工作区不再配置默认运行时与模型（由发起会话时选定并沿会话继承），仅透传项目级资产与环境变量
     WorkspaceMergeLayer {
-        default_runtime: Some(ws.default_runtime),
-        default_model: ws.default_model,
-        default_reasoning_effort: ws.default_reasoning_effort,
+        default_runtime: None,
+        default_model: None,
+        default_reasoning_effort: None,
         skills: ws.skills,
         mcps: ws.mcps,
         hooks: ws.hooks,
@@ -8442,7 +8509,12 @@ pub fn preview_merged_agent_config(
     let target_rt = agent_layer
         .as_ref()
         .and_then(|a| a.runtime_id.clone())
-        .or_else(|| ws_layer.as_ref().and_then(|w| w.default_runtime.clone()))
+        .or_else(|| {
+            store
+                .list_runtime_configs()
+                .ok()
+                .and_then(|cfgs| cfgs.into_iter().find(|c| c.enabled).map(|c| c.runtime_id))
+        })
         .unwrap_or_else(|| "claude-code".to_string());
     let rt_defaults = load_runtime_defaults_layer(store, &target_rt)?;
 

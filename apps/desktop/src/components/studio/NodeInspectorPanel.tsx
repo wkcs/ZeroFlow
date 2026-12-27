@@ -592,7 +592,7 @@ export function NodeInspectorPanel({
                   });
                 }}
               >
-                {!isWorkflow && <option value="">跟随默认执行角色</option>}
+                {!isWorkflow && <option value="">跟随会话</option>}
                 {selectAgentValue && !agents.some((a) => a.id === selectAgentValue) && (
                   <option value={selectAgentValue}>
                     {selectAgentValue.startsWith("agents/")
@@ -635,7 +635,7 @@ export function NodeInspectorPanel({
                   </button>
                 ) : (
                   <span className="zf-override-group-status">
-                    {hasNodeOverrides ? "已覆写" : "继承默认"}
+                    {hasNodeOverrides ? "已覆写" : "跟随会话"}
                   </span>
                 )}
               </div>
@@ -662,7 +662,7 @@ export function NodeInspectorPanel({
                           });
                         }}
                       >
-                        <option value="">继承默认</option>
+                        <option value="">跟随会话</option>
                         {runtimeConfigs
                           .filter((r) => r.enabled || r.runtime_id === nodeOverrideRuntime)
                           .map((r) => (
@@ -685,7 +685,7 @@ export function NodeInspectorPanel({
                           });
                         }}
                       >
-                        <option value="">继承默认</option>
+                        <option value="">跟随会话</option>
                         {nodeOverrideModel &&
                           !scannedModels.some((m) => m.id === nodeOverrideModel) && (
                             <option value={nodeOverrideModel}>{nodeOverrideModel}</option>
@@ -711,7 +711,7 @@ export function NodeInspectorPanel({
                           });
                         }}
                       >
-                        <option value="">继承默认</option>
+                        <option value="">跟随会话</option>
                         {supportedEfforts.map((lv) => (
                           <option key={lv} value={lv}>
                             {lv}
@@ -1308,7 +1308,7 @@ export function NodeInspectorPanel({
                       });
                     }}
                   >
-                    <option value="inherit">继承默认</option>
+                    <option value="inherit">跟随会话</option>
                     <option value="isolated">独立隔离</option>
                     <option value="none">共享目录</option>
                   </Select>
@@ -1389,7 +1389,7 @@ export function NodeInspectorPanel({
                       });
                     }}
                   >
-                    <option value="inherit">继承默认</option>
+                    <option value="inherit">跟随会话</option>
                     <option value="isolated">独立隔离</option>
                     <option value="none">共享目录</option>
                   </Select>

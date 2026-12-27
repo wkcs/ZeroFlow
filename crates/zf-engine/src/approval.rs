@@ -326,6 +326,59 @@ impl ApprovalHub {
             .retain(|_, entry| !(entry.flow_id == flow_id && node_keys.contains(&entry.node_key)));
     }
 
+    /// 工作流被主动暂停时：释放全部等待器，并将该工作流下所有待处理的实时交互审批（AI 提问与权限审批）置为 `Cancelled`，
+    /// 避免会话已暂停但提问框仍残留且可继续提交唤醒已停止的 Agent。
+    pub fn cancel_pending_interactive_for_flow(&self, flow_id: &str) -> usize {
+        self.release_waiters_for_flow(flow_id);
+        let Ok(records) = self.store.list_approvals(flow_id) else {
+            return 0;
+        };
+        let now = Utc::now().to_rfc3339();
+        let mut cancelled = 0usize;
+        for mut rec in records {
+            if rec.status == ApprovalStatus::Pending
+                && matches!(rec.kind, ApprovalKind::Question | ApprovalKind::Permission)
+            {
+                rec.status = ApprovalStatus::Cancelled;
+                rec.resolved_at = Some(now.clone());
+                if self.store.upsert_approval(&rec).is_ok() {
+                    cancelled += 1;
+                }
+            }
+        }
+        cancelled
+    }
+
+    /// 定向节点或子工作流被主动暂停时：释放对应节点等待器，并将这些节点上待处理的实时交互审批（AI 提问与权限审批）置为 `Cancelled`。
+    pub fn cancel_pending_interactive_for_nodes(
+        &self,
+        flow_id: &str,
+        node_keys: &std::collections::HashSet<String>,
+    ) -> usize {
+        self.release_waiters_for_nodes(flow_id, node_keys);
+        if node_keys.is_empty() {
+            return 0;
+        }
+        let Ok(records) = self.store.list_approvals(flow_id) else {
+            return 0;
+        };
+        let now = Utc::now().to_rfc3339();
+        let mut cancelled = 0usize;
+        for mut rec in records {
+            if rec.status == ApprovalStatus::Pending
+                && node_keys.contains(&rec.node_key)
+                && matches!(rec.kind, ApprovalKind::Question | ApprovalKind::Permission)
+            {
+                rec.status = ApprovalStatus::Cancelled;
+                rec.resolved_at = Some(now.clone());
+                if self.store.upsert_approval(&rec).is_ok() {
+                    cancelled += 1;
+                }
+            }
+        }
+        cancelled
+    }
+
     /// 精确判断指定 `(flow_id, node_key)` 是否正在阻塞等待人工审批/评审（避免全局误暂停其他并发节点看门狗）。
     /// 注意：编排节点执行 `zf node accept` 等待子节点 `review_gate` 时，审批单的 `node_key` 为子节点；
     /// 若传入 `_orchestrator`，同时匹配同 flow 下等待评审的直接子节点；若传入子工作流 `<scope>`，匹配 `<scope>` 及 `<scope>/*`。
@@ -798,5 +851,98 @@ mod tests {
         let reopened = hub.reopen_thread("flow-thr", "thr-rt-1").unwrap();
         assert_eq!(reopened.status, ThreadStatus::Open);
         assert_eq!(reopened.comments.len(), 2);
+    }
+
+    #[test]
+    fn cancel_pending_interactive_marks_questions_cancelled_and_rejects_late_answers() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        store
+            .upsert_workspace(&zf_store::WorkspaceRecord {
+                id: "ws-can".into(),
+                name: "WS".into(),
+                root_path: "/tmp".into(),
+                default_runtime: "claude-code".into(),
+                default_model: None,
+                default_reasoning_effort: None,
+                max_concurrency: 1,
+                skills: Vec::new(),
+                mcps: Vec::new(),
+                hooks: Vec::new(),
+                cli_tools: Vec::new(),
+                env: Default::default(),
+                created_at: now.clone(),
+            })
+            .unwrap();
+        store
+            .insert_flow(&zf_store::FlowRecord {
+                flow_id: "flow-can".into(),
+                workspace_id: "ws-can".into(),
+                workflow_id: "wf".into(),
+                workflow_name: "WF".into(),
+                workflow_version: "1.0.0".into(),
+                status: "running".into(),
+                workflow_yaml: String::new(),
+                inputs_json: "{}".into(),
+                orchestrator_session_id: None,
+                active_node_key: None,
+                total_reworks: 0,
+                total_human_turns: 0,
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .unwrap();
+
+        let hub = ApprovalHub::new(store.clone());
+        let q = hub
+            .create_approval(
+                "flow-can",
+                "_orchestrator",
+                ApprovalKind::Question,
+                ApprovalPayload::Question {
+                    questions: vec![],
+                    title: "请选择方案".into(),
+                    prompt: "A 还是 B".into(),
+                    fields: vec![],
+                },
+                Some("sess-q1"),
+            )
+            .unwrap();
+        let review = hub
+            .create_approval(
+                "flow-can",
+                "design",
+                ApprovalKind::ArtifactReview,
+                ApprovalPayload::ArtifactReview {
+                    title: "评审文档".into(),
+                    artifact_key: "design.spec".into(),
+                    artifact_type: ArtifactType::Markdown,
+                    patchset_version: 1,
+                    compare_from_version: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        let cancelled_cnt = hub.cancel_pending_interactive_for_flow("flow-can");
+        assert_eq!(cancelled_cnt, 1);
+
+        let q_after = store.get_approval(&q.approval_id).unwrap();
+        assert_eq!(q_after.status, ApprovalStatus::Cancelled);
+        assert!(q_after.resolved_at.is_some());
+
+        // 暂停取消后严禁再提交回答
+        let submit_err = hub.submit_decision(
+            &q.approval_id,
+            ApprovalVerdict::Answered {
+                answers: serde_json::json!({ "q1": "A" }),
+                notes: Default::default(),
+            },
+        );
+        assert!(matches!(submit_err, Err(ApprovalError::NotPending(_))));
+
+        // 非实时交互类审批（产物评审）不受暂停提问清理影响
+        let review_after = store.get_approval(&review.approval_id).unwrap();
+        assert_eq!(review_after.status, ApprovalStatus::Pending);
     }
 }

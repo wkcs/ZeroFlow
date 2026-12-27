@@ -1,9 +1,8 @@
 import { useEffect, useState } from "react";
 import { Check, Lock, Plus, Save, Trash2 } from "lucide-react";
 import { api } from "../api";
-import { Badge, Button, Field, Input, Modal, Select, toast } from "../components/ui";
+import { Badge, Button, Field, Input, Modal, toast } from "../components/ui";
 import type {
-  RuntimeView,
   SharedMcpServer,
   SharedSkill,
   WorkspaceRecord,
@@ -12,7 +11,6 @@ import type {
 interface Props {
   open: boolean;
   workspace: WorkspaceRecord | null;
-  runtimeConfigs: RuntimeView[];
   sharedSkills?: SharedSkill[];
   sharedMcps: SharedMcpServer[];
   onClose: () => void;
@@ -22,48 +20,25 @@ interface Props {
 export function WorkspaceConfigModal({
   open,
   workspace,
-  runtimeConfigs,
   sharedMcps,
   onClose,
   onSaved,
 }: Props) {
   const [name, setName] = useState("");
-  const [defaultRuntime, setDefaultRuntime] = useState("claude-code");
-  const [defaultModel, setDefaultModel] = useState("");
-  const [defaultEffort, setDefaultEffort] = useState("");
   const [maxConcurrency, setMaxConcurrency] = useState(3);
   const [mcps, setMcps] = useState<string[]>(["zeroflow-ui"]);
   const [envPairs, setEnvPairs] = useState<Array<{ key: string; value: string }>>([]);
   const [saving, setSaving] = useState(false);
 
-  const selectableRuntimes = runtimeConfigs.filter(
-    (r) => r.enabled || r.runtime_id === defaultRuntime
-  );
-
   useEffect(() => {
     if (!open || !workspace) return;
     setName(workspace.name);
-    const fallbackRt = runtimeConfigs.find((r) => r.enabled)?.runtime_id ?? "claude-code";
-    setDefaultRuntime(workspace.default_runtime || fallbackRt);
-    setDefaultModel(workspace.default_model ?? "");
-    setDefaultEffort(workspace.default_reasoning_effort ?? "");
     setMaxConcurrency(Math.max(1, workspace.max_concurrency || 3));
     setMcps(Array.from(new Set(["zeroflow-ui", ...workspace.mcps.filter((m) => m !== "zeroflow-core")])));
     setEnvPairs(Object.entries(workspace.env).map(([key, value]) => ({ key, value })));
-  }, [open, workspace, runtimeConfigs]);
+  }, [open, workspace]);
 
   if (!workspace) return null;
-
-  const rtObj = runtimeConfigs.find((r) => r.runtime_id === defaultRuntime) ?? null;
-  const scannedModels = rtObj?.scan?.models ?? [];
-  const selectedModelObj = scannedModels.find((m) => m.id === defaultModel) ?? null;
-  const defaultModelObj =
-    scannedModels.find((m) => m.id === rtObj?.default_model) ??
-    scannedModels.find((m) => m.is_default) ??
-    scannedModels[0] ??
-    null;
-  const effectiveModelObj = selectedModelObj ?? defaultModelObj;
-  const supportedEfforts = effectiveModelObj?.supported_reasoning_efforts ?? [];
 
   const handleSave = async () => {
     setSaving(true);
@@ -76,11 +51,8 @@ export function WorkspaceConfigModal({
       const updated = await api.updateWorkspaceConfig({
         workspace_id: workspace.id,
         name: name.trim() || workspace.name,
-        default_runtime: defaultRuntime,
-        default_model: defaultModel.trim() || null,
-        default_reasoning_effort: defaultEffort.trim() || null,
         max_concurrency: Math.max(1, Number(maxConcurrency) || 3),
-        // v4.0 三层配置分离：Skills 与 Hooks 归属 Agent 预设与工作流节点，保留既有值不重复配置
+        // v4.0 三层配置分离：Skills 与 Hooks 归属 Agent 预设与工作流节点，运行时与模型统一在发起会话时选择
         skills: workspace.skills,
         mcps: Array.from(new Set(["zeroflow-ui", ...mcps.filter((m) => m !== "zeroflow-core")])),
         hooks: workspace.hooks,
@@ -130,60 +102,6 @@ export function WorkspaceConfigModal({
           </Field>
         </div>
 
-        <div className="zf-form-grid-2">
-          <Field label="默认 Runtime">
-            <Select
-              value={defaultRuntime}
-              onChange={(e) => {
-                setDefaultRuntime(e.target.value);
-                setDefaultModel("");
-                setDefaultEffort("");
-              }}
-            >
-              {selectableRuntimes.map((rt) => (
-                <option key={rt.runtime_id} value={rt.runtime_id} disabled={!rt.enabled}>
-                  {rt.display_name} ({rt.runtime_id}){rt.enabled ? "" : " [已禁用]"}
-                </option>
-              ))}
-            </Select>
-          </Field>
-
-          <Field label="默认模型">
-            <Select
-              value={defaultModel}
-              onChange={(e) => {
-                setDefaultModel(e.target.value);
-                setDefaultEffort("");
-              }}
-            >
-              <option value="">
-                跟随 Runtime{rtObj?.default_model ? ` (${rtObj.default_model})` : ""}
-              </option>
-              {defaultModel && !scannedModels.some((m) => m.id === defaultModel) && (
-                <option value={defaultModel}>{defaultModel}</option>
-              )}
-              {scannedModels.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.display_name} ({m.id})
-                </option>
-              ))}
-            </Select>
-          </Field>
-        </div>
-
-        {supportedEfforts.length > 0 && (
-          <Field label="默认思考等级">
-            <Select value={defaultEffort} onChange={(e) => setDefaultEffort(e.target.value)}>
-              <option value="">跟随模型默认</option>
-              {supportedEfforts.map((eff) => (
-                <option key={eff} value={eff}>
-                  {eff}
-                </option>
-              ))}
-            </Select>
-          </Field>
-        )}
-
         <Field label="项目专属挂载 MCP" hint="zeroflow-ui 强 UI 交互 MCP 内核必启；编排/交付走 zf CLI；此处可追加数据库/仓库等第三方 MCP">
           <div className="zf-picker-grid">
             {sharedMcps.map((mcp) => {
@@ -225,7 +143,7 @@ export function WorkspaceConfigModal({
                         {mcp.transport}
                       </Badge>
                     </span>
-                    <code className="zf-mono" style={{ fontSize: "10.5px", color: "var(--zf-text-muted)" }}>
+                    <code className="zf-mono" style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
                       {mcp.id}
                     </code>
                   </span>

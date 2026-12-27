@@ -17,9 +17,6 @@ export interface WorkspaceRecord {
 export interface WorkspaceConfigInput {
   workspace_id: string;
   name: string;
-  default_runtime: string;
-  default_model?: string | null;
-  default_reasoning_effort?: string | null;
   max_concurrency: number;
   skills: string[];
   mcps: string[];

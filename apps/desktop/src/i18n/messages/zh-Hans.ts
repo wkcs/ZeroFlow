@@ -171,7 +171,7 @@ export const zhHans = {
   "agents.runtime": "运行时",
   "agents.model": "模型",
   "agents.effort": "思考等级",
-  "agents.followDefault": "跟随默认",
+  "agents.followDefault": "跟随会话",
   "agents.systemPrompt": "系统提示词",
   "agents.systemPromptPlaceholder": "定义角色的工程方法论、交付标准与边界",
   "agents.charCount": "{count} 字",

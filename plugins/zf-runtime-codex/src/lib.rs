@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{oneshot, Mutex};
 use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
@@ -317,6 +317,8 @@ struct CodexSession {
     child: Arc<Mutex<Option<tokio::process::Child>>>,
     thread_id: Arc<Mutex<Option<String>>>,
     turn_id: Arc<Mutex<Option<String>>>,
+    /// 等待 `turn/steer` RPC 回执的通道表，隔离 steer 失败而不误杀主会话
+    pending_steers: Arc<Mutex<HashMap<u64, oneshot::Sender<std::result::Result<(), String>>>>>,
 }
 
 impl CodexSession {
@@ -591,6 +593,23 @@ impl AgentSessionResource for CodexSession {
             // A) 处理 Client -> Server 请求的响应
             if msg.get("method").is_none() && msg.get("id").is_some() {
                 let resp_id = msg.get("id").and_then(|v| v.as_u64());
+
+                // 优先处理 `turn/steer` 响应：无论成功或失败均只回传给对应调用方，绝不中止主会话
+                if let Some(rid) = resp_id {
+                    if let Some(tx) = self.pending_steers.lock().await.remove(&rid) {
+                        if let Some(err) = msg.get("error").filter(|e| !e.is_null()) {
+                            let err_msg = err
+                                .get("message")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Codex 拒绝运行中追加消息")
+                                .to_string();
+                            let _ = tx.send(Err(err_msg));
+                        } else {
+                            let _ = tx.send(Ok(()));
+                        }
+                        continue;
+                    }
+                }
 
                 // 优先处理 `skills/extraRoots/set` 响应：若旧版 Codex CLI 不支持，则显式降级并继续启动会话
                 if extra_roots_req_id.is_some() && resp_id == extra_roots_req_id {
@@ -968,7 +987,8 @@ impl AgentSessionResource for CodexSession {
             }
         }
 
-        // 关闭 stdin 并给予短宽限等待常驻 app-server 收敛，超时则整树强杀防挂起与孤儿进程
+        // 关闭 stdin、唤醒所有挂起的 steer 等待者并给予短宽限等待常驻 app-server 收敛，超时则整树强杀防挂起与孤儿进程
+        self.pending_steers.lock().await.clear();
         let _ = self.stdin.lock().await.take();
         if let Some(mut c) = self.child.lock().await.take() {
             if tokio::time::timeout(Duration::from_millis(300), c.wait())
@@ -1010,16 +1030,19 @@ impl AgentSessionResource for CodexSession {
         let Some(tid) = self.thread_id.lock().await.clone() else {
             return Ok(WitResult::Err("Codex 尚未绑定 threadId".into()));
         };
+        let Some(turn_id) = self.turn_id.lock().await.clone() else {
+            return Ok(WitResult::Err("Codex 当前回合尚未就绪，暂无法实时插入".into()));
+        };
         let input_items = build_codex_user_inputs(&message, &attachments);
-        let mut params = json!({
+        let params = json!({
             "threadId": tid,
+            "expectedTurnId": turn_id,
             "input": input_items
         });
-        if let Some(turn_id) = self.turn_id.lock().await.clone() {
-            params["expectedTurnId"] = json!(turn_id);
-        }
         let id = self.alloc_id();
-        match self
+        let (tx, rx) = oneshot::channel();
+        self.pending_steers.lock().await.insert(id, tx);
+        if let Err(e) = self
             .send_rpc(&json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -1028,12 +1051,22 @@ impl AgentSessionResource for CodexSession {
             }))
             .await
         {
-            Ok(()) => Ok(WitResult::Ok(())),
-            Err(e) => Ok(WitResult::Err(e)),
+            self.pending_steers.lock().await.remove(&id);
+            return Ok(WitResult::Err(e));
+        }
+        match tokio::time::timeout(Duration::from_secs(5), rx).await {
+            Ok(Ok(Ok(()))) => Ok(WitResult::Ok(())),
+            Ok(Ok(Err(err_msg))) => Ok(WitResult::Err(err_msg)),
+            Ok(Err(_)) => Ok(WitResult::Err("Codex 回合已结束，未能实时插入".into())),
+            Err(_) => {
+                self.pending_steers.lock().await.remove(&id);
+                Ok(WitResult::Err("Codex 实时插入等待回执超时".into()))
+            }
         }
     }
 
     async fn interrupt(&self) -> Result<WitResult<(), String>> {
+        self.pending_steers.lock().await.clear();
         if let Some(tid) = self.thread_id.lock().await.clone() {
             let id = self.alloc_id();
             let mut params = json!({ "threadId": tid });
@@ -1059,6 +1092,7 @@ impl AgentSessionResource for CodexSession {
     }
 
     async fn on_release(&self) {
+        self.pending_steers.lock().await.clear();
         let _ = self.stdin.lock().await.take();
         if let Some(mut c) = self.child.lock().await.take() {
             kill_process_tree(&mut c).await;
@@ -1113,6 +1147,7 @@ impl Adapter for CodexRuntimeImpl {
             child: Arc::new(Mutex::new(None)),
             thread_id: Arc::new(Mutex::new(None)),
             turn_id: Arc::new(Mutex::new(None)),
+            pending_steers: Arc::new(Mutex::new(HashMap::new())),
         });
         Ok(WitResult::Ok(session))
     }
@@ -2217,6 +2252,7 @@ done
             child: Arc::new(Mutex::new(None)),
             thread_id: Arc::new(Mutex::new(None)),
             turn_id: Arc::new(Mutex::new(None)),
+            pending_steers: Arc::new(Mutex::new(HashMap::new())),
         });
 
         let mut rx = session.events(InvokeOpts::default()).await.unwrap();
@@ -2342,6 +2378,7 @@ done
             child: Arc::new(Mutex::new(None)),
             thread_id: Arc::new(Mutex::new(None)),
             turn_id: Arc::new(Mutex::new(None)),
+            pending_steers: Arc::new(Mutex::new(HashMap::new())),
         });
 
         let mut rx = session.events(InvokeOpts::default()).await.unwrap();
@@ -2394,5 +2431,135 @@ done
         let err = prepare_codex_overlay_and_args(&req, Some(bad_source.clone()));
         assert!(err.is_err(), "源目录非法时必须硬失败");
         assert_eq!(std::fs::read_to_string(&bad_source).unwrap(), "keep-me");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_send_followup_awaits_rpc_reply_and_isolates_steer_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_user_home = tmp.path().join("fake-codex-home");
+        std::fs::create_dir_all(&fake_user_home).unwrap();
+        let stage_dir = tmp.path().join("stage");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+
+        let mock_bin = tmp.path().join("mock-codex-steer");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"serverInfo":{"name":"mock"}}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thr_steer_1"}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"trn_steer_1"}}}\n' "$id"
+      printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"working"}}\n'
+      ;;
+    *'"method":"turn/steer"'*)
+      id=$(printf "%s" "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      case "$line" in
+        *bad-steer*)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"steer rejected"}}\n' "$id"
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"turnId":"trn_steer_1"}}\n' "$id"
+          printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"-steered-ok"}}\n'
+          printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"status":"completed"}}}\n'
+          ;;
+      esac
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let req = ExecRequest {
+            cwd: tmp.path().display().to_string(),
+            stage_dir: stage_dir.display().to_string(),
+            model: "gpt-5".into(),
+            reasoning_effort: None,
+            binary_path: Some(mock_bin.display().to_string()),
+            extra_args: vec![],
+            system_prompt: "sys".into(),
+            prompt: "hello".into(),
+            attachments: vec![],
+            env: vec![EnvPair {
+                key: "CODEX_HOME".into(),
+                value: fake_user_home.display().to_string(),
+            }],
+            mcp_servers: vec![],
+            hooks: vec![],
+            skill_roots: vec![],
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                zf_bin_path: "/bin/zf".into(),
+            },
+            resume_session_id: None,
+            timeout_ms: 15_000,
+            semantic_inactivity_ms: 10_000,
+        };
+
+        let session = Arc::new(CodexSession {
+            req,
+            binary: mock_bin.display().to_string(),
+            next_id: AtomicU64::new(1),
+            stdin: Arc::new(Mutex::new(None)),
+            child: Arc::new(Mutex::new(None)),
+            thread_id: Arc::new(Mutex::new(None)),
+            turn_id: Arc::new(Mutex::new(None)),
+            pending_steers: Arc::new(Mutex::new(HashMap::new())),
+        });
+
+        let (tx, mut rx) = zpf_sdk::contract::in_process::<AgentEvent>("events");
+        let events_session = Arc::clone(&session);
+        let events_task = tokio::spawn(async move { events_session.events(tx).await });
+
+        // 等待首轮进入运行态（收到 delta 即说明 thread_id 与 turn_id 均已就绪）
+        let mut saw_working = false;
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev.unwrap(), AgentEvent::TextDelta(ref t) if t == "working") {
+                saw_working = true;
+                break;
+            }
+        }
+        assert!(saw_working);
+
+        // 1. 服务端拒绝 steer 时，应返回 Err 且绝不中止主会话
+        let rejected = session
+            .send_followup("bad-steer".into(), vec![])
+            .await
+            .unwrap();
+        assert!(matches!(rejected, WitResult::Err(ref m) if m.contains("steer rejected")));
+
+        // 2. 再次发送有效 steer，应成功返回并驱动主会话输出并完成
+        let accepted = session
+            .send_followup("good-steer".into(), vec![])
+            .await
+            .unwrap();
+        assert!(matches!(accepted, WitResult::Ok(())));
+
+        let mut rest = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            rest.push(ev.unwrap());
+        }
+        events_task.await.unwrap().unwrap();
+        assert!(
+            !rest.iter().any(|e| matches!(e, AgentEvent::Failed(_))),
+            "steer 报错不得误杀主会话，实际事件: {rest:?}"
+        );
+        assert!(rest
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TextDelta(t) if t == "-steered-ok")));
+        assert!(rest.iter().any(|e| matches!(e, AgentEvent::Completed(_))));
     }
 }

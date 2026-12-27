@@ -447,9 +447,6 @@ pub struct RuntimeConfigInput {
 pub struct WorkspaceConfigInput {
     pub workspace_id: String,
     pub name: String,
-    pub default_runtime: String,
-    pub default_model: Option<String>,
-    pub default_reasoning_effort: Option<String>,
     pub max_concurrency: u32,
     pub skills: Vec<String>,
     pub mcps: Vec<String>,
@@ -1467,6 +1464,13 @@ impl WorkbenchBackend {
                         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                         .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds().max(0) as u64)
                         .unwrap_or(0);
+                    let fallback_rt = self
+                        .store
+                        .latest_agent_session_for_node(&flow.flow_id, "_orchestrator")
+                        .ok()
+                        .flatten()
+                        .map(|s| s.runtime_id)
+                        .unwrap_or_else(|| "default".to_string());
                     out.push(zf_contracts::model::WatchdogHealthItem {
                         workspace_id: ws.id.clone(),
                         workspace_name: ws.name.clone(),
@@ -1474,7 +1478,7 @@ impl WorkbenchBackend {
                         workflow_name: flow.workflow_name.clone(),
                         node_key: n.node_key,
                         node_title: n.title,
-                        runtime_id: n.runtime_id.unwrap_or_else(|| ws.default_runtime.clone()),
+                        runtime_id: n.runtime_id.unwrap_or(fallback_rt),
                         model_id: n.model_id,
                         status: n.status,
                         elapsed_secs,
@@ -2357,6 +2361,7 @@ impl WorkbenchBackend {
             .await
             .map_err(|e| e.to_string())?;
         self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        self.emit_event("zeroflow://approval-updated", flow_id.to_string());
         Ok(interrupted)
     }
 
@@ -2657,6 +2662,7 @@ impl WorkbenchBackend {
             .await
             .map_err(|e| e.to_string())?;
         self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        self.emit_event("zeroflow://approval-updated", flow_id.to_string());
         Ok(updated)
     }
 
@@ -2854,10 +2860,7 @@ impl WorkbenchBackend {
     pub fn svc_list_approvals(&self, flow_id: Option<&str>) -> Result<Vec<ApprovalRecord>, String> {
         match flow_id {
             Some(fid) => self.store.list_approvals(fid).map_err(|e| e.to_string()),
-            None => self
-                .store
-                .list_all_pending_approvals()
-                .map_err(|e| e.to_string()),
+            None => self.store.list_all_approvals().map_err(|e| e.to_string()),
         }
     }
 
@@ -4615,11 +4618,9 @@ impl WorkbenchBackend {
         if !input.name.trim().is_empty() {
             ws.name = input.name.trim().to_string();
         }
-        ws.default_runtime = input.default_runtime;
-        ws.default_model = input.default_model.filter(|s| !s.trim().is_empty());
-        ws.default_reasoning_effort = input
-            .default_reasoning_effort
-            .filter(|s| !s.trim().is_empty());
+        // 工作区不再配置默认运行时与模型（统一在发起会话时选择），清空历史遗留值避免误用
+        ws.default_model = None;
+        ws.default_reasoning_effort = None;
         ws.max_concurrency = input.max_concurrency.max(1);
         ws.skills = dedup_vec(input.skills);
         let mut mcps = vec![zf_contracts::CORE_UI_MCP_ID.to_string()];
@@ -4800,73 +4801,120 @@ impl WorkbenchBackend {
 
         let mut provenance = Vec::new();
 
-        // 1. Runtime resolution: RuntimeDefault < Workspace < Workflow < Agent < Node
-        let (runtime, rt_layer, rt_detail) = if let Some(rt) = clean_opt(&input.node_runtime) {
-            (rt, "node", "节点显式覆写".to_string())
-        } else if let Some(rt) = agent_rec.as_ref().and_then(|a| clean_opt(&a.runtime_id)) {
-            (rt, "agent", format!("Agent ({})", agent_rec.as_ref().map(|a| a.id.as_str()).unwrap_or("")))
-        } else if let Some(rt) = clean_opt(&input.workflow_runtime) {
-            (rt, "workflow", "工作流共享配置".to_string())
-        } else if let Some(ref w) = ws {
-            (w.default_runtime.clone(), "workspace", format!("项目「{}」默认", w.name))
-        } else if let Some(enabled_rt) = runtimes.iter().find(|r| r.enabled) {
-            (enabled_rt.runtime_id.clone(), "runtime", "全局默认运行时".to_string())
-        } else {
-            ("claude-code".to_string(), "core", "系统缺省".to_string())
-        };
+        // 1. Runtime resolution: Session < Workflow < Agent < Node（工作区不再配置默认运行时）
+        let (explicit_runtime, rt_display, rt_layer, rt_detail) =
+            if let Some(rt) = clean_opt(&input.node_runtime) {
+                (Some(rt.clone()), rt, "node", "节点显式覆写".to_string())
+            } else if let Some(rt) = agent_rec.as_ref().and_then(|a| clean_opt(&a.runtime_id)) {
+                (
+                    Some(rt.clone()),
+                    rt,
+                    "agent",
+                    format!(
+                        "Agent ({})",
+                        agent_rec.as_ref().map(|a| a.id.as_str()).unwrap_or("")
+                    ),
+                )
+            } else if let Some(rt) = clean_opt(&input.workflow_runtime) {
+                (Some(rt.clone()), rt, "workflow", "工作流共享配置".to_string())
+            } else {
+                (
+                    None,
+                    "跟随会话".to_string(),
+                    "session",
+                    "跟随发起会话所选运行时".to_string(),
+                )
+            };
         provenance.push(ConfigProvenanceItemDto {
             field: "runtime".into(),
             label: "运行时 Runtime".into(),
-            value: runtime.clone(),
+            value: rt_display.clone(),
             source_layer: rt_layer.into(),
             source_detail: rt_detail,
         });
 
-        let rt_rec = runtimes.iter().find(|r| r.runtime_id == runtime);
+        let rt_rec = explicit_runtime
+            .as_deref()
+            .and_then(|rt| runtimes.iter().find(|r| r.runtime_id == rt));
 
-        // 2. Model resolution: RuntimeDefault < Workspace < Workflow < Agent < Node
+        // 2. Model resolution: Session / RuntimeDefault < Workflow < Agent < Node
         let (model, m_layer, m_detail) = if let Some(m) = clean_opt(&input.node_model) {
             (Some(m), "node", "节点显式覆写".to_string())
         } else if let Some(m) = agent_rec.as_ref().and_then(|a| clean_opt(&a.model_id)) {
-            (Some(m), "agent", format!("Agent ({})", agent_rec.as_ref().map(|a| a.id.as_str()).unwrap_or("")))
+            (
+                Some(m),
+                "agent",
+                format!(
+                    "Agent ({})",
+                    agent_rec.as_ref().map(|a| a.id.as_str()).unwrap_or("")
+                ),
+            )
         } else if let Some(m) = clean_opt(&input.workflow_model) {
             (Some(m), "workflow", "工作流共享配置".to_string())
-        } else if let Some(m) = ws.as_ref().and_then(|w| clean_opt(&w.default_model)) {
-            (Some(m), "workspace", format!("项目「{}」默认", ws.as_ref().map(|w| w.name.as_str()).unwrap_or("")))
-        } else if let Some(m) = rt_rec.and_then(|r| clean_opt(&r.default_model)) {
-            (Some(m), "runtime", format!("运行时 {} 默认", runtime))
+        } else if let Some(ref rt) = explicit_runtime {
+            if let Some(m) = rt_rec.and_then(|r| clean_opt(&r.default_model)) {
+                (Some(m), "runtime", format!("运行时 {} 默认", rt))
+            } else {
+                (None, "runtime", "跟随 Runtime CLI 默认".to_string())
+            }
         } else {
-            (None, "runtime", "跟随 Runtime CLI 默认".to_string())
+            (None, "session", "跟随发起会话所选模型".to_string())
         };
         provenance.push(ConfigProvenanceItemDto {
             field: "model".into(),
             label: "模型 Model".into(),
-            value: model.clone().unwrap_or_else(|| "Runtime CLI 默认".into()),
+            value: model.clone().unwrap_or_else(|| {
+                if explicit_runtime.is_some() {
+                    "Runtime CLI 默认".into()
+                } else {
+                    "跟随会话".into()
+                }
+            }),
             source_layer: m_layer.into(),
             source_detail: m_detail,
         });
 
         // 3. Reasoning effort resolution
-        let (effort, e_layer, e_detail) = if let Some(ef) = clean_opt(&input.node_reasoning_effort) {
+        let (effort, e_layer, e_detail) = if let Some(ef) = clean_opt(&input.node_reasoning_effort)
+        {
             (Some(ef), "node", "节点显式覆写".to_string())
-        } else if let Some(ef) = agent_rec.as_ref().and_then(|a| clean_opt(&a.reasoning_effort)) {
-            (Some(ef), "agent", format!("Agent ({})", agent_rec.as_ref().map(|a| a.id.as_str()).unwrap_or("")))
+        } else if let Some(ef) = agent_rec
+            .as_ref()
+            .and_then(|a| clean_opt(&a.reasoning_effort))
+        {
+            (
+                Some(ef),
+                "agent",
+                format!(
+                    "Agent ({})",
+                    agent_rec.as_ref().map(|a| a.id.as_str()).unwrap_or("")
+                ),
+            )
         } else if let Some(ef) = clean_opt(&input.workflow_reasoning_effort) {
             (Some(ef), "workflow", "工作流共享配置".to_string())
-        } else if let Some(ef) = ws.as_ref().and_then(|w| clean_opt(&w.default_reasoning_effort)) {
-            (Some(ef), "workspace", format!("项目「{}」默认", ws.as_ref().map(|w| w.name.as_str()).unwrap_or("")))
-        } else if let Some(ef) = rt_rec.and_then(|r| clean_opt(&r.default_reasoning_effort)) {
-            (Some(ef), "runtime", format!("运行时 {} 默认", runtime))
+        } else if let Some(ref rt) = explicit_runtime {
+            if let Some(ef) = rt_rec.and_then(|r| clean_opt(&r.default_reasoning_effort)) {
+                (Some(ef), "runtime", format!("运行时 {} 默认", rt))
+            } else {
+                (None, "runtime", "跟随模型默认".to_string())
+            }
         } else {
-            (None, "runtime", "跟随模型默认".to_string())
+            (None, "session", "跟随发起会话所选思考等级".to_string())
         };
         provenance.push(ConfigProvenanceItemDto {
             field: "reasoning_effort".into(),
             label: "思考等级".into(),
-            value: effort.clone().unwrap_or_else(|| "默认".into()),
+            value: effort.clone().unwrap_or_else(|| {
+                if explicit_runtime.is_some() {
+                    "默认".into()
+                } else {
+                    "跟随会话".into()
+                }
+            }),
             source_layer: e_layer.into(),
             source_detail: e_detail,
         });
+        let runtime = explicit_runtime.unwrap_or_else(|| "跟随会话".to_string());
 
         // 4. Additive Skills: Core ∪ Workspace ∪ Workflow ∪ Agent ∪ Node
         let mut skills = vec!["zf-core".to_string()];

@@ -3276,3 +3276,126 @@ async fn sub_orchestrator_quiescent_stall_self_nudges_once_then_escalates_and_pa
         host.shutdown().await;
     }
 }
+
+/// 回归验证：当工作区默认配置为其他运行时与模型时，节点配置为「继承」（不显式覆写 runtime/model）
+/// 必须精确继承当前发起会话（`_orchestrator`）的运行时与模型，而不会错误落到工作区默认模型。
+#[tokio::test]
+async fn task_node_with_inherited_runtime_uses_orchestrator_session_runtime_and_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("inherit-model.db")).unwrap();
+    let engine = WorkflowEngine::new(
+        "ws-inherit-model",
+        "InheritModel",
+        dir.path(),
+        &root,
+        store.clone(),
+    )
+    .unwrap();
+
+    // 故意把工作区默认设为与发起会话不同的运行时和模型，验证节点继承自发起会话而非工作区默认
+    let mut ws = store.get_workspace("ws-inherit-model").unwrap().unwrap();
+    ws.default_runtime = "claude-code".into();
+    ws.default_model = Some("ws-default-model".into());
+    store.upsert_workspace(&ws).unwrap();
+
+    let yaml = r#"
+schema: zeroflow/v1
+id: wf-inherit-session-model
+name: 继承发起会话模型测试
+version: 1.0.0
+orchestrator:
+  agent: zf.core/orchestrator
+nodes:
+  - id: start
+    order: 0
+    name: 开始
+    kind: start
+  - id: task-a
+    order: 1
+    name: 继承节点
+    kind: task
+    depends_on: [start]
+  - id: end
+    order: 2
+    name: 结束
+    kind: end
+    depends_on: [task-a]
+"#;
+    let flow_id = "flow-inherit-session-model";
+    engine
+        .start_flow(flow_id, yaml, serde_json::json!({}))
+        .unwrap();
+
+    let mut task_node = store.get_node(flow_id, "task-a").unwrap();
+    task_node.status = "ready".into();
+    store.upsert_node(&task_node).unwrap();
+
+    let zpf_dir = dir.path().join("zpf-inherit-model");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = boot_test_host(&zpf_dir, dir.path()).await;
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("inherit-session-model-e2e");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-inherit-model",
+    );
+    let mut ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer,
+        Arc::new(zf_orchestrator::OrchestratorIpcHandler::new(orch.clone())),
+    )
+    .await
+    .unwrap();
+
+    // 模拟用户在会话页选择 `stub` + `session-picked-model` 发起总编排对话
+    let root_sess = orch
+        .ensure_root_orchestrator_session(flow_id, "stub", Some("session-picked-model"), None)
+        .unwrap();
+
+    // 派发未覆写 runtime/model 的普通 task 节点（使用 [SIM:AGENT_SEND] 汇报完成）
+    let receipt = orch
+        .dispatch_node_async(
+            flow_id,
+            "task-a",
+            "[SIM:AGENT_SEND:$PARENT:-:执行继承验证已完成]",
+            Some(&root_sess.run_id),
+            "_orchestrator",
+            Duration::from_secs(15),
+            None,
+        )
+        .unwrap();
+    assert_eq!(receipt.runtime_id, "stub");
+    assert_eq!(
+        receipt.model_id.as_deref(),
+        Some("session-picked-model"),
+        "异步派发回执应立即继承发起会话模型"
+    );
+
+    wait_until("task-a finished on inherited session model", || {
+        store
+            .get_agent_session(&receipt.run_id)
+            .is_ok_and(|s| s.finished_at.is_some())
+    })
+    .await;
+
+    let final_sess = store.get_agent_session(&receipt.run_id).unwrap();
+    assert_ne!(
+        final_sess.status, "failed",
+        "继承发起会话运行时执行不应失败，实际: {final_sess:?}"
+    );
+    assert_eq!(final_sess.runtime_id, "stub");
+    assert_eq!(
+        final_sess.model_id.as_deref(),
+        Some("session-picked-model"),
+        "节点实际执行的会话记录必须与发起会话使用同一模型"
+    );
+
+    ipc_srv.shutdown();
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}

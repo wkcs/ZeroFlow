@@ -1073,13 +1073,13 @@ export function MarketView({
                           <div className="zf-market-detail-kv">
                             <span className="zf-market-detail-k">默认 Runtime</span>
                             <code className="zf-mono zf-market-detail-v">
-                              {previewAgent.runtime_id || "跟随项目/全局默认"}
+                              {previewAgent.runtime_id || "跟随会话"}
                             </code>
                           </div>
                           <div className="zf-market-detail-kv">
                             <span className="zf-market-detail-k">默认模型</span>
                             <code className="zf-mono zf-market-detail-v">
-                              {previewAgent.model_id || "跟随 Runtime 默认"}
+                              {previewAgent.model_id || "跟随会话"}
                             </code>
                           </div>
                         </div>

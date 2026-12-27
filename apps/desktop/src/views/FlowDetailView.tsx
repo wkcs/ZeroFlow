@@ -872,12 +872,7 @@ export function FlowDetailView({
       return;
     }
 
-    const wsRt = activeWorkspace?.default_runtime
-      ? enabledConfigs.find((r) => r.runtime_id === activeWorkspace.default_runtime)
-      : undefined;
-
     const chosenRt =
-      (wsRt && (wsRt.scan?.models.length ?? 0) > 0 ? wsRt : undefined) ??
       enabledConfigs.find(
         (r) =>
           r.status === "ready" &&
@@ -890,20 +885,13 @@ export function FlowDetailView({
 
     if (!chosenRt) return;
     const models = chosenRt.scan?.models ?? [];
-    const wsModel =
-      activeWorkspace?.default_model &&
-      models.some((m) => m.id === activeWorkspace.default_model)
-        ? activeWorkspace.default_model
-        : null;
     const pickedModel =
-      wsModel ??
       chosenRt.default_model ??
       models.find((m) => m.is_default)?.id ??
       models[0]?.id ??
       "";
     const modelObj = models.find((m) => m.id === pickedModel);
     const pickedEffort =
-      activeWorkspace?.default_reasoning_effort ??
       chosenRt.default_reasoning_effort ??
       modelObj?.default_reasoning_effort ??
       "";
@@ -911,7 +899,7 @@ export function FlowDetailView({
     setRuntimeChoice(chosenRt.runtime_id);
     setModelChoice(pickedModel);
     setEffortChoice(pickedEffort);
-  }, [runtimeChoice, runtimeConfigs, activeWorkspace]);
+  }, [runtimeChoice, runtimeConfigs]);
 
   const loadRuntimeCommands = useCallback(
     async (rtId: string, forceRefresh = false) => {
@@ -1274,16 +1262,21 @@ export function FlowDetailView({
   const isOrchestratorBusy =
     isOrchestratorTurnBusy || runningChildNodes.length > 0;
 
-  // Auto-drain queued follow-up messages when turn completes cleanly (NOT when manually interrupted)
+  // 当前总编排轮次空闲且非用户主动暂停时，自动取出待发送队列中的下一条追加消息并发送
+  // （不依赖 wasBusy 边沿触发，也不被后台子节点长时间阻塞，避免追加消息在状态切换瞬间卡死队列）
   useEffect(() => {
-    const wasBusy = prevBusyRef.current;
     prevBusyRef.current = isOrchestratorBusy;
-    if (wasBusy && !isOrchestratorBusy && queuedMessages.length > 0 && !interruptedByUserRef.current) {
+    if (
+      !isOrchestratorTurnBusy &&
+      !sendingChatRef.current &&
+      queuedMessages.length > 0 &&
+      !interruptedByUserRef.current
+    ) {
       const [nextItem, ...rest] = queuedMessages;
       setQueuedMessages(rest);
       void handleSendChat({ text: nextItem.text, attachments: nextItem.attachments });
     }
-  }, [isOrchestratorBusy, queuedMessages, handleSendChat]);
+  }, [isOrchestratorBusy, isOrchestratorTurnBusy, queuedMessages, handleSendChat]);
 
   const handleInterrupt = async () => {
     if (stoppingRef.current) return;
@@ -1425,6 +1418,8 @@ export function FlowDetailView({
   }, []);
 
   const handleQueueMessage = (payload: { text: string; attachments: ChatAttachment[] }) => {
+    // 用户主动追加新消息时清除暂停抑制标记，确保本轮结束后可正常发送
+    interruptedByUserRef.current = false;
     setQueuedMessages((prev) => [
       ...prev,
       {
@@ -1437,6 +1432,7 @@ export function FlowDetailView({
   };
 
   const handleSteerMessage = async (payload: { text: string; attachments: ChatAttachment[] }) => {
+    interruptedByUserRef.current = false;
     if (!isOrchestratorTurnBusy) {
       await handleSendChat(payload);
       return;
@@ -1451,12 +1447,22 @@ export function FlowDetailView({
         uploads
       );
       if (delivered) {
+        toast.ok("已将追加消息插入当前对话");
         await loadAll();
         return;
       }
+      // 若调用期间主回合恰好已结束，直接发起下一轮发送而非滞留在队列里
+      if (!detailRef.current?.orchestrator_busy && !sendingChatRef.current) {
+        await handleSendChat(payload);
+        return;
+      }
       handleQueueMessage(payload);
-      toast.info("当前 Runtime 暂不支持运行中实时插入，已放入待发送队列");
+      toast.info("当前会话暂不可实时插入，已放入待发送队列将在本轮结束后自动发送");
     } catch (e) {
+      if (!detailRef.current?.orchestrator_busy && !sendingChatRef.current) {
+        await handleSendChat(payload);
+        return;
+      }
       handleQueueMessage(payload);
       toast.warn(`实时插入失败（已入队）：${String(e)}`);
     }
@@ -2122,7 +2128,7 @@ export function FlowDetailView({
               agents={agents}
               packageAgents={detail.package_agents ?? []}
               runtimeConfigs={runtimeConfigs}
-              defaultRuntime={activeWorkspace?.default_runtime ?? null}
+              defaultRuntime={runtimeChoice || null}
               pendingApprovals={detail.approvals}
               scopeKey={topoScopeKey}
               visible={isVisible && browserOpen && activeBrowserTabId === tabItem.id}

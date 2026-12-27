@@ -2681,6 +2681,48 @@ impl Store {
         Ok(out)
     }
 
+    /// 查询跨全部工作流的审批单（含待处理与已处理/已取消），待处理优先展示、其余按处理/创建时间倒序。
+    pub fn list_all_approvals(&self) -> Result<Vec<ApprovalRecord>, StoreError> {
+        let pending_status = serde_json::to_string(&ApprovalStatus::Pending)?;
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT approval_id, flow_id, node_key, kind, status, payload_json, verdict_json, resume_session_id, created_at, resolved_at
+             FROM approvals
+             ORDER BY CASE WHEN status = ?1 THEN 0 ELSE 1 END ASC, COALESCE(resolved_at, created_at) DESC, created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![pending_status], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, Option<String>>(9)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let row = r?;
+            out.push(ApprovalRecord {
+                approval_id: row.0,
+                flow_id: row.1,
+                node_key: row.2,
+                kind: serde_json::from_str(&row.3)?,
+                status: serde_json::from_str(&row.4)?,
+                payload: serde_json::from_str(&row.5)?,
+                verdict: row.6.as_deref().map(serde_json::from_str).transpose()?,
+                resume_session_id: row.7,
+                created_at: row.8,
+                resolved_at: row.9,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn list_all_pending_approvals(&self) -> Result<Vec<ApprovalRecord>, StoreError> {
         let pending_status = serde_json::to_string(&ApprovalStatus::Pending)?;
         let conn = self.conn.lock().unwrap();
@@ -4151,5 +4193,83 @@ mod tests {
         assert!(reloaded.disable_native_stop_hook);
         let all = store.list_runtime_configs().unwrap();
         assert!(all.iter().any(|r| r.runtime_id == "codex" && r.disable_native_stop_hook));
+    }
+
+    #[test]
+    fn list_all_approvals_returns_pending_resolved_and_cancelled_records() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        store
+            .upsert_workspace(&WorkspaceRecord {
+                id: "ws-apr-all".into(),
+                name: "WS".into(),
+                root_path: "/tmp".into(),
+                default_runtime: "claude-code".into(),
+                default_model: None,
+                default_reasoning_effort: None,
+                max_concurrency: 1,
+                skills: Vec::new(),
+                mcps: Vec::new(),
+                hooks: Vec::new(),
+                cli_tools: Vec::new(),
+                env: Default::default(),
+                created_at: now.clone(),
+            })
+            .unwrap();
+        store
+            .insert_flow(&FlowRecord {
+                flow_id: "flow-apr-all".into(),
+                workspace_id: "ws-apr-all".into(),
+                workflow_id: "wf".into(),
+                workflow_name: "WF".into(),
+                workflow_version: "1.0.0".into(),
+                status: "running".into(),
+                workflow_yaml: String::new(),
+                inputs_json: "{}".into(),
+                orchestrator_session_id: None,
+                active_node_key: None,
+                total_reworks: 0,
+                total_human_turns: 0,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+
+        let mk = |id: &str, status: ApprovalStatus, resolved_at: Option<&str>| ApprovalRecord {
+            approval_id: id.into(),
+            flow_id: "flow-apr-all".into(),
+            node_key: "_orchestrator".into(),
+            kind: ApprovalKind::Question,
+            status,
+            payload: ApprovalPayload::Question {
+                questions: vec![],
+                title: id.into(),
+                prompt: id.into(),
+                fields: vec![],
+            },
+            verdict: None,
+            resume_session_id: None,
+            created_at: now.clone(),
+            resolved_at: resolved_at.map(ToString::to_string),
+        };
+        store
+            .upsert_approval(&mk("apr-pending", ApprovalStatus::Pending, None))
+            .unwrap();
+        store
+            .upsert_approval(&mk("apr-resolved", ApprovalStatus::Resolved, Some(&now)))
+            .unwrap();
+        store
+            .upsert_approval(&mk("apr-cancelled", ApprovalStatus::Cancelled, Some(&now)))
+            .unwrap();
+
+        let pending_only = store.list_all_pending_approvals().unwrap();
+        assert_eq!(pending_only.len(), 1);
+        assert_eq!(pending_only[0].approval_id, "apr-pending");
+
+        let all = store.list_all_approvals().unwrap();
+        assert_eq!(all.len(), 3, "全量查询必须同时包含待处理、已处理与已取消记录");
+        assert_eq!(all[0].approval_id, "apr-pending", "待处理项应优先排在前面");
+        assert!(all.iter().any(|a| a.approval_id == "apr-resolved"));
+        assert!(all.iter().any(|a| a.approval_id == "apr-cancelled"));
     }
 }

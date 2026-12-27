@@ -392,9 +392,6 @@ nodes:
         .svc_update_workspace_config(WorkspaceConfigInput {
             workspace_id: ws.id.clone(),
             name: "测试工程".into(),
-            default_runtime: "codex".into(),
-            default_model: Some("gpt-6.2-sol".into()),
-            default_reasoning_effort: Some("medium".into()),
             max_concurrency: 4,
             skills: vec!["rust-strict".into()],
             mcps: vec!["docs-mcp".into()],
@@ -403,7 +400,10 @@ nodes:
             env: BTreeMap::from([("WS_FLAG".into(), "1".into())]),
         })
         .unwrap();
-    assert_eq!(updated_ws.default_runtime, "codex");
+    assert_eq!(updated_ws.name, "测试工程");
+    assert_eq!(updated_ws.max_concurrency, 4);
+    assert!(updated_ws.default_model.is_none());
+    assert!(updated_ws.default_reasoning_effort.is_none());
 
     state
         .svc_save_runtime_config(RuntimeConfigInput {

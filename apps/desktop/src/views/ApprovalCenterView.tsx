@@ -63,8 +63,14 @@ const KIND_LABELS: Record<ApprovalKind, string> = {
   graph_patch: "热改图",
 };
 
-// 审批记录独立状态文案，避免复用节点状态将 pending 误显示为「待启动」
-function ApprovalStatusBadge({ status }: { status: string }) {
+// 审批记录独立状态文案，结合 status 与 verdict 准确展示已处理与已取消状态
+function ApprovalStatusBadge({
+  status,
+  verdict,
+}: {
+  status: string;
+  verdict?: ApprovalRecord["verdict"];
+}) {
   if (status === "pending") {
     return (
       <Badge variant="warn" dot>
@@ -72,7 +78,50 @@ function ApprovalStatusBadge({ status }: { status: string }) {
       </Badge>
     );
   }
-  if (status === "approved" || status === "resolved") {
+  if (status === "cancelled") {
+    return (
+      <Badge variant="neutral" dot>
+        已取消
+      </Badge>
+    );
+  }
+  if (status === "resolved") {
+    const v = verdict?.verdict;
+    if (v === "deny" || v === "request_changes") {
+      return (
+        <Badge variant="err" dot>
+          {v === "deny" ? "已拒绝" : "已退回"}
+        </Badge>
+      );
+    }
+    if (v === "dismissed") {
+      return (
+        <Badge variant="neutral" dot>
+          已跳过
+        </Badge>
+      );
+    }
+    if (v === "answered") {
+      return (
+        <Badge variant="ok" dot>
+          已回答
+        </Badge>
+      );
+    }
+    if (v === "comment") {
+      return (
+        <Badge variant="info" dot>
+          已评论
+        </Badge>
+      );
+    }
+    return (
+      <Badge variant="ok" dot>
+        已通过
+      </Badge>
+    );
+  }
+  if (status === "approved") {
     return (
       <Badge variant="ok" dot>
         已通过
@@ -357,7 +406,9 @@ export function ApprovalCenterView({
                   tags={
                     <>
                       <Badge variant="accent">{KIND_LABELS[a.kind] ?? a.kind}</Badge>
-                      {filter !== "pending" && <ApprovalStatusBadge status={a.status} />}
+                      {filter !== "pending" && (
+                        <ApprovalStatusBadge status={a.status} verdict={a.verdict} />
+                      )}
                     </>
                   }
                 />
@@ -400,12 +451,19 @@ export function ApprovalCenterView({
                       <ArrowUpRight size={13} strokeWidth={1.5} /> 定位节点
                     </Button>
                   )}
-                  <ApprovalStatusBadge status={selected.status} />
+                  <ApprovalStatusBadge status={selected.status} verdict={selected.verdict} />
                 </div>
               }
             />
 
             <PanelBody style={{ gap: 12 }}>
+              {selected.status === "cancelled" && (
+                <Card variant="subtle" padding="sm">
+                  <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
+                    该交互请求因所属会话或节点被主动暂停而自动取消，无需继续处理
+                  </span>
+                </Card>
+              )}
               {selected.payload.kind === "question" && (
                 <Card variant="subtle" padding="md">
                   <AskQuestionPanel

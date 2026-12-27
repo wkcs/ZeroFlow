@@ -3249,9 +3249,8 @@ export const mockBackend = {
     const updated: WorkspaceRecord = {
       ...state.workspaces[idx],
       name: input.name,
-      default_runtime: input.default_runtime,
-      default_model: input.default_model ?? null,
-      default_reasoning_effort: input.default_reasoning_effort ?? null,
+      default_model: null,
+      default_reasoning_effort: null,
       max_concurrency: input.max_concurrency,
       skills: input.skills,
       mcps: input.mcps,
@@ -3295,9 +3294,9 @@ export const mockBackend = {
     const ws = state.workspaces.find((w) => w.id === workspaceId);
     const agent = state.agents.find((a) => a.id === agentId);
     return {
-      runtime: agent?.runtime_id ?? ws?.default_runtime ?? "claude-code",
-      model: agent?.model_id ?? ws?.default_model ?? null,
-      reasoning_effort: agent?.reasoning_effort ?? ws?.default_reasoning_effort ?? null,
+      runtime: agent?.runtime_id ?? "claude-code",
+      model: agent?.model_id ?? null,
+      reasoning_effort: agent?.reasoning_effort ?? null,
       agent: agentId,
       skills: Array.from(new Set([...(ws?.skills ?? []), ...(agent?.skills ?? [])])),
       hooks: Array.from(
@@ -3588,8 +3587,9 @@ export const mockBackend = {
   previewEffectiveNodeConfig: async (
     input: EffectiveNodeConfigInput
   ): Promise<EffectiveNodeConfig> => {
-    const runtime = input.node_runtime || input.workflow_runtime || "claude-code";
-    const model = input.node_model || input.workflow_model || "claude-sonnet-4-6";
+    const explicitRuntime = input.node_runtime || input.workflow_runtime || null;
+    const runtime = explicitRuntime || "跟随会话";
+    const model = input.node_model || input.workflow_model || null;
     const effort = input.node_reasoning_effort || input.workflow_reasoning_effort || null;
     const skills = Array.from(
       new Set(["zf-core", ...(input.workflow_skills ?? []), ...(input.node_skills ?? [])])
@@ -3612,15 +3612,15 @@ export const mockBackend = {
           field: "runtime",
           label: "运行时 Runtime",
           value: runtime,
-          source_layer: input.node_runtime ? "node" : input.agent_ref ? "agent" : "workspace",
-          source_detail: input.node_runtime ? "节点显式覆写" : "继承默认配置",
+          source_layer: input.node_runtime ? "node" : input.agent_ref ? "agent" : "session",
+          source_detail: input.node_runtime ? "节点显式覆写" : "跟随会话",
         },
         {
           field: "model",
           label: "模型 Model",
-          value: model ?? "Runtime CLI 默认",
-          source_layer: input.node_model ? "node" : input.agent_ref ? "agent" : "runtime",
-          source_detail: input.node_model ? "节点显式覆写" : "继承默认配置",
+          value: model ?? (explicitRuntime ? "Runtime CLI 默认" : "跟随会话"),
+          source_layer: input.node_model ? "node" : input.agent_ref ? "agent" : explicitRuntime ? "runtime" : "session",
+          source_detail: input.node_model ? "节点显式覆写" : "跟随会话",
         },
         {
           field: "skills",

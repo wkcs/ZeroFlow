@@ -13,7 +13,8 @@ const LAYER_LABEL: Record<string, string> = {
   node: "节点覆写",
   agent: "Agent",
   workflow: "工作流",
-  workspace: "项目默认",
+  session: "跟随会话",
+  workspace: "项目配置",
   runtime: "运行时",
   core: "内核必启",
 };
