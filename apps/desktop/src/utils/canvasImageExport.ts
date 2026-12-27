@@ -164,6 +164,14 @@ function resolveCanvasBackground(container: HTMLElement, flowRoot: HTMLElement):
   return "#ffffff";
 }
 
+/** 判断元素的所有子项是否原本就排在同一行（用于 wrap 容器判断） */
+function isSingleLineChildren(el: Element): boolean {
+  const children = Array.from(el.children) as HTMLElement[];
+  if (children.length < 2) return false;
+  const firstTop = children[0].offsetTop;
+  return children.every((child) => Math.abs(child.offsetTop - firstTop) <= 1);
+}
+
 function inlineElementTree(source: Element, target: Element) {
   const computed = getComputedStyle(source);
   const style = (target as HTMLElement | SVGElement).style;
@@ -171,6 +179,23 @@ function inlineElementTree(source: Element, target: Element) {
     for (const prop of INLINE_STYLE_PROPERTIES) {
       const value = computed.getPropertyValue(prop);
       if (value) style.setProperty(prop, value);
+    }
+    // 导出图片中不应出现滚动容器：把 auto/scroll 收敛为 hidden，避免滚动条轨道伪影
+    for (const prop of ["overflow-x", "overflow-y"]) {
+      const value = computed.getPropertyValue(prop);
+      if (value === "auto" || value === "scroll") style.setProperty(prop, "hidden");
+    }
+    // 超长文本自动滚动元素的滚动偏移不会随克隆复制，恢复为标准省略号文本
+    if (source.classList.contains("zf-ellipsis-scrolling")) {
+      style.setProperty("overflow-x", "hidden");
+      style.setProperty("text-overflow", "ellipsis");
+    }
+    // 原本单行排布的 wrap 弹性容器在克隆再布局时可能因亚像素/字体差异临界换行，强制不换行保持原貌
+    if (
+      computed.getPropertyValue("flex-wrap") === "wrap" &&
+      isSingleLineChildren(source)
+    ) {
+      style.setProperty("flex-wrap", "nowrap");
     }
   }
   const srcChildren = source.children;
@@ -204,6 +229,17 @@ function loadImage(url: string): Promise<HTMLImageElement> {
     img.onerror = () => reject(new Error("画布图片渲染失败"));
     img.src = url;
   });
+}
+
+/** 将 SVG 文本转为 base64 data URL（UTF-8 安全） */
+function svgXmlToDataUrl(xml: string): string {
+  const utf8 = new TextEncoder().encode(xml);
+  const CHUNK = 0x8000;
+  let binary = "";
+  for (let i = 0; i < utf8.length; i += CHUNK) {
+    binary += String.fromCharCode(...utf8.subarray(i, i + CHUNK));
+  }
+  return `data:image/svg+xml;base64,${btoa(binary)}`;
 }
 
 async function blobToHex(blob: Blob): Promise<string> {
@@ -392,22 +428,15 @@ export async function exportFlowCanvasImage(
   svg.appendChild(foreignObject);
 
   const xml = new XMLSerializer().serializeToString(svg);
-  const svgBlob = new Blob([xml], { type: "image/svg+xml;charset=utf-8" });
-  const svgUrl = URL.createObjectURL(svgBlob);
-  let image: HTMLImageElement;
-  try {
-    image = await loadImage(svgUrl);
-  } catch (e) {
-    URL.revokeObjectURL(svgUrl);
-    throw e;
-  }
+  // 使用 data URL 而非 blob URL：避免 chrome 将含 foreignObject 的图片标记为跨源画布而禁止导出
+  const svgUrl = svgXmlToDataUrl(xml);
+  const image = await loadImage(svgUrl);
 
   const canvas = document.createElement("canvas");
   canvas.width = outputWidth;
   canvas.height = outputHeight;
   const ctx = canvas.getContext("2d");
   if (!ctx) {
-    URL.revokeObjectURL(svgUrl);
     throw new Error("当前环境不支持 Canvas 2D 导出");
   }
   ctx.fillStyle = bgColor;
@@ -415,7 +444,6 @@ export async function exportFlowCanvasImage(
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = "high";
   ctx.drawImage(image, 0, 0, outputWidth, outputHeight);
-  URL.revokeObjectURL(svgUrl);
 
   const pngBlob = await new Promise<Blob>((resolve, reject) => {
     canvas.toBlob((result) => {
