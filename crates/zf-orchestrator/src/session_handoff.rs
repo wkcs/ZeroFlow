@@ -323,6 +323,8 @@ pub fn normalize_orchestrator_transcript(items: &[TranscriptItemRecord]) -> (Vec
 
     let mut turns = Vec::new();
     let mut latest_id: i64 = 0;
+    // 追踪尚未被已交付回复结算的普通 human 条目；若紧随其后的是失败系统提示，则不推进水位
+    let mut pending_human_id: Option<i64> = None;
 
     for item in &items[start..] {
         if is_session_boundary_item(item) || is_runtime_switch_item(item) {
@@ -349,7 +351,26 @@ pub fn normalize_orchestrator_transcript(items: &[TranscriptItemRecord]) -> (Vec
             continue;
         }
 
-        latest_id = latest_id.max(item.id);
+        let is_error_system = item.role == "system"
+            && (meta.get("is_error").and_then(|v| v.as_bool()) == Some(true)
+                || meta.get("exit_status").and_then(|v| v.as_str()) == Some("failed"));
+        let is_steered_human = item.role == "human"
+            && meta.get("steered").and_then(|v| v.as_bool()) == Some(true);
+
+        if is_error_system {
+            // 失败轮次不推进水位，并撤销对应的未结算 human 水位
+            pending_human_id = None;
+        } else if item.role == "human" && !is_steered_human {
+            if let Some(prev_hid) = pending_human_id.replace(item.id) {
+                latest_id = latest_id.max(prev_hid);
+            }
+        } else {
+            if let Some(hid) = pending_human_id.take() {
+                latest_id = latest_id.max(hid);
+            }
+            latest_id = latest_id.max(item.id);
+        }
+
         turns.push(HandoffTurn {
             seq: item.id,
             role: item.role.clone(),
@@ -358,6 +379,10 @@ pub fn normalize_orchestrator_transcript(items: &[TranscriptItemRecord]) -> (Vec
             tools,
             runtime_id: item.runtime_id.clone(),
         });
+    }
+
+    if let Some(hid) = pending_human_id {
+        latest_id = latest_id.max(hid);
     }
 
     (turns, latest_id)
@@ -442,6 +467,8 @@ pub fn normalize_subagent_transcript(items: &[TranscriptItemRecord]) -> (Vec<Han
 
     let mut turns: Vec<HandoffTurn> = Vec::new();
     let mut pending_tools: Vec<HandoffToolEvidence> = Vec::new();
+    let mut pending_tools_seq: i64 = 0;
+    let mut pending_tools_runtime: Option<String> = None;
     // 记录 call_id -> (turn_index, tool_index) 以便已挂载工具也能接收后续 result
     let mut call_index_in_turns: HashMap<String, (usize, usize)> = HashMap::new();
     // 记录 call_id -> pending_tools 中的索引
@@ -449,16 +476,18 @@ pub fn normalize_subagent_transcript(items: &[TranscriptItemRecord]) -> (Vec<Han
     let mut latest_id: i64 = 0;
 
     let flush_pending_as_turn = |pending: &mut Vec<HandoffToolEvidence>,
+                                 pending_seq: &mut i64,
+                                 pending_rt: &mut Option<String>,
                                  pending_map: &mut HashMap<String, usize>,
                                  turns: &mut Vec<HandoffTurn>,
-                                 turns_map: &mut HashMap<String, (usize, usize)>,
-                                 seq: i64,
-                                 runtime_id: Option<String>| {
+                                 turns_map: &mut HashMap<String, (usize, usize)>| {
         if pending.is_empty() {
             return;
         }
         let turn_idx = turns.len();
         let tools = std::mem::take(pending);
+        let seq = std::mem::take(pending_seq);
+        let runtime_id = pending_rt.take();
         pending_map.clear();
         for (t_idx, tool) in tools.iter().enumerate() {
             if let Some(cid) = tool.call_id.as_ref() {
@@ -486,6 +515,10 @@ pub fn normalize_subagent_transcript(items: &[TranscriptItemRecord]) -> (Vec<Han
         match item.role.as_str() {
             "tool_call" => {
                 latest_id = latest_id.max(item.id);
+                pending_tools_seq = pending_tools_seq.max(item.id);
+                if item.runtime_id.is_some() {
+                    pending_tools_runtime = item.runtime_id.clone();
+                }
                 let ev = parse_subagent_tool_call(&item.content);
                 if let Some(cid) = ev.call_id.as_ref() {
                     call_index_in_pending.insert(cid.clone(), pending_tools.len());
@@ -500,6 +533,10 @@ pub fn normalize_subagent_transcript(items: &[TranscriptItemRecord]) -> (Vec<Han
                         let ev = &mut pending_tools[p_idx];
                         ev.is_error = is_error;
                         ev.output_preview = Some(output);
+                        pending_tools_seq = pending_tools_seq.max(item.id);
+                        if item.runtime_id.is_some() {
+                            pending_tools_runtime = item.runtime_id.clone();
+                        }
                         continue;
                     }
                     if let Some(&(turn_idx, tool_idx)) = call_index_in_turns.get(cid) {
@@ -508,6 +545,10 @@ pub fn normalize_subagent_transcript(items: &[TranscriptItemRecord]) -> (Vec<Han
                         ev.output_preview = Some(output);
                         continue;
                     }
+                }
+                pending_tools_seq = pending_tools_seq.max(item.id);
+                if item.runtime_id.is_some() {
+                    pending_tools_runtime = item.runtime_id.clone();
                 }
                 pending_tools.push(HandoffToolEvidence {
                     call_id: cid_opt,
@@ -521,6 +562,8 @@ pub fn normalize_subagent_transcript(items: &[TranscriptItemRecord]) -> (Vec<Han
                 let text = item.content.trim().to_string();
                 let meta = parse_metadata(&item.metadata_json);
                 let mut tools = std::mem::take(&mut pending_tools);
+                pending_tools_seq = 0;
+                pending_tools_runtime = None;
                 call_index_in_pending.clear();
                 tools.extend(extract_orchestrator_tools(&meta));
                 if text.is_empty() && tools.is_empty() {
@@ -555,13 +598,18 @@ pub fn normalize_subagent_transcript(items: &[TranscriptItemRecord]) -> (Vec<Han
                 }
                 flush_pending_as_turn(
                     &mut pending_tools,
+                    &mut pending_tools_seq,
+                    &mut pending_tools_runtime,
                     &mut call_index_in_pending,
                     &mut turns,
                     &mut call_index_in_turns,
-                    item.id,
-                    item.runtime_id.clone(),
                 );
-                latest_id = latest_id.max(item.id);
+                let is_error_system = item.role == "system"
+                    && (meta.get("is_error").and_then(|v| v.as_bool()) == Some(true)
+                        || meta.get("exit_status").and_then(|v| v.as_str()) == Some("failed"));
+                if !is_error_system {
+                    latest_id = latest_id.max(item.id);
+                }
                 turns.push(HandoffTurn {
                     seq: item.id,
                     role: item.role.clone(),
@@ -577,11 +625,11 @@ pub fn normalize_subagent_transcript(items: &[TranscriptItemRecord]) -> (Vec<Han
     if !pending_tools.is_empty() {
         flush_pending_as_turn(
             &mut pending_tools,
+            &mut pending_tools_seq,
+            &mut pending_tools_runtime,
             &mut call_index_in_pending,
             &mut turns,
             &mut call_index_in_turns,
-            latest_id,
-            None,
         );
     }
 
@@ -763,7 +811,8 @@ pub fn build_handoff_payload(input: &BuildHandoffInput<'_>) -> Option<PreparedHa
     // 3. 计算正文剩余预算（总预算扣除安全外壳、状态头、工具证据与可能的快照指引预留）
     let section_title = "### 历史对话与工具证据\n";
     let snapshot_reserve = if input.allow_snapshot_file {
-        snapshot_hint.len()
+        // 额外预留 160 字节给规范化绝对路径替换占位符
+        snapshot_hint.len() + 160
     } else {
         0
     };
@@ -920,15 +969,19 @@ pub fn materialize_handoff_in_stage_dir(
     let final_path = stage_dir.join("handoff-transcript.md");
 
     {
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)?
+        };
+        #[cfg(not(unix))]
         let mut file = fs::File::create(&tmp_path)?;
         file.write_all(snapshot_md.as_bytes())?;
         file.sync_all()?;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
     }
 
     fs::rename(&tmp_path, &final_path)?;
@@ -1312,5 +1365,57 @@ mod tests {
             let mode = std::fs::metadata(&snap_file).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "快照文件权限必须为 0o600，实际为 {mode:o}");
         }
+    }
+
+    #[test]
+    fn normalize_orchestrator_transcript_ignores_failed_turn_when_computing_watermark() {
+        let items = vec![
+            make_item(
+                1,
+                "orchestrator",
+                "human",
+                Some("stub-a"),
+                "第一轮需求",
+                serde_json::json!({}),
+            ),
+            make_item(
+                2,
+                "orchestrator",
+                "assistant",
+                Some("stub-a"),
+                "第一轮已完成",
+                serde_json::json!({}),
+            ),
+            make_item(
+                3,
+                "orchestrator",
+                "system",
+                None,
+                "已切换运行时",
+                serde_json::json!({"runtime_switch": {"from": "stub-a", "to": "stub-b"}}),
+            ),
+            make_item(
+                4,
+                "orchestrator",
+                "human",
+                Some("stub-b"),
+                "第二轮尝试切到 stub-b",
+                serde_json::json!({}),
+            ),
+            make_item(
+                5,
+                "orchestrator",
+                "system",
+                Some("stub-b"),
+                "stub-b 启动失败",
+                serde_json::json!({"is_error": true}),
+            ),
+        ];
+
+        let (_turns, latest_id) = normalize_orchestrator_transcript(&items);
+        assert_eq!(
+            latest_id, 2,
+            "失败切换轮次（human + is_error system）不得推进 latest_prior_transcript_id 水位"
+        );
     }
 }
