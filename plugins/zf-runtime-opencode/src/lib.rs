@@ -17,7 +17,7 @@ use zf_contracts::zeroflow_runtime::types::{
     RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TokenUsage,
     TransportMode,
 };
-use zf_runtime_kit::acp::{AcpLaunchConfig, AcpSessionHandle};
+use zf_runtime_kit::acp::{AcpLaunchConfig, AcpSessionHandle, AcpSteerOutcome};
 use zf_runtime_kit::materialize::{render_opencode_config_content, render_opencode_hook_plugin_js};
 use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
 use zf_runtime_kit::proc::{
@@ -1132,6 +1132,28 @@ impl AgentSessionResource for OpenCodeSession {
         message: String,
         attachments: Vec<AttachmentItem>,
     ) -> Result<WitResult<(), String>> {
+        // 服务端支持回合内 steering 时优先通过 `_session/steering` 注入：
+        // 同一会话并发 `session/prompt` 会被 OpenCode 拒绝，且注入不会产生新的 `Completed`，
+        // 因此命中 `Injected` 时绝不增加 `pending_turns`，避免 `run_events` 永久等待结束事件
+        let steer_handle = {
+            let st = self.acp_state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.closing && st.pending_turns > 0 {
+                st.handle.clone().filter(|h| h.supports_steering())
+            } else {
+                None
+            }
+        };
+        if let Some(handle) = steer_handle {
+            match handle
+                .steer_prompt(message.clone(), attachments.clone())
+                .await
+            {
+                Ok(AcpSteerOutcome::Injected) => return Ok(WitResult::Ok(())),
+                Ok(AcpSteerOutcome::PromptRequired) => {}
+                Err(e) => return Ok(WitResult::Err(e)),
+            }
+        }
+
         let handle = match self.reserve_acp_followup() {
             Ok(h) => h,
             Err(err) => return Ok(WitResult::Err(err)),

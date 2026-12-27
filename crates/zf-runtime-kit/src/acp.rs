@@ -5,7 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -83,6 +83,15 @@ impl PendingState {
     }
 }
 
+/// `_session/steering` 注入结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpSteerOutcome {
+    /// 已注入当前活跃回合（不产生新的 `Completed` 事件）
+    Injected,
+    /// 当前无运行中的回合，调用方应改发普通 `session/prompt`
+    PromptRequired,
+}
+
 pub struct AcpSessionHandle {
     session_id: Arc<Mutex<Option<String>>>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
@@ -90,6 +99,12 @@ pub struct AcpSessionHandle {
     pending: Arc<Mutex<PendingState>>,
     next_id: Arc<AtomicU64>,
     event_tx: mpsc::UnboundedSender<AgentEvent>,
+    /// `session/load` 历史回放期间置位：静默丢弃服务端重放的 `session/update`，避免新一轮重复展示历史消息
+    suppress_session_updates: Arc<AtomicBool>,
+    /// `initialize` 声明的 `_meta.steering.supported` 能力
+    steering_supported: Arc<AtomicBool>,
+    /// 已发送但尚未收到响应的 `session/prompt` 数
+    active_prompts: Arc<AtomicUsize>,
 }
 
 /// RAII 作用域清理守卫：无论 `session/new` / `session/load` 成功、失败还是被取消，离开作用域必定执行清理。
@@ -210,11 +225,15 @@ impl AcpSessionHandle {
         let pending = Arc::new(Mutex::new(PendingState::new()));
         let next_id = Arc::new(AtomicU64::new(1));
         let session_id = Arc::new(Mutex::new(None));
+        let suppress_session_updates = Arc::new(AtomicBool::new(false));
+        let steering_supported = Arc::new(AtomicBool::new(false));
+        let active_prompts = Arc::new(AtomicUsize::new(0));
 
         // 启动后台 stdout 读循环，分发 RPC 响应、session/update 通知与服务端反向 RPC 请求
         let reader_pending = Arc::clone(&pending);
         let reader_stdin = Arc::clone(&stdin_arc);
         let reader_tx = event_tx.clone();
+        let reader_suppress_updates = Arc::clone(&suppress_session_updates);
         let reader_policy = cfg.tool_policy.clone();
         let reader_env = cfg.env.clone();
         let reader_runtime = cfg.runtime_name.clone();
@@ -257,7 +276,11 @@ impl AcpSessionHandle {
                 let params = val.get("params").cloned().unwrap_or(Value::Null);
                 let req_id_opt = val.get("id").filter(|v| !v.is_null()).cloned();
                 if method == "session/update" {
-                    handle_session_update(&params, &reader_tx);
+                    // `session/load` 期间服务端会重放整段历史会话；这些内容已在 ZeroFlow transcript 中持久化，
+                    // 若继续下发会被前端当作本轮新增的 agent/工具消息重复渲染
+                    if !reader_suppress_updates.load(Ordering::SeqCst) {
+                        handle_session_update(&params, &reader_tx);
+                    }
                 } else if method == "session/request_permission" {
                     if let Some(req_id) = req_id_opt {
                         // 异步处理权限回调，避免外部 `zf hook pre-tool` 阻塞 stdout 读循环
@@ -328,6 +351,9 @@ impl AcpSessionHandle {
             pending,
             next_id,
             event_tx,
+            suppress_session_updates,
+            steering_supported,
+            active_prompts,
         };
 
         // 执行握手与建连；任意阶段失败均先回收子进程树再返回错误
@@ -350,7 +376,7 @@ impl AcpSessionHandle {
         attachments: Vec<AttachmentItem>,
     ) -> std::result::Result<(), String> {
         // 1. initialize 握手（诚实声明当前客户端不代理服务端 fs/* 与 terminal/* 反向 RPC）
-        let _ = self
+        let init_result = self
             .rpc_call(
                 "initialize",
                 json!({
@@ -364,6 +390,12 @@ impl AcpSessionHandle {
             )
             .await
             .map_err(RpcError::into_message)?;
+        let steering_supported = init_result
+            .pointer("/_meta/steering/supported")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.steering_supported
+            .store(steering_supported, Ordering::SeqCst);
 
         // 2. session/new 或 session/load（由 ScopeCleanup 保证 around_session_open 无论成败均立即清理）
         let mcp_arr = to_acp_mcp_servers(&cfg.mcp_servers);
@@ -373,6 +405,9 @@ impl AcpSessionHandle {
                 None => None,
             };
             if let Some(rsid) = cfg.resume_session_id.as_deref() {
+                // ACP 规范要求 `session/load` 在返回前通过 `session/update` 重放完整历史；
+                // 这里在 load 期间静默丢弃重放事件，仅从首轮 prompt 之后开始向宿主转发增量事件
+                self.suppress_session_updates.store(true, Ordering::SeqCst);
                 let res = self
                     .rpc_call(
                         "session/load",
@@ -384,6 +419,7 @@ impl AcpSessionHandle {
                         Duration::from_secs(30),
                     )
                     .await;
+                self.suppress_session_updates.store(false, Ordering::SeqCst);
                 match res {
                     Ok(v) => Ok(v
                         .get("sessionId")
@@ -453,6 +489,46 @@ impl AcpSessionHandle {
         self.send_prompt(initial_prompt, attachments).await
     }
 
+    /// 当前 ACP 服务端是否通过 `initialize._meta.steering.supported` 声明支持回合内 steering。
+    pub fn supports_steering(&self) -> bool {
+        self.steering_supported.load(Ordering::SeqCst)
+    }
+
+    /// 在当前活跃 ACP 回合中通过 `_session/steering` 注入一条用户消息。
+    /// 返回 `Injected` 时不会产生新的 `Completed` 事件；返回 `PromptRequired` 时应改发 `send_prompt`。
+    pub async fn steer_prompt(
+        &self,
+        message: String,
+        attachments: Vec<AttachmentItem>,
+    ) -> std::result::Result<AcpSteerOutcome, String> {
+        if !self.supports_steering() {
+            return Err("当前 ACP 服务端不支持回合内 steering".into());
+        }
+        let sid = self
+            .session_id
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| "ACP 会话尚未绑定 sessionId".to_string())?;
+        let prompt_blocks = build_prompt_blocks(message, attachments);
+        let v = self
+            .rpc_call(
+                "_session/steering",
+                json!({ "sessionId": sid, "prompt": prompt_blocks }),
+                Duration::from_secs(15),
+            )
+            .await
+            .map_err(RpcError::into_message)?;
+        match v.get("outcome").and_then(|o| o.as_str()) {
+            Some("injected") => Ok(AcpSteerOutcome::Injected),
+            Some("promptRequired") => Ok(AcpSteerOutcome::PromptRequired),
+            other => Err(format!(
+                "ACP steering 返回未知 outcome: {}",
+                other.unwrap_or("<missing>")
+            )),
+        }
+    }
+
     /// 在当前 ACP 长连接上发起一轮 `session/prompt`（支持首轮与热续话）。
     pub async fn send_prompt(
         &self,
@@ -466,15 +542,7 @@ impl AcpSessionHandle {
             .clone()
             .ok_or_else(|| "ACP 会话尚未绑定 sessionId".to_string())?;
 
-        let mut prompt_blocks = vec![json!({ "type": "text", "text": message })];
-        for att in attachments {
-            prompt_blocks.push(json!({
-                "type": "resource_link",
-                "uri": format!("file://{}", att.path),
-                "name": att.name,
-                "mimeType": att.mime,
-            }));
-        }
+        let prompt_blocks = build_prompt_blocks(message, attachments);
 
         let (id, rx) = self.register_pending().await?;
         let payload = json!({
@@ -486,14 +554,19 @@ impl AcpSessionHandle {
                 "prompt": prompt_blocks,
             }
         });
+        self.active_prompts.fetch_add(1, Ordering::SeqCst);
         if let Err(err) = write_json_line(&self.stdin, &payload).await {
+            self.active_prompts.fetch_sub(1, Ordering::SeqCst);
             self.pending.lock().await.waiters.remove(&id);
             return Err(err);
         }
 
         let ev_tx = self.event_tx.clone();
+        let active_prompts = Arc::clone(&self.active_prompts);
         tokio::spawn(async move {
-            match rx.await {
+            let result = rx.await;
+            active_prompts.fetch_sub(1, Ordering::SeqCst);
+            match result {
                 Ok(Ok(_)) => {
                     let _ = ev_tx.send(AgentEvent::Completed(None));
                 }
@@ -611,6 +684,19 @@ async fn write_json_line(
     buf.push(b'\n');
     w.write_all(&buf).await.map_err(|e| e.to_string())?;
     w.flush().await.map_err(|e| e.to_string())
+}
+
+fn build_prompt_blocks(message: String, attachments: Vec<AttachmentItem>) -> Vec<Value> {
+    let mut prompt_blocks = vec![json!({ "type": "text", "text": message })];
+    for att in attachments {
+        prompt_blocks.push(json!({
+            "type": "resource_link",
+            "uri": format!("file://{}", att.path),
+            "name": att.name,
+            "mimeType": att.mime,
+        }));
+    }
+    prompt_blocks
 }
 
 fn handle_session_update(params: &Value, tx: &mpsc::UnboundedSender<AgentEvent>) {
@@ -1495,6 +1581,267 @@ for line in sys.stdin:
                 .unwrap();
             assert!(matches!(completed, AgentEvent::Completed(_)));
             assert!(cancel_flag.is_file(), "服务端应收到 session/cancel 通知");
+            handle.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_session_load_replayed_history_is_suppressed() {
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let fake_acp = tmp.path().join("fake-acp-replay");
+            // 模拟 OpenCode 等 ACP 服务端：`session/load` 返回前通过 session/update 重放完整历史
+            write_executable(
+                &fake_acp,
+                r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/load":
+        for upd in [
+            {"sessionUpdate":"user_message_chunk","messageId":"m-old-u","content":{"type":"text","text":"old-user"}},
+            {"sessionUpdate":"agent_message_chunk","messageId":"m-old-a","content":{"type":"text","text":"OLD_AGENT_HISTORY"}},
+            {"sessionUpdate":"agent_thought_chunk","messageId":"m-old-t","content":{"type":"text","text":"OLD_THOUGHT"}},
+            {"sessionUpdate":"tool_call","toolCallId":"old-tool","title":"old-tool-title"},
+            {"sessionUpdate":"tool_call_update","toolCallId":"old-tool","status":"completed","rawOutput":"old-out"},
+            {"sessionUpdate":"usage","inputTokens":10,"outputTokens":20},
+        ]:
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"loaded-sess","update":upd}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"configOptions":[]}}), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"loaded-sess","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-new","content":{"type":"text","text":"NEW_REPLY"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#,
+            );
+
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let cfg = AcpLaunchConfig {
+                binary: fake_acp,
+                args: vec![],
+                cwd: tmp.path().to_path_buf(),
+                env: vec![],
+                runtime_name: "opencode".into(),
+                mcp_servers: vec![],
+                tool_policy: ToolPolicySpec {
+                    allow_shell: true,
+                    allow_file_write: true,
+                    allowed_tools: vec![],
+                    disallowed_tools: vec![],
+                    zf_bin_path: String::new(),
+                },
+                resume_session_id: Some("loaded-sess".into()),
+                model: None,
+            };
+
+            let handle = AcpSessionHandle::spawn(cfg, None, "next".into(), vec![], tx)
+                .await
+                .unwrap();
+
+            let mut saw_bound = false;
+            let mut saw_new_reply = false;
+            let mut completed = false;
+            while let Some(ev) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+            {
+                match ev {
+                    AgentEvent::SessionBound(sid) => {
+                        assert_eq!(sid, "loaded-sess");
+                        saw_bound = true;
+                    }
+                    AgentEvent::TextDelta(t) => {
+                        assert_eq!(t, "NEW_REPLY", "重放的历史 agent 文本不得下发: {t}");
+                        saw_new_reply = true;
+                    }
+                    AgentEvent::ThinkingDelta(t) => {
+                        panic!("重放的历史思考不得下发: {t}");
+                    }
+                    AgentEvent::ToolStarted((cid, title)) => {
+                        panic!("重放的历史工具调用不得下发: {cid} {title}");
+                    }
+                    AgentEvent::ToolFinished((cid, _, _)) => {
+                        panic!("重放的历史工具结果不得下发: {cid}");
+                    }
+                    AgentEvent::Usage(u) => {
+                        panic!("重放的历史 usage 不得下发: {u:?}");
+                    }
+                    AgentEvent::Completed(_) => {
+                        completed = true;
+                        break;
+                    }
+                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    _ => {}
+                }
+            }
+            assert!(saw_bound && saw_new_reply && completed);
+            handle.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_steering_injects_into_active_turn_without_extra_completed() {
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let fake_acp = tmp.path().join("fake-acp-steer");
+            // 模拟 OpenCode：initialize 声明 steering 能力，`_session/steering` 将消息注入当前活跃回合
+            write_executable(
+                &fake_acp,
+                r#"#!/usr/bin/env python3
+import json, sys
+prompt_id = None
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params", {})
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"_meta":{"steering":{"supported":True}}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"steer-sess"}}), flush=True)
+    elif method == "session/prompt":
+        # 保持活跃直到收到 steering 后再结束本轮
+        prompt_id = mid
+    elif method == "_session/steering":
+        assert params["sessionId"] == "steer-sess", "steering 必须携带会话 ID"
+        assert params["prompt"][0]["text"] == "steer-msg", "steering 必须携带用户消息"
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"outcome":"injected"}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"steer-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"AFTER_STEER"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":prompt_id,"result":{"stopReason":"end_turn"}}), flush=True)
+"#,
+            );
+
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let cfg = AcpLaunchConfig {
+                binary: fake_acp,
+                args: vec![],
+                cwd: tmp.path().to_path_buf(),
+                env: vec![],
+                runtime_name: "opencode".into(),
+                mcp_servers: vec![],
+                tool_policy: ToolPolicySpec {
+                    allow_shell: true,
+                    allow_file_write: true,
+                    allowed_tools: vec![],
+                    disallowed_tools: vec![],
+                    zf_bin_path: String::new(),
+                },
+                resume_session_id: None,
+                model: None,
+            };
+
+            let handle = AcpSessionHandle::spawn(cfg, None, "first".into(), vec![], tx)
+                .await
+                .unwrap();
+            assert!(handle.supports_steering(), "应解析 initialize._meta.steering.supported");
+
+            let outcome = handle
+                .steer_prompt("steer-msg".into(), vec![])
+                .await
+                .unwrap();
+            assert_eq!(outcome, AcpSteerOutcome::Injected);
+
+            let mut saw_after = false;
+            let mut completed_count = 0usize;
+            while let Some(ev) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+            {
+                match ev {
+                    AgentEvent::TextDelta(t) if t == "AFTER_STEER" => saw_after = true,
+                    AgentEvent::Completed(_) => {
+                        completed_count += 1;
+                        break;
+                    }
+                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    _ => {}
+                }
+            }
+            assert!(saw_after, "应收到注入后的增量文本");
+            assert_eq!(completed_count, 1, "steering 注入不得产生额外 Completed");
+            handle.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_steering_reports_prompt_required_when_no_active_turn() {
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let fake_acp = tmp.path().join("fake-acp-steer-idle");
+            write_executable(
+                &fake_acp,
+                r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"_meta":{"steering":{"supported":True}}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"idle-sess"}}), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+    elif method == "_session/steering":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}), flush=True)
+"#,
+            );
+
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let cfg = AcpLaunchConfig {
+                binary: fake_acp,
+                args: vec![],
+                cwd: tmp.path().to_path_buf(),
+                env: vec![],
+                runtime_name: "opencode".into(),
+                mcp_servers: vec![],
+                tool_policy: ToolPolicySpec {
+                    allow_shell: true,
+                    allow_file_write: true,
+                    allowed_tools: vec![],
+                    disallowed_tools: vec![],
+                    zf_bin_path: String::new(),
+                },
+                resume_session_id: None,
+                model: None,
+            };
+
+            let handle = AcpSessionHandle::spawn(cfg, None, "first".into(), vec![], tx)
+                .await
+                .unwrap();
+            // 等首轮结束，确保已无活跃回合
+            let mut completed = false;
+            while let Some(ev) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+            {
+                if matches!(ev, AgentEvent::Completed(_)) {
+                    completed = true;
+                    break;
+                }
+            }
+            assert!(completed, "首轮应正常结束");
+
+            let outcome = handle
+                .steer_prompt("late-msg".into(), vec![])
+                .await
+                .unwrap();
+            assert_eq!(outcome, AcpSteerOutcome::PromptRequired);
             handle.shutdown().await;
         }
     }
