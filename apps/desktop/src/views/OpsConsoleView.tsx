@@ -18,7 +18,7 @@ import {
   Square,
   Trash2,
 } from "lucide-react";
-import { api } from "../api";
+import { api, subscribeTauriEvent } from "../api";
 import {
   Badge,
   Button,
@@ -233,7 +233,16 @@ export function OpsConsoleView({
     if (section === "health") {
       void loadHealth();
       const timer = window.setInterval(() => void loadHealth(), 5000);
-      return () => window.clearInterval(timer);
+      let unlisten: (() => void) | null = null;
+      void subscribeTauriEvent("zeroflow://flow-updated", () => {
+        void loadHealth();
+      }).then((fn) => {
+        unlisten = fn;
+      });
+      return () => {
+        window.clearInterval(timer);
+        unlisten?.();
+      };
     }
     if (section === "worktrees" && wtWsId) {
       void loadWorktrees(wtWsId);
@@ -541,7 +550,7 @@ export function OpsConsoleView({
                           <Square size={10} fill="currentColor" /> 中止
                         </Button>
                       )}
-                      {["interrupted", "failed"].includes(item.status) && (
+                      {["interrupted", "failed", "blocked"].includes(item.status) && (
                         <Button
                           variant="primary"
                           size="sm"
@@ -562,7 +571,13 @@ export function OpsConsoleView({
                       {item.workspace_name} · {item.workflow_name}
                     </span>
                     <span className="zf-mono zf-tabular">
-                      第 {item.attempts} 次 · 返工 {item.rework_count} · 已运行 {formatDurationSec(item.elapsed_secs)}
+                      第 {item.attempts} 次 · 返工 {item.rework_count} ·{" "}
+                      {["running", "expanding", "verifying", "waiting_children"].includes(
+                        item.status
+                      )
+                        ? "已运行"
+                        : "耗时"}{" "}
+                      {formatDurationSec(item.elapsed_secs)}
                     </span>
                   </div>
                 </Card>

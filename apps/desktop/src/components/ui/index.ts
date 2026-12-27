@@ -46,7 +46,12 @@ export {
 } from "./Select";
 export { Section, type SectionProps } from "./Section";
 export { SegmentedControl, type SegmentedOption } from "./SegmentedControl";
-export { StatusBadge, resolveNodeDisplayStatus } from "./StatusBadge";
+export {
+  StatusBadge,
+  resolveNodeDisplayStatus,
+  resolveFlowDisplayStatus,
+  type FlowDisplayStatusInput,
+} from "./StatusBadge";
 export { Switch, SwitchRow, type SwitchProps } from "./Switch";
 export { Tabs, type TabItem, type TabsProps } from "./Tabs";
 export { TitlebarPortal, TitlebarSlotProvider, useTitlebarSlot } from "./TitlebarSlot";

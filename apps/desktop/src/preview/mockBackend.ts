@@ -2705,10 +2705,16 @@ export const mockBackend = {
     const nodes = ensureNodesForFlow(flowId);
     const interrupted: string[] = [];
     for (const n of nodes) {
+      if (n.kind === "start" || n.kind === "end") continue;
       if (n.status === "running" || n.status === "waiting_for_approval") {
         n.status = "interrupted";
         interrupted.push(n.node_key);
       }
+    }
+    const flow = state.flows.find((f) => f.flow_id === flowId);
+    if (flow && (flow.status === "running" || flow.status === "waiting_approval")) {
+      flow.status = "paused";
+      flow.updated_at = new Date().toISOString();
     }
     return interrupted;
   },
@@ -2837,6 +2843,11 @@ export const mockBackend = {
     uploadedAttachments: ChatAttachmentUpload[] = []
   ): Promise<TranscriptItemRecord> => {
     const now = new Date().toISOString();
+    const flowRec = state.flows.find((f) => f.flow_id === flowId);
+    if (flowRec && (flowRec.status === "pending" || flowRec.status === "paused")) {
+      flowRec.status = "running";
+      flowRec.updated_at = now;
+    }
     const flowNodes = ensureNodesForFlow(flowId);
     const activeNodes = flowNodes.filter((n) => n.status === "running").map((n) => n.node_key);
     const readyNodes = flowNodes.filter((n) => n.status === "ready").map((n) => n.node_key);

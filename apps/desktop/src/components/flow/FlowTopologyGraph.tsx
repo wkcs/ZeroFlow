@@ -1101,6 +1101,7 @@ export function FlowTopologyGraph({
         latestSessionStatus: templatePreview
           ? null
           : latestSessionStatusByNode.get(n.node_key) ?? null,
+        flowStatus,
         agentDisplayName,
         runtimeDisplay,
         isAgentConfigOpen: configNodeKey === n.node_key,
@@ -1255,6 +1256,7 @@ export function FlowTopologyGraph({
     runningContainerSet,
     activeKeySet,
     latestSessionStatusByNode,
+    flowStatus,
     selectedNodeKey,
     isFlowTerminal,
     isFlowPending,

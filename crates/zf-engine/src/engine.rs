@@ -93,6 +93,8 @@ pub struct NodeReportOutcome {
     pub deliverable_check: DeliverableCompleteness,
     #[serde(default)]
     pub completion: Option<NodeCompletionDeliverable>,
+    #[serde(default)]
+    pub node_status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -587,8 +589,10 @@ impl WorkflowEngine {
         };
         if node_key != sibling_start_key {
             if let Ok(mut st) = self.store.get_node(flow_id, &sibling_start_key) {
-                if matches!(parse_node_status(&st.status), NodeStatus::Ready | NodeStatus::Running)
-                {
+                if matches!(
+                    parse_node_status(&st.status),
+                    NodeStatus::Ready | NodeStatus::Running | NodeStatus::Interrupted
+                ) {
                     st.status = node_status_str(NodeStatus::Completed).to_string();
                     st.active_output = Some("next".into());
                     st.finished_at = Some(Utc::now().to_rfc3339());
@@ -1188,9 +1192,35 @@ impl WorkflowEngine {
         Ok(node)
     }
 
+    /// 若工作流当前处于 `Paused`，将其恢复为 `Running` 并写入事件日志。
+    pub fn resume_flow_if_paused(&self, flow_id: &str) -> Result<bool, EngineError> {
+        let flow = self.store.get_flow(flow_id)?;
+        if parse_flow_status(&flow.status) != FlowStatus::Paused {
+            return Ok(false);
+        }
+        ensure_flow_transition(FlowStatus::Paused, FlowStatus::Running)?;
+        self.store.update_flow_status(
+            flow_id,
+            flow_status_str(FlowStatus::Running),
+            flow.active_node_key.as_deref(),
+        )?;
+        self.vault.append_event_and_refresh(
+            flow_id,
+            "flow_resumed",
+            "orchestrator",
+            flow.active_node_key.as_deref(),
+            &serde_json::json!({ "from": "paused", "to": "running" }),
+        )?;
+        Ok(true)
+    }
+
     pub fn interrupt_running_nodes(&self, flow_id: &str) -> Result<Vec<String>, EngineError> {
         let mut interrupted = Vec::new();
         for mut node in self.store.list_nodes(flow_id)? {
+            // start / end 为控制节点，不标记为 interrupted，避免破坏入口解锁与恢复列表
+            if node.kind == "start" || node.kind == "end" {
+                continue;
+            }
             let cur = parse_node_status(&node.status);
             if matches!(
                 cur,
@@ -1212,13 +1242,27 @@ impl WorkflowEngine {
                 interrupted.push(node.node_key);
             }
         }
-        if !interrupted.is_empty() {
+        // 同步将处于 running / waiting_approval 的工作流置为 paused，避免会话已停止但工作流仍显示运行中
+        let mut flow_paused = false;
+        if let Ok(flow) = self.store.get_flow(flow_id) {
+            let cur_flow = parse_flow_status(&flow.status);
+            if matches!(cur_flow, FlowStatus::Running | FlowStatus::WaitingApproval) {
+                ensure_flow_transition(cur_flow, FlowStatus::Paused)?;
+                self.store.update_flow_status(
+                    flow_id,
+                    flow_status_str(FlowStatus::Paused),
+                    flow.active_node_key.as_deref(),
+                )?;
+                flow_paused = true;
+            }
+        }
+        if !interrupted.is_empty() || flow_paused {
             self.vault.append_event_and_refresh(
                 flow_id,
                 "flow_interrupted",
                 "human",
                 None,
-                &serde_json::json!({ "nodes": interrupted }),
+                &serde_json::json!({ "nodes": interrupted, "flow_paused": flow_paused }),
             )?;
         }
         Ok(interrupted)
@@ -1458,9 +1502,9 @@ impl WorkflowEngine {
             };
             return Err(EngineError::Rejected(reason));
         }
-        if node.kind == "workflow"
-            && cur == NodeStatus::Completed
-            && node.active_output.as_deref().unwrap_or("next") == chosen_output
+        // 节点已通过 zf node finish 自动完成时，编排再次调用 zf node accept 同出口保持幂等成功
+        if cur == NodeStatus::Completed
+            && (output.is_none() || node.active_output.as_deref().unwrap_or("next") == chosen_output)
         {
             self.store.upsert_node(&node)?;
             self.vault.refresh_flow_docs(flow_id)?;
@@ -3420,15 +3464,27 @@ impl WorkflowEngine {
 
     /// 断点恢复：将遗留 `running` 节点标为 `interrupted` 并保留 `resume_session_id`。
     pub fn recover_flow(&self, flow_id: &str) -> Result<RecoveryPlan, EngineError> {
-        let flow = self.store.get_flow(flow_id)?;
+        let mut flow = self.store.get_flow(flow_id)?;
         let mut interrupted = Vec::new();
         for mut node in self.store.list_nodes(flow_id)? {
+            if node.kind == "start" || node.kind == "end" {
+                continue;
+            }
             if parse_node_status(&node.status) == NodeStatus::Running {
                 ensure_node_transition(&node.node_key, NodeStatus::Running, NodeStatus::Interrupted)?;
                 node.status = node_status_str(NodeStatus::Interrupted).to_string();
                 self.store.upsert_node(&node)?;
                 interrupted.push(node.node_key);
             }
+        }
+        if !interrupted.is_empty() && parse_flow_status(&flow.status) == FlowStatus::Running {
+            ensure_flow_transition(FlowStatus::Running, FlowStatus::Paused)?;
+            self.store.update_flow_status(
+                flow_id,
+                flow_status_str(FlowStatus::Paused),
+                flow.active_node_key.as_deref(),
+            )?;
+            flow = self.store.get_flow(flow_id)?;
         }
         let pending_approvals: Vec<String> = self
             .store
@@ -4146,8 +4202,9 @@ impl WorkflowEngine {
 
     /// 节点 Agent（或子工作流编排 Agent）主动触发完成检查（`zf node finish`）：
     /// - 客观检查出口合法性、必填交付件与 BLAKE3 完整性、子工作流递归子节点、以及匹配最新版本的人工审核交付件；
-    /// - 非 `error` 出口若任一项检查失败则直接打回节点 Agent（不生成完成交付件、不通知上级）；
-    /// - 检查通过（或 `error` 出口豁免硬门禁并如实记录状态）后，直接生成 `.zf-completion.md` 与 `.zf-completion.json` 标准交付件。
+    /// - 非 `error` 出口若任一项检查失败则直接打回节点 Agent（不生成完成交付件、不标记完成、不通知上级）；
+    /// - 检查通过（或 `error` 出口豁免硬门禁并如实记录状态）后，生成 `.zf-completion.md` 与 `.zf-completion.json` 标准交付件，
+    ///   并直接将节点置为 `completed`、激活对应出口路由与解锁下游就绪节点（编排审阅后如不满意仍可随时 `zf node rework` 返工）。
     pub fn report_node_completion(
         &self,
         flow_id: &str,
@@ -4160,17 +4217,38 @@ impl WorkflowEngine {
         let flow = self.store.get_flow(flow_id)?;
         let wf = parse_workflow_yaml(&flow.workflow_yaml)?;
         let mut node = self.store.get_node(flow_id, node_key)?;
-        if parse_node_status(&node.status) == NodeStatus::Blocked {
-            let block_reason = self
-                .store
-                .get_node_block(flow_id, node_key)
-                .ok()
-                .flatten()
-                .map(|b| b.reason)
-                .unwrap_or_else(|| "未知原因".to_string());
-            return Err(EngineError::Rejected(format!(
-                "节点 `{node_key}` 当前处于 `blocked` 状态（任务被阻断：{block_reason}），禁止直接标记完成。请先解除阻断原因并恢复执行"
-            )));
+        let cur = parse_node_status(&node.status);
+        if matches!(
+            cur,
+            NodeStatus::Blocked
+                | NodeStatus::Interrupted
+                | NodeStatus::Cancelled
+                | NodeStatus::Failed
+        ) {
+            let reason = match cur {
+                NodeStatus::Blocked => {
+                    let block_reason = self
+                        .store
+                        .get_node_block(flow_id, node_key)
+                        .ok()
+                        .flatten()
+                        .map(|b| b.reason)
+                        .unwrap_or_else(|| "未知原因".to_string());
+                    format!(
+                        "节点 `{node_key}` 当前处于 `blocked` 状态（任务被阻断：{block_reason}），禁止直接标记完成。请先解除阻断原因并恢复执行"
+                    )
+                }
+                NodeStatus::Interrupted => format!(
+                    "节点 `{node_key}` 当前处于 `interrupted` 状态（已被人工暂停，非正常结束），禁止直接标记完成。请等待人工指示或恢复执行"
+                ),
+                NodeStatus::Failed => format!(
+                    "节点 `{node_key}` 当前处于 `failed` 状态（因错误中止，非正常结束），禁止直接标记完成。请先排查错误并恢复重试"
+                ),
+                _ => format!(
+                    "节点 `{node_key}` 当前处于 `cancelled` 状态（已被中止），禁止直接标记完成"
+                ),
+            };
+            return Err(EngineError::Rejected(reason));
         }
 
         let chosen_output = if output.trim().is_empty() {
@@ -4197,10 +4275,17 @@ impl WorkflowEngine {
 
         // 非 error 出口严格执行客观检查门禁：任一缺失/篡改/子节点未完成/审核未通过或失效即打回节点 Agent
         if !is_error_exit && !deliverable_check.passed {
+            if !deliverable_check.integrity_ok {
+                // 优先保留旁路篡改的精确 TamperDetected 错误类型
+                self.verify_node_required_artifacts(&wf, &node)?;
+            }
             return Err(EngineError::CheckFailed {
                 message: format_check_failure_message(node_key, &deliverable_check),
                 check: Box::new(deliverable_check),
             });
+        }
+        if !is_error_exit {
+            self.verify_node_required_artifacts(&wf, &node)?;
         }
 
         let parent_orchestrator = node
@@ -4279,6 +4364,23 @@ impl WorkflowEngine {
         node.last_summary = Some(summary.to_string());
         self.store.upsert_node(&node)?;
 
+        // 客观检查通过（或 error 出口上报）后直接完成节点并激活对应出口路由，避免节点滞留在 running/待推进
+        if matches!(
+            cur,
+            NodeStatus::Running
+                | NodeStatus::Reworking
+                | NodeStatus::WaitingReview
+                | NodeStatus::Verifying
+        ) {
+            if matches!(cur, NodeStatus::Running | NodeStatus::Reworking) {
+                ensure_node_transition(node_key, cur, NodeStatus::Verifying)?;
+                node.status = node_status_str(NodeStatus::Verifying).to_string();
+                node.active_output = Some(chosen_output.to_string());
+                self.store.upsert_node(&node)?;
+            }
+            self.finalize_node_completed(flow_id, &mut node, chosen_output)?;
+        }
+
         self.vault.append_event_and_refresh(
             flow_id,
             "node_reported",
@@ -4292,6 +4394,7 @@ impl WorkflowEngine {
                 "parent_orchestrator": parent_orchestrator,
                 "output": chosen_output,
                 "summary": summary,
+                "node_status": node.status,
                 "deliverables_complete": deliverable_check.complete,
                 "check_passed": deliverable_check.passed,
                 "missing_artifacts": deliverable_check.missing,
@@ -4307,6 +4410,7 @@ impl WorkflowEngine {
             report,
             deliverable_check,
             completion: Some(completion),
+            node_status: node.status,
         })
     }
 

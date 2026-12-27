@@ -13,7 +13,7 @@ import {
 import type { FlowOverview, WorkspaceRecord } from "../types";
 import { useI18n } from "../i18n";
 import { useImeCompositionGuard } from "../utils/ime";
-import { Badge, Kbd, StatusBadge } from "./ui";
+import { Badge, Kbd, StatusBadge, resolveFlowDisplayStatus } from "./ui";
 
 export interface CommandPaletteAction {
   id: string;
@@ -167,7 +167,18 @@ export function CommandPalette({
         group: t("cmdk.groupFlows"),
         title,
         subtitle: `${o.workspace_name} · ${o.flow.workflow_name} (${o.flow.flow_id})`,
-        badge: <StatusBadge status={o.flow.status} />,
+        badge: (
+          <StatusBadge
+            status={resolveFlowDisplayStatus({
+              flowStatus: o.flow.status,
+              orchestratorBusy: o.orchestrator_busy,
+              activeNodeCount: o.active_nodes.length,
+              runningNodeCount: o.running_nodes,
+              interruptedNodeCount: o.interrupted_nodes,
+              pendingApprovalCount: o.pending_approvals,
+            })}
+          />
+        ),
         icon: <Workflow size={14} />,
         keywords: `${o.workspace_name} ${o.flow.flow_id} ${o.flow.workflow_name} ${title}`,
         onSelect: () => onOpenFlow(o.workspace_id, o.flow.flow_id),

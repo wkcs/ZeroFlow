@@ -104,7 +104,14 @@ pub fn ensure_flow_transition(from: FlowStatus, to: FlowStatus) -> Result<(), De
                 FlowStatus::WaitingApproval,
                 FlowStatus::Running | FlowStatus::Paused | FlowStatus::Failed | FlowStatus::Cancelled
             )
-            | (FlowStatus::Paused, FlowStatus::Running | FlowStatus::Cancelled)
+            | (
+                FlowStatus::Paused,
+                FlowStatus::Running
+                    | FlowStatus::WaitingApproval
+                    | FlowStatus::Completed
+                    | FlowStatus::Failed
+                    | FlowStatus::Cancelled,
+            )
             | (
                 FlowStatus::Pending
                 | FlowStatus::Running

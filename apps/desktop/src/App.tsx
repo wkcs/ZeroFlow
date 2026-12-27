@@ -51,6 +51,7 @@ import {
   Select,
   TitlebarSlotProvider,
   ToastHost,
+  resolveFlowDisplayStatus,
   toast,
 } from "./components/ui";
 import { useI18n } from "./i18n";
@@ -258,6 +259,14 @@ export function App() {
     workspaceId: string;
     flow: FlowRecord;
   } | null>(null);
+
+  const overviewByFlowId = useMemo(() => {
+    const map = new Map<string, FlowOverview>();
+    for (const o of flowOverviews) {
+      map.set(o.flow.flow_id, o);
+    }
+    return map;
+  }, [flowOverviews]);
 
   const sortedMarketEntries = useMemo(() => {
     return [...marketEntries].sort((a, b) => {
@@ -1130,7 +1139,18 @@ export function App() {
                                 const isSelected =
                                   tab === "flow" && activeFlowId === flow.flow_id;
                                 const title = getSessionDisplayTitle(flow);
-                                const dotCls = statusDotClass(flow.status);
+                                const ov = overviewByFlowId.get(flow.flow_id);
+                                const displayStatus = ov
+                                  ? resolveFlowDisplayStatus({
+                                      flowStatus: flow.status,
+                                      orchestratorBusy: ov.orchestrator_busy,
+                                      activeNodeCount: ov.active_nodes.length,
+                                      runningNodeCount: ov.running_nodes,
+                                      interruptedNodeCount: ov.interrupted_nodes,
+                                      pendingApprovalCount: ov.pending_approvals,
+                                    })
+                                  : flow.status;
+                                const dotCls = statusDotClass(displayStatus);
                                 const relTime = formatRelativeTime(
                                   flow.updated_at || flow.created_at
                                 );
@@ -1144,7 +1164,7 @@ export function App() {
                                     <button
                                       type="button"
                                       className="zf-session-row-main"
-                                      title={`${title}\n${flow.workflow_name} (${flow.flow_id}) · ${flow.status}`}
+                                      title={`${title}\n${flow.workflow_name} (${flow.flow_id}) · ${displayStatus}`}
                                       onClick={() => {
                                         runWithStudioGuard(() => {
                                           setActiveWsId(ws.id);

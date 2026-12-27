@@ -63,6 +63,59 @@ export function resolveNodeDisplayStatus(
   return "awaiting_advance";
 }
 
+export interface FlowDisplayStatusInput {
+  flowStatus: string;
+  orchestratorBusy?: boolean;
+  activeNodeCount?: number;
+  runningNodeCount?: number;
+  interruptedNodeCount?: number;
+  pendingApprovalCount?: number;
+  orchestratorSessionStatus?: string | null;
+}
+
+/**
+ * 结合实时活跃态与会话状态解析工作流展示状态，避免会话已打断或已空闲时仍持续显示转圈“运行中”。
+ */
+export function resolveFlowDisplayStatus(input: FlowDisplayStatusInput): string {
+  const {
+    flowStatus,
+    orchestratorBusy = false,
+    activeNodeCount = 0,
+    runningNodeCount = 0,
+    interruptedNodeCount = 0,
+    pendingApprovalCount = 0,
+    orchestratorSessionStatus = null,
+  } = input;
+
+  // 实时运行中优先展示 running（覆盖刚发消息尚未落盘刷新的一瞬）
+  if (
+    (flowStatus === "running" || flowStatus === "paused" || flowStatus === "pending") &&
+    (orchestratorBusy || activeNodeCount > 0)
+  ) {
+    return "running";
+  }
+
+  if (flowStatus !== "running") {
+    return flowStatus;
+  }
+
+  if (pendingApprovalCount > 0) {
+    return "waiting_approval";
+  }
+
+  // 兼容旧数据或已打断但尚未切换为 paused 的状态
+  if (
+    orchestratorSessionStatus === "interrupted" ||
+    orchestratorSessionStatus === "cancelled" ||
+    (interruptedNodeCount > 0 && runningNodeCount === 0)
+  ) {
+    return "paused";
+  }
+
+  // 工作流已启动但当前无活跃编排会话与运行中子节点，展示为待推进
+  return "awaiting_advance";
+}
+
 export function StatusBadge({
   status,
   rawLabel = false,

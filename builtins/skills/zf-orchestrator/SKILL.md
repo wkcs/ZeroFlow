@@ -29,7 +29,7 @@ digraph zf_orchestrator_loop {
     rework_chk [label="返工次数 >= max_reworks?" shape=diamond];
     rework [label="zf node rework / dispatch resume\n(>= escalation_after 换新鲜上下文视角)"];
     escalate [label="熔断! zf ledger add --kind ruling\n或 zf_ask 请求人类拍板"];
-    accept [label="zf node accept --target <node> --output <exit>"];
+    accept [label="节点已随 finish 自动 completed 并激活路由\n(若未完成则可幂等调用 zf node accept)"];
     has_ready [label="当前 scope 有 ready 节点?" shape=diamond];
     is_dyn [label="该节点 dynamic: true?" shape=diamond];
     expand [label="运行 zf dynamic expand --target <node>\n(PlanGate 阻塞等待审批后返回)"];
@@ -79,6 +79,7 @@ digraph zf_orchestrator_loop {
 
 ### 2. 先核 `exit_status`，严禁误判完成
 - 收到子节点回报后，**先看 `exit_status`**，再看正文。
+- 节点执行 `zf node finish` 通过全部客观检查（必填交付件、BLAKE3 完整性、审核要求等）后，引擎会**自动将其置为 `completed` 并激活下游路由**；你审阅 `.zf-completion.md` 满意后可直接查看 `zf flow status` 派发已就绪下游节点（无需重复调用 `zf node accept`，若调用亦保持幂等），若对质量或目标对齐不满意仍可调用 `zf node rework` 触发返工。
 - 若 `exit_status` 为 `failed`、`interrupted`、`blocked`、`stalled` 或 `incomplete_exit`：**绝对禁止调用 `zf node accept`**。
 - 收到 `blocked` 阻断通知（节点 `zf node block` 主动上报或人工打断自动标记）时：**不要反复重试或重新派发该节点**；阅读阻断原因并计入账本（`zf ledger add --kind blocker`），先向人类汇报阻断原因并等待处理，待阻断解除后再 `zf dispatch resume --target <node> --message "<唤醒提示词>"`（`--message` 可指定节点续跑时收到的自定义唤醒提示词，不传用默认续跑提示）。
 - 必须先查明原因、记录账本（`zf ledger add --kind blocker|milestone`），再选择 `zf dispatch resume --target <node> --message "..."`、定向返工或向人类升级。

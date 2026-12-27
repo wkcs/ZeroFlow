@@ -73,6 +73,7 @@ import {
   Textarea,
   HorizontalScrollStrip,
   TitlebarPortal,
+  resolveFlowDisplayStatus,
   resolveNodeDisplayStatus,
   toast,
 } from "../components/ui";
@@ -1859,15 +1860,46 @@ export function FlowDetailView({
       (hasActiveInSubtree(selectedNodeRec.node_key, detail, true) ||
         selectedLatestSession?.status === "waiting_children")
   );
-  const selectedNodeDisplayStatus = selectedNodeRec
-    ? resolveNodeDisplayStatus(
-        selectedNodeRec.status,
-        selectedNodeRec.kind,
-        (detail.active_nodes ?? []).includes(selectedNodeRec.node_key),
-        hasActiveInSubtree(selectedNodeRec.node_key, detail),
-        selectedLatestSession?.status ?? null
-      )
-    : null;
+  const workNodes = detail.nodes.filter((n) => n.kind !== "start" && n.kind !== "end");
+  const completedWorkCount = workNodes.filter((n) => n.status === "completed").length;
+  const runningWorkCount = workNodes.filter(
+    (n) => n.status === "running" || n.status === "expanding" || n.status === "verifying"
+  ).length;
+  const interruptedNodes = workNodes.filter((n) => n.status === "interrupted");
+  const pendingApprovalCount = detail.approvals.filter((a) => a.status === "pending").length;
+  const latestRootOrchSession = [...(detail.agent_sessions ?? [])]
+    .reverse()
+    .find((s) => s.node_key === "_orchestrator");
+  const flowDisplayStatus = resolveFlowDisplayStatus({
+    flowStatus: detail.flow.status,
+    orchestratorBusy: isOrchestratorTurnBusy,
+    activeNodeCount: runningChildNodes.length,
+    runningNodeCount: runningWorkCount,
+    interruptedNodeCount: interruptedNodes.length,
+    pendingApprovalCount,
+    orchestratorSessionStatus: latestRootOrchSession?.status ?? null,
+  });
+
+  // 统一计算每个节点的展示状态，保证画布、轨迹栏、主栏横幅与交付件卡片右上角口径一致
+  const latestSessionStatusByNode = new Map<string, string>();
+  for (const s of detail.agent_sessions ?? []) {
+    latestSessionStatusByNode.set(s.node_key, s.status);
+  }
+  const activeNodeKeySet = new Set(detail.active_nodes ?? []);
+  const nodeDisplayStatusMap: Record<string, string> = {};
+  for (const n of detail.nodes) {
+    if (n.kind === "start" && flowDisplayStatus === "paused" && n.status === "running") {
+      nodeDisplayStatusMap[n.node_key] = "paused";
+    } else {
+      nodeDisplayStatusMap[n.node_key] = resolveNodeDisplayStatus(
+        n.status,
+        n.kind,
+        activeNodeKeySet.has(n.node_key),
+        hasActiveInSubtree(n.node_key, detail),
+        latestSessionStatusByNode.get(n.node_key) ?? null
+      );
+    }
+  }
 
   const centerOrchNode = centerOrchKey
     ? detail.nodes.find((n) => n.node_key === centerOrchKey) ?? null
@@ -1889,20 +1921,13 @@ export function FlowDetailView({
       (hasActiveInSubtree(centerOrchNode.node_key, detail, true) ||
         centerOrchSession?.status === "waiting_children")
   );
-  const centerOrchDisplayStatus = centerOrchNode
-    ? resolveNodeDisplayStatus(
-        centerOrchNode.status,
-        centerOrchNode.kind,
-        (detail.active_nodes ?? []).includes(centerOrchNode.node_key),
-        hasActiveInSubtree(centerOrchNode.node_key, detail),
-        centerOrchSession?.status ?? null
-      )
-    : null;
 
-  const workNodes = detail.nodes.filter((n) => n.kind !== "start" && n.kind !== "end");
-  const completedWorkCount = workNodes.filter((n) => n.status === "completed").length;
-  const interruptedNodes = workNodes.filter((n) => n.status === "interrupted");
-  const pendingApprovalCount = detail.approvals.filter((a) => a.status === "pending").length;
+  const selectedNodeDisplayStatus = selectedNodeRec
+    ? nodeDisplayStatusMap[selectedNodeRec.node_key] ?? selectedNodeRec.status
+    : null;
+  const centerOrchDisplayStatus = centerOrchNode
+    ? nodeDisplayStatusMap[centerOrchNode.node_key] ?? centerOrchNode.status
+    : null;
 
   const renderChatPaneBody = () => (
     <>
@@ -2289,6 +2314,7 @@ export function FlowDetailView({
         return (
           <ArtifactsBrowserPane
             nodes={detail.nodes}
+            nodeDisplayStatuses={nodeDisplayStatusMap}
             groupedArtifacts={groupedArtifacts}
             onOpenArtifact={(rec, mode) => openArtifactBrowserTab(rec, mode)}
             onJumpToNodeTrace={(nodeKey) => {
@@ -2413,7 +2439,7 @@ export function FlowDetailView({
                   >
                     {detail.flow.workflow_name}
                   </strong>
-                  <StatusBadge status={detail.flow.status} />
+                  <StatusBadge status={flowDisplayStatus} />
                   {workflowNodes.length > 0 && (
                     <div className="zf-flow-orch-select">
                       <Select

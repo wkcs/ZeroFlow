@@ -372,6 +372,7 @@ impl EngineIpcHandler {
                             "reported": true,
                             "finished": true,
                             "node_key": out.report.node_key,
+                            "node_status": out.node_status,
                             "parent_orchestrator": out.report.parent_orchestrator,
                             "output": out.report.output,
                             "summary": out.report.summary,

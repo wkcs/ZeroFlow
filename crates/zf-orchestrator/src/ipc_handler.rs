@@ -431,13 +431,13 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                                 .unwrap_or_default();
                             let guidance = if !rep_out.deliverable_check.passed {
                                 format!(
-                                    "- **工具客观提示（不替代编排决策）**：该节点通过 `{}` 出口上报，检查结果存在未通过项；请审阅完成交付件后自主决定 `zf node accept --target {node_key} --output {}`、`zf node rework --target {node_key} --reason \"...\"` 或 `zf dispatch resume --target {node_key} --message \"...\"`。\n",
-                                    rep_out.report.output, rep_out.report.output
+                                    "- **工具客观提示（不替代编排决策）**：该节点通过 `{}` 出口上报并已置为 `{}`（存在未通过检查项）；请审阅完成交付件后决定继续推进已激活下游，或执行 `zf node rework --target {node_key} --reason \"...\"` / `zf dispatch resume --target {node_key} --message \"...\"`。\n",
+                                    rep_out.report.output, rep_out.node_status
                                 )
                             } else {
                                 format!(
-                                    "- **工具客观提示（不替代编排决策）**：全部客观检查项已通过并已生成标准完成交付件；请审阅后决定执行 `zf node accept --target {node_key} --output {}` 推进路由，或执行 `zf node rework --target {node_key} --reason \"...\"` 要求返工。\n",
-                                    rep_out.report.output
+                                    "- **工具客观提示（不替代编排决策）**：全部客观检查项已通过，该节点已自动置为 `{}` 并激活 `{}` 出口路由；请先执行 `zf flow status` 查看新就绪下游节点并继续推进，若审阅后不满意可随时执行 `zf node rework --target {node_key} --reason \"...\"` 要求返工。\n",
+                                    rep_out.node_status, rep_out.report.output
                                 )
                             };
                             let body = format!(
@@ -515,6 +515,7 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                                 "reported": true,
                                 "finished": true,
                                 "node_key": rep_out.report.node_key,
+                                "node_status": rep_out.node_status,
                                 "parent_orchestrator": rep_out.report.parent_orchestrator,
                                 "parent_run_id": parent_target_id,
                                 "message_id": message_id,

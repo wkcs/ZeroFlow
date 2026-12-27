@@ -1818,14 +1818,21 @@ impl OrchestratorService {
             return self.clear_orchestrator_session(flow_id).await;
         }
 
-        // 人类发送首条对话指令时正式激活处于 Pending 的工作流与开始节点
-        if let Ok(cur_flow) = store.get_flow(flow_id) {
-            let start_pending = store
-                .get_node(flow_id, "start")
-                .is_ok_and(|n| n.status == "pending");
-            if cur_flow.status == "pending" || start_pending {
-                let _ = self.engine.begin_flow(flow_id);
-                self.notify_flow_updated(flow_id);
+        // 人类发送首条对话指令时正式激活处于 Pending 的工作流与开始节点；
+        // 若工作流此前被主动暂停（Paused），发起非只读指令时自动恢复为 Running
+        if first_token != "/status" {
+            if let Ok(cur_flow) = store.get_flow(flow_id) {
+                let start_pending = store
+                    .get_node(flow_id, "start")
+                    .is_ok_and(|n| n.status == "pending");
+                if cur_flow.status == "pending" || start_pending {
+                    let _ = self.engine.begin_flow(flow_id);
+                    self.notify_flow_updated(flow_id);
+                } else if cur_flow.status == "paused" {
+                    if self.engine.resume_flow_if_paused(flow_id).unwrap_or(false) {
+                        self.notify_flow_updated(flow_id);
+                    }
+                }
             }
         }
         let flow = store.get_flow(flow_id)?;
@@ -2068,6 +2075,9 @@ impl OrchestratorService {
             } else {
                 let turn_lock = self.session_turn_lock(&orch_sess.run_id);
                 let _turn_guard = turn_lock.lock_owned().await;
+                if self.engine.resume_flow_if_paused(flow_id).unwrap_or(false) {
+                    self.notify_flow_updated(flow_id);
+                }
                 let _ = store.update_agent_session_status(&orch_sess.run_id, "running", None, None);
                 orchestrator_turn_end = Some(TurnEndGuard::new(
                     self.clone(),
@@ -3321,6 +3331,9 @@ impl OrchestratorService {
             let mut updated = cur;
             updated.attempts += 1;
             store.upsert_node(&updated)?;
+            if self.engine.resume_flow_if_paused(flow_id).unwrap_or(false) {
+                self.notify_flow_updated(flow_id);
+            }
             updated
         };
         if node_rec.resume_session_id.is_none() {
@@ -4423,9 +4436,20 @@ impl OrchestratorService {
                     ));
                 } else {
                     let out_port = output.filter(|s| !s.trim().is_empty()).unwrap_or("next");
-                    final_content.push_str(&format!(
-                        "- **自动检查提示**：交付件与检查结果已附带，编排 Agent 可独立决策调用 `zf node accept --target {from_node_key} --output {out_port}` 或 `zf node rework --target {from_node_key} --reason \"...\"`。\n"
-                    ));
+                    let already_completed = self
+                        .engine
+                        .store()
+                        .get_node(flow_id, from_node_key)
+                        .is_ok_and(|n| n.status == "completed");
+                    if already_completed {
+                        final_content.push_str(&format!(
+                            "- **自动检查提示**：客观检查已全部通过，节点 `{from_node_key}` 已自动标记为 `completed` 并按出口 `{out_port}` 激活下游路由；请审阅交付件后通过 `zf flow status` 派发已就绪下游节点，若质量或目标不符可调用 `zf node rework --target {from_node_key} --reason \"...\"` 触发返工。\n"
+                        ));
+                    } else {
+                        final_content.push_str(&format!(
+                            "- **自动检查提示**：交付件与检查结果已附带，编排 Agent 可独立决策调用 `zf node accept --target {from_node_key} --output {out_port}` 或 `zf node rework --target {from_node_key} --reason \"...\"`。\n"
+                        ));
+                    }
                 }
             }
         }
@@ -4895,6 +4919,12 @@ impl OrchestratorService {
                     final_summary.as_deref(),
                     Some(&now),
                 );
+                if store
+                    .get_node(&flow_id, &node_key)
+                    .is_ok_and(|n| n.status == "completed")
+                {
+                    let _ = self.finalize_node_worktree(&flow_id, &node_key).await;
+                }
                 self.notify_flow_updated(&flow_id);
                 return;
             }
@@ -4943,6 +4973,14 @@ impl OrchestratorService {
                 Some(&now)
             },
         );
+        // 若子节点在回合内通过 `zf node finish` 自动完成，回合结束后在此安全合并并释放其隔离 Worktree
+        if final_status == "completed"
+            && store
+                .get_node(&flow_id, &node_key)
+                .is_ok_and(|n| n.status == "completed")
+        {
+            let _ = self.finalize_node_worktree(&flow_id, &node_key).await;
+        }
         self.notify_flow_updated(&flow_id);
 
         // 人工主动停止、已取消、任务阻断或仍在等待审批/等待子节点的会话不自动唤醒上级编排 Agent，避免编排 Agent 误判交付件缺失并重跑
@@ -5713,6 +5751,9 @@ impl OrchestratorService {
             return false;
         };
 
+        if self.engine.resume_flow_if_paused(flow_id).unwrap_or(false) {
+            self.notify_flow_updated(flow_id);
+        }
         let _ = store.update_agent_session_status(&orch_sess.run_id, "running", None, None);
         let incoming_orch_item_id = store
             .append_transcript_item(&NewTranscriptItem {
@@ -5871,6 +5912,9 @@ impl OrchestratorService {
             self.notify_flow_updated(flow_id);
             dispatched
         } else {
+            if self.engine.resume_flow_if_paused(flow_id).unwrap_or(false) {
+                self.notify_flow_updated(flow_id);
+            }
             cur
         };
         let brief = message

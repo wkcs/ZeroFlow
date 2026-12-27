@@ -313,6 +313,15 @@ impl WorkbenchBackend {
             Some(truth_root),
             self.store.clone(),
         )?;
+        // 自愈旧版本留下的“已通过 zf node finish 写完 node_reports 但状态仍停留在 running”的历史节点
+        if let Ok(legacy_reported) = self
+            .store
+            .list_reported_running_nodes_in_workspace(&ws.id)
+        {
+            for (fid, nk, output) in legacy_reported {
+                let _ = engine.complete_node_with_output(&fid, &nk, Some(&output), None);
+            }
+        }
         let endpoint = default_socket_endpoint(&ws.id);
         let flow_tx = self.event_tx.clone();
         let orchestrator = OrchestratorService::new(

@@ -30,6 +30,7 @@ import {
   SegmentedControl,
   Select,
   StatusBadge,
+  resolveFlowDisplayStatus,
   TitlebarPortal,
   toast,
 } from "../components/ui";
@@ -162,13 +163,23 @@ export function ControlTowerView({
     [overviews]
   );
 
+  const getOverviewDisplayStatus = (o: FlowOverview) =>
+    resolveFlowDisplayStatus({
+      flowStatus: o.flow.status,
+      orchestratorBusy: o.orchestrator_busy,
+      activeNodeCount: o.active_nodes.length,
+      runningNodeCount: o.running_nodes,
+      interruptedNodeCount: o.interrupted_nodes,
+      pendingApprovalCount: o.pending_approvals,
+    });
+
   const stats = useMemo(() => {
     let runningFlows = 0;
     let activeAgents = 0;
     let pendingApprovals = 0;
     let interruptedFlows = 0;
     for (const o of nonArchived) {
-      if (o.orchestrator_busy || o.running_nodes > 0 || o.flow.status === "running") {
+      if (getOverviewDisplayStatus(o) === "running") {
         runningFlows += 1;
       }
       activeAgents += o.active_nodes.length + (o.orchestrator_busy ? 1 : 0);
@@ -212,8 +223,8 @@ export function ControlTowerView({
       const attDiff = Number(isAttentionFlow(b)) - Number(isAttentionFlow(a));
       if (attDiff !== 0) return attDiff;
       const runDiff =
-        Number(b.flow.status === "running" || b.running_nodes > 0) -
-        Number(a.flow.status === "running" || a.running_nodes > 0);
+        Number(getOverviewDisplayStatus(b) === "running") -
+        Number(getOverviewDisplayStatus(a) === "running");
       if (runDiff !== 0) return runDiff;
       return (Date.parse(b.flow.updated_at || b.flow.created_at) || 0) -
         (Date.parse(a.flow.updated_at || a.flow.created_at) || 0);
@@ -475,7 +486,7 @@ export function ControlTowerView({
                       <strong className="zf-tower-flow-title" title={title}>
                         {title}
                       </strong>
-                      <StatusBadge status={o.flow.status} />
+                      <StatusBadge status={getOverviewDisplayStatus(o)} />
                       {o.pending_approvals > 0 && (
                         <Badge variant="warn" className="zf-tabular">
                           <AlertTriangle size={11} /> {o.pending_approvals} 待审

@@ -39,6 +39,8 @@ interface NodeArtifactGroup {
 
 interface Props {
   nodes: NodeRecord[];
+  /** 经实时活跃态与会话状态解析后的节点展示状态映射，与画布/轨迹保持一致 */
+  nodeDisplayStatuses?: Record<string, string>;
   groupedArtifacts: GroupedArtifactEntry[];
   onOpenArtifact: (artifact: ArtifactVersionRecord, mode: ArtifactPreviewMode) => void;
   onJumpToNodeTrace: (nodeKey: string) => void;
@@ -57,6 +59,7 @@ function formatBytes(bytes: number): string {
  */
 export function ArtifactsBrowserPane({
   nodes,
+  nodeDisplayStatuses,
   groupedArtifacts,
   onOpenArtifact,
   onJumpToNodeTrace,
@@ -132,7 +135,7 @@ export function ArtifactsBrowserPane({
           nodeKey,
           title: rec?.title || (isOrch ? "总编排" : nodeKey),
           parentTitle: parentRec?.title ?? null,
-          status: rec?.status ?? null,
+          status: rec ? nodeDisplayStatuses?.[nodeKey] ?? rec.status : null,
           kind: rec?.kind ?? (isOrch ? "orchestrator" : null),
           items: [...items].sort((a, b) =>
             a.artifactKey.localeCompare(b.artifactKey)
@@ -145,7 +148,7 @@ export function ArtifactsBrowserPane({
         if (oa !== ob) return oa - ob;
         return a.nodeKey.localeCompare(b.nodeKey);
       });
-  }, [groupedArtifacts, nodeFilter, typeFilter, query, nodeMap, nodeOrderMap]);
+  }, [groupedArtifacts, nodeFilter, typeFilter, query, nodeMap, nodeOrderMap, nodeDisplayStatuses]);
 
   const toggleGroup = (nodeKey: string) => {
     setCollapsedNodes((prev) => ({ ...prev, [nodeKey]: !prev[nodeKey] }));

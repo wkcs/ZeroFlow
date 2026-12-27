@@ -1427,38 +1427,60 @@ impl WorkbenchBackend {
                 let (_, active_nodes) = self.active_state_if_loaded(&ws.id, &flow.flow_id).await;
                 let active_set: BTreeSet<&str> = active_nodes.iter().map(String::as_str).collect();
                 let nodes = self.store.list_nodes(&flow.flow_id).unwrap_or_default();
+                let sessions = self
+                    .store
+                    .list_agent_sessions(&flow.flow_id)
+                    .unwrap_or_default();
+                let mut latest_sess_by_node: BTreeMap<String, zf_store::AgentSessionRecord> =
+                    BTreeMap::new();
+                for s in sessions {
+                    latest_sess_by_node.insert(s.node_key.clone(), s);
+                }
+                let fallback_rt = latest_sess_by_node
+                    .get("_orchestrator")
+                    .map(|s| s.runtime_id.clone())
+                    .unwrap_or_else(|| "default".to_string());
+
                 for n in nodes {
                     if matches!(n.kind.as_str(), "start" | "end") {
                         continue;
                     }
+                    let latest_sess = latest_sess_by_node.get(&n.node_key);
+                    let effective_status = resolve_node_effective_status(
+                        &n,
+                        &active_set,
+                        latest_sess.map(|s| s.status.as_str()),
+                    );
                     let is_interesting = active_set.contains(n.node_key.as_str())
                         || matches!(
-                            n.status.as_str(),
+                            effective_status.as_str(),
                             "running"
                                 | "expanding"
                                 | "verifying"
+                                | "waiting_children"
                                 | "waiting_for_approval"
                                 | "waiting_plan_approval"
                                 | "waiting_review"
+                                | "stalled"
+                                | "awaiting_advance"
                                 | "interrupted"
+                                | "blocked"
                                 | "failed"
                         );
                     if !is_interesting {
                         continue;
                     }
-                    let elapsed_secs = n
-                        .started_at
-                        .as_deref()
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                        .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds().max(0) as u64)
-                        .unwrap_or(0);
-                    let fallback_rt = self
-                        .store
-                        .latest_agent_session_for_node(&flow.flow_id, "_orchestrator")
-                        .ok()
-                        .flatten()
-                        .map(|s| s.runtime_id)
-                        .unwrap_or_else(|| "default".to_string());
+                    let elapsed_secs =
+                        compute_watchdog_elapsed_secs(&n, &effective_status, latest_sess, now);
+                    let runtime_id = n
+                        .runtime_id
+                        .clone()
+                        .or_else(|| latest_sess.map(|s| s.runtime_id.clone()))
+                        .unwrap_or_else(|| fallback_rt.clone());
+                    let model_id = n
+                        .model_id
+                        .clone()
+                        .or_else(|| latest_sess.and_then(|s| s.model_id.clone()));
                     out.push(zf_contracts::model::WatchdogHealthItem {
                         workspace_id: ws.id.clone(),
                         workspace_name: ws.name.clone(),
@@ -1466,9 +1488,9 @@ impl WorkbenchBackend {
                         workflow_name: flow.workflow_name.clone(),
                         node_key: n.node_key,
                         node_title: n.title,
-                        runtime_id: n.runtime_id.unwrap_or(fallback_rt),
-                        model_id: n.model_id,
-                        status: n.status,
+                        runtime_id,
+                        model_id,
+                        status: effective_status,
                         elapsed_secs,
                         attempts: n.attempts,
                         rework_count: n.rework_count,
@@ -2001,6 +2023,14 @@ impl WorkbenchBackend {
             let flows = self.svc_list_flows(&ws.id).unwrap_or_default();
             for flow in flows {
                 let nodes = self.store.list_nodes(&flow.flow_id).unwrap_or_default();
+                let sessions = self
+                    .store
+                    .list_agent_sessions(&flow.flow_id)
+                    .unwrap_or_default();
+                let mut latest_sess_status_by_node: BTreeMap<String, String> = BTreeMap::new();
+                for s in sessions {
+                    latest_sess_status_by_node.insert(s.node_key, s.status);
+                }
                 let (orchestrator_busy, active_nodes) =
                     self.active_state_if_loaded(&ws.id, &flow.flow_id).await;
                 let active_set: BTreeSet<&str> = active_nodes.iter().map(String::as_str).collect();
@@ -2014,6 +2044,7 @@ impl WorkbenchBackend {
                 let mut dynamic_nodes = 0usize;
 
                 let mut children_counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+                let mut effective_status_by_node: BTreeMap<String, String> = BTreeMap::new();
                 for n in &nodes {
                     if n.kind == "start" || n.kind == "end" {
                         continue;
@@ -2022,18 +2053,21 @@ impl WorkbenchBackend {
                     if n.is_dynamic {
                         dynamic_nodes += 1;
                     }
-                    let is_live = active_set.contains(n.node_key.as_str())
-                        || matches!(n.status.as_str(), "running" | "expanding" | "verifying");
-                    if n.status == "completed" {
+                    let eff_status = resolve_node_effective_status(
+                        n,
+                        &active_set,
+                        latest_sess_status_by_node.get(&n.node_key).map(String::as_str),
+                    );
+                    if eff_status == "completed" {
                         completed_nodes += 1;
-                    } else if is_live {
+                    } else if matches!(eff_status.as_str(), "running" | "expanding" | "verifying") {
                         running_nodes += 1;
-                    } else if n.status == "failed" {
+                    } else if eff_status == "failed" {
                         failed_nodes += 1;
-                    } else if matches!(n.status.as_str(), "interrupted" | "blocked") {
+                    } else if matches!(eff_status.as_str(), "interrupted" | "blocked" | "stalled") {
                         interrupted_nodes += 1;
                     } else if matches!(
-                        n.status.as_str(),
+                        eff_status.as_str(),
                         "waiting_approval"
                             | "waiting_for_approval"
                             | "waiting_review"
@@ -2041,6 +2075,7 @@ impl WorkbenchBackend {
                     ) {
                         waiting_nodes += 1;
                     }
+                    effective_status_by_node.insert(n.node_key.clone(), eff_status);
 
                     if let Some(ref pk) = n.parent_node_key {
                         let entry = children_counts.entry(pk.clone()).or_insert((0, 0));
@@ -2059,11 +2094,10 @@ impl WorkbenchBackend {
                             .get(&n.node_key)
                             .copied()
                             .unwrap_or((0, 0));
-                        let eff_status = if active_set.contains(n.node_key.as_str()) {
-                            "running".to_string()
-                        } else {
-                            n.status.clone()
-                        };
+                        let eff_status = effective_status_by_node
+                            .get(&n.node_key)
+                            .cloned()
+                            .unwrap_or_else(|| n.status.clone());
                         FlowStageOverviewDto {
                             node_key: n.node_key.clone(),
                             title: n.title.clone(),
@@ -2222,6 +2256,7 @@ impl WorkbenchBackend {
             .await
             .map_err(|e| e.to_string())?;
         let plan = engine.recover_flow(flow_id).map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", flow_id.to_string());
         Ok(RecoveryDto {
             flow_id: plan.flow_id,
             interrupted_nodes: plan.interrupted_nodes,
@@ -6721,6 +6756,76 @@ fn collect_package_files_recursive(
     Ok(())
 }
 
+/// 结合实时活跃节点集合、子孙活跃态与最新会话状态解析节点有效展示状态：
+/// 避免受监督已完成待推进或已中断/阻断/失败/静默空闲的 `running` 节点在运行健康与运行态势中被误报为“运行中”。
+fn resolve_node_effective_status(
+    node: &NodeRecord,
+    active_set: &BTreeSet<&str>,
+    latest_session_status: Option<&str>,
+) -> String {
+    if matches!(node.kind.as_str(), "start" | "end") {
+        return node.status.clone();
+    }
+    let is_live_active = active_set.contains(node.node_key.as_str());
+    let key_prefix = format!("{}/", node.node_key);
+    let has_active_descendant = active_set
+        .iter()
+        .any(|k| k.starts_with(key_prefix.as_str()));
+
+    if is_live_active || has_active_descendant {
+        if matches!(node.status.as_str(), "expanding" | "verifying") {
+            return node.status.clone();
+        }
+        return "running".to_string();
+    }
+
+    if node.status != "running" {
+        return node.status.clone();
+    }
+
+    match latest_session_status {
+        Some("interrupted" | "cancelled") => "interrupted".to_string(),
+        Some("blocked") => "blocked".to_string(),
+        Some("failed") => "failed".to_string(),
+        Some("waiting_children") => "waiting_children".to_string(),
+        Some("stalled") => "stalled".to_string(),
+        _ => "awaiting_advance".to_string(),
+    }
+}
+
+/// 计算运行健康条目耗时：真实运行中按 `now - started_at`，已停止/待推进等非活跃态按结束时间封顶，避免耗时无限上涨。
+fn compute_watchdog_elapsed_secs(
+    node: &NodeRecord,
+    effective_status: &str,
+    latest_session: Option<&zf_store::AgentSessionRecord>,
+    now: chrono::DateTime<Utc>,
+) -> u64 {
+    let Some(start_dt) = node
+        .started_at
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+    else {
+        return 0;
+    };
+    let is_actively_running = matches!(
+        effective_status,
+        "running" | "expanding" | "verifying" | "waiting_children"
+    );
+    let end_dt = if is_actively_running {
+        now
+    } else {
+        node.finished_at
+            .as_deref()
+            .or_else(|| latest_session.and_then(|s| s.finished_at.as_deref()))
+            .or_else(|| latest_session.map(|s| s.updated_at.as_str()))
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or(start_dt)
+    };
+    (end_dt - start_dt).num_seconds().max(0) as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7054,5 +7159,85 @@ nodes:
         assert_eq!(wf.security_floor.forbidden_write_paths, vec!["docs/tmp-drafts"]);
         assert_eq!(wf.session_reminders.len(), 1);
         assert_eq!(wf.session_reminders[0].title.as_deref(), Some("测试纪律"));
+    }
+
+    #[test]
+    fn watchdog_effective_status_distinguishes_live_running_from_stopped_and_idle() {
+        let now = Utc::now();
+        let started = (now - chrono::Duration::seconds(120)).to_rfc3339();
+        let finished = (now - chrono::Duration::seconds(90)).to_rfc3339();
+        let node = NodeRecord {
+            flow_id: "flow-1".into(),
+            node_key: "dev/impl".into(),
+            parent_node_key: Some("dev".into()),
+            node_id: "impl".into(),
+            title: "编码实现".into(),
+            dir_rel_path: "dev/impl".into(),
+            kind: "task".into(),
+            is_dynamic: false,
+            mode: "task".into(),
+            status: "running".into(),
+            depends_on: vec![],
+            outputs: vec![],
+            active_output: None,
+            agent_id: None,
+            runtime_id: Some("codex".into()),
+            model_id: None,
+            resume_session_id: None,
+            last_summary: None,
+            attempts: 1,
+            rework_count: 0,
+            human_turns: 0,
+            started_at: Some(started.clone()),
+            finished_at: None,
+        };
+        let empty_active = BTreeSet::new();
+        let mut live_active = BTreeSet::new();
+        live_active.insert("dev/impl");
+
+        // 1. 真正在活跃运行池中：显示 running，耗时为 now - started_at (~120s)
+        assert_eq!(
+            resolve_node_effective_status(&node, &live_active, Some("running")),
+            "running"
+        );
+        let live_elapsed = compute_watchdog_elapsed_secs(&node, "running", None, now);
+        assert!((118..=122).contains(&live_elapsed));
+
+        // 2. 会话已打断且不在活跃池中：必须显示 interrupted，耗时按会话结束时间封顶 (~30s)
+        let interrupted_sess = zf_store::AgentSessionRecord {
+            run_id: "r1".into(),
+            flow_id: "flow-1".into(),
+            node_key: "dev/impl".into(),
+            role: "executor".into(),
+            title: "编码实现".into(),
+            agent_id: None,
+            runtime_id: "codex".into(),
+            model_id: None,
+            dispatched_by_run_id: None,
+            dispatched_by_node_key: None,
+            dispatched_by_session_id: None,
+            vendor_session_id: None,
+            status: "interrupted".into(),
+            brief: String::new(),
+            last_summary: None,
+            parent_notified: true,
+            attempt: 1,
+            created_at: started.clone(),
+            updated_at: finished.clone(),
+            finished_at: Some(finished),
+        };
+        assert_eq!(
+            resolve_node_effective_status(&node, &empty_active, Some("interrupted")),
+            "interrupted"
+        );
+        let stopped_elapsed =
+            compute_watchdog_elapsed_secs(&node, "interrupted", Some(&interrupted_sess), now);
+        assert!((29..=31).contains(&stopped_elapsed));
+
+        // 3. 受监督回合正常结束等待推进（非活跃）：显示 awaiting_advance 而非 running
+        assert_eq!(
+            resolve_node_effective_status(&node, &empty_active, Some("completed")),
+            "awaiting_advance"
+        );
     }
 }

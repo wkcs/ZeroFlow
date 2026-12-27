@@ -39,6 +39,7 @@ export interface FlowTopologyNodeData extends Record<string, unknown> {
   hasRunningDescendant: boolean;
   isLiveActive?: boolean;
   latestSessionStatus?: string | null;
+  flowStatus?: string;
   agentDisplayName?: string;
   runtimeDisplay?: string;
   isAgentConfigOpen?: boolean;
@@ -88,6 +89,7 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
     hasRunningDescendant,
     isLiveActive,
     latestSessionStatus,
+    flowStatus,
     agentDisplayName,
     runtimeDisplay,
     isAgentConfigOpen,
@@ -105,15 +107,21 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
   const isEnd = node.kind === "end";
   const isControl = isStart || isEnd;
   const isWorkflow = node.kind === "workflow";
-  const displayStatus = resolveNodeDisplayStatus(
-    node.status,
-    node.kind,
-    Boolean(isLiveActive),
-    hasRunningDescendant,
-    latestSessionStatus
-  );
+  const controlDisplayStatus =
+    isStart && node.status === "running" && flowStatus === "paused"
+      ? "paused"
+      : node.status;
+  const displayStatus = isControl
+    ? controlDisplayStatus
+    : resolveNodeDisplayStatus(
+        node.status,
+        node.kind,
+        Boolean(isLiveActive),
+        hasRunningDescendant,
+        latestSessionStatus
+      );
   const isRunning = isControl
-    ? node.status === "running"
+    ? controlDisplayStatus === "running"
     : Boolean(isLiveActive) ||
       hasRunningDescendant ||
       node.status === "expanding" ||
@@ -153,7 +161,7 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
         className={[
           "zf-topo-control-node",
           `is-${node.kind}`,
-          node.status === "running" ? "is-running" : "",
+          controlDisplayStatus === "running" ? "is-running" : "",
           isCompleted ? "is-completed" : "",
           selected ? "is-selected" : "",
         ]
@@ -164,7 +172,7 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
           <Handle id="in" type="target" position={Position.Top} className="zf-port-handle is-in" />
         )}
         <div className="zf-topo-control-inner">
-          {node.status === "running" ? (
+          {controlDisplayStatus === "running" ? (
             <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
           ) : isStart ? (
             <PlayCircle size={13} className="zf-control-icon is-start" />
@@ -172,7 +180,7 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
             <StopCircle size={13} className="zf-control-icon is-end" />
           )}
           <span>{node.title || (isStart ? "开始" : "结束")}</span>
-          <StatusBadge status={node.status} />
+          <StatusBadge status={controlDisplayStatus} />
         </div>
         {!isEnd && (
           <Handle

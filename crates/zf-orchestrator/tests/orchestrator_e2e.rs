@@ -650,6 +650,8 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
         .await,
         IpcResponse::Ok { .. }
     ));
+    // 子流 end 收敛本身不越权完成父工作流节点，需由子流编排显式汇报/收口
+    assert_eq!(store.get_node(flow_id, "fix-cycle").unwrap().status, "running");
     assert!(matches!(
         call_with(
             sub_orch_token.clone(),
@@ -667,8 +669,10 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
         .await,
         IpcResponse::Ok { .. }
     ));
-    // 子流 end 收敛后不越权完成父工作流节点，由顶层总编排显式调用 NodeComplete("fix-cycle") 后再解锁 regression
-    assert_eq!(store.get_node(flow_id, "fix-cycle").unwrap().status, "running");
+    // 子流编排携出口汇报且客观检查全部通过后，fix-cycle 直接置为 completed 并激活下游 regression；
+    // 顶层总编排随后显式调用 NodeComplete("fix-cycle") 亦保持幂等成功
+    assert_eq!(store.get_node(flow_id, "fix-cycle").unwrap().status, "completed");
+    assert_eq!(store.get_node(flow_id, "regression").unwrap().status, "ready");
     assert!(matches!(
         call_with(
             root_orch_token.clone(),
@@ -2531,6 +2535,8 @@ async fn interrupt_flow_stops_idle_orchestrator_with_running_children_and_nested
     assert!(!orch.is_flow_busy(flow_id));
 
     tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(store.get_flow(flow_id).unwrap().status, "paused");
+    assert_ne!(store.get_node(flow_id, "start").unwrap().status, "interrupted");
     for nk in ["clarify", "dev", "dev/impl"] {
         assert_eq!(store.get_node(flow_id, nk).unwrap().status, "interrupted");
     }
@@ -4663,6 +4669,74 @@ async fn cross_layer_resume_is_rejected_and_direct_parent_resume_succeeds() {
     );
 
     let _ = orch.interrupt_flow(flow_id).await;
+    assert_eq!(store.get_flow(flow_id).unwrap().status, "paused");
+    ipc_srv.shutdown();
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn interrupt_flow_pauses_flow_without_work_nodes_and_resumes_on_next_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("pause_resume.db")).unwrap();
+    let engine =
+        WorkflowEngine::new("ws-pause", "PauseResume", dir.path(), &root, store.clone()).unwrap();
+    let flow_id = "flow-pause-resume";
+    engine
+        .create_flow(flow_id, subworkflow_stop_test_yaml(), serde_json::json!({}))
+        .unwrap();
+    engine.begin_flow(flow_id).unwrap();
+    assert_eq!(store.get_flow(flow_id).unwrap().status, "running");
+
+    let zpf_dir = dir.path().join("zpf_pause_resume");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = boot_test_host(&zpf_dir, dir.path()).await;
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("pause-resume-e2e");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-pause",
+    );
+    let mut ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer,
+        Arc::new(zf_orchestrator::OrchestratorIpcHandler::new(orch.clone())),
+    )
+    .await
+    .unwrap();
+
+    // 尚无任何业务节点派发（仅 start 节点处于 running）时停止会话
+    let interrupted = orch.interrupt_flow(flow_id).await.unwrap();
+    assert!(
+        interrupted.is_empty(),
+        "未派发业务节点时不应把 start 节点记为 interrupted: {interrupted:?}"
+    );
+    assert_eq!(store.get_flow(flow_id).unwrap().status, "paused");
+    assert_eq!(store.get_node(flow_id, "start").unwrap().status, "running");
+
+    // 只读 /status 查询不得误将已暂停的工作流改回 running
+    let _ = orch.chat_with_orchestrator(flow_id, "/status").await.unwrap();
+    assert_eq!(store.get_flow(flow_id).unwrap().status, "paused");
+
+    // 发送普通指令后工作流自动恢复为 running
+    let _ = orch
+        .chat_with_orchestrator_opts(
+            flow_id,
+            "继续推进工作流",
+            Some("stub"),
+            Some("stub/v1"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.get_flow(flow_id).unwrap().status, "running");
+
     ipc_srv.shutdown();
     if let Ok(host) = Arc::try_unwrap(zpf_host) {
         host.shutdown().await;

@@ -1988,6 +1988,38 @@ impl Store {
         Ok(())
     }
 
+    /// 列出指定工作空间下已提交完成汇报（`node_reports`）但节点状态仍停留在 `running` 的历史节点，
+    /// 用于重启后自愈旧版本留下的待推进节点状态。
+    pub fn list_reported_running_nodes_in_workspace(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<(String, String, String)>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT r.flow_id, r.node_key, r.output
+             FROM node_reports r
+             INNER JOIN node_instances n
+               ON n.flow_id = r.flow_id AND n.node_key = r.node_key
+             INNER JOIN flows f
+               ON f.flow_id = r.flow_id
+             WHERE f.workspace_id = ?1
+               AND n.status = 'running'
+             ORDER BY r.reported_at ASC",
+        )?;
+        let rows = stmt.query_map(params![workspace_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn upsert_node_block(&self, block: &NodeBlockRecord) -> Result<(), StoreError> {
         let metadata_json = serde_json::to_string(&block.metadata)?;
         let conn = self.conn.lock().unwrap();
@@ -3082,20 +3114,36 @@ impl Store {
     /// 宿主启动时清理上次进程异常退出遗留的僵尸运行会话与卡死中间态节点：
     /// - 所有处于 `running`/`dispatched` 的 `agent_sessions` 标记为 `interrupted`；
     /// - 处于 `expanding`/`verifying` 的节点以及最新会话刚被回收为僵尸的 `running` 节点标记为 `interrupted`；
+    /// - 受僵尸会话或瞬态节点影响且仍处于 `running` 的工作流同步归位为 `paused`，避免重启后一直显示运行中；
     /// - 已正常完成回合（最新会话为 `completed`）等待上级 `complete_node` 的 `running` 节点保持原样，避免重启后阻塞正常推进。
     pub fn reconcile_orphaned_running_state(&self) -> Result<(usize, usize), StoreError> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
         let mut orphaned_nodes: Vec<(String, String)> = Vec::new();
+        let mut affected_flows: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         {
             let mut stmt = conn.prepare(
-                "SELECT DISTINCT flow_id, node_key FROM agent_sessions WHERE status IN ('running', 'dispatched') AND node_key != '_orchestrator'",
+                "SELECT DISTINCT flow_id, node_key FROM agent_sessions WHERE status IN ('running', 'dispatched')",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;
             for r in rows {
-                orphaned_nodes.push(r?);
+                let (fid, nk) = r?;
+                affected_flows.insert(fid.clone());
+                if nk != "_orchestrator" {
+                    orphaned_nodes.push((fid, nk));
+                }
+            }
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT flow_id FROM node_instances WHERE status IN ('expanding', 'verifying')",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                affected_flows.insert(r?);
             }
         }
         let sessions_updated = conn.execute(
@@ -3121,6 +3169,14 @@ impl Store {
                 params![fid, nk],
             )?;
             nodes_updated += n;
+        }
+        for fid in affected_flows {
+            let _ = conn.execute(
+                "UPDATE flows
+                 SET status = 'paused', updated_at = ?1
+                 WHERE flow_id = ?2 AND status = 'running'",
+                params![now, fid],
+            );
         }
         Ok((sessions_updated, nodes_updated))
     }
@@ -4245,6 +4301,8 @@ mod tests {
         // 正常结束回合等待父编排 complete_node 的受监督节点保持 running 不被误杀
         assert_eq!(store.get_agent_session("run-3").unwrap().status, "completed");
         assert_eq!(store.get_node(flow_id, "n-supervised-done").unwrap().status, "running");
+        // 存在孤儿运行态会话的工作流本身必须归位为 paused，避免重启后一直显示运行中
+        assert_eq!(store.get_flow(flow_id).unwrap().status, "paused");
     }
 
     #[test]

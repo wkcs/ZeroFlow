@@ -1908,6 +1908,9 @@ async fn v5_node_finish_review_deliverable_stale_invalidation_and_recursive_chil
     }
     let flow_dir = engine.vault().flow_dir(flow_id);
     assert!(!flow_dir.join("01-clarify/.zf-completion.md").exists());
+    // 客观检查未通过时，节点保持 running 且不得提前激活下游节点
+    assert_eq!(store.get_node(flow_id, "clarify").unwrap().status, "running");
+    assert_eq!(store.get_node(flow_id, "design").unwrap().status, "pending");
 
     // 2. 登记 v1 但未提交人工审核 -> CheckFailed（missing_reviews）
     let stage = dir.path().join("stage_v5");
@@ -2118,6 +2121,13 @@ async fn v5_node_finish_review_deliverable_stale_invalidation_and_recursive_chil
         .unwrap();
     let comp = ok_report.completion.expect("必须生成标准节点完成交付件");
     assert!(comp.check.passed);
+    assert_eq!(ok_report.node_status, "completed");
+    // 客观检查通过后，zf node finish 直接置节点为 completed 并激活下游路由
+    assert_eq!(
+        store.get_node(flow_id, "clarify").unwrap().status,
+        "completed"
+    );
+    assert_eq!(store.get_node(flow_id, "design").unwrap().status, "ready");
     assert!(flow_dir.join(&comp.completion_md_path).is_file());
     assert!(flow_dir.join(&comp.completion_json_path).is_file());
     let comp_md = fs::read_to_string(flow_dir.join(&comp.completion_md_path)).unwrap();
@@ -2125,7 +2135,7 @@ async fn v5_node_finish_review_deliverable_stale_invalidation_and_recursive_chil
     assert!(comp_md.contains("clarify.prd"));
     assert!(comp_md.contains("prd.review.v2.r1.md"));
 
-    // 6. error 出口豁免硬门禁，但如实记录缺失事实
+    // 6. error 出口豁免硬门禁，但如实记录缺失事实；同时验证重复 complete_node 保持幂等
     engine.complete_node(flow_id, "clarify").unwrap();
     engine.dispatch_node(flow_id, "design").unwrap();
     let err_exit_report = engine
@@ -2139,6 +2149,11 @@ async fn v5_node_finish_review_deliverable_stale_invalidation_and_recursive_chil
         )
         .unwrap();
     let err_comp = err_exit_report.completion.expect("error 出口仍需生成透明完成交付件");
+    assert_eq!(err_exit_report.node_status, "completed");
+    assert_eq!(
+        store.get_node(flow_id, "design").unwrap().status,
+        "completed"
+    );
     assert!(!err_comp.check.passed);
     assert!(err_comp.check.missing.contains(&"design.tech-spec".to_string()));
     assert!(flow_dir.join(&err_comp.completion_md_path).is_file());
