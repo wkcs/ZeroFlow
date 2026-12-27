@@ -14,6 +14,7 @@ use zf_contracts::zeroflow_runtime::types::{
 use super::context_assembler::{assemble_context, ContextAssembleInput, ContextLayerBytes};
 use super::skill_bundle::build_skill_bundle;
 use super::{ExecEnvError, ExecEnvSpec, PreparedExecEnv};
+use crate::session_handoff::{materialize_handoff_in_stage_dir, ManifestHandoffInfo};
 
 /// 审计清单中的单条技能记录（严格标记 `inlined: false`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +54,9 @@ pub struct ContextManifest {
     pub hooks: Vec<ManifestHookEntry>,
     pub skill_delivery: String,
     pub degradations: Vec<String>,
+    /// 可选的跨运行时交接审计信息（仅在本次调用触发双轨交接时写入）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<ManifestHandoffInfo>,
 }
 
 /// 装配隔离执行环境、双形态 Skill 挂载包、结构化 `ExecRequest` 与审计清单。
@@ -112,6 +116,19 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
     // 6. 严格按 RuntimeCapability.hooks 裁剪构造纯结构化 Hooks
     let hook_specs = build_hook_specs(&spec, &zf_bin);
 
+    // 6.5 若携带跨运行时交接载荷，则在 stage_dir 落盘 0o600 快照并前置拼入最终 prompt
+    let (final_prompt, manifest_handoff) = if let Some(payload) = spec.handoff.as_ref() {
+        let (handoff_text, info) = materialize_handoff_in_stage_dir(payload, &stage_dir)?;
+        let merged = if spec.prompt.is_empty() {
+            handoff_text
+        } else {
+            format!("{handoff_text}\n\n{}", spec.prompt)
+        };
+        (merged, Some(info))
+    } else {
+        (spec.prompt.clone(), None)
+    };
+
     // 7. 计算并原子落盘 <stage_dir>/context-manifest.json
     let manifest_path = stage_dir.join("context-manifest.json");
     let skill_delivery = match spec.runtime_capabilities.skill_delivery {
@@ -169,6 +186,7 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         hooks: manifest_hooks,
         skill_delivery,
         degradations: Vec::new(),
+        handoff: manifest_handoff,
     };
     write_manifest_atomic(&manifest_path, &manifest)?;
 
@@ -190,7 +208,7 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         binary_path: spec.eff.binary_path.clone(),
         extra_args: spec.eff.extra_args.clone(),
         system_prompt: assembled.system_prompt,
-        prompt: spec.prompt,
+        prompt: final_prompt,
         attachments: spec.attachments,
         env,
         mcp_servers: mcp_server_specs,

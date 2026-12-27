@@ -1199,6 +1199,7 @@ nodes:
         rework_context: None,
         resume_session_id: None,
         node_contract: None,
+        handoff: None,
     })
     .unwrap();
     assert!(prep

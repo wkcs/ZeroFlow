@@ -119,6 +119,8 @@ pub struct ExecEnvSpec<'a> {
     pub playbook_lessons: &'a [zf_contracts::model::PlaybookLesson],
     pub node_contract: Option<&'a NodeContractContext>,
     pub resume_session_id: Option<String>,
+    /// 可选的双轨跨运行时交接载荷（在 `prepare_exec_env` 中统一落盘快照并前置拼入 prompt）。
+    pub handoff: Option<crate::session_handoff::PreparedHandoffPayload>,
 }
 
 /// 已装配完成的隔离执行环境句柄（Drop 时自动清理临时目录）。
@@ -703,6 +705,7 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
+            handoff: None,
         })
         .unwrap();
 
@@ -801,6 +804,7 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
+            handoff: None,
         })
         .unwrap();
 
@@ -915,6 +919,7 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
+            handoff: None,
         })
         .unwrap();
 
@@ -969,6 +974,7 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
+            handoff: None,
         })
         .unwrap();
         assert!(
@@ -1005,6 +1011,7 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
+            handoff: None,
         })
         .unwrap();
         let env_val = prep_guarded
@@ -1180,6 +1187,115 @@ mod tests {
             assembled.layer_bytes.l4_dynamic_bytes <= context_assembler::DYNAMIC_SECTION_MAX_BYTES,
             "L4 强制截断后仍不得超过 1500B: {}",
             assembled.layer_bytes.l4_dynamic_bytes
+        );
+    }
+
+    #[test]
+    fn exec_spec_builder_materializes_handoff_snapshot_and_records_manifest() {
+        use crate::session_handoff::{
+            build_handoff_payload, BuildHandoffInput, HandoffTurn, HANDOFF_SNAPSHOT_PATH_PLACEHOLDER,
+        };
+        use zf_store::HandoffReason;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let turns = vec![
+            HandoffTurn {
+                seq: 1,
+                role: "human".into(),
+                text: "超长历史需求用于触发快照落盘。".repeat(3000),
+                attachments: vec![],
+                tools: vec![],
+                runtime_id: Some("claude-code".into()),
+            },
+            HandoffTurn {
+                seq: 2,
+                role: "assistant".into(),
+                text: "已完成第一阶段改造。".into(),
+                attachments: vec![],
+                tools: vec![],
+                runtime_id: Some("claude-code".into()),
+            },
+        ];
+        let payload = build_handoff_payload(&BuildHandoffInput {
+            mode: "cross_runtime_handoff",
+            from_runtime: Some("claude-code"),
+            to_runtime: "codex",
+            reason: HandoffReason::ManualSwitch,
+            state_header: Some("已完成节点: spec"),
+            turns: &turns,
+            allow_snapshot_file: true,
+        })
+        .expect("应生成截断交接载荷");
+
+        let eff = EffectiveNodeConfig {
+            runtime: "codex".into(),
+            ..Default::default()
+        };
+        let sec = SecurityFloor::default();
+        let prep = prepare_exec_env(ExecEnvSpec {
+            workspace_root: &ws,
+            templates_and_builtins_root: tmp.path(),
+            package_root: None,
+            socket_endpoint: "pipe://test",
+            run_token: "tok-handoff",
+            flow_id: "flow-handoff",
+            node_key: "node-1",
+            agent_run_id: None,
+            parent_run_id: None,
+            eff: &eff,
+            security_floor: &sec,
+            runtime_capabilities: full_caps(true, true),
+            resolved_skills: &[],
+            available_extra_skills: &[],
+            resolved_mcps: &[],
+            prompt: "请继续执行第二阶段。".into(),
+            attachments: vec![],
+            upstream_recall_hints: &[],
+            rework_context: None,
+            playbook_lessons: &[],
+            node_contract: None,
+            resume_session_id: None,
+            handoff: Some(payload),
+        })
+        .unwrap();
+
+        let snap_path = prep.stage_dir.join("handoff-transcript.md");
+        assert!(snap_path.is_file(), "快照文件必须写入 stage_dir");
+        assert!(
+            !prep.request.prompt.contains(HANDOFF_SNAPSHOT_PATH_PLACEHOLDER),
+            "占位符必须已被替换为规范化绝对路径"
+        );
+        assert!(
+            prep.request.prompt.ends_with("\n\n请继续执行第二阶段。"),
+            "交接块必须以空行前置拼入 request.prompt"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&snap_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "快照权限必须为 0o600");
+        }
+
+        let manifest_raw = fs::read_to_string(&prep.manifest_path).unwrap();
+        let parsed: ContextManifest = serde_json::from_str(&manifest_raw).unwrap();
+        let handoff_info = parsed
+            .handoff
+            .expect("context-manifest.json 必须包含 handoff 对象");
+        assert_eq!(handoff_info.mode, "cross_runtime_handoff");
+        assert_eq!(handoff_info.from_runtime.as_deref(), Some("claude-code"));
+        assert_eq!(handoff_info.reason, "manual_switch");
+        assert!(handoff_info.truncated);
+        assert!(handoff_info.snapshot_path.is_some());
+
+        let snap_path_clone = snap_path.clone();
+        drop(prep);
+        assert!(
+            !snap_path_clone.exists(),
+            "PreparedExecEnv Drop 后必须自动清理快照文件"
         );
     }
 }

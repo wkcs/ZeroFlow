@@ -6942,6 +6942,7 @@ impl OrchestratorService {
             playbook_lessons: &playbook_lessons,
             node_contract: node_contract.as_ref(),
             resume_session_id: target.resume_session_id,
+            handoff: None,
         })?;
 
         // 立即将实际发送给模型的消息全文回写到对应对话卡片（仅 user prompt，不附带系统提示词）
