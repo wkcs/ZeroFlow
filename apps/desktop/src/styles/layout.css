@@ -3007,7 +3007,7 @@
 
 .zf-studio-port-head {
   display: grid;
-  grid-template-columns: 76px 76px minmax(0, 1fr) 28px;
+  grid-template-columns: 76px 104px minmax(0, 1fr) 28px;
   gap: 4px;
   font-size: var(--zf-text-xs);
   color: var(--zf-text-faint);
@@ -3016,13 +3016,13 @@
 
 .zf-studio-port-editor-row {
   display: grid;
-  grid-template-columns: 76px 76px minmax(0, 1fr) 28px;
+  grid-template-columns: 76px 104px minmax(0, 1fr) 28px;
   gap: 4px;
   align-items: center;
 }
 
 .zf-studio-port-editor-row .zf-input,
-.zf-studio-port-editor-row .zf-select {
+.zf-studio-port-editor-row .zf-select-trigger {
   margin: 0;
   height: 32px;
 }

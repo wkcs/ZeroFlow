@@ -53,6 +53,7 @@ import {
   ToastHost,
   resolveFlowDisplayStatus,
   toast,
+  useEllipsisScroll,
 } from "./components/ui";
 import { useI18n } from "./i18n";
 import {
@@ -151,6 +152,8 @@ function statusDotClass(status: string): string | null {
 export function App() {
   const { t, formatRelativeTime } = useI18n();
   const { resolvedMode, setMode } = useTheme();
+  // 全站统一超长文本策略：悬停被省略号截断的单行文本时自动左右滚动查看
+  useEllipsisScroll();
   const resolvedModeRef = useRef(resolvedMode);
   resolvedModeRef.current = resolvedMode;
 

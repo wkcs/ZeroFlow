@@ -93,6 +93,22 @@ pre,
   background: var(--zf-border-strong);
 }
 
+/* 统一超长文本滚动策略：悬停时由 useEllipsisScroll 给被省略号截断的单行文本挂上该类，
+   临时切换为可横向滚动并隐藏滚动条，移出后自动还原省略号外观 */
+.zf-ellipsis-scrolling {
+  overflow-x: auto !important;
+  overflow-y: hidden !important;
+  text-overflow: clip !important;
+  scrollbar-width: none;
+  overscroll-behavior-x: contain;
+}
+
+.zf-ellipsis-scrolling::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
 /* 柔和的状态透明度过渡，移除缩放抖动 */
 @keyframes zf-pulse {
   0%,
