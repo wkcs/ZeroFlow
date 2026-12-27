@@ -390,6 +390,7 @@ export function ApprovalCenterView({
               return (
                 <ListItem
                   key={a.approval_id}
+                  bordered
                   selected={selected?.approval_id === a.approval_id}
                   onClick={() => setSelectedId(a.approval_id)}
                   title={
