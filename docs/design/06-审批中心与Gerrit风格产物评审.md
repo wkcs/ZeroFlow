@@ -74,9 +74,9 @@ export interface AskQuestionItem {
 
 ---
 
-## 2. 双通道保活热等待与超窗优雅挂起唤醒协议
+## 2. 审批阻塞等待、保活心跳与裁决唤醒协议
 
-为同时保障「高频短等待单回合无感续跑」与「跨小时/跨重启不丢上下文」（[ADR-006](../adr/ADR-006-长时审批挂起与会话恢复机制.md)、[ADR-010](../adr/ADR-010-CLI优先编排与极简UIMCP及目标交付件闭环.md)），`zeroflow-ui` MCP 与兜底 CLI 共享同一套 `ApprovalHub` 状态机：
+所有强 UI 阻塞交互（提问、权限申请、产物评审与 PlanGate/review_gate）统一通过 `ApprovalHub` 状态机执行（[ADR-006](../adr/ADR-006-长时审批挂起与会话恢复机制.md)、[ADR-010](../adr/ADR-010-CLI优先编排与极简UIMCP及目标交付件闭环.md)）：工具调用后持续阻塞等待人类裁决并直接返回结果，不设等待超时：
 
 ```mermaid
 sequenceDiagram
@@ -86,30 +86,26 @@ sequenceDiagram
     participant UI as 桌面审批面板 & Notifier
 
     AI->>UI_CH: 调用 zf_ask / zf_review_request / zf_permission_request (或同源 CLI)
-    UI_CH->>Hub: 创建 ApprovalRequest (Pending) + 仅暂停当前 (flow_id, node_key) 看门狗
+    UI_CH->>Hub: 创建 ApprovalRequest (Pending)
     Hub->>UI: 推送 InlineApprovalDock 卡片 + 审批中心角标 + zeroflow:notifier 通知
 
-    loop 热等待窗口内 (默认 120s, 可配置)
+    loop 持续阻塞等待人类裁决（无超时限制）
         UI_CH-->>AI: MCP 通道每 15s 发送 notifications/progress 保活心跳
     end
 
-    alt 场景 A：人类在热等待窗口内提交裁决
-        UI->>Hub: SubmitApprovalDecision
-        Hub-->>UI_CH: 若为 ArtifactReview 先固化不可变人工审核交付件 (.zf-reviews/*.md)
-        UI_CH-->>AI: 直接作为工具返回值继续当前回合（零重启，退出码 0）
-    else 场景 B：超出热等待窗口（人类暂未响应）
-        Hub->>Hub: 节点转入 WaitingForApproval / WaitingReview，持久化 resume_session_id
-        Hub-->>UI_CH: 返回 status="suspended_waiting_human"（CLI 返回退出码 5）
-        UI_CH-->>AI: 明确指示正常结束本回合等待自动唤醒（严禁走 error 出口）
-        Note over Hub,UI: 经过数分钟、数小时甚至桌面重启后...
-        UI->>Hub: 人类提交裁决
-        Hub->>Hub: 累加 human_turns +（若为评审）固化审核交付件 + 恢复节点状态
+    UI->>Hub: 人类提交裁决（等待期间节点保持 WaitingForApproval / WaitingReview）
+    Hub->>Hub: 累加 human_turns +（若为评审）固化审核交付件 + 恢复节点状态
+    Hub-->>UI_CH: 若为 ArtifactReview 先固化不可变人工审核交付件 (.zf-reviews/*.md)
+    UI_CH-->>AI: 直接作为工具返回值继续当前回合（退出码 0）
+
+    opt 进程重启导致等待器丢失（历史挂起恢复）
+        Note over Hub,UI: 人类后续提交裁决时由宿主自动唤醒
         Hub->>AI: 自动用 resume_session_id 唤醒原会话，注入裁决与批注续跑
     end
 ```
 
 ### 稳定性保障
-1. **作用域隔离看门狗**：仅暂停当前等待审批的 `(flow_id, node_key)` 看门狗计时，绝不串扰其他并行节点或工作流；
+1. **无等待超时限制**：审批工具不设热等待窗口；MCP 客户端侧关闭工具空闲超时并配置足够长的工具调用超时，确保人类长时间不裁决时连接不中断；
 2. **MCP 取消安全**：等待期间若客户端发送 `notifications/cancelled`，`zf ui-mcp` 立即回收等待协程，而审批单仍保留在审批中心，人类后续裁决同样可唤醒原会话；
 3. **会话生命周期令牌**：`ZF_RUN_TOKEN` 绑定活跃 `agent_run_id` 生命周期（支持会话内续期），根除长等待后令牌过期断连。
 

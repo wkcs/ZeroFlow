@@ -175,7 +175,6 @@ pub fn synthesize_workflow_deterministic(
         wf.resilience = ResiliencePolicy {
             max_auto_retries: wf.resilience.max_auto_retries.max(3),
             retry_backoff_secs: 15,
-            stall_timeout_secs: 300,
             fallback_chain: if wf.resilience.fallback_chain.is_empty() {
                 vec!["claude-code".into(), "codex".into()]
             } else {
@@ -1537,8 +1536,6 @@ pub async fn run_studio_copilot_chat(
             zf_bin_path: String::new(),
         },
         resume_session_id: prev_resume_id,
-        timeout_ms: 180_000,
-        semantic_inactivity_ms: 90_000,
     };
 
     let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -1613,8 +1610,6 @@ pub async fn run_studio_copilot_chat(
     let drain_res = drain_events_with_watchdog_cancelable(
         &session,
         rx,
-        std::time::Duration::from_secs(90),
-        std::time::Duration::from_secs(300),
         cancel_rx.clone(),
         |ev| match ev {
             AgentEvent::SessionBound(sid) => {

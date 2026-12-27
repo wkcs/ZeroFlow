@@ -208,12 +208,10 @@ pub enum IpcCommand {
     },
     Ask {
         payload: ApprovalPayload,
-        hot_wait_ms: Option<u64>,
         resume_session_id: Option<String>,
     },
     PermissionRequest {
         payload: ApprovalPayload,
-        hot_wait_ms: Option<u64>,
         resume_session_id: Option<String>,
     },
     /// 发起产物评审（默认阻塞等待人类完成评审后返回裁决与批注）
@@ -221,8 +219,6 @@ pub enum IpcCommand {
         artifact_key: String,
         patchset_version: Option<u32>,
         title: Option<String>,
-        #[serde(default)]
-        hot_wait_ms: Option<u64>,
         #[serde(default = "default_true")]
         wait: bool,
     },

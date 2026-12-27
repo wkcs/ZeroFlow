@@ -538,7 +538,6 @@ export function FlowDetailView({
   const [editAutonomy, setEditAutonomy] = useState<AutonomyProfile>("standard");
   const [editMaxRetries, setEditMaxRetries] = useState<number>(0);
   const [editBackoffSecs, setEditBackoffSecs] = useState<number>(10);
-  const [editStallTimeoutSecs, setEditStallTimeoutSecs] = useState<number>(300);
   const [editFallbackChain, setEditFallbackChain] = useState<string>("");
   const [editNotifyBlocker, setEditNotifyBlocker] = useState<boolean>(true);
   const [savingResilience, setSavingResilience] = useState<boolean>(false);
@@ -1773,7 +1772,6 @@ export function FlowDetailView({
       resilience: {
         max_auto_retries: 0,
         retry_backoff_secs: 10,
-        stall_timeout_secs: 300,
         fallback_chain: [],
         notify_on_blocker: true,
       },
@@ -1790,7 +1788,6 @@ export function FlowDetailView({
         resilience: {
           max_auto_retries: parsed?.resilience?.max_auto_retries ?? 0,
           retry_backoff_secs: parsed?.resilience?.retry_backoff_secs ?? 10,
-          stall_timeout_secs: parsed?.resilience?.stall_timeout_secs ?? 300,
           fallback_chain: parsed?.resilience?.fallback_chain ?? [],
           notify_on_blocker: parsed?.resilience?.notify_on_blocker ?? true,
         },
@@ -2032,7 +2029,6 @@ export function FlowDetailView({
     setEditAutonomy(flowResilienceState.autonomy);
     setEditMaxRetries(flowResilienceState.resilience.max_auto_retries);
     setEditBackoffSecs(flowResilienceState.resilience.retry_backoff_secs);
-    setEditStallTimeoutSecs(flowResilienceState.resilience.stall_timeout_secs);
     setEditFallbackChain(flowResilienceState.resilience.fallback_chain.join(", "));
     setEditNotifyBlocker(flowResilienceState.resilience.notify_on_blocker);
     setResilienceModalOpen(true);
@@ -2044,7 +2040,6 @@ export function FlowDetailView({
       await api.updateFlowResilience(workspaceId, flowId, editAutonomy, {
         max_auto_retries: Math.max(0, Math.min(10, Number(editMaxRetries) || 0)),
         retry_backoff_secs: Math.max(0, Math.min(300, Number(editBackoffSecs) || 0)),
-        stall_timeout_secs: Math.max(30, Math.min(7200, Number(editStallTimeoutSecs) || 300)),
         fallback_chain: editFallbackChain
           .split(/[\n,]/)
           .map((s) => s.trim())
@@ -2723,16 +2718,6 @@ export function FlowDetailView({
               />
             </Field>
           </div>
-
-          <Field label="失活超时（秒）" hint="30~7200">
-            <Input
-              type="number"
-              min={30}
-              max={7200}
-              value={String(editStallTimeoutSecs)}
-              onChange={(e) => setEditStallTimeoutSecs(Number(e.target.value))}
-            />
-          </Field>
 
           <Field label="备用降级链" hint="逗号分隔">
             <Input

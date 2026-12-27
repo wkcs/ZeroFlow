@@ -471,16 +471,6 @@ export function OpsConsoleView({
             </Card>
           ) : (
             healthItems.map((item) => {
-              const ratio = Math.min(
-                100,
-                Math.round((item.elapsed_secs / Math.max(30, item.stall_timeout_secs)) * 100)
-              );
-              const tone =
-                item.status === "failed" || item.status === "interrupted" || ratio >= 90
-                  ? "is-err"
-                  : ratio >= 65 || item.status.includes("waiting")
-                  ? "is-warn"
-                  : "is-ok";
               const prof = AUTONOMY_LABELS[item.autonomy_profile] ?? AUTONOMY_LABELS.standard;
               return (
                 <Card key={`${item.flow_id}::${item.node_key}`} padding="md" className="zf-ops-health-card">
@@ -540,12 +530,8 @@ export function OpsConsoleView({
                       {item.workspace_name} · {item.workflow_name}
                     </span>
                     <span className="zf-mono zf-tabular">
-                      第 {item.attempts} 次 · 返工 {item.rework_count} · {formatDurationSec(item.elapsed_secs)} / {formatDurationSec(item.stall_timeout_secs)}
+                      第 {item.attempts} 次 · 返工 {item.rework_count} · 已运行 {formatDurationSec(item.elapsed_secs)}
                     </span>
-                  </div>
-
-                  <div className="zf-ops-bar-track">
-                    <div className={`zf-ops-bar-fill ${tone}`} style={{ width: `${Math.max(4, ratio)}%` }} />
                   </div>
                 </Card>
               );

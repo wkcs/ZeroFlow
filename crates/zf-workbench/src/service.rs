@@ -1413,21 +1413,17 @@ impl WorkbenchBackend {
                 if matches!(flow.status.as_str(), "archived" | "completed" | "cancelled") {
                     continue;
                 }
-                let (autonomy_str, stall_timeout_secs) =
-                    match zf_contracts::dsl::parse_workflow_yaml(&flow.workflow_yaml) {
-                        Ok(wf) => (
-                            match wf.autonomy_profile {
-                                zf_contracts::dsl::AutonomyProfile::Strict => "strict",
-                                zf_contracts::dsl::AutonomyProfile::Standard => "standard",
-                                zf_contracts::dsl::AutonomyProfile::UnattendedOvernight => {
-                                    "unattended_overnight"
-                                }
-                            }
-                            .to_string(),
-                            wf.resilience.stall_timeout_secs,
-                        ),
-                        Err(_) => ("standard".to_string(), 300),
-                    };
+                let autonomy_str = match zf_contracts::dsl::parse_workflow_yaml(&flow.workflow_yaml) {
+                    Ok(wf) => match wf.autonomy_profile {
+                        zf_contracts::dsl::AutonomyProfile::Strict => "strict",
+                        zf_contracts::dsl::AutonomyProfile::Standard => "standard",
+                        zf_contracts::dsl::AutonomyProfile::UnattendedOvernight => {
+                            "unattended_overnight"
+                        }
+                    }
+                    .to_string(),
+                    Err(_) => "standard".to_string(),
+                };
                 let (_, active_nodes) = self.active_state_if_loaded(&ws.id, &flow.flow_id).await;
                 let active_set: BTreeSet<&str> = active_nodes.iter().map(String::as_str).collect();
                 let nodes = self.store.list_nodes(&flow.flow_id).unwrap_or_default();
@@ -1474,7 +1470,6 @@ impl WorkbenchBackend {
                         model_id: n.model_id,
                         status: n.status,
                         elapsed_secs,
-                        stall_timeout_secs,
                         attempts: n.attempts,
                         rework_count: n.rework_count,
                         autonomy_profile: autonomy_str.clone(),
@@ -2187,7 +2182,6 @@ impl WorkbenchBackend {
                 runtime_override,
                 model_override,
                 effort_override,
-                Duration::from_secs(300),
                 Some(cb),
             )
             .await;
@@ -2680,7 +2674,6 @@ impl WorkbenchBackend {
                 None,
                 Vec::new(),
                 serde_json::json!({ "from_ui": true }),
-                Duration::from_secs(600),
                 Some(cb),
             )
             .await
@@ -2867,7 +2860,7 @@ impl WorkbenchBackend {
             .await
             .map_err(|e| e.to_string())?;
         let pre_apr = self.store.get_approval(approval_id).ok();
-        let was_suspended = pre_apr.as_ref().is_some_and(|apr| {
+        let needs_wakeup = pre_apr.as_ref().is_some_and(|apr| {
             matches!(
                 apr.kind,
                 zf_contracts::model::ApprovalKind::Question
@@ -2879,15 +2872,10 @@ impl WorkbenchBackend {
             .submit_approval(approval_id, verdict.clone())
             .map_err(|e| e.to_string())?;
 
-        // ADR-006：若审批发起方已超过热等待窗口并优雅挂起，人类提交裁决后以工具消息记录结果并由宿主自动唤醒原会话
-        if was_suspended {
+        // 若审批发起方因进程重启失去活跃等待器，人类提交裁决后以工具消息记录结果并由宿主自动唤醒原会话
+        if needs_wakeup {
             let cb = self.make_delta_callback();
-            let timeout = if out.record.node_key == "_orchestrator" {
-                Duration::from_secs(1800)
-            } else {
-                Duration::from_secs(600)
-            };
-            if let Err(e) = orch.wake_after_approval(&out.record, &verdict, timeout, Some(cb)) {
+            if let Err(e) = orch.wake_after_approval(&out.record, &verdict, Some(cb)) {
                 eprintln!(
                     "[zeroflow] 审批单 `{approval_id}` 自动唤醒 `{}` 失败: {e}",
                     out.record.node_key

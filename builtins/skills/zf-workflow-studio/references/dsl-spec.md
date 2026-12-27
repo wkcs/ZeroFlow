@@ -16,7 +16,7 @@
 | `shared` | object | 否 | 工作流级共享层：`{ runtime, model, reasoning_effort, skills[], hooks[], cli[], mcp[], env{} }` |
 | `security_floor` | object | 否 | 安全底线：`{ readonly_zeroflow, disallow_native_subagent, disallow_native_ask, allow_orchestrator_patch, require_approval_for_patch }` |
 | `autonomy_profile` | enum | 否 | `strict` / `standard`（默认） / `unattended_overnight` |
-| `resilience` | object | 否 | 容错自愈：`{ max_auto_retries, retry_backoff_secs, stall_timeout_secs, fallback_chain[], notify_on_blocker }` |
+| `resilience` | object | 否 | 容错自愈：`{ max_auto_retries, retry_backoff_secs, fallback_chain[], notify_on_blocker }` |
 | `nodes` | array | 是 | 节点列表（非空） |
 | `edges` | array | 否 | 有向边列表 |
 
@@ -70,7 +70,6 @@ autonomy_profile: standard
 resilience:
   max_auto_retries: 1
   retry_backoff_secs: 10
-  stall_timeout_secs: 300
   fallback_chain: []
   notify_on_blocker: true
 nodes:

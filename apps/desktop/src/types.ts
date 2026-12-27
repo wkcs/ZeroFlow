@@ -1002,7 +1002,6 @@ export type AutonomyProfile = "strict" | "standard" | "unattended_overnight";
 export interface ResiliencePolicy {
   max_auto_retries: number;
   retry_backoff_secs: number;
-  stall_timeout_secs: number;
   fallback_chain: string[];
   notify_on_blocker: boolean;
 }
@@ -1132,7 +1131,6 @@ export interface WatchdogHealthItem {
   model_id: string | null;
   status: string;
   elapsed_secs: number;
-  stall_timeout_secs: number;
   attempts: number;
   rework_count: number;
   autonomy_profile: AutonomyProfile | string;

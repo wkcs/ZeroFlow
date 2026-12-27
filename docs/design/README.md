@@ -15,7 +15,7 @@
 4. **宿主真相金库 + 工作区只读镜像（Host Truth Vault + Read-Only Mirror，[ADR-005](../adr/ADR-005-zeroflow目录只读防护机制.md)）**
    SQLite WAL、不可变 `.versions/` 与 `events.jsonl` 存放在宿主私有数据目录 `$ZF_HOME/vaults/`；工作区 `$WORKSPACE/.zeroflow/` 仅作单向物化镜像，叠加 `zf hook pre-tool` 原生实时拦截（含 `allow_shell=false` 时的 `zf-only` 词法白名单）与 BLAKE3 完整性校验。
 5. **原生 Ask 硬收口，节点内默认放开原生 Subagent（[ADR-007](../adr/ADR-007-禁用Runtime原生Subagent与Ask策略.md)）**
-   所有人类提问（类 Claude Code 极简模型）、权限申请与产物评审（支持 Markdown 渲染、全站 `highlight.js` 代码高亮与原文内联 Gerrit 批注）100% 收口至审批中心，采用保活热等待 + 超窗优雅挂起自动唤醒（[ADR-006](../adr/ADR-006-长时审批挂起与会话恢复机制.md)）；节点内默认允许按需使用 Runtime 原生子代理。
+   所有人类提问（类 Claude Code 极简模型）、权限申请与产物评审（支持 Markdown 渲染、全站 `highlight.js` 代码高亮与原文内联 Gerrit 批注）100% 收口至审批中心，采用 15s progress 心跳保活 + 无限阻塞等待人类裁决 + 裁决唤醒（[ADR-006](../adr/ADR-006-长时审批挂起与会话恢复机制.md)）；节点内默认允许按需使用 Runtime 原生子代理。
 6. **零端口面与画布/源码双向同源（Zero Port Surface & Visual-Source Round-Trip）**
    不监听任何 TCP/UDP 端口；桌面端走 Tauri IPC，子进程走绑定当前用户权限（SID DACL / `0600`）的本地 IPC；工作流逻辑以递归 `Workflow / Node` 模型保存在 `.zf.yaml`，画布坐标隔离在 `.zf.layout.json`。
 
@@ -28,7 +28,7 @@
 | 00 | [总体架构与方案选型](00-总体架构与方案选型.md) | 产品边界、双层插件体系、四大支柱、技术选型与多工作空间并发拓扑 |
 | 01 | [动态工作流编排语言 DSL](01-动态工作流编排语言DSL.md) | 递归 `Workflow/Node` `.zf.yaml` 规范、核心必启继承、动态裂化三大原语与插件资产解析 |
 | 02 | [交付件系统与 `.zeroflow` 空间规范](02-交付件系统与zeroflow空间规范.md) | 宿主真相金库 + 工作区单向镜像、三类交付件、防篡改防线与 `README/RESUME` 物化 |
-| 03 | [编排引擎与双核调度模型](03-编排引擎与双核调度模型.md) | 双核交互时序、两层状态机、子流收敛协议、真实 Worktree 生命周期与作用域看门狗 |
+| 03 | [编排引擎与双核调度模型](03-编排引擎与双核调度模型.md) | 双核交互时序、两层状态机、子流收敛协议、真实 Worktree 生命周期与事件流消费 |
 | 04 | [多 Runtime 派发与隔离架构](04-多Runtime派发与隔离架构.md) | 诚实分级 Runtime 矩阵（Tier 1 / Tier 2）、`execenv` 装配与原生 `zf hook` 注入 |
 | 05 | [核心内置 Agent、Skills、CLI、极简 UI MCP 与 Hook 规范](05-基础Agent与Skills-CLI-Hook规范.md) | v5.0 方案 A：3 内置 Agent、3 核心 Skill、自定义 Agent 契约追加、双域 `zf` CLI、极简 3 工具 `zeroflow-ui` MCP 与 `zf-only` 实时 Hook |
 | 06 | [审批中心与 Gerrit 风格产物评审](06-审批中心与Gerrit风格产物评审.md) | v5.0：类 Claude Code 极简提问 `<AskQuestionPanel>`、人工审核交付件与防偷换绑定、全站高亮与 `<GerritArtifactReviewer>` 原文内联批注 |
@@ -56,7 +56,7 @@ flowchart TB
     subgraph Control["ZeroFlow Core (Pure Rust + SQLite WAL)"]
         C_Orch["双核编排层 (DAG Engine + zf.core/orchestrator)"]
         C_Vault["Host Truth Vault ($ZF_HOME/vaults/) -> .zeroflow/ 镜像"]
-        C_Approval["Approval Hub (保活热等待 / 挂起唤醒 / PatchSet)"]
+        C_Approval["Approval Hub (阻塞等待 / 裁决唤醒 / PatchSet)"]
         C_Pkg["Workflow Plugin Manager (.zfw 持久化 & package_root 快照)"]
         C_IPC["本地受权 IPC 网关 (SID DACL Pipe / 0600 UDS)"]
     end

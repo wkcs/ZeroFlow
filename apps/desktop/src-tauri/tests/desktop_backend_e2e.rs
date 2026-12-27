@@ -209,7 +209,6 @@ nodes:
         artifact_key: "clarify.prd".into(),
         patchset_version: None,
         title: None,
-        hot_wait_ms: None,
         wait: false,
     })
     .unwrap();
@@ -1161,8 +1160,6 @@ nodes:
         playbook_lessons: &[],
         rework_context: None,
         resume_session_id: None,
-        timeout_ms: 60_000,
-        semantic_inactivity_ms: 10_000,
         node_contract: None,
     })
     .unwrap();

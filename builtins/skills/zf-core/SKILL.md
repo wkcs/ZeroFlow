@@ -26,9 +26,7 @@ digraph zf_core_loop {
     run_ctx [label="运行 zf context\n核对目标、验收、交付件、出口、批注"];
     work [label="执行节点工作\n(中间草稿放 $ZF_STAGE_DIR)"];
     need_human [label="需要人类确认/拍板/授权?" shape=diamond];
-    ask_human [label="调用 zf_ask / zf_permission_request\n(或 zf ask / zf permission request)"];
-    exit5 [label="收到 suspended_waiting_human\n(退出码 5)?" shape=diamond];
-    park [label="立即正常结束本回合等待自动唤醒\n严禁走 error!" shape=doublecircle];
+    ask_human [label="调用 zf_ask / zf_permission_request\n(或 zf ask / zf permission request)\n阻塞等待人类裁决并直接返回结果"];
     verify [label="运行新鲜验证命令\n并读取完整输出与退出码"];
     register [label="zf artifact register 登记全部必填交付件\n(Markdown / Code / Binary)"];
     need_review [label="声明了 review_required / human_review?" shape=diamond];
@@ -44,14 +42,12 @@ digraph zf_core_loop {
     run_ctx -> work;
     work -> need_human;
     need_human -> ask_human [label="是"];
-    ask_human -> exit5;
-    exit5 -> park [label="是"];
-    exit5 -> work [label="否（已得回答）"];
+    ask_human -> work [label="已得回答"];
     need_human -> verify [label="否"];
     verify -> register;
     register -> need_review;
     need_review -> req_review [label="是"];
-    req_review -> exit5;
+    req_review -> finish [label="批准后继续"];
     need_review -> finish [label="否"];
     finish -> exit3;
     exit3 -> work [label="是：按缺失清单当场补齐"];
@@ -81,10 +77,10 @@ digraph zf_core_loop {
 - **唯一合法渠道**：
   - 优先调用 `zeroflow-ui` MCP：`mcp__zeroflow-ui__zf_ask`、`mcp__zeroflow-ui__zf_review_request`、`mcp__zeroflow-ui__zf_permission_request`；
   - 若当前运行时未暴露 MCP 工具，立即改用同源 CLI：`zf ask`、`zf review request`、`zf permission request`（同样会弹出桌面端卡片）。
-- **退出码 `5` / `suspended_waiting_human` 铁律**：收到后**立即正常结束本回合等待系统自动唤醒**。
+- **阻塞等待铁律**：`zf_ask` / `zf_review_request` / `zf_permission_request` 会阻塞等待人类裁决并直接返回结果。
   - 不要把它当错误重试；
   - 不要走 `--output error` 出口；
-  - 不要用 `sleep` 或轮询等待人类回答。
+  - 不要用 `sleep` 或轮询等待人类回答（工具本身会持续阻塞直至裁决）。
 
 ### 4. 证据先行
 - **铁律**：宣称任何测试通过、构建成功、Lint 零警告、Bug 已修复或任务已完成之前，必须在本轮亲自运行对应完整命令，并阅读完整退出码与关键输出。
@@ -143,14 +139,14 @@ zf ask "如果用户还没登录就点收藏，您希望怎么处理？" \
 | --- | --- |
 | “我直接改 `.zeroflow/` 文件比调 CLI 快” | Hook 实时拦截，且宿主真相库独立存储并用 BLAKE3 审计，直写必败。 |
 | “在最终回复里顺便问用户一句就行” | 工作流子会话的纯文本不会触发审批弹窗，用户根本收不到决策卡片。 |
-| “`zf_ask` 挂起了，先走 `error` 出口退出吧” | `suspended_waiting_human`（退出码 `5`）是**正常挂起态**，走 `error` 会错误触发返工循环！ |
+| “`zf_ask` 迟迟不返回，先走 `error` 出口退出吧” | 审批工具会持续阻塞等待人类裁决并直接返回结果，走 `error` 会错误触发返工循环！ |
 | “把草稿存到业务仓库自定义目录很方便” | 那会污染用户业务仓库与 `git status`；ZeroFlow 下中间草稿一律放 `$ZF_STAGE_DIR`，正式产物走 `zf artifact register`；若工作流声明了 `security_floor.forbidden_write_paths`，`PreToolUse` Hook 将自动拦截写入。 |
 | “`cat .env` 只是看一下有哪些键名” | 正文含真实密钥，绝对禁止；改读 `.env.example` 或 `test -f .env`。 |
 | “节点结束时平台应该会自动帮我发起人工审核” | 平台只做客观校验，**不代你发起审核**；未主动获取最新版本 `approved` 审核件必被退出码 `3` 打回。 |
 | “我刚刚改代码前跑过测试，全绿，这次小改不用重跑” | 改完后的代码从未被测试过；宣称完成前必须重新跑新鲜验证命令。 |
 | “压缩摘要里说这个任务做完了，我不用再查 `zf resume`” | 压缩摘要经常遗漏或幻觉节点状态；以 ZeroFlow 状态机、账本和 `git log` 为唯一真相。 |
 | “这个小发现顺手一起修了吧，反正就两行” | 越界改动易破坏评审范围与并行隔离；记入 `zf ledger add --kind deferred_minor` 即可。 |
-| “我等 30 秒再轮询一下用户有没有点批准” | 禁止轮询或 `sleep`；正常退出本回合，审批完成后系统会自动唤醒恢复你的会话。 |
+| “我等 30 秒再轮询一下用户有没有点批准” | 禁止轮询或 `sleep`；审批工具会持续阻塞直至人类裁决并直接返回结果。 |
 
 ---
 
@@ -159,7 +155,7 @@ zf ask "如果用户还没登录就点收藏，您希望怎么处理？" \
 - 准备向 `.zeroflow/` 或工作流声明的禁止写入路径写入文件（若工作流声明了 `security_floor.forbidden_write_paths`，`PreToolUse` Hook 将自动拦截写入）
 - 准备读取 `.env`、`.secrets`、`*.pem`、`*.key`、`id_rsa`、`credentials.json`
 - 准备在普通回复文本里直接向用户提问要拍板
-- 收到退出码 `5` / `suspended_waiting_human` 后想重试或走 `error`
+- 审批/提问工具仍在阻塞等待时想重试或走 `error`
 - 没跑新鲜验证命令就想写“已通过 / 已修复 / 完成”
 - 更新了需审核的交付件，但打算沿用旧版本的审核通过记录
 - 还没执行 `zf node finish` 就准备结束本回合（除非已执行 `zf node block` 上报阻断）

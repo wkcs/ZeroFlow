@@ -1,8 +1,7 @@
-//! 审批中心（提问、权限、Plan 展开门禁、Gerrit 风格产物评审）与热等待/长挂起唤醒机制。
+//! 审批中心（提问、权限、Plan 展开门禁、Gerrit 风格产物评审）与阻塞等待/裁决唤醒机制。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use chrono::Utc;
 use similar::{ChangeTag, TextDiff};
@@ -36,9 +35,6 @@ pub enum WaitOutcome {
         approval_id: String,
         verdict: ApprovalVerdict,
         threads: Vec<InlineCommentThread>,
-    },
-    Suspended {
-        approval_id: String,
     },
 }
 
@@ -191,13 +187,8 @@ impl ApprovalHub {
         )
     }
 
-    /// 阻塞等待审批单被人类裁决；若 `timeout` 为 `None` 则一直阻塞直到裁决完成，
-    /// 若 `Some(d)` 则在超时后释放等待通道并返回 `Suspended`。
-    pub async fn wait_for_resolution(
-        &self,
-        approval_id: &str,
-        timeout: Option<Duration>,
-    ) -> Result<WaitOutcome, ApprovalError> {
+    /// 阻塞等待审批单被人类裁决，直至裁决完成。
+    pub async fn wait_for_resolution(&self, approval_id: &str) -> Result<WaitOutcome, ApprovalError> {
         let existing = self.store.get_approval(approval_id)?;
         if existing.status == ApprovalStatus::Resolved {
             if let Some(verdict) = existing.verdict {
@@ -241,64 +232,36 @@ impl ApprovalHub {
             }
         }
 
-        match timeout {
-            None => match rx.await {
-                Ok((verdict, threads)) => Ok(WaitOutcome::Resolved {
-                    approval_id: approval_id.to_string(),
-                    verdict,
-                    threads,
-                }),
-                Err(_) => {
-                    // 等待通道断开时二次核查 SQLite：若已被裁决直接返回 Resolved，若已取消则返回错误而非伪造 Suspended
-                    if let Ok(latest) = self.store.get_approval(approval_id) {
-                        if latest.status == ApprovalStatus::Resolved {
-                            if let Some(verdict) = latest.verdict {
-                                let threads =
-                                    self.store.list_review_threads(&latest.flow_id, None)?;
-                                return Ok(WaitOutcome::Resolved {
-                                    approval_id: latest.approval_id,
-                                    verdict,
-                                    threads,
-                                });
-                            }
-                        }
-                        if latest.status == ApprovalStatus::Cancelled {
-                            return Err(ApprovalError::NotPending(approval_id.to_string()));
+        match rx.await {
+            Ok((verdict, threads)) => Ok(WaitOutcome::Resolved {
+                approval_id: approval_id.to_string(),
+                verdict,
+                threads,
+            }),
+            Err(_) => {
+                // 等待通道断开时二次核查 SQLite：若已被裁决直接返回 Resolved，若已取消则返回错误
+                if let Ok(latest) = self.store.get_approval(approval_id) {
+                    if latest.status == ApprovalStatus::Resolved {
+                        if let Some(verdict) = latest.verdict {
+                            let threads =
+                                self.store.list_review_threads(&latest.flow_id, None)?;
+                            return Ok(WaitOutcome::Resolved {
+                                approval_id: latest.approval_id,
+                                verdict,
+                                threads,
+                            });
                         }
                     }
-                    Err(ApprovalError::NotPending(approval_id.to_string()))
+                    if latest.status == ApprovalStatus::Cancelled {
+                        return Err(ApprovalError::NotPending(approval_id.to_string()));
+                    }
                 }
-            },
-            Some(dur) => match tokio::time::timeout(dur, rx).await {
-                Ok(Ok((verdict, threads))) => Ok(WaitOutcome::Resolved {
-                    approval_id: approval_id.to_string(),
-                    verdict,
-                    threads,
-                }),
-                _ => {
-                    self.waiters.lock().unwrap().remove(approval_id);
-                    Ok(WaitOutcome::Suspended {
-                        approval_id: approval_id.to_string(),
-                    })
-                }
-            },
+                Err(ApprovalError::NotPending(approval_id.to_string()))
+            }
         }
     }
 
-    /// 短窗口热等待；超时后释放等待通道返回 `Suspended`，交由引擎持久化 `resume_session_id`。
-    pub async fn wait_hot(
-        &self,
-        approval_id: &str,
-        hot_wait: Duration,
-    ) -> Result<WaitOutcome, ApprovalError> {
-        self.wait_for_resolution(approval_id, Some(hot_wait)).await
-    }
-
-    pub fn has_active_waiters(&self) -> bool {
-        !self.waiters.lock().unwrap().is_empty()
-    }
-
-    /// 精确判断指定审批单当前是否仍有活跃的热等待接收方（未超窗挂起）。
+    /// 精确判断指定审批单当前是否仍有活跃的等待接收方。
     pub fn has_active_waiter(&self, approval_id: &str) -> bool {
         self.waiters
             .lock()
@@ -377,30 +340,6 @@ impl ApprovalHub {
             }
         }
         cancelled
-    }
-
-    /// 精确判断指定 `(flow_id, node_key)` 是否正在阻塞等待人工审批/评审（避免全局误暂停其他并发节点看门狗）。
-    /// 注意：编排节点执行 `zf node accept` 等待子节点 `review_gate` 时，审批单的 `node_key` 为子节点；
-    /// 若传入 `_orchestrator`，同时匹配同 flow 下等待评审的直接子节点；若传入子工作流 `<scope>`，匹配 `<scope>` 及 `<scope>/*`。
-    pub fn has_active_waiters_for(&self, flow_id: &str, node_key: &str) -> bool {
-        let guard = self.waiters.lock().unwrap();
-        guard.values().any(|entry| {
-            if entry.flow_id != flow_id {
-                return false;
-            }
-            if entry.node_key == node_key {
-                return true;
-            }
-            if node_key == "_orchestrator" {
-                // 顶层编排可能在等顶层节点的 review_gate 或 PlanGate
-                return !entry.node_key.contains('/');
-            }
-            // 子工作流编排 `<scope>` 可能在等其直接子节点的 review_gate 或 PlanGate
-            entry
-                .node_key
-                .strip_prefix(node_key)
-                .is_some_and(|rest| rest.starts_with('/') && !rest[1..].contains('/'))
-        })
     }
 
     /// 人类提交裁决或 Gerrit Review（支持草稿批注随 `RequestChanges`/`Comment` 原子落盘）。
@@ -660,6 +599,7 @@ pub fn render_review_feedback(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn line_relocation_tracks_insertions_and_deletions() {
@@ -747,11 +687,7 @@ mod tests {
 
         let hub_bg = hub.clone();
         let apr2_id = apr2.approval_id.clone();
-        let wait_task = tokio::spawn(async move {
-            hub_bg
-                .wait_for_resolution(&apr2_id, Some(Duration::from_secs(5)))
-                .await
-        });
+        let wait_task = tokio::spawn(async move { hub_bg.wait_for_resolution(&apr2_id).await });
 
         for _ in 0..50 {
             if hub.has_active_waiter(&apr2.approval_id) {
@@ -759,11 +695,9 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        // apr2 正在热等待，但 apr1 已挂起无等待器，二者互不串扰
+        // apr2 正在等待裁决，apr1 无等待器，二者互不串扰
         assert!(hub.has_active_waiter(&apr2.approval_id));
         assert!(!hub.has_active_waiter(&apr1.approval_id));
-        // 即使 scope 级 has_active_waiters_for("_orchestrator") 受子节点影响返回 true，单审批查询仍精确返回 false
-        assert!(hub.has_active_waiters_for("flow-w1", "_orchestrator"));
 
         hub.submit_decision(
             &apr2.approval_id,

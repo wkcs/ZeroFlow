@@ -1,7 +1,7 @@
 //! `zf ui-mcp` 标准 stdio JSON-RPC 2.0 极简 UI 交互 MCP Server（v5.0 方案 A）。
 //!
 //! 仅暴露 3 个全员通用、无角色差异的强 UI 人机阻塞交互工具：
-//! 1. `zf_ask`：结构化人类提问（热等待保活 + 超窗优雅挂起自动唤醒）
+//! 1. `zf_ask`：结构化人类提问（阻塞等待裁决并保活心跳）
 //! 2. `zf_review_request`：节点 Agent 主动发起 Gerrit 产物人工审核
 //! 3. `zf_permission_request`：高风险或越界操作权限审批
 //!
@@ -412,13 +412,6 @@ async fn execute_ipc_tool_call(
     }
 }
 
-fn env_hot_wait_ms() -> Option<u64> {
-    std::env::var("ZF_APPROVAL_HOT_WAIT_MS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&ms| ms > 0)
-}
-
 /// 解析 Claude Code 风格结构化提问载荷（同时兼容旧版 `{title, prompt, fields}` 写法）：
 /// - 新版：`{ questions: [{ question, header, options: [{ label, description?, preview? }] | string[], multiSelect? }] }`
 /// - 简写：`{ question: "...", header?: "...", options?: [...], multiSelect?: false }`
@@ -633,13 +626,8 @@ fn build_ipc_command_from_tool(
     match name {
         "zf_ask" => {
             let payload = parse_question_payload(&args)?;
-            let hot_wait_ms = args
-                .get("hot_wait_ms")
-                .and_then(|v| v.as_u64())
-                .or_else(env_hot_wait_ms);
             Ok(IpcCommand::Ask {
                 payload,
-                hot_wait_ms,
                 resume_session_id: args
                     .get("resume_session_id")
                     .and_then(|v| v.as_str())
@@ -674,10 +662,6 @@ fn build_ipc_command_from_tool(
                         .filter(|s| !s.is_empty())
                         .map(ToString::to_string)
                 });
-            let hot_wait_ms = args
-                .get("hot_wait_ms")
-                .and_then(|v| v.as_u64())
-                .or_else(env_hot_wait_ms);
             let no_wait = args
                 .get("no_wait")
                 .and_then(|v| v.as_bool())
@@ -686,19 +670,13 @@ fn build_ipc_command_from_tool(
                 artifact_key,
                 patchset_version,
                 title,
-                hot_wait_ms,
                 wait: !no_wait,
             })
         }
         "zf_permission_request" => {
             let payload = parse_permission_payload(&args)?;
-            let hot_wait_ms = args
-                .get("hot_wait_ms")
-                .and_then(|v| v.as_u64())
-                .or_else(env_hot_wait_ms);
             Ok(IpcCommand::PermissionRequest {
                 payload,
-                hot_wait_ms,
                 resume_session_id: args
                     .get("resume_session_id")
                     .and_then(|v| v.as_str())
@@ -715,7 +693,7 @@ fn ui_mcp_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "zf_ask",
-            "description": "向人类发起极简结构化提问（Claude Code AskUserQuestion 风格：1-4 题、每题 2-4 个带说明的选项，前端自动内置“其他”自由输入；超热等待窗返回 status=suspended_waiting_human 时请正常结束回合等待唤醒）",
+            "description": "向人类发起极简结构化提问（Claude Code AskUserQuestion 风格：1-4 题、每题 2-4 个带说明的选项，前端自动内置“其他”自由输入；工具会阻塞等待人类裁决并直接返回结果）",
             "inputSchema": {
                 "type": "object",
                 "required": ["questions"],
@@ -768,18 +746,13 @@ fn ui_mcp_tools() -> Vec<Value> {
                                 }
                             }
                         }
-                    },
-                    "hot_wait_ms": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "可选热等待超时毫秒数（缺省使用宿主默认 120000ms）"
                     }
                 }
             }
         }),
         json!({
             "name": "zf_review_request",
-            "description": "主动发起交付件人工审核（弹出 Gerrit 评审台并保活等待人类裁决与行内批注；工具不会在节点完成时自动发起审核）",
+            "description": "主动发起交付件人工审核（弹出 Gerrit 评审台并阻塞等待人类裁决与行内批注；工具不会在节点完成时自动发起审核）",
             "inputSchema": {
                 "type": "object",
                 "required": ["artifact"],
@@ -805,18 +778,13 @@ fn ui_mcp_tools() -> Vec<Value> {
                         "type": "boolean",
                         "default": false,
                         "description": "为 true 时仅创建评审单立即返回 approval_id"
-                    },
-                    "hot_wait_ms": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "可选热等待超时毫秒数"
                     }
                 }
             }
         }),
         json!({
             "name": "zf_permission_request",
-            "description": "申请高风险或越界操作许可（弹出审批卡片等待人类裁决；若超热等待窗返回 status=suspended_waiting_human 请立即正常结束回合等待唤醒）",
+            "description": "申请高风险或越界操作许可（弹出审批卡片并阻塞等待人类裁决后返回结果）",
             "inputSchema": {
                 "type": "object",
                 "required": ["action", "resource", "reason"],
@@ -836,11 +804,6 @@ fn ui_mcp_tools() -> Vec<Value> {
                     "reason": {
                         "type": "string",
                         "description": "必须执行该操作的充分理由与风险说明"
-                    },
-                    "hot_wait_ms": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "可选热等待超时毫秒数"
                     }
                 }
             }

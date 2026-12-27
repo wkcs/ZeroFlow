@@ -198,8 +198,6 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         skill_roots,
         tool_policy,
         resume_session_id: spec.resume_session_id,
-        timeout_ms: spec.timeout_ms,
-        semantic_inactivity_ms: spec.semantic_inactivity_ms,
     };
 
     Ok(PreparedExecEnv {
@@ -293,12 +291,6 @@ fn build_mcp_server_specs(
 
     let mut mcp_server_specs = Vec::new();
     let mut seen_keys = HashSet::new();
-    let hot_wait_ms = spec
-        .eff
-        .env
-        .get("ZF_APPROVAL_HOT_WAIT_MS")
-        .cloned()
-        .unwrap_or_else(|| "120000".to_string());
 
     let mut zf_mcp_env_pairs = vec![
         EnvPair {
@@ -324,10 +316,6 @@ fn build_mcp_server_specs(
         EnvPair {
             key: "ZF_WORKSPACE".into(),
             value: spec.workspace_root.display().to_string(),
-        },
-        EnvPair {
-            key: "ZF_APPROVAL_HOT_WAIT_MS".into(),
-            value: hot_wait_ms,
         },
     ];
     if let Some(rid) = spec.agent_run_id {
@@ -613,16 +601,16 @@ fn build_merged_env(
             merged_env.insert("PATH".into(), joined.to_string_lossy().into_owned());
         }
     }
-    // 提高 MCP / Shell 长阻塞审批与评审调用的超时上限，防止人类审批期间客户端过早断开
-    merged_env
-        .entry("MCP_TOOL_TIMEOUT".into())
-        .or_insert_with(|| "3600000".into());
+    // 延长 Bash 工具单次命令的执行上限，适配长时构建/测试；MCP 审批工具不设超时限制
     merged_env
         .entry("BASH_MAX_TIMEOUT_MS".into())
         .or_insert_with(|| "3600000".into());
-    merged_env
-        .entry("ZF_APPROVAL_HOT_WAIT_MS".into())
-        .or_insert_with(|| "120000".into());
+    if spec.eff.runtime == "claude-code" {
+        // 关闭 Claude Code stdio MCP 空闲超时检查，确保人类长时间不裁决时审批工具持续阻塞
+        merged_env
+            .entry("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT".into())
+            .or_insert_with(|| "0".into());
+    }
     merged_env.insert("ZF_SOCKET".into(), spec.socket_endpoint.to_string());
     merged_env.insert("ZF_RUN_TOKEN".into(), spec.run_token.to_string());
     merged_env.insert("ZF_FLOW_ID".into(), spec.flow_id.to_string());

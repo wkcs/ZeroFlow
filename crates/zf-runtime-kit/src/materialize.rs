@@ -226,7 +226,8 @@ pub fn render_codex_mcp_cli_overrides(
                     cli_args.push(format!("{prefix}.env={}", toml::Value::Table(tbl)));
                 }
                 cli_args.push("-c".into());
-                cli_args.push(format!("{prefix}.tool_timeout_sec=3600"));
+                // 不限制 MCP 工具调用时长（如人类审批/评审阻塞等待），避免长时等待被客户端提前中断
+                cli_args.push(format!("{prefix}.tool_timeout_sec=31536000"));
             }
             McpTransport::Http | McpTransport::Sse => {
                 let Some(url) = srv.url.as_deref() else {
@@ -801,7 +802,7 @@ mod tests {
         assert!(joined.contains("mcp_servers.zeroflow-ui.command=\"/bin/zf\""));
         assert!(joined.contains("mcp_servers.zeroflow-ui.args=[\"ui-mcp\", \"--debug\"]"));
         assert!(joined.contains("mcp_servers.zeroflow-ui.env={ ZF_FLOW_ID = \"f1\" }"));
-        assert!(joined.contains("mcp_servers.zeroflow-ui.tool_timeout_sec=3600"));
+        assert!(joined.contains("mcp_servers.zeroflow-ui.tool_timeout_sec=31536000"));
 
         // 非 priority 重名则避让跳过
         assert!(!joined.contains("user-existing"));

@@ -175,6 +175,6 @@ description: "在开展任何创造性工作之前必须使用此技能——无
 
 ## ZeroFlow 工作流集成
 
-- **向人类提问与请求审批：** 使用 `zf_ask`（或 `zf ask`）提出澄清问题及收集方案选择，使用 `zf_review_request`（或 `zf review request --artifact design-spec`）请求设计规格审批。遇到 `suspended_waiting_human` / 退出码 `5` 时，干脆地结束当前轮次并等待被唤醒。
+- **向人类提问与请求审批：** 使用 `zf_ask`（或 `zf ask`）提出澄清问题及收集方案选择，使用 `zf_review_request`（或 `zf review request --artifact design-spec`）请求设计规格审批。工具会阻塞等待用户回复或评审裁决并直接返回结果。
 - **可视化辅助暂存目录：** 启动 `bash "<Skill Directory>/scripts/start-server.sh"` 时省略 `--project-dir`，这样原型草图会持久化保存在 `$ZF_STAGE_DIR/brainstorm/` 下，而不会用 `.superpowers/` 污染业务仓库。
 - **节点收尾：** 一旦最新的 `design-spec` 版本获得了状态为 `approved` 的审查交付物，调用 `zf node finish --output next --summary "..."`。

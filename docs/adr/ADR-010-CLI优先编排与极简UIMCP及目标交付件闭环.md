@@ -42,14 +42,14 @@ ZeroFlow v3/v4 阶段引入了包含 14 个正交工具的内置 `zeroflow-core`
   - 取消引擎在 `node accept` 时自动拉起 `review_gate`；由节点 Agent 主动调用 `zf_review_request`（或 `zf review request`），人类提交裁决后自动固化绑定 `version` + `blake3` 的不可变「人工审核交付件」（更新产物版本则旧审核件自动失效 `stale`）；
   - 取消静默退出自动冒充完成；由节点 Agent / 子工作流编排 Agent 主动调用 `zf node finish`，CLI/引擎执行客观检查（出口合法性、必填交付件与 BLAKE3、工作流节点递归核验全部非 `skipped` 子节点、人工审核交付件），**只检查不代做业务决策**；不通过返回退出码 `3` 打回当前 Agent，通过则生成标准「节点完成交付件」（`.zf-completion.md` + `.json`）投递并唤醒上级编排 Agent，由上级自主决策 `zf node accept` 或 `zf node rework` / `zf dispatch resume`。
 - **与既有 ADR 的演进关系**：
-  - **延续并扩展 [ADR-006](ADR-006-长时审批挂起与会话恢复机制.md)**：保活热等待（15s `notifications/progress` 心跳）聚焦由 `zeroflow-ui` MCP 承担；CLI 兜底路径遇超窗直接返回退出码 `5`（`suspended_waiting_human`）触发优雅挂起与自动唤醒。
+  - **延续并扩展 [ADR-006](ADR-006-长时审批挂起与会话恢复机制.md)**：阻塞等待（15s `notifications/progress` 心跳保活）聚焦由 `zeroflow-ui` MCP 承担；CLI 兜底路径同样无限阻塞等待人类裁决并直接返回结果（无等待超时）。
   - **延续 [ADR-007](ADR-007-禁用Runtime原生Subagent与Ask策略.md)**：原生 Ask 硬禁并统一收口至 `zf_ask` / `zf ask`；节点内默认放开原生 Subagent；`zf hook pre-tool` 增加 `zf-only` 词法白名单规则。
   - **演进修订 [ADR-009](ADR-009-极简内置核心与工作流插件资产边界.md)**：ZeroFlow Core 内置资产由「14 工具 `zeroflow-core` MCP + 2 Agent + 2 Skill」演进为「`zf` 全链路 CLI + 极简 3 工具 `zeroflow-ui` MCP + 3 Agent（`orchestrator`/`worker`/`studio-copilot`）+ 3 Skill（`zf-core`/`zf-orchestrator`/`zf-workflow-studio`）+ 4 原生 Hook」，业务领域工作流插件化边界保持不变。
 
 ## 判定标准
 
 1. 确定性工作流编排、调度、校验与交付件操作是否具备统一的 CLI 接口、机器友好 JSON 输出与确定性退出码；
-2. 强 UI 阻塞交互（提问、Gerrit 评审、权限审批）是否具备高填参准确率、单回合保活热等待与零转义痛点；
+2. 强 UI 阻塞交互（提问、Gerrit 评审、权限审批）是否具备高填参准确率、单回合保活等待与零转义痛点；
 3. 是否从机制上根除“静默退出误判完成”、“交付件缺失/篡改放行”、“更新版本绕过人工审核”三类工程漏洞；
 4. 任意自定义 Agent 绑定节点后，是否无需手工修改提示词即可自动获得完整的 ZeroFlow 节点契约。
 

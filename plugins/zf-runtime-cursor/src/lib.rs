@@ -1602,8 +1602,6 @@ mod tests {
                 zf_bin_path: "/bin/zf".into(),
             },
             resume_session_id: None,
-            timeout_ms: 60_000,
-            semantic_inactivity_ms: 30_000,
         }
     }
 

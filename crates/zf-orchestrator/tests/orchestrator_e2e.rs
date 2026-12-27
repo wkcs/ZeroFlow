@@ -33,7 +33,7 @@ async fn boot_test_host(zpf_dir: &std::path::Path, ws_dir: &std::path::Path) -> 
 }
 
 #[tokio::test]
-async fn orchestrator_runs_stub_runtime_end_to_end_and_triggers_watchdog() {
+async fn orchestrator_runs_stub_runtime_end_to_end_without_watchdog_timeout() {
     let dir = tempfile::tempdir().unwrap();
     let root = repo_root();
     let store = Store::open(&dir.path().join("host.db")).unwrap();
@@ -105,25 +105,20 @@ nodes:
         2
     );
 
-    // 2. 看门狗验证：[SIM:STALL] 静默卡死应在短超时后被 SemanticInactivityTimeout 强杀
+    // 2. 无看门狗超时：即使长时间无有效语义事件也不得被强制中止
     let mut node_rec = store.get_node(flow_id, "clarify").unwrap();
     node_rec.status = "ready".into();
     store.upsert_node(&node_rec).unwrap();
 
-    let stall_err = orch
-        .execute_node_with_runtime(
-            flow_id,
-            "clarify",
-            "[SIM:STALL]",
-            Some("stub"),
-            Duration::from_millis(120),
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        stall_err,
-        OrchestratorError::Watchdog(WatchdogError::SemanticInactivityTimeout(_))
-    ));
+    let stall_res = tokio::time::timeout(
+        Duration::from_millis(250),
+        orch.execute_node_with_runtime(flow_id, "clarify", "[SIM:STALL]", Some("stub")),
+    )
+    .await;
+    assert!(
+        stall_res.is_err(),
+        "看门狗超时已移除：[SIM:STALL] 不得在 250ms 内自行返回错误"
+    );
 
     // 3. 完整成功执行：Runtime 通过真实本地 IPC 登记 PRD 并完成节点
     let mut node_rec2 = store.get_node(flow_id, "clarify").unwrap();
@@ -143,7 +138,6 @@ nodes:
             "clarify",
             &prompt,
             Some("stub"),
-            Duration::from_secs(5),
         )
         .await
         .unwrap();
@@ -246,10 +240,7 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
         &endpoint,
         "ws-hier",
     );
-    let ipc_handler = Arc::new(
-        OrchestratorIpcHandler::new(orch.clone())
-            .with_node_inactivity_timeout(Duration::from_secs(15)),
-    );
+    let ipc_handler = Arc::new(OrchestratorIpcHandler::new(orch.clone()));
     let mut ipc_srv = start_ipc_server(endpoint.clone(), signer.clone(), ipc_handler)
         .await
         .unwrap();
@@ -767,7 +758,6 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
                             default_value: None,
                         }],
                     },
-                    hot_wait_ms: None,
                     resume_session_id: None,
                 },
             },
@@ -845,7 +835,6 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
                     artifact_key: "regression.test-report".into(),
                     patchset_version: None,
                     title: Some("全量回归验收报告评审".into()),
-                    hot_wait_ms: None,
                     wait: true,
                 },
             },
@@ -1032,7 +1021,7 @@ nodes:
         .ensure_root_orchestrator_session(flow_id, "stub", Some("stub/v1"), None)
         .unwrap();
 
-    // 1. 测试：即使 IPC 调用方传入极短 hot_wait_ms（如 20ms），审批中心仍始终阻塞且绝不返回 Suspended
+    // 1. 测试：审批工具发起后持续阻塞直至人类提交裁决（已无热等待超时挂起）
     let node_tok = signer
         .sign(&RunTokenClaims {
             token_id: "tok-clarify-ask".into(),
@@ -1047,49 +1036,7 @@ nodes:
         })
         .unwrap();
     let ep_c = endpoint.clone();
-    // 1a. ADR-006：显式传入短热等待窗口 hot_wait_ms=20 时，超时后优雅挂起返回 Suspended 并保留 Pending 审批单
-    let suspend_resp = send_ipc_request(
-        &ep_c,
-        &IpcEnvelope {
-            token: node_tok.clone(),
-            command: IpcCommand::Ask {
-                payload: ApprovalPayload::Question {
-                    questions: vec![],
-                    title: "短窗挂起验证".into(),
-                    prompt: "超窗后应优雅挂起".into(),
-                    fields: vec![QuestionField {
-                        key: "plan".into(),
-                        label: "方案".into(),
-                        field_type: QuestionFieldType::SingleSelect,
-                        required: true,
-                        options: vec!["方案 A".into(), "方案 B".into()],
-                        default_value: Some("方案 A".into()),
-                    }],
-                },
-                hot_wait_ms: Some(20),
-                resume_session_id: Some("sess-suspend-1".into()),
-            },
-        },
-    )
-    .await
-    .unwrap();
-    match suspend_resp {
-        IpcResponse::Suspended { approval_id, message } => {
-            assert!(message.contains("suspended_waiting_human"));
-            engine
-                .submit_approval(
-                    &approval_id,
-                    ApprovalVerdict::Answered {
-                        answers: serde_json::json!({ "plan": "方案 B" }),
-                        notes: Default::default(),
-                    },
-                )
-                .unwrap();
-        }
-        other => panic!("hot_wait_ms=20 超窗后应返回 Suspended，实际得到: {other:?}"),
-    }
-
-    // 1b. 不限热等待（hot_wait_ms=None）时持续阻塞至人类提交回答后直接返回 Approved
+    // 1b. 持续阻塞至人类提交回答后直接返回 Approved
     let ep_c2 = ep_c.clone();
     let ask_task = tokio::spawn(async move {
         send_ipc_request(
@@ -1110,7 +1057,6 @@ nodes:
                             default_value: Some("方案 A".into()),
                         }],
                     },
-                    hot_wait_ms: None,
                     resume_session_id: None,
                 },
             },
@@ -1133,7 +1079,7 @@ nodes:
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(
         !ask_task.is_finished(),
-        "hot_wait_ms=None 时应持续阻塞至人类回复"
+        "Ask 应持续阻塞至人类回复"
     );
     let apr = store
         .list_approvals(flow_id)
@@ -1164,7 +1110,6 @@ nodes:
             "[SIM:STALL]",
             Some(&orch_sess.run_id),
             "_orchestrator",
-            Duration::from_secs(30),
             None,
         )
         .unwrap();
@@ -1802,7 +1747,6 @@ nodes:
             "task-a",
             "准备在隔离 worktree 写代码",
             Some("stub"),
-            Duration::from_secs(5),
         )
         .await;
 
@@ -1950,7 +1894,6 @@ async fn isolated_git_worktree_recovers_after_restart_and_carries_custom_wake_pr
             "task-a",
             "首轮执行并产生隔离工作区现场",
             Some("stub"),
-            Duration::from_secs(5),
         )
         .await;
     let wt_dir = engine
@@ -1990,7 +1933,6 @@ async fn isolated_git_worktree_recovers_after_restart_and_carries_custom_wake_pr
             Some(wake_prompt),
             None,
             "_orchestrator",
-            Duration::from_secs(10),
             None,
         )
         .unwrap();
@@ -2111,7 +2053,6 @@ async fn isolated_git_worktree_recovers_when_directory_missing_and_branch_exists
             "task-a",
             "首轮写入并提交快照",
             Some("stub"),
-            Duration::from_secs(5),
         )
         .await;
     let wt_dir = engine
@@ -2169,7 +2110,6 @@ async fn isolated_git_worktree_recovers_when_directory_missing_and_branch_exists
             "task-a",
             "断开的工作区目录应自动重新附着既有分支",
             Some("stub"),
-            Duration::from_secs(5),
         )
         .await;
 
@@ -2259,7 +2199,6 @@ async fn isolated_git_worktree_preserves_corrupted_directory_and_reports_clear_e
             "task-a",
             "首轮执行并产生隔离工作区现场",
             Some("stub"),
-            Duration::from_secs(5),
         )
         .await;
     let wt_dir = engine
@@ -2296,7 +2235,6 @@ async fn isolated_git_worktree_preserves_corrupted_directory_and_reports_clear_e
             "task-a",
             "损坏目录场景应明确报错",
             Some("stub"),
-            Duration::from_secs(5),
         )
         .await
         .unwrap_err();
@@ -2380,7 +2318,6 @@ nodes:
             Some(first_prompt),
             None,
             "_orchestrator",
-            Duration::from_secs(10),
             None,
         )
         .unwrap();
@@ -2410,7 +2347,6 @@ nodes:
             Some(second_prompt),
             None,
             "_orchestrator",
-            Duration::from_secs(10),
             None,
         )
         .unwrap();
@@ -2555,7 +2491,6 @@ async fn interrupt_flow_stops_idle_orchestrator_with_running_children_and_nested
             "[SIM:STALL]",
             Some(&orch_sess.run_id),
             "_orchestrator",
-            Duration::from_secs(30),
             None,
         )
         .unwrap();
@@ -2566,7 +2501,6 @@ async fn interrupt_flow_stops_idle_orchestrator_with_running_children_and_nested
             "[SIM:STALL]",
             Some(&orch_sess.run_id),
             "_orchestrator",
-            Duration::from_secs(30),
             None,
         )
         .unwrap();
@@ -2577,7 +2511,6 @@ async fn interrupt_flow_stops_idle_orchestrator_with_running_children_and_nested
             "[SIM:STALL]",
             Some(&dev_r.run_id),
             "dev",
-            Duration::from_secs(30),
             None,
         )
         .unwrap();
@@ -2659,7 +2592,6 @@ async fn interrupt_node_cascades_to_subworkflow_descendants() {
             "[SIM:STALL]",
             Some(&orch_sess.run_id),
             "_orchestrator",
-            Duration::from_secs(30),
             None,
         )
         .unwrap();
@@ -2670,7 +2602,6 @@ async fn interrupt_node_cascades_to_subworkflow_descendants() {
             "[SIM:STALL]",
             Some(&orch_sess.run_id),
             "_orchestrator",
-            Duration::from_secs(30),
             None,
         )
         .unwrap();
@@ -2681,7 +2612,6 @@ async fn interrupt_node_cascades_to_subworkflow_descendants() {
             "[SIM:STALL]",
             Some(&dev_r.run_id),
             "dev",
-            Duration::from_secs(30),
             None,
         )
         .unwrap();
@@ -2755,7 +2685,6 @@ async fn interrupt_flow_immediately_after_async_dispatch_cancels_booting_child()
             "[SIM:STALL]",
             Some(&orch_sess.run_id),
             "_orchestrator",
-            Duration::from_secs(30),
             None,
         )
         .unwrap();
@@ -2847,7 +2776,6 @@ async fn feature_delivery_dev_tasks_inherits_orchestrator_runtime_and_recovers_l
             "[SIM:AGENT_SEND:$PARENT:-:已收到 dev-tasks 编排上下文]",
             Some(&orch_sess.run_id),
             "_orchestrator",
-            Duration::from_secs(10),
             None,
         )
         .unwrap();
@@ -2977,7 +2905,6 @@ async fn agent_turn_completion_emits_turn_end_and_idle_flow_updated() {
             "[SIM:AGENT_SEND:$PARENT:next:已整理问题，请确认]",
             Some(&orch_sess.run_id),
             "_orchestrator",
-            Duration::from_secs(15),
             Some(Arc::clone(&on_delta)),
         )
         .unwrap();
@@ -3128,7 +3055,6 @@ async fn sub_orchestrator_expands_running_dev_tasks_and_recovers_legacy_zero_run
             &format!("[SIM:IPC:{expand_cmd}]"),
             Some(&orch_sess.run_id),
             "_orchestrator",
-            Duration::from_secs(15),
             None,
         )
         .unwrap();
@@ -3242,7 +3168,6 @@ async fn stopped_orchestrator_rejects_late_child_dispatch_and_flow_is_not_busy_a
             "完成第一轮调研，等待总编排确认",
             Some(&orch_sess.run_id),
             "_orchestrator",
-            Duration::from_secs(10),
             None,
         )
         .unwrap();
@@ -3273,7 +3198,6 @@ async fn stopped_orchestrator_rejects_late_child_dispatch_and_flow_is_not_busy_a
         "[SIM:STALL]",
         Some(&orch_sess.run_id),
         "_orchestrator",
-        Duration::from_secs(10),
         None,
     );
     assert!(
@@ -3288,7 +3212,6 @@ async fn stopped_orchestrator_rejects_late_child_dispatch_and_flow_is_not_busy_a
         Some("[SIM:STALL]"),
         Some(&orch_sess.run_id),
         "_orchestrator",
-        Duration::from_secs(10),
         None,
     );
     assert!(
@@ -3399,7 +3322,6 @@ async fn sub_orchestrator_waits_for_children_without_notifying_parent_and_suppor
             &format!("[SIM:IPC:{dispatch_mod_a}]"),
             Some(&root_sess.run_id),
             "_orchestrator",
-            Duration::from_secs(30),
             None,
         )
         .unwrap();
@@ -3589,7 +3511,6 @@ async fn sub_orchestrator_waits_when_child_has_pending_approval() {
             "检查子节点状态后等待审批完成",
             Some(&root_sess.run_id),
             "_orchestrator",
-            Duration::from_secs(15),
             None,
         )
         .unwrap();
@@ -3678,7 +3599,6 @@ async fn sub_orchestrator_runtime_failure_sends_auto_failure_and_converged_fallb
             "[SIM:FAIL:子编排模型配额耗尽]",
             Some(&root_sess.run_id),
             "_orchestrator",
-            Duration::from_secs(15),
             None,
         )
         .unwrap();
@@ -3744,7 +3664,6 @@ async fn sub_orchestrator_runtime_failure_sends_auto_failure_and_converged_fallb
             Some("确认内部已收敛（测试漏调 zf_node_report 时的兜底通知）"),
             Some(&root_sess.run_id),
             "_orchestrator",
-            Duration::from_secs(15),
             None,
         )
         .unwrap();
@@ -3838,7 +3757,6 @@ async fn sub_orchestrator_quiescent_escalates_incomplete_exit_and_pauses_on_inte
             "仅输出说明文字，不派发子节点也不调用工具",
             Some(&root_sess.run_id),
             "_orchestrator",
-            Duration::from_secs(15),
             None,
         )
         .unwrap();
@@ -3900,7 +3818,6 @@ async fn sub_orchestrator_quiescent_escalates_incomplete_exit_and_pauses_on_inte
             Some("检测到子节点已人工暂停，暂停等待人工恢复"),
             Some(&root_sess.run_id),
             "_orchestrator",
-            Duration::from_secs(15),
             None,
         )
         .unwrap();
@@ -4015,7 +3932,6 @@ nodes:
             "[SIM:AGENT_SEND:$PARENT:-:执行继承验证已完成]",
             Some(&root_sess.run_id),
             "_orchestrator",
-            Duration::from_secs(15),
             None,
         )
         .unwrap();

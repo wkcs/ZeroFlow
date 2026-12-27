@@ -231,11 +231,7 @@ function computeVisualGraphDiff(
   const afterRes = afterObj?.resilience as Record<string, unknown> | undefined;
   const beforeRes = beforeObj?.resilience as Record<string, unknown> | undefined;
   if (afterRes && JSON.stringify(beforeRes ?? {}) !== JSON.stringify(afterRes ?? {})) {
-    metaChanges.push(
-      `容错自愈：重试 ${String(afterRes.max_auto_retries ?? 0)} 次 · 失活 ${String(
-        afterRes.stall_timeout_secs ?? 300
-      )}s`
-    );
+    metaChanges.push(`容错自愈：重试 ${String(afterRes.max_auto_retries ?? 0)} 次`);
   }
 
   return {

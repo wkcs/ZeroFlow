@@ -7,7 +7,7 @@ When running inside a **ZeroFlow** managed workflow, Superpowers skills keep 100
 | Superpowers Concept | ZeroFlow Equivalent |
 | --- | --- |
 | Read / search / edit / run shell | Native runtime tools (`Read`, `Grep`, `Glob`, `Edit`, `Write`, `Bash`) |
-| Ask human partner / get approval | `mcp__zeroflow-ui__zf_ask`, `mcp__zeroflow-ui__zf_review_request`, `mcp__zeroflow-ui__zf_permission_request` (CLI fallback: `zf ask`, `zf review request`, `zf permission request`). **On exit code `5` / `suspended_waiting_human`: end turn cleanly and wait for auto-wake. Never route to `error`.** |
+| Ask human partner / get approval | `mcp__zeroflow-ui__zf_ask`, `mcp__zeroflow-ui__zf_review_request`, `mcp__zeroflow-ui__zf_permission_request` (CLI fallback: `zf ask`, `zf review request`, `zf permission request`). **These tools block until the human resolves the request and return the result directly. Never route to `error` or poll with `sleep`.** |
 | Load a skill | Read `"<Skill Directory>/SKILL.md"` from `ZF_SKILLS_DIR` (or `skills/<name>/SKILL.md` under `ZF_PACKAGE_ROOT`) |
 | Run a bundled script | Run via interpreter: `bash "<Skill Directory>/scripts/<name>"` or `node "<Skill Directory>/scripts/<name>"` |
 | Dispatch parallel / task subagents | Workflow DAG (`sdd-execute` dynamic split via `zeroflow-plan/v1`) or runtime subagents inside an isolated worktree |

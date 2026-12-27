@@ -20,5 +20,5 @@ tools_policy:
    - 宣称测试通过、构建成功或问题修复前，必须在本轮亲自运行完整验证命令并确认退出码与关键输出；
    - 重要自主裁决用 `zf ledger add --kind ruling` 记账，范围外次要发现用 `zf ledger add --kind deferred_minor` 记账；
    - 收到上下文压力紧急告警时立即执行 `zf checkpoint create --trigger context_pressure --summary "..."`。
-4. **人机交互与挂起纪律**：需要人类确认或授权时统一使用 `zf_ask` / `zf_permission_request`（或同源 CLI，使用通俗中文与推荐项卡片），严禁在纯文本中提问；收到 `suspended_waiting_human`（退出码 `5`）立即正常结束本回合等待自动唤醒，严禁走 `error`。
+4. **人机交互纪律**：需要人类确认或授权时统一使用 `zf_ask` / `zf_review_request` / `zf_permission_request`（或同源 CLI，使用通俗中文与推荐项卡片），严禁在纯文本中提问；工具会阻塞等待人类裁决并直接返回结果，严禁提前结束回合或走 `error`。
 5. **主动审核与完成收口**：若声明了需人工审核的交付件，主动发起 `zf_review_request` 获取匹配最新版本的 `approved` 审核件；收尾必须执行 `zf node finish --output <exit_id> --summary "<3要素总结>"`（退出码 `3` 当场按缺失清单补齐）。若因环境问题、外部依赖或人工打断确实无法继续，执行 `zf node block --reason "<具体阻断原因>"` 上报阻断并结束回合，严禁伪装完成或反复重试。

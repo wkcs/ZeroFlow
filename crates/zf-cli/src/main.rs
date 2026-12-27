@@ -131,9 +131,6 @@ enum TopCmd {
         /// 兼容旧参数：文本输入标签
         #[arg(long, hide = true)]
         text_label: Option<String>,
-        /// 热等待超时毫秒数（缺省读取 ZF_APPROVAL_HOT_WAIT_MS）
-        #[arg(long)]
-        hot_wait_ms: Option<u64>,
     },
     /// 高风险操作权限申请（支持扁平 Flag、--from-file 或 --json -）
     Permission {
@@ -939,14 +936,12 @@ enum PermissionCmd {
         resource: Option<String>,
         #[arg(long)]
         reason: Option<String>,
-        #[arg(long)]
-        hot_wait_ms: Option<u64>,
     },
 }
 
 #[derive(Debug, Subcommand)]
 enum ReviewCmd {
-    /// 节点 Agent 主动发起交付件人工审核（别名：submit；默认保活等待人类完成评审）
+    /// 节点 Agent 主动发起交付件人工审核（别名：submit；默认阻塞等待人类完成评审）
     #[command(visible_alias = "submit")]
     Request {
         /// 交付件名称（如 prd，自动补齐当前节点前缀）或完整键名（如 clarify.prd）
@@ -959,8 +954,6 @@ enum ReviewCmd {
         /// 可选附带给评审人的说明
         #[arg(long)]
         message: Option<String>,
-        #[arg(long)]
-        hot_wait_ms: Option<u64>,
         #[arg(long)]
         no_wait: bool,
     },
@@ -1133,16 +1126,6 @@ fn read_json_value_from_args(
         return Ok(Some(val));
     }
     Ok(None)
-}
-
-fn resolve_hot_wait_ms(cli_val: Option<u64>) -> Option<u64> {
-    cli_val
-        .or_else(|| {
-            std::env::var("ZF_APPROVAL_HOT_WAIT_MS")
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-        })
-        .filter(|&ms| ms > 0)
 }
 
 fn run_offline_validate(path: &Path) -> Result<()> {
@@ -1319,7 +1302,7 @@ fn run_offline_doctor() {
 /// - 2: 参数错误 / 业务状态非法 / 人类拒绝
 /// - 3: 交付件、人工审核或子节点客观检查失败 / 篡改检测失败
 /// - 4: RBAC 权限不足、令牌未授权或子工作流作用域越权
-/// - 5: 人工等待超时，已优雅挂起等待异步唤醒
+/// - 5: 操作已提交人工审批（如运行期改图补丁），等待审批中心的异步裁决
 fn exit_code_for_ipc_response(resp: &IpcResponse) -> i32 {
     match resp {
         IpcResponse::Ok { .. } | IpcResponse::Approved { .. } => 0,
@@ -1647,7 +1630,7 @@ fn role_aware_help_banner() -> Option<String> {
         RunRole::Executor => {
             let node = claims.node_key.as_deref().unwrap_or("<node>");
             format!(
-                "当前角色：执行节点（executor · {node}）常用命令速查：\n  zf context / zf resume                      获取节点目标、模板与跨会话恢复包\n  zf artifact register --name <n> --from <p>  登记交付件至真相金库\n  zf artifact read --mode list|summary|full   只读渐进查阅上游交付件\n  zf ledger add --kind ruling|deferred_minor  记录裁决或延后次要项\n  zf checkpoint create --trigger <t>          保存跨会话上下文检查点\n  zf review status / request                  查询或主动发起人工审核\n  zf node check / finish --output <exit>      预检或主动完成节点并生成完成交付件\n  zf node block --reason <text>               任务被阻断时上报阻断原因（停止误判完成与重试）\n  zf ask / zf permission request              向人类提问或申请权限（超窗退出码 5）"
+                "当前角色：执行节点（executor · {node}）常用命令速查：\n  zf context / zf resume                      获取节点目标、模板与跨会话恢复包\n  zf artifact register --name <n> --from <p>  登记交付件至真相金库\n  zf artifact read --mode list|summary|full   只读渐进查阅上游交付件\n  zf ledger add --kind ruling|deferred_minor  记录裁决或延后次要项\n  zf checkpoint create --trigger <t>          保存跨会话上下文检查点\n  zf review status / request                  查询或主动发起人工审核\n  zf node check / finish --output <exit>      预检或主动完成节点并生成完成交付件\n  zf node block --reason <text>               任务被阻断时上报阻断原因（停止误判完成与重试）\n  zf ask / zf permission request              向人类提问或申请权限（阻塞等待人类裁决）"
             )
         }
         RunRole::Orchestrator => {
@@ -2107,7 +2090,6 @@ async fn main() -> Result<()> {
             confirm,
             text_key,
             text_label,
-            hot_wait_ms,
         } => {
             let effective_json = if stdin { Some("-") } else { json.as_deref() };
             let payload = if let Some(val) =
@@ -2195,7 +2177,6 @@ async fn main() -> Result<()> {
             };
             IpcCommand::Ask {
                 payload,
-                hot_wait_ms: resolve_hot_wait_ms(hot_wait_ms),
                 resume_session_id: None,
             }
         }
@@ -2208,7 +2189,6 @@ async fn main() -> Result<()> {
                     action,
                     resource,
                     reason,
-                    hot_wait_ms,
                 },
         } => {
             let payload = if let Some(val) =
@@ -2225,7 +2205,6 @@ async fn main() -> Result<()> {
             };
             IpcCommand::PermissionRequest {
                 payload,
-                hot_wait_ms: resolve_hot_wait_ms(hot_wait_ms),
                 resume_session_id: None,
             }
         }
@@ -2235,7 +2214,6 @@ async fn main() -> Result<()> {
                 version,
                 title,
                 message,
-                hot_wait_ms,
                 no_wait,
             } => {
                 let trimmed = artifact.trim();
@@ -2255,7 +2233,6 @@ async fn main() -> Result<()> {
                     artifact_key,
                     patchset_version: version,
                     title: title.or(message),
-                    hot_wait_ms: resolve_hot_wait_ms(hot_wait_ms),
                     wait: !no_wait,
                 }
             }

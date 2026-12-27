@@ -5,7 +5,6 @@
 //! - 阻塞式审批与评审（`Ask` / `PermissionRequest` / `ReviewSubmit` / `review_gate` / `PlanGate`）：阻塞前先触发 UI 推送，待人类审批后再返回工具结果
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use zf_contracts::ipc::{IpcCommand, IpcResponse};
@@ -26,7 +25,6 @@ pub struct OrchestratorIpcHandler {
     pub on_delta: Option<AgentDeltaCallback>,
     pub on_flow_updated: Option<FlowUpdatedCallback>,
     pub on_approval_updated: Option<ApprovalUpdatedCallback>,
-    pub node_inactivity_timeout: Duration,
 }
 
 impl OrchestratorIpcHandler {
@@ -38,7 +36,6 @@ impl OrchestratorIpcHandler {
             on_delta: None,
             on_flow_updated: None,
             on_approval_updated: None,
-            node_inactivity_timeout: Duration::from_secs(600),
         }
     }
 
@@ -54,11 +51,6 @@ impl OrchestratorIpcHandler {
 
     pub fn with_approval_updated_callback(mut self, cb: ApprovalUpdatedCallback) -> Self {
         self.on_approval_updated = Some(cb);
-        self
-    }
-
-    pub fn with_node_inactivity_timeout(mut self, timeout: Duration) -> Self {
-        self.node_inactivity_timeout = timeout;
         self
     }
 
@@ -155,7 +147,6 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                     &brief,
                     claims.agent_run_id.as_deref(),
                     dispatcher_node,
-                    self.node_inactivity_timeout,
                     self.on_delta.clone(),
                 );
                 match res {
@@ -203,7 +194,6 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                     message.as_deref(),
                     claims.agent_run_id.as_deref(),
                     dispatcher_node,
-                    self.node_inactivity_timeout,
                     self.on_delta.clone(),
                 );
                 match res {
@@ -262,7 +252,6 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                             None,
                             Vec::new(),
                             serde_json::json!({}),
-                            self.node_inactivity_timeout,
                             self.on_delta.clone(),
                         )
                         .await
@@ -294,7 +283,6 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                         Some(&message),
                         claims.agent_run_id.as_deref(),
                         dispatcher_node,
-                        self.node_inactivity_timeout,
                         self.on_delta.clone(),
                     ) {
                         Ok(receipt) => {
@@ -338,7 +326,6 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                         output.as_deref(),
                         artifacts,
                         metadata,
-                        self.node_inactivity_timeout,
                         self.on_delta.clone(),
                     )
                     .await
@@ -470,7 +457,6 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                                         "completion_json_path": rep_out.completion.as_ref().map(|c| &c.completion_json_path),
                                         "deliverable_check": rep_out.deliverable_check,
                                     }),
-                                    self.node_inactivity_timeout,
                                     self.on_delta.clone(),
                                 )
                                 .await

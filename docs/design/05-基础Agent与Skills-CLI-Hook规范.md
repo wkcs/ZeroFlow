@@ -115,7 +115,7 @@ tools_policy:
 
 | Skill ID | 启用范围 | 预算 | 核心内容（纯 `zf` CLI + 极简 3 工具 `zeroflow-ui` MCP） |
 | --- | --- | --- | --- |
-| **`zf-core`** | **所有 Agent 默认自动启用** | ≤350 词 | 4 条铁律 + 反借口表：<br>1. 启动先执行 `zf context` 核对节点目标、验收标准、交付件清单、审核要求与合法出口；<br>2. `.zeroflow/` 严格只读，所有交付件必须经 `zf artifact register` 登记；<br>3. 严禁文本提问或调用原生 Ask，人类提问/审核/权限统一走 `zf_ask` / `zf_review_request` / `zf_permission_request`（Cursor 等无 MCP 环境改用 `zf ask` / `zf review request` / `zf permission request`）；**遇到 `suspended_waiting_human`（CLI 退出码 `5`）立刻正常结束本回合等待自动唤醒，严禁走 `error` 出口**；<br>4. 涉及人工审核必须主动发起并取得匹配最新版本的 `approved` 审核交付件；任务完成后必须主动调用 **`zf node finish`** 触发客观检查与标准完成交付件生成，退出码 `3` 时当场补齐重试。 |
+| **`zf-core`** | **所有 Agent 默认自动启用** | ≤350 词 | 4 条铁律 + 反借口表：<br>1. 启动先执行 `zf context` 核对节点目标、验收标准、交付件清单、审核要求与合法出口；<br>2. `.zeroflow/` 严格只读，所有交付件必须经 `zf artifact register` 登记；<br>3. 严禁文本提问或调用原生 Ask，人类提问/审核/权限统一走 `zf_ask` / `zf_review_request` / `zf_permission_request`（Cursor 等无 MCP 环境改用 `zf ask` / `zf review request` / `zf permission request`）；审批/提问/评审工具会阻塞等待人类裁决并直接返回结果；<br>4. 涉及人工审核必须主动发起并取得匹配最新版本的 `approved` 审核交付件；任务完成后必须主动调用 **`zf node finish`** 触发客观检查与标准完成交付件生成，退出码 `3` 时当场补齐重试。 |
 | **`zf-orchestrator`** | **所有 `orchestrator` 角色默认自动启用** | ≤450 词 | 编排监督铁律 + 反借口表（`zeroflow-plan/v1` 外置 `references/plan-schema.md`）：<br>1. 启动先运行 `zf flow status` 确认 `caller.scope` 与 `ready_nodes`，通过 `zf dispatch run --target <n>` 异步派发；<br>2. 收到子节点唤醒后**先核对退出与完成状态**：`failed` / `interrupted` / `incomplete_exit` **绝对禁止调用 `zf node accept`**；<br>3. 仅当子节点通过 `zf node finish` 并提交标准完成交付件（`.zf-completion.md`）后，审阅其总结、交付件清单、人工审核记录、工具检查结果与所选出口，自主决定调用 `zf node accept` 推进路由、`zf node rework` 定向返工或 `zf dispatch resume` 续跑；<br>4. 严禁越权操作 `scope` 外节点：子工作流收敛后运行 **`zf node finish`** 触发递归检查并向直接上级回报；仅顶层总编排在顶层 `end` 完成后调用 `zf flow archive`。 |
 | **`zf-workflow-studio`** | 编排设计期专用（`zf.core/studio-copilot`） | ≤450 词 | 附 `references/dsl-spec.md` 与 **`references/goal-to-workflow-patterns.md`**：指导 AI 按「明确总目标 → 拆分里程碑节点与交付件契约 → 设计人工审核点与异常返工出口 → 用 `zf wf assets` 复用真实资产 → 用 `zf wf node/edge` 原子改图 → 用 `zf wf lint` 与 `zf wf dry-run` 五维校验与预演」将日常工作工程化。 |
 
@@ -131,7 +131,7 @@ tools_policy:
   - `2`：参数/语法错误
   - `3`：检查未通过 / 被打回（`zf node finish` 缺件或审核失效、`zf wf lint` 报错）
   - `4`：RBAC 权限或作用域越权拒绝
-  - `5`：长时审批挂起（`suspended_waiting_human`）
+  - `5`：操作已提交人工审批（如运行期改图补丁，等待审批中心的异步裁决）
 - **角色感知帮助**：`zf help` 检测到 `ZF_RUN_TOKEN` 时，优先展示当前角色可调用的子命令清单。
 
 ### 4.2 域 A：工作流编排设计期 CLI（`zf wf *`，离线/工坊可用）
@@ -169,7 +169,7 @@ tools_policy:
 | 12 | `zf dynamic expand` | `--target <node> [--from-file <p> \| --stdin]` 展开 `dynamic: true` 节点 | 拒绝 | 仅 `<scope>` 内 | 全部 |
 | 13 | `zf flow archive` | `[--summary <txt>] [--out <path>]` 顶层 `end` 完成后打包归档工作流 | 拒绝 | 拒绝 | 允许 |
 | 14 | `zf graph patch` | `[--from-file <p> \| --stdin]` 运行期受控热改图（需 `security_floor.allow_orchestrator_patch == true`） | 拒绝 | 拒绝 | 按开关 |
-| 15 | `zf ask` / `zf review request` / `zf permission request` | 与 `zeroflow-ui` MCP 1:1 同源的 CLI 入口（供不支持 MCP 的 Cursor CLI 兜底与终端调试；超窗返回退出码 `5`） | 允许 | 允许 | 允许 |
+| 15 | `zf ask` / `zf review request` / `zf permission request` | 与 `zeroflow-ui` MCP 1:1 同源的 CLI 入口（供不支持 MCP 的 Cursor CLI 兜底与终端调试；阻塞等待人类裁决后返回） | 允许 | 允许 | 允许 |
 
 > 同时保留离线运维命令：`zf doctor`（探测本机 Runtime CLI、版本与真实能力分级）与 `zf market keygen | pack | publish | search | install | verify`（`.zfw` 签名市场工具）。
 
@@ -223,7 +223,7 @@ tools_policy:
 ```
 
 #### `zf_review_request` 与 `zf_permission_request` Schema 要点
-- `zf_review_request`：`{ artifact: string, version?: number, title?: string, message?: string, no_wait?: boolean }`（默认热等待并在 15s 间隔发 progress 心跳；若 `no_wait=true` 则立即返回 `approval_id`）；
+- `zf_review_request`：`{ artifact: string, version?: number, title?: string, message?: string, no_wait?: boolean }`（默认阻塞等待人类裁决并在 15s 间隔发 progress 心跳；若 `no_wait=true` 则立即返回 `approval_id`）；
 - `zf_permission_request`：`{ action: string, resource: string, reason: string, title?: string }`。
 
 ---

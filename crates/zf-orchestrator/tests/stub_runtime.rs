@@ -73,7 +73,7 @@ impl AgentSessionResource for StubSession {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             let _ = out
-                .send(&AgentEvent::Failed("会话因看门狗或用户中断而停止".into()))
+                .send(&AgentEvent::Failed("会话因用户或编排主动中断而停止".into()))
                 .await;
             let _ = out.end();
             return Ok(());

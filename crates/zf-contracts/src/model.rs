@@ -688,7 +688,6 @@ pub struct WatchdogHealthItem {
     pub model_id: Option<String>,
     pub status: String,
     pub elapsed_secs: u64,
-    pub stall_timeout_secs: u64,
     pub attempts: u32,
     pub rework_count: u32,
     pub autonomy_profile: String,

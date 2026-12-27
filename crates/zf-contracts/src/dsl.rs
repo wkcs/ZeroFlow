@@ -73,10 +73,6 @@ fn default_retry_backoff_secs() -> u64 {
     10
 }
 
-fn default_stall_timeout_secs() -> u64 {
-    300
-}
-
 fn default_notify_on_blocker() -> bool {
     true
 }
@@ -94,15 +90,13 @@ pub enum AutonomyProfile {
     UnattendedOvernight,
 }
 
-/// 容错自愈策略（v4.0）：退避重试、语义失活超时、备用模型链与阻塞告警。
+/// 容错自愈策略（v4.0）：退避重试、备用模型链与阻塞告警。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResiliencePolicy {
     #[serde(default = "default_max_auto_retries")]
     pub max_auto_retries: u32,
     #[serde(default = "default_retry_backoff_secs")]
     pub retry_backoff_secs: u64,
-    #[serde(default = "default_stall_timeout_secs")]
-    pub stall_timeout_secs: u64,
     #[serde(default)]
     pub fallback_chain: Vec<String>,
     #[serde(default = "default_notify_on_blocker")]
@@ -114,7 +108,6 @@ impl Default for ResiliencePolicy {
         Self {
             max_auto_retries: default_max_auto_retries(),
             retry_backoff_secs: default_retry_backoff_secs(),
-            stall_timeout_secs: default_stall_timeout_secs(),
             fallback_chain: Vec::new(),
             notify_on_blocker: default_notify_on_blocker(),
         }

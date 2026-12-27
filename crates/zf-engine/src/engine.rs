@@ -5,7 +5,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -127,16 +126,6 @@ pub struct RegisterArtifactParams<'a> {
     pub from_path: Option<PathBuf>,
     pub from_git: bool,
     pub registered_by: &'a str,
-}
-
-#[derive(Debug, Clone)]
-pub struct HotWaitApprovalParams<'a> {
-    pub flow_id: &'a str,
-    pub node_key: &'a str,
-    pub kind: ApprovalKind,
-    pub payload: ApprovalPayload,
-    pub resume_session_id: Option<&'a str>,
-    pub hot_wait: Duration,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2046,8 +2035,8 @@ impl WorkflowEngine {
         Ok(created)
     }
 
-    /// 发起提问或权限请求并阻塞等待人类裁决（`timeout = None` 表示持续阻塞直到人类提交审批；
-    /// `Some(d)` 用于兼容有界热等待与挂起恢复）。在阻塞前先更新状态并回调 `on_created` 以便 UI 立即弹出交互选择框。
+    /// 发起提问或权限请求并持续阻塞等待人类裁决。在阻塞前先更新状态并回调 `on_created` 以便 UI 立即弹出交互选择框；
+    /// `resume_session_id` 会持久化到节点与审批单，供进程重启后的裁决唤醒恢复使用。
     #[allow(clippy::too_many_arguments)]
     pub async fn request_approval_blocking(
         &self,
@@ -2056,7 +2045,6 @@ impl WorkflowEngine {
         kind: ApprovalKind,
         payload: ApprovalPayload,
         resume_session_id: Option<&str>,
-        timeout: Option<Duration>,
         on_created: Option<&(dyn Fn(&ApprovalRecord) + Send + Sync)>,
     ) -> Result<WaitOutcome, EngineError> {
         let apr = self.approvals.create_approval(
@@ -2095,45 +2083,9 @@ impl WorkflowEngine {
 
         let outcome = self
             .approvals
-            .wait_for_resolution(&apr.approval_id, timeout)
+            .wait_for_resolution(&apr.approval_id)
             .await?;
-        if matches!(outcome, WaitOutcome::Suspended { .. }) {
-            self.vault.append_event_and_refresh(
-                flow_id,
-                "approval_suspended",
-                "engine",
-                Some(node_key),
-                &serde_json::json!({
-                    "approval_id": apr.approval_id,
-                    "resume_session_id": resume_session_id,
-                }),
-            )?;
-            let _ = self.create_context_checkpoint(
-                flow_id,
-                Some(node_key),
-                "approval_suspended",
-                Some(&format!("审批单 `{}` 等待人工处理，会话已挂起", apr.approval_id)),
-                None,
-            );
-        }
         Ok(outcome)
-    }
-
-    /// 发起提问或权限请求，执行热等待；若超时则优雅挂起并持久化 `resume_session_id`。
-    pub async fn request_approval_with_hot_wait(
-        &self,
-        params: HotWaitApprovalParams<'_>,
-    ) -> Result<WaitOutcome, EngineError> {
-        self.request_approval_blocking(
-            params.flow_id,
-            params.node_key,
-            params.kind,
-            params.payload,
-            params.resume_session_id,
-            Some(params.hot_wait),
-            None,
-        )
-        .await
     }
 
     /// 同步创建交付件人工评审单并将节点置为 `waiting_review`（供非阻塞发起或同步测试直接调用）。
@@ -2190,7 +2142,6 @@ impl WorkflowEngine {
         patchset_version: Option<u32>,
         title: Option<&str>,
         wait: bool,
-        timeout: Option<Duration>,
         on_created: Option<&(dyn Fn(&ApprovalRecord) + Send + Sync)>,
     ) -> Result<(ApprovalRecord, Option<WaitOutcome>), EngineError> {
         let apr = self.request_artifact_review(
@@ -2209,7 +2160,7 @@ impl WorkflowEngine {
         }
         let wait_out = self
             .approvals
-            .wait_for_resolution(&apr.approval_id, timeout)
+            .wait_for_resolution(&apr.approval_id)
             .await?;
         let refreshed = self.store.get_approval(&apr.approval_id).unwrap_or(apr);
         Ok((refreshed, Some(wait_out)))
@@ -4546,7 +4497,6 @@ impl WorkflowEngine {
         wf.resilience = ResiliencePolicy {
             max_auto_retries: resilience.max_auto_retries.min(10),
             retry_backoff_secs: resilience.retry_backoff_secs.min(300),
-            stall_timeout_secs: resilience.stall_timeout_secs.clamp(30, 7200),
             fallback_chain: resilience
                 .fallback_chain
                 .into_iter()

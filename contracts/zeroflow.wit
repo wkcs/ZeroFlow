@@ -167,8 +167,6 @@ interface types {
     skill-roots: list<skill-root-spec>,
     tool-policy: tool-policy-spec,
     resume-session-id: option<string>,
-    timeout-ms: u64,
-    semantic-inactivity-ms: u64,
   }
 
   record token-usage {

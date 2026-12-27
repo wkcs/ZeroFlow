@@ -1,4 +1,4 @@
-//! ZeroFlow 双核编排协同层、执行环境装配与语义失活看门狗。
+//! ZeroFlow 双核编排协同层、执行环境装配与会话事件流消费。
 
 pub mod execenv;
 pub mod ipc_handler;

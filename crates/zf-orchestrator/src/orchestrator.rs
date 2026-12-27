@@ -1,5 +1,5 @@
 //! 双核编排协同服务：`OrchestratorService`
-//! 整合确定性引擎（`WorkflowEngine`）、ZeroPluginFW 多 Runtime 调度、Hook 守卫、Checker 合规核查、Notifier 通知、看门狗与实时流式协同。
+//! 整合确定性引擎（`WorkflowEngine`）、ZeroPluginFW 多 Runtime 调度、Hook 守卫、Checker 合规核查、Notifier 通知、事件流消费与实时流式协同。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -41,7 +41,7 @@ use crate::execenv::{
     ExecEnvError, ExecEnvSpec, NodeContractArtifact, NodeContractContext, NodeContractOutput,
     ResolvedMcpServer, ResolvedSkillContent,
 };
-use crate::watchdog::{drain_events_with_watchdog_pausable, WatchdogError};
+use crate::watchdog::{drain_events_with_watchdog_cancelable, WatchdogError};
 
 #[derive(Debug, Error)]
 pub enum OrchestratorError {
@@ -53,7 +53,7 @@ pub enum OrchestratorError {
     Dsl(#[from] zf_contracts::dsl::DslError),
     #[error("环境装配错误: {0}")]
     ExecEnv(#[from] ExecEnvError),
-    #[error("看门狗错误: {0}")]
+    #[error("会话事件流错误: {0}")]
     Watchdog(#[from] WatchdogError),
     #[error("运行时或宿主错误: {0}")]
     Runtime(String),
@@ -288,7 +288,6 @@ struct ExecutionTarget<'a> {
     depends_on: Vec<String>,
     required_artifacts: Vec<ArtifactSpec>,
     resume_session_id: Option<String>,
-    semantic_inactivity_timeout: Duration,
     pre_registered: Option<(u64, watch::Receiver<bool>)>,
 }
 
@@ -1633,7 +1632,6 @@ impl OrchestratorService {
                 None,
                 Vec::new(),
                 metadata,
-                Duration::from_secs(600),
                 None,
             )
             .await?;
@@ -1969,7 +1967,6 @@ impl OrchestratorService {
                         runtime_override,
                         model_override,
                         effort_override,
-                        Duration::from_secs(300),
                         on_delta.clone(),
                     )
                     .await
@@ -2185,7 +2182,6 @@ impl OrchestratorService {
                             depends_on: Vec::new(),
                             required_artifacts: Vec::new(),
                             resume_session_id: existing_session_id,
-                            semantic_inactivity_timeout: Duration::from_secs(1800),
                             pre_registered: None,
                         },
                         on_delta.clone(),
@@ -2443,14 +2439,12 @@ impl OrchestratorService {
         node_key: &str,
         brief: &str,
         runtime_override: Option<&str>,
-        semantic_inactivity_timeout: Duration,
     ) -> Result<RunOutcome, OrchestratorError> {
         self.execute_node_with_runtime_streaming(
             flow_id,
             node_key,
             brief,
             runtime_override,
-            semantic_inactivity_timeout,
             None,
         )
         .await
@@ -2462,7 +2456,6 @@ impl OrchestratorService {
         node_key: &str,
         brief: &str,
         runtime_override: Option<&str>,
-        semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<RunOutcome, OrchestratorError> {
         self.execute_node_with_options_streaming(
@@ -2472,7 +2465,6 @@ impl OrchestratorService {
             runtime_override,
             None,
             None,
-            semantic_inactivity_timeout,
             on_delta,
         )
         .await
@@ -2488,7 +2480,6 @@ impl OrchestratorService {
         runtime_override: Option<&str>,
         model_override: Option<&str>,
         effort_override: Option<&str>,
-        semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<RunOutcome, OrchestratorError> {
         if let Ok(cur_flow) = self.engine.store().get_flow(flow_id) {
@@ -2547,7 +2538,6 @@ impl OrchestratorService {
             runtime_override,
             model_override,
             effort_override,
-            semantic_inactivity_timeout,
             on_delta,
         )
         .await
@@ -2563,7 +2553,6 @@ impl OrchestratorService {
         runtime_override: Option<&str>,
         model_override: Option<&str>,
         effort_override: Option<&str>,
-        semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<RunOutcome, OrchestratorError> {
         let _turn_end_guard = TurnEndGuard::new(
@@ -2589,7 +2578,6 @@ impl OrchestratorService {
                 runtime_override,
                 model_override,
                 effort_override,
-                semantic_inactivity_timeout,
                 on_delta,
                 DispatchCompletionMode::AutoComplete,
             )
@@ -2605,7 +2593,6 @@ impl OrchestratorService {
         flow_id: &str,
         node_rec: NodeRecord,
         brief: &str,
-        semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<SupervisedRunOutcome, OrchestratorError> {
         let (_, supervised) = self
@@ -2616,7 +2603,6 @@ impl OrchestratorService {
                 None,
                 None,
                 None,
-                semantic_inactivity_timeout,
                 on_delta,
                 DispatchCompletionMode::OrchestratorSupervised,
             )
@@ -2633,7 +2619,6 @@ impl OrchestratorService {
         runtime_override: Option<&str>,
         model_override: Option<&str>,
         effort_override: Option<&str>,
-        semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
         mode: DispatchCompletionMode,
     ) -> Result<(RunOutcome, SupervisedRunOutcome), OrchestratorError> {
@@ -2644,7 +2629,6 @@ impl OrchestratorService {
             runtime_override,
             model_override,
             effort_override,
-            semantic_inactivity_timeout,
             on_delta,
             mode,
             None,
@@ -2663,7 +2647,6 @@ impl OrchestratorService {
         runtime_override: Option<&str>,
         model_override: Option<&str>,
         effort_override: Option<&str>,
-        semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
         mode: DispatchCompletionMode,
         agent_run_id: Option<&str>,
@@ -2903,14 +2886,6 @@ impl OrchestratorService {
                 wf.resilience.max_auto_retries.clamp(2, 6)
             }
         };
-        let effective_inactivity_timeout = if semantic_inactivity_timeout.as_secs() < 30 {
-            // 保留单元测试显式设置的极短超时
-            semantic_inactivity_timeout
-        } else {
-            Duration::from_secs(wf.resilience.stall_timeout_secs.clamp(30, 7200))
-                .min(semantic_inactivity_timeout)
-        };
-
         let mut cur_eff = eff;
         let mut cur_resume_session_id = node_rec.resume_session_id.clone();
         let mut pending_pre_registered = pre_registered;
@@ -2970,7 +2945,6 @@ impl OrchestratorService {
                         depends_on: node_rec.depends_on.clone(),
                         required_artifacts: required_artifacts.clone(),
                         resume_session_id: cur_resume_session_id.clone(),
-                        semantic_inactivity_timeout: effective_inactivity_timeout,
                         pre_registered: pending_pre_registered.take(),
                     },
                     on_delta.clone(),
@@ -2987,8 +2961,7 @@ impl OrchestratorService {
                     let is_retryable = !is_cancelled
                         && matches!(
                             e,
-                            OrchestratorError::Watchdog(WatchdogError::SemanticInactivityTimeout(_))
-                                | OrchestratorError::Watchdog(WatchdogError::Stream(_))
+                            OrchestratorError::Watchdog(WatchdogError::Stream(_))
                                 | OrchestratorError::Runtime(_)
                         );
 
@@ -3295,7 +3268,6 @@ impl OrchestratorService {
         flow_id: &str,
         node_key: &str,
         message: Option<&str>,
-        semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<SupervisedRunOutcome, OrchestratorError> {
         let store = self.engine.store();
@@ -3322,7 +3294,6 @@ impl OrchestratorService {
             flow_id,
             node_rec,
             brief,
-            semantic_inactivity_timeout,
             on_delta,
         )
         .await
@@ -3334,7 +3305,6 @@ impl OrchestratorService {
         flow_id: &str,
         node_key: &str,
         message: &str,
-        semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<SupervisedRunOutcome, OrchestratorError> {
         if let Some((session, runtime_id)) = self.active_runs.active_node_session(flow_id, node_key)
@@ -3389,7 +3359,6 @@ impl OrchestratorService {
             flow_id,
             node_key,
             Some(message),
-            semantic_inactivity_timeout,
             on_delta,
         )
         .await
@@ -3405,7 +3374,6 @@ impl OrchestratorService {
         brief: &str,
         dispatcher_run_id: Option<&str>,
         dispatcher_node_key: &str,
-        semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<AsyncDispatchReceipt, OrchestratorError> {
         let store = self.engine.store();
@@ -3600,7 +3568,6 @@ impl OrchestratorService {
         self.spawn_agent_session_turn(
             session_rec.clone(),
             exec_brief,
-            semantic_inactivity_timeout,
             on_delta,
             pre_registered,
             Some(epoch_at_dispatch),
@@ -3639,7 +3606,6 @@ impl OrchestratorService {
         message: Option<&str>,
         dispatcher_run_id: Option<&str>,
         dispatcher_node_key: &str,
-        semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<AsyncDispatchReceipt, OrchestratorError> {
         let store = self.engine.store();
@@ -3833,7 +3799,6 @@ impl OrchestratorService {
         self.spawn_agent_session_turn(
             session_rec.clone(),
             brief,
-            semantic_inactivity_timeout,
             on_delta,
             pre_registered,
             Some(epoch_at_dispatch),
@@ -3861,13 +3826,12 @@ impl OrchestratorService {
         })
     }
 
-    /// ADR-006：审批单在热等待超窗挂起后收到人类裁决，将审批结果以结构化工具消息（`role = "tool_result"`）
+    /// ADR-006：审批单在等待器丢失（如进程重启）后收到人类裁决，将审批结果以结构化工具消息（`role = "tool_result"`）
     /// 写入对应会话时间线，并在后台无缝唤醒原发起会话（顶层总编排或节点/子工作流会话）继续执行。
     pub fn wake_after_approval(
         &self,
         record: &ApprovalRecord,
         verdict: &ApprovalVerdict,
-        semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<TranscriptItemRecord, OrchestratorError> {
         let store = self.engine.store();
@@ -4027,7 +3991,6 @@ impl OrchestratorService {
                                 depends_on: Vec::new(),
                                 required_artifacts: Vec::new(),
                                 resume_session_id: resume_sid,
-                                semantic_inactivity_timeout,
                                 pre_registered: None,
                             },
                             on_delta.clone(),
@@ -4261,7 +4224,6 @@ impl OrchestratorService {
         self.spawn_agent_session_turn(
             session_rec,
             approval_msg.wake_prompt,
-            semantic_inactivity_timeout,
             on_delta,
             pre_registered,
             Some(epoch_at_wake),
@@ -4284,7 +4246,6 @@ impl OrchestratorService {
         output: Option<&str>,
         artifacts: Vec<String>,
         metadata: serde_json::Value,
-        semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<AgentMessageSendOutcome, OrchestratorError> {
         let store = self.engine.store();
@@ -4434,7 +4395,6 @@ impl OrchestratorService {
         self.spawn_deliver_agent_message(
             msg.clone(),
             target_sess.clone(),
-            semantic_inactivity_timeout,
             on_delta,
         );
 
@@ -4456,7 +4416,6 @@ impl OrchestratorService {
         &self,
         session_rec: AgentSessionRecord,
         brief: String,
-        semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
         pre_registered: (ActiveRunGuard, watch::Receiver<bool>),
         epoch_at_enqueue: Option<u64>,
@@ -4499,7 +4458,6 @@ impl OrchestratorService {
             orch.execute_agent_session_turn_locked(
                 session_rec,
                 &brief,
-                semantic_inactivity_timeout,
                 on_delta.clone(),
                 Some((token, cancel_rx)),
                 epoch_at_enqueue,
@@ -4522,7 +4480,6 @@ impl OrchestratorService {
         &self,
         session_rec: AgentSessionRecord,
         brief: &str,
-        semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
         pre_registered: Option<(u64, watch::Receiver<bool>)>,
         epoch_at_enqueue: Option<u64>,
@@ -4608,7 +4565,6 @@ impl OrchestratorService {
                 None,
                 None,
                 None,
-                semantic_inactivity_timeout,
                 on_delta.clone(),
                 DispatchCompletionMode::OrchestratorSupervised,
                 Some(&run_id),
@@ -4825,7 +4781,6 @@ impl OrchestratorService {
             final_summary.as_deref(),
             sup_opt.as_ref(),
             err_opt.as_deref(),
-            semantic_inactivity_timeout,
             on_delta,
         );
     }
@@ -4976,7 +4931,6 @@ impl OrchestratorService {
         final_summary: Option<&str>,
         supervised: Option<&SupervisedRunOutcome>,
         err_msg: Option<&str>,
-        semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) {
         if matches!(
@@ -5088,7 +5042,6 @@ impl OrchestratorService {
                 self.spawn_deliver_agent_message(
                     nudge_msg,
                     sess,
-                    semantic_inactivity_timeout,
                     on_delta,
                 );
                 return;
@@ -5158,7 +5111,7 @@ impl OrchestratorService {
                     "exit_status": "incomplete_exit",
                 }),
             );
-            self.spawn_deliver_agent_message(msg, parent_sess, semantic_inactivity_timeout, on_delta);
+            self.spawn_deliver_agent_message(msg, parent_sess, on_delta);
             return;
         }
 
@@ -5232,14 +5185,13 @@ impl OrchestratorService {
                 "error_message": err_msg,
             }),
         );
-        self.spawn_deliver_agent_message(msg, parent_sess, semantic_inactivity_timeout, on_delta);
+        self.spawn_deliver_agent_message(msg, parent_sess, on_delta);
     }
 
     fn spawn_deliver_agent_message(
         &self,
         msg: AgentMessageRecord,
         target_sess: AgentSessionRecord,
-        semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) {
         let orch = self.clone();
@@ -5409,7 +5361,6 @@ impl OrchestratorService {
                         &latest_target,
                         &msg,
                         &formatted,
-                        semantic_inactivity_timeout,
                         on_delta.clone(),
                     )
                     .await;
@@ -5518,7 +5469,6 @@ impl OrchestratorService {
                 orch.execute_agent_session_turn_locked(
                     latest_target,
                     &formatted,
-                    semantic_inactivity_timeout,
                     on_delta.clone(),
                     Some((active_token, active_cancel_rx)),
                     if msg.from_node_key == "human" {
@@ -5547,7 +5497,6 @@ impl OrchestratorService {
         orch_sess: &AgentSessionRecord,
         msg: &AgentMessageRecord,
         formatted_prompt: &str,
-        semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) -> bool {
         let store = self.engine.store();
@@ -5627,7 +5576,6 @@ impl OrchestratorService {
                     depends_on: Vec::new(),
                     required_artifacts: Vec::new(),
                     resume_session_id: resume_sid,
-                    semantic_inactivity_timeout,
                     pre_registered: None,
                 },
                 on_delta,
@@ -5713,7 +5661,6 @@ impl OrchestratorService {
         flow_id: &str,
         node_key: &str,
         message: Option<&str>,
-        semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<RunOutcome, OrchestratorError> {
         let store = self.engine.store();
@@ -5735,7 +5682,6 @@ impl OrchestratorService {
             None,
             None,
             None,
-            semantic_inactivity_timeout,
             on_delta,
         )
         .await
@@ -5747,7 +5693,6 @@ impl OrchestratorService {
         flow_id: &str,
         node_key: &str,
         message: &str,
-        semantic_inactivity_timeout: Duration,
         on_delta: Option<AgentDeltaCallback>,
     ) -> Result<NodeMessageOutcome, OrchestratorError> {
         if let Some((session, runtime_id)) = self.active_runs.active_node_session(flow_id, node_key)
@@ -5783,7 +5728,6 @@ impl OrchestratorService {
                 flow_id,
                 node_key,
                 Some(message),
-                semantic_inactivity_timeout,
                 on_delta,
             )
             .await?;
@@ -6628,8 +6572,6 @@ impl OrchestratorService {
             playbook_lessons: &playbook_lessons,
             node_contract: node_contract.as_ref(),
             resume_session_id: target.resume_session_id,
-            timeout_ms: 1_800_000,
-            semantic_inactivity_ms: target.semantic_inactivity_timeout.as_millis() as u64,
         })?;
 
         // 记录同源 dev_trace Span（context_manifest_prepared），与 <stage_dir>/context-manifest.json 保持一致
@@ -6767,18 +6709,12 @@ impl OrchestratorService {
             }
         };
 
-        let approval_hub = self.engine.approvals().clone();
-        let wd_flow_id = flow_id_owned.clone();
-        let wd_node_key = node_key_owned.clone();
         let run_id_for_bind = target.agent_run_id.map(ToString::to_string);
         let cancel_rx_check = cancel_rx.clone();
-        let drain_res = drain_events_with_watchdog_pausable(
+        let drain_res = drain_events_with_watchdog_cancelable(
             &session,
             rx,
-            target.semantic_inactivity_timeout,
-            Duration::from_secs(1800),
             cancel_rx,
-            move || approval_hub.has_active_waiters_for(&wd_flow_id, &wd_node_key),
             |ev| match ev {
                 AgentEvent::SessionBound(sid) => {
                     outcome.session_id = Some(sid.clone());
@@ -8984,7 +8920,7 @@ nodes:
             .unwrap();
 
         let recorded = orch
-            .wake_after_approval(&out.record, &verdict, Duration::from_secs(30), None)
+            .wake_after_approval(&out.record, &verdict, None)
             .unwrap();
         assert_eq!(recorded.role, "tool_result");
         assert_eq!(recorded.channel, "orchestrator");

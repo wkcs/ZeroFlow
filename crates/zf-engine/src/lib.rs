@@ -12,8 +12,8 @@ pub use approval::{
 };
 pub use decider::DeciderError;
 pub use engine::{
-    ArchiveFlowOutcome, EngineError, FlowInitOutcome, HotWaitApprovalParams, NodeOverridePatch,
-    NodeReportOutcome, RecoveryPlan, RegisterArtifactParams, TimeTravelForkOutcome, WorkflowEngine,
+    ArchiveFlowOutcome, EngineError, FlowInitOutcome, NodeOverridePatch, NodeReportOutcome,
+    RecoveryPlan, RegisterArtifactParams, TimeTravelForkOutcome, WorkflowEngine,
 };
 pub use ipc_handler::EngineIpcHandler;
 pub use rsi::{

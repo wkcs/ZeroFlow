@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use zf_contracts::dsl::{find_node_spec, parse_workflow_yaml, NodeSpec};
@@ -437,14 +436,12 @@ impl EngineIpcHandler {
             }
             IpcCommand::Ask {
                 payload,
-                hot_wait_ms,
                 resume_session_id,
             } => {
                 self.handle_wait_approval(
                     claims,
                     ApprovalKind::Question,
                     payload,
-                    hot_wait_ms,
                     resume_session_id,
                     on_approval_created,
                 )
@@ -452,14 +449,12 @@ impl EngineIpcHandler {
             }
             IpcCommand::PermissionRequest {
                 payload,
-                hot_wait_ms,
                 resume_session_id,
             } => {
                 self.handle_wait_approval(
                     claims,
                     ApprovalKind::Permission,
                     payload,
-                    hot_wait_ms,
                     resume_session_id,
                     on_approval_created,
                 )
@@ -469,12 +464,9 @@ impl EngineIpcHandler {
                 artifact_key,
                 patchset_version,
                 title,
-                hot_wait_ms: _,
                 wait,
             } => {
                 let node_key = claims.node_key.as_deref().unwrap_or("_orchestrator");
-                // 评审/审批统一采用阻塞等待直至人类完成裁决，不再因热等待超时返回 Suspended
-                let timeout: Option<Duration> = None;
                 let notify_cb = |apr: &zf_store::ApprovalRecord| {
                     if let Some(cb) = on_approval_created {
                         cb(&apr.flow_id);
@@ -489,7 +481,6 @@ impl EngineIpcHandler {
                         patchset_version,
                         title.as_deref(),
                         wait,
-                        timeout,
                         Some(&notify_cb),
                     )
                     .await
@@ -503,12 +494,6 @@ impl EngineIpcHandler {
                         verdict,
                         threads,
                     },
-                    Ok((_apr, Some(WaitOutcome::Suspended { approval_id }))) => {
-                        IpcResponse::Suspended {
-                            approval_id,
-                            message: "评审等待超时，已转为挂起状态".into(),
-                        }
-                    }
                     Ok((apr, None)) => IpcResponse::Ok {
                         data: serde_json::to_value(apr).unwrap_or_default(),
                     },
@@ -697,7 +682,7 @@ impl EngineIpcHandler {
                             }) = self
                                 .engine
                                 .approvals()
-                                .wait_for_resolution(&apr.approval_id, None)
+                                .wait_for_resolution(&apr.approval_id)
                                 .await
                             {
                                 review_outcome = serde_json::json!({
@@ -770,7 +755,7 @@ impl EngineIpcHandler {
                             }) = self
                                 .engine
                                 .approvals()
-                                .wait_for_resolution(&apr.approval_id, None)
+                                .wait_for_resolution(&apr.approval_id)
                                 .await
                             {
                                 review_outcome = serde_json::json!({
@@ -1838,7 +1823,7 @@ impl EngineIpcHandler {
                 lines.push("\n## 角色铁律（Executor）".into());
                 lines.push("1. 启动/恢复先运行 `zf context`（恢复模式先运行 `zf resume`）；按需用 `zf artifact read --mode summary|section` 渐进读取上游产物。".into());
                 lines.push("2. **只读金库与密钥护栏**：严禁直写 `.zeroflow/`（统一走 `zf artifact register`）；严禁读取 `.env` / 私钥 / 证书 / `credentials.json`（仅允许查 `.env.example`）。".into());
-                lines.push("3. **人工交互硬收口**：严禁纯文本提问或调用原生 `AskUserQuestion`，统一走 `zf_ask` / `zf_review_request` / `zf_permission_request`（或同源 CLI）；**收到 `suspended_waiting_human`（退出码 `5`）立即正常结束本回合等待唤醒，严禁走 `error`！**".into());
+                lines.push("3. **人工交互硬收口**：严禁纯文本提问或调用原生 `AskUserQuestion`，统一走 `zf_ask` / `zf_review_request` / `zf_permission_request`（或同源 CLI）；工具会阻塞等待人类裁决并直接返回结果，无需提前结束回合。".into());
                 lines.push("4. **证据先行**：宣称通过/完成前必须亲自运行新鲜验证命令并读全输出；重要裁决与延后次要项用 `zf ledger add` 记账。".into());
                 lines.push("5. **主动审核与完成收口**：需人工审核的交付件须由你主动发起 `zf_review_request` 获得匹配最新版本的 `approved` 审核件；完成后务必执行 `zf node finish --output <exit> --summary \"<总结>\"` 收口（退出码 `3` 当场按缺失清单补齐）；若任务因环境问题、外部依赖或人工打断而阻断，执行 `zf node block --reason \"<原因>\"` 上报阻断并结束回合。".into());
             }
@@ -2561,18 +2546,16 @@ impl EngineIpcHandler {
         }
     }
 
+    /// 发起提问或权限请求并阻塞等待人类裁决，直至人类提交裁决后返回结果。
     async fn handle_wait_approval(
         &self,
         claims: &RunTokenClaims,
         kind: ApprovalKind,
         payload: zf_contracts::model::ApprovalPayload,
-        hot_wait_ms: Option<u64>,
         resume_session_id: Option<String>,
         on_approval_created: Option<&(dyn Fn(&str) + Send + Sync)>,
     ) -> IpcResponse {
         let node_key = claims.node_key.as_deref().unwrap_or("_orchestrator");
-        // ADR-006：支持热等待窗口（由调用参数 hot_wait_ms 传入）；超时优雅挂起并返回清晰提示，由宿主审批后自动唤醒
-        let timeout: Option<Duration> = hot_wait_ms.filter(|&ms| ms > 0).map(Duration::from_millis);
         let effective_resume_id = resume_session_id.or_else(|| {
             claims
                 .agent_run_id
@@ -2593,7 +2576,6 @@ impl EngineIpcHandler {
                 kind,
                 payload,
                 effective_resume_id.as_deref(),
-                timeout,
                 Some(&notify_cb),
             )
             .await
@@ -2606,10 +2588,6 @@ impl EngineIpcHandler {
                 approval_id,
                 verdict,
                 threads,
-            },
-            Ok(WaitOutcome::Suspended { approval_id }) => IpcResponse::Suspended {
-                approval_id,
-                message: "status=suspended_waiting_human: 人类尚未在热等待窗口内回复，当前会话已安全挂起并保存恢复句柄。请立即正常结束本回合等待宿主自动唤醒，严禁走 error 出口。".into(),
             },
             Err(e) => IpcResponse::Err {
                 code: "APPROVAL_FAILED".into(),

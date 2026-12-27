@@ -9,8 +9,7 @@ use zf_contracts::model::{
     QuestionFieldType, ThreadStatus, TimeTravelForkRequest,
 };
 use zf_engine::{
-    ApprovalError, EngineError, HotWaitApprovalParams, NodeOverridePatch, RegisterArtifactParams,
-    WaitOutcome, WorkflowEngine,
+    ApprovalError, EngineError, NodeOverridePatch, RegisterArtifactParams, WaitOutcome, WorkflowEngine,
 };
 use zf_store::Store;
 
@@ -577,7 +576,7 @@ nodes:
 }
 
 #[tokio::test]
-async fn approval_hot_wait_suspend_resume_and_crash_recovery() {
+async fn approval_blocking_never_times_out_and_crash_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let root = repo_root();
     let store = Store::open(&dir.path().join("state.db")).unwrap();
@@ -602,15 +601,15 @@ nodes:
         .unwrap();
     engine.dispatch_node(flow_id, "work").unwrap();
 
-    // 场景 1: 热等待窗口内立刻解决
+    // 场景 1: 阻塞等待并在人类提交裁决后返回
     let eng_clone = engine.clone();
     let waiter = tokio::spawn(async move {
         eng_clone
-            .request_approval_with_hot_wait(HotWaitApprovalParams {
+            .request_approval_blocking(
                 flow_id,
-                node_key: "work",
-                kind: ApprovalKind::Question,
-                payload: ApprovalPayload::Question {
+                "work",
+                ApprovalKind::Question,
+                ApprovalPayload::Question {
                     questions: vec![],
                     title: "选型确认".into(),
                     prompt: "请选择加密算法".into(),
@@ -623,9 +622,9 @@ nodes:
                         default_value: Some(serde_json::json!("Ed25519")),
                     }],
                 },
-                resume_session_id: Some("claude:sess-hot"),
-                hot_wait: Duration::from_secs(2),
-            })
+                Some("claude:sess-hot"),
+                None,
+            )
             .await
             .unwrap()
     });
@@ -648,34 +647,42 @@ nodes:
         .unwrap();
     assert!(matches!(waiter.await.unwrap(), WaitOutcome::Resolved { .. }));
 
-    // 场景 2: 超出热等待窗口 -> 优雅挂起保存 resume_session_id -> 随后批准唤醒
-    let outcome = engine
-        .request_approval_with_hot_wait(HotWaitApprovalParams {
-            flow_id,
-            node_key: "work",
-            kind: ApprovalKind::Permission,
-            payload: ApprovalPayload::Permission {
-                title: "允许迁移".into(),
-                action: "db.migrate".into(),
-                resource: "local.db".into(),
-                reason: "需要建表".into(),
-            },
-            resume_session_id: Some("codex:thr_9988"),
-            hot_wait: Duration::from_millis(20),
-        })
-        .await
+    // 场景 2: 无论等待多久都不会超时挂起；等待期间保留节点状态与 resume_session_id，裁决后直接返回
+    let eng_clone = engine.clone();
+    let waiter2 = tokio::spawn(async move {
+        eng_clone
+            .request_approval_blocking(
+                flow_id,
+                "work",
+                ApprovalKind::Permission,
+                ApprovalPayload::Permission {
+                    title: "允许迁移".into(),
+                    action: "db.migrate".into(),
+                    resource: "local.db".into(),
+                    reason: "需要建表".into(),
+                },
+                Some("codex:thr_9988"),
+                None,
+            )
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!waiter2.is_finished(), "审批工具不得因等待超时自行挂起返回");
+    let pending = store
+        .list_approvals(flow_id)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.status == ApprovalStatus::Pending)
         .unwrap();
-    let susp_id = match outcome {
-        WaitOutcome::Suspended { approval_id } => approval_id,
-        _ => panic!("预期超时进入挂起"),
-    };
     let node = store.get_node(flow_id, "work").unwrap();
     assert_eq!(node.status, "waiting_for_approval");
     assert_eq!(node.resume_session_id.as_deref(), Some("codex:thr_9988"));
 
     engine
-        .submit_approval(&susp_id, ApprovalVerdict::AllowOnce)
+        .submit_approval(&pending.approval_id, ApprovalVerdict::AllowOnce)
         .unwrap();
+    assert!(matches!(waiter2.await.unwrap(), WaitOutcome::Resolved { .. }));
     assert_eq!(store.get_node(flow_id, "work").unwrap().status, "running");
 
     // 场景 3: 崩溃恢复把遗留 running 节点标记为 interrupted 并保留会话句柄
@@ -1656,7 +1663,6 @@ fn autonomy_profile_unattended_overnight_auto_expands_and_persists_resilience() 
             zf_contracts::dsl::ResiliencePolicy {
                 max_auto_retries: 3,
                 retry_backoff_secs: 5,
-                stall_timeout_secs: 600,
                 fallback_chain: vec!["codex:o3".into(), "claude-code:claude-sonnet-4".into()],
                 notify_on_blocker: true,
             },
@@ -1669,7 +1675,6 @@ fn autonomy_profile_unattended_overnight_auto_expands_and_persists_resilience() 
         zf_contracts::dsl::AutonomyProfile::UnattendedOvernight
     );
     assert_eq!(wf.resilience.max_auto_retries, 3);
-    assert_eq!(wf.resilience.stall_timeout_secs, 600);
     assert_eq!(wf.resilience.fallback_chain.len(), 2);
 
     // 2. 无人值守过夜模式下，expand_dynamic_node 应越过 PlanGate 阻塞直接展开动态子任务

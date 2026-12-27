@@ -18,5 +18,5 @@
 
 ## 4. `dynamic: true` 动态裂化与 PlanGate
 - 上游计划产物（内嵌 `zeroflow-plan/v1` YAML 块）就绪后，调用 `zf dynamic expand --target <node>`；
-- 若容器开启 `approve_plan_before_expand: true`，命令会返回挂起状态（退出码 `5`），立即正常结束回合等待人类在工作台审批并点燃子图；
+- 若容器开启 `approve_plan_before_expand: true`，命令会阻塞等待人类在工作台审批并点燃子图，批准后直接返回子图状态；
 - 动态子工作流开启 `worktree: isolated` 时，各子任务在独立 Git Worktree 中并行执行，避免互相覆盖。

@@ -505,7 +505,7 @@ edges:
 }
 
 #[tokio::test]
-async fn mcp_ask_strict_schema_hot_wait_suspend_and_cancel() {
+async fn mcp_ask_blocks_until_resolved_and_cancel() {
     let dir = tempfile::tempdir().unwrap();
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -561,8 +561,8 @@ nodes:
     .await
     .unwrap();
 
-    // 1. 测试热等待超时优雅挂起（hot_wait_ms=60）
-    let suspend_req = format!(
+    // 1. 即使传入已废弃的 hot_wait_ms 字段，zf_ask 仍持续阻塞直至人类提交裁决
+    let ask_req = format!(
         "{}\n",
         serde_json::json!({
             "jsonrpc": "2.0",
@@ -584,80 +584,48 @@ nodes:
             }
         })
     );
-    let mut suspend_out = Vec::new();
-    run_mcp_loop(
-        BufReader::new(suspend_req.as_bytes()),
-        &mut suspend_out,
-        endpoint.clone(),
-        exec_token.clone(),
-    )
-    .await
-    .unwrap();
-    let suspend_str = String::from_utf8(suspend_out).unwrap();
-    assert!(suspend_str.contains(r#""isError":false"#), "{suspend_str}");
-    assert!(suspend_str.contains("suspended_waiting_human"), "{suspend_str}");
-
-    // 2. 测试人类在热等待窗口内提交回答，阻塞调用立即拿到答案返回
-    let eng_bg = engine.clone();
-    let store_bg = store.clone();
-    tokio::spawn(async move {
-        loop {
-            let pending: Vec<_> = store_bg
-                .list_approvals(flow_id)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|a| a.kind == ApprovalKind::Question && a.status == ApprovalStatus::Pending)
-                .collect();
-            if pending.len() >= 2 {
-                let latest = pending.last().unwrap();
-                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-                eng_bg
-                    .submit_approval(
-                        &latest.approval_id,
-                        ApprovalVerdict::Answered {
-                            answers: serde_json::json!({ "auth_mode": "JWT (推荐)" }),
-                            notes: Default::default(),
-                        },
-                    )
-                    .unwrap();
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+    let ep_bg = endpoint.clone();
+    let tok_bg = exec_token.clone();
+    let ask_task = tokio::spawn(async move {
+        let mut out = Vec::new();
+        run_mcp_loop(BufReader::new(ask_req.as_bytes()), &mut out, ep_bg, tok_bg)
+            .await
+            .unwrap();
+        String::from_utf8(out).unwrap()
     });
-
-    let resolve_req = format!(
-        "{}\n",
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 102,
-            "method": "tools/call",
-            "params": {
-                "name": "zf_ask",
-                "arguments": {
-                    "title": "二次确认",
-                    "prompt": "请确认最终选型",
-                    "questions": [{
-                        "key": "auth_mode",
-                        "label": "鉴权方式",
-                        "type": "single_select",
-                        "options": ["JWT (推荐)", "Session Cookie"]
-                    }],
-                    "hot_wait_ms": 5000
-                }
-            }
-        })
+    let wait_created = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < wait_created {
+        if store
+            .list_approvals(flow_id)
+            .unwrap_or_default()
+            .iter()
+            .any(|a| a.kind == ApprovalKind::Question && a.status == ApprovalStatus::Pending)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        !ask_task.is_finished(),
+        "zf_ask 不得因旧 hot_wait_ms 超窗提前返回"
     );
-    let mut resolve_out = Vec::new();
-    run_mcp_loop(
-        BufReader::new(resolve_req.as_bytes()),
-        &mut resolve_out,
-        endpoint.clone(),
-        exec_token.clone(),
-    )
-    .await
-    .unwrap();
-    let resolve_str = String::from_utf8(resolve_out).unwrap();
+    let ask_apr = store
+        .list_approvals(flow_id)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.kind == ApprovalKind::Question && a.status == ApprovalStatus::Pending)
+        .unwrap();
+    engine
+        .submit_approval(
+            &ask_apr.approval_id,
+            ApprovalVerdict::Answered {
+                answers: serde_json::json!({ "auth_mode": "JWT (推荐)" }),
+                notes: Default::default(),
+            },
+        )
+        .unwrap();
+    let resolve_str = ask_task.await.unwrap();
     assert!(resolve_str.contains(r#""isError":false"#), "{resolve_str}");
     assert!(resolve_str.contains("JWT (推荐)"), "{resolve_str}");
 
@@ -686,8 +654,7 @@ nodes:
                         "key": "confirm",
                         "label": "继续吗",
                         "type": "confirm"
-                    }],
-                    "hot_wait_ms": 60000
+                    }]
                 }
             }
         })
@@ -817,7 +784,7 @@ edges:
     .unwrap();
     assert!(matches!(reg_resp, IpcResponse::Ok { .. }));
 
-    // 1. 省略 title 调用 zf_permission_request，验证自动派生标题并在批准后回到 Running
+    // 1. 省略 title 调用 zf_permission_request，验证自动派生标题、阻塞等待裁决并在批准后返回
     let perm_req = format!(
         "{}\n",
         serde_json::json!({
@@ -829,49 +796,56 @@ edges:
                 "arguments": {
                     "action": "shell.exec",
                     "resource": "cargo test",
-                    "reason": "运行测试",
-                    "hot_wait_ms": 20
+                    "reason": "运行测试"
                 }
             }
         })
     );
-    let mut perm_out = Vec::new();
-    run_mcp_loop(
-        BufReader::new(perm_req.as_bytes()),
-        &mut perm_out,
-        endpoint.clone(),
-        exec_token.clone(),
-    )
-    .await
-    .unwrap();
-    let perm_str = String::from_utf8(perm_out).unwrap();
-    assert!(
-        perm_str.contains(r#""isError":false"#),
-        "permission_request failed: {perm_str}"
-    );
-    assert!(
-        perm_str.contains("suspended_waiting_human"),
-        "expected suspend status: {perm_str}"
-    );
-
-    let perm_apr = store
-        .list_approvals(flow_id)
-        .unwrap()
-        .into_iter()
-        .find(|a| a.kind == ApprovalKind::Permission && a.status == ApprovalStatus::Pending)
-        .expect("应存在待处理的 Permission 审批单");
+    let ep_bg = endpoint.clone();
+    let tok_bg = exec_token.clone();
+    let perm_task = tokio::spawn(async move {
+        let mut out = Vec::new();
+        run_mcp_loop(BufReader::new(perm_req.as_bytes()), &mut out, ep_bg, tok_bg)
+            .await
+            .unwrap();
+        String::from_utf8(out).unwrap()
+    });
+    let wait_created = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut perm_apr = None;
+    while tokio::time::Instant::now() < wait_created {
+        perm_apr = store
+            .list_approvals(flow_id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|a| a.kind == ApprovalKind::Permission && a.status == ApprovalStatus::Pending);
+        if perm_apr.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let perm_apr = perm_apr.expect("应存在待处理的 Permission 审批单");
     match &perm_apr.payload {
         ApprovalPayload::Permission { title, .. } => {
             assert_eq!(title, "权限申请: shell.exec");
         }
         other => panic!("unexpected payload: {other:?}"),
     }
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(
+        !perm_task.is_finished(),
+        "zf_permission_request 必须阻塞等待人类裁决"
+    );
     engine
         .submit_approval(
             &perm_apr.approval_id,
             ApprovalVerdict::Approve { summary: None },
         )
         .unwrap();
+    let perm_str = perm_task.await.unwrap();
+    assert!(
+        perm_str.contains(r#""isError":false"#),
+        "permission_request failed: {perm_str}"
+    );
 
     // 2. 调用 zf_review_request (no_wait=true)，验证短名自动补齐 clarify.prd
     let review_req = format!(

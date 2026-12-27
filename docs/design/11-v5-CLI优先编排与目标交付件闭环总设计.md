@@ -52,7 +52,7 @@ flowchart TB
         NodeAgent -.->|"可选扩展"| ExtMCP
         Hooks -.->|"实时拦截 .zeroflow / 原生Ask / 非zf Shell"| NodeAgent
         RunCLI <--> Vault
-        UiMCP <-->|"15s progress 心跳 / 超窗退出码 5 挂起唤醒"| ReviewUI
+        UiMCP <-->|"15s progress 心跳 / 阻塞等待裁决"| ReviewUI
     end
 
     subgraph Loop["阶段 C：标准交付闭环 (工具只检查不代决策)"]
@@ -93,7 +93,7 @@ flowchart TB
 | `2` | CLI 参数或输入语法错误 | 根据 stderr 修正参数重试 |
 | `3` | 客观检查未通过 / 被打回（如 `zf node finish` 缺交付件或审核未过、`zf wf lint` 存在错误） | 按返回的结构化缺失/问题清单当场补齐后重新提交 |
 | `4` | RBAC 权限或子工作流作用域越权 | 停止越权操作，遵循自身 `scope` 边界 |
-| `5` | 长时审批挂起（`suspended_waiting_human`） | **立即正常结束本回合等待宿主自动唤醒，严禁走 `error` 出口** |
+| `5` | 操作已提交人工审批（如运行期改图补丁） | 等待审批中心批准后自动事务应用；严禁重复提交 |
 
 - **角色感知帮助**：`zf help` 检测到 `ZF_RUN_TOKEN` 时，在顶部优先展示当前角色有权调用的命令速查。
 
@@ -193,7 +193,7 @@ sequenceDiagram
 
     opt 节点涉及人工审核 (human_review.required / review_required)
         A->>R: 登记交付件后主动发起审核 (指定 artifact & version)
-        R->>H: 推送审批单 + 15s progress 心跳 (CLI 兜底超窗退出码 5 挂起)
+        R->>H: 推送审批单 + 15s progress 心跳 (阻塞等待人类裁决)
         H->>E: 提交 Approve / Request Changes / Comment + 行内批注
         E->>E: 固化不可变人工审核交付件 .zf-reviews/*.md (绑定 version + blake3)
         E-->>A: 返回裁决与批注 (若需修改, Agent 登记新版本并重新发起审核)

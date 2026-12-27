@@ -122,8 +122,6 @@ pub struct ExecEnvSpec<'a> {
     pub playbook_lessons: &'a [zf_contracts::model::PlaybookLesson],
     pub node_contract: Option<&'a NodeContractContext>,
     pub resume_session_id: Option<String>,
-    pub timeout_ms: u64,
-    pub semantic_inactivity_ms: u64,
 }
 
 /// 已装配完成的隔离执行环境句柄（Drop 时自动清理临时目录）。
@@ -711,8 +709,6 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
-            timeout_ms: 60_000,
-            semantic_inactivity_ms: 30_000,
         })
         .unwrap();
 
@@ -811,8 +807,6 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
-            timeout_ms: 60_000,
-            semantic_inactivity_ms: 30_000,
         })
         .unwrap();
 
@@ -927,8 +921,6 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
-            timeout_ms: 60_000,
-            semantic_inactivity_ms: 30_000,
         })
         .unwrap();
 
@@ -983,8 +975,6 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
-            timeout_ms: 60_000,
-            semantic_inactivity_ms: 30_000,
         })
         .unwrap();
         assert!(
@@ -1021,8 +1011,6 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
-            timeout_ms: 60_000,
-            semantic_inactivity_ms: 30_000,
         })
         .unwrap();
         let env_val = prep_guarded

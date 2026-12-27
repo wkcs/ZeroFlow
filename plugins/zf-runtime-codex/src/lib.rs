@@ -1867,8 +1867,6 @@ mod tests {
                 zf_bin_path: "/bin/zf".into(),
             },
             resume_session_id: None,
-            timeout_ms: 60_000,
-            semantic_inactivity_ms: 30_000,
         };
 
         let user_cfg_before = std::fs::read_to_string(fake_user_home.join("config.toml")).unwrap();
@@ -1981,8 +1979,6 @@ mod tests {
                 zf_bin_path: "/bin/zf".into(),
             },
             resume_session_id: None,
-            timeout_ms: 60_000,
-            semantic_inactivity_ms: 30_000,
         };
 
         let prepared = prepare_codex_overlay_and_args(&req, Some(fake_user_home)).unwrap();
@@ -2082,8 +2078,6 @@ mod tests {
                 zf_bin_path: String::new(),
             },
             resume_session_id: None,
-            timeout_ms: 60_000,
-            semantic_inactivity_ms: 30_000,
         };
 
         let parent_dir: PathBuf;
@@ -2136,8 +2130,6 @@ mod tests {
                 zf_bin_path: "/bin/zf".into(),
             },
             resume_session_id: None,
-            timeout_ms: 60_000,
-            semantic_inactivity_ms: 30_000,
         };
 
         let (method_ro, thread_ro) = build_codex_thread_request(&base_req);
@@ -2243,8 +2235,6 @@ done
                 zf_bin_path: "/bin/zf".into(),
             },
             resume_session_id: None,
-            timeout_ms: 15_000,
-            semantic_inactivity_ms: 10_000,
         };
 
         let session = AgentSession::local(CodexSession {
@@ -2369,8 +2359,6 @@ done
                 zf_bin_path: "/bin/zf".into(),
             },
             resume_session_id: None,
-            timeout_ms: 15_000,
-            semantic_inactivity_ms: 10_000,
         };
 
         let session = AgentSession::local(CodexSession {
@@ -2427,8 +2415,6 @@ done
                 zf_bin_path: String::new(),
             },
             resume_session_id: None,
-            timeout_ms: 60_000,
-            semantic_inactivity_ms: 30_000,
         };
 
         let err = prepare_codex_overlay_and_args(&req, Some(bad_source.clone()));
@@ -2508,8 +2494,6 @@ done
                 zf_bin_path: "/bin/zf".into(),
             },
             resume_session_id: None,
-            timeout_ms: 15_000,
-            semantic_inactivity_ms: 10_000,
         };
 
         let session = Arc::new(CodexSession {

@@ -32,7 +32,7 @@ digraph zf_orchestrator_loop {
     accept [label="zf node accept --target <node> --output <exit>"];
     has_ready [label="当前 scope 有 ready 节点?" shape=diamond];
     is_dyn [label="该节点 dynamic: true?" shape=diamond];
-    expand [label="运行 zf dynamic expand --target <node>\n(PlanGate 退出码 5 则等待唤醒)"];
+    expand [label="运行 zf dynamic expand --target <node>\n(PlanGate 阻塞等待审批后返回)"];
     is_end [label="该节点是当前 scope 的 end?" shape=diamond];
     dispatch [label="瘦编排异步派发:\nzf dispatch run --target <node> --brief \"4段配方\""];
     wait_turn [label="结束本回合等待子节点完成回报" shape=doublecircle];
@@ -105,7 +105,7 @@ digraph zf_orchestrator_loop {
 ### 5. 作用域隔离与收口红线
 - **顶层总编排**（`caller.scope == null`）：管理顶层节点；顶层 `end` 完成后运行 `zf flow archive --summary "<总结>"`（自动生成开发档案 `journal/`）。
 - **子工作流编排**（`caller.scope != null`）：严格限定在 `scope/*` 内操作；**绝对禁止调用 `zf flow archive` 或 `zf graph patch`**！`<scope>/end` 收敛后必须运行 **`zf node finish --output next --summary "<总结>"`** 向直接上级汇报。
-- 遇到 `dynamic: true` 节点时，运行 `zf dynamic expand --target <node>`（格式见 `references/plan-schema.md`）；若触发 PlanGate 挂起（退出码 `5`），立即结束回合等待人类批准。
+- 遇到 `dynamic: true` 节点时，运行 `zf dynamic expand --target <node>`（格式见 `references/plan-schema.md`）；若触发 PlanGate，命令会阻塞等待人类批准后直接返回子图状态。
 - 若工作流节点自身遇到无法自行解决的阻断（环境问题、外部依赖等），执行 `zf node block --reason "<阻断原因>"` 向直接上级上报阻断。
 
 ---

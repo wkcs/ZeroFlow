@@ -82,9 +82,9 @@
 
 ---
 
-## 5. 作用域化语义失活看门狗（`SemanticInactivityTimeout`）
+## 5. 节点执行无看门狗时长限制
 
-区分“正在运行编译/测试”与“底层进程卡死”：
-- 仅在收到有效语义事件（`ThinkingDelta`、`TextDelta`、`ToolStarted`、`ToolFinished`、`Usage`）时重置失活计时器；
-- **精准作用域暂停（v3 修复）**：仅当 **本节点自身 `(flow_id, node_key)`** 存在活跃人工审批等待时暂停看门狗计时，绝不使用跨工作流全局的 `has_active_waiters()`；
-- 触发失活超时后，先发送 `interrupt()` 探测，超时不响应则释放 `own<agent-session>` 强杀进程并保留 `resume_session_id` 将节点置为 `Interrupted`（或触发节点退避重试），通知编排 Agent 处理。
+- 节点 Agent 执行不再设置语义失活超时（`SemanticInactivityTimeout`）或总时长看门狗（原 1800s），也不再有 `stall_timeout_secs` / `node_inactivity_timeout` 配置；
+- 事件流消费循环仅响应主动取消（`interrupt()`，来自人工暂停、节点/工作流停止或编排取消）与事件流解码错误；失败后仍按容错策略对事件流/运行时错误执行退避重试；
+- 节点/会话在人工停止或进程重启后保留 `resume_session_id`，用于断点恢复；
+- `zeroflow:runtime` 的执行请求契约（`exec-request`）不再携带 `timeout-ms` 与 `semantic-inactivity-ms` 字段。

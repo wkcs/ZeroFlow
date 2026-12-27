@@ -3748,7 +3748,6 @@ export const mockBackend = {
       model_id: "gpt-5-codex",
       status: "running",
       elapsed_secs: 48,
-      stall_timeout_secs: 300,
       attempts: 1,
       rework_count: 0,
       autonomy_profile: "standard",

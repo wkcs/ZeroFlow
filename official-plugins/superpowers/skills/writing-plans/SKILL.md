@@ -170,4 +170,4 @@ git commit -m "add specific feature"
 ## ZeroFlow 工作流集成
 
 - **动态 DAG 代码块：** 在计划末尾附带一个 `zeroflow-plan` 围栏代码块（`schema: zeroflow/v1`，`tasks:` 列表中包含唯一的 `id`、无环的 `depends_on`，以及 `inputs.scope` / `inputs.acceptance` / `inputs.verify_cmd`），以便 `sdd-execute` 能够将相互独立的任务展开到隔离的 Git worktree 中并行执行。
-- **审批与交接：** 调用 `zf_review_request`（或 `zf review request --artifact impl-plan`）。遇到退出码 `5` 时，结束当前轮次并等待人类审批。一旦获得批准，调用 `zf node finish --output next --summary "..."` —— ZeroFlow 会自动推进到 `sdd-execute`。
+- **审批与交接：** 调用 `zf_review_request`（或 `zf review request --artifact impl-plan`），工具会阻塞等待人类审批并直接返回结果。一旦获得批准，调用 `zf node finish --output next --summary "..."` —— ZeroFlow 会自动推进到 `sdd-execute`。
