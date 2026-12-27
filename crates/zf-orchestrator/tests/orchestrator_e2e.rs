@@ -965,7 +965,7 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
 }
 
 #[tokio::test]
-async fn manual_node_interrupt_does_not_wake_orchestrator_or_retry() {
+async fn manual_node_interrupt_writes_human_block_and_notifies_parent_without_retry() {
     use zf_contracts::ipc::{IpcCommand, IpcEnvelope, IpcResponse};
     use zf_contracts::model::{
         ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict, QuestionField,
@@ -1183,24 +1183,44 @@ nodes:
     let stopped_node = orch.interrupt_node(flow_id, "clarify").await.unwrap();
     assert_eq!(stopped_node.status, "interrupted");
 
-    // 留出充足时间让后台任务收尾，验证状态保持 interrupted 且编排 Agent 未被唤醒
+    // 留出充足时间让后台任务收尾：节点/会话保持 interrupted，工具自动写入 human 阻断标记，
+    // 并向上级编排发送 node_blocked 通知；绝不发送自动完成/失败通知，也不触发重试。
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(store.get_node(flow_id, "clarify").unwrap().status, "interrupted");
     assert_eq!(
         store.get_agent_session(&receipt.run_id).unwrap().status,
         "interrupted"
     );
+    let block = store
+        .get_node_block(flow_id, "clarify")
+        .unwrap()
+        .expect("人工打断必须自动写入 node_blocks 阻断标记");
+    assert_eq!(block.source, "human");
+    assert!(block.reason.contains("用户主动停止节点"));
     let msgs = store.list_agent_messages(flow_id, None).unwrap();
-    assert!(
-        msgs.is_empty(),
-        "人工停止节点后绝不应向编排 Agent 发送任何自动完成通知，实际消息: {msgs:?}"
+    assert_eq!(
+        msgs.len(),
+        1,
+        "人工打断后应仅向上级编排发送 1 条 node_blocked 通知，实际消息: {msgs:?}"
     );
+    let blocked_msg = &msgs[0];
+    assert_eq!(blocked_msg.kind, "agent_message");
+    assert_eq!(blocked_msg.from_node_key, "clarify");
+    assert_eq!(blocked_msg.to_node_key, "_orchestrator");
+    assert_eq!(blocked_msg.metadata["source"], "node_blocked");
+    assert_eq!(blocked_msg.metadata["exit_status"], "blocked");
+    assert_eq!(blocked_msg.metadata["block_source"], "human");
+    assert_eq!(blocked_msg.metadata["block_reason"], "用户主动停止节点");
+    assert!(blocked_msg.content.contains("用户主动停止节点"));
+    assert!(blocked_msg.content.contains("严禁"));
+    assert!(!blocked_msg.content.contains("自动验收通过"));
+    assert!(!blocked_msg.content.contains("zf dispatch complete"));
     let orch_transcripts = store
         .list_transcript_items(flow_id, Some("orchestrator"), None)
         .unwrap();
     assert!(
-        orch_transcripts.is_empty(),
-        "人工停止节点后绝不应唤醒编排 Agent，实际对话记录: {orch_transcripts:?}"
+        !orch_transcripts.is_empty(),
+        "人工打断后应发送阻断通知唤醒上级编排 Agent"
     );
 
     ipc_srv.shutdown();
@@ -2815,7 +2835,8 @@ async fn sub_orchestrator_waits_for_children_without_notifying_parent_and_suppor
         "顶层总编排不应被误唤醒"
     );
 
-    // 停止处于 waiting_children 的外层子编排 dev-tasks，应级联中止整棵子树并仍不唤醒总编排
+    // 停止处于 waiting_children 的外层子编排 dev-tasks，应级联中止整棵子树，
+    // 并仅向顶层总编排发送 1 条 dev-tasks 的 node_blocked 通知（不产生逐级回环通知）
     let stopped = orch.interrupt_node(flow_id, "dev-tasks").await.unwrap();
     assert_eq!(stopped.status, "interrupted");
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2824,7 +2845,23 @@ async fn sub_orchestrator_waits_for_children_without_notifying_parent_and_suppor
         let s = store.latest_agent_session_for_node(flow_id, nk).unwrap().unwrap();
         assert_eq!(s.status, "interrupted", "会话 {nk} 应被级联标记为 interrupted");
     }
-    assert!(store.list_agent_messages(flow_id, None).unwrap().is_empty());
+    let block = store
+        .get_node_block(flow_id, "dev-tasks")
+        .unwrap()
+        .expect("人工打断子编排必须写入 human 阻断标记");
+    assert_eq!(block.source, "human");
+    let blocked_msgs = store.list_agent_messages(flow_id, None).unwrap();
+    assert_eq!(
+        blocked_msgs.len(),
+        1,
+        "级联中止只应产生 1 条外层子编排的 node_blocked 通知，实际: {:?}",
+        blocked_msgs.iter().map(|m| (&m.kind, &m.from_node_key, &m.to_node_key)).collect::<Vec<_>>()
+    );
+    let msg = &blocked_msgs[0];
+    assert_eq!(msg.from_node_key, "dev-tasks");
+    assert_eq!(msg.to_node_key, "_orchestrator");
+    assert_eq!(msg.metadata["source"], "node_blocked");
+    assert_eq!(msg.metadata["block_source"], "human");
 
     ipc_srv.shutdown();
     if let Ok(host) = Arc::try_unwrap(zpf_host) {
@@ -3393,6 +3430,327 @@ nodes:
         Some("session-picked-model"),
         "节点实际执行的会话记录必须与发起会话使用同一模型"
     );
+
+    ipc_srv.shutdown();
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}
+
+/// 验证 `zf node block` 全链路：
+/// 1. 节点 Agent 主动上报阻断（环境问题等）→ 节点置为 `blocked`、写入 `node_blocks`（source=agent）并清除旧完成标记；
+/// 2. 直接上级编排收到 `node_blocked` 通知（含阻断原因、严禁 accept、不反复重试），且不触发续跑提醒/`incomplete_exit`/`auto_failure`；
+/// 3. `blocked` 状态下 `zf node finish` 与 `zf node accept` 均被拒绝；
+/// 4. 阻断解除后 `zf dispatch resume` 可恢复执行并清除阻断标记。
+#[tokio::test]
+async fn node_block_reports_to_parent_rejects_completion_and_resumes_after_unblock() {
+    use chrono::Utc;
+    use zf_contracts::ipc::{IpcCommand, IpcEnvelope, IpcResponse};
+    use zf_contracts::model::{RunRole, RunTokenClaims};
+    use zf_host::send_ipc_request;
+    use zf_orchestrator::OrchestratorIpcHandler;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("host.db")).unwrap();
+    let engine =
+        WorkflowEngine::new("ws-block", "BlockCheck", dir.path(), &root, store.clone()).unwrap();
+    let wf_yaml = r#"
+schema: zeroflow/v1
+id: node-block-e2e
+name: 节点阻断上报与恢复测试
+version: 1.0.0
+orchestrator:
+  agent: builtins/agents/orchestrator.md
+  runtime: stub
+  model: stub/v1
+shared:
+  runtime: stub
+  model: stub/v1
+nodes:
+  - id: start
+    order: 0
+    name: 开始
+    kind: start
+  - id: work
+    order: 1
+    name: 环境巡检任务
+    kind: task
+    agent: zf.core/worker
+    runtime: stub
+    model: stub/v1
+  - id: end
+    order: 2
+    name: 结束
+    kind: end
+edges:
+  - id: e1
+    source: start
+    source_output: next
+    target: work
+  - id: e2
+    source: work
+    source_output: next
+    target: end
+"#;
+    let flow_id = "flow-node-block";
+    engine
+        .start_flow(flow_id, wf_yaml, serde_json::json!({}))
+        .unwrap();
+
+    let zpf_dir = dir.path().join("zpf_block");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = boot_test_host(&zpf_dir, &root).await;
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("node-block-e2e");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-block",
+    );
+    let mut ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer.clone(),
+        Arc::new(OrchestratorIpcHandler::new(orch.clone())),
+    )
+    .await
+    .unwrap();
+
+    let root_sess = orch
+        .ensure_root_orchestrator_session(flow_id, "stub", Some("stub/v1"), None)
+        .unwrap();
+    let root_tok = signer
+        .sign(&RunTokenClaims {
+            token_id: "tok-block-orch".into(),
+            role: RunRole::Orchestrator,
+            workspace_id: "ws-block".into(),
+            flow_id: flow_id.into(),
+            node_key: Some("_orchestrator".into()),
+            agent_run_id: Some(root_sess.run_id.clone()),
+            parent_run_id: None,
+            allowed_artifacts: Vec::new(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        })
+        .unwrap();
+
+    let block_reason = "缺少外部依赖 Redis 服务不可达";
+    let disp_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: root_tok.clone(),
+            command: IpcCommand::DispatchRun {
+                target: "work".into(),
+                brief: format!("[SIM:BLOCK:{block_reason}]"),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let run_id = match disp_resp {
+        IpcResponse::Ok { data } => data["run_id"].as_str().unwrap().to_string(),
+        other => panic!("dispatch failed: {other:?}"),
+    };
+
+    wait_until("node_blocked notification delivered to parent orchestrator", || {
+        store
+            .get_node(flow_id, "work")
+            .is_ok_and(|n| n.status == "blocked")
+            && store
+                .list_agent_messages(flow_id, Some(&run_id))
+                .unwrap_or_default()
+                .iter()
+                .any(|m| {
+                    m.to_run_id == root_sess.run_id
+                        && m.metadata["source"] == "node_blocked"
+                        && m.delivery_status == "delivered_resumed"
+                })
+    })
+    .await;
+
+    // 留出后台收尾时间，确认 blocked 不会触发 nudge / incomplete_exit / auto_failure，也不会被覆写为 failed
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let node = store.get_node(flow_id, "work").unwrap();
+    assert_eq!(node.status, "blocked", "上报阻断后节点必须保持 blocked");
+    let sess = store.get_agent_session(&run_id).unwrap();
+    assert_eq!(sess.status, "blocked", "上报阻断后会话必须收口为 blocked");
+
+    let block = store
+        .get_node_block(flow_id, "work")
+        .unwrap()
+        .expect("zf node block 必须写入 node_blocks 阻断标记");
+    assert_eq!(block.source, "agent");
+    assert_eq!(block.reason, block_reason);
+    assert_eq!(block.parent_orchestrator, "_orchestrator");
+
+    let msgs = store.list_agent_messages(flow_id, None).unwrap();
+    assert_eq!(msgs.len(), 1, "阻断后仅应有 1 条 node_blocked 通知，实际: {msgs:?}");
+    let blocked_msg = &msgs[0];
+    assert_eq!(blocked_msg.kind, "agent_message");
+    assert_eq!(blocked_msg.from_node_key, "work");
+    assert_eq!(blocked_msg.to_run_id, root_sess.run_id);
+    assert_eq!(blocked_msg.metadata["source"], "node_blocked");
+    assert_eq!(blocked_msg.metadata["exit_status"], "blocked");
+    assert_eq!(blocked_msg.metadata["block_reason"], block_reason);
+    assert_eq!(blocked_msg.metadata["block_source"], "agent");
+    assert!(blocked_msg.content.contains(block_reason));
+    assert!(blocked_msg.content.contains("严禁"));
+    assert!(blocked_msg.content.contains("不要反复重试"));
+    assert!(
+        blocked_msg.content.contains(&format!(
+            "zf dispatch resume --target work --session {run_id}"
+        )),
+        "阻断通知必须给出恢复命令，实际: {}",
+        blocked_msg.content
+    );
+    assert!(!blocked_msg.content.contains("自动验收通过"));
+    assert!(!blocked_msg.content.contains("zf dispatch complete"));
+    assert!(
+        !msgs.iter().any(|m| matches!(
+            m.kind.as_str(),
+            "auto_completion" | "auto_failure" | "incomplete_exit" | "auto_finish_nudge"
+        )),
+        "阻断会话不得触发续跑提醒/未收口退出/自动失败消息，实际: {msgs:?}"
+    );
+
+    // AgentInspect 应明确暴露 blocked 退出分类
+    let inspect_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: root_tok.clone(),
+            command: IpcCommand::AgentInspect {
+                session: run_id.clone(),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    match inspect_resp {
+        IpcResponse::Ok { data } => {
+            assert_eq!(data["exit_status"], "blocked");
+            assert_eq!(data["exit_status_label"], "任务阻断");
+        }
+        other => panic!("AgentInspect failed: {other:?}"),
+    }
+
+    let exec_tok = signer
+        .sign(&RunTokenClaims {
+            token_id: "tok-block-work".into(),
+            role: RunRole::Executor,
+            workspace_id: "ws-block".into(),
+            flow_id: flow_id.into(),
+            node_key: Some("work".into()),
+            agent_run_id: Some(run_id.clone()),
+            parent_run_id: Some(root_sess.run_id.clone()),
+            allowed_artifacts: Vec::new(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        })
+        .unwrap();
+
+    // blocked 状态下 `zf node finish` 必须被拒绝
+    let finish_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: exec_tok.clone(),
+            command: IpcCommand::NodeReport {
+                output: "next".into(),
+                summary: "误报完成".into(),
+                artifacts: vec![],
+                metadata: serde_json::json!({}),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    match finish_resp {
+        IpcResponse::Err { code, message } => {
+            assert_eq!(code, "NODE_REPORT_FAILED");
+            assert!(
+                message.contains("blocked") && message.contains(block_reason),
+                "finish 拒绝信息应说明阻断状态与原因，实际: {message}"
+            );
+        }
+        other => panic!("blocked 节点调用 zf node finish 必须被拒绝: {other:?}"),
+    }
+
+    // blocked 状态下 `zf node accept` 也必须被拒绝
+    let accept_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: root_tok.clone(),
+            command: IpcCommand::NodeComplete {
+                target: "work".into(),
+                output: "next".into(),
+                summary: Some("误判完成".into()),
+                wait_for_review: false,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(accept_resp, IpcResponse::Err { .. }),
+        "blocked 节点调用 zf node accept 必须被拒绝: {accept_resp:?}"
+    );
+
+    // 阻断解除后通过 zf dispatch resume 恢复执行并清除阻断标记
+    let resume_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: root_tok.clone(),
+            command: IpcCommand::DispatchResume {
+                target: "work".into(),
+                session_id: Some(run_id.clone()),
+                message: Some("[SIM:REPORT:next:依赖已恢复，任务完成]".into()),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(resume_resp, IpcResponse::Ok { .. }),
+        "blocked 节点应支持 dispatch resume 恢复: {resume_resp:?}"
+    );
+
+    wait_until("resumed node reported completion", || {
+        store
+            .get_node_report(flow_id, "work")
+            .is_ok_and(|r| r.is_some())
+            && store
+                .get_agent_session(&run_id)
+                .is_ok_and(|s| s.status == "completed")
+    })
+    .await;
+
+    assert!(
+        store.get_node_block(flow_id, "work").unwrap().is_none(),
+        "恢复执行后必须清除阻断标记"
+    );
+    let report = store.get_node_report(flow_id, "work").unwrap().unwrap();
+    assert_eq!(report.output, "next");
+    assert!(report.summary.contains("任务完成"));
+
+    // 编排审阅后放行节点
+    let accept_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: root_tok,
+            command: IpcCommand::NodeComplete {
+                target: "work".into(),
+                output: "next".into(),
+                summary: Some("阻断解除并验收通过".into()),
+                wait_for_review: false,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(accept_resp, IpcResponse::Ok { .. }),
+        "恢复后验收应成功: {accept_resp:?}"
+    );
+    assert_eq!(store.get_node(flow_id, "work").unwrap().status, "completed");
 
     ipc_srv.shutdown();
     if let Ok(host) = Arc::try_unwrap(zpf_host) {

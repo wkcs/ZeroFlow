@@ -199,6 +199,12 @@ pub enum IpcCommand {
         #[serde(default)]
         metadata: serde_json::Value,
     },
+    /// 节点 Agent 上报当前任务被阻断（环境问题、外部依赖或无法继续执行），使上级编排停止误判与反复重试
+    NodeBlock {
+        reason: String,
+        #[serde(default)]
+        metadata: serde_json::Value,
+    },
     Ask {
         payload: ApprovalPayload,
         hot_wait_ms: Option<u64>,
@@ -688,6 +694,7 @@ pub fn cmd_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::ArtifactInspect { .. } => "artifact.inspect",
         IpcCommand::NodeInfo { .. } => "node.info",
         IpcCommand::NodeReport { .. } => "node.report",
+        IpcCommand::NodeBlock { .. } => "node.block",
         IpcCommand::Ask { .. } => "approval.ask",
         IpcCommand::PermissionRequest { .. } => "approval.permission",
         IpcCommand::ReviewSubmit { .. } => "approval.review_submit",

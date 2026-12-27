@@ -160,6 +160,7 @@ tools_policy:
 | 4 | `zf review status` | `[--artifact <name>] [--target <node>]` 查询人工审核交付件及版本绑定有效性（`approved`/`stale`/`pending`/`missing`） | 仅自身 | 仅 `<scope>/*` | 全部 |
 | 5 | `zf node check` | `[--target <node>]` 只读预检查交付件、子工作流与审核件完备性（不生成完成件、不通知上级） | 仅自身 | 仅 `<scope>` | 全部 |
 | 6 | **`zf node finish`** | `--output <exit> (--summary <txt> \| --summary-file <p> \| --summary-stdin)` 主动触发检查；失败返回退出码 `3` 打回，通过则生成 `.zf-completion.md/.json` 并通知上级编排 | 仅自身 | 仅自身 `<scope>` | 拒绝 |
+| 6b | **`zf node block`** | `--reason <txt> [--metadata-json <json>]` 上报当前任务被阻断（环境问题、外部依赖或无法继续执行）；节点置为 `blocked` 并写入 `node_blocks`，向直接上级发送 `node_blocked` 通知（含阻断原因、严禁 accept 与反复重试）；人工打断由工具自动标记 `source=human` 阻断 | 仅自身 | 仅自身 `<scope>` | 拒绝 |
 | 7 | `zf flow status` | `[--scope <wf>] [--events <n>]` 查询拓扑、`ready_nodes`、会话 `exit_status`、完成交付件摘要与待办审批 | 拒绝 | 仅 `<scope>/*` | 全部 |
 | 8 | `zf flow note` | `--append <txt>` 向 `README.md` 编排决策备注区追加记录 | 拒绝 | 允许 | 允许 |
 | 9 | `zf dispatch run\|resume\|cancel` | `--target <node> [--brief / --message / --session]` 异步派发、唤醒续跑或中止节点 | 拒绝 | 仅 `<scope>/*` | 全部 |

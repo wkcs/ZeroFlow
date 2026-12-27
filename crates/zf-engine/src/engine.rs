@@ -28,8 +28,8 @@ use zf_contracts::plan::{
     PlanError,
 };
 use zf_store::{
-    ApprovalRecord, ArtifactVersionRecord, EdgeRecord, FlowRecord, NodeRecord, NodeReportRecord,
-    Store, StoreError, WorkspaceRecord,
+    ApprovalRecord, ArtifactVersionRecord, EdgeRecord, FlowRecord, NodeBlockRecord, NodeRecord,
+    NodeReportRecord, Store, StoreError, WorkspaceRecord,
 };
 use zf_vault::{
     ArtifactVault, DeliverableCompleteness, FlowArchiveBundle, NodeCompletionDeliverable,
@@ -94,6 +94,12 @@ pub struct NodeReportOutcome {
     pub deliverable_check: DeliverableCompleteness,
     #[serde(default)]
     pub completion: Option<NodeCompletionDeliverable>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeBlockOutcome {
+    pub block: NodeBlockRecord,
+    pub node: NodeRecord,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -590,10 +596,16 @@ impl WorkflowEngine {
         ensure_node_transition(node_key, cur, NodeStatus::Running)?;
         if matches!(
             cur,
-            NodeStatus::Ready | NodeStatus::Reworking | NodeStatus::Failed | NodeStatus::Completed
+            NodeStatus::Ready
+                | NodeStatus::Reworking
+                | NodeStatus::Failed
+                | NodeStatus::Completed
+                | NodeStatus::Blocked
         ) {
             let _ = self.store.clear_node_report(flow_id, node_key);
         }
+        // 重新派发/恢复执行即视为解除阻断，清理历史阻断标记
+        let _ = self.store.clear_node_block(flow_id, node_key);
         node.status = node_status_str(NodeStatus::Running).to_string();
         node.attempts += 1;
         if node.started_at.is_none() {
@@ -1154,6 +1166,14 @@ impl WorkflowEngine {
                 Some(node_key),
                 &serde_json::json!({ "resume_session_id": node.resume_session_id }),
             )?;
+            // 人工打断自动标记阻断原因，供上级编排 Agent 识别
+            let _ = self.write_node_block_marker(
+                flow_id,
+                &node,
+                "用户主动停止节点",
+                "human",
+                serde_json::json!({ "trigger": "interrupt_node" }),
+            );
         }
         Ok(node)
     }
@@ -1172,6 +1192,13 @@ impl WorkflowEngine {
                 ensure_node_transition(&node.node_key, cur, NodeStatus::Interrupted)?;
                 node.status = node_status_str(NodeStatus::Interrupted).to_string();
                 self.store.upsert_node(&node)?;
+                let _ = self.write_node_block_marker(
+                    flow_id,
+                    &node,
+                    "用户主动停止工作流",
+                    "human",
+                    serde_json::json!({ "trigger": "interrupt_flow" }),
+                );
                 interrupted.push(node.node_key);
             }
         }
@@ -1388,7 +1415,13 @@ impl WorkflowEngine {
         }
 
         let cur = parse_node_status(&node.status);
-        if matches!(cur, NodeStatus::Failed | NodeStatus::Interrupted | NodeStatus::Cancelled) {
+        if matches!(
+            cur,
+            NodeStatus::Failed
+                | NodeStatus::Interrupted
+                | NodeStatus::Blocked
+                | NodeStatus::Cancelled
+        ) {
             let reason = match cur {
                 NodeStatus::Failed => format!(
                     "节点 `{node_key}` 当前处于 `failed` 状态（因错误中止，非正常结束），禁止直接标记完成。请先排查错误原因（{}）并恢复重试",
@@ -1397,6 +1430,18 @@ impl WorkflowEngine {
                 NodeStatus::Interrupted => format!(
                     "节点 `{node_key}` 当前处于 `interrupted` 状态（已被人工暂停，非正常结束），禁止直接标记完成。请等待人工指示或恢复执行"
                 ),
+                NodeStatus::Blocked => {
+                    let block_reason = self
+                        .store
+                        .get_node_block(flow_id, node_key)
+                        .ok()
+                        .flatten()
+                        .map(|b| b.reason)
+                        .unwrap_or_else(|| "未知原因".to_string());
+                    format!(
+                        "节点 `{node_key}` 当前处于 `blocked` 状态（任务被阻断：{block_reason}），禁止直接标记完成。请先解除阻断原因并恢复执行"
+                    )
+                }
                 _ => format!(
                     "节点 `{node_key}` 当前处于 `cancelled` 状态（已被中止），禁止直接标记完成"
                 ),
@@ -1606,8 +1651,10 @@ impl WorkflowEngine {
                 | NodeStatus::Reworking
                 | NodeStatus::Failed
                 | NodeStatus::Interrupted
+                | NodeStatus::Blocked
         ) {
             ensure_node_transition(container_key, cur, NodeStatus::Running)?;
+            let _ = self.store.clear_node_block(flow_id, container_key);
             container.status = node_status_str(NodeStatus::Running).to_string();
             container.finished_at = None;
             if container.attempts == 0 {
@@ -2495,8 +2542,9 @@ impl WorkflowEngine {
         node.rework_count += 1;
         node.finished_at = None;
         self.store.upsert_node(&node)?;
-        // rework 后旧完成标记失效，必须清除，避免节点结束时误判已完成
+        // rework 后旧完成标记与阻断标记失效，必须清除，避免节点结束时误判已完成或仍被视为阻断
         let _ = self.store.clear_node_report(flow_id, target_node_key);
+        let _ = self.store.clear_node_block(flow_id, target_node_key);
         self.store.increment_flow_counters(flow_id, 1, 0)?;
 
         // 若返工对象拥有父级工作流/动态容器，恢复父节点为 Running 并将同级依赖下游复位为 Pending
@@ -2509,6 +2557,7 @@ impl WorkflowEngine {
                     parent.finished_at = None;
                     self.store.upsert_node(&parent)?;
                     let _ = self.store.clear_node_report(flow_id, parent_key);
+                    let _ = self.store.clear_node_block(flow_id, parent_key);
                 }
                 for mut sibling in all_nodes.iter().cloned() {
                     if sibling.parent_node_key.as_deref() == Some(parent_key.as_str())
@@ -2522,6 +2571,7 @@ impl WorkflowEngine {
                         sibling.finished_at = None;
                         self.store.upsert_node(&sibling)?;
                         let _ = self.store.clear_node_report(flow_id, &sibling.node_key);
+                        let _ = self.store.clear_node_block(flow_id, &sibling.node_key);
                     }
                 }
                 for mut other in all_nodes.iter().cloned() {
@@ -2538,6 +2588,7 @@ impl WorkflowEngine {
                         other.finished_at = None;
                         self.store.upsert_node(&other)?;
                         let _ = self.store.clear_node_report(flow_id, &other.node_key);
+                        let _ = self.store.clear_node_block(flow_id, &other.node_key);
                     }
                 }
             }
@@ -2561,6 +2612,7 @@ impl WorkflowEngine {
                         child.finished_at = None;
                         self.store.upsert_node(&child)?;
                         let _ = self.store.clear_node_report(flow_id, &child.node_key);
+                        let _ = self.store.clear_node_block(flow_id, &child.node_key);
                     }
                     continue;
                 }
@@ -2575,6 +2627,7 @@ impl WorkflowEngine {
                 child.finished_at = None;
                 self.store.upsert_node(&child)?;
                 let _ = self.store.clear_node_report(flow_id, &child.node_key);
+                let _ = self.store.clear_node_block(flow_id, &child.node_key);
             }
         }
 
@@ -4039,6 +4092,86 @@ impl WorkflowEngine {
         })
     }
 
+    /// 写入节点阻断标记并追加 `node_blocked` 事件（供主动上报与人工打断自动标记共用）。
+    fn write_node_block_marker(
+        &self,
+        flow_id: &str,
+        node: &NodeRecord,
+        reason: &str,
+        source: &str,
+        metadata: serde_json::Value,
+    ) -> Result<NodeBlockRecord, EngineError> {
+        let parent_orchestrator = node
+            .parent_node_key
+            .clone()
+            .unwrap_or_else(|| "_orchestrator".to_string());
+        let block = NodeBlockRecord {
+            flow_id: flow_id.to_string(),
+            node_key: node.node_key.clone(),
+            parent_orchestrator: parent_orchestrator.clone(),
+            reason: reason.to_string(),
+            source: source.to_string(),
+            metadata,
+            blocked_at: Utc::now().to_rfc3339(),
+        };
+        self.store.upsert_node_block(&block)?;
+        self.vault.append_event_and_refresh(
+            flow_id,
+            "node_blocked",
+            source,
+            Some(&node.node_key),
+            &serde_json::json!({
+                "reason": &block.reason,
+                "source": &block.source,
+                "parent_orchestrator": &parent_orchestrator,
+                "blocked_at": &block.blocked_at,
+                "metadata": &block.metadata,
+            }),
+        )?;
+        Ok(block)
+    }
+
+    /// 节点 Agent（或子工作流编排 Agent）主动上报任务被阻断（`zf node block`）：
+    /// - 将节点置为 `blocked` 状态并记录阻断原因与来源，清理旧完成标记；
+    /// - 供上层编排 Agent 获知阻断原因，避免误判完成或反复重试。
+    pub fn report_node_block(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        reason: &str,
+        metadata: serde_json::Value,
+    ) -> Result<NodeBlockOutcome, EngineError> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(EngineError::Rejected(
+                "阻断原因不能为空，请通过 `--reason` 提供具体阻断原因".into(),
+            ));
+        }
+        let mut node = self.store.get_node(flow_id, node_key)?;
+        let cur = parse_node_status(&node.status);
+        if matches!(
+            cur,
+            NodeStatus::Completed | NodeStatus::Skipped | NodeStatus::Cancelled | NodeStatus::Failed
+        ) {
+            return Err(EngineError::Rejected(format!(
+                "节点 `{node_key}` 当前处于 `{}` 状态，无法上报任务阻断",
+                node.status
+            )));
+        }
+        if cur != NodeStatus::Blocked {
+            ensure_node_transition(node_key, cur, NodeStatus::Blocked)?;
+        }
+        let now = Utc::now().to_rfc3339();
+        node.status = node_status_str(NodeStatus::Blocked).to_string();
+        node.last_summary = Some(reason.to_string());
+        node.finished_at = Some(now);
+        self.store.upsert_node(&node)?;
+        // 阻断优先于旧完成标记：清除旧完成标记，避免上级误判节点已完成
+        let _ = self.store.clear_node_report(flow_id, node_key);
+        let block = self.write_node_block_marker(flow_id, &node, reason, "agent", metadata)?;
+        Ok(NodeBlockOutcome { block, node })
+    }
+
     /// 节点 Agent（或子工作流编排 Agent）主动触发完成检查（`zf node finish`）：
     /// - 客观检查出口合法性、必填交付件与 BLAKE3 完整性、子工作流递归子节点、以及匹配最新版本的人工审核交付件；
     /// - 非 `error` 出口若任一项检查失败则直接打回节点 Agent（不生成完成交付件、不通知上级）；
@@ -4055,6 +4188,18 @@ impl WorkflowEngine {
         let flow = self.store.get_flow(flow_id)?;
         let wf = parse_workflow_yaml(&flow.workflow_yaml)?;
         let mut node = self.store.get_node(flow_id, node_key)?;
+        if parse_node_status(&node.status) == NodeStatus::Blocked {
+            let block_reason = self
+                .store
+                .get_node_block(flow_id, node_key)
+                .ok()
+                .flatten()
+                .map(|b| b.reason)
+                .unwrap_or_else(|| "未知原因".to_string());
+            return Err(EngineError::Rejected(format!(
+                "节点 `{node_key}` 当前处于 `blocked` 状态（任务被阻断：{block_reason}），禁止直接标记完成。请先解除阻断原因并恢复执行"
+            )));
+        }
 
         let chosen_output = if output.trim().is_empty() {
             "next"
@@ -4678,6 +4823,13 @@ impl WorkflowEngine {
             if !reset_set.contains(&rep.node_key) {
                 rep.flow_id = new_flow_id.clone();
                 self.store.upsert_node_report(&rep)?;
+            }
+        }
+        // 7b. 克隆保留节点的阻断记录（分叉点及下游重置节点不保留阻断）
+        for mut blk in self.store.list_node_blocks(&req.source_flow_id)? {
+            if !reset_set.contains(&blk.node_key) {
+                blk.flow_id = new_flow_id.clone();
+                self.store.upsert_node_block(&blk)?;
             }
         }
 

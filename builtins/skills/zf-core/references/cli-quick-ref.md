@@ -33,6 +33,7 @@ zf artifact verify                            # 检查当前节点全部必填�
 zf review request --artifact <name>           # 发起人工审核（CLI 回退渠道）
 zf ask "<问句>" -H "<短标题>" -o "推荐项（推荐）:说明" -o "备选项:说明"
 zf node finish --output <exit_id> --summary "<总结>"
+zf node block --reason "<阻断原因>"             # 任务被阻断时上报阻断状态与原因，无需再 finish
 ```
 
 ### 开发档案与 RSI（只读查询 / 提交与校验）

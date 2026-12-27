@@ -840,6 +840,14 @@ enum NodeCmd {
         #[arg(long)]
         metadata_json: Option<String>,
     },
+    /// 上报当前任务被阻断（环境问题、外部依赖或无法继续执行），通知上级编排停止误判完成与反复重试
+    Block {
+        /// 阻断原因（传 `-` 从 stdin 读取）
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        metadata_json: Option<String>,
+    },
     /// 编排 Agent 审阅节点完成交付件后接受节点并路由（别名：complete）
     #[command(visible_alias = "complete")]
     Accept {
@@ -1638,13 +1646,13 @@ fn role_aware_help_banner() -> Option<String> {
         RunRole::Executor => {
             let node = claims.node_key.as_deref().unwrap_or("<node>");
             format!(
-                "当前角色：执行节点（executor · {node}）常用命令速查：\n  zf context / zf resume                      获取节点目标、模板与跨会话恢复包\n  zf artifact register --name <n> --from <p>  登记交付件至真相金库\n  zf artifact read --mode list|summary|full   只读渐进查阅上游交付件\n  zf ledger add --kind ruling|deferred_minor  记录裁决或延后次要项\n  zf checkpoint create --trigger <t>          保存跨会话上下文检查点\n  zf review status / request                  查询或主动发起人工审核\n  zf node check / finish --output <exit>      预检或主动完成节点并生成完成交付件\n  zf ask / zf permission request              向人类提问或申请权限（超窗退出码 5）"
+                "当前角色：执行节点（executor · {node}）常用命令速查：\n  zf context / zf resume                      获取节点目标、模板与跨会话恢复包\n  zf artifact register --name <n> --from <p>  登记交付件至真相金库\n  zf artifact read --mode list|summary|full   只读渐进查阅上游交付件\n  zf ledger add --kind ruling|deferred_minor  记录裁决或延后次要项\n  zf checkpoint create --trigger <t>          保存跨会话上下文检查点\n  zf review status / request                  查询或主动发起人工审核\n  zf node check / finish --output <exit>      预检或主动完成节点并生成完成交付件\n  zf node block --reason <text>               任务被阻断时上报阻断原因（停止误判完成与重试）\n  zf ask / zf permission request              向人类提问或申请权限（超窗退出码 5）"
             )
         }
         RunRole::Orchestrator => {
             if let Some(scope) = claims.orchestrator_scope() {
                 format!(
-                    "当前角色：子工作流编排（sub-orchestrator · {scope}）常用命令速查：\n  zf resume / zf flow status --scope {scope}  一键恢复或查看子工作流状态\n  zf dispatch run|resume|cancel --target <n>  异步调度作用域内子节点\n  zf dynamic expand --target <n>              展开 dynamic 节点\n  zf node accept|rework --target <n>          验收或打回子节点\n  zf ledger add / checkpoint create           记录裁决与跨会话检查点\n  zf node finish --output <exit>              递归检查子节点并向直接上级提交完成交付件"
+                    "当前角色：子工作流编排（sub-orchestrator · {scope}）常用命令速查：\n  zf resume / zf flow status --scope {scope}  一键恢复或查看子工作流状态\n  zf dispatch run|resume|cancel --target <n>  异步调度作用域内子节点\n  zf dynamic expand --target <n>              展开 dynamic 节点\n  zf node accept|rework --target <n>          验收或打回子节点\n  zf ledger add / checkpoint create           记录裁决与跨会话检查点\n  zf node finish --output <exit>              递归检查子节点并向直接上级提交完成交付件\n  zf node block --reason <text>               任务被阻断时上报阻断原因（停止误判完成与重试）"
                 )
             } else {
                 "当前角色：顶层总编排（root orchestrator）常用命令速查：\n  zf resume / zf flow status / note / archive 恢复接管、状态查询、备注或终态归档\n  zf dispatch run|resume|cancel --target <n>  异步调度节点或子工作流\n  zf dynamic expand --target <n>              展开 dynamic 节点\n  zf node accept|rework --target <n>          审阅完成交付件后推进或返工\n  zf ledger / checkpoint / journal / rsi      账本、检查点、全过程日志与 7 维 RSI 分析\n  zf graph patch / zf ask                     受控运行期改图或向人类提问".to_string()
@@ -1968,6 +1976,24 @@ async fn main() -> Result<()> {
                     output,
                     summary: resolved_summary,
                     artifacts,
+                    metadata,
+                }
+            }
+            NodeCmd::Block {
+                reason,
+                metadata_json,
+            } => {
+                let resolved_reason = if reason == "-" {
+                    read_text_arg_or_stdin("-")?
+                } else {
+                    reason
+                };
+                let metadata = match metadata_json {
+                    Some(raw) => serde_json::from_str(&raw)?,
+                    None => serde_json::json!({}),
+                };
+                IpcCommand::NodeBlock {
+                    reason: resolved_reason,
                     metadata,
                 }
             }

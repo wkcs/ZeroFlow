@@ -79,7 +79,8 @@ digraph zf_orchestrator_loop {
 
 ### 2. 先核 `exit_status`，严禁误判完成
 - 收到子节点回报后，**先看 `exit_status`**，再看正文。
-- 若 `exit_status` 为 `failed`、`interrupted`、`stalled` 或 `incomplete_exit`：**绝对禁止调用 `zf node accept`**。
+- 若 `exit_status` 为 `failed`、`interrupted`、`blocked`、`stalled` 或 `incomplete_exit`：**绝对禁止调用 `zf node accept`**。
+- 收到 `blocked` 阻断通知（节点 `zf node block` 主动上报或人工打断自动标记）时：**不要反复重试或重新派发该节点**；阅读阻断原因并计入账本（`zf ledger add --kind blocker`），先向人类汇报阻断原因并等待处理，待阻断解除后再 `zf dispatch resume`。
 - 必须先查明原因、记录账本（`zf ledger add --kind blocker|milestone`），再选择 `zf dispatch resume`、定向返工或向人类升级。
 
 ### 3. 自主裁决推进，避免无谓卡死等人
@@ -105,6 +106,7 @@ digraph zf_orchestrator_loop {
 - **顶层总编排**（`caller.scope == null`）：管理顶层节点；顶层 `end` 完成后运行 `zf flow archive --summary "<总结>"`（自动生成开发档案 `journal/`）。
 - **子工作流编排**（`caller.scope != null`）：严格限定在 `scope/*` 内操作；**绝对禁止调用 `zf flow archive` 或 `zf graph patch`**！`<scope>/end` 收敛后必须运行 **`zf node finish --output next --summary "<总结>"`** 向直接上级汇报。
 - 遇到 `dynamic: true` 节点时，运行 `zf dynamic expand --target <node>`（格式见 `references/plan-schema.md`）；若触发 PlanGate 挂起（退出码 `5`），立即结束回合等待人类批准。
+- 若工作流节点自身遇到无法自行解决的阻断（环境问题、外部依赖等），执行 `zf node block --reason "<阻断原因>"` 向直接上级上报阻断。
 
 ---
 
@@ -128,7 +130,8 @@ digraph zf_orchestrator_loop {
 
 | 常见借口 | 现实反制 |
 | --- | --- |
-| “子节点报错了，但它没必填产物，先 `accept` 过去吧” | `failed`/`interrupted`/`incomplete_exit` 绝不等于完成，盲目放行会污染下游全部产物。 |
+| “子节点报错了，但它没必填产物，先 `accept` 过去吧” | `failed`/`interrupted`/`blocked`/`incomplete_exit` 绝不等于完成，盲目放行会污染下游全部产物。 |
+| “子节点被阻断了，再派发一次碰碰运气” | 阻断原因未解除前重试只会空耗（且会覆盖阻断标记）；应向人类汇报并等待处理。 |
 | “把前面 5 个节点的全文都塞进 `--brief` 更保险” | 违背瘦编排原则，直接撑爆子节点窗口并诱发上下文腐烂；只传 Key 和简报。 |
 | “我记得 `write-plan` 好像还没跑，重新派发一次” | 压缩后记忆最不可靠；必须先查 `zf resume` 的 `completed_nodes_do_not_rerun`。 |
 | “每做完一个节点都问用户一句‘要不要继续？’” | 浪费用户时间；除 4 类硬停止条件和已配置的 `human_review` 门禁外，持续自主推进。 |

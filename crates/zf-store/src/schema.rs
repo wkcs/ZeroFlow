@@ -283,6 +283,18 @@ CREATE TABLE IF NOT EXISTS node_reports (
     FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS node_blocks (
+    flow_id TEXT NOT NULL,
+    node_key TEXT NOT NULL,
+    parent_orchestrator TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    source TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    blocked_at TEXT NOT NULL,
+    PRIMARY KEY(flow_id, node_key),
+    FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS agent_sessions (
     run_id TEXT PRIMARY KEY,
     flow_id TEXT NOT NULL,

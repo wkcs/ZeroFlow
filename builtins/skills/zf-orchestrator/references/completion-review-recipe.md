@@ -2,7 +2,7 @@
 
 在每次调用 `zf node accept` 或 `zf node rework` 之前，按顺序核对以下 5 项：
 
-1. **退出状态硬门槛**：确认回报中的 `exit_status == "completed"`（或正常完成态）。若为 `failed`、`interrupted`、`stalled`、`incomplete_exit`，立刻终止放行并转入排查/恢复。
+1. **退出状态硬门槛**：确认回报中的 `exit_status == "completed"`（或正常完成态）。若为 `failed`、`interrupted`、`blocked`、`stalled`、`incomplete_exit`，立刻终止放行并转入排查/恢复；收到 `blocked` 阻断通知时不要反复重试，先向人类汇报阻断原因。
 2. **客观交付件核验**：检查 `.zf-completion.md` 与 `zf artifact verify --target <node>`：
    - 必填交付件全部已登记（无 `missing`）；
    - BLAKE3 完整性通过（无 `tampered_files`）；

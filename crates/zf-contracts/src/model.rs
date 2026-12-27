@@ -28,6 +28,7 @@ pub enum NodeStatus {
     Running,
     WaitingForApproval,
     Interrupted,
+    Blocked,
     Verifying,
     WaitingReview,
     Reworking,

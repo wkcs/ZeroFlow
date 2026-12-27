@@ -107,6 +107,8 @@ pub enum AgentExitStatus {
     Completed,
     /// 被用户或编排中枢主动暂停/中止
     Interrupted,
+    /// 节点主动上报阻断或被人为打断而阻塞（环境问题、外部依赖、无法继续执行等）
+    Blocked,
     /// 运行时发生错误导致异常暂停/退出（如模型不可用、CLI 报错、超时、流异常中断等）
     Failed,
 }
@@ -116,6 +118,7 @@ impl AgentExitStatus {
         match self {
             Self::Completed => "completed",
             Self::Interrupted => "interrupted",
+            Self::Blocked => "blocked",
             Self::Failed => "failed",
         }
     }
@@ -124,6 +127,7 @@ impl AgentExitStatus {
         match self {
             Self::Completed => "正常结束",
             Self::Interrupted => "人工暂停",
+            Self::Blocked => "任务阻断",
             Self::Failed => "错误中止",
         }
     }
@@ -1368,12 +1372,37 @@ impl OrchestratorService {
     }
 
     /// 定向停止某个运行中节点（或子工作流编排节点及其内部所有子节点）Agent，并保留其 `resume_session_id` 以供后续恢复。
-    /// 人工主动停止不会触发自动完成通知唤醒编排 Agent。
+    /// 人工主动停止会向该节点的直接上级编排发送阻断通知（说明阻断原因并禁止误判完成或重试）。
     pub async fn interrupt_node(
         &self,
         flow_id: &str,
         node_key: &str,
     ) -> Result<NodeRecord, OrchestratorError> {
+        self.interrupt_node_with_options(flow_id, node_key, true).await
+    }
+
+    /// 定向停止节点内部实现：`notify_parent=false` 用于编排 Agent 自主取消节点（`DispatchCancel`），
+    /// 避免编排 Agent 向自身回环发送阻断通知。
+    pub(crate) async fn interrupt_node_with_options(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        notify_parent: bool,
+    ) -> Result<NodeRecord, OrchestratorError> {
+        // 记录中断前节点是否处于活跃状态：仅当确实打断了正在执行的节点时才通知上级编排
+        let was_active = self.engine.store().get_node(flow_id, node_key).is_ok_and(|n| {
+            matches!(
+                n.status.as_str(),
+                "running"
+                    | "waiting_for_approval"
+                    | "waiting_approval"
+                    | "expanding"
+                    | "verifying"
+                    | "waiting_review"
+                    | "waiting_plan_approval"
+                    | "reworking"
+            )
+        });
         let collect_subtree_targets = || -> (HashSet<String>, HashSet<String>) {
             let store = self.engine.store();
             let all_nodes = store.list_nodes(flow_id).unwrap_or_default();
@@ -1487,8 +1516,106 @@ impl OrchestratorService {
                 let _ = self.engine.interrupt_node(flow_id, nk);
             }
         }
+        if notify_parent && was_active {
+            let (reason, source) = self
+                .engine
+                .store()
+                .get_node_block(flow_id, node_key)
+                .ok()
+                .flatten()
+                .map(|b| (b.reason, b.source))
+                .unwrap_or_else(|| ("用户主动停止节点".to_string(), "human".to_string()));
+            let _ = self
+                .notify_parent_node_blocked(flow_id, node_key, &reason, &source)
+                .await;
+        }
         self.notify_flow_updated(flow_id);
         Ok(updated)
+    }
+
+    /// 向阻断节点的直接上级编排 Agent 发送 `node_blocked` 通知：
+    /// 明确告知阻断原因、禁止调用 `zf node accept` 误判完成、阻断未解除前不要反复重试或重新派发。
+    /// 返回发送结果（未找到上级会话时返回 `None`）。
+    pub async fn notify_parent_node_blocked(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        reason: &str,
+        source: &str,
+    ) -> Result<Option<AgentMessageSendOutcome>, OrchestratorError> {
+        let store = self.engine.store();
+        let node = store.get_node(flow_id, node_key).ok();
+        let node_title = node
+            .as_ref()
+            .map(|n| n.title.clone())
+            .unwrap_or_else(|| node_key.to_string());
+        let parent_orchestrator = node
+            .as_ref()
+            .and_then(|n| n.parent_node_key.clone())
+            .unwrap_or_else(|| "_orchestrator".to_string());
+
+        let sender_sess = store
+            .latest_agent_session_for_node(flow_id, node_key)
+            .ok()
+            .flatten();
+        let parent_run_id = sender_sess
+            .as_ref()
+            .and_then(|s| s.dispatched_by_run_id.clone())
+            .or_else(|| {
+                store
+                    .latest_agent_session_for_node(flow_id, &parent_orchestrator)
+                    .ok()
+                    .flatten()
+                    .map(|s| s.run_id)
+            });
+        let Some(parent_run_id) = parent_run_id else {
+            return Ok(None);
+        };
+
+        let source_label = match source {
+            "human" => "人工打断（用户主动停止）",
+            "agent" => "节点 Agent 主动上报（zf node block）",
+            other => other,
+        };
+        let sender_run_ref = sender_sess
+            .as_ref()
+            .map(|s| s.run_id.clone())
+            .unwrap_or_else(|| "<run_id>".to_string());
+        let body = format!(
+            "[ZeroFlow 节点阻断通知] 节点 `{node_key}`（{node_title}）已阻断，任务无法继续推进！\n\
+             - **节点**：`{node_key}`\n\
+             - **阻断原因**：{reason}\n\
+             - **阻断来源**：{source_label}\n\
+             - **会话 ID (`run_id`)**：`{sender_run_ref}`\n\
+             - **节点状态**：`blocked`（任务阻断，**严禁视为节点完成**）\n\
+             - **处理要求（严禁误判完成）**：\n\
+               - 该节点因阻断而停止，**不是任务完成**，严禁调用 `zf node accept` 将节点 `{node_key}` 标记为完成；\n\
+               - 阻断原因（环境问题、外部依赖、人工打断等）未解除前，**不要反复重试或重新派发**该节点，避免无效消耗；\n\
+               - 请通过 `zf_ask` 向人类汇报阻断原因并等待处理；待阻断解除后，再调用 `zf dispatch resume --target {node_key} --session {sender_run_ref}` 恢复执行。\n"
+        );
+        let metadata = serde_json::json!({
+            "source": "node_blocked",
+            "exit_status": "blocked",
+            "exit_status_label": "任务阻断",
+            "status": "blocked",
+            "block_reason": reason,
+            "block_source": source,
+        });
+        let sent = self
+            .send_agent_message(
+                flow_id,
+                sender_sess.as_ref().map(|s| s.run_id.as_str()),
+                node_key,
+                &parent_run_id,
+                &body,
+                None,
+                Vec::new(),
+                metadata,
+                Duration::from_secs(600),
+                None,
+            )
+            .await?;
+        Ok(Some(sent))
     }
 
     /// 若总编排 Agent 正在运行且底层 Runtime 支持在线追加（`send_followup`），实时插入消息。
@@ -3025,8 +3152,13 @@ impl OrchestratorService {
                     content: &err_msg,
                     metadata: serde_json::json!({ "is_error": !is_cancelled, "interrupted": is_cancelled }),
                 });
+                let node_blocked = store
+                    .get_node(flow_id, &node_key)
+                    .is_ok_and(|n| n.status == "blocked");
                 if is_cancelled {
                     let _ = self.engine.interrupt_node(flow_id, &node_key);
+                } else if node_blocked {
+                    // 节点 Agent 已主动上报阻断，保留 blocked 状态，不覆写为失败
                 } else if mode == DispatchCompletionMode::OrchestratorSupervised {
                     let _ = self
                         .engine
@@ -3047,9 +3179,12 @@ impl OrchestratorService {
             .iter()
             .any(|a| a.node_key == node_key && format!("{:?}", a.status) == "Pending");
         let last_report = store.get_node_report(flow_id, &node_key).ok().flatten();
+        let node_blocked = store
+            .get_node(flow_id, &node_key)
+            .is_ok_and(|n| n.status == "blocked");
 
         if mode == DispatchCompletionMode::AutoComplete {
-            if !has_open_apr && !is_workflow_node {
+            if !has_open_apr && !is_workflow_node && !node_blocked {
                 let chosen_out = last_report
                     .as_ref()
                     .map(|r| r.output.as_str())
@@ -4166,6 +4301,8 @@ impl OrchestratorService {
         }
 
         // 若发送者向其直接派发者发消息，标记 parent_notified = true，并由工具自动执行交付产物验收并随消息汇报给上级编排 Agent
+        // 阻断通知（node_blocked）不附加交付件验收段，避免误导上级去补齐交付件/重试被阻断节点
+        let is_blocked_notification = metadata.get("source").and_then(|v| v.as_str()) == Some("node_blocked");
         let mut deliverable_check: Option<DeliverableCompleteness> = None;
         let parent_notified = if let Some(s) = &sender_sess {
             let is_parent = s.dispatched_by_run_id.as_deref() == Some(target_sess.run_id.as_str())
@@ -4173,7 +4310,10 @@ impl OrchestratorService {
                     && s.dispatched_by_node_key.as_deref() == Some(target_sess.node_key.as_str()));
             if is_parent {
                 let _ = store.mark_agent_session_parent_notified(&s.run_id, true);
-                if from_node_key != "_orchestrator" && from_node_key != "human" {
+                if !is_blocked_notification
+                    && from_node_key != "_orchestrator"
+                    && from_node_key != "human"
+                {
                     deliverable_check = self
                         .engine
                         .check_node_deliverables(flow_id, Some(from_node_key), true)
@@ -4408,6 +4548,14 @@ impl OrchestratorService {
             return;
         }
 
+        // 若节点此前因 blocked 而暂停，本次被重新唤醒/恢复执行时先恢复节点为 running 并解除阻断标记
+        if store
+            .get_node(&flow_id, &node_key)
+            .is_ok_and(|n| n.status == "blocked")
+        {
+            let _ = self.engine.dispatch_node(&flow_id, &node_key);
+        }
+
         let _ = store.update_agent_session_status(&run_id, "running", None, None);
         self.notify_flow_updated(&flow_id);
 
@@ -4453,6 +4601,26 @@ impl OrchestratorService {
                 .get_node(&flow_id, &node_key)
                 .map(|n| matches!(n.status.as_str(), "interrupted" | "cancelled"))
                 .unwrap_or(false);
+        let db_blocked = store
+            .get_node(&flow_id, &node_key)
+            .map(|n| n.status == "blocked")
+            .unwrap_or(false);
+        let db_block_reason = if db_blocked {
+            store
+                .get_node_block(&flow_id, &node_key)
+                .ok()
+                .flatten()
+                .map(|b| b.reason)
+                .or_else(|| {
+                    store
+                        .get_node(&flow_id, &node_key)
+                        .ok()
+                        .and_then(|n| n.last_summary)
+                })
+                .unwrap_or_else(|| "任务被阻断".to_string())
+        } else {
+            String::new()
+        };
 
         let (exit_status, final_status, final_summary, sup_opt, err_opt) = match exec_res {
             Ok((run_out, sup)) => {
@@ -4462,6 +4630,14 @@ impl OrchestratorService {
                         "interrupted".to_string(),
                         Some("节点已被用户主动暂停".to_string()),
                         None,
+                        None,
+                    )
+                } else if db_blocked || run_out.exit_status == AgentExitStatus::Blocked {
+                    (
+                        AgentExitStatus::Blocked,
+                        "blocked".to_string(),
+                        Some(db_block_reason.clone()),
+                        Some(sup),
                         None,
                     )
                 } else if run_out.exit_status == AgentExitStatus::Failed {
@@ -4496,25 +4672,35 @@ impl OrchestratorService {
                 }
             }
             Err(e) => {
-                let is_cancelled = db_interrupted
-                    || matches!(e, OrchestratorError::Watchdog(WatchdogError::Cancelled));
-                if is_cancelled {
+                if db_blocked {
                     (
-                        AgentExitStatus::Interrupted,
-                        "interrupted".to_string(),
-                        Some("节点已被用户主动暂停".to_string()),
+                        AgentExitStatus::Blocked,
+                        "blocked".to_string(),
+                        Some(db_block_reason.clone()),
                         None,
                         None,
                     )
                 } else {
-                    let msg = e.to_string();
-                    (
-                        AgentExitStatus::Failed,
-                        "failed".to_string(),
-                        Some(msg.clone()),
-                        None,
-                        Some(msg),
-                    )
+                    let is_cancelled = db_interrupted
+                        || matches!(e, OrchestratorError::Watchdog(WatchdogError::Cancelled));
+                    if is_cancelled {
+                        (
+                            AgentExitStatus::Interrupted,
+                            "interrupted".to_string(),
+                            Some("节点已被用户主动暂停".to_string()),
+                            None,
+                            None,
+                        )
+                    } else {
+                        let msg = e.to_string();
+                        (
+                            AgentExitStatus::Failed,
+                            "failed".to_string(),
+                            Some(msg.clone()),
+                            None,
+                            Some(msg),
+                        )
+                    }
                 }
             }
         };
@@ -4590,12 +4776,20 @@ impl OrchestratorService {
         );
         self.notify_flow_updated(&flow_id);
 
-        // 人工主动停止、已取消或仍在等待审批/等待子节点的会话不自动唤醒上级编排 Agent，避免编排 Agent 误判交付件缺失并重跑
+        // 人工主动停止、已取消、任务阻断或仍在等待审批/等待子节点的会话不自动唤醒上级编排 Agent，避免编排 Agent 误判交付件缺失并重跑
         if matches!(
             final_status.as_str(),
-            "interrupted" | "cancelled" | "waiting_approval" | "waiting_children" | "idle" | "stalled"
-        ) || exit_status == AgentExitStatus::Interrupted
-        {
+            "interrupted"
+                | "cancelled"
+                | "blocked"
+                | "waiting_approval"
+                | "waiting_children"
+                | "idle"
+                | "stalled"
+        ) || matches!(
+            exit_status,
+            AgentExitStatus::Interrupted | AgentExitStatus::Blocked
+        ) {
             return;
         }
 
@@ -4721,7 +4915,7 @@ impl OrchestratorService {
             return SubtreeActivity::Active;
         }
 
-        // 6. 子树存在被人工停止且尚未完成/跳过的节点，说明正在等待人工介入
+        // 6. 子树存在被人工停止/被阻断且尚未完成/跳过的节点，说明正在等待人工介入
         let mut latest_sess_by_node: HashMap<&str, &AgentSessionRecord> = HashMap::new();
         for s in &all_sessions {
             if descendant_node_keys.contains(&s.node_key) {
@@ -4734,10 +4928,12 @@ impl OrchestratorService {
             {
                 return false;
             }
-            matches!(n.status.as_str(), "interrupted" | "cancelled")
+            matches!(n.status.as_str(), "interrupted" | "cancelled" | "blocked")
                 || latest_sess_by_node
                     .get(n.node_key.as_str())
-                    .is_some_and(|s| matches!(s.status.as_str(), "interrupted" | "cancelled"))
+                    .is_some_and(|s| {
+                        matches!(s.status.as_str(), "interrupted" | "cancelled" | "blocked")
+                    })
         });
         if has_interrupted_child {
             return SubtreeActivity::PausedByInterruptedChild;
@@ -4760,20 +4956,28 @@ impl OrchestratorService {
     ) {
         if matches!(
             final_status,
-            "interrupted" | "cancelled" | "waiting_approval" | "waiting_children" | "idle" | "stalled"
-        ) || exit_status == AgentExitStatus::Interrupted
-        {
+            "interrupted"
+                | "cancelled"
+                | "blocked"
+                | "waiting_approval"
+                | "waiting_children"
+                | "idle"
+                | "stalled"
+        ) || matches!(
+            exit_status,
+            AgentExitStatus::Interrupted | AgentExitStatus::Blocked
+        ) {
             return;
         }
         let store = self.engine.store();
         let Ok(sess) = store.get_agent_session(run_id) else {
             return;
         };
-        if matches!(sess.status.as_str(), "interrupted" | "cancelled") {
+        if matches!(sess.status.as_str(), "interrupted" | "cancelled" | "blocked") {
             return;
         }
         if let Ok(node) = store.get_node(&sess.flow_id, &sess.node_key) {
-            if matches!(node.status.as_str(), "interrupted" | "cancelled") {
+            if matches!(node.status.as_str(), "interrupted" | "cancelled" | "blocked") {
                 return;
             }
         }
@@ -4813,6 +5017,9 @@ impl OrchestratorService {
                 );
                 nudge_body.push_str(
                     "- **请立即行动**：执行 `zf node finish --output <exit> --summary \"...\"` 完成收口（交付件校验与汇报由 `zf node finish` 负责）；否则本会话将被标记为 `incomplete_exit`（未收口退出）上报上级。\n",
+                );
+                nudge_body.push_str(
+                    "- **若任务确实被阻断**（环境问题、外部依赖或人工打断而无法继续）：不要伪装完成，请执行 `zf node block --reason \"<具体阻断原因>\"` 上报阻断并结束回合。\n",
                 );
                 let now = Utc::now().to_rfc3339();
                 let _ = store.update_agent_session_status(
@@ -5140,17 +5347,23 @@ impl OrchestratorService {
 
             // 若非人工发送的消息，且发送方节点或目标会话在排队期间已被人工主动停止，则跳过唤醒
             if msg.from_node_key != "human" {
-                let sender_stopped = msg
-                    .from_run_id
-                    .as_deref()
-                    .and_then(|rid| orch.engine.store().get_agent_session(rid).ok())
-                    .is_some_and(|s| matches!(s.status.as_str(), "interrupted" | "cancelled"))
-                    || (!matches!(msg.from_node_key.as_str(), "_orchestrator" | "zeroflow")
-                        && orch
-                            .engine
-                            .store()
-                            .get_node(&flow_id, &msg.from_node_key)
-                            .is_ok_and(|n| matches!(n.status.as_str(), "interrupted" | "cancelled")));
+                // 人工打断触发的阻断通知（node_blocked）来自刚被标记 interrupted 的节点，允许继续投递给上级编排
+                let allow_stopped_sender =
+                    msg.metadata.get("source").and_then(|v| v.as_str()) == Some("node_blocked");
+                let sender_stopped = !allow_stopped_sender
+                    && (msg
+                        .from_run_id
+                        .as_deref()
+                        .and_then(|rid| orch.engine.store().get_agent_session(rid).ok())
+                        .is_some_and(|s| matches!(s.status.as_str(), "interrupted" | "cancelled"))
+                        || (!matches!(msg.from_node_key.as_str(), "_orchestrator" | "zeroflow")
+                            && orch
+                                .engine
+                                .store()
+                                .get_node(&flow_id, &msg.from_node_key)
+                                .is_ok_and(|n| {
+                                    matches!(n.status.as_str(), "interrupted" | "cancelled")
+                                })));
                 let target_stopped =
                     matches!(latest_target.status.as_str(), "interrupted" | "cancelled");
                 if sender_stopped || target_stopped {
@@ -7438,7 +7651,7 @@ fn build_task_node_prompt(
         out.push_str(&format!("- **可选完成出口**：{}\n", ports.join(" / ")));
     }
     out.push_str(
-        "- **执行与收口提示**：启动后先执行 `zf context` 核对目标与模板；全部必填交付件通过 `zf artifact register` 登记（如需人工审核，先主动调用 `zf_review_request` 或 `zf review request` 取得 `approved` 审核件）后，执行 `zf node finish --output <exit> --summary \"...\"` 向上级汇报所选出口。\n",
+        "- **执行与收口提示**：启动后先执行 `zf context` 核对目标与模板；全部必填交付件通过 `zf artifact register` 登记（如需人工审核，先主动调用 `zf_review_request` 或 `zf review request` 取得 `approved` 审核件）后，执行 `zf node finish --output <exit> --summary \"...\"` 向上级汇报所选出口。若因环境问题、外部依赖或人工打断确实无法继续，请执行 `zf node block --reason \"<阻断原因>\"` 上报阻断（不要伪装完成或反复重试）。\n",
     );
     out
 }
@@ -7519,7 +7732,7 @@ fn build_sub_workflow_prompt(
         }
     }
     out.push_str(&format!(
-        "- **子工作流作用域与收口提示**：仅编排 `{}` 内部子节点（使用 `zf flow status` / `zf dynamic expand` / `zf dispatch run` / `zf node accept`）；派发子节点后可直接结束本回合等待子节点自动唤醒（期间不会误报给上级）；仅当内部 `{}/end` 全部完成（或遇到无法自行恢复的阻塞需走 `error` 出口）时，执行 `zf node finish --output <exit> --summary \"...\"` 向直接上级 `{}` 回报（切勿执行 `zf flow archive`）。\n",
+        "- **子工作流作用域与收口提示**：仅编排 `{}` 内部子节点（使用 `zf flow status` / `zf dynamic expand` / `zf dispatch run` / `zf node accept`）；派发子节点后可直接结束本回合等待子节点自动唤醒（期间不会误报给上级）；仅当内部 `{}/end` 全部完成时，执行 `zf node finish --output <exit> --summary \"...\"` 向直接上级 `{}` 回报（切勿执行 `zf flow archive`）；遇到无法自行解决的阻断（环境问题、外部依赖等）时先用 `zf node block --reason \"<阻断原因>\"` 上报阻断并等待处理。\n",
         node_rec.node_key, node_rec.node_key, parent_orchestrator
     ));
     out

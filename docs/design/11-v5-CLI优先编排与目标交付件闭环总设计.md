@@ -230,6 +230,7 @@ sequenceDiagram
    - 节点 Agent 回合结束后，普通节点仅通过 CLI 检查是否已调用 `zf node finish` 生成完成标记（交付件校验由 `zf node finish` 负责，`rework` 时清除完成标记）；
    - 工作流节点在 Agent 结束时先额外检查是否有子节点正处于运行状态，若有则视为正常等待（`waiting_children`）；否则按普通节点逻辑检查完成标记；
    - 未调用 `zf node finish` 时，引擎最多自动发 3 次续跑提醒；仍未收口时以明确 `incomplete_exit` 状态回报上级编排 Agent，**严禁视为节点完成**。
+   - 任务确因环境问题、外部依赖、人工打断等阻断时，节点 Agent 执行 `zf node block --reason "<原因>"` 上报阻断（节点置为 `blocked`，写入 `node_blocks` 并清除旧完成标记）；工具自动向直接上级编排发送 `node_blocked` 通知，上级知晓阻断原因、禁止误判完成且不反复重试；人工打断（`interrupt_node`）由工具自动写入 `source=human` 阻断标记并通知上级，整流停止（`interrupt_flow`）仅写阻断标记不自动唤醒。会话因此以 `blocked` 结束，不触发续跑提醒/`incomplete_exit`/`auto_failure`。
 
 ### 4.3 标准「节点完成交付件」格式（由 `zf node finish` 直接生成）
 

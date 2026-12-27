@@ -400,6 +400,41 @@ impl EngineIpcHandler {
                     },
                 }
             }
+            IpcCommand::NodeBlock { reason, metadata } => {
+                let Some(node_key) = claims.node_key.as_deref() else {
+                    return IpcResponse::Err {
+                        code: "BAD_TOKEN".into(),
+                        message: "令牌未绑定 node_key，无法上报节点阻断状态".into(),
+                    };
+                };
+                if node_key == "_orchestrator" {
+                    return IpcResponse::Err {
+                        code: "BAD_TOKEN".into(),
+                        message: "顶层总编排 Agent 无需调用 node.block，请通过 `zf_ask` 向人类汇报或继续管理顶层节点并调用 `zf flow archive` 结束".into(),
+                    };
+                }
+                match self
+                    .engine
+                    .report_node_block(flow_id, node_key, &reason, metadata)
+                {
+                    Ok(out) => IpcResponse::Ok {
+                        data: serde_json::json!({
+                            "blocked": true,
+                            "node_key": out.block.node_key,
+                            "parent_orchestrator": out.block.parent_orchestrator,
+                            "reason": out.block.reason,
+                            "source": out.block.source,
+                            "blocked_at": out.block.blocked_at,
+                            "status": out.node.status,
+                            "block": out.block,
+                        }),
+                    },
+                    Err(e) => IpcResponse::Err {
+                        code: "NODE_BLOCK_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
             IpcCommand::Ask {
                 payload,
                 hot_wait_ms,
@@ -1207,6 +1242,11 @@ impl EngineIpcHandler {
             .store()
             .list_node_reports(flow_id)
             .unwrap_or_default();
+        let blocks = self
+            .engine
+            .store()
+            .list_node_blocks(flow_id)
+            .unwrap_or_default();
 
         let effective_scope = scope_arg.or_else(|| claims.orchestrator_scope());
         let scoped_nodes: Vec<_> = match effective_scope {
@@ -1286,12 +1326,14 @@ impl EngineIpcHandler {
                     .map(|ns| ns.artifacts.clone())
                     .unwrap_or_default();
                 let last_report = reports.iter().find(|r| r.node_key == k).cloned();
+                let last_block = blocks.iter().find(|b| b.node_key == k).cloned();
                 Some(serde_json::json!({
                     "node": rec,
                     "parent_orchestrator": rec.parent_node_key.as_deref().unwrap_or("_orchestrator"),
                     "declared_artifacts": declared_artifacts,
                     "deliverable_check": check,
                     "last_report": last_report,
+                    "last_block": last_block,
                 }))
             });
 
@@ -1341,6 +1383,7 @@ impl EngineIpcHandler {
                 "artifacts": latest_artifacts,
                 "pending_approvals": pending_approvals,
                 "node_reports": reports,
+                "node_blocks": blocks,
                 "dispatched_agents": agent_sessions,
                 "recent_events": recent_events,
                 "readme_path": flow_dir.join("README.md").display().to_string(),
@@ -1401,6 +1444,12 @@ impl EngineIpcHandler {
             .get_node_report(flow_id, node_key)
             .ok()
             .flatten();
+        let last_block = self
+            .engine
+            .store()
+            .get_node_block(flow_id, node_key)
+            .ok()
+            .flatten();
         let child_nodes: Vec<_> = self
             .engine
             .store()
@@ -1421,6 +1470,7 @@ impl EngineIpcHandler {
                 "outgoing_edges": outgoing_edges,
                 "child_nodes": child_nodes,
                 "last_report": last_report,
+                "last_block": last_block,
             }),
         }
     }
@@ -1767,7 +1817,7 @@ impl EngineIpcHandler {
                 lines.push(format!("\n## 角色铁律（{scope_desc}）"));
                 lines.push("1. 启动/恢复第一步执行 `zf resume` 与 `zf flow status`；严禁重跑已完成节点。".into());
                 lines.push("2. 瘦编排异步派发：`zf dispatch run --target <node> --brief \"<目标+产物Key+验收标准>\"`（禁贴长文历史）。".into());
-                lines.push("3. **先核 `exit_status`**：子节点返回 `failed` / `interrupted` / `stalled` / `incomplete_exit` 时**绝对禁止调用 `zf node accept`**！".into());
+                lines.push("3. **先核 `exit_status`**：子节点返回 `failed` / `interrupted` / `blocked` / `stalled` / `incomplete_exit` 时**绝对禁止调用 `zf node accept`**；收到阻断通知（`blocked`）时严禁反复重试或重派，先向人类汇报阻断原因。".into());
                 lines.push("4. **Rulings, not stalls**：遇冲突/歧义先依 spec 自主裁决并 `zf ledger add --kind ruling` 记账推进；仅在不可逆破坏、安全敏感、跨工作树副作用或计划彻底失效时向人类 `zf_ask` 拍板。".into());
                 lines.push("5. 子编排 `<scope>/end` 收敛后严禁调用 `zf flow archive`，必须执行 `zf node finish` 向上级汇报；顶层 `end` 完成后执行 `zf flow archive`。".into());
                 if let Ok(nodes) = self.engine.store().list_nodes(flow_id) {
@@ -1790,7 +1840,7 @@ impl EngineIpcHandler {
                 lines.push("2. **只读金库与密钥护栏**：严禁直写 `.zeroflow/`（统一走 `zf artifact register`）；严禁读取 `.env` / 私钥 / 证书 / `credentials.json`（仅允许查 `.env.example`）。".into());
                 lines.push("3. **人工交互硬收口**：严禁纯文本提问或调用原生 `AskUserQuestion`，统一走 `zf_ask` / `zf_review_request` / `zf_permission_request`（或同源 CLI）；**收到 `suspended_waiting_human`（退出码 `5`）立即正常结束本回合等待唤醒，严禁走 `error`！**".into());
                 lines.push("4. **证据先行**：宣称通过/完成前必须亲自运行新鲜验证命令并读全输出；重要裁决与延后次要项用 `zf ledger add` 记账。".into());
-                lines.push("5. **主动审核与完成收口**：需人工审核的交付件须由你主动发起 `zf_review_request` 获得匹配最新版本的 `approved` 审核件；完成后务必执行 `zf node finish --output <exit> --summary \"<总结>\"` 收口（退出码 `3` 当场按缺失清单补齐）。".into());
+                lines.push("5. **主动审核与完成收口**：需人工审核的交付件须由你主动发起 `zf_review_request` 获得匹配最新版本的 `approved` 审核件；完成后务必执行 `zf node finish --output <exit> --summary \"<总结>\"` 收口（退出码 `3` 当场按缺失清单补齐）；若任务因环境问题、外部依赖或人工打断而阻断，执行 `zf node block --reason \"<原因>\"` 上报阻断并结束回合。".into());
             }
         }
 
@@ -2574,6 +2624,7 @@ fn classify_session_exit_status(status: &str) -> (&'static str, &'static str) {
         "completed" => ("completed", "正常结束"),
         "incomplete_exit" => ("incomplete_exit", "未收口退出"),
         "interrupted" => ("interrupted", "人工暂停"),
+        "blocked" => ("blocked", "任务阻断"),
         "cancelled" => ("cancelled", "已中止"),
         "failed" => ("failed", "错误中止"),
         "waiting_approval" => ("waiting_approval", "等待审批"),

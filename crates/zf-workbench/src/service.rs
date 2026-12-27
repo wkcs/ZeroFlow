@@ -2037,7 +2037,7 @@ impl WorkbenchBackend {
                         running_nodes += 1;
                     } else if n.status == "failed" {
                         failed_nodes += 1;
-                    } else if n.status == "interrupted" {
+                    } else if matches!(n.status.as_str(), "interrupted" | "blocked") {
                         interrupted_nodes += 1;
                     } else if matches!(
                         n.status.as_str(),

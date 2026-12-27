@@ -207,6 +207,16 @@ pub fn compute_next_recommended_action(
         };
     }
 
+    if let Some(blocked) = nodes.iter().find(|n| n.status == "blocked") {
+        return NextRecommendedAction {
+            situation: "blocked".into(),
+            action: format!("排查阻断原因并恢复节点 `{}` ({})", blocked.node_key, blocked.title),
+            command: format!("zf dispatch resume --target {}", blocked.node_key),
+            reason: "存在被阻断的节点，须先解决阻断原因（环境问题、外部依赖或人工打断）再恢复执行，严禁直接 accept 放行或反复重试".into(),
+            target_node: Some(blocked.node_key.clone()),
+        };
+    }
+
     if let Some(bad) = nodes
         .iter()
         .find(|n| matches!(n.status.as_str(), "interrupted" | "failed"))
@@ -569,7 +579,7 @@ pub fn render_state_json(
         .collect();
     let interrupted_nodes: Vec<&str> = nodes
         .iter()
-        .filter(|n| matches!(n.status.as_str(), "interrupted" | "failed"))
+        .filter(|n| matches!(n.status.as_str(), "interrupted" | "failed" | "blocked"))
         .map(|n| n.node_key.as_str())
         .collect();
     let pending_approvals: Vec<&str> = approvals

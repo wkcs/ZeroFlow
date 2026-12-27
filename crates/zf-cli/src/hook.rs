@@ -452,7 +452,7 @@ async fn handle_session_start(payload: &Value, env: &HookEnvContext) -> Value {
     let mut fallback = format!(
         "<EXTREMELY_IMPORTANT>\n\
          [ZeroFlow SessionStart/{src}] flow=`{flow}` node=`{node}`\n\
-         核心铁律：先执行 `zf context`（压缩/恢复后先执行 `zf resume`）；严禁直写 .zeroflow/；人工提问/审核/权限必须走 `zf_ask` / `zf_review_request` / `zf_permission_request`（或同源 CLI，收到 suspended_waiting_human/退出码 5 立即正常退出等待唤醒）；交付件用 `zf artifact register` 登记，完成后主动执行 `zf node finish` 收口。\n\
+         核心铁律：先执行 `zf context`（压缩/恢复后先执行 `zf resume`）；严禁直写 .zeroflow/；人工提问/审核/权限必须走 `zf_ask` / `zf_review_request` / `zf_permission_request`（或同源 CLI，收到 suspended_waiting_human/退出码 5 立即正常退出等待唤醒）；交付件用 `zf artifact register` 登记，完成后主动执行 `zf node finish` 收口；若任务因环境问题、外部依赖或人工打断而阻断，执行 `zf node block --reason` 上报阻断。\n\
          </EXTREMELY_IMPORTANT>"
     );
     if let Some(idx) = build_skills_dir_index() {

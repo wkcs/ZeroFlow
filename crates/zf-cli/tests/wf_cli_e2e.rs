@@ -277,6 +277,18 @@ fn hook_pre_tool_zf_only_matrix_and_ipc_transport_exit_code_1() {
         "合法单引号 heredoc zf 命令不应被拒绝: {heredoc_stdout}"
     );
 
+    // 2b. ZF_ALLOW_SHELL=0 下允许 `zf node block` 上报阻断
+    let allow_block = run_hook_pre_tool(
+        r#"{"tool_name":"Bash","tool_input":{"command":"zf node block --reason \"依赖服务不可达\""}}"#,
+        &[("ZF_ALLOW_SHELL", "0")],
+    );
+    assert_eq!(allow_block.status.code(), Some(0));
+    let block_stdout = String::from_utf8_lossy(&allow_block.stdout);
+    assert!(
+        !block_stdout.contains("\"deny\""),
+        "合法 zf node block 命令不应被拒绝: {block_stdout}"
+    );
+
     // 3. ZF_ALLOW_SHELL=0 下拦截链式拼接、命令替换与非 zf 命令
     for dangerous in [
         r#"{"tool_name":"Bash","tool_input":{"command":"zf context && rm -rf /tmp/x"}}"#,
@@ -367,6 +379,7 @@ fn cli_help_is_role_aware_with_run_token() {
     let exec_txt = String::from_utf8_lossy(&exec_help.stdout);
     assert!(exec_txt.contains("当前角色：执行节点（executor · clarify）"));
     assert!(exec_txt.contains("zf node check / finish"));
+    assert!(exec_txt.contains("zf node block --reason"));
     assert!(exec_txt.contains("zf review status / request"));
 
     // 3. 顶层总编排令牌展示编排专属命令速查
@@ -393,4 +406,28 @@ fn cli_help_is_role_aware_with_run_token() {
     assert!(orch_txt.contains("当前角色：顶层总编排（root orchestrator）"));
     assert!(orch_txt.contains("zf dispatch run|resume|cancel"));
     assert!(orch_txt.contains("zf flow status / note / archive"));
+
+    // 4. 子工作流编排令牌同样展示 `zf node block` 速查
+    let sub_tok = signer
+        .sign(&RunTokenClaims {
+            token_id: "tok-sub-help".into(),
+            role: RunRole::Orchestrator,
+            workspace_id: "ws-help".into(),
+            flow_id: "flow-help".into(),
+            node_key: Some("dev-tasks".into()),
+            agent_run_id: None,
+            parent_run_id: None,
+            allowed_artifacts: vec![],
+            expires_at: Utc::now() + Duration::hours(1),
+        })
+        .unwrap();
+    let sub_help = Command::new(zf_bin())
+        .arg("--help")
+        .env("ZF_RUN_TOKEN", &sub_tok)
+        .output()
+        .expect("执行 sub-orchestrator zf --help 失败");
+    assert_eq!(sub_help.status.code(), Some(0));
+    let sub_txt = String::from_utf8_lossy(&sub_help.stdout);
+    assert!(sub_txt.contains("当前角色：子工作流编排"));
+    assert!(sub_txt.contains("zf node block --reason"));
 }

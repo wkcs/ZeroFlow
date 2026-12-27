@@ -295,6 +295,7 @@ fn migrated_cli_hint(tool_name: &str) -> Option<&'static str> {
         "zf_artifact_register" => Some("zf artifact register --name <name> (--content <text> | --from <file> | --stdin | --from-git)"),
         "zf_artifact_read" => Some("zf artifact read --mode list|summary|section|full|diff"),
         "zf_node_report" => Some("zf node finish --output <exit> --summary <text>"),
+        "zf_node_block" => Some("zf node block --reason <text>"),
         "zf_flow_status" => Some("zf flow status"),
         "zf_dispatch" => Some("zf dispatch run|resume|cancel --target <node>"),
         "zf_node_complete" => Some("zf node accept --target <node> --output <exit>"),

@@ -7,6 +7,7 @@ pub mod store;
 pub use store::{
     AgentMessageRecord, AgentProfileRecord, AgentSessionRecord, ApprovalRecord,
     ArtifactVersionRecord, AssetPluginRecord, EdgeRecord, FlowDocsBundle, FlowRecord,
-    NewTranscriptItem, NodeRecord, NodeReportRecord, OrchestratorNoteRecord, RuntimeConfigRecord,
+    NewTranscriptItem, NodeBlockRecord, NodeRecord, NodeReportRecord, OrchestratorNoteRecord,
+    RuntimeConfigRecord,
     SharedMcpRecord, SharedSkillRecord, Store, StoreError, TranscriptItemRecord, WorkspaceRecord,
 };

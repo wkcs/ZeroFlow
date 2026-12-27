@@ -3556,7 +3556,7 @@ export const mockBackend = {
           completed_nodes: workNodes.filter((n) => n.status === "completed").length,
           running_nodes: workNodes.filter((n) => n.status === "running").length,
           failed_nodes: workNodes.filter((n) => n.status === "failed").length,
-          interrupted_nodes: workNodes.filter((n) => n.status === "interrupted").length,
+          interrupted_nodes: workNodes.filter((n) => n.status === "interrupted" || n.status === "blocked").length,
           waiting_nodes: workNodes.filter((n) => n.status.includes("waiting")).length,
           dynamic_nodes: workNodes.filter((n) => n.is_dynamic).length,
           pending_approvals: pendingApprovals,

@@ -520,10 +520,68 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                 }
             }
 
+            // 5b. 节点主动上报阻断：落盘 blocked 状态与阻断原因，并向直接上级编排发送 node_blocked 通知（禁止误判完成或反复重试）
+            IpcCommand::NodeBlock { reason, metadata } => {
+                let Some(node_key) = claims.node_key.as_deref() else {
+                    return IpcResponse::Err {
+                        code: "BAD_TOKEN".into(),
+                        message: "令牌未绑定 node_key，无法上报节点阻断状态".into(),
+                    };
+                };
+                if node_key == "_orchestrator" {
+                    return IpcResponse::Err {
+                        code: "BAD_TOKEN".into(),
+                        message: "顶层总编排 Agent 无需调用 node.block，请通过 `zf_ask` 向人类汇报或继续管理顶层节点并调用 `zf flow archive` 结束".into(),
+                    };
+                }
+                match self.orchestrator.engine().report_node_block(
+                    &claims.flow_id,
+                    node_key,
+                    &reason,
+                    metadata.clone(),
+                ) {
+                    Ok(block_out) => {
+                        let sent = self
+                            .orchestrator
+                            .notify_parent_node_blocked(
+                                &claims.flow_id,
+                                node_key,
+                                &block_out.block.reason,
+                                &block_out.block.source,
+                            )
+                            .await
+                            .ok()
+                            .flatten();
+                        let parent_run_id = sent.as_ref().map(|s| s.to_run_id.clone());
+                        let message_id = sent.as_ref().map(|s| s.message_id.clone());
+                        self.emit_updates(&claims.flow_id, false);
+                        IpcResponse::Ok {
+                            data: serde_json::json!({
+                                "blocked": true,
+                                "node_key": block_out.block.node_key,
+                                "parent_orchestrator": block_out.block.parent_orchestrator,
+                                "parent_run_id": parent_run_id,
+                                "message_id": message_id,
+                                "reason": block_out.block.reason,
+                                "source": block_out.block.source,
+                                "blocked_at": block_out.block.blocked_at,
+                                "status": block_out.node.status,
+                                "block": block_out.block,
+                            }),
+                        }
+                    }
+                    Err(e) => IpcResponse::Err {
+                        code: "NODE_BLOCK_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+
             IpcCommand::DispatchCancel { target } => {
+                // 编排 Agent 自主取消节点时不再向自己回环发送 node_blocked 通知
                 match self
                     .orchestrator
-                    .interrupt_node(&claims.flow_id, &target)
+                    .interrupt_node_with_options(&claims.flow_id, &target, false)
                     .await
                 {
                     Ok(updated) => {

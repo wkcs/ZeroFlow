@@ -261,13 +261,13 @@ fn render_l2_contract(
         out.push_str(
             "\n## 人机交互通道\n\
              - 优先通过 `zeroflow-ui MCP` 工具（`mcp__zeroflow-ui__zf_ask` / `mcp__zeroflow-ui__zf_review_request` / `mcp__zeroflow-ui__zf_permission_request`）与人交互；\n\
-             - 若通道未暴露 MCP 工具，回退执行 `zf ask` / `zf review request`；交付件登记与节点收口使用 `zf artifact register` 与 `zf node finish`。\n",
+             - 若通道未暴露 MCP 工具，回退执行 `zf ask` / `zf review request`；交付件登记与节点收口使用 `zf artifact register` 与 `zf node finish`。若因环境问题、外部依赖或人工打断无法继续执行，使用 `zf node block --reason \"<原因>\"` 上报阻断（不要伪装完成或反复重试）。\n",
         );
     } else {
         out.push_str(
             "\n## 人机交互通道（当前运行时未启用 MCP，请直接使用 zf CLI）\n\
              - 向人提问：`zf ask ...`；发起人工评审：`zf review request --artifact <name>`；\n\
-             - 交付件登记与节点收口使用 `zf artifact register` 与 `zf node finish`。\n",
+             - 交付件登记与节点收口使用 `zf artifact register` 与 `zf node finish`；若任务被阻断（环境问题、外部依赖或人工打断无法继续），使用 `zf node block --reason \"<原因>\"` 上报阻断。\n",
         );
     }
 
@@ -275,7 +275,7 @@ fn render_l2_contract(
         if ctx.role_label == "root_orchestrator" {
             out.push_str("\n## 收口提示\n- 顶层 `end` 节点完成后，执行 `zf flow archive --summary \"<总结>\"` 归档。\n");
         } else {
-            out.push_str("\n## 收口提示\n- 完成任务并登记全部必选交付件后，主动执行 `zf node finish --output <id> --summary \"<总结>\"`。\n");
+            out.push_str("\n## 收口提示\n- 完成任务并登记全部必选交付件后，主动执行 `zf node finish --output <id> --summary \"<总结>\"`；若因客观阻断（环境问题、外部依赖或人工打断）无法继续，执行 `zf node block --reason \"<阻断原因>\"` 上报阻断并结束回合，不要伪装完成或反复重试。\n");
         }
     }
     out.push_str("</zeroflow_node_contract>\n");

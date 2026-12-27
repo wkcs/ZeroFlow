@@ -18,6 +18,7 @@ const STATUS_MAP: Record<
   waiting_review: { label: "待评审", variant: "warn", dot: true },
   reworking: { label: "返工中", variant: "warn", dot: true },
   interrupted: { label: "已停止", variant: "warn", dot: true },
+  blocked: { label: "已阻断", variant: "warn", dot: true },
   paused: { label: "已暂停", variant: "neutral", dot: true },
   completed: { label: "已完成", variant: "ok", dot: true },
   skipped: { label: "已跳过", variant: "neutral" },
@@ -46,6 +47,9 @@ export function resolveNodeDisplayStatus(
   }
   if (latestSessionStatus === "interrupted" || latestSessionStatus === "cancelled") {
     return "interrupted";
+  }
+  if (latestSessionStatus === "blocked") {
+    return "blocked";
   }
   if (latestSessionStatus === "failed") {
     return "failed";

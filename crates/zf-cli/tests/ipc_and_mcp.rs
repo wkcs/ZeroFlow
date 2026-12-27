@@ -1012,3 +1012,174 @@ fn ui_mcp_ask_claude_code_minimal_schema_and_legacy_compat() {
         other => panic!("期望 Answered，实际: {other:?}"),
     }
 }
+
+/// 验证 `zf node block` CLI 命令（含 `--reason -` 从 stdin 读取）可正确通过 IPC 上报阻断：
+/// 节点置为 blocked、写入 node_blocks(source=agent)，且响应返回阻断详情。
+#[tokio::test]
+async fn zf_node_block_cli_reports_block_and_supports_stdin_reason() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("node_block.db")).unwrap();
+    let engine = WorkflowEngine::new("ws-block", "BlockCli", dir.path(), dir.path(), store.clone())
+        .unwrap();
+    let wf_yaml = r#"
+schema: zeroflow/v1
+id: node-block-cli-demo
+name: zf node block CLI 验证流
+version: 1.0.0
+orchestrator:
+  agent: zf.core/orchestrator
+  runtime: claude-code
+shared:
+  runtime: claude-code
+nodes:
+  - id: start
+    order: 0
+    name: 开始
+    kind: start
+  - id: clarify
+    order: 1
+    name: 需求澄清
+    kind: task
+    agent: zf.core/worker
+  - id: end
+    order: 2
+    name: 结束
+    kind: end
+edges:
+  - id: e1
+    source: start
+    source_output: next
+    target: clarify
+  - id: e2
+    source: clarify
+    source_output: next
+    target: end
+"#;
+    let flow_id = "flow-node-block-cli";
+    engine
+        .start_flow(flow_id, wf_yaml, serde_json::json!({}))
+        .unwrap();
+    engine.dispatch_node(flow_id, "clarify").unwrap();
+
+    let signer = RunTokenSigner::random();
+    let exec_token = signer
+        .sign(&RunTokenClaims {
+            token_id: "t-block-clarify".into(),
+            role: RunRole::Executor,
+            workspace_id: "ws-block".into(),
+            flow_id: flow_id.into(),
+            node_key: Some("clarify".into()),
+            agent_run_id: None,
+            parent_run_id: None,
+            allowed_artifacts: Vec::new(),
+            expires_at: Utc::now() + Duration::hours(1),
+        })
+        .unwrap();
+    let endpoint = default_socket_endpoint("node-block-cli-test");
+    let mut server = start_ipc_server(
+        endpoint.clone(),
+        signer,
+        Arc::new(EngineIpcHandler {
+            engine: engine.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let reason = "上游镜像仓库认证失效，无法拉取依赖";
+    let zf_bin = env!("CARGO_BIN_EXE_zf");
+    let endpoint_for_cmd = endpoint.clone();
+    let token_for_cmd = exec_token.clone();
+    // 注意：当前为单线程 tokio 测试运行时，必须用 spawn_blocking 执行子进程，
+    // 否则阻塞等待会卡住同线程上的 IPC server。
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(zf_bin)
+            .args([
+                "--format",
+                "json",
+                "--socket",
+                &endpoint_for_cmd,
+                "--token",
+                &token_for_cmd,
+                "node",
+                "block",
+                "--reason",
+                reason,
+            ])
+            .output()
+            .expect("执行 zf node block 失败")
+    })
+    .await
+    .expect("zf node block 子进程任务异常");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "zf node block 应成功: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("zf node block JSON 输出解析失败");
+    assert_eq!(val["status"], "ok");
+    assert_eq!(val["data"]["blocked"], true);
+    assert_eq!(val["data"]["node_key"], "clarify");
+    assert_eq!(val["data"]["reason"], reason);
+    assert_eq!(val["data"]["source"], "agent");
+    assert_eq!(val["data"]["status"], "blocked");
+
+    assert_eq!(store.get_node(flow_id, "clarify").unwrap().status, "blocked");
+    let block = store.get_node_block(flow_id, "clarify").unwrap().unwrap();
+    assert_eq!(block.reason, reason);
+    assert_eq!(block.source, "agent");
+
+    // 阻断原因可由 `--reason -` 从 stdin 读取并覆盖已有阻断记录
+    let stdin_reason = "等待环境恢复后人工解除阻断";
+    let stdin_reason_for_cmd = stdin_reason.to_string();
+    let endpoint_for_cmd = endpoint.clone();
+    let token_for_cmd = exec_token.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(zf_bin)
+            .args([
+                "--format",
+                "json",
+                "--socket",
+                &endpoint_for_cmd,
+                "--token",
+                &token_for_cmd,
+                "node",
+                "block",
+                "--reason",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("启动 zf node block --reason - 失败");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(stdin_reason_for_cmd.as_bytes())
+            .unwrap();
+        child.wait_with_output().expect("等待 zf node block 执行失败")
+    })
+    .await
+    .expect("zf node block stdin 子进程任务异常");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "zf node block --reason - 应成功: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["data"]["reason"], stdin_reason);
+    assert_eq!(
+        store.get_node_block(flow_id, "clarify").unwrap().unwrap().reason,
+        stdin_reason
+    );
+
+    server.shutdown();
+}

@@ -2005,7 +2005,7 @@ export function FlowTopologyGraph({
                           <Plus size={11} /> 前置插节点
                         </Button>
                       )}
-                      {["pending", "ready", "failed", "interrupted"].includes(configNode.status) && (
+                      {["pending", "ready", "failed", "interrupted", "blocked"].includes(configNode.status) && (
                         <Button
                           variant="ghost"
                           size="xs"
@@ -2017,7 +2017,7 @@ export function FlowTopologyGraph({
                           <FastForward size={11} /> 跳过此节点
                         </Button>
                       )}
-                      {["completed", "failed", "interrupted", "skipped", "cancelled"].includes(
+                      {["completed", "failed", "interrupted", "blocked", "skipped", "cancelled"].includes(
                         configNode.status
                       ) && (
                         <Button

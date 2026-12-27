@@ -94,6 +94,7 @@ digraph zf_core_loop {
 ### 5. 主动发起人工审核与完成收口
 - **铁律**：若节点声明了 `review_required` 或 `human_review`，必须由**你主动**发起 `zf_review_request`（或 `zf review request --artifact <name>`），并取得匹配**最新版本**的 `approved` 审核交付件。任何交付件更新都会使旧版本审核自动失效，必须重新发起审核。
 - 结束任务前必须亲自运行 `zf node finish --output <exit_id> --summary "<一句话结论>"`。若返回退出码 `3`，逐项阅读缺失清单/失效审核/未核销批注，当场补齐后再次执行 `zf node finish`。
+- **任务被阻断时必须如实上报**：若因环境问题、外部依赖、缺少权限或人工打断而无法继续执行，执行 `zf node block --reason "<具体阻断原因>"` 上报阻断（节点置为 `blocked` 并通知上级编排，上级不会误判完成或反复重试）。提交阻断后即可结束回合，严禁伪装完成、忌走 `error` 或反复重试。
 
 ---
 
@@ -132,6 +133,7 @@ zf ask "如果用户还没登录就点收藏，您希望怎么处理？" \
 | 做出会影响后续节点的自主技术裁决 | 立即运行 `zf ledger add --kind ruling --summary "<决策> — <理由> — <误判代价>"` |
 | 发现不在本节点范围的次要改进项 | 立即运行 `zf ledger add --kind deferred_minor --summary "<问题与位置>"`（勿擅自扩大改动面） |
 | 节点运行 `zf node finish` 返回退出码 `3` | 不得忽略或直接结束；逐条补齐报错指出的缺件/审核/批注，重新验证后再次 `zf node finish` |
+| 任务因环境问题 / 外部依赖 / 人工打断而无法继续 | 不得伪装完成或反复重试；执行 `zf node block --reason "<具体原因>"` 上报阻断并结束回合 |
 
 ---
 
@@ -160,7 +162,7 @@ zf ask "如果用户还没登录就点收藏，您希望怎么处理？" \
 - 收到退出码 `5` / `suspended_waiting_human` 后想重试或走 `error`
 - 没跑新鲜验证命令就想写“已通过 / 已修复 / 完成”
 - 更新了需审核的交付件，但打算沿用旧版本的审核通过记录
-- 还没执行 `zf node finish` 就准备结束本回合
+- 还没执行 `zf node finish` 就准备结束本回合（除非已执行 `zf node block` 上报阻断）
 - 压缩恢复后没跑 `zf resume` 就凭印象继续改代码或派任务
 
 **看到任何一条：停下来，按本技能铁律重新走对。**

@@ -294,6 +294,19 @@ pub struct NodeReportRecord {
     pub reported_at: String,
 }
 
+/// 节点任务阻断标记（`zf node block` 主动上报或人工打断自动标记），用于向上级编排 Agent 明确阻断原因。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeBlockRecord {
+    pub flow_id: String,
+    pub node_key: String,
+    pub parent_orchestrator: String,
+    pub reason: String,
+    /// 阻断来源：`agent`（节点通过 `zf node block` 主动上报）或 `human`（人工打断自动标记）
+    pub source: String,
+    pub metadata: serde_json::Value,
+    pub blocked_at: String,
+}
+
 /// 每次被启动/派发的 Agent 会话记录（包含由谁派发、ZeroFlow 运行 ID、底层 Runtime 会话 ID，用于追踪与恢复）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSessionRecord {
@@ -1970,6 +1983,129 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "DELETE FROM node_reports WHERE flow_id = ?1 AND node_key = ?2",
+            params![flow_id, node_key],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_node_block(&self, block: &NodeBlockRecord) -> Result<(), StoreError> {
+        let metadata_json = serde_json::to_string(&block.metadata)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO node_blocks (flow_id, node_key, parent_orchestrator, reason, source, metadata_json, blocked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(flow_id, node_key) DO UPDATE SET
+               parent_orchestrator = excluded.parent_orchestrator,
+               reason = excluded.reason,
+               source = excluded.source,
+               metadata_json = excluded.metadata_json,
+               blocked_at = excluded.blocked_at",
+            params![
+                block.flow_id,
+                block.node_key,
+                block.parent_orchestrator,
+                block.reason,
+                block.source,
+                metadata_json,
+                block.blocked_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_node_block(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+    ) -> Result<Option<NodeBlockRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row_opt = conn
+            .query_row(
+                "SELECT flow_id, node_key, parent_orchestrator, reason, source, metadata_json, blocked_at
+                 FROM node_blocks WHERE flow_id = ?1 AND node_key = ?2",
+                params![flow_id, node_key],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            flow_id,
+            node_key,
+            parent_orchestrator,
+            reason,
+            source,
+            metadata_json,
+            blocked_at,
+        )) = row_opt
+        else {
+            return Ok(None);
+        };
+        Ok(Some(NodeBlockRecord {
+            flow_id,
+            node_key,
+            parent_orchestrator,
+            reason,
+            source,
+            metadata: serde_json::from_str(&metadata_json).unwrap_or_else(|_| serde_json::json!({})),
+            blocked_at,
+        }))
+    }
+
+    pub fn list_node_blocks(&self, flow_id: &str) -> Result<Vec<NodeBlockRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT flow_id, node_key, parent_orchestrator, reason, source, metadata_json, blocked_at
+             FROM node_blocks WHERE flow_id = ?1 ORDER BY blocked_at ASC",
+        )?;
+        let rows = stmt.query_map(params![flow_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (
+                flow_id,
+                node_key,
+                parent_orchestrator,
+                reason,
+                source,
+                metadata_json,
+                blocked_at,
+            ) = r?;
+            out.push(NodeBlockRecord {
+                flow_id,
+                node_key,
+                parent_orchestrator,
+                reason,
+                source,
+                metadata: serde_json::from_str(&metadata_json)
+                    .unwrap_or_else(|_| serde_json::json!({})),
+                blocked_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn clear_node_block(&self, flow_id: &str, node_key: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM node_blocks WHERE flow_id = ?1 AND node_key = ?2",
             params![flow_id, node_key],
         )?;
         Ok(())

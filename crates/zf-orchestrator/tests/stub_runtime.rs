@@ -142,6 +142,18 @@ impl AgentSessionResource for StubSession {
                             },
                         ))
                     })
+                } else if let Some(rest) = trimmed.strip_prefix("[SIM:BLOCK:") {
+                    rest.strip_suffix(']').map(|reason| {
+                        let args_json = serde_json::json!({ "reason": reason }).to_string();
+                        (
+                            "zf_node_block",
+                            args_json,
+                            IpcCommand::NodeBlock {
+                                reason: reason.to_string(),
+                                metadata: serde_json::json!({}),
+                            },
+                        )
+                    })
                 } else if let Some(rest) = trimmed.strip_prefix("[SIM:FLOW_INIT:") {
                     rest.strip_suffix(']').map(|req_txt| {
                         let args_json = serde_json::json!({ "request": req_txt }).to_string();

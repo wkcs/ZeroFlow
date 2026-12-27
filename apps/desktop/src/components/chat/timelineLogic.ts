@@ -276,6 +276,12 @@ export function formatActionRow(tool: ToolCallItem, childStatus?: string): Forma
           label: `已上报节点完成（出口: ${typeof jsonArgs?.output === "string" ? jsonArgs.output : "next"}）`,
           detail: typeof jsonArgs?.summary === "string" ? jsonArgs.summary : rawTarget,
         };
+      case "zf_node_block":
+        return {
+          iconKind: "dispatch",
+          label: "已上报节点阻断",
+          detail: typeof jsonArgs?.reason === "string" ? jsonArgs.reason : rawTarget,
+        };
       case "zf_dynamic_expand":
         return { iconKind: "dispatch", label: `已展开动态节点 ${targetNode}`.trim(), detail: rawTarget };
       case "zf_node_complete":
@@ -469,6 +475,9 @@ export function formatActionRow(tool: ToolCallItem, childStatus?: string): Forma
       }
       if (lowerRest.startsWith("node finish") || lowerRest.startsWith("node report")) {
         return { iconKind: "dispatch", label: "zf node finish · 提交节点完成", detail: cmd };
+      }
+      if (lowerRest.startsWith("node block")) {
+        return { iconKind: "dispatch", label: "zf node block · 上报节点阻断", detail: cmd };
       }
       if (lowerRest.startsWith("node accept") || lowerRest.startsWith("node complete")) {
         return { iconKind: "dispatch", label: "zf node accept · 接受节点并路由", detail: cmd };
