@@ -4503,3 +4503,168 @@ async fn node_report_escalates_and_send_skips_when_parent_node_is_interrupted() 
         host.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn cross_layer_resume_is_rejected_and_direct_parent_resume_succeeds() {
+    use chrono::Utc;
+    use zf_contracts::ipc::{IpcCommand, IpcEnvelope, IpcResponse};
+    use zf_contracts::model::{RunRole, RunTokenClaims};
+    use zf_host::send_ipc_request;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("cross_layer_resume.db")).unwrap();
+    let engine =
+        WorkflowEngine::new("ws-clr", "CrossLayer", dir.path(), &root, store.clone()).unwrap();
+    let flow_id = "flow-cross-layer-resume";
+    engine
+        .start_flow(flow_id, subworkflow_stop_test_yaml(), serde_json::json!({}))
+        .unwrap();
+    engine.begin_flow(flow_id).unwrap();
+
+    let zpf_dir = dir.path().join("zpf_clr");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = boot_test_host(&zpf_dir, dir.path()).await;
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("cross-layer-resume-e2e");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-clr",
+    );
+    let mut ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer.clone(),
+        Arc::new(zf_orchestrator::OrchestratorIpcHandler::new(orch.clone())),
+    )
+    .await
+    .unwrap();
+
+    let root_sess = orch
+        .ensure_root_orchestrator_session(flow_id, "stub", Some("stub/v1"), None)
+        .unwrap();
+
+    // 将 `dev` 和 `dev/impl` 都设置为 interrupted，模拟需要恢复的场景
+    let mut dev_node = store.get_node(flow_id, "dev").unwrap();
+    dev_node.status = "interrupted".into();
+    dev_node.attempts = 1;
+    store.upsert_node(&dev_node).unwrap();
+
+    let mut impl_node = store.get_node(flow_id, "dev/impl").unwrap();
+    impl_node.status = "interrupted".into();
+    impl_node.attempts = 1;
+    store.upsert_node(&impl_node).unwrap();
+
+    let root_tok = signer
+        .sign(&RunTokenClaims {
+            token_id: "tok-root-clr".into(),
+            role: RunRole::Orchestrator,
+            workspace_id: "ws-clr".into(),
+            flow_id: flow_id.into(),
+            node_key: Some("_orchestrator".into()),
+            agent_run_id: Some(root_sess.run_id.clone()),
+            parent_run_id: None,
+            allowed_artifacts: Vec::new(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        })
+        .unwrap();
+
+    // 1. 顶层总编排通过 IPC DispatchResume 跨层恢复 `dev/impl` -> 必须被 RBAC 拒绝
+    let cross_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: root_tok.clone(),
+            command: IpcCommand::DispatchResume {
+                target: "dev/impl".into(),
+                session_id: None,
+                message: Some("尝试跨层恢复".into()),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(cross_resp, IpcResponse::Err { .. }),
+        "顶层总编排跨层恢复 dev/impl 必须被拒绝: {cross_resp:?}"
+    );
+    let impl_after_ipc = store.get_node(flow_id, "dev/impl").unwrap();
+    assert_eq!(impl_after_ipc.status, "interrupted");
+    assert_eq!(impl_after_ipc.attempts, 1);
+
+    // 2. 直接调用 OrchestratorService::resume_node_async 跨层恢复 -> 也必须被拒绝且不修改状态
+    let direct_err = orch.resume_node_async(
+        flow_id,
+        "dev/impl",
+        None,
+        Some("绕过 IPC 尝试跨层恢复"),
+        Some(&root_sess.run_id),
+        "_orchestrator",
+        None,
+    );
+    assert!(
+        direct_err.is_err(),
+        "resume_node_async 也必须拒绝跨层恢复: {direct_err:?}"
+    );
+    let impl_after_api = store.get_node(flow_id, "dev/impl").unwrap();
+    assert_eq!(impl_after_api.status, "interrupted");
+    assert_eq!(impl_after_api.attempts, 1);
+
+    // 3. 顶层总编排恢复直接子节点 `dev` -> 允许成功
+    let dev_resume_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: root_tok,
+            command: IpcCommand::DispatchResume {
+                target: "dev".into(),
+                session_id: None,
+                message: Some("[SIM:STALL]".into()),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let IpcResponse::Ok { data: dev_data } = dev_resume_resp else {
+        panic!("顶层总编排恢复直接子节点 dev 应成功: {dev_resume_resp:?}");
+    };
+    let dev_run_id = dev_data["run_id"].as_str().unwrap().to_string();
+
+    // 4. `dev`（直接父级）通过 IPC DispatchResume 恢复 `dev/impl` -> 允许成功
+    let dev_tok = signer
+        .sign(&RunTokenClaims {
+            token_id: "tok-dev-clr".into(),
+            role: RunRole::Orchestrator,
+            workspace_id: "ws-clr".into(),
+            flow_id: flow_id.into(),
+            node_key: Some("dev".into()),
+            agent_run_id: Some(dev_run_id),
+            parent_run_id: Some(root_sess.run_id),
+            allowed_artifacts: Vec::new(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        })
+        .unwrap();
+    let impl_resume_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: dev_tok,
+            command: IpcCommand::DispatchResume {
+                target: "dev/impl".into(),
+                session_id: None,
+                message: Some("[SIM:STALL]".into()),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(impl_resume_resp, IpcResponse::Ok { .. }),
+        "直接父级 dev 恢复 dev/impl 应成功: {impl_resume_resp:?}"
+    );
+
+    let _ = orch.interrupt_flow(flow_id).await;
+    ipc_srv.shutdown();
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}

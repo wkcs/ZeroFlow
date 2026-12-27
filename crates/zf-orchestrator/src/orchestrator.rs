@@ -3686,6 +3686,20 @@ impl OrchestratorService {
         }
         let epoch_at_dispatch = self.active_runs.interrupt_epoch(flow_id);
         let cur_node = store.get_node(flow_id, target_node_key)?;
+        // 禁止跨层恢复：子级节点仅可由其直接父级编排（或人类）恢复
+        if dispatcher_node_key != "human" {
+            let expected_parent = (dispatcher_node_key != "_orchestrator")
+                .then_some(dispatcher_node_key);
+            if cur_node.parent_node_key.as_deref() != expected_parent {
+                let actual_parent = cur_node
+                    .parent_node_key
+                    .as_deref()
+                    .unwrap_or("_orchestrator");
+                return Err(OrchestratorError::Runtime(format!(
+                    "作用域拒绝: 禁止跨层恢复节点 `{target_node_key}`，该节点仅可由其直接父级 `{actual_parent}` 恢复（当前调用方为 `{dispatcher_node_key}`）。请先恢复直接父级 `{actual_parent}`。"
+                )));
+            }
+        }
         let node_rec = if cur_node.status != "running" {
             self.engine.dispatch_node(flow_id, target_node_key)?
         } else {

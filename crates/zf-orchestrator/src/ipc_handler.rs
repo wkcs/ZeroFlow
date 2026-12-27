@@ -425,7 +425,7 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                                 .as_ref()
                                 .map(|(orig_node, _, orig_status)| {
                                     format!(
-                                        "- **上级转报说明**：原直接父级 `{orig_node}` 当前处于 `{orig_status}` 状态，无法唤醒，本完成通知已自动转报给当前上级编排。\n"
+                                        "- **上级转报说明**：原直接父级 `{orig_node}` 当前处于 `{orig_status}` 状态，无法唤醒，本完成通知已自动转报给当前上级编排（如需恢复，请先恢复直接父级 `{orig_node}`，禁止跨层直接恢复子节点 `{node_key}`）。\n"
                                     )
                                 })
                                 .unwrap_or_default();

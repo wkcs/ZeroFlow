@@ -485,20 +485,66 @@ fn is_descendant_of(scope: &str, target: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
 }
 
+fn direct_parent_of(target: &str) -> Option<&str> {
+    target.rsplit_once('/').map(|(parent, _)| parent)
+}
+
+fn is_direct_child_of(scope: Option<&str>, target: &str) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    match scope {
+        None => !target.contains('/'),
+        Some(s) => target
+            .strip_prefix(s)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|child| !child.is_empty() && !child.contains('/')),
+    }
+}
+
+fn check_direct_parent_resume(scope: Option<&str>, target: &str) -> Result<(), String> {
+    if is_direct_child_of(scope, target) {
+        return Ok(());
+    }
+    let parent_hint = direct_parent_of(target)
+        .map(|p| format!("（请先恢复其直接父级 `{p}`）"))
+        .unwrap_or_default();
+    match scope {
+        None => Err(format!(
+            "作用域拒绝: 禁止跨层恢复子节点 `{target}`，顶层总编排仅可直接恢复顶层节点{parent_hint}"
+        )),
+        Some(s) => Err(format!(
+            "作用域拒绝: 禁止跨层恢复节点 `{target}`，子工作流编排 Agent (`{s}`) 仅可直接恢复直接子节点 `{s}/<child>`{parent_hint}"
+        )),
+    }
+}
+
 /// 严格按 `ZF_RUN_TOKEN` 角色与子工作流作用域校验是否允许执行指定 IPC 命令（RBAC + 层级作用域矩阵）。
 pub fn check_rbac(claims: &RunTokenClaims, cmd: &IpcCommand) -> Result<(), String> {
     match claims.role {
         RunRole::Human => Ok(()),
         RunRole::Orchestrator => {
             let Some(scope) = claims.orchestrator_scope() else {
-                // 顶层总编排 Agent 拥有完整根工作流管理权限，但 RSI 的 approve/apply/rollback 须由人类把关
-                if let IpcCommand::RsiTransition { action, .. } = cmd {
-                    let act = action.trim().to_ascii_lowercase();
-                    if matches!(act.as_str(), "approve" | "apply" | "rollback") {
-                        return Err(format!(
-                            "权限拒绝: RSI 提案 `{act}` 必须经人类确认执行，请先通过 `zf_ask` 请求人类审阅，再由人类执行 `zf rsi {act}`"
-                        ));
+                // 顶层总编排 Agent 拥有完整根工作流管理权限，但 RSI 的 approve/apply/rollback 须由人类把关，
+                // 且恢复节点禁止跨层直接操作子节点
+                match cmd {
+                    IpcCommand::RsiTransition { action, .. } => {
+                        let act = action.trim().to_ascii_lowercase();
+                        if matches!(act.as_str(), "approve" | "apply" | "rollback") {
+                            return Err(format!(
+                                "权限拒绝: RSI 提案 `{act}` 必须经人类确认执行，请先通过 `zf_ask` 请求人类审阅，再由人类执行 `zf rsi {act}`"
+                            ));
+                        }
                     }
+                    IpcCommand::DispatchResume { target, .. } => {
+                        check_direct_parent_resume(None, target)?;
+                    }
+                    IpcCommand::Dispatch { action, target, .. }
+                        if action.trim().eq_ignore_ascii_case("resume") =>
+                    {
+                        check_direct_parent_resume(None, target)?;
+                    }
+                    _ => {}
                 }
                 return Ok(());
             };
@@ -519,9 +565,21 @@ pub fn check_rbac(claims: &RunTokenClaims, cmd: &IpcCommand) -> Result<(), Strin
                     }
                     Ok(())
                 }
-                IpcCommand::Dispatch { target, .. }
-                | IpcCommand::DispatchRun { target, .. }
-                | IpcCommand::DispatchResume { target, .. }
+                IpcCommand::DispatchResume { target, .. } => {
+                    check_direct_parent_resume(Some(scope), target)
+                }
+                IpcCommand::Dispatch { action, target, .. } => {
+                    if action.trim().eq_ignore_ascii_case("resume") {
+                        check_direct_parent_resume(Some(scope), target)
+                    } else if !is_descendant_of(scope, target) {
+                        Err(format!(
+                            "作用域拒绝: 子工作流编排 Agent (`{scope}`) 仅可编排内部子节点 (`{scope}/*`)，无权操作 `{target}`"
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                IpcCommand::DispatchRun { target, .. }
                 | IpcCommand::NodeSendMessage { target, .. }
                 | IpcCommand::DispatchCancel { target }
                 | IpcCommand::FlowRework { target, .. }
@@ -728,5 +786,123 @@ pub fn cmd_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::RsiInspect { .. } => "rsi.inspect",
         IpcCommand::RsiVerify { .. } => "rsi.verify",
         IpcCommand::RsiTransition { .. } => "rsi.transition",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, Utc};
+
+    fn make_claims(role: RunRole, node_key: Option<&str>) -> RunTokenClaims {
+        RunTokenClaims {
+            token_id: "tok-test".into(),
+            role,
+            workspace_id: "ws-test".into(),
+            flow_id: "flow-test".into(),
+            node_key: node_key.map(ToString::to_string),
+            agent_run_id: None,
+            parent_run_id: None,
+            allowed_artifacts: Vec::new(),
+            expires_at: Utc::now() + Duration::hours(1),
+        }
+    }
+
+    #[test]
+    fn resume_requires_direct_parent_for_orchestrators() {
+        let root = make_claims(RunRole::Orchestrator, Some("_orchestrator"));
+        let sub = make_claims(RunRole::Orchestrator, Some("sdd-execute"));
+        let human = make_claims(RunRole::Human, None);
+
+        // 顶层总编排：可恢复顶层节点，禁止跨层恢复子节点/孙子节点
+        assert!(check_rbac(
+            &root,
+            &IpcCommand::DispatchResume {
+                target: "sdd-execute".into(),
+                session_id: None,
+                message: None,
+            }
+        )
+        .is_ok());
+        assert!(check_rbac(
+            &root,
+            &IpcCommand::DispatchResume {
+                target: "sdd-execute/task-2".into(),
+                session_id: None,
+                message: None,
+            }
+        )
+        .is_err());
+        assert!(check_rbac(
+            &root,
+            &IpcCommand::Dispatch {
+                action: "resume".into(),
+                target: "sdd-execute/task-2/task-review".into(),
+                brief: None,
+                message: None,
+                session_id: None,
+            }
+        )
+        .is_err());
+
+        // 子工作流编排：仅可恢复直接子节点，禁止跨层恢复孙子节点、自身或兄弟节点
+        assert!(check_rbac(
+            &sub,
+            &IpcCommand::DispatchResume {
+                target: "sdd-execute/task-2".into(),
+                session_id: None,
+                message: None,
+            }
+        )
+        .is_ok());
+        assert!(check_rbac(
+            &sub,
+            &IpcCommand::DispatchResume {
+                target: "sdd-execute/task-2/task-review".into(),
+                session_id: None,
+                message: None,
+            }
+        )
+        .is_err());
+        assert!(check_rbac(
+            &sub,
+            &IpcCommand::Dispatch {
+                action: "RESUME".into(),
+                target: "sdd-execute/task-2/task-review".into(),
+                brief: None,
+                message: None,
+                session_id: None,
+            }
+        )
+        .is_err());
+        assert!(check_rbac(
+            &sub,
+            &IpcCommand::DispatchResume {
+                target: "sdd-execute".into(),
+                session_id: None,
+                message: None,
+            }
+        )
+        .is_err());
+        assert!(check_rbac(
+            &sub,
+            &IpcCommand::DispatchResume {
+                target: "other-stage/task-1".into(),
+                session_id: None,
+                message: None,
+            }
+        )
+        .is_err());
+
+        // 人类不受跨层限制
+        assert!(check_rbac(
+            &human,
+            &IpcCommand::DispatchResume {
+                target: "sdd-execute/task-2/task-review".into(),
+                session_id: None,
+                message: None,
+            }
+        )
+        .is_ok());
     }
 }

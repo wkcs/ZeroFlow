@@ -105,6 +105,7 @@ digraph zf_orchestrator_loop {
 ### 5. 作用域隔离与收口红线
 - **顶层总编排**（`caller.scope == null`）：管理顶层节点；顶层 `end` 完成后运行 `zf flow archive --summary "<总结>"`（自动生成开发档案 `journal/`）。
 - **子工作流编排**（`caller.scope != null`）：严格限定在 `scope/*` 内操作；**绝对禁止调用 `zf flow archive` 或 `zf graph patch`**！`<scope>/end` 收敛后必须运行 **`zf node finish --output next --summary "<总结>"`** 向直接上级汇报。
+- **禁止跨层恢复**：任何子级节点仅可由其**直接父级编排**执行 `zf dispatch resume` 恢复；顶层总编排仅可直接恢复顶层节点，子编排仅可直接恢复 `scope/<child>`，遇到更深层节点暂停时必须先恢复其直接父级。
 - 遇到 `dynamic: true` 节点时，运行 `zf dynamic expand --target <node>`（格式见 `references/plan-schema.md`）；若触发 PlanGate，命令会阻塞等待人类批准后直接返回子图状态。
 - 若工作流节点自身遇到无法自行解决的阻断（环境问题、外部依赖等），执行 `zf node block --reason "<阻断原因>"` 向直接上级上报阻断。
 
