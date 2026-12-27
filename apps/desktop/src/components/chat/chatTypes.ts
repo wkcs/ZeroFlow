@@ -536,13 +536,24 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
       !isToolMessage &&
       item.role !== "human" &&
       body.trim() &&
-      !workEntries.some((e) => e.kind === "text" && e.content.trim().length > 0)
+      !workEntries.some((e) => e.kind === "text" && e.content.trim().length > 0) &&
+      !workEntries.some((e) => e.kind === "system" && e.content.trim().length > 0)
     ) {
-      workEntries.push({
-        kind: "text",
-        id: `txt-${item.id}-tail`,
-        content: body,
-      });
+      // 兼容旧版以 assistant 落盘但标记了 is_error 的失败记录
+      workEntries.push(
+        meta.is_error
+          ? {
+              kind: "system",
+              id: `sys-${item.id}-tail`,
+              content: body.trim(),
+              isError: true,
+            }
+          : {
+              kind: "text",
+              id: `txt-${item.id}-tail`,
+              content: body,
+            }
+      );
     }
   } else if (isToolMessage) {
     if (toolCalls.length > 0) {
@@ -607,11 +618,21 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
       });
     }
     if (item.role !== "human" && body.trim()) {
-      workEntries.push({
-        kind: "text",
-        id: `txt-${item.id}`,
-        content: body,
-      });
+      // 兼容旧版以 assistant 落盘但 metadata.is_error 为 true 的报错记录，统一作为错误卡片渲染
+      if (meta.is_error) {
+        workEntries.push({
+          kind: "system",
+          id: `sys-${item.id}`,
+          content: body.trim(),
+          isError: true,
+        });
+      } else {
+        workEntries.push({
+          kind: "text",
+          id: `txt-${item.id}`,
+          content: body,
+        });
+      }
     }
   }
 
@@ -705,7 +726,8 @@ function hasStructuredTurnMetadata(item: TranscriptItemRecord): boolean {
         meta.duration_ms != null ||
         meta.is_dispatch_brief ||
         Boolean(meta.approval_result) ||
-        Boolean(meta.agent_message_id)
+        Boolean(meta.agent_message_id) ||
+        Boolean(meta.is_error)
     );
   } catch {
     return false;

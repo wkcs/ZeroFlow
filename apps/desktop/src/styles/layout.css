@@ -4768,6 +4768,17 @@
   color: var(--zf-err-fg);
 }
 
+/* 错误卡片内 compact Markdown 与行内代码需继承错误语义色，避免被 .zf-md.is-compact 灰字覆盖 */
+.zf-tl-system-entry.is-error .zf-md.is-compact {
+  color: var(--zf-err-fg);
+}
+
+.zf-tl-system-entry.is-error .zf-inline-code {
+  background: var(--zf-err-soft);
+  border-color: var(--zf-err-border);
+  color: var(--zf-err-fg);
+}
+
 .zf-tl-system-icon {
   margin-top: 2px;
   color: var(--zf-text-muted);

@@ -1917,6 +1917,7 @@ impl OrchestratorService {
         let is_status_cmd = first_token == "/status";
 
         let mut orchestrator_turn_end: Option<TurnEndGuard> = None;
+        let mut reply_role = "assistant";
 
         let reply_text = if is_recover_cmd {
             let plan = self.engine.recover_flow(flow_id)?;
@@ -1941,7 +1942,15 @@ impl OrchestratorService {
                         "已触发节点 `{}` 定向返工（第 {} 次），状态重置为 `{}`。",
                         updated.node_key, updated.rework_count, updated.status
                     ),
-                    Err(e) => format!("触发返工失败：{e}"),
+                    Err(e) => {
+                        reply_role = "system";
+                        metadata_out = serde_json::json!({
+                            "ready_nodes": ready_nodes.iter().map(|n| &n.node_key).collect::<Vec<_>>(),
+                            "is_error": true,
+                            "error_message": e.to_string(),
+                        });
+                        format!("触发返工失败：{e}")
+                    }
                 }
             } else {
                 "请在返工指令中指定目标节点 Key（例如：`让 clarify 返工：补充非功能指标`）。".into()
@@ -1956,7 +1965,15 @@ impl OrchestratorService {
                         "已触发动态节点 `{}` 展开，当前状态：`{}`。",
                         exp.node_key, exp.status
                     ),
-                    Err(e) => format!("展开动态节点 `{}` 失败：{e}", dyn_node.node_key),
+                    Err(e) => {
+                        reply_role = "system";
+                        metadata_out = serde_json::json!({
+                            "ready_nodes": ready_nodes.iter().map(|n| &n.node_key).collect::<Vec<_>>(),
+                            "is_error": true,
+                            "error_message": e.to_string(),
+                        });
+                        format!("展开动态节点 `{}` 失败：{e}", dyn_node.node_key)
+                    }
                 }
             } else if let Some(target_node) = ready_nodes.first() {
                 match self
@@ -1977,10 +1994,18 @@ impl OrchestratorService {
                         out.session_id.as_deref().unwrap_or("-"),
                         out.final_summary.unwrap_or_default()
                     ),
-                    Err(e) => format!(
-                        "派发节点 `{}` 执行未完成：{e}。\n提示：若本机未登录对应外部 CLI，可在「运行时」页面扫描或切换为可用 Runtime。",
-                        target_node.node_key
-                    ),
+                    Err(e) => {
+                        reply_role = "system";
+                        metadata_out = serde_json::json!({
+                            "ready_nodes": ready_nodes.iter().map(|n| &n.node_key).collect::<Vec<_>>(),
+                            "is_error": true,
+                            "error_message": e.to_string(),
+                        });
+                        format!(
+                            "派发节点 `{}` 执行未完成：{e}。\n提示：若本机未登录对应外部 CLI，可在「运行时」页面扫描或切换为可用 Runtime。",
+                            target_node.node_key
+                        )
+                    }
                 }
             } else if !pending_aprs.is_empty() {
                 format!(
@@ -2243,6 +2268,8 @@ impl OrchestratorService {
                             })
                     }
                     Err(e) => {
+                        // 编排器调用失败应作为系统错误条目落盘，避免前端按普通智能体消息渲染
+                        reply_role = "system";
                         metadata_out = serde_json::json!({
                             "ready_nodes": ready_nodes.iter().map(|n| &n.node_key).collect::<Vec<_>>(),
                             "is_error": true,
@@ -2263,7 +2290,7 @@ impl OrchestratorService {
             channel: "orchestrator",
             node_key: None,
             attempt: 1,
-            role: "assistant",
+            role: reply_role,
             runtime_id: Some(&orch_rt),
             model_id: orch_model.as_deref(),
             content: &reply_text,
@@ -4077,7 +4104,7 @@ impl OrchestratorService {
                                 channel: "orchestrator",
                                 node_key: None,
                                 attempt: 1,
-                                role: "assistant",
+                                role: "system",
                                 runtime_id: Some(&orch_eff.runtime),
                                 model_id: orch_eff.model.as_deref(),
                                 content: &format!(
@@ -5641,7 +5668,7 @@ impl OrchestratorService {
                     channel: "orchestrator",
                     node_key: None,
                     attempt: 1,
-                    role: "assistant",
+                    role: "system",
                     runtime_id: Some(&orch_eff.runtime),
                     model_id: orch_eff.model.as_deref(),
                     content: &format!("收到 `{}` 回报后唤醒总编排失败：{e}", msg.from_node_key),
