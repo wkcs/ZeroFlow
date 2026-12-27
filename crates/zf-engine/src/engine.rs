@@ -27,8 +27,9 @@ use zf_contracts::plan::{
     PlanError,
 };
 use zf_store::{
-    ApprovalRecord, ArtifactVersionRecord, EdgeRecord, FlowRecord, NodeBlockRecord, NodeRecord,
-    NodeReportRecord, Store, StoreError, WorkspaceRecord,
+    ApprovalRecord, ArtifactVersionRecord, EdgeRecord, FlowRecord, HandoffReason, NodeBlockRecord,
+    NodeRecord, NodeReportRecord, RuntimeHandleEntry, SessionRuntimeBindingRecord, Store,
+    StoreError, WorkspaceRecord,
 };
 use zf_vault::{
     ArtifactVault, DeliverableCompleteness, FlowArchiveBundle, NodeCompletionDeliverable,
@@ -753,13 +754,23 @@ impl WorkflowEngine {
                 }
 
                 let prev_agent = node.agent_id.clone();
-                let changed = prev_agent != cleaned_agent;
+                let prev_runtime = node.runtime_id.clone();
+                let prev_model = node.model_id.clone();
+                let prev_session_id = node.resume_session_id.clone();
                 node.agent_id = cleaned_agent.clone();
                 node.runtime_id = cleaned_runtime.clone();
                 node.model_id = cleaned_model.clone();
-                if changed {
-                    node.resume_session_id = None;
-                }
+                node.resume_session_id = self.sync_node_runtime_binding_on_config_change(
+                    flow_id,
+                    node_key,
+                    prev_agent.as_deref(),
+                    prev_runtime.as_deref(),
+                    prev_model.as_deref(),
+                    prev_session_id.as_deref(),
+                    cleaned_agent.as_deref(),
+                    cleaned_runtime.as_deref(),
+                    cleaned_model.as_deref(),
+                )?;
                 self.store.upsert_node(&node)?;
 
                 let has_dyn_anc =
@@ -1039,15 +1050,24 @@ impl WorkflowEngine {
                     )));
                 }
 
-                let changed_identity = node.agent_id != cleaned_agent
-                    || node.runtime_id != cleaned_runtime
-                    || node.model_id != cleaned_model;
+                let prev_agent = node.agent_id.clone();
+                let prev_runtime = node.runtime_id.clone();
+                let prev_model = node.model_id.clone();
+                let prev_session_id = node.resume_session_id.clone();
                 node.agent_id = cleaned_agent.clone();
                 node.runtime_id = cleaned_runtime.clone();
                 node.model_id = cleaned_model.clone();
-                if changed_identity {
-                    node.resume_session_id = None;
-                }
+                node.resume_session_id = self.sync_node_runtime_binding_on_config_change(
+                    flow_id,
+                    node_key,
+                    prev_agent.as_deref(),
+                    prev_runtime.as_deref(),
+                    prev_model.as_deref(),
+                    prev_session_id.as_deref(),
+                    cleaned_agent.as_deref(),
+                    cleaned_runtime.as_deref(),
+                    cleaned_model.as_deref(),
+                )?;
                 self.store.upsert_node(&node)?;
 
                 let has_dyn_anc =
@@ -1158,6 +1178,116 @@ impl WorkflowEngine {
                 Ok(template_record)
             }
             Err(e) => Err(EngineError::Store(e)),
+        }
+    }
+
+    /// 节点配置变更时同步 `session_runtime_bindings` 与 `node.resume_session_id`：
+    /// - 修改 `agent_id` 时清空所有厂商会话句柄并登记 `pending_handoff(NodeConfigChanged)`；
+    /// - 仅修改 `runtime_id` 时保留原运行时句柄（含历史老会话自动迁入）并登记 `pending_handoff`；
+    /// - 返回应写回 `node.resume_session_id` 的安全值（绝不残留旧运行时句柄）。
+    #[allow(clippy::too_many_arguments)]
+    fn sync_node_runtime_binding_on_config_change(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        prev_agent: Option<&str>,
+        prev_runtime: Option<&str>,
+        prev_model: Option<&str>,
+        prev_session_id: Option<&str>,
+        next_agent: Option<&str>,
+        next_runtime: Option<&str>,
+        next_model: Option<&str>,
+    ) -> Result<Option<String>, EngineError> {
+        let agent_changed = prev_agent != next_agent;
+        let runtime_changed = prev_runtime != next_runtime;
+        if !agent_changed && !runtime_changed {
+            return Ok(prev_session_id.map(ToString::to_string));
+        }
+
+        let existing_binding = self
+            .store
+            .get_session_runtime_binding(flow_id, node_key)?;
+        let subagent_items = self
+            .store
+            .list_transcript_items(flow_id, Some("subagent"), Some(node_key))
+            .unwrap_or_default();
+        let latest_subagent_id = subagent_items.last().map(|item| item.id).unwrap_or(0);
+        let has_history = prev_session_id
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+            || !subagent_items.is_empty()
+            || existing_binding.is_some();
+
+        if !has_history {
+            return Ok(None);
+        }
+
+        let prev_rt = prev_runtime
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                existing_binding
+                    .as_ref()
+                    .and_then(|b| b.active_runtime_id.as_deref())
+            })
+            .unwrap_or("default")
+            .to_string();
+        let next_rt = next_runtime
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+
+        // 仅切换运行时且旧 binding 中尚无 prev_rt 句柄时，先把历史 resume_session_id 迁入 handles[prev_rt]，
+        // 避免首次改配丢失无损切回能力。
+        if !agent_changed {
+            if let Some(prev_sid) = prev_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let mut rec = existing_binding.unwrap_or_else(|| SessionRuntimeBindingRecord {
+                    flow_id: flow_id.to_string(),
+                    scope_key: node_key.to_string(),
+                    active_runtime_id: Some(prev_rt.clone()),
+                    active_model_id: prev_model.map(ToString::to_string),
+                    context_epoch: 1,
+                    handles: BTreeMap::new(),
+                    pending_handoff: None,
+                    updated_at: Utc::now().to_rfc3339(),
+                });
+                if !rec.handles.contains_key(&prev_rt) {
+                    let now = Utc::now().to_rfc3339();
+                    rec.handles.insert(
+                        prev_rt.clone(),
+                        RuntimeHandleEntry {
+                            vendor_session_id: prev_sid.to_string(),
+                            model_id: prev_model.map(ToString::to_string),
+                            synced_transcript_id: latest_subagent_id,
+                            bound_at: now.clone(),
+                        },
+                    );
+                    rec.updated_at = now;
+                    self.store.upsert_session_runtime_binding(&rec)?;
+                }
+            }
+        }
+
+        let staged = self.store.stage_session_runtime_switch(
+            flow_id,
+            node_key,
+            &prev_rt,
+            prev_model,
+            next_rt,
+            next_model,
+            HandoffReason::NodeConfigChanged,
+            agent_changed,
+        )?;
+
+        if agent_changed {
+            Ok(None)
+        } else {
+            // 仅切换运行时：若目标运行时已有缓存句柄则同步之，否则清为 None（绝不残留旧运行时 ID）
+            let target_sid = staged
+                .handles
+                .get(next_rt)
+                .map(|h| h.vendor_session_id.clone());
+            Ok(target_sid)
         }
     }
 
@@ -5102,5 +5232,144 @@ fn node_kind_str(kind: NodeKind) -> &'static str {
         NodeKind::End => "end",
         NodeKind::Task => "task",
         NodeKind::Workflow => "workflow",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zf_store::HandoffReason;
+
+    #[test]
+    fn update_node_overrides_stages_runtime_switch_and_preserves_old_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("host_state.db")).unwrap();
+        let engine = WorkflowEngine::new(
+            "ws-test",
+            "Test Workspace",
+            dir.path(),
+            dir.path(),
+            store.clone(),
+        )
+        .unwrap();
+
+        let wf_yaml = r#"
+schema: zeroflow/v1
+id: wf-test-switch
+name: Test Switch
+version: 1.0.0
+nodes:
+  - id: start
+    name: 开始
+    kind: start
+    outputs:
+      - id: next
+        label: 开始
+        kind: next
+  - id: task_a
+    name: Task A
+    kind: task
+    agent: dev-agent
+    runtime: claude-code
+    model: sonnet
+    outputs:
+      - id: next
+        label: 下一步
+        kind: next
+  - id: end
+    name: 结束
+    kind: end
+edges:
+  - id: e1
+    source: start
+    source_port: next
+    target: task_a
+  - id: e2
+    source: task_a
+    source_port: next
+    target: end
+"#;
+        let flow_id = "20261227-switch-01";
+        engine
+            .start_flow(flow_id, wf_yaml, serde_json::json!({}))
+            .unwrap();
+
+        // 模拟 task_a 已经在 claude-code 上运行过并留下了 resume_session_id
+        let mut node = store.get_node(flow_id, "task_a").unwrap();
+        node.runtime_id = Some("claude-code".into());
+        node.model_id = Some("sonnet".into());
+        node.resume_session_id = Some("claude-sess-001".into());
+        store.upsert_node(&node).unwrap();
+
+        // 1. 仅切换 runtime_id（claude-code -> codex）：应保留 claude-code 原句柄并登记 pending_handoff
+        let updated = engine
+            .update_node_overrides(
+                flow_id,
+                "task_a",
+                NodeOverridePatch {
+                    agent_id: Some("dev-agent".into()),
+                    runtime_id: Some("codex".into()),
+                    model_id: Some("gpt-5.3-codex".into()),
+                    reasoning_effort: None,
+                    prompt_brief: None,
+                    skills: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.runtime_id.as_deref(), Some("codex"));
+        assert!(
+            updated.resume_session_id.is_none(),
+            "切换运行时后不得残留旧运行时的 resume_session_id"
+        );
+
+        let binding = store
+            .get_session_runtime_binding(flow_id, "task_a")
+            .unwrap()
+            .expect("切换运行时后应写入 session_runtime_bindings");
+        assert_eq!(
+            binding
+                .handles
+                .get("claude-code")
+                .map(|h| h.vendor_session_id.as_str()),
+            Some("claude-sess-001"),
+            "仅切换运行时应保留 claude-code 原句柄"
+        );
+        let pending = binding
+            .pending_handoff
+            .expect("切换运行时后应登记 pending_handoff");
+        assert_eq!(pending.from_runtime, "claude-code");
+        assert_eq!(pending.to_runtime, "codex");
+        assert_eq!(pending.reason, HandoffReason::NodeConfigChanged);
+
+        // 2. 切换 agent_id：应清空所有句柄并登记 pending_handoff(NodeConfigChanged)
+        let updated_agent = engine
+            .update_node_overrides(
+                flow_id,
+                "task_a",
+                NodeOverridePatch {
+                    agent_id: Some("qa-agent".into()),
+                    runtime_id: Some("codex".into()),
+                    model_id: Some("gpt-5.3-codex".into()),
+                    reasoning_effort: None,
+                    prompt_brief: None,
+                    skills: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(updated_agent.agent_id.as_deref(), Some("qa-agent"));
+        assert!(updated_agent.resume_session_id.is_none());
+
+        let binding2 = store
+            .get_session_runtime_binding(flow_id, "task_a")
+            .unwrap()
+            .expect("切换 Agent 后绑定记录仍应存在");
+        assert!(
+            binding2.handles.is_empty(),
+            "切换 Agent 后应清空所有已缓存的厂商句柄"
+        );
+        let pending2 = binding2
+            .pending_handoff
+            .expect("切换 Agent 后应登记 pending_handoff");
+        assert_eq!(pending2.reason, HandoffReason::NodeConfigChanged);
     }
 }
