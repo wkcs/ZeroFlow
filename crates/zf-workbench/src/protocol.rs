@@ -763,6 +763,38 @@ pub async fn dispatch_rpc(
             )
         }
         "list_plugins" => to_json(backend.svc_list_plugins()),
+        "load_plugin" => {
+            #[derive(Deserialize)]
+            struct P {
+                name: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_load_plugin(&p.name).await?)
+        }
+        "unload_plugin" => {
+            #[derive(Deserialize)]
+            struct P {
+                name: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_unload_plugin(&p.name).await?)
+        }
+        "install_plugin" => {
+            #[derive(Deserialize)]
+            struct P {
+                source_dir: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_install_plugin(&p.source_dir).await?)
+        }
+        "uninstall_plugin" => {
+            #[derive(Deserialize)]
+            struct P {
+                name: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_uninstall_plugin(&p.name).await?)
+        }
         "list_runtime_configs" => to_json(backend.svc_list_runtime_configs()?),
         "scan_runtime" => {
             #[derive(Deserialize)]

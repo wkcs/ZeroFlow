@@ -194,7 +194,7 @@ impl WorkflowEngine {
                 id: workspace_id.clone(),
                 name: workspace_name.clone(),
                 root_path: workspace_root.display().to_string(),
-                default_runtime: "claude-code".into(),
+                default_runtime: String::new(),
                 default_model: None,
                 default_reasoning_effort: None,
                 max_concurrency: 3,

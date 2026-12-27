@@ -19,7 +19,9 @@ use zf_contracts::zeroflow_runtime::types::{
     RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SkillRootSpec, SlashCommandDescriptor,
     TokenUsage, TransportMode,
 };
-use zf_runtime_kit::materialize::{
+mod materialize;
+
+use crate::materialize::{
     compute_codex_hook_trust_entries, merge_codex_config_toml, render_codex_hooks_json,
     render_codex_mcp_cli_overrides,
 };
@@ -208,6 +210,7 @@ pub fn prepare_codex_overlay_and_args(
         overlay.root().display().to_string(),
     );
     upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "codex".into());
+    upsert_env_case_insensitive(&mut env, "ZF_HOOK_FORMAT".into(), "codex-nested".into());
     if !req.tool_policy.allow_shell {
         upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "0".into());
     } else if !env.iter().any(|(k, _)| k.eq_ignore_ascii_case("ZF_ALLOW_SHELL")) {

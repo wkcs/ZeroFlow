@@ -9,5 +9,10 @@ pub use ipc::{
     IpcServerHandle, VaultIpcHandler,
 };
 pub use token::{RunTokenSigner, TokenError};
-pub use zpf_host::{PluginDescriptor, ZeroFlowZpfHost, ZF_PUBLISHER};
+pub use zpf_host::{
+    default_plugins_dir, detect_bundled_plugins_dir, discover_dynamic_plugins, host_target_triple,
+    infer_category_from_interfaces, is_core_plugin, sync_bundled_dynamic_plugins,
+    DiscoveredDynamicPlugin, HostBootOptions, PluginDescriptor, ZeroFlowZpfHost, CORE_PLUGIN_NAMES,
+    ZF_PUBLISHER,
+};
 pub use zpf_sdk::StaticPlugin;

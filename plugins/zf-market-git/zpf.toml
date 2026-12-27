@@ -4,6 +4,7 @@ schema = 1
 name = "zf.market.git"
 version = "0.1.0"
 publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+description = "Git 远程签名 .zfw 工作流市场源同步与缓存"
 
 [runtime]
 loader = "native"
@@ -13,7 +14,7 @@ loader = "native"
 
 [[provides]]
 interface = "zeroflow.market/registry-source@1.0.0"
-attributes = { source = "git" }
+attributes = { source = "git", display_name = "Git 远程市场源" }
 
 [permissions]
 "fs.read" = ["$APP_DATA"]

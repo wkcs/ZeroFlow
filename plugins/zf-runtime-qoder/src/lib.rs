@@ -14,9 +14,16 @@ use zf_contracts::zeroflow_runtime::types::{
     RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TransportMode,
 };
 use zf_runtime_kit::acp::{probe_acp_catalog, AcpLaunchConfig, AcpSessionHandle, AcpSteerOutcome};
-use zf_runtime_kit::materialize::merge_claude_settings_with_hooks;
+use zf_runtime_kit::materialize::merge_settings_json_with_command_hooks;
 use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
-use zf_runtime_kit::proc::{find_binary, read_cli_version_raw};
+use zf_runtime_kit::proc::{find_binary_with_extra_dirs, read_cli_version_raw};
+
+fn qoder_extra_bin_dirs() -> Vec<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| vec![PathBuf::from(h).join(".qoder/bin")])
+        .unwrap_or_default()
+}
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
 use zpf_sdk::prelude::*;
@@ -133,7 +140,8 @@ fn prepare_qoder_overlay(
     let user_settings_raw = source_dir
         .as_ref()
         .and_then(|src| std::fs::read_to_string(src.join("settings.json")).ok());
-    let merged_settings = merge_claude_settings_with_hooks(user_settings_raw.as_deref(), &req.hooks);
+    let merged_settings =
+        merge_settings_json_with_command_hooks(user_settings_raw.as_deref(), &req.hooks);
     let merged_bytes = serde_json::to_vec_pretty(&merged_settings)
         .map_err(|e| format!("序列化 Qoder Overlay settings.json 失败: {e}"))?;
     overlay
@@ -147,6 +155,7 @@ fn prepare_qoder_overlay(
         overlay.root().display().to_string(),
     );
     upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "qoder".into());
+    upsert_env_case_insensitive(&mut env, "ZF_HOOK_FORMAT".into(), "nested".into());
     let zf_bin = req.tool_policy.zf_bin_path.trim();
     if !zf_bin.is_empty() && !has_non_empty_env_case_insensitive(&env, "ZF_BIN") {
         upsert_env_case_insensitive(&mut env, "ZF_BIN".into(), zf_bin.to_string());
@@ -538,7 +547,12 @@ impl Adapter for QoderRuntimeImpl {
         env: Vec<EnvPair>,
     ) -> Result<RuntimeInfo> {
         let env_pairs = dedup_env_pairs(&env);
-        let bin = find_binary(binary_path.as_deref(), QODER_BIN_CANDIDATES, &env_pairs);
+        let bin = find_binary_with_extra_dirs(
+            binary_path.as_deref(),
+            QODER_BIN_CANDIDATES,
+            &env_pairs,
+            &qoder_extra_bin_dirs(),
+        );
         let cli_version = match bin.as_deref() {
             Some(b) => {
                 read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(3)).await
@@ -590,7 +604,12 @@ impl Adapter for QoderRuntimeImpl {
     async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
         let env_pairs = dedup_env_pairs(&req.env);
         let Some(binary) =
-            find_binary(req.binary_path.as_deref(), QODER_BIN_CANDIDATES, &env_pairs)
+            find_binary_with_extra_dirs(
+                req.binary_path.as_deref(),
+                QODER_BIN_CANDIDATES,
+                &env_pairs,
+                &qoder_extra_bin_dirs(),
+            )
         else {
             return Ok(WitResult::Err(
                 "未在本机 PATH 中找到 `qodercli` / `qoderclicn` CLI".into(),

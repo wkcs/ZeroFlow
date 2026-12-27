@@ -1258,7 +1258,7 @@ pub fn resolve_merged_execution_config(
         .or_else(|| wf.shared.runtime.clone())
         .or_else(|| workspace.and_then(|w| w.default_runtime.clone()))
         .or_else(|| runtime_defaults.map(|r| r.runtime_id.clone()))
-        .unwrap_or_else(|| "claude-code".to_string());
+        .unwrap_or_default();
 
     let model = node
         .model

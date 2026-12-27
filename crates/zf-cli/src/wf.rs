@@ -574,34 +574,24 @@ pub fn wf_assets(
         "ZeroFlow 极简 3 工具 UI 交互 MCP（zf_ask / zf_review_request / zf_permission_request）".into(),
     );
 
-    // 2. 运行时清单（探测可用状态）
-    for (rt, bins) in [
-        ("claude-code", &["claude", "claude.cmd", "claude.exe"][..]),
-        ("opencode", &["opencode", "opencode.cmd", "opencode.exe"][..]),
-        ("codex", &["codex", "codex.cmd", "codex.exe"][..]),
-        ("agy", &["agy", "agy.cmd", "agy.exe"][..]),
-        ("qoder", &["qodercli", "qoderclicn", "qodercli.exe"][..]),
-        ("codebuddy", &["codebuddy", "codebuddy.cmd", "codebuddy.exe"][..]),
-        ("pi", &["pi", "pi.cmd", "pi.exe"][..]),
-        ("grok-build", &["grok", "grok.cmd", "grok.exe"][..]),
-        ("dsh", &["dsh", "dsh.cmd", "dsh.exe"][..]),
-    ] {
-        let ready = bins.iter().any(|b| {
-            std::process::Command::new(b)
-                .arg("--version")
-                .output()
-                .is_ok_and(|o| o.status.success())
-        });
-        push_unique(
-            "runtime",
-            rt.into(),
-            "host",
-            if ready {
-                "已就绪（检测到本机 CLI）".into()
-            } else {
-                "未安装 CLI（支持配置但本机未就绪）".into()
-            },
-        );
+    // 2. 运行时清单（从动态插件目录与配置发现，零厂商硬编码）
+    let plugins_dir = zf_host::default_plugins_dir();
+    if let Ok(discovered) = zf_host::discover_dynamic_plugins(&plugins_dir) {
+        for p in discovered {
+            if p.category == "runtime_adapter" {
+                let rt_id = p
+                    .attributes
+                    .get("runtime")
+                    .cloned()
+                    .unwrap_or_else(|| p.name.clone());
+                let desc = if p.description.is_empty() {
+                    format!("动态运行时插件 `{}` (v{})", p.name, p.version)
+                } else {
+                    p.description.clone()
+                };
+                push_unique("runtime", rt_id, "plugin", desc);
+            }
+        }
     }
 
     // 3. 扫描项目/工作区/官方插件/用户主目录资产

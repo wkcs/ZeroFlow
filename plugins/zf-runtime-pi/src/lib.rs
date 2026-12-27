@@ -18,12 +18,21 @@ use zf_contracts::zeroflow_runtime::types::{
     RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TokenUsage,
     TransportMode,
 };
-use zf_runtime_kit::materialize::{merge_pi_mcp_json, render_pi_hook_extension_mjs};
+mod materialize;
+
+use crate::materialize::{merge_pi_mcp_json, render_pi_hook_extension_mjs};
 use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
 use zf_runtime_kit::proc::{
-    configure_isolated_command, find_binary, kill_process_tree, read_cli_version_raw,
-    run_isolated_probe_command,
+    configure_isolated_command, find_binary_with_extra_dirs, kill_process_tree,
+    read_cli_version_raw, run_isolated_probe_command,
 };
+
+fn pi_extra_bin_dirs() -> Vec<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| vec![PathBuf::from(h).join(".pi/agent/bin")])
+        .unwrap_or_default()
+}
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
 use zpf_sdk::prelude::*;
@@ -481,6 +490,7 @@ fn prepare_pi_launch(req: &ExecRequest) -> std::result::Result<PreparedPiLaunch,
     };
 
     upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "pi".into());
+    upsert_env_case_insensitive(&mut env, "ZF_HOOK_FORMAT".into(), "flat".into());
     let zf_bin = req.tool_policy.zf_bin_path.trim();
     if !zf_bin.is_empty()
         && !env
@@ -973,7 +983,12 @@ impl Adapter for PiRuntimeImpl {
         env: Vec<EnvPair>,
     ) -> Result<RuntimeInfo> {
         let env_pairs = dedup_env_pairs(&env);
-        let bin = find_binary(binary_path.as_deref(), PI_BIN_CANDIDATES, &env_pairs);
+        let bin = find_binary_with_extra_dirs(
+            binary_path.as_deref(),
+            PI_BIN_CANDIDATES,
+            &env_pairs,
+            &pi_extra_bin_dirs(),
+        );
         let cli_version = match bin.as_deref() {
             Some(b) => {
                 read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(3)).await
@@ -1026,7 +1041,12 @@ impl Adapter for PiRuntimeImpl {
         env: Vec<EnvPair>,
     ) -> Result<Vec<SlashCommandDescriptor>> {
         let env_pairs = dedup_env_pairs(&env);
-        let Some(bin) = find_binary(binary_path.as_deref(), PI_BIN_CANDIDATES, &env_pairs) else {
+        let Some(bin) = find_binary_with_extra_dirs(
+            binary_path.as_deref(),
+            PI_BIN_CANDIDATES,
+            &env_pairs,
+            &pi_extra_bin_dirs(),
+        ) else {
             return Ok(Vec::new());
         };
         let (_, cmds) =
@@ -1036,7 +1056,12 @@ impl Adapter for PiRuntimeImpl {
 
     async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
         let env_pairs = dedup_env_pairs(&req.env);
-        let Some(binary) = find_binary(req.binary_path.as_deref(), PI_BIN_CANDIDATES, &env_pairs)
+        let Some(binary) = find_binary_with_extra_dirs(
+            req.binary_path.as_deref(),
+            PI_BIN_CANDIDATES,
+            &env_pairs,
+            &pi_extra_bin_dirs(),
+        )
         else {
             return Ok(WitResult::Err("未在本机 PATH 中找到 `pi` CLI".into()));
         };

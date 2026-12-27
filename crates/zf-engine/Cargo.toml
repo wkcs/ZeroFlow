@@ -22,7 +22,6 @@ zf-vault.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 zf-market.workspace = true
-zf-notifier-desktop.workspace = true
 zpf-codec.workspace = true
 zpf-sdk.workspace = true
 zstd.workspace = true

@@ -70,11 +70,22 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// 探测本机可执行文件：显式路径 > 自定义 `env` PATH > 进程 PATH > 常见用户安装目录。
+/// 探测本机可执行文件：显式路径 > 自定义 `env` PATH > 进程 PATH > 通用用户安装目录。
+/// 若具体运行时存在私有安装路径，请调用 [`find_binary_with_extra_dirs`] 由对应插件自行传入。
 pub fn find_binary(
     explicit: Option<&str>,
     candidates: &[&str],
     env: &[(String, String)],
+) -> Option<PathBuf> {
+    find_binary_with_extra_dirs(explicit, candidates, env, &[])
+}
+
+/// 在 [`find_binary`] 基础上追加插件声明的额外搜索目录。
+pub fn find_binary_with_extra_dirs(
+    explicit: Option<&str>,
+    candidates: &[&str],
+    env: &[(String, String)],
+    extra_dirs: &[PathBuf],
 ) -> Option<PathBuf> {
     if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(raw);
@@ -97,24 +108,10 @@ pub fn find_binary(
         search_dirs.push(home.join(".local/bin"));
         search_dirs.push(home.join(".bun/bin"));
         search_dirs.push(home.join(".npm-global/bin"));
-        search_dirs.push(home.join(".opencode/bin"));
-        search_dirs.push(home.join(".grok/bin"));
-        search_dirs.push(home.join(".pi/agent/bin"));
-        search_dirs.push(home.join(".qoder/bin"));
-        search_dirs.push(home.join(".antigravity/antigravity/bin"));
-        #[cfg(target_os = "macos")]
-        {
-            search_dirs.push(home.join("Library/Application Support/Antigravity/bin"));
-        }
         #[cfg(windows)]
         search_dirs.push(home.join("AppData/Roaming/npm"));
     }
-    #[cfg(target_os = "macos")]
-    {
-        search_dirs.push(PathBuf::from(
-            "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin",
-        ));
-    }
+    search_dirs.extend(extra_dirs.iter().cloned());
     #[cfg(unix)]
     {
         search_dirs.push(PathBuf::from("/opt/homebrew/bin"));

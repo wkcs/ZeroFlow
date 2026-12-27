@@ -2651,13 +2651,12 @@ impl OrchestratorService {
                 let orch_prompt = if is_provider_cmd {
                     // 原生 `/` 命令必须原封不动透传给底层 Runtime（不可包裹 ZeroFlow 提示词外壳）
                     trimmed_msg.to_string()
-                } else if let Some(rewritten) =
-                    rewrite_skill_slash_for_runtime(trimmed_msg, &orch_rt)
-                {
+                } else if trimmed_msg.starts_with("/skill:") {
+                    // `/skill:<name>` 命令直接透传，由具体运行时插件按需映射其原生斜杠语法
                     if att_prompt_block.is_empty() {
-                        rewritten
+                        trimmed_msg.to_string()
                     } else {
-                        format!("{rewritten}\n\n{att_prompt_block}")
+                        format!("{trimmed_msg}\n\n{att_prompt_block}")
                     }
                 } else if trimmed_msg.contains("[SIM:") {
                     format!(
@@ -6903,7 +6902,17 @@ impl OrchestratorService {
                 return (cfg.runtime_id.clone(), cfg.default_model.clone());
             }
         }
-        ("claude-code".to_string(), None)
+        // 回退到 ZPF 宿主当前实际已加载的任意运行时插件（不硬编码任何具体厂商）
+        if let Some(first_loaded) = self
+            .zpf_host
+            .list_plugins()
+            .into_iter()
+            .filter(|p| p.category == "runtime_adapter" && p.state == "Active")
+            .find_map(|p| p.attributes.get("runtime").cloned())
+        {
+            return (first_loaded, None);
+        }
+        (String::new(), None)
     }
 
     fn ensure_registered_effective_runtime(
@@ -8348,9 +8357,6 @@ impl OrchestratorService {
         summary: &str,
         action_id: Option<String>,
     ) {
-        let Ok(clients) = self.zpf_host.notifier_clients() else {
-            return;
-        };
         let msg = Notification {
             kind,
             flow_id: flow_id.to_string(),
@@ -8359,9 +8365,7 @@ impl OrchestratorService {
             summary: summary.to_string(),
             action_id,
         };
-        for client in clients {
-            let _ = client.send(msg.clone(), InvokeOpts::default()).await;
-        }
+        self.zpf_host.dispatch_notification(msg).await;
     }
 }
 
@@ -9338,7 +9342,7 @@ pub fn preview_merged_agent_config(
                 .ok()
                 .and_then(|cfgs| cfgs.into_iter().find(|c| c.enabled).map(|c| c.runtime_id))
         })
-        .unwrap_or_else(|| "claude-code".to_string());
+        .unwrap_or_default();
     let rt_defaults = load_runtime_defaults_layer(store, &target_rt)?;
 
     let empty_wf = WorkflowSpec {
@@ -9769,21 +9773,6 @@ pub fn is_provider_slash_command(trimmed_msg: &str, has_attachments: bool) -> bo
     )
 }
 
-fn rewrite_skill_slash_for_runtime(trimmed_msg: &str, runtime_id: &str) -> Option<String> {
-    let rest = trimmed_msg.strip_prefix("/skill:")?;
-    let mut parts = rest.splitn(2, char::is_whitespace);
-    let skill_name = parts.next().map(str::trim).filter(|s| !s.is_empty())?;
-    let trailing = parts.next().map(str::trim).filter(|s| !s.is_empty());
-    if runtime_id == "claude-code" {
-        Some(match trailing {
-            Some(args) => format!("/{skill_name} {args}"),
-            None => format!("/{skill_name}"),
-        })
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 fn extract_history_attachment_note(metadata_json: &str) -> String {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(metadata_json) else {
@@ -9815,7 +9804,7 @@ fn estimate_run_cost_usd(model_id: Option<&str>, input_tokens: u64, output_token
     let m = model_id.unwrap_or("").to_ascii_lowercase();
     let (in_per_1m, out_per_1m) = if m.contains("opus") || m.contains("o1") || m.contains("gpt-5") {
         (15.0_f64, 75.0_f64)
-    } else if m.contains("o3") || m.contains("sonnet") || m.contains("codex") || m.contains("pro") {
+    } else if m.contains("o3") || m.contains("sonnet") || m.contains("pro") {
         (3.0_f64, 15.0_f64)
     } else if m.contains("haiku") || m.contains("mini") || m.contains("flash") {
         (0.4_f64, 1.6_f64)
@@ -9841,14 +9830,6 @@ mod slash_command_tests {
         assert!(!is_provider_slash_command("/clear", false));
         assert!(!is_provider_slash_command("/skill:sp-tdd", false));
         assert!(!is_provider_slash_command("/compact", true));
-        assert_eq!(
-            rewrite_skill_slash_for_runtime("/skill:sp-tdd run it", "claude-code"),
-            Some("/sp-tdd run it".to_string())
-        );
-        assert_eq!(
-            rewrite_skill_slash_for_runtime("/skill:sp-tdd", "codex"),
-            None
-        );
     }
 
     #[tokio::test]

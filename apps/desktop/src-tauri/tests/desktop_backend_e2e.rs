@@ -1194,7 +1194,23 @@ nodes:
             ..Default::default()
         },
         security_floor: &zf_contracts::dsl::SecurityFloor::default(),
-        runtime_capabilities: zf_orchestrator::execenv::default_capability_for_adapter("claude-code"),
+        runtime_capabilities: zf_contracts::zeroflow_runtime::types::RuntimeCapability {
+            transport: zf_contracts::zeroflow_runtime::types::TransportMode::NativeStream,
+            supports_resume: true,
+            supports_followup: true,
+            supports_mcp: true,
+            supports_tool_policy: true,
+            supports_reasoning_effort: true,
+            supports_compact: true,
+            skill_delivery: zf_contracts::zeroflow_runtime::types::SkillDeliveryMode::NativeRoots,
+            instructions_each_start: true,
+            hooks: zf_contracts::zeroflow_runtime::types::HookCapabilities {
+                pre_tool_use: true,
+                post_tool_use: true,
+                session_start: true,
+                pre_compact: true,
+            },
+        },
         resolved_skills: &[],
         available_extra_skills: &[],
         resolved_mcps: &[zf_orchestrator::execenv::ResolvedMcpServer {

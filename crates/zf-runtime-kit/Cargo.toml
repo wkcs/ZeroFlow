@@ -5,13 +5,9 @@ edition.workspace = true
 license-file.workspace = true
 
 [dependencies]
-anyhow.workspace = true
-hex.workspace = true
-ring.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-toml.workspace = true
 uuid.workspace = true
 zf-contracts.workspace = true
 

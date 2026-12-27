@@ -114,25 +114,33 @@ impl WorkbenchBackend {
         // 幂等灌入并双向同步 ~/.zeroflow/{skills,agents,mcp,hooks} 及 ~/.agents/skills
         seed_builtin_shared_assets(&builtins_root, &data_dir, &store)?;
         seed_builtin_agents(&builtins_root, &data_dir, &store)?;
-        seed_default_runtime_configs(&store)?;
         // 将所有已安装资产插件（官方 + 外部导入）的命名空间 Agent/Skill/MCP 同步至 Store 投影
         sync_all_asset_plugins_into_store(&store)?;
 
+        let plugins_dir = data_dir.join("plugins");
+        fs::create_dir_all(&plugins_dir)?;
+
         let zpf_host = Arc::new(
-            ZeroFlowZpfHost::boot_with_extra_plugins(
+            ZeroFlowZpfHost::boot_with_options(
                 &zpf_rt,
                 &builtins_root,
-                &market_dir,
+                zf_host::HostBootOptions {
+                    market_dir: Some(market_dir.clone()),
+                    plugins_dir: Some(plugins_dir),
+                    bundled_plugins_dir: zf_host::detect_bundled_plugins_dir(),
+                    autoload_dynamic_plugins: true,
+                },
                 extra_plugins,
             )
             .await?,
         );
+        sync_loaded_runtime_configs(&store, &zpf_host)?;
         let signer = RunTokenSigner::random();
         let (event_tx, _) = broadcast::channel::<WorkbenchEvent>(4096);
 
         let notify_tx = event_tx.clone();
         let notify_store = store.clone();
-        let mut rx_notify = zf_notifier_desktop::subscribe_notifications();
+        let mut rx_notify = zpf_host.subscribe_notifications();
         let notify_task = tokio::spawn(async move {
             while let Ok(msg) = rx_notify.recv().await {
                 let kind_str = format!("{:?}", msg.kind);
@@ -255,11 +263,26 @@ impl WorkbenchBackend {
         {
             return Ok(existing);
         }
+        let default_runtime = self
+            .store
+            .list_runtime_configs()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| c.enabled && self.zpf_host.runtime_adapter(&c.adapter_id).is_ok())
+            .map(|c| c.runtime_id)
+            .or_else(|| {
+                self.zpf_host
+                    .list_loaded_runtime_adapters()
+                    .into_iter()
+                    .next()
+                    .map(|(id, _)| id)
+            })
+            .unwrap_or_default();
         let ws = WorkspaceRecord {
             id: format!("ws-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
             name: name.to_string(),
             root_path: root_str,
-            default_runtime: "claude-code".into(),
+            default_runtime,
             default_model: None,
             default_reasoning_effort: None,
             max_concurrency: 3,
@@ -1800,73 +1823,23 @@ fn agent_profile_from_builtin_def(
     }
 }
 
-pub fn seed_default_runtime_configs(store: &Store) -> Result<()> {
-    const KNOWN_ADAPTERS: &[&str] = &[
-        "claude-code",
-        "codex",
-        "opencode",
-        "agy",
-        "qoder",
-        "codebuddy",
-        "pi",
-        "grok-build",
-        "dsh",
-    ];
-    if let Ok(existing) = store.list_runtime_configs() {
-        for cfg in existing {
-            if !KNOWN_ADAPTERS.contains(&cfg.adapter_id.as_str()) {
-                let _ = store.delete_runtime_config(&cfg.runtime_id);
-            }
-        }
-    }
-
-    // 清理旧库中遗留的已下线运行时标识（如 `zero`），避免工作空间/Agent 继承到无适配器的运行时
-    if let Ok(workspaces) = store.list_workspaces() {
-        for mut ws in workspaces {
-            if !KNOWN_ADAPTERS.contains(&ws.default_runtime.as_str()) {
-                ws.default_runtime = "claude-code".into();
-                ws.default_model = None;
-                ws.default_reasoning_effort = None;
-                let _ = store.upsert_workspace(&ws);
-            }
-        }
-    }
-    if let Ok(agents) = store.list_agents() {
-        for mut ag in agents {
-            if ag
-                .runtime_id
-                .as_deref()
-                .is_some_and(|rt| !rt.trim().is_empty() && !KNOWN_ADAPTERS.contains(&rt.trim()))
-            {
-                ag.runtime_id = None;
-                ag.model_id = None;
-                ag.reasoning_effort = None;
-                let _ = store.upsert_agent(&ag);
-            }
-        }
-    }
-
+/// 按当前 ZPF 宿主实际已动态加载的 `zeroflow:runtime` 插件同步持久化运行时配置表。
+/// 核心 crate 不预置、不硬编码任何具体运行时清单；所有运行时均由对应的动态插件引入。
+pub fn sync_loaded_runtime_configs(
+    store: &Store,
+    zpf_host: &ZeroFlowZpfHost,
+) -> Result<()> {
+    let loaded = zpf_host.list_loaded_runtime_adapters();
     let now = Utc::now().to_rfc3339();
-    let defaults = [
-        ("claude-code", "Claude Code CLI", "claude-code", None::<&str>),
-        ("codex", "OpenAI Codex CLI", "codex", None::<&str>),
-        ("opencode", "OpenCode CLI", "opencode", None::<&str>),
-        ("agy", "Antigravity CLI", "agy", None::<&str>),
-        ("qoder", "Qoder CLI", "qoder", None::<&str>),
-        ("codebuddy", "CodeBuddy CLI", "codebuddy", None::<&str>),
-        ("pi", "Pi CLI", "pi", None::<&str>),
-        ("grok-build", "Grok Build CLI", "grok-build", None::<&str>),
-        ("dsh", "DeepSeek Harness (dsh)", "dsh", None::<&str>),
-    ];
-    for (id, display, adapter, def_model) in defaults {
-        if store.get_runtime_config(id)?.is_none() {
+    for (rt_id, display_name) in loaded {
+        if store.get_runtime_config(&rt_id)?.is_none() {
             store.upsert_runtime_config(&RuntimeConfigRecord {
-                runtime_id: id.into(),
-                display_name: display.into(),
-                adapter_id: adapter.into(),
+                runtime_id: rt_id.clone(),
+                display_name,
+                adapter_id: rt_id,
                 enabled: true,
                 binary_path: None,
-                default_model: def_model.map(ToString::to_string),
+                default_model: None,
                 default_reasoning_effort: None,
                 env: BTreeMap::new(),
                 extra_args: Vec::new(),

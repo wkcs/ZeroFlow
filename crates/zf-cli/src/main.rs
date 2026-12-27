@@ -201,6 +201,11 @@ enum TopCmd {
         #[command(subcommand)]
         sub: RsiCmd,
     },
+    /// 管理 ZeroFlow 系统核心插件与可动态加载/卸载的普通插件（含运行时插件）
+    Plugin {
+        #[command(subcommand)]
+        sub: PluginCmd,
+    },
     /// 启动 ZeroFlow 远端无头工作台服务（供桌面端 SSH / WSL 远程窗口直连，零开放端口）
     Serve {
         /// 以标准输入输出多路复用 JSON-RPC + 事件流模式运行（默认模式）
@@ -215,6 +220,44 @@ enum TopCmd {
         /// 仅输出协议版本与主机平台信息 JSON 并立即退出（供远端探测使用）
         #[arg(long)]
         info: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum PluginCmd {
+    /// 列出全部核心必须插件与普通动态插件状态
+    List {
+        /// 指定插件目录（缺省 $ZEROFLOW_HOME/plugins）
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+    },
+    /// 动态加载已安装的普通插件（并持久化为启用状态）
+    Load {
+        /// 插件名称（如 zf.runtime.claude）
+        name: String,
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+    },
+    /// 动态卸载普通插件（保留磁盘文件可随时重新加载；核心必须插件禁止卸载）
+    Unload {
+        /// 插件名称（如 zf.runtime.claude）
+        name: String,
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+    },
+    /// 从本地插件目录安装并立即动态加载普通插件
+    Install {
+        /// 包含 zpf.toml 与动态库产物的插件目录路径
+        dir: PathBuf,
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
+    },
+    /// 彻底移除普通插件（先卸载再删除目录；核心必须插件禁止操作）
+    Uninstall {
+        /// 插件名称
+        name: String,
+        #[arg(long)]
+        plugins_dir: Option<PathBuf>,
     },
 }
 
@@ -1181,8 +1224,110 @@ fn probe_cli_version(candidates: &[&str]) -> Option<(String, String)> {
     None
 }
 
-fn run_offline_doctor() {
-    println!("ZeroFlow Doctor — 本机工具链与 Runtime 能力诊断 (v{})", env!("CARGO_PKG_VERSION"));
+async fn run_plugin_command(sub: &PluginCmd, output_format: CliOutputFormat) -> Result<()> {
+    let plugins_dir = match sub {
+        PluginCmd::List { plugins_dir }
+        | PluginCmd::Load { plugins_dir, .. }
+        | PluginCmd::Unload { plugins_dir, .. }
+        | PluginCmd::Install { plugins_dir, .. }
+        | PluginCmd::Uninstall { plugins_dir, .. } => plugins_dir
+            .clone()
+            .unwrap_or_else(zf_host::default_plugins_dir),
+    };
+    let rt_tmp = std::env::temp_dir().join(format!("zf-plugin-cli-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&rt_tmp);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| rt_tmp.clone());
+
+    let host = zf_host::ZeroFlowZpfHost::boot_with_options(
+        &rt_tmp,
+        &cwd,
+        zf_host::HostBootOptions {
+            market_dir: None,
+            plugins_dir: Some(plugins_dir.clone()),
+            bundled_plugins_dir: zf_host::detect_bundled_plugins_dir(),
+            autoload_dynamic_plugins: true,
+        },
+        &[],
+    )
+    .await?;
+
+    let result: Result<()> = async {
+        match sub {
+            PluginCmd::List { .. } => {
+                let list = host.list_plugins();
+                if matches!(output_format, CliOutputFormat::Json) {
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                } else {
+                    println!(
+                        "插件目录: {} (target={})",
+                        plugins_dir.display(),
+                        zf_host::host_target_triple()
+                    );
+                    println!(
+                        "{:<24} {:<8} {:<16} {:<10} {:<8} Description",
+                        "Name", "Tier", "Category", "State", "Version"
+                    );
+                    println!("{}", "-".repeat(100));
+                    for p in list {
+                        println!(
+                            "{:<24} {:<8} {:<16} {:<10} {:<8} {}",
+                            p.name, p.tier, p.category, p.state, p.version, p.description
+                        );
+                    }
+                }
+            }
+            PluginCmd::Load { name, .. } => {
+                let desc = host.load_plugin(name).await?;
+                if matches!(output_format, CliOutputFormat::Json) {
+                    println!("{}", serde_json::to_string_pretty(&desc)?);
+                } else {
+                    println!("[OK] 已动态加载普通插件 `{}` (v{}, {})", desc.name, desc.version, desc.state);
+                }
+            }
+            PluginCmd::Unload { name, .. } => {
+                host.unload_plugin(name).await?;
+                if matches!(output_format, CliOutputFormat::Json) {
+                    println!("{}", serde_json::json!({ "ok": true, "unloaded": name }));
+                } else {
+                    println!("[OK] 已动态卸载普通插件 `{name}`（保留磁盘文件，可随时通过 `zf plugin load {name}` 重新加载）");
+                }
+            }
+            PluginCmd::Install { dir, .. } => {
+                let desc = host.install_plugin_from_dir(dir).await?;
+                if matches!(output_format, CliOutputFormat::Json) {
+                    println!("{}", serde_json::to_string_pretty(&desc)?);
+                } else {
+                    println!(
+                        "[OK] 已安装并动态加载普通插件 `{}` (v{}) 至 {}",
+                        desc.name,
+                        desc.version,
+                        plugins_dir.display()
+                    );
+                }
+            }
+            PluginCmd::Uninstall { name, .. } => {
+                host.uninstall_plugin(name).await?;
+                if matches!(output_format, CliOutputFormat::Json) {
+                    println!("{}", serde_json::json!({ "ok": true, "uninstalled": name }));
+                } else {
+                    println!("[OK] 已彻底移除普通插件 `{name}`");
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    host.shutdown().await;
+    let _ = std::fs::remove_dir_all(&rt_tmp);
+    result
+}
+
+async fn run_offline_doctor() {
+    println!(
+        "ZeroFlow Doctor — 本机工具链、插件与 Runtime 能力诊断 (v{})",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("================================================================================");
 
     let git_status = probe_cli_version(&["git", "git.exe"]);
@@ -1190,117 +1335,91 @@ fn run_offline_doctor() {
         Some((bin, ver)) => println!("[OK] git ({bin}): {ver} — 支持独立节点 Git Worktree 物理隔离"),
         None => println!("[WARN] git: 未检测到，多节点并发隔离与 from_git 代码采集将不可用"),
     }
-    println!();
-    println!(
-        "{:<14} {:<8} {:<10} {:<8} {:<12} {:<10} Version / Notes",
-        "Runtime", "Tier", "Status", "UI-MCP", "NativeHook", "Blacklist"
-    );
-    println!("{}", "-".repeat(94));
 
-    struct RuntimeCheck {
-        id: &'static str,
-        tier: &'static str,
-        bins: &'static [&'static str],
-        mcp: &'static str,
-        hooks: &'static str,
-        blacklist: &'static str,
-        note: &'static str,
+    let plugins_dir = zf_host::default_plugins_dir();
+    let rt_tmp = std::env::temp_dir().join(format!(
+        "zf-doctor-host-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&rt_tmp);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| rt_tmp.clone());
+
+    println!("\n[插件目录] {} (target={})", plugins_dir.display(), zf_host::host_target_triple());
+    match zf_host::ZeroFlowZpfHost::boot_with_options(
+        &rt_tmp,
+        &cwd,
+        zf_host::HostBootOptions {
+            market_dir: None,
+            plugins_dir: Some(plugins_dir.clone()),
+            bundled_plugins_dir: zf_host::detect_bundled_plugins_dir(),
+            autoload_dynamic_plugins: true,
+        },
+        &[],
+    )
+    .await
+    {
+        Ok(host) => {
+            let plugins = host.list_plugins();
+            let core_count = plugins.iter().filter(|p| p.tier == "core").count();
+            let normal_loaded = plugins.iter().filter(|p| p.tier != "core" && p.loaded).count();
+            let normal_total = plugins.iter().filter(|p| p.tier != "core").count();
+            println!(
+                "已加载核心必须插件: {core_count} | 普通动态插件: {normal_loaded}/{normal_total} 已加载"
+            );
+            println!();
+            println!(
+                "{:<16} {:<10} {:<8} {:<10} {:<10} Version / Notes",
+                "Runtime", "Status", "MCP", "Hooks", "Policy"
+            );
+            println!("{}", "-".repeat(94));
+
+            let runtimes = host.probe_all_runtimes().await.unwrap_or_default();
+            if runtimes.is_empty() {
+                println!(
+                    "(当前未加载任何动态运行时插件；请运行 `node scripts/build-plugins.mjs` 构建同步或使用 `zf plugin load <name>` 加载)"
+                );
+            } else {
+                for rt in runtimes {
+                    let status = if rt.online { "READY" } else { "MISSING" };
+                    let mcp = if rt.capabilities.supports_mcp { "YES" } else { "NO" };
+                    let hook_cnt = [
+                        rt.capabilities.hooks.pre_tool_use,
+                        rt.capabilities.hooks.post_tool_use,
+                        rt.capabilities.hooks.session_start,
+                        rt.capabilities.hooks.pre_compact,
+                    ]
+                    .into_iter()
+                    .filter(|b| *b)
+                    .count();
+                    let hooks = if hook_cnt > 0 {
+                        format!("YES ({hook_cnt}-ev)")
+                    } else {
+                        "NO".into()
+                    };
+                    let policy = if rt.capabilities.supports_tool_policy {
+                        "YES"
+                    } else {
+                        "NO"
+                    };
+                    let detail = format!(
+                        "{} | {} | {}",
+                        rt.display_name,
+                        rt.cli_version.as_deref().unwrap_or("未检测到 CLI"),
+                        rt.status_message.as_deref().unwrap_or("")
+                    );
+                    println!(
+                        "{:<16} {:<10} {:<8} {:<10} {:<10} {}",
+                        rt.id, status, mcp, hooks, policy, detail
+                    );
+                }
+            }
+            host.shutdown().await;
+        }
+        Err(err) => {
+            println!("[WARN] 启动 ZPF 宿主探测动态插件失败: {err}");
+        }
     }
-
-    let checks = [
-        RuntimeCheck {
-            id: "claude-code",
-            tier: "Tier 1",
-            bins: &["claude", "claude.cmd", "claude.exe"],
-            mcp: "YES",
-            hooks: "YES (4-ev)",
-            blacklist: "YES",
-            note: "全能力：zf CLI 主干 + 3 工具 zeroflow-ui MCP + 原生 4 事件 Hook + zf-only 权限",
-        },
-        RuntimeCheck {
-            id: "opencode",
-            tier: "Tier 1",
-            bins: &["opencode", "opencode.cmd", "opencode.exe"],
-            mcp: "YES",
-            hooks: "PARTIAL",
-            blacklist: "NO",
-            note: "zf CLI 主干 + 3 工具 zeroflow-ui MCP + instructions 注入，宿主金库兜底防篡改",
-        },
-        RuntimeCheck {
-            id: "codex",
-            tier: "Tier 1",
-            bins: &["codex", "codex.cmd", "codex.exe"],
-            mcp: "YES",
-            hooks: "YES (4-ev)",
-            blacklist: "YES",
-            note: "zf CLI 主干 + 3 工具 zeroflow-ui MCP + app-server JSON-RPC + 受管 Overlay Hook",
-        },
-        RuntimeCheck {
-            id: "agy",
-            tier: "Tier 1",
-            bins: &["agy", "agy.cmd", "agy.exe"],
-            mcp: "YES",
-            hooks: "YES (3-ev)",
-            blacklist: "NO",
-            note: "Google Antigravity CLI（ACP 长连接 + 原生 MCP + --gemini-dir 受管 Hook + 原生 Skill 目录）",
-        },
-        RuntimeCheck {
-            id: "qoder",
-            tier: "Tier 2",
-            bins: &["qodercli", "qoderclicn", "qodercli.exe"],
-            mcp: "YES",
-            hooks: "ACP",
-            blacklist: "NO",
-            note: "Qoder CLI（ACP 长连接 + 原生 MCP + 权限桥接）",
-        },
-        RuntimeCheck {
-            id: "codebuddy",
-            tier: "Tier 2",
-            bins: &["codebuddy", "codebuddy.cmd", "codebuddy.exe"],
-            mcp: "YES",
-            hooks: "NO",
-            blacklist: "YES",
-            note: "CodeBuddy CLI（stream-json 长连接 + 原生 MCP + 禁用交互工具）",
-        },
-        RuntimeCheck {
-            id: "pi",
-            tier: "Tier 1",
-            bins: &["pi", "pi.cmd", "pi.exe"],
-            mcp: "YES",
-            hooks: "YES (4-ev)",
-            blacklist: "YES",
-            note: "Pi Coding Agent（--mode rpc 双向 JSONL + 受管 MCP Overlay + --extension 全 4 项 Hook + 原生 Skill 目录）",
-        },
-        RuntimeCheck {
-            id: "grok-build",
-            tier: "Tier 2",
-            bins: &["grok", "grok.cmd", "grok.exe"],
-            mcp: "YES",
-            hooks: "ACP",
-            blacklist: "NO",
-            note: "xAI Grok Build CLI（ACP 长连接 + 原生 MCP + 思考等级控制）",
-        },
-        RuntimeCheck {
-            id: "dsh",
-            tier: "Tier 2",
-            bins: &["dsh", "dsh.cmd", "dsh.exe"],
-            mcp: "YES",
-            hooks: "ACP",
-            blacklist: "NO",
-            note: "DeepSeek Harness（dsh --profile acp 长连接 + 原生 MCP）",
-        },
-    ];
-
-    for c in checks {
-        let (status, detail) = match probe_cli_version(c.bins) {
-            Some((bin, ver)) => ("READY", format!("{bin}: {ver} | {}", c.note)),
-            None => ("MISSING", format!("未安装 CLI | {}", c.note)),
-        };
-        println!(
-            "{:<14} {:<8} {:<10} {:<6} {:<12} {:<10} {}",
-            c.id, c.tier, status, c.mcp, c.hooks, c.blacklist, detail
-        );
-    }
+    let _ = std::fs::remove_dir_all(&rt_tmp);
 
     let zf_home = std::env::var_os("ZEROFLOW_HOME")
         .filter(|v| !v.is_empty())
@@ -1689,8 +1808,12 @@ async fn main() -> Result<()> {
     }
 
     if let TopCmd::Doctor = &cli.cmd {
-        run_offline_doctor();
+        run_offline_doctor().await;
         return Ok(());
+    }
+
+    if let TopCmd::Plugin { sub } = &cli.cmd {
+        return run_plugin_command(sub, output_format).await;
     }
 
     if let TopCmd::Serve {
@@ -2500,7 +2623,8 @@ async fn main() -> Result<()> {
         | TopCmd::Serve { .. }
         | TopCmd::Market { .. }
         | TopCmd::UiMcp
-        | TopCmd::Hook { .. } => unreachable!(),
+        | TopCmd::Hook { .. }
+        | TopCmd::Plugin { .. } => unreachable!(),
     };
 
     let resp = match send_ipc_request(&socket, &IpcEnvelope { token, command }).await {

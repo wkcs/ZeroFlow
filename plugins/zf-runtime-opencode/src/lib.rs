@@ -18,11 +18,20 @@ use zf_contracts::zeroflow_runtime::types::{
     TransportMode,
 };
 use zf_runtime_kit::acp::{AcpLaunchConfig, AcpSessionHandle, AcpSteerOutcome};
-use zf_runtime_kit::materialize::{render_opencode_config_content, render_opencode_hook_plugin_js};
+mod materialize;
+
+use crate::materialize::{render_opencode_config_content, render_opencode_hook_plugin_js};
 use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
 use zf_runtime_kit::proc::{
-    configure_isolated_command, find_binary, kill_process_tree, SemVer,
+    configure_isolated_command, find_binary_with_extra_dirs, kill_process_tree, SemVer,
 };
+
+fn opencode_extra_bin_dirs() -> Vec<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| vec![PathBuf::from(h).join(".opencode/bin")])
+        .unwrap_or_default()
+}
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
 use zpf_sdk::prelude::*;
@@ -389,6 +398,7 @@ pub fn prepare_opencode_overlay(
         config_content_json.clone(),
     );
     upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "opencode".into());
+    upsert_env_case_insensitive(&mut env, "ZF_HOOK_FORMAT".into(), "flat".into());
 
     // 与 materialize::render_opencode_hook_plugin_js 对齐：若未显式设置非空 ZF_BIN 且策略提供路径则自动补齐
     let zf_bin = req.tool_policy.zf_bin_path.trim();
@@ -1620,7 +1630,12 @@ impl Adapter for OpenCodeRuntimeImpl {
         env: Vec<EnvPair>,
     ) -> Result<RuntimeInfo> {
         let env_pairs = dedup_env_pairs(&env);
-        let bin = find_binary(binary_path.as_deref(), &["opencode"], &env_pairs);
+        let bin = find_binary_with_extra_dirs(
+            binary_path.as_deref(),
+            &["opencode"],
+            &env_pairs,
+            &opencode_extra_bin_dirs(),
+        );
         let ver_info = match bin.as_deref() {
             Some(b) => read_opencode_version(b, &env_pairs, Duration::from_secs(3), None).await,
             None => None,
@@ -1687,7 +1702,12 @@ impl Adapter for OpenCodeRuntimeImpl {
 
     async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
         let env_pairs = dedup_env_pairs(&req.env);
-        let Some(binary) = find_binary(req.binary_path.as_deref(), &["opencode"], &env_pairs)
+        let Some(binary) = find_binary_with_extra_dirs(
+            req.binary_path.as_deref(),
+            &["opencode"],
+            &env_pairs,
+            &opencode_extra_bin_dirs(),
+        )
         else {
             return Ok(WitResult::Err("未在本机 PATH 中找到 `opencode` CLI".into()));
         };

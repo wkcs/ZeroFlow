@@ -4892,7 +4892,7 @@ impl WorkbenchBackend {
             .as_deref()
             .and_then(|s| serde_json::from_str::<RuntimeInfoDto>(s).ok())
             .map(|info| info.capabilities.supports_compact)
-            .unwrap_or_else(|| matches!(runtime_id, "claude-code" | "codex"));
+            .unwrap_or(false);
         let scanned_at = Utc::now().to_rfc3339();
         {
             let mut guard = self.runtime_commands_cache.lock().await;
@@ -4959,6 +4959,11 @@ impl WorkbenchBackend {
                     } else {
                         "Disabled".into()
                     },
+                    tier: "normal".into(),
+                    removable: true,
+                    loaded: summary.enabled,
+                    source_dir: Some(summary.install_dir),
+                    error: None,
                     category: "asset".into(),
                     description: if summary.description.is_empty() {
                         format!("资产插件（命名空间前缀：{}:）", ap.plugin_id)
@@ -4970,8 +4975,77 @@ impl WorkbenchBackend {
                 });
             }
         }
-        out.sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.name.cmp(&b.name)));
+        out.sort_by(|a, b| {
+            let tier_ord = |t: &str| if t == "core" { 0 } else { 1 };
+            tier_ord(&a.tier)
+                .cmp(&tier_ord(&b.tier))
+                .then_with(|| a.category.cmp(&b.category))
+                .then_with(|| a.name.cmp(&b.name))
+        });
         out
+    }
+
+    /// 运行期热加载普通插件，并自动同步运行时配置与广播刷新事件。
+    pub async fn svc_load_plugin(&self, name: &str) -> Result<Vec<PluginDescriptor>, String> {
+        self.zpf_host
+            .load_plugin(name)
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = crate::state::sync_loaded_runtime_configs(&self.store, &self.zpf_host);
+        let plugins = self.svc_list_plugins();
+        let _ = self.event_tx.send(crate::state::WorkbenchEvent {
+            event: "zeroflow://plugins-changed".into(),
+            payload: serde_json::json!({ "action": "loaded", "plugin": name }),
+        });
+        Ok(plugins)
+    }
+
+    /// 运行期热卸载普通插件（核心必须插件由宿主硬性拒绝），卸载后刷新运行时视图与事件总线。
+    pub async fn svc_unload_plugin(&self, name: &str) -> Result<Vec<PluginDescriptor>, String> {
+        self.zpf_host
+            .unload_plugin(name)
+            .await
+            .map_err(|e| e.to_string())?;
+        let plugins = self.svc_list_plugins();
+        let _ = self.event_tx.send(crate::state::WorkbenchEvent {
+            event: "zeroflow://plugins-changed".into(),
+            payload: serde_json::json!({ "action": "unloaded", "plugin": name }),
+        });
+        Ok(plugins)
+    }
+
+    /// 从磁盘插件目录安装并立即热加载普通插件。
+    pub async fn svc_install_plugin(&self, source_dir: &str) -> Result<Vec<PluginDescriptor>, String> {
+        let trimmed = source_dir.trim();
+        if trimmed.is_empty() {
+            return Err("插件目录路径不能为空".into());
+        }
+        let desc = self
+            .zpf_host
+            .install_plugin_from_dir(Path::new(trimmed))
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = crate::state::sync_loaded_runtime_configs(&self.store, &self.zpf_host);
+        let plugins = self.svc_list_plugins();
+        let _ = self.event_tx.send(crate::state::WorkbenchEvent {
+            event: "zeroflow://plugins-changed".into(),
+            payload: serde_json::json!({ "action": "installed", "plugin": desc.name }),
+        });
+        Ok(plugins)
+    }
+
+    /// 彻底移除普通插件（先热卸载，再删除插件目录；核心必须插件禁止操作）。
+    pub async fn svc_uninstall_plugin(&self, name: &str) -> Result<Vec<PluginDescriptor>, String> {
+        self.zpf_host
+            .uninstall_plugin(name)
+            .await
+            .map_err(|e| e.to_string())?;
+        let plugins = self.svc_list_plugins();
+        let _ = self.event_tx.send(crate::state::WorkbenchEvent {
+            event: "zeroflow://plugins-changed".into(),
+            payload: serde_json::json!({ "action": "uninstalled", "plugin": name }),
+        });
+        Ok(plugins)
     }
 
     pub fn svc_list_runtime_configs(&self) -> Result<Vec<RuntimeViewDto>, String> {
@@ -5904,43 +5978,6 @@ impl WorkbenchBackend {
             self.agents_home_skills_dir().as_deref(),
             &self.store,
         );
-
-        if let Some(home) = user_home_dir() {
-            let import_roots = [
-                home.join(".claude").join("skills"),
-                home.join(".codex").join("skills"),
-            ];
-            for root in import_roots {
-                if !root.is_dir() {
-                    continue;
-                }
-                if let Ok(entries) = fs::read_dir(&root) {
-                    for entry in entries.flatten() {
-                        let dir = entry.path();
-                        if !dir.is_dir() {
-                            continue;
-                        }
-                        let id = entry.file_name().to_string_lossy().to_string();
-                        if id.starts_with('.') || !dir.join("SKILL.md").is_file() {
-                            continue;
-                        }
-                        if self.store.get_shared_skill(&id).ok().flatten().is_some() {
-                            continue;
-                        }
-                        let dest_dir = self.skills_dir().join(&id);
-                        if !dest_dir.exists() {
-                            let _ = copy_dir_recursive(&dir, &dest_dir);
-                        }
-                    }
-                }
-            }
-        }
-
-        let _ = sync_disk_skills_into_store(
-            &self.skills_dir(),
-            self.agents_home_skills_dir().as_deref(),
-            &self.store,
-        );
         self.store.list_shared_skills().map_err(|e| e.to_string())
     }
 
@@ -6022,52 +6059,7 @@ impl WorkbenchBackend {
     }
 
     pub fn svc_scan_local_mcps(&self) -> Result<Vec<SharedMcpRecord>, String> {
-        let Some(home) = user_home_dir() else {
-            return self.svc_list_shared_mcps();
-        };
-        let now = Utc::now().to_rfc3339();
-
-        for path in [
-            home.join(".claude.json"),
-            home.join(".claude").join("settings.json"),
-        ] {
-            if let Ok(raw) = fs::read_to_string(&path) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    if let Some(map) = val.get("mcpServers").and_then(|v| v.as_object()) {
-                        for (id, spec) in map {
-                            if zf_contracts::is_core_mcp_id(id) {
-                                continue;
-                            }
-                            if let Some(rec) = mcp_from_json_spec(id, spec, "imported_claude", &now)
-                            {
-                                let _ = self.store.upsert_shared_mcp(&rec);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let codex_cfg = home.join(".codex").join("config.toml");
-        if let Ok(raw) = fs::read_to_string(&codex_cfg) {
-            if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
-                if let Some(map) = val.get("mcp_servers").and_then(|v| v.as_table()) {
-                    for (id, spec) in map {
-                        if zf_contracts::is_core_mcp_id(id) {
-                            continue;
-                        }
-                        if let Ok(json_spec) = serde_json::to_value(spec) {
-                            if let Some(rec) =
-                                mcp_from_json_spec(id, &json_spec, "imported_codex", &now)
-                            {
-                                let _ = self.store.upsert_shared_mcp(&rec);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
+        // 仅同步 ZeroFlow 自身托管目录（绝不在核心 crate 中硬编码任何第三方运行时私有配置路径）
         let _ = sync_mcps_to_disk(&self.mcp_dir(), &self.store);
         self.svc_list_shared_mcps()
     }
@@ -6442,7 +6434,11 @@ impl WorkbenchBackend {
         let mut fallback_warnings = Vec::new();
         if req.prefer_llm {
             let candidate_cfg = if let Some(ref rt_id) = req.runtime_id {
-                self.store.get_runtime_config(rt_id).ok().flatten()
+                self.store
+                    .get_runtime_config(rt_id)
+                    .ok()
+                    .flatten()
+                    .filter(|c| self.zpf_host.runtime_adapter(&c.adapter_id).is_ok())
             } else {
                 self.store
                     .list_runtime_configs()
@@ -6450,13 +6446,13 @@ impl WorkbenchBackend {
                     .into_iter()
                     .find(|c| {
                         c.enabled
+                            && self.zpf_host.runtime_adapter(&c.adapter_id).is_ok()
                             && c.binary_path.as_deref().is_some_and(|b| !b.trim().is_empty())
-                            && (c.runtime_id.contains("claude") || c.runtime_id.contains("codex"))
                     })
             };
 
             if let Some(cfg) = candidate_cfg {
-                match crate::copilot::try_llm_copilot_generate(req, &cfg).await {
+                match crate::copilot::try_llm_copilot_generate(&self.zpf_host, req, &cfg).await {
                     Ok(res) => return Ok(res),
                     Err(err) => {
                         fallback_warnings.push(format!(
@@ -6616,83 +6612,6 @@ fn dedup_vec(items: Vec<String>) -> Vec<String> {
         }
     }
     out
-}
-
-fn mcp_from_json_spec(
-    id: &str,
-    spec: &serde_json::Value,
-    source: &str,
-    now: &str,
-) -> Option<SharedMcpRecord> {
-    let obj = spec.as_object()?;
-    let command = obj
-        .get("command")
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string);
-    let url = obj
-        .get("url")
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string);
-    if command.is_none() && url.is_none() {
-        return None;
-    }
-    let transport = obj
-        .get("type")
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| {
-            if url.is_some() {
-                "http".into()
-            } else {
-                "stdio".into()
-            }
-        });
-    let args = obj
-        .get("args")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(ToString::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    let env = obj
-        .get("env")
-        .and_then(|v| v.as_object())
-        .map(|m| {
-            m.iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect()
-        })
-        .unwrap_or_default();
-    let headers = obj
-        .get("headers")
-        .or_else(|| obj.get("http_headers"))
-        .and_then(|v| v.as_object())
-        .map(|m| {
-            m.iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    Some(SharedMcpRecord {
-        id: id.to_string(),
-        name: id.to_string(),
-        description: format!("从当前主机 ({source}) 扫描导入"),
-        transport,
-        command,
-        args,
-        url,
-        headers,
-        env,
-        source: source.to_string(),
-        plugin_id: None,
-        enabled: true,
-        tags: vec![source.to_string()],
-        created_at: now.to_string(),
-        updated_at: now.to_string(),
-    })
 }
 
 fn toml_string_from_fields(val: &impl Serialize) -> String {

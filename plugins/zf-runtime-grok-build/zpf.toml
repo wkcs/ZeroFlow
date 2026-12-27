@@ -4,6 +4,7 @@ schema = 1
 name = "zf.runtime.grok-build"
 version = "0.1.0"
 publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+description = "提供 xAI Grok Build CLI ACP 适配能力（需本机安装 grok CLI）"
 
 [runtime]
 loader = "native"
@@ -13,4 +14,4 @@ loader = "native"
 
 [[provides]]
 interface = "zeroflow.runtime/adapter@2.0.0"
-attributes = { runtime = "grok-build" }
+attributes = { runtime = "grok-build", display_name = "Grok Build CLI" }

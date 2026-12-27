@@ -64,7 +64,7 @@ zpf-contract-kernel = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch
 zpf-kernel = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch = "main" }
 zpf-sdk = { git = "https://github.com/wkcs/ZeroPluginFW.git", branch = "main" }
 
-# ZeroFlow 内部 crate & 插件
+# ZeroFlow 内部 crate & 核心必须插件（仅允许静态链接 3 个核心必须插件；普通插件以动态库方式按需热加载）
 zf-contracts = { path = "crates/zf-contracts" }
 zf-runtime-kit = { path = "crates/zf-runtime-kit" }
 zf-store = { path = "crates/zf-store" }
@@ -76,19 +76,7 @@ zf-orchestrator = { path = "crates/zf-orchestrator" }
 zf-workbench = { path = "crates/zf-workbench" }
 zf-hook-builtin = { path = "plugins/zf-hook-builtin" }
 zf-vcs-git = { path = "plugins/zf-vcs-git" }
-zf-market-local = { path = "plugins/zf-market-local" }
-zf-market-git = { path = "plugins/zf-market-git" }
 zf-checker-builtin = { path = "plugins/zf-checker-builtin" }
-zf-notifier-desktop = { path = "plugins/zf-notifier-desktop" }
-zf-runtime-claude = { path = "plugins/zf-runtime-claude" }
-zf-runtime-codex = { path = "plugins/zf-runtime-codex" }
-zf-runtime-opencode = { path = "plugins/zf-runtime-opencode" }
-zf-runtime-agy = { path = "plugins/zf-runtime-agy" }
-zf-runtime-qoder = { path = "plugins/zf-runtime-qoder" }
-zf-runtime-codebuddy = { path = "plugins/zf-runtime-codebuddy" }
-zf-runtime-pi = { path = "plugins/zf-runtime-pi" }
-zf-runtime-grok-build = { path = "plugins/zf-runtime-grok-build" }
-zf-runtime-dsh = { path = "plugins/zf-runtime-dsh" }
 
 # 发行版构建优化：缩小三平台安装包体积并保持合理的 CI 编译耗时
 [profile.release]

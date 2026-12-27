@@ -1705,6 +1705,69 @@ pub async fn list_plugins(
 }
 
 #[tauri::command]
+pub async fn load_plugin(
+    window: Window,
+    router: State<'_, AppRouter>,
+    name: String,
+) -> Result<Vec<PluginDescriptor>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_load_plugin(&name).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("load_plugin", serde_json::json!({ "name": name }))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn unload_plugin(
+    window: Window,
+    router: State<'_, AppRouter>,
+    name: String,
+) -> Result<Vec<PluginDescriptor>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_unload_plugin(&name).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("unload_plugin", serde_json::json!({ "name": name }))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn install_plugin(
+    window: Window,
+    router: State<'_, AppRouter>,
+    source_dir: String,
+) -> Result<Vec<PluginDescriptor>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_install_plugin(&source_dir).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "install_plugin",
+                serde_json::json!({ "source_dir": source_dir }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn uninstall_plugin(
+    window: Window,
+    router: State<'_, AppRouter>,
+    name: String,
+) -> Result<Vec<PluginDescriptor>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_uninstall_plugin(&name).await,
+        WindowBackend::Remote(sess) => {
+            sess.call_typed("uninstall_plugin", serde_json::json!({ "name": name }))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
 pub async fn list_runtime_configs(
     window: Window,
     router: State<'_, AppRouter>,

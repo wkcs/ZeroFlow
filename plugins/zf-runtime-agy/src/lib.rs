@@ -9,14 +9,31 @@ use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
 use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
+use serde_json::{json, Map, Value};
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, ModelDescriptor,
-    RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TransportMode,
+    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, HookEventKind, HookSpec,
+    ModelDescriptor, RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor,
+    TransportMode,
 };
 use zf_runtime_kit::acp::{probe_acp_catalog, AcpLaunchConfig, AcpSessionHandle, AcpSteerOutcome};
-use zf_runtime_kit::materialize::merge_agy_hooks_json;
+use zf_runtime_kit::materialize::shell_join_command;
 use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
-use zf_runtime_kit::proc::{find_binary, read_cli_version_raw, run_isolated_probe_command};
+use zf_runtime_kit::proc::{
+    find_binary_with_extra_dirs, read_cli_version_raw, run_isolated_probe_command,
+};
+
+fn agy_extra_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    {
+        dirs.push(home.join(".antigravity/antigravity/bin"));
+        #[cfg(target_os = "macos")]
+        dirs.push(home.join("Library/Application Support/Antigravity/bin"));
+    }
+    dirs
+}
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
 use zpf_sdk::prelude::*;
@@ -43,6 +60,62 @@ pub fn agy_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability {
             pre_compact: false,
         },
     }
+}
+
+/// 合并用户原有 Antigravity `config/hooks.json` 与 ZeroFlow 受管命名 Hook 组（`zeroflow-managed`）。
+pub fn merge_agy_hooks_json(user_hooks_raw: Option<&str>, hooks: &[HookSpec]) -> Value {
+    let mut root: Map<String, Value> = user_hooks_raw
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    let mut pre_tool = Vec::new();
+    let mut post_tool = Vec::new();
+    let mut session_start = Vec::new();
+
+    for h in hooks {
+        let cmd_line = shell_join_command(&h.command, &h.args);
+        let timeout = h.timeout_secs.max(1);
+        let handler = json!({
+            "type": "command",
+            "command": cmd_line,
+            "timeout": timeout,
+        });
+        let matcher = h
+            .matcher
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("*");
+        match h.event {
+            HookEventKind::PreToolUse => {
+                pre_tool.push(json!({ "matcher": matcher, "hooks": [handler] }));
+            }
+            HookEventKind::PostToolUse => {
+                post_tool.push(json!({ "matcher": matcher, "hooks": [handler] }));
+            }
+            HookEventKind::SessionStart => {
+                session_start.push(handler);
+            }
+            HookEventKind::PreCompact => {}
+        }
+    }
+
+    let mut managed = Map::new();
+    if !pre_tool.is_empty() {
+        managed.insert("PreToolUse".into(), Value::Array(pre_tool));
+    }
+    if !post_tool.is_empty() {
+        managed.insert("PostToolUse".into(), Value::Array(post_tool));
+    }
+    if !session_start.is_empty() {
+        managed.insert("SessionStart".into(), Value::Array(session_start));
+    }
+    if !managed.is_empty() {
+        root.insert("zeroflow-managed".into(), Value::Object(managed));
+    }
+
+    Value::Object(root)
 }
 
 struct FallbackStageGuard(Option<PathBuf>);
@@ -179,6 +252,7 @@ fn prepare_agy_overlay(req: &ExecRequest) -> std::result::Result<PreparedAgyEnv,
 
     let mut env = dedup_env_pairs(&req.env);
     upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "agy".into());
+    upsert_env_case_insensitive(&mut env, "ZF_HOOK_FORMAT".into(), "flat".into());
     let zf_bin = req.tool_policy.zf_bin_path.trim();
     if !zf_bin.is_empty() && !has_non_empty_env_case_insensitive(&env, "ZF_BIN") {
         upsert_env_case_insensitive(&mut env, "ZF_BIN".into(), zf_bin.to_string());
@@ -652,7 +726,12 @@ impl Adapter for AgyRuntimeImpl {
         env: Vec<EnvPair>,
     ) -> Result<RuntimeInfo> {
         let env_pairs = dedup_env_pairs(&env);
-        let bin = find_binary(binary_path.as_deref(), AGY_BIN_CANDIDATES, &env_pairs);
+        let bin = find_binary_with_extra_dirs(
+            binary_path.as_deref(),
+            AGY_BIN_CANDIDATES,
+            &env_pairs,
+            &agy_extra_bin_dirs(),
+        );
         let cli_version = match bin.as_deref() {
             Some(b) => {
                 read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(3)).await
@@ -723,7 +802,12 @@ impl Adapter for AgyRuntimeImpl {
 
     async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
         let env_pairs = dedup_env_pairs(&req.env);
-        let Some(binary) = find_binary(req.binary_path.as_deref(), AGY_BIN_CANDIDATES, &env_pairs)
+        let Some(binary) = find_binary_with_extra_dirs(
+            req.binary_path.as_deref(),
+            AGY_BIN_CANDIDATES,
+            &env_pairs,
+            &agy_extra_bin_dirs(),
+        )
         else {
             return Ok(WitResult::Err("未在本机 PATH 中找到 `agy` CLI".into()));
         };

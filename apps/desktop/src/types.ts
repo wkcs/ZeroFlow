@@ -451,6 +451,11 @@ export interface PluginDescriptor {
   name: string;
   version: string;
   state: string;
+  tier: "core" | "normal" | string;
+  removable: boolean;
+  loaded: boolean;
+  source_dir?: string | null;
+  error?: string | null;
   category: string;
   description: string;
   interfaces: string[];

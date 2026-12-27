@@ -14,9 +14,18 @@ use zf_contracts::zeroflow_runtime::types::{
     RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TransportMode,
 };
 use zf_runtime_kit::acp::{probe_acp_catalog, AcpLaunchConfig, AcpSessionHandle, AcpSteerOutcome};
-use zf_runtime_kit::materialize::render_claude_hooks_json;
+use zf_runtime_kit::materialize::render_command_hooks_json;
 use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
-use zf_runtime_kit::proc::{find_binary, read_cli_version_raw, run_isolated_probe_command};
+use zf_runtime_kit::proc::{
+    find_binary_with_extra_dirs, read_cli_version_raw, run_isolated_probe_command,
+};
+
+fn grok_extra_bin_dirs() -> Vec<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| vec![PathBuf::from(h).join(".grok/bin")])
+        .unwrap_or_default()
+}
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
 use zpf_sdk::prelude::*;
@@ -148,7 +157,7 @@ fn prepare_grok_overlay(req: &ExecRequest) -> std::result::Result<PreparedGrokOv
 
     link_user_grok_hooks(source_dir.as_deref(), overlay.root())?;
     if !req.hooks.is_empty() {
-        let hooks_json = render_claude_hooks_json(&req.hooks);
+        let hooks_json = render_command_hooks_json(&req.hooks);
         let bytes = serde_json::to_vec_pretty(&hooks_json)
             .map_err(|e| format!("序列化 Grok hooks JSON 失败: {e}"))?;
         overlay
@@ -163,6 +172,7 @@ fn prepare_grok_overlay(req: &ExecRequest) -> std::result::Result<PreparedGrokOv
         overlay.root().display().to_string(),
     );
     upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "grok-build".into());
+    upsert_env_case_insensitive(&mut env, "ZF_HOOK_FORMAT".into(), "nested".into());
     let zf_bin = req.tool_policy.zf_bin_path.trim();
     if !zf_bin.is_empty() && !has_non_empty_env_case_insensitive(&env, "ZF_BIN") {
         upsert_env_case_insensitive(&mut env, "ZF_BIN".into(), zf_bin.to_string());
@@ -616,7 +626,12 @@ impl Adapter for GrokBuildRuntimeImpl {
         env: Vec<EnvPair>,
     ) -> Result<RuntimeInfo> {
         let env_pairs = dedup_env_pairs(&env);
-        let bin = find_binary(binary_path.as_deref(), GROK_BIN_CANDIDATES, &env_pairs);
+        let bin = find_binary_with_extra_dirs(
+            binary_path.as_deref(),
+            GROK_BIN_CANDIDATES,
+            &env_pairs,
+            &grok_extra_bin_dirs(),
+        );
         let cli_version = match bin.as_deref() {
             Some(b) => {
                 read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(3)).await
@@ -682,7 +697,12 @@ impl Adapter for GrokBuildRuntimeImpl {
     async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
         let env_pairs = dedup_env_pairs(&req.env);
         let Some(binary) =
-            find_binary(req.binary_path.as_deref(), GROK_BIN_CANDIDATES, &env_pairs)
+            find_binary_with_extra_dirs(
+                req.binary_path.as_deref(),
+                GROK_BIN_CANDIDATES,
+                &env_pairs,
+                &grok_extra_bin_dirs(),
+            )
         else {
             return Ok(WitResult::Err("未在本机 PATH 中找到 `grok` CLI".into()));
         };

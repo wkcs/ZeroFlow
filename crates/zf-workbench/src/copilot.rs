@@ -14,17 +14,15 @@ use zf_contracts::dsl::{
 use zf_contracts::model::{ArtifactType, StudioCopilotRequest, StudioCopilotResult};
 use zf_store::RuntimeConfigRecord;
 
-/// 尝试调用已就绪的本地 Runtime CLI 生成工作流 YAML（35s 超时保护）；失败时返回 Err 供调用方回退。
+/// 尝试通过 ZPF 运行时适配器契约调用任意已加载的本地 Runtime 生成工作流 YAML（35s 超时保护）；失败时返回 Err 供调用方回退。
 pub async fn try_llm_copilot_generate(
+    zpf_host: &ZeroFlowZpfHost,
     req: &StudioCopilotRequest,
     runtime_cfg: &RuntimeConfigRecord,
 ) -> Result<StudioCopilotResult, String> {
-    let bin = runtime_cfg
-        .binary_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("运行时 `{}` 未配置可执行文件路径", runtime_cfg.runtime_id))?;
+    let adapter = zpf_host
+        .runtime_adapter(&runtime_cfg.adapter_id)
+        .map_err(|e| format!("运行时插件 `{}` 未加载: {e}", runtime_cfg.adapter_id))?;
 
     let mut prompt = String::from(
         "You are ZeroFlow Studio Copilot. Output ONLY one fenced ```yaml ... ``` block containing a complete, valid `schema: zeroflow/v1` workflow YAML.\n\
@@ -48,57 +46,110 @@ pub async fn try_llm_copilot_generate(
     prompt.push_str("\nUser instruction:\n");
     prompt.push_str(req.instruction.trim());
 
-    let adapter = runtime_cfg.adapter_id.to_ascii_lowercase();
-    let mut cmd = tokio::process::Command::new(bin);
-    if adapter.contains("claude") || runtime_cfg.runtime_id.contains("claude") {
-        cmd.arg("-p").arg(&prompt);
-        if let Some(m) = req
-            .model_id
-            .as_deref()
-            .or(runtime_cfg.default_model.as_deref())
-            .filter(|s| !s.trim().is_empty())
-        {
-            cmd.arg("--model").arg(m.trim());
-        }
-    } else if adapter.contains("codex") || runtime_cfg.runtime_id.contains("codex") {
-        cmd.arg("exec").arg(&prompt);
-        if let Some(m) = req
-            .model_id
-            .as_deref()
-            .or(runtime_cfg.default_model.as_deref())
-            .filter(|s| !s.trim().is_empty())
-        {
-            cmd.arg("-m").arg(m.trim());
-        }
-    } else {
-        return Err(format!(
-            "运行时 `{}` 暂不支持单轮 Copilot CLI 推理",
-            runtime_cfg.runtime_id
-        ));
-    }
+    let model = req
+        .model_id
+        .as_deref()
+        .or(runtime_cfg.default_model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string();
 
-    for (k, v) in &runtime_cfg.env {
-        cmd.env(k, v);
-    }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    let stage_dir = std::env::temp_dir().join(format!(
+        "zf-copilot-gen-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    ));
+    let _ = std::fs::create_dir_all(&stage_dir);
 
-    let output = tokio::time::timeout(Duration::from_secs(35), cmd.output())
+    let exec_req = ExecRequest {
+        cwd: stage_dir.display().to_string(),
+        stage_dir: stage_dir.display().to_string(),
+        model,
+        reasoning_effort: runtime_cfg.default_reasoning_effort.clone(),
+        binary_path: runtime_cfg.binary_path.clone(),
+        extra_args: runtime_cfg.extra_args.clone(),
+        system_prompt: String::new(),
+        prompt,
+        attachments: Vec::new(),
+        env: runtime_cfg
+            .env
+            .iter()
+            .map(|(k, v)| EnvPair {
+                key: k.clone(),
+                value: v.clone(),
+            })
+            .collect(),
+        mcp_servers: Vec::new(),
+        hooks: Vec::new(),
+        skill_roots: Vec::new(),
+        tool_policy: ToolPolicySpec {
+            allow_shell: false,
+            allow_file_write: false,
+            allowed_tools: Vec::new(),
+            disallowed_tools: Vec::new(),
+            zf_bin_path: String::new(),
+        },
+        resume_session_id: None,
+    };
+
+    let session = match tokio::time::timeout(
+        Duration::from_secs(15),
+        adapter.execute(exec_req, InvokeOpts::default()),
+    )
+    .await
+    {
+        Ok(Ok(WitResult::Ok(s))) => s,
+        Ok(Ok(WitResult::Err(err))) => {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(format!("启动 Runtime 适配器失败: {err}"));
+        }
+        Ok(Err(err)) => {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(format!("调用 Runtime 插件失败: {err}"));
+        }
+        Err(_) => {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err("启动 Runtime 适配器超时（15s）".into());
+        }
+    };
+
+    let mut stream = session
+        .events(InvokeOpts::default())
         .await
-        .map_err(|_| "Runtime CLI 推理超时（35s）".to_string())?
-        .map_err(|e| format!("启动 Runtime CLI 失败: {e}"))?;
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            format!("打开 Runtime 事件流失败: {e}")
+        })?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "Runtime CLI 非零退出（{}）: {}",
-            output.status,
-            stderr
-        ));
-    }
+    let collected = tokio::time::timeout(Duration::from_secs(35), async {
+        let mut buf = String::new();
+        while let Some(item) = stream.recv().await {
+            match item {
+                Ok(AgentEvent::TextDelta(t)) => buf.push_str(&t),
+                Ok(AgentEvent::Completed(opt)) => {
+                    if let Some(final_text) = opt {
+                        if buf.trim().is_empty() {
+                            buf.push_str(&final_text);
+                        }
+                    }
+                    break;
+                }
+                Ok(AgentEvent::Failed(err)) => return Err(format!("Runtime 推理失败: {err}")),
+                Ok(_) => {}
+                Err(err) => return Err(format!("Runtime 事件流异常: {err}")),
+            }
+        }
+        Ok(buf)
+    })
+    .await;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    let stdout = match collected {
+        Ok(Ok(text)) => text,
+        Ok(Err(err)) => return Err(err),
+        Err(_) => return Err("Runtime 推理超时（35s）".into()),
+    };
+
     let extracted = extract_yaml_block(&stdout)
         .ok_or_else(|| "模型回复中未提取到合法 YAML 代码块".to_string())?;
     let wf = parse_workflow_yaml(&extracted).map_err(|e| format!("LLM 输出 YAML 解析失败: {e}"))?;
@@ -175,11 +226,7 @@ pub fn synthesize_workflow_deterministic(
         wf.resilience = ResiliencePolicy {
             max_auto_retries: wf.resilience.max_auto_retries.max(3),
             retry_backoff_secs: 15,
-            fallback_chain: if wf.resilience.fallback_chain.is_empty() {
-                vec!["claude-code".into(), "codex".into()]
-            } else {
-                wf.resilience.fallback_chain.clone()
-            },
+            fallback_chain: wf.resilience.fallback_chain.clone(),
             notify_on_blocker: true,
         };
         changes.push(

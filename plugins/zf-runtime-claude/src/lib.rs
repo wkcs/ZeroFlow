@@ -15,11 +15,13 @@ use zf_contracts::zeroflow_runtime::adapter::{
     self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
 };
 use zf_contracts::zeroflow_runtime::types::{
-    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, ModelDescriptor,
+    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, HookSpec, ModelDescriptor,
     RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TokenUsage,
-    TransportMode,
+    ToolPolicySpec, TransportMode,
 };
-use zf_runtime_kit::materialize::{render_claude_mcp_json, render_claude_settings_json};
+use zf_runtime_kit::materialize::{
+    pascal_hook_event_name, render_standard_mcp_servers_json, shell_join_command,
+};
 use zf_runtime_kit::proc::{
     configure_isolated_command, find_binary, kill_process_tree, read_cli_version,
 };
@@ -92,6 +94,123 @@ pub struct PreparedClaudeLaunch {
     pub system_prompt_path: Option<PathBuf>,
     /// 仅当 `req.stage_dir` 为空字符串时生成的兜底临时目录
     pub fallback_stage_dir: Option<PathBuf>,
+}
+
+/// 渲染 Claude Code `--settings` JSON（含 permissions、hooks 与默认 `ENABLE_TOOL_SEARCH=auto`）。
+pub fn render_claude_settings_json(
+    hooks: &[HookSpec],
+    tool_policy: &ToolPolicySpec,
+    req_env: &[EnvPair],
+) -> Value {
+    let mut hooks_map: serde_json::Map<String, Value> = serde_json::Map::new();
+    for h in hooks {
+        let ev_name = pascal_hook_event_name(h.event);
+        let cmd_line = shell_join_command(&h.command, &h.args);
+        let matcher = h
+            .matcher
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("*");
+        let entry = json!({
+            "matcher": matcher,
+            "hooks": [{
+                "type": "command",
+                "command": cmd_line,
+                "timeout": h.timeout_secs.max(1),
+            }]
+        });
+        hooks_map
+            .entry(ev_name.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .unwrap()
+            .push(entry);
+    }
+
+    let tool_search = req_env
+        .iter()
+        .find(|kv| kv.key == "ENABLE_TOOL_SEARCH")
+        .map(|kv| kv.value.as_str())
+        .unwrap_or("auto");
+
+    json!({
+        "env": {
+            "ENABLE_TOOL_SEARCH": tool_search,
+        },
+        "permissions": {
+            "allow": tool_policy.allowed_tools,
+            "deny": tool_policy.disallowed_tools,
+        },
+        "hooks": hooks_map,
+    })
+}
+
+/// 将统一 `/skill:<name> [args]` 语法改写为 Claude Code 原生 `/<name> [args]` 命令。
+fn rewrite_claude_skill_slash(prompt: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = prompt.trim();
+    if let Some(rest) = trimmed.strip_prefix("/skill:") {
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        if let Some(skill_name) = parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+            let trailing = parts.next().map(str::trim).filter(|s| !s.is_empty());
+            return std::borrow::Cow::Owned(match trailing {
+                Some(args) => format!("/{skill_name} {args}"),
+                None => format!("/{skill_name}"),
+            });
+        }
+    }
+    std::borrow::Cow::Borrowed(prompt)
+}
+
+/// 为平铺 Skill 根目录在 `stage_dir` 内构建 Claude Code 可发现的 `.claude/skills/<name>` 兼容目录。
+fn ensure_claude_skill_plugin_dir(stage_dir: &Path, flat_root: &Path, idx: usize) -> Option<PathBuf> {
+    if !flat_root.is_dir() {
+        return None;
+    }
+    let plugin_root = stage_dir.join(format!("claude-skills-plugin-{idx}"));
+    let claude_skills = plugin_root.join(".claude").join("skills");
+    if std::fs::create_dir_all(&claude_skills).is_err() {
+        return None;
+    }
+    if let Ok(entries) = std::fs::read_dir(flat_root) {
+        for entry in entries.flatten() {
+            let src = entry.path();
+            if !src.is_dir() {
+                continue;
+            }
+            let dest = claude_skills.join(entry.file_name());
+            if dest.exists() {
+                continue;
+            }
+            #[cfg(unix)]
+            let linked = std::os::unix::fs::symlink(&src, &dest).is_ok();
+            #[cfg(windows)]
+            let linked = std::os::windows::fs::symlink_dir(&src, &dest).is_ok();
+            #[cfg(not(any(unix, windows)))]
+            let linked = false;
+            if !linked {
+                let _ = copy_dir_simple(&src, &dest);
+            }
+        }
+    }
+    Some(plugin_root)
+}
+
+fn copy_dir_simple(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        if ty.is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_simple(&entry.path(), &target)?;
+        } else if ty.is_file() {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 /// 生成诚实的 Claude Code 运行时能力声明。
@@ -169,17 +288,23 @@ pub fn prepare_claude_launch(req: &ExecRequest) -> std::result::Result<PreparedC
     };
 
     // 普通对话默认开启 `--input-format stream-json` 以支持运行中 `send_followup` 实时追加消息；
-    // 原生斜杠命令（如 `/compact`）在无图片附件时继续使用纯文本 stdin，避免影响 CLI 内部命令解析。
-    let is_native_slash = req.prompt.trim_start().starts_with('/');
+    // 原生斜杠命令（如 `/compact` 或由 `/skill:<name>` 改写后的 `/<name>`）在无图片附件时继续使用纯文本 stdin。
+    let effective_prompt = rewrite_claude_skill_slash(&req.prompt);
+    let is_native_slash = effective_prompt.trim_start().starts_with('/');
     let (use_stream_json_input, stdin_bytes, initial_prompt_uuid) = if is_native_slash
         && req.attachments.is_empty()
     {
-        let (has_image_payload, bytes) = build_claude_stdin_payload(&req.prompt, &req.attachments);
+        let (has_image_payload, bytes) =
+            build_claude_stdin_payload(&effective_prompt, &req.attachments);
         (has_image_payload, bytes, None)
     } else {
         let prompt_uuid = uuid::Uuid::new_v4().to_string();
-        let bytes =
-            build_claude_stream_json_user_line(&req.prompt, &req.attachments, &prompt_uuid, None);
+        let bytes = build_claude_stream_json_user_line(
+            &effective_prompt,
+            &req.attachments,
+            &prompt_uuid,
+            None,
+        );
         (true, bytes, Some(prompt_uuid))
     };
 
@@ -235,7 +360,7 @@ pub fn prepare_claude_launch(req: &ExecRequest) -> std::result::Result<PreparedC
     // 防止 Claude CLI 的 variadic 参数解析吞掉后续选项或位置参数。
     let mut mcp_config_path = None;
     if !req.mcp_servers.is_empty() {
-        let mcp_json = render_claude_mcp_json(&req.mcp_servers);
+        let mcp_json = render_standard_mcp_servers_json(&req.mcp_servers);
         let mcp_path = stage_dir.join("claude-mcp.json");
         let serialized = serde_json::to_string_pretty(&mcp_json)
             .map_err(|e| format!("序列化 Claude MCP 配置失败: {e}"))?;
@@ -256,18 +381,32 @@ pub fn prepare_claude_launch(req: &ExecRequest) -> std::result::Result<PreparedC
     args.push("--settings".into());
     args.push(settings_path.display().to_string());
 
-    // 挂载 Skill 根目录（优先使用 plugin_dir 结构化插件目录）及工作区外附件所在父目录
+    // 挂载 Skill 根目录（若传入平铺目录不含 `.claude/skills`，由本插件在 stage_dir 内按需构建 Claude 兼容目录）
     let mut added_dirs: Vec<String> = Vec::new();
-    for sr in &req.skill_roots {
-        let dir = if !sr.plugin_dir.trim().is_empty() {
-            sr.plugin_dir.trim()
+    for (idx, sr) in req.skill_roots.iter().enumerate() {
+        let plugin_candidate = sr.plugin_dir.trim();
+        let root_candidate = sr.root_dir.trim();
+        let resolved_dir: String = if !plugin_candidate.is_empty()
+            && Path::new(plugin_candidate).join(".claude").join("skills").is_dir()
+        {
+            plugin_candidate.to_string()
+        } else if !root_candidate.is_empty() {
+            ensure_claude_skill_plugin_dir(&stage_dir, Path::new(root_candidate), idx)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| {
+                    if !plugin_candidate.is_empty() {
+                        plugin_candidate.to_string()
+                    } else {
+                        root_candidate.to_string()
+                    }
+                })
         } else {
-            sr.root_dir.trim()
+            plugin_candidate.to_string()
         };
-        if !dir.is_empty() && !added_dirs.iter().any(|d| d == dir) {
-            added_dirs.push(dir.to_string());
+        if !resolved_dir.is_empty() && !added_dirs.iter().any(|d| d == &resolved_dir) {
+            added_dirs.push(resolved_dir.clone());
             args.push("--add-dir".into());
-            args.push(dir.to_string());
+            args.push(resolved_dir);
         }
     }
     let cwd_path = Path::new(&req.cwd);
@@ -392,11 +531,14 @@ pub fn prepare_claude_launch(req: &ExecRequest) -> std::result::Result<PreparedC
         }
     }
 
-    // 构造子进程环境变量：不区分大小写剔除外部可能残留的 ZF_RUNTIME 并强制覆写为 claude
+    // 构造子进程环境变量：不区分大小写剔除外部可能残留的 ZF_RUNTIME / ZF_HOOK_FORMAT 并强制覆写
     let mut env: Vec<(String, String)> = req
         .env
         .iter()
-        .filter(|kv| !kv.key.eq_ignore_ascii_case("ZF_RUNTIME"))
+        .filter(|kv| {
+            !kv.key.eq_ignore_ascii_case("ZF_RUNTIME")
+                && !kv.key.eq_ignore_ascii_case("ZF_HOOK_FORMAT")
+        })
         .map(|kv| (kv.key.clone(), kv.value.clone()))
         .collect();
     if !env
@@ -405,7 +547,15 @@ pub fn prepare_claude_launch(req: &ExecRequest) -> std::result::Result<PreparedC
     {
         env.push(("ENABLE_TOOL_SEARCH".into(), "auto".into()));
     }
+    if !env
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"))
+    {
+        // 关闭 Claude Code stdio MCP 空闲超时检查，确保人类长时间不裁决时审批工具持续阻塞
+        env.push(("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT".into(), "0".into()));
+    }
     env.push(("ZF_RUNTIME".into(), "claude".into()));
+    env.push(("ZF_HOOK_FORMAT".into(), "nested".into()));
 
     Ok(PreparedClaudeLaunch {
         args,

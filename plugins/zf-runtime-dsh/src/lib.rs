@@ -1,6 +1,6 @@
 //! DeepSeek Harness (`dsh`) CLI Runtime 适配器（`dsh --profile acp`，基于标准 ACP JSON-RPC 2.0 over stdio）。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,8 +14,21 @@ use zf_contracts::zeroflow_runtime::types::{
     RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TransportMode,
 };
 use zf_runtime_kit::acp::{probe_acp_catalog, AcpLaunchConfig, AcpSessionHandle, AcpSteerOutcome};
-use zf_runtime_kit::materialize::{render_claude_hooks_json, render_dsh_hooks_patch_yaml};
-use zf_runtime_kit::proc::{find_binary, read_cli_version_raw};
+use zf_runtime_kit::materialize::render_command_hooks_json;
+use zf_runtime_kit::proc::{find_binary_with_extra_dirs, read_cli_version_raw};
+
+fn dsh_extra_bin_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        vec![PathBuf::from(
+            "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin",
+        )]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
 use zpf_sdk::prelude::*;
@@ -79,7 +92,7 @@ fn prepare_dsh_hooks_patch(
     };
 
     let hooks_path = stage_dir.join("zf-hooks.json");
-    let hooks_json = render_claude_hooks_json(&req.hooks);
+    let hooks_json = render_command_hooks_json(&req.hooks);
     let hooks_bytes = serde_json::to_vec_pretty(&hooks_json)
         .map_err(|e| format!("序列化 dsh hooks JSON 失败: {e}"))?;
     std::fs::write(&hooks_path, hooks_bytes)
@@ -91,6 +104,18 @@ fn prepare_dsh_hooks_patch(
         .map_err(|e| format!("写入 dsh hooks patch YAML 失败: {e}"))?;
 
     Ok((Some(patch_path), fallback_guard))
+}
+
+/// 生成供 `dsh --profile acp --patch <path>` 使用的 `@deepseek-ai/dsh-hooks-claude-code` 补丁 YAML。
+pub fn render_dsh_hooks_patch_yaml(hooks_json_path: &Path) -> String {
+    let escaped = hooks_json_path
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!(
+        "- id: zeroflow-hooks\n  name: '@deepseek-ai/dsh-hooks-claude-code'\n  config:\n    configPath: \"{escaped}\"\n"
+    )
 }
 
 fn upsert_env_case_insensitive(env: &mut Vec<(String, String)>, key: String, value: String) {
@@ -236,6 +261,7 @@ impl DshSession {
 
         let mut env = dedup_env_pairs(&self.req.env);
         upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "dsh".into());
+        upsert_env_case_insensitive(&mut env, "ZF_HOOK_FORMAT".into(), "nested".into());
         let zf_bin = self.req.tool_policy.zf_bin_path.trim();
         if !zf_bin.is_empty() && !has_non_empty_env_case_insensitive(&env, "ZF_BIN") {
             upsert_env_case_insensitive(&mut env, "ZF_BIN".into(), zf_bin.to_string());
@@ -491,7 +517,12 @@ impl Adapter for DshRuntimeImpl {
         env: Vec<EnvPair>,
     ) -> Result<RuntimeInfo> {
         let env_pairs = dedup_env_pairs(&env);
-        let bin = find_binary(binary_path.as_deref(), DSH_BIN_CANDIDATES, &env_pairs);
+        let bin = find_binary_with_extra_dirs(
+            binary_path.as_deref(),
+            DSH_BIN_CANDIDATES,
+            &env_pairs,
+            &dsh_extra_bin_dirs(),
+        );
         let cli_version = match bin.as_deref() {
             Some(b) => {
                 read_cli_version_raw(b, &["--version"], &env_pairs, Duration::from_secs(3)).await
@@ -542,7 +573,12 @@ impl Adapter for DshRuntimeImpl {
 
     async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
         let env_pairs = dedup_env_pairs(&req.env);
-        let Some(binary) = find_binary(req.binary_path.as_deref(), DSH_BIN_CANDIDATES, &env_pairs)
+        let Some(binary) = find_binary_with_extra_dirs(
+            req.binary_path.as_deref(),
+            DSH_BIN_CANDIDATES,
+            &env_pairs,
+            &dsh_extra_bin_dirs(),
+        )
         else {
             return Ok(WitResult::Err("未在本机 PATH 中找到 `dsh` CLI".into()));
         };

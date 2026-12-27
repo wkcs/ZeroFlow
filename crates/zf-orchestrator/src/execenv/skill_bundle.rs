@@ -1,4 +1,5 @@
-//! 双形态 Skill 挂载包构建器：同时生成 `flat/`（Codex / OpenCode）与 `plugin/`（Claude --add-dir）。
+//! 通用 Skill 挂载包构建器：构建平台无关的 `flat/` 与 `plugin/skills/` 无污染挂载包。
+//! 具体运行时若有私有目录结构要求（如隐藏子目录映射），由对应运行时插件在自身 `stage_dir` 中按需装配。
 //! 强不变量：
 //! 1. `plugin/` 与 `flat/` 内绝不包含 `settings.json` / `CLAUDE.md` / `AGENTS.md` / `.mcp.json`；
 //! 2. 复制源目录时使用 `symlink_metadata` 严格跳过符号链接，防止宿主机文件逃逸、环链递归或悬空链崩溃；
@@ -49,11 +50,9 @@ pub fn build_skill_bundle(
 
     let flat_dir = bundle_root.join("flat");
     let plugin_dir = bundle_root.join("plugin");
-    let claude_skills_dir = plugin_dir.join(".claude").join("skills");
     let generic_skills_dir = plugin_dir.join("skills");
 
     fs::create_dir_all(&flat_dir)?;
-    fs::create_dir_all(&claude_skills_dir)?;
     fs::create_dir_all(&generic_skills_dir)?;
 
     let mut metas = Vec::new();
@@ -98,8 +97,7 @@ pub fn build_skill_bundle(
         let skill_md_path = dest.join("SKILL.md");
         fs::write(&skill_md_path, &content)?;
 
-        // 构建双形态链接：plugin/.claude/skills/<safe_name> 与 plugin/skills/<safe_name>
-        link_or_copy_dir(&dest, &claude_skills_dir.join(&safe_name))?;
+        // 构建通用挂载链接：plugin/skills/<safe_name>（各运行时插件可基于 flat/ 自行映射私有目录布局）
         link_or_copy_dir(&dest, &generic_skills_dir.join(&safe_name))?;
 
         let description = extract_skill_description(&content);

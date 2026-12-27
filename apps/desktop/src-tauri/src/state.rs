@@ -7,7 +7,7 @@ use std::sync::{Arc, RwLock};
 pub use zf_workbench::state::{
     agents_home_skills_dir, copy_dir_recursive, load_mcps_from_disk, parse_skill_title_and_desc,
     remove_agent_from_disk, reset_builtin_agent_from_md, seed_builtin_agents,
-    seed_builtin_shared_assets, seed_default_runtime_configs, sync_agent_to_disk,
+    seed_builtin_shared_assets, sync_agent_to_disk, sync_loaded_runtime_configs,
     sync_disk_skills_into_store, sync_hooks_to_disk, sync_mcps_to_disk, user_home_dir,
     NotifyEventDto, WorkbenchBackend, WorkbenchEvent,
 };

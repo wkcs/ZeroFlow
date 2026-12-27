@@ -18,7 +18,9 @@ use zf_contracts::zeroflow_runtime::types::{
     RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TokenUsage, TransportMode,
 };
 use zf_runtime_kit::acp::probe_acp_catalog;
-use zf_runtime_kit::materialize::{merge_claude_settings_with_hooks, render_claude_mcp_json};
+use zf_runtime_kit::materialize::{
+    merge_settings_json_with_command_hooks, render_standard_mcp_servers_json,
+};
 use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
 use zf_runtime_kit::proc::{
     configure_isolated_command, find_binary, kill_process_tree, read_cli_version_raw,
@@ -220,7 +222,7 @@ fn prepare_codebuddy_launch(
 
     // 写入托管 MCP 配置（不传 --strict-mcp-config，保留用户级与项目级已有 MCP 配置）
     if !req.mcp_servers.is_empty() {
-        let mcp_json = render_claude_mcp_json(&req.mcp_servers);
+        let mcp_json = render_standard_mcp_servers_json(&req.mcp_servers);
         let mcp_path = stage_dir.join("codebuddy-mcp.json");
         let serialized = serde_json::to_string_pretty(&mcp_json)
             .map_err(|e| format!("序列化 CodeBuddy MCP 配置失败: {e}"))?;
@@ -264,7 +266,8 @@ fn prepare_codebuddy_launch(
     let user_settings_raw = source_dir
         .as_ref()
         .and_then(|src| std::fs::read_to_string(src.join("settings.json")).ok());
-    let merged_settings = merge_claude_settings_with_hooks(user_settings_raw.as_deref(), &req.hooks);
+    let merged_settings =
+        merge_settings_json_with_command_hooks(user_settings_raw.as_deref(), &req.hooks);
     let merged_bytes = serde_json::to_vec_pretty(&merged_settings)
         .map_err(|e| format!("序列化 CodeBuddy Overlay settings.json 失败: {e}"))?;
     overlay
@@ -278,6 +281,7 @@ fn prepare_codebuddy_launch(
         overlay.root().display().to_string(),
     );
     upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "codebuddy".into());
+    upsert_env_case_insensitive(&mut env, "ZF_HOOK_FORMAT".into(), "nested".into());
     upsert_env_case_insensitive(
         &mut env,
         "CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS".into(),

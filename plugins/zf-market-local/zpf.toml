@@ -4,6 +4,7 @@ schema = 1
 name = "zf.market.local"
 version = "0.1.0"
 publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+description = "本地签名 .zfw 工作流包索引解析与校验安装"
 
 [runtime]
 loader = "native"
@@ -13,7 +14,7 @@ loader = "native"
 
 [[provides]]
 interface = "zeroflow.market/registry-source@1.0.0"
-attributes = { source = "local" }
+attributes = { source = "local", display_name = "本地工作流市场源" }
 
 [permissions]
 "fs.read" = ["$APP_DATA"]

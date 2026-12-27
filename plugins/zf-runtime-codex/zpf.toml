@@ -4,6 +4,7 @@ schema = 1
 name = "zf.runtime.codex"
 version = "0.1.0"
 publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+description = "提供 OpenAI Codex App-Server JSON-RPC 适配能力（需本机安装 codex CLI）"
 
 [runtime]
 loader = "native"
@@ -13,4 +14,4 @@ loader = "native"
 
 [[provides]]
 interface = "zeroflow.runtime/adapter@2.0.0"
-attributes = { runtime = "codex" }
+attributes = { runtime = "codex", display_name = "OpenAI Codex CLI" }

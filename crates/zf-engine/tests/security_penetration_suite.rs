@@ -219,23 +219,18 @@ nodes:
         WitResult::Ok(r) if !r.passed && r.findings.iter().any(|f| f.severity == Severity::Error)
     ));
 
-    // Threat 7 (Notifier): 订阅并验证广播送达
-    let mut rx_note = zf_notifier_desktop::subscribe_notifications();
-    let notifier = &zpf_host.notifier_clients().unwrap()[0];
-    notifier
-        .send(
-            Notification {
-                kind: NotifyKind::ApprovalRequested,
-                flow_id: flow_id.into(),
-                workspace_name: "SecWorkspace".into(),
-                title: "安全门禁提醒".into(),
-                summary: "等待审批".into(),
-                action_id: None,
-            },
-            InvokeOpts::default(),
-        )
-        .await
-        .unwrap();
+    // Threat 7 (Notifier): 通过宿主事件总线订阅并验证通知广播送达（与具体通知插件解耦）
+    let mut rx_note = zpf_host.subscribe_notifications();
+    zpf_host
+        .dispatch_notification(Notification {
+            kind: NotifyKind::ApprovalRequested,
+            flow_id: flow_id.into(),
+            workspace_name: "SecWorkspace".into(),
+            title: "安全门禁提醒".into(),
+            summary: "等待审批".into(),
+            action_id: None,
+        })
+        .await;
     assert_eq!(rx_note.recv().await.unwrap().title, "安全门禁提醒");
 
     // =========================================================================

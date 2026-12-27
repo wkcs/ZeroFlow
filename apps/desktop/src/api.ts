@@ -501,6 +501,22 @@ export const api = {
 
   listPlugins: () =>
     isTauriEnv() ? call<PluginDescriptor[]>("list_plugins") : mockBackend.listPlugins(),
+  loadPlugin: (name: string) =>
+    isTauriEnv()
+      ? call<PluginDescriptor[]>("load_plugin", { name })
+      : mockBackend.loadPlugin(name),
+  unloadPlugin: (name: string) =>
+    isTauriEnv()
+      ? call<PluginDescriptor[]>("unload_plugin", { name })
+      : mockBackend.unloadPlugin(name),
+  installPlugin: (sourceDir: string) =>
+    isTauriEnv()
+      ? call<PluginDescriptor[]>("install_plugin", { sourceDir })
+      : mockBackend.installPlugin(sourceDir),
+  uninstallPlugin: (name: string) =>
+    isTauriEnv()
+      ? call<PluginDescriptor[]>("uninstall_plugin", { name })
+      : mockBackend.uninstallPlugin(name),
 
   listRuntimeConfigs: () =>
     isTauriEnv() ? call<RuntimeView[]>("list_runtime_configs") : mockBackend.listRuntimeConfigs(),

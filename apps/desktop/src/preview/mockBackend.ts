@@ -2013,40 +2013,66 @@ const state: {
   runtimeConfigs: [],
   plugins: [
     {
-      name: "zf.runtime.claude",
-      version: "0.1.0",
-      state: "Active",
-      category: "runtime_adapter",
-      description: "提供 Claude Code CLI 协议适配能力（需在「运行时」页面扫描并配置本机 CLI）",
-      interfaces: ["zeroflow:runtime/adapter@2.0.0"],
-      attributes: { runtime: "claude-code" },
-    },
-    {
-      name: "zf.runtime.codex",
-      version: "0.1.0",
-      state: "Active",
-      category: "runtime_adapter",
-      description: "提供 OpenAI Codex App-Server JSON-RPC 适配能力（需在「运行时」页面扫描就绪）",
-      interfaces: ["zeroflow:runtime/adapter@2.0.0"],
-      attributes: { runtime: "codex" },
-    },
-    {
       name: "zf.hook.builtin",
       version: "0.1.0",
       state: "Active",
+      tier: "core",
+      removable: false,
+      loaded: true,
       category: "hook",
-      description: "强制保护 .zeroflow 只读金库、禁用原生 Subagent/Ask 与交付守卫",
-      interfaces: ["zeroflow:hook/interceptor@1.0.0"],
-      attributes: {},
+      description: "核心安全拦截器：强制保护 .zeroflow 只读金库、禁用原生交互提问与交付守卫",
+      interfaces: ["zeroflow.hook/interceptor@1.0.0"],
+      attributes: { display_name: "安全底线 Hook" },
     },
     {
       name: "zf.vcs.git",
       version: "0.1.0",
       state: "Active",
+      tier: "core",
+      removable: false,
+      loaded: true,
       category: "vcs",
-      description: "Git Worktree 隔离租约与隐藏 Checkpoint Ref 版本管理",
-      interfaces: ["zeroflow:vcs/vcs@1.0.0"],
-      attributes: {},
+      description: "核心版本控制：Git Worktree 隔离租约与隐藏 Checkpoint Ref 版本管理",
+      interfaces: ["zeroflow.vcs/vcs@1.0.0"],
+      attributes: { display_name: "Git VCS 引擎" },
+    },
+    {
+      name: "zf.checker.builtin",
+      version: "0.1.0",
+      state: "Active",
+      tier: "core",
+      removable: false,
+      loaded: true,
+      category: "checker",
+      description: "核心合规检查器：Markdown 结构校验、秘钥脱敏扫描与 PatchSet 合规核查",
+      interfaces: ["zeroflow.checker/checker@1.0.0"],
+      attributes: { display_name: "内置合规检查器" },
+    },
+    {
+      name: "zf.runtime.claude",
+      version: "0.1.0",
+      state: "Active",
+      tier: "normal",
+      removable: true,
+      loaded: true,
+      source_dir: "~/.zeroflow/plugins/zf.runtime.claude",
+      category: "runtime_adapter",
+      description: "提供 Claude Code CLI 协议适配能力（需本机安装 claude CLI）",
+      interfaces: ["zeroflow.runtime/adapter@2.0.0"],
+      attributes: { runtime: "claude-code", display_name: "Claude Code CLI" },
+    },
+    {
+      name: "zf.runtime.codex",
+      version: "0.1.0",
+      state: "Active",
+      tier: "normal",
+      removable: true,
+      loaded: true,
+      source_dir: "~/.zeroflow/plugins/zf.runtime.codex",
+      category: "runtime_adapter",
+      description: "提供 OpenAI Codex App-Server JSON-RPC 适配能力（需本机安装 codex CLI）",
+      interfaces: ["zeroflow.runtime/adapter@2.0.0"],
+      attributes: { runtime: "codex", display_name: "OpenAI Codex CLI" },
     },
   ],
   agents: [
@@ -3644,7 +3670,59 @@ export const mockBackend = {
 
   probeRuntimes: async (): Promise<RuntimeInfo[]> => state.runtimes,
 
-  listPlugins: async (): Promise<PluginDescriptor[]> => state.plugins,
+  listPlugins: async (): Promise<PluginDescriptor[]> => [...state.plugins],
+
+  loadPlugin: async (name: string): Promise<PluginDescriptor[]> => {
+    const target = state.plugins.find((p) => p.name === name);
+    if (!target) throw new Error(`未找到插件 \`${name}\``);
+    if (target.tier === "core") throw new Error(`核心必须插件 \`${name}\` 已内置加载`);
+    target.loaded = true;
+    target.state = "Active";
+    target.error = null;
+    return [...state.plugins];
+  },
+
+  unloadPlugin: async (name: string): Promise<PluginDescriptor[]> => {
+    const target = state.plugins.find((p) => p.name === name);
+    if (!target) throw new Error(`未找到插件 \`${name}\``);
+    if (target.tier === "core" || !target.removable) {
+      throw new Error(`核心必须插件 \`${name}\` 禁止卸载`);
+    }
+    target.loaded = false;
+    target.state = "Unloaded";
+    return [...state.plugins];
+  },
+
+  installPlugin: async (sourceDir: string): Promise<PluginDescriptor[]> => {
+    const trimmed = sourceDir.trim();
+    if (!trimmed) throw new Error("插件目录路径不能为空");
+    const seg = trimmed.split(/[\\/]/).filter(Boolean).pop() || "zf.custom.plugin";
+    if (!state.plugins.some((p) => p.name === seg)) {
+      state.plugins.push({
+        name: seg,
+        version: "0.1.0",
+        state: "Active",
+        tier: "normal",
+        removable: true,
+        loaded: true,
+        source_dir: trimmed,
+        category: "extension",
+        description: `从本地目录安装的动态插件 (${trimmed})`,
+        interfaces: [],
+        attributes: {},
+      });
+    }
+    return [...state.plugins];
+  },
+
+  uninstallPlugin: async (name: string): Promise<PluginDescriptor[]> => {
+    const target = state.plugins.find((p) => p.name === name);
+    if (target && (target.tier === "core" || !target.removable)) {
+      throw new Error(`核心必须插件 \`${name}\` 禁止卸载或移除`);
+    }
+    state.plugins = state.plugins.filter((p) => p.name !== name);
+    return [...state.plugins];
+  },
 
   listRuntimeConfigs: async (): Promise<RuntimeView[]> => {
     if (state.runtimeConfigs.length === 0) {
@@ -3666,8 +3744,16 @@ export const mockBackend = {
           scan: rt,
         }));
     }
+    const activeRuntimeIds = new Set(
+      state.plugins
+        .filter((p) => p.category === "runtime_adapter" && p.loaded && p.state === "Active")
+        .map((p) => p.attributes?.runtime)
+        .filter(Boolean)
+    );
     return state.runtimeConfigs.filter(
-      (rt) => rt.scan?.online || Boolean(rt.scan?.binary_path)
+      (rt) =>
+        activeRuntimeIds.has(rt.adapter_id) &&
+        (rt.scan?.online || Boolean(rt.scan?.binary_path))
     );
   },
 

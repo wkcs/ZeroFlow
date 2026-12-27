@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
     "tauri": "cargo tauri",
+    "build:plugins": "node ../../scripts/build-plugins.mjs --sync-home",
     "package": "node ../../scripts/package/package.mjs",
     "package:mac": "node ../../scripts/package/package.mjs --platform macos",
     "package:mac:universal": "node ../../scripts/package/package.mjs --platform macos --target universal-apple-darwin",

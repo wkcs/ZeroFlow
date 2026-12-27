@@ -317,7 +317,9 @@ export function SettingsView({
           <PluginsView
             plugins={plugins}
             onUpdated={onPluginsUpdated}
+            onRuntimeConfigsUpdated={onRuntimeConfigsUpdated}
             onOpenAssetPackages={onOpenAssetPackages}
+            isRemote={isRemote}
           />
         )}
       </div>
