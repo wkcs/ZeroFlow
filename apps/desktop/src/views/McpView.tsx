@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bookmark,
   Check,
@@ -109,6 +109,17 @@ const MCP_PRESETS: Array<{
   },
 ];
 
+// JSON 配置示例仅作为占位提示，不预填为真实内容
+const MCP_JSON_EXAMPLE = `{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "" }
+    }
+  }
+}`;
+
 function serializeSingleServerJson(input: SharedMcpInput): string {
   const entry: Record<string, unknown> = {};
   if (input.transport === "stdio") {
@@ -122,6 +133,22 @@ function serializeSingleServerJson(input: SharedMcpInput): string {
   }
   const key = input.id.trim() || "my-server";
   return JSON.stringify({ mcpServers: { [key]: entry } }, null, 2);
+}
+
+function serverToInput(server: SharedMcpServer): SharedMcpInput {
+  return {
+    id: server.id,
+    name: server.name,
+    description: server.description,
+    transport: server.transport,
+    command: server.command,
+    args: server.args,
+    url: server.url,
+    headers: server.headers,
+    env: server.env,
+    enabled: server.enabled,
+    tags: server.tags,
+  };
 }
 
 /** MCP 配置中心：列表即时启停开关 + 表单/JSON 双向编辑 + 工具探测清单。 */
@@ -151,13 +178,14 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
   const [toolFilter, setToolFilter] = useState("");
   const [presetModalOpen, setPresetModalOpen] = useState(false);
   const [jsonImportOpen, setJsonImportOpen] = useState(false);
-  const [jsonDraft, setJsonDraft] = useState(
-    `{\n  "mcpServers": {\n    "github": {\n      "command": "npx",\n      "args": ["-y", "@modelcontextprotocol/server-github"],\n      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "" }\n    }\n  }\n}`
-  );
+  const [jsonDraft, setJsonDraft] = useState("");
 
   const selected = !isNew
     ? mcps.find((m) => m.id === selectedId) ?? mcps[0] ?? null
     : null;
+
+  const editorModeRef = useRef(editorMode);
+  editorModeRef.current = editorMode;
 
   useEffect(() => {
     if (isNew || !selected) return;
@@ -172,6 +200,10 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
     setMcpHeaderPairs(Object.entries(selected.headers).map(([key, value]) => ({ key, value })));
     setMcpEnabled(selected.enabled);
     setToolFilter("");
+    // JSON 模式下切换选中卡片时，按当前卡片重建 JSON，避免仍显示上一张卡片的配置
+    if (editorModeRef.current === "json") {
+      setJsonEditorDraft(serializeSingleServerJson(serverToInput(selected)));
+    }
   }, [selected?.id, selected?.updated_at, isNew]);
 
   const buildInput = useCallback((): SharedMcpInput => {
@@ -204,12 +236,12 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
     };
   }, [mcpId, mcpName, mcpDesc, mcpTransport, mcpCommand, mcpArgsText, mcpUrl, mcpEnvPairs, mcpHeaderPairs, mcpEnabled]);
 
-  // 切换到 JSON 编辑模式时生成最新标准配置片段
+  // 切换到 JSON 编辑模式时按当前表单生成标准配置片段；新建且未填写 ID 时留空展示示例占位
   useEffect(() => {
-    if (editorMode === "json") {
-      setJsonEditorDraft(serializeSingleServerJson(buildInput()));
-    }
-  }, [editorMode, selected?.id, isNew]);
+    if (editorMode !== "json") return;
+    const input = buildInput();
+    setJsonEditorDraft(isNew && !input.id.trim() ? "" : serializeSingleServerJson(input));
+  }, [editorMode]);
 
   const handleToggleEnabled = async (m: SharedMcpServer) => {
     if (m.id === "zeroflow-ui" || m.id === "zeroflow-core" || m.source === "plugin" || m.plugin_id) return;
@@ -240,6 +272,10 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
   };
 
   const handleApplyJsonToForm = () => {
+    if (!jsonEditorDraft.trim()) {
+      toast.warn("请先填写或粘贴 mcpServers JSON 配置");
+      return;
+    }
     try {
       const parsed = JSON.parse(jsonEditorDraft) as Record<string, unknown>;
       const serversObj =
@@ -291,7 +327,10 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
 
   const handleCopyJson = async () => {
     try {
-      const payload = editorMode === "json" ? jsonEditorDraft : serializeSingleServerJson(buildInput());
+      const payload =
+        editorMode === "json" && jsonEditorDraft.trim()
+          ? jsonEditorDraft
+          : serializeSingleServerJson(buildInput());
       await navigator.clipboard.writeText(payload);
       setJsonCopied(true);
       window.setTimeout(() => setJsonCopied(false), 1400);
@@ -333,6 +372,10 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
   };
 
   const handleImportJson = async () => {
+    if (!jsonDraft.trim()) {
+      toast.warn("请粘贴 mcpServers JSON 配置");
+      return;
+    }
     try {
       const parsed = JSON.parse(jsonDraft) as Record<string, unknown>;
       const serversObj =
@@ -387,6 +430,7 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
       setIsNew(false);
       if (lastId) setSelectedId(lastId);
       setJsonImportOpen(false);
+      setJsonDraft("");
       toast.ok(`已导入 ${importedCount} 个 MCP`);
     } catch (e) {
       toast.err(`JSON 解析或导入失败：${String(e)}`);
@@ -649,7 +693,12 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                       <span className="zf-text-xs zf-text-muted">mcpServers JSON</span>
                       <div style={{ display: "inline-flex", gap: 6 }}>
-                        <Button variant="ghost" size="sm" onClick={() => void handleCopyJson()}>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={!jsonEditorDraft.trim()}
+                          onClick={() => void handleCopyJson()}
+                        >
                           {jsonCopied ? <Check size={13} strokeWidth={1.5} /> : <Copy size={13} strokeWidth={1.5} />}
                           {jsonCopied ? t("common.copied") : t("mcp.copyJson")}
                         </Button>
@@ -664,6 +713,7 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
                       className="zf-mono"
                       style={{ flex: 1, minHeight: 240, fontSize: 12.5, lineHeight: 1.55 }}
                       readOnly={isReadonlyMcp}
+                      placeholder={MCP_JSON_EXAMPLE}
                       value={jsonEditorDraft}
                       onChange={(e) => setJsonEditorDraft(e.target.value)}
                     />
@@ -939,7 +989,12 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
             <Button variant="ghost" size="md" onClick={() => setJsonImportOpen(false)}>
               {t("common.cancel")}
             </Button>
-            <Button variant="primary" size="md" onClick={() => void handleImportJson()}>
+            <Button
+              variant="primary"
+              size="md"
+              disabled={!jsonDraft.trim()}
+              onClick={() => void handleImportJson()}
+            >
               <Download size={14} strokeWidth={1.5} /> {t("mcp.importJson")}
             </Button>
           </>
@@ -948,6 +1003,7 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
         <Textarea
           rows={12}
           className="zf-mono"
+          placeholder={MCP_JSON_EXAMPLE}
           value={jsonDraft}
           onChange={(e) => setJsonDraft(e.target.value)}
         />

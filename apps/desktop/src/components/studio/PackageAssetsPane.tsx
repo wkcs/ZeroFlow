@@ -137,7 +137,7 @@ export function PackageAssetsPane({
 
   const [createOpen, setCreateOpen] = useState(false);
   const [createKind, setCreateKind] = useState<AssetTemplateKind>("agent");
-  const [createSlug, setCreateSlug] = useState("security-reviewer");
+  const [createSlug, setCreateSlug] = useState("");
 
   const parsedEntry = useMemo(() => {
     if (!activeEntryKey) return null;
@@ -293,7 +293,7 @@ export function PackageAssetsPane({
               size="xs"
               onClick={() => {
                 setCreateKind("agent");
-                setCreateSlug("domain-expert");
+                setCreateSlug("");
                 setCreateOpen(true);
               }}
             >
@@ -403,7 +403,11 @@ export function PackageAssetsPane({
         </Field>
         <Field
           label="标识名称 (slug)"
-          hint={`将生成：${buildStarterAssetContent(createKind, createSlug).relPath}`}
+          hint={
+            createSlug.trim()
+              ? `将生成：${buildStarterAssetContent(createKind, createSlug).relPath}`
+              : undefined
+          }
         >
           <Input
             value={createSlug}

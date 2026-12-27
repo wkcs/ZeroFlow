@@ -314,8 +314,8 @@ export function MarketView({
   const [exportBusy, setExportBusy] = useState(false);
 
   // Custom export form state
-  const [expId, setExpId] = useState("my-asset-pack");
-  const [expName, setExpName] = useState("我的自包含资产插件");
+  const [expId, setExpId] = useState("");
+  const [expName, setExpName] = useState("");
   const [expVersion, setExpVersion] = useState("1.0.0");
   const [expDesc, setExpDesc] = useState("");
   const [expWfIds, setExpWfIds] = useState<string[]>([]);
@@ -1270,7 +1270,11 @@ export function MarketView({
               </Field>
             </div>
             <Field label="显示名称">
-              <Input value={expName} onChange={(e) => setExpName(e.target.value)} />
+              <Input
+                value={expName}
+                onChange={(e) => setExpName(e.target.value)}
+                placeholder="我的自包含资产插件"
+              />
             </Field>
             <Field label="简介">
               <Textarea rows={2} value={expDesc} onChange={(e) => setExpDesc(e.target.value)} placeholder="导出后自动递归收集依赖的 Agent / Skill / MCP / Hook / 模板，确保自包含" />

@@ -61,7 +61,7 @@ const SKILL_TEMPLATES: Array<{
     id: "",
     name: "",
     desc: "",
-    body: `---\nname: my-skill\ndescription: "描述何时启用该工程技能"\n---\n\n# 技能指南\n\n## 步骤\n1. 读取上下文\n2. 执行并验证结果\n`,
+    body: "",
   },
   {
     key: "review",
