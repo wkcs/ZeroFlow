@@ -16,6 +16,8 @@ export interface ContentBrowserTab {
   title: string;
   /** 可选徽章计数（如交付件总数） */
   count?: number;
+  /** trace 标签字段（一条轨迹对应一个独立标签页） */
+  nodeKey?: string;
   /** artifact 标签字段 */
   artifactKey?: string;
   version?: number;
@@ -27,13 +29,7 @@ export interface ContentBrowserTab {
   sessionId?: string;
 }
 
-/** 创建默认打开的 5 个核心内容浏览器标签（不含冗余的文档标签） */
-export function createDefaultBrowserTabs(flowId: string, artifactCount = 0): ContentBrowserTab[] {
-  return [
-    { id: "core:canvas", kind: "canvas", title: "画布" },
-    { id: "core:trace", kind: "trace", title: "轨迹" },
-    { id: "core:artifacts", kind: "artifacts", title: "交付件", count: artifactCount },
-    { id: "core:files", kind: "files", title: "文件" },
-    { id: "core:terminal", kind: "terminal", title: "终端", sessionId: `term:${flowId}:1` },
-  ];
+/** 创建默认打开的内容浏览器标签（默认仅打开画布，其余按需自行打开） */
+export function createDefaultBrowserTabs(): ContentBrowserTab[] {
+  return [{ id: "core:canvas", kind: "canvas", title: "画布" }];
 }

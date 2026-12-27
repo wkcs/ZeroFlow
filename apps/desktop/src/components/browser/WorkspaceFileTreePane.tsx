@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -13,16 +13,74 @@ import {
   FolderOpen,
   RefreshCw,
   Search,
+  X,
 } from "lucide-react";
 import { api } from "../../api";
 import type { FsEntry, FsSearchHit } from "../../types";
-import { Button, EmptyState, Input } from "../ui";
+import { Button, EmptyState } from "../ui";
 
 interface Props {
   rootPath: string;
   workspaceName: string;
   activeFilePath?: string | null;
   onOpenFile: (filePath: string, relPath: string) => void;
+}
+
+interface PersistedFileTreeState {
+  expandedDirs: Record<string, boolean>;
+  showHidden: boolean;
+  scrollTop: number;
+}
+
+const FILE_TREE_STATE_STORAGE_PREFIX = "zeroflow.fileTreeState.v1:";
+const memoryTreeStateByRoot = new Map<string, PersistedFileTreeState>();
+
+function loadPersistedTreeState(rootPath: string): PersistedFileTreeState {
+  if (!rootPath) {
+    return { expandedDirs: {}, showHidden: false, scrollTop: 0 };
+  }
+  const inMemory = memoryTreeStateByRoot.get(rootPath);
+  if (inMemory) {
+    return {
+      expandedDirs: { [rootPath]: true, ...inMemory.expandedDirs },
+      showHidden: inMemory.showHidden,
+      scrollTop: inMemory.scrollTop,
+    };
+  }
+  try {
+    const raw = window.sessionStorage.getItem(`${FILE_TREE_STATE_STORAGE_PREFIX}${rootPath}`);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PersistedFileTreeState>;
+      const restored: PersistedFileTreeState = {
+        expandedDirs: {
+          [rootPath]: true,
+          ...(parsed.expandedDirs && typeof parsed.expandedDirs === "object"
+            ? parsed.expandedDirs
+            : {}),
+        },
+        showHidden: Boolean(parsed.showHidden),
+        scrollTop: typeof parsed.scrollTop === "number" ? parsed.scrollTop : 0,
+      };
+      memoryTreeStateByRoot.set(rootPath, restored);
+      return restored;
+    }
+  } catch {
+    // 忽略存储读取异常
+  }
+  return { expandedDirs: { [rootPath]: true }, showHidden: false, scrollTop: 0 };
+}
+
+function savePersistedTreeState(rootPath: string, state: PersistedFileTreeState): void {
+  if (!rootPath) return;
+  memoryTreeStateByRoot.set(rootPath, state);
+  try {
+    window.sessionStorage.setItem(
+      `${FILE_TREE_STATE_STORAGE_PREFIX}${rootPath}`,
+      JSON.stringify(state)
+    );
+  } catch {
+    // 忽略存储配额异常
+  }
 }
 
 function formatSize(bytes: number): string {
@@ -43,24 +101,24 @@ function toRelPath(fullPath: string, rootPath: string): string {
 function FileTypeIcon({ name }: { name: string }) {
   const lower = name.toLowerCase();
   if (lower.endsWith(".md") || lower.endsWith(".txt") || lower.endsWith(".mdx")) {
-    return <FileText size={13} strokeWidth={1.6} style={{ color: "var(--zf-info-fg)", flexShrink: 0 }} />;
+    return <FileText size={13} strokeWidth={1.5} style={{ color: "var(--zf-info-fg)", flexShrink: 0 }} />;
   }
   if (lower.endsWith(".json") || lower.endsWith(".yaml") || lower.endsWith(".yml") || lower.endsWith(".toml")) {
-    return <FileJson size={13} strokeWidth={1.6} style={{ color: "var(--zf-warn-fg)", flexShrink: 0 }} />;
+    return <FileJson size={13} strokeWidth={1.5} style={{ color: "var(--zf-warn-fg)", flexShrink: 0 }} />;
   }
   if (/\.(png|jpg|jpeg|gif|webp|svg|ico)$/.test(lower)) {
-    return <FileImage size={13} strokeWidth={1.6} style={{ color: "var(--zf-dynamic-fg)", flexShrink: 0 }} />;
+    return <FileImage size={13} strokeWidth={1.5} style={{ color: "var(--zf-dynamic-fg)", flexShrink: 0 }} />;
   }
   if (/\.(ts|tsx|js|jsx|rs|py|go|java|c|cpp|h|css|scss|html|sql|sh)$/.test(lower)) {
-    return <FileCode2 size={13} strokeWidth={1.6} style={{ color: "var(--zf-ok-fg)", flexShrink: 0 }} />;
+    return <FileCode2 size={13} strokeWidth={1.5} style={{ color: "var(--zf-ok-fg)", flexShrink: 0 }} />;
   }
-  return <File size={13} strokeWidth={1.6} style={{ color: "var(--zf-text-muted)", flexShrink: 0 }} />;
+  return <File size={13} strokeWidth={1.5} style={{ color: "var(--zf-text-muted)", flexShrink: 0 }} />;
 }
 
 /**
  * 工作区文件树浏览面板：
- * - 懒加载目录展开，避免大型仓库卡顿
- * - 支持显示/隐藏点文件、一键刷新以及防抖快速文件搜索
+ * - 懒加载目录展开，并记忆各工作区的目录展开状态与滚动位置，方便来回跳转
+ * - 支持按需展开/收起搜索框（默认隐藏）、显示/隐藏点文件以及一键刷新
  */
 export function WorkspaceFileTreePane({
   rootPath,
@@ -68,21 +126,32 @@ export function WorkspaceFileTreePane({
   activeFilePath,
   onOpenFile,
 }: Props) {
-  const [showHidden, setShowHidden] = useState(false);
+  const initialPersisted = loadPersistedTreeState(rootPath);
+  const [showHidden, setShowHidden] = useState<boolean>(initialPersisted.showHidden);
   const [childrenByDir, setChildrenByDir] = useState<Record<string, FsEntry[]>>({});
-  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>(
+    initialPersisted.expandedDirs
+  );
   const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
   const [rootError, setRootError] = useState<string | null>(null);
+  const [searchOpen, setSearchOpen] = useState<boolean>(false);
   const [query, setQuery] = useState("");
   const [searchHits, setSearchHits] = useState<FsSearchHit[]>([]);
   const [searching, setSearching] = useState(false);
 
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const scrollTopRef = useRef<number>(initialPersisted.scrollTop);
+  const expandedDirsRef = useRef<Record<string, boolean>>(expandedDirs);
+  expandedDirsRef.current = expandedDirs;
+  const loadedRootRef = useRef<string>(rootPath);
+
   const loadDir = useCallback(
-    async (dirPath: string) => {
+    async (dirPath: string, includeHidden: boolean) => {
       if (!dirPath) return;
       setLoadingDirs((prev) => ({ ...prev, [dirPath]: true }));
       try {
-        const res = await api.fsListDir(dirPath, true, showHidden);
+        const res = await api.fsListDir(dirPath, true, includeHidden);
         setChildrenByDir((prev) => ({ ...prev, [dirPath]: res.entries }));
         if (dirPath === rootPath) setRootError(null);
       } catch (e) {
@@ -91,22 +160,62 @@ export function WorkspaceFileTreePane({
         setLoadingDirs((prev) => ({ ...prev, [dirPath]: false }));
       }
     },
-    [rootPath, showHidden]
+    [rootPath]
   );
 
-  // 工作区或隐藏文件开关变化时重置树缓存并加载根目录
+  // 加载当前所有处于展开状态的目录（支持恢复记忆的展开层级）
+  const loadExpandedDirs = useCallback(
+    async (dirsMap: Record<string, boolean>, includeHidden: boolean) => {
+      if (!rootPath) return;
+      const targets = new Set<string>([rootPath]);
+      for (const [dir, isOpen] of Object.entries(dirsMap)) {
+        if (isOpen && dir) targets.add(dir);
+      }
+      await Promise.all(Array.from(targets).map((dir) => loadDir(dir, includeHidden)));
+    },
+    [rootPath, loadDir]
+  );
+
+  // 切换工作区根目录时恢复对应工作区的记忆状态，并同步更新 ref 避免跨工作区串写
   useEffect(() => {
-    setChildrenByDir({});
-    setExpandedDirs({ [rootPath]: true });
-    if (rootPath) {
-      void loadDir(rootPath);
+    if (loadedRootRef.current !== rootPath) {
+      loadedRootRef.current = rootPath;
+      const restored = loadPersistedTreeState(rootPath);
+      expandedDirsRef.current = restored.expandedDirs;
+      scrollTopRef.current = restored.scrollTop;
+      setExpandedDirs(restored.expandedDirs);
+      setShowHidden(restored.showHidden);
+      setChildrenByDir({});
+      setRootError(null);
     }
-  }, [rootPath, showHidden, loadDir]);
+  }, [rootPath]);
+
+  // 持久化当前工作区的展开目录、隐藏文件开关与滚动位置
+  useEffect(() => {
+    if (!rootPath || loadedRootRef.current !== rootPath) return;
+    savePersistedTreeState(rootPath, {
+      expandedDirs,
+      showHidden,
+      scrollTop: scrollTopRef.current,
+    });
+  }, [rootPath, expandedDirs, showHidden]);
+
+  // 根目录或隐藏文件开关变化时重新加载所有已展开目录，保留展开层级
+  useEffect(() => {
+    if (!rootPath) return;
+    setChildrenByDir({});
+    const currentExpanded = { [rootPath]: true, ...expandedDirsRef.current };
+    void loadExpandedDirs(currentExpanded, showHidden).then(() => {
+      if (scrollRef.current && scrollTopRef.current > 0) {
+        scrollRef.current.scrollTop = scrollTopRef.current;
+      }
+    });
+  }, [rootPath, showHidden, loadExpandedDirs]);
 
   // 搜索框输入防抖调用后端有界文件搜索
   useEffect(() => {
     const q = query.trim();
-    if (!q || !rootPath) {
+    if (!searchOpen || !q || !rootPath) {
       setSearchHits([]);
       setSearching(false);
       return;
@@ -130,13 +239,28 @@ export function WorkspaceFileTreePane({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [query, rootPath]);
+  }, [searchOpen, query, rootPath]);
+
+  const handleToggleSearch = () => {
+    setSearchOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        window.requestAnimationFrame(() => {
+          searchInputRef.current?.focus();
+        });
+      } else {
+        setQuery("");
+        setSearchHits([]);
+      }
+      return next;
+    });
+  };
 
   const toggleDir = (dirPath: string) => {
     const nextOpen = !expandedDirs[dirPath];
     setExpandedDirs((prev) => ({ ...prev, [dirPath]: nextOpen }));
     if (nextOpen && !childrenByDir[dirPath]) {
-      void loadDir(dirPath);
+      void loadDir(dirPath, showHidden);
     }
   };
 
@@ -145,7 +269,7 @@ export function WorkspaceFileTreePane({
     if (loadingDirs[dirPath] && entries.length === 0) {
       return (
         <div className="zf-ft-hint" style={{ paddingLeft: 12 + depth * 14 }}>
-          加载中...
+          加载中…
         </div>
       );
     }
@@ -169,12 +293,12 @@ export function WorkspaceFileTreePane({
               onClick={() => toggleDir(entry.path)}
             >
               <span className="zf-ft-chevron">
-                {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                {isOpen ? <ChevronDown size={12} strokeWidth={1.5} /> : <ChevronRight size={12} strokeWidth={1.5} />}
               </span>
               {isOpen ? (
-                <FolderOpen size={13} strokeWidth={1.6} style={{ color: "var(--zf-text-secondary)", flexShrink: 0 }} />
+                <FolderOpen size={13} strokeWidth={1.5} style={{ color: "var(--zf-text-secondary)", flexShrink: 0 }} />
               ) : (
-                <Folder size={13} strokeWidth={1.6} style={{ color: "var(--zf-text-muted)", flexShrink: 0 }} />
+                <Folder size={13} strokeWidth={1.5} style={{ color: "var(--zf-text-muted)", flexShrink: 0 }} />
               )}
               <span className="zf-ft-name">{entry.name}</span>
             </button>
@@ -209,25 +333,38 @@ export function WorkspaceFileTreePane({
     );
   }
 
-  const trimmedQuery = query.trim();
+  const trimmedQuery = searchOpen ? query.trim() : "";
 
   return (
     <div className="zf-ft-root">
       <div className="zf-ft-toolbar">
         <div className="zf-ft-ws-row">
           <span className="zf-ft-ws-name" title={rootPath}>
-            <Folder size={13} strokeWidth={1.6} />
+            <Folder size={13} strokeWidth={1.5} />
             <span className="zf-truncate">{workspaceName || rootPath}</span>
           </span>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
+          <div className="zf-ft-ws-actions">
             <Button
               variant="ghost"
               size="icon"
+              active={searchOpen}
+              title={searchOpen ? "收起文件搜索" : "搜索文件"}
+              aria-label={searchOpen ? "收起文件搜索" : "搜索文件"}
+              aria-pressed={searchOpen}
+              onClick={handleToggleSearch}
+            >
+              <Search size={13} strokeWidth={1.5} />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              active={showHidden}
               title={showHidden ? "隐藏点文件" : "显示隐藏文件"}
-              aria-label="切换隐藏文件"
+              aria-label={showHidden ? "隐藏点文件" : "显示隐藏文件"}
+              aria-pressed={showHidden}
               onClick={() => setShowHidden((prev) => !prev)}
             >
-              {showHidden ? <Eye size={13} /> : <EyeOff size={13} />}
+              {showHidden ? <Eye size={13} strokeWidth={1.5} /> : <EyeOff size={13} strokeWidth={1.5} />}
             </Button>
             <Button
               variant="ghost"
@@ -236,29 +373,71 @@ export function WorkspaceFileTreePane({
               aria-label="刷新文件树"
               onClick={() => {
                 setChildrenByDir({});
-                setExpandedDirs({ [rootPath]: true });
-                void loadDir(rootPath);
+                void loadExpandedDirs(expandedDirsRef.current, showHidden);
               }}
             >
-              <RefreshCw size={13} className={loadingDirs[rootPath] ? "zf-spin" : ""} />
+              <RefreshCw size={13} strokeWidth={1.5} className={loadingDirs[rootPath] ? "zf-spin" : ""} />
             </Button>
           </div>
         </div>
 
-        <Input
-          leftIcon={<Search size={13} strokeWidth={1.6} />}
-          placeholder="搜索文件..."
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
+        {searchOpen && (
+          <div className="zf-ft-search-wrap">
+            <Search size={13} strokeWidth={1.5} className="zf-ft-search-icon" aria-hidden="true" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              className="zf-ft-search-input"
+              placeholder="搜索文件…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setQuery("");
+                  setSearchHits([]);
+                  setSearchOpen(false);
+                }
+              }}
+            />
+            {query && (
+              <button
+                type="button"
+                className="zf-ft-search-clear"
+                title="清空搜索"
+                aria-label="清空搜索"
+                onClick={() => {
+                  setQuery("");
+                  searchInputRef.current?.focus();
+                }}
+              >
+                <X size={12} strokeWidth={1.5} />
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
-      <div className="zf-ft-scroll">
+      <div
+        ref={scrollRef}
+        className="zf-ft-scroll"
+        onScroll={(e) => {
+          const top = e.currentTarget.scrollTop;
+          scrollTopRef.current = top;
+          if (rootPath) {
+            savePersistedTreeState(rootPath, {
+              expandedDirs: expandedDirsRef.current,
+              showHidden,
+              scrollTop: top,
+            });
+          }
+        }}
+      >
         {rootError ? (
-          <EmptyState icon={<Folder size={18} />} title="读取目录失败" description={rootError} />
+          <EmptyState icon={<Folder size={18} strokeWidth={1.5} />} title="读取目录失败" description={rootError} />
         ) : trimmedQuery ? (
           searching ? (
-            <div className="zf-ft-hint" style={{ padding: 12 }}>搜索中...</div>
+            <div className="zf-ft-hint" style={{ padding: 12 }}>搜索中…</div>
           ) : searchHits.length === 0 ? (
             <div className="zf-ft-hint" style={{ padding: 12 }}>未找到匹配文件</div>
           ) : (

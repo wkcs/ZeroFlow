@@ -65,6 +65,12 @@ interface RestoredDraftPayload {
   attachments: ChatAttachment[];
 }
 
+export interface ActiveRunningNodeItem {
+  nodeKey: string;
+  label?: string;
+  kind?: string;
+}
+
 interface Props {
   runtimeConfigs: RuntimeView[];
   selectedRuntimeId: string;
@@ -87,7 +93,8 @@ interface Props {
   onOpenRuntimeSettings?: () => void;
   restoredDraft?: RestoredDraftPayload | null;
   isBusy?: boolean;
-  activeNodes?: string[];
+  activeNodes?: Array<string | ActiveRunningNodeItem>;
+  onClickActiveNode?: (nodeKey: string) => void;
   queuedMessages?: QueuedFollowupItem[];
   onInterrupt?: () => void;
   onQueueMessage?: (payload: { text: string; attachments: ChatAttachment[] }) => void;
@@ -370,6 +377,7 @@ export function ChatComposer({
   restoredDraft = null,
   isBusy = false,
   activeNodes = [],
+  onClickActiveNode,
   queuedMessages = [],
   onInterrupt,
   onQueueMessage,
@@ -1023,12 +1031,46 @@ export function ChatComposer({
     closeModelPicker();
   };
 
+  const normalizedActiveNodes = useMemo<ActiveRunningNodeItem[]>(
+    () =>
+      activeNodes.map((item) =>
+        typeof item === "string"
+          ? { nodeKey: item, label: item }
+          : { nodeKey: item.nodeKey, label: item.label || item.nodeKey, kind: item.kind }
+      ),
+    [activeNodes]
+  );
+
   return (
     <div ref={composerRef} className="zf-tl-composer-shell">
-      {isBusy && activeNodes.length > 0 && (
-        <div className="zf-tl-active-nodes-pill">
-          <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
-          <span>等待子节点返回：{activeNodes.join(", ")}</span>
+      {normalizedActiveNodes.length > 0 && (
+        <div className="zf-tl-active-nodes-bar" role="region" aria-label="正在运行的节点">
+          <span className="zf-tl-active-nodes-label">
+            <span className="zf-spinner zf-spinner-sm zf-spinner-info" aria-hidden="true" />
+            <span>正在运行</span>
+          </span>
+          <div className="zf-tl-active-nodes-list">
+            {normalizedActiveNodes.map((node) => {
+              const displayLabel = node.label || node.nodeKey;
+              const rolePrefix = node.kind === "workflow" ? "工作流编排节点" : "节点";
+              const tooltip =
+                displayLabel !== node.nodeKey
+                  ? `查看${rolePrefix}「${displayLabel}」(${node.nodeKey}) 的对话轨迹`
+                  : `查看${rolePrefix}「${node.nodeKey}」的对话轨迹`;
+              return (
+                <button
+                  key={node.nodeKey}
+                  type="button"
+                  className="zf-tl-active-node-chip"
+                  title={tooltip}
+                  onClick={() => onClickActiveNode?.(node.nodeKey)}
+                >
+                  <span className="zf-tl-active-node-dot" aria-hidden="true" />
+                  <span className="zf-tl-active-node-name">{displayLabel}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
 

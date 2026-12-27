@@ -508,7 +508,9 @@ export function FlowDetailView({
   const [centerOrchMessages, setCenterOrchMessages] = useState<TranscriptItemRecord[]>([]);
   const [optimisticHuman, setOptimisticHuman] = useState<TranscriptItemRecord | null>(null);
   const [liveTurn, setLiveTurn] = useState<LiveStreamingTurn | null>(null);
-  const [subMessages, setSubMessages] = useState<TranscriptItemRecord[]>([]);
+  const [subMessagesByNode, setSubMessagesByNode] = useState<
+    Record<string, TranscriptItemRecord[]>
+  >({});
   const [liveSubTurns, setLiveSubTurns] = useState<Record<string, LiveStreamingTurn>>({});
   const [queuedMessages, setQueuedMessages] = useState<QueuedFollowupItem[]>([]);
   const [restoredDraft, setRestoredDraft] = useState<{
@@ -525,7 +527,7 @@ export function FlowDetailView({
   const [browserOpen, setBrowserOpen] = useState(true);
   const [browserMaximized, setBrowserMaximized] = useState(false);
   const [browserTabs, setBrowserTabs] = useState<ContentBrowserTab[]>(() =>
-    createDefaultBrowserTabs(flowId, 0)
+    createDefaultBrowserTabs()
   );
   const [activeBrowserTabId, setActiveBrowserTabId] = useState<string>("core:canvas");
   const [artifactModalTarget, setArtifactModalTarget] = useState<{
@@ -627,13 +629,17 @@ export function FlowDetailView({
     return () => ro.disconnect();
   }, [detail?.flow.flow_id]);
 
-  // 打开或聚焦核心内容浏览器标签（画布 / 轨迹 / 交付件 / 文件 / 终端）
+  const getArtifactGroupCount = useCallback(() => {
+    const artifacts = detailRef.current?.artifacts ?? [];
+    return new Set(artifacts.map((a) => a.artifact_key)).size;
+  }, []);
+
+  // 打开或聚焦核心内容浏览器标签（画布 / 交付件 / 文件 / 终端）
   const openCoreBrowserTab = useCallback(
-    (kind: "canvas" | "trace" | "artifacts" | "files" | "terminal") => {
+    (kind: "canvas" | "artifacts" | "files" | "terminal") => {
       const id = `core:${kind}`;
       const titleMap: Record<typeof kind, string> = {
         canvas: "画布",
-        trace: "轨迹",
         artifacts: "交付件",
         files: "文件",
         terminal: "终端",
@@ -644,12 +650,41 @@ export function FlowDetailView({
         const created: ContentBrowserTab =
           kind === "terminal"
             ? { id, kind, title: titleMap[kind], sessionId: `term:${flowId}:1` }
+            : kind === "artifacts"
+            ? { id, kind, title: titleMap[kind], count: getArtifactGroupCount() }
             : { id, kind, title: titleMap[kind] };
         return [...prev, created];
       });
       setActiveBrowserTabId(id);
     },
-    [flowId]
+    [flowId, getArtifactGroupCount]
+  );
+
+  // 打开独立节点对话轨迹标签页（一条轨迹一个标签页，同节点复用并聚焦）
+  const openNodeTraceTab = useCallback((nodeKey: string) => {
+    if (!nodeKey) return;
+    const id = `trace:${nodeKey}`;
+    const matched = detailRef.current?.nodes.find((n) => n.node_key === nodeKey);
+    const title = matched?.title || nodeKey;
+    setSelectedNode(nodeKey);
+    setBrowserOpen(true);
+    setBrowserTabs((prev) => {
+      if (prev.some((t) => t.id === id)) return prev;
+      return [...prev, { id, kind: "trace", title, nodeKey }];
+    });
+    setActiveBrowserTabId(id);
+  }, []);
+
+  // 切换激活内容浏览器标签，若为轨迹标签则同步选中节点
+  const handleActivateBrowserTab = useCallback(
+    (tabId: string) => {
+      setActiveBrowserTabId(tabId);
+      const target = browserTabs.find((t) => t.id === tabId);
+      if (target?.kind === "trace" && target.nodeKey) {
+        setSelectedNode(target.nodeKey);
+      }
+    },
+    [browserTabs]
   );
 
   // 打开独立工作区文件预览标签（同路径复用）
@@ -732,12 +767,13 @@ export function FlowDetailView({
     setActiveBrowserTabId(id);
   }, [flowId]);
 
-  // 将“新标签页”原地替换为选中的面板或文件
+  // 将“新标签页”原地替换为选中的面板、节点轨迹或文件
   const replaceNewTabOrOpen = useCallback(
     (
       newTabId: string,
       target:
-        | { mode: "core"; kind: "canvas" | "trace" | "artifacts" | "files" | "terminal" }
+        | { mode: "core"; kind: "canvas" | "artifacts" | "files" | "terminal" }
+        | { mode: "trace"; nodeKey: string }
         | { mode: "file"; filePath: string; relPath: string }
     ) => {
       if (target.mode === "core") {
@@ -750,7 +786,6 @@ export function FlowDetailView({
         }
         const titleMap = {
           canvas: "画布",
-          trace: "轨迹",
           artifacts: "交付件",
           files: "文件",
           terminal: "终端",
@@ -763,9 +798,38 @@ export function FlowDetailView({
                 title: titleMap[target.kind],
                 sessionId: `term:${flowId}:${termSeqRef.current++}`,
               }
+            : target.kind === "artifacts"
+            ? {
+                id: existingId,
+                kind: "artifacts",
+                title: titleMap[target.kind],
+                count: getArtifactGroupCount(),
+              }
             : { id: existingId, kind: target.kind, title: titleMap[target.kind] };
         setBrowserTabs((prev) => prev.map((t) => (t.id === newTabId ? created : t)));
         setActiveBrowserTabId(existingId);
+        return;
+      }
+
+      if (target.mode === "trace") {
+        const traceTabId = `trace:${target.nodeKey}`;
+        const hasTrace = browserTabs.some((t) => t.id === traceTabId);
+        setSelectedNode(target.nodeKey);
+        if (hasTrace) {
+          setBrowserTabs((prev) => prev.filter((t) => t.id !== newTabId));
+          setActiveBrowserTabId(traceTabId);
+          return;
+        }
+        const matched = detailRef.current?.nodes.find((n) => n.node_key === target.nodeKey);
+        const title = matched?.title || target.nodeKey;
+        setBrowserTabs((prev) =>
+          prev.map((t) =>
+            t.id === newTabId
+              ? { id: traceTabId, kind: "trace", title, nodeKey: target.nodeKey }
+              : t
+          )
+        );
+        setActiveBrowserTabId(traceTabId);
         return;
       }
 
@@ -795,10 +859,10 @@ export function FlowDetailView({
       );
       setActiveBrowserTabId(fileTabId);
     },
-    [browserTabs, flowId]
+    [browserTabs, flowId, getArtifactGroupCount]
   );
 
-  // 快捷键 1 / 2 / 3 快速切换右侧浏览器：画布 / 轨迹 / 交付件；4 文件；5 终端
+  // 快捷键 1 / 2 / 3 / 4 / 5 快速切换右侧浏览器：画布 / 轨迹 / 交付件 / 文件 / 终端
   useEffect(() => {
     if (!isVisible) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -809,30 +873,46 @@ export function FlowDetailView({
       // 跳过内嵌 xterm 终端内部按键，避免干扰 Shell 输入
       if (target?.closest(".xterm")) return;
       if (e.key === "1") openCoreBrowserTab("canvas");
-      else if (e.key === "2") openCoreBrowserTab("trace");
-      else if (e.key === "3") openCoreBrowserTab("artifacts");
+      else if (e.key === "2") {
+        const existingTrace = [...browserTabs].reverse().find((t) => t.kind === "trace");
+        if (existingTrace) {
+          setBrowserOpen(true);
+          handleActivateBrowserTab(existingTrace.id);
+        } else if (selectedNode) {
+          openNodeTraceTab(selectedNode);
+        } else {
+          handleAddBrowserNewTab();
+        }
+      } else if (e.key === "3") openCoreBrowserTab("artifacts");
       else if (e.key === "4") openCoreBrowserTab("files");
       else if (e.key === "5") openCoreBrowserTab("terminal");
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isVisible, openCoreBrowserTab]);
+  }, [
+    isVisible,
+    browserTabs,
+    selectedNode,
+    openCoreBrowserTab,
+    openNodeTraceTab,
+    handleActivateBrowserTab,
+    handleAddBrowserNewTab,
+  ]);
 
   // 支持从运行态势大盘或决策收件箱直跳具体节点轨迹
   useEffect(() => {
     if (!focusNodeKey || !detail) return;
     const found = detail.nodes.find((n) => n.node_key === focusNodeKey);
     if (found) {
-      setSelectedNode(found.node_key);
       if (found.parent_node_key) {
         setTopoScopeKey(found.parent_node_key);
       }
-      openCoreBrowserTab("trace");
+      openNodeTraceTab(found.node_key);
     }
     onFocusNodeConsumed?.();
-  }, [focusNodeKey, detail, onFocusNodeConsumed, openCoreBrowserTab]);
+  }, [focusNodeKey, detail, onFocusNodeConsumed, openNodeTraceTab]);
 
-  // 切换会话时重置本会话临时预览标签与终端会话
+  // 切换会话时重置本会话临时预览标签与终端会话（默认仅打开画布）
   useEffect(() => {
     loadSeqRef.current += 1;
     detailRef.current = null;
@@ -842,10 +922,10 @@ export function FlowDetailView({
     setTopoScopeKey(null);
     setSelectedNode(null);
     setCenterOrchKey(null);
-    setSubMessages([]);
+    setSubMessagesByNode({});
     setCenterOrchMessages([]);
     setArtifactModalTarget(null);
-    setBrowserTabs(createDefaultBrowserTabs(flowId, 0));
+    setBrowserTabs(createDefaultBrowserTabs());
     setActiveBrowserTabId("core:canvas");
     setBrowserMaximized(false);
     termSeqRef.current = 2;
@@ -1050,6 +1130,31 @@ export function FlowDetailView({
     };
   }, [workspaceId, flowId, loadAll, cancelPendingDeltaFrame]);
 
+  const activeTraceTabNodeKey = useMemo(() => {
+    const active = browserTabs.find((t) => t.id === activeBrowserTabId);
+    return active?.kind === "trace" ? active.nodeKey ?? null : null;
+  }, [browserTabs, activeBrowserTabId]);
+
+  // 当节点元数据更新时，自动同步已打开轨迹标签页的显示标题
+  useEffect(() => {
+    if (!detail?.nodes.length) return;
+    const titleByKey = new Map(detail.nodes.map((n) => [n.node_key, n.title]));
+    setBrowserTabs((prev) => {
+      let changed = false;
+      const next = prev.map((t) => {
+        if (t.kind === "trace" && t.nodeKey) {
+          const resolvedTitle = titleByKey.get(t.nodeKey) || t.nodeKey;
+          if (t.title !== resolvedTitle) {
+            changed = true;
+            return { ...t, title: resolvedTitle };
+          }
+        }
+        return t;
+      });
+      return changed ? next : prev;
+    });
+  }, [detail?.nodes]);
+
   useEffect(() => {
     if (!detail) return;
     const activeSet = new Set<string>(
@@ -1064,17 +1169,18 @@ export function FlowDetailView({
 
     let cancelled = false;
     const syncSubTraceAndPrune = async () => {
-      if (selectedNode) {
+      if (activeTraceTabNodeKey) {
         try {
-          const items = await api.listTranscripts(flowId, "subagent", selectedNode);
+          const items = await api.listTranscripts(flowId, "subagent", activeTraceTabNodeKey);
           if (!cancelled) {
-            setSubMessages(items);
+            setSubMessagesByNode((prev) => ({
+              ...prev,
+              [activeTraceTabNodeKey]: items,
+            }));
           }
         } catch {
           // ignore transient fetch errors
         }
-      } else if (!cancelled) {
-        setSubMessages([]);
       }
       if (centerOrchKey) {
         try {
@@ -1112,7 +1218,7 @@ export function FlowDetailView({
     return () => {
       cancelled = true;
     };
-  }, [flowId, selectedNode, centerOrchKey, detail]);
+  }, [flowId, activeTraceTabNodeKey, centerOrchKey, detail]);
 
   const toAttachmentUploads = (attachments: ChatAttachment[]): ChatAttachmentUpload[] =>
     attachments
@@ -1248,14 +1354,93 @@ export function FlowDetailView({
 
   const runningChildNodes = useMemo(() => {
     if (!detail) return [];
-    const out = new Set<string>();
+    const activeSet = new Set(detail.active_nodes ?? []);
+    const latestSessionStatusByNode = new Map<string, string>();
+    for (const s of detail.agent_sessions ?? []) {
+      latestSessionStatusByNode.set(s.node_key, s.status);
+    }
+
+    const runningKeys = new Set<string>();
+
+    // 1. 后端实时活跃节点（排除总编排）
     for (const nk of detail.active_nodes ?? []) {
       if (nk && nk !== "_orchestrator") {
-        out.add(nk);
+        runningKeys.add(nk);
       }
     }
-    return Array.from(out).sort();
-  }, [detail]);
+
+    // 2. 与画布同口径：凡是展示为 running / expanding / verifying 的工作流与任务节点全部纳入
+    for (const n of detail.nodes) {
+      if (n.kind === "start" || n.kind === "end" || n.node_key === "_orchestrator") {
+        continue;
+      }
+      const displayStatus = resolveNodeDisplayStatus(
+        n.status,
+        n.kind,
+        activeSet.has(n.node_key),
+        hasActiveInSubtree(n.node_key, detail),
+        latestSessionStatusByNode.get(n.node_key) ?? null
+      );
+      if (
+        displayStatus === "running" ||
+        displayStatus === "expanding" ||
+        displayStatus === "verifying"
+      ) {
+        runningKeys.add(n.node_key);
+      }
+    }
+
+    // 3. 最新会话处于 running / dispatched 且尚未终态的节点
+    const byKey = new Map(detail.nodes.map((n) => [n.node_key, n]));
+    for (const [nk, st] of latestSessionStatusByNode.entries()) {
+      if (!nk || nk === "_orchestrator") continue;
+      if (st === "running" || st === "dispatched") {
+        const rec = byKey.get(nk);
+        if (
+          !rec ||
+          (rec.status !== "completed" &&
+            rec.status !== "failed" &&
+            rec.status !== "interrupted" &&
+            rec.status !== "cancelled" &&
+            rec.status !== "paused")
+        ) {
+          runningKeys.add(nk);
+        }
+      }
+    }
+
+    // 4. 正在实时输出流式增量的子节点
+    for (const key of Object.keys(liveSubTurns)) {
+      const nk = key.startsWith("node:") ? key.slice(5) : key;
+      if (nk && nk !== "_orchestrator") {
+        runningKeys.add(nk);
+      }
+    }
+
+    // 按流程节点声明顺序排列，未在 nodes 列表中的按字母序追加在末尾
+    const ordered: string[] = [];
+    for (const n of detail.nodes) {
+      if (runningKeys.has(n.node_key)) {
+        ordered.push(n.node_key);
+        runningKeys.delete(n.node_key);
+      }
+    }
+    const remaining = Array.from(runningKeys).sort();
+    return [...ordered, ...remaining];
+  }, [detail, liveSubTurns]);
+
+  const runningChildNodeItems = useMemo(() => {
+    if (!detail) return [];
+    const byKey = new Map(detail.nodes.map((n) => [n.node_key, n]));
+    return runningChildNodes.map((nk) => {
+      const rec = byKey.get(nk);
+      return {
+        nodeKey: nk,
+        label: rec?.title || nk,
+        kind: rec?.kind,
+      };
+    });
+  }, [detail, runningChildNodes]);
 
   const isOrchestratorTurnBusy =
     Boolean(liveTurn) || Boolean(detail?.orchestrator_busy);
@@ -1738,18 +1923,16 @@ export function FlowDetailView({
 
   const handleSelectTraceNode = useCallback(
     (nodeKey: string) => {
-      setSelectedNode(nodeKey);
-      openCoreBrowserTab("trace");
+      openNodeTraceTab(nodeKey);
     },
-    [openCoreBrowserTab]
+    [openNodeTraceTab]
   );
 
   const handleViewWorkflowOrchestrator = useCallback(
     (nodeKey: string) => {
-      setSelectedNode(nodeKey);
-      openCoreBrowserTab("trace");
+      openNodeTraceTab(nodeKey);
     },
-    [openCoreBrowserTab]
+    [openNodeTraceTab]
   );
 
   const displayedOrchMessages = useMemo(() => {
@@ -1839,27 +2022,6 @@ export function FlowDetailView({
 
   const workflowNodes = detail.nodes.filter((n) => n.kind === "workflow");
   const taskNodes = detail.nodes.filter((n) => n.kind === "task");
-  const activeRightSubTurn = selectedNode ? liveSubTurns[`node:${selectedNode}`] ?? null : null;
-  const selectedNodeRec = selectedNode
-    ? detail.nodes.find((n) => n.node_key === selectedNode) ?? null
-    : null;
-  const selectedParentWorkflow = selectedNodeRec?.parent_node_key
-    ? detail.nodes.find((n) => n.node_key === selectedNodeRec.parent_node_key) ?? null
-    : null;
-  const selectedHasChildren = Boolean(
-    selectedNodeRec &&
-      detail.nodes.some((n) => n.parent_node_key === selectedNodeRec.node_key)
-  );
-  const selectedLatestSession = selectedNode
-    ? [...(detail.agent_sessions ?? [])]
-        .reverse()
-        .find((s) => s.node_key === selectedNode) ?? null
-    : null;
-  const canStopSelectedNode = Boolean(
-    selectedNodeRec &&
-      (hasActiveInSubtree(selectedNodeRec.node_key, detail, true) ||
-        selectedLatestSession?.status === "waiting_children")
-  );
   const workNodes = detail.nodes.filter((n) => n.kind !== "start" && n.kind !== "end");
   const completedWorkCount = workNodes.filter((n) => n.status === "completed").length;
   const runningWorkCount = workNodes.filter(
@@ -1922,9 +2084,6 @@ export function FlowDetailView({
         centerOrchSession?.status === "waiting_children")
   );
 
-  const selectedNodeDisplayStatus = selectedNodeRec
-    ? nodeDisplayStatusMap[selectedNodeRec.node_key] ?? selectedNodeRec.status
-    : null;
   const centerOrchDisplayStatus = centerOrchNode
     ? nodeDisplayStatusMap[centerOrchNode.node_key] ?? centerOrchNode.status
     : null;
@@ -2035,7 +2194,8 @@ export function FlowDetailView({
             onOpenRuntimeSettings={onOpenSettings}
             restoredDraft={restoredDraft}
             isBusy={isOrchestratorBusy}
-            activeNodes={runningChildNodes}
+            activeNodes={runningChildNodeItems}
+            onClickActiveNode={openNodeTraceTab}
             queuedMessages={queuedMessages}
             onInterrupt={() => void handleInterrupt()}
             onQueueMessage={handleQueueMessage}
@@ -2171,135 +2331,122 @@ export function FlowDetailView({
           </div>
         );
 
-      case "trace":
+      case "trace": {
+        const traceNodeKey = tabItem.nodeKey ?? selectedNode;
+        const traceNodeRec = traceNodeKey
+          ? detail.nodes.find((n) => n.node_key === traceNodeKey) ?? null
+          : null;
+        const traceParentWorkflow = traceNodeRec?.parent_node_key
+          ? detail.nodes.find((n) => n.node_key === traceNodeRec.parent_node_key) ?? null
+          : null;
+        const traceHasChildren = Boolean(
+          traceNodeRec &&
+            detail.nodes.some((n) => n.parent_node_key === traceNodeRec.node_key)
+        );
+        const traceLatestSession = traceNodeKey
+          ? [...(detail.agent_sessions ?? [])]
+              .reverse()
+              .find((s) => s.node_key === traceNodeKey) ?? null
+          : null;
+        const canStopTraceNode = Boolean(
+          traceNodeRec &&
+            (hasActiveInSubtree(traceNodeRec.node_key, detail, true) ||
+              traceLatestSession?.status === "waiting_children")
+        );
+        const traceDisplayStatus = traceNodeRec
+          ? nodeDisplayStatusMap[traceNodeRec.node_key] ?? traceNodeRec.status
+          : null;
+        const traceMessages = traceNodeKey ? subMessagesByNode[traceNodeKey] ?? [] : [];
+        const traceLiveTurn = traceNodeKey ? liveSubTurns[`node:${traceNodeKey}`] ?? null : null;
+
         return (
           <div className="zf-trace-pane zf-browser-pad">
             <div className="zf-trace-toolbar">
-              <div className="zf-trace-selector-row">
-                <Select
-                  className="zf-trace-node-select"
-                  aria-label="选择要查看轨迹的节点或工作流编排 Agent"
-                  value={selectedNode ?? ""}
-                  onChange={(e) => {
-                    if (e.target.value) setSelectedNode(e.target.value);
-                  }}
-                >
-                  {workflowNodes.length > 0 && (
-                    <optgroup label="工作流编排 Agent">
-                      {workflowNodes.map((n) => {
-                        const live = hasActiveInSubtree(n.node_key, detail);
-                        return (
-                          <option key={n.node_key} value={n.node_key}>
-                            {live ? "● " : ""}
-                            [编排] {n.title} ({n.node_key})
-                          </option>
-                        );
-                      })}
-                    </optgroup>
+              <div className="zf-trace-header-row">
+                <div className="zf-trace-title-group">
+                  {traceNodeRec?.kind === "workflow" && (
+                    <Badge variant="info">
+                      <Bot size={10} /> 编排 Agent
+                    </Badge>
                   )}
-                  {taskNodes.length > 0 && (
-                    <optgroup label="任务执行节点">
-                      {taskNodes.map((n) => {
-                        const live =
-                          detail.active_nodes.includes(n.node_key) ||
-                          LIVE_TRANSIENT_NODE_STATUSES.has(n.status);
-                        return (
-                          <option key={n.node_key} value={n.node_key}>
-                            {live ? "● " : ""}
-                            {n.title} ({n.node_key})
-                          </option>
-                        );
-                      })}
-                    </optgroup>
+                  <strong className="zf-trace-title zf-truncate" title={traceNodeRec?.title || traceNodeKey || ""}>
+                    {traceNodeRec?.title || traceNodeKey || "未选择节点"}
+                  </strong>
+                  {traceNodeKey && traceNodeRec?.title && traceNodeRec.title !== traceNodeKey && (
+                    <code className="zf-inline-code">{traceNodeKey}</code>
                   )}
-                  {selectedNodeRec &&
-                    selectedNodeRec.kind !== "workflow" &&
-                    selectedNodeRec.kind !== "task" && (
-                      <optgroup label="控制节点">
-                        <option value={selectedNodeRec.node_key}>
-                          {selectedNodeRec.title} ({selectedNodeRec.node_key})
-                        </option>
-                      </optgroup>
-                    )}
-                </Select>
+                </div>
+                {traceNodeRec && (
+                  <StatusBadge
+                    status={traceDisplayStatus ?? traceNodeRec.status}
+                  />
+                )}
               </div>
 
               <div className="zf-trace-meta-row">
                 <div className="zf-trace-meta-left">
-                  {selectedNodeRec?.kind === "workflow" ? (
-                    <Badge variant="info">
-                      <Bot size={10} /> 工作流编排 Agent
-                    </Badge>
-                  ) : (
-                    <code className="zf-inline-code">{selectedNode ?? "-"}</code>
-                  )}
-                  {selectedNodeRec && (
-                    <StatusBadge
-                      status={selectedNodeDisplayStatus ?? selectedNodeRec.status}
-                    />
-                  )}
-                  {selectedLatestSession && (
+                  {traceLatestSession && (
                     <Badge variant="neutral" mono>
-                      {selectedLatestSession.run_id}
+                      {traceLatestSession.run_id}
                     </Badge>
                   )}
+                  <Badge variant="neutral">Read-Only</Badge>
                 </div>
 
                 <div className="zf-trace-meta-right">
-                  {selectedParentWorkflow && (
+                  {traceParentWorkflow && (
                     <Button
                       variant="ghost"
                       size="xs"
-                      title={`查看所属工作流「${selectedParentWorkflow.title}」的编排 Agent 轨迹`}
-                      onClick={() => setSelectedNode(selectedParentWorkflow.node_key)}
+                      title={`打开所属工作流「${traceParentWorkflow.title}」的编排 Agent 轨迹`}
+                      onClick={() => openNodeTraceTab(traceParentWorkflow.node_key)}
                     >
                       <Bot size={11} /> 所属编排
                     </Button>
                   )}
-                  {selectedNodeRec?.kind === "workflow" && (
+                  {traceNodeRec?.kind === "workflow" && (
                     <Button
                       variant="ghost"
                       size="xs"
                       title="在主对话栏展开查看该工作流编排 Agent 会话轨迹"
-                      onClick={() => setCenterOrchKey(selectedNodeRec.node_key)}
+                      onClick={() => setCenterOrchKey(traceNodeRec.node_key)}
                     >
                       <Maximize2 size={11} /> 主栏查看
                     </Button>
                   )}
-                  {selectedNodeRec &&
-                    (selectedNodeRec.kind === "workflow" || selectedNodeRec.is_dynamic) &&
-                    (selectedHasChildren || selectedNodeRec.is_dynamic) && (
+                  {traceNodeRec &&
+                    (traceNodeRec.kind === "workflow" || traceNodeRec.is_dynamic) &&
+                    (traceHasChildren || traceNodeRec.is_dynamic) && (
                       <Button
                         variant="ghost"
                         size="xs"
                         title="在运行画布中定位该节点内部拓扑"
                         onClick={() => {
-                          setTopoScopeKey(selectedNodeRec.node_key);
+                          setTopoScopeKey(traceNodeRec.node_key);
                           openCoreBrowserTab("canvas");
                         }}
                       >
                         <FolderTree size={11} /> 定位内部拓扑
                       </Button>
                     )}
-                  {canStopSelectedNode && selectedNode && (
+                  {canStopTraceNode && traceNodeKey && (
                     <Button
                       variant="danger"
                       size="xs"
-                      onClick={() => handleInterruptNode(selectedNode)}
+                      onClick={() => handleInterruptNode(traceNodeKey)}
                     >
                       <Square size={10} fill="currentColor" /> 停止
                     </Button>
                   )}
-                  <Badge variant="neutral">Read-Only</Badge>
                 </div>
               </div>
             </div>
 
             <MessagesTimeline
-              items={subMessages}
-              liveTurn={activeRightSubTurn}
+              items={traceMessages}
+              liveTurn={traceLiveTurn}
               emptyTitle={
-                selectedNodeRec?.kind === "workflow"
+                traceNodeRec?.kind === "workflow"
                   ? "该工作流节点的编排 Agent 暂无轨迹"
                   : "暂无轨迹"
               }
@@ -2309,6 +2456,7 @@ export function FlowDetailView({
             />
           </div>
         );
+      }
 
       case "artifacts":
         return (
@@ -2317,10 +2465,7 @@ export function FlowDetailView({
             nodeDisplayStatuses={nodeDisplayStatusMap}
             groupedArtifacts={groupedArtifacts}
             onOpenArtifact={(rec, mode) => openArtifactBrowserTab(rec, mode)}
-            onJumpToNodeTrace={(nodeKey) => {
-              setSelectedNode(nodeKey);
-              openCoreBrowserTab("trace");
-            }}
+            onJumpToNodeTrace={(nodeKey) => openNodeTraceTab(nodeKey)}
           />
         );
 
@@ -2366,6 +2511,7 @@ export function FlowDetailView({
       case "files":
         return (
           <WorkspaceFileTreePane
+            key={activeWorkspace?.root_path ?? "empty"}
             rootPath={activeWorkspace?.root_path ?? ""}
             workspaceName={activeWorkspace?.name ?? "workspace"}
             activeFilePath={
@@ -2394,19 +2540,35 @@ export function FlowDetailView({
           />
         );
 
-      case "newtab":
+      case "newtab": {
+        const traceNodes = [...workflowNodes, ...taskNodes].map((n) => ({
+          nodeKey: n.node_key,
+          title: n.title || n.node_key,
+          kind: n.kind,
+          status: nodeDisplayStatusMap[n.node_key] ?? n.status,
+          isLive:
+            n.kind === "workflow"
+              ? hasActiveInSubtree(n.node_key, detail)
+              : detail.active_nodes.includes(n.node_key) ||
+                LIVE_TRANSIENT_NODE_STATUSES.has(n.status),
+        }));
         return (
           <BrowserNewTabPane
             rootPath={activeWorkspace?.root_path ?? ""}
             artifactCount={groupedArtifacts.length}
+            traceNodes={traceNodes}
             onOpenCoreTab={(kind) =>
               replaceNewTabOrOpen(tabItem.id, { mode: "core", kind })
+            }
+            onOpenTraceNode={(nodeKey) =>
+              replaceNewTabOrOpen(tabItem.id, { mode: "trace", nodeKey })
             }
             onOpenFile={(filePath, relPath) =>
               replaceNewTabOrOpen(tabItem.id, { mode: "file", filePath, relPath })
             }
           />
         );
+      }
     }
   };
 
@@ -2532,7 +2694,7 @@ export function FlowDetailView({
                     onClick={() => {
                       setBrowserOpen(true);
                       if (browserTabs.length === 0) {
-                        setBrowserTabs(createDefaultBrowserTabs(flowId, groupedArtifacts.length));
+                        setBrowserTabs(createDefaultBrowserTabs());
                         setActiveBrowserTabId("core:canvas");
                       }
                     }}
@@ -2558,7 +2720,7 @@ export function FlowDetailView({
                 tabs={browserTabs}
                 activeTabId={activeBrowserTabId}
                 maximized={browserMaximized}
-                onActivateTab={setActiveBrowserTabId}
+                onActivateTab={handleActivateBrowserTab}
                 onCloseTab={handleCloseBrowserTab}
                 onAddNewTab={handleAddBrowserNewTab}
                 onToggleMaximize={() => setBrowserMaximized((prev) => !prev)}
@@ -2611,7 +2773,7 @@ export function FlowDetailView({
             tabs={browserTabs}
             activeTabId={activeBrowserTabId}
             maximized={browserMaximized}
-            onActivateTab={setActiveBrowserTabId}
+            onActivateTab={handleActivateBrowserTab}
             onCloseTab={handleCloseBrowserTab}
             onAddNewTab={handleAddBrowserNewTab}
             onToggleMaximize={() => setBrowserMaximized((prev) => !prev)}

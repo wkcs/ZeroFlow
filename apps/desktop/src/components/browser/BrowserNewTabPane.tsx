@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   Activity,
+  Bot,
   FileCode2,
   FileText,
   FolderTree,
@@ -10,20 +11,32 @@ import {
 } from "lucide-react";
 import { api } from "../../api";
 import type { FsSearchHit } from "../../types";
-import { Badge, Card } from "../ui";
+import { Badge, Card, StatusBadge } from "../ui";
+
+export interface BrowserNewTabTraceNode {
+  nodeKey: string;
+  title: string;
+  kind: string;
+  status: string;
+  isLive?: boolean;
+}
 
 interface Props {
   rootPath: string;
   artifactCount: number;
-  onOpenCoreTab: (kind: "canvas" | "trace" | "artifacts" | "files" | "terminal") => void;
+  traceNodes?: BrowserNewTabTraceNode[];
+  onOpenCoreTab: (kind: "canvas" | "artifacts" | "files" | "terminal") => void;
+  onOpenTraceNode: (nodeKey: string) => void;
   onOpenFile: (filePath: string, relPath: string) => void;
 }
 
-/** 内容浏览器新标签页启动器：居中文件搜索 + 快捷入口卡片 */
+/** 内容浏览器新标签页启动器：居中文件搜索 + 快捷入口卡片 + 节点轨迹入口 */
 export function BrowserNewTabPane({
   rootPath,
   artifactCount,
+  traceNodes = [],
   onOpenCoreTab,
+  onOpenTraceNode,
   onOpenFile,
 }: Props) {
   const [query, setQuery] = useState("");
@@ -64,12 +77,12 @@ export function BrowserNewTabPane({
     <div className="zf-nt-root">
       <div className="zf-nt-inner">
         <div className="zf-nt-search-box">
-          <Search size={15} strokeWidth={1.6} className="zf-nt-search-icon" />
+          <Search size={15} strokeWidth={1.5} className="zf-nt-search-icon" />
           <input
             type="text"
             autoFocus
             className="zf-nt-search-input"
-            placeholder="搜索工作区文件..."
+            placeholder="搜索工作区文件…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -78,7 +91,7 @@ export function BrowserNewTabPane({
         {trimmed ? (
           <div className="zf-nt-results">
             {loading ? (
-              <div className="zf-nt-empty">搜索中...</div>
+              <div className="zf-nt-empty">搜索中…</div>
             ) : hits.length === 0 ? (
               <div className="zf-nt-empty">未找到匹配文件</div>
             ) : (
@@ -97,38 +110,62 @@ export function BrowserNewTabPane({
             )}
           </div>
         ) : (
-          <div className="zf-nt-section">
-            <div className="zf-nt-section-title">打开</div>
-            <div className="zf-nt-grid">
-              <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("canvas")}>
-                <Layers size={16} strokeWidth={1.5} />
-                <span>运行画布</span>
-              </Card>
-              <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("trace")}>
-                <Activity size={16} strokeWidth={1.5} />
-                <span>节点轨迹</span>
-              </Card>
-              <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("artifacts")}>
-                <div className="zf-nt-card-top">
-                  <FileCode2 size={16} strokeWidth={1.5} />
-                  {artifactCount > 0 && (
-                    <Badge variant="neutral" mono>
-                      {artifactCount}
-                    </Badge>
-                  )}
-                </div>
-                <span>交付件</span>
-              </Card>
-              <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("files")}>
-                <FolderTree size={16} strokeWidth={1.5} />
-                <span>工作区文件</span>
-              </Card>
-              <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("terminal")}>
-                <Terminal size={16} strokeWidth={1.5} />
-                <span>终端</span>
-              </Card>
+          <>
+            <div className="zf-nt-section">
+              <div className="zf-nt-section-title">打开面板</div>
+              <div className="zf-nt-grid">
+                <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("canvas")}>
+                  <Layers size={16} strokeWidth={1.5} />
+                  <span>运行画布</span>
+                </Card>
+                <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("artifacts")}>
+                  <div className="zf-nt-card-top">
+                    <FileCode2 size={16} strokeWidth={1.5} />
+                    {artifactCount > 0 && (
+                      <Badge variant="neutral" mono>
+                        {artifactCount}
+                      </Badge>
+                    )}
+                  </div>
+                  <span>交付件</span>
+                </Card>
+                <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("files")}>
+                  <FolderTree size={16} strokeWidth={1.5} />
+                  <span>工作区文件</span>
+                </Card>
+                <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("terminal")}>
+                  <Terminal size={16} strokeWidth={1.5} />
+                  <span>终端</span>
+                </Card>
+              </div>
             </div>
-          </div>
+
+            {traceNodes.length > 0 && (
+              <div className="zf-nt-section">
+                <div className="zf-nt-section-title">打开节点轨迹</div>
+                <div className="zf-nt-trace-list">
+                  {traceNodes.map((node) => (
+                    <button
+                      key={node.nodeKey}
+                      type="button"
+                      className="zf-nt-hit"
+                      title={`${node.title} (${node.nodeKey})`}
+                      onClick={() => onOpenTraceNode(node.nodeKey)}
+                    >
+                      {node.kind === "workflow" ? (
+                        <Bot size={14} strokeWidth={1.5} style={{ color: "var(--zf-info-fg)", flexShrink: 0 }} />
+                      ) : (
+                        <Activity size={14} strokeWidth={1.5} style={{ color: "var(--zf-text-muted)", flexShrink: 0 }} />
+                      )}
+                      <span className="zf-nt-hit-name">{node.title || node.nodeKey}</span>
+                      <span className="zf-nt-hit-path zf-mono">{node.nodeKey}</span>
+                      <StatusBadge status={node.status} />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>

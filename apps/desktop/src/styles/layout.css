@@ -5142,17 +5142,78 @@
   flex-shrink: 0;
 }
 
-.zf-tl-active-nodes-pill {
+.zf-tl-active-nodes-bar {
   align-self: center;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.zf-tl-active-nodes-label {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 11px;
-  border-radius: 999px;
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  color: var(--zf-text-secondary);
+  white-space: nowrap;
+}
+
+.zf-tl-active-nodes-list {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.zf-tl-active-node-chip {
+  height: 24px;
+  max-width: 260px;
+  padding: 0 8px;
+  border-radius: var(--zf-radius-pill);
   border: 1px solid var(--zf-border-default);
   background: var(--zf-bg-surface);
-  color: var(--zf-text-secondary);
-  font-size: 11.5px;
+  color: var(--zf-text-primary);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-tl-active-node-chip:hover {
+  background: var(--zf-bg-hover);
+  border-color: var(--zf-accent-border);
+  color: var(--zf-text-primary);
+}
+
+.zf-tl-active-node-chip:focus-visible {
+  outline: 2px solid var(--zf-focus-ring);
+  outline-offset: 1px;
+}
+
+.zf-tl-active-node-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--zf-info);
+  flex-shrink: 0;
+}
+
+.zf-tl-active-node-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Queued Messages Floating Card */
@@ -7038,19 +7099,27 @@
   flex-shrink: 0;
 }
 
-.zf-trace-selector-row {
+.zf-trace-header-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
 }
 
-.zf-trace-node-select {
-  height: 28px;
-  padding: 0 8px;
-  font-size: var(--zf-text-xs);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.zf-trace-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.zf-trace-title {
+  font-size: var(--zf-text-sm);
+  font-weight: 600;
+  color: var(--zf-text-primary);
+  min-width: 0;
 }
 
 .zf-trace-meta-row {
@@ -10627,7 +10696,7 @@ button.zf-telemetry-cell:hover {
 }
 
 .zf-ft-toolbar {
-  padding: 10px 12px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--zf-border-subtle);
   background: var(--zf-bg-subtle);
   display: flex;
@@ -10641,6 +10710,76 @@ button.zf-telemetry-cell:hover {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-height: 24px;
+}
+
+.zf-ft-ws-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.zf-ft-search-wrap {
+  height: 30px;
+  padding: 0 8px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-default);
+  background: var(--zf-bg-surface);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  transition: border-color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-ft-search-wrap:focus-within {
+  border-color: var(--zf-accent-border);
+}
+
+.zf-ft-search-icon {
+  color: var(--zf-text-muted);
+  flex-shrink: 0;
+}
+
+.zf-ft-search-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--zf-text-primary);
+  font-size: var(--zf-text-xs);
+  outline: none;
+}
+
+.zf-ft-search-input::placeholder {
+  color: var(--zf-text-faint);
+}
+
+.zf-ft-search-clear {
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: var(--zf-radius-xs);
+  background: transparent;
+  color: var(--zf-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-ft-search-clear:hover {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+.zf-ft-search-clear:focus-visible {
+  outline: 2px solid var(--zf-focus-ring);
+  outline-offset: 1px;
 }
 
 .zf-ft-ws-name {
@@ -11012,6 +11151,19 @@ button.zf-telemetry-cell:hover {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
   gap: 10px;
+}
+
+.zf-nt-trace-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-lg);
+  padding: 6px;
+  background: var(--zf-bg-subtle);
+  max-height: 220px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 /* 新标签页入口卡：视觉由统一 Card 控件提供，此处只保留布局 */

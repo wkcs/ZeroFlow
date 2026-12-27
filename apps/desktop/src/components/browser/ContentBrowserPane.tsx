@@ -156,7 +156,13 @@ export function ContentBrowserTabBar({
               role="tab"
               aria-selected={active}
               tabIndex={0}
-              title={tab.relPath || tab.artifactKey || tab.title}
+              title={
+                tab.relPath ||
+                tab.artifactKey ||
+                (tab.nodeKey && tab.nodeKey !== tab.title
+                  ? `${tab.title} (${tab.nodeKey})`
+                  : tab.title)
+              }
               className={`zf-browser-tab ${active ? "is-active" : ""} ${
                 prevActive ? "is-after-active" : ""
               }`.trim()}
@@ -245,7 +251,7 @@ export function ContentBrowserTabBar({
 /**
  * 右侧内容浏览器容器：
  * - 支持将标签栏上移融入窗口顶栏（`hideTabBar`）
- * - 对 terminal 标签页保活挂载，切换标签不丢失 PTY 会话与输出历史
+ * - 对 terminal 与 files 标签页保活挂载，切换标签不丢失 PTY 会话、文件树展开状态与滚动位置
  */
 export function ContentBrowserPane({
   tabs,
@@ -260,7 +266,7 @@ export function ContentBrowserPane({
   renderTabContent,
 }: PaneProps) {
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0] ?? null;
-  const terminalTabs = tabs.filter((t) => t.kind === "terminal");
+  const keepAliveTabs = tabs.filter((t) => t.kind === "terminal" || t.kind === "files");
 
   return (
     <section className="zf-browser-pane" aria-label="内容浏览器">
@@ -278,22 +284,22 @@ export function ContentBrowserPane({
       )}
 
       <div className="zf-browser-body">
-        {/* 终端标签保活挂载，切换标签不丢失输出与 PTY 会话 */}
-        {terminalTabs.map((tTab) => {
-          const isActive = activeTab?.id === tTab.id;
+        {/* 终端与文件树标签保活挂载，切换标签不丢失输出、展开状态与滚动位置 */}
+        {keepAliveTabs.map((kTab) => {
+          const isActive = activeTab?.id === kTab.id;
           return (
             <div
-              key={tTab.id}
+              key={kTab.id}
               className="zf-browser-content-slot"
               style={{ display: isActive ? "flex" : "none" }}
             >
-              {renderTabContent(tTab, isActive)}
+              {renderTabContent(kTab, isActive)}
             </div>
           );
         })}
 
         {/* 其余标签按需渲染 */}
-        {activeTab && activeTab.kind !== "terminal" && (
+        {activeTab && activeTab.kind !== "terminal" && activeTab.kind !== "files" && (
           <div key={activeTab.id} className="zf-browser-content-slot">
             {renderTabContent(activeTab, true)}
           </div>
