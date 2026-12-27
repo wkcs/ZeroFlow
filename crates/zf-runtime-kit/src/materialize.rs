@@ -559,6 +559,301 @@ export default async function ZeroFlowHookPlugin() {{
     )
 }
 
+/// 渲染标准 Claude 兼容 `hooks.json`（供 Grok Build / DeepSeek Harness / CodeBuddy / Qoder 共用）。
+pub fn render_claude_hooks_json(hooks: &[HookSpec]) -> Value {
+    let mut hooks_map: Map<String, Value> = Map::new();
+    for h in hooks {
+        let ev_name = claude_or_codex_event_name(h.event);
+        let cmd_line = shell_join_command(&h.command, &h.args);
+        let matcher = h
+            .matcher
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("*");
+        let entry = json!({
+            "matcher": matcher,
+            "hooks": [{
+                "type": "command",
+                "command": cmd_line,
+                "timeout": h.timeout_secs.max(1),
+            }]
+        });
+        hooks_map
+            .entry(ev_name.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .unwrap()
+            .push(entry);
+    }
+    json!({ "hooks": hooks_map })
+}
+
+/// 只读合并用户已有 `settings.json` 与 ZeroFlow 受管 `hooks`（保留用户原配置与原 Hook，绝不回写用户目录）。
+pub fn merge_claude_settings_with_hooks(
+    user_settings_raw: Option<&str>,
+    hooks: &[HookSpec],
+) -> Value {
+    let mut root: Map<String, Value> = user_settings_raw
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    let rendered = render_claude_hooks_json(hooks);
+    if let Some(new_hooks) = rendered.get("hooks").and_then(Value::as_object) {
+        if !new_hooks.is_empty() {
+            let hooks_obj = root
+                .entry("hooks".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !hooks_obj.is_object() {
+                *hooks_obj = Value::Object(Map::new());
+            }
+            let target_map = hooks_obj.as_object_mut().unwrap();
+            for (ev_name, entries) in new_hooks {
+                if let Some(arr) = entries.as_array() {
+                    let existing = target_map
+                        .entry(ev_name.clone())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if !existing.is_array() {
+                        *existing = Value::Array(Vec::new());
+                    }
+                    let target_arr = existing.as_array_mut().unwrap();
+                    for item in arr {
+                        target_arr.push(item.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    Value::Object(root)
+}
+
+/// 生成写入 `<stage_dir>/zf-hook-ext.mjs` 的零依赖 Pi Coding Agent Hook 桥接扩展。
+pub fn render_pi_hook_extension_mjs(hooks: &[HookSpec]) -> String {
+    let has_pre_tool = hooks.iter().any(|h| h.event == HookEventKind::PreToolUse);
+    let has_post_tool = hooks.iter().any(|h| h.event == HookEventKind::PostToolUse);
+    let has_session_start = hooks.iter().any(|h| h.event == HookEventKind::SessionStart);
+    let has_pre_compact = hooks.iter().any(|h| h.event == HookEventKind::PreCompact);
+
+    format!(
+        r#"// 由 ZeroFlow 自动生成：将 Pi 生命周期事件转发给本地 Rust `zf hook`
+import {{ execFileSync }} from 'node:child_process';
+
+function runZfHook(subcmd, payload, timeoutMs = 5000) {{
+  const bin = process.env.ZF_BIN;
+  if (!bin) return {{}};
+  try {{
+    const out = execFileSync(bin, ['hook', subcmd], {{
+      input: JSON.stringify(payload ?? {{}}),
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      env: {{ ...process.env, ZF_RUNTIME: 'pi' }},
+    }});
+    const trimmed = (out || '').trim();
+    return trimmed ? JSON.parse(trimmed) : {{}};
+  }} catch {{
+    return {{}};
+  }}
+}}
+
+function extractResultText(content) {{
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {{
+    return content
+      .map((item) => (item && typeof item.text === 'string' ? item.text : ''))
+      .filter(Boolean)
+      .join('\n');
+  }}
+  return '';
+}}
+
+export default function ZeroFlowPiHookExtension(pi) {{
+  {pre_tool}
+  {post_tool}
+  {session_start}
+  {pre_compact}
+}}
+"#,
+        pre_tool = if has_pre_tool {
+            r#"pi.on('tool_call', async (event) => {
+    const res = runZfHook('pre-tool', { tool: event?.toolName, args: event?.input ?? {} }, 5000);
+    if (res?.decision === 'deny') {
+      return { block: true, reason: res.reason || 'ZeroFlow 安全策略拦截了该工具调用' };
+    }
+    return undefined;
+  });"#
+        } else {
+            ""
+        },
+        post_tool = if has_post_tool {
+            r#"pi.on('tool_result', async (event) => {
+    const res = runZfHook('post-tool', {
+      tool: event?.toolName,
+      args: event?.input ?? {},
+      output: extractResultText(event?.content),
+      is_error: Boolean(event?.isError),
+    }, 2000);
+    if (res?.additionalContext) {
+      const prev = Array.isArray(event?.content) ? event.content : [];
+      return { content: [...prev, { type: 'text', text: String(res.additionalContext) }] };
+    }
+    return undefined;
+  });"#
+        } else {
+            ""
+        },
+        session_start = if has_session_start {
+            r#"pi.on('session_start', async (event) => {
+    runZfHook('session-start', { source: event?.reason || 'startup' }, 5000);
+  });"#
+        } else {
+            ""
+        },
+        pre_compact = if has_pre_compact {
+            r#"pi.on('session_before_compact', async (event) => {
+    runZfHook('pre-compact', { trigger: event?.reason || 'auto' }, 5000);
+  });"#
+        } else {
+            ""
+        },
+    )
+}
+
+/// 生成供 `dsh --profile acp --patch <path>` 使用的 `@deepseek-ai/dsh-hooks-claude-code` 补丁 YAML。
+pub fn render_dsh_hooks_patch_yaml(hooks_json_path: &Path) -> String {
+    let escaped = hooks_json_path
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!(
+        "- id: zeroflow-hooks\n  name: '@deepseek-ai/dsh-hooks-claude-code'\n  config:\n    configPath: \"{escaped}\"\n"
+    )
+}
+
+/// 合并用户原有 Antigravity `config/hooks.json` 与 ZeroFlow 受管命名 Hook 组（`zeroflow-managed`）。
+/// 按 Antigravity 规范：`PreToolUse` / `PostToolUse` 使用 `{matcher, hooks:[...]}` 分组结构，
+/// `SessionStart` 使用扁平 handler 数组；绝不覆盖用户其他命名 Hook。
+pub fn merge_agy_hooks_json(user_hooks_raw: Option<&str>, hooks: &[HookSpec]) -> Value {
+    let mut root: Map<String, Value> = user_hooks_raw
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    let mut pre_tool = Vec::new();
+    let mut post_tool = Vec::new();
+    let mut session_start = Vec::new();
+
+    for h in hooks {
+        let cmd_line = shell_join_command(&h.command, &h.args);
+        let timeout = h.timeout_secs.max(1);
+        let handler = json!({
+            "type": "command",
+            "command": cmd_line,
+            "timeout": timeout,
+        });
+        let matcher = h
+            .matcher
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("*");
+        match h.event {
+            HookEventKind::PreToolUse => {
+                pre_tool.push(json!({ "matcher": matcher, "hooks": [handler] }));
+            }
+            HookEventKind::PostToolUse => {
+                post_tool.push(json!({ "matcher": matcher, "hooks": [handler] }));
+            }
+            HookEventKind::SessionStart => {
+                session_start.push(handler);
+            }
+            HookEventKind::PreCompact => {}
+        }
+    }
+
+    let mut managed = Map::new();
+    if !pre_tool.is_empty() {
+        managed.insert("PreToolUse".into(), Value::Array(pre_tool));
+    }
+    if !post_tool.is_empty() {
+        managed.insert("PostToolUse".into(), Value::Array(post_tool));
+    }
+    if !session_start.is_empty() {
+        managed.insert("SessionStart".into(), Value::Array(session_start));
+    }
+    if !managed.is_empty() {
+        root.insert("zeroflow-managed".into(), Value::Object(managed));
+    }
+
+    Value::Object(root)
+}
+
+/// 只读合并用户原有 Pi `mcp.json` 与 ZeroFlow 受管 `mcp_servers`（遵循 `priority` 同名避让，并设 `exposure: "direct"` 直接暴露工具）。
+pub fn merge_pi_mcp_json(user_mcp_raw: Option<&str>, servers: &[McpServerSpec]) -> Value {
+    let mut root: Map<String, Value> = user_mcp_raw
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    let mcp_entry = root
+        .entry("mcpServers".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !mcp_entry.is_object() {
+        *mcp_entry = Value::Object(Map::new());
+    }
+    let map = mcp_entry.as_object_mut().unwrap();
+
+    for srv in servers {
+        let key = zf_contracts::sanitize_mcp_runtime_key(&srv.id);
+        if !srv.priority && map.contains_key(&key) {
+            continue;
+        }
+        let obj = match srv.transport {
+            McpTransport::Stdio => {
+                let Some(cmd) = srv.command.as_deref() else {
+                    continue;
+                };
+                let env_map: Map<String, Value> = srv
+                    .env
+                    .iter()
+                    .map(|kv| (kv.key.clone(), Value::String(kv.value.clone())))
+                    .collect();
+                json!({
+                    "type": "stdio",
+                    "command": cmd,
+                    "args": srv.args,
+                    "env": env_map,
+                    "exposure": "direct",
+                    "enabled": true,
+                })
+            }
+            McpTransport::Http | McpTransport::Sse => {
+                let Some(url) = srv.url.as_deref() else {
+                    continue;
+                };
+                let headers_map: Map<String, Value> = srv
+                    .headers
+                    .iter()
+                    .map(|kv| (kv.key.clone(), Value::String(kv.value.clone())))
+                    .collect();
+                json!({
+                    "type": "http",
+                    "url": url,
+                    "headers": headers_map,
+                    "exposure": "direct",
+                    "enabled": true,
+                })
+            }
+        };
+        map.insert(key, obj);
+    }
+
+    Value::Object(root)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -964,5 +1259,59 @@ mod tests {
         assert!(js.contains("ZF_RUNTIME: 'opencode'"));
         assert!(js.contains("tool.execute.before"));
         assert!(!js.contains("session.idle"));
+
+        let generic_hooks = render_claude_hooks_json(&hooks);
+        assert_eq!(generic_hooks["hooks"]["PreToolUse"][0]["matcher"], "*");
+        assert_eq!(
+            generic_hooks["hooks"]["SessionStart"][0]["matcher"],
+            "compact|resume|clear"
+        );
+
+        let merged = merge_claude_settings_with_hooks(
+            Some(r#"{"model":{"name":"demo"},"hooks":{"PreToolUse":[{"matcher":"Read","hooks":[]}]}}"#),
+            &hooks,
+        );
+        assert_eq!(merged["model"]["name"], "demo");
+        assert_eq!(merged["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+
+        let pi_ext = render_pi_hook_extension_mjs(&hooks);
+        assert!(pi_ext.contains("pi.on('tool_call'"));
+        assert!(pi_ext.contains("ZF_RUNTIME: 'pi'"));
+        assert!(pi_ext.contains("pi.on('session_start'"));
+        assert!(!pi_ext.contains("session_before_compact"));
+
+        let dsh_patch = render_dsh_hooks_patch_yaml(Path::new("/tmp/stage/zf-hooks.json"));
+        assert!(dsh_patch.contains("@deepseek-ai/dsh-hooks-claude-code"));
+        assert!(dsh_patch.contains("/tmp/stage/zf-hooks.json"));
+
+        let agy_hooks = merge_agy_hooks_json(
+            Some(r#"{"user-lint":{"PostToolUse":[]}}"#),
+            &hooks,
+        );
+        assert!(agy_hooks.get("user-lint").is_some());
+        assert_eq!(
+            agy_hooks["zeroflow-managed"]["PreToolUse"][0]["matcher"],
+            "*"
+        );
+        assert_eq!(
+            agy_hooks["zeroflow-managed"]["SessionStart"][0]["type"],
+            "command"
+        );
+
+        let pi_mcp = merge_pi_mcp_json(
+            Some(r#"{"mcpServers":{"user-srv":{"command":"echo"}}}"#),
+            &[McpServerSpec {
+                id: "zeroflow-ui".into(),
+                transport: McpTransport::Stdio,
+                command: Some("/bin/zf".into()),
+                args: vec!["ui-mcp".into()],
+                url: None,
+                headers: vec![],
+                env: vec![],
+                priority: true,
+            }],
+        );
+        assert!(pi_mcp["mcpServers"].get("user-srv").is_some());
+        assert_eq!(pi_mcp["mcpServers"]["zeroflow-ui"]["exposure"], "direct");
     }
 }

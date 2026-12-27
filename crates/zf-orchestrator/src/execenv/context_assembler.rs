@@ -1,7 +1,7 @@
 //! 4 层纯函数上下文装配器（全渐进披露、零技能正文内联、严格字节预算与恢复态分流）。
 
 use serde::{Deserialize, Serialize};
-use zf_contracts::zeroflow_runtime::types::RuntimeCapability;
+use zf_contracts::zeroflow_runtime::types::{RuntimeCapability, SkillDeliveryMode};
 
 use super::skill_bundle::BundledSkillMeta;
 use super::{AvailableSkillHint, NodeContractContext};
@@ -88,8 +88,13 @@ pub fn assemble_context(input: &ContextAssembleInput<'_>) -> AssembledContext {
         input.allow_file_write,
     );
 
-    // L3: 技能导航层（全渐进披露、绝不内联正文、硬上限 8192 字节）
-    let l3 = render_l3_skills(input.mandatory_skills, input.available_extra_skills);
+    // L3: 技能导航层（按 skill_delivery 差异化装配：NativeRoots 仅声明必遵技能 ID，避免与原生目录发现重复注入；
+    // PromptIndexOnly 注入完整渐进披露路径索引；绝不内联正文、硬上限 8192 字节）
+    let l3 = render_l3_skills(
+        input.capabilities.skill_delivery,
+        input.mandatory_skills,
+        input.available_extra_skills,
+    );
 
     // L4: 动态记忆与返工上下文层（返工最高优先级、硬上限 1500 字节）
     let l4 = render_l4_dynamic(
@@ -270,28 +275,49 @@ fn render_l2_contract(
     out
 }
 
-fn render_l3_skills(mandatory: &[BundledSkillMeta], extra: &[AvailableSkillHint]) -> String {
+fn render_l3_skills(
+    delivery: SkillDeliveryMode,
+    mandatory: &[BundledSkillMeta],
+    extra: &[AvailableSkillHint],
+) -> String {
     if mandatory.is_empty() && extra.is_empty() {
         return String::new();
     }
-    let header = "<zeroflow_skills>\n所有技能均采用渐进披露，严禁跳过阅读；执行前请按绝对路径 Read 对应 SKILL.md。\n";
+    let header = match delivery {
+        SkillDeliveryMode::NativeRoots => "<zeroflow_skills>\n",
+        SkillDeliveryMode::PromptIndexOnly => {
+            "<zeroflow_skills>\n所有技能均采用渐进披露，严禁跳过阅读；执行前请按绝对路径 Read 对应 SKILL.md。\n"
+        }
+    };
     let footer = "</zeroflow_skills>\n";
     let mut body = String::new();
 
     if !mandatory.is_empty() {
-        body.push_str("\n### 本节点必遵技能（开始执行前必须先 Read）\n");
-        for sk in mandatory {
-            let res_hint = if sk.bundled_resources.is_empty() {
-                String::new()
-            } else {
-                format!(" | 附属文件: {}", sk.bundled_resources.join(", "))
-            };
-            body.push_str(&format!(
-                "- `{}`: {} | SKILL.md: `{}`{res_hint}\n",
-                sk.id,
-                sk.description,
-                sk.skill_md_path.display()
-            ));
+        match delivery {
+            SkillDeliveryMode::NativeRoots => {
+                // 原生目录挂载模式下，CLI 已自动发现并暴露技能元数据与路径，此处仅做精简必遵 ID 声明避免双重注入
+                let ids: Vec<String> = mandatory.iter().map(|sk| format!("`{}`", sk.id)).collect();
+                body.push_str(&format!(
+                    "本节点必遵技能（已通过运行时原生目录挂载，开始执行前请优先通过原生技能机制加载并严格遵循）：{}。\n",
+                    ids.join("、")
+                ));
+            }
+            SkillDeliveryMode::PromptIndexOnly => {
+                body.push_str("\n### 本节点必遵技能（开始执行前必须先 Read）\n");
+                for sk in mandatory {
+                    let res_hint = if sk.bundled_resources.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | 附属文件: {}", sk.bundled_resources.join(", "))
+                    };
+                    body.push_str(&format!(
+                        "- `{}`: {} | SKILL.md: `{}`{res_hint}\n",
+                        sk.id,
+                        sk.description,
+                        sk.skill_md_path.display()
+                    ));
+                }
+            }
         }
     }
 

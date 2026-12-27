@@ -18,8 +18,11 @@ use zf_contracts::zeroflow_runtime::types::{
     RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TokenUsage,
     TransportMode,
 };
+use zf_runtime_kit::materialize::{merge_pi_mcp_json, render_pi_hook_extension_mjs};
+use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
 use zf_runtime_kit::proc::{
     configure_isolated_command, find_binary, kill_process_tree, read_cli_version_raw,
+    run_isolated_probe_command,
 };
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -27,25 +30,75 @@ use zpf_sdk::prelude::*;
 
 const PI_BIN_CANDIDATES: &[&str] = &["pi"];
 
-/// 生成诚实的 Pi CLI 运行时能力声明（`--mode rpc` 原生支持续话、压缩、思考等级与原生 Skill 目录）。
-pub fn pi_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability {
+/// 生成诚实的 Pi CLI 运行时能力声明（按本机实测决定是否开启内置 MCP，避免旧版/社区版 Pi 误报）。
+pub fn pi_capabilities(supports_mcp: bool, supports_reasoning_effort: bool) -> RuntimeCapability {
     RuntimeCapability {
         transport: TransportMode::AppServer,
         supports_resume: true,
         supports_followup: true,
-        supports_mcp: false,
+        supports_mcp,
         supports_tool_policy: true,
         supports_reasoning_effort,
         supports_compact: true,
         skill_delivery: SkillDeliveryMode::NativeRoots,
         instructions_each_start: true,
         hooks: HookCapabilities {
-            pre_tool_use: false,
-            post_tool_use: false,
-            session_start: false,
-            pre_compact: false,
+            pre_tool_use: true,
+            post_tool_use: true,
+            session_start: true,
+            pre_compact: true,
         },
     }
+}
+
+/// 根据 `pi --help` 文本判断当前 CLI 是否内置官方 MCP 支持（如 `@earendil-works/pi-coding-agent` 提供的 `pi mcp` / `--no-mcp`）。
+pub fn help_indicates_builtin_mcp(help_text: &str) -> bool {
+    let lower = help_text.to_ascii_lowercase();
+    lower.contains("--no-mcp") || lower.contains("pi mcp ") || lower.contains("\n  pi mcp\t")
+}
+
+/// 带进程隔离与短超时实测本机 `pi --help` 是否包含内置 MCP 能力。
+async fn probe_pi_builtin_mcp_support(
+    bin: &Path,
+    env: &[(String, String)],
+    timeout: Duration,
+) -> bool {
+    let Some((status, stdout, stderr)) =
+        run_isolated_probe_command(bin, &["--help"], env, timeout).await
+    else {
+        return false;
+    };
+    if !status.success() {
+        return false;
+    }
+    help_indicates_builtin_mcp(&format!("{stdout}\n{stderr}"))
+}
+
+fn resolve_user_pi_agent_dir(req_env: &[EnvPair]) -> Option<PathBuf> {
+    if let Some(v) = req_env
+        .iter()
+        .rev()
+        .find(|kv| {
+            kv.key.eq_ignore_ascii_case("PI_CODING_AGENT_DIR") && !kv.value.trim().is_empty()
+        })
+        .map(|kv| PathBuf::from(kv.value.trim()))
+    {
+        return Some(v);
+    }
+    if let Some(v) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(v));
+    }
+    std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+        .map(|h| PathBuf::from(h).join(".pi").join("agent"))
+}
+
+struct PreparedPiLaunch {
+    _overlay: Option<OverlayGuard>,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    _fallback_stage: FallbackStageGuard,
 }
 
 struct FallbackStageGuard(Option<PathBuf>);
@@ -297,10 +350,8 @@ async fn probe_pi_rpc_catalog(
     result
 }
 
-/// 构造 `pi --mode rpc` 启动参数与受管临时文件。
-fn prepare_pi_launch(
-    req: &ExecRequest,
-) -> std::result::Result<(Vec<String>, Vec<(String, String)>, FallbackStageGuard), String> {
+/// 构造 `pi --mode rpc` 启动参数、受管 `PI_CODING_AGENT_DIR` MCP Overlay 与 Hook 扩展文件。
+fn prepare_pi_launch(req: &ExecRequest) -> std::result::Result<PreparedPiLaunch, String> {
     let raw_stage = req.stage_dir.trim();
     let (stage_dir, fallback_guard) = if !raw_stage.is_empty() {
         let dir = PathBuf::from(raw_stage);
@@ -361,6 +412,16 @@ fn prepare_pi_launch(
         }
     }
 
+    // 注入受管 Pi Hook 桥接扩展（落盘于 stage_dir，通过 `--extension` 临时加载，绝不污染 `~/.pi`）
+    if !req.hooks.is_empty() {
+        let ext_path = stage_dir.join("zf-hook-ext.mjs");
+        let ext_src = render_pi_hook_extension_mjs(&req.hooks);
+        std::fs::write(&ext_path, ext_src.as_bytes())
+            .map_err(|e| format!("写入 Pi Hook 扩展文件失败: {e}"))?;
+        args.push("--extension".to_string());
+        args.push(ext_path.display().to_string());
+    }
+
     // 根据 tool_policy 约束 Pi 内置工具集合
     let mut tools = vec!["read", "grep", "find", "ls"];
     if req.tool_policy.allow_file_write {
@@ -381,8 +442,67 @@ fn prepare_pi_launch(
     }
 
     let mut env = dedup_env_pairs(&req.env);
+
+    // 若需要注入受管 MCP Server，构造 PI_CODING_AGENT_DIR Overlay，只读继承 ~/.pi/agent/* 并合并写入 mcp.json（0600），绝不污染原目录
+    let overlay_opt = if !req.mcp_servers.is_empty() {
+        let source_dir = resolve_user_pi_agent_dir(&req.env);
+        let overlay_dir = stage_dir.join("overlay-pi-agent");
+        let overlay = OverlayGuard::prepare(&OverlayOptions {
+            source_dir: source_dir.clone(),
+            overlay_dir,
+            exclude_entries: vec!["mcp.json".into()],
+            windows_copy_allowlist: vec![
+                "auth.json".into(),
+                "models.json".into(),
+                "models-store.json".into(),
+                "settings.json".into(),
+            ],
+        })
+        .map_err(|e| format!("准备 Pi 受管 MCP Overlay 目录失败: {e}"))?;
+
+        let user_mcp_raw = source_dir
+            .as_ref()
+            .and_then(|src| std::fs::read_to_string(src.join("mcp.json")).ok());
+        let merged_mcp = merge_pi_mcp_json(user_mcp_raw.as_deref(), &req.mcp_servers);
+        let bytes = serde_json::to_vec_pretty(&merged_mcp)
+            .map_err(|e| format!("序列化 Pi Overlay mcp.json 失败: {e}"))?;
+        overlay
+            .write_atomic_0600("mcp.json", &bytes)
+            .map_err(|e| format!("写入 Pi Overlay mcp.json 失败: {e}"))?;
+
+        upsert_env_case_insensitive(
+            &mut env,
+            "PI_CODING_AGENT_DIR".into(),
+            overlay.root().display().to_string(),
+        );
+        Some(overlay)
+    } else {
+        None
+    };
+
     upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "pi".into());
-    Ok((args, env, fallback_guard))
+    let zf_bin = req.tool_policy.zf_bin_path.trim();
+    if !zf_bin.is_empty()
+        && !env
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("ZF_BIN") && !v.trim().is_empty())
+    {
+        upsert_env_case_insensitive(&mut env, "ZF_BIN".into(), zf_bin.to_string());
+    }
+    if !req.tool_policy.allow_shell {
+        upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "0".into());
+    } else if !env
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("ZF_ALLOW_SHELL") && !v.trim().is_empty())
+    {
+        upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "1".into());
+    }
+    Ok(PreparedPiLaunch {
+        _overlay: overlay_opt,
+        args,
+        env,
+        _fallback_stage: fallback_guard,
+    })
 }
 
 struct PiRpcState {
@@ -482,7 +602,7 @@ impl AgentSessionResource for PiSession {
             return Ok(());
         }
 
-        let (args, env, _fallback_guard) = match prepare_pi_launch(&self.req) {
+        let launch = match prepare_pi_launch(&self.req) {
             Ok(v) => v,
             Err(err) => {
                 let _ = out.send(&AgentEvent::Failed(err)).await;
@@ -493,12 +613,12 @@ impl AgentSessionResource for PiSession {
 
         let mut cmd = Command::new(&self.binary);
         cmd.current_dir(&self.req.cwd)
-            .args(&args)
+            .args(&launch.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         configure_isolated_command(&mut cmd);
-        for (k, v) in &env {
+        for (k, v) in &launch.env {
             cmd.env(k, v);
         }
 
@@ -862,11 +982,15 @@ impl Adapter for PiRuntimeImpl {
         };
         let online = bin.is_some() && cli_version.is_some();
 
-        let (models, slash_commands) = if online {
+        let (models, slash_commands, supports_mcp) = if online {
             let b = bin.as_deref().unwrap();
-            probe_pi_rpc_catalog(b, &env_pairs, None, Duration::from_secs(8)).await
+            let ((models, cmds), has_mcp) = tokio::join!(
+                probe_pi_rpc_catalog(b, &env_pairs, None, Duration::from_secs(8)),
+                probe_pi_builtin_mcp_support(b, &env_pairs, Duration::from_secs(3)),
+            );
+            (models, cmds, has_mcp)
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), false)
         };
         let supports_effort = models
             .iter()
@@ -881,11 +1005,15 @@ impl Adapter for PiRuntimeImpl {
             authenticated: online,
             account_label: None,
             status_message: Some(if online {
-                format!("在线就绪（RPC）· 已发现 {} 个模型", models.len())
+                let mcp_note = if supports_mcp { "含内置 MCP" } else { "无内置 MCP" };
+                format!(
+                    "在线就绪（RPC · {mcp_note}）· 已发现 {} 个模型",
+                    models.len()
+                )
             } else {
                 "未检测到 pi CLI".into()
             }),
-            capabilities: pi_capabilities(supports_effort),
+            capabilities: pi_capabilities(supports_mcp, supports_effort),
             models,
             slash_commands,
         })
@@ -983,5 +1111,14 @@ mod tests {
         assert_eq!(encode_base64(b"fo"), "Zm8=");
         assert_eq!(encode_base64(b"foo"), "Zm9v");
         assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn detects_builtin_mcp_support_from_pi_help_output() {
+        let modern_help = "Commands:\n  pi mcp <command>  Manage MCP servers\nOptions:\n  --no-mcp  Disable built-in MCP support\n";
+        assert!(help_indicates_builtin_mcp(modern_help));
+
+        let legacy_help = "Usage: pi [options] [messages...]\nOptions:\n  --mode <mode>  text, json, or rpc\n  --extension <path>  Load an extension\n";
+        assert!(!help_indicates_builtin_mcp(legacy_help));
     }
 }

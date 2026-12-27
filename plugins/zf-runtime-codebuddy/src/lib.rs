@@ -18,7 +18,8 @@ use zf_contracts::zeroflow_runtime::types::{
     RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TokenUsage, TransportMode,
 };
 use zf_runtime_kit::acp::probe_acp_catalog;
-use zf_runtime_kit::materialize::render_claude_mcp_json;
+use zf_runtime_kit::materialize::{merge_claude_settings_with_hooks, render_claude_mcp_json};
+use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
 use zf_runtime_kit::proc::{
     configure_isolated_command, find_binary, kill_process_tree, read_cli_version_raw,
 };
@@ -28,7 +29,7 @@ use zpf_sdk::prelude::*;
 
 const CODEBUDDY_BIN_CANDIDATES: &[&str] = &["codebuddy"];
 
-/// 生成诚实的 CodeBuddy 运行时能力声明。
+/// 生成诚实的 CodeBuddy 运行时能力声明（已通过受管 `CODEBUDDY_CONFIG_DIR` Overlay 注入原生 Hook）。
 pub fn codebuddy_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability {
     RuntimeCapability {
         transport: TransportMode::NativeStream,
@@ -41,12 +42,32 @@ pub fn codebuddy_capabilities(supports_reasoning_effort: bool) -> RuntimeCapabil
         skill_delivery: SkillDeliveryMode::NativeRoots,
         instructions_each_start: true,
         hooks: HookCapabilities {
-            pre_tool_use: false,
-            post_tool_use: false,
-            session_start: false,
+            pre_tool_use: true,
+            post_tool_use: true,
+            session_start: true,
             pre_compact: false,
         },
     }
+}
+
+fn resolve_user_codebuddy_dir(req_env: &[EnvPair]) -> Option<PathBuf> {
+    if let Some(v) = req_env
+        .iter()
+        .rev()
+        .find(|kv| {
+            kv.key.eq_ignore_ascii_case("CODEBUDDY_CONFIG_DIR") && !kv.value.trim().is_empty()
+        })
+        .map(|kv| PathBuf::from(kv.value.trim()))
+    {
+        return Some(v);
+    }
+    if let Some(v) = std::env::var_os("CODEBUDDY_CONFIG_DIR").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(v));
+    }
+    std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+        .map(|h| PathBuf::from(h).join(".codebuddy"))
 }
 
 struct FallbackStageGuard(Option<PathBuf>);
@@ -119,6 +140,7 @@ fn build_codebuddy_user_line(prompt: &str, attachments: &[AttachmentItem]) -> Ve
 }
 
 struct PreparedCodeBuddyLaunch {
+    _overlay: OverlayGuard,
     args: Vec<String>,
     env: Vec<(String, String)>,
     stdin_bytes: Vec<u8>,
@@ -228,16 +250,59 @@ fn prepare_codebuddy_launch(
         }
     }
 
+    // 准备受管 CODEBUDDY_CONFIG_DIR Overlay：只读继承用户认证/插件，合并写入受管 hooks 到 settings.json
+    let source_dir = resolve_user_codebuddy_dir(&req.env);
+    let overlay_dir = stage_dir.join("overlay-codebuddy");
+    let overlay = OverlayGuard::prepare(&OverlayOptions {
+        source_dir: source_dir.clone(),
+        overlay_dir,
+        exclude_entries: vec!["settings.json".into()],
+        windows_copy_allowlist: vec![".mcp.json".into()],
+    })
+    .map_err(|e| format!("准备 CodeBuddy 受管 Overlay 目录失败: {e}"))?;
+
+    let user_settings_raw = source_dir
+        .as_ref()
+        .and_then(|src| std::fs::read_to_string(src.join("settings.json")).ok());
+    let merged_settings = merge_claude_settings_with_hooks(user_settings_raw.as_deref(), &req.hooks);
+    let merged_bytes = serde_json::to_vec_pretty(&merged_settings)
+        .map_err(|e| format!("序列化 CodeBuddy Overlay settings.json 失败: {e}"))?;
+    overlay
+        .write_atomic_0600("settings.json", &merged_bytes)
+        .map_err(|e| format!("写入 CodeBuddy Overlay settings.json 失败: {e}"))?;
+
     let mut env = dedup_env_pairs(&req.env);
+    upsert_env_case_insensitive(
+        &mut env,
+        "CODEBUDDY_CONFIG_DIR".into(),
+        overlay.root().display().to_string(),
+    );
     upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "codebuddy".into());
     upsert_env_case_insensitive(
         &mut env,
         "CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS".into(),
         "1".into(),
     );
+    let zf_bin = req.tool_policy.zf_bin_path.trim();
+    if !zf_bin.is_empty()
+        && !env
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("ZF_BIN") && !v.trim().is_empty())
+    {
+        upsert_env_case_insensitive(&mut env, "ZF_BIN".into(), zf_bin.to_string());
+    }
+    if !req.tool_policy.allow_shell {
+        upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "0".into());
+    } else if !env
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("ZF_ALLOW_SHELL") && !v.trim().is_empty())
+    {
+        upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "1".into());
+    }
 
     let stdin_bytes = build_codebuddy_user_line(&req.prompt, &req.attachments);
     Ok(PreparedCodeBuddyLaunch {
+        _overlay: overlay,
         args,
         env,
         stdin_bytes,

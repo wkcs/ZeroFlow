@@ -14,6 +14,7 @@ use zf_contracts::zeroflow_runtime::types::{
     RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TransportMode,
 };
 use zf_runtime_kit::acp::{probe_acp_catalog, AcpLaunchConfig, AcpSessionHandle, AcpSteerOutcome};
+use zf_runtime_kit::materialize::{render_claude_hooks_json, render_dsh_hooks_patch_yaml};
 use zf_runtime_kit::proc::{find_binary, read_cli_version_raw};
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -22,7 +23,7 @@ use zpf_sdk::prelude::*;
 /// DeepSeek Harness 候选可执行文件名。
 const DSH_BIN_CANDIDATES: &[&str] = &["dsh"];
 
-/// 生成诚实的 DeepSeek Harness (dsh) 运行时能力声明。
+/// 生成诚实的 DeepSeek Harness (dsh) 运行时能力声明（已通过 `--patch` 挂载 `@deepseek-ai/dsh-hooks-claude-code`）。
 pub fn dsh_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability {
     RuntimeCapability {
         transport: TransportMode::Acp,
@@ -35,12 +36,61 @@ pub fn dsh_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability {
         skill_delivery: SkillDeliveryMode::PromptIndexOnly,
         instructions_each_start: true,
         hooks: HookCapabilities {
-            pre_tool_use: false,
-            post_tool_use: false,
-            session_start: false,
+            pre_tool_use: true,
+            post_tool_use: true,
+            session_start: true,
             pre_compact: false,
         },
     }
+}
+
+struct FallbackStageGuard(Option<PathBuf>);
+
+impl Drop for FallbackStageGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// 若 `req.hooks` 非空，在 `stage_dir` 落盘受管 `zf-hooks.json` 与 `zf-hooks-patch.yml` 并返回 `--patch` 路径。
+fn prepare_dsh_hooks_patch(
+    req: &ExecRequest,
+) -> std::result::Result<(Option<PathBuf>, FallbackStageGuard), String> {
+    if req.hooks.is_empty() {
+        return Ok((None, FallbackStageGuard(None)));
+    }
+    let raw_stage = req.stage_dir.trim();
+    let (stage_dir, fallback_guard) = if !raw_stage.is_empty() {
+        let dir = PathBuf::from(raw_stage);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("创建 dsh stage_dir `{}` 失败: {e}", dir.display()))?;
+        (dir, FallbackStageGuard(None))
+    } else {
+        let dir = std::env::temp_dir().join(format!(
+            "zf-dsh-stage-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("创建 dsh 临时目录 `{}` 失败: {e}", dir.display()))?;
+        let guard = FallbackStageGuard(Some(dir.clone()));
+        (dir, guard)
+    };
+
+    let hooks_path = stage_dir.join("zf-hooks.json");
+    let hooks_json = render_claude_hooks_json(&req.hooks);
+    let hooks_bytes = serde_json::to_vec_pretty(&hooks_json)
+        .map_err(|e| format!("序列化 dsh hooks JSON 失败: {e}"))?;
+    std::fs::write(&hooks_path, hooks_bytes)
+        .map_err(|e| format!("写入 dsh hooks JSON 失败: {e}"))?;
+
+    let patch_path = stage_dir.join("zf-hooks-patch.yml");
+    let patch_yaml = render_dsh_hooks_patch_yaml(&hooks_path);
+    std::fs::write(&patch_path, patch_yaml.as_bytes())
+        .map_err(|e| format!("写入 dsh hooks patch YAML 失败: {e}"))?;
+
+    Ok((Some(patch_path), fallback_guard))
 }
 
 fn upsert_env_case_insensitive(env: &mut Vec<(String, String)>, key: String, value: String) {
@@ -196,11 +246,26 @@ impl DshSession {
             upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "1".into());
         }
 
+        let (hooks_patch_path, _fallback_stage) = match prepare_dsh_hooks_patch(&self.req) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = out.send(&AgentEvent::Failed(err)).await;
+                let _ = out.end();
+                return;
+            }
+        };
+
+        let mut args = build_dsh_acp_args(&self.req.extra_args);
+        if let Some(patch) = hooks_patch_path {
+            args.push("--patch".to_string());
+            args.push(patch.display().to_string());
+        }
+
         let model = (!self.req.model.trim().is_empty() && self.req.model != "default")
             .then(|| self.req.model.clone());
         let cfg = AcpLaunchConfig {
             binary: self.binary.clone(),
-            args: build_dsh_acp_args(&self.req.extra_args),
+            args,
             cwd: PathBuf::from(&self.req.cwd),
             env,
             runtime_name: "dsh".into(),

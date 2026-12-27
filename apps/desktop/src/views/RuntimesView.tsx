@@ -362,8 +362,15 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
                         {TRANSPORT_LABELS[capabilities.transport] ?? capabilities.transport}
                       </Badge>
                       <Badge
-                        variant="neutral"
-                        title={`Skill 挂载方式：${capabilities.skill_delivery}`}
+                        variant={
+                          capabilities.skill_delivery === "native-roots" ? "ok" : "info"
+                        }
+                        dot={capabilities.skill_delivery === "native-roots"}
+                        title={
+                          capabilities.skill_delivery === "native-roots"
+                            ? "Skill 原生目录挂载：运行时原生发现技能包，系统提示词仅声明必遵技能 ID，避免重复注入"
+                            : "Skill 路径索引模式：在系统提示词注入精简路径索引，由模型按需 Read 对应 SKILL.md"
+                        }
                       >
                         Skill · {SKILL_DELIVERY_LABELS[capabilities.skill_delivery] ?? capabilities.skill_delivery}
                       </Badge>

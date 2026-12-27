@@ -401,6 +401,17 @@ impl AcpSessionHandle {
         self.steering_supported
             .store(steering_supported, Ordering::SeqCst);
 
+        // 1.5 若服务端在 initialize 中声明了需前置 authenticate 的认证方式（如 Antigravity ACP），自动执行鉴权握手
+        if let Some(auth_method_id) = select_acp_auto_auth_method(&init_result, &cfg.env) {
+            let _ = self
+                .rpc_call(
+                    "authenticate",
+                    json!({ "methodId": auth_method_id }),
+                    Duration::from_secs(15),
+                )
+                .await;
+        }
+
         // 2. session/new 或 session/load（由 ScopeCleanup 保证 around_session_open 无论成败均立即清理）
         // 按服务端 initialize.agentCapabilities.mcpCapabilities 过滤不兼容的远程传输（http / sse），
         // 避免仅支持 stdio 或仅支持 http 的 ACP 运行时拒绝整个 session/new。
@@ -537,44 +548,52 @@ impl AcpSessionHandle {
         model: &str,
         open_payload: &Value,
     ) -> std::result::Result<Value, String> {
-        if let Some((config_id, current_val)) = find_model_config_option(open_payload) {
+        if let Some((config_id, current_val, contains_in_cfg)) =
+            find_model_config_option(open_payload, model)
+        {
             if current_val.as_deref() == Some(model) {
                 return Ok(open_payload.clone());
             }
-            match self
-                .rpc_call(
-                    "session/set_config_option",
-                    json!({
-                        "sessionId": session_id,
-                        "configId": config_id,
-                        "value": model,
-                    }),
-                    Duration::from_secs(10),
-                )
-                .await
-            {
-                Ok(res) => {
-                    if let Some((_, updated_val)) = find_model_config_option(&res) {
-                        if let Some(actual) = updated_val.as_deref() {
-                            if actual != model {
-                                let _ = self.event_tx.send(AgentEvent::CapabilityDegraded(
-                                    format!(
-                                        "acp_model_mismatch:requested={model},actual={actual}"
-                                    ),
-                                ));
+            // 仅当目标模型明确列在 `models.availableModels` 中但不在 `configOptions`（如 Antigravity 的 `provider/id:effort` 形态）时，
+            // 才跳过 `set_config_option` 改走 `session/set_model`；其余情况仍交由 `set_config_option` 严格校验报错。
+            let only_in_available_models =
+                !contains_in_cfg && available_models_contains(open_payload, model);
+            if !only_in_available_models {
+                match self
+                    .rpc_call(
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": config_id,
+                            "value": model,
+                        }),
+                        Duration::from_secs(10),
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        if let Some((_, updated_val, _)) = find_model_config_option(&res, model) {
+                            if let Some(actual) = updated_val.as_deref() {
+                                if actual != model {
+                                    let _ = self.event_tx.send(AgentEvent::CapabilityDegraded(
+                                        format!(
+                                            "acp_model_mismatch:requested={model},actual={actual}"
+                                        ),
+                                    ));
+                                }
                             }
                         }
+                        return Ok(res);
                     }
-                    return Ok(res);
-                }
-                Err(RpcError::Server(msg)) if is_method_not_found_error(&msg) => {
-                    // 服务端声明了 configOptions 但未实现 set_config_option 时回退到旧版 set_model
-                }
-                Err(RpcError::Server(msg)) => {
-                    return Err(format!("切换 ACP 模型 `{model}` 失败: {msg}"));
-                }
-                Err(RpcError::Transport(err)) => {
-                    return Err(err);
+                    Err(RpcError::Server(msg)) if is_method_not_found_error(&msg) => {
+                        // 服务端声明了 configOptions 但未实现 set_config_option 时回退到旧版 set_model
+                    }
+                    Err(RpcError::Server(msg)) => {
+                        return Err(format!("切换 ACP 模型 `{model}` 失败: {msg}"));
+                    }
+                    Err(RpcError::Transport(err)) => {
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -884,8 +903,63 @@ fn build_prompt_blocks(message: String, attachments: Vec<AttachmentItem>) -> Vec
     prompt_blocks
 }
 
+/// 判断 `initialize.authMethods` 是否需要前置执行 `authenticate`（如 Antigravity ACP）。
+fn select_acp_auto_auth_method(
+    init_result: &Value,
+    env: &[(String, String)],
+) -> Option<&'static str> {
+    let methods = init_result.get("authMethods").and_then(Value::as_array)?;
+    let has = |id: &str| {
+        methods
+            .iter()
+            .any(|m| m.get("id").and_then(Value::as_str) == Some(id))
+    };
+    let has_gemini_key = env
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("GEMINI_API_KEY") && !v.trim().is_empty())
+        || std::env::var("GEMINI_API_KEY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+    if has("gemini-api-key") && has_gemini_key {
+        return Some("gemini-api-key");
+    }
+    if has("oauth-personal") {
+        return Some("oauth-personal");
+    }
+    None
+}
+
+fn available_models_contains(result: &Value, target: &str) -> bool {
+    result
+        .pointer("/models/availableModels")
+        .or_else(|| result.pointer("/models/available_models"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|item| {
+                item.get("modelId")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    == Some(target)
+            })
+        })
+}
+
+fn config_options_contain_value(items: &[Value], target: &str) -> bool {
+    for item in items {
+        if let Some(nested) = item.get("options").and_then(Value::as_array) {
+            if config_options_contain_value(nested, target) {
+                return true;
+            }
+        } else if item.get("value").and_then(Value::as_str) == Some(target) {
+            return true;
+        }
+    }
+    false
+}
+
 /// 从 `session/new`、`session/load` 或 `session/set_config_option` 响应的 `configOptions` 中查找模型配置项。
-fn find_model_config_option(result: &Value) -> Option<(String, Option<String>)> {
+/// 返回 `(config_id, current_value, options_contains_target)`，以便在目标模型仅存在于 `models.availableModels` 时回退 `session/set_model`。
+fn find_model_config_option(result: &Value, target_model: &str) -> Option<(String, Option<String>, bool)> {
     let options = result.get("configOptions").and_then(Value::as_array)?;
     let opt = options
         .iter()
@@ -903,7 +977,12 @@ fn find_model_config_option(result: &Value) -> Option<(String, Option<String>)> 
         .get("currentValue")
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    Some((id.to_string(), current))
+    let contains = opt
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|arr| arr.is_empty() || config_options_contain_value(arr, target_model))
+        .unwrap_or(true);
+    Some((id.to_string(), current, contains))
 }
 
 /// 从 `configOptions` 中查找思考等级配置项（优先 `category == "thought_level"`，其次 `id == "effort"`）。
@@ -1898,6 +1977,16 @@ pub async fn probe_acp_catalog(
             .any(|m| !m.supported_reasoning_efforts.is_empty());
 
         if models.is_empty() {
+            if let Some(auth_id) = select_acp_auto_auth_method(&init_res, env) {
+                let _ = acp_probe_rpc(
+                    &mut stdin,
+                    &mut lines,
+                    10,
+                    "authenticate",
+                    json!({ "methodId": auth_id }),
+                )
+                .await;
+            }
             let probe_cwd = std::env::temp_dir().display().to_string();
             if let Some(new_res) = acp_probe_rpc(
                 &mut stdin,
@@ -1912,15 +2001,20 @@ pub async fn probe_acp_catalog(
             .await
             {
                 let (cfg_models, cfg_has_effort) = parse_acp_config_options_catalog(&new_res);
-                if !cfg_models.is_empty() {
-                    models = cfg_models;
-                    supports_reasoning_effort = supports_reasoning_effort || cfg_has_effort;
-                } else if let Some(m_block) = new_res.get("models") {
-                    models = parse_acp_available_models_block(m_block);
+                let avail_models = new_res
+                    .get("models")
+                    .map(parse_acp_available_models_block)
+                    .unwrap_or_default();
+                if !avail_models.is_empty() && avail_models.len() >= cfg_models.len() {
+                    models = avail_models;
                     supports_reasoning_effort = supports_reasoning_effort
+                        || cfg_has_effort
                         || models
                             .iter()
                             .any(|m| !m.supported_reasoning_efforts.is_empty());
+                } else if !cfg_models.is_empty() {
+                    models = cfg_models;
+                    supports_reasoning_effort = supports_reasoning_effort || cfg_has_effort;
                 }
                 if let Some(sid) = new_res.get("sessionId").and_then(Value::as_str) {
                     let _ = tokio::time::timeout(

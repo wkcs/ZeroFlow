@@ -14,6 +14,8 @@ use zf_contracts::zeroflow_runtime::types::{
     RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TransportMode,
 };
 use zf_runtime_kit::acp::{probe_acp_catalog, AcpLaunchConfig, AcpSessionHandle, AcpSteerOutcome};
+use zf_runtime_kit::materialize::merge_claude_settings_with_hooks;
+use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
 use zf_runtime_kit::proc::{find_binary, read_cli_version_raw};
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -22,7 +24,7 @@ use zpf_sdk::prelude::*;
 /// Qoder CLI 候选可执行文件名（兼容国际版 `qodercli` 与国内版 `qoderclicn`）。
 const QODER_BIN_CANDIDATES: &[&str] = &["qodercli", "qoderclicn"];
 
-/// 生成诚实的 Qoder CLI 运行时能力声明。
+/// 生成诚实的 Qoder CLI 运行时能力声明（已通过受管 `QODER_CONFIG_DIR` Overlay 注入原生 Hook）。
 pub fn qoder_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability {
     RuntimeCapability {
         transport: TransportMode::Acp,
@@ -35,12 +37,131 @@ pub fn qoder_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability 
         skill_delivery: SkillDeliveryMode::PromptIndexOnly,
         instructions_each_start: true,
         hooks: HookCapabilities {
-            pre_tool_use: false,
-            post_tool_use: false,
-            session_start: false,
+            pre_tool_use: true,
+            post_tool_use: true,
+            session_start: true,
             pre_compact: false,
         },
     }
+}
+
+struct FallbackStageGuard(Option<PathBuf>);
+
+impl Drop for FallbackStageGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+struct PreparedQoderOverlay {
+    _overlay: OverlayGuard,
+    env: Vec<(String, String)>,
+    _fallback_stage: FallbackStageGuard,
+}
+
+fn is_qoder_cn_binary(binary: &PathBuf) -> bool {
+    binary
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|s| s.to_ascii_lowercase().contains("qoderclicn"))
+}
+
+fn resolve_user_qoder_dir(req_env: &[EnvPair], is_cn: bool) -> Option<PathBuf> {
+    let config_var = if is_cn {
+        "QODERCN_CONFIG_DIR"
+    } else {
+        "QODER_CONFIG_DIR"
+    };
+    let dir_name = if is_cn { ".qoder-cn" } else { ".qoder" };
+    if let Some(v) = req_env
+        .iter()
+        .rev()
+        .find(|kv| kv.key.eq_ignore_ascii_case(config_var) && !kv.value.trim().is_empty())
+        .map(|kv| PathBuf::from(kv.value.trim()))
+    {
+        return Some(v);
+    }
+    if let Some(v) = std::env::var_os(config_var).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(v));
+    }
+    std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+        .map(|h| PathBuf::from(h).join(dir_name))
+}
+
+/// 构造受管 `QODER_CONFIG_DIR` Overlay，只读合并用户 `settings.json` 与 ZeroFlow 受管 `hooks`。
+fn prepare_qoder_overlay(
+    req: &ExecRequest,
+    binary: &PathBuf,
+) -> std::result::Result<PreparedQoderOverlay, String> {
+    let is_cn = is_qoder_cn_binary(binary);
+    let config_var = if is_cn {
+        "QODERCN_CONFIG_DIR"
+    } else {
+        "QODER_CONFIG_DIR"
+    };
+    let source_dir = resolve_user_qoder_dir(&req.env, is_cn);
+    let raw_stage = req.stage_dir.trim();
+    let (stage_dir, fallback_guard) = if !raw_stage.is_empty() {
+        let dir = PathBuf::from(raw_stage);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("创建 Qoder stage_dir `{}` 失败: {e}", dir.display()))?;
+        (dir, FallbackStageGuard(None))
+    } else {
+        let dir = std::env::temp_dir().join(format!(
+            "zf-qoder-stage-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("创建 Qoder 临时目录 `{}` 失败: {e}", dir.display()))?;
+        let guard = FallbackStageGuard(Some(dir.clone()));
+        (dir, guard)
+    };
+
+    let overlay_dir = stage_dir.join("overlay-qoder");
+    let overlay = OverlayGuard::prepare(&OverlayOptions {
+        source_dir: source_dir.clone(),
+        overlay_dir,
+        exclude_entries: vec!["settings.json".into()],
+        windows_copy_allowlist: vec!["mcp.json".into()],
+    })
+    .map_err(|e| format!("准备 Qoder 受管 Overlay 目录失败: {e}"))?;
+
+    let user_settings_raw = source_dir
+        .as_ref()
+        .and_then(|src| std::fs::read_to_string(src.join("settings.json")).ok());
+    let merged_settings = merge_claude_settings_with_hooks(user_settings_raw.as_deref(), &req.hooks);
+    let merged_bytes = serde_json::to_vec_pretty(&merged_settings)
+        .map_err(|e| format!("序列化 Qoder Overlay settings.json 失败: {e}"))?;
+    overlay
+        .write_atomic_0600("settings.json", &merged_bytes)
+        .map_err(|e| format!("写入 Qoder Overlay settings.json 失败: {e}"))?;
+
+    let mut env = dedup_env_pairs(&req.env);
+    upsert_env_case_insensitive(
+        &mut env,
+        config_var.into(),
+        overlay.root().display().to_string(),
+    );
+    upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "qoder".into());
+    let zf_bin = req.tool_policy.zf_bin_path.trim();
+    if !zf_bin.is_empty() && !has_non_empty_env_case_insensitive(&env, "ZF_BIN") {
+        upsert_env_case_insensitive(&mut env, "ZF_BIN".into(), zf_bin.to_string());
+    }
+    if !req.tool_policy.allow_shell {
+        upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "0".into());
+    } else if !has_non_empty_env_case_insensitive(&env, "ZF_ALLOW_SHELL") {
+        upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "1".into());
+    }
+
+    Ok(PreparedQoderOverlay {
+        _overlay: overlay,
+        env,
+        _fallback_stage: fallback_guard,
+    })
 }
 
 fn upsert_env_case_insensitive(env: &mut Vec<(String, String)>, key: String, value: String) {
@@ -177,17 +298,15 @@ impl QoderSession {
             return;
         }
 
-        let mut env = dedup_env_pairs(&self.req.env);
-        upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "qoder".into());
-        let zf_bin = self.req.tool_policy.zf_bin_path.trim();
-        if !zf_bin.is_empty() && !has_non_empty_env_case_insensitive(&env, "ZF_BIN") {
-            upsert_env_case_insensitive(&mut env, "ZF_BIN".into(), zf_bin.to_string());
-        }
-        if !self.req.tool_policy.allow_shell {
-            upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "0".into());
-        } else if !has_non_empty_env_case_insensitive(&env, "ZF_ALLOW_SHELL") {
-            upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "1".into());
-        }
+        let prepared = match prepare_qoder_overlay(&self.req, &self.binary) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = out.send(&AgentEvent::Failed(err)).await;
+                let _ = out.end();
+                return;
+            }
+        };
+        let env = prepared.env.clone();
 
         let model = (!self.req.model.trim().is_empty() && self.req.model != "default")
             .then(|| self.req.model.clone());

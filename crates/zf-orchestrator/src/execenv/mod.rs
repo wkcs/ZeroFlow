@@ -218,19 +218,19 @@ pub fn default_capability_for_adapter(adapter_id: &str) -> RuntimeCapability {
         }
     } else if norm == "agy" || norm.contains("antigravity") {
         RuntimeCapability {
-            transport: TransportMode::NativeStream,
+            transport: TransportMode::Acp,
             supports_resume: true,
-            supports_followup: false,
-            supports_mcp: false,
+            supports_followup: true,
+            supports_mcp: true,
             supports_tool_policy: true,
             supports_reasoning_effort: true,
             supports_compact: false,
-            skill_delivery: SkillDeliveryMode::PromptIndexOnly,
+            skill_delivery: SkillDeliveryMode::NativeRoots,
             instructions_each_start: true,
             hooks: HookCapabilities {
-                pre_tool_use: false,
-                post_tool_use: false,
-                session_start: false,
+                pre_tool_use: true,
+                post_tool_use: true,
+                session_start: true,
                 pre_compact: false,
             },
         }
@@ -246,9 +246,9 @@ pub fn default_capability_for_adapter(adapter_id: &str) -> RuntimeCapability {
             skill_delivery: SkillDeliveryMode::NativeRoots,
             instructions_each_start: true,
             hooks: HookCapabilities {
-                pre_tool_use: false,
-                post_tool_use: false,
-                session_start: false,
+                pre_tool_use: true,
+                post_tool_use: true,
+                session_start: true,
                 pre_compact: false,
             },
         }
@@ -257,6 +257,7 @@ pub fn default_capability_for_adapter(adapter_id: &str) -> RuntimeCapability {
             transport: TransportMode::AppServer,
             supports_resume: true,
             supports_followup: true,
+            // 未扫描前保守声明 false，避免未内置 MCP 的旧版/社区版 Pi 误走 MCP；扫描实测命中内置 MCP 后自动覆盖为 true
             supports_mcp: false,
             supports_tool_policy: true,
             supports_reasoning_effort: true,
@@ -264,28 +265,29 @@ pub fn default_capability_for_adapter(adapter_id: &str) -> RuntimeCapability {
             skill_delivery: SkillDeliveryMode::NativeRoots,
             instructions_each_start: true,
             hooks: HookCapabilities {
-                pre_tool_use: false,
-                post_tool_use: false,
-                session_start: false,
-                pre_compact: false,
+                pre_tool_use: true,
+                post_tool_use: true,
+                session_start: true,
+                pre_compact: true,
             },
         }
     } else if norm.contains("qoder") || norm.contains("grok") || norm == "dsh" {
+        let is_grok = norm.contains("grok");
         RuntimeCapability {
             transport: TransportMode::Acp,
             supports_resume: true,
             supports_followup: true,
             supports_mcp: true,
             supports_tool_policy: true,
-            supports_reasoning_effort: norm.contains("grok"),
+            supports_reasoning_effort: is_grok,
             supports_compact: false,
             skill_delivery: SkillDeliveryMode::PromptIndexOnly,
             instructions_each_start: true,
             hooks: HookCapabilities {
-                pre_tool_use: false,
-                post_tool_use: false,
-                session_start: false,
-                pre_compact: false,
+                pre_tool_use: true,
+                post_tool_use: true,
+                session_start: true,
+                pre_compact: is_grok,
             },
         }
     } else {
@@ -619,9 +621,44 @@ mod tests {
             !assembled.system_prompt.contains("UNIQUE_BODY_SECRET_TOKEN_XYZ"),
             "绝不得内联技能正文"
         );
-        assert!(assembled
+        // NativeRoots 模式下，已原生挂载的必遵技能仅声明 ID，不再重复注入 description 与 SKILL.md 绝对路径
+        assert!(assembled.system_prompt.contains("`zf-core`"));
+        assert!(
+            !assembled
+                .system_prompt
+                .contains(&bundle.skills[0].skill_md_path.display().to_string()),
+            "NativeRoots 模式不应重复注入已原生挂载必遵技能的 SKILL.md 绝对路径"
+        );
+        assert!(
+            !assembled.system_prompt.contains("ZeroFlow 核心协作规范"),
+            "NativeRoots 模式不应重复注入已原生挂载必遵技能的 description"
+        );
+
+        // PromptIndexOnly 模式下，必遵技能应完整注入 description 与 SKILL.md 绝对路径以便按需 Read
+        let mut index_only_caps = full_caps(true, true);
+        index_only_caps.skill_delivery = SkillDeliveryMode::PromptIndexOnly;
+        let assembled_index_only =
+            context_assembler::assemble_context(&context_assembler::ContextAssembleInput {
+                flow_id: "flow-1",
+                node_key: "design",
+                agent_persona_md: "你是系统架构师",
+                node_contract: None,
+                capabilities: &index_only_caps,
+                allow_shell: false,
+                allow_file_write: false,
+                mandatory_skills: &bundle.skills,
+                available_extra_skills: &extra,
+                upstream_recall_hints: &[],
+                rework_context: None,
+                playbook_lessons: &[],
+                is_resume: false,
+            });
+        assert!(assembled_index_only
             .system_prompt
             .contains(&bundle.skills[0].skill_md_path.display().to_string()));
+        assert!(assembled_index_only
+            .system_prompt
+            .contains("ZeroFlow 核心协作规范"));
         assert!(assembled.system_prompt.contains("## 工具访问策略"));
         assert!(assembled.system_prompt.contains("allow_shell=false"));
         assert!(assembled.system_prompt.contains("禁止直接修改工作区业务代码文件"));
@@ -1175,6 +1212,15 @@ mod tests {
         assert!(!pi_fallback.supports_mcp);
         assert!(pi_fallback.supports_compact);
         assert_eq!(pi_fallback.skill_delivery, SkillDeliveryMode::NativeRoots);
+        assert!(pi_fallback.hooks.pre_tool_use);
+        assert!(pi_fallback.hooks.pre_compact);
+
+        let agy_fallback = resolve_runtime_capability("agy", None);
+        assert_eq!(agy_fallback.transport, TransportMode::Acp);
+        assert!(agy_fallback.supports_mcp);
+        assert!(agy_fallback.supports_followup);
+        assert_eq!(agy_fallback.skill_delivery, SkillDeliveryMode::NativeRoots);
+        assert!(agy_fallback.hooks.pre_tool_use);
 
         let unknown_fallback = resolve_runtime_capability("unknown-cli", None);
         assert!(!unknown_fallback.supports_mcp);

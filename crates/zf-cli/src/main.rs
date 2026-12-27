@@ -1237,12 +1237,12 @@ fn run_offline_doctor() {
         },
         RuntimeCheck {
             id: "agy",
-            tier: "Tier 2",
+            tier: "Tier 1",
             bins: &["agy", "agy.cmd", "agy.exe"],
-            mcp: "CLI",
-            hooks: "NO",
+            mcp: "YES",
+            hooks: "YES (3-ev)",
             blacklist: "NO",
-            note: "Google Antigravity CLI（stream-json 流式执行 + 会话恢复）",
+            note: "Google Antigravity CLI（ACP 长连接 + 原生 MCP + --gemini-dir 受管 Hook + 原生 Skill 目录）",
         },
         RuntimeCheck {
             id: "qoder",
@@ -1264,12 +1264,12 @@ fn run_offline_doctor() {
         },
         RuntimeCheck {
             id: "pi",
-            tier: "Tier 2",
+            tier: "Tier 1",
             bins: &["pi", "pi.cmd", "pi.exe"],
-            mcp: "CLI",
-            hooks: "NO",
+            mcp: "YES",
+            hooks: "YES (4-ev)",
             blacklist: "YES",
-            note: "Pi Coding Agent（--mode rpc 双向 JSONL + 原生 Skill 目录 + 上下文压缩）",
+            note: "Pi Coding Agent（--mode rpc 双向 JSONL + 受管 MCP Overlay + --extension 全 4 项 Hook + 原生 Skill 目录）",
         },
         RuntimeCheck {
             id: "grok-build",

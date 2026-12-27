@@ -51,15 +51,18 @@ impl HookRuntimeDialect {
         Self::Claude
     }
 
-    /// 不区分大小写匹配运行时方言
+    /// 不区分大小写匹配运行时方言：
+    /// - `opencode` / `pi` / `agy`：扁平 `decision` / `reason` / `additionalContext` 方言
+    /// - `codex`：Codex 原生 `hookSpecificOutput` 方言
+    /// - `claude` / `codebuddy` / `grok-build` / `qoder` / `dsh`：标准 Claude Code `hookSpecificOutput` 方言
     pub fn from_str_case_insensitive(s: &str) -> Self {
         let trimmed = s.trim();
         if trimmed.eq_ignore_ascii_case("codex") {
             Self::Codex
         } else if trimmed.eq_ignore_ascii_case("opencode")
-            || trimmed.eq_ignore_ascii_case("qoder")
-            || trimmed.eq_ignore_ascii_case("grok-build")
-            || trimmed.eq_ignore_ascii_case("dsh")
+            || trimmed.eq_ignore_ascii_case("pi")
+            || trimmed.eq_ignore_ascii_case("agy")
+            || trimmed.eq_ignore_ascii_case("antigravity")
         {
             Self::OpenCode
         } else {
@@ -1009,9 +1012,12 @@ mod tests {
     fn runtime_dialect_from_env_parsing() {
         assert_eq!(HookRuntimeDialect::from_str_case_insensitive("Codex"), HookRuntimeDialect::Codex);
         assert_eq!(HookRuntimeDialect::from_str_case_insensitive("OPENCODE"), HookRuntimeDialect::OpenCode);
-        assert_eq!(HookRuntimeDialect::from_str_case_insensitive("qoder"), HookRuntimeDialect::OpenCode);
-        assert_eq!(HookRuntimeDialect::from_str_case_insensitive("grok-build"), HookRuntimeDialect::OpenCode);
-        assert_eq!(HookRuntimeDialect::from_str_case_insensitive("dsh"), HookRuntimeDialect::OpenCode);
+        assert_eq!(HookRuntimeDialect::from_str_case_insensitive("pi"), HookRuntimeDialect::OpenCode);
+        assert_eq!(HookRuntimeDialect::from_str_case_insensitive("agy"), HookRuntimeDialect::OpenCode);
+        assert_eq!(HookRuntimeDialect::from_str_case_insensitive("qoder"), HookRuntimeDialect::Claude);
+        assert_eq!(HookRuntimeDialect::from_str_case_insensitive("grok-build"), HookRuntimeDialect::Claude);
+        assert_eq!(HookRuntimeDialect::from_str_case_insensitive("codebuddy"), HookRuntimeDialect::Claude);
+        assert_eq!(HookRuntimeDialect::from_str_case_insensitive("dsh"), HookRuntimeDialect::Claude);
         assert_eq!(HookRuntimeDialect::from_str_case_insensitive("claude"), HookRuntimeDialect::Claude);
         assert_eq!(HookRuntimeDialect::from_str_case_insensitive("unknown"), HookRuntimeDialect::Claude);
 

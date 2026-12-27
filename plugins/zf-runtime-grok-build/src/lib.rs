@@ -1,6 +1,6 @@
 //! xAI Grok Build CLI Runtime 适配器（`grok --no-auto-update agent --always-approve stdio`，基于标准 ACP JSON-RPC 2.0 over stdio）。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +14,8 @@ use zf_contracts::zeroflow_runtime::types::{
     RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TransportMode,
 };
 use zf_runtime_kit::acp::{probe_acp_catalog, AcpLaunchConfig, AcpSessionHandle, AcpSteerOutcome};
+use zf_runtime_kit::materialize::render_claude_hooks_json;
+use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
 use zf_runtime_kit::proc::{find_binary, read_cli_version_raw, run_isolated_probe_command};
 use zpf_codec::WitResult;
 use zpf_sdk::contract::TypedSender;
@@ -22,7 +24,7 @@ use zpf_sdk::prelude::*;
 /// Grok Build 候选可执行文件名。
 const GROK_BIN_CANDIDATES: &[&str] = &["grok"];
 
-/// 生成诚实的 Grok Build 运行时能力声明。
+/// 生成诚实的 Grok Build 运行时能力声明（已通过受管 `$GROK_HOME` Overlay 注入全 4 项原生 Hook）。
 pub fn grok_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability {
     RuntimeCapability {
         transport: TransportMode::Acp,
@@ -35,12 +37,147 @@ pub fn grok_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability {
         skill_delivery: SkillDeliveryMode::PromptIndexOnly,
         instructions_each_start: true,
         hooks: HookCapabilities {
-            pre_tool_use: false,
-            post_tool_use: false,
-            session_start: false,
-            pre_compact: false,
+            pre_tool_use: true,
+            post_tool_use: true,
+            session_start: true,
+            pre_compact: true,
         },
     }
+}
+
+struct FallbackStageGuard(Option<PathBuf>);
+
+impl Drop for FallbackStageGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+struct PreparedGrokOverlay {
+    _overlay: OverlayGuard,
+    env: Vec<(String, String)>,
+    _fallback_stage: FallbackStageGuard,
+}
+
+fn resolve_user_grok_home(req_env: &[EnvPair]) -> Option<PathBuf> {
+    if let Some(v) = req_env
+        .iter()
+        .rev()
+        .find(|kv| kv.key.eq_ignore_ascii_case("GROK_HOME") && !kv.value.trim().is_empty())
+        .map(|kv| PathBuf::from(kv.value.trim()))
+    {
+        return Some(v);
+    }
+    if let Some(v) = std::env::var_os("GROK_HOME").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(v));
+    }
+    std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+        .map(|h| PathBuf::from(h).join(".grok"))
+}
+
+/// 在隔离的 `overlay/hooks/` 目录中只读继承用户已有 Hook 文件（跳过同名受管文件），绝不修改 `~/.grok/hooks`。
+fn link_user_grok_hooks(
+    source_dir: Option<&Path>,
+    overlay_root: &Path,
+) -> std::result::Result<(), String> {
+    let dst_hooks = overlay_root.join("hooks");
+    std::fs::create_dir_all(&dst_hooks)
+        .map_err(|e| format!("创建 Grok Overlay hooks 目录失败: {e}"))?;
+    let Some(src_root) = source_dir else {
+        return Ok(());
+    };
+    let src_hooks = src_root.join("hooks");
+    let entries = match std::fs::read_dir(&src_hooks) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("读取用户 Grok hooks 目录失败: {e}")),
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy() == "zeroflow-hooks.json" {
+            continue;
+        }
+        let dst = dst_hooks.join(&name);
+        if dst.symlink_metadata().is_ok() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(entry.path(), &dst);
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::fs::copy(entry.path(), &dst);
+        }
+    }
+    Ok(())
+}
+
+/// 构造受管 `GROK_HOME` Overlay 并写入 `hooks/zeroflow-hooks.json`（0600），绝不污染用户 `~/.grok`。
+fn prepare_grok_overlay(req: &ExecRequest) -> std::result::Result<PreparedGrokOverlay, String> {
+    let source_dir = resolve_user_grok_home(&req.env);
+    let raw_stage = req.stage_dir.trim();
+    let (stage_dir, fallback_guard) = if !raw_stage.is_empty() {
+        let dir = PathBuf::from(raw_stage);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("创建 Grok stage_dir `{}` 失败: {e}", dir.display()))?;
+        (dir, FallbackStageGuard(None))
+    } else {
+        let dir = std::env::temp_dir().join(format!(
+            "zf-grok-stage-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("创建 Grok 临时目录 `{}` 失败: {e}", dir.display()))?;
+        let guard = FallbackStageGuard(Some(dir.clone()));
+        (dir, guard)
+    };
+
+    let overlay_dir = stage_dir.join("overlay-grok");
+    let overlay = OverlayGuard::prepare(&OverlayOptions {
+        source_dir: source_dir.clone(),
+        overlay_dir,
+        exclude_entries: vec!["hooks".into()],
+        windows_copy_allowlist: vec!["config.toml".into()],
+    })
+    .map_err(|e| format!("准备 Grok 受管 Overlay 目录失败: {e}"))?;
+
+    link_user_grok_hooks(source_dir.as_deref(), overlay.root())?;
+    if !req.hooks.is_empty() {
+        let hooks_json = render_claude_hooks_json(&req.hooks);
+        let bytes = serde_json::to_vec_pretty(&hooks_json)
+            .map_err(|e| format!("序列化 Grok hooks JSON 失败: {e}"))?;
+        overlay
+            .write_atomic_0600("hooks/zeroflow-hooks.json", &bytes)
+            .map_err(|e| format!("写入 Grok Overlay hooks/zeroflow-hooks.json 失败: {e}"))?;
+    }
+
+    let mut env = dedup_env_pairs(&req.env);
+    upsert_env_case_insensitive(
+        &mut env,
+        "GROK_HOME".into(),
+        overlay.root().display().to_string(),
+    );
+    upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "grok-build".into());
+    let zf_bin = req.tool_policy.zf_bin_path.trim();
+    if !zf_bin.is_empty() && !has_non_empty_env_case_insensitive(&env, "ZF_BIN") {
+        upsert_env_case_insensitive(&mut env, "ZF_BIN".into(), zf_bin.to_string());
+    }
+    if !req.tool_policy.allow_shell {
+        upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "0".into());
+    } else if !has_non_empty_env_case_insensitive(&env, "ZF_ALLOW_SHELL") {
+        upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "1".into());
+    }
+
+    Ok(PreparedGrokOverlay {
+        _overlay: overlay,
+        env,
+        _fallback_stage: fallback_guard,
+    })
 }
 
 fn upsert_env_case_insensitive(env: &mut Vec<(String, String)>, key: String, value: String) {
@@ -237,17 +374,15 @@ impl GrokBuildSession {
             return;
         }
 
-        let mut env = dedup_env_pairs(&self.req.env);
-        upsert_env_case_insensitive(&mut env, "ZF_RUNTIME".into(), "grok-build".into());
-        let zf_bin = self.req.tool_policy.zf_bin_path.trim();
-        if !zf_bin.is_empty() && !has_non_empty_env_case_insensitive(&env, "ZF_BIN") {
-            upsert_env_case_insensitive(&mut env, "ZF_BIN".into(), zf_bin.to_string());
-        }
-        if !self.req.tool_policy.allow_shell {
-            upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "0".into());
-        } else if !has_non_empty_env_case_insensitive(&env, "ZF_ALLOW_SHELL") {
-            upsert_env_case_insensitive(&mut env, "ZF_ALLOW_SHELL".into(), "1".into());
-        }
+        let prepared = match prepare_grok_overlay(&self.req) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = out.send(&AgentEvent::Failed(err)).await;
+                let _ = out.end();
+                return;
+            }
+        };
+        let env = prepared.env.clone();
 
         let model = (!self.req.model.trim().is_empty() && self.req.model != "default")
             .then(|| self.req.model.clone());
