@@ -3,6 +3,7 @@
 pub mod execenv;
 pub mod ipc_handler;
 pub mod orchestrator;
+pub mod session_binding;
 pub mod session_title;
 pub mod watchdog;
 
