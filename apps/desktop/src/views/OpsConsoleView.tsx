@@ -45,6 +45,7 @@ import type {
   FlowOverview,
   NotificationChannel,
   NotificationChannelKind,
+  RuntimeView,
   WatchdogHealthItem,
   WorkspaceRecord,
   WorktreeInfo,
@@ -57,6 +58,7 @@ interface Props {
   workspaces: WorkspaceRecord[];
   activeWorkspaceId: string | null;
   flowOverviews: FlowOverview[];
+  runtimeConfigs?: RuntimeView[];
   onJumpToFlowNode: (workspaceId: string, flowId: string, nodeKey?: string) => void;
 }
 
@@ -133,6 +135,7 @@ export function OpsConsoleView({
   workspaces,
   activeWorkspaceId,
   flowOverviews,
+  runtimeConfigs,
   onJumpToFlowNode,
 }: Props) {
   const [section, setSection] = useState<OpsSection>(initialSection);
@@ -344,6 +347,26 @@ export function OpsConsoleView({
     [metrics]
   );
 
+  // 将 runtime_id + model_id 映射到探测缓存中的友好展示名（如 DeepSeek-Flash · Qoder）
+  const modelDisplayNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const rt of runtimeConfigs ?? []) {
+      for (const m of rt.scan?.models ?? []) {
+        const display = m.display_name?.trim();
+        if (m.id && display) {
+          map.set(`${rt.runtime_id}::${m.id}`, display);
+        }
+      }
+    }
+    return map;
+  }, [runtimeConfigs]);
+
+  const resolveModelLabel = useCallback(
+    (runtimeId: string, modelId: string) =>
+      modelDisplayNameMap.get(`${runtimeId}::${modelId}`) ?? modelId,
+    [modelDisplayNameMap]
+  );
+
   const enabledChannelsCount = channels.filter((c) => c.enabled).length;
 
   return (
@@ -482,9 +505,18 @@ export function OpsConsoleView({
                       <Badge variant={prof.variant}>
                         <Shield size={10} /> {prof.label}
                       </Badge>
-                      <Badge variant="neutral" mono>
-                        {item.runtime_id}
-                        {item.model_id ? ` · ${item.model_id}` : ""}
+                      <Badge
+                        variant="neutral"
+                        title={
+                          item.model_id
+                            ? `${item.runtime_id} · ${item.model_id}`
+                            : item.runtime_id
+                        }
+                      >
+                        <span className="zf-mono">{item.runtime_id}</span>
+                        {item.model_id
+                          ? ` · ${resolveModelLabel(item.runtime_id, item.model_id)}`
+                          : ""}
                       </Badge>
                     </div>
 
@@ -677,11 +709,20 @@ export function OpsConsoleView({
                       metrics.by_runtime.map((b, idx) => {
                         const pct = Math.max(8, Math.round((b.runs / maxRuntimeRuns) * 100));
                         const isLead = idx === 0 || b.runs === maxRuntimeRuns;
+                        const modelLabel = resolveModelLabel(b.runtime_id, b.model_id);
                         return (
                           <div key={`${b.runtime_id}:${b.model_id}`} className="zf-ops-dist-row">
                             <div className="zf-ops-dist-head">
-                              <span className="zf-mono zf-text-xs">
-                                {b.runtime_id} · <strong>{b.model_id}</strong>
+                              <span
+                                className="zf-text-xs"
+                                title={
+                                  modelLabel !== b.model_id
+                                    ? `${b.runtime_id} · ${b.model_id}`
+                                    : undefined
+                                }
+                              >
+                                <span className="zf-mono">{b.runtime_id}</span> ·{" "}
+                                <strong>{modelLabel}</strong>
                               </span>
                               <span className="zf-mono zf-text-2xs zf-text-muted zf-tabular">
                                 {b.runs} 次 · {formatTokens(b.total_tokens)} tok · ${b.estimated_cost_usd.toFixed(3)}

@@ -1449,6 +1449,7 @@ export function App() {
               workspaces={workspaces}
               activeWorkspaceId={activeWsId}
               flowOverviews={flowOverviews}
+              runtimeConfigs={runtimeConfigs}
               onJumpToFlowNode={(wsId, flowId, nodeKey) => {
                 setActiveWsId(wsId);
                 setActiveFlowId(flowId);
