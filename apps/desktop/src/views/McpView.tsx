@@ -6,7 +6,9 @@ import {
   Code2,
   Copy,
   Download,
+  FileJson,
   Lock,
+  Package,
   Plug,
   Plus,
   RefreshCw,
@@ -17,6 +19,18 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "../api";
+import { AssetListPane } from "../components/config/AssetListPane";
+import {
+  getLocalSourceShortLabel,
+  getMcpOrigin,
+  getOriginBadgeVariant,
+  isReadonlyOrigin,
+  renderNamespacedId,
+  resolveAssetPluginId,
+  type AssetOriginFilter,
+  type AssetOriginLabels,
+} from "../components/config/assetOrigin";
+import { splitNamespacedId } from "../components/studio/studioModel";
 import { useI18n } from "../i18n";
 import { formatShortcut, matchesShortcut } from "../platform";
 import {
@@ -47,6 +61,9 @@ interface Props {
   mcps: SharedMcpServer[];
   onUpdated: (next: SharedMcpServer[]) => void;
   isRemote?: boolean;
+  initialQuery?: string;
+  initialOriginFilter?: AssetOriginFilter;
+  onInspectPlugin?: (pluginId: string) => void;
 }
 
 const MCP_PRESETS: Array<{
@@ -151,15 +168,31 @@ function serverToInput(server: SharedMcpServer): SharedMcpInput {
   };
 }
 
-/** MCP 配置中心：列表即时启停开关 + 表单/JSON 双向编辑 + 工具探测清单。 */
-export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
+/** MCP 配置中心：统一四层来源分组 + 列表即时启停开关 + 表单/JSON 双向编辑 + 工具探测清单。 */
+export function McpView({
+  mcps,
+  onUpdated,
+  isRemote = false,
+  initialQuery = "",
+  initialOriginFilter = "all",
+  onInspectPlugin,
+}: Props) {
   const { t } = useI18n();
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(initialQuery);
+  const [originFilter, setOriginFilter] = useState<AssetOriginFilter>(initialOriginFilter);
   const [selectedId, setSelectedId] = useState<string>(mcps[0]?.id ?? "");
   const [isNew, setIsNew] = useState(false);
   const [editorMode, setEditorMode] = useState<"form" | "json">("form");
   const [jsonEditorDraft, setJsonEditorDraft] = useState("");
   const [jsonCopied, setJsonCopied] = useState(false);
+
+  useEffect(() => {
+    if (initialQuery) setQuery(initialQuery);
+  }, [initialQuery]);
+
+  useEffect(() => {
+    if (initialOriginFilter !== "all") setOriginFilter(initialOriginFilter);
+  }, [initialOriginFilter]);
 
   const [mcpId, setMcpId] = useState("");
   const [mcpName, setMcpName] = useState("");
@@ -467,14 +500,46 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
     }
   }, [buildInput, onUpdated]);
 
-  const isCore = mcpId === "zeroflow-ui" || mcpId === "zeroflow-core";
-  const isPluginMcp = !isNew && Boolean(selected?.source === "plugin" || selected?.plugin_id);
-  const isReadonlyMcp = isCore || isPluginMcp;
+  const selectedOrigin = !isNew && selected ? getMcpOrigin(selected) : "custom";
+  const selectedPluginId = selected ? resolveAssetPluginId(selected.id, selected.plugin_id) : null;
+  const isCore = !isNew && selectedOrigin === "builtin";
+  const isPluginMcp = !isNew && selectedOrigin === "plugin";
+  const isReadonlyMcp = !isNew && selected !== null && isReadonlyOrigin(selectedOrigin);
+
+  const originLabels = useMemo<AssetOriginLabels>(
+    () => ({
+      all: t("assets.originAll"),
+      custom: t("assets.originCustom"),
+      local: t("assets.originLocal"),
+      plugin: t("assets.originPlugin"),
+      builtin: t("assets.originBuiltin"),
+    }),
+    [t]
+  );
+
+  const handleForkMcp = () => {
+    if (!selected) return;
+    const { localId } = splitNamespacedId(selected.id);
+    const baseSlug = (localId || selected.id).replace(/[^a-z0-9_-]/gi, "-").toLowerCase();
+    setIsNew(true);
+    setEditorMode("form");
+    setMcpId(`${baseSlug}-custom`);
+    setMcpName(`${selected.name} (自定义)`);
+    setMcpDesc(selected.description);
+    setMcpTransport(selected.transport);
+    setMcpCommand(selected.command ?? "");
+    setMcpArgsText(selected.args.join(" "));
+    setMcpUrl(selected.url ?? "");
+    setMcpEnvPairs(Object.entries(selected.env).map(([key, value]) => ({ key, value })));
+    setMcpHeaderPairs(Object.entries(selected.headers).map(([key, value]) => ({ key, value })));
+    setMcpEnabled(true);
+    toast.info(`已基于「${selected.id}」创建自定义 MCP 草稿，请确认 ID 后保存`);
+  };
 
   // 支持 ⌘S / Ctrl+S 快捷保存
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isPluginMcp) return;
+      if (isReadonlyMcp) return;
       if (matchesShortcut(e, "mcpSave")) {
         e.preventDefault();
         void handleSave();
@@ -482,10 +547,10 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isPluginMcp, handleSave]);
+  }, [isReadonlyMcp, handleSave]);
 
   const handleDelete = async () => {
-    if (!selected) return;
+    if (!selected || isReadonlyMcp) return;
     try {
       await api.deleteSharedMcp(selected.id);
       const next = await api.listSharedMcps();
@@ -507,15 +572,14 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
     }
   };
 
-  const filtered = mcps.filter((m) => {
-    const q = query.trim().toLowerCase();
-    if (!q) return true;
-    return (
+  const matchesMcpQuery = useCallback(
+    (m: SharedMcpServer, q: string) =>
       m.id.toLowerCase().includes(q) ||
       m.name.toLowerCase().includes(q) ||
-      m.description.toLowerCase().includes(q)
-    );
-  });
+      m.description.toLowerCase().includes(q) ||
+      (m.plugin_id ?? "").toLowerCase().includes(q),
+    []
+  );
 
   const activeTestResult = testResultsById[mcpId.trim() || "__draft__"] ?? null;
   const filteredTools = useMemo(() => {
@@ -535,114 +599,95 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
       <div className="zf-config-split">
-        {/* 左侧控制面：列表内直接提供状态指示与即时启停开关 */}
-        <Panel>
-          <PanelHeader
-            title={t("mcp.listTitle")}
-            icon={<Plug size={14} strokeWidth={1.5} />}
-            actions={
+        {/* 左侧统一四层来源分组控制面 */}
+        <AssetListPane
+          title={t("mcp.listTitle")}
+          icon={<Plug size={14} strokeWidth={1.5} />}
+          headerActions={
+            <div style={{ display: "inline-flex", gap: 4 }}>
+              <Button
+                variant="ghost"
+                size="icon"
+                title={isRemote ? "同步远端 MCP" : t("mcp.scan")}
+                aria-label={isRemote ? "同步远端 MCP" : t("mcp.scan")}
+                onClick={() => void handleScanLocal()}
+              >
+                <RefreshCw size={13} strokeWidth={1.5} />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                title={t("mcp.importJson")}
+                aria-label={t("mcp.importJson")}
+                onClick={() => setJsonImportOpen(true)}
+              >
+                <FileJson size={13} strokeWidth={1.5} />
+              </Button>
               <Button variant="primary" size="sm" onClick={handleNew}>
                 <Plus size={13} strokeWidth={1.5} /> {t("mcp.new")}
               </Button>
-            }
-          />
-          <PanelBody style={{ gap: 8 }}>
-            <Input
-              leftIcon={<Search size={14} strokeWidth={1.5} />}
-              placeholder={t("mcp.searchPlaceholder")}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-            <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
-              <Button
-                variant="ghost"
-                size="xs"
-                onClick={() => setPresetModalOpen(true)}
-              >
-                <Bookmark size={12} strokeWidth={1.5} /> {t("mcp.presets")}
-              </Button>
-              <Button
-                variant="ghost"
-                size="xs"
-                onClick={() => setJsonImportOpen(true)}
-              >
-                <Code2 size={12} strokeWidth={1.5} /> {t("mcp.importJson")}
-              </Button>
-              <Button
-                variant="ghost"
-                size="xs"
-                onClick={() => void handleScanLocal()}
-              >
-                <Download size={12} strokeWidth={1.5} /> {isRemote ? "Sync remote" : t("mcp.scan")}
-              </Button>
             </div>
-            {filtered.length === 0 ? (
-              <EmptyState icon={<Plug size={18} strokeWidth={1.5} />} title={t("mcp.empty")} />
-            ) : (
-              <div className="zf-agent-list">
-                {filtered.map((m) => {
-                  const active = !isNew && selected?.id === m.id;
-                  const locked = m.id === "zeroflow-ui" || m.id === "zeroflow-core" || m.source === "plugin" || Boolean(m.plugin_id);
-                  const testRes = testResultsById[m.id];
-                  const dotTone = testRes
-                    ? testRes.ok
-                      ? "is-ok"
-                      : "is-err"
-                    : m.enabled
-                    ? "is-ok"
-                    : "is-off";
-                  return (
-                    <ListItem
-                      key={m.id}
-                      bordered
-                      selected={active}
-                      muted={!m.enabled}
-                      onClick={() => {
-                        setIsNew(false);
-                        setSelectedId(m.id);
-                      }}
-                      leading={<span className={`zf-status-dot ${dotTone}`} aria-hidden="true" />}
-                      title={m.name}
-                      subtitle={
-                        <span className="zf-mono">
-                          {m.id} · {m.transport}
-                          {testRes?.ok ? ` · ${testRes.tools.length} tools` : ""}
-                        </span>
-                      }
-                      trailing={
-                        locked ? (
-                          <Badge variant="neutral">
-                            {m.id === "zeroflow-ui" || m.id === "zeroflow-core" ? t("mcp.coreLocked") : m.plugin_id ?? "Plugin"}
-                          </Badge>
-                        ) : (
-                          <Switch
-                            checked={m.enabled}
-                            disabled={togglingId === m.id}
-                            ariaLabel={t("mcp.enableToggle")}
-                            onChange={() => void handleToggleEnabled(m)}
-                          />
-                        )
-                      }
+          }
+          items={mcps}
+          query={query}
+          onQueryChange={setQuery}
+          searchPlaceholder={t("mcp.searchPlaceholder")}
+          matchesQuery={matchesMcpQuery}
+          originFilter={originFilter}
+          onOriginFilterChange={setOriginFilter}
+          getOrigin={getMcpOrigin}
+          getPluginId={(m) => resolveAssetPluginId(m.id, m.plugin_id)}
+          originLabels={originLabels}
+          emptyIcon={<Plug size={18} strokeWidth={1.5} />}
+          emptyTitle={t("mcp.empty")}
+          renderItem={(m, origin) => {
+            const active = !isNew && selected?.id === m.id;
+            const locked = isReadonlyOrigin(origin);
+            const localShort = origin === "local" ? getLocalSourceShortLabel(m.source) : null;
+            const testRes = testResultsById[m.id];
+            const dotTone = testRes
+              ? testRes.ok
+                ? "is-ok"
+                : "is-err"
+              : m.enabled
+              ? "is-ok"
+              : "is-off";
+            return (
+              <ListItem
+                key={m.id}
+                bordered
+                selected={active}
+                muted={!m.enabled}
+                onClick={() => {
+                  setIsNew(false);
+                  setSelectedId(m.id);
+                }}
+                leading={<span className={`zf-status-dot ${dotTone}`} aria-hidden="true" />}
+                title={m.name}
+                subtitle={
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+                    {renderNamespacedId(m.id)}
+                    <span className="zf-mono">· {m.transport}</span>
+                    {localShort && <span>· {localShort}</span>}
+                    {testRes?.ok && <span className="zf-mono">· {testRes.tools.length} tools</span>}
+                  </span>
+                }
+                trailing={
+                  locked ? (
+                    <Lock size={12} strokeWidth={1.6} style={{ color: "var(--zf-text-faint)" }} />
+                  ) : (
+                    <Switch
+                      checked={m.enabled}
+                      disabled={togglingId === m.id}
+                      ariaLabel={t("mcp.enableToggle")}
+                      onChange={() => void handleToggleEnabled(m)}
                     />
-                  );
-                })}
-              </div>
-            )}
-
-            {/* 精简精选快捷接入入口 */}
-            <ChipGroup label={t("mcp.quickInstall")}>
-              {MCP_PRESETS.slice(0, 4).map((preset) => (
-                <Chip
-                  key={preset.id}
-                  icon={<Plus size={11} strokeWidth={1.6} />}
-                  onClick={() => applyPreset(preset)}
-                >
-                  {preset.name}
-                </Chip>
-              ))}
-            </ChipGroup>
-          </PanelBody>
-        </Panel>
+                  )
+                }
+              />
+            );
+          }}
+        />
 
         {/* 右侧：可视化表单 ↔ 标准 JSON 双向配置 + 工具探测结果 */}
         <Panel>
@@ -656,6 +701,14 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
                 title={isNew ? t("mcp.newTitle") : selected?.name ?? mcpId}
                 actions={
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    {!isNew && selected && (
+                      <Badge variant={getOriginBadgeVariant(selectedOrigin)}>
+                        {isReadonlyMcp && <Lock size={10} strokeWidth={1.5} />}{" "}
+                        {isPluginMcp && selectedPluginId
+                          ? `${originLabels.plugin} · ${selectedPluginId}`
+                          : originLabels[selectedOrigin]}
+                      </Badge>
+                    )}
                     <SegmentedControl<"form" | "json">
                       value={editorMode}
                       onChange={setEditorMode}
@@ -682,10 +735,46 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
               />
 
               <PanelBody style={{ gap: 12 }}>
-                {isPluginMcp && selected && (
-                  <NoticeBanner tone="neutral" icon={<Lock size={14} strokeWidth={1.5} />}>
-                    {selected.plugin_id ?? "plugin"} · {t("common.readonly")}
+                {isReadonlyMcp && selected && (
+                  <NoticeBanner
+                    tone="neutral"
+                    icon={<Lock size={14} strokeWidth={1.5} />}
+                    action={
+                      isPluginMcp && selectedPluginId && onInspectPlugin ? (
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => onInspectPlugin(selectedPluginId)}
+                        >
+                          <Package size={12} strokeWidth={1.5} /> {t("assets.viewPackage")}
+                        </Button>
+                      ) : undefined
+                    }
+                  >
+                    {isPluginMcp
+                      ? t("assets.readonlyPluginHint", { plugin: selectedPluginId ?? "plugin" })
+                      : t("assets.readonlyBuiltinHint")}
                   </NoticeBanner>
+                )}
+
+                {isNew && (
+                  <ChipGroup label={t("mcp.presets")} ariaLabel={t("mcp.presets")}>
+                    {MCP_PRESETS.slice(0, 4).map((preset) => (
+                      <Chip
+                        key={preset.id}
+                        active={mcpId === preset.id}
+                        onClick={() => applyPreset(preset)}
+                      >
+                        {preset.name}
+                      </Chip>
+                    ))}
+                    <Chip
+                      icon={<Bookmark size={11} strokeWidth={1.5} />}
+                      onClick={() => setPresetModalOpen(true)}
+                    >
+                      更多…
+                    </Chip>
+                  </ChipGroup>
                 )}
 
                 {editorMode === "json" ? (
@@ -720,7 +809,7 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
                   </div>
                 ) : (
                   <fieldset
-                    disabled={isPluginMcp}
+                    disabled={isReadonlyMcp}
                     style={{
                       border: "none",
                       padding: 0,
@@ -925,11 +1014,21 @@ export function McpView({ mcps, onUpdated, isRemote = false }: Props) {
                       <Trash2 size={14} strokeWidth={1.5} /> {t("common.delete")}
                     </Button>
                   )}
-                  {!isPluginMcp && (
+                  {isReadonlyMcp ? (
+                    <span className="zf-text-xs zf-text-muted">
+                      {isCore ? t("mcp.coreLocked") : t("common.readonly")}
+                    </span>
+                  ) : (
                     <span className="zf-text-2xs zf-text-faint">{formatShortcut("mcpSave")}</span>
                   )}
                 </div>
-                {!isPluginMcp && (
+                {isReadonlyMcp ? (
+                  isPluginMcp ? (
+                    <Button variant="primary" size="md" onClick={handleForkMcp}>
+                      <Copy size={14} strokeWidth={1.5} /> {t("assets.forkCopy")}
+                    </Button>
+                  ) : null
+                ) : (
                   <Button
                     variant="primary"
                     size="md"

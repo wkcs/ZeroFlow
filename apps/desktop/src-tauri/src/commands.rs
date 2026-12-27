@@ -2633,3 +2633,38 @@ pub async fn uninstall_asset_plugin(
         }
     }
 }
+
+#[tauri::command]
+pub async fn upsert_shared_template(
+    window: Window,
+    router: State<'_, AppRouter>,
+    input: zf_workbench::SharedTemplateInput,
+) -> Result<zf_workbench::AssetTemplateDto, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_upsert_shared_template(input),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "upsert_shared_template",
+                serde_json::json!({ "input": input }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn delete_shared_template(
+    window: Window,
+    router: State<'_, AppRouter>,
+    id: String,
+) -> Result<(), String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_delete_shared_template(&id),
+        WindowBackend::Remote(sess) => {
+            let _: serde_json::Value = sess
+                .call_typed("delete_shared_template", serde_json::json!({ "id": id }))
+                .await?;
+            Ok(())
+        }
+    }
+}

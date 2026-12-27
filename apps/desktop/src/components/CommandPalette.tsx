@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Activity,
+  Blocks,
   CheckSquare,
   FolderPlus,
   HeartPulse,
   Play,
   Search,
   Settings,
-  Store,
   Workflow,
 } from "lucide-react";
 import type { FlowOverview, WorkspaceRecord } from "../types";
@@ -124,8 +124,8 @@ export function CommandPalette({
         group: t("cmdk.groupViews"),
         title: t("nav.market"),
         subtitle: t("cmdk.marketSub"),
-        icon: <Store size={14} strokeWidth={1.5} />,
-        keywords: "market assets plugin workflow agent 资产集市 市场 插件",
+        icon: <Blocks size={14} strokeWidth={1.5} />,
+        keywords: "assets market plugin package workflow agent skill mcp template 资产中心 资产集市 工作流 智能体 技能库 模板 资产包",
         onSelect: () => onNavigateTab("market"),
       },
       {
@@ -134,7 +134,7 @@ export function CommandPalette({
         title: t("nav.settings"),
         subtitle: t("cmdk.settingsSub"),
         icon: <Settings size={14} strokeWidth={1.5} />,
-        keywords: "settings runtime agent skill mcp language theme 设置 语言",
+        keywords: "settings runtime extension language theme appearance 设置 外观 语言 运行时 系统扩展",
         onSelect: () => onNavigateTab("settings"),
       },
       {

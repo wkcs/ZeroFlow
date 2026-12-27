@@ -86,6 +86,7 @@ impl WorkbenchBackend {
         let agents_dir = data_dir.join("agents");
         let mcp_dir = data_dir.join("mcp");
         let hooks_dir = data_dir.join("hooks");
+        let templates_dir = data_dir.join("templates");
         let market_dir = data_dir.join("market");
         let workflows_dir = data_dir.join("workflows");
         let zpf_rt = data_dir.join("zpf_runtime");
@@ -94,6 +95,7 @@ impl WorkbenchBackend {
             &agents_dir,
             &mcp_dir,
             &hooks_dir,
+            &templates_dir,
             &market_dir,
             &workflows_dir,
             &zpf_rt,
@@ -197,6 +199,10 @@ impl WorkbenchBackend {
 
     pub fn hooks_dir(&self) -> PathBuf {
         self.data_dir.join("hooks")
+    }
+
+    pub fn templates_dir(&self) -> PathBuf {
+        self.data_dir.join("templates")
     }
 
     pub fn workflows_dir(&self) -> PathBuf {

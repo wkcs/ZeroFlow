@@ -162,7 +162,7 @@ export function InlineAgentDrawer({
 
   const handleSave = async () => {
     if (isReadonlyView) {
-      toast.err("插件导入的智能体为只读，请先派生为自定义智能体");
+      toast.err("核心内置或插件提供的智能体为只读，请先派生副本为自定义智能体");
       return;
     }
     const cleanId = id.trim();
@@ -252,11 +252,9 @@ export function InlineAgentDrawer({
             </strong>
             {isReadonlyView && (
               <Badge variant="neutral">
-                <Lock size={12} strokeWidth={1.6} /> {sourceAgent?.plugin_id ?? "只读"}
+                <Lock size={12} strokeWidth={1.6} />{" "}
+                {sourceAgent?.plugin_id ?? (sourceAgent?.source === "builtin" ? "核心内置" : "只读")}
               </Badge>
-            )}
-            {activeMode === "edit" && sourceAgent?.source === "builtin" && (
-              <Badge variant="neutral">内置</Badge>
             )}
           </div>
           <Button variant="ghost" size="icon" aria-label="关闭抽屉" onClick={onClose}>
@@ -275,7 +273,13 @@ export function InlineAgentDrawer({
                 </Button>
               }
             >
-              来自插件 <code className="zf-mono">{sourceAgent.plugin_id ?? "plugin"}</code>，不可直接编辑
+              {sourceAgent.source === "builtin" ? (
+                <>核心内置角色为只读，不可直接编辑</>
+              ) : (
+                <>
+                  来自资产包 <code className="zf-mono">{sourceAgent.plugin_id ?? "plugin"}</code>，不可直接编辑
+                </>
+              )}
             </NoticeBanner>
           )}
 

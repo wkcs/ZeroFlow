@@ -1,35 +1,36 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { open, save } from "@tauri-apps/plugin-dialog";
 import yaml from "js-yaml";
 import {
+  BookOpen,
   Bot,
-  Copy,
-  Download,
   FileCode2,
   FileInput,
   FileText,
-  FolderInput,
   FolderTree,
   GitBranch,
   Layers,
   Lock,
   Package,
   Play,
-  Search,
+  Plug,
   ShieldCheck,
   Trash2,
-  Upload,
   Workflow,
 } from "lucide-react";
-import { api, isTauriEnv } from "../api";
-import { MarkdownContent } from "../components/chat/MarkdownContent";
-import { InlineAgentDrawer } from "../components/config/InlineAgentDrawer";
-import { RemotePathPickerModal } from "../components/remote/RemotePathPickerModal";
+import { api } from "../api";
+import { AssetListPane } from "../components/config/AssetListPane";
+import {
+  getWorkflowOrigin,
+  isReadonlyOrigin,
+  renderNamespacedId,
+  resolveAssetPluginId,
+  type AssetOriginFilter,
+  type AssetOriginLabels,
+} from "../components/config/assetOrigin";
 import { WorkflowPreviewCanvas } from "../components/studio/WorkflowPreviewCanvas";
 import {
   DEFAULT_ORCHESTRATOR_AGENT,
   inferNodeKind,
-  isValidSlug,
   normalizeAgentId,
   resolveAgentProfile,
   type StudioNodeData,
@@ -39,26 +40,22 @@ import {
   Badge,
   Button,
   Card,
-  Checkbox,
   CodeBlock,
   EmptyState,
-  Field,
-  Input,
+  HorizontalScrollStrip,
   ListItem,
   Modal,
-  PageHeader,
   Panel,
   PanelBody,
   PanelHeader,
   SegmentedControl,
-  Select,
-  Textarea,
+  Tabs,
   TitlebarPortal,
   toast,
 } from "../components/ui";
+import { useI18n } from "../i18n";
 import type {
   AgentProfile,
-  AssetAgent,
   AssetMarketCatalog,
   AssetPluginSummary,
   AssetWorkflow,
@@ -66,8 +63,16 @@ import type {
   SharedMcpServer,
   SharedSkill,
 } from "../types";
+import { AgentsView } from "./AgentsView";
+import { AssetPackagesView, type AssetJumpTargetTab } from "./AssetPackagesView";
+import { McpView } from "./McpView";
+import { SkillsView } from "./SkillsView";
+import { TemplatesView } from "./TemplatesView";
+
+export type AssetsSection = "workflows" | "agents" | "skills" | "mcps" | "templates" | "packages";
 
 interface Props {
+  initialSection?: AssetsSection;
   catalog: AssetMarketCatalog;
   agents: AgentProfile[];
   runtimeConfigs: RuntimeView[];
@@ -79,13 +84,12 @@ interface Props {
   onRefreshAssets: () => Promise<void>;
   onInstantiate: (marketId: string, version: string) => Promise<void>;
   onOpenInStudio?: (entryKey: string) => void;
-  onAgentsUpdated?: (next: AgentProfile[]) => void;
+  onAgentsUpdated: (next: AgentProfile[]) => void;
+  onSharedSkillsUpdated: (next: SharedSkill[]) => void;
+  onSharedMcpsUpdated: (next: SharedMcpServer[]) => void;
 }
 
-type AssetTypeTab = "workflows" | "agents";
 type WorkflowPreviewTab = "graph" | "detail" | "yaml";
-type AgentPreviewTab = "detail" | "prompt";
-type ExportModeTab = "plugin" | "custom";
 
 interface WorkflowSummaryStats {
   taskCount: number;
@@ -150,7 +154,13 @@ function NodeDetailList({
           ? `${resolvedAgent.name} (${resolvedAgent.id})`
           : agentNorm || "未指定";
         return (
-          <Card key={`${depth}-${n.id}`} variant="default" padding="xs" radius="md" className="zf-market-node-item">
+          <Card
+            key={`${depth}-${n.id}`}
+            variant="default"
+            padding="xs"
+            radius="md"
+            className="zf-market-node-item"
+          >
             <div className="zf-market-node-item-head">
               <div className="zf-market-node-item-title">
                 <span className="zf-flow-node-order">
@@ -211,9 +221,9 @@ function NodeDetailList({
 function sourceBadgeLabel(sourceKind: string, pluginId: string | null): string {
   switch (sourceKind) {
     case "official_plugin":
-      return `官方插件 · ${pluginId ?? ""}`;
+      return `官方资产包 · ${pluginId ?? ""}`;
     case "imported_plugin":
-      return `导入插件 · ${pluginId ?? ""}`;
+      return `导入资产包 · ${pluginId ?? ""}`;
     case "builtin":
       return "核心内置";
     default:
@@ -221,7 +231,12 @@ function sourceBadgeLabel(sourceKind: string, pluginId: string | null): string {
   }
 }
 
+/**
+ * 资产中心（取代旧版资产集市）：
+ * 统一收纳五类可复用构建资产——工作流 / 智能体 / 技能库 / MCP / 资产包（含在线市场承接位）。
+ */
 export function MarketView({
+  initialSection = "workflows",
   catalog,
   agents,
   runtimeConfigs,
@@ -234,12 +249,36 @@ export function MarketView({
   onInstantiate,
   onOpenInStudio,
   onAgentsUpdated,
+  onSharedSkillsUpdated,
+  onSharedMcpsUpdated,
 }: Props) {
-  const [assetTab, setAssetTab] = useState<AssetTypeTab>("workflows");
-  const [query, setQuery] = useState("");
-  const [pluginFilter, setPluginFilter] = useState<string>("all");
+  const { t } = useI18n();
+  const [section, setSection] = useState<AssetsSection>(initialSection);
 
-  // 左右分栏拖拽宽度持久化
+  // 跨页签联动跳转筛选上下文（如从「资产包」点进某包的智能体/模板，或从只读项跳回所属资产包）
+  const [jumpQuery, setJumpQuery] = useState<Record<AssetJumpTargetTab, string>>({
+    workflows: "",
+    agents: "",
+    skills: "",
+    mcps: "",
+    templates: "",
+  });
+  const [jumpOrigin, setJumpOrigin] = useState<Record<AssetJumpTargetTab, AssetOriginFilter>>({
+    workflows: "all",
+    agents: "all",
+    skills: "all",
+    mcps: "all",
+    templates: "all",
+  });
+  const [highlightPluginId, setHighlightPluginId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection]);
+
+  // 工作流页签状态
+  const [wfQuery, setWfQuery] = useState("");
+  const [wfOriginFilter, setWfOriginFilter] = useState<AssetOriginFilter>("all");
   const [leftPaneWidth, setLeftPaneWidth] = useState<number>(() => {
     try {
       const saved = Number(window.localStorage.getItem("zf.market.leftPaneWidth"));
@@ -285,43 +324,38 @@ export function MarketView({
     [leftPaneWidth]
   );
 
-  // Workflow preview state
+  // 工作流预览状态（原子绑定 entryKey + yaml + layout，杜绝切换竞态导致旧图或空白）
   const [previewWfKey, setPreviewWfKey] = useState("");
-  const [previewYaml, setPreviewYaml] = useState<string | null>(null);
-  const [previewLayout, setPreviewLayout] = useState<
-    Record<string, { x: number; y: number }> | undefined
-  >(undefined);
+  const [previewData, setPreviewData] = useState<{
+    entryKey: string;
+    yaml: string;
+    layout?: Record<string, { x: number; y: number }>;
+  } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [wfPreviewTab, setWfPreviewTab] = useState<WorkflowPreviewTab>("graph");
   const [deleteTarget, setDeleteTarget] = useState<AssetWorkflow | null>(null);
   const previewReqIdRef = useRef(0);
+  const previewCacheRef = useRef<
+    Map<
+      string,
+      {
+        yaml: string;
+        layoutJson: string | null;
+        layout?: Record<string, { x: number; y: number }>;
+      }
+    >
+  >(new Map());
 
-  // Agent preview state
-  const [previewAgentId, setPreviewAgentId] = useState("");
-  const [agentPreviewTab, setAgentPreviewTab] = useState<AgentPreviewTab>("detail");
-  const [cloneDrawerAgent, setCloneDrawerAgent] = useState<AgentProfile | null>(null);
-
-  // Import / Export modals
-  const [importModalOpen, setImportModalOpen] = useState(false);
-  const [remotePickerMode, setRemotePickerMode] = useState<"file" | "directory" | null>(null);
-  const [overwriteConfirm, setOverwriteConfirm] = useState<{
-    sourcePath: string;
-    message: string;
-  } | null>(null);
-  const [exportModalOpen, setExportModalOpen] = useState(false);
-  const [exportMode, setExportMode] = useState<ExportModeTab>("plugin");
-  const [exportPluginId, setExportPluginId] = useState("");
-  const [exportBusy, setExportBusy] = useState(false);
-
-  // Custom export form state
-  const [expId, setExpId] = useState("");
-  const [expName, setExpName] = useState("");
-  const [expVersion, setExpVersion] = useState("1.0.0");
-  const [expDesc, setExpDesc] = useState("");
-  const [expWfIds, setExpWfIds] = useState<string[]>([]);
-  const [expAgentIds, setExpAgentIds] = useState<string[]>([]);
-  const [expSkillIds, setExpSkillIds] = useState<string[]>([]);
-  const [expMcpIds, setExpMcpIds] = useState<string[]>([]);
+  const originLabels = useMemo<AssetOriginLabels>(
+    () => ({
+      all: t("assets.originAll"),
+      custom: t("assets.originCustom"),
+      local: t("assets.originLocal"),
+      plugin: t("assets.originPlugin"),
+      builtin: t("assets.originBuiltin"),
+    }),
+    [t]
+  );
 
   const pluginMap = useMemo(() => {
     const map = new Map<string, AssetPluginSummary>();
@@ -329,65 +363,61 @@ export function MarketView({
     return map;
   }, [catalog.plugins]);
 
-  const needle = query.trim().toLowerCase();
+  const matchesWorkflowQuery = useCallback(
+    (w: AssetWorkflow, q: string) =>
+      w.id.toLowerCase().includes(q) ||
+      w.name.toLowerCase().includes(q) ||
+      w.description.toLowerCase().includes(q) ||
+      (w.plugin_id ?? "").toLowerCase().includes(q) ||
+      w.tags.some((tag) => tag.toLowerCase().includes(q)),
+    []
+  );
 
   const visibleWorkflows = useMemo(() => {
+    const q = wfQuery.trim().toLowerCase();
     return catalog.workflows.filter((w) => {
-      if (pluginFilter === "custom" && w.plugin_id !== null) return false;
-      if (pluginFilter !== "all" && pluginFilter !== "custom" && w.plugin_id !== pluginFilter) {
+      if (wfOriginFilter !== "all" && getWorkflowOrigin(w) !== wfOriginFilter) {
         return false;
       }
-      if (!needle) return true;
-      return (
-        w.id.toLowerCase().includes(needle) ||
-        w.name.toLowerCase().includes(needle) ||
-        w.description.toLowerCase().includes(needle) ||
-        (w.plugin_id ?? "").toLowerCase().includes(needle) ||
-        w.tags.some((t) => t.toLowerCase().includes(needle))
-      );
+      if (!q) return true;
+      return matchesWorkflowQuery(w, q);
     });
-  }, [catalog.workflows, pluginFilter, needle]);
-
-  const visibleAgents = useMemo(() => {
-    return catalog.agents.filter((a) => {
-      if (pluginFilter === "custom" && a.plugin_id !== null) return false;
-      if (pluginFilter !== "all" && pluginFilter !== "custom" && a.plugin_id !== pluginFilter) {
-        return false;
-      }
-      if (!needle) return true;
-      return (
-        a.id.toLowerCase().includes(needle) ||
-        a.name.toLowerCase().includes(needle) ||
-        a.description.toLowerCase().includes(needle) ||
-        (a.plugin_id ?? "").toLowerCase().includes(needle)
-      );
-    });
-  }, [catalog.agents, pluginFilter, needle]);
+  }, [catalog.workflows, wfOriginFilter, wfQuery, matchesWorkflowQuery]);
 
   const previewWf = useMemo(
     () => visibleWorkflows.find((w) => w.entry_key === previewWfKey) ?? null,
     [visibleWorkflows, previewWfKey]
   );
 
-  const previewAgent = useMemo<AssetAgent | null>(
-    () => visibleAgents.find((a) => a.id === previewAgentId) ?? visibleAgents[0] ?? null,
-    [visibleAgents, previewAgentId]
-  );
-
   const loadWorkflowPreview = useCallback(async (wf: AssetWorkflow) => {
     const reqId = ++previewReqIdRef.current;
     setPreviewWfKey(wf.entry_key);
-    setPreviewLoading(true);
+    const cached = previewCacheRef.current.get(wf.entry_key);
+    if (cached) {
+      setPreviewData({ entryKey: wf.entry_key, yaml: cached.yaml, layout: cached.layout });
+      setPreviewLoading(false);
+    } else {
+      setPreviewData(null);
+      setPreviewLoading(true);
+    }
     try {
       const [raw, layoutJson] = await Promise.all([
         api.marketGetYaml(wf.id, wf.version),
         api.marketGetLayout(wf.id, wf.version).catch(() => null),
       ]);
       if (previewReqIdRef.current !== reqId) return;
+      const normalizedLayoutJson = layoutJson ?? null;
+      if (
+        cached &&
+        cached.yaml === raw &&
+        cached.layoutJson === normalizedLayoutJson
+      ) {
+        return;
+      }
       let parsedLayout: Record<string, { x: number; y: number }> | undefined;
-      if (layoutJson) {
+      if (normalizedLayoutJson) {
         try {
-          const parsed = JSON.parse(layoutJson) as {
+          const parsed = JSON.parse(normalizedLayoutJson) as {
             nodes?: Record<string, { x: number; y: number }>;
           };
           if (parsed.nodes && Object.keys(parsed.nodes).length > 0) {
@@ -397,12 +427,17 @@ export function MarketView({
           // 忽略异常布局 JSON
         }
       }
-      setPreviewYaml(raw);
-      setPreviewLayout(parsedLayout);
+      previewCacheRef.current.set(wf.entry_key, {
+        yaml: raw,
+        layoutJson: normalizedLayoutJson,
+        layout: parsedLayout,
+      });
+      setPreviewData({ entryKey: wf.entry_key, yaml: raw, layout: parsedLayout });
     } catch (e) {
       if (previewReqIdRef.current !== reqId) return;
-      setPreviewYaml(null);
-      setPreviewLayout(undefined);
+      if (!cached) {
+        setPreviewData(null);
+      }
       toast.err(`预览加载失败：${String(e)}`);
     } finally {
       if (previewReqIdRef.current === reqId) setPreviewLoading(false);
@@ -413,8 +448,7 @@ export function MarketView({
     if (visibleWorkflows.length === 0) {
       if (previewWfKey) {
         setPreviewWfKey("");
-        setPreviewYaml(null);
-        setPreviewLayout(undefined);
+        setPreviewData(null);
       }
       return;
     }
@@ -423,11 +457,10 @@ export function MarketView({
     }
   }, [visibleWorkflows, previewWfKey, loadWorkflowPreview]);
 
-  useEffect(() => {
-    if (visibleAgents.length > 0 && !visibleAgents.some((a) => a.id === previewAgentId)) {
-      setPreviewAgentId(visibleAgents[0].id);
-    }
-  }, [visibleAgents, previewAgentId]);
+  const activePreviewData =
+    previewWf && previewData?.entryKey === previewWf.entry_key ? previewData : null;
+  const previewYaml = activePreviewData?.yaml ?? null;
+  const previewLayout = activePreviewData?.layout;
 
   const previewDoc = useMemo<StudioWorkflowDoc | null>(() => {
     if (!previewYaml) return null;
@@ -445,178 +478,14 @@ export function MarketView({
   const resolvedOrchAgent = resolveAgentProfile(agents, orchAgentRef);
   const orchAgentNorm = normalizeAgentId(orchAgentRef);
 
-  const customWorkflowsForExport = useMemo(
-    () => catalog.workflows.filter((w) => !w.readonly && !w.plugin_id),
-    [catalog.workflows]
-  );
-  const customAgentsForExport = useMemo(
-    () => catalog.agents.filter((a) => a.source_kind === "custom"),
-    [catalog.agents]
-  );
-  const customSkillsForExport = useMemo(
-    () => sharedSkills.filter((s) => s.source !== "builtin" && s.source !== "plugin"),
-    [sharedSkills]
-  );
-  const customMcpsForExport = useMemo(
-    () => sharedMcps.filter((m) => m.id !== "zeroflow-ui" && m.id !== "zeroflow-core" && m.source !== "plugin"),
-    [sharedMcps]
-  );
-
-  const doImport = async (sourcePath: string, overwrite = false) => {
-    setExportBusy(true);
-    try {
-      const res = await api.importAssetPlugin(sourcePath, overwrite);
-      await onRefreshAssets();
-      setImportModalOpen(false);
-      setOverwriteConfirm(null);
-      toast.ok(
-        `已导入资产插件「${res.name}」(${res.plugin_id}@${res.version})：${res.workflow_count} 工作流 / ${res.agent_count} 智能体 / ${res.skill_count} Skill / ${res.mcp_count} MCP`
-      );
-    } catch (e) {
-      const msg = String(e);
-      if (msg.includes("PLUGIN_EXISTS:")) {
-        setOverwriteConfirm({
-          sourcePath,
-          message: msg.replace(/^.*PLUGIN_EXISTS:/, "").trim(),
-        });
-      } else {
-        toast.err(msg);
-      }
-    } finally {
-      setExportBusy(false);
-    }
-  };
-
-  const handlePickImport = async (mode: "file" | "directory") => {
-    if (isRemote) {
-      setRemotePickerMode(mode);
-      return;
-    }
-    if (!isTauriEnv()) {
-      toast.warn("请在桌面端中选择本地资产插件包或目录");
-      return;
-    }
-    const picked = await open(
-      mode === "directory"
-        ? { directory: true, multiple: false, title: "选择包含 zfw.toml 的资产插件目录" }
-        : {
-            directory: false,
-            multiple: false,
-            title: "选择资产插件包 (.zfw)",
-            filters: [{ name: "ZeroFlow 资产插件", extensions: ["zfw", "zfa"] }],
-          }
-    );
-    if (typeof picked === "string" && picked.trim()) {
-      await doImport(picked);
-    }
-  };
-
-  const openExportModalForPlugin = (pluginId?: string) => {
-    const fallbackId = pluginId || catalog.plugins[0]?.plugin_id || "";
-    setExportPluginId(fallbackId);
-    setExportMode(fallbackId ? "plugin" : "custom");
-    setExportModalOpen(true);
-  };
-
-  const handleExecuteExportPlugin = async () => {
-    const target = pluginMap.get(exportPluginId);
-    if (!target) {
-      toast.err("请选择要导出的资产插件");
-      return;
-    }
-    let outPath: string | null = null;
-    if (isRemote) {
-      outPath =
-        window.prompt(
-          "请输入远端导出路径（.zfw）：",
-          `~/${target.plugin_id}-${target.version}.zfw`
-        ) ?? null;
-    } else if (isTauriEnv()) {
-      outPath = await save({
-        title: `导出资产插件 ${target.name}`,
-        defaultPath: `${target.plugin_id}-${target.version}.zfw`,
-        filters: [{ name: "ZeroFlow 资产插件", extensions: ["zfw"] }],
-      });
-    } else {
-      toast.warn("请在桌面端中执行导出");
-      return;
-    }
-    if (!outPath?.trim()) return;
-    setExportBusy(true);
-    try {
-      const res = await api.exportAssetPlugin(target.plugin_id, outPath.trim());
-      setExportModalOpen(false);
-      toast.ok(
-        `已导出 ${res.plugin_id}@${res.version} -> ${res.output_path}（${res.workflow_count} 工作流 / ${res.agent_count} 智能体 / ${res.skill_count} Skill / ${res.mcp_count} MCP）`
-      );
-    } catch (e) {
-      toast.err(String(e));
-    } finally {
-      setExportBusy(false);
-    }
-  };
-
-  const handleExecuteExportCustom = async () => {
-    const cleanId = expId.trim();
-    if (!isValidSlug(cleanId)) {
-      toast.err("插件 ID 需以小写字母开头，仅含小写字母、数字、- 或 _");
-      return;
-    }
-    if (expWfIds.length === 0 && expAgentIds.length === 0) {
-      toast.err("请至少勾选 1 个工作流或 1 个智能体");
-      return;
-    }
-    let outPath: string | null = null;
-    if (isRemote) {
-      outPath =
-        window.prompt(
-          "请输入远端导出路径（.zfw）：",
-          `~/${cleanId}-${expVersion.trim() || "1.0.0"}.zfw`
-        ) ?? null;
-    } else if (isTauriEnv()) {
-      outPath = await save({
-        title: `导出自定义资产插件 ${cleanId}`,
-        defaultPath: `${cleanId}-${expVersion.trim() || "1.0.0"}.zfw`,
-        filters: [{ name: "ZeroFlow 资产插件", extensions: ["zfw"] }],
-      });
-    } else {
-      toast.warn("请在桌面端中执行导出");
-      return;
-    }
-    if (!outPath?.trim()) return;
-    setExportBusy(true);
-    try {
-      const res = await api.exportCustomAssetPlugin({
-        plugin_id: cleanId,
-        name: expName.trim() || cleanId,
-        version: expVersion.trim() || "1.0.0",
-        description: expDesc.trim(),
-        tags: ["custom"],
-        workflow_ids: expWfIds,
-        agent_ids: expAgentIds,
-        extra_skill_ids: expSkillIds,
-        extra_mcp_ids: expMcpIds,
-        output_path: outPath.trim(),
-      });
-      setExportModalOpen(false);
-      toast.ok(
-        `已打包导出自包含资产插件 ${res.plugin_id}@${res.version} -> ${res.output_path}（${res.workflow_count} 工作流 / ${res.agent_count} 智能体 / ${res.skill_count} Skill / ${res.mcp_count} MCP / ${res.hook_count} Hook）`
-      );
-    } catch (e) {
-      toast.err(String(e));
-    } finally {
-      setExportBusy(false);
-    }
-  };
-
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
     try {
       await api.marketDeleteWorkflow(deleteTarget.id, deleteTarget.version);
+      previewCacheRef.current.delete(deleteTarget.entry_key);
       if (previewWfKey === deleteTarget.entry_key) {
         setPreviewWfKey("");
-        setPreviewYaml(null);
-        setPreviewLayout(undefined);
+        setPreviewData(null);
       }
       setDeleteTarget(null);
       await onRefreshAssets();
@@ -627,521 +496,402 @@ export function MarketView({
     }
   };
 
-  const toggleId = (setter: React.Dispatch<React.SetStateAction<string[]>>, id: string) => {
-    setter((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-  };
+  const handleInspectPlugin = useCallback((pluginId: string) => {
+    setHighlightPluginId(pluginId);
+    setSection("packages");
+  }, []);
+
+  const handleJumpFromPackage = useCallback((target: AssetJumpTargetTab, pluginId: string) => {
+    if (target === "workflows") {
+      setWfOriginFilter("plugin");
+      setWfQuery(pluginId);
+    } else {
+      setJumpOrigin((prev) => ({ ...prev, [target]: "plugin" }));
+      setJumpQuery((prev) => ({ ...prev, [target]: pluginId }));
+    }
+    setSection(target);
+  }, []);
+
+  const navItems = [
+    {
+      value: "workflows" as const,
+      label: t("assets.tabWorkflows"),
+      icon: <Workflow size={14} strokeWidth={1.5} />,
+      count: catalog.workflows.length > 0 ? String(catalog.workflows.length) : undefined,
+    },
+    {
+      value: "agents" as const,
+      label: t("assets.tabAgents"),
+      icon: <Bot size={14} strokeWidth={1.5} />,
+      count: agents.length > 0 ? String(agents.length) : undefined,
+    },
+    {
+      value: "skills" as const,
+      label: t("assets.tabSkills"),
+      icon: <BookOpen size={14} strokeWidth={1.5} />,
+      count: sharedSkills.length > 0 ? String(sharedSkills.length) : undefined,
+    },
+    {
+      value: "mcps" as const,
+      label: t("assets.tabMcps"),
+      icon: <Plug size={14} strokeWidth={1.5} />,
+      count: sharedMcps.length > 0 ? String(sharedMcps.length) : undefined,
+    },
+    {
+      value: "templates" as const,
+      label: t("assets.tabTemplates"),
+      icon: <FileText size={14} strokeWidth={1.5} />,
+      count: catalog.templates.length > 0 ? String(catalog.templates.length) : undefined,
+    },
+    {
+      value: "packages" as const,
+      label: t("assets.tabPackages"),
+      icon: <Package size={14} strokeWidth={1.5} />,
+      count: catalog.plugins.length > 0 ? String(catalog.plugins.length) : undefined,
+    },
+  ];
 
   return (
-    <div className="zf-market-layout">
+    <div className="zf-settings-shell">
       <TitlebarPortal>
-        <div className="zf-titlebar-page-bar" data-tauri-drag-region>
-          <PageHeader
-            left={
-              <SegmentedControl<AssetTypeTab>
-                size="sm"
-                value={assetTab}
-                onChange={setAssetTab}
-                options={[
-                  {
-                    value: "workflows",
-                    label: "工作流",
-                    icon: <Workflow size={13} strokeWidth={1.5} />,
-                    count: visibleWorkflows.length,
-                  },
-                  {
-                    value: "agents",
-                    label: "智能体",
-                    icon: <Bot size={13} strokeWidth={1.5} />,
-                    count: visibleAgents.length,
-                  },
-                ]}
-              />
-            }
-            right={
-              <>
-                <div style={{ width: 170 }}>
-                  <Input
-                    leftIcon={<Search size={13} strokeWidth={1.5} />}
-                    placeholder="搜索"
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    style={{ height: 28, fontSize: "var(--zf-text-xs)" }}
-                  />
-                </div>
-                <div style={{ width: 140 }}>
-                  <Select size="sm" value={pluginFilter} onChange={(e) => setPluginFilter(e.target.value)}>
-                    <option value="all">全部来源</option>
-                    <option value="custom">本地自定义</option>
-                    {catalog.plugins.map((p) => (
-                      <option key={p.plugin_id} value={p.plugin_id}>
-                        插件：{p.plugin_id}
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={exportBusy}
-                  onClick={() => openExportModalForPlugin()}
-                >
-                  <Upload size={13} strokeWidth={1.5} /> 导出
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={exportBusy}
-                  onClick={() => setImportModalOpen(true)}
-                >
-                  <Download size={13} strokeWidth={1.5} /> 导入
-                </Button>
-              </>
-            }
-          />
+        <div className="zf-titlebar-page-bar zf-titlebar-settings-bar" data-tauri-drag-region>
+          <HorizontalScrollStrip fitContent className="zf-settings-tabs-strip" ariaLabel="资产中心导航">
+            <Tabs<AssetsSection>
+              variant="pill"
+              ariaLabel="资产中心分类"
+              className="zf-settings-tabs-bar"
+              value={section}
+              onChange={(next) => {
+                setSection(next);
+                if (next !== "packages") setHighlightPluginId(null);
+              }}
+              items={navItems}
+            />
+          </HorizontalScrollStrip>
         </div>
       </TitlebarPortal>
 
-      {assetTab === "workflows" ? (
-        <div className={`zf-market-split ${resizingSplit ? "is-resizing" : ""}`.trim()}>
-          <Panel
-            className="zf-market-list-panel"
-            style={{ flex: `0 0 ${leftPaneWidth}px`, width: leftPaneWidth }}
-          >
-            <PanelHeader title="列表" icon={<Workflow size={14} strokeWidth={1.5} />} />
-            <PanelBody className="zf-market-list-body">
-              {visibleWorkflows.length === 0 ? (
-                <EmptyState icon={<Workflow size={18} strokeWidth={1.5} />} title="无匹配工作流" />
-              ) : (
-                visibleWorkflows.map((w) => {
-                  const isSelected = previewWfKey === w.entry_key;
-                  return (
-                    <ListItem
-                      key={w.entry_key}
-                      bordered
-                      selected={isSelected}
-                      onClick={() => void loadWorkflowPreview(w)}
-                      title={
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                          <span className="zf-truncate">{w.name}</span>
-                          <span className="zf-mono zf-text-2xs zf-text-faint" style={{ flexShrink: 0 }}>
-                            v{w.version}
-                          </span>
-                        </span>
-                      }
-                      subtitle={
-                        <span className="zf-ns-chip zf-mono" title={w.id}>
-                          {w.namespace ? (
-                            <>
-                              <span className="zf-ns-prefix">{w.namespace}:</span>
-                              <span>{w.local_id}</span>
-                            </>
-                          ) : (
-                            w.id
-                          )}
-                        </span>
-                      }
-                      trailing={
-                        <>
-                          <Button
-                            variant="secondary"
-                            size="xs"
-                            disabled={!hasWorkspace}
-                            title={hasWorkspace ? "在当前项目中启动" : "请先添加项目"}
-                            onClick={() => void onInstantiate(w.id, w.version)}
-                          >
-                            <Play size={11} strokeWidth={1.5} /> 启动
-                          </Button>
-                          {!w.readonly && (
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              title="删除"
-                              aria-label="删除"
-                              onClick={() => setDeleteTarget(w)}
-                            >
-                              <Trash2 size={13} strokeWidth={1.5} />
-                            </Button>
-                          )}
-                        </>
-                      }
-                      tags={
-                        <>
-                          {w.readonly ? (
-                            <Badge variant="info">
-                              <Lock size={10} strokeWidth={1.5} /> {w.source_kind === "official_plugin" ? "官方" : "插件"}
-                            </Badge>
-                          ) : (
-                            <Badge variant="ok">自定义</Badge>
-                          )}
-                          {w.tags.slice(0, 3).map((t) => (
-                            <Badge key={t} variant="neutral">
-                              {t}
-                            </Badge>
-                          ))}
-                        </>
-                      }
-                    />
-                  );
-                })
-              )}
-            </PanelBody>
-          </Panel>
-
-          <div
-            className={`zf-split-resizer ${resizingSplit ? "is-dragging" : ""}`.trim()}
-            role="separator"
-            aria-orientation="vertical"
-            title="拖拽调整宽度（双击重置）"
-            onMouseDown={handleResizeStart}
-            onDoubleClick={() => setLeftPaneWidth(360)}
-          />
-
-          <Panel className="zf-market-preview-panel">
-            <PanelHeader
-              title={previewWf ? previewWf.name : "预览"}
+      <div className="zf-settings-body">
+        {section === "workflows" && (
+          <div className={`zf-market-split ${resizingSplit ? "is-resizing" : ""}`.trim()}>
+            <AssetListPane
+              title={t("assets.tabWorkflows")}
               icon={<Workflow size={14} strokeWidth={1.5} />}
-              actions={
-                previewWf ? (
-                  <SegmentedControl<WorkflowPreviewTab>
-                    value={wfPreviewTab}
-                    onChange={setWfPreviewTab}
-                    options={[
-                      { value: "graph", label: "流程图", icon: <Workflow size={12} strokeWidth={1.5} /> },
-                      { value: "detail", label: "详情", icon: <Layers size={12} strokeWidth={1.5} /> },
-                      { value: "yaml", label: "YAML", icon: <FileCode2 size={12} strokeWidth={1.5} /> },
-                    ]}
+              panelClassName="zf-market-list-panel"
+              panelStyle={{ flex: `0 0 ${Math.round(leftPaneWidth)}px`, width: Math.round(leftPaneWidth) }}
+              bodyClassName="zf-market-list-body"
+              items={catalog.workflows}
+              query={wfQuery}
+              onQueryChange={setWfQuery}
+              searchPlaceholder="搜索工作流名称、ID 或标签"
+              matchesQuery={matchesWorkflowQuery}
+              originFilter={wfOriginFilter}
+              onOriginFilterChange={setWfOriginFilter}
+              getOrigin={getWorkflowOrigin}
+              getPluginId={(w) => resolveAssetPluginId(w.id, w.plugin_id)}
+              originLabels={originLabels}
+              emptyIcon={<Workflow size={18} strokeWidth={1.5} />}
+              emptyTitle="无匹配工作流"
+              renderItem={(w, origin) => {
+                const isSelected = previewWfKey === w.entry_key;
+                const readonly = w.readonly || isReadonlyOrigin(origin);
+                return (
+                  <ListItem
+                    key={w.entry_key}
+                    bordered
+                    selected={isSelected}
+                    onClick={() => void loadWorkflowPreview(w)}
+                    title={
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                        <span className="zf-truncate">{w.name}</span>
+                        <span className="zf-mono zf-text-2xs zf-text-faint" style={{ flexShrink: 0 }}>
+                          v{w.version}
+                        </span>
+                      </span>
+                    }
+                    subtitle={renderNamespacedId(w.id)}
+                    trailing={
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          disabled={!hasWorkspace}
+                          title={hasWorkspace ? "在当前项目中启动" : "请先添加项目"}
+                          onClick={() => void onInstantiate(w.id, w.version)}
+                        >
+                          <Play size={11} strokeWidth={1.5} /> 启动
+                        </Button>
+                        {readonly ? (
+                          <Lock size={12} strokeWidth={1.6} style={{ color: "var(--zf-text-faint)" }} />
+                        ) : (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            title="删除"
+                            aria-label="删除"
+                            onClick={() => setDeleteTarget(w)}
+                          >
+                            <Trash2 size={13} strokeWidth={1.5} />
+                          </Button>
+                        )}
+                      </div>
+                    }
                   />
-                ) : undefined
-              }
+                );
+              }}
             />
 
-            {previewWf ? (
-              <>
-                <div className="zf-market-preview-meta" style={{ alignItems: "center", padding: "8px 16px" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1, fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                    {previewDoc && (
-                      <span className="zf-tabular">
-                        {previewStats.taskCount} 任务
-                        {previewStats.subflowCount > 0 ? ` · ${previewStats.subflowCount} 子流程` : ""}
-                      </span>
-                    )}
-                    <span>·</span>
-                    <span>{previewWf.readonly ? "只读模板" : "可编辑"}</span>
-                  </div>
-                  {onOpenInStudio && (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => onOpenInStudio(previewWf.entry_key)}
+            <div
+              className={`zf-split-resizer ${resizingSplit ? "is-dragging" : ""}`.trim()}
+              role="separator"
+              aria-orientation="vertical"
+              title="拖拽调整宽度（双击重置）"
+              onMouseDown={handleResizeStart}
+              onDoubleClick={() => setLeftPaneWidth(360)}
+            />
+
+            <Panel className="zf-market-preview-panel">
+              <PanelHeader
+                title={previewWf ? previewWf.name : "预览"}
+                icon={<Workflow size={14} strokeWidth={1.5} />}
+                actions={
+                  previewWf ? (
+                    <SegmentedControl<WorkflowPreviewTab>
+                      value={wfPreviewTab}
+                      onChange={setWfPreviewTab}
+                      options={[
+                        { value: "graph", label: "流程图", icon: <Workflow size={12} strokeWidth={1.5} /> },
+                        { value: "detail", label: "详情", icon: <Layers size={12} strokeWidth={1.5} /> },
+                        { value: "yaml", label: "YAML", icon: <FileCode2 size={12} strokeWidth={1.5} /> },
+                      ]}
+                    />
+                  ) : undefined
+                }
+              />
+
+              {previewWf ? (
+                <>
+                  <div className="zf-market-preview-meta" style={{ alignItems: "center", padding: "8px 16px" }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        minWidth: 0,
+                        flex: 1,
+                        fontSize: "var(--zf-text-xs)",
+                        color: "var(--zf-text-muted)",
+                      }}
                     >
-                      <Workflow size={13} strokeWidth={1.5} />
-                      {previewWf.readonly ? "在工坊查看" : "在工坊编辑"}
-                    </Button>
-                  )}
-                </div>
+                      {previewDoc && (
+                        <span className="zf-tabular">
+                          {previewStats.taskCount} 任务
+                          {previewStats.subflowCount > 0 ? ` · ${previewStats.subflowCount} 子流程` : ""}
+                        </span>
+                      )}
+                      <span>·</span>
+                      <span>{previewWf.readonly ? "只读模板" : "可编辑"}</span>
+                    </div>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      {previewWf.plugin_id && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => handleInspectPlugin(previewWf.plugin_id!)}
+                        >
+                          <Package size={13} strokeWidth={1.5} /> {t("assets.viewPackage")}
+                        </Button>
+                      )}
+                      {onOpenInStudio && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => onOpenInStudio(previewWf.entry_key)}
+                        >
+                          <Workflow size={13} strokeWidth={1.5} />
+                          {previewWf.readonly ? "在工坊查看" : "在工坊编辑"}
+                        </Button>
+                      )}
+                    </div>
+                  </div>
 
-                <div className="zf-market-preview-body">
-                  {previewLoading && !previewYaml ? (
-                    <EmptyState icon={<Workflow size={18} />} title="正在加载工作流预览..." />
-                  ) : wfPreviewTab === "graph" ? (
-                    previewDoc ? (
-                      <WorkflowPreviewCanvas
-                        doc={previewDoc}
-                        layoutPositions={previewLayout}
-                        agents={agents}
-                        entryKey={previewWf.entry_key}
-                      />
-                    ) : (
-                      <EmptyState icon={<Workflow size={18} />} title="无法解析流程图结构" />
-                    )
-                  ) : wfPreviewTab === "detail" ? (
-                    <div className="zf-market-preview-detail">
-                      <div className="zf-market-detail-section">
-                        <div className="zf-market-detail-section-title">
-                          <Layers size={12} /> 基本信息
+                  <div className="zf-market-preview-body">
+                    {previewLoading && !previewYaml ? (
+                      <EmptyState icon={<Workflow size={18} />} title="正在加载工作流预览…" />
+                    ) : wfPreviewTab === "graph" ? (
+                      previewDoc ? (
+                        <WorkflowPreviewCanvas
+                          key={previewWf.entry_key}
+                          doc={previewDoc}
+                          layoutPositions={previewLayout}
+                          agents={agents}
+                          entryKey={previewWf.entry_key}
+                        />
+                      ) : (
+                        <EmptyState icon={<Workflow size={18} />} title="无法解析流程图结构" />
+                      )
+                    ) : wfPreviewTab === "detail" ? (
+                      <div className="zf-market-preview-detail">
+                        <div className="zf-market-detail-section">
+                          <div className="zf-market-detail-section-title">
+                            <Layers size={12} /> 基本信息
+                          </div>
+                          <div className="zf-market-detail-kv-grid">
+                            <div className="zf-market-detail-kv">
+                              <span className="zf-market-detail-k">命名空间 ID</span>
+                              <code className="zf-mono zf-market-detail-v">{previewWf.id}</code>
+                            </div>
+                            <div className="zf-market-detail-kv">
+                              <span className="zf-market-detail-k">版本</span>
+                              <code className="zf-mono zf-market-detail-v">{previewWf.version}</code>
+                            </div>
+                            <div className="zf-market-detail-kv">
+                              <span className="zf-market-detail-k">总编排 Agent</span>
+                              <span className="zf-market-detail-v">
+                                {resolvedOrchAgent
+                                  ? `${resolvedOrchAgent.name} (${resolvedOrchAgent.id})`
+                                  : orchAgentNorm}
+                              </span>
+                            </div>
+                            <div className="zf-market-detail-kv">
+                              <span className="zf-market-detail-k">来源类型</span>
+                              <span className="zf-market-detail-v">
+                                {sourceBadgeLabel(previewWf.source_kind, previewWf.plugin_id)}
+                              </span>
+                            </div>
+                          </div>
                         </div>
-                        <div className="zf-market-detail-kv-grid">
-                          <div className="zf-market-detail-kv">
-                            <span className="zf-market-detail-k">命名空间 ID</span>
-                            <code className="zf-mono zf-market-detail-v">{previewWf.id}</code>
-                          </div>
-                          <div className="zf-market-detail-kv">
-                            <span className="zf-market-detail-k">版本</span>
-                            <code className="zf-mono zf-market-detail-v">{previewWf.version}</code>
-                          </div>
-                          <div className="zf-market-detail-kv">
-                            <span className="zf-market-detail-k">总编排 Agent</span>
-                            <span className="zf-market-detail-v">
-                              {resolvedOrchAgent
-                                ? `${resolvedOrchAgent.name} (${resolvedOrchAgent.id})`
-                                : orchAgentNorm}
-                            </span>
-                          </div>
-                          <div className="zf-market-detail-kv">
-                            <span className="zf-market-detail-k">来源类型</span>
-                            <span className="zf-market-detail-v">
-                              {sourceBadgeLabel(previewWf.source_kind, previewWf.plugin_id)}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
 
-                      {previewWf.plugin_id && pluginMap.get(previewWf.plugin_id) && (() => {
-                        const p = pluginMap.get(previewWf.plugin_id)!;
-                        return (
+                        {previewWf.plugin_id && pluginMap.get(previewWf.plugin_id) && (() => {
+                          const p = pluginMap.get(previewWf.plugin_id)!;
+                          return (
+                            <div className="zf-market-detail-section">
+                              <div className="zf-market-detail-section-title">
+                                <Package size={12} /> 所属资产包清单
+                              </div>
+                              <div className="zf-asset-counts-row">
+                                <Badge variant="neutral">工作流 {p.workflow_count}</Badge>
+                                <Badge variant="neutral">智能体 {p.agent_count}</Badge>
+                                <Badge variant="neutral">技能 {p.skill_count}</Badge>
+                                <Badge variant="neutral">MCP {p.mcp_count}</Badge>
+                                <Badge variant="neutral">Hook {p.hook_count}</Badge>
+                                <Badge variant="neutral">模板 {p.template_count}</Badge>
+                              </div>
+                            </div>
+                          );
+                        })()}
+
+                        {previewDoc && previewDoc.inputs && Object.keys(previewDoc.inputs).length > 0 && (
                           <div className="zf-market-detail-section">
                             <div className="zf-market-detail-section-title">
-                              <Package size={12} /> 所属资产插件自包含清单
+                              <FileInput size={12} /> 输入参数 ({Object.keys(previewDoc.inputs).length})
                             </div>
-                            <div className="zf-asset-counts-row">
-                              <Badge variant="neutral">工作流 {p.workflow_count}</Badge>
-                              <Badge variant="neutral">智能体 {p.agent_count}</Badge>
-                              <Badge variant="neutral">Skill {p.skill_count}</Badge>
-                              <Badge variant="neutral">MCP {p.mcp_count}</Badge>
-                              <Badge variant="neutral">Hook {p.hook_count}</Badge>
-                              <Badge variant="neutral">模板 {p.template_count}</Badge>
-                            </div>
-                          </div>
-                        );
-                      })()}
-
-                      {previewDoc && previewDoc.inputs && Object.keys(previewDoc.inputs).length > 0 && (
-                        <div className="zf-market-detail-section">
-                          <div className="zf-market-detail-section-title">
-                            <FileInput size={12} /> 输入参数 ({Object.keys(previewDoc.inputs).length})
-                          </div>
-                          <div className="zf-market-inputs-list">
-                            {Object.entries(previewDoc.inputs).map(([k, spec]) => (
-                              <div key={k} className="zf-market-input-row">
-                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                                  <code className="zf-mono" style={{ fontWeight: 600 }}>{k}</code>
-                                  <Badge variant="neutral" mono>{spec.type || "string"}</Badge>
-                                  {spec.required && <Badge variant="warn">必填</Badge>}
+                            <div className="zf-market-inputs-list">
+                              {Object.entries(previewDoc.inputs).map(([k, spec]) => (
+                                <div key={k} className="zf-market-input-row">
+                                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                    <code className="zf-mono" style={{ fontWeight: 600 }}>{k}</code>
+                                    <Badge variant="neutral" mono>{spec.type || "string"}</Badge>
+                                    {spec.required && <Badge variant="warn">必填</Badge>}
+                                  </div>
+                                  {spec.label && <div className="zf-market-input-sub">{spec.label}</div>}
                                 </div>
-                                {spec.label && <div className="zf-market-input-sub">{spec.label}</div>}
-                              </div>
-                            ))}
+                              ))}
+                            </div>
                           </div>
-                        </div>
-                      )}
+                        )}
 
-                      {previewDoc && (
-                        <div className="zf-market-detail-section">
-                          <div className="zf-market-detail-section-title">
-                            <Workflow size={12} /> 阶段与节点结构
+                        {previewDoc && (
+                          <div className="zf-market-detail-section">
+                            <div className="zf-market-detail-section-title">
+                              <Workflow size={12} /> 阶段与节点结构
+                            </div>
+                            <NodeDetailList nodes={previewDoc.nodes ?? []} agents={agents} />
                           </div>
-                          <NodeDetailList nodes={previewDoc.nodes ?? []} agents={agents} />
-                        </div>
-                      )}
-                    </div>
-                  ) : previewYaml ? (
-                    <div className="zf-market-preview-yaml">
-                      <CodeBlock fill title={`${previewWf.id}@${previewWf.version}.zf.yaml`} language="yaml" code={previewYaml} />
-                    </div>
-                  ) : (
-                    <EmptyState icon={<FileCode2 size={18} />} title="暂无 YAML 内容" />
-                  )}
-                </div>
-              </>
-            ) : (
-              <PanelBody>
-                <EmptyState icon={<Workflow size={18} />} title="点击左侧工作流卡片即可预览" />
-              </PanelBody>
-            )}
-          </Panel>
-        </div>
-      ) : (
-        <div className={`zf-market-split ${resizingSplit ? "is-resizing" : ""}`.trim()}>
-          <Panel
-            className="zf-market-list-panel"
-            style={{ flex: `0 0 ${leftPaneWidth}px`, width: leftPaneWidth }}
-          >
-            <PanelHeader title="列表" icon={<Bot size={14} strokeWidth={1.5} />} />
-            <PanelBody className="zf-market-list-body">
-              {visibleAgents.length === 0 ? (
-                <EmptyState icon={<Bot size={18} strokeWidth={1.5} />} title="无匹配智能体" />
-              ) : (
-                visibleAgents.map((a) => {
-                  const isSelected = previewAgent?.id === a.id;
-                  return (
-                    <ListItem
-                      key={a.id}
-                      bordered
-                      selected={isSelected}
-                      onClick={() => setPreviewAgentId(a.id)}
-                      title={a.name}
-                      subtitle={
-                        <span className="zf-ns-chip zf-mono" title={a.id}>
-                          {a.namespace ? (
-                            <>
-                              <span className="zf-ns-prefix">{a.namespace}:</span>
-                              <span>{a.local_id}</span>
-                            </>
-                          ) : (
-                            a.id
-                          )}
-                        </span>
-                      }
-                      meta={
-                        <span className="zf-tabular">
-                          S:{a.skills.length} · M:{a.mcps.length} · H:{a.hooks_count}
-                        </span>
-                      }
-                      trailing={
-                        <Badge variant={a.role_kind === "orchestrator" ? "accent" : "neutral"}>
-                          {a.role_kind === "orchestrator" ? "编排" : "执行"}
-                        </Badge>
-                      }
-                      tags={
-                        a.readonly ? (
-                          <Badge variant="info">
-                            <Lock size={10} strokeWidth={1.5} /> 插件
-                          </Badge>
-                        ) : a.source_kind === "builtin" ? (
-                          <Badge variant="neutral">内置</Badge>
-                        ) : (
-                          <Badge variant="ok">自定义</Badge>
-                        )
-                      }
-                    />
-                  );
-                })
-              )}
-            </PanelBody>
-          </Panel>
-
-          <div
-            className={`zf-split-resizer ${resizingSplit ? "is-dragging" : ""}`.trim()}
-            role="separator"
-            aria-orientation="vertical"
-            title="拖拽调整宽度（双击重置）"
-            onMouseDown={handleResizeStart}
-            onDoubleClick={() => setLeftPaneWidth(360)}
-          />
-
-          <Panel className="zf-market-preview-panel">
-            <PanelHeader
-              title={previewAgent ? previewAgent.name : "预览"}
-              icon={<Bot size={14} strokeWidth={1.5} />}
-              actions={
-                previewAgent ? (
-                  <SegmentedControl<AgentPreviewTab>
-                    value={agentPreviewTab}
-                    onChange={setAgentPreviewTab}
-                    options={[
-                      { value: "detail", label: "详情", icon: <Layers size={12} strokeWidth={1.5} /> },
-                      { value: "prompt", label: "提示词", icon: <FileCode2 size={12} strokeWidth={1.5} /> },
-                    ]}
-                  />
-                ) : undefined
-              }
-            />
-            {previewAgent ? (
-              <>
-                <div className="zf-market-preview-meta" style={{ alignItems: "center", padding: "8px 16px" }}>
-                  <div className="zf-text-xs zf-text-muted zf-tabular">
-                    {previewAgent.role_kind === "orchestrator" ? "编排者" : "执行者"} ·{" "}
-                    {previewAgent.readonly ? "只读" : "可编辑"}
+                        )}
+                      </div>
+                    ) : previewYaml ? (
+                      <div className="zf-market-preview-yaml">
+                        <CodeBlock
+                          fill
+                          title={`${previewWf.id}@${previewWf.version}.zf.yaml`}
+                          language="yaml"
+                          code={previewYaml}
+                        />
+                      </div>
+                    ) : (
+                      <EmptyState icon={<FileCode2 size={18} />} title="暂无 YAML 内容" />
+                    )}
                   </div>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => setCloneDrawerAgent(previewAgent.profile)}
-                  >
-                    <Copy size={13} strokeWidth={1.5} /> 派生副本
-                  </Button>
-                </div>
+                </>
+              ) : (
+                <PanelBody>
+                  <EmptyState icon={<Workflow size={18} />} title="点击左侧工作流即可预览" />
+                </PanelBody>
+              )}
+            </Panel>
+          </div>
+        )}
 
-                <div className="zf-market-preview-body">
-                  {agentPreviewTab === "detail" ? (
-                    <div className="zf-market-preview-detail">
-                      <div className="zf-market-detail-section">
-                        <div className="zf-market-detail-section-title">
-                          <Bot size={12} /> 身份与执行配置
-                        </div>
-                        <div className="zf-market-detail-kv-grid">
-                          <div className="zf-market-detail-kv">
-                            <span className="zf-market-detail-k">命名空间 ID</span>
-                            <code className="zf-mono zf-market-detail-v">{previewAgent.id}</code>
-                          </div>
-                          <div className="zf-market-detail-kv">
-                            <span className="zf-market-detail-k">职责角色</span>
-                            <span className="zf-market-detail-v">
-                              {previewAgent.role_kind === "orchestrator" ? "编排者" : "执行者"}
-                            </span>
-                          </div>
-                          <div className="zf-market-detail-kv">
-                            <span className="zf-market-detail-k">默认 Runtime</span>
-                            <code className="zf-mono zf-market-detail-v">
-                              {previewAgent.runtime_id || "跟随会话"}
-                            </code>
-                          </div>
-                          <div className="zf-market-detail-kv">
-                            <span className="zf-market-detail-k">默认模型</span>
-                            <code className="zf-mono zf-market-detail-v">
-                              {previewAgent.model_id || "跟随会话"}
-                            </code>
-                          </div>
-                        </div>
-                      </div>
+        {section === "agents" && (
+          <AgentsView
+            agents={agents}
+            runtimeConfigs={runtimeConfigs}
+            sharedSkills={sharedSkills}
+            sharedMcps={sharedMcps}
+            onUpdated={onAgentsUpdated}
+            initialQuery={jumpQuery.agents}
+            initialOriginFilter={jumpOrigin.agents}
+            onInspectPlugin={handleInspectPlugin}
+          />
+        )}
 
-                      <div className="zf-market-detail-section">
-                        <div className="zf-market-detail-section-title">
-                          <ShieldCheck size={12} /> 工具权限与能力挂载
-                        </div>
-                        <div className="zf-asset-counts-row">
-                          <Badge variant={previewAgent.profile.tools_policy.allow_shell ? "ok" : "warn"}>
-                            Shell: {previewAgent.profile.tools_policy.allow_shell ? "允许" : "禁止"}
-                          </Badge>
-                          <Badge variant={previewAgent.profile.tools_policy.allow_file_write ? "ok" : "warn"}>
-                            写文件: {previewAgent.profile.tools_policy.allow_file_write ? "允许" : "禁止"}
-                          </Badge>
-                        </div>
-                        {previewAgent.skills.length > 0 && (
-                          <div className="zf-market-node-item-chips">
-                            <span className="zf-market-node-item-sublabel">Skills</span>
-                            {previewAgent.skills.map((s) => (
-                              <Badge key={s} variant="neutral" mono>{s}</Badge>
-                            ))}
-                          </div>
-                        )}
-                        {previewAgent.mcps.length > 0 && (
-                          <div className="zf-market-node-item-chips">
-                            <span className="zf-market-node-item-sublabel">MCP</span>
-                            {previewAgent.mcps.map((m) => (
-                              <Badge key={m} variant="neutral" mono>{m}</Badge>
-                            ))}
-                          </div>
-                        )}
-                        {previewAgent.profile.hooks.length > 0 && (
-                          <div className="zf-market-node-item-chips">
-                            <span className="zf-market-node-item-sublabel">Hooks</span>
-                            {previewAgent.profile.hooks.map((h) => (
-                              <Badge key={`${h.event}:${h.id}`} variant="info" mono>
-                                {h.event}:{h.id}
-                              </Badge>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="zf-market-preview-detail">
-                      <div className="zf-doc-surface" style={{ padding: 14 }}>
-                        <MarkdownContent content={previewAgent.profile.system_prompt || "(空)"} variant="document" />
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </>
-            ) : (
-              <PanelBody>
-                <EmptyState icon={<Bot size={18} />} title="点击左侧智能体卡片即可预览" />
-              </PanelBody>
-            )}
-          </Panel>
-        </div>
-      )}
+        {section === "skills" && (
+          <SkillsView
+            skills={sharedSkills}
+            onUpdated={onSharedSkillsUpdated}
+            isRemote={isRemote}
+            remoteLabel={remoteLabel}
+            initialQuery={jumpQuery.skills}
+            initialOriginFilter={jumpOrigin.skills}
+            onInspectPlugin={handleInspectPlugin}
+          />
+        )}
+
+        {section === "mcps" && (
+          <McpView
+            mcps={sharedMcps}
+            onUpdated={onSharedMcpsUpdated}
+            isRemote={isRemote}
+            initialQuery={jumpQuery.mcps}
+            initialOriginFilter={jumpOrigin.mcps}
+            onInspectPlugin={handleInspectPlugin}
+          />
+        )}
+
+        {section === "templates" && (
+          <TemplatesView
+            templates={catalog.templates}
+            onRefreshAssets={onRefreshAssets}
+            initialQuery={jumpQuery.templates}
+            initialOriginFilter={jumpOrigin.templates}
+            onInspectPlugin={handleInspectPlugin}
+          />
+        )}
+
+        {section === "packages" && (
+          <AssetPackagesView
+            catalog={catalog}
+            sharedSkills={sharedSkills}
+            sharedMcps={sharedMcps}
+            isRemote={isRemote}
+            remoteLabel={remoteLabel}
+            highlightPluginId={highlightPluginId}
+            onRefreshAssets={onRefreshAssets}
+            onJumpToAssetTab={handleJumpFromPackage}
+          />
+        )}
+      </div>
 
       {/* 删除自定义工作流确认 */}
       <Modal
@@ -1150,240 +900,23 @@ export function MarketView({
         title="删除自定义工作流"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setDeleteTarget(null)}>取消</Button>
-            <Button variant="danger" onClick={() => void handleConfirmDelete()}>删除</Button>
-          </>
-        }
-      >
-        <div style={{ fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
-          确定从资产集市删除自定义工作流{" "}
-          <strong className="zf-mono">{deleteTarget?.id}@{deleteTarget?.version}</strong>？
-        </div>
-      </Modal>
-
-      {/* 导入资产插件 */}
-      <Modal
-        open={importModalOpen}
-        onClose={() => setImportModalOpen(false)}
-        title="导入资产插件"
-        subtitle="支持 .zfw 插件包或含 zfw.toml 的目录"
-      >
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <Button variant="primary" size="md" disabled={exportBusy} onClick={() => void handlePickImport("file")}>
-            <Download size={14} strokeWidth={1.5} /> 导入 .zfw 插件包
-          </Button>
-          <Button variant="secondary" size="md" disabled={exportBusy} onClick={() => void handlePickImport("directory")}>
-            <FolderInput size={14} strokeWidth={1.5} /> 导入插件目录
-          </Button>
-        </div>
-      </Modal>
-
-      <Modal
-        open={overwriteConfirm !== null}
-        onClose={() => setOverwriteConfirm(null)}
-        title="确认覆盖已安装插件"
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => setOverwriteConfirm(null)}>取消</Button>
-            <Button
-              variant="primary"
-              disabled={exportBusy}
-              onClick={() => overwriteConfirm && void doImport(overwriteConfirm.sourcePath, true)}
-            >
-              覆盖升级
+            <Button variant="ghost" onClick={() => setDeleteTarget(null)}>
+              {t("common.cancel")}
+            </Button>
+            <Button variant="danger" onClick={() => void handleConfirmDelete()}>
+              {t("common.delete")}
             </Button>
           </>
         }
       >
         <div style={{ fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
-          {overwriteConfirm?.message}
+          确定删除自定义工作流{" "}
+          <strong className="zf-mono">
+            {deleteTarget?.id}@{deleteTarget?.version}
+          </strong>
+          ？
         </div>
       </Modal>
-
-      {/* 导出资产插件 Modal */}
-      <Modal
-        open={exportModalOpen}
-        onClose={() => !exportBusy && setExportModalOpen(false)}
-        title="导出自包含资产插件 (.zfw)"
-        subtitle="导出的 .zfw 包完整自包含 workflow / agent / skill / mcp / hook / template，可在任意 ZeroFlow 实例离线导入运行"
-        size="md"
-        footer={
-          <>
-            <Button variant="ghost" disabled={exportBusy} onClick={() => setExportModalOpen(false)}>取消</Button>
-            <Button
-              variant="primary"
-              disabled={exportBusy || (exportMode === "plugin" ? !exportPluginId : expWfIds.length + expAgentIds.length === 0)}
-              onClick={() =>
-                void (exportMode === "plugin" ? handleExecuteExportPlugin() : handleExecuteExportCustom())
-              }
-            >
-              <Upload size={13} /> {exportBusy ? "导出中..." : "选择保存路径并导出"}
-            </Button>
-          </>
-        }
-      >
-        <SegmentedControl<ExportModeTab>
-          fullWidth
-          value={exportMode}
-          onChange={setExportMode}
-          options={[
-            { value: "plugin", label: "导出已安装插件", icon: <Package size={12} /> },
-            { value: "custom", label: "自定义资产打包导出", icon: <Layers size={12} /> },
-          ]}
-        />
-
-        {exportMode === "plugin" ? (
-          <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 8 }}>
-            <Field label="选择资产插件">
-              <Select value={exportPluginId} onChange={(e) => setExportPluginId(e.target.value)}>
-                {catalog.plugins.map((p) => (
-                  <option key={p.plugin_id} value={p.plugin_id}>
-                    {p.name} ({p.plugin_id}@{p.version}) · {p.origin === "official" ? "官方" : "导入"}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-            {pluginMap.get(exportPluginId) && (() => {
-              const p = pluginMap.get(exportPluginId)!;
-              return (
-                <Card variant="subtle" padding="sm">
-                  <div className="zf-asset-counts-row">
-                    <Badge variant="neutral">工作流 {p.workflow_count}</Badge>
-                    <Badge variant="neutral">智能体 {p.agent_count}</Badge>
-                    <Badge variant="neutral">Skill {p.skill_count}</Badge>
-                    <Badge variant="neutral">MCP {p.mcp_count}</Badge>
-                    <Badge variant="neutral">Hook {p.hook_count}</Badge>
-                    <Badge variant="neutral">模板 {p.template_count}</Badge>
-                  </div>
-                </Card>
-              );
-            })()}
-          </div>
-        ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 8 }}>
-            <div className="zf-form-grid-2">
-              <Field label="插件名（命名空间前缀）">
-                <Input className="zf-mono" value={expId} onChange={(e) => setExpId(e.target.value)} placeholder="my-team-pack" />
-              </Field>
-              <Field label="版本">
-                <Input className="zf-mono" value={expVersion} onChange={(e) => setExpVersion(e.target.value)} placeholder="1.0.0" />
-              </Field>
-            </div>
-            <Field label="显示名称">
-              <Input
-                value={expName}
-                onChange={(e) => setExpName(e.target.value)}
-                placeholder="我的自包含资产插件"
-              />
-            </Field>
-            <Field label="简介">
-              <Textarea rows={2} value={expDesc} onChange={(e) => setExpDesc(e.target.value)} placeholder="导出后自动递归收集依赖的 Agent / Skill / MCP / Hook / 模板，确保自包含" />
-            </Field>
-
-            <Field label={`勾选工作流 (${expWfIds.length})`}>
-              <div className="zf-export-check-list">
-                {customWorkflowsForExport.length === 0 ? (
-                  <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>暂无本地自定义工作流</span>
-                ) : (
-                  customWorkflowsForExport.map((w) => (
-                    <div key={w.id} className="zf-export-check-row">
-                      <Checkbox
-                        checked={expWfIds.includes(w.id)}
-                        onChange={() => toggleId(setExpWfIds, w.id)}
-                        label={w.name}
-                      />
-                      <code className="zf-mono" style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>{w.id}@{w.version}</code>
-                    </div>
-                  ))
-                )}
-              </div>
-            </Field>
-
-            <Field label={`勾选智能体 (${expAgentIds.length})`}>
-              <div className="zf-export-check-list">
-                {customAgentsForExport.length === 0 ? (
-                  <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>暂无本地自定义智能体</span>
-                ) : (
-                  customAgentsForExport.map((a) => (
-                    <div key={a.id} className="zf-export-check-row">
-                      <Checkbox
-                        checked={expAgentIds.includes(a.id)}
-                        onChange={() => toggleId(setExpAgentIds, a.id)}
-                        label={a.name}
-                      />
-                      <code className="zf-mono" style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>{a.id}</code>
-                    </div>
-                  ))
-                )}
-              </div>
-            </Field>
-
-            {(customSkillsForExport.length > 0 || customMcpsForExport.length > 0) && (
-              <div className="zf-form-grid-2">
-                <Field label={`附加 Skill (${expSkillIds.length})`}>
-                  <div className="zf-export-check-list">
-                    {customSkillsForExport.map((s) => (
-                      <div key={s.id} className="zf-export-check-row">
-                        <Checkbox
-                          checked={expSkillIds.includes(s.id)}
-                          onChange={() => toggleId(setExpSkillIds, s.id)}
-                          label={s.name}
-                        />
-                      </div>
-                    ))}
-                  </div>
-                </Field>
-                <Field label={`附加 MCP (${expMcpIds.length})`}>
-                  <div className="zf-export-check-list">
-                    {customMcpsForExport.map((m) => (
-                      <div key={m.id} className="zf-export-check-row">
-                        <Checkbox
-                          checked={expMcpIds.includes(m.id)}
-                          onChange={() => toggleId(setExpMcpIds, m.id)}
-                          label={m.name}
-                        />
-                      </div>
-                    ))}
-                  </div>
-                </Field>
-              </div>
-            )}
-          </div>
-        )}
-      </Modal>
-
-      {/* 从插件智能体派生自定义智能体抽屉 */}
-      <InlineAgentDrawer
-        open={cloneDrawerAgent !== null}
-        mode="clone"
-        sourceAgent={cloneDrawerAgent}
-        runtimeConfigs={runtimeConfigs}
-        sharedSkills={sharedSkills}
-        sharedMcps={sharedMcps}
-        onClose={() => setCloneDrawerAgent(null)}
-        onSaved={(_saved, nextAgents) => {
-          onAgentsUpdated?.(nextAgents);
-          void onRefreshAssets();
-        }}
-      />
-
-      {isRemote && remotePickerMode && (
-        <RemotePathPickerModal
-          open={true}
-          onClose={() => setRemotePickerMode(null)}
-          mode={remotePickerMode}
-          title={
-            remotePickerMode === "directory"
-              ? "选择远端资产插件目录（含 zfw.toml）"
-              : "选择远端 .zfw 资产插件包"
-          }
-          hostLabel={remoteLabel ?? undefined}
-          onSelect={(picked) => {
-            setRemotePickerMode(null);
-            void doImport(picked);
-          }}
-        />
-      )}
     </div>
   );
 }

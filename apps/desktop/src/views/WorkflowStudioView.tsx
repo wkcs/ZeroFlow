@@ -1803,7 +1803,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                     },
                     {
                       value: "package",
-                      label: "包资产",
+                      label: "内嵌文件",
                       icon: <Package size={12} />,
                     },
                     {

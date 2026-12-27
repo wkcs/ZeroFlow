@@ -16,13 +16,13 @@ pub use assets::{
 pub use protocol::{dispatch_rpc, WireMessage, PROTOCOL_VERSION, RPC_FRAME_PREFIX};
 pub use service::{
     AgentProfileInput, ArtifactPreviewDto, AssetAgentDto, AssetMarketCatalogDto,
-    AssetPluginExportResultDto, AssetPluginSummaryDto, AssetWorkflowDto, ChatAttachmentInput,
-    ChatAttachmentPreviewDto, ExecuteOutcomeDto, ExportCustomAssetPluginInput, FlowDetailDto,
-    FsDirListingDto, FsEntryDto, FsFileContentDto, FsSearchHitDto, HookCapabilitiesDto,
-    HostInfoDto, MarketPublishParams, MergedConfigPreviewDto, ModelDescriptorDto, RecoveryDto,
-    RuntimeCapabilityDto, RuntimeCommandsResultDto, RuntimeConfigInput, RuntimeInfoDto,
-    RuntimeViewDto, SharedMcpInput, SlashCommandDescriptorDto, WorkflowValidationDto,
-    WorkspaceConfigInput,
+    AssetPluginExportResultDto, AssetPluginSummaryDto, AssetTemplateDto, AssetWorkflowDto,
+    ChatAttachmentInput, ChatAttachmentPreviewDto, ExecuteOutcomeDto, ExportCustomAssetPluginInput,
+    FlowDetailDto, FsDirListingDto, FsEntryDto, FsFileContentDto, FsSearchHitDto,
+    HookCapabilitiesDto, HostInfoDto, MarketPublishParams, MergedConfigPreviewDto,
+    ModelDescriptorDto, RecoveryDto, RuntimeCapabilityDto, RuntimeCommandsResultDto,
+    RuntimeConfigInput, RuntimeInfoDto, RuntimeViewDto, SharedMcpInput, SharedTemplateInput,
+    SlashCommandDescriptorDto, WorkflowValidationDto, WorkspaceConfigInput,
 };
 pub use state::{NotifyEventDto, WorkbenchBackend, WorkbenchEvent};
 pub use terminal::{PtyOpenResultDto, PtyOutputEventDto};

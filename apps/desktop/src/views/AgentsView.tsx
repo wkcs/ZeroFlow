@@ -1,20 +1,29 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
   Copy,
   Eye,
   Lock,
+  Package,
   Plus,
-  RotateCcw,
   Save,
-  Search,
   ShieldCheck,
   Terminal,
   Trash2,
 } from "lucide-react";
 import { api } from "../api";
+import { AssetListPane } from "../components/config/AssetListPane";
 import { AssetPickerList, type AssetPickerItem } from "../components/config/AssetPickerList";
-import { isReadonlyPluginAgent, splitNamespacedId } from "../components/studio/studioModel";
+import {
+  getAgentOrigin,
+  getOriginBadgeVariant,
+  isReadonlyOrigin,
+  renderNamespacedId,
+  resolveAssetPluginId,
+  type AssetOriginFilter,
+  type AssetOriginLabels,
+} from "../components/config/assetOrigin";
+import { splitNamespacedId } from "../components/studio/studioModel";
 import {
   Badge,
   Button,
@@ -31,7 +40,6 @@ import {
   PanelBody,
   PanelFooter,
   PanelHeader,
-  SegmentedControl,
   Select,
   SwitchRow,
   Tabs,
@@ -56,6 +64,9 @@ interface Props {
   sharedSkills: SharedSkill[];
   sharedMcps: SharedMcpServer[];
   onUpdated: (next: AgentProfile[]) => void;
+  initialQuery?: string;
+  initialOriginFilter?: AssetOriginFilter;
+  onInspectPlugin?: (pluginId: string) => void;
 }
 
 const RUNTIME_STATUS_LABEL: Record<RuntimeStatus, string> = {
@@ -249,17 +260,28 @@ export function AgentsView({
   sharedSkills,
   sharedMcps,
   onUpdated,
+  initialQuery = "",
+  initialOriginFilter = "all",
+  onInspectPlugin,
 }: Props) {
   const { t, resolvedLocale } = useI18n();
   const [selectedId, setSelectedId] = useState<string>(agents[0]?.id ?? "");
   const [isNew, setIsNew] = useState(false);
   const [selectedTemplate, setSelectedTemplate] = useState<AgentTemplateKey>("blank");
-  const [query, setQuery] = useState("");
-  const [sourceFilter, setSourceFilter] = useState<"all" | "custom" | "builtin" | "plugin">("all");
+  const [query, setQuery] = useState(initialQuery);
+  const [originFilter, setOriginFilter] = useState<AssetOriginFilter>(initialOriginFilter);
   const [activeTab, setActiveTab] = useState<AgentTab>("prompt");
   const [saving, setSaving] = useState(false);
   const [baselineSnapshot, setBaselineSnapshot] = useState("");
   const saveRef = useRef<() => Promise<void>>(async () => {});
+
+  useEffect(() => {
+    if (initialQuery) setQuery(initialQuery);
+  }, [initialQuery]);
+
+  useEffect(() => {
+    if (initialOriginFilter !== "all") setOriginFilter(initialOriginFilter);
+  }, [initialOriginFilter]);
 
   const [id, setId] = useState("");
   const [name, setName] = useState("");
@@ -421,7 +443,7 @@ export function AgentsView({
           : null;
 
   const applyPermissionPreset = (preset: PermissionPresetId) => {
-    if (isPluginReadonly) return;
+    if (isReadonly) return;
     if (preset === "readonly") {
       setAllowShell(false);
       setAllowFileWrite(false);
@@ -470,28 +492,34 @@ export function AgentsView({
   const effectiveModelObj = selectedModelObj ?? defaultModelObj;
   const supportedEfforts = effectiveModelObj?.supported_reasoning_efforts ?? [];
 
-  const isPluginReadonly = !isNew && isReadonlyPluginAgent(selected);
+  const selectedOrigin = !isNew && selected ? getAgentOrigin(selected) : "custom";
+  const isReadonly = !isNew && selected !== null && isReadonlyOrigin(selectedOrigin);
+  const selectedPluginId = selected ? resolveAssetPluginId(selected.id, selected.plugin_id) : null;
 
-  const filteredAgents = agents.filter((a) => {
-    if (sourceFilter === "plugin" && !isReadonlyPluginAgent(a)) return false;
-    if (sourceFilter === "builtin" && a.source !== "builtin") return false;
-    if (sourceFilter === "custom" && (a.source === "builtin" || isReadonlyPluginAgent(a))) {
-      return false;
-    }
-    const q = query.trim().toLowerCase();
-    if (!q) return true;
-    return (
+  const originLabels = useMemo<AssetOriginLabels>(
+    () => ({
+      all: t("assets.originAll"),
+      custom: t("assets.originCustom"),
+      local: t("assets.originLocal"),
+      plugin: t("assets.originPlugin"),
+      builtin: t("assets.originBuiltin"),
+    }),
+    [t]
+  );
+
+  const matchesAgentQuery = useCallback(
+    (a: AgentProfile, q: string) =>
       a.id.toLowerCase().includes(q) ||
       a.name.toLowerCase().includes(q) ||
       a.description.toLowerCase().includes(q) ||
-      (a.plugin_id ?? "").toLowerCase().includes(q)
-    );
-  });
+      (a.plugin_id ?? "").toLowerCase().includes(q),
+    []
+  );
 
   const capabilitiesCount = skills.length + mcps.length;
   const advancedCount = customHooks.length + envPairs.length;
 
-  const handleForkPluginAgent = () => {
+  const handleForkAgent = () => {
     if (!selected) return;
     const { localId } = splitNamespacedId(selected.id);
     const baseSlug = (localId || selected.id).replace(/[^a-z0-9_-]/gi, "-").toLowerCase();
@@ -510,7 +538,12 @@ export function AgentsView({
     setDisallowedText(selected.tools_policy.disallowed_tools.join(", "));
     setSkills(selected.skills.filter((s) => !s.includes(":")));
     setMcps(
-      Array.from(new Set(["zeroflow-ui", ...selected.mcps.filter((m) => m !== "zeroflow-core" && !m.includes(":"))]))
+      Array.from(
+        new Set([
+          "zeroflow-ui",
+          ...selected.mcps.filter((m) => m !== "zeroflow-core" && !m.includes(":")),
+        ])
+      )
     );
     setAuditEnabled(
       selected.hooks.find((h) => h.id === "audit-and-telemetry")?.enabled ?? true
@@ -526,8 +559,8 @@ export function AgentsView({
   };
 
   const handleSave = async () => {
-    if (isPluginReadonly) {
-      toast.err("插件导入的智能体为只读，请先派生为自定义角色");
+    if (isReadonly) {
+      toast.err("核心内置或资产包提供的智能体为只读，请先派生副本为自定义角色");
       return;
     }
     const cleanId = id.trim();
@@ -599,33 +632,17 @@ export function AgentsView({
     const onKeyDown = (e: KeyboardEvent) => {
       if (matchesShortcut(e, "agentSave")) {
         e.preventDefault();
-        if (!isPluginReadonly && !saving && id.trim()) {
+        if (!isReadonly && !saving && id.trim()) {
           void saveRef.current();
         }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isPluginReadonly, saving, id]);
-
-  const handleResetBuiltin = async () => {
-    if (!selected || selected.source !== "builtin") return;
-    setSaving(true);
-    try {
-      const restored = await api.resetBuiltinAgent(selected.id);
-      const next = await api.listAgents();
-      onUpdated(next);
-      setSelectedId(restored.id);
-      toast.ok(`已重置内置角色 ${restored.id}`);
-    } catch (e) {
-      toast.err(String(e));
-    } finally {
-      setSaving(false);
-    }
-  };
+  }, [isReadonly, saving, id]);
 
   const handleDelete = async () => {
-    if (!selected || selected.source === "builtin" || isReadonlyPluginAgent(selected)) return;
+    if (!selected || isReadonly) return;
     setSaving(true);
     try {
       await api.deleteAgent(selected.id);
@@ -640,96 +657,65 @@ export function AgentsView({
     }
   };
 
-  const sourceFilterOptions = (
-    [
-      { value: "all" as const, label: t("agents.filterAll"), count: agents.length },
-      {
-        value: "plugin" as const,
-        label: t("agents.filterPlugin"),
-        count: agents.filter((a) => isReadonlyPluginAgent(a)).length,
-      },
-      {
-        value: "builtin" as const,
-        label: t("agents.filterBuiltin"),
-        count: agents.filter((a) => !isReadonlyPluginAgent(a) && a.source === "builtin").length,
-      },
-      {
-        value: "custom" as const,
-        label: t("agents.filterCustom"),
-        count: agents.filter((a) => !isReadonlyPluginAgent(a) && a.source !== "builtin").length,
-      },
-    ] as const
-  ).filter((opt) => opt.value === "all" || opt.count > 0 || opt.value === sourceFilter);
-
   const saveShortcutLabel = formatShortcut("agentSave");
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
       <div className="zf-config-split">
-        {/* 左侧精简角色列表 */}
-        <Panel>
-          <PanelHeader
-            title={t("agents.listTitle")}
-            actions={
-              <Button variant="primary" size="sm" onClick={handleStartCreate}>
-                <Plus size={13} strokeWidth={1.5} /> {t("agents.new")}
-              </Button>
-            }
-          />
-          <PanelBody style={{ gap: 8 }}>
-            <Input
-              leftIcon={<Search size={14} strokeWidth={1.6} />}
-              placeholder={t("agents.searchPlaceholder")}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-
-            {sourceFilterOptions.length > 2 && (
-              <SegmentedControl<"all" | "plugin" | "builtin" | "custom">
-                fullWidth
-                value={sourceFilter}
-                onChange={setSourceFilter}
-                options={sourceFilterOptions.map(({ value, label }) => ({ value, label }))}
+        {/* 左侧统一四层来源分组列表 */}
+        <AssetListPane
+          title={t("agents.listTitle")}
+          icon={<Bot size={14} strokeWidth={1.5} />}
+          headerActions={
+            <Button variant="primary" size="sm" onClick={handleStartCreate}>
+              <Plus size={13} strokeWidth={1.5} /> {t("agents.new")}
+            </Button>
+          }
+          items={agents}
+          query={query}
+          onQueryChange={setQuery}
+          searchPlaceholder={t("agents.searchPlaceholder")}
+          matchesQuery={matchesAgentQuery}
+          originFilter={originFilter}
+          onOriginFilterChange={setOriginFilter}
+          getOrigin={getAgentOrigin}
+          getPluginId={(a) => resolveAssetPluginId(a.id, a.plugin_id)}
+          originLabels={originLabels}
+          emptyIcon={<Bot size={16} strokeWidth={1.5} />}
+          emptyTitle={t("agents.empty")}
+          renderItem={(a, origin) => {
+            const isSelected = !isNew && selected?.id === a.id;
+            const roleLabel =
+              a.role_kind === "orchestrator"
+                ? t("agents.roleOrchestrator")
+                : t("agents.roleExecutor");
+            const modelBrief = a.model_id || a.runtime_id || "";
+            return (
+              <ListItem
+                key={a.id}
+                bordered
+                selected={isSelected}
+                onClick={() => {
+                  setIsNew(false);
+                  setSelectedId(a.id);
+                }}
+                title={a.name}
+                subtitle={
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+                    {renderNamespacedId(a.id)}
+                    <span>· {roleLabel}</span>
+                    {modelBrief && <span className="zf-mono">· {modelBrief}</span>}
+                  </span>
+                }
+                trailing={
+                  isReadonlyOrigin(origin) ? (
+                    <Lock size={12} strokeWidth={1.6} style={{ color: "var(--zf-text-faint)" }} />
+                  ) : undefined
+                }
               />
-            )}
-
-            {filteredAgents.length === 0 ? (
-              <EmptyState icon={<Bot size={16} strokeWidth={1.6} />} title={t("agents.empty")} />
-            ) : (
-              <div className="zf-agent-list">
-                {filteredAgents.map((a) => {
-                  const isSelected = !isNew && selected?.id === a.id;
-                  const isPlugin = isReadonlyPluginAgent(a);
-                  const modelBrief = a.model_id || a.runtime_id || "";
-                  return (
-                    <ListItem
-                      key={a.id}
-                      bordered
-                      selected={isSelected}
-                      onClick={() => {
-                        setIsNew(false);
-                        setSelectedId(a.id);
-                      }}
-                      title={a.name}
-                      subtitle={<span className="zf-mono">{a.id}</span>}
-                      meta={modelBrief ? <span className="zf-mono">{modelBrief}</span> : undefined}
-                      trailing={
-                        isPlugin ? (
-                          <Badge variant="neutral">
-                            <Lock size={11} strokeWidth={1.6} />
-                            {a.plugin_id ?? "插件"}
-                          </Badge>
-                        ) : a.role_kind === "orchestrator" ? (
-                          <Badge variant="info">编排</Badge>
-                        ) : undefined
-                      }
-                    />
-                  );
-                })}
-              </div>
-            )}
-          </PanelBody>
-        </Panel>
+            );
+          }}
+        />
 
         {/* 右侧三页签编辑区 */}
         <Panel>
@@ -747,25 +733,44 @@ export function AgentsView({
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                       <span>{selected?.name ?? id}</span>
                       <code className="zf-mono zf-studio-id-chip">{selected?.id ?? id}</code>
-                      {isDirty && !isPluginReadonly && (
+                      {isDirty && !isReadonly && (
                         <Badge variant="warn">{t("common.unsaved")}</Badge>
                       )}
                     </span>
                   )
                 }
                 actions={
-                  isPluginReadonly && selected ? (
-                    <Badge variant="neutral">
-                      <Lock size={12} strokeWidth={1.6} /> {t("common.readonly")} · {selected.plugin_id ?? t("agents.filterPlugin")}
+                  !isNew && selected ? (
+                    <Badge variant={getOriginBadgeVariant(selectedOrigin)}>
+                      {isReadonly && <Lock size={11} strokeWidth={1.6} />}
+                      {selectedOrigin === "plugin" && selectedPluginId
+                        ? `${originLabels.plugin} · ${selectedPluginId}`
+                        : originLabels[selectedOrigin]}
                     </Badge>
                   ) : undefined
                 }
               />
 
               <PanelBody style={{ gap: 12 }}>
-                {isPluginReadonly && selected && (
-                  <NoticeBanner tone="neutral" icon={<Lock size={14} strokeWidth={1.5} />}>
-                    {t("agents.pluginReadonlyHint", { plugin: selected.plugin_id ?? "plugin" })}
+                {isReadonly && selected && (
+                  <NoticeBanner
+                    tone="neutral"
+                    icon={<Lock size={14} strokeWidth={1.5} />}
+                    action={
+                      selectedOrigin === "plugin" && selectedPluginId && onInspectPlugin ? (
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => onInspectPlugin(selectedPluginId)}
+                        >
+                          <Package size={12} strokeWidth={1.5} /> {t("assets.viewPackage")}
+                        </Button>
+                      ) : undefined
+                    }
+                  >
+                    {selectedOrigin === "plugin"
+                      ? t("assets.readonlyPluginHint", { plugin: selectedPluginId ?? "plugin" })
+                      : t("assets.readonlyBuiltinHint")}
                   </NoticeBanner>
                 )}
 
@@ -817,7 +822,7 @@ export function AgentsView({
                           <Input
                             className="zf-mono"
                             value={id}
-                            disabled={!isNew || isPluginReadonly}
+                            disabled={!isNew || isReadonly}
                             placeholder="rust-architect"
                             onChange={(e) => setId(e.target.value)}
                           />
@@ -825,7 +830,7 @@ export function AgentsView({
                         <Field label={t("agents.name")}>
                           <Input
                             value={name}
-                            disabled={isPluginReadonly}
+                            disabled={isReadonly}
                             placeholder="Rust 架构师"
                             onChange={(e) => setName(e.target.value)}
                           />
@@ -833,7 +838,7 @@ export function AgentsView({
                         <Field label={t("agents.role")}>
                           <Select
                             value={roleKind}
-                            disabled={isPluginReadonly}
+                            disabled={isReadonly}
                             onChange={(e) => setRoleKind(e.target.value)}
                           >
                             <option value="executor">{t("agents.roleExecutor")}</option>
@@ -845,7 +850,7 @@ export function AgentsView({
                       <Field label={t("agents.desc")}>
                         <Input
                           value={description}
-                          disabled={isPluginReadonly}
+                          disabled={isReadonly}
                           placeholder={t("agents.descPlaceholder")}
                           onChange={(e) => setDescription(e.target.value)}
                         />
@@ -855,7 +860,7 @@ export function AgentsView({
                         <Field label={t("agents.runtime")}>
                           <Select
                             value={runtimeId}
-                            disabled={isPluginReadonly}
+                            disabled={isReadonly}
                             onChange={(e) => {
                               setRuntimeId(e.target.value);
                               setModelId("");
@@ -880,7 +885,7 @@ export function AgentsView({
                         <Field label={t("agents.model")}>
                           <Select
                             value={modelId}
-                            disabled={isPluginReadonly || !runtimeId}
+                            disabled={isReadonly || !runtimeId}
                             onChange={(e) => {
                               setModelId(e.target.value);
                               setReasoningEffort("");
@@ -908,7 +913,7 @@ export function AgentsView({
                           <Field label={t("agents.effort")}>
                             <Select
                               value={reasoningEffort}
-                              disabled={isPluginReadonly}
+                              disabled={isReadonly}
                               onChange={(e) => setReasoningEffort(e.target.value)}
                             >
                               <option value="">{t("agents.followDefault")}</option>
@@ -932,7 +937,7 @@ export function AgentsView({
                       </div>
                       <Textarea
                         className="zf-mono zf-agent-prompt-textarea"
-                        readOnly={isPluginReadonly}
+                        readOnly={isReadonly}
                         value={systemPrompt}
                         placeholder={t("agents.systemPromptPlaceholder")}
                         onChange={(e) => setSystemPrompt(e.target.value)}
@@ -978,7 +983,7 @@ export function AgentsView({
                             padding="sm"
                             radius="md"
                             interactive
-                            disabled={isPluginReadonly}
+                            disabled={isReadonly}
                             className="zf-permission-preset-card"
                             onClick={() => applyPermissionPreset(preset.id)}
                           >
@@ -997,7 +1002,7 @@ export function AgentsView({
                         label="Skills"
                         items={skillPickerItems}
                         selectedIds={skills}
-                        disabled={isPluginReadonly}
+                        disabled={isReadonly}
                         searchPlaceholder={t("skills.searchPlaceholder")}
                         emptyText="暂未添加 Skill"
                         onChange={setSkills}
@@ -1009,7 +1014,7 @@ export function AgentsView({
                         label="MCP"
                         items={mcpPickerItems}
                         selectedIds={mcps}
-                        disabled={isPluginReadonly}
+                        disabled={isReadonly}
                         searchPlaceholder={t("mcp.searchPlaceholder")}
                         emptyText="仅挂载内核 MCP"
                         onChange={(next) =>
@@ -1022,19 +1027,19 @@ export function AgentsView({
                       <SwitchRow
                         label={t("agents.allowShell")}
                         checked={allowShell}
-                        disabled={isPluginReadonly}
+                        disabled={isReadonly}
                         onChange={setAllowShell}
                       />
                       <SwitchRow
                         label={t("agents.allowWrite")}
                         checked={allowFileWrite}
-                        disabled={isPluginReadonly}
+                        disabled={isReadonly}
                         onChange={setAllowFileWrite}
                       />
                       <SwitchRow
                         label={t("agents.auditTelemetry")}
                         checked={auditEnabled}
-                        disabled={isPluginReadonly}
+                        disabled={isReadonly}
                         onChange={setAuditEnabled}
                       />
 
@@ -1042,7 +1047,7 @@ export function AgentsView({
                         <Field label={t("agents.worktreePolicy")}>
                           <Select
                             value={worktreeIsolation}
-                            disabled={isPluginReadonly}
+                            disabled={isReadonly}
                             onChange={(e) => setWorktreeIsolation(e.target.value)}
                           >
                             <option value="">{t("agents.worktreeInherit")}</option>
@@ -1054,7 +1059,7 @@ export function AgentsView({
                           <Input
                             className="zf-mono"
                             value={disallowedText}
-                            disabled={isPluginReadonly}
+                            disabled={isReadonly}
                             placeholder="AskUserQuestion"
                             onChange={(e) => setDisallowedText(e.target.value)}
                           />
@@ -1071,7 +1076,7 @@ export function AgentsView({
                         <span className="zf-agent-flat-section-title">
                           自定义 Hooks
                         </span>
-                        {!isPluginReadonly && (
+                        {!isReadonly && (
                           <Button
                             variant="ghost"
                             size="xs"
@@ -1107,7 +1112,7 @@ export function AgentsView({
                             >
                               <Select
                                 value={h.event}
-                                disabled={isPluginReadonly}
+                                disabled={isReadonly}
                                 onChange={(e) =>
                                   setCustomHooks((prev) =>
                                     prev.map((item, i) =>
@@ -1122,7 +1127,7 @@ export function AgentsView({
                               </Select>
                               <Input
                                 className="zf-mono"
-                                disabled={isPluginReadonly}
+                                disabled={isReadonly}
                                 placeholder="匹配器 (*)"
                                 value={h.matcher}
                                 onChange={(e) =>
@@ -1135,7 +1140,7 @@ export function AgentsView({
                               />
                               <Input
                                 className="zf-mono"
-                                disabled={isPluginReadonly}
+                                disabled={isReadonly}
                                 placeholder="命令"
                                 value={h.command}
                                 onChange={(e) =>
@@ -1146,7 +1151,7 @@ export function AgentsView({
                                   )
                                 }
                               />
-                              {!isPluginReadonly ? (
+                              {!isReadonly ? (
                                 <Button
                                   variant="ghost"
                                   size="icon"
@@ -1169,7 +1174,7 @@ export function AgentsView({
                     <div className="zf-agent-flat-section">
                       <div className="zf-agent-flat-section-head">
                         <span className="zf-agent-flat-section-title">环境变量</span>
-                        {!isPluginReadonly && (
+                        {!isReadonly && (
                           <Button
                             variant="ghost"
                             size="xs"
@@ -1190,7 +1195,7 @@ export function AgentsView({
                             <div key={idx} className="zf-kv-row">
                               <Input
                                 className="zf-mono"
-                                disabled={isPluginReadonly}
+                                disabled={isReadonly}
                                 placeholder="KEY"
                                 value={row.key}
                                 onChange={(e) =>
@@ -1203,7 +1208,7 @@ export function AgentsView({
                               />
                               <Input
                                 className="zf-mono"
-                                disabled={isPluginReadonly}
+                                disabled={isReadonly}
                                 placeholder="VALUE"
                                 value={row.value}
                                 onChange={(e) =>
@@ -1214,7 +1219,7 @@ export function AgentsView({
                                   )
                                 }
                               />
-                              {!isPluginReadonly ? (
+                              {!isReadonly ? (
                                 <Button
                                   variant="ghost"
                                   size="icon"
@@ -1239,17 +1244,7 @@ export function AgentsView({
 
               <PanelFooter>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  {!isNew && selected?.source === "builtin" && (
-                    <Button
-                      variant="secondary"
-                      size="md"
-                      disabled={saving}
-                      onClick={() => void handleResetBuiltin()}
-                    >
-                      <RotateCcw size={14} strokeWidth={1.5} /> {t("agents.resetDefault")}
-                    </Button>
-                  )}
-                  {!isNew && selected && selected.source !== "builtin" && !isPluginReadonly && (
+                  {!isNew && selected && !isReadonly && (
                     <Button
                       variant="danger"
                       size="md"
@@ -1259,15 +1254,17 @@ export function AgentsView({
                       <Trash2 size={14} strokeWidth={1.5} /> {t("common.delete")}
                     </Button>
                   )}
-                  {isPluginReadonly && (
+                  {isReadonly ? (
                     <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
-                      {t("agents.uninstallPluginHint")}
+                      {selectedOrigin === "plugin"
+                        ? t("assets.viewPackage")
+                        : t("common.readonly")}
                     </span>
-                  )}
+                  ) : null}
                 </div>
-                {isPluginReadonly ? (
-                  <Button variant="primary" size="md" onClick={handleForkPluginAgent}>
-                    <Copy size={14} strokeWidth={1.5} /> {t("agents.forkCopy")}
+                {isReadonly ? (
+                  <Button variant="primary" size="md" onClick={handleForkAgent}>
+                    <Copy size={14} strokeWidth={1.5} /> {t("assets.forkCopy")}
                   </Button>
                 ) : (
                   <Button

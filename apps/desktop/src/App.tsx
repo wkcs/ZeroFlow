@@ -5,6 +5,7 @@ import {
   Activity,
   Archive,
   ArchiveRestore,
+  Blocks,
   CheckSquare,
   Command,
   Folder,
@@ -20,7 +21,6 @@ import {
   Settings,
   Settings2,
   SlidersHorizontal,
-  Store,
   Terminal,
   Trash2,
   Workflow,
@@ -86,7 +86,7 @@ import type {
 import { ApprovalCenterView } from "./views/ApprovalCenterView";
 import { ControlTowerView } from "./views/ControlTowerView";
 import { FlowDetailView } from "./views/FlowDetailView";
-import { MarketView } from "./views/MarketView";
+import { MarketView, type AssetsSection } from "./views/MarketView";
 import { OpsConsoleView } from "./views/OpsConsoleView";
 import { SettingsView } from "./views/SettingsView";
 import {
@@ -164,6 +164,7 @@ export function App() {
   const [remoteDirPickerOpen, setRemoteDirPickerOpen] = useState(false);
 
   const [tab, setTab] = useState<Tab>("tower");
+  const [marketSection, setMarketSection] = useState<AssetsSection>("workflows");
   const [studioDirty, setStudioDirty] = useState(false);
   const [studioTargetEntryKey, setStudioTargetEntryKey] = useState<string | null>(null);
   const [studioDraftYaml, setStudioDraftYaml] = useState<string | null>(null);
@@ -230,6 +231,7 @@ export function App() {
   const [assetCatalog, setAssetCatalog] = useState<AssetMarketCatalog>({
     workflows: [],
     agents: [],
+    templates: [],
     plugins: [],
   });
   const [runtimeConfigs, setRuntimeConfigs] = useState<RuntimeView[]>([]);
@@ -969,7 +971,7 @@ export function App() {
               onClick={() => runWithStudioGuard(() => setTab("market"))}
             >
               <span className="zf-nav-item-main">
-                <Store size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
+                <Blocks size={16} strokeWidth={1.5} style={{ flexShrink: 0 }} />
                 {!sidebarCollapsed && <span className="zf-nav-label">{t("nav.market")}</span>}
               </span>
             </button>
@@ -1532,6 +1534,7 @@ export function App() {
           {tab === "market" && (
             <div key="market" className="zf-view-enter">
             <MarketView
+              initialSection={marketSection}
               catalog={assetCatalog}
               agents={agents}
               runtimeConfigs={runtimeConfigs}
@@ -1550,6 +1553,8 @@ export function App() {
                 setTab("studio");
               }}
               onAgentsUpdated={setAgents}
+              onSharedSkillsUpdated={setSharedSkills}
+              onSharedMcpsUpdated={setSharedMcps}
             />
             </div>
           )}
@@ -1559,15 +1564,12 @@ export function App() {
             <SettingsView
               runtimeConfigs={runtimeConfigs}
               onRuntimeConfigsUpdated={setRuntimeConfigs}
-              agents={agents}
-              onAgentsUpdated={setAgents}
-              sharedSkills={sharedSkills}
-              onSharedSkillsUpdated={setSharedSkills}
-              sharedMcps={sharedMcps}
-              onSharedMcpsUpdated={setSharedMcps}
               plugins={plugins}
               onPluginsUpdated={setPlugins}
-              onAssetsChanged={refreshAllAssetsAndPlugins}
+              onOpenAssetPackages={() => {
+                setMarketSection("packages");
+                setTab("market");
+              }}
               isRemote={isRemote}
               remoteLabel={remoteLabel}
               onOpenOnboarding={() => setOnboardingOpen(true)}

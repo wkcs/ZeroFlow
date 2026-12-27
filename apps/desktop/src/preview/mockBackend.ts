@@ -16,6 +16,7 @@ import type {
   AssetMarketCatalog,
   AssetPluginExportResult,
   AssetPluginSummary,
+  AssetTemplate,
   AutonomyProfile,
   ChatAttachmentPreview,
   ChatAttachmentUpload,
@@ -63,6 +64,7 @@ import type {
   SharedMcpInput,
   SharedMcpServer,
   SharedSkill,
+  SharedTemplateInput,
   StudioCopilotChatRequest,
   StudioCopilotChatResponse,
   StudioCopilotDeltaPayload,
@@ -2202,6 +2204,248 @@ function storeMockChatAttachments(flowId: string, uploaded: ChatAttachmentUpload
   });
 }
 
+const mockCustomTemplates: AssetTemplate[] = [
+  {
+    id: "prd",
+    local_id: "prd",
+    name: "产品需求规格说明书 (PRD)",
+    description: "标准特性研发的需求背景、用户场景与验收标准模板",
+    rel_path: "templates/prd.md",
+    source_kind: "custom",
+    plugin_id: null,
+    plugin_name: null,
+    namespace: null,
+    readonly: false,
+    content_md: `---
+title: 产品需求规格说明书 (PRD)
+description: 标准特性研发的需求背景、用户场景与验收标准模板
+zf_template:
+  required_frontmatter: [title, status]
+  required_sections:
+    - "## 1. 背景与目标"
+    - "## 2. 验收标准"
+---
+
+# 产品需求规格说明书
+
+## 1. 背景与目标
+
+## 2. 验收标准
+- [ ] 核心主路径通过端到端验收
+`,
+    required_frontmatter: ["title", "status"],
+    required_sections: ["## 1. 背景与目标", "## 2. 验收标准"],
+    source_path: "~/.zeroflow/templates/prd.md",
+    updated_at: new Date().toISOString(),
+  },
+];
+
+const MOCK_PLUGIN_TEMPLATES: AssetTemplate[] = [
+  {
+    id: "superpowers:design-spec",
+    local_id: "design-spec",
+    name: "设计规格说明书",
+    description: "背景意图、非目标、方案对比、架构设计与 WHEN/THEN 场景",
+    rel_path: "templates/design-spec.md",
+    source_kind: "official_plugin",
+    plugin_id: "superpowers",
+    plugin_name: "Superpowers 工程研发交付流",
+    namespace: "superpowers",
+    readonly: true,
+    content_md: `---
+title: 设计规格说明书
+status: draft
+---
+# 设计规格说明书
+
+## 1. 背景意图与目标（Why & Goals）
+
+## 2. 非目标与反目标（Non-Goals & Anti-Goals）
+
+## 3. 约束与现状勘查
+
+## 4. 方案对比与推荐决策（Approaches）
+| 方案 | 做法摘要 | 优势 | 代价/风险 | 结论 |
+| --- | --- | --- | --- | --- |
+
+## 5. 架构与接口设计
+
+## 6. 关键行为场景（WHEN / THEN）
+- **WHEN** ... **THEN** ...
+`,
+    required_frontmatter: [],
+    required_sections: [],
+    source_path: "~/.zeroflow/workflows/superpowers/6.0.0/templates/design-spec.md",
+    updated_at: new Date().toISOString(),
+  },
+  {
+    id: "superpowers:impl-plan",
+    local_id: "impl-plan",
+    name: "实施计划书",
+    description: "拆解原子任务、依赖关系、验证命令与回滚策略",
+    rel_path: "templates/impl-plan.md",
+    source_kind: "official_plugin",
+    plugin_id: "superpowers",
+    plugin_name: "Superpowers 工程研发交付流",
+    namespace: "superpowers",
+    readonly: true,
+    content_md: `---
+title: 实施计划书
+status: draft
+---
+# 实施计划书
+
+## 1. 任务清单与执行顺序
+
+## 2. 关键文件改动范围
+
+## 3. 自动化测试与验证命令
+`,
+    required_frontmatter: [],
+    required_sections: [],
+    source_path: "~/.zeroflow/workflows/superpowers/6.0.0/templates/impl-plan.md",
+    updated_at: new Date().toISOString(),
+  },
+  {
+    id: "superpowers:review-report",
+    local_id: "review-report",
+    name: "代码审查报告",
+    description: "按阻塞/建议/提示分级的结构化代码审查结论",
+    rel_path: "templates/review-report.md",
+    source_kind: "official_plugin",
+    plugin_id: "superpowers",
+    plugin_name: "Superpowers 工程研发交付流",
+    namespace: "superpowers",
+    readonly: true,
+    content_md: `---
+title: 代码审查报告
+status: draft
+---
+# 代码审查报告
+
+## 1. 总体结论
+
+## 2. 阻塞项（Blocker）
+
+## 3. 优化建议
+`,
+    required_frontmatter: [],
+    required_sections: [],
+    source_path: "~/.zeroflow/workflows/superpowers/6.0.0/templates/review-report.md",
+    updated_at: new Date().toISOString(),
+  },
+  {
+    id: "superpowers:root-cause",
+    local_id: "root-cause",
+    name: "根因分析报告",
+    description: "故障现象、复现路径、根因证据链与最小修复方案",
+    rel_path: "templates/root-cause.md",
+    source_kind: "official_plugin",
+    plugin_id: "superpowers",
+    plugin_name: "Superpowers 工程研发交付流",
+    namespace: "superpowers",
+    readonly: true,
+    content_md: `---
+title: 根因分析报告
+status: draft
+---
+# 根因分析报告
+
+## 1. 问题现象与复现条件
+
+## 2. 根因定位证据链
+
+## 3. 修复方案与防回归措施
+`,
+    required_frontmatter: [],
+    required_sections: [],
+    source_path: "~/.zeroflow/workflows/superpowers/6.0.0/templates/root-cause.md",
+    updated_at: new Date().toISOString(),
+  },
+  {
+    id: "superpowers:verify-finish",
+    local_id: "verify-finish",
+    name: "交付验收报告",
+    description: "最终验证命令输出、回归检查清单与交付结论",
+    rel_path: "templates/verify-finish.md",
+    source_kind: "official_plugin",
+    plugin_id: "superpowers",
+    plugin_name: "Superpowers 工程研发交付流",
+    namespace: "superpowers",
+    readonly: true,
+    content_md: `---
+title: 交付验收报告
+status: draft
+---
+# 交付验收报告
+
+## 1. 验收命令与执行结果
+
+## 2. 已知限制与后续建议
+`,
+    required_frontmatter: [],
+    required_sections: [],
+    source_path: "~/.zeroflow/workflows/superpowers/6.0.0/templates/verify-finish.md",
+    updated_at: new Date().toISOString(),
+  },
+  {
+    id: "superpowers:triage",
+    local_id: "triage",
+    name: "需求与问题分诊单",
+    description: "任务类型判定、复杂度评估与推荐执行路径",
+    rel_path: "templates/triage.md",
+    source_kind: "official_plugin",
+    plugin_id: "superpowers",
+    plugin_name: "Superpowers 工程研发交付流",
+    namespace: "superpowers",
+    readonly: true,
+    content_md: `---
+title: 需求与问题分诊单
+status: draft
+---
+# 需求与问题分诊单
+
+## 1. 任务分类与优先级
+
+## 2. 影响面与推荐路由
+`,
+    required_frontmatter: [],
+    required_sections: [],
+    source_path: "~/.zeroflow/workflows/superpowers/6.0.0/templates/triage.md",
+    updated_at: new Date().toISOString(),
+  },
+  {
+    id: "superpowers:rsi-retrospect",
+    local_id: "rsi-retrospect",
+    name: "RSI 复盘进化单",
+    description: "提炼本次交付中的失败模式、可沉淀规则与流程改进点",
+    rel_path: "templates/rsi-retrospect.md",
+    source_kind: "official_plugin",
+    plugin_id: "superpowers",
+    plugin_name: "Superpowers 工程研发交付流",
+    namespace: "superpowers",
+    readonly: true,
+    content_md: `---
+title: RSI 复盘进化单
+status: draft
+---
+# RSI 复盘进化单
+
+## 1. 执行摩擦与瓶颈
+
+## 2. 可沉淀的规则 / 技能 / 模板建议
+`,
+    required_frontmatter: [],
+    required_sections: [],
+    source_path: "~/.zeroflow/workflows/superpowers/6.0.0/templates/rsi-retrospect.md",
+    updated_at: new Date().toISOString(),
+  },
+];
+
+function getMockAssetTemplates(): AssetTemplate[] {
+  return [...mockCustomTemplates, ...MOCK_PLUGIN_TEMPLATES];
+}
+
 export const mockBackend = {
   listWorkspaces: async (): Promise<WorkspaceRecord[]> => [...state.workspaces],
 
@@ -4236,7 +4480,16 @@ export const mockBackend = {
         hooks_count: a.hooks.length,
         profile: a,
       }));
-    return { workflows, agents: assetAgents, plugins };
+    const templates = getMockAssetTemplates().filter(
+      (t) =>
+        !q ||
+        t.id.toLowerCase().includes(q) ||
+        t.name.toLowerCase().includes(q) ||
+        t.description.toLowerCase().includes(q) ||
+        t.rel_path.toLowerCase().includes(q) ||
+        (t.plugin_id ?? "").toLowerCase().includes(q)
+    );
+    return { workflows, agents: assetAgents, templates, plugins };
   },
 
   listAssetPlugins: async (): Promise<AssetPluginSummary[]> =>
@@ -4292,7 +4545,7 @@ export const mockBackend = {
     skill_count: input.extra_skill_ids?.length ?? 0,
     mcp_count: input.extra_mcp_ids?.length ?? 0,
     hook_count: 0,
-    template_count: 0,
+    template_count: input.extra_template_ids?.length ?? 0,
   }),
 
   toggleAssetPlugin: async (pluginId: string, enabled: boolean): Promise<AssetPluginSummary> => ({
@@ -4302,6 +4555,42 @@ export const mockBackend = {
   }),
 
   uninstallAssetPlugin: async (_pluginId: string): Promise<void> => {},
+
+  upsertSharedTemplate: async (input: SharedTemplateInput): Promise<AssetTemplate> => {
+    const cleanId = input.id.trim().replace(/^templates\//, "").replace(/\.md$/, "");
+    const titleMatch =
+      input.content_md.match(/^title:\s*(.+)$/m)?.[1]?.trim() ||
+      input.content_md.match(/^#\s+(.+)$/m)?.[1]?.trim() ||
+      cleanId;
+    const descMatch =
+      input.content_md.match(/^description:\s*(.+)$/m)?.[1]?.trim() || "自定义交付模板";
+    const rec: AssetTemplate = {
+      id: cleanId,
+      local_id: cleanId,
+      name: titleMatch.replace(/^["']|["']$/g, ""),
+      description: descMatch.replace(/^["']|["']$/g, ""),
+      rel_path: `templates/${cleanId}.md`,
+      source_kind: "custom",
+      plugin_id: null,
+      plugin_name: null,
+      namespace: null,
+      readonly: false,
+      content_md: input.content_md,
+      required_frontmatter: [],
+      required_sections: [],
+      source_path: `~/.zeroflow/templates/${cleanId}.md`,
+      updated_at: new Date().toISOString(),
+    };
+    const idx = mockCustomTemplates.findIndex((t) => t.id === cleanId);
+    if (idx >= 0) mockCustomTemplates[idx] = rec;
+    else mockCustomTemplates.unshift(rec);
+    return rec;
+  },
+
+  deleteSharedTemplate: async (id: string): Promise<void> => {
+    const idx = mockCustomTemplates.findIndex((t) => t.id === id);
+    if (idx >= 0) mockCustomTemplates.splice(idx, 1);
+  },
 
   fsReadFile: async (path: string): Promise<FsFileContent> => ({
     path,

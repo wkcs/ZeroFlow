@@ -13,6 +13,7 @@ import type {
   AssetMarketCatalog,
   AssetPluginExportResult,
   AssetPluginSummary,
+  AssetTemplate,
   AutonomyProfile,
   ChatAttachmentPreview,
   ChatAttachmentUpload,
@@ -59,6 +60,7 @@ import type {
   SharedMcpInput,
   SharedMcpServer,
   SharedSkill,
+  SharedTemplateInput,
   StudioCopilotChatRequest,
   StudioCopilotChatResponse,
   StudioCopilotDeltaPayload,
@@ -749,4 +751,14 @@ export const api = {
     isTauriEnv()
       ? call<void>("uninstall_asset_plugin", { pluginId })
       : mockBackend.uninstallAssetPlugin(pluginId),
+
+  upsertSharedTemplate: (input: SharedTemplateInput) =>
+    isTauriEnv()
+      ? call<AssetTemplate>("upsert_shared_template", { input })
+      : mockBackend.upsertSharedTemplate(input),
+
+  deleteSharedTemplate: (id: string) =>
+    isTauriEnv()
+      ? call<void>("delete_shared_template", { id })
+      : mockBackend.deleteSharedTemplate(id),
 };

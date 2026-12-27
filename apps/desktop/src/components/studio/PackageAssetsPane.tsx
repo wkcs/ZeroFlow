@@ -273,6 +273,15 @@ export function PackageAssetsPane({
 
   return (
     <div className="zf-pkg-studio">
+      <div
+        style={{
+          fontSize: "var(--zf-text-xs)",
+          color: "var(--zf-text-muted)",
+          padding: "0 2px",
+        }}
+      >
+        仅随当前工作流打包生效；跨流程复用的智能体与技能请前往「资产中心」统一管理。
+      </div>
       <div className="zf-pkg-header">
         <div className="zf-pkg-meta">
           <Package size={14} style={{ color: "var(--zf-accent)" }} />

@@ -6,16 +6,28 @@ import {
   Copy,
   FolderInput,
   Lock,
+  Package,
   Pencil,
   Plus,
   RefreshCw,
   Save,
-  Search,
   Trash2,
 } from "lucide-react";
 import { api, isTauriEnv } from "../api";
 import { MarkdownContent } from "../components/chat/MarkdownContent";
+import { AssetListPane } from "../components/config/AssetListPane";
+import {
+  getLocalSourceShortLabel,
+  getOriginBadgeVariant,
+  getSkillOrigin,
+  isReadonlyOrigin,
+  renderNamespacedId,
+  resolveAssetPluginId,
+  type AssetOriginFilter,
+  type AssetOriginLabels,
+} from "../components/config/assetOrigin";
 import { RemotePathPickerModal } from "../components/remote/RemotePathPickerModal";
+import { splitNamespacedId } from "../components/studio/studioModel";
 import { useI18n } from "../i18n";
 import { formatShortcut, matchesShortcut } from "../platform";
 import {
@@ -27,9 +39,9 @@ import {
   EmptyState,
   Field,
   Input,
-  ListGroup,
   ListItem,
   Modal,
+  NoticeBanner,
   Panel,
   PanelBody,
   PanelFooter,
@@ -45,6 +57,9 @@ interface Props {
   onUpdated: (next: SharedSkill[]) => void;
   isRemote?: boolean;
   remoteLabel?: string | null;
+  initialQuery?: string;
+  initialOriginFilter?: AssetOriginFilter;
+  onInspectPlugin?: (pluginId: string) => void;
 }
 
 const SKILL_TEMPLATES: Array<{
@@ -89,28 +104,19 @@ const SKILL_TEMPLATES: Array<{
   },
 ];
 
-function sourceBadgeMeta(source: string, pluginId?: string | null): {
-  label: string;
-  variant: "info" | "ok" | "accent" | "neutral";
-} {
-  switch (source) {
-    case "builtin":
-      return { label: "内置", variant: "info" };
-    case "plugin":
-      return { label: pluginId ? `插件 · ${pluginId}` : "插件", variant: "info" };
-    case "agents_home":
-      return { label: ".agents", variant: "accent" };
-    case "zeroflow":
-      return { label: ".zeroflow", variant: "ok" };
-    default:
-      return { label: source, variant: "neutral" };
-  }
-}
-
-/** Skills 库：分组浏览 + 模板骨架新建 + 纯净阅读器优先视图。 */
-export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }: Props) {
+/** 技能库：统一四层来源分组 + 模板骨架新建 + 纯净阅读器/分屏编辑 + 只读派生副本。 */
+export function SkillsView({
+  skills,
+  onUpdated,
+  isRemote = false,
+  remoteLabel,
+  initialQuery = "",
+  initialOriginFilter = "all",
+  onInspectPlugin,
+}: Props) {
   const { t } = useI18n();
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(initialQuery);
+  const [originFilter, setOriginFilter] = useState<AssetOriginFilter>(initialOriginFilter);
   const [selectedId, setSelectedId] = useState<string>(skills[0]?.id ?? "");
   const [isNew, setIsNew] = useState(false);
   const [viewMode, setViewMode] = useState<"rendered" | "split" | "source">("rendered");
@@ -123,6 +129,14 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
   const [draftName, setDraftName] = useState("");
   const [draftDesc, setDraftDesc] = useState("");
   const [draftContent, setDraftContent] = useState("");
+
+  useEffect(() => {
+    if (initialQuery) setQuery(initialQuery);
+  }, [initialQuery]);
+
+  useEffect(() => {
+    if (initialOriginFilter !== "all") setOriginFilter(initialOriginFilter);
+  }, [initialOriginFilter]);
 
   const selected = !isNew
     ? skills.find((s) => s.id === selectedId) ?? skills[0] ?? null
@@ -149,10 +163,34 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
     setViewMode("split");
   };
 
-  const isBuiltin = !isNew && selected?.source === "builtin";
-  const isPlugin = !isNew && Boolean(selected?.source === "plugin" || selected?.plugin_id);
-  const isReadonlySkill = isBuiltin || isPlugin;
+  const selectedOrigin = !isNew && selected ? getSkillOrigin(selected) : "custom";
+  const selectedPluginId = selected ? resolveAssetPluginId(selected.id, selected.plugin_id) : null;
+  const isReadonlySkill = !isNew && selected !== null && isReadonlyOrigin(selectedOrigin);
   const canEdit = isNew || (selected !== null && !isReadonlySkill);
+
+  const originLabels = useMemo<AssetOriginLabels>(
+    () => ({
+      all: t("assets.originAll"),
+      custom: t("assets.originCustom"),
+      local: t("assets.originLocal"),
+      plugin: t("assets.originPlugin"),
+      builtin: t("assets.originBuiltin"),
+    }),
+    [t]
+  );
+
+  const handleForkSkill = () => {
+    if (!selected) return;
+    const { localId } = splitNamespacedId(selected.id);
+    const baseSlug = (localId || selected.id).replace(/[^a-z0-9_-]/gi, "-").toLowerCase();
+    setIsNew(true);
+    setDraftId(`${baseSlug}-custom`);
+    setDraftName(`${selected.name} (自定义)`);
+    setDraftDesc(selected.description);
+    setDraftContent(selected.content_md);
+    setViewMode("split");
+    toast.info(`已基于「${selected.id}」创建自定义 Skill 草稿，请确认 ID 后保存`);
+  };
   const hasUnsaved =
     isNew ||
     (selected !== null &&
@@ -280,113 +318,90 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
     }
   };
 
-  const { customSkills, builtinSkills } = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const match = (s: SharedSkill) =>
-      !q ||
+  const matchesSkillQuery = useCallback(
+    (s: SharedSkill, q: string) =>
       s.id.toLowerCase().includes(q) ||
       s.name.toLowerCase().includes(q) ||
       s.description.toLowerCase().includes(q) ||
-      (s.source_path ?? "").toLowerCase().includes(q);
-    const custom: SharedSkill[] = [];
-    const builtin: SharedSkill[] = [];
-    for (const s of skills) {
-      if (!match(s)) continue;
-      if (s.source === "builtin" || s.source === "plugin" || Boolean(s.plugin_id)) {
-        builtin.push(s);
-      } else {
-        custom.push(s);
-      }
-    }
-    return { customSkills: custom, builtinSkills: builtin };
-  }, [skills, query]);
-
-  const selectedSourceMeta = selected ? sourceBadgeMeta(selected.source, selected.plugin_id) : null;
-
-  const renderSkillRow = (s: SharedSkill) => {
-    const active = !isNew && selected?.id === s.id;
-    const meta = sourceBadgeMeta(s.source, s.plugin_id);
-    return (
-      <ListItem
-        key={s.id}
-        bordered
-        selected={active}
-        onClick={() => {
-          setIsNew(false);
-          setSelectedId(s.id);
-        }}
-        title={s.name}
-        subtitle={<span className="zf-mono">{s.id}</span>}
-        trailing={<Badge variant={meta.variant}>{meta.label}</Badge>}
-      />
-    );
-  };
+      (s.plugin_id ?? "").toLowerCase().includes(q) ||
+      (s.source_path ?? "").toLowerCase().includes(q),
+    []
+  );
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
       <div className="zf-config-split">
-        <Panel>
-          <PanelHeader
-            title={t("skills.listTitle")}
-            icon={<BookOpen size={14} strokeWidth={1.5} />}
-            actions={
-              <div style={{ display: "inline-flex", gap: 4 }}>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  disabled={busy}
-                  title={t("skills.sync")}
-                  aria-label={t("skills.sync")}
-                  onClick={() => void handleScanLocal()}
-                >
-                  <RefreshCw size={13} strokeWidth={1.5} className={busy ? "zf-spin" : ""} />
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  disabled={busy}
-                  title={t("skills.importDir")}
-                  aria-label={t("skills.importDir")}
-                  onClick={() => void handleImportSkillDir()}
-                >
-                  <FolderInput size={13} strokeWidth={1.5} />
-                </Button>
-                <Button variant="primary" size="sm" disabled={busy} onClick={handleStartNew}>
-                  <Plus size={13} strokeWidth={1.5} /> {t("skills.new")}
-                </Button>
-              </div>
-            }
-          />
-          <PanelBody style={{ gap: 10 }}>
-            <Input
-              leftIcon={<Search size={14} strokeWidth={1.5} />}
-              placeholder={t("skills.searchPlaceholder")}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-
-            {customSkills.length === 0 && builtinSkills.length === 0 ? (
-              <EmptyState
-                icon={<BookOpen size={18} strokeWidth={1.5} />}
-                title={t("skills.empty")}
-                description={t("skills.emptyDesc")}
+        <AssetListPane
+          title={t("skills.listTitle")}
+          icon={<BookOpen size={14} strokeWidth={1.5} />}
+          headerActions={
+            <div style={{ display: "inline-flex", gap: 4 }}>
+              <Button
+                variant="ghost"
+                size="icon"
+                disabled={busy}
+                title={t("skills.sync")}
+                aria-label={t("skills.sync")}
+                onClick={() => void handleScanLocal()}
+              >
+                <RefreshCw size={13} strokeWidth={1.5} className={busy ? "zf-spin" : ""} />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                disabled={busy}
+                title={t("skills.importDir")}
+                aria-label={t("skills.importDir")}
+                onClick={() => void handleImportSkillDir()}
+              >
+                <FolderInput size={13} strokeWidth={1.5} />
+              </Button>
+              <Button variant="primary" size="sm" disabled={busy} onClick={handleStartNew}>
+                <Plus size={13} strokeWidth={1.5} /> {t("skills.new")}
+              </Button>
+            </div>
+          }
+          items={skills}
+          query={query}
+          onQueryChange={setQuery}
+          searchPlaceholder={t("skills.searchPlaceholder")}
+          matchesQuery={matchesSkillQuery}
+          originFilter={originFilter}
+          onOriginFilterChange={setOriginFilter}
+          getOrigin={getSkillOrigin}
+          getPluginId={(s) => resolveAssetPluginId(s.id, s.plugin_id)}
+          originLabels={originLabels}
+          emptyIcon={<BookOpen size={18} strokeWidth={1.5} />}
+          emptyTitle={t("skills.empty")}
+          emptyDescription={t("skills.emptyDesc")}
+          renderItem={(s, origin) => {
+            const active = !isNew && selected?.id === s.id;
+            const localShort = origin === "local" ? getLocalSourceShortLabel(s.source) : null;
+            return (
+              <ListItem
+                key={s.id}
+                bordered
+                selected={active}
+                onClick={() => {
+                  setIsNew(false);
+                  setSelectedId(s.id);
+                }}
+                title={s.name}
+                subtitle={
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+                    {renderNamespacedId(s.id)}
+                    {localShort && <span>· {localShort}</span>}
+                  </span>
+                }
+                trailing={
+                  isReadonlyOrigin(origin) ? (
+                    <Lock size={12} strokeWidth={1.6} style={{ color: "var(--zf-text-faint)" }} />
+                  ) : undefined
+                }
               />
-            ) : (
-              <div className="zf-skill-groups">
-                {customSkills.length > 0 && (
-                  <ListGroup title={t("skills.groupCustom")} count={customSkills.length}>
-                    {customSkills.map(renderSkillRow)}
-                  </ListGroup>
-                )}
-                {builtinSkills.length > 0 && (
-                  <ListGroup title={t("skills.groupBuiltin")} count={builtinSkills.length}>
-                    {builtinSkills.map(renderSkillRow)}
-                  </ListGroup>
-                )}
-              </div>
-            )}
-          </PanelBody>
-        </Panel>
+            );
+          }}
+        />
 
         <Panel>
           {!isNew && !selected ? (
@@ -406,15 +421,15 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
                 }
                 actions={
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                    {isReadonlySkill ? (
-                      <Badge variant="info">
-                        <Lock size={10} strokeWidth={1.5} />{" "}
-                        {isPlugin ? t("skills.readonlyPlugin") : t("skills.readonlyBuiltin")}
-                      </Badge>
-                    ) : selectedSourceMeta ? (
-                      <Badge variant={selectedSourceMeta.variant}>{selectedSourceMeta.label}</Badge>
-                    ) : (
+                    {isNew ? (
                       <Badge variant="accent">{t("skills.draftBadge")}</Badge>
+                    ) : (
+                      <Badge variant={getOriginBadgeVariant(selectedOrigin)}>
+                        {isReadonlySkill && <Lock size={10} strokeWidth={1.5} />}{" "}
+                        {selectedOrigin === "plugin" && selectedPluginId
+                          ? `${originLabels.plugin} · ${selectedPluginId}`
+                          : originLabels[selectedOrigin]}
+                      </Badge>
                     )}
                     <SegmentedControl<"rendered" | "split" | "source">
                       value={isReadonlySkill && viewMode === "split" ? "rendered" : viewMode}
@@ -432,6 +447,27 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
               />
 
               <PanelBody style={{ gap: 12 }}>
+                {isReadonlySkill && selected && (
+                  <NoticeBanner
+                    tone="neutral"
+                    icon={<Lock size={14} strokeWidth={1.5} />}
+                    action={
+                      selectedOrigin === "plugin" && selectedPluginId && onInspectPlugin ? (
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => onInspectPlugin(selectedPluginId)}
+                        >
+                          <Package size={12} strokeWidth={1.5} /> {t("assets.viewPackage")}
+                        </Button>
+                      ) : undefined
+                    }
+                  >
+                    {selectedOrigin === "plugin"
+                      ? t("assets.readonlyPluginHint", { plugin: selectedPluginId ?? "plugin" })
+                      : t("assets.readonlyBuiltinHint")}
+                  </NoticeBanner>
+                )}
                 {isNew && (
                   <ChipGroup label={t("skills.templateLabel")}>
                     {SKILL_TEMPLATES.map((tpl) => (
@@ -546,14 +582,20 @@ export function SkillsView({ skills, onUpdated, isRemote = false, remoteLabel }:
                   )}
                   {isReadonlySkill ? (
                     <span className="zf-text-xs zf-text-muted">
-                      {isPlugin ? t("skills.readonlyPlugin") : t("skills.readonlyBuiltin")}
+                      {selectedOrigin === "plugin"
+                        ? t("skills.readonlyPlugin")
+                        : t("skills.readonlyBuiltin")}
                     </span>
                   ) : (
                     <span className="zf-text-2xs zf-text-faint">{formatShortcut("skillSave")}</span>
                   )}
                 </div>
 
-                {canEdit && (
+                {isReadonlySkill ? (
+                  <Button variant="primary" size="md" onClick={handleForkSkill}>
+                    <Copy size={14} strokeWidth={1.5} /> {t("assets.forkCopy")}
+                  </Button>
+                ) : (
                   <div style={{ display: "inline-flex", gap: 8 }}>
                     {isNew && (
                       <Button

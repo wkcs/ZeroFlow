@@ -653,9 +653,33 @@ export interface AssetAgent {
   profile: AgentProfile;
 }
 
+export interface AssetTemplate {
+  id: string;
+  local_id: string;
+  name: string;
+  description: string;
+  rel_path: string;
+  source_kind: "official_plugin" | "imported_plugin" | "builtin" | "custom" | string;
+  plugin_id: string | null;
+  plugin_name: string | null;
+  namespace: string | null;
+  readonly: boolean;
+  content_md: string;
+  required_frontmatter: string[];
+  required_sections: string[];
+  source_path: string | null;
+  updated_at: string;
+}
+
+export interface SharedTemplateInput {
+  id: string;
+  content_md: string;
+}
+
 export interface AssetMarketCatalog {
   workflows: AssetWorkflow[];
   agents: AssetAgent[];
+  templates: AssetTemplate[];
   plugins: AssetPluginSummary[];
 }
 
@@ -669,6 +693,7 @@ export interface ExportCustomAssetPluginInput {
   agent_ids: string[];
   extra_skill_ids?: string[];
   extra_mcp_ids?: string[];
+  extra_template_ids?: string[];
   output_path: string;
 }
 

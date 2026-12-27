@@ -5,9 +5,13 @@ import {
   Controls,
   MarkerType,
   ReactFlow,
+  ReactFlowProvider,
+  useEdgesState,
+  useNodesInitialized,
+  useNodesState,
+  useReactFlow,
   type Edge,
   type Node,
-  type ReactFlowInstance,
 } from "@xyflow/react";
 import {
   Bot,
@@ -88,7 +92,15 @@ interface Props {
   entryKey: string;
 }
 
-export function WorkflowPreviewCanvas({
+export function WorkflowPreviewCanvas(props: Props) {
+  return (
+    <ReactFlowProvider>
+      <WorkflowPreviewCanvasInner {...props} />
+    </ReactFlowProvider>
+  );
+}
+
+function WorkflowPreviewCanvasInner({
   doc,
   layoutPositions,
   agents,
@@ -97,56 +109,79 @@ export function WorkflowPreviewCanvas({
   const { resolvedMode } = useTheme();
   const [scopePath, setScopePath] = useState<string[]>([]);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const rfRef = useRef<ReactFlowInstance<
-    Node<StudioFlowNodeData>,
-    Edge<StudioFlowEdgeData>
-  > | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [containerReady, setContainerReady] = useState(false);
+  const { fitView } = useReactFlow<Node<StudioFlowNodeData>, Edge<StudioFlowEdgeData>>();
+  const nodesInitialized = useNodesInitialized({ includeHiddenNodes: false });
   const rafRef = useRef<number | null>(null);
-  const timerRef = useRef<number | null>(null);
+  const fittedSigRef = useRef<string>("");
 
-  const scheduleFitView = useCallback((duration = 0) => {
-    if (rafRef.current != null) {
-      window.cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-    if (timerRef.current != null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    rafRef.current = window.requestAnimationFrame(() => {
-      rafRef.current = null;
-      void rfRef.current?.fitView({ padding: 0.2, duration });
-      timerRef.current = window.setTimeout(() => {
-        timerRef.current = null;
-        void rfRef.current?.fitView({ padding: 0.2, duration: 0 });
-      }, 80);
-    });
-  }, []);
+  const scheduleFitView = useCallback(
+    (duration = 0) => {
+      if (rafRef.current != null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      rafRef.current = window.requestAnimationFrame(() => {
+        rafRef.current = null;
+        const el = containerRef.current;
+        if (!el || el.clientWidth <= 0 || el.clientHeight <= 0) return;
+        void fitView({ padding: 0.2, duration });
+      });
+    },
+    [fitView]
+  );
 
   useEffect(() => {
     return () => {
       if (rafRef.current != null) {
         window.cancelAnimationFrame(rafRef.current);
       }
-      if (timerRef.current != null) {
-        window.clearTimeout(timerRef.current);
-      }
     };
   }, []);
+
+  // 监听画布容器尺寸：从 0×0 变为可见或拖拽分隔条后自动重新适配视口
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    let prevW = el.clientWidth;
+    let prevH = el.clientHeight;
+    if (prevW > 0 && prevH > 0) {
+      setContainerReady(true);
+    }
+    if (typeof ResizeObserver === "undefined") {
+      setContainerReady(true);
+      return;
+    }
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const w = Math.round(entry.contentRect.width);
+        const h = Math.round(entry.contentRect.height);
+        if (w > 0 && h > 0) {
+          setContainerReady(true);
+          if (Math.abs(w - prevW) > 16 || Math.abs(h - prevH) > 16 || prevW === 0 || prevH === 0) {
+            prevW = w;
+            prevH = h;
+            scheduleFitView(0);
+          }
+        }
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [scheduleFitView]);
 
   useEffect(() => {
     setScopePath([]);
     setSelectedNodeId(null);
+    fittedSigRef.current = "";
   }, [entryKey]);
 
-  const enterSubworkflow = useCallback(
-    (nodeId: string) => {
-      setScopePath((prev) => [...prev, nodeId]);
-      setSelectedNodeId(null);
-      scheduleFitView(0);
-    },
-    [scheduleFitView]
-  );
+  const enterSubworkflow = useCallback((nodeId: string) => {
+    setScopePath((prev) => [...prev, nodeId]);
+    setSelectedNodeId(null);
+    fittedSigRef.current = "";
+  }, []);
 
   const scopeContainer = useMemo(
     () => getScopeContainer(doc, scopePath),
@@ -164,7 +199,7 @@ export function WorkflowPreviewCanvas({
     return { scopeNodes: ensured.nodes, scopeEdges: ensured.edges };
   }, [scopeContainer]);
 
-  const { rfNodes, rfEdges } = useMemo(() => {
+  const { computedNodes, computedEdges, graphSig } = useMemo(() => {
     const byId = new Map(scopeNodes.map((n) => [n.id, n]));
     const needsFallback = scopeNodes.some((n) => {
       const pk = posKey(scopePath, n.id);
@@ -204,7 +239,7 @@ export function WorkflowPreviewCanvas({
         id: n.id,
         type: "studioNode",
         position: pos,
-        selected: n.id === selectedNodeId,
+        selected: false,
         draggable: false,
         connectable: false,
         data: {
@@ -268,13 +303,66 @@ export function WorkflowPreviewCanvas({
         };
       });
 
-    return { rfNodes: nextNodes, rfEdges: nextEdges };
-  }, [agents, enterSubworkflow, layoutPositions, scopeEdges, scopeNodes, scopePath, selectedNodeId]);
+    const sig = `${entryKey}::${scopePath.join("/")}::${nextNodes
+      .map((n) => `${n.id}@${Math.round(n.position.x)},${Math.round(n.position.y)}`)
+      .join("|")}`;
 
-  const scopeSig = `${entryKey}::${scopePath.join("/")}`;
+    return { computedNodes: nextNodes, computedEdges: nextEdges, graphSig: sig };
+  }, [agents, enterSubworkflow, layoutPositions, scopeEdges, scopeNodes, scopePath, entryKey]);
+
+  const [rfNodes, setRfNodes, onNodesChange] =
+    useNodesState<Node<StudioFlowNodeData>>(computedNodes);
+  const [rfEdges, setRfEdges, onEdgesChange] =
+    useEdgesState<Edge<StudioFlowEdgeData>>(computedEdges);
+  const syncedGraphSigRef = useRef<string>(graphSig);
+  const mountedSyncRef = useRef(false);
+  const selectedNodeIdRef = useRef<string | null>(selectedNodeId);
+  selectedNodeIdRef.current = selectedNodeId;
+
+  // 图结构或元数据变化时同步到 ReactFlow 状态，同时保留同 ID 节点已测量的 measured 尺寸，
+  // 防止 DOM 尺寸未变导致 ResizeObserver 不复发、节点在 v12 中永久停留在 visibility: hidden
   useEffect(() => {
+    if (!mountedSyncRef.current) {
+      mountedSyncRef.current = true;
+      return;
+    }
+    const isSameGraph = syncedGraphSigRef.current === graphSig;
+    syncedGraphSigRef.current = graphSig;
+    const currentSelectedId = selectedNodeIdRef.current;
+    setRfNodes((prev) => {
+      const prevById = new Map(prev.map((n) => [n.id, n]));
+      return computedNodes.map((n) => {
+        const old = prevById.get(n.id);
+        return {
+          ...n,
+          selected: old ? old.selected : n.id === currentSelectedId,
+          ...(old?.measured ? { measured: old.measured } : {}),
+        };
+      });
+    });
+    setRfEdges(computedEdges);
+    if (!isSameGraph) {
+      fittedSigRef.current = "";
+    }
+  }, [computedNodes, computedEdges, graphSig, setRfNodes, setRfEdges]);
+
+  // 选中态变化仅原位更新 selected，避免重建节点数组丢失 measured 尺寸
+  useEffect(() => {
+    setRfNodes((prev) =>
+      prev.map((n) => {
+        const nextSel = n.id === selectedNodeId;
+        return n.selected === nextSel ? n : { ...n, selected: nextSel };
+      })
+    );
+  }, [selectedNodeId, setRfNodes]);
+
+  // 等待所有节点完成 DOM 尺寸测量且容器尺寸有效后再精确 fitView，彻底杜绝空白画布
+  useEffect(() => {
+    if (!containerReady || !nodesInitialized || rfNodes.length === 0) return;
+    if (fittedSigRef.current === graphSig) return;
+    fittedSigRef.current = graphSig;
     scheduleFitView(0);
-  }, [scopeSig, scheduleFitView]);
+  }, [containerReady, nodesInitialized, rfNodes.length, graphSig, scheduleFitView]);
 
   const selectedNode = useMemo(
     () => scopeNodes.find((n) => n.id === selectedNodeId) ?? null,
@@ -296,7 +384,7 @@ export function WorkflowPreviewCanvas({
         scopePath[scopePath.length - 2];
 
   return (
-    <div className="zf-studio-canvas zf-market-preview-canvas">
+    <div ref={containerRef} className="zf-studio-canvas zf-market-preview-canvas">
       {scopePath.length > 0 && scopeContainer && (
         <>
           <div className="zf-studio-canvas-scope-bar">
@@ -354,6 +442,8 @@ export function WorkflowPreviewCanvas({
         colorMode={resolvedMode}
         nodes={rfNodes}
         edges={rfEdges}
+        onNodesChange={onNodesChange}
+        onEdgesChange={onEdgesChange}
         nodeTypes={NODE_TYPES}
         edgeTypes={EDGE_TYPES}
         nodesDraggable={false}
@@ -367,10 +457,6 @@ export function WorkflowPreviewCanvas({
           }
         }}
         onPaneClick={() => setSelectedNodeId(null)}
-        onInit={(inst) => {
-          rfRef.current = inst;
-          scheduleFitView(0);
-        }}
         fitView
         fitViewOptions={{ padding: 0.2 }}
         minZoom={0.22}

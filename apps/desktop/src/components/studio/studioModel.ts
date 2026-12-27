@@ -193,10 +193,20 @@ export function isValidNamespacedId(value: string): boolean {
   return SLUG_REGEX.test(trimmed) || NAMESPACED_ID_REGEX.test(trimmed);
 }
 
-/** 判断 Agent 是否来自资产插件（只读不可直接编辑）。 */
-export function isReadonlyPluginAgent(agent?: AgentProfile | null): boolean {
+/** 判断 Agent 是否为只读（核心内置或资产插件提供均严格只读，需派生副本自定义）。 */
+export function isReadonlyAgent(agent?: AgentProfile | null): boolean {
   if (!agent) return false;
-  return Boolean(agent.readonly || agent.source === "plugin" || agent.plugin_id);
+  return Boolean(
+    agent.readonly ||
+      agent.source === "builtin" ||
+      agent.source === "plugin" ||
+      agent.plugin_id
+  );
+}
+
+/** 兼容旧调用名：当前核心内置与插件智能体统一为只读。 */
+export function isReadonlyPluginAgent(agent?: AgentProfile | null): boolean {
+  return isReadonlyAgent(agent);
 }
 
 export function isValidSafeRelPath(raw: string): boolean {

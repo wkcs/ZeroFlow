@@ -1048,6 +1048,18 @@ nodes:
         })
         .unwrap();
 
+    // 同时创建一个自定义交付模板，验证打包导出附加模板与导入后模板只读投影闭环
+    let created_tpl = state_a
+        .svc_upsert_shared_template(zf_workbench::SharedTemplateInput {
+            id: "sec-report".into(),
+            content_md: "---\ntitle: 安全审计报告模板\ndescription: 安全审计交付件统一结构\nzf_template:\n  required_frontmatter: [title, status]\n  required_sections:\n    - \"## 1. 风险清单\"\n---\n# 安全审计报告\n\n## 1. 风险清单\n"
+                .into(),
+        })
+        .unwrap();
+    assert_eq!(created_tpl.id, "sec-report");
+    assert_eq!(created_tpl.required_frontmatter, vec!["title", "status"]);
+    assert_eq!(created_tpl.required_sections, vec!["## 1. 风险清单"]);
+
     let exported_path = dir.path().join("sec-suite-1.0.0.zfw");
     let export_res = state_a
         .svc_export_custom_asset_plugin(zf_workbench::ExportCustomAssetPluginInput {
@@ -1060,6 +1072,7 @@ nodes:
             agent_ids: vec!["sec-reviewer".into()],
             extra_skill_ids: vec![],
             extra_mcp_ids: vec![],
+            extra_template_ids: vec!["sec-report".into()],
             extra_hooks: vec![],
             output_path: exported_path.display().to_string(),
         })
@@ -1068,6 +1081,7 @@ nodes:
     assert_eq!(export_res.agent_count, 1);
     assert_eq!(export_res.skill_count, 1);
     assert_eq!(export_res.mcp_count, 1);
+    assert_eq!(export_res.template_count, 1);
     assert!(export_res.hook_count >= 1);
     assert!(exported_path.is_file());
 
@@ -1078,6 +1092,15 @@ nodes:
         .unwrap();
     assert_eq!(imported.plugin_id, "sec-suite");
     assert_eq!(imported.origin, "imported");
+    assert_eq!(imported.template_count, 1);
+    let catalog_b = state_b.svc_asset_market_catalog("").unwrap();
+    let imported_tpl = catalog_b
+        .templates
+        .iter()
+        .find(|t| t.id == "sec-suite:sec-report")
+        .expect("导入后应自动投影命名空间模板");
+    assert!(imported_tpl.readonly);
+    assert!(state_b.svc_delete_shared_template("sec-suite:sec-report").is_err());
     assert_eq!(imported.workflow_count, 1);
     assert_eq!(imported.agent_count, 1);
     assert_eq!(imported.skill_count, 1);

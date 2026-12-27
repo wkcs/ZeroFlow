@@ -1,13 +1,10 @@
 import { type ReactNode, useState } from "react";
 import {
-  BookOpen,
-  Bot,
   Check,
   Cpu,
   Monitor,
   Moon,
   Palette,
-  Plug,
   Puzzle,
   SlidersHorizontal,
   Sun,
@@ -33,40 +30,19 @@ import {
   type DensityMode,
 } from "../theme/themeConfig";
 import { useTheme } from "../theme/ThemeProvider";
-import type {
-  AgentProfile,
-  PluginDescriptor,
-  RuntimeView,
-  SharedMcpServer,
-  SharedSkill,
-} from "../types";
-import { AgentsView } from "./AgentsView";
-import { McpView } from "./McpView";
+import type { PluginDescriptor, RuntimeView } from "../types";
 import { PluginsView } from "./PluginsView";
 import { RuntimesView } from "./RuntimesView";
-import { SkillsView } from "./SkillsView";
 
-export type SettingsSection =
-  | "appearance"
-  | "runtimes"
-  | "agents"
-  | "skills"
-  | "mcps"
-  | "plugins";
+export type SettingsSection = "appearance" | "runtimes" | "extensions";
 
 interface Props {
   initialSection?: SettingsSection;
   runtimeConfigs: RuntimeView[];
   onRuntimeConfigsUpdated: (next: RuntimeView[]) => void;
-  agents: AgentProfile[];
-  onAgentsUpdated: (next: AgentProfile[]) => void;
-  sharedSkills: SharedSkill[];
-  onSharedSkillsUpdated: (next: SharedSkill[]) => void;
-  sharedMcps: SharedMcpServer[];
-  onSharedMcpsUpdated: (next: SharedMcpServer[]) => void;
   plugins: PluginDescriptor[];
   onPluginsUpdated: (next: PluginDescriptor[]) => void;
-  onAssetsChanged?: () => Promise<void>;
+  onOpenAssetPackages?: () => void;
   isRemote?: boolean;
   remoteLabel?: string | null;
   onOpenOnboarding?: () => void;
@@ -76,15 +52,9 @@ export function SettingsView({
   initialSection = "appearance",
   runtimeConfigs,
   onRuntimeConfigsUpdated,
-  agents,
-  onAgentsUpdated,
-  sharedSkills,
-  onSharedSkillsUpdated,
-  sharedMcps,
-  onSharedMcpsUpdated,
   plugins,
   onPluginsUpdated,
-  onAssetsChanged,
+  onOpenAssetPackages,
   isRemote = false,
   remoteLabel,
   onOpenOnboarding,
@@ -95,6 +65,7 @@ export function SettingsView({
 
   const readyRuntimesCount = runtimeConfigs.filter((r) => r.status === "ready").length;
   const enabledRuntimesCount = runtimeConfigs.filter((r) => r.enabled).length;
+  const systemExtensionsCount = plugins.filter((p) => p.category !== "asset").length;
 
   const navItems: Array<{
     id: SettingsSection;
@@ -117,28 +88,10 @@ export function SettingsView({
           : undefined,
     },
     {
-      id: "agents",
-      label: t("settings.tabAgents"),
-      icon: <Bot size={14} strokeWidth={1.5} />,
-      badge: agents.length > 0 ? String(agents.length) : undefined,
-    },
-    {
-      id: "skills",
-      label: t("settings.tabSkills"),
-      icon: <BookOpen size={14} strokeWidth={1.5} />,
-      badge: sharedSkills.length > 0 ? String(sharedSkills.length) : undefined,
-    },
-    {
-      id: "mcps",
-      label: t("settings.tabMcps"),
-      icon: <Plug size={14} strokeWidth={1.5} />,
-      badge: sharedMcps.length > 0 ? String(sharedMcps.length) : undefined,
-    },
-    {
-      id: "plugins",
-      label: t("settings.tabPlugins"),
+      id: "extensions",
+      label: t("settings.tabExtensions"),
       icon: <Puzzle size={14} strokeWidth={1.5} />,
-      badge: plugins.length > 0 ? String(plugins.length) : undefined,
+      badge: systemExtensionsCount > 0 ? String(systemExtensionsCount) : undefined,
     },
   ];
 
@@ -360,36 +313,11 @@ export function SettingsView({
           />
         )}
 
-        {section === "agents" && (
-          <AgentsView
-            agents={agents}
-            runtimeConfigs={runtimeConfigs}
-            sharedSkills={sharedSkills}
-            sharedMcps={sharedMcps}
-            onUpdated={onAgentsUpdated}
-          />
-        )}
-
-        {section === "skills" && (
-          <SkillsView
-            skills={sharedSkills}
-            onUpdated={onSharedSkillsUpdated}
-            isRemote={isRemote}
-            remoteLabel={remoteLabel}
-          />
-        )}
-
-        {section === "mcps" && (
-          <McpView mcps={sharedMcps} onUpdated={onSharedMcpsUpdated} isRemote={isRemote} />
-        )}
-
-        {section === "plugins" && (
+        {section === "extensions" && (
           <PluginsView
             plugins={plugins}
             onUpdated={onPluginsUpdated}
-            onAssetsChanged={onAssetsChanged}
-            isRemote={isRemote}
-            remoteLabel={remoteLabel}
+            onOpenAssetPackages={onOpenAssetPackages}
           />
         )}
       </div>

@@ -1192,6 +1192,23 @@ pub async fn dispatch_rpc(
             backend.svc_uninstall_asset_plugin(&p.plugin_id)?;
             Ok(serde_json::Value::Null)
         }
+        "upsert_shared_template" => {
+            #[derive(Deserialize)]
+            struct P {
+                input: crate::service::SharedTemplateInput,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_upsert_shared_template(p.input)?)
+        }
+        "delete_shared_template" => {
+            #[derive(Deserialize)]
+            struct P {
+                id: String,
+            }
+            let p: P = parse_params(params)?;
+            backend.svc_delete_shared_template(&p.id)?;
+            Ok(serde_json::Value::Null)
+        }
         other => Err(format!("未知远端 RPC 方法: `{other}`")),
     }
 }

@@ -125,11 +125,45 @@ pub struct AssetAgentDto {
     pub profile: AgentProfileRecord,
 }
 
+/// 资产中心中的交付模板条目 DTO（支持插件命名空间 `<plugin_id>:<local_id>`、核心内置与自定义）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetTemplateDto {
+    /// 唯一标识（自定义为 `<local_id>` 如 `prd`；插件为 `<plugin_id>:<local_id>` 如 `superpowers:design-spec`）
+    pub id: String,
+    pub local_id: String,
+    pub name: String,
+    pub description: String,
+    /// 工作流节点引用路径（如 `templates/design-spec.md`）
+    pub rel_path: String,
+    /// `"official_plugin"` | `"imported_plugin"` | `"builtin"` | `"custom"`
+    pub source_kind: String,
+    pub plugin_id: Option<String>,
+    pub plugin_name: Option<String>,
+    pub namespace: Option<String>,
+    pub readonly: bool,
+    pub content_md: String,
+    #[serde(default)]
+    pub required_frontmatter: Vec<String>,
+    #[serde(default)]
+    pub required_sections: Vec<String>,
+    pub source_path: Option<String>,
+    pub updated_at: String,
+}
+
+/// 创建或更新自定义共享交付模板的请求参数。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedTemplateInput {
+    pub id: String,
+    pub content_md: String,
+}
+
 /// 资产集市统一检索响应。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssetMarketCatalogDto {
     pub workflows: Vec<AssetWorkflowDto>,
     pub agents: Vec<AssetAgentDto>,
+    #[serde(default)]
+    pub templates: Vec<AssetTemplateDto>,
     pub plugins: Vec<AssetPluginSummaryDto>,
 }
 
@@ -151,6 +185,8 @@ pub struct ExportCustomAssetPluginInput {
     pub extra_skill_ids: Vec<String>,
     #[serde(default)]
     pub extra_mcp_ids: Vec<String>,
+    #[serde(default)]
+    pub extra_template_ids: Vec<String>,
     #[serde(default)]
     pub extra_hooks: Vec<AgentHookConfig>,
     pub output_path: String,
@@ -3179,9 +3215,10 @@ impl WorkbenchBackend {
             .collect();
 
         let mut workflows: Vec<AssetWorkflowDto> = Vec::new();
+        let mut templates: Vec<AssetTemplateDto> = Vec::new();
         let mut covered_plugin_ids: BTreeSet<String> = BTreeSet::new();
 
-        // 1. 从所有已启用的资产插件提取带 `<plugin_id>:` 命名空间的工作流（严格只读）
+        // 1. 从所有已启用的资产插件提取带 `<plugin_id>:` 命名空间的工作流与交付模板（严格只读）
         for plugin in &plugins_raw {
             covered_plugin_ids.insert(plugin.plugin_id.clone());
             if !plugin.enabled {
@@ -3232,6 +3269,45 @@ impl WorkbenchBackend {
                     signed: plugin.signed,
                     entry_key: format!("{}@{}", qid, plugin.version),
                     workflow_rel_path: wf.rel_path,
+                });
+            }
+
+            for tpl_rel in loaded.templates {
+                let full_path = pdir.join(&tpl_rel);
+                let Ok(content_md) = fs::read_to_string(&full_path) else {
+                    continue;
+                };
+                let local_id = template_local_id_from_rel(&tpl_rel);
+                let qid = zf_contracts::qualify_id(&plugin.plugin_id, &local_id);
+                let meta = parse_template_metadata(&local_id, &content_md);
+                let matched = q.is_empty()
+                    || qid.to_ascii_lowercase().contains(&q)
+                    || local_id.to_ascii_lowercase().contains(&q)
+                    || meta.name.to_ascii_lowercase().contains(&q)
+                    || meta.description.to_ascii_lowercase().contains(&q)
+                    || tpl_rel.to_ascii_lowercase().contains(&q)
+                    || plugin.plugin_id.to_ascii_lowercase().contains(&q)
+                    || plugin.name.to_ascii_lowercase().contains(&q);
+                if !matched {
+                    continue;
+                }
+                templates.push(AssetTemplateDto {
+                    id: qid,
+                    local_id,
+                    name: meta.name,
+                    description: meta.description,
+                    rel_path: tpl_rel,
+                    source_kind: source_kind.into(),
+                    plugin_id: Some(plugin.plugin_id.clone()),
+                    plugin_name: Some(plugin.name.clone()),
+                    namespace: Some(plugin.plugin_id.clone()),
+                    readonly: true,
+                    content_md,
+                    required_frontmatter: meta.required_frontmatter,
+                    required_sections: meta.required_sections,
+                    source_path: Some(full_path.display().to_string()),
+                    updated_at: file_updated_at_rfc3339(&full_path)
+                        .unwrap_or_else(|| plugin.updated_at.clone()),
                 });
             }
         }
@@ -3303,7 +3379,10 @@ impl WorkbenchBackend {
             if !matched {
                 continue;
             }
-            let readonly = ag.readonly || ag.source == "plugin" || ag.plugin_id.is_some();
+            let readonly = ag.readonly
+                || ag.source == "builtin"
+                || ag.source == "plugin"
+                || ag.plugin_id.is_some();
             agents.push(AssetAgentDto {
                 id: ag.id.clone(),
                 local_id: local_id.to_string(),
@@ -3325,14 +3404,129 @@ impl WorkbenchBackend {
             });
         }
 
+        // 4. 聚合自定义共享交付模板（`$ZEROFLOW_HOME/templates/`）与可选核心内置模板（`builtins/templates/`）
+        for (dir, source_kind, readonly) in [
+            (self.templates_dir(), "custom", false),
+            (self.builtins_root.join("builtins").join("templates"), "builtin", true),
+        ] {
+            if !dir.is_dir() {
+                continue;
+            }
+            for (rel_in_dir, full_path) in collect_markdown_files_sorted(&dir) {
+                let Ok(content_md) = fs::read_to_string(&full_path) else {
+                    continue;
+                };
+                let rel_path = format!("templates/{rel_in_dir}");
+                let local_id = template_local_id_from_rel(&rel_path);
+                let meta = parse_template_metadata(&local_id, &content_md);
+                let matched = q.is_empty()
+                    || local_id.to_ascii_lowercase().contains(&q)
+                    || meta.name.to_ascii_lowercase().contains(&q)
+                    || meta.description.to_ascii_lowercase().contains(&q)
+                    || rel_path.to_ascii_lowercase().contains(&q);
+                if !matched {
+                    continue;
+                }
+                templates.push(AssetTemplateDto {
+                    id: local_id.clone(),
+                    local_id,
+                    name: meta.name,
+                    description: meta.description,
+                    rel_path,
+                    source_kind: source_kind.into(),
+                    plugin_id: None,
+                    plugin_name: None,
+                    namespace: None,
+                    readonly,
+                    content_md,
+                    required_frontmatter: meta.required_frontmatter,
+                    required_sections: meta.required_sections,
+                    source_path: Some(full_path.display().to_string()),
+                    updated_at: file_updated_at_rfc3339(&full_path)
+                        .unwrap_or_else(|| Utc::now().to_rfc3339()),
+                });
+            }
+        }
+
         workflows.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| b.version.cmp(&a.version)));
         agents.sort_by(|a, b| a.source_kind.cmp(&b.source_kind).then_with(|| a.id.cmp(&b.id)));
+        templates.sort_by(|a, b| a.source_kind.cmp(&b.source_kind).then_with(|| a.id.cmp(&b.id)));
 
         Ok(AssetMarketCatalogDto {
             workflows,
             agents,
+            templates,
             plugins: plugin_summaries,
         })
+    }
+
+    /// 创建或更新自定义共享交付模板（保存在 `$ZEROFLOW_HOME/templates/<id>.md`）。
+    pub fn svc_upsert_shared_template(
+        &self,
+        input: SharedTemplateInput,
+    ) -> Result<AssetTemplateDto, String> {
+        let clean_id = normalize_custom_template_id(&input.id)?;
+        validate_template_frontmatter(&input.content_md)?;
+
+        let templates_root = self.templates_dir();
+        let target = templates_root.join(format!("{clean_id}.md"));
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建模板目录失败：{e}"))?;
+        }
+        fs::write(&target, &input.content_md).map_err(|e| format!("写入模板文件失败：{e}"))?;
+
+        let rel_path = format!("templates/{clean_id}.md");
+        let meta = parse_template_metadata(&clean_id, &input.content_md);
+        let updated_at = file_updated_at_rfc3339(&target).unwrap_or_else(|| Utc::now().to_rfc3339());
+        self.emit_event("zeroflow://flow-updated", format!("template:{clean_id}"));
+
+        Ok(AssetTemplateDto {
+            id: clean_id.clone(),
+            local_id: clean_id,
+            name: meta.name,
+            description: meta.description,
+            rel_path,
+            source_kind: "custom".into(),
+            plugin_id: None,
+            plugin_name: None,
+            namespace: None,
+            readonly: false,
+            content_md: input.content_md,
+            required_frontmatter: meta.required_frontmatter,
+            required_sections: meta.required_sections,
+            source_path: Some(target.display().to_string()),
+            updated_at,
+        })
+    }
+
+    /// 删除自定义共享交付模板（插件或核心内置模板严格只读，不可删除）。
+    pub fn svc_delete_shared_template(&self, id: &str) -> Result<(), String> {
+        let trimmed = id.trim();
+        if trimmed.contains(':') {
+            return Err(format!(
+                "模板 `{trimmed}` 来自只读资产包，不可直接删除，可点击「派生副本」或前往资产包管理卸载"
+            ));
+        }
+        let clean_id = normalize_custom_template_id(trimmed)?;
+        let templates_root = self.templates_dir();
+        let target = templates_root.join(format!("{clean_id}.md"));
+        if !target.is_file() {
+            return Err(format!("自定义模板 `{clean_id}` 不存在或为只读模板"));
+        }
+        fs::remove_file(&target).map_err(|e| format!("删除模板文件失败：{e}"))?;
+        // 清理可能残留的空子目录
+        let mut cur = target.parent().map(Path::to_path_buf);
+        while let Some(dir) = cur {
+            if dir == templates_root {
+                break;
+            }
+            if fs::remove_dir(&dir).is_err() {
+                break;
+            }
+            cur = dir.parent().map(Path::to_path_buf);
+        }
+        self.emit_event("zeroflow://flow-updated", format!("template-deleted:{clean_id}"));
+        Ok(())
     }
 
     pub fn svc_list_asset_plugins(&self) -> Result<Vec<AssetPluginSummaryDto>, String> {
@@ -3827,6 +4021,24 @@ impl WorkbenchBackend {
                 .map_err(|e| e.to_string())?;
             }
 
+            // 5b. 物化用户显式附加的交付模板 -> templates/<local_id>.md（与工作流引用的模板合并去重）
+            for raw_tpl in &input.extra_template_ids {
+                let trimmed = raw_tpl.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some((local_id, src_path)) = self.resolve_template_by_asset_id(trimmed) {
+                    let dst_rel = format!("templates/{local_id}.md");
+                    let dst_tpl = stage.join(&dst_rel);
+                    if !dst_tpl.exists() {
+                        if let Some(parent) = dst_tpl.parent() {
+                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        }
+                        fs::copy(&src_path, &dst_tpl).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+
             // 6. 写入 zfw.toml 清单
             let manifest = zf_market::AssetPluginManifest {
                 schema: 1,
@@ -4023,6 +4235,16 @@ impl WorkbenchBackend {
         if !is_safe_rel_path(tpl_rel) {
             return None;
         }
+        // 1. 优先从用户共享模板库 `$ZEROFLOW_HOME/templates/` 解析
+        let stripped = tpl_rel.strip_prefix("templates/").unwrap_or(tpl_rel);
+        let custom_direct = self.templates_dir().join(stripped);
+        if custom_direct.is_file() {
+            return Some(custom_direct);
+        }
+        let direct_home = self.data_dir.join(tpl_rel);
+        if direct_home.is_file() {
+            return Some(direct_home);
+        }
         let direct = self.builtins_root.join(tpl_rel);
         if direct.is_file() {
             return Some(direct);
@@ -4069,6 +4291,35 @@ impl WorkbenchBackend {
                     }
                 }
             }
+        }
+        None
+    }
+
+    /// 按资产模板 ID（支持自定义 `id`、`templates/<id>.md` 或 `<plugin_id>:<local_id>`）解析源文件与本地 ID。
+    fn resolve_template_by_asset_id(&self, raw_id: &str) -> Option<(String, PathBuf)> {
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (ns_opt, bare) = zf_contracts::split_namespaced_id(trimmed);
+        let local_id = template_local_id_from_rel(bare);
+        if local_id.is_empty() || !is_safe_rel_path(&local_id) {
+            return None;
+        }
+        let rel_file = format!("templates/{local_id}.md");
+
+        if let Some(pid) = ns_opt {
+            if let Ok(Some(plugin)) = self.store.get_asset_plugin(pid) {
+                let pdir = PathBuf::from(&plugin.install_dir);
+                let cand = pdir.join(&rel_file);
+                if cand.is_file() {
+                    return Some((local_id, cand));
+                }
+            }
+        }
+
+        if let Some(found) = self.resolve_template_file_for_publish(&rel_file) {
+            return Some((local_id, found));
         }
         None
     }
@@ -4715,9 +4966,15 @@ impl WorkbenchBackend {
         }
         let existing = self.store.get_agent(&id).map_err(|e| e.to_string())?;
         if let Some(ref ex) = existing {
+            if ex.source == "builtin" {
+                return Err(format!(
+                    "核心内置智能体 `{}` 为只读，不可直接编辑；请派生副本为本地自定义智能体",
+                    ex.id
+                ));
+            }
             if ex.readonly || ex.source == "plugin" || ex.plugin_id.is_some() {
                 return Err(format!(
-                    "插件导入的智能体 `{}` 为只读，不可直接编辑；请派生为本地自定义智能体",
+                    "插件导入的智能体 `{}` 为只读，不可直接编辑；请派生副本为本地自定义智能体",
                     ex.id
                 ));
             }
@@ -5514,8 +5771,15 @@ impl WorkbenchBackend {
         }
         let existing = self.store.get_shared_mcp(&id).map_err(|e| e.to_string())?;
         if let Some(ref ex) = existing {
+            if zf_contracts::is_core_mcp_id(&ex.id) || ex.source == "builtin" {
+                return Err(format!(
+                    "核心内置 MCP `{id}` 为只读，不可直接编辑；请派生副本为本地自定义 MCP"
+                ));
+            }
             if ex.source == "plugin" || ex.plugin_id.is_some() {
-                return Err(format!("插件自带 MCP `{id}` 为只读，不可直接编辑"));
+                return Err(format!(
+                    "插件自带 MCP `{id}` 为只读，不可直接编辑；请派生副本为本地自定义 MCP"
+                ));
             }
         } else if id.contains(':') {
             return Err("自定义 MCP ID 不能包含命名空间分隔符 `:`（该符号为资产插件保留）".into());
@@ -5564,7 +5828,7 @@ impl WorkbenchBackend {
         if let Some(ex) = self.store.get_shared_mcp(id).map_err(|e| e.to_string())? {
             if ex.source == "plugin" || ex.plugin_id.is_some() {
                 return Err(format!(
-                    "插件自带 MCP `{id}` 不可单独删除，请前往「设置 -> 插件」管理所属资产插件"
+                    "插件自带 MCP `{id}` 不可单独删除，请前往「资产中心 -> 资产包」管理所属资产包"
                 ));
             }
         }
@@ -6859,6 +7123,224 @@ fn compute_watchdog_elapsed_secs(
             .unwrap_or(start_dt)
     };
     (end_dt - start_dt).num_seconds().max(0) as u64
+}
+
+#[derive(Debug, Default)]
+struct ParsedTemplateMeta {
+    name: String,
+    description: String,
+    required_frontmatter: Vec<String>,
+    required_sections: Vec<String>,
+}
+
+/// 将相对路径（如 `templates/design-spec.md` 或 `docs/adr.md`）提取为标准模板本地 ID（如 `design-spec` / `docs/adr`）。
+fn template_local_id_from_rel(rel: &str) -> String {
+    let normalized = rel.trim().replace('\\', "/");
+    let without_prefix = normalized
+        .strip_prefix("templates/")
+        .unwrap_or(&normalized);
+    let without_ext = without_prefix
+        .strip_suffix(".md")
+        .or_else(|| without_prefix.strip_suffix(".markdown"))
+        .unwrap_or(without_prefix);
+    without_ext.trim_matches('/').to_string()
+}
+
+/// 校验并规范化自定义模板 ID（支持 `prd` 或 `docs/adr`，每段须符合 slug 规则且禁止冒号/路径穿越）。
+fn normalize_custom_template_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("模板 ID 不能为空".into());
+    }
+    if trimmed.contains(':') {
+        return Err("自定义模板 ID 不能包含命名空间分隔符 `:`".into());
+    }
+    let local = template_local_id_from_rel(trimmed);
+    if local.is_empty() || !is_safe_rel_path(&local) {
+        return Err(format!("模板 ID `{trimmed}` 非法，不可包含路径穿越或空段"));
+    }
+    for seg in local.split('/') {
+        if !is_valid_slug(seg) {
+            return Err(format!(
+                "模板 ID `{trimmed}` 格式非法，请使用小写字母开头，仅含小写字母、数字、`-` 或 `_`"
+            ));
+        }
+    }
+    Ok(local)
+}
+
+/// 校验模板中可选的 `zf_template` Frontmatter 校验规则语法。
+fn validate_template_frontmatter(raw: &str) -> Result<(), String> {
+    let normalized = raw.replace("\r\n", "\n");
+    let Some(rest) = normalized.strip_prefix("---\n") else {
+        return Ok(());
+    };
+    let Some((fm_str, _)) = rest
+        .split_once("\n---\n")
+        .or_else(|| rest.split_once("\n---"))
+    else {
+        return Err("模板 YAML Frontmatter 未闭合（缺少结束 `---`）".into());
+    };
+    let parsed: serde_json::Value = zf_contracts::yaml::from_yaml_str(fm_str)
+        .map_err(|e| format!("模板 YAML Frontmatter 解析失败：{e}"))?;
+    if let Some(zf_tpl) = parsed.get("zf_template") {
+        if !zf_tpl.is_null() && !zf_tpl.is_object() {
+            return Err("Frontmatter 中的 `zf_template` 必须为对象映射".into());
+        }
+        if let Some(obj) = zf_tpl.as_object() {
+            for key in ["required_frontmatter", "required_sections"] {
+                if let Some(v) = obj.get(key) {
+                    if !v.is_array() || !v.as_array().is_some_and(|arr| arr.iter().all(|x| x.is_string())) {
+                        return Err(format!("`zf_template.{key}` 必须为字符串数组"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 解析 Markdown 模板的标题、摘要与 `zf_template` 结构校验字段。
+fn parse_template_metadata(local_id: &str, raw: &str) -> ParsedTemplateMeta {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut required_frontmatter: Vec<String> = Vec::new();
+    let mut required_sections: Vec<String> = Vec::new();
+
+    let body = if let Some(rest) = normalized.strip_prefix("---\n") {
+        if let Some((fm_str, after)) = rest
+            .split_once("\n---\n")
+            .or_else(|| rest.split_once("\n---"))
+        {
+            if let Ok(val) = zf_contracts::yaml::from_yaml_str::<serde_json::Value>(fm_str) {
+                if let Some(t) = val
+                    .get("title")
+                    .or_else(|| val.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    name = Some(t.to_string());
+                }
+                if let Some(d) = val
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    description = Some(d.to_string());
+                }
+                if let Some(zf_tpl) = val.get("zf_template").and_then(|v| v.as_object()) {
+                    if let Some(arr) = zf_tpl
+                        .get("required_frontmatter")
+                        .and_then(|v| v.as_array())
+                    {
+                        required_frontmatter = arr
+                            .iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
+                    if let Some(arr) = zf_tpl
+                        .get("required_sections")
+                        .and_then(|v| v.as_array())
+                    {
+                        required_sections = arr
+                            .iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
+                }
+            }
+            after
+        } else {
+            normalized.as_str()
+        }
+    } else {
+        normalized.as_str()
+    };
+
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if name.is_none() {
+            if let Some(h1) = trimmed.strip_prefix("# ") {
+                let t = h1.trim();
+                if !t.is_empty() {
+                    name = Some(t.to_string());
+                    continue;
+                }
+            }
+        }
+        if description.is_none()
+            && !trimmed.starts_with('#')
+            && !trimmed.starts_with("```")
+            && !trimmed.starts_with('|')
+            && !trimmed.starts_with("---")
+        {
+            let clean = trimmed.trim_start_matches(['-', '*', '>', ' ']).trim();
+            if !clean.is_empty() {
+                description = Some(clean.chars().take(120).collect());
+            }
+        }
+        if name.is_some() && description.is_some() {
+            break;
+        }
+    }
+
+    ParsedTemplateMeta {
+        name: name.unwrap_or_else(|| local_id.to_string()),
+        description: description.unwrap_or_default(),
+        required_frontmatter,
+        required_sections,
+    }
+}
+
+/// 递归收集目录下全部 `.md` / `.markdown` 模板文件（返回 `(相对路径, 绝对路径)` 排序列表）。
+fn collect_markdown_files_sorted(root: &Path) -> Vec<(String, PathBuf)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        entries.sort();
+        for path in entries {
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if fname.starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else if path.is_file() {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase());
+                if matches!(ext.as_deref(), Some("md") | Some("markdown")) {
+                    if let Ok(rel) = path.strip_prefix(root) {
+                        out.push((rel.to_string_lossy().replace('\\', "/"), path));
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn file_updated_at_rfc3339(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let dt: chrono::DateTime<Utc> = modified.into();
+    Some(dt.to_rfc3339())
 }
 
 #[cfg(test)]
