@@ -1363,6 +1363,28 @@ const state: {
       created_at: "2026-12-05T10:50:12Z",
     },
     {
+      id: 9001,
+      flow_id: "20261205-001",
+      channel: "orchestrator",
+      node_key: null,
+      attempt: 1,
+      role: "system",
+      runtime_id: "codex",
+      model_id: "gpt-5.3-codex",
+      content: "已从 claude-code 切换至 codex",
+      metadata_json: JSON.stringify({
+        runtime_switch: {
+          from_runtime: "claude-code",
+          from_model: "claude-sonnet-4-5",
+          to_runtime: "codex",
+          to_model: "gpt-5.3-codex",
+          reason: "manual_switch",
+          carried_context: true,
+        },
+      }),
+      created_at: "2026-12-05T11:24:30Z",
+    },
+    {
       id: 2,
       flow_id: "20261205-001",
       channel: "orchestrator",

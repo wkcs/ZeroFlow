@@ -7,7 +7,7 @@ import {
   type ToolCallItem,
   type WorkEntryItem,
 } from "./chatTypes";
-import type { TranscriptItemRecord } from "../../types";
+import type { RuntimeSwitchMeta, TranscriptItemRecord } from "../../types";
 
 export interface WorkSummary {
   entries: WorkEntryItem[];
@@ -28,6 +28,7 @@ export interface TimelineTurn {
   interrupted: boolean;
   steered: boolean;
   session_boundary?: boolean;
+  runtime_switch?: RuntimeSwitchMeta;
   duration_ms?: number;
   startedAt?: number;
   statusText?: string | null;
@@ -605,6 +606,7 @@ function parsedToTimelineTurn(turn: ParsedTurn): TimelineTurn {
     interrupted: Boolean(turn.interrupted),
     steered: Boolean(turn.steered),
     session_boundary: Boolean(turn.session_boundary),
+    runtime_switch: turn.runtime_switch,
     duration_ms: turn.duration_ms,
     attachments: turn.attachments,
     prompt_trace: turn.prompt_trace,

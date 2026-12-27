@@ -2194,6 +2194,72 @@
   background: var(--zf-bg-elevated);
 }
 
+/* 跨运行时切换 / 原生会话降级重建时间线分割线 */
+.zf-tl-runtime-switch-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0;
+  font-size: var(--zf-text-2xs);
+  line-height: 1.4;
+  color: var(--zf-text-muted);
+  user-select: none;
+}
+
+.zf-tl-runtime-switch-divider::before,
+.zf-tl-runtime-switch-divider::after {
+  content: "";
+  flex: 1;
+  min-width: 16px;
+  height: 1px;
+  background: var(--zf-border-subtle);
+}
+
+.zf-tl-runtime-switch-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 4px 12px;
+  border-radius: var(--zf-radius-md);
+  border: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-elevated);
+  color: var(--zf-text-secondary);
+}
+
+.zf-tl-runtime-switch-ep {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.zf-tl-runtime-switch-rt {
+  color: var(--zf-text-secondary);
+  font-weight: 500;
+}
+
+.zf-tl-runtime-switch-model {
+  color: var(--zf-text-muted);
+  font-family: var(--zf-font-mono);
+  font-size: var(--zf-text-2xs);
+}
+
+.zf-tl-runtime-switch-arrow {
+  flex-shrink: 0;
+  color: var(--zf-text-faint);
+}
+
+.zf-tl-runtime-switch-sep {
+  color: var(--zf-text-faint);
+}
+
+.zf-tl-runtime-switch-note {
+  color: var(--zf-text-muted);
+}
+
 .zf-model-group {
   display: flex;
   flex-direction: column;

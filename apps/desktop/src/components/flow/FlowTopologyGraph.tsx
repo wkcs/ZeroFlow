@@ -1892,7 +1892,7 @@ export function FlowTopologyGraph({
 
                 {!isLocked && !isConfigTemplate && Boolean(configNode.resume_session_id) && (
                   <div className="zf-topo-agent-notice">
-                    <span>切换 Agent 后，下次派发该节点将自动清理旧会话并以新 Agent 启动。</span>
+                    <span>切换 Agent 后，下次派发该节点将自动携带历史上下文，无缝平滑切换至新 Agent。</span>
                   </div>
                 )}
 

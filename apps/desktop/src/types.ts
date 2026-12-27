@@ -1273,6 +1273,15 @@ export interface StudioCopilotDeltaPayload {
   content: string;
 }
 
+export interface RuntimeSwitchMeta {
+  from_runtime: string;
+  from_model?: string | null;
+  to_runtime: string;
+  to_model?: string | null;
+  reason: string;
+  carried_context?: boolean;
+}
+
 export interface StudioCopilotChatResponse {
   session_id: string;
   reply_markdown: string;
@@ -1295,6 +1304,7 @@ export interface StudioCopilotChatResponse {
     user_prompt: string;
     user_prompt_bytes?: number;
   } | null;
+  runtime_switch?: RuntimeSwitchMeta | null;
 }
 
 export interface FsFileContent {

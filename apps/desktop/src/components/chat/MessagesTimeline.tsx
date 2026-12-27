@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowRight,
   Bell,
   Bot,
   Brain,
@@ -8,6 +9,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Cpu,
   Eye,
   FilePenLine,
   GitBranch,
@@ -23,7 +25,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { formatShortcut, matchesShortcut } from "../../platform";
-import type { TranscriptItemRecord } from "../../types";
+import type { RuntimeSwitchMeta, TranscriptItemRecord } from "../../types";
 import { Card, EmptyState } from "../ui";
 import { HumanMessageAttachments } from "./ChatAttachmentChips";
 import { ChatAttachmentPreviewModal } from "./ChatAttachmentPreviewModal";
@@ -46,6 +48,149 @@ import type {
   ToolCallItem,
   WorkEntryItem,
 } from "./chatTypes";
+
+const RUNTIME_SWITCH_REASON_LABEL: Record<string, string> = {
+  manual_switch: "手动切换运行时",
+  node_config_changed: "节点配置变更",
+  fallback_retry: "容错链路自动降级",
+  native_resume_failed: "原生会话已失效，自动降级重建",
+  legacy_session_migrated: "历史会话安全迁移",
+};
+
+function formatRuntimeSwitchReason(reason: string): string {
+  return RUNTIME_SWITCH_REASON_LABEL[reason] ?? "切换运行时";
+}
+
+/** 与 ChatComposer 保持一致的运行时品牌图标 */
+function RuntimeBrandIcon({ runtimeId, size = 12 }: { runtimeId: string; size?: number }) {
+  const lower = runtimeId.toLowerCase();
+  if (lower.includes("claude")) {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        className="zf-rt-brand-icon is-claude"
+        aria-hidden="true"
+      >
+        <path
+          d="M12 2.5v19M2.5 12h19M5.28 5.28l13.44 13.44M18.72 5.28L5.28 18.72M8.36 3.22l7.28 17.56M20.78 8.36L3.22 15.64"
+          stroke="currentColor"
+          strokeWidth="2.1"
+          strokeLinecap="round"
+        />
+      </svg>
+    );
+  }
+  if (lower.includes("codex") || lower.includes("openai")) {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        className="zf-rt-brand-icon is-codex"
+        aria-hidden="true"
+      >
+        <path
+          d="M12 3.2a4.4 4.4 0 0 1 3.84 2.26 4.4 4.4 0 0 1 4.1 6.08 4.4 4.4 0 0 1-2.18 6.96 4.4 4.4 0 0 1-5.76 2.3 4.4 4.4 0 0 1-5.76-2.3 4.4 4.4 0 0 1-2.18-6.96 4.4 4.4 0 0 1 4.1-6.08A4.4 4.4 0 0 1 12 3.2Z"
+          stroke="currentColor"
+          strokeWidth="1.65"
+          strokeLinejoin="round"
+        />
+        <path
+          d="M12 7.4v9.2M8 9.7l8 4.6M16 9.7l-8 4.6"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+        />
+      </svg>
+    );
+  }
+  if (lower.includes("cursor")) {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        className="zf-rt-brand-icon is-cursor"
+        aria-hidden="true"
+      >
+        <path
+          d="M12 3L4.5 20.5 12 16l7.5 4.5L12 3z"
+          stroke="currentColor"
+          strokeWidth="1.9"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
+  if (lower.includes("opencode")) {
+    return <Terminal size={size} strokeWidth={1.5} className="zf-rt-brand-icon is-opencode" aria-hidden="true" />;
+  }
+  return <Cpu size={size} strokeWidth={1.5} className="zf-rt-brand-icon is-default" aria-hidden="true" />;
+}
+
+/** 渲染跨运行时切换或原生会话降级重建的时间线分割线 */
+function RuntimeSwitchDivider({ sw }: { sw: RuntimeSwitchMeta }) {
+  const reasonLabel = formatRuntimeSwitchReason(sw.reason);
+  const isSameRuntimeRebuild =
+    sw.from_runtime === sw.to_runtime && sw.reason === "native_resume_failed";
+
+  return (
+    <div
+      className="zf-tl-runtime-switch-divider"
+      role="separator"
+      title={reasonLabel}
+    >
+      <div className="zf-tl-runtime-switch-pill">
+        {isSameRuntimeRebuild ? (
+          <>
+            <span className="zf-tl-runtime-switch-ep">
+              <RuntimeBrandIcon runtimeId={sw.to_runtime} size={12} />
+              <span className="zf-tl-runtime-switch-rt">{sw.to_runtime}</span>
+            </span>
+            <span className="zf-tl-runtime-switch-sep" aria-hidden="true">·</span>
+            <span className="zf-tl-runtime-switch-note">
+              原会话已失效，已自动携带历史上下文重建
+            </span>
+          </>
+        ) : (
+          <>
+            <span className="zf-tl-runtime-switch-ep">
+              <RuntimeBrandIcon runtimeId={sw.from_runtime} size={12} />
+              <span className="zf-tl-runtime-switch-rt">{sw.from_runtime}</span>
+              {sw.from_model ? (
+                <span className="zf-tl-runtime-switch-model">· {sw.from_model}</span>
+              ) : null}
+            </span>
+            <ArrowRight
+              size={11}
+              strokeWidth={1.5}
+              className="zf-tl-runtime-switch-arrow"
+              aria-hidden="true"
+            />
+            <span className="zf-tl-runtime-switch-ep">
+              <RuntimeBrandIcon runtimeId={sw.to_runtime} size={12} />
+              <span className="zf-tl-runtime-switch-rt">{sw.to_runtime}</span>
+              {sw.to_model ? (
+                <span className="zf-tl-runtime-switch-model">· {sw.to_model}</span>
+              ) : null}
+            </span>
+            {sw.carried_context !== false ? (
+              <>
+                <span className="zf-tl-runtime-switch-sep" aria-hidden="true">·</span>
+                <span className="zf-tl-runtime-switch-note">已携带历史上下文</span>
+              </>
+            ) : null}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
 
 export interface UndoAssistantPayload {
   assistantTurnId: number;
@@ -1203,6 +1348,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                   <span>{t.content || "新会话"}</span>
                 </div>
               );
+            }
+            if (t.runtime_switch) {
+              return <RuntimeSwitchDivider key={t.key} sw={t.runtime_switch} />;
             }
             if (t.role === "human") {
               return (

@@ -1,4 +1,4 @@
-import type { TranscriptItemRecord } from "../../types";
+import type { RuntimeSwitchMeta, TranscriptItemRecord } from "../../types";
 
 export type ToolKind = "read" | "edit" | "command" | "dispatch" | "search";
 export type ToolStatus = "running" | "done" | "error";
@@ -284,6 +284,7 @@ export interface ParsedTurn {
   interrupted?: boolean;
   steered?: boolean;
   session_boundary?: boolean;
+  runtime_switch?: RuntimeSwitchMeta;
   thinking?: ThinkingBlockData;
   tool_calls: ToolCallItem[];
   child_nodes: ChildNodeActivity[];
@@ -316,6 +317,7 @@ interface RawMetadata {
   attachments?: ChatAttachment[];
   slash_command?: string;
   session_boundary?: boolean;
+  runtime_switch?: RuntimeSwitchMeta;
   model_id?: string;
   duration_ms?: number;
   interrupted?: boolean;
@@ -674,6 +676,11 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
     interrupted: meta.interrupted,
     steered: meta.steered,
     session_boundary: Boolean(meta.session_boundary),
+    // 跨运行时切换分割线独立透传，绝不误标为 session_boundary
+    runtime_switch:
+      meta.runtime_switch && typeof meta.runtime_switch === "object"
+        ? meta.runtime_switch
+        : undefined,
     thinking,
     tool_calls: toolCalls,
     child_nodes: childNodes,
@@ -744,7 +751,9 @@ function hasStructuredTurnMetadata(item: TranscriptItemRecord): boolean {
         Boolean(meta.approval_result) ||
         Boolean(meta.agent_message_id) ||
         Boolean(meta.is_error) ||
-        Boolean(meta.prompt_trace)
+        Boolean(meta.prompt_trace) ||
+        Boolean(meta.session_boundary) ||
+        Boolean(meta.runtime_switch)
     );
   } catch {
     return false;

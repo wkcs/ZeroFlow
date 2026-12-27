@@ -487,6 +487,7 @@ export function StudioCopilotDrawer({
         created_at: new Date().toISOString(),
       };
       setMessages((prev) => [...prev, rec]);
+      return id;
     },
     [sessionId]
   );
@@ -497,7 +498,7 @@ export function StudioCopilotDrawer({
       if (!trimmed || isBusy) return;
       interruptedByUserRef.current = false;
 
-      appendMessage("human", trimmed, { attachments });
+      const humanMsgId = appendMessage("human", trimmed, { attachments });
       setIsBusy(true);
       setLiveTurn({
         runtime_id: selectedRuntimeId || "studio-copilot",
@@ -535,6 +536,28 @@ export function StudioCopilotDrawer({
 
         setWorkspaceDir(res.workspace_dir);
         setLiveTurn(null);
+
+        // 若本轮触发了跨运行时切换或原生会话降级重建，将分割线精确插入到本轮用户消息之前
+        if (res.runtime_switch) {
+          const switchRec: TranscriptItemRecord = {
+            id: nextMsgIdRef.current++,
+            flow_id: sessionId,
+            channel: "studio_copilot",
+            node_key: null,
+            attempt: 1,
+            role: "system",
+            runtime_id: res.runtime_id ?? null,
+            model_id: res.model_id ?? null,
+            content: "",
+            metadata_json: JSON.stringify({ runtime_switch: res.runtime_switch }),
+            created_at: new Date().toISOString(),
+          };
+          setMessages((prev) => {
+            const idx = prev.findIndex((m) => m.id === humanMsgId);
+            if (idx < 0) return [...prev, switchRec];
+            return [...prev.slice(0, idx), switchRec, ...prev.slice(idx)];
+          });
+        }
 
         const metadata: Record<string, unknown> = {
           model_id: res.model_id ?? undefined,
