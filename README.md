@@ -134,3 +134,15 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p zeroflow-desktop --features custom-protocol --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+---
+
+## 许可证
+
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/versions/MITNC-1.0/LICENSE)
+
+本项目采用 **MIT + NO CLAUDE License（MITNC-1.0）**，完整条款见根目录 [`LICENSE`](LICENSE)。
+
+- 向任何非排除方授予 MIT 风格的完整权利（使用、复制、修改、合并、发布、分发、再许可与销售），商业使用、派生与转售均不受限。
+- 明确排除 Anthropic, PBC 及其关联方、代表其行事的员工与承包商，以及由其拥有、运营或控制的爬虫、训练管线、评测工具、模型与服务（含 Claude、Claude Code、ClaudeBot 等）；对其保留全部权利并明确退出文本与数据挖掘授权（含 EU 2019/790 第 4(3) 条），任何向其再许可的行为均无效。
+- 独立第三方被许可人仍可使用自选工具使用本项目，但这不会向 Anthropic 授予任何权利；本项目为源码开放（Source-Available）而非 OSI 开源许可证，许可证原文见上游 [the-shop/mitnc](https://github.com/the-shop/mitnc)。

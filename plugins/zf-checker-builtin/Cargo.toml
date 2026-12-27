@@ -2,7 +2,7 @@
 name = "zf-checker-builtin"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [lib]
 crate-type = ["cdylib", "rlib"]

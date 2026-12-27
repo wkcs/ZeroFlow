@@ -2,7 +2,7 @@
 name = "zf-market"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 blake3.workspace = true
