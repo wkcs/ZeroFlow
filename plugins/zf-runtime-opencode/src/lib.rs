@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
 use zf_contracts::zeroflow_runtime::adapter::{
@@ -53,10 +53,11 @@ pub struct PreparedOpenCodeEnv {
     _fallback_stage: FallbackStageGuard,
 }
 
-/// 按实测 OpenCode 版本与 ACP 探测结果生成诚实的 `RuntimeCapability` 声明。
+/// 按实测 OpenCode 版本、ACP 探测结果与模型思考等级支持情况生成诚实的 `RuntimeCapability` 声明。
 pub fn opencode_capabilities(
     cli_version: Option<SemVer>,
     supports_acp: bool,
+    supports_reasoning_effort: bool,
 ) -> RuntimeCapability {
     let skill_delivery = if cli_version.is_some_and(|v| v.at_least(2, 0, 14)) {
         SkillDeliveryMode::NativeRoots
@@ -73,7 +74,7 @@ pub fn opencode_capabilities(
         supports_followup: supports_acp,
         supports_mcp: true,
         supports_tool_policy: true,
-        supports_reasoning_effort: false,
+        supports_reasoning_effort,
         supports_compact: false,
         skill_delivery,
         instructions_each_start: true,
@@ -84,6 +85,79 @@ pub fn opencode_capabilities(
             pre_compact: false,
         },
     }
+}
+
+/// 在隔离的真实 `overlay/plugins` 目录中以只读符号链接继承用户原有插件（跳过受管同名文件），
+/// 确保如 `magpie-models.js` 等动态供应商/模型插件在受管会话中照常生效，同时绝不污染用户真实目录。
+fn link_user_opencode_plugins(
+    source_dir: Option<&Path>,
+    overlay_root: &Path,
+) -> std::result::Result<(), String> {
+    let Some(src_root) = source_dir else {
+        return Ok(());
+    };
+    let src_plugins = src_root.join("plugins");
+    let entries = match std::fs::read_dir(&src_plugins) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "只读读取用户 OpenCode plugins 目录 `{}` 失败: {e}",
+                src_plugins.display()
+            ));
+        }
+    };
+
+    let dst_plugins = overlay_root.join("plugins");
+    if let Ok(meta) = std::fs::symlink_metadata(&dst_plugins) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "Overlay plugins 目标路径不是独立目录: {}",
+                dst_plugins.display()
+            ));
+        }
+    } else {
+        std::fs::create_dir_all(&dst_plugins).map_err(|e| {
+            format!(
+                "创建 OpenCode Overlay plugins 目录 `{}` 失败: {e}",
+                dst_plugins.display()
+            )
+        })?;
+    }
+
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("遍历用户 OpenCode plugins 失败: {e}"))?;
+        let file_name = entry.file_name();
+        if file_name.to_string_lossy() == "zeroflow-hook-plugin.js" {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst_plugins.join(&file_name);
+        if dst_path.symlink_metadata().is_ok() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&src_path, &dst_path).map_err(|e| {
+                format!(
+                    "链接用户 OpenCode 插件 `{}` 到 Overlay 失败: {e}",
+                    src_path.display()
+                )
+            })?;
+        }
+        #[cfg(windows)]
+        {
+            let is_dir = std::fs::metadata(&src_path)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            let _ = if is_dir {
+                std::os::windows::fs::symlink_dir(&src_path, &dst_path)
+            } else {
+                std::os::windows::fs::symlink_file(&src_path, &dst_path)
+            };
+        }
+    }
+    Ok(())
 }
 
 /// 大小写无关地写入或覆盖环境变量键值对，防止跨平台大小写重复导致子进程读取旧值。
@@ -235,7 +309,9 @@ pub fn prepare_opencode_overlay(
     })
     .map_err(|e| format!("准备 OpenCode 受管 Overlay 目录失败: {e}"))?;
 
-    // 1. 写入受管 JS Hook 桥接插件（0600 原子写入，不触碰用户原 plugins 目录）
+    // 1. 在独立真实 `plugins/` 目录中继承用户原有非同名插件（如动态供应商插件 `magpie-models.js`），
+    //    再写入受管 JS Hook 桥接插件（0600 原子写入，绝不触碰用户原 plugins 目录）。
+    link_user_opencode_plugins(source_dir.as_deref(), overlay.root())?;
     let hook_plugin_js = render_opencode_hook_plugin_js(&req.hooks);
     overlay
         .write_atomic_0600("plugins/zeroflow-hook-plugin.js", hook_plugin_js.as_bytes())
@@ -518,6 +594,335 @@ async fn read_opencode_models(
         .collect()
 }
 
+/// 规范化 OpenCode ACP 返回的模型展示名：
+/// 当 `name` 形如 `"magpie / DeepSeek-Flash · Qoder"` 且前缀与模型 ID 的供应商段一致时，
+/// 去除重复前缀得到 `"DeepSeek-Flash · Qoder"`，与 OpenCode CLI 展示保持一致。
+fn normalize_opencode_model_display_name(model_id: &str, raw_name: Option<&str>) -> String {
+    let Some(name) = raw_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return model_id.to_string();
+    };
+    if let (Some((provider, _)), Some((prefix, rest))) =
+        (model_id.split_once('/'), name.split_once(" / "))
+    {
+        let trimmed_rest = rest.trim();
+        if !trimmed_rest.is_empty() && prefix.trim().eq_ignore_ascii_case(provider.trim()) {
+            return trimmed_rest.to_string();
+        }
+    }
+    name.to_string()
+}
+
+/// 递归展开 ACP `configOptions[].options`（兼容扁平选项与分组选项）。
+fn collect_acp_model_options(
+    items: &[serde_json::Value],
+    current_value: Option<&str>,
+    out: &mut Vec<ModelDescriptor>,
+) {
+    for item in items {
+        if let Some(nested) = item.get("options").and_then(serde_json::Value::as_array) {
+            collect_acp_model_options(nested, current_value, out);
+            continue;
+        }
+        let Some(id) = item
+            .get("value")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let raw_name = item.get("name").and_then(serde_json::Value::as_str);
+        let display_name = normalize_opencode_model_display_name(id, raw_name);
+        let description = item
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        out.push(ModelDescriptor {
+            id: id.to_string(),
+            display_name,
+            context_window: 0,
+            description,
+            is_default: current_value == Some(id),
+            default_reasoning_effort: None,
+            supported_reasoning_efforts: Vec::new(),
+        });
+    }
+}
+
+/// 从 ACP `configOptions` 中提取模型思考等级（`category == "thought_level"` 或 `id == "effort"`）的可选值与默认值。
+fn parse_opencode_effort_from_config_options(
+    result: &serde_json::Value,
+) -> (Option<String>, Vec<String>) {
+    let Some(cfg_opts) = result
+        .get("configOptions")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return (None, Vec::new());
+    };
+    let Some(effort_opt) = cfg_opts
+        .iter()
+        .find(|o| o.get("category").and_then(serde_json::Value::as_str) == Some("thought_level"))
+        .or_else(|| {
+            cfg_opts
+                .iter()
+                .find(|o| o.get("id").and_then(serde_json::Value::as_str) == Some("effort"))
+        })
+    else {
+        return (None, Vec::new());
+    };
+    let default_effort = effort_opt
+        .get("currentValue")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let mut supported = Vec::new();
+    if let Some(options) = effort_opt
+        .get("options")
+        .and_then(serde_json::Value::as_array)
+    {
+        for item in options {
+            if let Some(val) = item
+                .get("value")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !supported.iter().any(|existing: &String| existing == val) {
+                    supported.push(val.to_string());
+                }
+            }
+        }
+    }
+    (default_effort, supported)
+}
+
+/// 从 ACP `session/new` 响应的 `configOptions` 中解析模型配置项 ID、当前模型与模型列表。
+fn parse_opencode_models_from_session_new(
+    result: &serde_json::Value,
+) -> (Option<String>, Option<String>, Vec<ModelDescriptor>) {
+    let Some(cfg_opts) = result
+        .get("configOptions")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return (None, None, Vec::new());
+    };
+    let Some(model_opt) = cfg_opts
+        .iter()
+        .find(|o| o.get("category").and_then(serde_json::Value::as_str) == Some("model"))
+        .or_else(|| {
+            cfg_opts
+                .iter()
+                .find(|o| o.get("id").and_then(serde_json::Value::as_str) == Some("model"))
+        })
+    else {
+        return (None, None, Vec::new());
+    };
+    let model_config_id = model_opt
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let current_value = model_opt
+        .get("currentValue")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let Some(options) = model_opt
+        .get("options")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return (model_config_id, current_value, Vec::new());
+    };
+    let mut out = Vec::new();
+    collect_acp_model_options(options, current_value.as_deref(), &mut out);
+    (model_config_id, current_value, out)
+}
+
+/// 在轻量 ACP 模型探测连接上发送一条 JSON-RPC 请求并等待对应 `id` 的响应。
+async fn acp_probe_rpc_call(
+    stdin: &mut tokio::process::ChildStdin,
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    id: u64,
+    method: &str,
+    params: serde_json::Value,
+) -> Option<serde_json::Value> {
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    });
+    let mut buf = serde_json::to_vec(&payload).ok()?;
+    buf.push(b'\n');
+    stdin.write_all(&buf).await.ok()?;
+    stdin.flush().await.ok()?;
+    while let Ok(Some(line)) = lines.next_line().await {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if val.get("id").and_then(serde_json::Value::as_u64) == Some(id) {
+            if val.get("error").is_some_and(|e| !e.is_null()) {
+                return None;
+            }
+            return Some(
+                val.get("result")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+            );
+        }
+    }
+    None
+}
+
+/// 通过轻量 ACP 握手（`initialize` -> `session/new` -> `session/delete`）读取带友好展示名与默认标记的模型列表。
+/// 探测完成后立即删除临时会话并回收子进程树，失败或无 `configOptions` 时返回空列表交由调用方回退 `opencode models`。
+async fn read_opencode_models_via_acp(
+    bin: &Path,
+    env: &[(String, String)],
+    timeout: Duration,
+) -> Vec<ModelDescriptor> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("acp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    configure_isolated_command(&mut cmd);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+
+    let Ok(mut child) = cmd.spawn() else {
+        return Vec::new();
+    };
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        kill_process_tree(&mut child).await;
+        return Vec::new();
+    };
+
+    let mut lines = BufReader::new(stdout).lines();
+    let cwd = std::env::temp_dir().display().to_string();
+
+    let probe_fut = async {
+        let init_res = acp_probe_rpc_call(
+            &mut stdin,
+            &mut lines,
+            1,
+            "initialize",
+            serde_json::json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": false, "writeTextFile": false },
+                    "terminal": false
+                }
+            }),
+        )
+        .await?;
+        let can_delete = init_res
+            .pointer("/agentCapabilities/sessionCapabilities/delete")
+            .is_some();
+
+        let sess_res = acp_probe_rpc_call(
+            &mut stdin,
+            &mut lines,
+            2,
+            "session/new",
+            serde_json::json!({
+                "cwd": cwd,
+                "mcpServers": [],
+            }),
+        )
+        .await?;
+        let (model_cfg_id, current_model, mut models) =
+            parse_opencode_models_from_session_new(&sess_res);
+        let session_id = sess_res
+            .get("sessionId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty());
+
+        // 扫描每个模型动态暴露的 thought_level / effort 选项（实测 49 个模型仅 ~88ms）
+        let mut next_rpc_id = 3u64;
+        if let (Some(sid), Some(cfg_id)) = (session_id, model_cfg_id.as_deref()) {
+            let (init_def, init_sup) = parse_opencode_effort_from_config_options(&sess_res);
+            if !init_sup.is_empty() {
+                if let Some(cur_id) = current_model.as_deref() {
+                    if let Some(m) = models.iter_mut().find(|m| m.id == cur_id) {
+                        m.default_reasoning_effort = init_def;
+                        m.supported_reasoning_efforts = init_sup;
+                    }
+                }
+            }
+            if models.len() <= 128 {
+                for m in &mut models {
+                    if current_model.as_deref() == Some(m.id.as_str()) {
+                        continue;
+                    }
+                    let req_id = next_rpc_id;
+                    next_rpc_id += 1;
+                    if let Ok(Some(res)) = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        acp_probe_rpc_call(
+                            &mut stdin,
+                            &mut lines,
+                            req_id,
+                            "session/set_config_option",
+                            serde_json::json!({
+                                "sessionId": sid,
+                                "configId": cfg_id,
+                                "value": m.id,
+                            }),
+                        ),
+                    )
+                    .await
+                    {
+                        let (def_eff, sup_eff) = parse_opencode_effort_from_config_options(&res);
+                        if !sup_eff.is_empty() {
+                            m.default_reasoning_effort = def_eff;
+                            m.supported_reasoning_efforts = sup_eff;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 若服务端支持 session/delete，立即清理探测产生的临时会话，避免污染用户会话历史
+        if can_delete {
+            if let Some(sid) = session_id {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    acp_probe_rpc_call(
+                        &mut stdin,
+                        &mut lines,
+                        next_rpc_id,
+                        "session/delete",
+                        serde_json::json!({ "sessionId": sid }),
+                    ),
+                )
+                .await;
+            }
+        }
+        Some(models)
+    };
+
+    let models = tokio::time::timeout(timeout, probe_fut)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+
+    drop(stdin);
+    kill_process_tree(&mut child).await;
+    models
+}
+
 /// 统一事件出口抽象：生产使用 ZPF `TypedSender`，单测可直接接入 `mpsc::UnboundedSender` 端到端验证。
 enum EventSink {
     Typed(TypedSender<AgentEvent>),
@@ -759,6 +1164,13 @@ impl OpenCodeSession {
                 None
             }
         };
+        let reasoning_effort = self
+            .req
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default"))
+            .map(ToString::to_string);
         let resume_session_id = self
             .req
             .resume_session_id
@@ -777,6 +1189,7 @@ impl OpenCodeSession {
             tool_policy: self.req.tool_policy.clone(),
             resume_session_id,
             model,
+            reasoning_effort,
         };
 
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
@@ -913,8 +1326,19 @@ impl OpenCodeSession {
         cmd.current_dir(&self.req.cwd)
             .args(["run", "--format", "json"]);
         let model = self.req.model.trim();
+        let effort = self
+            .req
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default"));
         if !model.is_empty() && model != "default" {
-            cmd.args(["--model", model]);
+            // OpenCode CLI `run --model` 支持 `provider/model#variant` 语法指定思考等级
+            let model_arg = match effort {
+                Some(eff) if !model.contains('#') => format!("{model}#{eff}"),
+                _ => model.to_string(),
+            };
+            cmd.args(["--model", &model_arg]);
         }
         for att in &self.req.attachments {
             if Path::new(&att.path).is_file() {
@@ -1210,14 +1634,27 @@ impl Adapter for OpenCodeRuntimeImpl {
         let (supports_acp, models, slash_commands) = if online {
             let b = bin.as_deref().unwrap();
             let acp_ok = probe_acp_support(b, &env_pairs, Duration::from_secs(3)).await;
-            let models = read_opencode_models(b, &env_pairs, Duration::from_secs(5)).await;
+            // 优先通过 ACP session/new 获取带友好展示名与默认标记的模型列表，失败再回退 `opencode models`
+            let acp_models = if acp_ok {
+                read_opencode_models_via_acp(b, &env_pairs, Duration::from_secs(8)).await
+            } else {
+                Vec::new()
+            };
+            let models = if !acp_models.is_empty() {
+                acp_models
+            } else {
+                read_opencode_models(b, &env_pairs, Duration::from_secs(5)).await
+            };
             let cmds = scan_opencode_commands(None);
             (acp_ok, models, cmds)
         } else {
             (false, Vec::new(), Vec::new())
         };
 
-        let capabilities = opencode_capabilities(semver, supports_acp);
+        let supports_reasoning_effort = models
+            .iter()
+            .any(|m| !m.supported_reasoning_efforts.is_empty());
+        let capabilities = opencode_capabilities(semver, supports_acp, supports_reasoning_effort);
         let mode_label = if supports_acp { "ACP 长连接" } else { "CLI 回退" };
 
         Ok(RuntimeInfo {
@@ -1487,6 +1924,7 @@ mod tests {
         std::fs::write(user_cfg.join("auth.json"), "token-v1").unwrap();
         std::fs::write(user_cfg.join("opencode.json"), r#"{"user":true}"#).unwrap();
         std::fs::write(user_cfg.join("plugins/user-plugin.js"), "// user").unwrap();
+        std::fs::write(user_cfg.join("plugins/zeroflow-hook-plugin.js"), "// legacy-user").unwrap();
         std::fs::write(user_cfg.join("AGENTS.md"), "# User v1").unwrap();
 
         let stage = tmp.path().join("stage-v1");
@@ -1505,12 +1943,41 @@ mod tests {
         .unwrap();
 
         let ov = prep.overlay.root();
-        // 排除条目不得被链接到 Overlay 根目录
+        // 排除条目不得直接链接到 Overlay 根目录；但 plugins/ 需在独立真实目录中只读继承用户非同名插件
         assert!(!ov.join("AGENTS.md").exists());
         assert!(!ov.join("opencode.json").exists());
-        assert!(!ov.join("plugins/user-plugin.js").exists());
+        assert!(ov.join("plugins/user-plugin.js").exists());
         assert!(ov.join("plugins/zeroflow-hook-plugin.js").is_file());
         assert!(ov.join("auth.json").exists());
+        #[cfg(unix)]
+        {
+            assert!(
+                !std::fs::symlink_metadata(ov.join("plugins"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "Overlay plugins 目录必须为真实隔离目录而非指向源目录的符号链接"
+            );
+            assert!(
+                std::fs::symlink_metadata(ov.join("plugins/user-plugin.js"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "用户原插件应通过只读符号链接继承进 Overlay"
+            );
+            assert!(
+                !std::fs::symlink_metadata(ov.join("plugins/zeroflow-hook-plugin.js"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "受管 Hook 插件必须为独立文件而非符号链接"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(user_cfg.join("plugins/zeroflow-hook-plugin.js")).unwrap(),
+            "// legacy-user",
+            "源目录若遗留同名 Hook 插件不得被穿透覆写"
+        );
 
         // 1.x 系统提示词落盘至 <stage_dir>/system-prompt.md 并具备 0600 权限
         let sp_file = prep
@@ -1693,12 +2160,14 @@ mod tests {
                 patch: 14,
             }),
             true,
+            true,
         );
         assert_eq!(v2_14_acp.transport, TransportMode::Acp);
         assert!(v2_14_acp.supports_followup);
         assert!(v2_14_acp.supports_resume);
         assert!(v2_14_acp.supports_mcp);
         assert!(v2_14_acp.supports_tool_policy);
+        assert!(v2_14_acp.supports_reasoning_effort);
         assert_eq!(v2_14_acp.skill_delivery, SkillDeliveryMode::NativeRoots);
         assert!(v2_14_acp.hooks.pre_tool_use);
         assert!(v2_14_acp.hooks.post_tool_use);
@@ -1712,8 +2181,10 @@ mod tests {
                 patch: 13,
             }),
             true,
+            false,
         );
         assert_eq!(v2_13_acp.transport, TransportMode::Acp);
+        assert!(!v2_13_acp.supports_reasoning_effort);
         assert_eq!(v2_13_acp.skill_delivery, SkillDeliveryMode::PromptIndexOnly);
 
         let v1_cli = opencode_capabilities(
@@ -1723,9 +2194,11 @@ mod tests {
                 patch: 0,
             }),
             false,
+            false,
         );
         assert_eq!(v1_cli.transport, TransportMode::OneShotCli);
         assert!(!v1_cli.supports_followup);
+        assert!(!v1_cli.supports_reasoning_effort);
         assert_eq!(v1_cli.skill_delivery, SkillDeliveryMode::PromptIndexOnly);
         assert!(!v1_cli.hooks.pre_compact);
         assert!(v1_cli.hooks.pre_tool_use);
@@ -2348,6 +2821,181 @@ if args and args[0] == "run":
             assert_eq!(
                 std::fs::read_to_string(user_cfg.join("auth.json")).unwrap(),
                 "auth-int"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_opencode_model_display_name_strips_duplicate_provider_prefix() {
+        assert_eq!(
+            normalize_opencode_model_display_name(
+                "magpie/qoder/dfmodel",
+                Some("magpie / DeepSeek-Flash · Qoder"),
+            ),
+            "DeepSeek-Flash · Qoder"
+        );
+        assert_eq!(
+            normalize_opencode_model_display_name(
+                "anthropic/claude-sonnet-4-5",
+                Some("Anthropic / Claude Sonnet 4.5"),
+            ),
+            "Claude Sonnet 4.5"
+        );
+        assert_eq!(
+            normalize_opencode_model_display_name("openai/gpt-5", Some("GPT-5")),
+            "GPT-5"
+        );
+        assert_eq!(
+            normalize_opencode_model_display_name(
+                "magpie/qoder/dfmodel",
+                Some("Custom / DeepSeek-Flash"),
+            ),
+            "Custom / DeepSeek-Flash"
+        );
+        assert_eq!(
+            normalize_opencode_model_display_name("magpie/qoder/dfmodel", None),
+            "magpie/qoder/dfmodel"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_with_config_prefers_acp_model_display_names_and_deletes_temp_session() {
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let deleted_flag = tmp.path().join("deleted-sid.txt");
+            let fake_opencode = tmp.path().join("fake-opencode-models");
+            write_executable(
+                &fake_opencode,
+                &format!(
+                    r#"#!/usr/bin/env python3
+import json, sys
+
+deleted_flag = {flag:?}
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("opencode v2.6.7")
+    sys.exit(0)
+if args == ["acp", "--help"]:
+    print("Usage: opencode acp")
+    sys.exit(0)
+if args == ["models"]:
+    print("magpie/qoder/dfmodel")
+    sys.exit(0)
+if args and args[0] == "acp":
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        mid = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params", {{}})
+        if method == "initialize":
+            print(json.dumps({{
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {{
+                    "protocolVersion": 1,
+                    "agentCapabilities": {{
+                        "sessionCapabilities": {{ "delete": {{}} }}
+                    }}
+                }}
+            }}), flush=True)
+        elif method == "session/new":
+            print(json.dumps({{
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {{
+                    "sessionId": "probe-temp-1",
+                    "configOptions": [{{
+                        "id": "model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": "magpie/aws-quick/balanced",
+                        "options": [
+                            {{ "value": "magpie/qoder/dfmodel", "name": "magpie / DeepSeek-Flash · Qoder" }},
+                            {{
+                                "group": "quick",
+                                "name": "Quick",
+                                "options": [
+                                    {{ "value": "magpie/aws-quick/balanced", "name": "magpie / Auto Balanced · AWS Quick", "description": "auto" }}
+                                ]
+                            }}
+                        ]
+                    }}]
+                }}
+            }}), flush=True)
+        elif method == "session/set_config_option":
+            val = params.get("value")
+            if val == "magpie/qoder/dfmodel":
+                print(json.dumps({{
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {{
+                        "configOptions": [
+                            {{ "id": "model", "category": "model", "currentValue": val }},
+                            {{
+                                "id": "effort",
+                                "category": "thought_level",
+                                "type": "select",
+                                "currentValue": "default",
+                                "options": [
+                                    {{ "value": "low", "name": "Low" }},
+                                    {{ "value": "high", "name": "High" }},
+                                    {{ "value": "max", "name": "Max" }},
+                                    {{ "value": "default", "name": "Default" }}
+                                ]
+                            }}
+                        ]
+                    }}
+                }}), flush=True)
+            else:
+                print(json.dumps({{
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {{
+                        "configOptions": [
+                            {{ "id": "model", "category": "model", "currentValue": val }}
+                        ]
+                    }}
+                }}), flush=True)
+        elif method == "session/delete":
+            with open(deleted_flag, "w") as f:
+                f.write(params.get("sessionId", ""))
+            print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}), flush=True)
+"#,
+                    flag = deleted_flag.display().to_string()
+                ),
+            );
+
+            let adapter = OpenCodeRuntimeImpl;
+            let info = adapter
+                .probe_with_config(Some(fake_opencode.display().to_string()), vec![])
+                .await
+                .unwrap();
+
+            assert!(info.capabilities.supports_reasoning_effort);
+            assert_eq!(info.models.len(), 2);
+            assert_eq!(info.models[0].id, "magpie/qoder/dfmodel");
+            assert_eq!(info.models[0].display_name, "DeepSeek-Flash · Qoder");
+            assert_eq!(info.models[0].default_reasoning_effort.as_deref(), Some("default"));
+            assert_eq!(
+                info.models[0].supported_reasoning_efforts,
+                vec!["low", "high", "max", "default"]
+            );
+            assert!(!info.models[0].is_default);
+
+            assert_eq!(info.models[1].id, "magpie/aws-quick/balanced");
+            assert_eq!(info.models[1].display_name, "Auto Balanced · AWS Quick");
+            assert_eq!(info.models[1].description.as_deref(), Some("auto"));
+            assert!(info.models[1].supported_reasoning_efforts.is_empty());
+            assert!(info.models[1].is_default);
+
+            assert_eq!(
+                std::fs::read_to_string(&deleted_flag).unwrap(),
+                "probe-temp-1",
+                "探测完成后必须调用 session/delete 清理临时会话"
             );
         }
     }

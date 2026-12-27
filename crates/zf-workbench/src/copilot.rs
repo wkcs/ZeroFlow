@@ -1285,14 +1285,24 @@ fn parse_copilot_tool_spec(spec: &str) -> (String, String, Option<String>) {
         }
         if rest.starts_with('{') {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(rest) {
-                for key in ["file_path", "path", "command", "pattern", "query"] {
+                for key in [
+                    "file_path",
+                    "filePath",
+                    "path",
+                    "command",
+                    "cmd",
+                    "script",
+                    "pattern",
+                    "query",
+                    "url",
+                ] {
                     if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
-                        return Some(s.chars().take(120).collect());
+                        return Some(s.chars().take(1000).collect());
                     }
                 }
             }
         }
-        Some(rest.chars().take(120).collect())
+        Some(rest.chars().take(1000).collect())
     });
     (kind.to_string(), raw_title.to_string(), target)
 }

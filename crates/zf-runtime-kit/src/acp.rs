@@ -34,6 +34,7 @@ pub struct AcpLaunchConfig {
     pub tool_policy: ToolPolicySpec,
     pub resume_session_id: Option<String>,
     pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
 }
 
 /// 内部 RPC 调用错误分类：区分服务端业务错误与传输/超时中断。
@@ -240,6 +241,7 @@ impl AcpSessionHandle {
         let reader_stderr = Arc::clone(&stderr_tail);
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
+            let mut tool_states: HashMap<String, AcpToolCallState> = HashMap::new();
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -279,7 +281,7 @@ impl AcpSessionHandle {
                     // `session/load` 期间服务端会重放整段历史会话；这些内容已在 ZeroFlow transcript 中持久化，
                     // 若继续下发会被前端当作本轮新增的 agent/工具消息重复渲染
                     if !reader_suppress_updates.load(Ordering::SeqCst) {
-                        handle_session_update(&params, &reader_tx);
+                        handle_session_update(&params, &reader_tx, &mut tool_states);
                     }
                 } else if method == "session/request_permission" {
                     if let Some(req_id) = req_id_opt {
@@ -399,7 +401,7 @@ impl AcpSessionHandle {
 
         // 2. session/new 或 session/load（由 ScopeCleanup 保证 around_session_open 无论成败均立即清理）
         let mcp_arr = to_acp_mcp_servers(&cfg.mcp_servers);
-        let open_result: std::result::Result<String, String> = {
+        let open_result: std::result::Result<(String, Value), String> = {
             let _cleanup = match around_session_open {
                 Some(hook) => Some(ScopeCleanup(Some(hook(&cfg.cwd)?))),
                 None => None,
@@ -421,11 +423,14 @@ impl AcpSessionHandle {
                     .await;
                 self.suppress_session_updates.store(false, Ordering::SeqCst);
                 match res {
-                    Ok(v) => Ok(v
-                        .get("sessionId")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or(rsid)
-                        .to_string()),
+                    Ok(v) => {
+                        let sid = v
+                            .get("sessionId")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or(rsid)
+                            .to_string();
+                        Ok((sid, v))
+                    }
                     Err(RpcError::Server(_)) => {
                         // 仅在服务端明确返回 RPC 错误（不支持 load 或会话失效）时回落为新建会话
                         let v = self
@@ -439,10 +444,12 @@ impl AcpSessionHandle {
                             )
                             .await
                             .map_err(RpcError::into_message)?;
-                        Ok(v.get("sessionId")
+                        let sid = v
+                            .get("sessionId")
                             .and_then(|s| s.as_str())
                             .ok_or_else(|| "ACP session/new 未返回 sessionId".to_string())?
-                            .to_string())
+                            .to_string();
+                        Ok((sid, v))
                     }
                     Err(RpcError::Transport(err)) => Err(err),
                 }
@@ -458,35 +465,190 @@ impl AcpSessionHandle {
                     )
                     .await
                     .map_err(RpcError::into_message)?;
-                Ok(v.get("sessionId")
+                let sid = v
+                    .get("sessionId")
                     .and_then(|s| s.as_str())
                     .ok_or_else(|| "ACP session/new 未返回 sessionId".to_string())?
-                    .to_string())
+                    .to_string();
+                Ok((sid, v))
             }
         };
-        let bound_session_id = open_result?;
+        let (bound_session_id, open_payload) = open_result?;
 
         *self.session_id.lock().await = Some(bound_session_id.clone());
         let _ = self
             .event_tx
             .send(AgentEvent::SessionBound(bound_session_id.clone()));
 
-        if let Some(model) = cfg
+        let latest_config_payload = if let Some(model) = cfg
             .model
             .as_deref()
-            .filter(|m| !m.trim().is_empty() && *m != "default")
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && *m != "default")
         {
-            let _ = self
-                .rpc_call(
-                    "session/set_model",
-                    json!({ "sessionId": bound_session_id, "modelId": model }),
-                    Duration::from_secs(10),
-                )
-                .await;
+            self.apply_session_model(&bound_session_id, model, &open_payload)
+                .await?
+        } else {
+            open_payload
+        };
+
+        if let Some(effort) = cfg
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("default"))
+        {
+            self.apply_session_effort(&bound_session_id, effort, &latest_config_payload)
+                .await?;
         }
 
         // 3. 发送首轮 prompt（异步等待结束并映射为 Completed / Failed）
         self.send_prompt(initial_prompt, attachments).await
+    }
+
+    /// 切换 ACP 会话模型：优先使用标准 `session/set_config_option`（OpenCode 2.x 等），
+    /// 必要时回退旧版 `session/set_model`，并返回最新的 `configOptions` 响应供后续设置思考等级使用。
+    async fn apply_session_model(
+        &self,
+        session_id: &str,
+        model: &str,
+        open_payload: &Value,
+    ) -> std::result::Result<Value, String> {
+        if let Some((config_id, current_val)) = find_model_config_option(open_payload) {
+            if current_val.as_deref() == Some(model) {
+                return Ok(open_payload.clone());
+            }
+            match self
+                .rpc_call(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": config_id,
+                        "value": model,
+                    }),
+                    Duration::from_secs(10),
+                )
+                .await
+            {
+                Ok(res) => {
+                    if let Some((_, updated_val)) = find_model_config_option(&res) {
+                        if let Some(actual) = updated_val.as_deref() {
+                            if actual != model {
+                                let _ = self.event_tx.send(AgentEvent::CapabilityDegraded(
+                                    format!(
+                                        "acp_model_mismatch:requested={model},actual={actual}"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    return Ok(res);
+                }
+                Err(RpcError::Server(msg)) if is_method_not_found_error(&msg) => {
+                    // 服务端声明了 configOptions 但未实现 set_config_option 时回退到旧版 set_model
+                }
+                Err(RpcError::Server(msg)) => {
+                    return Err(format!("切换 ACP 模型 `{model}` 失败: {msg}"));
+                }
+                Err(RpcError::Transport(err)) => {
+                    return Err(err);
+                }
+            }
+        }
+
+        match self
+            .rpc_call(
+                "session/set_model",
+                json!({ "sessionId": session_id, "modelId": model }),
+                Duration::from_secs(10),
+            )
+            .await
+        {
+            Ok(res) => Ok(if res.is_null() {
+                open_payload.clone()
+            } else {
+                res
+            }),
+            Err(RpcError::Server(msg)) if is_method_not_found_error(&msg) => {
+                // 兼容部分 session/load 未回传 configOptions 但仅支持 session/set_config_option 的服务端
+                match self
+                    .rpc_call(
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": "model",
+                            "value": model,
+                        }),
+                        Duration::from_secs(10),
+                    )
+                    .await
+                {
+                    Ok(res) => Ok(res),
+                    Err(RpcError::Server(fallback_msg)) => {
+                        let _ = self.event_tx.send(AgentEvent::CapabilityDegraded(format!(
+                            "acp_set_model_unsupported:{model}:{fallback_msg}"
+                        )));
+                        Ok(open_payload.clone())
+                    }
+                    Err(RpcError::Transport(err)) => Err(err),
+                }
+            }
+            Err(RpcError::Server(msg)) => {
+                let _ = self.event_tx.send(AgentEvent::CapabilityDegraded(format!(
+                    "acp_set_model_failed:{model}:{msg}"
+                )));
+                Ok(open_payload.clone())
+            }
+            Err(RpcError::Transport(err)) => Err(err),
+        }
+    }
+
+    /// 设置 ACP 会话思考等级（标准 `category: "thought_level"` / `id: "effort"` 的 `configOptions`）。
+    /// 必须放在 `apply_session_model` 之后执行，因为 OpenCode 2.x 仅在选中支持思考等级的模型后才会暴露该选项。
+    async fn apply_session_effort(
+        &self,
+        session_id: &str,
+        effort: &str,
+        config_payload: &Value,
+    ) -> std::result::Result<(), String> {
+        let Some((config_id, current_val)) = find_effort_config_option(config_payload) else {
+            let _ = self
+                .event_tx
+                .send(AgentEvent::CapabilityDegraded(format!(
+                    "acp_effort_unsupported:{effort}"
+                )));
+            return Ok(());
+        };
+        if current_val.as_deref() == Some(effort) {
+            return Ok(());
+        }
+        match self
+            .rpc_call(
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id,
+                    "configId": config_id,
+                    "value": effort,
+                }),
+                Duration::from_secs(10),
+            )
+            .await
+        {
+            Ok(res) => {
+                if let Some((_, updated_val)) = find_effort_config_option(&res) {
+                    if let Some(actual) = updated_val.as_deref() {
+                        if actual != effort {
+                            let _ = self.event_tx.send(AgentEvent::CapabilityDegraded(format!(
+                                "acp_effort_mismatch:requested={effort},actual={actual}"
+                            )));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Err(RpcError::Server(msg)) => Err(format!("设置 ACP 思考等级 `{effort}` 失败: {msg}")),
+            Err(RpcError::Transport(err)) => Err(err),
+        }
     }
 
     /// 当前 ACP 服务端是否通过 `initialize._meta.steering.supported` 声明支持回合内 steering。
@@ -699,7 +861,400 @@ fn build_prompt_blocks(message: String, attachments: Vec<AttachmentItem>) -> Vec
     prompt_blocks
 }
 
-fn handle_session_update(params: &Value, tx: &mpsc::UnboundedSender<AgentEvent>) {
+/// 从 `session/new`、`session/load` 或 `session/set_config_option` 响应的 `configOptions` 中查找模型配置项。
+fn find_model_config_option(result: &Value) -> Option<(String, Option<String>)> {
+    let options = result.get("configOptions").and_then(Value::as_array)?;
+    let opt = options
+        .iter()
+        .find(|o| o.get("category").and_then(Value::as_str) == Some("model"))
+        .or_else(|| {
+            options
+                .iter()
+                .find(|o| o.get("id").and_then(Value::as_str) == Some("model"))
+        })?;
+    let id = opt.get("id").and_then(Value::as_str)?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let current = opt
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    Some((id.to_string(), current))
+}
+
+/// 从 `configOptions` 中查找思考等级配置项（优先 `category == "thought_level"`，其次 `id == "effort"`）。
+fn find_effort_config_option(result: &Value) -> Option<(String, Option<String>)> {
+    let options = result.get("configOptions").and_then(Value::as_array)?;
+    let opt = options
+        .iter()
+        .find(|o| o.get("category").and_then(Value::as_str) == Some("thought_level"))
+        .or_else(|| {
+            options
+                .iter()
+                .find(|o| o.get("id").and_then(Value::as_str) == Some("effort"))
+        })?;
+    let id = opt.get("id").and_then(Value::as_str)?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let current = opt
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    Some((id.to_string(), current))
+}
+
+fn is_method_not_found_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("method not found") || lower.contains("-32601")
+}
+
+/// 单个 ACP 工具调用的增量状态缓存：用于合并 OpenCode 2.x 等流式发送的
+/// `tool_call (pending)` -> `tool_call_update (in_progress)` -> `tool_call_update (completed)` 事件。
+#[derive(Debug, Default, Clone)]
+struct AcpToolCallState {
+    name: Option<String>,
+    title: Option<String>,
+    kind: Option<String>,
+    status: Option<String>,
+    raw_input: Option<Value>,
+    locations: Vec<String>,
+    content_items: Vec<Value>,
+    raw_output: Option<Value>,
+    started_emitted: bool,
+    finished_emitted: bool,
+}
+
+impl AcpToolCallState {
+    fn merge_update(&mut self, update: &Value) {
+        if let Some(s) = update
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.name = Some(s.to_string());
+        }
+        if let Some(s) = update
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.title = Some(s.to_string());
+        }
+        if let Some(s) = update
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.kind = Some(s.to_string());
+        }
+        if let Some(s) = update
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.status = Some(s.to_string());
+        }
+        if let Some(input) = update.get("rawInput").filter(|v| !v.is_null()) {
+            match (&mut self.raw_input, input) {
+                (Some(Value::Object(existing)), Value::Object(incoming)) => {
+                    for (k, v) in incoming {
+                        if !v.is_null() {
+                            existing.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                _ => {
+                    self.raw_input = Some(input.clone());
+                }
+            }
+        }
+        if let Some(locs) = update
+            .get("locations")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+        {
+            let parsed: Vec<String> = locs
+                .iter()
+                .filter_map(|loc| {
+                    let path = loc.get("path").and_then(Value::as_str)?.trim();
+                    if path.is_empty() {
+                        return None;
+                    }
+                    if let Some(line) = loc.get("line").and_then(Value::as_u64) {
+                        Some(format!("{path}:{line}"))
+                    } else {
+                        Some(path.to_string())
+                    }
+                })
+                .collect();
+            if !parsed.is_empty() {
+                self.locations = parsed;
+            }
+        }
+        if let Some(items) = update
+            .get("content")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+        {
+            self.content_items = items.clone();
+        }
+        if let Some(out) = update.get("rawOutput").filter(|v| !v.is_null()) {
+            self.raw_output = Some(out.clone());
+        }
+    }
+
+    fn has_meaningful_input(&self) -> bool {
+        let Some(input) = self.raw_input.as_ref() else {
+            return false;
+        };
+        match input {
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Object(map) => map.iter().any(|(k, v)| {
+                if k.eq_ignore_ascii_case("cwd") {
+                    return false;
+                }
+                match v {
+                    Value::Null => false,
+                    Value::String(s) => !s.trim().is_empty(),
+                    Value::Array(a) => !a.is_empty(),
+                    Value::Object(o) => !o.is_empty(),
+                    _ => true,
+                }
+            }),
+            Value::Array(a) => !a.is_empty(),
+            _ => true,
+        }
+    }
+
+    fn has_distinct_title(&self) -> bool {
+        let Some(title) = self.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if title.eq_ignore_ascii_case("tool") {
+            return false;
+        }
+        match self.name.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => !title.eq_ignore_ascii_case(name),
+            _ => true,
+        }
+    }
+
+    fn tool_display_name(&self) -> String {
+        if let Some(name) = self.name.as_deref().filter(|s| !s.is_empty()) {
+            return name.to_string();
+        }
+        if let Some(title) = self.title.as_deref().filter(|s| !s.is_empty()) {
+            // 若 title 不是工具名且没有 name，直接使用 title（如单测或 Cursor 的 "Read" / "Bash"）
+            if self.kind.is_none() || !self.has_meaningful_input() {
+                return title.to_string();
+            }
+        }
+        if let Some(kind) = self.kind.as_deref() {
+            return match kind.to_ascii_lowercase().as_str() {
+                "execute" => "shell",
+                "read" => "read",
+                "edit" | "delete" | "move" => "edit",
+                "search" => "search",
+                other => other,
+            }
+            .to_string();
+        }
+        "tool".to_string()
+    }
+
+    fn format_tool_spec(&self) -> String {
+        let tool_name = self.tool_display_name();
+        let detail = self.extract_primary_detail(&tool_name);
+        match detail {
+            Some(d) if !d.is_empty() && !d.eq_ignore_ascii_case(&tool_name) => {
+                format!("{tool_name}:{d}")
+            }
+            _ => tool_name,
+        }
+    }
+
+    fn extract_primary_detail(&self, tool_name: &str) -> Option<String> {
+        if let Some(input) = self.raw_input.as_ref() {
+            if let Some(obj) = input.as_object() {
+                for key in [
+                    "command",
+                    "cmd",
+                    "script",
+                    "CommandLine",
+                    "file_path",
+                    "filePath",
+                    "path",
+                    "pattern",
+                    "query",
+                    "url",
+                    "artifact_name",
+                ] {
+                    if let Some(s) = obj
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(s.to_string());
+                    }
+                }
+                if self.has_meaningful_input() {
+                    return Some(input.to_string());
+                }
+            } else if let Some(s) = input.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(s.to_string());
+            }
+        }
+        if let Some(title) = self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(tool_name))
+        {
+            return Some(title.to_string());
+        }
+        self.locations.first().cloned()
+    }
+
+    fn format_tool_output(&self, is_err: bool) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for item in &self.content_items {
+            if let Some(text) = format_acp_content_item(item) {
+                if !text.trim().is_empty() {
+                    parts.push(text.trim_end().to_string());
+                }
+            }
+        }
+        let content_text = parts.join("\n\n");
+
+        let meta_exit = self.raw_output.as_ref().and_then(|v| {
+            v.pointer("/metadata/exit")
+                .or_else(|| v.get("exit"))
+                .and_then(Value::as_i64)
+        });
+        let meta_truncated = self
+            .raw_output
+            .as_ref()
+            .and_then(|v| {
+                v.pointer("/metadata/truncated")
+                    .or_else(|| v.get("truncated"))
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(false);
+
+        if !content_text.is_empty() {
+            let mut badges: Vec<String> = Vec::new();
+            if let Some(code) = meta_exit.filter(|&c| c != 0) {
+                badges.push(format!("exit={code}"));
+            }
+            if meta_truncated {
+                badges.push("输出已截断".to_string());
+            }
+            if badges.is_empty() {
+                return content_text;
+            }
+            return format!("{content_text}\n[{}]", badges.join(" · "));
+        }
+
+        if let Some(raw_out) = self.raw_output.as_ref() {
+            match raw_out {
+                Value::String(s) => {
+                    if !s.trim().is_empty() {
+                        return s.trim_end().to_string();
+                    }
+                }
+                Value::Object(map) => {
+                    let has_non_meta = map.keys().any(|k| k != "metadata");
+                    if has_non_meta {
+                        return raw_out.to_string();
+                    }
+                }
+                Value::Null => {}
+                other => return other.to_string(),
+            }
+        }
+
+        if meta_exit.is_some() || meta_truncated {
+            let status_label = if is_err { "执行失败" } else { "已完成" };
+            let mut info: Vec<String> = Vec::new();
+            if let Some(code) = meta_exit {
+                info.push(format!("exit={code}"));
+            }
+            if meta_truncated {
+                info.push("输出已截断".to_string());
+            }
+            return format!("{status_label}（{}）", info.join("，"));
+        }
+
+        String::new()
+    }
+}
+
+fn format_acp_content_item(item: &Value) -> Option<String> {
+    if let Some(s) = item.as_str() {
+        return Some(s.to_string());
+    }
+    let obj = item.as_object()?;
+    let typ = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    match typ {
+        "content" => {
+            if let Some(inner) = obj.get("content") {
+                if let Some(t) = inner.get("text").and_then(Value::as_str) {
+                    return Some(t.to_string());
+                }
+                if let Some(s) = inner.as_str() {
+                    return Some(s.to_string());
+                }
+                if !inner.is_null() {
+                    return Some(inner.to_string());
+                }
+            }
+            None
+        }
+        "text" => obj.get("text").and_then(Value::as_str).map(ToString::to_string),
+        "diff" => {
+            let path = obj.get("path").and_then(Value::as_str).unwrap_or("file");
+            let old_text = obj.get("oldText").and_then(Value::as_str).unwrap_or("");
+            let new_text = obj.get("newText").and_then(Value::as_str).unwrap_or("");
+            let mut lines = vec![format!("[diff] {path}")];
+            if !old_text.is_empty() {
+                for l in old_text.lines().take(20) {
+                    lines.push(format!("- {l}"));
+                }
+            }
+            if !new_text.is_empty() {
+                for l in new_text.lines().take(20) {
+                    lines.push(format!("+ {l}"));
+                }
+            }
+            Some(lines.join("\n"))
+        }
+        "terminal" => {
+            let tid = obj.get("terminalId").and_then(Value::as_str).unwrap_or("");
+            if tid.is_empty() {
+                None
+            } else {
+                Some(format!("[terminal: {tid}]"))
+            }
+        }
+        _ => obj
+            .get("text")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+    }
+}
+
+fn handle_session_update(
+    params: &Value,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+    tool_states: &mut HashMap<String, AcpToolCallState>,
+) {
     let Some(update) = params.get("update") else {
         return;
     };
@@ -718,32 +1273,38 @@ fn handle_session_update(params: &Value, tx: &mpsc::UnboundedSender<AgentEvent>)
                 let _ = tx.send(AgentEvent::ThinkingDelta(t.to_string()));
             }
         }
-        "tool_call" => {
+        "tool_call" | "tool_call_update" => {
             let cid = update
                 .get("toolCallId")
                 .and_then(|v| v.as_str())
                 .unwrap_or("tool")
                 .to_string();
-            let title = update
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("tool")
-                .to_string();
-            let _ = tx.send(AgentEvent::ToolStarted((cid, title)));
-        }
-        "tool_call_update" => {
-            let status = update.get("status").and_then(|v| v.as_str()).unwrap_or("");
-            if matches!(status, "completed" | "failed") {
-                let cid = update
-                    .get("toolCallId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("tool")
-                    .to_string();
-                let out = update
-                    .get("rawOutput")
-                    .map(|v| v.to_string())
-                    .unwrap_or_default();
-                let _ = tx.send(AgentEvent::ToolFinished((cid, status == "failed", out)));
+            let entry = tool_states.entry(cid.clone()).or_default();
+            entry.merge_update(update);
+
+            let status = entry.status.as_deref().unwrap_or("");
+            let is_terminal = matches!(status, "completed" | "failed");
+            let ready_to_start = if kind == "tool_call" {
+                status != "pending" || entry.has_meaningful_input() || entry.has_distinct_title()
+            } else {
+                is_terminal
+                    || status == "in_progress"
+                    || entry.has_meaningful_input()
+                    || entry.has_distinct_title()
+            };
+
+            if !entry.started_emitted && ready_to_start {
+                let spec = entry.format_tool_spec();
+                let _ = tx.send(AgentEvent::ToolStarted((cid.clone(), spec)));
+                entry.started_emitted = true;
+            }
+
+            if is_terminal && !entry.finished_emitted {
+                let is_err = status == "failed";
+                let out = entry.format_tool_output(is_err);
+                let _ = tx.send(AgentEvent::ToolFinished((cid.clone(), is_err, out)));
+                entry.finished_emitted = true;
+                tool_states.remove(&cid);
             }
         }
         "usage" => {
@@ -1186,6 +1747,7 @@ for line in sys.stdin:
                 },
                 resume_session_id: None,
                 model: None,
+                reasoning_effort: None,
             };
 
             let handle =
@@ -1331,6 +1893,7 @@ for line in sys.stdin:
                 },
                 resume_session_id: None,
                 model: None,
+                reasoning_effort: None,
             };
 
             let handle = AcpSessionHandle::spawn(cfg, None, "go".into(), vec![], tx)
@@ -1413,6 +1976,7 @@ for line in sys.stdin:
                 },
                 resume_session_id: None,
                 model: None,
+                reasoning_effort: None,
             };
 
             let res =
@@ -1479,6 +2043,7 @@ for line in sys.stdin:
                 },
                 resume_session_id: None,
                 model: None,
+                reasoning_effort: None,
             };
 
             let handle = AcpSessionHandle::spawn(cfg, None, "crash".into(), vec![], tx)
@@ -1561,6 +2126,7 @@ for line in sys.stdin:
                 },
                 resume_session_id: Some("old-sess".into()),
                 model: Some("claude-sonnet".into()),
+                reasoning_effort: None,
             };
 
             let handle = AcpSessionHandle::spawn(cfg, None, "long-task".into(), vec![], tx)
@@ -1639,6 +2205,7 @@ for line in sys.stdin:
                 },
                 resume_session_id: Some("loaded-sess".into()),
                 model: None,
+                reasoning_effort: None,
             };
 
             let handle = AcpSessionHandle::spawn(cfg, None, "next".into(), vec![], tx)
@@ -1739,6 +2306,7 @@ for line in sys.stdin:
                 },
                 resume_session_id: None,
                 model: None,
+                reasoning_effort: None,
             };
 
             let handle = AcpSessionHandle::spawn(cfg, None, "first".into(), vec![], tx)
@@ -1819,6 +2387,7 @@ for line in sys.stdin:
                 },
                 resume_session_id: None,
                 model: None,
+                reasoning_effort: None,
             };
 
             let handle = AcpSessionHandle::spawn(cfg, None, "first".into(), vec![], tx)
@@ -2044,6 +2613,7 @@ for line in sys.stdin:
                 },
                 resume_session_id: None,
                 model: None,
+                reasoning_effort: None,
             };
 
             let handle = AcpSessionHandle::spawn(cfg, None, "check".into(), vec![], tx)
@@ -2224,6 +2794,580 @@ echo '{{}}'
             )
             .await;
             assert_eq!(dec_fail_closed, "opt_reject_once");
+        }
+    }
+
+    #[test]
+    fn acp_merges_streaming_tool_call_updates_and_extracts_content_output() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut states = HashMap::new();
+
+        // 1. OpenCode 2.x 首个 pending 事件只有工具名和 cwd，暂缓发射 ToolStarted
+        handle_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_1",
+                    "name": "shell",
+                    "title": "shell",
+                    "kind": "execute",
+                    "status": "pending",
+                    "locations": [{ "path": "/tmp" }],
+                    "rawInput": { "cwd": "/tmp" }
+                }
+            }),
+            &tx,
+            &mut states,
+        );
+        assert!(rx.try_recv().is_err(), "空壳 pending 事件不应提前发射 ToolStarted");
+
+        // 2. in_progress 补齐真实命令与标题，仅发射一次完整的 ToolStarted
+        handle_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_1",
+                    "status": "in_progress",
+                    "kind": "execute",
+                    "title": "echo zf_acp_probe_ok",
+                    "locations": [{ "path": "/tmp" }],
+                    "rawInput": { "command": "echo zf_acp_probe_ok", "cwd": "/tmp" }
+                }
+            }),
+            &tx,
+            &mut states,
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AgentEvent::ToolStarted(("call_1".into(), "shell:echo zf_acp_probe_ok".into()))
+        );
+
+        // 重复的 in_progress 不得重复发射 ToolStarted
+        handle_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_1",
+                    "status": "in_progress",
+                    "kind": "execute",
+                    "title": "echo zf_acp_probe_ok",
+                    "rawInput": { "command": "echo zf_acp_probe_ok", "cwd": "/tmp" }
+                }
+            }),
+            &tx,
+            &mut states,
+        );
+        assert!(rx.try_recv().is_err(), "重复 in_progress 不得重复发射 ToolStarted");
+
+        // 3. completed 提取 content[].content.text 而非 rawOutput.metadata
+        handle_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_1",
+                    "status": "completed",
+                    "content": [
+                        {
+                            "type": "content",
+                            "content": { "type": "text", "text": "zf_acp_probe_ok\n" }
+                        }
+                    ],
+                    "rawOutput": { "metadata": { "status": "completed", "truncated": false, "exit": 0 } }
+                }
+            }),
+            &tx,
+            &mut states,
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AgentEvent::ToolFinished(("call_1".into(), false, "zf_acp_probe_ok".into()))
+        );
+        assert!(states.is_empty(), "终态完成后应清理状态缓存");
+
+        // 4. truncated + 非零退出码时追加可读徽标
+        handle_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_2",
+                    "name": "shell",
+                    "status": "completed",
+                    "rawInput": { "command": "false" },
+                    "content": [{ "type": "content", "content": { "type": "text", "text": "partial\n" } }],
+                    "rawOutput": { "metadata": { "exit": 1, "truncated": true } }
+                }
+            }),
+            &tx,
+            &mut states,
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AgentEvent::ToolStarted(("call_2".into(), "shell:false".into()))
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AgentEvent::ToolFinished((
+                "call_2".into(),
+                false,
+                "partial\n[exit=1 · 输出已截断]".into()
+            ))
+        );
+
+        // 5. 无 content 仅有 metadata 时输出简洁中文摘要，不暴露裸 metadata JSON
+        handle_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_3",
+                    "name": "shell",
+                    "status": "completed",
+                    "rawInput": { "command": "true" },
+                    "rawOutput": { "metadata": { "exit": 0, "status": "completed", "truncated": true } }
+                }
+            }),
+            &tx,
+            &mut states,
+        );
+        let _ = rx.try_recv().unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AgentEvent::ToolFinished((
+                "call_3".into(),
+                false,
+                "已完成（exit=0，输出已截断）".into()
+            ))
+        );
+
+        // 6. read 工具 camelCase filePath 与 diff 内容块解析
+        handle_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_4",
+                    "name": "edit",
+                    "kind": "edit",
+                    "status": "in_progress",
+                    "rawInput": { "filePath": "/repo/src/main.rs" }
+                }
+            }),
+            &tx,
+            &mut states,
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AgentEvent::ToolStarted(("call_4".into(), "edit:/repo/src/main.rs".into()))
+        );
+        handle_session_update(
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_4",
+                    "status": "completed",
+                    "content": [{ "type": "diff", "path": "/repo/src/main.rs", "oldText": "a", "newText": "b" }]
+                }
+            }),
+            &tx,
+            &mut states,
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            AgentEvent::ToolFinished((
+                "call_4".into(),
+                false,
+                "[diff] /repo/src/main.rs\n- a\n+ b".into()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_switches_model_via_set_config_option_and_reports_invalid_model() {
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let fake_acp = tmp.path().join("fake-acp-v2-model");
+            write_executable(
+                &fake_acp,
+                r#"#!/usr/bin/env python3
+import json, sys
+
+current_model = "magpie/aws-quick/balanced"
+allowed = {
+    "magpie/aws-quick/balanced",
+    "magpie/codex/gpt-6.2-sol",
+}
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params", {})
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":mid,
+            "result":{
+                "sessionId":"oc-v2-sess",
+                "configOptions":[{
+                    "id":"model",
+                    "category":"model",
+                    "type":"select",
+                    "currentValue": current_model,
+                    "options":[{"value": m, "name": m} for m in sorted(allowed)]
+                }]
+            }
+        }), flush=True)
+    elif method == "session/set_model":
+        # 模拟 OpenCode v2.6.7 已移除 session/set_model
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":mid,
+            "error":{"code":-32601,"message":"\"Method not found\": session/set_model"}
+        }), flush=True)
+    elif method == "session/set_config_option":
+        if params.get("configId") == "model" and params.get("value") in allowed:
+            current_model = params["value"]
+            print(json.dumps({
+                "jsonrpc":"2.0",
+                "id":mid,
+                "result":{
+                    "configOptions":[{
+                        "id":"model",
+                        "category":"model",
+                        "type":"select",
+                        "currentValue": current_model
+                    }]
+                }
+            }), flush=True)
+        else:
+            print(json.dumps({
+                "jsonrpc":"2.0",
+                "id":mid,
+                "error":{"code":-32602,"message":f"Invalid params: model not found: {params.get('value')}"}
+            }), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "method":"session/update",
+            "params":{"sessionId":"oc-v2-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"model=" + current_model}}}
+        }), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#,
+            );
+
+            // 1. 有效非默认模型应通过 session/set_config_option 切换生效
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let cfg_ok = AcpLaunchConfig {
+                binary: fake_acp.clone(),
+                args: vec![],
+                cwd: tmp.path().to_path_buf(),
+                env: vec![],
+                runtime_name: "opencode".into(),
+                mcp_servers: vec![],
+                tool_policy: ToolPolicySpec {
+                    allow_shell: true,
+                    allow_file_write: true,
+                    allowed_tools: vec![],
+                    disallowed_tools: vec![],
+                    zf_bin_path: String::new(),
+                },
+                resume_session_id: None,
+                model: Some("magpie/codex/gpt-6.2-sol".into()),
+                reasoning_effort: None,
+            };
+            let handle = AcpSessionHandle::spawn(cfg_ok, None, "hi".into(), vec![], tx)
+                .await
+                .expect("应通过 session/set_config_option 成功切换模型");
+            let mut got = String::new();
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    AgentEvent::TextDelta(t) => got.push_str(&t),
+                    AgentEvent::Completed(_) => break,
+                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    _ => {}
+                }
+            }
+            assert_eq!(got, "model=magpie/codex/gpt-6.2-sol");
+            handle.shutdown().await;
+
+            // 2. 不存在的模型必须显式报错，不得静默回落到默认模型
+            let (tx2, _rx2) = mpsc::unbounded_channel();
+            let cfg_bad = AcpLaunchConfig {
+                binary: fake_acp,
+                args: vec![],
+                cwd: tmp.path().to_path_buf(),
+                env: vec![],
+                runtime_name: "opencode".into(),
+                mcp_servers: vec![],
+                tool_policy: ToolPolicySpec {
+                    allow_shell: true,
+                    allow_file_write: true,
+                    allowed_tools: vec![],
+                    disallowed_tools: vec![],
+                    zf_bin_path: String::new(),
+                },
+                resume_session_id: None,
+                model: Some("nonexistent/model".into()),
+                reasoning_effort: None,
+            };
+            let err = AcpSessionHandle::spawn(cfg_bad, None, "hi".into(), vec![], tx2)
+                .await
+                .err()
+                .expect("非法模型必须返回错误而非静默忽略");
+            assert!(err.contains("nonexistent/model"), "错误信息应包含目标模型名: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_falls_back_to_set_config_option_when_open_omits_config_options() {
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let fake_acp = tmp.path().join("fake-acp-no-opts");
+            write_executable(
+                &fake_acp,
+                r#"#!/usr/bin/env python3
+import json, sys
+
+current_model = "default/m"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params", {})
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/load":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"oc-load-1"}}), flush=True)
+    elif method == "session/set_model":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"error":{"code":-32601,"message":"Method not found"}}), flush=True)
+    elif method == "session/set_config_option":
+        current_model = params.get("value", current_model)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"configOptions":[]}}), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "method":"session/update",
+            "params":{"sessionId":"oc-load-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"loaded=" + current_model}}}
+        }), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#,
+            );
+
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let cfg = AcpLaunchConfig {
+                binary: fake_acp,
+                args: vec![],
+                cwd: tmp.path().to_path_buf(),
+                env: vec![],
+                runtime_name: "opencode".into(),
+                mcp_servers: vec![],
+                tool_policy: ToolPolicySpec {
+                    allow_shell: true,
+                    allow_file_write: true,
+                    allowed_tools: vec![],
+                    disallowed_tools: vec![],
+                    zf_bin_path: String::new(),
+                },
+                resume_session_id: Some("oc-load-1".into()),
+                model: Some("other-provider/model-x".into()),
+                reasoning_effort: None,
+            };
+            let handle = AcpSessionHandle::spawn(cfg, None, "go".into(), vec![], tx)
+                .await
+                .unwrap();
+            let mut got = String::new();
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    AgentEvent::TextDelta(t) => got.push_str(&t),
+                    AgentEvent::Completed(_) => break,
+                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    _ => {}
+                }
+            }
+            assert_eq!(got, "loaded=other-provider/model-x");
+            handle.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_applies_reasoning_effort_after_model_switch() {
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let fake_acp = tmp.path().join("fake-acp-effort");
+            write_executable(
+                &fake_acp,
+                r#"#!/usr/bin/env python3
+import json, sys
+
+current_model = "magpie/aws-quick/balanced"
+current_effort = "default"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params", {})
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":mid,
+            "result":{
+                "sessionId":"oc-eff-1",
+                "configOptions":[
+                    {"id":"model","category":"model","type":"select","currentValue":current_model}
+                ]
+            }
+        }), flush=True)
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "model":
+            current_model = val
+            opts = [{"id":"model","category":"model","type":"select","currentValue":current_model}]
+            if current_model == "magpie/qoder/dfmodel":
+                opts.append({
+                    "id":"effort",
+                    "category":"thought_level",
+                    "type":"select",
+                    "currentValue":current_effort,
+                    "options":[{"value":"low","name":"Low"},{"value":"high","name":"High"},{"value":"default","name":"Default"}]
+                })
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"configOptions":opts}}), flush=True)
+        elif cid == "effort":
+            if val in ("low", "high", "default"):
+                current_effort = val
+                print(json.dumps({
+                    "jsonrpc":"2.0",
+                    "id":mid,
+                    "result":{
+                        "configOptions":[
+                            {"id":"model","category":"model","type":"select","currentValue":current_model},
+                            {"id":"effort","category":"thought_level","type":"select","currentValue":current_effort}
+                        ]
+                    }
+                }), flush=True)
+            else:
+                print(json.dumps({"jsonrpc":"2.0","id":mid,"error":{"code":-32602,"message":f"effort not found: {val}"}}), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "method":"session/update",
+            "params":{"sessionId":"oc-eff-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"{current_model}#{current_effort}"}}}
+        }), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#,
+            );
+
+            // 1. 切换模型后动态暴露 effort，再设置 high 生效
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let cfg_ok = AcpLaunchConfig {
+                binary: fake_acp.clone(),
+                args: vec![],
+                cwd: tmp.path().to_path_buf(),
+                env: vec![],
+                runtime_name: "opencode".into(),
+                mcp_servers: vec![],
+                tool_policy: ToolPolicySpec {
+                    allow_shell: true,
+                    allow_file_write: true,
+                    allowed_tools: vec![],
+                    disallowed_tools: vec![],
+                    zf_bin_path: String::new(),
+                },
+                resume_session_id: None,
+                model: Some("magpie/qoder/dfmodel".into()),
+                reasoning_effort: Some("high".into()),
+            };
+            let handle = AcpSessionHandle::spawn(cfg_ok, None, "go".into(), vec![], tx)
+                .await
+                .unwrap();
+            let mut got = String::new();
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    AgentEvent::TextDelta(t) => got.push_str(&t),
+                    AgentEvent::Completed(_) => break,
+                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    _ => {}
+                }
+            }
+            assert_eq!(got, "magpie/qoder/dfmodel#high");
+            handle.shutdown().await;
+
+            // 2. 非法 effort 必须显式报错
+            let (tx2, _rx2) = mpsc::unbounded_channel();
+            let cfg_bad = AcpLaunchConfig {
+                binary: fake_acp.clone(),
+                args: vec![],
+                cwd: tmp.path().to_path_buf(),
+                env: vec![],
+                runtime_name: "opencode".into(),
+                mcp_servers: vec![],
+                tool_policy: ToolPolicySpec {
+                    allow_shell: true,
+                    allow_file_write: true,
+                    allowed_tools: vec![],
+                    disallowed_tools: vec![],
+                    zf_bin_path: String::new(),
+                },
+                resume_session_id: None,
+                model: Some("magpie/qoder/dfmodel".into()),
+                reasoning_effort: Some("ultra_bad".into()),
+            };
+            let err = AcpSessionHandle::spawn(cfg_bad, None, "go".into(), vec![], tx2)
+                .await
+                .err()
+                .expect("非法思考等级必须返回错误");
+            assert!(err.contains("ultra_bad"));
+
+            // 3. 模型本身不支持 effort 时仅发射 CapabilityDegraded，不阻断会话
+            let (tx3, mut rx3) = mpsc::unbounded_channel();
+            let cfg_unsup = AcpLaunchConfig {
+                binary: fake_acp,
+                args: vec![],
+                cwd: tmp.path().to_path_buf(),
+                env: vec![],
+                runtime_name: "opencode".into(),
+                mcp_servers: vec![],
+                tool_policy: ToolPolicySpec {
+                    allow_shell: true,
+                    allow_file_write: true,
+                    allowed_tools: vec![],
+                    disallowed_tools: vec![],
+                    zf_bin_path: String::new(),
+                },
+                resume_session_id: None,
+                model: Some("magpie/aws-quick/balanced".into()),
+                reasoning_effort: Some("high".into()),
+            };
+            let handle3 = AcpSessionHandle::spawn(cfg_unsup, None, "go".into(), vec![], tx3)
+                .await
+                .unwrap();
+            let mut saw_degraded = false;
+            while let Some(ev) = rx3.recv().await {
+                match ev {
+                    AgentEvent::CapabilityDegraded(r) if r.contains("acp_effort_unsupported") => {
+                        saw_degraded = true;
+                    }
+                    AgentEvent::Completed(_) => break,
+                    AgentEvent::Failed(e) => panic!("意外失败: {e}"),
+                    _ => {}
+                }
+            }
+            assert!(saw_degraded, "不支持思考等级时应发射降级事件");
+            handle3.shutdown().await;
         }
     }
 }

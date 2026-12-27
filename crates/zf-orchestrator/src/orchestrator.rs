@@ -8388,21 +8388,24 @@ fn parse_tool_spec(spec: &str) -> (String, String, Option<String>) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(rest) {
                 for key in [
                     "file_path",
+                    "filePath",
                     "path",
                     "command",
+                    "cmd",
+                    "script",
                     "pattern",
                     "query",
                     "url",
                     "artifact_name",
                 ] {
                     if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
-                        let clipped: String = s.chars().take(120).collect();
+                        let clipped: String = s.chars().take(1000).collect();
                         return Some(clipped);
                     }
                 }
             }
         }
-        let clipped: String = rest.chars().take(120).collect();
+        let clipped: String = rest.chars().take(1000).collect();
         Some(clipped)
     });
 

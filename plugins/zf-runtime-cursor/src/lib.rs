@@ -933,6 +933,7 @@ impl CursorSession {
             tool_policy: self.req.tool_policy.clone(),
             resume_session_id,
             model,
+            reasoning_effort: None,
         };
 
         // 系统提示词注入与只读工作区降级闭环：
