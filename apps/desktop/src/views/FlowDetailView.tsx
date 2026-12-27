@@ -2140,6 +2140,7 @@ export function FlowDetailView({
             emptyTitle="该工作流节点的编排 Agent 暂未产生会话轨迹"
             workspaceId={workspaceId}
             flowId={flowId}
+            runtimeConfigs={runtimeConfigs}
             readOnly
           />
 
@@ -2157,6 +2158,7 @@ export function FlowDetailView({
             liveTurn={liveTurn}
             workspaceId={workspaceId}
             flowId={flowId}
+            runtimeConfigs={runtimeConfigs}
             onEditHumanTurn={handleEditHumanTurn}
             onForkTurn={handleForkTurn}
             onUndoAssistantTurn={handleUndoAssistantTurn}
@@ -2452,6 +2454,7 @@ export function FlowDetailView({
               }
               workspaceId={workspaceId}
               flowId={flowId}
+              runtimeConfigs={runtimeConfigs}
               readOnly
             />
           </div>

@@ -95,6 +95,10 @@ ZeroFlow 是一款面向工程师的**沉静精密的工程工作流调度台**�
 - **浮层与菜单**：`<Popover>` / `<DropdownMenu>` / `<Modal>` 统一通过 Portal 渲染，层级严格遵循 `--zf-z-dropdown (60) < --zf-z-modal (80) < --zf-z-popover (100) < --zf-z-toast (140)`。
 - **列表项边界**：在卡片底色容易与列表项混淆的主从分栏中（如资产集市、告警通道），使用 `<ListItem bordered>` 确保每张列表卡片边界清晰。
 - **图标规范**：统一使用 `lucide-react`，常规尺寸 `13px`–`16px`，统一 `strokeWidth={1.5}`，颜色继承文字语义角色，不给图标滥涂彩虹色。
+- **运行时与模型友好名称展示规范（强制）**：
+  - 凡在桌面端界面（列表、选择器、徽标、时间线分割线、工程度量、抽屉摘要等）展示运行时或模型名称时，**严禁直接裸露原始 `runtime_id` / `model_id`**（如 `magpie/qoder/dfmodel`、`grok-build`）。
+  - 统一通过 [runtimeDisplay.ts](file:///Volumes/nick-disk/projects/Zero-win/ZeroFlow/apps/desktop/src/utils/runtimeDisplay.ts)（`resolveRuntimeDisplayName` / `resolveModelDisplayInfo` / `resolveModelDisplayName`）从 `runtimeConfigs` 反查 `rt.display_name` 与 `rt.scan?.models[].display_name`，仅在扫描缓存未命中时回退显示原始 ID。
+  - **字体与悬浮提示配套**：命中友好展示名时使用常规无衬线字体（`--zf-font-sans`），仅回退原始 ID 时使用等宽字体（`mono` / `--zf-font-mono`）；当友好展示名与原始 ID 不同时，必须在 `title` 中保留 `友好名 (原始ID)` 以便排查。
 - **编排工坊与内置工作区**：
   - 编排助手入口为画布右下角悬浮智能体气泡（`.zf-studio-copilot-fab`），`<MiniMap />` 位于 `top-right` 避免遮挡。
   - 悬浮对话窗口直接复用 `T3MessagesTimeline` 与 `ChatComposer`，后端运行于 ZeroFlow 专用内置工作区 `$ZEROFLOW_HOME/studio_workspace/`，自带内置技能 `builtins/skills/zf-workflow-studio/`。
@@ -124,3 +128,4 @@ ZeroFlow 是一款面向工程师的**沉静精密的工程工作流调度台**�
    - 核查卡片页 `8px` 外留白与 `8px` 间距、以及会话页/编排工坊 3 处顶栏十字交界点 **`0px` 偏移**。
    - 核查控制台无未捕获 JS / React 错误。
    - 核查未引入低于 `11px` 的字号、硬编码色值或 `transition: all`。
+   - 核查所有展示运行时与模型的位置均已映射友好名称（未裸露原始 `runtime_id` / `model_id`）。

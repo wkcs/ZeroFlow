@@ -1370,14 +1370,14 @@ const state: {
       attempt: 1,
       role: "system",
       runtime_id: "codex",
-      model_id: "gpt-5.3-codex",
+      model_id: "gpt-6.2-sol",
       content: "已从 claude-code 切换至 codex",
       metadata_json: JSON.stringify({
         runtime_switch: {
           from_runtime: "claude-code",
-          from_model: "claude-sonnet-4-5",
+          from_model: "sonnet",
           to_runtime: "codex",
-          to_model: "gpt-5.3-codex",
+          to_model: "gpt-6.2-sol",
           reason: "manual_switch",
           carried_context: true,
         },

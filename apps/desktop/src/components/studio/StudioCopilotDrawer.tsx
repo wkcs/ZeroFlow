@@ -763,6 +763,7 @@ export function StudioCopilotDrawer({
                 items={messages}
                 liveTurn={liveTurn}
                 emptyTitle="开始编排对话"
+                runtimeConfigs={runtimeConfigs}
                 readOnly
               />
             )}

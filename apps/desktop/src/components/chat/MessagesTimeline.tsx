@@ -24,7 +24,15 @@ import {
   Wrench,
 } from "lucide-react";
 import { formatShortcut, matchesShortcut } from "../../platform";
-import type { RuntimeSwitchMeta, TranscriptItemRecord } from "../../types";
+import type {
+  RuntimeSwitchMeta,
+  RuntimeView,
+  TranscriptItemRecord,
+} from "../../types";
+import {
+  resolveModelDisplayInfo,
+  resolveRuntimeDisplayName,
+} from "../../utils/runtimeDisplay";
 import { Card, EmptyState, RuntimeBrandIcon } from "../ui";
 import { HumanMessageAttachments } from "./ChatAttachmentChips";
 import { ChatAttachmentPreviewModal } from "./ChatAttachmentPreviewModal";
@@ -60,11 +68,26 @@ function formatRuntimeSwitchReason(reason: string): string {
   return RUNTIME_SWITCH_REASON_LABEL[reason] ?? "切换运行时";
 }
 
-/** 渲染跨运行时切换或原生会话降级重建的时间线分割线 */
-function RuntimeSwitchDivider({ sw }: { sw: RuntimeSwitchMeta }) {
+/** 渲染跨运行时切换或原生会话降级重建的时间线分割线（优先展示运行时与模型友好名称） */
+function RuntimeSwitchDivider({
+  sw,
+  runtimeConfigs,
+}: {
+  sw: RuntimeSwitchMeta;
+  runtimeConfigs?: RuntimeView[];
+}) {
   const reasonLabel = formatRuntimeSwitchReason(sw.reason);
   const isSameRuntimeRebuild =
     sw.from_runtime === sw.to_runtime && sw.reason === "native_resume_failed";
+
+  const fromRuntimeLabel = resolveRuntimeDisplayName(runtimeConfigs, sw.from_runtime);
+  const toRuntimeLabel = resolveRuntimeDisplayName(runtimeConfigs, sw.to_runtime);
+  const fromModelInfo = sw.from_model
+    ? resolveModelDisplayInfo(runtimeConfigs, sw.from_runtime, sw.from_model)
+    : null;
+  const toModelInfo = sw.to_model
+    ? resolveModelDisplayInfo(runtimeConfigs, sw.to_runtime, sw.to_model)
+    : null;
 
   return (
     <div
@@ -75,9 +98,16 @@ function RuntimeSwitchDivider({ sw }: { sw: RuntimeSwitchMeta }) {
       <div className="zf-tl-runtime-switch-pill">
         {isSameRuntimeRebuild ? (
           <>
-            <span className="zf-tl-runtime-switch-ep">
+            <span
+              className="zf-tl-runtime-switch-ep"
+              title={
+                toRuntimeLabel !== sw.to_runtime
+                  ? `${toRuntimeLabel} (${sw.to_runtime})`
+                  : sw.to_runtime
+              }
+            >
               <RuntimeBrandIcon runtimeId={sw.to_runtime} size={12} />
-              <span className="zf-tl-runtime-switch-rt">{sw.to_runtime}</span>
+              <span className="zf-tl-runtime-switch-rt">{toRuntimeLabel}</span>
             </span>
             <span className="zf-tl-runtime-switch-sep" aria-hidden="true">·</span>
             <span className="zf-tl-runtime-switch-note">
@@ -88,9 +118,23 @@ function RuntimeSwitchDivider({ sw }: { sw: RuntimeSwitchMeta }) {
           <>
             <span className="zf-tl-runtime-switch-ep">
               <RuntimeBrandIcon runtimeId={sw.from_runtime} size={12} />
-              <span className="zf-tl-runtime-switch-rt">{sw.from_runtime}</span>
-              {sw.from_model ? (
-                <span className="zf-tl-runtime-switch-model">· {sw.from_model}</span>
+              <span
+                className="zf-tl-runtime-switch-rt"
+                title={
+                  fromRuntimeLabel !== sw.from_runtime
+                    ? `${fromRuntimeLabel} (${sw.from_runtime})`
+                    : sw.from_runtime
+                }
+              >
+                {fromRuntimeLabel}
+              </span>
+              {fromModelInfo ? (
+                <span
+                  className={`zf-tl-runtime-switch-model${fromModelInfo.isFriendly ? "" : " is-raw"}`}
+                  title={fromModelInfo.tooltip}
+                >
+                  · {fromModelInfo.label}
+                </span>
               ) : null}
             </span>
             <ArrowRight
@@ -101,9 +145,23 @@ function RuntimeSwitchDivider({ sw }: { sw: RuntimeSwitchMeta }) {
             />
             <span className="zf-tl-runtime-switch-ep">
               <RuntimeBrandIcon runtimeId={sw.to_runtime} size={12} />
-              <span className="zf-tl-runtime-switch-rt">{sw.to_runtime}</span>
-              {sw.to_model ? (
-                <span className="zf-tl-runtime-switch-model">· {sw.to_model}</span>
+              <span
+                className="zf-tl-runtime-switch-rt"
+                title={
+                  toRuntimeLabel !== sw.to_runtime
+                    ? `${toRuntimeLabel} (${sw.to_runtime})`
+                    : sw.to_runtime
+                }
+              >
+                {toRuntimeLabel}
+              </span>
+              {toModelInfo ? (
+                <span
+                  className={`zf-tl-runtime-switch-model${toModelInfo.isFriendly ? "" : " is-raw"}`}
+                  title={toModelInfo.tooltip}
+                >
+                  · {toModelInfo.label}
+                </span>
               ) : null}
             </span>
             {sw.carried_context !== false ? (
@@ -136,6 +194,8 @@ interface Props {
   readOnly?: boolean;
   workspaceId?: string;
   flowId?: string;
+  /** 运行时配置列表，用于将时间线中的 runtime_id / model_id 映射为友好展示名称 */
+  runtimeConfigs?: RuntimeView[];
   onEditHumanTurn?: (
     transcriptItemId: number,
     newText: string,
@@ -1008,6 +1068,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   readOnly = false,
   workspaceId,
   flowId,
+  runtimeConfigs,
   onEditHumanTurn,
   onForkTurn,
   onUndoAssistantTurn,
@@ -1277,7 +1338,13 @@ export const MessagesTimeline = memo(function MessagesTimeline({
               );
             }
             if (t.runtime_switch) {
-              return <RuntimeSwitchDivider key={t.key} sw={t.runtime_switch} />;
+              return (
+                <RuntimeSwitchDivider
+                  key={t.key}
+                  sw={t.runtime_switch}
+                  runtimeConfigs={runtimeConfigs}
+                />
+              );
             }
             if (t.role === "human") {
               return (
