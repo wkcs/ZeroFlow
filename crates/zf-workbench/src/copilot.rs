@@ -919,6 +919,117 @@ mod tests {
         assert!(ws.draft_path.is_file());
         assert_eq!(std::fs::read_to_string(&ws.draft_path).unwrap(), draft);
     }
+
+    #[test]
+    fn studio_copilot_binding_and_history_jsonl_cross_runtime_handoff_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session_dir = dir.path().join("studio_workspace").join("sessions").join("s1");
+        let stage_dir = session_dir.join(".zf-stage");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+
+        let draft = "schema: zeroflow/v1\nid: demo\nname: Demo\nversion: 1.0.0\nnodes:\n  - id: start\n    name: 开始\n    kind: start\n  - id: end\n    name: 结束\n    kind: end\nedges:\n  - id: e1\n    source: start\n    source_output: next\n    target: end\n";
+
+        // 写入 2 轮 history.jsonl 与 claude-code 绑定
+        let seq1 = append_studio_copilot_history_turn(
+            &session_dir,
+            "添加一个安全审计节点",
+            "已规划在 implement 后增加 security-audit 节点。",
+            vec![],
+            "claude-code",
+            Some("claude-sonnet-4-6"),
+        )
+        .expect("append turn 1");
+        let seq2 = append_studio_copilot_history_turn(
+            &session_dir,
+            "再补充一个性能压测节点",
+            "已补充 perf-bench 节点并接入 DAG。",
+            vec![zf_orchestrator::session_handoff::HandoffToolEvidence {
+                call_id: Some("tc-1".into()),
+                name: "Edit".into(),
+                input_preview: "draft.workflow.yaml".into(),
+                output_preview: Some("ok".into()),
+                is_error: false,
+            }],
+            "claude-code",
+            Some("claude-sonnet-4-6"),
+        )
+        .expect("append turn 2");
+        assert!(seq2 > seq1);
+
+        let binding = zf_orchestrator::session_binding::apply_commit_session_turn(
+            None,
+            "studio_copilot",
+            "s1",
+            "claude-code",
+            Some("claude-sonnet-4-6"),
+            Some("claude-sid-100"),
+            seq2,
+        );
+        save_studio_copilot_binding(&session_dir, &binding).expect("save binding");
+
+        // 切换到 codex：应触发跨运行时双轨交接，resume_session_id 为 None
+        let ctx_codex = prepare_copilot_launch_context(
+            &session_dir,
+            &stage_dir,
+            "codex",
+            Some("gpt-5.3-codex"),
+            Some(draft),
+        );
+        assert!(ctx_codex.resume_session_id.is_none());
+        let handoff = ctx_codex
+            .handoff_block
+            .as_deref()
+            .expect("should produce handoff block");
+        assert!(handoff.contains("安全审计节点"));
+        assert!(handoff.contains("性能压测节点"));
+        assert!(handoff.contains("Demo"));
+
+        let sw = ctx_codex
+            .runtime_switch
+            .expect("should produce runtime_switch info");
+        assert_eq!(sw.from_runtime, "claude-code");
+        assert_eq!(sw.from_model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(sw.to_runtime, "codex");
+        assert_eq!(sw.to_model.as_deref(), Some("gpt-5.3-codex"));
+        assert!(sw.carried_context);
+
+        // 未消费时切回 claude-code：应直接复用原 vendor_session_id
+        let ctx_back = prepare_copilot_launch_context(
+            &session_dir,
+            &stage_dir,
+            "claude-code",
+            Some("claude-sonnet-4-6"),
+            Some(draft),
+        );
+        assert_eq!(
+            ctx_back.resume_session_id.as_deref(),
+            Some("claude-sid-100")
+        );
+        assert!(ctx_back.handoff_block.is_none());
+        assert!(ctx_back.runtime_switch.is_none());
+    }
+
+    #[test]
+    fn studio_copilot_reset_cleans_binding_history_and_snapshot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let session_dir = data_dir
+            .join("studio_workspace")
+            .join("sessions")
+            .join("reset-s1");
+        let stage_dir = session_dir.join(".zf-stage");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+
+        std::fs::write(session_dir.join("session-binding.json"), "{}").unwrap();
+        std::fs::write(session_dir.join("history.jsonl"), "{}\n").unwrap();
+        std::fs::write(stage_dir.join("handoff-transcript.md"), "# snap\n").unwrap();
+
+        reset_studio_copilot_session_files(&data_dir, "reset-s1");
+
+        assert!(!session_dir.join("session-binding.json").exists());
+        assert!(!session_dir.join("history.jsonl").exists());
+        assert!(!stage_dir.join("handoff-transcript.md").exists());
+    }
 }
 
 // ============================================================================
@@ -926,6 +1037,7 @@ mod tests {
 // ============================================================================
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -937,13 +1049,59 @@ use zf_contracts::zeroflow_runtime::types::{
     AgentEvent, AttachmentItem, EnvPair, ExecRequest, ToolPolicySpec,
 };
 use zf_host::ZeroFlowZpfHost;
+use zf_orchestrator::execenv::resolve_runtime_capability;
+use zf_orchestrator::session_binding::{
+    apply_commit_session_turn, apply_invalidate_runtime_handle, resolve_session_launch,
+    sanitize_cross_runtime_options, SessionLaunchDecision,
+};
+use zf_orchestrator::session_handoff::{
+    build_handoff_payload, materialize_handoff_in_stage_dir, BuildHandoffInput,
+    HandoffToolEvidence, HandoffTurn,
+};
 use zf_orchestrator::watchdog::drain_events_with_watchdog_cancelable;
 use zf_orchestrator::{RecordedToolCall, RecordedWorkEntry, WatchdogError};
-use zf_store::Store;
+use zf_store::{HandoffReason, SessionRuntimeBindingRecord, Store};
 use zpf_codec::WitResult;
 use zpf_sdk::InvokeOpts;
 
 use crate::state::{copy_dir_recursive, WorkbenchEvent};
+
+/// 编排助手跨运行时切换或原生 Resume 失败降级的结构化提示信息。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StudioCopilotRuntimeSwitchInfo {
+    pub from_runtime: String,
+    #[serde(default)]
+    pub from_model: Option<String>,
+    pub to_runtime: String,
+    #[serde(default)]
+    pub to_model: Option<String>,
+    pub reason: String,
+    pub carried_context: bool,
+}
+
+/// 编排助手对话历史持久化条目（写入 `<session_dir>/history.jsonl`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StudioCopilotHistoryEntry {
+    seq: i64,
+    user_message: String,
+    assistant_reply: String,
+    #[serde(default)]
+    tool_calls: Vec<HandoffToolEvidence>,
+    runtime_id: String,
+    #[serde(default)]
+    model_id: Option<String>,
+    created_at: String,
+}
+
+/// 编排助手单次启动的会话恢复与交接上下文。
+struct CopilotLaunchContext {
+    resume_session_id: Option<String>,
+    handoff_block: Option<String>,
+    runtime_switch: Option<StudioCopilotRuntimeSwitchInfo>,
+    binding: Option<SessionRuntimeBindingRecord>,
+    turns: Vec<HandoffTurn>,
+    switched_runtime: bool,
+}
 
 /// 编排助手对话附件输入。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1023,6 +1181,8 @@ pub struct StudioCopilotChatResponse {
     pub engine_used: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_trace: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_switch: Option<StudioCopilotRuntimeSwitchInfo>,
 }
 
 /// 单个编排助手会话的运行时状态（支持真正多轮上下文续接与实时中断）。
@@ -1062,6 +1222,253 @@ pub fn sanitize_session_id(raw: &str) -> String {
         "default".into()
     } else {
         cleaned
+    }
+}
+
+/// 清理指定 Studio Copilot 会话在磁盘上的绑定文件、历史记录与交接快照。
+pub fn reset_studio_copilot_session_files(data_dir: &Path, session_id: &str) {
+    let safe_sid = sanitize_session_id(session_id);
+    let session_dir = data_dir
+        .join("studio_workspace")
+        .join("sessions")
+        .join(safe_sid);
+    for path in [
+        session_dir.join("session-binding.json"),
+        session_dir.join("history.jsonl"),
+        session_dir.join(".zf-stage").join("handoff-transcript.md"),
+    ] {
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// 从 `<session_dir>/session-binding.json` 加载会话运行时绑定记录。
+fn load_studio_copilot_binding(session_dir: &Path) -> Option<SessionRuntimeBindingRecord> {
+    let path = session_dir.join("session-binding.json");
+    let raw = fs::read_to_string(&path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// 将会话运行时绑定记录原子写入 `<session_dir>/session-binding.json`（POSIX `0o600`）。
+fn save_studio_copilot_binding(
+    session_dir: &Path,
+    binding: &SessionRuntimeBindingRecord,
+) -> std::io::Result<()> {
+    fs::create_dir_all(session_dir)?;
+    let target = session_dir.join("session-binding.json");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = session_dir.join(format!(
+        "session-binding.json.tmp.{}.{}",
+        std::process::id(),
+        nanos
+    ));
+    let bytes = serde_json::to_vec_pretty(binding)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    file.write_all(&bytes)?;
+    file.flush()?;
+    drop(file);
+    fs::rename(&tmp, &target)?;
+    Ok(())
+}
+
+/// 从 `<session_dir>/history.jsonl` 读取历史对话并转换为 `(Vec<HandoffTurn>, latest_seq)`。
+fn load_studio_copilot_history(session_dir: &Path) -> (Vec<HandoffTurn>, i64) {
+    let path = session_dir.join("history.jsonl");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return (Vec::new(), 0);
+    };
+    let mut turns = Vec::new();
+    let mut latest_seq = 0_i64;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<StudioCopilotHistoryEntry>(trimmed) else {
+            continue;
+        };
+        if entry.seq > latest_seq {
+            latest_seq = entry.seq;
+        }
+        if !entry.user_message.trim().is_empty() {
+            turns.push(HandoffTurn {
+                seq: entry.seq,
+                role: "user".into(),
+                text: entry.user_message,
+                attachments: Vec::new(),
+                tools: Vec::new(),
+                runtime_id: Some(entry.runtime_id.clone()),
+            });
+        }
+        if !entry.assistant_reply.trim().is_empty() || !entry.tool_calls.is_empty() {
+            turns.push(HandoffTurn {
+                seq: entry.seq,
+                role: "assistant".into(),
+                text: entry.assistant_reply,
+                attachments: Vec::new(),
+                tools: entry.tool_calls,
+                runtime_id: Some(entry.runtime_id),
+            });
+        }
+    }
+    (turns, latest_seq)
+}
+
+/// 向 `<session_dir>/history.jsonl` 追加一轮对话并返回新写入的递增 `seq`。
+fn append_studio_copilot_history_turn(
+    session_dir: &Path,
+    user_message: &str,
+    assistant_reply: &str,
+    tool_calls: Vec<HandoffToolEvidence>,
+    runtime_id: &str,
+    model_id: Option<&str>,
+) -> std::io::Result<i64> {
+    fs::create_dir_all(session_dir)?;
+    let (_, latest_seq) = load_studio_copilot_history(session_dir);
+    let next_seq = latest_seq + 1;
+    let entry = StudioCopilotHistoryEntry {
+        seq: next_seq,
+        user_message: user_message.to_string(),
+        assistant_reply: assistant_reply.to_string(),
+        tool_calls,
+        runtime_id: runtime_id.to_string(),
+        model_id: model_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let line = serde_json::to_string(&entry)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    let path = session_dir.join("history.jsonl");
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path)?;
+    writeln!(file, "{line}")?;
+    file.flush()?;
+    Ok(next_seq)
+}
+
+/// 为 Studio Copilot 交接块构建当前工作流草稿概况状态头。
+fn build_copilot_state_header(current_yaml: Option<&str>) -> Option<String> {
+    let raw = current_yaml.map(str::trim).filter(|s| !s.is_empty())?;
+    if let Ok(wf) = parse_workflow_yaml(raw) {
+        let node_ids: Vec<&str> = wf.nodes.iter().map(|n| n.id.as_str()).collect();
+        Some(format!(
+            "- 当前编排工作流：`{}`（id: `{}`，版本: `{}`）\n- 拓扑规模：{} 个节点（{}），{} 条边\n- 介入档位：`{:?}`\n- 实时草稿文件：`draft.workflow.yaml`",
+            wf.name,
+            wf.id,
+            wf.version,
+            wf.nodes.len(),
+            node_ids.join(", "),
+            wf.edges.len(),
+            wf.autonomy_profile,
+        ))
+    } else {
+        Some(format!(
+            "- 当前会话存在 `draft.workflow.yaml` 草稿（{} 字节，待校验）",
+            raw.len()
+        ))
+    }
+}
+
+/// 准备 Studio Copilot 启动上下文：加载绑定与历史、执行会话决策，并在需要时物化双轨交接快照。
+fn prepare_copilot_launch_context(
+    session_dir: &Path,
+    stage_dir: &Path,
+    target_runtime: &str,
+    target_model: Option<&str>,
+    current_yaml: Option<&str>,
+) -> CopilotLaunchContext {
+    let binding = load_studio_copilot_binding(session_dir);
+    let (turns, latest_seq) = load_studio_copilot_history(session_dir);
+    let decision = resolve_session_launch(
+        binding.as_ref(),
+        None,
+        target_runtime,
+        target_model,
+        latest_seq,
+        HandoffReason::ManualSwitch,
+    );
+
+    match decision {
+        SessionLaunchDecision::NativeResume { vendor_session_id } => CopilotLaunchContext {
+            resume_session_id: Some(vendor_session_id),
+            handoff_block: None,
+            runtime_switch: None,
+            binding,
+            turns,
+            switched_runtime: false,
+        },
+        SessionLaunchDecision::FreshColdStart => CopilotLaunchContext {
+            resume_session_id: None,
+            handoff_block: None,
+            runtime_switch: None,
+            binding,
+            turns,
+            switched_runtime: false,
+        },
+        SessionLaunchDecision::CrossRuntimeHandoff {
+            from_runtime,
+            from_model,
+            reason,
+            ..
+        } => {
+            let state_header = build_copilot_state_header(current_yaml);
+            let payload = build_handoff_payload(&BuildHandoffInput {
+                mode: "cross_runtime_handoff",
+                from_runtime: from_runtime.as_deref(),
+                to_runtime: target_runtime,
+                reason,
+                state_header: state_header.as_deref(),
+                turns: &turns,
+                allow_snapshot_file: true,
+            });
+            let handoff_block = payload.map(|p| {
+                materialize_handoff_in_stage_dir(&p, stage_dir)
+                    .map(|(rendered, _)| rendered)
+                    .unwrap_or(p.inline_template)
+            });
+            let switched_runtime = from_runtime.as_deref() != Some(target_runtime);
+            let runtime_switch = Some(StudioCopilotRuntimeSwitchInfo {
+                from_runtime: from_runtime.unwrap_or_else(|| target_runtime.to_string()),
+                from_model,
+                to_runtime: target_runtime.to_string(),
+                to_model: target_model
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                reason: reason.as_str().to_string(),
+                carried_context: !turns.is_empty(),
+            });
+            CopilotLaunchContext {
+                resume_session_id: None,
+                handoff_block,
+                runtime_switch,
+                binding,
+                turns,
+                switched_runtime,
+            }
+        }
     }
 }
 
@@ -1359,232 +1766,93 @@ fn resolve_candidate_yaml(
     }
 }
 
-/// 使用 ZeroFlow 内置编排工作区与流式 Runtime 执行一轮编排助手对话；
-/// 若当前无可用 Runtime CLI 或启动失败，自动降级为确定性工程编排引擎。
+/// 单次 Studio Copilot 运行时执行结果。
+struct CopilotRuntimeAttemptOutcome {
+    reply_buf: String,
+    final_summary: Option<String>,
+    thinking_buf: String,
+    thinking_duration_s: Option<f64>,
+    recorded_tools: Vec<RecordedToolCall>,
+    recorded_work: Vec<RecordedWorkEntry>,
+    new_vendor_sid: Option<String>,
+    interrupted: bool,
+    drain_error: Option<String>,
+    runtime_failure: Option<String>,
+    launch_error: Option<String>,
+}
+
+impl CopilotRuntimeAttemptOutcome {
+    /// 是否发生了非取消类失败。
+    fn has_failure(&self) -> bool {
+        !self.interrupted
+            && (self.launch_error.is_some()
+                || self.drain_error.is_some()
+                || self.runtime_failure.is_some())
+    }
+
+    /// 是否零副作用（无工具调用且无文本输出）。
+    fn is_zero_side_effect(&self) -> bool {
+        self.recorded_tools.is_empty() && self.reply_buf.trim().is_empty()
+    }
+}
+
+/// 执行单次 Studio Copilot 运行时调用并消费流式事件。
 #[allow(clippy::too_many_arguments)]
-pub async fn run_studio_copilot_chat(
-    data_dir: &Path,
-    builtins_root: &Path,
-    store: &Store,
-    zpf_host: &ZeroFlowZpfHost,
+async fn execute_copilot_runtime_once(
+    adapter: &zf_contracts::zeroflow_runtime::adapter::AdapterClient,
     event_tx: &broadcast::Sender<WorkbenchEvent>,
     sessions: &tokio::sync::Mutex<std::collections::HashMap<String, StudioCopilotSessionState>>,
-    req: &StudioCopilotChatRequest,
-) -> Result<StudioCopilotChatResponse, String> {
-    let t0 = Instant::now();
-    let msg = req.message.trim();
-    if msg.is_empty() {
-        return Err("请输入编排需求或问题".into());
-    }
-
-    let ws = prepare_studio_workspace(
-        data_dir,
-        builtins_root,
-        store,
-        &req.session_id,
-        req.current_yaml.as_deref(),
-    )?;
-
-    // 选取可用 Runtime 配置
-    let rt_cfg = if let Some(ref rid) = req.runtime_id {
-        store
-            .get_runtime_config(rid)
-            .ok()
-            .flatten()
-            .filter(|c| c.enabled && zpf_host.runtime_adapter(&c.adapter_id).is_ok())
-    } else {
-        store
-            .list_runtime_configs()
-            .unwrap_or_default()
-            .into_iter()
-            .find(|c| {
-                c.enabled
-                    && c.binary_path.as_deref().is_some_and(|b| !b.trim().is_empty())
-                    && zpf_host.runtime_adapter(&c.adapter_id).is_ok()
-            })
-    };
-
-    let Some(cfg) = rt_cfg else {
-        return fallback_deterministic_chat(event_tx, &ws, req, t0, "未检测到已就绪且启用的本地运行时，已使用内置确定性工作流编排引擎生成建议".into()).await;
-    };
-
-    let adapter = match zpf_host.runtime_adapter(&cfg.adapter_id) {
-        Ok(a) => a,
-        Err(err) => {
-            return fallback_deterministic_chat(
-                event_tx,
-                &ws,
-                req,
-                t0,
-                format!("运行时适配器 `{}` 不可用，已降级为确定性引擎（{err}）", cfg.adapter_id),
-            )
-            .await;
-        }
-    };
-
-    // 构建 ExecRequest，复用同一会话的 vendor_session_id 以支持多轮上下文
-    let model = req
-        .model_id
-        .clone()
-        .or_else(|| cfg.default_model.clone())
-        .unwrap_or_default();
-    let effort = req
-        .reasoning_effort
-        .clone()
-        .or_else(|| cfg.default_reasoning_effort.clone());
-
-    let prev_resume_id = {
-        let map = sessions.lock().await;
-        map.get(&req.session_id).and_then(|s| {
-            if s.runtime_id.as_deref() == Some(cfg.runtime_id.as_str()) {
-                s.vendor_session_id.clone()
-            } else {
-                None
-            }
-        })
-    };
-
-    // 将附件写入会话 attachments 目录并在 prompt 中提供路径引用
-    let mut prompt_text = msg.to_string();
-    let mut exec_attachments = Vec::new();
-    if !req.attachments.is_empty() {
-        let att_dir = ws.session_dir.join("attachments");
-        let _ = fs::create_dir_all(&att_dir);
-        prompt_text.push_str("\n\n附件：\n");
-        for (idx, att) in req.attachments.iter().enumerate() {
-            let safe_name: String = att
-                .name
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            if let Some(ref b64) = att.content_base64 {
-                if let Ok(bytes) = base64_decode_simple(b64) {
-                    let size_bytes = bytes.len() as u64;
-                    let target = att_dir.join(format!("{}-{safe_name}", idx + 1));
-                    let _ = fs::write(&target, bytes);
-                    prompt_text.push_str(&format!("- {} ({})\n", att.name, target.display()));
-                    exec_attachments.push(AttachmentItem {
-                        path: target.display().to_string(),
-                        mime: att.mime_type.clone(),
-                        name: att.name.clone(),
-                        is_image: att.mime_type.starts_with("image/"),
-                        size_bytes,
-                    });
-                    continue;
-                }
-            }
-            if let Some(ref txt) = att.text_preview {
-                let target = att_dir.join(format!("{}-{safe_name}", idx + 1));
-                let _ = fs::write(&target, txt);
-                prompt_text.push_str(&format!("- {} ({})\n", att.name, target.display()));
-            } else if let Some(ref p) = att.path {
-                prompt_text.push_str(&format!("- {} ({p})\n", att.name));
-            }
-        }
-    }
-
-    let env: Vec<EnvPair> = cfg
-        .env
-        .iter()
-        .map(|(key, value)| EnvPair {
-            key: key.clone(),
-            value: value.clone(),
-        })
-        .collect();
-
-    // 在独立暂存目录构建无污染双形态 Skill 挂载包（flat/ + plugin/），避免把工作区 CLAUDE.md/AGENTS.md 混入 --add-dir
-    let stage_dir = ws.session_dir.join(".zf-stage");
-    if let Err(err) = fs::create_dir_all(&stage_dir) {
-        eprintln!(
-            "[zf-copilot] 警告: 创建 Studio 暂存目录失败（{}）: {err}",
-            stage_dir.display()
-        );
-    }
-    let copilot_skill_ids = vec!["zf-workflow-studio".to_string()];
-    let skill_roots = match zf_orchestrator::execenv::skill_bundle::build_skill_bundle(
-        &stage_dir,
-        &copilot_skill_ids,
-        &[],
-        None,
-        &ws.session_dir,
-        builtins_root,
-    ) {
-        Ok(bundle) if !bundle.skills.is_empty() => vec![bundle.root_spec],
-        Ok(_) => Vec::new(),
-        Err(err) => {
-            eprintln!("[zf-copilot] 警告: 构建 Studio 技能挂载包失败，将降级为空 skill_roots: {err}");
-            Vec::new()
-        }
-    };
-
-    let prompt_trace_val = serde_json::json!({
-        "user_prompt": prompt_text,
-        "user_prompt_bytes": prompt_text.len(),
-    });
-
-    let exec_req = ExecRequest {
-        cwd: ws.session_dir.display().to_string(),
-        stage_dir: stage_dir.display().to_string(),
-        model: model.clone(),
-        reasoning_effort: effort,
-        binary_path: cfg.binary_path.clone(),
-        extra_args: cfg.extra_args.clone(),
-        system_prompt: ws.system_prompt.clone(),
-        prompt: prompt_text,
-        attachments: exec_attachments,
-        env,
-        mcp_servers: Vec::new(),
-        hooks: Vec::new(),
-        skill_roots,
-        // Studio Copilot 运行于独立内置工作区 `ws.session_dir`，必须保持允许 Shell 与文件读写、无禁用工具列表。
-        tool_policy: ToolPolicySpec {
-            allow_shell: true,
-            allow_file_write: true,
-            allowed_tools: Vec::new(),
-            disallowed_tools: Vec::new(),
-            zf_bin_path: String::new(),
-        },
-        resume_session_id: prev_resume_id,
-    };
-
+    session_id: &str,
+    runtime_id: &str,
+    model_id_opt: Option<String>,
+    exec_req: ExecRequest,
+) -> CopilotRuntimeAttemptOutcome {
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let cancel_tx = Arc::new(cancel_tx);
 
     let session = match adapter.execute(exec_req, InvokeOpts::default()).await {
         Ok(WitResult::Ok(s)) => Arc::new(s),
         Ok(WitResult::Err(err)) => {
-            return fallback_deterministic_chat(
-                event_tx,
-                &ws,
-                req,
-                t0,
-                format!("运行时 `{}` 执行失败，已降级为确定性引擎（{err}）", cfg.runtime_id),
-            )
-            .await;
+            return CopilotRuntimeAttemptOutcome {
+                reply_buf: String::new(),
+                final_summary: None,
+                thinking_buf: String::new(),
+                thinking_duration_s: None,
+                recorded_tools: Vec::new(),
+                recorded_work: Vec::new(),
+                new_vendor_sid: None,
+                interrupted: false,
+                drain_error: None,
+                runtime_failure: None,
+                launch_error: Some(format!(
+                    "运行时 `{runtime_id}` 执行失败，已降级为确定性引擎（{err}）"
+                )),
+            };
         }
         Err(err) => {
-            return fallback_deterministic_chat(
-                event_tx,
-                &ws,
-                req,
-                t0,
-                format!("启动运行时 `{}` 失败，已降级为确定性引擎（{err}）", cfg.runtime_id),
-            )
-            .await;
+            return CopilotRuntimeAttemptOutcome {
+                reply_buf: String::new(),
+                final_summary: None,
+                thinking_buf: String::new(),
+                thinking_duration_s: None,
+                recorded_tools: Vec::new(),
+                recorded_work: Vec::new(),
+                new_vendor_sid: None,
+                interrupted: false,
+                drain_error: None,
+                runtime_failure: None,
+                launch_error: Some(format!(
+                    "启动运行时 `{runtime_id}` 失败，已降级为确定性引擎（{err}）"
+                )),
+            };
         }
     };
 
     // 注册活跃会话以支持中断
     {
         let mut map = sessions.lock().await;
-        let entry = map.entry(req.session_id.clone()).or_default();
-        entry.runtime_id = Some(cfg.runtime_id.clone());
+        let entry = map.entry(session_id.to_string()).or_default();
+        entry.runtime_id = Some(runtime_id.to_string());
         entry.active_cancel = Some(Arc::clone(&cancel_tx));
         entry.active_runtime_session = Some(Arc::clone(&session));
     }
@@ -1593,11 +1861,23 @@ pub async fn run_studio_copilot_chat(
         Ok(r) => r,
         Err(err) => {
             let mut map = sessions.lock().await;
-            if let Some(entry) = map.get_mut(&req.session_id) {
+            if let Some(entry) = map.get_mut(session_id) {
                 entry.active_cancel = None;
                 entry.active_runtime_session = None;
             }
-            return Err(format!("订阅运行时事件流失败: {err}"));
+            return CopilotRuntimeAttemptOutcome {
+                reply_buf: String::new(),
+                final_summary: None,
+                thinking_buf: String::new(),
+                thinking_duration_s: None,
+                recorded_tools: Vec::new(),
+                recorded_work: Vec::new(),
+                new_vendor_sid: None,
+                interrupted: false,
+                drain_error: None,
+                runtime_failure: None,
+                launch_error: Some(format!("订阅运行时事件流失败: {err}")),
+            };
         }
     };
 
@@ -1614,13 +1894,8 @@ pub async fn run_studio_copilot_chat(
     let mut new_vendor_sid: Option<String> = None;
     let mut runtime_failure: Option<String> = None;
 
-    let session_id_owned = req.session_id.clone();
-    let runtime_id_owned = cfg.runtime_id.clone();
-    let model_id_opt = if model.is_empty() {
-        None
-    } else {
-        Some(model.clone())
-    };
+    let session_id_owned = session_id.to_string();
+    let runtime_id_owned = runtime_id.to_string();
 
     let drain_res = drain_events_with_watchdog_cancelable(
         &session,
@@ -1825,21 +2100,361 @@ pub async fn run_studio_copilot_chat(
     .await;
 
     let interrupted = matches!(drain_res, Err(WatchdogError::Cancelled)) || *cancel_rx.borrow();
+    let drain_error = match drain_res {
+        Ok(()) => None,
+        Err(e) if !interrupted => Some(e.to_string()),
+        Err(_) => None,
+    };
 
-    // 清理活跃句柄并保存最新 vendor_session_id
+    // 清理活跃句柄并暂存最新 vendor_session_id
     {
         let mut map = sessions.lock().await;
-        if let Some(entry) = map.get_mut(&req.session_id) {
+        if let Some(entry) = map.get_mut(session_id) {
             entry.active_cancel = None;
             entry.active_runtime_session = None;
-            if let Some(sid) = new_vendor_sid {
-                entry.vendor_session_id = Some(sid);
+            if let Some(ref sid) = new_vendor_sid {
+                entry.vendor_session_id = Some(sid.clone());
             }
         }
     }
 
+    let thinking_duration_s = thinking_started_at.map(|st| {
+        let end = thinking_ended_at.unwrap_or_else(Instant::now);
+        end.saturating_duration_since(st).as_secs_f64()
+    });
+
+    CopilotRuntimeAttemptOutcome {
+        reply_buf,
+        final_summary,
+        thinking_buf,
+        thinking_duration_s,
+        recorded_tools,
+        recorded_work,
+        new_vendor_sid,
+        interrupted,
+        drain_error,
+        runtime_failure,
+        launch_error: None,
+    }
+}
+
+/// 使用 ZeroFlow 内置编排工作区与流式 Runtime 执行一轮编排助手对话；
+/// 支持跨运行时持久化绑定与双轨上下文恢复；若当前无可用 Runtime CLI 或启动失败，自动降级为确定性工程编排引擎。
+#[allow(clippy::too_many_arguments)]
+pub async fn run_studio_copilot_chat(
+    data_dir: &Path,
+    builtins_root: &Path,
+    store: &Store,
+    zpf_host: &ZeroFlowZpfHost,
+    event_tx: &broadcast::Sender<WorkbenchEvent>,
+    sessions: &tokio::sync::Mutex<std::collections::HashMap<String, StudioCopilotSessionState>>,
+    req: &StudioCopilotChatRequest,
+) -> Result<StudioCopilotChatResponse, String> {
+    let t0 = Instant::now();
+    let msg = req.message.trim();
+    if msg.is_empty() {
+        return Err("请输入编排需求或问题".into());
+    }
+
+    let ws = prepare_studio_workspace(
+        data_dir,
+        builtins_root,
+        store,
+        &req.session_id,
+        req.current_yaml.as_deref(),
+    )?;
+
+    // 选取可用 Runtime 配置
+    let rt_cfg = if let Some(ref rid) = req.runtime_id {
+        store
+            .get_runtime_config(rid)
+            .ok()
+            .flatten()
+            .filter(|c| c.enabled && zpf_host.runtime_adapter(&c.adapter_id).is_ok())
+    } else {
+        store
+            .list_runtime_configs()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| {
+                c.enabled
+                    && c.binary_path.as_deref().is_some_and(|b| !b.trim().is_empty())
+                    && zpf_host.runtime_adapter(&c.adapter_id).is_ok()
+            })
+    };
+
+    let Some(cfg) = rt_cfg else {
+        return fallback_deterministic_chat(event_tx, &ws, req, t0, "未检测到已就绪且启用的本地运行时，已使用内置确定性工作流编排引擎生成建议".into()).await;
+    };
+
+    let adapter = match zpf_host.runtime_adapter(&cfg.adapter_id) {
+        Ok(a) => a,
+        Err(err) => {
+            return fallback_deterministic_chat(
+                event_tx,
+                &ws,
+                req,
+                t0,
+                format!("运行时适配器 `{}` 不可用，已降级为确定性引擎（{err}）", cfg.adapter_id),
+            )
+            .await;
+        }
+    };
+
+    // 在独立暂存目录准备双轨交接快照与 Skill 挂载包
+    let stage_dir = ws.session_dir.join(".zf-stage");
+    if let Err(err) = fs::create_dir_all(&stage_dir) {
+        eprintln!(
+            "[zf-copilot] 警告: 创建 Studio 暂存目录失败（{}）: {err}",
+            stage_dir.display()
+        );
+    }
+
+    // 加载持久化绑定与历史，完成会话启动决策
+    let raw_target_model = req.model_id.as_deref().or(cfg.default_model.as_deref());
+    let mut launch_ctx = prepare_copilot_launch_context(
+        &ws.session_dir,
+        &stage_dir,
+        &cfg.runtime_id,
+        raw_target_model,
+        ws.before_yaml.as_deref(),
+    );
+
+    // 跨运行时选项清洗：避免串带旧运行时的模型或目标运行时不支持的思考等级
+    let target_caps =
+        resolve_runtime_capability(&cfg.adapter_id, cfg.cached_scan_json.as_deref());
+    let (sanitized_model, effort) = sanitize_cross_runtime_options(
+        launch_ctx.switched_runtime,
+        req.model_id.as_deref(),
+        cfg.default_model.as_deref(),
+        cfg.default_model.clone(),
+        req.reasoning_effort
+            .clone()
+            .or_else(|| cfg.default_reasoning_effort.clone()),
+        &target_caps,
+    );
+    let model = sanitized_model.unwrap_or_default();
+    let model_id_opt = if model.is_empty() {
+        None
+    } else {
+        Some(model.clone())
+    };
+    if let Some(ref mut sw) = launch_ctx.runtime_switch {
+        sw.to_model = model_id_opt.clone();
+    }
+
+    // 若磁盘尚无绑定但内存缓存有同运行时句柄，允许兼容兜底复用
+    let mut resume_session_id = launch_ctx.resume_session_id.clone();
+    if resume_session_id.is_none() && launch_ctx.binding.is_none() && launch_ctx.turns.is_empty() {
+        let map = sessions.lock().await;
+        resume_session_id = map.get(&req.session_id).and_then(|s| {
+            if s.runtime_id.as_deref() == Some(cfg.runtime_id.as_str()) {
+                s.vendor_session_id.clone()
+            } else {
+                None
+            }
+        });
+    }
+
+    // 将附件写入会话 attachments 目录并在 prompt 中提供路径引用
+    let mut base_prompt_text = msg.to_string();
+    let mut exec_attachments = Vec::new();
+    if !req.attachments.is_empty() {
+        let att_dir = ws.session_dir.join("attachments");
+        let _ = fs::create_dir_all(&att_dir);
+        base_prompt_text.push_str("\n\n附件：\n");
+        for (idx, att) in req.attachments.iter().enumerate() {
+            let safe_name: String = att
+                .name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            if let Some(ref b64) = att.content_base64 {
+                if let Ok(bytes) = base64_decode_simple(b64) {
+                    let size_bytes = bytes.len() as u64;
+                    let target = att_dir.join(format!("{}-{safe_name}", idx + 1));
+                    let _ = fs::write(&target, bytes);
+                    base_prompt_text.push_str(&format!("- {} ({})\n", att.name, target.display()));
+                    exec_attachments.push(AttachmentItem {
+                        path: target.display().to_string(),
+                        mime: att.mime_type.clone(),
+                        name: att.name.clone(),
+                        is_image: att.mime_type.starts_with("image/"),
+                        size_bytes,
+                    });
+                    continue;
+                }
+            }
+            if let Some(ref txt) = att.text_preview {
+                let target = att_dir.join(format!("{}-{safe_name}", idx + 1));
+                let _ = fs::write(&target, txt);
+                base_prompt_text.push_str(&format!("- {} ({})\n", att.name, target.display()));
+            } else if let Some(ref p) = att.path {
+                base_prompt_text.push_str(&format!("- {} ({p})\n", att.name));
+            }
+        }
+    }
+
+    let env: Vec<EnvPair> = cfg
+        .env
+        .iter()
+        .map(|(key, value)| EnvPair {
+            key: key.clone(),
+            value: value.clone(),
+        })
+        .collect();
+
+    // 在独立暂存目录构建无污染双形态 Skill 挂载包（flat/ + plugin/），避免把工作区 CLAUDE.md/AGENTS.md 混入 --add-dir
+    let copilot_skill_ids = vec!["zf-workflow-studio".to_string()];
+    let skill_roots = match zf_orchestrator::execenv::skill_bundle::build_skill_bundle(
+        &stage_dir,
+        &copilot_skill_ids,
+        &[],
+        None,
+        &ws.session_dir,
+        builtins_root,
+    ) {
+        Ok(bundle) if !bundle.skills.is_empty() => vec![bundle.root_spec],
+        Ok(_) => Vec::new(),
+        Err(err) => {
+            eprintln!("[zf-copilot] 警告: 构建 Studio 技能挂载包失败，将降级为空 skill_roots: {err}");
+            Vec::new()
+        }
+    };
+
+    let build_exec_req = |handoff: Option<&str>, resume_sid: Option<String>| -> ExecRequest {
+        let prompt = match handoff {
+            Some(block) if !block.trim().is_empty() => format!("{block}\n\n{base_prompt_text}"),
+            _ => base_prompt_text.clone(),
+        };
+        ExecRequest {
+            cwd: ws.session_dir.display().to_string(),
+            stage_dir: stage_dir.display().to_string(),
+            model: model.clone(),
+            reasoning_effort: effort.clone(),
+            binary_path: cfg.binary_path.clone(),
+            extra_args: cfg.extra_args.clone(),
+            system_prompt: ws.system_prompt.clone(),
+            prompt,
+            attachments: exec_attachments.clone(),
+            env: env.clone(),
+            mcp_servers: Vec::new(),
+            hooks: Vec::new(),
+            skill_roots: skill_roots.clone(),
+            // Studio Copilot 运行于独立内置工作区 `ws.session_dir`，必须保持允许 Shell 与文件读写、无禁用工具列表。
+            tool_policy: ToolPolicySpec {
+                allow_shell: true,
+                allow_file_write: true,
+                allowed_tools: Vec::new(),
+                disallowed_tools: Vec::new(),
+                zf_bin_path: String::new(),
+            },
+            resume_session_id: resume_sid,
+        }
+    };
+
+    let first_req = build_exec_req(launch_ctx.handoff_block.as_deref(), resume_session_id.clone());
+    let mut active_prompt_text = first_req.prompt.clone();
+    let mut used_resume_sid = resume_session_id.clone();
+    let mut runtime_switch = launch_ctx.runtime_switch.clone();
+
+    let mut outcome = execute_copilot_runtime_once(
+        &adapter,
+        event_tx,
+        sessions,
+        &req.session_id,
+        &cfg.runtime_id,
+        model_id_opt.clone(),
+        first_req,
+    )
+    .await;
+
+    // 同运行时原生 Resume 失败且零副作用未取消时：作废失效句柄并用交接上下文自动重试 1 次
+    if used_resume_sid.is_some() && outcome.has_failure() && outcome.is_zero_side_effect() {
+        if let Some(mut binding) = launch_ctx.binding.clone() {
+            if apply_invalidate_runtime_handle(&mut binding, &cfg.runtime_id) {
+                let _ = save_studio_copilot_binding(&ws.session_dir, &binding);
+                launch_ctx.binding = Some(binding);
+            }
+        }
+        {
+            let mut map = sessions.lock().await;
+            if let Some(entry) = map.get_mut(&req.session_id) {
+                entry.vendor_session_id = None;
+            }
+        }
+
+        let state_header = build_copilot_state_header(ws.before_yaml.as_deref());
+        let fallback_payload = build_handoff_payload(&BuildHandoffInput {
+            mode: "native_resume_fallback",
+            from_runtime: Some(cfg.runtime_id.as_str()),
+            to_runtime: cfg.runtime_id.as_str(),
+            reason: HandoffReason::NativeResumeFailed,
+            state_header: state_header.as_deref(),
+            turns: &launch_ctx.turns,
+            allow_snapshot_file: true,
+        });
+        let fallback_handoff = fallback_payload.map(|p| {
+            materialize_handoff_in_stage_dir(&p, &stage_dir)
+                .map(|(rendered, _)| rendered)
+                .unwrap_or(p.inline_template)
+        });
+
+        let retry_req = build_exec_req(fallback_handoff.as_deref(), None);
+        active_prompt_text = retry_req.prompt.clone();
+        used_resume_sid = None;
+
+        let retry_outcome = execute_copilot_runtime_once(
+            &adapter,
+            event_tx,
+            sessions,
+            &req.session_id,
+            &cfg.runtime_id,
+            model_id_opt.clone(),
+            retry_req,
+        )
+        .await;
+
+        if !retry_outcome.has_failure() {
+            runtime_switch = Some(StudioCopilotRuntimeSwitchInfo {
+                from_runtime: cfg.runtime_id.clone(),
+                from_model: model_id_opt.clone(),
+                to_runtime: cfg.runtime_id.clone(),
+                to_model: model_id_opt.clone(),
+                reason: HandoffReason::NativeResumeFailed.as_str().to_string(),
+                carried_context: !launch_ctx.turns.is_empty(),
+            });
+        }
+        outcome = retry_outcome;
+    }
+
+    // 若运行时启动/订阅失败（含降级重试后仍失败），回退到确定性引擎
+    if let Some(launch_err) = outcome.launch_error {
+        return fallback_deterministic_chat(event_tx, &ws, req, t0, launch_err).await;
+    }
+
+    let prompt_trace_val = serde_json::json!({
+        "user_prompt": active_prompt_text,
+        "user_prompt_bytes": active_prompt_text.len(),
+    });
+
+    let mut reply_buf = outcome.reply_buf;
+    let mut recorded_work = outcome.recorded_work;
+    let recorded_tools = outcome.recorded_tools;
+    let interrupted = outcome.interrupted;
+
     if reply_buf.trim().is_empty() {
-        if let Some(sum) = final_summary.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(sum) = outcome
+            .final_summary
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
             reply_buf = sum.to_string();
             recorded_work.push(RecordedWorkEntry::Text {
                 id: format!("txt-{}", recorded_work.len() + 1),
@@ -1849,12 +2464,11 @@ pub async fn run_studio_copilot_chat(
     }
 
     let mut warnings = Vec::new();
-    if let Err(e) = drain_res {
-        if !interrupted {
-            warnings.push(e.to_string());
-        }
+    let has_runtime_err = outcome.drain_error.is_some() || outcome.runtime_failure.is_some();
+    if let Some(e) = outcome.drain_error {
+        warnings.push(e);
     }
-    if let Some(f) = runtime_failure {
+    if let Some(f) = outcome.runtime_failure {
         warnings.push(format!("运行时返回错误: {f}"));
     }
 
@@ -1869,20 +2483,56 @@ pub async fn run_studio_copilot_chat(
         };
     }
 
-    let thinking_duration_s = thinking_started_at.map(|st| {
-        let end = thinking_ended_at.unwrap_or_else(Instant::now);
-        end.saturating_duration_since(st).as_secs_f64()
-    });
+    // 成功交付才消账（Consume-on-Accept）：仅在未取消且无运行时错误时追加 history.jsonl 并落盘 session-binding.json
+    if !interrupted && !has_runtime_err {
+        let tool_evidences: Vec<HandoffToolEvidence> = recorded_tools
+            .iter()
+            .map(|t| HandoffToolEvidence {
+                call_id: Some(t.id.clone()),
+                name: t.title.clone(),
+                input_preview: t.target.clone().unwrap_or_default(),
+                output_preview: t.output.clone(),
+                is_error: t.status == "error",
+            })
+            .collect();
+        if let Ok(turn_end_seq) = append_studio_copilot_history_turn(
+            &ws.session_dir,
+            msg,
+            &reply_buf,
+            tool_evidences,
+            &cfg.runtime_id,
+            model_id_opt.as_deref(),
+        ) {
+            let effective_vendor_sid = outcome.new_vendor_sid.clone().or(used_resume_sid);
+            let safe_scope = sanitize_session_id(&req.session_id);
+            let committed = apply_commit_session_turn(
+                launch_ctx.binding.take(),
+                "studio_copilot",
+                &safe_scope,
+                &cfg.runtime_id,
+                model_id_opt.as_deref(),
+                effective_vendor_sid.as_deref(),
+                turn_end_seq,
+            );
+            let _ = save_studio_copilot_binding(&ws.session_dir, &committed);
+            let mut map = sessions.lock().await;
+            let entry = map.entry(req.session_id.clone()).or_default();
+            entry.runtime_id = Some(cfg.runtime_id.clone());
+            if let Some(sid) = effective_vendor_sid {
+                entry.vendor_session_id = Some(sid);
+            }
+        }
+    }
 
     Ok(StudioCopilotChatResponse {
         session_id: req.session_id.clone(),
         reply_markdown: reply_buf,
-        thinking: if thinking_buf.trim().is_empty() {
+        thinking: if outcome.thinking_buf.trim().is_empty() {
             None
         } else {
-            Some(thinking_buf)
+            Some(outcome.thinking_buf)
         },
-        thinking_duration_s,
+        thinking_duration_s: outcome.thinking_duration_s,
         tool_calls: recorded_tools
             .into_iter()
             .filter_map(|t| serde_json::to_value(t).ok())
@@ -1903,6 +2553,7 @@ pub async fn run_studio_copilot_chat(
         warnings,
         engine_used: format!("runtime:{}", cfg.runtime_id),
         prompt_trace: Some(prompt_trace_val),
+        runtime_switch,
     })
 }
 
@@ -1971,6 +2622,7 @@ async fn fallback_deterministic_chat(
             "user_prompt": req.message,
             "user_prompt_bytes": req.message.len(),
         })),
+        runtime_switch: None,
     })
 }
 

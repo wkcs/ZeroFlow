@@ -6515,13 +6515,14 @@ impl WorkbenchBackend {
         Ok(())
     }
 
-    /// 重置编排助手会话（清理上下文恢复 ID 与临时会话目录）。
+    /// 重置编排助手会话（清理上下文恢复 ID、持久化绑定/历史与临时会话目录）。
     pub async fn svc_studio_copilot_reset(&self, session_id: &str) -> Result<(), String> {
         self.svc_studio_copilot_interrupt(session_id).await?;
         {
             let mut map = self.studio_copilot_sessions.lock().await;
             map.remove(session_id);
         }
+        crate::copilot::reset_studio_copilot_session_files(&self.data_dir, session_id);
         let safe_sid = crate::copilot::sanitize_session_id(session_id);
         let dir = self
             .data_dir
