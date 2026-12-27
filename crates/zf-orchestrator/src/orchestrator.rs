@@ -4489,13 +4489,14 @@ impl OrchestratorService {
             let flow = store.get_flow(flow_id)?;
             let wf = parse_workflow_yaml(&flow.workflow_yaml)?;
             let existing_sess = store.latest_agent_session_for_node(flow_id, "_orchestrator")?;
-            let orch_eff = self.resolve_orchestrator_effective_config(
+            let mut orch_eff = self.resolve_orchestrator_effective_config(
                 flow_id,
                 &wf,
                 existing_sess.as_ref().map(|s| s.runtime_id.as_str()),
                 existing_sess.as_ref().and_then(|s| s.model_id.as_deref()),
                 None,
             )?;
+            self.sanitize_runtime_options_for_switch(flow_id, "_orchestrator", &mut orch_eff, None);
             let orch_sess = self.ensure_root_orchestrator_session(
                 flow_id,
                 &orch_eff.runtime,
@@ -6319,7 +6320,7 @@ impl OrchestratorService {
         let Ok(wf) = parse_workflow_yaml(&flow.workflow_yaml) else {
             return false;
         };
-        let Ok(orch_eff) = self.resolve_orchestrator_effective_config(
+        let Ok(mut orch_eff) = self.resolve_orchestrator_effective_config(
             flow_id,
             &wf,
             Some(&orch_sess.runtime_id),
@@ -6328,6 +6329,7 @@ impl OrchestratorService {
         ) else {
             return false;
         };
+        self.sanitize_runtime_options_for_switch(flow_id, "_orchestrator", &mut orch_eff, None);
 
         if self.engine.resume_flow_if_paused(flow_id).unwrap_or(false) {
             self.notify_flow_updated(flow_id);
@@ -7253,11 +7255,16 @@ impl OrchestratorService {
                 );
 
                 // 5. 重建双轨交接包，清零 resume_session_id 后单次重试
-                let raw_items = self
+                let mut raw_items = self
                     .engine
                     .store()
                     .list_transcript_items(target.flow_id, Some(target.channel), node_filter)
                     .unwrap_or_default();
+                // 排除当前轮次已提前落盘的触发消息（human_rec / 审批回报 / 子节点回报等），
+                // 避免当前提问在交接块和 target.prompt 中被重复注入
+                if let Some(cutoff_id) = target.trace_transcript_id {
+                    raw_items.retain(|item| item.id < cutoff_id);
+                }
                 let (turns, _) = if target.channel == "orchestrator" {
                     normalize_orchestrator_transcript(&raw_items)
                 } else {

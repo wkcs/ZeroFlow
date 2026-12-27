@@ -1222,6 +1222,8 @@ impl WorkflowEngine {
             return Ok(None);
         }
 
+        // 若老数据无已知运行时来源，使用 "default" 作为保守占位；
+        // 实际执行时若未命中目标运行时，会话绑定状态机会安全走 CrossRuntimeHandoff。
         let prev_rt = prev_runtime
             .map(str::trim)
             .filter(|s| !s.is_empty())
