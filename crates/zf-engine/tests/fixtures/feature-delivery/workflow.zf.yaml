@@ -3,11 +3,6 @@ id: feature-delivery
 name: 标准特性研发交付流
 version: 5.0.0
 description: 遵循 Superpowers 工程方法论：需求头脑风暴澄清 -> 架构方案设计 -> 可执行任务拆分 -> 动态并发研发子工作流（TDD 实现 + 两阶段审查）-> 端到端集成验收并归档
-goal: "将原始业务需求端到端交付为通过架构评审、TDD 实现、代码审查与集成验收的可合入成果"
-acceptance_criteria:
-  - "PRD、技术方案与任务拆分计划均已获得绑定最新版本的人工审核交付件（approved）"
-  - "所有动态研发子任务均通过 TDD 编码与两阶段代码审查并产出完成交付件"
-  - "端到端集成测试报告与测试产物已登记且验收通过"
 inputs:
   requirement:
     type: markdown
@@ -40,10 +35,6 @@ nodes:
     order: 1
     name: 需求澄清
     kind: task
-    goal: "消除原始需求中的关键歧义，产出边界清晰、可客观验收的 PRD"
-    acceptance_criteria:
-      - "核心场景、非目标与异常处理路径均已明确"
-      - "PRD 已获得人类审核通过交付件"
     agent: agents/analyst.md
     skills:
       - sp-brainstorming
@@ -75,10 +66,6 @@ nodes:
     order: 2
     name: 方案设计
     kind: task
-    goal: "基于已评审 PRD 输出架构合理、接口明确且可落地的技术方案"
-    acceptance_criteria:
-      - "模块职责、数据模型与关键接口契约已完整定义"
-      - "技术方案已获得人类审核通过交付件"
     agent: agents/architect.md
     skills:
       - sp-architecture-design
@@ -110,10 +97,6 @@ nodes:
     order: 3
     name: 开发任务拆分
     kind: task
-    goal: "将技术方案拆解为低耦合、可并行执行的工程子任务 DAG 计划"
-    acceptance_criteria:
-      - "每个子任务包含明确作用域、依赖关系与验收标准"
-      - "任务拆分计划已获得人类审核通过交付件"
     agent: agents/planner.md
     skills:
       - sp-writing-plans
@@ -145,9 +128,6 @@ nodes:
     order: 4
     name: 开发任务执行
     kind: workflow
-    goal: "并发调度并完成全部拆分研发子任务的 TDD 实现与两阶段审查"
-    acceptance_criteria:
-      - "所有非跳过子任务均已完成编码与自查并生成 .zf-completion.md"
     dynamic: true
     plan_source: task-split.task-plan
     worktree: isolated
@@ -180,10 +160,6 @@ nodes:
           order: 1
           name: TDD 编码实现
           kind: task
-          goal: "按子任务契约先编写失败测试，再完成最小化高质量实现并自测通过"
-          acceptance_criteria:
-            - "新增或修改代码配套单元测试且全部通过"
-            - "已登记完整代码变更 Patch 交付件"
           agent: agents/developer.md
           skills:
             - sp-test-driven-development
@@ -205,10 +181,6 @@ nodes:
           order: 2
           name: 两阶段审查与单测验证
           kind: task
-          goal: "独立核查需求符合度、代码质量与测试结果，拦截缺陷"
-          acceptance_criteria:
-            - "规格符合度与代码质量审查均无阻塞问题"
-            - "验证报告包含真实命令执行结果"
           agent: agents/reviewer.md
           skills:
             - sp-code-review
@@ -257,10 +229,6 @@ nodes:
     order: 5
     name: 集成测试与验收
     kind: task
-    goal: "执行端到端集成测试并对照 PRD 验收标准出具最终验证结论"
-    acceptance_criteria:
-      - "核心链路与回归测试全部通过"
-      - "已登记集成测试报告与调试归档包"
     agent: agents/tester.md
     skills:
       - sp-verification-before-completion

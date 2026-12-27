@@ -300,9 +300,6 @@ enum WfCmd {
         /// 工作流显示名称（缺省同 --id）
         #[arg(long)]
         name: Option<String>,
-        /// 工作流顶层目标说明
-        #[arg(long)]
-        goal: String,
         /// 骨架拓扑模式
         #[arg(long, value_enum, default_value = "linear")]
         pattern: CliInitPattern,
@@ -339,7 +336,7 @@ enum WfCmd {
         #[command(subcommand)]
         sub: WfEdgeCmd,
     },
-    /// 五维静态工程检查（Schema/DAG、目标完备性、交付件与审核闭环、出口连通性、资产引用真实性）
+    /// 静态工程检查（Schema/DAG、交付件与审核闭环、出口连通性、资产引用真实性、Harness/Loop）
     Lint {
         /// `.zf.yaml` 文件路径或 `.zfw` 插件包目录
         path: PathBuf,
@@ -371,8 +368,6 @@ enum WfNodeCmd {
         id: String,
         #[arg(long)]
         name: Option<String>,
-        #[arg(long)]
-        goal: String,
         #[arg(long, value_enum, default_value = "task")]
         kind: CliNodeKind,
         #[arg(long)]
@@ -398,19 +393,14 @@ enum WfNodeCmd {
         /// 节点任务简报
         #[arg(long)]
         prompt_brief: Option<String>,
-        /// 节点验收标准（可重复）
-        #[arg(long = "criteria")]
-        acceptance_criteria: Vec<String>,
     },
-    /// 更新已有节点的名称、目标、Agent、交付件、审核要求或验收标准
+    /// 更新已有节点的名称、Agent、交付件、审核要求或任务简报
     Update {
         file: PathBuf,
         #[arg(long)]
         id: String,
         #[arg(long)]
         name: Option<String>,
-        #[arg(long)]
-        goal: Option<String>,
         #[arg(long)]
         agent: Option<String>,
         /// 追加交付件声明（格式同 `wf node add --deliverable`）
@@ -423,9 +413,6 @@ enum WfNodeCmd {
         prompt_brief: Option<String>,
         #[arg(long, value_enum)]
         worktree: Option<CliWorktreeMode>,
-        /// 追加验收标准（可重复）
-        #[arg(long = "add-criteria")]
-        add_criteria: Vec<String>,
     },
     /// 移除节点（`--rewire` 自动将上游入边桥接到下游出边）
     Remove {
@@ -1382,9 +1369,6 @@ fn print_dry_run_report(report: &WfDryRunReport, format: CliOutputFormat) -> Res
                 "工作流推演: {} ({}) — 共 {} 个阶段",
                 report.workflow_name, report.workflow_id, report.total_stages
             );
-            if let Some(goal) = &report.goal {
-                println!("顶层目标: {goal}");
-            }
             if !report.human_review_gates.is_empty() {
                 println!("人工审核关口: {}", report.human_review_gates.join(", "));
             }
@@ -1397,9 +1381,6 @@ fn print_dry_run_report(report: &WfDryRunReport, format: CliOutputFormat) -> Res
                         "  - {} ({}, kind={}, agent={}){}",
                         n.id, n.name, n.kind, n.agent, dyn_tag
                     );
-                    if let Some(g) = &n.goal {
-                        println!("      目标: {g}");
-                    }
                     if !n.deliverables.is_empty() {
                         println!("      交付件: {}", n.deliverables.join(", "));
                     }
@@ -1458,12 +1439,11 @@ fn run_wf_command(sub: &WfCmd, format: CliOutputFormat) -> Result<i32> {
             file,
             id,
             name,
-            goal,
             pattern,
             force,
         } => {
             let display_name = name.as_deref().unwrap_or(id.as_str());
-            let val = wf_init(file, id, display_name, goal, (*pattern).into(), *force)?;
+            let val = wf_init(file, id, display_name, (*pattern).into(), *force)?;
             if format == CliOutputFormat::Json {
                 println!("{}", serde_json::to_string_pretty(&val)?);
             } else {
@@ -1502,7 +1482,6 @@ fn run_wf_command(sub: &WfCmd, format: CliOutputFormat) -> Result<i32> {
                     file,
                     id,
                     name,
-                    goal,
                     kind,
                     agent,
                     after,
@@ -1512,13 +1491,11 @@ fn run_wf_command(sub: &WfCmd, format: CliOutputFormat) -> Result<i32> {
                     dynamic,
                     worktree,
                     prompt_brief,
-                    acceptance_criteria,
                 } => wf_node_add(
                     file,
                     WfNodeAddArgs {
                         id: id.clone(),
                         name: name.clone().unwrap_or_else(|| id.clone()),
-                        goal: goal.clone(),
                         kind: (*kind).into(),
                         agent: agent.clone(),
                         after: after.clone(),
@@ -1528,32 +1505,27 @@ fn run_wf_command(sub: &WfCmd, format: CliOutputFormat) -> Result<i32> {
                         dynamic: *dynamic,
                         worktree: (*worktree).into(),
                         prompt_brief: prompt_brief.clone(),
-                        acceptance_criteria: acceptance_criteria.clone(),
                     },
                 )?,
                 WfNodeCmd::Update {
                     file,
                     id,
                     name,
-                    goal,
                     agent,
                     add_deliverables,
                     require_review,
                     prompt_brief,
                     worktree,
-                    add_criteria,
                 } => wf_node_update(
                     file,
                     WfNodeUpdateArgs {
                         id: id.clone(),
                         name: name.clone(),
-                        goal: goal.clone(),
                         agent: agent.clone(),
                         add_deliverables: add_deliverables.clone(),
                         require_review: require_review.clone(),
                         prompt_brief: prompt_brief.clone(),
                         worktree: worktree.map(Into::into),
-                        add_criteria: add_criteria.clone(),
                     },
                 )?,
                 WfNodeCmd::Remove { file, id, rewire } => wf_node_remove(file, id, *rewire)?,
@@ -1630,7 +1602,7 @@ fn role_aware_help_banner() -> Option<String> {
         RunRole::Executor => {
             let node = claims.node_key.as_deref().unwrap_or("<node>");
             format!(
-                "当前角色：执行节点（executor · {node}）常用命令速查：\n  zf context / zf resume                      获取节点目标、模板与跨会话恢复包\n  zf artifact register --name <n> --from <p>  登记交付件至真相金库\n  zf artifact read --mode list|summary|full   只读渐进查阅上游交付件\n  zf ledger add --kind ruling|deferred_minor  记录裁决或延后次要项\n  zf checkpoint create --trigger <t>          保存跨会话上下文检查点\n  zf review status / request                  查询或主动发起人工审核\n  zf node check / finish --output <exit>      预检或主动完成节点并生成完成交付件\n  zf node block --reason <text>               任务被阻断时上报阻断原因（停止误判完成与重试）\n  zf ask / zf permission request              向人类提问或申请权限（阻塞等待人类裁决）"
+                "当前角色：执行节点（executor · {node}）常用命令速查：\n  zf context / zf resume                      获取节点契约、模板与跨会话恢复包\n  zf artifact register --name <n> --from <p>  登记交付件至真相金库\n  zf artifact read --mode list|summary|full   只读渐进查阅上游交付件\n  zf ledger add --kind ruling|deferred_minor  记录裁决或延后次要项\n  zf checkpoint create --trigger <t>          保存跨会话上下文检查点\n  zf review status / request                  查询或主动发起人工审核\n  zf node check / finish --output <exit>      预检或主动完成节点并生成完成交付件\n  zf node block --reason <text>               任务被阻断时上报阻断原因（停止误判完成与重试）\n  zf ask / zf permission request              向人类提问或申请权限（阻塞等待人类裁决）"
             )
         }
         RunRole::Orchestrator => {

@@ -51,8 +51,6 @@ fn wf_cli_full_authoring_lifecycle_and_exit_codes() {
         "cli-e2e-flow",
         "--name",
         "CLI 端到端验证流",
-        "--goal",
-        "验证 zf wf 编排命令族全生命周期",
         "--pattern",
         "linear",
     ]);
@@ -76,16 +74,12 @@ fn wf_cli_full_authoring_lifecycle_and_exit_codes() {
         "spec",
         "--name",
         "规格编写",
-        "--goal",
-        "沉淀结构化规格文档并完成人类评审",
         "--after",
         "start",
         "--before",
         "analyze",
         "--deliverable",
         "spec:markdown:required:review:desc=技术规格说明书",
-        "--criteria",
-        "规格文档已通过人工审核",
     ]);
     assert_eq!(
         add_out.status.code(),
@@ -104,12 +98,8 @@ fn wf_cli_full_authoring_lifecycle_and_exit_codes() {
         wf_str,
         "--id",
         "execute",
-        "--goal",
-        "依据规格完成核心实现与单测",
         "--add-deliverable",
         "patch:code:required:desc=核心实现补丁",
-        "--add-criteria",
-        "单测全部通过",
     ]);
     assert_eq!(
         upd_out.status.code(),
@@ -118,7 +108,7 @@ fn wf_cli_full_authoring_lifecycle_and_exit_codes() {
         String::from_utf8_lossy(&upd_out.stderr)
     );
 
-    // 4. zf wf inspect --view json 验证结构化输出包含 goal / deliverables
+    // 4. zf wf inspect --view json 验证结构化输出包含 deliverables
     let inspect_out = run_zf(&["wf", "inspect", wf_str, "--view", "json"]);
     assert_eq!(inspect_out.status.code(), Some(0));
     let inspect_json: serde_json::Value =

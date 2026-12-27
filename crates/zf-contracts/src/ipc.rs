@@ -136,7 +136,7 @@ pub enum IpcCommand {
         #[serde(default)]
         latest_only: bool,
     },
-    /// 节点/编排一键获取聚合上下文（原始需求、当前节点目标、必填交付件含模板内容、合法出口、上游产物清单与返工批注）
+    /// 节点/编排一键获取聚合上下文（原始需求、当前节点契约、必填交付件含模板内容、合法出口、上游产物清单与返工批注）
     Context {
         #[serde(default)]
         target: Option<String>,

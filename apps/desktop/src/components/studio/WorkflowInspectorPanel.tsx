@@ -881,9 +881,6 @@ export function WorkflowInspectorPanel({
         .filter(Boolean)
     : [];
 
-  const criteriaJoined = Array.isArray(doc.acceptance_criteria)
-    ? doc.acceptance_criteria.map((item) => asSafeString(item)).join("\n")
-    : "";
   const forbiddenPathsJoined = forbiddenPathsList.join("\n");
 
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
@@ -891,26 +888,8 @@ export function WorkflowInspectorPanel({
   const [reminderOpenEpoch, setReminderOpenEpoch] = useState(0);
   const [hookListEpoch, setHookListEpoch] = useState(0);
   const [reminderListEpoch, setReminderListEpoch] = useState(0);
-  const [criteriaDraft, setCriteriaDraft] = useState(criteriaJoined);
   const [forbiddenPathsDraft, setForbiddenPathsDraft] = useState(forbiddenPathsJoined);
   const prevSessionKeyRef = useRef(sessionKey);
-  const prevCriteriaSessionRef = useRef(sessionKey);
-
-  // 切换工作流或外部修改时同步验收标准草稿，编辑工作流 ID 或尾部换行时不吞字符
-  useEffect(() => {
-    const sessionChanged = prevCriteriaSessionRef.current !== sessionKey;
-    prevCriteriaSessionRef.current = sessionKey;
-    setCriteriaDraft((prev) =>
-      sessionChanged ||
-      prev
-        .split("\n")
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .join("\n") !== criteriaJoined
-        ? criteriaJoined
-        : prev
-    );
-  }, [sessionKey, criteriaJoined]);
 
   // 仅在真正切换/重载工作流（sessionKey 变化）时重置折叠态与草稿，编辑工作流 ID 时保持展开与草稿稳定
   useEffect(() => {
@@ -1258,38 +1237,6 @@ export function WorkflowInspectorPanel({
               const val = e.target.value;
               applyDocUpdate((d) => {
                 d.description = val.trim() ? val : undefined;
-              });
-            }}
-          />
-        </Field>
-
-        <Field label="工作流目标">
-          <Textarea
-            rows={2}
-            value={doc.goal ?? ""}
-            disabled={readOnly}
-            placeholder="以结果和价值描述该工作流要达成的最终目标"
-            onChange={(e) => {
-              const val = e.target.value;
-              applyDocUpdate((d) => {
-                d.goal = val.trim() ? val : undefined;
-              });
-            }}
-          />
-        </Field>
-
-        <Field label="验收标准">
-          <Textarea
-            rows={3}
-            value={criteriaDraft}
-            disabled={readOnly}
-            placeholder="每行一条可客观核验的验收标准（可选）"
-            onChange={(e) => {
-              const val = e.target.value;
-              setCriteriaDraft(val);
-              const lines = val.split("\n").map((s) => s.trim()).filter(Boolean);
-              applyDocUpdate((d) => {
-                d.acceptance_criteria = lines.length > 0 ? lines : undefined;
               });
             }}
           />

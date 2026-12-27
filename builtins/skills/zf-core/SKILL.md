@@ -23,7 +23,7 @@ digraph zf_core_loop {
     start [label="会话启动 / 压缩恢复 / 续跑" shape=ellipse];
     check_mode [label="是否刚经历 compact/clear/resume?" shape=diamond];
     run_resume [label="运行 zf resume\n核对禁重跑清单、裁决、检查点"];
-    run_ctx [label="运行 zf context\n核对目标、验收、交付件、出口、批注"];
+    run_ctx [label="运行 zf context\n核对契约、交付件、出口、批注"];
     work [label="执行节点工作\n(中间草稿放 $ZF_STAGE_DIR)"];
     need_human [label="需要人类确认/拍板/授权?" shape=diamond];
     ask_human [label="调用 zf_ask / zf_permission_request\n(或 zf ask / zf permission request)\n阻塞等待人类裁决并直接返回结果"];

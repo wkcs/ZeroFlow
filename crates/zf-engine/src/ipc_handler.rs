@@ -1744,7 +1744,7 @@ impl EngineIpcHandler {
                 }
             }
         }
-        lines.push("压缩摘要请完整保留当前节点目标、分支状态、已登记产物 Key、未关闭评审问题、检查点 ID 与下一步命令。".into());
+        lines.push("压缩摘要请完整保留当前节点进展、分支状态、已登记产物 Key、未关闭评审问题、检查点 ID 与下一步命令。".into());
         let additional_context: String = lines.join("\n").chars().take(2400).collect();
 
         IpcResponse::Ok {
@@ -1871,25 +1871,10 @@ impl EngineIpcHandler {
             }
         }
 
-        // 3. 当前节点契约锚点（Goal / 验收 / 交付件 / 审核 / 评审批注 / 合法出口）
+        // 3. 当前节点契约锚点（交付件 / 审核 / 评审批注 / 合法出口）
         if let (Some(wf), true) = (wf_opt.as_ref(), node_key != "_orchestrator") {
             if let Some(nspec) = find_node_spec(wf, node_key) {
                 lines.push(format!("\n## 当前节点契约锚点（`{node_key}`）"));
-                if let Some(g) = nspec.goal.as_deref().filter(|s| !s.trim().is_empty()) {
-                    lines.push(format!("- 目标：{g}"));
-                }
-                if !nspec.acceptance_criteria.is_empty() {
-                    lines.push(format!(
-                        "- 验收标准：{}",
-                        nspec
-                            .acceptance_criteria
-                            .iter()
-                            .take(4)
-                            .map(|s| s.trim())
-                            .collect::<Vec<_>>()
-                            .join("；")
-                    ));
-                }
                 if !nspec.outputs.is_empty() {
                     let outs: Vec<String> = nspec
                         .outputs
@@ -2512,8 +2497,6 @@ impl EngineIpcHandler {
                 "flow_id": flow.flow_id,
                 "workflow_id": flow.workflow_id,
                 "workflow_name": flow.workflow_name,
-                "workflow_goal": wf.goal,
-                "workflow_acceptance_criteria": wf.acceptance_criteria,
                 "flow_status": flow.status,
                 "caller": {
                     "role": format!("{:?}", claims.role).to_lowercase(),
@@ -2526,8 +2509,6 @@ impl EngineIpcHandler {
                 "user_request": user_request,
                 "inputs": inputs_val,
                 "node": node_rec,
-                "node_goal": nspec.and_then(|n| n.goal.clone()),
-                "node_acceptance_criteria": nspec.map(|n| n.acceptance_criteria.clone()).unwrap_or_default(),
                 "human_review": nspec.and_then(|n| n.review_gate.clone()),
                 "prompt_brief": nspec.and_then(|n| n.prompt_brief.clone()),
                 "outputs": node_rec.as_ref().map(|r| &r.outputs),

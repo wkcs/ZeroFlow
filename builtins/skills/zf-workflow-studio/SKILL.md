@@ -58,7 +58,7 @@ digraph studio_flow {
 ## 四维工程自动兜底清单（由你替用户思考，不甩给用户）
 
 每次新建或修改工作流，逐项检查并内化进 YAML：
-1. **提示词工程**：顶层与关键节点均写出可检验的 `goal` 与 `acceptance_criteria`；给分支/特殊节点补简明 `prompt_brief`；引用的 Skill 遵循 CSO 触发规范。
+1. **提示词工程**：保持配置克制简洁，不堆砌冗长目标/验收字段（具体目标与验收标准由各节点 Agent 自主把控）；仅给分支/特殊节点补简明 `prompt_brief`；引用的 Skill 遵循 CSO 触发规范。
 2. **上下文工程**：每个节点只声明真正需要产生的交付件（`artifacts`）与清晰的相对 `path`（无 `..`）；多阶段复杂任务通过动态子流隔离上下文。
 3. **Harness 工程**：`security_floor` 保持 `readonly_zeroflow: true`、`disallow_native_ask: true`、`protect_secrets: true`；所有 `dynamic: true` 或并发修改代码的子流节点开启 `worktree: isolated`。
 4. **Loop 工程**：所有存在 `error` 返工边的节点显式配置 `on_failure.max_reworks`（通常 2–5）和 `escalation_after`（通常 2–3）；重要文档/终审节点配置 `human_review` + `review_required: true`。

@@ -3,11 +3,6 @@ id: hotfix-triage
 name: 缺陷定位与回归修复流
 version: 5.0.0
 description: 遵循 Superpowers 系统化调试与 TDD 修复流：四阶段根因复现诊断 -> 修复与两阶段审查子工作流 -> 全量回归验收评审并归档
-goal: "精准定位缺陷根因，以最小化安全补丁完成修复并通过回归测试与人工验收"
-acceptance_criteria:
-  - "根因诊断报告明确缺陷复现路径与真实根因"
-  - "修复补丁已通过回归测试与两阶段审查"
-  - "全量回归验收报告已获得人类审核通过交付件"
 inputs:
   bug_report:
     type: markdown
@@ -40,9 +35,6 @@ nodes:
     order: 1
     name: 根因复现与诊断
     kind: task
-    goal: "稳定复现缺陷并定位唯一可验证的根因与修复影响面"
-    acceptance_criteria:
-      - "根因报告包含最小复现步骤、日志证据与修复建议"
     agent: agents/debugger.md
     skills:
       - sp-systematic-debugging
@@ -73,9 +65,6 @@ nodes:
     order: 2
     name: 最小化修复与自查子工作流
     kind: workflow
-    goal: "以最小化变更完成 TDD 修复并通过内部两阶段代码审查"
-    acceptance_criteria:
-      - "修复补丁与自查报告子节点均已产出完成交付件"
     dynamic: false
     worktree: isolated
     outputs:
@@ -101,10 +90,6 @@ nodes:
           order: 1
           name: TDD 最小化修复补丁
           kind: task
-          goal: "先添加失败回归测试，再提交最小化安全修复并验证单测全绿"
-          acceptance_criteria:
-            - "新增回归测试可稳定复现原缺陷并在修复后通过"
-            - "已登记最小化修复补丁交付件"
           agent: agents/developer.md
           skills:
             - sp-test-driven-development
@@ -126,10 +111,6 @@ nodes:
           order: 2
           name: 两阶段代码审查与验证
           kind: task
-          goal: "确认修复精准覆盖根因、未引入副作用并通过相关测试"
-          acceptance_criteria:
-            - "无回归风险与多余无关改动"
-            - "审查报告包含验证命令真实输出"
           agent: agents/reviewer.md
           skills:
             - sp-code-review
@@ -178,10 +159,6 @@ nodes:
     order: 3
     name: 全量回归验收与评审
     kind: task
-    goal: "完成全量回归测试与修复效果验收，并获取人类最终审核交付件"
-    acceptance_criteria:
-      - "全量回归测试通过且原缺陷不再复现"
-      - "回归验收报告已获得人类审核通过交付件"
     agent: agents/tester.md
     skills:
       - sp-verification-before-completion

@@ -1273,9 +1273,6 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           if (n.id !== selectedNodeId) return n;
           const copy: StudioNodeData = {
             ...n,
-            acceptance_criteria: n.acceptance_criteria
-              ? [...n.acceptance_criteria]
-              : undefined,
             outputs: n.outputs ? n.outputs.map((p) => ({ ...p })) : undefined,
             artifacts: n.artifacts ? n.artifacts.map((a) => ({ ...a })) : undefined,
             review_gate: (n.review_gate ?? n.human_review)

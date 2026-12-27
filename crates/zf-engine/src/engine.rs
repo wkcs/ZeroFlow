@@ -4226,8 +4226,6 @@ impl WorkflowEngine {
             })
             .map(|e| e.target_key)
             .collect();
-        let node_goal = find_node_spec(&wf, node_key).and_then(|ns| ns.goal.clone());
-
         let completion = self
             .vault
             .write_node_completion_deliverable(WriteCompletionDeliverableInput {
@@ -4237,7 +4235,6 @@ impl WorkflowEngine {
                 node_kind: node.kind.clone(),
                 dir_rel_path: node.dir_rel_path.clone(),
                 attempt: node.attempts.max(1),
-                goal: node_goal,
                 summary: summary.to_string(),
                 chosen_output: chosen_output.to_string(),
                 chosen_output_label,

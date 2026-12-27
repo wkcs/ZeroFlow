@@ -121,8 +121,6 @@ export interface StudioNodeData {
   when?: string;
   agent?: string;
   worktree?: WorktreeMode;
-  goal?: string;
-  acceptance_criteria?: string[];
   artifacts?: StudioArtifact[];
   review_gate?: StudioReviewGate;
   /** 兼容 v5.0 DSL 中的 human_review 别名，规范化时自动合并至 review_gate */
@@ -150,8 +148,6 @@ export interface StudioWorkflowDoc {
   name: string;
   version: string;
   description?: string;
-  goal?: string;
-  acceptance_criteria?: string[];
   inputs?: Record<string, StudioInputSpec>;
   orchestrator: StudioOrchestratorSpec;
   /** 工作流共享层配置（默认注入至全部执行节点） */
@@ -557,15 +553,6 @@ function sanitizeNodeRecursive(node: StudioNodeData): {
     if (node.join_policy && node.join_policy !== "all_success") {
       clean.join_policy = node.join_policy;
     }
-    if (node.goal && node.goal.trim()) {
-      clean.goal = node.goal.trim();
-    }
-    if (node.acceptance_criteria && node.acceptance_criteria.length > 0) {
-      const criteria = node.acceptance_criteria.map((s) => s.trim()).filter(Boolean);
-      if (criteria.length > 0) {
-        clean.acceptance_criteria = criteria;
-      }
-    }
   }
 
   if (node.depends_on && node.depends_on.length > 0) {
@@ -784,17 +771,6 @@ export function sanitizeWorkflowDoc(doc: StudioWorkflowDoc): {
 
   if (doc.description && doc.description.trim()) {
     clean.description = doc.description;
-  }
-
-  if (doc.goal && doc.goal.trim()) {
-    clean.goal = doc.goal.trim();
-  }
-
-  if (doc.acceptance_criteria && doc.acceptance_criteria.length > 0) {
-    const criteria = doc.acceptance_criteria.map((s) => s.trim()).filter(Boolean);
-    if (criteria.length > 0) {
-      clean.acceptance_criteria = criteria;
-    }
   }
 
   if (doc.inputs && Object.keys(doc.inputs).length > 0) {

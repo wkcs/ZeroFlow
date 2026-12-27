@@ -582,8 +582,6 @@ fn build_fresh_workflow_skeleton(instruction: &str) -> WorkflowSpec {
         name: wf_name,
         version: "0.1.0".into(),
         description: Some(format!("由 ZeroFlow Studio Copilot 根据指令生成：{instruction}")),
-        goal: Some(instruction.to_string()),
-        acceptance_criteria: Vec::new(),
         inputs,
         orchestrator: OrchestratorSpec {
             agent: DEFAULT_CORE_ORCHESTRATOR_AGENT.into(),

@@ -104,14 +104,8 @@ export function NodeInspectorPanel({
   const [showOverridePanel, setShowOverridePanel] = useState(false);
   const [expandedArtIdx, setExpandedArtIdx] = useState<number | null>(null);
   const effectiveReviewGate = node.review_gate ?? node.human_review;
-  const nodeCriteriaJoined = (node.acceptance_criteria ?? []).join("\n");
   const reviewChecklistJoined = (effectiveReviewGate?.checklist ?? []).join("\n");
-  const [criteriaDraft, setCriteriaDraft] = useState(nodeCriteriaJoined);
   const [checklistDraft, setChecklistDraft] = useState(reviewChecklistJoined);
-
-  useEffect(() => {
-    setCriteriaDraft(nodeCriteriaJoined);
-  }, [node.id, nodeCriteriaJoined]);
 
   useEffect(() => {
     setChecklistDraft(reviewChecklistJoined);
@@ -437,38 +431,6 @@ export function NodeInspectorPanel({
                   const val = e.target.value;
                   onMutateNode((t) => {
                     t.name = val;
-                  });
-                }}
-              />
-            </Field>
-
-            <Field label="节点目标">
-              <Textarea
-                rows={2}
-                value={node.goal ?? ""}
-                disabled={readOnly}
-                placeholder="明确本节点要达成的目标与预期结果"
-                onChange={(e) => {
-                  const val = e.target.value;
-                  onMutateNode((t) => {
-                    t.goal = val.trim() ? val : undefined;
-                  });
-                }}
-              />
-            </Field>
-
-            <Field label="验收标准">
-              <Textarea
-                rows={2}
-                value={criteriaDraft}
-                disabled={readOnly}
-                placeholder="每行一条验收标准（可选）"
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setCriteriaDraft(val);
-                  const lines = val.split("\n").map((s) => s.trim()).filter(Boolean);
-                  onMutateNode((t) => {
-                    t.acceptance_criteria = lines.length > 0 ? lines : undefined;
                   });
                 }}
               />

@@ -3,12 +3,6 @@ id: superpowers
 name: Superpowers 工程研发交付流
 version: 6.0.0
 description: "超越原版 Superpowers 插件的全链路工程研发工作流：零门槛智能分诊 -> 特性开发/系统化调试/小改动快车道三分支 -> 统一终审与安全分支交付 -> 7 维度开发复盘与 RSI 自我进化"
-goal: "让零 AI 经验用户也能用大白话完成高质量软件工程交付：先分诊、再按规范设计与验证、并行隔离执行 TDD 与两阶段审查，并在结束后完整复盘沉淀可验证的改进经验"
-acceptance_criteria:
-  - "入口分诊准确识别任务类型（feature / bugfix / quick），无明显歧义"
-  - "特性路径的设计规格与实施计划、以及最终整分支交付报告均已获得匹配最新版本的人工审核交付件（approved）"
-  - "所有实现均遵循 TDD 红-绿-重构与独立代码审查，并附带真实命令验证输出"
-  - "全过程开发档案与 7 维度复盘报告已生成并归档"
 
 inputs:
   user_request:
@@ -60,10 +54,6 @@ nodes:
     order: 1
     name: 智能分诊与引导
     kind: task
-    goal: "用通俗中文理解用户目标、勘查项目现状，并将请求准确路由到特性开发、缺陷排查或小改动快车道"
-    acceptance_criteria:
-      - "已完成必要的代码库勘查，未向用户重复询问仓库内已有答案"
-      - "已登记分诊简报并选择唯一匹配的分支出口（feature / bugfix / quick）"
     agent: agents/triage-guide.md
     skills:
       - using-superpowers
@@ -93,11 +83,6 @@ nodes:
     order: 2
     name: 头脑风暴与设计规格
     kind: task
-    goal: "与用户对齐为什么做、做什么与边界条件，经多方案权衡产出可落地的规格与技术设计文档"
-    acceptance_criteria:
-      - "已对比 2–3 种可行方案并说明权衡与推荐理由"
-      - "规格满足清晰 WHEN/THEN 行为契约与目标/非目标边界"
-      - "设计规格已获得绑定最新版本的人工审核交付件（approved）"
     agent: agents/architect-designer.md
     skills:
       - brainstorming
@@ -133,11 +118,6 @@ nodes:
     order: 3
     name: 可执行计划与依赖拆分
     kind: task
-    goal: "将已确认设计规格拆解为低耦合、可并行、带精确测试与验证命令的工程子任务 DAG 计划"
-    acceptance_criteria:
-      - "计划内嵌合法 zeroflow-plan/v1 无环任务图，并行任务无核心文件冲突"
-      - "每个任务包含精确改动文件、接口契约与 TDD 验证命令"
-      - "实施计划已获得绑定最新版本的人工审核交付件（approved）"
     agent: agents/plan-architect.md
     skills:
       - writing-plans
@@ -174,9 +154,6 @@ nodes:
     order: 4
     name: 并发隔离研发子工作流
     kind: workflow
-    goal: "在独立 Git Worktree 中按依赖并发调度所有研发子任务，每个任务均完成 TDD 红-绿-重构与独立两阶段审查"
-    acceptance_criteria:
-      - "所有非跳过子任务均完成 TDD 实现与审查并生成 .zf-completion.md"
     dynamic: true
     plan_source: write-plan.impl-plan
     worktree: isolated
@@ -218,10 +195,6 @@ nodes:
           order: 1
           name: TDD 编码实现
           kind: task
-          goal: "先写失败测试并观察红灯，再做最小实现达成绿灯与干净重构，登记代码补丁交付件"
-          acceptance_criteria:
-            - "严格遵循先红后绿 TDD 并亲自运行完整验证命令"
-            - "已登记完整代码变更补丁（code-changes）"
           agent: agents/tdd-implementer.md
           skills:
             - test-driven-development
@@ -246,10 +219,6 @@ nodes:
           order: 2
           name: 两阶段独立审查
           kind: task
-          goal: "只读核验规格符合度（Spec Compliance）与代码质量（Code Quality），拦截遗漏、越界改动与脆弱实现"
-          acceptance_criteria:
-            - "逐项给出规格符合度与代码质量结论（均含 file:line 证据）"
-            - "无未解决的 Critical 或 Important 缺陷"
           agent: agents/code-reviewer.md
           skills:
             - requesting-code-review
@@ -299,10 +268,6 @@ nodes:
     order: 5
     name: 四阶段系统化调试诊断
     kind: task
-    goal: "稳定复现问题并完成根因调查、模式比对与最小假设验证，锁定唯一有证据的根因"
-    acceptance_criteria:
-      - "根因报告完整覆盖复现步骤、日志/追踪证据、数据流回溯与最小修复方案"
-      - "未完成根因调查前不得提交猜测性修复代码"
     agent: agents/root-cause-debugger.md
     skills:
       - systematic-debugging
@@ -326,10 +291,6 @@ nodes:
     order: 6
     name: 隔离回归修复子工作流
     kind: workflow
-    goal: "在独立 Git Worktree 中先编写可复现缺陷的失败回归测试，再提交最小化修复并通过独立代码审查"
-    acceptance_criteria:
-      - "新增回归测试红-绿闭环已验证"
-      - "修复补丁与审查报告子节点均产出 .zf-completion.md"
     dynamic: false
     worktree: isolated
     skills:
@@ -362,10 +323,6 @@ nodes:
           order: 1
           name: TDD 最小化修复
           kind: task
-          goal: "依据上游 root-cause 报告先写失败回归测试，再实施最小化安全修复并确认测试全绿"
-          acceptance_criteria:
-            - "回归测试稳定复现原缺陷并在修复后通过"
-            - "已登记最小化代码补丁（fix-patch）"
           agent: agents/tdd-implementer.md
           skills:
             - test-driven-development
@@ -390,9 +347,6 @@ nodes:
           order: 2
           name: 修复审查与验证
           kind: task
-          goal: "独立核查修复精准命中根因、范围克制无副作用并通过验证命令"
-          acceptance_criteria:
-            - "审查报告给出明确结论与新鲜验证证据"
           agent: agents/code-reviewer.md
           skills:
             - requesting-code-review
@@ -442,10 +396,6 @@ nodes:
     order: 7
     name: 清晰小改动快车道
     kind: task
-    goal: "对范围清晰、风险极低的小改动在独立工作树中直接完成 TDD 实现与验证；若发现范围膨胀立刻走 error 升级回头脑风暴"
-    acceptance_criteria:
-      - "小改动伴随测试且新鲜验证通过"
-      - "若涉及跨模块架构调整或超出小改动边界，已主动走 error 升级回 brainstorm"
     agent: agents/tdd-implementer.md
     skills:
       - executing-plans
@@ -478,11 +428,6 @@ nodes:
     order: 8
     name: 整分支终审与安全交付
     kind: task
-    goal: "对全部变更执行最终全量测试验证、整分支代码回顾、整理延后项并给出安全分支交付方案（合入/PR/保留）"
-    acceptance_criteria:
-      - "已执行新鲜全量验证命令并记录真实退出码与通过数"
-      - "已汇总账本中的自主裁决（Rulings）与延后次要项（Deferred Minors）"
-      - "终审交付报告已获得绑定最新版本的人工审核交付件（approved）"
     agent: agents/release-finisher.md
     skills:
       - verification-before-completion
@@ -517,10 +462,6 @@ nodes:
     order: 9
     name: 开发复盘与 RSI 改进提案
     kind: task
-    goal: "基于完整开发档案与轨迹执行 7 维度复盘，沉淀有真实证据引用的 RSI 改进提案并完成门禁校验"
-    acceptance_criteria:
-      - "已读取开发档案摘要与 7 维度 RSI 分析报告"
-      - "若发现高价值改进点，已提交带真实证据引用的 RSI 提案并通过 verify 门禁（等待人类决定是否批准应用）"
     agent: agents/rsi-analyst.md
     skills:
       - diagnosing-superpowers

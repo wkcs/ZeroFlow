@@ -146,7 +146,6 @@ pub struct NodeCompletionDeliverable {
     pub node_title: String,
     pub node_kind: String,
     pub attempt: u32,
-    pub goal: Option<String>,
     pub summary: String,
     pub chosen_output: String,
     pub chosen_output_label: String,
@@ -186,7 +185,6 @@ pub struct WriteCompletionDeliverableInput {
     pub node_kind: String,
     pub dir_rel_path: String,
     pub attempt: u32,
-    pub goal: Option<String>,
     pub summary: String,
     pub chosen_output: String,
     pub chosen_output_label: String,
@@ -1419,7 +1417,6 @@ impl ArtifactVault {
             node_title: input.node_title.clone(),
             node_kind: input.node_kind.clone(),
             attempt: input.attempt.max(1),
-            goal: input.goal.clone(),
             summary: input.summary.clone(),
             chosen_output: input.chosen_output.clone(),
             chosen_output_label: input.chosen_output_label.clone(),
@@ -1454,18 +1451,10 @@ impl ArtifactVault {
             "# 节点完成交付件：`{}` (`{}`)\n\n",
             deliverable.node_title, deliverable.node_key
         ));
-        md.push_str("## 1. 节点目标\n");
-        match deliverable.goal.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(g) => {
-                md.push_str(g);
-                md.push_str("\n\n");
-            }
-            None => md.push_str("（未单独配置节点目标）\n\n"),
-        }
-        md.push_str("## 2. 任务总结（Agent 提交）\n");
+        md.push_str("## 1. 任务总结（Agent 提交）\n");
         md.push_str(deliverable.summary.trim());
         md.push_str("\n\n");
-        md.push_str("## 3. 选择的出口\n");
+        md.push_str("## 2. 选择的出口\n");
         md.push_str(&format!(
             "- 出口 ID：`{}`（{}）\n",
             deliverable.chosen_output, deliverable.chosen_output_label
@@ -1484,7 +1473,7 @@ impl ArtifactVault {
             ));
         }
 
-        md.push_str("## 4. 交付件清单\n");
+        md.push_str("## 3. 交付件清单\n");
         if deliverable.check.items.is_empty() {
             md.push_str("（该节点未声明业务交付件）\n\n");
         } else {
@@ -1524,7 +1513,7 @@ impl ArtifactVault {
             md.push('\n');
         }
 
-        md.push_str("## 5. 人工审核交付件\n");
+        md.push_str("## 4. 人工审核交付件\n");
         if deliverable.check.review_checks.is_empty() {
             md.push_str("（无强制人工审核要求）\n\n");
         } else {
@@ -1546,7 +1535,7 @@ impl ArtifactVault {
             md.push('\n');
         }
 
-        md.push_str("## 6. 工具自动检查结果（客观核验，不替代编排决策）\n");
+        md.push_str("## 5. 工具自动检查结果（客观核验，不替代编排决策）\n");
         md.push_str("- 出口合法性：通过\n");
         md.push_str(&format!(
             "- 必填交付件完整性：{}（{}/{}）\n",

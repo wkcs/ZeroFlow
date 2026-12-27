@@ -2,12 +2,12 @@
 
 将日常工作转化为可工程化落地的 AI 工作流时，遵循以下六步法：
 
-## 1. 先定终局目标（Workflow Goal）
-- 用一句可验收的结果陈述定义 `goal`，并列出 2~5 条客观 `acceptance_criteria`。
+## 1. 先理清终局结果与适用场景
+- 与用户对齐工作流要解决的问题，用简明的 `description` 说明适用场景；具体阶段目标与验收标准交由各节点绑定的 Agent 在执行期自主把控，避免让用户在工作流配置中填写冗长标准。
 
 ## 2. 按交付件里程碑拆分节点（Node Decomposition）
 - 每当存在独立可验证的阶段产物或不同角色权限边界时拆分为独立节点。
-- 每个节点定义：`goal`、`artifacts`（`markdown` / `code` / `binary`）、`outputs`（`next` / `error` / `branch`）。
+- 每个节点定义：清晰的 `name`、`agent`、`artifacts`（`markdown` / `code` / `binary`）、`outputs`（`next` / `error` / `branch`），必要时补充简短 `prompt_brief`。
 
 ## 3. 精准设置人工把关点（Human Review）
 - 只在不可逆决策、定范围、高风险变更或最终交付处声明 `human_review` / `review_required: true`，并附清晰 `checklist`。
@@ -24,13 +24,12 @@
 | 某阶段自身包含多步子闭环 | 嵌套子工作流 | `kind: workflow`，子流独立 `start/end`，收口时执行 `zf node finish` 触发递归检查 |
 | 需要持续自我改进 | 尾置复盘与 RSI 节点 | 终审后接入只读复盘节点（`zf journal summary` + `zf rsi analyze/propose/verify`） |
 
-## 5. 上线前六维静态自检（`zf wf lint`）
+## 5. 上线前静态自检（`zf wf lint`）
 1. **结构合法**：Schema、唯一 `start`/`end`、ID 规范、无环 DAG；
-2. **目标完备**：工作流与业务节点具备清晰 `goal`；
-3. **交付件闭环**：路径合法、模板存在、审核件指向已声明交付件；
-4. **出口连通**：所有节点可达且可收敛至 `end`；
-5. **资产真实**：所有 `agent`/`skills`/`mcp`/`runtime` 均真实存在；
-6. **Harness & Loop**：返工边有 `max_reworks` 上限、动态并发节点开启 `worktree: isolated`、`SKILL.md` ≤32KB 且遵循 CSO 规范。
+2. **交付件闭环**：路径合法、模板存在、审核件指向已声明交付件；
+3. **出口连通**：所有节点可达且可收敛至 `end`；
+4. **资产真实**：所有 `agent`/`skills`/`mcp`/`runtime` 均真实存在；
+5. **Harness & Loop**：返工边有 `max_reworks` 上限、动态并发节点开启 `worktree: isolated`、`SKILL.md` ≤32KB 且遵循 CSO 规范。
 
 ## 6. 零门槛交互原则
 - 面向小白用户描述节点与确认项时，始终使用生活化、业务化的中文标签（如“先弄清楚你要做什么”而非“执行需求澄清 Prompt”）。

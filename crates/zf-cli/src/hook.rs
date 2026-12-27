@@ -398,7 +398,7 @@ async fn handle_pre_compact(payload: &Value, env: &HookEnvContext) -> Value {
     let trig = trigger.as_deref().unwrap_or("auto");
     let fallback = format!(
         "[ZeroFlow PreCompact 锚点保留提示] flow=`{flow}` node=`{node}` trigger=`{trig}`\n\
-         压缩摘要请务必保留：当前节点目标、已完成禁重跑节点、已登记交付件 Key、关键裁决、未关闭评审批注与最新检查点；压缩完成后立即执行 `zf resume`。"
+         压缩摘要请务必保留：当前节点进展、已完成禁重跑节点、已登记交付件 Key、关键裁决、未关闭评审批注与最新检查点；压缩完成后立即执行 `zf resume`。"
     );
     json!({
         "hookSpecificOutput": {

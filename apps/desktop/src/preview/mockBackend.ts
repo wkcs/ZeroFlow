@@ -144,11 +144,6 @@ id: superpowers
 name: Superpowers 工程研发交付流
 version: 6.0.0
 description: 智能分诊 -> 特性开发/系统化调试/小改动快车道三分支 -> 整分支终审与安全交付 -> 7 维度开发复盘与 RSI 进化
-goal: "让零 AI 经验用户也能用大白话完成高质量软件工程交付，并持续沉淀可验证的改进经验"
-acceptance_criteria:
-  - "入口分诊准确识别任务类型（feature / bugfix / quick），无明显歧义"
-  - "特性路径的设计规格与实施计划、以及整分支终审报告均已获得绑定最新版本的人工审核交付件（approved）"
-  - "全过程开发档案与 7 维度复盘报告已生成并归档"
 orchestrator:
   agent: zf.core/orchestrator
   runtime: claude-code
@@ -321,11 +316,6 @@ id: superpowers
 name: Superpowers 工程研发交付流（调试分支）
 version: 6.0.0
 description: 四阶段根因复现诊断 -> 修复与两阶段审查子工作流 -> 全量回归验收评审并归档
-goal: "精准定位缺陷根因，以最小化安全补丁完成修复并通过回归测试与人工验收"
-acceptance_criteria:
-  - "根因诊断报告明确缺陷复现路径与真实根因"
-  - "修复补丁已通过回归测试与两阶段审查"
-  - "全量回归验收报告已获得人类审核通过交付件"
 orchestrator:
   agent: builtins/agents/orchestrator.md
   runtime: claude-code
@@ -462,10 +452,6 @@ id: standard-delivery
 name: 标准特性交付流
 version: 1.0.0
 description: 可编辑的自定义多阶段交付流样例，演示共享技能/MCP/自定义 Hook、禁止写入路径与会话提醒配置
-goal: "通过方案规划、隔离 TDD 实现与回归验证三阶段完成高质量特性交付"
-acceptance_criteria:
-  - "实施方案已获得人工审核通过"
-  - "核心改动遵循 TDD 并通过全量验证测试"
 orchestrator:
   agent: zf.core/orchestrator
 shared:
@@ -502,7 +488,7 @@ session_reminders:
       - executor
     nodes:
       - implement
-    content: "恢复会话后请先运行 zf context 核对当前节点验收标准与未提交改动，再继续编码。"
+    content: "恢复会话后请先运行 zf context 核对当前节点契约与未提交改动，再继续编码。"
 nodes:
   - id: start
     order: 0
@@ -517,7 +503,6 @@ nodes:
     name: 方案规划
     kind: task
     agent: worker
-    goal: "梳理目标边界与实施步骤并产出可执行计划文档"
     artifacts:
       - name: delivery-plan
         type: markdown
@@ -539,7 +524,6 @@ nodes:
     kind: task
     agent: worker
     worktree: isolated
-    goal: "在独立 Worktree 内完成功能实现与单元测试"
     custom_hooks:
       - id: node-pre-bash-audit
         kind: command
@@ -557,7 +541,6 @@ nodes:
     name: 回归验证与交付
     kind: task
     agent: worker
-    goal: "执行构建、类型检查与集成验证，并生成验证报告"
     artifacts:
       - name: verify-report
         type: markdown

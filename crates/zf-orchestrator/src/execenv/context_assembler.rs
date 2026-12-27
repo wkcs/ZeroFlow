@@ -181,18 +181,6 @@ fn render_l2_contract(
             "## 节点身份\n- flow_id: `{flow_id}` | node_key: `{node_key}` ({}) | kind: `{}` | 角色: `{}`\n",
             ctx.node_title, ctx.node_kind, ctx.role_label
         ));
-        if let Some(wg) = ctx.workflow_goal.as_deref().filter(|s| !s.trim().is_empty()) {
-            out.push_str(&format!("- 工作流总目标：{}\n", wg.trim()));
-        }
-        if let Some(ng) = ctx.node_goal.as_deref().filter(|s| !s.trim().is_empty()) {
-            out.push_str(&format!("- 当前节点目标：{}\n", ng.trim()));
-        }
-        if !ctx.acceptance_criteria.is_empty() {
-            out.push_str("- 验收标准：\n");
-            for c in &ctx.acceptance_criteria {
-                out.push_str(&format!("  - {}\n", c.trim()));
-            }
-        }
         if let Some(brief) = ctx.prompt_brief.as_deref().filter(|s| !s.trim().is_empty()) {
             out.push_str(&format!("- 节点补充要求：{}\n", brief.trim()));
         }

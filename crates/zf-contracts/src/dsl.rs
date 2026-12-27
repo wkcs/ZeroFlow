@@ -150,10 +150,6 @@ pub struct WorkflowSpec {
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
-    pub goal: Option<String>,
-    #[serde(default)]
-    pub acceptance_criteria: Vec<String>,
-    #[serde(default)]
     pub inputs: BTreeMap<String, InputSpec>,
     #[serde(default)]
     pub orchestrator: OrchestratorSpec,
@@ -419,10 +415,6 @@ pub struct NodeSpec {
     #[serde(default)]
     pub worktree: WorktreeMode,
     #[serde(default)]
-    pub goal: Option<String>,
-    #[serde(default)]
-    pub acceptance_criteria: Vec<String>,
-    #[serde(default)]
     pub artifacts: Vec<ArtifactSpec>,
     #[serde(default, alias = "human_review")]
     pub review_gate: Option<ReviewGateSpec>,
@@ -618,8 +610,6 @@ pub fn make_control_node(kind: NodeKind, order: u32) -> NodeSpec {
         cli: Vec::new(),
         env: BTreeMap::new(),
         worktree: WorktreeMode::Inherit,
-        goal: None,
-        acceptance_criteria: Vec::new(),
         artifacts: Vec::new(),
         review_gate: None,
         on_failure: None,
@@ -1805,20 +1795,22 @@ nodes:
     }
 
     #[test]
-    fn goal_human_review_and_review_required_sync() {
+    fn human_review_and_review_required_sync_and_legacy_goal_ignored() {
         let yaml = r#"
 schema: zeroflow/v1
-id: goal-sync-test
-name: 目标与审核同步测试
+id: review-sync-test
+name: 人工审核同步测试
 version: 1.0.0
-goal: "验证目标与人工审核字段规范化"
+goal: "历史遗留字段应被静默忽略"
 acceptance_criteria:
-  - "PRD 通过审核"
+  - "历史遗留字段应被静默忽略"
 nodes:
   - id: clarify
     order: 1
     name: 澄清
-    goal: "产出现实可行的 PRD"
+    goal: "历史遗留节点目标"
+    acceptance_criteria:
+      - "历史遗留节点验收标准"
     artifacts:
       - name: prd
         type: markdown
@@ -1841,9 +1833,7 @@ nodes:
         - "接口边界清晰"
 "#;
         let wf = parse_workflow_yaml(yaml).unwrap();
-        assert_eq!(wf.goal.as_deref(), Some("验证目标与人工审核字段规范化"));
         let clarify = wf.nodes.iter().find(|n| n.id == "clarify").unwrap();
-        assert_eq!(clarify.goal.as_deref(), Some("产出现实可行的 PRD"));
         assert!(clarify.review_gate.is_some());
         assert_eq!(clarify.review_gate.as_ref().unwrap().artifacts, vec!["prd"]);
 

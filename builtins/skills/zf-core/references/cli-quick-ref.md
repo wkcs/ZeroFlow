@@ -15,7 +15,7 @@
 
 ### 上下文与恢复
 ```bash
-zf context                                    # 查看当前节点目标、验收标准、交付件、出口、批注
+zf context                                    # 查看当前节点契约、交付件、出口、批注
 zf resume                                     # 跨会话/压缩恢复包（禁重跑清单、裁决、检查点、推荐下一步）
 zf ledger add --kind <kind> --summary "..."   # kind: ruling|milestone|deferred_minor|blocker|lesson|handoff|context_pressure|escalation
 zf ledger list [--kind <kind>] [--limit 20]   # 查看账本记录

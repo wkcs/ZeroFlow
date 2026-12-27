@@ -37,7 +37,6 @@ pub enum InspectFormat {
 pub struct WfNodeAddArgs {
     pub id: String,
     pub name: String,
-    pub goal: String,
     pub kind: NodeKind,
     pub agent: Option<String>,
     pub after: Option<String>,
@@ -47,7 +46,6 @@ pub struct WfNodeAddArgs {
     pub dynamic: bool,
     pub worktree: WorktreeMode,
     pub prompt_brief: Option<String>,
-    pub acceptance_criteria: Vec<String>,
 }
 
 /// `zf wf node update` 参数。
@@ -55,20 +53,18 @@ pub struct WfNodeAddArgs {
 pub struct WfNodeUpdateArgs {
     pub id: String,
     pub name: Option<String>,
-    pub goal: Option<String>,
     pub agent: Option<String>,
     pub add_deliverables: Vec<String>,
     pub require_review: Vec<String>,
     pub prompt_brief: Option<String>,
     pub worktree: Option<WorktreeMode>,
-    pub add_criteria: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LintIssue {
     /// `error` | `warning` | `info`
     pub severity: String,
-    /// `schema` | `goal` | `deliverable` | `connectivity` | `asset`
+    /// `schema` | `deliverable` | `connectivity` | `asset` | `harness` | `loop`
     pub dimension: String,
     pub node_id: Option<String>,
     pub message: String,
@@ -101,7 +97,6 @@ pub struct DryRunNodeSummary {
     pub kind: String,
     pub dynamic: bool,
     pub agent: String,
-    pub goal: Option<String>,
     pub deliverables: Vec<String>,
     pub review_artifacts: Vec<String>,
     pub outputs: Vec<String>,
@@ -118,19 +113,17 @@ pub struct DryRunStage {
 pub struct WfDryRunReport {
     pub workflow_id: String,
     pub workflow_name: String,
-    pub goal: Option<String>,
     pub inputs_provided: serde_json::Value,
     pub total_stages: usize,
     pub human_review_gates: Vec<String>,
     pub stages: Vec<DryRunStage>,
 }
 
-/// 生成合法的目标导向 `zeroflow/v1` 工作流骨架。
+/// 生成合法的 `zeroflow/v1` 工作流骨架。
 pub fn wf_init(
     file: &Path,
     id: &str,
     name: &str,
-    goal: &str,
     pattern: InitPattern,
     force: bool,
 ) -> Result<serde_json::Value> {
@@ -153,12 +146,11 @@ pub fn wf_init(
             nodes.push(make_task_node(
                 "analyze",
                 1,
-                "目标分析与方案拆解",
-                "明确业务边界、输入假设与可执行落地方案",
+                "需求分析与方案拆解",
                 vec![ArtifactSpec {
                     name: "plan".into(),
                     artifact_type: ArtifactType::Markdown,
-                    description: Some("可执行方案与验收标准文档".into()),
+                    description: Some("可执行方案文档".into()),
                     template: None,
                     path: "plan.md".into(),
                     required: true,
@@ -170,7 +162,6 @@ pub fn wf_init(
                 "execute",
                 2,
                 "核心执行与产出",
-                "按既定方案实施并登记核心交付件",
                 vec![ArtifactSpec {
                     name: "result".into(),
                     artifact_type: ArtifactType::Markdown,
@@ -186,11 +177,10 @@ pub fn wf_init(
                 "verify",
                 3,
                 "质量验证与收口",
-                "对照验收标准逐项核验并输出验证报告",
                 vec![ArtifactSpec {
                     name: "verification".into(),
                     artifact_type: ArtifactType::Markdown,
-                    description: Some("验收测试与核对结论".into()),
+                    description: Some("验证测试与核对结论".into()),
                     template: None,
                     path: "verification.md".into(),
                     required: true,
@@ -211,7 +201,6 @@ pub fn wf_init(
                 "plan",
                 1,
                 "任务规划与分工",
-                "将总体目标拆解为互不阻塞的并行子任务",
                 vec![ArtifactSpec {
                     name: "plan".into(),
                     artifact_type: ArtifactType::Markdown,
@@ -227,7 +216,6 @@ pub fn wf_init(
                 "track-a",
                 2,
                 "并行分支 A",
-                "独立完成分支 A 交付目标",
                 vec![ArtifactSpec {
                     name: "output_a".into(),
                     artifact_type: ArtifactType::Markdown,
@@ -243,7 +231,6 @@ pub fn wf_init(
                 "track-b",
                 3,
                 "并行分支 B",
-                "独立完成分支 B 交付目标",
                 vec![ArtifactSpec {
                     name: "output_b".into(),
                     artifact_type: ArtifactType::Markdown,
@@ -259,7 +246,6 @@ pub fn wf_init(
                 "merge",
                 4,
                 "汇总验收",
-                "整合全部并行分支成果并完成整体验收",
                 vec![ArtifactSpec {
                     name: "summary".into(),
                     artifact_type: ArtifactType::Markdown,
@@ -286,7 +272,6 @@ pub fn wf_init(
                 "draft",
                 1,
                 "方案起草与人工评审",
-                "形成清晰的执行方案并经人类评审批准后方可实施",
                 vec![ArtifactSpec {
                     name: "proposal".into(),
                     artifact_type: ArtifactType::Markdown,
@@ -301,8 +286,8 @@ pub fn wf_init(
                     artifacts: vec!["proposal".into()],
                     title: Some("请评审执行方案".into()),
                     checklist: vec![
-                        "目标范围与边界是否清晰".into(),
-                        "验收标准是否可量化验证".into(),
+                        "范围与边界是否清晰".into(),
+                        "方案是否可执行且可验证".into(),
                     ],
                 }),
             ));
@@ -310,7 +295,6 @@ pub fn wf_init(
                 "implement",
                 2,
                 "按评审方案实施",
-                "严格依据已通过评审的方案完成实施",
                 vec![ArtifactSpec {
                     name: "delivery".into(),
                     artifact_type: ArtifactType::Markdown,
@@ -326,7 +310,6 @@ pub fn wf_init(
                 "verify",
                 3,
                 "终审与交付验证",
-                "对照方案逐项验收并提交最终人工确认",
                 vec![ArtifactSpec {
                     name: "report".into(),
                     artifact_type: ArtifactType::Markdown,
@@ -339,8 +322,8 @@ pub fn wf_init(
                 Some(ReviewGateSpec {
                     required: true,
                     artifacts: vec!["report".into()],
-                    title: Some("请确认最终交付验收报告".into()),
-                    checklist: vec!["所有验收标准是否已通过验证".into()],
+                    title: Some("请确认最终交付验证报告".into()),
+                    checklist: vec!["关键变更与测试是否均已通过验证".into()],
                 }),
             ));
             nodes.push(make_control_node("end", 4, "结束", NodeKind::End));
@@ -358,9 +341,7 @@ pub fn wf_init(
         id: id.to_string(),
         name: name.trim().to_string(),
         version: "1.0.0".into(),
-        description: Some(format!("以目标为导向生成的 ZeroFlow 工作流：{name}")),
-        goal: Some(goal.trim().to_string()),
-        acceptance_criteria: vec!["核心交付件全部登记并通过客观校验".into()],
+        description: Some(format!("ZeroFlow 工作流：{name}")),
         inputs: BTreeMap::new(),
         orchestrator: OrchestratorSpec {
             agent: DEFAULT_CORE_ORCHESTRATOR_AGENT.into(),
@@ -389,13 +370,12 @@ pub fn wf_init(
         "path": file.display().to_string(),
         "id": wf.id,
         "name": wf.name,
-        "goal": wf.goal,
         "node_count": wf.nodes.len(),
         "edge_count": wf.edges.len(),
     }))
 }
 
-/// 查看工作流拓扑、节点目标、交付件、审核点与出口。
+/// 查看工作流拓扑、交付件、审核点与出口。
 pub fn wf_inspect(file: &Path, fmt: InspectFormat) -> Result<String> {
     let wf = load_workflow(file)?;
     match fmt {
@@ -411,8 +391,6 @@ pub fn wf_inspect(file: &Path, fmt: InspectFormat) -> Result<String> {
                         "order": n.order,
                         "dynamic": n.dynamic,
                         "agent": n.agent,
-                        "goal": n.goal,
-                        "acceptance_criteria": n.acceptance_criteria,
                         "worktree": n.worktree,
                         "artifacts": n.artifacts,
                         "human_review": n.review_gate,
@@ -424,8 +402,6 @@ pub fn wf_inspect(file: &Path, fmt: InspectFormat) -> Result<String> {
                 "id": wf.id,
                 "name": wf.name,
                 "version": wf.version,
-                "goal": wf.goal,
-                "acceptance_criteria": wf.acceptance_criteria,
                 "orchestrator": wf.orchestrator,
                 "nodes": nodes_json,
                 "edges": wf.edges,
@@ -438,9 +414,6 @@ pub fn wf_inspect(file: &Path, fmt: InspectFormat) -> Result<String> {
                 "工作流: {} ({}@{})\n",
                 wf.name, wf.id, wf.version
             ));
-            if let Some(g) = &wf.goal {
-                out.push_str(&format!("总体目标: {g}\n"));
-            }
             out.push_str(&format!(
                 "顶层编排: {}\n",
                 wf.orchestrator.agent
@@ -458,9 +431,6 @@ pub fn wf_inspect(file: &Path, fmt: InspectFormat) -> Result<String> {
                     out.push_str(&format!(" | Agent: {a}"));
                 }
                 out.push('\n');
-                if let Some(g) = &n.goal {
-                    out.push_str(&format!("      目标: {g}\n"));
-                }
                 if !n.artifacts.is_empty() {
                     let arts: Vec<String> = n
                         .artifacts
@@ -843,8 +813,6 @@ pub fn wf_node_add(file: &Path, args: WfNodeAddArgs) -> Result<serde_json::Value
             }
         }),
         worktree: args.worktree,
-        goal: Some(args.goal.trim().to_string()),
-        acceptance_criteria: args.acceptance_criteria,
         artifacts,
         review_gate,
         prompt_brief: args.prompt_brief,
@@ -936,9 +904,6 @@ pub fn wf_node_update(file: &Path, args: WfNodeUpdateArgs) -> Result<serde_json:
     if let Some(name) = args.name {
         target.name = name.trim().to_string();
     }
-    if let Some(goal) = args.goal {
-        target.goal = Some(goal.trim().to_string());
-    }
     if let Some(agent) = args.agent {
         target.agent = Some(agent.trim().to_string());
     }
@@ -947,11 +912,6 @@ pub fn wf_node_update(file: &Path, args: WfNodeUpdateArgs) -> Result<serde_json:
     }
     if let Some(wt) = args.worktree {
         target.worktree = wt;
-    }
-    for c in args.add_criteria {
-        if !c.trim().is_empty() && !target.acceptance_criteria.contains(&c) {
-            target.acceptance_criteria.push(c);
-        }
     }
     for raw_d in args.add_deliverables {
         let art = parse_deliverable_spec(&raw_d)?;
@@ -1161,30 +1121,7 @@ pub fn wf_lint(
         }
     };
 
-    // 维度 2：目标完备性
-    if wf.goal.as_deref().map(str::trim).unwrap_or("").is_empty() {
-        issues.push(LintIssue {
-            severity: "warning".into(),
-            dimension: "goal".into(),
-            node_id: None,
-            message: "工作流顶层未声明 `goal`，建议补充清晰的业务目标以提升 AI 执行与编排质量".into(),
-        });
-    }
-    for n in &wf.nodes {
-        if matches!(n.kind, NodeKind::Start | NodeKind::End) {
-            continue;
-        }
-        if n.goal.as_deref().map(str::trim).unwrap_or("").is_empty() {
-            issues.push(LintIssue {
-                severity: "warning".into(),
-                dimension: "goal".into(),
-                node_id: Some(n.id.clone()),
-                message: format!("节点 `{}` 未声明 `goal`（目标）", n.id),
-            });
-        }
-    }
-
-    // 维度 3：交付件、模板与人工审核闭环
+    // 维度 2：交付件、模板与人工审核闭环
     let tpl_base = pkg_dir.as_deref().unwrap_or(Path::new("."));
     for n in &wf.nodes {
         if matches!(n.kind, NodeKind::Start | NodeKind::End) {
@@ -1551,7 +1488,6 @@ pub fn wf_dry_run(file: &Path, inputs_json: Option<&str>) -> Result<WfDryRunRepo
                                 DEFAULT_CORE_WORKER_AGENT.into()
                             }
                         }),
-                    goal: n.goal.clone(),
                     deliverables: n
                         .artifacts
                         .iter()
@@ -1591,7 +1527,6 @@ pub fn wf_dry_run(file: &Path, inputs_json: Option<&str>) -> Result<WfDryRunRepo
     Ok(WfDryRunReport {
         workflow_id: wf.id,
         workflow_name: wf.name,
-        goal: wf.goal,
         inputs_provided: inputs_val,
         total_stages: stages.len(),
         human_review_gates,
@@ -1626,7 +1561,6 @@ fn make_task_node(
     id: &str,
     order: u32,
     name: &str,
-    goal: &str,
     artifacts: Vec<ArtifactSpec>,
     review_gate: Option<ReviewGateSpec>,
 ) -> NodeSpec {
@@ -1637,7 +1571,6 @@ fn make_task_node(
         kind: NodeKind::Task,
         outputs: default_outputs_for_kind(NodeKind::Task),
         agent: Some(DEFAULT_CORE_WORKER_AGENT.into()),
-        goal: Some(goal.into()),
         artifacts,
         review_gate,
         ..Default::default()
@@ -1820,7 +1753,6 @@ mod tests {
             &wf_path,
             "release-prep",
             "发版准备流",
-            "在上线前完成方案评审、变更执行与验收确认",
             InitPattern::ReviewLoop,
             false,
         )
@@ -1833,7 +1765,6 @@ mod tests {
             WfNodeAddArgs {
                 id: "security-check".into(),
                 name: "安全扫描".into(),
-                goal: "完成依赖漏洞与敏感信息扫描".into(),
                 kind: NodeKind::Task,
                 agent: Some("zf.core/worker".into()),
                 after: Some("implement".into()),
@@ -1843,7 +1774,6 @@ mod tests {
                 dynamic: false,
                 worktree: WorktreeMode::Isolated,
                 prompt_brief: Some("重点扫描第三方依赖 CVE".into()),
-                acceptance_criteria: vec!["无高危漏洞".into()],
             },
         )
         .unwrap();
@@ -1854,13 +1784,11 @@ mod tests {
             WfNodeUpdateArgs {
                 id: "security-check".into(),
                 name: None,
-                goal: Some("完成依赖漏洞、敏感信息与权限边界扫描".into()),
                 agent: None,
                 add_deliverables: vec!["sbom:binary:security/sbom.json:opt".into()],
                 require_review: vec!["sec_report".into()],
-                prompt_brief: None,
+                prompt_brief: Some("重点扫描第三方依赖 CVE 与权限边界".into()),
                 worktree: None,
-                add_criteria: vec!["输出 SBOM 摘要".into()],
             },
         )
         .unwrap();
