@@ -14,6 +14,7 @@ import {
 import { api } from "../api";
 import { AssetListPane } from "../components/config/AssetListPane";
 import { AssetPickerList, type AssetPickerItem } from "../components/config/AssetPickerList";
+import { ResizableConfigSplit } from "../components/config/ResizableConfigSplit";
 import {
   getAgentOrigin,
   getOriginBadgeVariant,
@@ -661,7 +662,10 @@ export function AgentsView({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
-      <div className="zf-config-split">
+      <ResizableConfigSplit
+        storageKey="zf.assets.agents.leftPaneWidth"
+        ariaLabel="调整智能体列表与编辑区宽度"
+      >
         {/* 左侧统一四层来源分组列表 */}
         <AssetListPane
           title={t("agents.listTitle")}
@@ -1267,23 +1271,38 @@ export function AgentsView({
                     <Copy size={14} strokeWidth={1.5} /> {t("assets.forkCopy")}
                   </Button>
                 ) : (
-                  <Button
-                    variant="primary"
-                    size="md"
-                    disabled={saving || !id.trim()}
-                    title={`${t("common.save")} (${saveShortcutLabel})`}
-                    onClick={() => void handleSave()}
-                  >
-                    <Save size={14} strokeWidth={1.5} />
-                    <span>{saving ? t("common.saving") : t("common.save")}</span>
-                    <Kbd shortcut="agentSave" />
-                  </Button>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    {isNew && (
+                      <Button
+                        variant="ghost"
+                        size="md"
+                        disabled={saving}
+                        onClick={() => {
+                          setIsNew(false);
+                          setActiveTab("prompt");
+                        }}
+                      >
+                        {t("common.cancel")}
+                      </Button>
+                    )}
+                    <Button
+                      variant="primary"
+                      size="md"
+                      disabled={saving || !id.trim()}
+                      title={`${t("common.save")} (${saveShortcutLabel})`}
+                      onClick={() => void handleSave()}
+                    >
+                      <Save size={14} strokeWidth={1.5} />
+                      <span>{saving ? t("common.saving") : t("common.save")}</span>
+                      <Kbd shortcut="agentSave" />
+                    </Button>
+                  </div>
                 )}
               </PanelFooter>
             </>
           )}
         </Panel>
-      </div>
+      </ResizableConfigSplit>
     </div>
   );
 }

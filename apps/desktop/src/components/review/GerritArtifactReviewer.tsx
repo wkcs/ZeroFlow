@@ -483,7 +483,7 @@ export function GerritArtifactReviewer({
               <option value="info">Info（备注）</option>
             </Select>
           </div>
-          <span className="zf-gerrit-kbd-tip">⌘Enter 暂存 · Esc 取消</span>
+          <span className="zf-gerrit-kbd-tip">⌘ Enter 暂存 · Esc 取消</span>
         </div>
         <Textarea
           autoFocus
@@ -605,7 +605,7 @@ export function GerritArtifactReviewer({
             <Textarea
               autoFocus
               rows={2}
-              placeholder="输入行内回复（⌘Enter 发送，Esc 取消）…"
+              placeholder="输入行内回复（⌘ Enter 发送，Esc 取消）…"
               value={replyBody}
               disabled={replySubmitting}
               onChange={(e) => setReplyBody(e.target.value)}

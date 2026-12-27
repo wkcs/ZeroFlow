@@ -17,6 +17,7 @@ import {
 import { api, isTauriEnv } from "../api";
 import { MarkdownContent } from "../components/chat/MarkdownContent";
 import { AssetListPane } from "../components/config/AssetListPane";
+import { ResizableConfigSplit } from "../components/config/ResizableConfigSplit";
 import {
   getOriginBadgeVariant,
   getTemplateOrigin,
@@ -38,6 +39,7 @@ import {
   EmptyState,
   Field,
   Input,
+  Kbd,
   ListItem,
   Modal,
   NoticeBanner,
@@ -51,7 +53,7 @@ import {
   toast,
 } from "../components/ui";
 import { useI18n } from "../i18n";
-import { formatShortcut, matchesShortcut } from "../platform";
+import { matchesShortcut } from "../platform";
 import type { AssetTemplate, TemplateCategory } from "../types";
 
 interface Props {
@@ -412,7 +414,10 @@ export function TemplatesView({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
-      <div className="zf-config-split">
+      <ResizableConfigSplit
+        storageKey="zf.assets.templates.leftPaneWidth"
+        ariaLabel="调整交付模板列表与预览区宽度"
+      >
         <AssetListPane
           title="交付模板"
           icon={<FileText size={14} strokeWidth={1.5} />}
@@ -719,9 +724,7 @@ export function TemplatesView({
                         ? "来自只读资产包，可派生副本自定义"
                         : "核心内置模板只读，可派生副本自定义"}
                     </span>
-                  ) : (
-                    <span className="zf-text-2xs zf-text-faint">{formatShortcut("skillSave")}</span>
-                  )}
+                  ) : null}
                 </div>
 
                 {isReadonlyTemplate ? (
@@ -750,6 +753,7 @@ export function TemplatesView({
                       onClick={() => void handleSaveTemplate()}
                     >
                       <Save size={14} strokeWidth={1.5} /> {busy ? "保存中…" : t("common.save")}
+                      <Kbd shortcut="skillSave" />
                     </Button>
                   </div>
                 )}
@@ -757,7 +761,7 @@ export function TemplatesView({
             </>
           )}
         </Panel>
-      </div>
+      </ResizableConfigSplit>
 
       {/* 导入本地模板 Modal */}
       <Modal

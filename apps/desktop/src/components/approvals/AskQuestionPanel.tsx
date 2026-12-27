@@ -651,7 +651,7 @@ export function AskQuestionPanel({
               </button>
             )}
             {!compact && (
-              <span className="zf-ask-kbd-hint">按 1–{current.options.length + 1} 快捷选择 · ⌘Enter 提交</span>
+              <span className="zf-ask-kbd-hint">按 1–{current.options.length + 1} 快捷选择 · ⌘ Enter 提交</span>
             )}
           </div>
           <div className="zf-ask-footer-actions">

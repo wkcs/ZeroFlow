@@ -16,6 +16,7 @@ import {
 import { api, isTauriEnv } from "../api";
 import { MarkdownContent } from "../components/chat/MarkdownContent";
 import { AssetListPane } from "../components/config/AssetListPane";
+import { ResizableConfigSplit } from "../components/config/ResizableConfigSplit";
 import {
   getLocalSourceShortLabel,
   getOriginBadgeVariant,
@@ -29,7 +30,7 @@ import {
 import { RemotePathPickerModal } from "../components/remote/RemotePathPickerModal";
 import { splitNamespacedId } from "../components/studio/studioModel";
 import { useI18n } from "../i18n";
-import { formatShortcut, matchesShortcut } from "../platform";
+import { matchesShortcut } from "../platform";
 import {
   Badge,
   Button,
@@ -39,6 +40,7 @@ import {
   EmptyState,
   Field,
   Input,
+  Kbd,
   ListItem,
   Modal,
   NoticeBanner,
@@ -330,7 +332,10 @@ export function SkillsView({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
-      <div className="zf-config-split">
+      <ResizableConfigSplit
+        storageKey="zf.assets.skills.leftPaneWidth"
+        ariaLabel="调整技能库列表与编辑区宽度"
+      >
         <AssetListPane
           title={t("skills.listTitle")}
           icon={<BookOpen size={14} strokeWidth={1.5} />}
@@ -586,9 +591,7 @@ export function SkillsView({
                         ? t("skills.readonlyPlugin")
                         : t("skills.readonlyBuiltin")}
                     </span>
-                  ) : (
-                    <span className="zf-text-2xs zf-text-faint">{formatShortcut("skillSave")}</span>
-                  )}
+                  ) : null}
                 </div>
 
                 {isReadonlySkill ? (
@@ -616,6 +619,7 @@ export function SkillsView({
                       onClick={() => void handleSaveSkill()}
                     >
                       <Save size={14} strokeWidth={1.5} /> {busy ? t("common.saving") : t("common.save")}
+                      <Kbd shortcut="skillSave" />
                     </Button>
                   </div>
                 )}
@@ -623,7 +627,7 @@ export function SkillsView({
             </>
           )}
         </Panel>
-      </div>
+      </ResizableConfigSplit>
 
       <Modal
         open={deleteTarget !== null}

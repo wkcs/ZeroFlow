@@ -1,6 +1,6 @@
 /**
  * 全站单一权威快捷键注册表与跨平台格式化/匹配工具。
- * - macOS：主键为 Meta (⌘)，并输出原生符号（⌘K、⇧⌘R、⌘↵ 等）
+ * - macOS：主键为 Meta (⌘)，并输出原生符号（⌘ K、⇧ ⌘ R、⌘ ↵ 等，修饰符与主键间保留呼吸间距）
  * - Windows / Linux：主键为 Ctrl，并输出标准文本组合（Ctrl+K、Ctrl+Shift+R、Ctrl+Enter 等）
  */
 
@@ -123,7 +123,8 @@ export function formatModCombo(
     if (opts.shift) parts.push("⇧");
     parts.push("⌘");
     parts.push(macKeySymbol(keyLabel));
-    return parts.join("");
+    // 键位间保留空格，避免 11px 键帽内修饰符与主键字符粘连
+    return parts.join(" ");
   }
   const parts: string[] = ["Ctrl"];
   if (opts.alt) parts.push("Alt");

@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { AssetListPane } from "../components/config/AssetListPane";
+import { ResizableConfigSplit } from "../components/config/ResizableConfigSplit";
 import {
   getLocalSourceShortLabel,
   getMcpOrigin,
@@ -32,7 +33,7 @@ import {
 } from "../components/config/assetOrigin";
 import { splitNamespacedId } from "../components/studio/studioModel";
 import { useI18n } from "../i18n";
-import { formatShortcut, matchesShortcut } from "../platform";
+import { matchesShortcut } from "../platform";
 import {
   Badge,
   Button,
@@ -42,6 +43,7 @@ import {
   EmptyState,
   Field,
   Input,
+  Kbd,
   ListItem,
   Modal,
   NoticeBanner,
@@ -598,7 +600,10 @@ export function McpView({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)", flex: 1, minHeight: 0 }}>
-      <div className="zf-config-split">
+      <ResizableConfigSplit
+        storageKey="zf.assets.mcp.leftPaneWidth"
+        ariaLabel="调整 MCP 列表与编辑区宽度"
+      >
         {/* 左侧统一四层来源分组控制面 */}
         <AssetListPane
           title={t("mcp.listTitle")}
@@ -1018,9 +1023,7 @@ export function McpView({
                     <span className="zf-text-xs zf-text-muted">
                       {isCore ? t("mcp.coreLocked") : t("common.readonly")}
                     </span>
-                  ) : (
-                    <span className="zf-text-2xs zf-text-faint">{formatShortcut("mcpSave")}</span>
-                  )}
+                  ) : null}
                 </div>
                 {isReadonlyMcp ? (
                   isPluginMcp ? (
@@ -1029,20 +1032,28 @@ export function McpView({
                     </Button>
                   ) : null
                 ) : (
-                  <Button
-                    variant="primary"
-                    size="md"
-                    disabled={!mcpId.trim()}
-                    onClick={() => void handleSave()}
-                  >
-                    <Save size={14} strokeWidth={1.5} /> {t("common.save")}
-                  </Button>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    {isNew && (
+                      <Button variant="ghost" size="md" onClick={() => setIsNew(false)}>
+                        {t("common.cancel")}
+                      </Button>
+                    )}
+                    <Button
+                      variant="primary"
+                      size="md"
+                      disabled={!mcpId.trim()}
+                      onClick={() => void handleSave()}
+                    >
+                      <Save size={14} strokeWidth={1.5} /> {t("common.save")}
+                      <Kbd shortcut="mcpSave" />
+                    </Button>
+                  </div>
                 )}
               </PanelFooter>
             </>
           )}
         </Panel>
-      </div>
+      </ResizableConfigSplit>
 
       {/* 精选预设库 */}
       <Modal
