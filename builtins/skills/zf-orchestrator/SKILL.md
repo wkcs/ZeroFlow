@@ -80,8 +80,8 @@ digraph zf_orchestrator_loop {
 ### 2. 先核 `exit_status`，严禁误判完成
 - 收到子节点回报后，**先看 `exit_status`**，再看正文。
 - 若 `exit_status` 为 `failed`、`interrupted`、`blocked`、`stalled` 或 `incomplete_exit`：**绝对禁止调用 `zf node accept`**。
-- 收到 `blocked` 阻断通知（节点 `zf node block` 主动上报或人工打断自动标记）时：**不要反复重试或重新派发该节点**；阅读阻断原因并计入账本（`zf ledger add --kind blocker`），先向人类汇报阻断原因并等待处理，待阻断解除后再 `zf dispatch resume`。
-- 必须先查明原因、记录账本（`zf ledger add --kind blocker|milestone`），再选择 `zf dispatch resume`、定向返工或向人类升级。
+- 收到 `blocked` 阻断通知（节点 `zf node block` 主动上报或人工打断自动标记）时：**不要反复重试或重新派发该节点**；阅读阻断原因并计入账本（`zf ledger add --kind blocker`），先向人类汇报阻断原因并等待处理，待阻断解除后再 `zf dispatch resume --target <node> --message "<唤醒提示词>"`（`--message` 可指定节点续跑时收到的自定义唤醒提示词，不传用默认续跑提示）。
+- 必须先查明原因、记录账本（`zf ledger add --kind blocker|milestone`），再选择 `zf dispatch resume --target <node> --message "..."`、定向返工或向人类升级。
 
 ### 3. 自主裁决推进，避免无谓卡死等人
 - 运行中的工作流**不要**为每个小冲突、小歧义、小计划瑕疵停下来等人类。

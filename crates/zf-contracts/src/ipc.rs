@@ -147,6 +147,7 @@ pub enum IpcCommand {
         target: String,
         #[serde(default)]
         brief: Option<String>,
+        /// resume 动作的自定义唤醒提示词（不传时使用默认续跑提示）
         #[serde(default)]
         message: Option<String>,
         #[serde(default)]
@@ -244,11 +245,12 @@ pub enum IpcCommand {
         target: String,
         brief: String,
     },
-    /// 异步唤醒指定节点/会话继续执行（支持显式指定 session_id / run_id）
+    /// 异步唤醒指定节点/会话继续执行（支持显式指定 session_id / run_id 与调用方 Agent 自定义唤醒提示词 `message`）
     DispatchResume {
         target: String,
         #[serde(default)]
         session_id: Option<String>,
+        /// 自定义唤醒提示词（不传时使用默认续跑提示）
         #[serde(default)]
         message: Option<String>,
     },

@@ -12,5 +12,5 @@
 4. **遗留次要项与裁决同步**：若子节点回报中提到未处理的 Minor 发现或自主裁决，确保已记录至 `zf ledger add --kind deferred_minor|ruling`。
 5. **路由决策**：
    - 全部通过 → `zf node accept --target <node> --output <chosen_output>`；
-   - 缺件或审核失效（且未超返工预算） → 优先 `zf dispatch resume --target <node>` 补齐；
+   - 缺件或审核失效（且未超返工预算） → 优先 `zf dispatch resume --target <node> --message "<缺件补齐指令或自定义唤醒提示词>"` 补齐；
    - 质量或规格不符 → `zf node rework --target <node> --reason "<附带具体 file:line 与验收缺口>"`（达到 `escalation_after` 时要求从零重新审视）。

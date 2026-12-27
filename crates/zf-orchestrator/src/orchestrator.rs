@@ -1042,6 +1042,7 @@ impl OrchestratorService {
     }
 
     /// 针对声明 `worktree: isolated`（或从父工作流/Agent 策略继承）的节点，按作用域获取或复用真实 Git Worktree 租约。
+    /// 恢复场景下内存租约丢失但磁盘 Worktree 仍有效时，由 VCS 插件幂等复用原工作区，绝不清空现场。
     async fn ensure_node_worktree(
         &self,
         flow_id: &str,
@@ -1067,6 +1068,11 @@ impl OrchestratorService {
             return Ok(None);
         }
 
+        // 按 (flow_id, scope_key) 串行化获取，避免并发派发同一作用域时重复申请/覆盖租约
+        let wt_lock_key = format!("worktree:{flow_id}:{scope_key}");
+        let wt_lock = self.session_turn_lock(&wt_lock_key);
+        let _wt_guard = wt_lock.lock().await;
+
         // 若该作用域已持有活跃租约（如同一子任务内的 implement -> self-verify 或返工重试），直接复用
         if let Some(existing_path) = {
             let guard = self.worktree_leases.lock().unwrap();
@@ -1080,6 +1086,15 @@ impl OrchestratorService {
             self.engine
                 .set_node_worktree_dir(flow_id, node_key, existing_path.clone());
             return Ok(Some(existing_path));
+        }
+
+        // 目录已丢失的失效内存租约先摘除；插件侧代际保护可避免旧租约释放误删重新接管的新工作区
+        {
+            let mut guard = self.worktree_leases.lock().unwrap();
+            let stale_key = (flow_id.to_string(), scope_key.clone());
+            if guard.get(&stale_key).is_some_and(|w| !w.path.is_dir()) {
+                guard.remove(&stale_key);
+            }
         }
 
         let Ok(vcs) = self.zpf_host.vcs_client() else {
@@ -1097,9 +1112,8 @@ impl OrchestratorService {
             .map(|tr| tr.join("worktrees"))
             .unwrap_or_else(|| std::env::temp_dir().join("zf-worktrees").join(&self.workspace_id));
         let wt_target_dir = wt_base.join(flow_id).join(&sanitized_scope);
-        if wt_target_dir.exists() {
-            let _ = std::fs::remove_dir_all(&wt_target_dir);
-        }
+        // 注意：不要删除已存在的 wt_target_dir；恢复任务时磁盘上通常保留着上次的 Worktree 现场，
+        // 由 VCS 插件判断并复用有效工作区，或对损坏目录保留现场后返回明确错误。
 
         let spec = WorktreeSpec {
             repo_root: repo_root.display().to_string(),
@@ -1146,6 +1160,9 @@ impl OrchestratorService {
         flow_id: &str,
         node_key: &str,
     ) -> Result<Option<bool>, OrchestratorError> {
+        let wt_lock_key = format!("worktree:{flow_id}:{node_key}");
+        let wt_lock = self.session_turn_lock(&wt_lock_key);
+        let _wt_guard = wt_lock.lock().await;
         let active_opt = {
             let guard = self.worktree_leases.lock().unwrap();
             guard
@@ -1174,6 +1191,9 @@ impl OrchestratorService {
                 .unwrap()
                 .remove(&(flow_id.to_string(), node_key.to_string()));
             self.engine.clear_node_worktree_dir(flow_id, node_key);
+            // owner 合入后一并清理同作用域下所有共享该 Worktree 的节点映射（如子工作流内 implement/self-verify）
+            self.engine
+                .clear_node_worktree_dirs_for_path(flow_id, &wt_path);
             let _ = self.engine.vault().append_event_and_refresh(
                 flow_id,
                 "worktree_merged",
@@ -1202,16 +1222,18 @@ impl OrchestratorService {
 
     /// 释放指定工作流关联的全部剩余 Worktree 租约（归档/删除/强停时调用）。
     pub fn release_flow_worktrees(&self, flow_id: &str) {
-        let mut guard = self.worktree_leases.lock().unwrap();
-        let keys: Vec<(String, String)> = guard
-            .keys()
-            .filter(|(fid, _)| fid == flow_id)
-            .cloned()
-            .collect();
-        for k in keys {
-            self.engine.clear_node_worktree_dir(&k.0, &k.1);
-            guard.remove(&k);
-        }
+        let removed: Vec<ActiveWorktreeLease> = {
+            let mut guard = self.worktree_leases.lock().unwrap();
+            let keys: Vec<(String, String)> = guard
+                .keys()
+                .filter(|(fid, _)| fid == flow_id)
+                .cloned()
+                .collect();
+            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+        };
+        // 清理该 Flow 下全部节点映射（包括共享同一 Worktree 的子节点映射）
+        self.engine.clear_flow_node_worktree_dirs(flow_id);
+        drop(removed);
     }
 
     fn session_turn_lock(&self, run_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1591,7 +1613,7 @@ impl OrchestratorService {
              - **处理要求（严禁误判完成）**：\n\
                - 该节点因阻断而停止，**不是任务完成**，严禁调用 `zf node accept` 将节点 `{node_key}` 标记为完成；\n\
                - 阻断原因（环境问题、外部依赖、人工打断等）未解除前，**不要反复重试或重新派发**该节点，避免无效消耗；\n\
-               - 请通过 `zf_ask` 向人类汇报阻断原因并等待处理；待阻断解除后，再调用 `zf dispatch resume --target {node_key} --session {sender_run_ref}` 恢复执行。\n"
+               - 请通过 `zf_ask` 向人类汇报阻断原因并等待处理；待阻断解除后，再调用 `zf dispatch resume --target {node_key} --session {sender_run_ref} --message \"<自定义唤醒提示词>\"` 恢复执行（`--message` 可指定该节点续跑时收到的唤醒提示词）。\n"
         );
         let metadata = serde_json::json!({
             "source": "node_blocked",
@@ -3607,6 +3629,7 @@ impl OrchestratorService {
     }
 
     /// 异步唤醒指定节点或精确指定 `session_id` / `run_id` 的历史会话继续执行，立即返回回执。
+    /// `message` 为调用方 Agent 指定的自定义唤醒提示词（不传时使用默认续跑提示）。
     #[allow(clippy::too_many_arguments)]
     pub fn resume_node_async(
         &self,
@@ -3709,6 +3732,8 @@ impl OrchestratorService {
             sess.attempt += 1;
             sess.updated_at = now;
             sess.finished_at = None;
+            // 同步调用方 Agent 指定的唤醒提示词，确保会话记录与最新续跑提示一致
+            sess.brief = brief.clone();
             if !self.is_registered_runtime(&sess.runtime_id) {
                 sess.runtime_id = fallback_rt.clone();
                 sess.model_id = fallback_model.clone();
@@ -4357,7 +4382,7 @@ impl OrchestratorService {
                         .or(from_run_id)
                         .unwrap_or("<child_run_id>");
                     final_content.push_str(&format!(
-                        "- **自动验收建议**：仍有缺失必填交付产物 `{:?}`，请勿标记节点完成，使用 `zf agent send --to {from_rid}` 或 `zf dispatch resume --target {from_node_key} --session {from_rid}` 唤醒该节点补齐。\n",
+                        "- **自动验收建议**：仍有缺失必填交付产物 `{:?}`，请勿标记节点完成，使用 `zf agent send --to {from_rid}` 或 `zf dispatch resume --target {from_node_key} --session {from_rid} --message \"...\"` 唤醒该节点补齐。\n",
                         chk.missing
                     ));
                 } else {
@@ -5165,7 +5190,7 @@ impl OrchestratorService {
         body.push_str(&format!(
             "- **处理要求（严禁误判完成）**：该节点是因为运行错误而中止（例如模型不可用、CLI 报错、配额受限或超时），**绝对不是任务完成**！\
              **严禁**调用 `zf node accept` 将节点 `{}` 标记为完成（即使该节点无必填交付产物也绝不可视为完成）。\
-             请先根据上述错误原因排查，必要时调用 `zf_ask` 向人类汇报故障并确认后续方案，待故障解决后再调用 `zf dispatch resume --target {} --session {}` 或 `zf agent send --to {}` 恢复重试。\n",
+             请先根据上述错误原因排查，必要时调用 `zf_ask` 向人类汇报故障并确认后续方案，待故障解决后再调用 `zf dispatch resume --target {} --session {} --message \"...\"` 或 `zf agent send --to {}` 恢复重试。\n",
             sess.node_key, sess.node_key, sess.run_id, sess.run_id
         ));
 

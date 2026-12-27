@@ -4,7 +4,7 @@
 收到 `SessionStart/compact`、`clear`、`resume` 或人工恢复指令后，按序执行：
 1. `zf resume`：获取 `completed_nodes_do_not_rerun`、`recent_rulings`、`deferred_minors`、`latest_checkpoint` 与单一确定性 `next_recommended_action`；
 2. `zf flow status`：核对 `caller.scope` 与每个节点的实时状态；
-3. 对已完成节点**绝不重新派发**；对处于 `interrupted` 或 `failed` 的节点先读失败摘要与账本，决定 `zf dispatch resume`、`zf node rework` 还是向人类升级。
+3. 对已完成节点**绝不重新派发**；对处于 `interrupted` 或 `failed` 的节点先读失败摘要与账本，决定 `zf dispatch resume --target <node> --message "<自定义唤醒提示词>"`（不传 `--message` 时使用默认续跑提示）、`zf node rework` 还是向人类升级。
 
 ## 2. 分轮次返工升级（有界修复循环）
 - **常规返工（第 1 ~ `escalation_after - 1` 轮）**：可沿原会话上下文补齐缺失项或按具体 `file:line` 修复问题；每次打回必须给出**可检验的失败证据**（测试输出、行级批注、规格偏差项）。

@@ -427,7 +427,7 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                                 format_deliverable_acceptance_section(&rep_out.deliverable_check);
                             let guidance = if !rep_out.deliverable_check.passed {
                                 format!(
-                                    "- **工具客观提示（不替代编排决策）**：该节点通过 `{}` 出口上报，检查结果存在未通过项；请审阅完成交付件后自主决定 `zf node accept --target {node_key} --output {}`、`zf node rework --target {node_key} --reason \"...\"` 或 `zf dispatch resume --target {node_key}`。\n",
+                                    "- **工具客观提示（不替代编排决策）**：该节点通过 `{}` 出口上报，检查结果存在未通过项；请审阅完成交付件后自主决定 `zf node accept --target {node_key} --output {}`、`zf node rework --target {node_key} --reason \"...\"` 或 `zf dispatch resume --target {node_key} --message \"...\"`。\n",
                                     rep_out.report.output, rep_out.report.output
                                 )
                             } else {

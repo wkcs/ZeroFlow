@@ -316,6 +316,27 @@ impl WorkflowEngine {
             .remove(&(flow_id.to_string(), node_key.to_string()));
     }
 
+    /// 清理指定 Flow 下所有指向给定 Worktree 路径的节点映射（owner 合入/释放后统一收口）。
+    pub fn clear_node_worktree_dirs_for_path(&self, flow_id: &str, path: &Path) {
+        let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut guard = self.node_worktree_dirs.lock().unwrap();
+        guard.retain(|(fid, _), p| {
+            if fid != flow_id {
+                return true;
+            }
+            let canon = std::fs::canonicalize(p.as_path()).unwrap_or_else(|_| p.clone());
+            canon != target
+        });
+    }
+
+    /// 清理指定 Flow 下的全部节点 Worktree 映射（归档/流程级释放时调用）。
+    pub fn clear_flow_node_worktree_dirs(&self, flow_id: &str) {
+        self.node_worktree_dirs
+            .lock()
+            .unwrap()
+            .retain(|(fid, _), _| fid != flow_id);
+    }
+
     pub fn store(&self) -> &Store {
         &self.store
     }

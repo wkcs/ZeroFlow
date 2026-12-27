@@ -1053,12 +1053,13 @@ enum DispatchCmd {
         #[arg(long, default_value = "")]
         brief: String,
     },
-    /// 异步唤醒同一节点 Agent 会话继续执行
+    /// 异步唤醒同一节点 Agent 会话继续执行（--message 可指定自定义唤醒提示词）
     Resume {
         #[arg(long)]
         target: String,
         #[arg(long)]
         session: Option<String>,
+        /// 调用方 Agent 自定义的唤醒提示词（不传时使用默认续跑提示）
         #[arg(long)]
         message: Option<String>,
     },
@@ -1652,10 +1653,10 @@ fn role_aware_help_banner() -> Option<String> {
         RunRole::Orchestrator => {
             if let Some(scope) = claims.orchestrator_scope() {
                 format!(
-                    "当前角色：子工作流编排（sub-orchestrator · {scope}）常用命令速查：\n  zf resume / zf flow status --scope {scope}  一键恢复或查看子工作流状态\n  zf dispatch run|resume|cancel --target <n>  异步调度作用域内子节点\n  zf dynamic expand --target <n>              展开 dynamic 节点\n  zf node accept|rework --target <n>          验收或打回子节点\n  zf ledger add / checkpoint create           记录裁决与跨会话检查点\n  zf node finish --output <exit>              递归检查子节点并向直接上级提交完成交付件\n  zf node block --reason <text>               任务被阻断时上报阻断原因（停止误判完成与重试）"
+                    "当前角色：子工作流编排（sub-orchestrator · {scope}）常用命令速查：\n  zf resume / zf flow status --scope {scope}  一键恢复或查看子工作流状态\n  zf dispatch run|resume|cancel --target <n>  异步调度作用域内子节点（resume 可加 --session <run_id> --message \"<唤醒提示词>\"）\n  zf dynamic expand --target <n>              展开 dynamic 节点\n  zf node accept|rework --target <n>          验收或打回子节点\n  zf ledger add / checkpoint create           记录裁决与跨会话检查点\n  zf node finish --output <exit>              递归检查子节点并向直接上级提交完成交付件\n  zf node block --reason <text>               任务被阻断时上报阻断原因（停止误判完成与重试）"
                 )
             } else {
-                "当前角色：顶层总编排（root orchestrator）常用命令速查：\n  zf resume / zf flow status / note / archive 恢复接管、状态查询、备注或终态归档\n  zf dispatch run|resume|cancel --target <n>  异步调度节点或子工作流\n  zf dynamic expand --target <n>              展开 dynamic 节点\n  zf node accept|rework --target <n>          审阅完成交付件后推进或返工\n  zf ledger / checkpoint / journal / rsi      账本、检查点、全过程日志与 7 维 RSI 分析\n  zf graph patch / zf ask                     受控运行期改图或向人类提问".to_string()
+                "当前角色：顶层总编排（root orchestrator）常用命令速查：\n  zf resume / zf flow status / note / archive 恢复接管、状态查询、备注或终态归档\n  zf dispatch run|resume|cancel --target <n>  异步调度节点或子工作流（resume 可加 --session <run_id> --message \"<唤醒提示词>\"）\n  zf dynamic expand --target <n>              展开 dynamic 节点\n  zf node accept|rework --target <n>          审阅完成交付件后推进或返工\n  zf ledger / checkpoint / journal / rsi      账本、检查点、全过程日志与 7 维 RSI 分析\n  zf graph patch / zf ask                     受控运行期改图或向人类提问".to_string()
             }
         }
         RunRole::Human => {

@@ -211,7 +211,10 @@ pub fn compute_next_recommended_action(
         return NextRecommendedAction {
             situation: "blocked".into(),
             action: format!("排查阻断原因并恢复节点 `{}` ({})", blocked.node_key, blocked.title),
-            command: format!("zf dispatch resume --target {}", blocked.node_key),
+            command: format!(
+                "zf dispatch resume --target {} --message \"<自定义唤醒提示词>\"",
+                blocked.node_key
+            ),
             reason: "存在被阻断的节点，须先解决阻断原因（环境问题、外部依赖或人工打断）再恢复执行，严禁直接 accept 放行或反复重试".into(),
             target_node: Some(blocked.node_key.clone()),
         };
@@ -224,7 +227,10 @@ pub fn compute_next_recommended_action(
         return NextRecommendedAction {
             situation: bad.status.clone(),
             action: format!("恢复中断或失败的节点 `{}` ({})", bad.node_key, bad.title),
-            command: format!("zf dispatch resume --target {}", bad.node_key),
+            command: format!(
+                "zf dispatch resume --target {} --message \"<自定义唤醒提示词>\"",
+                bad.node_key
+            ),
             reason: "存在中断或失败节点，须先恢复或排查，严禁直接 accept 放行".into(),
             target_node: Some(bad.node_key.clone()),
         };
@@ -451,7 +457,7 @@ pub fn render_resume_with_context(
         out.push_str("2. 按节点拓扑就绪队列继续派发未完成节点；\n");
     }
     out.push_str(
-        "3. 若需唤醒既有会话或向指定 Agent 发消息，可使用 `zf agent send --to <run_id|vendor_session_id> --message \"...\"` 或 `zf dispatch resume --target <node_key> --session <run_id>`。\n",
+        "3. 若需唤醒既有会话或向指定 Agent 发消息，可使用 `zf agent send --to <run_id|vendor_session_id> --message \"...\"` 或 `zf dispatch resume --target <node_key> --session <run_id> --message \"<自定义唤醒提示词>\"`。\n",
     );
 
     out.push_str("\n## 5. 关键裁决与延后项（Rulings & Deferred Minors）\n");

@@ -297,7 +297,9 @@ fn migrated_cli_hint(tool_name: &str) -> Option<&'static str> {
         "zf_node_report" => Some("zf node finish --output <exit> --summary <text>"),
         "zf_node_block" => Some("zf node block --reason <text>"),
         "zf_flow_status" => Some("zf flow status"),
-        "zf_dispatch" => Some("zf dispatch run|resume|cancel --target <node>"),
+        "zf_dispatch" => Some(
+            "zf dispatch run|resume|cancel --target <node>（resume 支持 --session <run_id> --message \"<自定义唤醒提示词>\"）",
+        ),
         "zf_node_complete" => Some("zf node accept --target <node> --output <exit>"),
         "zf_node_rework" => Some("zf node rework --target <node> --reason <text>"),
         "zf_dynamic_expand" => Some("zf dynamic expand --target <node>"),

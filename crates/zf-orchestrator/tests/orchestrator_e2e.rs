@@ -1839,6 +1839,620 @@ nodes:
     }
 }
 
+/// 初始化带初始提交的本地 Git 仓库（供 Worktree 恢复测试复用）。
+fn init_git_test_repo(repo: &std::path::Path) {
+    use std::process::Command;
+
+    fs::create_dir_all(repo).unwrap();
+    Command::new("git")
+        .args(["init", "-b", "main"])
+        .arg(repo)
+        .output()
+        .unwrap();
+    git_in(repo, &["config", "user.email", "test@zeroflow.dev"]);
+    git_in(repo, &["config", "user.name", "ZeroFlow Test"]);
+    fs::write(repo.join("README.md"), "# base\n").unwrap();
+    git_in(repo, &["add", "."]);
+    git_in(repo, &["commit", "--no-gpg-sign", "-m", "init"]);
+}
+
+/// 在指定目录执行 Git 命令并断言成功，返回标准输出。
+fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?} 执行失败: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+/// 仅含一个 `worktree: isolated` 任务的测试工作流。
+fn isolated_worktree_test_yaml() -> &'static str {
+    r#"
+schema: zeroflow/v1
+id: wt-recovery-demo
+name: Worktree 恢复测试流
+version: 1.0.0
+orchestrator:
+  agent: zf.core/orchestrator
+  runtime: stub
+shared:
+  runtime: stub
+nodes:
+  - id: task-a
+    order: 1
+    name: 隔离任务 A
+    worktree: isolated
+    artifacts:
+      - name: patch
+        type: code
+        path: impl/a.patch
+"#
+}
+
+/// 验证进程重启后（内存租约与节点 Worktree 映射均丢失）恢复 isolated 节点：
+/// 1. 复用磁盘上既有 Worktree，绝不重新创建或清空现场，未提交文件保留；
+/// 2. 旧实例租约释放不会误删新租约接管的工作区（租约代际保护）；
+/// 3. `resume_node_async` 的自定义唤醒提示词同步落库会话 `brief` 并送达 Runtime；
+/// 4. 合入后清理节点 Worktree 映射。
+#[tokio::test]
+async fn isolated_git_worktree_recovers_after_restart_and_carries_custom_wake_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_test_repo(&repo);
+    let root = repo_root();
+    let truth_root = dir.path().join("truth");
+    let store = Store::open(&dir.path().join("wt-restart.db")).unwrap();
+    let engine = WorkflowEngine::new_with_truth_root(
+        "ws-wt-restart",
+        "WT Restart",
+        &repo,
+        &root,
+        Some(truth_root.clone()),
+        store.clone(),
+    )
+    .unwrap();
+    let flow_id = "flow-wt-restart";
+    engine
+        .start_flow(flow_id, isolated_worktree_test_yaml(), serde_json::json!({}))
+        .unwrap();
+
+    let zpf_dir = dir.path().join("zpf_wt_restart");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = boot_test_host(&zpf_dir, &repo).await;
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("wt-restart-e2e");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-wt-restart",
+    );
+    let mut ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer.clone(),
+        Arc::new(zf_orchestrator::OrchestratorIpcHandler::new(orch.clone())),
+    )
+    .await
+    .unwrap();
+
+    let _ = orch
+        .execute_node_with_runtime(
+            flow_id,
+            "task-a",
+            "首轮执行并产生隔离工作区现场",
+            Some("stub"),
+            Duration::from_secs(5),
+        )
+        .await;
+    let wt_dir = engine
+        .get_node_worktree_dir(flow_id, "task-a")
+        .expect("isolated 节点应获取真实 Worktree");
+    fs::write(wt_dir.join("feature_a.rs"), "pub fn a() -> i32 { 42 }\n").unwrap();
+    fs::write(wt_dir.join("recovery_note.txt"), "恢复需保留现场\n").unwrap();
+
+    // 模拟进程重启：重新构造 Engine 与 Orchestrator，内存租约与节点 Worktree 映射全部丢失
+    let engine2 = WorkflowEngine::new_with_truth_root(
+        "ws-wt-restart",
+        "WT Restart",
+        &repo,
+        &root,
+        Some(truth_root),
+        store.clone(),
+    )
+    .unwrap();
+    assert!(engine2.get_node_worktree_dir(flow_id, "task-a").is_none());
+    let orch2 = OrchestratorService::new(
+        engine2.clone(),
+        Arc::clone(&zpf_host),
+        signer,
+        &endpoint,
+        "ws-wt-restart",
+    );
+    let mut node_rec = store.get_node(flow_id, "task-a").unwrap();
+    node_rec.status = "interrupted".into();
+    store.upsert_node(&node_rec).unwrap();
+
+    let wake_prompt = "[SIM:REPORT:next:自定义唤醒提示词已生效]";
+    let receipt = orch2
+        .resume_node_async(
+            flow_id,
+            "task-a",
+            None,
+            Some(wake_prompt),
+            None,
+            "_orchestrator",
+            Duration::from_secs(10),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        store.get_agent_session(&receipt.run_id).unwrap().brief,
+        wake_prompt,
+        "resume_node_async 应把调用方指定的唤醒提示词落库"
+    );
+
+    wait_until("恢复执行的会话结束", || {
+        store
+            .get_agent_session(&receipt.run_id)
+            .is_ok_and(|s| s.status == "completed")
+    })
+    .await;
+    let resumed_transcript = store
+        .list_transcript_items(flow_id, Some("subagent"), Some("task-a"))
+        .unwrap();
+    assert!(
+        resumed_transcript.iter().any(|t| {
+            t.role == "tool_call" && t.content.contains("自定义唤醒提示词已生效")
+        }),
+        "Runtime 实际收到的 Prompt 应包含调用方指定的唤醒提示词: {resumed_transcript:?}"
+    );
+
+    let recovered_dir = engine2
+        .get_node_worktree_dir(flow_id, "task-a")
+        .expect("恢复后应重新绑定 Worktree 节点映射");
+    assert_eq!(
+        recovered_dir, wt_dir,
+        "恢复必须复用原 Worktree，不得重建到其他路径"
+    );
+    assert!(wt_dir.join("feature_a.rs").is_file(), "未提交文件应保留");
+    assert!(wt_dir.join("recovery_note.txt").is_file(), "未提交文件应保留");
+    assert!(
+        !repo.join("feature_a.rs").exists(),
+        "合入前主工作区不应出现变更"
+    );
+
+    // 旧实例释放旧租约时不得误删已被新租约接管的工作区（租约代际保护）
+    orch.release_flow_worktrees(flow_id);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        wt_dir.is_dir(),
+        "旧租约释放不得删除新租约接管的工作区"
+    );
+    assert_eq!(
+        engine2
+            .get_node_worktree_dir(flow_id, "task-a")
+            .as_deref(),
+        Some(wt_dir.as_path())
+    );
+
+    let artifact = engine2
+        .register_artifact(zf_engine::RegisterArtifactParams {
+            flow_id,
+            node_key: "task-a",
+            artifact_name: "patch",
+            from_path: None,
+            from_git: true,
+            registered_by: "worker",
+        })
+        .unwrap();
+    assert!(artifact.changed_files.contains(&"feature_a.rs".to_string()));
+
+    let merged = orch2.finalize_node_worktree(flow_id, "task-a").await.unwrap();
+    assert_eq!(merged, Some(true));
+    assert!(repo.join("feature_a.rs").is_file());
+    assert!(repo.join("recovery_note.txt").is_file());
+    assert!(engine2.get_node_worktree_dir(flow_id, "task-a").is_none());
+
+    ipc_srv.shutdown();
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}
+
+/// 验证断开（目录已丢）的工作区恢复：分支与历史提交仍在仓库中时，
+/// 重新执行应清理失效登记并重新附着既有分支，保留已提交快照且可继续合入。
+#[tokio::test]
+async fn isolated_git_worktree_recovers_when_directory_missing_and_branch_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_test_repo(&repo);
+    let root = repo_root();
+    let truth_root = dir.path().join("truth");
+    let store = Store::open(&dir.path().join("wt-missing.db")).unwrap();
+    let engine = WorkflowEngine::new_with_truth_root(
+        "ws-wt-missing",
+        "WT Missing",
+        &repo,
+        &root,
+        Some(truth_root.clone()),
+        store.clone(),
+    )
+    .unwrap();
+    let flow_id = "flow-wt-missing";
+    engine
+        .start_flow(flow_id, isolated_worktree_test_yaml(), serde_json::json!({}))
+        .unwrap();
+
+    let zpf_dir = dir.path().join("zpf_wt_missing");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = boot_test_host(&zpf_dir, &repo).await;
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("wt-missing-e2e");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-wt-missing",
+    );
+
+    let _ = orch
+        .execute_node_with_runtime(
+            flow_id,
+            "task-a",
+            "首轮写入并提交快照",
+            Some("stub"),
+            Duration::from_secs(5),
+        )
+        .await;
+    let wt_dir = engine
+        .get_node_worktree_dir(flow_id, "task-a")
+        .expect("isolated 节点应获取真实 Worktree");
+    fs::write(
+        wt_dir.join("committed_change.rs"),
+        "pub fn committed() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    git_in(&wt_dir, &["add", "-A", "--", ".", ":!.zeroflow"]);
+    git_in(
+        &wt_dir,
+        &[
+            "-c",
+            "user.name=ZeroFlow Test",
+            "-c",
+            "user.email=test@zeroflow.dev",
+            "commit",
+            "--no-gpg-sign",
+            "-m",
+            "snapshot-before-disconnect",
+        ],
+    );
+
+    // 模拟工作区目录丢失（分支与历史提交仍保留在仓库中）
+    fs::remove_dir_all(&wt_dir).unwrap();
+    assert!(!wt_dir.exists());
+
+    // 模拟进程重启后恢复
+    let engine2 = WorkflowEngine::new_with_truth_root(
+        "ws-wt-missing",
+        "WT Missing",
+        &repo,
+        &root,
+        Some(truth_root),
+        store.clone(),
+    )
+    .unwrap();
+    let orch2 = OrchestratorService::new(
+        engine2.clone(),
+        Arc::clone(&zpf_host),
+        signer,
+        &endpoint,
+        "ws-wt-missing",
+    );
+    let mut node_rec = store.get_node(flow_id, "task-a").unwrap();
+    node_rec.status = "interrupted".into();
+    store.upsert_node(&node_rec).unwrap();
+
+    // 直跑模式会因缺少必填交付件在收尾时返回错误，但工作区重新附着已在执行前完成
+    let _ = orch2
+        .execute_node_with_runtime(
+            flow_id,
+            "task-a",
+            "断开的工作区目录应自动重新附着既有分支",
+            Some("stub"),
+            Duration::from_secs(5),
+        )
+        .await;
+
+    assert_eq!(
+        engine2
+            .get_node_worktree_dir(flow_id, "task-a")
+            .as_deref(),
+        Some(wt_dir.as_path())
+    );
+    assert!(wt_dir.is_dir());
+    assert!(
+        wt_dir.join("committed_change.rs").is_file(),
+        "重新附着既有分支应恢复已提交内容"
+    );
+    let log = git_in(&wt_dir, &["log", "--oneline", "-1"]);
+    assert!(
+        log.contains("snapshot-before-disconnect"),
+        "分支历史提交应被保留: {log}"
+    );
+
+    fs::write(
+        wt_dir.join("after_recovery.rs"),
+        "pub fn recovered() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    let artifact = engine2
+        .register_artifact(zf_engine::RegisterArtifactParams {
+            flow_id,
+            node_key: "task-a",
+            artifact_name: "patch",
+            from_path: None,
+            from_git: true,
+            registered_by: "worker",
+        })
+        .unwrap();
+    assert!(artifact.changed_files.contains(&"after_recovery.rs".to_string()));
+    let merged = orch2.finalize_node_worktree(flow_id, "task-a").await.unwrap();
+    assert_eq!(merged, Some(true));
+    assert!(repo.join("committed_change.rs").is_file());
+    assert!(repo.join("after_recovery.rs").is_file());
+
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}
+
+/// 验证目标目录非空但不是有效 Worktree（损坏/被人工占用）时：
+/// 返回明确错误且绝不自动删除现场文件。
+#[tokio::test]
+async fn isolated_git_worktree_preserves_corrupted_directory_and_reports_clear_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_test_repo(&repo);
+    let root = repo_root();
+    let truth_root = dir.path().join("truth");
+    let store = Store::open(&dir.path().join("wt-corrupted.db")).unwrap();
+    let engine = WorkflowEngine::new_with_truth_root(
+        "ws-wt-corrupted",
+        "WT Corrupted",
+        &repo,
+        &root,
+        Some(truth_root.clone()),
+        store.clone(),
+    )
+    .unwrap();
+    let flow_id = "flow-wt-corrupted";
+    engine
+        .start_flow(flow_id, isolated_worktree_test_yaml(), serde_json::json!({}))
+        .unwrap();
+
+    let zpf_dir = dir.path().join("zpf_wt_corrupted");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = boot_test_host(&zpf_dir, &repo).await;
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("wt-corrupted-e2e");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-wt-corrupted",
+    );
+
+    let _ = orch
+        .execute_node_with_runtime(
+            flow_id,
+            "task-a",
+            "首轮执行并产生隔离工作区现场",
+            Some("stub"),
+            Duration::from_secs(5),
+        )
+        .await;
+    let wt_dir = engine
+        .get_node_worktree_dir(flow_id, "task-a")
+        .expect("isolated 节点应获取真实 Worktree");
+
+    // 破坏 Worktree 元数据并写入需人工确认的现场文件，构造“非空但不是有效 Worktree”的目录
+    fs::remove_file(wt_dir.join(".git")).unwrap();
+    fs::write(wt_dir.join("keep_me.txt"), "人工现场\n").unwrap();
+
+    let engine2 = WorkflowEngine::new_with_truth_root(
+        "ws-wt-corrupted",
+        "WT Corrupted",
+        &repo,
+        &root,
+        Some(truth_root),
+        store.clone(),
+    )
+    .unwrap();
+    let orch2 = OrchestratorService::new(
+        engine2.clone(),
+        Arc::clone(&zpf_host),
+        signer,
+        &endpoint,
+        "ws-wt-corrupted",
+    );
+    let mut node_rec = store.get_node(flow_id, "task-a").unwrap();
+    node_rec.status = "interrupted".into();
+    store.upsert_node(&node_rec).unwrap();
+
+    let err = orch2
+        .execute_node_with_runtime(
+            flow_id,
+            "task-a",
+            "损坏目录场景应明确报错",
+            Some("stub"),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("不是有效的 Git Worktree"),
+        "应返回明确的损坏目录错误: {msg}"
+    );
+    assert!(wt_dir.is_dir(), "损坏目录不得被自动删除");
+    assert!(
+        wt_dir.join("keep_me.txt").is_file(),
+        "现场文件必须保留，绝不自动清理"
+    );
+
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}
+
+/// 验证 `resume_node_async` 连续唤醒同一节点会话时，调用方 Agent 指定的唤醒提示词会同步更新
+/// 既有会话 `brief`，并实际进入 Runtime 的 `ExecRequest.prompt`（而不只是回执文本）。
+#[tokio::test]
+async fn resume_node_async_applies_agent_supplied_wake_prompt_to_existing_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("wake-prompt.db")).unwrap();
+    let engine = WorkflowEngine::new(
+        "ws-wake-prompt",
+        "Wake Prompt",
+        dir.path(),
+        &root,
+        store.clone(),
+    )
+    .unwrap();
+    let wf_yaml = r#"
+schema: zeroflow/v1
+id: wake-prompt-demo
+name: 自定义唤醒提示词测试流
+version: 1.0.0
+orchestrator:
+  agent: zf.core/orchestrator
+  runtime: stub
+shared:
+  runtime: stub
+nodes:
+  - id: task-a
+    order: 1
+    name: 可唤醒任务
+"#;
+    let flow_id = "flow-wake-prompt";
+    engine
+        .start_flow(flow_id, wf_yaml, serde_json::json!({}))
+        .unwrap();
+
+    let zpf_dir = dir.path().join("zpf_wake");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = boot_test_host(&zpf_dir, dir.path()).await;
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("wake-prompt-e2e");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-wake-prompt",
+    );
+    let mut ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer,
+        Arc::new(zf_orchestrator::OrchestratorIpcHandler::new(orch.clone())),
+    )
+    .await
+    .unwrap();
+
+    let first_prompt = "[SIM:REPORT:next:第一轮唤醒提示词]";
+    let first = orch
+        .resume_node_async(
+            flow_id,
+            "task-a",
+            None,
+            Some(first_prompt),
+            None,
+            "_orchestrator",
+            Duration::from_secs(10),
+            None,
+        )
+        .unwrap();
+    wait_until("首轮唤醒完成", || {
+        store
+            .get_agent_session(&first.run_id)
+            .is_ok_and(|s| s.status == "completed")
+            && store
+                .get_node_report(flow_id, "task-a")
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.summary == "第一轮唤醒提示词")
+    })
+    .await;
+    let attempt_before = store.get_agent_session(&first.run_id).unwrap().attempt;
+
+    let mut node_rec = store.get_node(flow_id, "task-a").unwrap();
+    node_rec.status = "interrupted".into();
+    store.upsert_node(&node_rec).unwrap();
+
+    let second_prompt = "[SIM:REPORT:next:第二轮 Agent 自定义唤醒]";
+    let second = orch
+        .resume_node_async(
+            flow_id,
+            "task-a",
+            None,
+            Some(second_prompt),
+            None,
+            "_orchestrator",
+            Duration::from_secs(10),
+            None,
+        )
+        .unwrap();
+    assert_eq!(second.run_id, first.run_id, "应复用既有会话而非创建新会话");
+    let resumed_sess = store.get_agent_session(&first.run_id).unwrap();
+    assert_eq!(
+        resumed_sess.brief, second_prompt,
+        "既有会话的 brief 必须同步为调用方指定的唤醒提示词"
+    );
+    assert_eq!(
+        resumed_sess.attempt,
+        attempt_before + 1,
+        "唤醒既有会话应递增 attempt"
+    );
+
+    wait_until("第二轮自定义唤醒完成", || {
+        store
+            .get_node_report(flow_id, "task-a")
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.summary == "第二轮 Agent 自定义唤醒")
+            && store
+                .get_agent_session(&first.run_id)
+                .is_ok_and(|s| s.status == "completed")
+    })
+    .await;
+    let transcript = store
+        .list_transcript_items(flow_id, Some("subagent"), Some("task-a"))
+        .unwrap();
+    assert!(
+        transcript
+            .iter()
+            .any(|t| t.content.contains(second_prompt)),
+        "唤醒记录应包含调用方指定的唤醒提示词"
+    );
+
+    ipc_srv.shutdown();
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}
+
 fn subworkflow_stop_test_yaml() -> &'static str {
     r#"
 schema: zeroflow/v1
