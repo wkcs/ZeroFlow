@@ -461,4 +461,17 @@ CREATE TABLE IF NOT EXISTS rsi_proposals (
 
 CREATE INDEX IF NOT EXISTS idx_rsi_proposals_flow ON rsi_proposals(flow_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_rsi_proposals_status ON rsi_proposals(status, updated_at);
+
+CREATE TABLE IF NOT EXISTS session_runtime_bindings (
+    flow_id TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    active_runtime_id TEXT,
+    active_model_id TEXT,
+    context_epoch INTEGER NOT NULL DEFAULT 1,
+    handles_json TEXT NOT NULL DEFAULT '{}',
+    pending_handoff_json TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(flow_id, scope_key),
+    FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
+);
 "#;

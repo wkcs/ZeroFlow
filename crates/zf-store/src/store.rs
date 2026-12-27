@@ -390,6 +390,64 @@ pub struct NewTranscriptItem<'a> {
     pub metadata: serde_json::Value,
 }
 
+/// 单个运行时在同一会话作用域内绑定的厂商原生会话句柄。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeHandleEntry {
+    pub vendor_session_id: String,
+    pub synced_transcript_id: i64,
+    pub model_id: Option<String>,
+    pub bound_at: String,
+}
+
+/// 触发跨运行时上下文交接的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffReason {
+    ManualSwitch,
+    NodeConfigChanged,
+    FallbackRetry,
+    NativeResumeFailed,
+    LegacySessionMigrated,
+}
+
+impl HandoffReason {
+    /// 返回与 `serde(rename_all = "snake_case")` 一致的规范字符串标识。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ManualSwitch => "manual_switch",
+            Self::NodeConfigChanged => "node_config_changed",
+            Self::FallbackRetry => "fallback_retry",
+            Self::NativeResumeFailed => "native_resume_failed",
+            Self::LegacySessionMigrated => "legacy_session_migrated",
+        }
+    }
+}
+
+/// 待消费的跨运行时切换意图记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingRuntimeHandoff {
+    pub from_runtime: String,
+    pub from_model: Option<String>,
+    pub to_runtime: String,
+    pub to_model: Option<String>,
+    pub reason: HandoffReason,
+    pub switched_at: String,
+    pub divider_written: bool,
+}
+
+/// 同一 Flow 与作用域（如 `_orchestrator`、节点 key、`studio`）下的运行时会话绑定记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionRuntimeBindingRecord {
+    pub flow_id: String,
+    pub scope_key: String,
+    pub active_runtime_id: Option<String>,
+    pub active_model_id: Option<String>,
+    pub context_epoch: u64,
+    pub handles: BTreeMap<String, RuntimeHandleEntry>,
+    pub pending_handoff: Option<PendingRuntimeHandoff>,
+    pub updated_at: String,
+}
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -2315,6 +2373,197 @@ impl Store {
             params![run_id, now],
         )?;
         Ok(())
+    }
+
+    /// 读取指定 Flow 与作用域下的跨运行时会话绑定记录。
+    pub fn get_session_runtime_binding(
+        &self,
+        flow_id: &str,
+        scope_key: &str,
+    ) -> Result<Option<SessionRuntimeBindingRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT flow_id, scope_key, active_runtime_id, active_model_id,
+                        context_epoch, handles_json, pending_handoff_json, updated_at
+                 FROM session_runtime_bindings
+                 WHERE flow_id = ?1 AND scope_key = ?2",
+                params![flow_id, scope_key],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, String>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            flow_id,
+            scope_key,
+            active_runtime_id,
+            active_model_id,
+            context_epoch,
+            handles_json,
+            pending_handoff_json,
+            updated_at,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let handles: BTreeMap<String, RuntimeHandleEntry> = serde_json::from_str(&handles_json)?;
+        let pending_handoff: Option<PendingRuntimeHandoff> = match pending_handoff_json {
+            Some(raw) if !raw.trim().is_empty() => Some(serde_json::from_str(&raw)?),
+            _ => None,
+        };
+        Ok(Some(SessionRuntimeBindingRecord {
+            flow_id,
+            scope_key,
+            active_runtime_id,
+            active_model_id,
+            context_epoch: context_epoch.max(1) as u64,
+            handles,
+            pending_handoff,
+            updated_at,
+        }))
+    }
+
+    /// 写入或覆盖指定 Flow 与作用域下的跨运行时会话绑定记录。
+    pub fn upsert_session_runtime_binding(
+        &self,
+        rec: &SessionRuntimeBindingRecord,
+    ) -> Result<(), StoreError> {
+        let handles_json = serde_json::to_string(&rec.handles)?;
+        let pending_handoff_json = match &rec.pending_handoff {
+            Some(handoff) => Some(serde_json::to_string(handoff)?),
+            None => None,
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO session_runtime_bindings (
+                flow_id, scope_key, active_runtime_id, active_model_id,
+                context_epoch, handles_json, pending_handoff_json, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(flow_id, scope_key) DO UPDATE SET
+                active_runtime_id = excluded.active_runtime_id,
+                active_model_id = excluded.active_model_id,
+                context_epoch = excluded.context_epoch,
+                handles_json = excluded.handles_json,
+                pending_handoff_json = excluded.pending_handoff_json,
+                updated_at = excluded.updated_at",
+            params![
+                rec.flow_id,
+                rec.scope_key,
+                rec.active_runtime_id,
+                rec.active_model_id,
+                rec.context_epoch as i64,
+                handles_json,
+                pending_handoff_json,
+                rec.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 删除指定 Flow 与作用域下的跨运行时会话绑定记录。
+    pub fn delete_session_runtime_binding(
+        &self,
+        flow_id: &str,
+        scope_key: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM session_runtime_bindings WHERE flow_id = ?1 AND scope_key = ?2",
+            params![flow_id, scope_key],
+        )?;
+        Ok(())
+    }
+
+    /// 登记一次跨运行时切换意图；若已有未消费的 `pending_handoff` 则沿用原始来源运行时与模型。
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_session_runtime_switch(
+        &self,
+        flow_id: &str,
+        scope_key: &str,
+        from_runtime: &str,
+        from_model: Option<&str>,
+        to_runtime: &str,
+        to_model: Option<&str>,
+        reason: HandoffReason,
+        clear_all_handles: bool,
+    ) -> Result<SessionRuntimeBindingRecord, StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let mut rec = self
+            .get_session_runtime_binding(flow_id, scope_key)?
+            .unwrap_or_else(|| SessionRuntimeBindingRecord {
+                flow_id: flow_id.to_string(),
+                scope_key: scope_key.to_string(),
+                active_runtime_id: Some(from_runtime.to_string()),
+                active_model_id: from_model.map(ToString::to_string),
+                context_epoch: 1,
+                handles: BTreeMap::new(),
+                pending_handoff: None,
+                updated_at: now.clone(),
+            });
+
+        if clear_all_handles {
+            rec.handles.clear();
+        }
+
+        // 若已有未消费的切换意图，保留原始 from_runtime / from_model，防止连续 A->B->C 丢失源头
+        let (origin_runtime, origin_model) = match rec.pending_handoff.take() {
+            Some(prev) => (prev.from_runtime, prev.from_model),
+            None => (
+                from_runtime.to_string(),
+                from_model.map(ToString::to_string),
+            ),
+        };
+
+        rec.pending_handoff = Some(PendingRuntimeHandoff {
+            from_runtime: origin_runtime,
+            from_model: origin_model,
+            to_runtime: to_runtime.to_string(),
+            to_model: to_model.map(ToString::to_string),
+            reason,
+            switched_at: now.clone(),
+            divider_written: false,
+        });
+        rec.updated_at = now;
+        self.upsert_session_runtime_binding(&rec)?;
+        Ok(rec)
+    }
+
+    /// 硬边界重置：自增 `context_epoch` 并清空所有已缓存的厂商会话句柄与待消费切换意图。
+    pub fn reset_session_runtime_epoch(
+        &self,
+        flow_id: &str,
+        scope_key: &str,
+    ) -> Result<SessionRuntimeBindingRecord, StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let mut rec = self
+            .get_session_runtime_binding(flow_id, scope_key)?
+            .unwrap_or_else(|| SessionRuntimeBindingRecord {
+                flow_id: flow_id.to_string(),
+                scope_key: scope_key.to_string(),
+                active_runtime_id: None,
+                active_model_id: None,
+                context_epoch: 1,
+                handles: BTreeMap::new(),
+                pending_handoff: None,
+                updated_at: now.clone(),
+            });
+        rec.context_epoch = rec.context_epoch.saturating_add(1);
+        rec.handles.clear();
+        rec.pending_handoff = None;
+        rec.updated_at = now;
+        self.upsert_session_runtime_binding(&rec)?;
+        Ok(rec)
     }
 
     pub fn update_agent_session_status(
@@ -4524,5 +4773,159 @@ mod tests {
             .update_flow_session_title("flow-legacy", Some("   "))
             .unwrap();
         assert_eq!(store.get_flow("flow-legacy").unwrap().session_title, None);
+    }
+
+    #[test]
+    fn session_runtime_binding_roundtrip_stage_reset_and_legacy_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_binding.db");
+
+        // 模拟老版本数据库（缺少 session_runtime_bindings 表）
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE workspaces (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE,
+                    default_runtime TEXT NOT NULL DEFAULT 'claude-code',
+                    max_concurrency INTEGER NOT NULL DEFAULT 3, created_at TEXT NOT NULL
+                );
+                CREATE TABLE flows (
+                    flow_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, workflow_id TEXT NOT NULL,
+                    workflow_name TEXT NOT NULL, workflow_version TEXT NOT NULL, status TEXT NOT NULL,
+                    workflow_yaml TEXT NOT NULL, inputs_json TEXT NOT NULL, orchestrator_session_id TEXT,
+                    active_node_key TEXT, total_reworks INTEGER NOT NULL DEFAULT 0,
+                    total_human_turns INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let now = Utc::now().to_rfc3339();
+        store
+            .upsert_workspace(&WorkspaceRecord {
+                id: "ws-1".into(),
+                name: "demo".into(),
+                root_path: dir.path().display().to_string(),
+                default_runtime: "claude-code".into(),
+                default_model: None,
+                default_reasoning_effort: None,
+                max_concurrency: 3,
+                skills: vec![],
+                mcps: vec![],
+                hooks: vec![],
+                cli_tools: vec![],
+                env: BTreeMap::new(),
+                created_at: now.clone(),
+            })
+            .unwrap();
+        store
+            .insert_flow(&FlowRecord {
+                flow_id: "flow-b1".into(),
+                workspace_id: "ws-1".into(),
+                workflow_id: "wf".into(),
+                workflow_name: "wf".into(),
+                workflow_version: "1.0.0".into(),
+                status: "running".into(),
+                workflow_yaml: "schema: zeroflow/v1".into(),
+                inputs_json: "{}".into(),
+                session_title: None,
+                orchestrator_session_id: None,
+                active_node_key: None,
+                total_reworks: 0,
+                total_human_turns: 0,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+
+        let mut handles = BTreeMap::new();
+        handles.insert(
+            "claude-code".into(),
+            RuntimeHandleEntry {
+                vendor_session_id: "claude-s1".into(),
+                synced_transcript_id: 12,
+                model_id: Some("claude-sonnet-4-5".into()),
+                bound_at: now.clone(),
+            },
+        );
+        let rec = SessionRuntimeBindingRecord {
+            flow_id: "flow-b1".into(),
+            scope_key: "_orchestrator".into(),
+            active_runtime_id: Some("claude-code".into()),
+            active_model_id: Some("claude-sonnet-4-5".into()),
+            context_epoch: 1,
+            handles,
+            pending_handoff: None,
+            updated_at: now.clone(),
+        };
+        store.upsert_session_runtime_binding(&rec).unwrap();
+
+        let loaded = store
+            .get_session_runtime_binding("flow-b1", "_orchestrator")
+            .unwrap()
+            .expect("应读取到刚写入的绑定记录");
+        assert_eq!(loaded.handles["claude-code"].vendor_session_id, "claude-s1");
+        assert_eq!(loaded.handles["claude-code"].synced_transcript_id, 12);
+
+        // 登记切换意图时保留旧运行时句柄（支持切回无损复用）
+        let staged = store
+            .stage_session_runtime_switch(
+                "flow-b1",
+                "_orchestrator",
+                "claude-code",
+                Some("claude-sonnet-4-5"),
+                "codex",
+                Some("gpt-5.3-codex"),
+                HandoffReason::ManualSwitch,
+                false,
+            )
+            .unwrap();
+        assert!(staged.handles.contains_key("claude-code"));
+        assert_eq!(
+            staged.pending_handoff.as_ref().unwrap().to_runtime,
+            "codex"
+        );
+        assert_eq!(
+            staged.pending_handoff.as_ref().unwrap().reason.as_str(),
+            "manual_switch"
+        );
+
+        // 连续切换 A -> B -> C 时应沿用原始 from_runtime / from_model
+        let chained = store
+            .stage_session_runtime_switch(
+                "flow-b1",
+                "_orchestrator",
+                "codex",
+                Some("gpt-5.3-codex"),
+                "gemini-cli",
+                Some("gemini-2.5-pro"),
+                HandoffReason::FallbackRetry,
+                false,
+            )
+            .unwrap();
+        let pending = chained.pending_handoff.as_ref().unwrap();
+        assert_eq!(pending.from_runtime, "claude-code");
+        assert_eq!(pending.from_model.as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(pending.to_runtime, "gemini-cli");
+        assert_eq!(pending.to_model.as_deref(), Some("gemini-2.5-pro"));
+        assert!(!pending.divider_written);
+
+        // 硬边界重置：自增 epoch 并清空全部 handles 与 pending_handoff
+        let reset = store
+            .reset_session_runtime_epoch("flow-b1", "_orchestrator")
+            .unwrap();
+        assert_eq!(reset.context_epoch, 2);
+        assert!(reset.handles.is_empty());
+        assert!(reset.pending_handoff.is_none());
+
+        // 删除后查询应返回 None
+        store
+            .delete_session_runtime_binding("flow-b1", "_orchestrator")
+            .unwrap();
+        assert!(store
+            .get_session_runtime_binding("flow-b1", "_orchestrator")
+            .unwrap()
+            .is_none());
     }
 }
