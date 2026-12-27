@@ -26,6 +26,7 @@ import {
   Workflow,
 } from "lucide-react";
 import { api, isTauriEnv, subscribeTauriEvent } from "./api";
+import { getSessionDisplayTitle } from "./utils/sessionTitle";
 import { CommandPalette } from "./components/CommandPalette";
 import { OnboardingWizardModal } from "./components/OnboardingWizardModal";
 import { WindowTitleBar } from "./components/WindowTitleBar";
@@ -112,25 +113,6 @@ function compareSemverDesc(a: string, b: string): number {
 
 function marketOptionKey(entry: MarketEntry): string {
   return `${entry.id}@${entry.version}`;
-}
-
-function getSessionDisplayTitle(flow: FlowRecord): string {
-  try {
-    const parsed = JSON.parse(flow.inputs_json) as Record<string, unknown>;
-    for (const key of ["user_request", "requirement", "bug_report"]) {
-      const val = parsed?.[key];
-      if (typeof val === "string") {
-        const firstLine = val
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .find((l) => l.length > 0);
-        if (firstLine) return firstLine;
-      }
-    }
-  } catch {
-    // fallback to workflow_name
-  }
-  return flow.workflow_name || flow.flow_id;
 }
 
 function statusDotClass(status: string): string | null {

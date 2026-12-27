@@ -181,6 +181,9 @@ pub struct FlowRecord {
     pub status: String,
     pub workflow_yaml: String,
     pub inputs_json: String,
+    /// 会话标题：由系统根据首条用户消息与工作流带入信息总结生成（可选）
+    #[serde(default)]
+    pub session_title: Option<String>,
     pub orchestrator_session_id: Option<String>,
     pub active_node_key: Option<String>,
     pub total_reworks: u32,
@@ -401,6 +404,7 @@ impl Store {
         conn.execute_batch(INIT_SQL)?;
         ensure_workspace_columns(&conn)?;
         ensure_node_columns(&conn)?;
+        ensure_flow_columns(&conn)?;
         ensure_asset_plugin_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -412,6 +416,7 @@ impl Store {
         conn.execute_batch(INIT_SQL)?;
         ensure_workspace_columns(&conn)?;
         ensure_node_columns(&conn)?;
+        ensure_flow_columns(&conn)?;
         ensure_asset_plugin_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -1513,8 +1518,8 @@ impl Store {
     pub fn insert_flow(&self, flow: &FlowRecord) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO flows (flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            "INSERT INTO flows (flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 flow.flow_id,
                 flow.workspace_id,
@@ -1524,6 +1529,7 @@ impl Store {
                 flow.status,
                 flow.workflow_yaml,
                 flow.inputs_json,
+                flow.session_title,
                 flow.orchestrator_session_id,
                 flow.active_node_key,
                 flow.total_reworks,
@@ -1538,7 +1544,7 @@ impl Store {
     pub fn get_flow(&self, flow_id: &str) -> Result<FlowRecord, StoreError> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, created_at, updated_at FROM flows WHERE flow_id = ?1",
+            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, created_at, updated_at FROM flows WHERE flow_id = ?1",
             params![flow_id],
             |row| {
                 Ok(FlowRecord {
@@ -1550,12 +1556,13 @@ impl Store {
                     status: row.get(5)?,
                     workflow_yaml: row.get(6)?,
                     inputs_json: row.get(7)?,
-                    orchestrator_session_id: row.get(8)?,
-                    active_node_key: row.get(9)?,
-                    total_reworks: row.get(10)?,
-                    total_human_turns: row.get(11)?,
-                    created_at: row.get(12)?,
-                    updated_at: row.get(13)?,
+                    session_title: row.get(8)?,
+                    orchestrator_session_id: row.get(9)?,
+                    active_node_key: row.get(10)?,
+                    total_reworks: row.get(11)?,
+                    total_human_turns: row.get(12)?,
+                    created_at: row.get(13)?,
+                    updated_at: row.get(14)?,
                 })
             },
         )
@@ -1566,7 +1573,7 @@ impl Store {
     pub fn list_flows_by_workspace(&self, workspace_id: &str) -> Result<Vec<FlowRecord>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, created_at, updated_at FROM flows WHERE workspace_id = ?1 ORDER BY created_at DESC",
+            "SELECT flow_id, workspace_id, workflow_id, workflow_name, workflow_version, status, workflow_yaml, inputs_json, session_title, orchestrator_session_id, active_node_key, total_reworks, total_human_turns, created_at, updated_at FROM flows WHERE workspace_id = ?1 ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map(params![workspace_id], |row| {
             Ok(FlowRecord {
@@ -1578,12 +1585,13 @@ impl Store {
                 status: row.get(5)?,
                 workflow_yaml: row.get(6)?,
                 inputs_json: row.get(7)?,
-                orchestrator_session_id: row.get(8)?,
-                active_node_key: row.get(9)?,
-                total_reworks: row.get(10)?,
-                total_human_turns: row.get(11)?,
-                created_at: row.get(12)?,
-                updated_at: row.get(13)?,
+                session_title: row.get(8)?,
+                orchestrator_session_id: row.get(9)?,
+                active_node_key: row.get(10)?,
+                total_reworks: row.get(11)?,
+                total_human_turns: row.get(12)?,
+                created_at: row.get(13)?,
+                updated_at: row.get(14)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1633,6 +1641,22 @@ impl Store {
         conn.execute(
             "UPDATE flows SET inputs_json = ?2, updated_at = ?3 WHERE flow_id = ?1",
             params![flow_id, inputs_json, now],
+        )?;
+        Ok(())
+    }
+
+    /// 更新会话标题（`None` 或空白字符串会清空标题）。
+    pub fn update_flow_session_title(
+        &self,
+        flow_id: &str,
+        session_title: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let normalized = session_title.map(str::trim).filter(|s| !s.is_empty());
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE flows SET session_title = ?2, updated_at = ?3 WHERE flow_id = ?1",
+            params![flow_id, normalized, now],
         )?;
         Ok(())
     }
@@ -3887,6 +3911,24 @@ fn ensure_node_columns(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// 确保 flows 表包含增量迁移字段。
+fn ensure_flow_columns(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(flows)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let migrations = [(
+        "session_title",
+        "ALTER TABLE flows ADD COLUMN session_title TEXT",
+    )];
+    for (col_name, sql) in migrations {
+        if !cols.iter().any(|c| c == col_name) {
+            conn.execute(sql, [])?;
+        }
+    }
+    Ok(())
+}
+
 fn ensure_asset_plugin_columns(conn: &Connection) -> Result<(), StoreError> {
     let ensure = |table: &str, migrations: &[(&str, &str)]| -> Result<(), StoreError> {
         let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
@@ -3998,6 +4040,7 @@ mod tests {
                 status: "running".into(),
                 workflow_yaml: "schema: zeroflow/v1".into(),
                 inputs_json: "{}".into(),
+                session_title: None,
                 orchestrator_session_id: Some("claude:orch-1".into()),
                 active_node_key: Some("clarify".into()),
                 total_reworks: 0,
@@ -4211,6 +4254,7 @@ mod tests {
                 status: "running".into(),
                 workflow_yaml: "schema: zeroflow/v1".into(),
                 inputs_json: "{}".into(),
+                session_title: None,
                 orchestrator_session_id: None,
                 active_node_key: Some("n-orphan-run".into()),
                 total_reworks: 0,
@@ -4386,6 +4430,7 @@ mod tests {
                 status: "running".into(),
                 workflow_yaml: String::new(),
                 inputs_json: "{}".into(),
+                session_title: None,
                 orchestrator_session_id: None,
                 active_node_key: None,
                 total_reworks: 0,
@@ -4431,5 +4476,53 @@ mod tests {
         assert_eq!(all[0].approval_id, "apr-pending", "待处理项应优先排在前面");
         assert!(all.iter().any(|a| a.approval_id == "apr-resolved"));
         assert!(all.iter().any(|a| a.approval_id == "apr-cancelled"));
+    }
+
+    #[test]
+    fn legacy_flows_table_migrates_and_roundtrips_session_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE flows (\n                    flow_id TEXT PRIMARY KEY,\n                    workspace_id TEXT NOT NULL,\n                    workflow_id TEXT NOT NULL,\n                    workflow_name TEXT NOT NULL,\n                    workflow_version TEXT NOT NULL,\n                    status TEXT NOT NULL,\n                    workflow_yaml TEXT NOT NULL,\n                    inputs_json TEXT NOT NULL,\n                    orchestrator_session_id TEXT,\n                    active_node_key TEXT,\n                    total_reworks INTEGER NOT NULL DEFAULT 0,\n                    total_human_turns INTEGER NOT NULL DEFAULT 0,\n                    created_at TEXT NOT NULL,\n                    updated_at TEXT NOT NULL\n                );",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db).unwrap();
+        let now = Utc::now().to_rfc3339();
+        store
+            .insert_flow(&FlowRecord {
+                flow_id: "flow-legacy".into(),
+                workspace_id: "ws-1".into(),
+                workflow_id: "wf".into(),
+                workflow_name: "测试工作流".into(),
+                workflow_version: "1.0.0".into(),
+                status: "pending".into(),
+                workflow_yaml: String::new(),
+                inputs_json: r#"{"requirement":"验证旧库迁移"}"#.into(),
+                session_title: None,
+                orchestrator_session_id: None,
+                active_node_key: None,
+                total_reworks: 0,
+                total_human_turns: 0,
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .unwrap();
+        assert_eq!(store.get_flow("flow-legacy").unwrap().session_title, None);
+
+        store
+            .update_flow_session_title("flow-legacy", Some("  验证旧库迁移会话  "))
+            .unwrap();
+        assert_eq!(
+            store.get_flow("flow-legacy").unwrap().session_title.as_deref(),
+            Some("验证旧库迁移会话")
+        );
+
+        store
+            .update_flow_session_title("flow-legacy", Some("   "))
+            .unwrap();
+        assert_eq!(store.get_flow("flow-legacy").unwrap().session_title, None);
     }
 }

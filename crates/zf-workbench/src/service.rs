@@ -2408,6 +2408,127 @@ impl WorkbenchBackend {
         .await
     }
 
+    /// 判断文本是否以 ZeroFlow 斜杠指令开头（排除 `/tmp/...` 之类绝对路径）。
+    fn looks_like_slash_command(text: &str) -> bool {
+        let trimmed = text.trim();
+        if !trimmed.starts_with('/') {
+            return false;
+        }
+        let token = trimmed.split_whitespace().next().unwrap_or("");
+        token.len() > 1 && !token[1..].contains(['/', '\\'])
+    }
+
+    /// 为尚无标题的会话在首条有效用户消息到来时安排标题总结。
+    ///
+    /// 同步写入确定性回退标题以便侧栏立即展示，再异步调用当前编排 Runtime
+    /// 基于工作流带入信息与首条消息生成更精炼的总结标题并覆盖。
+    fn schedule_session_title_summary(
+        &self,
+        engine: &zf_engine::WorkflowEngine,
+        orch: &zf_orchestrator::OrchestratorService,
+        flow_id: &str,
+        message: &str,
+        attachments: &[ChatAttachmentInput],
+        runtime_override: Option<&str>,
+        model_override: Option<&str>,
+    ) {
+        let trimmed = message.trim();
+        if Self::looks_like_slash_command(trimmed) {
+            return;
+        }
+        let attachment_names: Vec<String> = attachments
+            .iter()
+            .map(|a| a.name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect();
+        let effective_message = if !trimmed.is_empty() {
+            if attachment_names.is_empty() {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}\n[附件] {}", attachment_names.join("、"))
+            }
+        } else if !attachment_names.is_empty() {
+            format!("上传附件：{}", attachment_names.join("、"))
+        } else {
+            return;
+        };
+
+        let store = engine.store();
+        let _guard = match self.title_schedule_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Ok(flow) = store.get_flow(flow_id) else {
+            return;
+        };
+        if flow
+            .session_title
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|t| !t.is_empty())
+        {
+            return;
+        }
+        // 仅在用户发出首条有效消息（忽略 / 指令与仅系统消息）时触发一次
+        let has_prior_human_message = store
+            .list_transcript_items(flow_id, Some("orchestrator"), None)
+            .unwrap_or_default()
+            .into_iter()
+            .any(|item| {
+                if item.role != "human" {
+                    return false;
+                }
+                let content = item.content.trim();
+                if Self::looks_like_slash_command(content) {
+                    return false;
+                }
+                !content.is_empty() || item.metadata_json.contains("\"attachments\"")
+            });
+        if has_prior_human_message {
+            return;
+        }
+
+        // 先落盘确定性回退标题，保证侧栏立即展示；随后由 Runtime 总结结果覆盖
+        let fallback = zf_orchestrator::session_title::derive_fallback_session_title(
+            &flow.inputs_json,
+            &effective_message,
+            &flow.workflow_name,
+        );
+        if !fallback.trim().is_empty() {
+            let _ = store.update_flow_session_title(flow_id, Some(&fallback));
+            self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+        }
+        drop(_guard);
+
+        let orch = orch.clone();
+        let store = self.store.clone();
+        let event_tx = self.event_tx.clone();
+        let flow_id_owned = flow_id.to_string();
+        let runtime_override = runtime_override.map(ToString::to_string);
+        let model_override = model_override.map(ToString::to_string);
+        tokio::spawn(async move {
+            let result = orch
+                .summarize_session_title(
+                    &flow_id_owned,
+                    &effective_message,
+                    runtime_override.as_deref(),
+                    model_override.as_deref(),
+                )
+                .await;
+            if let Ok(Some(title)) = result {
+                if store
+                    .update_flow_session_title(&flow_id_owned, Some(&title))
+                    .is_ok()
+                {
+                    let _ = event_tx.send(crate::state::WorkbenchEvent {
+                        event: "zeroflow://flow-updated".into(),
+                        payload: serde_json::Value::String(flow_id_owned),
+                    });
+                }
+            }
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn svc_chat_orchestrator_with_attachments(
         &self,
@@ -2419,10 +2540,19 @@ impl WorkbenchBackend {
         model_override: Option<&str>,
         effort_override: Option<&str>,
     ) -> Result<TranscriptItemRecord, String> {
-        let (_, orch) = self
+        let (engine, orch) = self
             .get_workspace_services(workspace_id)
             .await
             .map_err(|e| e.to_string())?;
+        self.schedule_session_title_summary(
+            &engine,
+            &orch,
+            flow_id,
+            message,
+            attachments,
+            runtime_override,
+            model_override,
+        );
         let cb = self.make_delta_callback();
         let res = orch
             .chat_with_orchestrator_with_attachments(

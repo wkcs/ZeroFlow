@@ -117,6 +117,7 @@ CREATE TABLE IF NOT EXISTS flows (
     status TEXT NOT NULL,
     workflow_yaml TEXT NOT NULL,
     inputs_json TEXT NOT NULL,
+    session_title TEXT,
     orchestrator_session_id TEXT,
     active_node_key TEXT,
     total_reworks INTEGER NOT NULL DEFAULT 0,

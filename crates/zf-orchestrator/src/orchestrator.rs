@@ -1764,6 +1764,134 @@ impl OrchestratorService {
         Ok(rec)
     }
 
+    /// 根据工作流带入信息与用户首条消息，调用当前编排 Runtime 总结会话标题。
+    ///
+    /// 该方法为单次轻量无工具调用，不写入对话时间线；超时、失败或模型输出
+    /// 无法解析为有效标题时返回 `Ok(None)`，由调用方决定是否保留回退标题。
+    pub async fn summarize_session_title(
+        &self,
+        flow_id: &str,
+        first_user_message: &str,
+        runtime_override: Option<&str>,
+        model_override: Option<&str>,
+    ) -> Result<Option<String>, OrchestratorError> {
+        let store = self.engine.store();
+        let flow = store.get_flow(flow_id)?;
+        let wf = parse_workflow_yaml(&flow.workflow_yaml)?;
+        let eff = self.resolve_orchestrator_effective_config(
+            flow_id,
+            &wf,
+            runtime_override,
+            model_override,
+            None,
+        )?;
+        if let Ok(Some(cfg)) = store.get_runtime_config(&eff.runtime) {
+            if !cfg.enabled {
+                return Ok(None);
+            }
+        }
+        let adapter = self
+            .zpf_host
+            .runtime_adapter(&eff.runtime)
+            .map_err(|e| OrchestratorError::Runtime(e.to_string()))?;
+
+        let prompt = crate::session_title::build_session_title_prompt(
+            &flow.workflow_name,
+            wf.description.as_deref(),
+            &flow.inputs_json,
+            first_user_message,
+        );
+
+        struct StageDirGuard(PathBuf);
+        impl Drop for StageDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let stage_dir = std::env::temp_dir().join(format!(
+            "zf-title-stage-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        std::fs::create_dir_all(&stage_dir).map_err(|e| {
+            OrchestratorError::Runtime(format!("创建会话标题总结暂存目录失败: {e}"))
+        })?;
+        let _stage_guard = StageDirGuard(stage_dir.clone());
+
+        let req = crate::session_title::build_title_exec_request(
+            &self.engine.workspace_root().display().to_string(),
+            &stage_dir.display().to_string(),
+            &eff,
+            crate::session_title::SESSION_TITLE_SYSTEM_PROMPT,
+            &prompt,
+        );
+        let session = match tokio::time::timeout(
+            Duration::from_secs(20),
+            adapter.execute(req, InvokeOpts::default()),
+        )
+        .await
+        {
+            Ok(Ok(WitResult::Ok(session))) => session,
+            Ok(Ok(WitResult::Err(err))) => return Err(OrchestratorError::Runtime(err)),
+            Ok(Err(err)) => return Err(OrchestratorError::Runtime(err.to_string())),
+            Err(_) => return Ok(None),
+        };
+        let rx = match tokio::time::timeout(
+            Duration::from_secs(5),
+            session.events(InvokeOpts::default()),
+        )
+        .await
+        {
+            Ok(Ok(rx)) => rx,
+            Ok(Err(err)) => return Err(OrchestratorError::Runtime(err.to_string())),
+            Err(_) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    session.interrupt(InvokeOpts::default()),
+                )
+                .await;
+                return Ok(None);
+            }
+        };
+
+        let mut text = String::new();
+        let mut final_summary: Option<String> = None;
+        let mut runtime_failure: Option<String> = None;
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let drain = drain_events_with_watchdog_cancelable(&session, rx, cancel_rx, |ev| match ev {
+            AgentEvent::TextDelta(chunk) => text.push_str(chunk),
+            AgentEvent::Completed(summary) => {
+                if let Some(s) = summary {
+                    final_summary = Some(s.clone());
+                }
+            }
+            AgentEvent::Failed(reason) => {
+                runtime_failure = Some(reason.clone());
+            }
+            _ => {}
+        });
+        let drained = tokio::time::timeout(Duration::from_secs(30), drain).await;
+        match drained {
+            Ok(Ok(())) => {}
+            _ => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    session.interrupt(InvokeOpts::default()),
+                )
+                .await;
+                return Ok(None);
+            }
+        }
+        if runtime_failure.is_some() {
+            return Ok(None);
+        }
+        let raw = if text.trim().is_empty() {
+            final_summary.unwrap_or_default()
+        } else {
+            text
+        };
+        Ok(crate::session_title::parse_generated_session_title(&raw))
+    }
+
     /// 人类与总编排 Agent 对话主通道：支持状态汇总与直接指令（推进/派发、返工、恢复），
     /// 并支持在配置真实在线 Runtime 时执行多轮编排对话。
     pub async fn chat_with_orchestrator(

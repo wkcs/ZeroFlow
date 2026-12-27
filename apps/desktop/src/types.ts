@@ -34,6 +34,8 @@ export interface FlowRecord {
   status: string;
   workflow_yaml: string;
   inputs_json: string;
+  /** 后端根据首条用户消息与工作流带入信息总结生成的会话标题 */
+  session_title?: string | null;
   orchestrator_session_id: string | null;
   active_node_key: string | null;
   total_reworks: number;

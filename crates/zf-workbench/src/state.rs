@@ -54,6 +54,8 @@ pub struct WorkbenchBackend {
     pub(crate) studio_copilot_sessions:
         Mutex<HashMap<String, crate::copilot::StudioCopilotSessionState>>,
     pub(crate) event_tx: broadcast::Sender<WorkbenchEvent>,
+    /// 串行化会话标题总结的首次触发判定，避免并发首条消息重复调度
+    pub(crate) title_schedule_lock: std::sync::Mutex<()>,
     notify_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -181,6 +183,7 @@ impl WorkbenchBackend {
             terminals: Mutex::new(HashMap::new()),
             studio_copilot_sessions: Mutex::new(HashMap::new()),
             event_tx,
+            title_schedule_lock: std::sync::Mutex::new(()),
             notify_task: Mutex::new(Some(notify_task)),
         })
     }

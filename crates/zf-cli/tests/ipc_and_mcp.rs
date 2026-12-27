@@ -74,6 +74,7 @@ nodes:
             status: "running".into(),
             workflow_yaml: wf_yaml.into(),
             inputs_json: r#"{"user_request":"构建 RBAC 权限测试流"}"#.into(),
+            session_title: None,
             orchestrator_session_id: None,
             active_node_key: Some("clarify".into()),
             total_reworks: 0,

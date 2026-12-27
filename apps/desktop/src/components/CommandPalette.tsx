@@ -13,6 +13,7 @@ import {
 import type { FlowOverview, WorkspaceRecord } from "../types";
 import { useI18n } from "../i18n";
 import { useImeCompositionGuard } from "../utils/ime";
+import { getSessionDisplayTitle } from "../utils/sessionTitle";
 import { Badge, Kbd, StatusBadge, resolveFlowDisplayStatus } from "./ui";
 
 export interface CommandPaletteAction {
@@ -39,18 +40,7 @@ interface Props {
 }
 
 function getTitle(o: FlowOverview): string {
-  try {
-    const parsed = JSON.parse(o.flow.inputs_json) as Record<string, unknown>;
-    for (const k of ["user_request", "requirement", "bug_report"]) {
-      const v = parsed?.[k];
-      if (typeof v === "string" && v.trim()) {
-        return v.split(/\r?\n/)[0].trim();
-      }
-    }
-  } catch {
-    // fallback
-  }
-  return o.flow.workflow_name || o.flow.flow_id;
+  return getSessionDisplayTitle(o.flow);
 }
 
 export function CommandPalette({

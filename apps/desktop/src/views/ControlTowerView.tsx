@@ -11,6 +11,7 @@ import {
   RotateCcw,
 } from "lucide-react";
 import { api } from "../api";
+import { getSessionDisplayTitle } from "../utils/sessionTitle";
 import {
   FlowLaunchForm,
   buildDefaultInputValues,
@@ -64,22 +65,7 @@ interface Props {
 }
 
 function getFlowTitle(item: FlowOverview): string {
-  try {
-    const parsed = JSON.parse(item.flow.inputs_json) as Record<string, unknown>;
-    for (const k of ["user_request", "requirement", "bug_report"]) {
-      const v = parsed?.[k];
-      if (typeof v === "string") {
-        const line = v
-          .split(/\r?\n/)
-          .map((s) => s.trim())
-          .find(Boolean);
-        if (line) return line;
-      }
-    }
-  } catch {
-    // fallback
-  }
-  return item.flow.workflow_name || item.flow.flow_id;
+  return getSessionDisplayTitle(item.flow);
 }
 
 function formatDuration(isoStart: string): string {
