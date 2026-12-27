@@ -1,0 +1,199 @@
+name: Build & Release Desktop Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "可选版本号覆盖（SemVer，如 0.1.0；留空则使用 tauri.conf.json 中的版本）"
+        required: false
+        default: ""
+      create_release:
+        description: "是否创建 GitHub Release（仅在配合版本号或 Tag 时启用）"
+        type: boolean
+        required: false
+        default: false
+      draft:
+        description: "创建为草稿 Release（建议先人工核验后再公开）"
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-installers:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Apple Silicon (arm64)
+            os: macos-14
+            platform: macos
+            target: aarch64-apple-darwin
+            bundles: app,dmg
+          - label: macOS Intel (x64)
+            os: macos-14
+            platform: macos
+            target: x86_64-apple-darwin
+            bundles: app,dmg
+          - label: Windows (x64)
+            os: windows-latest
+            platform: windows
+            target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+          - label: Linux (x64)
+            os: ubuntu-22.04
+            platform: linux
+            target: x86_64-unknown-linux-gnu
+            bundles: deb,rpm,appimage
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js & Yarn
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: yarn
+          cache-dependency-path: apps/desktop/yarn.lock
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install Tauri CLI v2
+        uses: taiki-e/install-action@cargo-tauri
+
+      - name: Install Linux Tauri system dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            rpm \
+            libssl-dev \
+            libxdo-dev \
+            build-essential \
+            pkg-config \
+            file
+
+      - name: Install frontend dependencies
+        run: yarn --cwd apps/desktop install --frozen-lockfile
+
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        run: |
+          VERSION=""
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VERSION="${{ inputs.version }}"
+            VERSION="${VERSION#v}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build installers and zf sidecar
+        shell: bash
+        env:
+          CI: true
+          # Linux 容器环境避免 AppImage 打包依赖 FUSE
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          # 可选 macOS 签名与公证凭据（未配置时自动以未签名模式产出安装包）
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          # 可选 Windows 代码签名凭据
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          ARGS=(
+            scripts/package/package.mjs
+            --platform "${{ matrix.platform }}"
+            --target "${{ matrix.target }}"
+            --bundles "${{ matrix.bundles }}"
+            --ci
+          )
+          if [[ -n "${{ steps.meta.outputs.version }}" ]]; then
+            ARGS+=(--version "${{ steps.meta.outputs.version }}")
+          fi
+          node "${ARGS[@]}"
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zeroflow-${{ matrix.platform }}-${{ matrix.target }}
+          path: release-artifacts/${{ matrix.platform }}-${{ matrix.target }}/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Collect & Publish Release
+    needs: build-installers
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: raw-artifacts
+
+      - name: Consolidate installers and generate global SHA256SUMS.txt
+        shell: bash
+        run: |
+          mkdir -p release-upload
+          find raw-artifacts -type f ! -name "SHA256SUMS.txt" -exec cp {} release-upload/ \;
+          (
+            cd release-upload
+            sha256sum * | sort -k2 > SHA256SUMS.txt
+          )
+          ls -lh release-upload
+          cat release-upload/SHA256SUMS.txt
+
+      - name: Upload consolidated artifacts bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: zeroflow-all-platforms
+          path: release-upload/*
+          retention-days: 14
+
+      - name: Validate manual release parameters
+        if: (!startsWith(github.ref, 'refs/tags/v')) && inputs.create_release == true
+        shell: bash
+        run: |
+          if [[ -z "${{ inputs.version }}" ]]; then
+            echo "错误：手动勾选 create_release 时必须指定 version 参数（例如 0.1.0）。" >&2
+            exit 1
+          fi
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', inputs.version) }}
+          name: ZeroFlow ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', inputs.version) }}
+          draft: ${{ startsWith(github.ref, 'refs/tags/v') && true || inputs.draft }}
+          generate_release_notes: true
+          files: release-upload/*

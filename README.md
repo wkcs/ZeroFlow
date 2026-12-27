@@ -135,6 +135,21 @@ cargo clippy -p zeroflow-desktop --features custom-protocol --all-targets -- -D 
 cargo test --workspace
 ```
 
+### 4. 三平台安装包打包（Windows / macOS / Linux）
+
+支持在本地一键构建当前平台原生安装包（自动内嵌前端、官方资产与同版本 `zf` CLI sidecar，并生成 `SHA256SUMS.txt`），或通过 [`.github/workflows/release.yml`](.github/workflows/release.yml) 推送 `v*` Tag 自动化构建三平台发行包（macOS `.dmg`、Windows NSIS `-setup.exe` / WiX `.msi`、Linux `.deb` / `.rpm` / `.AppImage`）。完整前置依赖与签名说明见 [`docs/packaging.md`](docs/packaging.md)：
+
+```bash
+# 本地自动识别宿主平台并打包
+yarn --cwd apps/desktop package
+
+# 指定平台快捷命令
+yarn --cwd apps/desktop package:mac
+yarn --cwd apps/desktop package:mac:universal
+yarn --cwd apps/desktop package:win
+yarn --cwd apps/desktop package:linux
+```
+
 ---
 
 ## 许可证

@@ -8,3 +8,5 @@ dist/
 .DS_Store
 Thumbs.db
 apps/desktop/src-tauri/target
+apps/desktop/src-tauri/binaries/
+release-artifacts/

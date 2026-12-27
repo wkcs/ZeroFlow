@@ -8,7 +8,12 @@
     "dev": "vite",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
-    "tauri": "cargo tauri"
+    "tauri": "cargo tauri",
+    "package": "node ../../scripts/package/package.mjs",
+    "package:mac": "node ../../scripts/package/package.mjs --platform macos",
+    "package:mac:universal": "node ../../scripts/package/package.mjs --platform macos --target universal-apple-darwin",
+    "package:win": "node ../../scripts/package/package.mjs --platform windows",
+    "package:linux": "node ../../scripts/package/package.mjs --platform linux"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.5.0",

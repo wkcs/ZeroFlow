@@ -79,3 +79,10 @@ zf-runtime-claude = { path = "plugins/zf-runtime-claude" }
 zf-runtime-codex = { path = "plugins/zf-runtime-codex" }
 zf-runtime-opencode = { path = "plugins/zf-runtime-opencode" }
 zf-runtime-cursor = { path = "plugins/zf-runtime-cursor" }
+
+# 发行版构建优化：缩小三平台安装包体积并保持合理的 CI 编译耗时
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"
+panic = "unwind"
