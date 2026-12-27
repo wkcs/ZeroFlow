@@ -64,9 +64,6 @@ interface Props {
   onInspectPlugin?: (pluginId: string) => void;
 }
 
-type TemplateCategoryFilter = "all" | TemplateCategory;
-type TemplateGroupMode = "category" | "origin";
-
 const TEMPLATE_CATEGORY_ORDER: readonly TemplateCategory[] = [
   "planning",
   "design",
@@ -167,7 +164,7 @@ const TEMPLATE_STARTERS: Array<{
 
 /**
  * 资产中心 · 交付模板库：
- * 统一来源筛选（全部 / 自定义 / 插件 / 内置）+ 按业务类型分类与分组 + 本地/远端导入（单文件/目录）+ Markdown 预览/分屏编辑 + 只读派生副本。
+ * 统一来源筛选（全部 / 自定义 / 插件 / 内置）与来源分组 + 本地/远端导入（单文件/目录）+ Markdown 预览/分屏编辑 + 只读派生副本。
  */
 export function TemplatesView({
   templates,
@@ -181,8 +178,6 @@ export function TemplatesView({
   const { t } = useI18n();
   const [query, setQuery] = useState(initialQuery);
   const [originFilter, setOriginFilter] = useState<AssetOriginFilter>(initialOriginFilter);
-  const [categoryFilter, setCategoryFilter] = useState<TemplateCategoryFilter>("all");
-  const [groupMode, setGroupMode] = useState<TemplateGroupMode>("category");
   const [selectedId, setSelectedId] = useState<string>(templates[0]?.id ?? "");
   const [isNew, setIsNew] = useState(false);
   const [viewMode, setViewMode] = useState<"rendered" | "split" | "source">("rendered");
@@ -248,60 +243,6 @@ export function TemplatesView({
     },
     []
   );
-
-  // 先按来源与关键词收敛，再统计各业务类型数量，便于类型 Chip 准确反馈当前命中数
-  const originAndQueryFiltered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return templates.filter((tpl) => {
-      if (originFilter !== "all" && getTemplateOrigin(tpl) !== originFilter) return false;
-      if (q && !matchesTemplateQuery(tpl, q)) return false;
-      return true;
-    });
-  }, [templates, originFilter, query, matchesTemplateQuery]);
-
-  const categoryCounts = useMemo(() => {
-    const map: Record<TemplateCategory, number> = {
-      planning: 0,
-      design: 0,
-      verification: 0,
-      retrospect: 0,
-      general: 0,
-    };
-    for (const tpl of originAndQueryFiltered) {
-      map[normalizeTemplateCategory(tpl.category)] += 1;
-    }
-    return map;
-  }, [originAndQueryFiltered]);
-
-  const fullyFilteredTemplates = useMemo(() => {
-    if (categoryFilter === "all") return originAndQueryFiltered;
-    return originAndQueryFiltered.filter(
-      (tpl) => normalizeTemplateCategory(tpl.category) === categoryFilter
-    );
-  }, [originAndQueryFiltered, categoryFilter]);
-
-  const categorySections = useMemo(() => {
-    if (groupMode !== "category") return undefined;
-    const result: Array<{ key: string; title: string; items: AssetTemplate[] }> = [];
-    for (const cat of TEMPLATE_CATEGORY_ORDER) {
-      const list = fullyFilteredTemplates.filter(
-        (tpl) => normalizeTemplateCategory(tpl.category) === cat
-      );
-      if (list.length > 0) {
-        result.push({
-          key: `cat:${cat}`,
-          title: TEMPLATE_CATEGORY_META[cat].label,
-          items: list,
-        });
-      }
-    }
-    return result;
-  }, [groupMode, fullyFilteredTemplates]);
-
-  const listItemsForPane = useMemo(() => {
-    if (categoryFilter === "all") return templates;
-    return templates.filter((tpl) => normalizeTemplateCategory(tpl.category) === categoryFilter);
-  }, [templates, categoryFilter]);
 
   const applyStarter = (starter: (typeof TEMPLATE_STARTERS)[number]) => {
     setDraftId(starter.id);
@@ -392,7 +333,6 @@ export function TemplatesView({
         setIsNew(false);
         setSelectedId(imported[0].id);
         setOriginFilter("all");
-        setCategoryFilter("all");
       }
       toast.ok(
         imported.length === 1
@@ -503,7 +443,7 @@ export function TemplatesView({
               </Button>
             </div>
           }
-          items={listItemsForPane}
+          items={templates}
           query={query}
           onQueryChange={setQuery}
           searchPlaceholder="搜索模板名称、ID、类型或路径…"
@@ -511,51 +451,6 @@ export function TemplatesView({
           originFilter={originFilter}
           onOriginFilterChange={setOriginFilter}
           alwaysShowOrigins={TEMPLATE_ALWAYS_SHOWN_ORIGINS}
-          customSections={categorySections}
-          extraFilterSlot={
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 6,
-                }}
-              >
-                <span className="zf-text-2xs zf-text-muted">按类型筛选</span>
-                <SegmentedControl<TemplateGroupMode>
-                  size="sm"
-                  value={groupMode}
-                  onChange={setGroupMode}
-                  options={[
-                    { value: "category", label: "按类型" },
-                    { value: "origin", label: "按来源" },
-                  ]}
-                />
-              </div>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
-                <Chip
-                  active={categoryFilter === "all"}
-                  onClick={() => setCategoryFilter("all")}
-                >
-                  全部 {originAndQueryFiltered.length}
-                </Chip>
-                {TEMPLATE_CATEGORY_ORDER.map((cat) => {
-                  const cnt = categoryCounts[cat];
-                  if (cnt === 0 && categoryFilter !== cat) return null;
-                  return (
-                    <Chip
-                      key={cat}
-                      active={categoryFilter === cat}
-                      onClick={() => setCategoryFilter(cat)}
-                    >
-                      {TEMPLATE_CATEGORY_META[cat].label} {cnt}
-                    </Chip>
-                  );
-                })}
-              </div>
-            </div>
-          }
           getOrigin={getTemplateOrigin}
           getPluginId={(tpl) => resolveAssetPluginId(tpl.id, tpl.plugin_id)}
           originLabels={originLabels}
@@ -565,7 +460,6 @@ export function TemplatesView({
           renderItem={(tpl, origin) => {
             const active = !isNew && selected?.id === tpl.id;
             const readonly = tpl.readonly || isReadonlyOrigin(origin);
-            const cat = normalizeTemplateCategory(tpl.category);
             return (
               <ListItem
                 key={tpl.id}
@@ -579,9 +473,7 @@ export function TemplatesView({
                 subtitle={
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0 }}>
                     {renderNamespacedId(tpl.id)}
-                    {groupMode === "origin" && (
-                      <span>· {TEMPLATE_CATEGORY_META[cat].label}</span>
-                    )}
+                    <span>· {TEMPLATE_CATEGORY_META[normalizeTemplateCategory(tpl.category)].label}</span>
                   </span>
                 }
                 trailing={
