@@ -655,20 +655,8 @@ pub fn sync_asset_plugin_into_store(store: &Store, plugin: &AssetPluginRecord) -
             }
         }
 
-        let mut hooks = default_mandatory_agent_hooks();
-        for hid in &def.manifest.hooks {
-            if !hooks.iter().any(|h| h.id == *hid) {
-                hooks.push(AgentHookConfig {
-                    id: hid.clone(),
-                    kind: AgentHookKind::Builtin,
-                    event: "PreToolUse".into(),
-                    matcher: "*".into(),
-                    command: String::new(),
-                    timeout_ms: None,
-                    enabled: true,
-                });
-            }
-        }
+        // 清理空命令的无效 Hook，保留有效的内置功能 Hook 与自定义命令型 Hook
+        let mut hooks: Vec<AgentHookConfig> = Vec::new();
         for ch in &def.manifest.custom_hooks {
             if !hooks.iter().any(|h| h.id == ch.id) {
                 hooks.push(ch.clone());
@@ -689,6 +677,7 @@ pub fn sync_asset_plugin_into_store(store: &Store, plugin: &AssetPluginRecord) -
                 }
             }
         }
+        let hooks = sanitize_agent_hooks(hooks);
 
         let mut cli_tools = vec!["zf".to_string()];
         for c in &def.manifest.cli {
@@ -1228,6 +1217,30 @@ pub fn sync_mcps_to_disk(mcp_dir: &Path, store: &Store) -> Result<()> {
     Ok(())
 }
 
+/// 规范化 Agent 档案中的 Hooks：清理空命令的无效 Hook（如历史遗留的内置安全占位 Hook），
+/// 保留所有带有效命令的 Hook（内置功能 Hook、审计遥测 Hook 与自定义命令 Hook），
+/// 按 id 去重并去除首尾空白。
+pub fn sanitize_agent_hooks(
+    hooks: impl IntoIterator<Item = AgentHookConfig>,
+) -> Vec<AgentHookConfig> {
+    let mut out: Vec<AgentHookConfig> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for mut h in hooks {
+        let id = h.id.trim().to_string();
+        let command = h.command.trim().to_string();
+        if id.is_empty() || command.is_empty() {
+            continue;
+        }
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        h.id = id;
+        h.command = command;
+        out.push(h);
+    }
+    out
+}
+
 pub fn sync_agent_to_disk(agents_dir: &Path, rec: &AgentProfileRecord) -> Result<()> {
     fs::create_dir_all(agents_dir)?;
     #[derive(Serialize)]
@@ -1253,12 +1266,13 @@ pub fn sync_agent_to_disk(agents_dir: &Path, rec: &AgentProfileRecord) -> Result
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
         env: &'a BTreeMap<String, String>,
     }
+    // 仅写出有效 Hook（清理空命令占位 Hook）：内置形态写 id 列表，命令型写详细配置
     let mut builtin_hooks = Vec::new();
     let mut custom_hooks = Vec::new();
-    for h in &rec.hooks {
+    for h in sanitize_agent_hooks(rec.hooks.iter().cloned()) {
         match h.kind {
-            AgentHookKind::Builtin => builtin_hooks.push(h.id.clone()),
-            AgentHookKind::Command => custom_hooks.push(h.clone()),
+            AgentHookKind::Builtin => builtin_hooks.push(h.id),
+            AgentHookKind::Command => custom_hooks.push(h),
         }
     }
     let fm = AgentFrontmatter {
@@ -1305,11 +1319,13 @@ pub fn sync_hooks_to_disk(hooks_dir: &Path, store: &Store) -> Result<()> {
         if ag.source == "plugin" || ag.plugin_id.is_some() {
             continue;
         }
-        let custom: Vec<_> = ag
-            .hooks
-            .iter()
-            .filter(|h| h.kind == AgentHookKind::Command)
-            .collect();
+        // 仅收集有效的命令型自定义 Hook（供运行时 hooks.json 使用）
+        let custom = sanitize_agent_hooks(
+            ag.hooks
+                .iter()
+                .filter(|h| h.kind == AgentHookKind::Command)
+                .cloned(),
+        );
         if !custom.is_empty() {
             by_agent.insert(ag.id.clone(), serde_json::to_value(custom)?);
         }
@@ -1569,6 +1585,8 @@ pub fn seed_builtin_agents(
                         .hooks
                         .iter()
                         .any(|dh| !existing.hooks.iter().any(|eh| eh.id == dh.id));
+                    let stale_hooks = existing.hooks
+                        != sanitize_agent_hooks(existing.hooks.iter().cloned());
                     let missing_cli = def_rec
                         .cli_tools
                         .iter()
@@ -1584,6 +1602,7 @@ pub fn seed_builtin_agents(
                         || meta_changed
                         || policy_changed
                         || missing_hook
+                        || stale_hooks
                         || missing_cli
                         || missing_skill
                     {
@@ -1607,13 +1626,13 @@ pub fn seed_builtin_agents(
                         }
                         existing.mcps = next_mcps;
 
-                        let mut next_hooks = def_rec.hooks;
-                        for eh in &existing.hooks {
+                        let mut next_hooks = def_rec.hooks.clone();
+                        for eh in sanitize_agent_hooks(existing.hooks.iter().cloned()) {
                             if !next_hooks.iter().any(|h| h.id == eh.id) {
-                                next_hooks.push(eh.clone());
+                                next_hooks.push(eh);
                             }
                         }
-                        existing.hooks = next_hooks;
+                        existing.hooks = sanitize_agent_hooks(next_hooks);
 
                         let mut next_cli = def_rec.cli_tools;
                         for ec in &existing.cli_tools {
@@ -1668,6 +1687,20 @@ pub fn seed_builtin_agents(
         }
     }
 
+    // 启动迁移：集中清理所有 Agent 记录中历史遗留的空命令无效 Hook，保留有效的内置功能 Hook 与自定义命令型 Hook
+    for mut ag in store.list_agents()? {
+        let cleaned = sanitize_agent_hooks(ag.hooks.iter().cloned());
+        if cleaned == ag.hooks {
+            continue;
+        }
+        ag.hooks = cleaned;
+        ag.updated_at = Utc::now().to_rfc3339();
+        store.upsert_agent(&ag)?;
+        if ag.source != "plugin" && ag.plugin_id.is_none() {
+            let _ = sync_agent_to_disk(&zf_agents_dir, &ag);
+        }
+    }
+
     sync_hooks_to_disk(&data_dir.join("hooks"), store)?;
     Ok(())
 }
@@ -1706,23 +1739,8 @@ fn agent_profile_from_builtin_def(
         }
     }
 
-    let mut hooks = default_mandatory_agent_hooks();
-    for hid in &def.manifest.hooks {
-        if !hooks.iter().any(|h| h.id == *hid) {
-            hooks.push(AgentHookConfig {
-                id: hid.clone(),
-                kind: AgentHookKind::Builtin,
-                event: "PreToolUse".into(),
-                matcher: "*".into(),
-                command: String::new(),
-                timeout_ms: None,
-                enabled: true,
-            });
-        }
-    }
-    for ch in &def.manifest.custom_hooks {
-        hooks.push(ch.clone());
-    }
+    // 清理空命令的无效 Hook，保留有效的内置功能 Hook 与自定义命令型 Hook
+    let hooks = sanitize_agent_hooks(def.manifest.custom_hooks.iter().cloned());
 
     let mut cli_tools = vec!["zf".to_string()];
     for c in &def.manifest.cli {
@@ -1955,6 +1973,51 @@ tools_policy:
             })
             .unwrap();
 
+        // 模拟历史遗留自定义 Agent（含空命令 Builtin Hook、有效 Hook 与有效自定义 Command Hook）
+        store
+            .upsert_agent(&AgentProfileRecord {
+                id: "stale-custom".into(),
+                name: "历史自定义".into(),
+                description: String::new(),
+                role_kind: "executor".into(),
+                source: "custom".into(),
+                plugin_id: None,
+                readonly: false,
+                runtime_id: None,
+                model_id: None,
+                reasoning_effort: None,
+                skills: vec![],
+                mcps: vec!["zeroflow-ui".into()],
+                hooks: vec![
+                    AgentHookConfig {
+                        id: "protect-zeroflow-dir".into(),
+                        kind: AgentHookKind::Builtin,
+                        event: "PreToolUse".into(),
+                        matcher: "*".into(),
+                        command: String::new(),
+                        timeout_ms: None,
+                        enabled: true,
+                    },
+                    AgentHookConfig {
+                        id: "audit-and-telemetry".into(),
+                        kind: AgentHookKind::Builtin,
+                        event: "PostToolUse".into(),
+                        matcher: "*".into(),
+                        command: "builtin://audit-and-telemetry".into(),
+                        timeout_ms: None,
+                        enabled: true,
+                    },
+                    custom_hook.clone(),
+                ],
+                cli_tools: vec!["zf".into()],
+                tools_policy: zf_contracts::agent::ToolsPolicy::default(),
+                env: BTreeMap::new(),
+                system_prompt: "历史自定义提示词".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-02-01T00:00:00Z".into(),
+            })
+            .unwrap();
+
         // 执行启动热升级
         seed_builtin_shared_assets(&builtins_root, &data_dir, &store).unwrap();
         seed_builtin_agents(&builtins_root, &data_dir, &store).unwrap();
@@ -1985,19 +2048,40 @@ tools_policy:
         assert!(upgraded_agent.skills.iter().any(|s| s == "grill-me"));
         assert!(upgraded_agent.cli_tools.iter().any(|c| c == "zf"));
         assert!(upgraded_agent.cli_tools.iter().any(|c| c == "git"));
+        assert_eq!(upgraded_agent.hooks.len(), 1);
         assert!(upgraded_agent.hooks.iter().any(|h| h.id == "my-custom-hook"));
-        assert!(upgraded_agent.hooks.iter().any(|h| h.id == "builtin-guard"));
+        // 历史遗留的 Builtin / 空命令 Hook 不应再进入 Agent 档案
+        assert!(!upgraded_agent.hooks.iter().any(|h| h.id == "builtin-guard"));
+        assert!(upgraded_agent
+            .hooks
+            .iter()
+            .all(|h| h.kind == AgentHookKind::Command && !h.command.trim().is_empty()));
         assert_eq!(upgraded_agent.runtime_id.as_deref(), Some("claude-code"));
         assert_eq!(upgraded_agent.model_id.as_deref(), Some("my-custom-model"));
         assert_eq!(upgraded_agent.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(upgraded_agent.env, user_env);
         assert_eq!(upgraded_agent.created_at, "2026-01-01T00:00:00Z");
 
+        // 校验历史自定义 Agent 中的空命令 Builtin Hook 已在启动迁移中清理，有效 Hook 保留
+        let cleaned_custom = store.get_agent("stale-custom").unwrap().unwrap();
+        assert_eq!(cleaned_custom.hooks.len(), 2);
+        assert!(cleaned_custom
+            .hooks
+            .iter()
+            .any(|h| h.id == "audit-and-telemetry" && h.command == "builtin://audit-and-telemetry"));
+        assert!(cleaned_custom.hooks.iter().any(|h| h.id == "my-custom-hook"));
+        let custom_disk_md =
+            fs::read_to_string(data_dir.join("agents/stale-custom.md")).unwrap();
+        assert!(!custom_disk_md.contains("protect-zeroflow-dir"));
+        assert!(custom_disk_md.contains("audit-and-telemetry"));
+        assert!(custom_disk_md.contains("my-custom-hook"));
+
         // 校验磁盘 agent markdown 也已同步更新
         let disk_md = fs::read_to_string(data_dir.join("agents/orchestrator.md")).unwrap();
         assert!(disk_md.contains("zf flow status"));
         assert!(!disk_md.contains("zeroflow-core"));
         assert!(disk_md.contains("zeroflow-ui"));
+        assert!(!disk_md.contains("builtin-guard"));
 
         // 二次幂等运行不应再改写 skill updated_at
         let prev_skill_updated = upgraded_skill.updated_at.clone();
@@ -2006,6 +2090,76 @@ tools_policy:
         assert_eq!(after_second.updated_at, prev_skill_updated);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sanitize_agent_hooks_drops_empty_command_hooks_only() {
+        let hooks = vec![
+            AgentHookConfig {
+                id: "protect-zeroflow-dir".into(),
+                kind: AgentHookKind::Builtin,
+                event: "PreToolUse".into(),
+                matcher: "*".into(),
+                command: String::new(),
+                timeout_ms: None,
+                enabled: true,
+            },
+            AgentHookConfig {
+                id: "empty-command".into(),
+                kind: AgentHookKind::Command,
+                event: "PostToolUse".into(),
+                matcher: "*".into(),
+                command: "   ".into(),
+                timeout_ms: None,
+                enabled: true,
+            },
+            AgentHookConfig {
+                id: "zf-hook-pre-tool".into(),
+                kind: AgentHookKind::Builtin,
+                event: "PreToolUse".into(),
+                matcher: "*".into(),
+                command: "zf hook pre-tool".into(),
+                timeout_ms: None,
+                enabled: true,
+            },
+            AgentHookConfig {
+                id: "audit-and-telemetry".into(),
+                kind: AgentHookKind::Builtin,
+                event: "PostToolUse".into(),
+                matcher: "*".into(),
+                command: "builtin://audit-and-telemetry".into(),
+                timeout_ms: None,
+                enabled: true,
+            },
+            AgentHookConfig {
+                id: "  cargo-fmt  ".into(),
+                kind: AgentHookKind::Command,
+                event: "PostToolUse".into(),
+                matcher: "*".into(),
+                command: "  cargo fmt --check  ".into(),
+                timeout_ms: Some(5000),
+                enabled: true,
+            },
+            AgentHookConfig {
+                id: "cargo-fmt".into(),
+                kind: AgentHookKind::Command,
+                event: "PostToolUse".into(),
+                matcher: "*".into(),
+                command: "cargo fmt --check".into(),
+                timeout_ms: None,
+                enabled: true,
+            },
+        ];
+        let cleaned = sanitize_agent_hooks(hooks);
+        assert_eq!(cleaned.len(), 3);
+        assert!(cleaned
+            .iter()
+            .any(|h| h.id == "zf-hook-pre-tool" && h.command == "zf hook pre-tool"));
+        assert!(cleaned
+            .iter()
+            .any(|h| h.id == "audit-and-telemetry" && h.command == "builtin://audit-and-telemetry"));
+        let fmt = cleaned.iter().find(|h| h.id == "cargo-fmt").unwrap();
+        assert_eq!(fmt.command, "cargo fmt --check");
     }
 
     #[test]

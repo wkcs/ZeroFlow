@@ -27,9 +27,7 @@ use zf_contracts::zeroflow_runtime::types::{
 use zf_host::{PluginDescriptor, ZF_PUBLISHER};
 use zf_market::{pack_workflow_dir, CatalogEntry};
 pub use zf_orchestrator::ChatAttachmentInput;
-use zf_orchestrator::{
-    default_mandatory_agent_hooks, preview_merged_agent_config as compute_merged_agent_config,
-};
+use zf_orchestrator::preview_merged_agent_config as compute_merged_agent_config;
 use zf_store::{
     AgentProfileRecord, AgentSessionRecord, ApprovalRecord, ArtifactVersionRecord, EdgeRecord,
     FlowRecord, NewTranscriptItem, NodeRecord, RuntimeConfigRecord, SharedMcpRecord,
@@ -39,9 +37,9 @@ use zf_vault::{ArtifactVault, WorkspaceToml};
 
 use crate::state::{
     copy_dir_recursive, expand_tilde, parse_skill_title_and_desc, remove_agent_from_disk,
-    reset_builtin_agent_from_md, sync_agent_to_disk, sync_asset_plugin_into_store,
-    sync_disk_skills_into_store, sync_hooks_to_disk, sync_mcps_to_disk, user_home_dir,
-    WorkbenchBackend,
+    reset_builtin_agent_from_md, sanitize_agent_hooks, sync_agent_to_disk,
+    sync_asset_plugin_into_store, sync_disk_skills_into_store, sync_hooks_to_disk,
+    sync_mcps_to_disk, user_home_dir, WorkbenchBackend,
 };
 
 #[derive(Debug, Clone)]
@@ -3653,12 +3651,7 @@ impl WorkbenchBackend {
                     export_rec.id = local_id.clone();
                     export_rec.skills = export_skills;
                     export_rec.mcps = export_mcps;
-                    export_rec.hooks = rec
-                        .hooks
-                        .iter()
-                        .filter(|h| !zf_contracts::dsl::MANDATORY_SECURITY_HOOKS.contains(&h.id.as_str()))
-                        .cloned()
-                        .collect();
+                    export_rec.hooks = sanitize_agent_hooks(rec.hooks.iter().cloned());
                     // 仅写入暂存包目录（带 `local_id` 无冒号）
                     let tmp_ag_dir = stage.join("agents");
                     crate::state::sync_agent_to_disk(&tmp_ag_dir, &export_rec)
@@ -4683,14 +4676,8 @@ impl WorkbenchBackend {
             .map(|a| a.created_at.clone())
             .unwrap_or_else(|| now.clone());
 
-        // 强制保留 3 个安全红线 Hooks 不可去除
-        let mut hooks = default_mandatory_agent_hooks();
-        for h in input.hooks {
-            if zf_contracts::dsl::MANDATORY_SECURITY_HOOKS.contains(&h.id.as_str()) {
-                continue;
-            }
-            hooks.push(h);
-        }
+        // 清理空命令的无效 Hook，保留内置功能 Hook（含审计遥测）与自定义命令型 Hook
+        let hooks = sanitize_agent_hooks(input.hooks);
         let mut mcps = vec![zf_contracts::CORE_UI_MCP_ID.to_string()];
         for m in input.mcps {
             if m != "zeroflow-core" && !mcps.contains(&m) {
@@ -6415,23 +6402,7 @@ fn load_flow_package_agents(pkg_root: Option<&Path>) -> Vec<AgentProfileRecord> 
             }
         }
 
-        let mut hooks = default_mandatory_agent_hooks();
-        for hid in &def.manifest.hooks {
-            if !hooks.iter().any(|h| h.id == *hid) {
-                hooks.push(AgentHookConfig {
-                    id: hid.clone(),
-                    kind: AgentHookKind::Builtin,
-                    event: "PreToolUse".into(),
-                    matcher: "*".into(),
-                    command: String::new(),
-                    timeout_ms: None,
-                    enabled: true,
-                });
-            }
-        }
-        for ch in &def.manifest.custom_hooks {
-            hooks.push(ch.clone());
-        }
+        let hooks = sanitize_agent_hooks(def.manifest.custom_hooks.iter().cloned());
 
         let mut cli_tools = vec!["zf".to_string()];
         for c in &def.manifest.cli {

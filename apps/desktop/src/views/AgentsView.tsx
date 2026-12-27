@@ -310,11 +310,14 @@ export function AgentsView({
     const nextMcps = Array.from(new Set(["zeroflow-ui", ...selected.mcps.filter((m) => m !== "zeroflow-core")]));
     const auditHook = selected.hooks.find((h) => h.id === "audit-and-telemetry");
     const nextAudit = auditHook ? auditHook.enabled : true;
+    // 过滤掉空命令的无效 Hook（如历史遗留的内置占位 Hook），保留有效的 Hook 配置
     const nextHooks = selected.hooks
       .filter(
         (h) =>
-          h.kind === "command" ||
-          (!MANDATORY_HOOK_IDS.has(h.id) && h.id !== "audit-and-telemetry")
+          h.id.trim() &&
+          h.command.trim() &&
+          (h.kind === "command" ||
+            (!MANDATORY_HOOK_IDS.has(h.id) && h.id !== "audit-and-telemetry"))
       )
       .map((h) => ({ ...h }));
     const nextEnv = Object.entries(selected.env).map(([key, value]) => ({ key, value }));
@@ -508,8 +511,14 @@ export function AgentsView({
     setMcps(
       Array.from(new Set(["zeroflow-ui", ...selected.mcps.filter((m) => m !== "zeroflow-core" && !m.includes(":"))]))
     );
-    setAuditEnabled(true);
-    setCustomHooks(selected.hooks.filter((h) => h.kind === "command").map((h) => ({ ...h })));
+    setAuditEnabled(
+      selected.hooks.find((h) => h.id === "audit-and-telemetry")?.enabled ?? true
+    );
+    setCustomHooks(
+      selected.hooks
+        .filter((h) => h.kind === "command" && h.id.trim() && h.command.trim())
+        .map((h) => ({ ...h }))
+    );
     setEnvPairs(Object.entries(selected.env).map(([key, value]) => ({ key, value })));
     setSystemPrompt(selected.system_prompt);
     toast.info(`已基于「${selected.id}」创建自定义草稿，请确认 ID 后保存`);
@@ -539,7 +548,14 @@ export function AgentsView({
       const hooks: AgentHookConfig[] = [
         ...MANDATORY_HOOK_DEFS.map((d) => buildBuiltinHookConfig(d.id, true)),
         ...(auditEnabled ? [buildBuiltinHookConfig("audit-and-telemetry", true)] : []),
-        ...customHooks.filter((h) => h.id.trim() || h.command.trim()),
+        ...customHooks
+          .filter((h) => h.id.trim() && h.command.trim())
+          .map((h) => ({
+            ...h,
+            kind: "command" as const,
+            id: h.id.trim(),
+            command: h.command.trim(),
+          })),
       ];
       const input: AgentProfileInput = {
         id: cleanId,

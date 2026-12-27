@@ -36,7 +36,7 @@ flowchart TB
     end
 
     subgraph Runtime["阶段 B：运行执行期 (zf CLI 主干 + 极简 3 工具 zeroflow-ui MCP)"]
-        RootOrch["顶层编排 Agent (zf.core/orchestrator, zf-only Shell)"]
+        RootOrch["顶层编排 Agent (zf.core/orchestrator, Shell + 文件写入)"]
         ExecEnv["execenv 三段式装配器 (原提示词 + Skills + 末尾追加 node_contract)"]
         NodeAgent["节点 Agent / 子工作流编排 (自定义或内置)"]
         Hooks["zf hook (pre-tool / session-start / stop / post-tool)"]
@@ -99,7 +99,7 @@ flowchart TB
 
 ### 2.3 `allow_shell: false` 时的细粒度 `zf-only` 放行机制
 
-编排 Agent（`zf.core/orchestrator`）与只读分析类自定义 Agent 配置 `allow_shell: false` 后，通过双重防线保证「能稳定调用 `zf` CLI，但无法执行任意其他 Shell 命令」：
+只读分析类自定义 Agent 配置 `allow_shell: false` 后，通过双重防线保证「能稳定调用 `zf` CLI，但无法执行任意其他 Shell 命令」：
 
 1. **环境变量与宿主双源校验**：`execenv` 注入 `ZF_ALLOW_SHELL=0|1`，且宿主 IPC `HookPreTool` 会根据该节点真实 `ToolsPolicy` 复核，防止子进程篡改环境变量绕过；
 2. **Runtime 权限配置 + `zf hook pre-tool` 严格词法白名单**：
@@ -282,7 +282,7 @@ generated_at: 2026-12-26T08:30:00Z
 ## 5. 内置核心套件与自定义 Agent 提示词追加规范
 
 ### 5.1 内置核心资产清单（详情见 [05](05-基础Agent与Skills-CLI-Hook规范.md)）
-- **3 个内置 Agent**：`zf.core/orchestrator`（`allow_shell: false` 走 `zf-only`、`allow_file_write: false`）、`zf.core/worker`、`zf.core/studio-copilot`；
+- **3 个内置 Agent**：`zf.core/orchestrator`（`allow_shell: true`、`allow_file_write: true`）、`zf.core/worker`、`zf.core/studio-copilot`（`allow_shell: true`、`allow_file_write: true`）；
 - **3 个内置 Skill**：`zf-core`（L0 全员自动启用，≤350 词）、`zf-orchestrator`（L0 编排自动启用，≤450 词）、`zf-workflow-studio`（含 `references/dsl-spec.md` 与 `references/goal-to-workflow-patterns.md`）；
 - **4 个原生实时 Hook**：`zf hook pre-tool`、`zf hook session-start`、`zf hook stop`、`zf hook post-tool`。
 

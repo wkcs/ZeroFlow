@@ -28,7 +28,7 @@ pub enum AgentHookKind {
     Command,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentHookConfig {
     pub id: String,
     #[serde(default)]

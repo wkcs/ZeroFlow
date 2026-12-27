@@ -176,6 +176,7 @@ export function InlineAgentDrawer({
     }
     setSaving(true);
     try {
+      // 写入内置功能 Hook，并保留来源 Agent 其余有效的 Hook（审计遥测与自定义命令 Hook）；空 Hook 不写入
       const hooks: AgentHookConfig[] = [
         ...MANDATORY_HOOK_DEFS.map((d) => ({
           id: d.id,
@@ -186,6 +187,14 @@ export function InlineAgentDrawer({
           timeout_ms: null,
           enabled: true,
         })),
+        ...(sourceAgent?.hooks ?? [])
+          .filter(
+            (h) =>
+              h.id.trim() &&
+              h.command.trim() &&
+              !MANDATORY_HOOK_DEFS.some((d) => d.id === h.id)
+          )
+          .map((h) => ({ ...h })),
       ];
       const input: AgentProfileInput = {
         id: cleanId,

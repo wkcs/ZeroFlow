@@ -15,7 +15,7 @@
 | **MCP** | **`zeroflow-ui`（`zf ui-mcp`）**：仅 3 个全员通用强 UI 阻塞交互工具（`zf_ask`、`zf_review_request`、`zf_permission_request`），无角色差异、无需裁剪（支持 MCP 的 Runtime 默认注入；Cursor CLI 回退同源 CLI） | 第三方外部 MCP Server（如 GitHub、Jira、数据库、浏览器等，经 `resolved_mcps` 正常托管） |
 | **Hook** | **`zf hook` 原生实时钩子（4 事件）**：<br>- `pre-tool`（禁原生 Ask + 精准保护 `.zeroflow/` + **`allow_shell=false` 时的 `zf-only` 词法白名单** + 可选禁原生子代理 + 转发 ZPF Hook）<br>- `session-start`（启动/恢复/压缩后轻量激活核心协议与节点状态）<br>- `stop`（退出前检查是否已通过 `zf node finish`，活跃审批挂起时放行）<br>- `post-tool`（旁路错误审计） | 插件或 Agent 自定义的 `custom_hooks`（如 Lint、安全扫描、格式校验） |
 | **Skill** | `zf-core`（≤350 词，**所有 Agent 默认启用**）<br>`zf-orchestrator`（≤450 词，**所有编排角色默认启用**）<br>`zf-workflow-studio`（编排工坊设计期专用，含 `references/dsl-spec.md` 与 `references/goal-to-workflow-patterns.md`） | 领域工程方法论 Skill（如官方研发插件包提供的 `sp-brainstorming`、`sp-test-driven-development`、`sp-code-review`、`sp-systematic-debugging` 等） |
-| **Agent** | `zf.core/orchestrator`（统一编排 Agent，`allow_shell: false` 走 `zf-only` + `allow_file_write: false`）<br>`zf.core/worker`（极简通用兜底执行 Agent）<br>`zf.core/studio-copilot`（编排工坊内置工作流设计助手） | 所有领域角色 Agent（如 `analyst`、`architect`、`planner`、`developer`、`reviewer`、`tester`、运维/数据/文档专家等） |
+| **Agent** | `zf.core/orchestrator`（统一编排 Agent，`allow_shell: true` + `allow_file_write: true`）<br>`zf.core/worker`（极简通用兜底执行 Agent）<br>`zf.core/studio-copilot`（编排工坊内置工作流设计助手） | 所有领域角色 Agent（如 `analyst`、`architect`、`planner`、`developer`、`reviewer`、`tester`、运维/数据/文档专家等） |
 | **Templates / Workflows** | **无**（Core 不内置任何行业文档模板或行业工作流） | 官方预置插件包（`official-feature-delivery.zfw`、`official-hotfix-triage.zfw`）与社区/团队工作流包 |
 
 ---
@@ -55,9 +55,9 @@ tools_policy:
 
 | ID | 角色名称 | `role_kind` | 工具策略 | 核心职责与设计说明 |
 | --- | --- | --- | --- | --- |
-| `zf.core/orchestrator` | **统一编排 Agent** | `orchestrator` | `allow_shell: false`（`zf-only`）<br>`allow_file_write: false` | 通过 `zf flow status` 返回的 `caller.scope` 自动确定权限边界：<br>- `scope == null`（顶层总编排）：管理顶层节点、作为人类主对话入口，审阅子节点 `.zf-completion.md` 后自主决策 `zf node accept` 或 `zf node rework`，终结 `end` 后调用 `zf flow archive` 归档；<br>- `scope == "<wf_key>"`（子工作流编排）：严格隔离在 `<scope>/*` 内，对 `dynamic: true` 执行 `zf dynamic expand`，内部收敛后通过 **`zf node finish`** 触发递归检查并向直接上级提交标准完成交付件。 |
+| `zf.core/orchestrator` | **统一编排 Agent** | `orchestrator` | `allow_shell: true`<br>`allow_file_write: true` | 通过 `zf flow status` 返回的 `caller.scope` 自动确定权限边界：<br>- `scope == null`（顶层总编排）：管理顶层节点、作为人类主对话入口，审阅子节点 `.zf-completion.md` 后自主决策 `zf node accept` 或 `zf node rework`，终结 `end` 后调用 `zf flow archive` 归档；<br>- `scope == "<wf_key>"`（子工作流编排）：严格隔离在 `<scope>/*` 内，对 `dynamic: true` 执行 `zf dynamic expand`，内部收敛后通过 **`zf node finish`** 触发递归检查并向直接上级提交标准完成交付件。 |
 | `zf.core/worker` | **通用执行 Agent** | `executor` | `allow_shell: true`<br>`allow_file_write: true` | 未指定领域 Agent 时的开箱兜底角色：运行 `zf context` 理解目标与交付件要求 → 完成任务 → `zf artifact register` 登记 →（如需审核）主动调用 `zf_review_request` → 调用 `zf node finish` 触发完成检查并产出标准完成交付件。 |
-| `zf.core/studio-copilot` | **编排工坊助手** | `orchestrator` | `allow_shell: false`（`zf-only`）<br>`allow_file_write: true` | 运行在 ZeroFlow 内置编排工作区，持有 `zf-workflow-studio` 技能，使用 `zf wf *` CLI（`init`/`inspect`/`assets`/`node`/`edge`/`lint`/`dry-run`）协助用户将日常工作快速落地为可校验的 `zeroflow/v1` 工作流。 |
+| `zf.core/studio-copilot` | **编排工坊助手** | `orchestrator` | `allow_shell: true`<br>`allow_file_write: true` | 运行在 ZeroFlow 内置编排工作区，持有 `zf-workflow-studio` 技能，使用 `zf wf *` CLI（`init`/`inspect`/`assets`/`node`/`edge`/`lint`/`dry-run`）协助用户将日常工作快速落地为可校验的 `zeroflow/v1` 工作流。 |
 
 ### 2.4 自定义 Agent 系统提示词自动追加协议（`<zeroflow_node_contract>`）
 

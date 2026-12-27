@@ -1868,8 +1868,8 @@ const state: {
       ],
       cli_tools: ["zf"],
       tools_policy: {
-        allow_shell: false,
-        allow_file_write: false,
+        allow_shell: true,
+        allow_file_write: true,
         worktree_isolation: null,
         disallowed_tools: [],
       },
@@ -3253,8 +3253,13 @@ export const mockBackend = {
   saveAgent: async (input: AgentProfileInput): Promise<AgentProfile> => {
     const now = new Date().toISOString();
     const existing = state.agents.find((a) => a.id === input.id);
+    // 仅清理空命令的无效 Hook，保留内置功能 Hook（含审计遥测）与自定义命令 Hook
+    const hooks = (input.hooks ?? []).filter(
+      (h) => h.id.trim() && h.command.trim()
+    );
     const rec: AgentProfile = {
       ...input,
+      hooks,
       source: existing?.source ?? "custom",
       created_at: existing?.created_at ?? now,
       updated_at: now,
@@ -3293,7 +3298,10 @@ export const mockBackend = {
           ...(ws?.hooks ?? []),
         ])
       ),
-      custom_hooks: agent?.hooks.filter((h) => h.kind === "command") ?? [],
+      custom_hooks:
+        agent?.hooks.filter(
+          (h) => h.kind === "command" && h.id.trim() && h.command.trim()
+        ) ?? [],
       mcp: Array.from(new Set(["zeroflow-ui", ...(ws?.mcps ?? []), ...(agent?.mcps ?? [])])),
       cli: Array.from(new Set(["zf", ...(ws?.cli_tools ?? []), ...(agent?.cli_tools ?? [])])),
       env: { ...(ws?.env ?? {}), ...(agent?.env ?? {}) },
