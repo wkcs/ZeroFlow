@@ -124,13 +124,13 @@ fn test_serial_lock() -> &'static tokio::sync::Mutex<()> {
 }
 
 fn reset_harness() {
-    let mut guard = harness().lock().unwrap();
+    let mut guard = harness().lock().unwrap_or_else(|e| e.into_inner());
     guard.calls.clear();
     guard.scripts.clear();
 }
 
 fn push_action(runtime_id: &str, action: StubAction) {
-    let mut guard = harness().lock().unwrap();
+    let mut guard = harness().lock().unwrap_or_else(|e| e.into_inner());
     guard
         .scripts
         .entry(runtime_id.to_string())
@@ -139,13 +139,17 @@ fn push_action(runtime_id: &str, action: StubAction) {
 }
 
 fn recorded_calls() -> Vec<RecordedCall> {
-    harness().lock().unwrap().calls.clone()
+    harness()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .calls
+        .clone()
 }
 
 fn pop_action(runtime_id: &str) -> Option<StubAction> {
     harness()
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .scripts
         .get_mut(runtime_id)
         .and_then(|q| q.pop_front())
@@ -160,7 +164,7 @@ fn record_call(runtime_id: &str, req: &ExecRequest) {
         .map(|e| PathBuf::from(&e.value).join("handoff-transcript.md").exists())
         .unwrap_or(false);
 
-    let mut guard = harness().lock().unwrap();
+    let mut guard = harness().lock().unwrap_or_else(|e| e.into_inner());
     guard.calls.push(RecordedCall {
         runtime_id: runtime_id.to_string(),
         resume_session_id: req.resume_session_id.clone(),

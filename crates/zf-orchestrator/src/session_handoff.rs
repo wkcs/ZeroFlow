@@ -13,6 +13,11 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use zf_store::{HandoffReason, TranscriptItemRecord};
 
+/// 交接对话条目中表示人类用户的标准角色标识。
+pub const HANDOFF_ROLE_HUMAN: &str = "human";
+/// 交接对话条目中表示智能体助手的标准角色标识。
+pub const HANDOFF_ROLE_ASSISTANT: &str = "assistant";
+
 /// 内联交接块中用于延迟替换为规范化快照绝对路径的占位符。
 pub const HANDOFF_SNAPSHOT_PATH_PLACEHOLDER: &str = "{{ZF_HANDOFF_SNAPSHOT_PATH}}";
 
@@ -636,10 +641,14 @@ pub fn normalize_subagent_transcript(items: &[TranscriptItemRecord]) -> (Vec<Han
     (turns, latest_id)
 }
 
+fn is_human_role(role: &str) -> bool {
+    matches!(role, HANDOFF_ROLE_HUMAN | "user")
+}
+
 fn role_label(role: &str) -> &str {
     match role {
-        "human" => "用户",
-        "assistant" => "助手",
+        HANDOFF_ROLE_HUMAN | "user" => "用户",
+        HANDOFF_ROLE_ASSISTANT => "助手",
         "system" => "系统",
         "tool" => "工具",
         "approval_result" => "审批裁决",
@@ -823,9 +832,12 @@ pub fn build_handoff_payload(input: &BuildHandoffInput<'_>) -> Option<PreparedHa
         .saturating_sub(tool_bytes_used);
 
     // 4. 优先级 0 锁定：首条 human + 最新 human + 最新 assistant
-    let first_human = input.turns.iter().position(|t| t.role == "human");
-    let latest_human = input.turns.iter().rposition(|t| t.role == "human");
-    let latest_assistant = input.turns.iter().rposition(|t| t.role == "assistant");
+    let first_human = input.turns.iter().position(|t| is_human_role(&t.role));
+    let latest_human = input.turns.iter().rposition(|t| is_human_role(&t.role));
+    let latest_assistant = input
+        .turns
+        .iter()
+        .rposition(|t| t.role == HANDOFF_ROLE_ASSISTANT);
 
     let mut priority_order: Vec<usize> = Vec::new();
     let mut seen_idx: HashSet<usize> = HashSet::new();

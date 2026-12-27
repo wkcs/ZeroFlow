@@ -983,6 +983,8 @@ mod tests {
         assert!(handoff.contains("安全审计节点"));
         assert!(handoff.contains("性能压测节点"));
         assert!(handoff.contains("Demo"));
+        assert!(handoff.contains("[用户]"));
+        assert!(!handoff.contains("[user]"));
 
         let sw = ctx_codex
             .runtime_switch
@@ -1306,7 +1308,7 @@ fn load_studio_copilot_history(session_dir: &Path) -> (Vec<HandoffTurn>, i64) {
         if !entry.user_message.trim().is_empty() {
             turns.push(HandoffTurn {
                 seq: entry.seq,
-                role: "user".into(),
+                role: zf_orchestrator::session_handoff::HANDOFF_ROLE_HUMAN.into(),
                 text: entry.user_message,
                 attachments: Vec::new(),
                 tools: Vec::new(),
@@ -1316,7 +1318,7 @@ fn load_studio_copilot_history(session_dir: &Path) -> (Vec<HandoffTurn>, i64) {
         if !entry.assistant_reply.trim().is_empty() || !entry.tool_calls.is_empty() {
             turns.push(HandoffTurn {
                 seq: entry.seq,
-                role: "assistant".into(),
+                role: zf_orchestrator::session_handoff::HANDOFF_ROLE_ASSISTANT.into(),
                 text: entry.assistant_reply,
                 attachments: Vec::new(),
                 tools: entry.tool_calls,
@@ -2106,14 +2108,16 @@ async fn execute_copilot_runtime_once(
         Err(_) => None,
     };
 
-    // 清理活跃句柄并暂存最新 vendor_session_id
+    // 清理活跃句柄；仅在本轮正常完成时回写内存 vendor_session_id，与磁盘 Consume-on-Accept 语义一致
     {
         let mut map = sessions.lock().await;
         if let Some(entry) = map.get_mut(session_id) {
             entry.active_cancel = None;
             entry.active_runtime_session = None;
-            if let Some(ref sid) = new_vendor_sid {
-                entry.vendor_session_id = Some(sid.clone());
+            if !interrupted && drain_error.is_none() && runtime_failure.is_none() {
+                if let Some(ref sid) = new_vendor_sid {
+                    entry.vendor_session_id = Some(sid.clone());
+                }
             }
         }
     }
