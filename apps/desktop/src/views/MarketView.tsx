@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import yaml from "js-yaml";
 import {
+  AlertTriangle,
   BookOpen,
   Bot,
   FileCode2,
@@ -40,11 +41,13 @@ import {
   Badge,
   Button,
   Card,
+  Checkbox,
   CodeBlock,
   EmptyState,
   HorizontalScrollStrip,
   ListItem,
   Modal,
+  NoticeBanner,
   Panel,
   PanelBody,
   PanelHeader,
@@ -54,11 +57,14 @@ import {
   toast,
 } from "../components/ui";
 import { useI18n } from "../i18n";
+import { getSessionDisplayTitle } from "../utils/sessionTitle";
 import type {
   AgentProfile,
   AssetMarketCatalog,
   AssetPluginSummary,
   AssetWorkflow,
+  FlowOverview,
+  FlowRecord,
   RuntimeView,
   SharedMcpServer,
   SharedSkill,
@@ -90,6 +96,56 @@ interface Props {
 }
 
 type WorkflowPreviewTab = "graph" | "detail" | "yaml";
+
+// 已进入终态的工作流终止状态（不再存在运行中任务）
+const ENDED_FLOW_STATUSES = new Set(["completed", "archived", "failed", "cancelled"]);
+
+/** 取工作流 ID 的全部匹配候选（含去掉命名空间后的本地 ID） */
+function workflowIdCandidates(wf: AssetWorkflow): string[] {
+  const keys = new Set<string>();
+  for (const raw of [wf.id, wf.local_id]) {
+    const value = (raw || "").trim();
+    if (!value) continue;
+    keys.add(value);
+    const sep = value.indexOf(":");
+    if (sep >= 0) {
+      const local = value.slice(sep + 1).trim();
+      if (local) keys.add(local);
+    }
+  }
+  return Array.from(keys);
+}
+
+/** 判断任务（Flow）是否正引用指定工作流（ID 与版本同时匹配） */
+function flowUsesWorkflow(flow: FlowRecord, wf: AssetWorkflow): boolean {
+  const flowWfId = (flow.workflow_id || "").trim();
+  if (!flowWfId) return false;
+  const candidates = workflowIdCandidates(wf);
+  const sep = flowWfId.indexOf(":");
+  const bareFlowWfId = sep >= 0 ? flowWfId.slice(sep + 1).trim() : flowWfId;
+  if (!candidates.includes(flowWfId) && !candidates.includes(bareFlowWfId)) {
+    return false;
+  }
+  const flowVer = (flow.workflow_version || "").trim();
+  const wfVer = (wf.version || "").trim();
+  return !flowVer || !wfVer || flowVer === wfVer;
+}
+
+/** 任务是否仍未结束（可能仍在使用工作流运行） */
+function isFlowUnfinished(o: FlowOverview): boolean {
+  return !ENDED_FLOW_STATUSES.has(o.flow.status);
+}
+
+/** 任务是否处于运行态 */
+function isFlowRunning(o: FlowOverview): boolean {
+  return (
+    o.flow.status === "running" ||
+    o.flow.status === "waiting_approval" ||
+    o.orchestrator_busy ||
+    o.running_nodes > 0 ||
+    o.active_nodes.length > 0
+  );
+}
 
 interface WorkflowSummaryStats {
   taskCount: number;
@@ -334,6 +390,11 @@ export function MarketView({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [wfPreviewTab, setWfPreviewTab] = useState<WorkflowPreviewTab>("graph");
   const [deleteTarget, setDeleteTarget] = useState<AssetWorkflow | null>(null);
+  // 删除自定义工作流前的二次确认状态（受影响任务检查 + 勾选确认）
+  const [deleteRelatedFlows, setDeleteRelatedFlows] = useState<FlowOverview[]>([]);
+  const [deleteImpactLoading, setDeleteImpactLoading] = useState(false);
+  const [deleteAcknowledged, setDeleteAcknowledged] = useState(false);
+  const deleteCheckReqRef = useRef(0);
   const previewReqIdRef = useRef(0);
   const previewCacheRef = useRef<
     Map<
@@ -478,8 +539,48 @@ export function MarketView({
   const resolvedOrchAgent = resolveAgentProfile(agents, orchAgentRef);
   const orchAgentNorm = normalizeAgentId(orchAgentRef);
 
+  const closeDeleteModal = useCallback(() => {
+    deleteCheckReqRef.current += 1;
+    setDeleteTarget(null);
+    setDeleteRelatedFlows([]);
+    setDeleteImpactLoading(false);
+    setDeleteAcknowledged(false);
+  }, []);
+
+  // 点击删除时先检索仍在使用该工作流的未结束任务，供弹窗风险提示与二次确认
+  const handleRequestDelete = useCallback((wf: AssetWorkflow) => {
+    const reqId = ++deleteCheckReqRef.current;
+    setDeleteTarget(wf);
+    setDeleteAcknowledged(false);
+    setDeleteRelatedFlows([]);
+    setDeleteImpactLoading(true);
+    void api
+      .listAllFlowsOverview()
+      .then((list) => {
+        if (deleteCheckReqRef.current !== reqId) return;
+        const related = list
+          .filter((o) => isFlowUnfinished(o) && flowUsesWorkflow(o.flow, wf))
+          .sort((a, b) => {
+            const runDiff = Number(isFlowRunning(b)) - Number(isFlowRunning(a));
+            if (runDiff !== 0) return runDiff;
+            return (
+              (Date.parse(b.flow.updated_at || b.flow.created_at) || 0) -
+              (Date.parse(a.flow.updated_at || a.flow.created_at) || 0)
+            );
+          });
+        setDeleteRelatedFlows(related);
+      })
+      .catch(() => {
+        if (deleteCheckReqRef.current === reqId) setDeleteRelatedFlows([]);
+      })
+      .finally(() => {
+        if (deleteCheckReqRef.current === reqId) setDeleteImpactLoading(false);
+      });
+  }, []);
+
   const handleConfirmDelete = async () => {
-    if (!deleteTarget) return;
+    if (!deleteTarget || !deleteAcknowledged) return;
+    const targetLabel = `${deleteTarget.id}@${deleteTarget.version}`;
     try {
       await api.marketDeleteWorkflow(deleteTarget.id, deleteTarget.version);
       previewCacheRef.current.delete(deleteTarget.entry_key);
@@ -487,12 +588,12 @@ export function MarketView({
         setPreviewWfKey("");
         setPreviewData(null);
       }
-      setDeleteTarget(null);
+      closeDeleteModal();
       await onRefreshAssets();
-      toast.ok(`已删除自定义工作流 ${deleteTarget.id}@${deleteTarget.version}`);
+      toast.ok(`已删除自定义工作流 ${targetLabel}`);
     } catch (e) {
       toast.err(`删除失败：${String(e)}`);
-      setDeleteTarget(null);
+      closeDeleteModal();
     }
   };
 
@@ -629,7 +730,7 @@ export function MarketView({
                             size="icon"
                             title="删除"
                             aria-label="删除"
-                            onClick={() => setDeleteTarget(w)}
+                            onClick={() => handleRequestDelete(w)}
                           >
                             <Trash2 size={13} strokeWidth={1.5} />
                           </Button>
@@ -895,29 +996,78 @@ export function MarketView({
         )}
       </div>
 
-      {/* 删除自定义工作流确认 */}
+      {/* 删除自定义工作流二次确认 */}
       <Modal
         open={Boolean(deleteTarget)}
-        onClose={() => setDeleteTarget(null)}
+        onClose={closeDeleteModal}
         title="删除自定义工作流"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setDeleteTarget(null)}>
+            <Button variant="ghost" onClick={closeDeleteModal}>
               {t("common.cancel")}
             </Button>
-            <Button variant="danger" onClick={() => void handleConfirmDelete()}>
+            <Button
+              variant="danger"
+              disabled={deleteImpactLoading || !deleteAcknowledged}
+              onClick={() => void handleConfirmDelete()}
+            >
               {t("common.delete")}
             </Button>
           </>
         }
       >
-        <div style={{ fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
-          确定删除自定义工作流{" "}
-          <strong className="zf-mono">
-            {deleteTarget?.id}@{deleteTarget?.version}
-          </strong>
-          ？
-        </div>
+        {(() => {
+          const runningFlows = deleteRelatedFlows.filter(isFlowRunning);
+          const previewTitles = deleteRelatedFlows
+            .slice(0, 3)
+            .map((o) => getSessionDisplayTitle(o.flow));
+          const moreCount = deleteRelatedFlows.length - previewTitles.length;
+          return (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div style={{ fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
+                确定删除自定义工作流{" "}
+                <strong className="zf-mono">
+                  {deleteTarget?.id}@{deleteTarget?.version}
+                </strong>
+                ？删除后该工作流模板将从资产中心永久移除，且不可恢复。
+              </div>
+              {deleteImpactLoading ? (
+                <div style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-muted)" }}>
+                  正在检查仍在使用该工作流的任务…
+                </div>
+              ) : deleteRelatedFlows.length > 0 ? (
+                <>
+                  <NoticeBanner
+                    tone="warn"
+                    icon={<AlertTriangle size={14} strokeWidth={1.5} />}
+                  >
+                    {runningFlows.length > 0
+                      ? `检测到 ${runningFlows.length} 个任务正在使用该工作流运行`
+                      : `检测到 ${deleteRelatedFlows.length} 个未结束任务仍在使用该工作流`}
+                    ：{previewTitles.join("、")}
+                    {moreCount > 0 ? ` 等 ${deleteRelatedFlows.length} 个任务` : ""}
+                    。删除模板不会中断已启动的任务，但之后将无法再基于该模板启动新任务。
+                  </NoticeBanner>
+                  <Checkbox
+                    checked={deleteAcknowledged}
+                    onChange={setDeleteAcknowledged}
+                    label={
+                      runningFlows.length > 0
+                        ? `我已知晓有 ${runningFlows.length} 个任务正在使用该工作流运行，仍要删除`
+                        : "我已知晓仍有未结束任务关联该工作流，仍要删除"
+                    }
+                  />
+                </>
+              ) : (
+                <Checkbox
+                  checked={deleteAcknowledged}
+                  onChange={setDeleteAcknowledged}
+                  label="我已知晓：删除后不可恢复"
+                />
+              )}
+            </div>
+          );
+        })()}
       </Modal>
     </div>
   );

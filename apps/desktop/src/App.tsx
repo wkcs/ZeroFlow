@@ -3,6 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
+  AlertTriangle,
   Archive,
   ArchiveRestore,
   Blocks,
@@ -51,6 +52,7 @@ import {
   Input,
   Kbd,
   Modal,
+  NoticeBanner,
   Select,
   TitlebarSlotProvider,
   ToastHost,
@@ -99,6 +101,9 @@ type Tab = "tower" | "flow" | "approvals" | "ops" | "studio" | "market" | "setti
 const ONBOARDING_DISMISSED_KEY = "zeroflow.onboarding.dismissed.v4";
 
 const DEFAULT_VISIBLE_SESSIONS = 6;
+
+// 工作流会话已进入终态、不再存在运行中任务的状态集合
+const FLOW_ENDED_STATUSES = new Set(["completed", "archived", "failed", "cancelled"]);
 
 function compareSemverDesc(a: string, b: string): number {
   const pa = a.split(".").map((x) => Number.parseInt(x, 10) || 0);
@@ -250,6 +255,8 @@ export function App() {
     workspaceId: string;
     flow: FlowRecord;
   } | null>(null);
+  // 删除运行中/未结束工作流会话时的二次确认勾选状态
+  const [deleteFlowAcknowledged, setDeleteFlowAcknowledged] = useState(false);
 
   const overviewByFlowId = useMemo(() => {
     const map = new Map<string, FlowOverview>();
@@ -258,6 +265,42 @@ export function App() {
     }
     return map;
   }, [flowOverviews]);
+
+  const closeDeleteFlowModal = useCallback(() => {
+    setDeleteFlowTarget(null);
+    setDeleteFlowAcknowledged(false);
+  }, []);
+
+  // 删除会话弹窗的运行态判定：存在活跃节点、编排繁忙或待审批即视为运行中
+  const deleteFlowOverview = deleteFlowTarget
+    ? overviewByFlowId.get(deleteFlowTarget.flow.flow_id) ?? null
+    : null;
+  const deleteFlowRunning = Boolean(
+    deleteFlowTarget &&
+      (deleteFlowTarget.flow.status === "running" ||
+        deleteFlowTarget.flow.status === "waiting_approval" ||
+        deleteFlowOverview?.orchestrator_busy ||
+        (deleteFlowOverview?.active_nodes.length ?? 0) > 0 ||
+        (deleteFlowOverview?.running_nodes ?? 0) > 0 ||
+        (deleteFlowOverview?.pending_approvals ?? 0) > 0)
+  );
+  const deleteFlowUnfinished = Boolean(
+    deleteFlowTarget && !FLOW_ENDED_STATUSES.has(deleteFlowTarget.flow.status)
+  );
+  const deleteFlowNeedsAck = deleteFlowRunning || deleteFlowUnfinished;
+  const deleteFlowActiveSummary = (() => {
+    if (!deleteFlowRunning) return "";
+    const parts: string[] = [];
+    const busyNodes = Math.max(
+      deleteFlowOverview?.active_nodes.length ?? 0,
+      deleteFlowOverview?.running_nodes ?? 0
+    );
+    if (busyNodes > 0) parts.push(`${busyNodes} 个活跃任务`);
+    if (deleteFlowOverview?.orchestrator_busy) parts.push("编排会话进行中");
+    const pending = deleteFlowOverview?.pending_approvals ?? 0;
+    if (pending > 0) parts.push(`${pending} 项待审批`);
+    return parts.length > 0 ? `（${parts.join(" · ")}）` : "";
+  })();
 
   const sortedMarketEntries = useMemo(() => {
     return [...marketEntries].sort((a, b) => {
@@ -771,6 +814,8 @@ export function App() {
 
   const handleConfirmDeleteSession = async () => {
     if (!deleteFlowTarget) return;
+    // 运行中/未结束的工作流会话必须勾选二次确认后才可删除
+    if (deleteFlowNeedsAck && !deleteFlowAcknowledged) return;
     const { workspaceId, flow } = deleteFlowTarget;
     try {
       await api.deleteFlow(workspaceId, flow.flow_id);
@@ -779,11 +824,11 @@ export function App() {
         const nextFlow = updated.find((f) => f.status !== "archived") ?? updated[0] ?? null;
         setActiveFlowId(nextFlow?.flow_id ?? null);
       }
-      setDeleteFlowTarget(null);
+      closeDeleteFlowModal();
       toast.ok("已删除会话");
     } catch (e) {
       toast.err(String(e));
-      setDeleteFlowTarget(null);
+      closeDeleteFlowModal();
     }
   };
 
@@ -1217,6 +1262,7 @@ export function App() {
                                         aria-label={t("nav.deleteSession")}
                                         onClick={(e) => {
                                           e.stopPropagation();
+                                          setDeleteFlowAcknowledged(false);
                                           setDeleteFlowTarget({ workspaceId: ws.id, flow });
                                         }}
                                       >
@@ -1672,28 +1718,54 @@ export function App() {
         />
       </Modal>
 
-      {/* 删除会话确认 Modal */}
+      {/* 删除会话确认 Modal（运行中的工作流需二次确认） */}
       <Modal
         open={deleteFlowTarget !== null}
-        onClose={() => setDeleteFlowTarget(null)}
-        title="删除会话"
+        onClose={closeDeleteFlowModal}
+        title={deleteFlowRunning ? "删除运行中的工作流" : "删除会话"}
         footer={
           <>
-            <Button variant="ghost" onClick={() => setDeleteFlowTarget(null)}>
+            <Button variant="ghost" onClick={closeDeleteFlowModal}>
               取消
             </Button>
-            <Button variant="danger" onClick={() => void handleConfirmDeleteSession()}>
-              确认删除
+            <Button
+              variant="danger"
+              disabled={deleteFlowNeedsAck && !deleteFlowAcknowledged}
+              onClick={() => void handleConfirmDeleteSession()}
+            >
+              {deleteFlowRunning ? "终止运行并删除" : "确认删除"}
             </Button>
           </>
         }
       >
-        <div style={{ fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
-          删除会话{" "}
-          <strong>
-            {deleteFlowTarget ? getSessionDisplayTitle(deleteFlowTarget.flow) : ""}
-          </strong>{" "}
-          及关联交付记录？此操作不可撤销。
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
+            删除会话{" "}
+            <strong>
+              {deleteFlowTarget ? getSessionDisplayTitle(deleteFlowTarget.flow) : ""}
+            </strong>{" "}
+            及关联交付记录？此操作不可撤销。
+          </div>
+          {deleteFlowRunning ? (
+            <NoticeBanner tone="warn" icon={<AlertTriangle size={14} strokeWidth={1.5} />}>
+              该工作流正在运行{deleteFlowActiveSummary}。删除将立即终止正在运行的任务，并永久清除全部节点任务、对话记录、交付物与审批记录。
+            </NoticeBanner>
+          ) : deleteFlowUnfinished ? (
+            <NoticeBanner tone="warn" icon={<AlertTriangle size={14} strokeWidth={1.5} />}>
+              该工作流尚未结束，删除后全部节点任务、对话记录、交付物与审批记录将被永久清除。
+            </NoticeBanner>
+          ) : null}
+          {deleteFlowNeedsAck && (
+            <Checkbox
+              checked={deleteFlowAcknowledged}
+              onChange={setDeleteFlowAcknowledged}
+              label={
+                deleteFlowRunning
+                  ? "我已知晓：删除将立即终止正在运行的任务并永久清除全部记录"
+                  : "我已知晓：删除后不可恢复"
+              }
+            />
+          )}
         </div>
       </Modal>
 
