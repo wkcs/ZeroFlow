@@ -143,6 +143,7 @@ export function WindowTitleBar({
         focused ? "" : "is-unfocused",
         reserveMacTrafficLights ? "is-mac-overlay" : "",
         fullscreen ? "is-fullscreen" : "",
+        sidebarCollapsed ? "is-sidebar-collapsed" : "",
         hasCustom ? "has-custom-slot" : "",
       ]
         .filter(Boolean)

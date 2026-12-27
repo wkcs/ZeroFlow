@@ -30,7 +30,7 @@
   border-bottom: 1px solid var(--zf-border-subtle);
 }
 
-/* 固定与侧栏等宽的品牌与抽屉控制槽位（不随下方抽屉收起而变化） */
+/* 与侧栏同宽的品牌与抽屉控制槽位：宽度随侧栏展开/收起联动，保证顶栏插槽与下方主栏逐像素对齐 */
 .zf-titlebar-brand-slot {
   width: var(--zf-sidebar-w);
   height: 100%;
@@ -41,11 +41,35 @@
   gap: 8px;
   padding: 0 10px 0 14px;
   border-right: 1px solid var(--zf-border-subtle);
+  overflow: hidden;
+  transition: width 180ms var(--zf-ease);
 }
 
 /* macOS 原生 Overlay 红绿灯安全区：红绿灯(16..68pt) + 22pt 呼吸间距 */
 .zf-titlebar.is-mac-overlay:not(.is-fullscreen) .zf-titlebar-brand-slot {
   padding-left: 90px;
+}
+
+/* macOS Tauri 收起侧栏时，窄轨需同时容纳红绿灯(16..68pt)与展开按钮，并保持顶栏槽位与侧栏列等宽 */
+[data-os="macos"] .zf-window-frame.is-tauri {
+  --zf-sidebar-collapsed-w: 108px;
+}
+
+/* 侧栏收起态：品牌槽收窄为与侧栏同宽的图标轨，隐藏品牌只保留抽屉展开按钮 */
+.zf-titlebar.is-sidebar-collapsed .zf-titlebar-brand-slot {
+  width: var(--zf-sidebar-collapsed-w);
+  padding: 0;
+  justify-content: center;
+}
+
+.zf-titlebar.is-sidebar-collapsed .zf-titlebar-brand {
+  display: none;
+}
+
+/* macOS Overlay 收起态：红绿灯占据窄轨左侧，展开按钮靠右停放在安全区内 */
+.zf-titlebar.is-mac-overlay:not(.is-fullscreen).is-sidebar-collapsed .zf-titlebar-brand-slot {
+  padding: 0 8px 0 0;
+  justify-content: flex-end;
 }
 
 .zf-titlebar-brand {
@@ -2332,7 +2356,7 @@
 
 .zf-studio-canvas-col {
   flex: 1 1 0;
-  min-width: 360px;
+  min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -2342,7 +2366,7 @@
 
 .zf-studio-inspector-col {
   flex-shrink: 0;
-  min-width: 300px;
+  min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -10077,10 +10101,10 @@ button.zf-telemetry-cell:hover {
   pointer-events: none;
 }
 
-/* 中栏：对话主区域 */
+/* 中栏：对话主区域（最小宽度由 JS 分栏区间统一约束，避免窄窗口下把右栏顶出视口） */
 .zf-flow-chat-pane {
   flex: 1 1 0;
-  min-width: 340px;
+  min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
