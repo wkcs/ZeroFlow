@@ -82,6 +82,7 @@ pub struct HookEnvContext {
     pub stage_dir: Option<PathBuf>,
     pub flow_id: Option<String>,
     pub node_id: Option<String>,
+    pub forbidden_write_paths: Vec<String>,
     pub rule_opts: PreToolRuleOptions,
     pub runtime: HookRuntimeDialect,
 }
@@ -105,6 +106,9 @@ impl HookEnvContext {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let forbidden_write_paths = parse_forbidden_write_paths_env(
+            std::env::var("ZF_FORBIDDEN_WRITE_PATHS").ok().as_deref(),
+        );
         let runtime = HookRuntimeDialect::from_env();
 
         Self {
@@ -114,6 +118,7 @@ impl HookEnvContext {
             stage_dir,
             flow_id: std::env::var("ZF_FLOW_ID").ok(),
             node_id: std::env::var("ZF_NODE_ID").ok(),
+            forbidden_write_paths: forbidden_write_paths.clone(),
             rule_opts: PreToolRuleOptions {
                 workspace_root,
                 disallow_native_ask,
@@ -122,11 +127,24 @@ impl HookEnvContext {
                 allow_shell,
                 zf_bin,
                 protect_secrets,
-                forbidden_write_paths: Vec::new(),
+                forbidden_write_paths,
             },
             runtime,
         }
     }
+}
+
+/// 从 `ZF_FORBIDDEN_WRITE_PATHS` 环境变量值反序列化禁止写入路径列表（解析失败时优雅回退空列表）。
+fn parse_forbidden_write_paths_env(raw: Option<&str>) -> Vec<String> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(text)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 fn env_bool(key: &str, default: bool) -> bool {
@@ -695,6 +713,7 @@ mod tests {
             stage_dir: None,
             flow_id: Some("f1".into()),
             node_id: Some("n1".into()),
+            forbidden_write_paths: Vec::new(),
             rule_opts: PreToolRuleOptions {
                 workspace_root: Some(PathBuf::from("/ws")),
                 disallow_native_ask: true,
@@ -1108,5 +1127,74 @@ mod tests {
             HookRuntimeDialect::from_env_values(None, false),
             HookRuntimeDialect::Claude
         );
+    }
+
+    #[tokio::test]
+    async fn pre_tool_fast_path_enforces_forbidden_write_paths_from_env() {
+        // 解析函数容错验证：非法 JSON 与非数组优雅回退空列表，合法 JSON 数组去除空白项
+        assert!(parse_forbidden_write_paths_env(None).is_empty());
+        assert!(parse_forbidden_write_paths_env(Some("not-json")).is_empty());
+        assert!(parse_forbidden_write_paths_env(Some(r#"{"path":"docs/drafts"}"#)).is_empty());
+        assert_eq!(
+            parse_forbidden_write_paths_env(Some(r#"["docs/drafts", "  ", ".scratch/"]"#)),
+            vec!["docs/drafts", ".scratch/"]
+        );
+
+        // 通过 ZF_FORBIDDEN_WRITE_PATHS 注入本地零延迟快路径（不配置宿主 IPC），直接拦截受保护写入并放行非目标路径
+        std::env::set_var(
+            "ZF_FORBIDDEN_WRITE_PATHS",
+            r#"["docs/drafts",".scratch/"]"#,
+        );
+        let mut env = HookEnvContext::from_env(None, None);
+        std::env::remove_var("ZF_FORBIDDEN_WRITE_PATHS");
+        // 隔离外部环境可能存在的 socket/token 与运行时变量，确保完全运行在本地快路径
+        env.socket = None;
+        env.token = None;
+        env.workspace_root = Some(PathBuf::from("/ws"));
+        env.rule_opts.workspace_root = Some(PathBuf::from("/ws"));
+        env.runtime = HookRuntimeDialect::Claude;
+        assert_eq!(env.forbidden_write_paths, vec!["docs/drafts", ".scratch/"]);
+        assert_eq!(
+            env.rule_opts.forbidden_write_paths,
+            vec!["docs/drafts", ".scratch/"]
+        );
+
+        let deny_write = execute_hook_event(
+            HookEventKind::PreTool,
+            r#"{"tool_name":"Write","tool_input":{"file_path":"docs/drafts/spec.md","content":"hello"}}"#,
+            &env,
+        )
+        .await;
+        assert_eq!(
+            deny_write["hookSpecificOutput"]["permissionDecision"].as_str(),
+            Some("deny")
+        );
+
+        let deny_shell = execute_hook_event(
+            HookEventKind::PreTool,
+            r#"{"tool_name":"Bash","tool_input":{"command":"echo hi > .scratch/tmp.txt"}}"#,
+            &env,
+        )
+        .await;
+        assert_eq!(
+            deny_shell["hookSpecificOutput"]["permissionDecision"].as_str(),
+            Some("deny")
+        );
+
+        let allow_other = execute_hook_event(
+            HookEventKind::PreTool,
+            r#"{"tool_name":"Write","tool_input":{"file_path":"docs/drafts-guide.md","content":"ok"}}"#,
+            &env,
+        )
+        .await;
+        assert_eq!(allow_other, json!({}));
+
+        let allow_src = execute_hook_event(
+            HookEventKind::PreTool,
+            r#"{"tool_name":"Write","tool_input":{"file_path":"src/lib.rs","content":"fn main() {}"}}"#,
+            &env,
+        )
+        .await;
+        assert_eq!(allow_src, json!({}));
     }
 }

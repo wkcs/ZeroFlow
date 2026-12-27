@@ -813,7 +813,7 @@ pub fn shell_mutates_zeroflow(command: &str) -> bool {
 
 /// 判断 Shell 命令是否试图修改/创建/删除工作区内给定相对路径前缀下的文件或目录（无工作区根上下文版本）。
 ///
-/// 严格按路径段边界匹配（不误杀 `docs/superpowers-guide.md`），放行只读命令、heredoc 正文以及
+/// 严格按路径段边界匹配（不误杀 `docs/protected-guide.md`），放行只读命令、heredoc 正文以及
 /// 指向 `$ZF_STAGE_DIR` 等非目标路径的重定向。
 pub fn shell_mutates_rel_prefix(command: &str, rel_prefix: &str) -> bool {
     shell_mutates_rel_prefix_in_workspace(command, None, rel_prefix)
@@ -823,8 +823,8 @@ pub fn shell_mutates_rel_prefix(command: &str, rel_prefix: &str) -> bool {
 /// `workspace_root/<rel_prefix>` 目录树内的文件或目录。
 ///
 /// 当提供 `workspace_root` 时，绝对路径先经 `strip_workspace_prefix` 精确剥离工作区根，
-/// 既放行工作区外暂存目录（如 `/var/tmp/zf-stage-123/docs/superpowers/...`）及工作区内嵌套同名目录
-/// （如 `/ws/packages/foo/docs/superpowers/...`），又精准拦截 `/ws/docs/superpowers/...`。
+/// 既放行工作区外暂存目录（如 `/var/tmp/zf-stage-123/docs/drafts/...`）及工作区内嵌套同名目录
+/// （如 `/ws/packages/foo/docs/drafts/...`），又精准拦截 `/ws/docs/drafts/...`。
 pub fn shell_mutates_rel_prefix_in_workspace(
     command: &str,
     workspace_root: Option<&Path>,
@@ -845,7 +845,7 @@ pub fn shell_mutates_rel_prefix_in_workspace(
             if text_contains_prefix_boundary(seg_norm_lower, &needle) {
                 return true;
             }
-            // 若已 `cd` 进入受保护前缀的父目录（如 `cd docs`），内联脚本按剩余相对前缀（`superpowers`）匹配
+            // 若已 `cd` 进入受保护前缀的父目录（如 `cd docs`），内联脚本按剩余相对前缀（`drafts`）匹配
             if let ShellCwd::WorkspaceRel(cur) = cwd {
                 if !cur.is_empty()
                     && cur.len() < prefix_segs.len()
@@ -1065,7 +1065,7 @@ fn resolve_git_invocation<'a>(
     None
 }
 
-/// 检查命令参数本身或其 `key=value` 右侧值（如 `dd of=docs/superpowers/x`）是否命中受保护路径。
+/// 检查命令参数本身或其 `key=value` 右侧值（如 `dd of=docs/drafts/x`）是否命中受保护路径。
 fn token_matches_with_kv(
     token: &str,
     cwd: &ShellCwd,
@@ -1346,7 +1346,7 @@ fn token_targets_rel_prefix_with_cwd(
         return abs_path_targets_rel_prefix(&resolved, workspace_root, prefix_segs, win_abs);
     }
 
-    // 环境变量或家目录路径（如 `$ZF_STAGE_DIR/docs/superpowers/a.md`）不归属工作区相对前缀
+    // 环境变量或家目录路径（如 `$ZF_STAGE_DIR/docs/drafts/a.md`）不归属工作区相对前缀
     if clean.starts_with('$') || clean.starts_with('~') {
         return false;
     }
@@ -1385,7 +1385,7 @@ fn token_targets_rel_prefix_with_cwd(
 
 /// 在已转为 `/` 分隔且小写的文本中，按完整路径段边界检查是否出现 `needle`。
 ///
-/// 防止内联脚本写入 `docs/superpowers-guide.md` 时被 `docs/superpowers` 误杀，支持 JS 模板字符串反引号，
+/// 防止内联脚本写入 `docs/protected-guide.md` 时被 `docs/drafts` 误杀，支持 JS 模板字符串反引号，
 /// 且全程保证 UTF-8 字符边界安全。
 fn text_contains_prefix_boundary(text_norm_lower: &str, needle: &str) -> bool {
     if needle.is_empty() {

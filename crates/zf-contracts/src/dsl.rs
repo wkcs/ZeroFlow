@@ -1056,11 +1056,14 @@ pub fn validate_safe_rel_path(raw: &str) -> Result<(), DslError> {
     Ok(())
 }
 
-/// 校验工作流声明的禁止写入路径：必须是安全相对路径且至少包含 1 个有效路径段（禁止 `"."`）。
+/// 校验工作流声明的禁止写入路径：必须是安全相对路径、禁止连续斜杠空路径段，且至少包含 1 个有效路径段（禁止 `"."`）。
 pub fn validate_forbidden_write_path(raw: &str) -> Result<(), DslError> {
     let trimmed = raw.trim();
-    validate_safe_rel_path(trimmed)?;
+    validate_safe_rel_path(trimmed).map_err(|_| DslError::UnsafePath(raw.to_string()))?;
     let normalized = trimmed.replace('\\', "/");
+    if normalized.contains("//") {
+        return Err(DslError::UnsafePath(raw.to_string()));
+    }
     validate_safe_rel_path(&normalized).map_err(|_| DslError::UnsafePath(raw.to_string()))?;
     let has_normal = Path::new(&normalized)
         .components()
@@ -1939,6 +1942,24 @@ nodes:
             wf.security_floor.forbidden_write_paths
         );
         assert_eq!(reparsed.shared.custom_hooks.len(), 1);
+        let orig_design = wf.nodes.iter().find(|n| n.id == "design").unwrap();
+        let reparsed_design = reparsed.nodes.iter().find(|n| n.id == "design").unwrap();
+        assert_eq!(reparsed_design.custom_hooks.len(), 2);
+        assert_eq!(reparsed_design.custom_hooks.len(), orig_design.custom_hooks.len());
+        assert_eq!(reparsed_design.custom_hooks[0].id, "lint-after-write");
+        assert_eq!(reparsed_design.custom_hooks[0].kind, crate::agent::AgentHookKind::Command);
+        assert_eq!(reparsed_design.custom_hooks[0].event, "PostToolUse");
+        assert_eq!(reparsed_design.custom_hooks[0].matcher, "Write");
+        assert_eq!(reparsed_design.custom_hooks[0].command, "echo node-override");
+        assert_eq!(reparsed_design.custom_hooks[0].timeout_ms, Some(3000));
+        assert!(reparsed_design.custom_hooks[0].enabled);
+        assert_eq!(reparsed_design.custom_hooks[1].id, "design-stop");
+        assert_eq!(reparsed_design.custom_hooks[1].kind, crate::agent::AgentHookKind::Command);
+        assert_eq!(reparsed_design.custom_hooks[1].event, "Stop");
+        assert_eq!(reparsed_design.custom_hooks[1].matcher, "*");
+        assert_eq!(reparsed_design.custom_hooks[1].command, "echo done");
+        assert_eq!(reparsed_design.custom_hooks[1].timeout_ms, None);
+        assert!(reparsed_design.custom_hooks[1].enabled);
     }
 
     #[test]
@@ -2054,13 +2075,41 @@ nodes:
 "#;
         assert!(matches!(parse_workflow_yaml(bad_dot), Err(DslError::UnsafePath(_))));
 
-        // 2. 禁止 ".." 逃逸路径（含反斜杠形式）
+        // 2. 禁止 ".." 逃逸路径（含反斜杠形式）、绝对路径、连续斜杠与带前后空白的非法路径（错误载荷保持原始输入）
         let bad_parent = bad_dot.replace(r#"["."]"#, r#"["../outside"]"#);
-        assert!(matches!(parse_workflow_yaml(&bad_parent), Err(DslError::UnsafePath(_))));
+        assert!(matches!(
+            parse_workflow_yaml(&bad_parent),
+            Err(DslError::UnsafePath(ref p)) if p == "../outside"
+        ));
         let bad_backslash_parent = bad_dot.replace(r#"["."]"#, r#"["..\\outside"]"#);
         assert!(matches!(
             parse_workflow_yaml(&bad_backslash_parent),
-            Err(DslError::UnsafePath(_))
+            Err(DslError::UnsafePath(ref p)) if p == "..\\outside"
+        ));
+        let bad_abs = bad_dot.replace(r#"["."]"#, r#"["/etc/passwd"]"#);
+        assert!(matches!(
+            parse_workflow_yaml(&bad_abs),
+            Err(DslError::UnsafePath(ref p)) if p == "/etc/passwd"
+        ));
+        let bad_double_slash = bad_dot.replace(r#"["."]"#, r#"["docs//drafts"]"#);
+        assert!(matches!(
+            parse_workflow_yaml(&bad_double_slash),
+            Err(DslError::UnsafePath(ref p)) if p == "docs//drafts"
+        ));
+        let bad_double_backslash = bad_dot.replace(r#"["."]"#, r#"["docs\\\\drafts"]"#);
+        assert!(matches!(
+            parse_workflow_yaml(&bad_double_backslash),
+            Err(DslError::UnsafePath(ref p)) if p == "docs\\\\drafts"
+        ));
+        let bad_padded_abs = bad_dot.replace(r#"["."]"#, r#"["  /etc/passwd  "]"#);
+        assert!(matches!(
+            parse_workflow_yaml(&bad_padded_abs),
+            Err(DslError::UnsafePath(ref p)) if p == "  /etc/passwd  "
+        ));
+        let bad_padded_parent = bad_dot.replace(r#"["."]"#, r#"["  ../outside  "]"#);
+        assert!(matches!(
+            parse_workflow_yaml(&bad_padded_parent),
+            Err(DslError::UnsafePath(ref p)) if p == "  ../outside  "
         ));
 
         // 3. 禁止空正文 reminder
@@ -2159,6 +2208,28 @@ nodes:
 "#;
         assert!(matches!(
             parse_workflow_yaml(bad_node_hook_cmd),
+            Err(DslError::InvalidWorkflowStructure { .. })
+        ));
+
+        let bad_hook_empty_id = r#"
+schema: zeroflow/v1
+id: bad-hook-empty-id
+name: Bad
+version: 1.0.0
+shared:
+  custom_hooks:
+    - id: ""
+      kind: command
+      event: PostToolUse
+      command: "echo ok"
+      enabled: true
+nodes:
+  - id: n1
+    order: 1
+    name: N1
+"#;
+        assert!(matches!(
+            parse_workflow_yaml(bad_hook_empty_id),
             Err(DslError::InvalidWorkflowStructure { .. })
         ));
     }

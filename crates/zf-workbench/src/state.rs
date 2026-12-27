@@ -1398,22 +1398,68 @@ pub fn parse_skill_frontmatter_tags(content: &str) -> Vec<String> {
         return vec!["builtin".into(), "protocol".into()];
     }
 
+    /// 剥离 YAML 单行值中引号外的行尾 `#` 注释（仅当 `#` 位于行首或前导为空白时视为注释起始）。
+    fn strip_yaml_inline_comment(raw: &str) -> &str {
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        let mut prev_ws = true;
+        let mut chars = raw.char_indices().peekable();
+        while let Some((idx, ch)) = chars.next() {
+            if in_double {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_double = false;
+                }
+                prev_ws = false;
+                continue;
+            }
+            if in_single {
+                if ch == '\'' {
+                    if matches!(chars.peek(), Some((_, '\''))) {
+                        // YAML 单引号内 `''` 转义
+                        let _ = chars.next();
+                    } else {
+                        in_single = false;
+                    }
+                }
+                prev_ws = false;
+                continue;
+            }
+            match ch {
+                '"' => {
+                    in_double = true;
+                    prev_ws = false;
+                }
+                '\'' => {
+                    in_single = true;
+                    prev_ws = false;
+                }
+                '#' if prev_ws => {
+                    return raw[..idx].trim_end();
+                }
+                c if c.is_whitespace() => {
+                    prev_ws = true;
+                }
+                _ => {
+                    prev_ws = false;
+                }
+            }
+        }
+        raw.trim_end()
+    }
+
     fn clean_yaml_tag(raw: &str) -> String {
-        let s = raw.trim();
+        let s = strip_yaml_inline_comment(raw.trim()).trim();
         let unquoted = if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
             || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
         {
             &s[1..s.len() - 1]
         } else {
-            s.split(" #")
-                .next()
-                .unwrap_or(s)
-                .split("\t#")
-                .next()
-                .unwrap_or(s)
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
+            s.trim().trim_matches('"').trim_matches('\'')
         };
         unquoted.trim().to_string()
     }
@@ -1451,17 +1497,7 @@ pub fn parse_skill_frontmatter_tags(content: &str) -> Vec<String> {
         }
 
         let raw_val = v.trim();
-        let val_no_comment = if raw_val.starts_with('#') {
-            ""
-        } else if let Some(after_bracket) = raw_val.strip_prefix('[') {
-            if let Some(close_idx) = after_bracket.rfind(']') {
-                &raw_val[..=close_idx + 1]
-            } else {
-                raw_val
-            }
-        } else {
-            raw_val
-        };
+        let val_no_comment = strip_yaml_inline_comment(raw_val).trim();
 
         if val_no_comment.is_empty() {
             in_tags_list = true;
@@ -2020,6 +2056,26 @@ tools_policy:
         assert_eq!(
             parse_skill_frontmatter_tags(unclosed),
             vec!["builtin", "protocol"]
+        );
+
+        // 行尾注释含方括号与逗号时不得被误解析为标签，同时保留引号内 # 字符
+        let with_inline_comment_brackets =
+            "---\nname: demo\ntags: [a, b] # [note]\n---\nBody\n";
+        assert_eq!(
+            parse_skill_frontmatter_tags(with_inline_comment_brackets),
+            vec!["builtin", "a", "b"]
+        );
+        let with_csv_comment =
+            "---\nname: demo\ntags: a, b # [note], leaked\n---\nBody\n";
+        assert_eq!(
+            parse_skill_frontmatter_tags(with_csv_comment),
+            vec!["builtin", "a", "b"]
+        );
+        let with_quoted_hash =
+            "---\nname: demo\ntags: [\"v#1\", 'c#2'] # [trailing]\n---\nBody\n";
+        assert_eq!(
+            parse_skill_frontmatter_tags(with_quoted_hash),
+            vec!["builtin", "v#1", "c#2"]
         );
     }
 

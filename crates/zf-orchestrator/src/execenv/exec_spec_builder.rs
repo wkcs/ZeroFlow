@@ -710,6 +710,14 @@ fn build_merged_env(
         }
         .into(),
     );
+    // 将工作流声明的禁止写入路径注入环境变量，供本地 Hook 零延迟快路径直接执行（防止 IPC 超时 fail-open 绕过）
+    if !spec.security_floor.forbidden_write_paths.is_empty() {
+        if let Ok(encoded) = serde_json::to_string(&spec.security_floor.forbidden_write_paths) {
+            merged_env.insert("ZF_FORBIDDEN_WRITE_PATHS".into(), encoded);
+        }
+    } else {
+        merged_env.remove("ZF_FORBIDDEN_WRITE_PATHS");
+    }
 
     merged_env
         .into_iter()

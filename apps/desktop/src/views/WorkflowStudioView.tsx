@@ -235,6 +235,8 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     const [layoutSig, setLayoutSig] = useState("");
     const [activeEntryKey, setActiveEntryKey] = useState<string | null>(null);
     const [isNewDraft, setIsNewDraft] = useState(false);
+    // 稳定文档会话键：仅在切换/加载/新建/还原/整份替换工作流时递增，编辑 doc.id 绝不变更
+    const [docSessionKey, setDocSessionKey] = useState(0);
     const [publishing, setPublishing] = useState(false);
 
     const [scopePath, setScopePath] = useState<string[]>([]);
@@ -710,6 +712,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           const sig = serializeLayoutSignature(positionsRef.current);
           setActiveEntryKey(entryVal);
           setIsNewDraft(false);
+          setDocSessionKey((n) => n + 1);
           setScopePath([]);
           setSelectedNodeId(null);
           setSelectedEdgeId(null);
@@ -751,6 +754,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       setInspectorTab("workflow");
       setActiveEntryKey(null);
       setIsNewDraft(true);
+      setDocSessionKey((n) => n + 1);
       setBaselineLayoutSig("");
       setLayoutSig("");
       setYamlText(initialDraftYaml);
@@ -1042,6 +1046,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       setInspectorTab("workflow");
       setActiveEntryKey(null);
       setIsNewDraft(true);
+      setDocSessionKey((n) => n + 1);
       setBaselineLayoutSig("");
       setLayoutSig("");
       setYamlText(freshYaml);
@@ -1064,6 +1069,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         });
       } else if (baselineYaml) {
         positionsRef.current = {};
+        setDocSessionKey((n) => n + 1);
         setScopePath([]);
         setSelectedNodeId(null);
         setSelectedEdgeId(null);
@@ -1933,6 +1939,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   const nextScope = applyMode === "replace" ? [] : scopePath;
                   if (applyMode === "replace") {
                     positionsRef.current = {};
+                    setDocSessionKey((n) => n + 1);
                     setScopePath([]);
                     setActiveEntryKey(null);
                     setIsNewDraft(true);
@@ -2101,6 +2108,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 doc ? (
                   <WorkflowInspectorPanel
                     doc={doc}
+                    docSessionKey={docSessionKey}
                     agents={agents}
                     runtimeConfigs={runtimeConfigs}
                     sharedSkills={sharedSkills}

@@ -975,6 +975,94 @@ mod tests {
     }
 
     #[test]
+    fn exec_spec_builder_injects_forbidden_write_paths_env_only_when_non_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut eff = zf_contracts::dsl::EffectiveNodeConfig::default();
+        eff.runtime = "claude-code".into();
+        // 即使 eff.env 残留外部注入值，安全底线为空时也必须清理避免污染
+        eff.env
+            .insert("ZF_FORBIDDEN_WRITE_PATHS".into(), r#"["stale/path"]"#.into());
+
+        let empty_floor = zf_contracts::dsl::SecurityFloor::default();
+        let prep_empty = prepare_exec_env(ExecEnvSpec {
+            workspace_root: tmp.path(),
+            templates_and_builtins_root: tmp.path(),
+            package_root: None,
+            socket_endpoint: "/tmp/zf.sock",
+            run_token: "tok",
+            flow_id: "f-env-empty",
+            node_key: "n1",
+            agent_run_id: None,
+            parent_run_id: None,
+            eff: &eff,
+            security_floor: &empty_floor,
+            runtime_capabilities: full_caps(true, true),
+            disable_native_stop_hook: false,
+            resolved_skills: &[],
+            available_extra_skills: &[],
+            resolved_mcps: &[],
+            prompt: "go".into(),
+            attachments: vec![],
+            upstream_recall_hints: &[],
+            rework_context: None,
+            playbook_lessons: &[],
+            node_contract: None,
+            resume_session_id: None,
+            timeout_ms: 60_000,
+            semantic_inactivity_ms: 30_000,
+        })
+        .unwrap();
+        assert!(
+            !prep_empty
+                .request
+                .env
+                .iter()
+                .any(|p| p.key == "ZF_FORBIDDEN_WRITE_PATHS"),
+            "forbidden_write_paths 为空时不得注入 ZF_FORBIDDEN_WRITE_PATHS"
+        );
+
+        let mut guarded_floor = zf_contracts::dsl::SecurityFloor::default();
+        guarded_floor.forbidden_write_paths = vec!["docs/drafts".into(), ".scratch/".into()];
+        let prep_guarded = prepare_exec_env(ExecEnvSpec {
+            workspace_root: tmp.path(),
+            templates_and_builtins_root: tmp.path(),
+            package_root: None,
+            socket_endpoint: "/tmp/zf.sock",
+            run_token: "tok",
+            flow_id: "f-env-guarded",
+            node_key: "n1",
+            agent_run_id: None,
+            parent_run_id: None,
+            eff: &eff,
+            security_floor: &guarded_floor,
+            runtime_capabilities: full_caps(true, true),
+            disable_native_stop_hook: false,
+            resolved_skills: &[],
+            available_extra_skills: &[],
+            resolved_mcps: &[],
+            prompt: "go".into(),
+            attachments: vec![],
+            upstream_recall_hints: &[],
+            rework_context: None,
+            playbook_lessons: &[],
+            node_contract: None,
+            resume_session_id: None,
+            timeout_ms: 60_000,
+            semantic_inactivity_ms: 30_000,
+        })
+        .unwrap();
+        let env_val = prep_guarded
+            .request
+            .env
+            .iter()
+            .find(|p| p.key == "ZF_FORBIDDEN_WRITE_PATHS")
+            .map(|p| p.value.as_str())
+            .expect("非空 forbidden_write_paths 必须注入 ZF_FORBIDDEN_WRITE_PATHS");
+        let parsed: Vec<String> = serde_json::from_str(env_val).unwrap();
+        assert_eq!(parsed, vec!["docs/drafts", ".scratch/"]);
+    }
+
+    #[test]
     fn cached_scan_parser_and_adapter_defaults_resolve_capabilities_accurately() {
         let scan_json = serde_json::json!({
             "id": "codex",
