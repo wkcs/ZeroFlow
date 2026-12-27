@@ -1,0 +1,1101 @@
+//! 跨运行时会话恢复与原生失败降级端到端集成测试（双 Stub 运行时）。
+//!
+//! 内置两个可观测的离线静态 ZPF 运行时插件（`stub-a` 与 `stub-b`），
+//! 在每次 `execute` 时记录完整的 `ExecRequest` 与 `stage_dir/handoff-transcript.md` 状态，
+//! 并按测试脚本确定性模拟成功、零副作用失败、带工具副作用后失败等场景。
+
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use tokio::sync::mpsc;
+use zf_contracts::zeroflow_runtime::adapter::{
+    self, Adapter, AdapterServer, AgentSession, AgentSessionResource,
+};
+use zf_contracts::zeroflow_runtime::types::{
+    AgentEvent, AttachmentItem, EnvPair, ExecRequest, HookCapabilities, ModelDescriptor,
+    RuntimeCapability, RuntimeInfo, SkillDeliveryMode, SlashCommandDescriptor, TokenUsage,
+    TransportMode,
+};
+use zf_engine::{EngineIpcHandler, WorkflowEngine};
+use zf_host::{default_socket_endpoint, start_ipc_server, RunTokenSigner, ZeroFlowZpfHost};
+use zf_orchestrator::session_handoff::is_runtime_switch_item;
+use zf_orchestrator::OrchestratorService;
+use zf_store::Store;
+use zpf_codec::WitResult;
+use zpf_sdk::contract::TypedSender;
+use zpf_sdk::prelude::*;
+
+const STUB_A_MANIFEST: &str = r#"
+schema = 1
+
+[plugin]
+name = "zf.test.stub-a"
+version = "0.1.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"zeroflow.runtime" = "^2.0"
+
+[[provides]]
+interface = "zeroflow.runtime/adapter@2.0.0"
+attributes = { runtime = "stub-a" }
+"#;
+
+const STUB_B_MANIFEST: &str = r#"
+schema = 1
+
+[plugin]
+name = "zf.test.stub-b"
+version = "0.1.0"
+publisher = "ed25519:7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3kx2ab7q3k"
+
+[runtime]
+loader = "native"
+
+[contracts]
+"zeroflow.runtime" = "^2.0"
+
+[[provides]]
+interface = "zeroflow.runtime/adapter@2.0.0"
+attributes = { runtime = "stub-b" }
+"#;
+
+/// 单次运行时调用的可观测记录。
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct RecordedCall {
+    runtime_id: String,
+    resume_session_id: Option<String>,
+    model: String,
+    reasoning_effort: Option<String>,
+    prompt: String,
+    system_prompt: String,
+    handoff_file_exists: bool,
+}
+
+/// 单个 Stub 运行时的确定性行为脚本。
+#[derive(Debug, Clone)]
+enum StubAction {
+    /// 正常完成并绑定指定会话 ID。
+    Succeed {
+        session_id: String,
+        reply: String,
+    },
+    /// 零工具调用、零文本输出直接失败。
+    FailZeroSideEffect {
+        error: String,
+    },
+    /// 仅当收到指定 `resume_session_id` 时零副作用失败，否则正常返回。
+    FailOnResumeZeroSideEffect {
+        expected_resume_id: String,
+        error: String,
+        fallback_session_id: String,
+        fallback_reply: String,
+    },
+    /// 先发射工具调用（`ToolStarted` + `ToolFinished`）产生副作用后再失败。
+    FailAfterToolSideEffect {
+        session_id: String,
+        tool_name: String,
+        tool_output: String,
+        error: String,
+    },
+}
+
+#[derive(Default)]
+struct StubHarnessState {
+    calls: Vec<RecordedCall>,
+    scripts: HashMap<String, VecDeque<StubAction>>,
+}
+
+fn harness() -> &'static Mutex<StubHarnessState> {
+    static INSTANCE: OnceLock<Mutex<StubHarnessState>> = OnceLock::new();
+    INSTANCE.get_or_init(|| Mutex::new(StubHarnessState::default()))
+}
+
+/// 串行化本测试文件中的用例，避免全局 Stub 状态在并发测试间串扰。
+fn test_serial_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn reset_harness() {
+    let mut guard = harness().lock().unwrap();
+    guard.calls.clear();
+    guard.scripts.clear();
+}
+
+fn push_action(runtime_id: &str, action: StubAction) {
+    let mut guard = harness().lock().unwrap();
+    guard
+        .scripts
+        .entry(runtime_id.to_string())
+        .or_default()
+        .push_back(action);
+}
+
+fn recorded_calls() -> Vec<RecordedCall> {
+    harness().lock().unwrap().calls.clone()
+}
+
+fn pop_action(runtime_id: &str) -> Option<StubAction> {
+    harness()
+        .lock()
+        .unwrap()
+        .scripts
+        .get_mut(runtime_id)
+        .and_then(|q| q.pop_front())
+}
+
+fn record_call(runtime_id: &str, req: &ExecRequest) {
+    // 必须在 execute / events 期间检查 stage_dir，因为结束后 PreparedExecEnv::drop 会清理目录
+    let handoff_file_exists = req
+        .env
+        .iter()
+        .find(|e| e.key == "ZF_STAGE_DIR")
+        .map(|e| PathBuf::from(&e.value).join("handoff-transcript.md").exists())
+        .unwrap_or(false);
+
+    let mut guard = harness().lock().unwrap();
+    guard.calls.push(RecordedCall {
+        runtime_id: runtime_id.to_string(),
+        resume_session_id: req.resume_session_id.clone(),
+        model: req.model.clone(),
+        reasoning_effort: req.reasoning_effort.clone(),
+        prompt: req.prompt.clone(),
+        system_prompt: req.system_prompt.clone(),
+        handoff_file_exists,
+    });
+}
+
+struct RecordingStubSession {
+    runtime_id: String,
+    req: ExecRequest,
+    action: StubAction,
+    followup_tx: mpsc::UnboundedSender<String>,
+}
+
+#[zpf_sdk::async_trait]
+impl AgentSessionResource for RecordingStubSession {
+    async fn events(&self, out: TypedSender<AgentEvent>) -> Result<()> {
+        match &self.action {
+            StubAction::Succeed { session_id, reply } => {
+                let _ = out
+                    .send(&AgentEvent::SessionBound(session_id.clone()))
+                    .await;
+                let _ = out.send(&AgentEvent::TextDelta(reply.clone())).await;
+                let _ = out
+                    .send(&AgentEvent::Usage(TokenUsage {
+                        input_tokens: 100,
+                        output_tokens: 40,
+                        cache_read_tokens: 0,
+                    }))
+                    .await;
+                let _ = out.send(&AgentEvent::Completed(Some(reply.clone()))).await;
+            }
+            StubAction::FailZeroSideEffect { error } => {
+                let _ = out.send(&AgentEvent::Failed(error.clone())).await;
+            }
+            StubAction::FailOnResumeZeroSideEffect {
+                expected_resume_id,
+                error,
+                fallback_session_id,
+                fallback_reply,
+            } => {
+                if self.req.resume_session_id.as_deref() == Some(expected_resume_id.as_str()) {
+                    let _ = out.send(&AgentEvent::Failed(error.clone())).await;
+                } else {
+                    let _ = out
+                        .send(&AgentEvent::SessionBound(fallback_session_id.clone()))
+                        .await;
+                    let _ = out
+                        .send(&AgentEvent::TextDelta(fallback_reply.clone()))
+                        .await;
+                    let _ = out
+                        .send(&AgentEvent::Completed(Some(fallback_reply.clone())))
+                        .await;
+                }
+            }
+            StubAction::FailAfterToolSideEffect {
+                session_id,
+                tool_name,
+                tool_output,
+                error,
+            } => {
+                let _ = out
+                    .send(&AgentEvent::SessionBound(session_id.clone()))
+                    .await;
+                let call_id = format!("call-{}-1", self.runtime_id);
+                let _ = out
+                    .send(&AgentEvent::ToolStarted((
+                        call_id.clone(),
+                        format!("{tool_name}:{{}}"),
+                    )))
+                    .await;
+                let _ = out
+                    .send(&AgentEvent::ToolFinished((
+                        call_id,
+                        false,
+                        tool_output.clone(),
+                    )))
+                    .await;
+                let _ = out.send(&AgentEvent::Failed(error.clone())).await;
+            }
+        }
+        let _ = out.end();
+        Ok(())
+    }
+
+    async fn send_followup(
+        &self,
+        message: String,
+        _attachments: Vec<AttachmentItem>,
+    ) -> Result<WitResult<(), String>> {
+        let _ = self.followup_tx.send(message);
+        Ok(WitResult::Ok(()))
+    }
+
+    async fn interrupt(&self) -> Result<WitResult<(), String>> {
+        Ok(WitResult::Ok(()))
+    }
+
+    async fn on_release(&self) {}
+}
+
+struct RecordingStubAdapter {
+    runtime_id: &'static str,
+    default_model: &'static str,
+}
+
+#[zpf_sdk::async_trait]
+impl Adapter for RecordingStubAdapter {
+    async fn probe(&self) -> Result<RuntimeInfo> {
+        self.probe_with_config(None, Vec::new()).await
+    }
+
+    async fn probe_with_config(
+        &self,
+        _binary_path: Option<String>,
+        _env: Vec<EnvPair>,
+    ) -> Result<RuntimeInfo> {
+        Ok(RuntimeInfo {
+            id: self.runtime_id.into(),
+            display_name: format!("Recording Stub ({})", self.runtime_id),
+            cli_version: Some("0.1.0".into()),
+            binary_path: Some(format!("stub://{}", self.runtime_id)),
+            online: true,
+            authenticated: true,
+            account_label: Some("E2E Stub".into()),
+            status_message: Some("就绪".into()),
+            capabilities: RuntimeCapability {
+                transport: TransportMode::NativeStream,
+                supports_resume: true,
+                supports_followup: true,
+                supports_mcp: true,
+                supports_tool_policy: true,
+                supports_reasoning_effort: false,
+                supports_compact: false,
+                skill_delivery: SkillDeliveryMode::NativeRoots,
+                instructions_each_start: true,
+                hooks: HookCapabilities {
+                    pre_tool_use: true,
+                    post_tool_use: true,
+                    session_start: true,
+                    pre_compact: true,
+                },
+            },
+            models: vec![ModelDescriptor {
+                id: self.default_model.into(),
+                display_name: self.default_model.into(),
+                context_window: 128_000,
+                description: Some("跨运行时 E2E 测试桩模型".into()),
+                is_default: true,
+                default_reasoning_effort: None,
+                supported_reasoning_efforts: Vec::new(),
+            }],
+            slash_commands: Vec::new(),
+        })
+    }
+
+    async fn probe_commands(
+        &self,
+        _cwd: Option<String>,
+        _binary_path: Option<String>,
+        _env: Vec<EnvPair>,
+    ) -> Result<Vec<SlashCommandDescriptor>> {
+        Ok(Vec::new())
+    }
+
+    async fn execute(&self, req: ExecRequest) -> Result<WitResult<AgentSession, String>> {
+        record_call(self.runtime_id, &req);
+        let action = pop_action(self.runtime_id).unwrap_or_else(|| {
+            let sid = req
+                .resume_session_id
+                .clone()
+                .unwrap_or_else(|| format!("{}-sess-auto", self.runtime_id));
+            StubAction::Succeed {
+                session_id: sid,
+                reply: format!("[{}] 默认完成响应", self.runtime_id),
+            }
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let session = AgentSession::local(RecordingStubSession {
+            runtime_id: self.runtime_id.to_string(),
+            req,
+            action,
+            followup_tx: tx,
+        });
+        Ok(WitResult::Ok(session))
+    }
+}
+
+struct StubAPlugin {
+    server: AdapterServer<RecordingStubAdapter>,
+}
+
+#[zpf_sdk::async_trait]
+impl Plugin for StubAPlugin {
+    async fn init(ctx: &HostContext) -> Result<Self> {
+        let base = adapter::register_attributes();
+        let attrs = [base[0], base[1], ("runtime", "stub-a")];
+        ctx.register(adapter::INTERFACE, &attrs)?;
+        Ok(Self {
+            server: adapter::serve_adapter(
+                ctx,
+                RecordingStubAdapter {
+                    runtime_id: "stub-a",
+                    default_model: "stub-a/v1",
+                },
+            ),
+        })
+    }
+
+    async fn invoke(&self, call: Call) -> Result<Reply> {
+        self.server.dispatch(call).await
+    }
+
+    async fn open_stream(&self, call: Call, end: StreamEnd) -> Result<()> {
+        self.server.dispatch_stream(call, end).await
+    }
+}
+
+struct StubBPlugin {
+    server: AdapterServer<RecordingStubAdapter>,
+}
+
+#[zpf_sdk::async_trait]
+impl Plugin for StubBPlugin {
+    async fn init(ctx: &HostContext) -> Result<Self> {
+        let base = adapter::register_attributes();
+        let attrs = [base[0], base[1], ("runtime", "stub-b")];
+        ctx.register(adapter::INTERFACE, &attrs)?;
+        Ok(Self {
+            server: adapter::serve_adapter(
+                ctx,
+                RecordingStubAdapter {
+                    runtime_id: "stub-b",
+                    default_model: "stub-b/v1",
+                },
+            ),
+        })
+    }
+
+    async fn invoke(&self, call: Call) -> Result<Reply> {
+        self.server.dispatch(call).await
+    }
+
+    async fn open_stream(&self, call: Call, end: StreamEnd) -> Result<()> {
+        self.server.dispatch_stream(call, end).await
+    }
+}
+
+static PLUGIN_A: StaticPlugin = zpf_sdk::static_plugin::<StubAPlugin>(STUB_A_MANIFEST);
+static PLUGIN_B: StaticPlugin = zpf_sdk::static_plugin::<StubBPlugin>(STUB_B_MANIFEST);
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("ZeroFlow root")
+        .to_path_buf()
+}
+
+struct TestEnv {
+    _dir: tempfile::TempDir,
+    store: Store,
+    zpf_host: Arc<ZeroFlowZpfHost>,
+    ipc_srv: zf_host::IpcServerHandle,
+    orch: OrchestratorService,
+}
+
+impl TestEnv {
+    async fn new(tag: &str, flow_id: &str, wf_yaml: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = repo_root();
+        let store = Store::open(&dir.path().join("host.db")).unwrap();
+        let engine = WorkflowEngine::new(
+            &format!("ws-{tag}"),
+            "CrossRuntimeTest",
+            dir.path(),
+            &root,
+            store.clone(),
+        )
+        .unwrap();
+        engine
+            .start_flow(flow_id, wf_yaml, serde_json::json!({}))
+            .unwrap();
+
+        let zpf_dir = dir.path().join("zpf_rt");
+        fs::create_dir_all(&zpf_dir).unwrap();
+        let market_dir = zpf_dir.join("market");
+        let zpf_host = Arc::new(
+            ZeroFlowZpfHost::boot_with_extra_plugins(
+                &zpf_dir,
+                dir.path(),
+                &market_dir,
+                &[
+                    ("zf.test.stub-a", &PLUGIN_A),
+                    ("zf.test.stub-b", &PLUGIN_B),
+                ],
+            )
+            .await
+            .unwrap(),
+        );
+
+        let signer = RunTokenSigner::random();
+        let endpoint = default_socket_endpoint(&format!("cross-rt-{tag}"));
+        let ipc_srv = start_ipc_server(
+            endpoint.clone(),
+            signer.clone(),
+            Arc::new(EngineIpcHandler {
+                engine: engine.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let orch = OrchestratorService::new(
+            engine,
+            Arc::clone(&zpf_host),
+            signer,
+            &endpoint,
+            &format!("ws-{tag}"),
+        );
+
+        Self {
+            _dir: dir,
+            store,
+            zpf_host,
+            ipc_srv,
+            orch,
+        }
+    }
+
+    async fn shutdown(mut self) {
+        self.ipc_srv.shutdown();
+        drop(self.orch);
+        if let Ok(host) = Arc::try_unwrap(self.zpf_host) {
+            host.shutdown().await;
+        }
+    }
+}
+
+fn base_workflow_yaml() -> &'static str {
+    r#"
+schema: zeroflow/v1
+id: cross-runtime-demo
+name: 跨运行时恢复测试流
+version: 1.0.0
+orchestrator:
+  agent: builtins/agents/orchestrator.md
+  runtime: stub-a
+  model: stub-a/v1
+shared:
+  runtime: stub-a
+  model: stub-a/v1
+  skills: [zf-core]
+nodes:
+  - id: clarify
+    order: 1
+    name: 需求澄清
+    agent: zf.core/worker
+"#
+}
+
+fn fallback_workflow_yaml() -> &'static str {
+    r#"
+schema: zeroflow/v1
+id: cross-runtime-fallback
+name: 节点容错降级测试流
+version: 1.0.0
+resilience:
+  max_auto_retries: 1
+  fallback_chain:
+    - stub-b
+orchestrator:
+  agent: builtins/agents/orchestrator.md
+  runtime: stub-a
+  model: stub-a/v1
+shared:
+  runtime: stub-a
+  model: stub-a/v1
+  skills: [zf-core]
+nodes:
+  - id: clarify
+    order: 1
+    name: 需求澄清
+    agent: zf.core/worker
+"#
+}
+
+/// 1. 编排者跨运行时切换交接 + 切回原运行时不发生时间倒流。
+#[tokio::test]
+async fn orchestrator_cross_runtime_switch_handoff_and_no_time_travel_return() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let flow_id = "flow-cross-switch-1";
+    let env = TestEnv::new("switch", flow_id, base_workflow_yaml()).await;
+
+    // 第 1 轮：stub-a 建立原生会话 stub-a-sess-1
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "stub-a-sess-1".into(),
+            reply: "TURN1_STUB_A_REPLY_认证方案已确认".into(),
+        },
+    );
+    let r1 = env
+        .orch
+        .chat_with_orchestrator_opts(
+            flow_id,
+            "TURN1_USER_请规划认证模块",
+            Some("stub-a"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(r1.content.contains("TURN1_STUB_A_REPLY"));
+
+    // 第 2 轮：切换到 stub-b
+    push_action(
+        "stub-b",
+        StubAction::Succeed {
+            session_id: "stub-b-sess-1".into(),
+            reply: "TURN2_STUB_B_REPLY_已完成JWT接口草稿".into(),
+        },
+    );
+    let r2 = env
+        .orch
+        .chat_with_orchestrator_opts(
+            flow_id,
+            "TURN2_USER_继续输出JWT接口",
+            Some("stub-b"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(r2.content.contains("TURN2_STUB_B_REPLY"));
+
+    // 第 3 轮：切回 stub-a，因 stub-b 已推进游标，不得复用旧 stub-a-sess-1（防时间倒流）
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "stub-a-sess-2".into(),
+            reply: "TURN3_STUB_A_REPLY_已合并JWT进展".into(),
+        },
+    );
+    let r3 = env
+        .orch
+        .chat_with_orchestrator_opts(
+            flow_id,
+            "TURN3_USER_切回A做最终评审",
+            Some("stub-a"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(r3.content.contains("TURN3_STUB_A_REPLY"));
+
+    let calls = recorded_calls();
+    assert_eq!(calls.len(), 3, "应精确执行 3 次运行时调用");
+
+    // 校验第 1 轮
+    assert_eq!(calls[0].runtime_id, "stub-a");
+    assert_eq!(calls[0].resume_session_id, None);
+
+    // 校验第 2 轮（stub-b）：绝不串用 stub-a-sess-1，且携带交接块与第 1 轮对话内容
+    assert_eq!(calls[1].runtime_id, "stub-b");
+    assert_eq!(
+        calls[1].resume_session_id, None,
+        "切换到 stub-b 时绝不可携带 stub-a 的 session_id"
+    );
+    assert!(
+        calls[1].prompt.contains("TURN1_USER_请规划认证模块")
+            && calls[1].prompt.contains("TURN1_STUB_A_REPLY_认证方案已确认"),
+        "stub-b 的 prompt 应包含第 1 轮历史交接内容，实际 prompt:\n{}",
+        calls[1].prompt
+    );
+    // 短对话走纯内联交接轨道，不强制生成溢出快照文件；但交接块标记必须存在
+    assert!(
+        calls[1].prompt.contains("跨运行时") || calls[1].handoff_file_exists,
+        "stub-b 的 prompt 应包含跨运行时交接块"
+    );
+
+    // 校验第 3 轮（切回 stub-a）：不得复用 stub-a-sess-1，且携带 stub-b 的第 2 轮进展
+    assert_eq!(calls[2].runtime_id, "stub-a");
+    assert_eq!(
+        calls[2].resume_session_id, None,
+        "stub-b 已推进游标，切回 stub-a 时不得复用过期的 stub-a-sess-1"
+    );
+    assert!(
+        calls[2].prompt.contains("TURN2_USER_继续输出JWT接口")
+            && calls[2].prompt.contains("TURN2_STUB_B_REPLY_已完成JWT接口草稿"),
+        "切回 stub-a 的 prompt 应携带 stub-b 第 2 轮进展，实际 prompt:\n{}",
+        calls[2].prompt
+    );
+
+    // 校验时间线：第 2 轮切换的 runtime_switch 分割线必须排在 TURN2_USER 消息之前
+    let items = env
+        .store
+        .list_transcript_items(flow_id, Some("orchestrator"), None)
+        .unwrap();
+    let switch_indices: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| is_runtime_switch_item(item).then_some(idx))
+        .collect();
+    assert_eq!(
+        switch_indices.len(),
+        2,
+        "两次跨运行时切换应各写入 1 条 runtime_switch 分割线"
+    );
+    let turn2_human_idx = items
+        .iter()
+        .position(|i| i.role == "human" && i.content.contains("TURN2_USER_继续输出JWT接口"))
+        .expect("应存在第 2 轮 human 消息");
+    assert!(
+        switch_indices[0] < turn2_human_idx,
+        "runtime_switch 分割线必须排在本轮 human 消息之前（switch={}, human={}）",
+        switch_indices[0],
+        turn2_human_idx
+    );
+
+    env.shutdown().await;
+}
+
+/// 2. 切换目标失败后切回原运行时，无损复用原生会话句柄且不重复写分割线。
+#[tokio::test]
+async fn orchestrator_bounce_back_after_failed_switch_reuses_native_handle() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let flow_id = "flow-bounce-back-1";
+    let env = TestEnv::new("bounce", flow_id, base_workflow_yaml()).await;
+
+    // 第 1 轮：stub-a 成功并绑定 stub-a-sess-1
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "stub-a-sess-1".into(),
+            reply: "TURN1_STUB_A_OK".into(),
+        },
+    );
+    env.orch
+        .chat_with_orchestrator_opts(flow_id, "第一轮对话", Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+
+    // 第 2 轮：切 stub-b 模拟启动失败
+    push_action(
+        "stub-b",
+        StubAction::FailZeroSideEffect {
+            error: "stub-b 认证失效".into(),
+        },
+    );
+    let err1 = env
+        .orch
+        .chat_with_orchestrator_opts(flow_id, "尝试切到B", Some("stub-b"), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(err1.role, "system", "切到 stub-b 失败应落盘为 system 错误消息");
+    let err1_meta: serde_json::Value = serde_json::from_str(&err1.metadata_json).unwrap();
+    assert_eq!(
+        err1_meta.get("is_error").and_then(|v| v.as_bool()),
+        Some(true),
+        "切到 stub-b 失败应标记 is_error=true"
+    );
+
+    // 校验 pending_handoff 仍保留
+    let binding_after_fail = env
+        .store
+        .get_session_runtime_binding(flow_id, "_orchestrator")
+        .unwrap()
+        .expect("应已持久化 _orchestrator 的 session_runtime_binding");
+    assert!(
+        binding_after_fail.pending_handoff.is_some(),
+        "切换失败后 pending_handoff 应保留，实际 binding: {:?}",
+        binding_after_fail
+    );
+
+    // 再次重试切向同一目标 stub-b 仍失败：不应重复写入 runtime_switch 分割线
+    push_action(
+        "stub-b",
+        StubAction::FailZeroSideEffect {
+            error: "stub-b 再次失败".into(),
+        },
+    );
+    let err2 = env
+        .orch
+        .chat_with_orchestrator_opts(flow_id, "再次尝试切到B", Some("stub-b"), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(err2.role, "system");
+    let err2_meta: serde_json::Value = serde_json::from_str(&err2.metadata_json).unwrap();
+    assert_eq!(err2_meta.get("is_error").and_then(|v| v.as_bool()), Some(true));
+
+    let switch_count_after_retry = env
+        .store
+        .list_transcript_items(flow_id, Some("orchestrator"), None)
+        .unwrap()
+        .iter()
+        .filter(|item| is_runtime_switch_item(item))
+        .count();
+    assert_eq!(
+        switch_count_after_retry, 1,
+        "连续失败重试同一目标运行时不得重复写入 runtime_switch 分割线"
+    );
+
+    // 第 3 轮：切回 stub-a，直接无损复用 stub-a-sess-1
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "stub-a-sess-1".into(),
+            reply: "TURN3_BOUNCE_BACK_OK".into(),
+        },
+    );
+    let r3 = env
+        .orch
+        .chat_with_orchestrator_opts(flow_id, "切回A继续", Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+    assert!(r3.content.contains("TURN3_BOUNCE_BACK_OK"));
+
+    let calls = recorded_calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[3].runtime_id, "stub-a");
+    assert_eq!(
+        calls[3].resume_session_id.as_deref(),
+        Some("stub-a-sess-1"),
+        "stub-b 未推进任何进度，切回 stub-a 必须无损复用原生句柄 stub-a-sess-1"
+    );
+
+    env.shutdown().await;
+}
+
+/// 3. 节点 fallback_chain 跨运行时降级重试，携带上一轮工具调用证据与失败原因。
+#[tokio::test]
+async fn node_fallback_chain_switches_runtime_with_prior_tool_evidence() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let flow_id = "flow-node-fallback-1";
+    let env = TestEnv::new("fallback", flow_id, fallback_workflow_yaml()).await;
+
+    // 将 clarify 节点置为 ready
+    let mut node_rec = env.store.get_node(flow_id, "clarify").unwrap();
+    node_rec.status = "ready".into();
+    env.store.upsert_node(&node_rec).unwrap();
+
+    // stub-a 先执行 1 次工具调用再报流错误
+    push_action(
+        "stub-a",
+        StubAction::FailAfterToolSideEffect {
+            session_id: "stub-a-node-1".into(),
+            tool_name: "read_spec_tool".into(),
+            tool_output: "TOOL_EVIDENCE_ALPHA_已读取规格".into(),
+            error: "upstream stream broken 503".into(),
+        },
+    );
+    // 降级到 stub-b 后成功
+    push_action(
+        "stub-b",
+        StubAction::Succeed {
+            session_id: "stub-b-node-1".into(),
+            reply: "NODE_FALLBACK_STUB_B_DONE".into(),
+        },
+    );
+
+    let out = env
+        .orch
+        .execute_node_with_runtime(flow_id, "clarify", "请执行需求澄清", Some("stub-a"))
+        .await
+        .unwrap();
+    assert_eq!(out.session_id.as_deref(), Some("stub-b-node-1"));
+    assert_eq!(
+        env.store.get_node(flow_id, "clarify").unwrap().status,
+        "completed"
+    );
+
+    let calls = recorded_calls();
+    assert_eq!(calls.len(), 2, "stub-a 失败后应降级到 stub-b 重试 1 次");
+    assert_eq!(calls[0].runtime_id, "stub-a");
+    assert_eq!(calls[1].runtime_id, "stub-b");
+    assert_eq!(
+        calls[1].resume_session_id, None,
+        "fallback 切换到 stub-b 时 resume_session_id 必须为 None"
+    );
+    assert!(
+        calls[1].prompt.contains("read_spec_tool")
+            || calls[1].prompt.contains("TOOL_EVIDENCE_ALPHA_已读取规格"),
+        "降级重试的 prompt 应包含上一轮工具调用证据，实际 prompt:\n{}",
+        calls[1].prompt
+    );
+    assert!(
+        calls[1].prompt.contains("upstream stream broken 503"),
+        "降级重试的 prompt 应包含上一轮失败原因，实际 prompt:\n{}",
+        calls[1].prompt
+    );
+
+    env.shutdown().await;
+}
+
+/// 4. 原生 resume 零副作用失败时，自动作废旧句柄并带交接包静默重试 1 次。
+#[tokio::test]
+async fn native_resume_failure_zero_side_effect_auto_falls_back_to_handoff() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let flow_id = "flow-native-resume-fb-1";
+    let env = TestEnv::new("native-fb", flow_id, base_workflow_yaml()).await;
+
+    // 第 1 轮：建立 stub-a-sess-1
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "stub-a-sess-1".into(),
+            reply: "TURN1_HISTORY_MARKER_初版架构".into(),
+        },
+    );
+    env.orch
+        .chat_with_orchestrator_opts(
+            flow_id,
+            "TURN1_PROMPT_设计架构",
+            Some("stub-a"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 第 2 轮：收到旧 resume_session_id 时零副作用报错；随后自动静默重试绑定新会话 stub-a-sess-2
+    push_action(
+        "stub-a",
+        StubAction::FailOnResumeZeroSideEffect {
+            expected_resume_id: "stub-a-sess-1".into(),
+            error: "session expired on server".into(),
+            fallback_session_id: "unexpected".into(),
+            fallback_reply: "unexpected".into(),
+        },
+    );
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "stub-a-sess-2".into(),
+            reply: "TURN2_RECOVERED_BY_HANDOFF".into(),
+        },
+    );
+
+    let turn2_msg = "TURN2_UNIQUE_USER_MSG_继续实现登录接口";
+    let r2 = env
+        .orch
+        .chat_with_orchestrator_opts(flow_id, turn2_msg, Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+    assert!(r2.content.contains("TURN2_RECOVERED_BY_HANDOFF"));
+
+    let calls = recorded_calls();
+    assert_eq!(
+        calls.len(),
+        3,
+        "第 1 轮 1 次 + 第 2 轮原生 resume 失败 1 次 + 静默交接重试 1 次"
+    );
+    assert_eq!(
+        calls[1].resume_session_id.as_deref(),
+        Some("stub-a-sess-1"),
+        "第 2 轮首次尝试应携带原生句柄 stub-a-sess-1"
+    );
+    assert_eq!(
+        calls[2].resume_session_id, None,
+        "自动降级重试时必须作废旧句柄（resume_session_id == None）"
+    );
+    assert!(
+        calls[2].prompt.contains("TURN1_HISTORY_MARKER_初版架构"),
+        "自动降级重试的 prompt 应包含第 1 轮历史交接内容，实际 prompt:\n{}",
+        calls[2].prompt
+    );
+    assert_eq!(
+        calls[2].prompt.matches(turn2_msg).count(),
+        1,
+        "当前用户消息在降级重试的 prompt 中不应重复出现在交接块内，实际 prompt:\n{}",
+        calls[2].prompt
+    );
+
+    // 校验已绑定新会话 stub-a-sess-2
+    let flow = env.store.get_flow(flow_id).unwrap();
+    assert_eq!(
+        flow.orchestrator_session_id.as_deref(),
+        Some("stub-a-sess-2"),
+        "降级重试成功后应绑定新会话 stub-a-sess-2"
+    );
+
+    // 校验已写入 session_handoff dev_trace Span
+    let spans = env
+        .store
+        .list_dev_trace_spans(flow_id, None, Some("session_handoff"), false, 0, 50)
+        .unwrap();
+    assert!(
+        !spans.is_empty(),
+        "原生 resume 降级交接应写入 session_handoff dev_trace Span"
+    );
+
+    env.shutdown().await;
+}
+
+/// 5. 原生 resume 已产生工具调用副作用后才失败，严禁自动重跑。
+#[tokio::test]
+async fn native_resume_failure_after_tool_side_effect_does_not_auto_replay() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let flow_id = "flow-no-replay-1";
+    let env = TestEnv::new("no-replay", flow_id, base_workflow_yaml()).await;
+
+    // 第 1 轮：建立 stub-a-sess-1
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "stub-a-sess-1".into(),
+            reply: "TURN1_OK".into(),
+        },
+    );
+    env.orch
+        .chat_with_orchestrator_opts(flow_id, "第一轮", Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+
+    // 第 2 轮：携带 resume_session_id 执行 1 次工具调用后再失败
+    push_action(
+        "stub-a",
+        StubAction::FailAfterToolSideEffect {
+            session_id: "stub-a-sess-1".into(),
+            tool_name: "write_migration_tool".into(),
+            tool_output: "已写入数据库迁移文件".into(),
+            error: "mid-turn network reset".into(),
+        },
+    );
+    let res = env
+        .orch
+        .chat_with_orchestrator_opts(flow_id, "执行迁移", Some("stub-a"), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(res.role, "system", "工具副作用后中途失败应落盘为 system 错误消息");
+    let res_meta: serde_json::Value = serde_json::from_str(&res.metadata_json).unwrap();
+    assert_eq!(
+        res_meta.get("is_error").and_then(|v| v.as_bool()),
+        Some(true),
+        "工具副作用后中途失败应标记 is_error=true"
+    );
+
+    let calls = recorded_calls();
+    assert_eq!(
+        calls.len(),
+        2,
+        "已产生工具副作用时绝不可自动重跑，stub-a 总调用次数必须仅为 2"
+    );
+    assert_eq!(calls[1].resume_session_id.as_deref(), Some("stub-a-sess-1"));
+
+    env.shutdown().await;
+}
+
+/// 6. `/clear` 强制建立跨运行时硬边界，清理前历史绝不泄露到切换后的运行时。
+#[tokio::test]
+async fn clear_session_enforces_hard_boundary_across_runtimes() {
+    let _guard = test_serial_lock().lock().await;
+    reset_harness();
+
+    let flow_id = "flow-clear-boundary-1";
+    let env = TestEnv::new("clear", flow_id, base_workflow_yaml()).await;
+
+    // 第 1 轮：stub-a 对话包含敏感标记词 BEFORE_CLEAR_TOKEN
+    push_action(
+        "stub-a",
+        StubAction::Succeed {
+            session_id: "stub-a-sess-1".into(),
+            reply: "已收到 BEFORE_CLEAR_TOKEN".into(),
+        },
+    );
+    env.orch
+        .chat_with_orchestrator_opts(
+            flow_id,
+            "请记住敏感词 BEFORE_CLEAR_TOKEN",
+            Some("stub-a"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 执行 /clear
+    env.orch
+        .chat_with_orchestrator(flow_id, "/clear")
+        .await
+        .unwrap();
+
+    // 切到 stub-b 发新消息
+    push_action(
+        "stub-b",
+        StubAction::Succeed {
+            session_id: "stub-b-sess-clean".into(),
+            reply: "全新上下文已就绪".into(),
+        },
+    );
+    env.orch
+        .chat_with_orchestrator_opts(
+            flow_id,
+            "开始全新任务",
+            Some("stub-b"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let calls = recorded_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].runtime_id, "stub-b");
+    assert_eq!(
+        calls[1].resume_session_id, None,
+        "/clear 后切到 stub-b 必须为全新会话（resume_session_id == None）"
+    );
+    assert!(
+        !calls[1].prompt.contains("BEFORE_CLEAR_TOKEN"),
+        "/clear 后的跨运行时 prompt 严禁包含清理前的敏感标记词，实际 prompt:\n{}",
+        calls[1].prompt
+    );
+
+    env.shutdown().await;
+}
