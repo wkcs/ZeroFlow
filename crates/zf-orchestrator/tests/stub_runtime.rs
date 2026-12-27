@@ -351,7 +351,6 @@ impl Adapter for StubRuntimeImpl {
                     post_tool_use: true,
                     session_start: true,
                     pre_compact: true,
-                    stop: true,
                 },
             },
             models: vec![ModelDescriptor {

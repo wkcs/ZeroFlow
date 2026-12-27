@@ -22,13 +22,12 @@ interface types {
     one-shot-cli,
   }
 
-  /// 运行时原生支持拦截的 5 类 Hook 能力位。
+  /// 运行时原生支持拦截的 4 类 Hook 能力位。
   record hook-capabilities {
     pre-tool-use: bool,
     post-tool-use: bool,
     session-start: bool,
     pre-compact: bool,
-    stop: bool,
   }
 
   /// 运行时精细化真实能力声明（诚实反映当前本机版本探测结果）。
@@ -119,7 +118,6 @@ interface types {
     post-tool-use,
     session-start,
     pre-compact,
-    stop,
   }
 
   /// 平台无关的结构化 Hook 声明（不再传递 Claude 私有 hooks.json 路径）。
@@ -254,9 +252,6 @@ package zeroflow:hook@1.0.0 {
     before-tool: func(ctx: hook-context, call: tool-invocation) -> hook-decision;
 
     after-tool: func(ctx: hook-context, call: tool-invocation, is-error: bool, output: string);
-
-    /// 退出前守卫：若必选交付件未登记且无挂起审批，阻断过早退出。
-    before-stop: func(ctx: hook-context, pending-artifacts: list<string>, has-open-approval: bool) -> hook-decision;
   }
 }
 

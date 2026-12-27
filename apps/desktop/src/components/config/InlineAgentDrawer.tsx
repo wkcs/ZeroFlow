@@ -38,7 +38,6 @@ const MANDATORY_HOOK_DEFS: Array<{
     matcher: "startup|resume|compact",
     command: "zf hook session-start",
   },
-  { id: "zf-hook-stop", event: "Stop", matcher: "*", command: "zf hook stop" },
   { id: "zf-hook-post-tool", event: "PostToolUse", matcher: "*", command: "zf hook post-tool" },
 ];
 

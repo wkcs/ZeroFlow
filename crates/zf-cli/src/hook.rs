@@ -1,4 +1,4 @@
-//! ZeroFlow 原生实时 Hook 执行器（`zf hook <pre-tool|session-start|stop|post-tool>`）。
+//! ZeroFlow 原生实时 Hook 执行器（`zf hook <pre-tool|session-start|pre-compact|post-tool>`）。
 //!
 //! 从 stdin 读取 Runtime（如 Claude Code）传入的标准 Hook JSON，快速执行本地安全红线检查并按需通过
 //! 本地受权 IPC 同步咨询宿主（ZPF 扩展 Hook / 实时节点状态 / 交付件齐全性 / 旁路审计），
@@ -16,14 +16,11 @@ use zf_contracts::hook_rules::{
 use zf_contracts::ipc::{IpcCommand, IpcEnvelope, IpcResponse};
 use zf_host::send_ipc_request;
 
-const MAX_STOP_BLOCKS: u32 = 2;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookEventKind {
     PreTool,
     SessionStart,
     PreCompact,
-    Stop,
     PostTool,
 }
 
@@ -187,7 +184,6 @@ pub async fn execute_hook_event(
         HookEventKind::PreTool => handle_pre_tool(&payload, env).await,
         HookEventKind::SessionStart => handle_session_start(&payload, env).await,
         HookEventKind::PreCompact => handle_pre_compact(&payload, env).await,
-        HookEventKind::Stop => handle_stop(&payload, env).await,
         HookEventKind::PostTool => handle_post_tool(&payload, env).await,
     }
 }
@@ -300,19 +296,6 @@ pub fn format_pre_tool_deny(runtime: HookRuntimeDialect, reason: &str) -> Value 
         }),
         HookRuntimeDialect::OpenCode => json!({
             "decision": "deny",
-            "reason": reason,
-        }),
-    }
-}
-
-/// 格式化 Stop 拦截输出（按运行时方言渲染）
-pub fn format_stop_block(runtime: HookRuntimeDialect, reason: &str) -> Value {
-    match runtime {
-        HookRuntimeDialect::Cursor => json!({
-            "followup_message": reason,
-        }),
-        _ => json!({
-            "decision": "block",
             "reason": reason,
         }),
     }
@@ -477,43 +460,6 @@ async fn handle_session_start(payload: &Value, env: &HookEnvContext) -> Value {
         fallback.push_str(&idx);
     }
     format_session_start_output(env.runtime, &fallback)
-}
-
-async fn handle_stop(payload: &Value, env: &HookEnvContext) -> Value {
-    let stop_hook_active = payload
-        .get("stop_hook_active")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    // 防止单会话因极端情况死循环：超过最大阻断次数后直接放行
-    if let Some(stage_dir) = &env.stage_dir {
-        if read_stop_block_count(stage_dir) >= MAX_STOP_BLOCKS {
-            return json!({});
-        }
-    }
-
-    if let (Some(sock), Some(tok)) = (&env.socket, &env.token) {
-        let req = IpcEnvelope {
-            token: tok.clone(),
-            command: IpcCommand::HookStop { stop_hook_active },
-        };
-        if let Ok(Ok(IpcResponse::Ok { data })) =
-            tokio::time::timeout(Duration::from_millis(2000), send_ipc_request(sock, &req)).await
-        {
-            if data.get("decision").and_then(|v| v.as_str()) == Some("block") {
-                if let Some(stage_dir) = &env.stage_dir {
-                    increment_stop_block_count(stage_dir);
-                }
-                let reason = data
-                    .get("reason")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("请补齐必填交付件并执行 `zf node finish` 后再结束回合。");
-                return format_stop_block(env.runtime, reason);
-            }
-        }
-    }
-
-    json!({})
 }
 
 async fn handle_post_tool(payload: &Value, env: &HookEnvContext) -> Value {
@@ -683,22 +629,6 @@ fn check_context_pressure(payload: &Value, stage_dir: Option<&Path>) -> Option<S
             "[上下文压力·预警] {detail}。请收拢当前子步骤，避免全文读取大文件，并在合适停顿点执行 `zf checkpoint create --trigger context_pressure --summary \"<进度>\"`。"
         ))
     }
-}
-
-fn stop_counter_path(stage_dir: &Path) -> PathBuf {
-    stage_dir.join(".zf-stop-blocks")
-}
-
-fn read_stop_block_count(stage_dir: &Path) -> u32 {
-    std::fs::read_to_string(stop_counter_path(stage_dir))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0)
-}
-
-fn increment_stop_block_count(stage_dir: &Path) {
-    let next = read_stop_block_count(stage_dir).saturating_add(1);
-    let _ = std::fs::write(stop_counter_path(stage_dir), next.to_string());
 }
 
 #[cfg(test)]
@@ -1030,13 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_and_session_start_format_per_runtime_dialect() {
-        let cur_stop = format_stop_block(HookRuntimeDialect::Cursor, "缺少交付件");
-        assert_eq!(cur_stop["followup_message"], "缺少交付件");
-
-        let claude_stop = format_stop_block(HookRuntimeDialect::Claude, "缺少交付件");
-        assert_eq!(claude_stop["decision"], "block");
-
+    fn session_start_format_per_runtime_dialect() {
         let oc_start = format_session_start_output(HookRuntimeDialect::OpenCode, "恢复上下文");
         assert_eq!(oc_start["additionalContext"], "恢复上下文");
 

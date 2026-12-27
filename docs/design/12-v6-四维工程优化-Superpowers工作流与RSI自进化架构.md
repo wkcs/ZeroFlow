@@ -112,7 +112,7 @@ ZeroFlow **完整无阉割保留原版 Superpowers 全部 15 个 Skill 目录及
 | `systematic-debugging` | 保留完整四阶段与 `find-polluter.sh`，绑定 `root-cause` 交付件 |
 | `requesting-code-review` | 保留 `code-reviewer.md`，独立只读两阶段审查并同步 `deferred_minor` 至账本 |
 | `receiving-code-review` | 联动结构化评审线程核销与有界返工升级 |
-| `verification-before-completion` | Stop Hook + 必填交付件 + 真实退出码证据校验 |
+| `verification-before-completion` | 必填交付件收口 + 真实退出码证据校验 |
 | `finishing-a-development-branch` | 保留安全清理校验，汇总 `zf ledger` 并发起终审人工审批 |
 | `writing-skills` | 保留完整 TDD 造技能指南与 `render-graphs.js`，配合 `zf wf lint` 自动校验 |
 | `diagnosing-superpowers` | 保留全部 11 个分析 Prompt/4 参考/4 模板，对接 `zf journal` 与正则化 RSI 提案回滚闭环 |

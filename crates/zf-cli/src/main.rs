@@ -174,7 +174,7 @@ enum TopCmd {
     /// 以 stdio 模式运行 ZeroFlow 极简 UI 交互 MCP Server（仅 3 工具：zf_ask / zf_review_request / zf_permission_request）
     #[command(name = "ui-mcp")]
     UiMcp,
-    /// ZeroFlow 原生实时钩子执行器（供 Runtime PreToolUse / SessionStart / Stop / PostToolUse 调用）
+    /// ZeroFlow 原生实时钩子执行器（供 Runtime PreToolUse / SessionStart / PostToolUse 调用）
     Hook {
         #[command(subcommand)]
         sub: HookCmd,
@@ -470,8 +470,6 @@ enum HookCmd {
     SessionStart,
     /// 上下文压缩前自动创建无损检查点并返回必须保留的状态锚点
     PreCompact,
-    /// 执行节点退出前检查必填交付件与上报状态
-    Stop,
     /// 工具执行后旁路审计上报、Prompt Injection 扫描与上下文压力监控
     PostTool,
 }
@@ -1789,7 +1787,6 @@ async fn main() -> Result<()> {
             HookCmd::PreTool => zf_cli::hook::HookEventKind::PreTool,
             HookCmd::SessionStart => zf_cli::hook::HookEventKind::SessionStart,
             HookCmd::PreCompact => zf_cli::hook::HookEventKind::PreCompact,
-            HookCmd::Stop => zf_cli::hook::HookEventKind::Stop,
             HookCmd::PostTool => zf_cli::hook::HookEventKind::PostTool,
         };
         return zf_cli::hook::run_hook_cli(ev, cli.socket, cli.token).await;

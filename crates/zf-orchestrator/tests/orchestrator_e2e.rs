@@ -105,20 +105,7 @@ nodes:
         2
     );
 
-    // 2. 守卫验证：如果 Runtime 没登记必填交付件就试图结束，before_stop 必须阻断！
-    let guard_err = orch
-        .execute_node_with_runtime(
-            flow_id,
-            "clarify",
-            "什么都不登记直接退出",
-            Some("stub"),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(guard_err, OrchestratorError::GuardBlocked(_)));
-
-    // 3. 看门狗验证：[SIM:STALL] 静默卡死应在短超时后被 SemanticInactivityTimeout 强杀
+    // 2. 看门狗验证：[SIM:STALL] 静默卡死应在短超时后被 SemanticInactivityTimeout 强杀
     let mut node_rec = store.get_node(flow_id, "clarify").unwrap();
     node_rec.status = "ready".into();
     store.upsert_node(&node_rec).unwrap();
@@ -138,7 +125,7 @@ nodes:
         OrchestratorError::Watchdog(WatchdogError::SemanticInactivityTimeout(_))
     ));
 
-    // 4. 完整成功执行：Runtime 通过真实本地 IPC 登记 PRD 并完成节点
+    // 3. 完整成功执行：Runtime 通过真实本地 IPC 登记 PRD 并完成节点
     let mut node_rec2 = store.get_node(flow_id, "clarify").unwrap();
     node_rec2.status = "ready".into();
     store.upsert_node(&node_rec2).unwrap();
@@ -338,7 +325,7 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
         other => panic!("Async DispatchRun repro failed: {other:?}"),
     };
 
-    // v5：repro 未调用 zf node finish 便静默退出 -> 先触发 1 次 auto_finish_nudge，仍未收口则以 incomplete_exit 上报总编排（绝不伪装 auto_completion）
+    // v5：repro 未调用 zf node finish 便静默退出 -> 先触发 3 次 auto_finish_nudge，仍未收口则以 incomplete_exit 上报总编排（绝不伪装 auto_completion）
     wait_until("repro incomplete_exit delivered to root orchestrator", || {
         let msgs = store
             .list_agent_messages(flow_id, Some(&repro_run_id))
@@ -365,15 +352,15 @@ async fn full_async_dispatch_agent_messaging_blocking_review_and_archive_e2e() {
         .iter()
         .filter(|m| m.kind == "auto_finish_nudge")
         .count();
-    assert_eq!(nudge_count_first, 1, "静默退出必须先触发恰好 1 次 auto_finish_nudge");
+    assert_eq!(nudge_count_first, 3, "静默退出必须先触发恰好 3 次 auto_finish_nudge");
 
-    // 验证总编排对话记录中已收到自动完成通知（提示缺少 root-cause）并产生唤醒后的助手回复
+    // 验证总编排对话记录中已收到未收口退出通知（incomplete_exit）并产生唤醒后的助手回复
     let orch_transcripts = store
         .list_transcript_items(flow_id, Some("orchestrator"), None)
         .unwrap();
-    assert!(orch_transcripts
-        .iter()
-        .any(|t| t.role == "system" && t.content.contains("repro.root-cause")));
+    assert!(orch_transcripts.iter().any(|t| {
+        t.role == "system" && t.content.contains("repro") && t.content.contains("incomplete_exit")
+    }));
     assert!(orch_transcripts.iter().any(|t| t.role == "assistant"));
 
     // =========================================================================
@@ -2533,11 +2520,21 @@ async fn sub_orchestrator_expands_running_dev_tasks_and_recovers_legacy_zero_run
         .unwrap();
 
     // 计划审批通过后子图已完整实例化；由于本仿真脚本未继续派发 dev-tasks/core-mod，
-    // 子编排不会误报为 completed，而是经 1 次自检提醒后落入 stalled 且绝不发 auto_completion
-    wait_until("dev-tasks sub-orchestrator expanded and settled in stalled", || {
-        store
+    // 子编排无活跃子节点且未调用 zf node finish：经 3 次续跑提醒后以 incomplete_exit 上报父级，绝不误报 completed
+    wait_until("dev-tasks sub-orchestrator settled in incomplete_exit", || {
+        let sess_done = store
             .get_agent_session(&receipt.run_id)
-            .is_ok_and(|s| s.status == "stalled")
+            .is_ok_and(|s| s.status == "incomplete_exit" && s.parent_notified);
+        let escalated = store
+            .list_agent_messages(flow_id, Some(&receipt.run_id))
+            .unwrap_or_default()
+            .iter()
+            .any(|m| {
+                m.kind == "incomplete_exit"
+                    && m.to_run_id == orch_sess.run_id
+                    && m.delivery_status == "delivered_resumed"
+            });
+        sess_done && escalated
     })
     .await;
 
@@ -2551,15 +2548,13 @@ async fn sub_orchestrator_expands_running_dev_tasks_and_recovers_legacy_zero_run
         !dev_tasks_msgs.iter().any(|m| m.kind == "auto_completion"),
         "子工作流尚未收敛时不得向父级发送 auto_completion"
     );
-    assert!(
-        dev_tasks_msgs.iter().any(|m| m.kind == "auto_stall_nudge"),
-        "未收敛且无活跃子节点时应触发 1 次有界自检提醒"
-    );
-    assert!(
+    assert_eq!(
         dev_tasks_msgs
             .iter()
-            .any(|m| m.kind == "auto_stalled" && m.to_run_id == orch_sess.run_id),
-        "自检提醒后仍停滞时应向父级发送 auto_stalled 告警"
+            .filter(|m| m.kind == "auto_finish_nudge")
+            .count(),
+        3,
+        "无活跃子节点且未调用 zf node finish 时应触发恰好 3 次续跑提醒"
     );
 
     ipc_srv.shutdown();
@@ -2970,10 +2965,10 @@ async fn sub_orchestrator_waits_when_child_has_pending_approval() {
     }
 }
 
-/// 验证子编排异常中止与已收敛兜底：
+/// 验证子编排异常中止与无活跃子节点时的收口判定：
 /// 1. 子编排运行时报错（`Failed`）仍立即向父级发送 `auto_failure`；
-/// 2. 子工作流 `<scope>/end` 已完成且子交付件全齐，但子编排忘了调用 `zf_node_report` 时，
-///    系统兜底发送一次 `deliverables_passed=true` 的 `auto_completion`，避免静默卡死。
+/// 2. 子工作流 `<scope>/end` 已完成且子交付件全齐，但子编排未调用 `zf node finish` 时，
+///    经 3 次 `auto_finish_nudge` 提醒后仍以 `incomplete_exit` 上报父级（绝不自动判完成）。
 #[tokio::test]
 async fn sub_orchestrator_runtime_failure_sends_auto_failure_and_converged_fallback_auto_completes() {
     use zf_engine::RegisterArtifactParams;
@@ -3104,7 +3099,12 @@ async fn sub_orchestrator_runtime_failure_sends_auto_failure_and_converged_fallb
         .unwrap();
 
     wait_until("converged sub-orchestrator sends incomplete_exit after nudge", || {
-        store
+        let nudge_seen = store
+            .list_agent_messages(flow_id, Some(&resume_r.run_id))
+            .unwrap_or_default()
+            .iter()
+            .any(|m| m.kind == "auto_finish_nudge");
+        let escalated = store
             .list_agent_messages(flow_id, Some(&resume_r.run_id))
             .unwrap_or_default()
             .iter()
@@ -3112,8 +3112,8 @@ async fn sub_orchestrator_runtime_failure_sends_auto_failure_and_converged_fallb
                 m.kind == "incomplete_exit"
                     && m.to_run_id == root_sess.run_id
                     && m.delivery_status == "delivered_resumed"
-                    && m.metadata["deliverables_passed"] == true
-            })
+            });
+        nudge_seen && escalated
     })
     .await;
     assert_eq!(
@@ -3127,15 +3127,15 @@ async fn sub_orchestrator_runtime_failure_sends_auto_failure_and_converged_fallb
     }
 }
 
-/// 验证子编排静止停滞时的有界自唤醒与非完成态告警，以及子节点人工停止后的静默暂停：
-/// 1. 子编排未派发任何子节点且未收敛便退出 -> 触发恰好 1 次 `auto_stall_nudge` 自检提醒；
-/// 2. 自检后仍无进展 -> 置为 `stalled` 并向父级发送恰好 1 次 `auto_stalled`（绝非 `auto_completion`）；
+/// 验证子编排无活跃子节点时的收口判定，以及子节点人工停止后的静默暂停：
+/// 1. 子编排未派发任何子节点且未调用 `zf node finish` 便退出 -> 触发恰好 3 次 `auto_finish_nudge` 续跑提醒；
+/// 2. 提醒后仍未收口 -> 置为 `incomplete_exit` 并向父级发送恰好 1 次 `incomplete_exit`（绝非 `auto_completion`）；
 /// 3. 当子节点处于人工中断（`interrupted`）时，子编排退出后静默落入 `idle`，不自唤醒也不打扰父级。
 #[tokio::test]
-async fn sub_orchestrator_quiescent_stall_self_nudges_once_then_escalates_and_pauses_on_interrupted_child() {
+async fn sub_orchestrator_quiescent_escalates_incomplete_exit_and_pauses_on_interrupted_child() {
     let dir = tempfile::tempdir().unwrap();
     let root = repo_root();
-    let store = Store::open(&dir.path().join("sub_orch_stall.db")).unwrap();
+    let store = Store::open(&dir.path().join("sub_orch_incomplete.db")).unwrap();
     let engine = WorkflowEngine::new("ws-stall", "Stall", dir.path(), &root, store.clone())
         .unwrap();
 
@@ -3179,7 +3179,7 @@ async fn sub_orchestrator_quiescent_stall_self_nudges_once_then_escalates_and_pa
         .ensure_root_orchestrator_session(flow_id, "stub", Some("stub/v1"), None)
         .unwrap();
 
-    // 1. 子编排什么也不做就退出 -> 先自检提醒 1 次 -> 仍无进展则置 stalled 并发 1 次 auto_stalled
+    // 1. 子编排什么也不做就退出 -> 无活跃子节点且未调用 zf node finish -> 续跑提醒 1 次 -> 仍无完成标记则置 incomplete_exit 并上报父级
     let fc_r = orch
         .dispatch_node_async(
             flow_id,
@@ -3192,20 +3192,20 @@ async fn sub_orchestrator_quiescent_stall_self_nudges_once_then_escalates_and_pa
         )
         .unwrap();
 
-    wait_until("sub-orchestrator settled in stalled and escalated auto_stalled", || {
-        let sess_stalled = store
+    wait_until("sub-orchestrator settled in incomplete_exit and escalated", || {
+        let sess_done = store
             .get_agent_session(&fc_r.run_id)
-            .is_ok_and(|s| s.status == "stalled" && s.parent_notified);
+            .is_ok_and(|s| s.status == "incomplete_exit" && s.parent_notified);
         let escalated = store
             .list_agent_messages(flow_id, Some(&fc_r.run_id))
             .unwrap_or_default()
             .iter()
             .any(|m| {
-                m.kind == "auto_stalled"
+                m.kind == "incomplete_exit"
                     && m.to_run_id == root_sess.run_id
                     && m.delivery_status == "delivered_resumed"
             });
-        sess_stalled && escalated
+        sess_done && escalated
     })
     .await;
 
@@ -3215,25 +3215,25 @@ async fn sub_orchestrator_quiescent_stall_self_nudges_once_then_escalates_and_pa
         .unwrap();
     let nudge_count = msgs_phase1
         .iter()
-        .filter(|m| m.kind == "auto_stall_nudge")
+        .filter(|m| m.kind == "auto_finish_nudge")
         .count();
-    let stalled_count = msgs_phase1
+    let incomplete_count = msgs_phase1
         .iter()
-        .filter(|m| m.kind == "auto_stalled")
+        .filter(|m| m.kind == "incomplete_exit")
         .count();
     let auto_comp_count = msgs_phase1
         .iter()
         .filter(|m| m.kind == "auto_completion")
         .count();
-    assert_eq!(nudge_count, 1, "应恰好执行 1 次有界自检提醒");
-    assert_eq!(stalled_count, 1, "应恰好发送 1 次 auto_stalled 告警");
-    assert_eq!(auto_comp_count, 0, "未收敛子编排绝不得发送 auto_completion");
+    assert_eq!(nudge_count, 3, "应恰好执行 3 次续跑提醒");
+    assert_eq!(incomplete_count, 1, "应恰好发送 1 次 incomplete_exit 上报");
+    assert_eq!(auto_comp_count, 0, "未收口子编排绝不得发送 auto_completion");
     assert!(
         store
             .get_agent_session(&fc_r.run_id)
             .unwrap()
             .finished_at
-            .is_none()
+            .is_some()
     );
 
     // 2. 子节点被人工停止（interrupted）时，再次唤醒子编排并退出 -> 静默落入 idle，不再自唤醒也不发消息给父级

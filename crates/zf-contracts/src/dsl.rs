@@ -1096,7 +1096,7 @@ fn validate_custom_hooks(scope: &str, hooks: &[AgentHookConfig]) -> Result<(), D
         if !ev.is_empty()
             && !matches!(
                 ev,
-                "PreToolUse" | "PostToolUse" | "SessionStart" | "PreCompact" | "Stop"
+                "PreToolUse" | "PostToolUse" | "SessionStart" | "PreCompact"
             )
         {
             return Err(DslError::InvalidWorkflowStructure {
@@ -1250,7 +1250,6 @@ fn find_node_spec_segments<'a>(nodes: &'a [NodeSpec], segs: &[&str]) -> Option<&
 pub const MANDATORY_SECURITY_HOOKS: &[&str] = &[
     "protect-zeroflow-dir",
     "block-native-ask",
-    "stop-deliverable-guard",
 ];
 
 /// 按 `Workspace < Workflow.shared < Node < Agent` 与 `RuntimeDefaults` 计算有效配置并保留安全不可削弱集合。
@@ -1747,7 +1746,7 @@ nodes:
             assert!(eff.mcp.contains(&m.to_string()), "missing mcp {m}");
         }
         assert!(!eff.mcp.contains(&"zeroflow-core".to_string()));
-        for h in ["protect-zeroflow-dir", "block-native-ask", "stop-deliverable-guard", "ws-hook", "wf-hook", "agent-hook"] {
+        for h in ["protect-zeroflow-dir", "block-native-ask", "ws-hook", "wf-hook", "agent-hook"] {
             assert!(eff.hooks.contains(&h.to_string()), "missing hook {h}");
         }
         assert!(eff.disallowed_tools.contains(&"AskUserQuestion".to_string()));
@@ -1913,9 +1912,9 @@ nodes:
         command: "echo node-override"
         timeout_ms: 3000
         enabled: true
-      - id: design-stop
+      - id: design-pre-compact
         kind: command
-        event: Stop
+        event: PreCompact
         matcher: "*"
         command: "echo done"
         enabled: true
@@ -1953,9 +1952,9 @@ nodes:
         assert_eq!(reparsed_design.custom_hooks[0].command, "echo node-override");
         assert_eq!(reparsed_design.custom_hooks[0].timeout_ms, Some(3000));
         assert!(reparsed_design.custom_hooks[0].enabled);
-        assert_eq!(reparsed_design.custom_hooks[1].id, "design-stop");
+        assert_eq!(reparsed_design.custom_hooks[1].id, "design-pre-compact");
         assert_eq!(reparsed_design.custom_hooks[1].kind, crate::agent::AgentHookKind::Command);
-        assert_eq!(reparsed_design.custom_hooks[1].event, "Stop");
+        assert_eq!(reparsed_design.custom_hooks[1].event, "PreCompact");
         assert_eq!(reparsed_design.custom_hooks[1].matcher, "*");
         assert_eq!(reparsed_design.custom_hooks[1].command, "echo done");
         assert_eq!(reparsed_design.custom_hooks[1].timeout_ms, None);
@@ -1998,9 +1997,9 @@ nodes:
         enabled: true
       - id: hk-node
         kind: command
-        event: Stop
+        event: PreCompact
         matcher: "*"
-        command: "echo node-stop"
+        command: "echo node-compact"
         enabled: true
 "#;
         let wf = parse_workflow_yaml(yaml).unwrap();

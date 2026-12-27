@@ -403,7 +403,6 @@ const VALID_HOOK_EVENTS = new Set([
   "PostToolUse",
   "SessionStart",
   "PreCompact",
-  "Stop",
 ]);
 
 const VALID_REMINDER_TRIGGERS = new Set(["always", "recovery_only"]);

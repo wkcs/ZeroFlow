@@ -1628,7 +1628,6 @@ const state: {
           post_tool_use: true,
           session_start: true,
           pre_compact: true,
-          stop: true,
         },
       },
       slash_commands: [
@@ -1695,7 +1694,6 @@ const state: {
           post_tool_use: true,
           session_start: true,
           pre_compact: true,
-          stop: true,
         },
       },
       slash_commands: [
@@ -1766,7 +1764,6 @@ const state: {
           post_tool_use: true,
           session_start: true,
           pre_compact: false,
-          stop: true,
         },
       },
       models: [],
@@ -1795,7 +1792,6 @@ const state: {
           post_tool_use: true,
           session_start: true,
           pre_compact: false,
-          stop: true,
         },
       },
       models: [],
@@ -1867,14 +1863,6 @@ const state: {
           event: "SessionStart",
           matcher: "startup|resume|compact",
           command: "zf hook session-start",
-          enabled: true,
-        },
-        {
-          id: "zf-hook-stop",
-          kind: "builtin",
-          event: "Stop",
-          matcher: "*",
-          command: "zf hook stop",
           enabled: true,
         },
       ],
@@ -3198,7 +3186,6 @@ export const mockBackend = {
             rt.models.find((m) => m.is_default)?.default_reasoning_effort ?? null,
           env: {},
           extra_args: [],
-          disable_native_stop_hook: false,
           last_scanned_at: new Date().toISOString(),
           scan: rt,
         }));
@@ -3228,7 +3215,6 @@ export const mockBackend = {
         default_reasoning_effort: input.default_reasoning_effort ?? null,
         env: input.env,
         extra_args: input.extra_args,
-        disable_native_stop_hook: Boolean(input.disable_native_stop_hook),
         status: !input.enabled
           ? "disabled"
           : !list[idx].scan?.online
@@ -3303,7 +3289,6 @@ export const mockBackend = {
         new Set([
           "zf-hook-pre-tool",
           "zf-hook-session-start",
-          "zf-hook-stop",
           "zf-hook-post-tool",
           ...(ws?.hooks ?? []),
         ])
@@ -3597,7 +3582,7 @@ export const mockBackend = {
     const mcp = Array.from(
       new Set(["zeroflow-ui", ...(input.workflow_mcp ?? []), ...(input.node_mcp ?? [])])
     );
-    const hooks = ["zf-hook-pre-tool", "zf-hook-session-start", "zf-hook-stop"];
+    const hooks = ["zf-hook-pre-tool", "zf-hook-session-start", "zf-hook-post-tool"];
     return {
       runtime,
       model,

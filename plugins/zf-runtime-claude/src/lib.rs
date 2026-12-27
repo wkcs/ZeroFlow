@@ -93,7 +93,6 @@ pub fn claude_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability
             post_tool_use: true,
             session_start: true,
             pre_compact: true,
-            stop: true,
         },
     }
 }
@@ -1912,16 +1911,16 @@ mod tests {
             zf_bin_path: "/bin/zf".into(),
         };
         let hooks = vec![HookSpec {
-            event: HookEventKind::Stop,
+            event: HookEventKind::PreToolUse,
             matcher: None,
             command: "/bin/zf".into(),
-            args: vec!["hook".into(), "stop".into()],
+            args: vec!["hook".into(), "pre-tool".into()],
             timeout_secs: 5,
         }];
         let default_settings = render_claude_settings_json(&hooks, &policy, &[]);
         assert_eq!(default_settings["env"]["ENABLE_TOOL_SEARCH"], "auto");
         assert_eq!(default_settings["permissions"]["allow"][0], "Read");
-        assert!(default_settings["hooks"]["Stop"].is_array());
+        assert!(default_settings["hooks"]["PreToolUse"].is_array());
 
         let override_true = render_claude_settings_json(
             &hooks,
@@ -2119,7 +2118,6 @@ mod tests {
         assert!(caps.hooks.post_tool_use);
         assert!(caps.hooks.session_start);
         assert!(caps.hooks.pre_compact);
-        assert!(caps.hooks.stop);
     }
 
     #[test]

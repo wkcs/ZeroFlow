@@ -324,11 +324,6 @@ pub enum IpcCommand {
         #[serde(default)]
         custom_instructions: Option<String>,
     },
-    /// 原生实时钩子：执行节点退出前检查必填交付件与上报状态
-    HookStop {
-        #[serde(default)]
-        stop_hook_active: bool,
-    },
     /// 原生实时钩子：工具执行后旁路审计上报
     HookPostTool {
         tool_name: String,
@@ -713,7 +708,6 @@ pub fn cmd_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::HookPreTool { .. } => "hook.pre_tool",
         IpcCommand::HookSessionStart { .. } => "hook.session_start",
         IpcCommand::HookPreCompact { .. } => "hook.pre_compact",
-        IpcCommand::HookStop { .. } => "hook.stop",
         IpcCommand::HookPostTool { .. } => "hook.post_tool",
         IpcCommand::FlowResume { .. } => "flow.resume",
         IpcCommand::LedgerAdd { .. } => "ledger.add",

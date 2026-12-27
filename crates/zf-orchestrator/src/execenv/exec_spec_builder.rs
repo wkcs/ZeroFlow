@@ -51,7 +51,6 @@ pub struct ContextManifest {
     pub mcp_servers: Vec<String>,
     pub artifacts_injected: Vec<String>,
     pub hooks: Vec<ManifestHookEntry>,
-    pub stop_hook_mode: String,
     pub skill_delivery: String,
     pub degradations: Vec<String>,
 }
@@ -110,16 +109,11 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
     // 5. 构造纯结构化工具安全策略（allow_shell=false 时绝不封杀 Bash，而是放行 Bash(zf *)）
     let tool_policy = build_tool_policy(&spec, &mcp_server_specs, &zf_bin);
 
-    // 6. 严格按 RuntimeCapability.hooks 与 disable_native_stop_hook 裁剪构造纯结构化 Hooks
+    // 6. 严格按 RuntimeCapability.hooks 裁剪构造纯结构化 Hooks
     let hook_specs = build_hook_specs(&spec, &zf_bin);
 
     // 7. 计算并原子落盘 <stage_dir>/context-manifest.json
     let manifest_path = stage_dir.join("context-manifest.json");
-    let stop_hook_mode = if spec.disable_native_stop_hook || !spec.runtime_capabilities.hooks.stop {
-        "backend_nudge_only".to_string()
-    } else {
-        "native_stop_hook".to_string()
-    };
     let skill_delivery = match spec.runtime_capabilities.skill_delivery {
         SkillDeliveryMode::NativeRoots => "native-roots".to_string(),
         SkillDeliveryMode::PromptIndexOnly => "prompt-index-only".to_string(),
@@ -173,7 +167,6 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         mcp_servers: manifest_mcp_servers,
         artifacts_injected: assembled.artifacts_injected,
         hooks: manifest_hooks,
-        stop_hook_mode,
         skill_delivery,
         degradations: Vec::new(),
     };
@@ -521,7 +514,6 @@ fn hook_event_supported(hooks: &HookCapabilities, kind: HookEventKind) -> bool {
         HookEventKind::PostToolUse => hooks.post_tool_use,
         HookEventKind::SessionStart => hooks.session_start,
         HookEventKind::PreCompact => hooks.pre_compact,
-        HookEventKind::Stop => hooks.stop,
     }
 }
 
@@ -531,7 +523,6 @@ fn build_hook_specs(spec: &ExecEnvSpec<'_>, zf_bin: &str) -> Vec<HookSpec> {
 
     // 1. ZeroFlow Core 原生实时钩子（严格按 RuntimeCapability.hooks 诚实裁剪）
     //    - SessionStart 严格收紧为 "compact|resume|clear"（剔除 startup，避免首轮重复注入上下文）
-    //    - Stop 同时受 RuntimeCapability.hooks.stop 与 RuntimeConfigRecord.disable_native_stop_hook 约束
     let core_hooks = [
         (HookEventKind::PreToolUse, "*", "pre-tool", 5u32),
         (
@@ -541,14 +532,10 @@ fn build_hook_specs(spec: &ExecEnvSpec<'_>, zf_bin: &str) -> Vec<HookSpec> {
             5u32,
         ),
         (HookEventKind::PreCompact, "*", "pre-compact", 5u32),
-        (HookEventKind::Stop, "*", "stop", 5u32),
         (HookEventKind::PostToolUse, "*", "post-tool", 2u32),
     ];
     for (event_kind, matcher, subcmd, timeout_secs) in core_hooks {
         if !hook_event_supported(hook_caps, event_kind) {
-            continue;
-        }
-        if event_kind == HookEventKind::Stop && spec.disable_native_stop_hook {
             continue;
         }
         hook_specs.push(HookSpec {
@@ -560,7 +547,7 @@ fn build_hook_specs(spec: &ExecEnvSpec<'_>, zf_bin: &str) -> Vec<HookSpec> {
         });
     }
 
-    // 2. 插件或 Agent 自定义命令型 Hook（同样按运行时支持位与 Stop 开关裁剪）
+    // 2. 插件或 Agent 自定义命令型 Hook（同样按运行时支持位裁剪）
     for h in &spec.eff.custom_hooks {
         if !h.enabled || h.kind != AgentHookKind::Command || h.command.trim().is_empty() {
             continue;
@@ -574,13 +561,9 @@ fn build_hook_specs(spec: &ExecEnvSpec<'_>, zf_bin: &str) -> Vec<HookSpec> {
             "PostToolUse" => HookEventKind::PostToolUse,
             "SessionStart" => HookEventKind::SessionStart,
             "PreCompact" => HookEventKind::PreCompact,
-            "Stop" => HookEventKind::Stop,
             _ => HookEventKind::PreToolUse,
         };
         if !hook_event_supported(hook_caps, event_kind) {
-            continue;
-        }
-        if event_kind == HookEventKind::Stop && spec.disable_native_stop_hook {
             continue;
         }
         let timeout_secs = h
@@ -731,7 +714,6 @@ fn hook_event_label(kind: HookEventKind) -> &'static str {
         HookEventKind::PostToolUse => "PostToolUse",
         HookEventKind::SessionStart => "SessionStart",
         HookEventKind::PreCompact => "PreCompact",
-        HookEventKind::Stop => "Stop",
     }
 }
 

@@ -24,7 +24,6 @@ import {
   PanelHeader,
   Select,
   Switch,
-  SwitchRow,
   toast,
 } from "../components/ui";
 import type {
@@ -66,7 +65,7 @@ const SKILL_DELIVERY_LABELS: Record<RuntimeCapability["skill_delivery"], string>
   "prompt-index-only": "路径索引",
 };
 
-/** 5 项原生 Hook 能力展示顺序与标签 */
+/** 4 项原生 Hook 能力展示顺序与标签 */
 const HOOK_CAPABILITY_ITEMS: ReadonlyArray<{
   key: keyof HookCapabilities;
   label: string;
@@ -74,7 +73,6 @@ const HOOK_CAPABILITY_ITEMS: ReadonlyArray<{
   { key: "pre_tool_use", label: "PreTool" },
   { key: "session_start", label: "SessionStart" },
   { key: "pre_compact", label: "PreCompact" },
-  { key: "stop", label: "Stop" },
   { key: "post_tool_use", label: "PostTool" },
 ];
 
@@ -92,7 +90,6 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
   const [defaultModel, setDefaultModel] = useState("");
   const [defaultEffort, setDefaultEffort] = useState("");
   const [extraArgsText, setExtraArgsText] = useState("");
-  const [disableNativeStopHook, setDisableNativeStopHook] = useState(false);
   const [envPairs, setEnvPairs] = useState<Array<{ key: string; value: string }>>([]);
 
   const selected =
@@ -106,7 +103,6 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
     setDefaultModel(selected.default_model ?? "");
     setDefaultEffort(selected.default_reasoning_effort ?? "");
     setExtraArgsText(selected.extra_args.join(" "));
-    setDisableNativeStopHook(Boolean(selected.disable_native_stop_hook));
     setEnvPairs(Object.entries(selected.env).map(([key, value]) => ({ key, value })));
   }, [
     selected?.runtime_id,
@@ -115,7 +111,6 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
     selected?.default_reasoning_effort,
     selected?.binary_path,
     selected?.enabled,
-    selected?.disable_native_stop_hook,
   ]);
 
   const buildInput = (rescan: boolean, overrideEnabled?: boolean): RuntimeConfigInput | null => {
@@ -138,7 +133,6 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
       default_reasoning_effort: defaultEffort.trim() || null,
       env,
       extra_args,
-      disable_native_stop_hook: disableNativeStopHook,
       rescan,
     };
   };
@@ -170,7 +164,6 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
         default_reasoning_effort: rt.default_reasoning_effort ?? null,
         env: rt.env,
         extra_args: rt.extra_args,
-        disable_native_stop_hook: Boolean(rt.disable_native_stop_hook),
         rescan: false,
       });
       onUpdated(runtimeConfigs.map((r) => (r.runtime_id === updated.runtime_id ? updated : r)));
@@ -504,25 +497,6 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
                     value={extraArgsText}
                     onChange={(e) => setExtraArgsText(e.target.value)}
                   />
-                </Field>
-
-                {/* 原生 Stop 拦截开关：允许关闭运行时原生 Stop Hook，改由编排器后端兜底补齐未登记交付件 */}
-                <Field label="原生 Stop 拦截">
-                  <div
-                    style={{
-                      padding: "8px 12px",
-                      borderRadius: "var(--zf-radius-md)",
-                      border: "1px solid var(--zf-border-subtle)",
-                      background: "var(--zf-bg-canvas)",
-                    }}
-                  >
-                    <SwitchRow
-                      label="禁用原生 Stop 拦截"
-                      description="关闭运行时原生 Stop Hook，改由编排器后端兜底补齐未登记交付件"
-                      checked={disableNativeStopHook}
-                      onChange={setDisableNativeStopHook}
-                    />
-                  </div>
                 </Field>
 
                 <Field label="环境变量">

@@ -22,7 +22,6 @@ use zf_contracts::model::{
     RunTokenClaims, ThreadStatus,
 };
 use zf_contracts::zeroflow_checker::checker::{ArtifactKind, CheckRequest, Severity};
-use zf_contracts::zeroflow_hook::types::{HookContext, HookDecision};
 use zf_contracts::zeroflow_notifier::notifier::{Notification, NotifyKind};
 use zf_contracts::zeroflow_runtime::adapter::AgentSession;
 use zf_contracts::zeroflow_runtime::types::{AgentEvent, AttachmentItem};
@@ -286,7 +285,6 @@ struct ExecutionTarget<'a> {
     required_artifacts: Vec<ArtifactSpec>,
     resume_session_id: Option<String>,
     semantic_inactivity_timeout: Duration,
-    skip_stop_deliverable_guard: bool,
     pre_registered: Option<(u64, watch::Receiver<bool>)>,
 }
 
@@ -980,28 +978,16 @@ struct ActiveWorktreeLease {
     target_branch: String,
 }
 
-const MAX_SUB_ORCH_STALL_NUDGES: u32 = 1;
-const MAX_NODE_FINISH_NUDGES: u32 = 1;
+const MAX_NODE_FINISH_NUDGES: u32 = 3;
 
-#[derive(Debug, Clone)]
-struct SubOrchestratorStallDiag {
-    has_children: bool,
-    end_status: Option<String>,
-    ready_nodes: Vec<String>,
-    awaiting_advance_nodes: Vec<String>,
-    failed_nodes: Vec<String>,
-    pending_nodes: Vec<String>,
-}
-
-enum SubOrchestratorPostTurn {
-    /// 子树存在活跃子节点、待处理审批或排队待投递消息，正常进入等待态
-    WaitingChildren,
-    /// 子工作流已收敛（`<scope>/end == completed` 且交付产物自动验收通过），允许自动完成兜底通知父级
-    ConvergedUnreported,
-    /// 子树因人工中断子节点而停下，静默进入 idle 等待人工介入
+/// 工作流节点回合结束时的子树活跃度判定结果
+enum SubtreeActivity {
+    /// 子树存在运行中/活跃子节点、待处理审批或排队消息，编排 Agent 处于正常等待
+    Active,
+    /// 子树存在被人工停止且尚未完成/跳过的节点，静默等待人工介入
     PausedByInterruptedChild,
-    /// 子树完全静止且未收敛，无活跃下游工作（疑似漏派发/漏推进/停滞）
-    QuiescentUnconverged(SubOrchestratorStallDiag),
+    /// 子树完全静止，需走统一的 `zf node finish` 完成标记校验
+    Quiescent,
 }
 
 #[derive(Clone)]
@@ -1015,7 +1001,6 @@ pub struct OrchestratorService {
     active_runs: ActiveFlowRuns,
     session_locks: Arc<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     worktree_leases: Arc<StdMutex<HashMap<(String, String), ActiveWorktreeLease>>>,
-    sub_orch_stall_nudges: Arc<StdMutex<HashMap<String, u32>>>,
     finish_nudges: Arc<StdMutex<HashMap<String, u32>>>,
 }
 
@@ -1037,21 +1022,12 @@ impl OrchestratorService {
             active_runs: ActiveFlowRuns::default(),
             session_locks: Arc::new(StdMutex::new(HashMap::new())),
             worktree_leases: Arc::new(StdMutex::new(HashMap::new())),
-            sub_orch_stall_nudges: Arc::new(StdMutex::new(HashMap::new())),
             finish_nudges: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
-    pub fn reset_sub_orch_stall_nudges(&self, run_id: &str) {
-        self.sub_orch_stall_nudges.lock().unwrap().remove(run_id);
+    pub fn reset_finish_nudges(&self, run_id: &str) {
         self.finish_nudges.lock().unwrap().remove(run_id);
-    }
-
-    fn increment_sub_orch_stall_nudges(&self, run_id: &str) -> u32 {
-        let mut map = self.sub_orch_stall_nudges.lock().unwrap();
-        let entry = map.entry(run_id.to_string()).or_insert(0);
-        *entry = entry.saturating_add(1);
-        *entry
     }
 
     fn increment_finish_nudges(&self, run_id: &str) -> u32 {
@@ -1059,10 +1035,6 @@ impl OrchestratorService {
         let entry = map.entry(run_id.to_string()).or_insert(0);
         *entry = entry.saturating_add(1);
         *entry
-    }
-
-    fn reset_finish_nudges(&self, run_id: &str) {
-        self.finish_nudges.lock().unwrap().remove(run_id);
     }
 
     /// 针对声明 `worktree: isolated`（或从父工作流/Agent 策略继承）的节点，按作用域获取或复用真实 Git Worktree 租约。
@@ -1343,7 +1315,7 @@ impl OrchestratorService {
                         s.status.as_str(),
                         "running" | "dispatched" | "waiting_children" | "waiting_approval" | "stalled"
                     ) {
-                        self.reset_sub_orch_stall_nudges(&s.run_id);
+                        self.reset_finish_nudges(&s.run_id);
                         if s.node_key != "_orchestrator" {
                             let _ = self
                                 .engine
@@ -1465,7 +1437,7 @@ impl OrchestratorService {
                         "running" | "dispatched" | "waiting_children" | "waiting_approval" | "stalled"
                     )
                 {
-                    self.reset_sub_orch_stall_nudges(&s.run_id);
+                    self.reset_finish_nudges(&s.run_id);
                     let _ = store.mark_agent_session_parent_notified(&s.run_id, true);
                     let _ = store.update_agent_session_status(
                         &s.run_id,
@@ -2065,7 +2037,6 @@ impl OrchestratorService {
                             required_artifacts: Vec::new(),
                             resume_session_id: existing_session_id,
                             semantic_inactivity_timeout: Duration::from_secs(1800),
-                            skip_stop_deliverable_guard: true,
                             pre_registered: None,
                         },
                         on_delta.clone(),
@@ -2830,9 +2801,6 @@ impl OrchestratorService {
         let mut last_err: Option<OrchestratorError> = None;
         let mut outcome_opt = None;
 
-        let skip_guard =
-            is_workflow_node || mode == DispatchCompletionMode::OrchestratorSupervised;
-
         for attempt_idx in 0..=max_auto_retries {
             let attempt_rt = cur_eff.runtime.clone();
             let attempt_model = cur_eff.model.clone();
@@ -2854,7 +2822,6 @@ impl OrchestratorService {
                         required_artifacts: required_artifacts.clone(),
                         resume_session_id: cur_resume_session_id.clone(),
                         semantic_inactivity_timeout: effective_inactivity_timeout,
-                        skip_stop_deliverable_guard: skip_guard,
                         pre_registered: pending_pre_registered.take(),
                     },
                     on_delta.clone(),
@@ -3347,7 +3314,7 @@ impl OrchestratorService {
             .map(|s| s.run_id.clone())
             .or_else(|| dispatcher_run_id.map(ToString::to_string));
         if let Some(rid) = dispatched_by_run_id.as_deref() {
-            self.reset_sub_orch_stall_nudges(rid);
+            self.reset_finish_nudges(rid);
         }
         let dispatched_by_session_id = dispatcher_sess
             .as_ref()
@@ -3696,11 +3663,11 @@ impl OrchestratorService {
             Some(&session_rec.run_id),
             session_rec.runtime_id.clone(),
         );
-        self.reset_sub_orch_stall_nudges(&session_rec.run_id);
+        self.reset_finish_nudges(&session_rec.run_id);
         if let Some(rid) = dispatcher_run_id
             .or_else(|| dispatcher_sess.as_ref().map(|s| s.run_id.as_str()))
         {
-            self.reset_sub_orch_stall_nudges(rid);
+            self.reset_finish_nudges(rid);
         }
         self.notify_flow_updated(flow_id);
         self.spawn_agent_session_turn(
@@ -3901,7 +3868,6 @@ impl OrchestratorService {
                                 required_artifacts: Vec::new(),
                                 resume_session_id: resume_sid,
                                 semantic_inactivity_timeout,
-                                skip_stop_deliverable_guard: true,
                                 pre_registered: None,
                             },
                             on_delta.clone(),
@@ -4129,7 +4095,7 @@ impl OrchestratorService {
             Some(&session_rec.run_id),
             session_rec.runtime_id.clone(),
         );
-        self.reset_sub_orch_stall_nudges(&session_rec.run_id);
+        self.reset_finish_nudges(&session_rec.run_id);
         let epoch_at_wake = self.active_runs.interrupt_epoch(flow_id);
         self.notify_flow_updated(flow_id);
         self.spawn_agent_session_turn(
@@ -4182,7 +4148,7 @@ impl OrchestratorService {
         };
 
         if let Some(s) = &sender_sess {
-            self.reset_sub_orch_stall_nudges(&s.run_id);
+            self.reset_finish_nudges(&s.run_id);
         }
 
         // 若携带出口端口且来自非顶层编排节点，同步落盘结构化节点回报
@@ -4567,7 +4533,7 @@ impl OrchestratorService {
                 .get_agent_session(&run_id)
                 .is_ok_and(|s| s.parent_notified);
             if already_reported {
-                self.reset_sub_orch_stall_nudges(&run_id);
+                self.reset_finish_nudges(&run_id);
                 let _ = store.update_agent_session_status(
                     &run_id,
                     "completed",
@@ -4578,9 +4544,11 @@ impl OrchestratorService {
                 return;
             }
 
-            match self.inspect_sub_orchestrator_post_turn(&flow_id, &run_id, &node_key) {
-                SubOrchestratorPostTurn::WaitingChildren => {
-                    self.reset_sub_orch_stall_nudges(&run_id);
+            // 工作流节点：先检查子树是否有子节点正处于运行/活跃状态；
+            // 有则说明编排 Agent 处于正常等待，不做任何收口提醒。
+            match self.inspect_subtree_activity(&flow_id, &run_id, &node_key) {
+                SubtreeActivity::Active => {
+                    self.reset_finish_nudges(&run_id);
                     let _ = store.update_agent_session_status(
                         &run_id,
                         "waiting_children",
@@ -4590,8 +4558,8 @@ impl OrchestratorService {
                     self.notify_flow_updated(&flow_id);
                     return;
                 }
-                SubOrchestratorPostTurn::PausedByInterruptedChild => {
-                    self.reset_sub_orch_stall_nudges(&run_id);
+                SubtreeActivity::PausedByInterruptedChild => {
+                    self.reset_finish_nudges(&run_id);
                     let _ = store.update_agent_session_status(
                         &run_id,
                         "idle",
@@ -4601,61 +4569,10 @@ impl OrchestratorService {
                     self.notify_flow_updated(&flow_id);
                     return;
                 }
-                SubOrchestratorPostTurn::ConvergedUnreported => {
-                    // 子工作流已收敛但未主动调用 `zf node finish`：走统一收口提醒 / incomplete_exit 协议，不再伪装 auto_completion
-                    self.maybe_auto_notify_parent(
-                        &run_id,
-                        exit_status,
-                        "completed",
-                        final_summary.as_deref(),
-                        sup_opt.as_ref(),
-                        err_opt.as_deref(),
-                        semantic_inactivity_timeout,
-                        on_delta,
-                    );
-                    return;
-                }
-                SubOrchestratorPostTurn::QuiescentUnconverged(diag) => {
-                    let nudge_count = self.increment_sub_orch_stall_nudges(&run_id);
-                    if nudge_count <= MAX_SUB_ORCH_STALL_NUDGES {
-                        let _ = store.update_agent_session_status(
-                            &run_id,
-                            "idle",
-                            final_summary.as_deref(),
-                            None,
-                        );
-                        self.notify_flow_updated(&flow_id);
-                        self.trigger_sub_orchestrator_stall_nudge(
-                            &run_id,
-                            &diag,
-                            nudge_count,
-                            semantic_inactivity_timeout,
-                            on_delta,
-                        );
-                        return;
-                    }
-                    let _ = store.update_agent_session_status(
-                        &run_id,
-                        "stalled",
-                        final_summary.as_deref(),
-                        None,
-                    );
-                    self.notify_flow_updated(&flow_id);
-                    self.notify_parent_sub_orchestrator_stalled(
-                        &run_id,
-                        final_summary.as_deref(),
-                        sup_opt.as_ref(),
-                        &diag,
-                        semantic_inactivity_timeout,
-                        on_delta,
-                    );
-                    return;
+                SubtreeActivity::Quiescent => {
+                    // 无活跃子节点：与普通节点一致，走下方统一的 `zf node finish` 完成标记校验。
                 }
             }
-        }
-
-        if is_sub_orchestrator {
-            self.reset_sub_orch_stall_nudges(&run_id);
         }
 
         let _ = store.update_agent_session_status(
@@ -4694,12 +4611,13 @@ impl OrchestratorService {
         );
     }
 
-    fn inspect_sub_orchestrator_post_turn(
+    /// 检查工作流节点子树的活跃度：运行中/活跃子节点、待处理审批或待投递消息。
+    fn inspect_subtree_activity(
         &self,
         flow_id: &str,
         run_id: &str,
         scope_node_key: &str,
-    ) -> SubOrchestratorPostTurn {
+    ) -> SubtreeActivity {
         let store = self.engine.store();
         let all_nodes = store.list_nodes(flow_id).unwrap_or_default();
         let all_sessions = store.list_agent_sessions(flow_id).unwrap_or_default();
@@ -4800,44 +4718,16 @@ impl OrchestratorService {
             || has_transient_desc_node
             || has_queued_message
         {
-            return SubOrchestratorPostTurn::WaitingChildren;
+            return SubtreeActivity::Active;
         }
 
-        // 子树已完全静止：先检查子工作流是否已实际收敛且交付产物齐全
-        let direct_children: Vec<&NodeRecord> = all_nodes
-            .iter()
-            .filter(|n| n.parent_node_key.as_deref() == Some(scope_node_key))
-            .collect();
-        let end_node = direct_children.iter().find(|n| n.kind == "end").copied();
-        let subworkflow_converged = match end_node {
-            Some(end) => end.status == "completed",
-            None => {
-                !direct_children.is_empty()
-                    && direct_children
-                        .iter()
-                        .filter(|n| n.kind != "start")
-                        .all(|n| matches!(n.status.as_str(), "completed" | "skipped"))
-            }
-        };
-        if subworkflow_converged {
-            let deliverables_passed = self
-                .engine
-                .check_node_deliverables(flow_id, Some(scope_node_key), true)
-                .is_ok_and(|c| c.passed);
-            if deliverables_passed {
-                return SubOrchestratorPostTurn::ConvergedUnreported;
-            }
-        }
-
-        // 建立后代节点的最新会话映射（list_agent_sessions 按 created_at ASC 排序，后者覆盖前者）
+        // 6. 子树存在被人工停止且尚未完成/跳过的节点，说明正在等待人工介入
         let mut latest_sess_by_node: HashMap<&str, &AgentSessionRecord> = HashMap::new();
         for s in &all_sessions {
             if descendant_node_keys.contains(&s.node_key) {
                 latest_sess_by_node.insert(s.node_key.as_str(), s);
             }
         }
-
-        // 若子树存在被人工停止且尚未完成/跳过的节点，则静默暂停等待人工介入
         let has_interrupted_child = all_nodes.iter().any(|n| {
             if !descendant_node_keys.contains(&n.node_key)
                 || matches!(n.status.as_str(), "completed" | "skipped")
@@ -4850,268 +4740,10 @@ impl OrchestratorService {
                     .is_some_and(|s| matches!(s.status.as_str(), "interrupted" | "cancelled"))
         });
         if has_interrupted_child {
-            return SubOrchestratorPostTurn::PausedByInterruptedChild;
+            return SubtreeActivity::PausedByInterruptedChild;
         }
 
-        let mut ready_nodes = Vec::new();
-        let mut awaiting_advance_nodes = Vec::new();
-        let mut failed_nodes = Vec::new();
-        let mut pending_nodes = Vec::new();
-        for n in &direct_children {
-            if n.kind == "start" {
-                continue;
-            }
-            let latest_st = latest_sess_by_node
-                .get(n.node_key.as_str())
-                .map(|s| s.status.as_str());
-            if matches!(n.status.as_str(), "ready" | "reworking") {
-                ready_nodes.push(n.node_key.clone());
-            } else if n.status == "failed" || latest_st == Some("failed") {
-                failed_nodes.push(n.node_key.clone());
-            } else if n.status == "running" {
-                awaiting_advance_nodes.push(n.node_key.clone());
-            } else if n.status == "pending" && n.kind != "end" {
-                pending_nodes.push(n.node_key.clone());
-            }
-        }
-
-        SubOrchestratorPostTurn::QuiescentUnconverged(SubOrchestratorStallDiag {
-            has_children: !direct_children.is_empty(),
-            end_status: end_node.map(|e| e.status.clone()),
-            ready_nodes,
-            awaiting_advance_nodes,
-            failed_nodes,
-            pending_nodes,
-        })
-    }
-
-    fn trigger_sub_orchestrator_stall_nudge(
-        &self,
-        run_id: &str,
-        diag: &SubOrchestratorStallDiag,
-        nudge_count: u32,
-        semantic_inactivity_timeout: Duration,
-        on_delta: Option<AgentDeltaCallback>,
-    ) {
-        let store = self.engine.store();
-        let Ok(sess) = store.get_agent_session(run_id) else {
-            return;
-        };
-        if matches!(sess.status.as_str(), "interrupted" | "cancelled") {
-            return;
-        }
-        let check = self
-            .engine
-            .check_node_deliverables(&sess.flow_id, Some(&sess.node_key), false)
-            .ok();
-
-        let mut body = format!(
-            "[ZeroFlow 子编排自检提醒 ({nudge_count}/{MAX_SUB_ORCH_STALL_NUDGES})] \
-             检测到子工作流 `{}` ({}) 回合已结束，但当前没有任何运行中子节点、待处理审批或排队消息，且子工作流尚未收敛（未完成 `{}/end` 且未调用 `zf node finish`）。\n",
-            sess.node_key, sess.title, sess.node_key
-        );
-        if !diag.has_children {
-            body.push_str(&format!(
-                "- **当前子图状态**：尚未展开子节点（如为动态节点，请执行 `zf dynamic expand --target {}`）。\n",
-                sess.node_key
-            ));
-        }
-        if !diag.ready_nodes.is_empty() {
-            body.push_str(&format!(
-                "- **就绪待派发节点**：`{:?}`（请执行 `zf dispatch run --target <node>` 派发，或若包含 `{}/end` 请执行 `zf node accept --target <node> --output <exit>` 收敛）\n",
-                diag.ready_nodes, sess.node_key
-            ));
-        }
-        if !diag.awaiting_advance_nodes.is_empty() {
-            body.push_str(&format!(
-                "- **已结束待推进子节点**：`{:?}`（请核查其回报与交付件后执行 `zf node accept --target <node> --output <exit>` 或 `zf dispatch resume --target <node>`）\n",
-                diag.awaiting_advance_nodes
-            ));
-        }
-        if !diag.failed_nodes.is_empty() {
-            body.push_str(&format!(
-                "- **失败子节点**：`{:?}`（请排查原因并重跑，或经 `zf_ask` / `zf ask` 请求人类决策，或执行 `zf node finish --output error --summary \"...\"` 上报）\n",
-                diag.failed_nodes
-            ));
-        }
-        if let Some(end_st) = &diag.end_status {
-            body.push_str(&format!(
-                "- **内部终点 `{}/end` 状态**：`{end_st}`\n",
-                sess.node_key
-            ));
-        }
-        if let Some(chk) = &check {
-            if !chk.missing.is_empty() {
-                body.push_str(&format!("- **尚缺子交付产物**：`{:?}`\n", chk.missing));
-            }
-        }
-        body.push_str(
-            "- **下一步要求**：请先执行 `zf flow status` 确认作用域状态并立即继续推进；如所有子节点均已完成且 `{end}` 已完成，请执行 `zf node finish --output <exit> --summary \"...\"` 向直接上级回报；如遇无法自行解决的阻塞，请调用 `zf_ask`（或 `zf ask`）或执行 `zf node finish --output error --summary \"...\"`。\n"
-                .replace("{end}", &format!("{}/end", sess.node_key))
-                .as_str(),
-        );
-
-        let now = Utc::now().to_rfc3339();
-        let msg = AgentMessageRecord {
-            message_id: format!("msg-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
-            flow_id: sess.flow_id.clone(),
-            from_run_id: None,
-            from_node_key: "zeroflow".to_string(),
-            to_run_id: sess.run_id.clone(),
-            to_node_key: sess.node_key.clone(),
-            to_vendor_session_id: sess.vendor_session_id.clone(),
-            kind: "auto_stall_nudge".to_string(),
-            output: None,
-            content: body,
-            metadata: serde_json::json!({
-                "nudge_count": nudge_count,
-                "max_nudges": MAX_SUB_ORCH_STALL_NUDGES,
-                "ready_nodes": diag.ready_nodes,
-                "awaiting_advance_nodes": diag.awaiting_advance_nodes,
-                "failed_nodes": diag.failed_nodes,
-                "pending_nodes": diag.pending_nodes,
-                "end_status": diag.end_status,
-            }),
-            delivery_status: "queued".to_string(),
-            created_at: now,
-            delivered_at: None,
-        };
-        let _ = store.insert_agent_message(&msg);
-        let _ = self.engine.vault().append_event_and_refresh(
-            &sess.flow_id,
-            "sub_orchestrator_stall_nudged",
-            "zeroflow",
-            Some(&sess.node_key),
-            &serde_json::json!({
-                "message_id": msg.message_id,
-                "run_id": sess.run_id,
-                "nudge_count": nudge_count,
-                "ready_nodes": diag.ready_nodes,
-                "awaiting_advance_nodes": diag.awaiting_advance_nodes,
-                "failed_nodes": diag.failed_nodes,
-            }),
-        );
-        self.spawn_deliver_agent_message(msg, sess, semantic_inactivity_timeout, on_delta);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn notify_parent_sub_orchestrator_stalled(
-        &self,
-        run_id: &str,
-        final_summary: Option<&str>,
-        supervised: Option<&SupervisedRunOutcome>,
-        diag: &SubOrchestratorStallDiag,
-        semantic_inactivity_timeout: Duration,
-        on_delta: Option<AgentDeltaCallback>,
-    ) {
-        let store = self.engine.store();
-        let Ok(sess) = store.get_agent_session(run_id) else {
-            return;
-        };
-        if matches!(sess.status.as_str(), "interrupted" | "cancelled") || sess.parent_notified {
-            return;
-        }
-        let Some(parent_run_id) = sess.dispatched_by_run_id.as_deref() else {
-            return;
-        };
-        let Ok(parent_sess) = store.get_agent_session(parent_run_id) else {
-            return;
-        };
-
-        let check = self
-            .engine
-            .check_node_deliverables(&sess.flow_id, Some(&sess.node_key), true)
-            .ok()
-            .or_else(|| supervised.map(|s| s.deliverable_check.clone()));
-
-        let mut body = format!(
-            "[ZeroFlow 子工作流停滞告警] 子工作流编排节点 `{}` ({}) 已停滞，尚未完成！\n\
-             - **会话 ID (`run_id`)**：`{}`\n\
-             - **Runtime 会话 ID**：`{}`\n\
-             - **结束状态 (`exit_status`)**：`stalled`（停滞待处理：无活跃子节点、无待处理审批且无排队消息，但尚未收敛至 `{}/end` 且未主动上报）\n",
-            sess.node_key,
-            sess.title,
-            sess.run_id,
-            sess.vendor_session_id.as_deref().unwrap_or("-"),
-            sess.node_key,
-        );
-        if let Some(sum) = final_summary.filter(|s| !s.trim().is_empty()) {
-            body.push_str(&format!("- **最后输出摘要**：{sum}\n"));
-        }
-        if !diag.has_children {
-            body.push_str("- **子图状态**：尚未展开子节点\n");
-        }
-        if !diag.ready_nodes.is_empty() {
-            body.push_str(&format!("- **就绪未派发子节点**：`{:?}`\n", diag.ready_nodes));
-        }
-        if !diag.awaiting_advance_nodes.is_empty() {
-            body.push_str(&format!(
-                "- **已完成未推进子节点**：`{:?}`\n",
-                diag.awaiting_advance_nodes
-            ));
-        }
-        if !diag.failed_nodes.is_empty() {
-            body.push_str(&format!("- **失败子节点**：`{:?}`\n", diag.failed_nodes));
-        }
-        if let Some(end_st) = &diag.end_status {
-            body.push_str(&format!("- **内部终点 `{}/end` 状态**：`{end_st}`\n", sess.node_key));
-        }
-        if let Some(chk) = &check {
-            body.push_str(&format_deliverable_acceptance_section(chk));
-        }
-        body.push_str(&format!(
-            "- **处理要求（严禁误判完成或盲目死循环催促）**：该子编排经宿主自检提醒后仍未继续推进或上报，**绝对不是任务完成**，严禁调用 `zf node accept`。请先调用 `zf flow status` 核查 `{}` 内部节点状态与失败原因：若可明确指出卡点，可用 `zf dispatch resume --target {} --session {} --message \"...\"` 定向恢复一次；若无法自动恢复或反复停滞，请调用 `zf_ask` 向人类汇报并请求介入，切勿无条件循环催补交付物。\n",
-            sess.node_key, sess.node_key, sess.run_id
-        ));
-
-        let _ = store.mark_agent_session_parent_notified(run_id, true);
-        let now = Utc::now().to_rfc3339();
-        let msg = AgentMessageRecord {
-            message_id: format!("msg-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
-            flow_id: sess.flow_id.clone(),
-            from_run_id: Some(sess.run_id.clone()),
-            from_node_key: sess.node_key.clone(),
-            to_run_id: parent_sess.run_id.clone(),
-            to_node_key: parent_sess.node_key.clone(),
-            to_vendor_session_id: parent_sess.vendor_session_id.clone(),
-            kind: "auto_stalled".to_string(),
-            output: None,
-            content: body,
-            metadata: serde_json::json!({
-                "status": "stalled",
-                "exit_status": "stalled",
-                "exit_status_label": "停滞待处理",
-                "ready_nodes": diag.ready_nodes,
-                "awaiting_advance_nodes": diag.awaiting_advance_nodes,
-                "failed_nodes": diag.failed_nodes,
-                "pending_nodes": diag.pending_nodes,
-                "end_status": diag.end_status,
-                "deliverables_complete": check.as_ref().map(|c| c.complete),
-                "deliverables_passed": check.as_ref().map(|c| c.passed),
-                "missing_artifacts": check.as_ref().map(|c| &c.missing),
-                "deliverable_check": check,
-            }),
-            delivery_status: "queued".to_string(),
-            created_at: now,
-            delivered_at: None,
-        };
-        let _ = store.insert_agent_message(&msg);
-        let _ = self.engine.vault().append_event_and_refresh(
-            &sess.flow_id,
-            "agent_auto_stalled_sent",
-            "zeroflow",
-            Some(&parent_sess.node_key),
-            &serde_json::json!({
-                "message_id": msg.message_id,
-                "from_run_id": sess.run_id,
-                "to_run_id": parent_sess.run_id,
-                "status": "stalled",
-                "ready_nodes": diag.ready_nodes,
-                "awaiting_advance_nodes": diag.awaiting_advance_nodes,
-                "failed_nodes": diag.failed_nodes,
-            }),
-        );
-        self.spawn_deliver_agent_message(msg, parent_sess, semantic_inactivity_timeout, on_delta);
+        SubtreeActivity::Quiescent
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5156,11 +4788,6 @@ impl OrchestratorService {
             return;
         };
 
-        let check = self
-            .engine
-            .check_node_deliverables(&sess.flow_id, Some(&sess.node_key), true)
-            .ok()
-            .or_else(|| supervised.map(|s| s.deliverable_check.clone()));
         let report = supervised
             .and_then(|s| s.reported.clone())
             .or_else(|| {
@@ -5172,18 +4799,20 @@ impl OrchestratorService {
 
         let is_failed = exit_status == AgentExitStatus::Failed || final_status == "failed";
         if !is_failed {
-            // 非错误退出但未通过 `zf node finish` 收口：最多向当前节点发 1 次续跑提醒；仍未收口则以 `incomplete_exit` 上报上级（绝不误判为完成）
+            // 普通节点结束时只检查是否调用了 `zf node finish` 生成完成标记；已有标记说明 agent 工作已结束
+            if report.is_some() {
+                self.reset_finish_nudges(run_id);
+                return;
+            }
+            // 非错误退出但未通过 `zf node finish` 收口：最多向当前节点发 3 次续跑提醒；仍未收口则以 `incomplete_exit` 上报上级（绝不误判为完成）
             let nudge_count = self.increment_finish_nudges(run_id);
             if nudge_count <= MAX_NODE_FINISH_NUDGES {
                 let mut nudge_body = format!(
                     "[ZeroFlow 收口提醒 {nudge_count}/{MAX_NODE_FINISH_NUDGES}] 节点 `{}` 本回合已结束，但尚未执行 `zf node finish` 生成标准节点完成交付件并汇报上级编排。\n",
                     sess.node_key
                 );
-                if let Some(chk) = &check {
-                    nudge_body.push_str(&format_deliverable_acceptance_section(chk));
-                }
                 nudge_body.push_str(
-                    "- **请立即行动**：补齐缺失交付件或人工审核（如需人类决策请调用 `zf_ask`，需人工审核请调用 `zf_review_request`），然后执行 `zf node finish --output <exit> --summary \"...\"` 完成收口；否则本会话将被标记为 `incomplete_exit`（未收口退出）上报上级。\n",
+                    "- **请立即行动**：执行 `zf node finish --output <exit> --summary \"...\"` 完成收口（交付件校验与汇报由 `zf node finish` 负责）；否则本会话将被标记为 `incomplete_exit`（未收口退出）上报上级。\n",
                 );
                 let now = Utc::now().to_rfc3339();
                 let _ = store.update_agent_session_status(
@@ -5206,7 +4835,6 @@ impl OrchestratorService {
                     metadata: serde_json::json!({
                         "nudge_count": nudge_count,
                         "max_nudges": MAX_NODE_FINISH_NUDGES,
-                        "deliverable_check": check,
                     }),
                     delivery_status: "queued".to_string(),
                     created_at: now,
@@ -5257,12 +4885,9 @@ impl OrchestratorService {
             if let Some(sum) = final_summary.filter(|s| !s.trim().is_empty()) {
                 body.push_str(&format!("- **最后输出摘要**：{sum}\n"));
             }
-            if let Some(chk) = &check {
-                body.push_str(&format_deliverable_acceptance_section(chk));
-            }
             body.push_str(&format!(
                 "- **处理要求（严禁误判完成）**：该节点尚未通过 `zf node finish` 主动收口，**绝对不可视为节点完成**。\
-                 请核查上方检查结果后决定：调用 `zf dispatch resume --target {} --session {} --message \"请补齐并执行 zf node finish\"` 唤醒其收口，或调用 `zf_ask` 向人类汇报并请求介入。\n",
+                 请调用 `zf dispatch resume --target {} --session {} --message \"请执行 zf node finish 完成收口\"` 唤醒其收口，或调用 `zf_ask` 向人类汇报并请求介入。\n",
                 sess.node_key, sess.run_id
             ));
 
@@ -5282,13 +4907,6 @@ impl OrchestratorService {
                     "status": "incomplete_exit",
                     "exit_status": "incomplete_exit",
                     "exit_status_label": "未收口退出",
-                    "deliverables_complete": check.as_ref().map(|c| c.complete),
-                    "deliverables_passed": check.as_ref().map(|c| c.passed),
-                    "missing_artifacts": check.as_ref().map(|c| &c.missing),
-                    "missing_reviews": check.as_ref().map(|c| &c.missing_reviews),
-                    "stale_reviews": check.as_ref().map(|c| &c.stale_reviews),
-                    "incomplete_children": check.as_ref().map(|c| &c.incomplete_children),
-                    "deliverable_check": check,
                 }),
                 delivery_status: "queued".to_string(),
                 created_at: now,
@@ -5337,9 +4955,6 @@ impl OrchestratorService {
                 rep.output, rep.summary
             ));
         }
-        if let Some(chk) = &check {
-            body.push_str(&format_deliverable_acceptance_section(chk));
-        }
         body.push_str(&format!(
             "- **处理要求（严禁误判完成）**：该节点是因为运行错误而中止（例如模型不可用、CLI 报错、配额受限或超时），**绝对不是任务完成**！\
              **严禁**调用 `zf node accept` 将节点 `{}` 标记为完成（即使该节点无必填交付产物也绝不可视为完成）。\
@@ -5365,10 +4980,6 @@ impl OrchestratorService {
                 "exit_status": exit_status.as_str(),
                 "exit_status_label": exit_status.label_zh(),
                 "error_message": err_msg,
-                "deliverables_complete": check.as_ref().map(|c| c.complete),
-                "deliverables_passed": check.as_ref().map(|c| c.passed),
-                "missing_artifacts": check.as_ref().map(|c| &c.missing),
-                "deliverable_check": check,
             }),
             delivery_status: "queued".to_string(),
             created_at: now,
@@ -5425,9 +5036,8 @@ impl OrchestratorService {
             }
 
             // 1. 优先尝试向运行中且支持在线 steer 的目标会话实时注入消息
-            // 注意：`auto_finish_nudge` / `auto_stall_nudge` 是回合结束前发给自身的续跑提醒，绝不能注入到即将退出的当前回合
-            let is_self_nudge =
-                msg.kind == "auto_finish_nudge" || msg.kind == "auto_stall_nudge";
+            // 注意：`auto_finish_nudge` 是回合结束前发给自身的续跑提醒，绝不能注入到即将退出的当前回合
+            let is_self_nudge = msg.kind == "auto_finish_nudge";
             if !is_self_nudge {
                 if let Some((live_session, rt_id)) = orch
                     .active_runs
@@ -5437,7 +5047,6 @@ impl OrchestratorService {
                         .send_followup(formatted.clone(), Vec::new(), InvokeOpts::default())
                         .await
                     {
-                        orch.reset_sub_orch_stall_nudges(&target_sess.run_id);
                         orch.reset_finish_nudges(&target_sess.run_id);
                         let now = Utc::now().to_rfc3339();
                         let _ = orch.engine.store().update_agent_message_delivery(
@@ -5587,7 +5196,6 @@ impl OrchestratorService {
                 let target_runtime_id = latest_target.runtime_id.clone();
                 let target_model_id = latest_target.model_id.clone();
                 if !is_self_nudge {
-                    orch.reset_sub_orch_stall_nudges(&latest_target.run_id);
                     orch.reset_finish_nudges(&latest_target.run_id);
                 }
                 // 普通执行节点被唤醒时重置 parent_notified；
@@ -5782,7 +5390,6 @@ impl OrchestratorService {
                     required_artifacts: Vec::new(),
                     resume_session_id: resume_sid,
                     semantic_inactivity_timeout,
-                    skip_stop_deliverable_guard: true,
                     pre_registered: None,
                 },
                 on_delta,
@@ -6610,7 +6217,7 @@ impl OrchestratorService {
                 )
             })
             .unwrap_or_default();
-        // 先从 RuntimeConfigRecord 读取启用状态、Stop Hook 开关与缓存探测能力（未扫描时按适配器基线兜底）
+        // 先从 RuntimeConfigRecord 读取启用状态与缓存探测能力（未扫描时按适配器基线兜底）
         let runtime_cfg = store.get_runtime_config(&target.eff.runtime).ok().flatten();
         if let Some(ref rt_cfg) = runtime_cfg {
             if !rt_cfg.enabled {
@@ -6620,10 +6227,6 @@ impl OrchestratorService {
                 )));
             }
         }
-        let disable_native_stop_hook = runtime_cfg
-            .as_ref()
-            .map(|c| c.disable_native_stop_hook)
-            .unwrap_or(false);
         let adapter_id_for_caps = runtime_cfg
             .as_ref()
             .map(|c| c.adapter_id.as_str())
@@ -6777,7 +6380,6 @@ impl OrchestratorService {
             eff: &target.eff,
             security_floor: &security_floor,
             runtime_capabilities,
-            disable_native_stop_hook,
             resolved_skills: &shared_assets.skills,
             available_extra_skills: &shared_assets.available_extra_skills,
             resolved_mcps: &shared_assets.mcps,
@@ -6820,10 +6422,9 @@ impl OrchestratorService {
                     output_tokens: 0,
                     estimated_cost_usd: 0.0,
                     input_summary: Some(format!(
-                        "agent={} prompt_bytes={} stop_hook={} skill_delivery={}",
+                        "agent={} prompt_bytes={} skill_delivery={}",
                         prepared.manifest.agent_source_path,
                         prepared.manifest.system_prompt_bytes,
-                        prepared.manifest.stop_hook_mode,
                         prepared.manifest.skill_delivery,
                     )),
                     output_summary: None,
@@ -6831,7 +6432,6 @@ impl OrchestratorService {
                     evidence_json: serde_json::json!({
                         "agent_source_path": prepared.manifest.agent_source_path,
                         "system_prompt_bytes": prepared.manifest.system_prompt_bytes,
-                        "stop_hook_mode": prepared.manifest.stop_hook_mode,
                         "skill_delivery": prepared.manifest.skill_delivery,
                         "layers": prepared.manifest.layers,
                         "manifest_path": prepared.manifest_path.display().to_string(),
@@ -6845,10 +6445,6 @@ impl OrchestratorService {
         let adapter = self
             .zpf_host
             .runtime_adapter(&target.eff.runtime)
-            .map_err(|e| OrchestratorError::Runtime(e.to_string()))?;
-        let hook = self
-            .zpf_host
-            .hook_client()
             .map_err(|e| OrchestratorError::Runtime(e.to_string()))?;
 
         let session = match adapter
@@ -7293,15 +6889,6 @@ impl OrchestratorService {
             }
         }
 
-        let hctx = HookContext {
-            flow_id: target.flow_id.to_string(),
-            node_id: target.node_key.to_string(),
-            step_id: None,
-            agent_id: target.eff.agent.clone().unwrap_or_else(|| "executor".into()),
-            runtime_id: target.eff.runtime.clone(),
-            workspace_root: self.engine.workspace_root().display().to_string(),
-        };
-
         // 合并相邻思考/文本分片后先持久化 subagent 只读对话与工具事件供桌面 UI 观测（包括失败/超时前的日志）
         let mut coalesced: Vec<(String, String)> = Vec::with_capacity(recorded_events.len());
         let mut text_collected = String::new();
@@ -7382,35 +6969,6 @@ impl OrchestratorService {
         }
 
         outcome.exit_status = AgentExitStatus::Completed;
-
-        // 退出前守卫 (`before_stop`)：在非编排监督直跑模式（及未启用原生 Stop Hook 的 Tier 2 Runtime）下，
-        // 核查是否仍缺失必填交付件且无挂起审批单；工具执行前的实时安全拦截已由原生 `zf hook pre-tool` 在调用前同步完成。
-        // 在编排监督模式下交由上一级编排 Agent 核查齐全性并决定是否打回同一节点 Agent 继续补齐。
-        if !target.skip_stop_deliverable_guard {
-            let registered: Vec<_> = store
-                .list_artifact_versions(target.flow_id)?
-                .into_iter()
-                .map(|a| a.artifact_key)
-                .collect();
-            let pending_arts: Vec<String> = target
-                .required_artifacts
-                .iter()
-                .filter(|a| a.required)
-                .map(|a| format!("{}.{}", target.node_key, a.name))
-                .filter(|k| !registered.contains(k))
-                .collect();
-            let has_open_apr = store.list_approvals(target.flow_id)?.iter().any(|a| {
-                a.node_key == target.node_key && format!("{:?}", a.status) == "Pending"
-            });
-
-            let stop_dec = hook
-                .before_stop(hctx, pending_arts, has_open_apr, InvokeOpts::default())
-                .await
-                .map_err(|e| OrchestratorError::Runtime(e.to_string()))?;
-            if let HookDecision::Deny(reason) = stop_dec {
-                return Err(OrchestratorError::GuardBlocked(reason));
-            }
-        }
 
         Ok(outcome)
     }
@@ -7646,7 +7204,7 @@ pub fn format_deliverable_acceptance_section(chk: &DeliverableCompleteness) -> S
 }
 
 fn format_incoming_agent_message(msg: &AgentMessageRecord) -> String {
-    if msg.kind == "auto_stall_nudge" || msg.kind == "auto_finish_nudge" {
+    if msg.kind == "auto_finish_nudge" {
         return msg.content.clone();
     }
     let mut out = String::new();

@@ -783,7 +783,7 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                 {
                     if is_progress_mutation {
                         if let Some(rid) = claims.agent_run_id.as_deref() {
-                            self.orchestrator.reset_sub_orch_stall_nudges(rid);
+                            self.orchestrator.reset_finish_nudges(rid);
                         }
                     }
                     self.emit_updates(&claims.flow_id, is_approval_event);

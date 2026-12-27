@@ -28,7 +28,7 @@
 
 | 插件 ID | 底层执行协议 | 会话恢复 | 原生 MCP | 原生工具黑名单 | 原生 Hook（`zf hook`） | 关键实现约束 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `zf.runtime.claude` | `claude -p --output-format stream-json --verbose --include-partial-messages` | `--resume <id>` | **支持**（`--mcp-config`） | **支持**（`--disallowedTools` + `--allowedTools`） | **支持**（`--settings hooks.json` 挂载 `PreToolUse` / `SessionStart` / `Stop`） | 通过 stdin 传入 prompt 后立即关闭避免 Windows 32KB 命令行限制与交互阻塞 |
+| `zf.runtime.claude` | `claude -p --output-format stream-json --verbose --include-partial-messages` | `--resume <id>` | **支持**（`--mcp-config`） | **支持**（`--disallowedTools` + `--allowedTools`） | **支持**（`--settings hooks.json` 挂载 `PreToolUse` / `SessionStart` / `PreCompact` / `PostToolUse`） | 通过 stdin 传入 prompt 后立即关闭避免 Windows 32KB 命令行限制与交互阻塞 |
 | `zf.runtime.codex` | `codex app-server` JSON-RPC 2.0 over stdio | `thread/resume` + `turn/start` | **支持**（`-c mcp_servers.*`） | **视 CLI 真实能力**（未实现则如实报 `false`） | **视 CLI 真实能力**（未支持原生 PreToolUse 则如实报 `false`） | 截获原生 `requestApproval` RPC 时，**真实桥接至 `ApprovalHub`** 由人类裁决后再回传 `accept/decline`（而非机械拒绝）；`thread/resume` 同步携带最新上下文指令 |
 
 ### Tier 2：基础适配支持（透明标注能力边界）
@@ -51,10 +51,11 @@
    - 强制注入 `zeroflow-core`（命令指向解析出的绝对路径 `<zf_bin> mcp`，通过 env 注入 `ZF_SOCKET`、`ZF_RUN_TOKEN` 等作用域变量）；
    - 追加工作流插件包 / Workspace / 节点声明的扩展 MCP Servers。
 2. **专属 `hooks.json`（真实原生实时 Hook，废弃无效 `zeroflow-guard.json`）**：
-   - 强制写入由单文件原生 Rust 二进制 `<zf_bin>` 承接的三类核心原生钩子（不可被下层关闭）：
+   - 强制写入由单文件原生 Rust 二进制 `<zf_bin>` 承接的四类核心原生钩子（不可被下层关闭；ZeroFlow 不使用 Stop Hook 约束 AI）：
      - `PreToolUse` (`matcher: "*"`) → `<zf_bin> hook pre-tool`
-     - `SessionStart` (`matcher: "startup|resume|compact"`) → `<zf_bin> hook session-start`
-     - `Stop` (`matcher: "*"`) → `<zf_bin> hook stop`（按执行模式配置是否阻断未登记退出）
+     - `SessionStart` (`matcher: "compact|resume|clear"`) → `<zf_bin> hook session-start`
+     - `PreCompact` (`matcher: "*"`) → `<zf_bin> hook pre-compact`
+     - `PostToolUse` (`matcher: "*"`) → `<zf_bin> hook post-tool`
    - 紧随其后追加插件包与 Agent 自定义的 `custom_hooks`（`AgentHookKind::Command`）；
    - 同时输出 `permissions.allow` / `permissions.deny`（强制 `AskUserQuestion`、`ask_user`，以及根据 `tools_policy.allow_shell` / `allow_file_write` 与 `security_floor.disallow_native_subagent` 计算的工具黑名单）。
 3. **Skills 目录与渐进披露装配（告别 25KB 全文暴力拼接）**：

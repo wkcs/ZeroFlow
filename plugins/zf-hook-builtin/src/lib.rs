@@ -1,4 +1,4 @@
-//! ZeroFlow 内置强制安全 Hook 插件：`protect-zeroflow-dir`、`block-native-ask`、`stop-deliverable-guard`。
+//! ZeroFlow 内置强制安全 Hook 插件：`protect-zeroflow-dir`、`block-native-ask`。
 //!
 //! 规则评估完全复用于 `zf_contracts::hook_rules`，保证 ZPF 插件与原生 `zf hook pre-tool` 行为 100% 一致且零误杀。
 
@@ -56,21 +56,6 @@ impl Interceptor for BuiltinHookImpl {
             );
         }
         Ok(())
-    }
-
-    async fn before_stop(
-        &self,
-        _hctx: HookContext,
-        pending_artifacts: Vec<String>,
-        has_open_approval: bool,
-    ) -> Result<HookDecision> {
-        if !pending_artifacts.is_empty() && !has_open_approval {
-            return Ok(HookDecision::Deny(format!(
-                "尚有必填交付件未登记 ({:?}) 且无挂起中的审批单；禁止直接停下提问或退出，请补齐 `zf artifact register` 或发起 `zf_ask`。",
-                pending_artifacts
-            )));
-        }
-        Ok(HookDecision::Allow)
     }
 }
 

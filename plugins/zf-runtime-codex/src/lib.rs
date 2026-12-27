@@ -72,7 +72,6 @@ pub fn codex_capabilities(supports_reasoning_effort: bool) -> RuntimeCapability 
             post_tool_use: true,
             session_start: true,
             pre_compact: true,
-            stop: true,
         },
     }
 }
@@ -1843,10 +1842,10 @@ mod tests {
                     timeout_secs: 5,
                 },
                 HookSpec {
-                    event: HookEventKind::Stop,
+                    event: HookEventKind::PreCompact,
                     matcher: None,
                     command: "/bin/zf".into(),
-                    args: vec!["hook".into(), "stop".into()],
+                    args: vec!["hook".into(), "pre-compact".into()],
                     timeout_secs: 5,
                 },
             ],
@@ -1879,7 +1878,7 @@ mod tests {
             let ov_cfg: toml::Value =
                 toml::from_str(&std::fs::read_to_string(ov_root.join("config.toml")).unwrap())
                     .unwrap();
-            let stop_key = format!("{}:stop:0:0", ov_hooks.display());
+            let stop_key = format!("{}:pre_compact:0:0", ov_hooks.display());
             assert!(
                 ov_cfg["hooks"]["state"][&stop_key]["trusted_hash"]
                     .as_str()
@@ -2109,7 +2108,6 @@ mod tests {
         assert!(caps.hooks.post_tool_use);
         assert!(caps.hooks.session_start);
         assert!(caps.hooks.pre_compact);
-        assert!(caps.hooks.stop);
 
         let base_req = ExecRequest {
             cwd: "/workspace".into(),

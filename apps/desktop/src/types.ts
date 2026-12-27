@@ -386,7 +386,6 @@ export interface HookCapabilities {
   post_tool_use: boolean;
   session_start: boolean;
   pre_compact: boolean;
-  stop: boolean;
 }
 
 /** 运行时精细能力声明（与后端 RuntimeCapabilityDto 严格对齐） */
@@ -430,8 +429,6 @@ export interface RuntimeView {
   default_reasoning_effort: string | null;
   env: Record<string, string>;
   extra_args: string[];
-  /** 是否禁用运行时原生 Stop Hook，改由编排器后端兜底校验交付件 */
-  disable_native_stop_hook?: boolean;
   last_scanned_at: string | null;
   scan: RuntimeInfo | null;
 }
@@ -445,8 +442,6 @@ export interface RuntimeConfigInput {
   default_reasoning_effort?: string | null;
   env: Record<string, string>;
   extra_args: string[];
-  /** 是否禁用运行时原生 Stop Hook，改由编排器后端兜底校验交付件 */
-  disable_native_stop_hook?: boolean;
   rescan?: boolean;
 }
 

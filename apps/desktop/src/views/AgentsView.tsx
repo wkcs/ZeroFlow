@@ -77,7 +77,6 @@ const MANDATORY_HOOK_DEFS: Array<{
     matcher: "startup|resume|compact",
     command: "zf hook session-start",
   },
-  { id: "zf-hook-stop", event: "Stop", matcher: "*", command: "zf hook stop" },
   { id: "zf-hook-post-tool", event: "PostToolUse", matcher: "*", command: "zf hook post-tool" },
 ];
 
@@ -1092,7 +1091,7 @@ export function AgentsView({
                               >
                                 <option value="PreToolUse">PreToolUse</option>
                                 <option value="PostToolUse">PostToolUse</option>
-                                <option value="Stop">Stop</option>
+                                <option value="PreCompact">PreCompact</option>
                               </Select>
                               <Input
                                 className="zf-mono"

@@ -111,7 +111,6 @@ pub struct ExecEnvSpec<'a> {
     pub eff: &'a EffectiveNodeConfig,
     pub security_floor: &'a SecurityFloor,
     pub runtime_capabilities: RuntimeCapability,
-    pub disable_native_stop_hook: bool,
     pub resolved_skills: &'a [ResolvedSkillContent],
     pub available_extra_skills: &'a [AvailableSkillHint],
     pub resolved_mcps: &'a [ResolvedMcpServer],
@@ -159,7 +158,6 @@ pub fn default_conservative_capability() -> RuntimeCapability {
             post_tool_use: false,
             session_start: false,
             pre_compact: false,
-            stop: false,
         },
     }
 }
@@ -183,7 +181,6 @@ pub fn default_capability_for_adapter(adapter_id: &str) -> RuntimeCapability {
                 post_tool_use: true,
                 session_start: true,
                 pre_compact: true,
-                stop: true,
             },
         }
     } else if norm.contains("codex") {
@@ -202,7 +199,6 @@ pub fn default_capability_for_adapter(adapter_id: &str) -> RuntimeCapability {
                 post_tool_use: true,
                 session_start: true,
                 pre_compact: true,
-                stop: true,
             },
         }
     } else if norm.contains("opencode") {
@@ -221,7 +217,6 @@ pub fn default_capability_for_adapter(adapter_id: &str) -> RuntimeCapability {
                 post_tool_use: true,
                 session_start: true,
                 pre_compact: false,
-                stop: true,
             },
         }
     } else if norm.contains("cursor") {
@@ -240,7 +235,6 @@ pub fn default_capability_for_adapter(adapter_id: &str) -> RuntimeCapability {
                 post_tool_use: true,
                 session_start: true,
                 pre_compact: false,
-                stop: true,
             },
         }
     } else {
@@ -299,7 +293,6 @@ pub fn try_parse_runtime_capability_from_scan(
             post_tool_use: hook_flag("post_tool_use"),
             session_start: hook_flag("session_start"),
             pre_compact: hook_flag("pre_compact"),
-            stop: hook_flag("stop"),
         },
     })
 }
@@ -342,7 +335,6 @@ mod tests {
                 post_tool_use: true,
                 session_start: true,
                 pre_compact: true,
-                stop: true,
             },
         }
     }
@@ -689,14 +681,13 @@ mod tests {
     }
 
     #[test]
-    fn exec_spec_builder_tightens_session_start_matcher_honors_stop_flag_and_writes_manifest() {
+    fn exec_spec_builder_tightens_session_start_matcher_and_writes_manifest() {
         let tmp = tempfile::tempdir().unwrap();
         let mut eff = zf_contracts::dsl::EffectiveNodeConfig::default();
         eff.runtime = "codex".into();
         eff.tools_policy.allow_shell = false;
         let floor = zf_contracts::dsl::SecurityFloor::default();
 
-        // disable_native_stop_hook = true 时裁剪 Stop Hook
         let prep = prepare_exec_env(ExecEnvSpec {
             workspace_root: tmp.path(),
             templates_and_builtins_root: tmp.path(),
@@ -710,7 +701,6 @@ mod tests {
             eff: &eff,
             security_floor: &floor,
             runtime_capabilities: full_caps(true, false),
-            disable_native_stop_hook: true,
             resolved_skills: &[],
             available_extra_skills: &[],
             resolved_mcps: &[],
@@ -733,14 +723,12 @@ mod tests {
             .find(|h| h.event == HookEventKind::SessionStart)
             .unwrap();
         assert_eq!(ss.matcher.as_deref(), Some("compact|resume|clear"));
-        assert!(
-            !prep
-                .request
-                .hooks
-                .iter()
-                .any(|h| h.event == HookEventKind::Stop),
-            "disable_native_stop_hook=true 时不得包含 Stop Hook"
-        );
+        // 绝不注入 Stop Hook
+        assert!(!prep
+            .request
+            .hooks
+            .iter()
+            .any(|h| format!("{:?}", h.event) == "Stop"));
         // allow_shell=false 时严禁把 Bash 塞入 disallowed_tools，应放行 Bash(zf *)
         assert!(!prep
             .request
@@ -758,7 +746,6 @@ mod tests {
         let manifest: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&prep.manifest_path).unwrap()).unwrap();
         assert_eq!(manifest["schema_version"], 1);
-        assert_eq!(manifest["stop_hook_mode"], "backend_nudge_only");
         assert_eq!(
             manifest["mcp_servers"],
             serde_json::json!([zf_contracts::CORE_UI_MCP_ID])
@@ -766,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn exec_spec_builder_keeps_stop_hook_when_enabled_sanitizes_mcp_and_never_inlines_skill_body() {
+    fn exec_spec_builder_sanitizes_mcp_and_never_inlines_skill_body() {
         let tmp = tempfile::tempdir().unwrap();
         let mut eff = zf_contracts::dsl::EffectiveNodeConfig::default();
         eff.runtime = "claude-code".into();
@@ -786,7 +773,6 @@ mod tests {
             eff: &eff,
             security_floor: &floor,
             runtime_capabilities: full_caps(true, true),
-            disable_native_stop_hook: false,
             resolved_skills: &[ResolvedSkillContent {
                 id: "sec-suite:audit-skill".into(),
                 content_md: "---\nname: audit-skill\ndescription: 安全审计技能\n---\nUNIQUE_BODY_SECRET_TOKEN_XYZ\n".into(),
@@ -830,12 +816,6 @@ mod tests {
         })
         .unwrap();
 
-        // 未禁用且运行时支持 Stop Hook 时应保留 Stop Hook
-        assert!(prep
-            .request
-            .hooks
-            .iter()
-            .any(|h| h.event == HookEventKind::Stop));
         // 绝不内联技能正文，且不在根目录生成 Claude 私有 mcp.json / hooks.json
         assert!(!prep
             .request
@@ -861,11 +841,10 @@ mod tests {
         assert!(!third_mcp.priority);
 
         // 追加降级记录并验证原子写回、去重以及 mcp_servers/skipped_skills 审计字段
-        append_manifest_degradation(&prep.manifest_path, "hooks.stop unavailable on cli").unwrap();
-        append_manifest_degradation(&prep.manifest_path, "hooks.stop unavailable on cli").unwrap();
+        append_manifest_degradation(&prep.manifest_path, "hooks.pre_compact unavailable on cli").unwrap();
+        append_manifest_degradation(&prep.manifest_path, "hooks.pre_compact unavailable on cli").unwrap();
         let manifest: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&prep.manifest_path).unwrap()).unwrap();
-        assert_eq!(manifest["stop_hook_mode"], "native_stop_hook");
         assert_eq!(
             manifest["mcp_servers"],
             serde_json::json!([zf_contracts::CORE_UI_MCP_ID, "sec-suite__sec-mcp"])
@@ -879,7 +858,7 @@ mod tests {
         assert!(skills.iter().all(|s| s["inlined"] == false));
         let degs = manifest["degradations"].as_array().unwrap();
         assert_eq!(degs.len(), 1);
-        assert_eq!(degs[0], "hooks.stop unavailable on cli");
+        assert_eq!(degs[0], "hooks.pre_compact unavailable on cli");
     }
 
     #[test]
@@ -898,7 +877,7 @@ mod tests {
         });
         let floor = zf_contracts::dsl::SecurityFloor::default();
 
-        // 仅支持 PreToolUse，不支持 Stop / SessionStart / PostToolUse / PreCompact，也不支持 MCP
+        // 仅支持 PreToolUse，不支持 SessionStart / PostToolUse / PreCompact，也不支持 MCP
         let partial_caps = RuntimeCapability {
             transport: TransportMode::OneShotCli,
             supports_resume: true,
@@ -914,7 +893,6 @@ mod tests {
                 post_tool_use: false,
                 session_start: false,
                 pre_compact: false,
-                stop: false,
             },
         };
 
@@ -931,7 +909,6 @@ mod tests {
             eff: &eff,
             security_floor: &floor,
             runtime_capabilities: partial_caps,
-            disable_native_stop_hook: false,
             resolved_skills: &[],
             available_extra_skills: &[],
             resolved_mcps: &[ResolvedMcpServer {
@@ -963,14 +940,13 @@ mod tests {
             .allowed_tools
             .iter()
             .any(|t| t.starts_with("mcp__")));
-        // 仅保留 PreToolUse（核心 + 自定义），其余不支持的事件全部裁剪，与 stop_hook_mode 完全一致
+        // 仅保留 PreToolUse（核心 + 自定义），其余不支持的事件全部裁剪
         assert_eq!(prep.request.hooks.len(), 2);
         assert!(prep
             .request
             .hooks
             .iter()
             .all(|h| h.event == HookEventKind::PreToolUse));
-        assert_eq!(prep.manifest.stop_hook_mode, "backend_nudge_only");
         assert!(prep.manifest.mcp_servers.is_empty());
     }
 
@@ -997,7 +973,6 @@ mod tests {
             eff: &eff,
             security_floor: &empty_floor,
             runtime_capabilities: full_caps(true, true),
-            disable_native_stop_hook: false,
             resolved_skills: &[],
             available_extra_skills: &[],
             resolved_mcps: &[],
@@ -1036,7 +1011,6 @@ mod tests {
             eff: &eff,
             security_floor: &guarded_floor,
             runtime_capabilities: full_caps(true, true),
-            disable_native_stop_hook: false,
             resolved_skills: &[],
             available_extra_skills: &[],
             resolved_mcps: &[],
@@ -1080,8 +1054,7 @@ mod tests {
                     "pre_tool_use": true,
                     "post_tool_use": false,
                     "session_start": true,
-                    "pre_compact": false,
-                    "stop": true
+                    "pre_compact": false
                 }
             }
         })
@@ -1095,13 +1068,11 @@ mod tests {
         assert!(parsed.hooks.pre_tool_use);
         assert!(!parsed.hooks.post_tool_use);
         assert!(parsed.hooks.session_start);
-        assert!(parsed.hooks.stop);
 
         // 缺失、非法或历史 v1 cached_scan_json 时按适配器基线兜底
         let claude_fallback = resolve_runtime_capability("claude-code", None);
         assert!(claude_fallback.supports_mcp);
         assert!(claude_fallback.hooks.pre_tool_use);
-        assert!(claude_fallback.hooks.stop);
 
         // 历史 v1 缓存无 transport 与 hooks 对象：必须返回 None 并回退到完整基线能力，避免安全门禁静默失效
         let legacy_v1_scan = serde_json::json!({
@@ -1118,9 +1089,8 @@ mod tests {
         assert!(claude_from_v1.supports_mcp);
         assert!(claude_from_v1.supports_tool_policy);
         assert!(claude_from_v1.hooks.pre_tool_use);
-        assert!(claude_from_v1.hooks.stop);
 
-        // Codex 未扫描基线对齐 v2 真实能力（AppServer + NativeRoots + 全 5 项 Hook + 工具策略）
+        // Codex 未扫描基线对齐 v2 真实能力（AppServer + NativeRoots + 全 4 项 Hook + 工具策略）
         let codex_fallback = resolve_runtime_capability("codex", Some("{invalid"));
         assert_eq!(codex_fallback.transport, TransportMode::AppServer);
         assert_eq!(codex_fallback.skill_delivery, SkillDeliveryMode::NativeRoots);
@@ -1131,7 +1101,6 @@ mod tests {
         assert!(codex_fallback.hooks.post_tool_use);
         assert!(codex_fallback.hooks.session_start);
         assert!(codex_fallback.hooks.pre_compact);
-        assert!(codex_fallback.hooks.stop);
 
         // OpenCode 与 Cursor 保持保守 OneShotCli，但具备受管 Overlay 的工具策略与 4 项 Hook
         let opencode_fallback = resolve_runtime_capability("opencode", None);
@@ -1147,7 +1116,6 @@ mod tests {
         assert!(opencode_fallback.hooks.post_tool_use);
         assert!(opencode_fallback.hooks.session_start);
         assert!(!opencode_fallback.hooks.pre_compact);
-        assert!(opencode_fallback.hooks.stop);
 
         let cursor_fallback = resolve_runtime_capability("cursor", None);
         assert_eq!(cursor_fallback.transport, TransportMode::OneShotCli);
@@ -1162,7 +1130,6 @@ mod tests {
         assert!(cursor_fallback.hooks.post_tool_use);
         assert!(cursor_fallback.hooks.session_start);
         assert!(!cursor_fallback.hooks.pre_compact);
-        assert!(cursor_fallback.hooks.stop);
 
         let unknown_fallback = resolve_runtime_capability("unknown-cli", None);
         assert!(!unknown_fallback.supports_mcp);

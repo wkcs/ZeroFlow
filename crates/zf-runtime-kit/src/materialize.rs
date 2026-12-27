@@ -121,7 +121,6 @@ fn claude_or_codex_event_name(event: HookEventKind) -> &'static str {
         HookEventKind::PostToolUse => "PostToolUse",
         HookEventKind::SessionStart => "SessionStart",
         HookEventKind::PreCompact => "PreCompact",
-        HookEventKind::Stop => "Stop",
     }
 }
 
@@ -131,7 +130,6 @@ fn codex_event_key_label(event: HookEventKind) -> &'static str {
         HookEventKind::PostToolUse => "post_tool_use",
         HookEventKind::SessionStart => "session_start",
         HookEventKind::PreCompact => "pre_compact",
-        HookEventKind::Stop => "stop",
     }
 }
 
@@ -503,7 +501,6 @@ pub fn render_opencode_hook_plugin_js(hooks: &[HookSpec]) -> String {
     let has_pre_tool = hooks.iter().any(|h| h.event == HookEventKind::PreToolUse);
     let has_post_tool = hooks.iter().any(|h| h.event == HookEventKind::PostToolUse);
     let has_session_start = hooks.iter().any(|h| h.event == HookEventKind::SessionStart);
-    let has_stop = hooks.iter().any(|h| h.event == HookEventKind::Stop);
 
     format!(
         r#"// 由 ZeroFlow 自动生成：将 OpenCode 生命周期事件转发给本地 Rust `zf hook`
@@ -531,7 +528,6 @@ export default async function ZeroFlowHookPlugin() {{
     {pre_tool}
     {post_tool}
     {session_start}
-    {stop}
   }};
 }}
 "#,
@@ -555,13 +551,6 @@ export default async function ZeroFlowHookPlugin() {{
         session_start = if has_session_start {
             r#"'session.compacted': async (input) => {
       return runZfHook('session-start', { source: 'compact', session_id: input?.sessionID }, 5000);
-    },"#
-        } else {
-            ""
-        },
-        stop = if has_stop {
-            r#"'session.idle': async (input) => {
-      return runZfHook('stop', { stop_hook_active: false, session_id: input?.sessionID }, 5000);
     },"#
         } else {
             ""
@@ -592,9 +581,6 @@ pub fn render_cursor_hooks_json(hooks: &[HookSpec]) -> Value {
             }
             HookEventKind::SessionStart => {
                 push_cmd(&mut map, "sessionStart", cmd);
-            }
-            HookEventKind::Stop => {
-                push_cmd(&mut map, "stop", cmd);
             }
             HookEventKind::PreCompact => {}
         }
@@ -650,38 +636,38 @@ mod tests {
                 Some("compact|resume|clear"),
                 "session-start",
             ),
-            sample_hook(HookEventKind::Stop, None, "stop"),
+            sample_hook(HookEventKind::PreCompact, None, "pre-compact"),
             // 补充同事件多条 Hook，验证 group_idx 递增（:1:0）
-            sample_hook(HookEventKind::Stop, None, "stop-second"),
+            sample_hook(HookEventKind::PreCompact, None, "pre-compact-second"),
         ];
         let path = PathBuf::from(r#"/private/tmp/ov-"quoted"/hooks.json"#);
         let entries = compute_codex_hook_trust_entries(&path, &hooks);
         assert_eq!(entries.len(), 4);
 
-        // 1. 验证 Stop 事件（无 matcher 字段）
-        let stop_cmd = shell_join_command(&hooks[2].command, &hooks[2].args);
-        let expected_canonical_stop = serde_json::json!({
-            "event_name": "stop",
+        // 1. 验证 PreCompact 事件（无 matcher 字段）
+        let compact_cmd = shell_join_command(&hooks[2].command, &hooks[2].args);
+        let expected_canonical_compact = serde_json::json!({
+            "event_name": "pre_compact",
             "hooks": [{
                 "async": false,
-                "command": stop_cmd,
+                "command": compact_cmd,
                 "timeout": 5u64,
                 "type": "command"
             }]
         });
-        let expected_bytes_stop = serde_json::to_vec(&expected_canonical_stop).unwrap();
-        let expected_digest_stop = ring::digest::digest(&ring::digest::SHA256, &expected_bytes_stop);
-        let expected_hash_stop = format!("sha256:{}", hex::encode(expected_digest_stop.as_ref()));
+        let expected_bytes_compact = serde_json::to_vec(&expected_canonical_compact).unwrap();
+        let expected_digest_compact = ring::digest::digest(&ring::digest::SHA256, &expected_bytes_compact);
+        let expected_hash_compact = format!("sha256:{}", hex::encode(expected_digest_compact.as_ref()));
 
         assert_eq!(
             entries[2].0,
-            format!("{}:stop:0:0", path.display()),
+            format!("{}:pre_compact:0:0", path.display()),
             "key 不应含 file: 前缀且应为 canonical_path:event_label:group:handler"
         );
-        assert_eq!(entries[2].1, expected_hash_stop);
+        assert_eq!(entries[2].1, expected_hash_compact);
 
         // 验证同事件第二条的 group_idx 递增
-        assert_eq!(entries[3].0, format!("{}:stop:1:0", path.display()));
+        assert_eq!(entries[3].0, format!("{}:pre_compact:1:0", path.display()));
 
         // 2. 验证带 matcher 时的 canonical JSON 键序与哈希手算对拍
         // 字典序应为: event_name, hooks, matcher
@@ -712,9 +698,9 @@ mod tests {
         let parsed: toml::Value = toml::from_str(&merged).unwrap();
         assert_eq!(parsed["model"].as_str(), Some("gpt-5"));
         let state_tbl = parsed["hooks"]["state"].as_table().unwrap();
-        let stop_entry = state_tbl.get(&entries[2].0).unwrap().as_table().unwrap();
-        assert_eq!(stop_entry["enabled"].as_bool(), Some(true));
-        assert_eq!(stop_entry["trusted_hash"].as_str(), Some(expected_hash_stop.as_str()));
+        let compact_entry = state_tbl.get(&entries[2].0).unwrap().as_table().unwrap();
+        assert_eq!(compact_entry["enabled"].as_bool(), Some(true));
+        assert_eq!(compact_entry["trusted_hash"].as_str(), Some(expected_hash_compact.as_str()));
     }
 
     #[test]
@@ -731,11 +717,11 @@ mod tests {
         assert!(parsed_no_change.get("hooks").is_none());
 
         // 3. user_config_raw 为 None 但有 trust_entries 时，正确创建 [hooks.state] 表
-        let single_entry = vec![("p:stop:0:0".to_string(), "sha256:abc".to_string())];
+        let single_entry = vec![("p:pre_compact:0:0".to_string(), "sha256:abc".to_string())];
         let res_from_none = merge_codex_config_toml(None, &single_entry).unwrap();
         let parsed_from_none: toml::Value = toml::from_str(&res_from_none).unwrap();
         assert_eq!(
-            parsed_from_none["hooks"]["state"]["p:stop:0:0"]["trusted_hash"].as_str(),
+            parsed_from_none["hooks"]["state"]["p:pre_compact:0:0"]["trusted_hash"].as_str(),
             Some("sha256:abc")
         );
 
@@ -748,7 +734,7 @@ mod tests {
             Some(false)
         );
         assert_eq!(
-            parsed_existing["hooks"]["state"]["p:stop:0:0"]["enabled"].as_bool(),
+            parsed_existing["hooks"]["state"]["p:pre_compact:0:0"]["enabled"].as_bool(),
             Some(true)
         );
 
@@ -1000,7 +986,6 @@ mod tests {
                 Some("compact|resume|clear"),
                 "session-start",
             ),
-            sample_hook(HookEventKind::Stop, None, "stop"),
         ];
         let policy = ToolPolicySpec {
             allow_shell: false,
@@ -1018,13 +1003,13 @@ mod tests {
         let cursor = render_cursor_hooks_json(&hooks);
         assert_eq!(cursor["version"], 1);
         assert!(cursor["hooks"]["beforeShellExecution"].as_array().unwrap().len() == 1);
-        assert!(cursor["hooks"]["stop"].as_array().unwrap().len() == 1);
+        assert!(cursor["hooks"].get("stop").is_none());
 
         let js = render_opencode_hook_plugin_js(&hooks);
         assert!(js.contains("execFileSync"));
         assert!(js.contains("ZF_RUNTIME: 'opencode'"));
         assert!(js.contains("tool.execute.before"));
-        assert!(js.contains("session.idle"));
+        assert!(!js.contains("session.idle"));
 
         let mdc = render_cursor_temp_rule_mdc("你是架构师");
         assert!(mdc.contains("alwaysApply: true"));

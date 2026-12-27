@@ -50,7 +50,7 @@ flowchart TB
         NodeAgent <-->|"编排/数据/收口 (100% CLI)"| RunCLI
         NodeAgent <-->|"强 UI 阻塞交互 (MCP 保活; Cursor 回退同源 CLI)"| UiMCP
         NodeAgent -.->|"可选扩展"| ExtMCP
-        Hooks -.->|"实时拦截 .zeroflow / 原生Ask / 非zf Shell / Stop校验"| NodeAgent
+        Hooks -.->|"实时拦截 .zeroflow / 原生Ask / 非zf Shell"| NodeAgent
         RunCLI <--> Vault
         UiMCP <-->|"15s progress 心跳 / 超窗退出码 5 挂起唤醒"| ReviewUI
     end
@@ -226,9 +226,10 @@ sequenceDiagram
    - 元数据强制记录：`artifact_key`、`reviewed_version`、`reviewed_blake3`、`verdict`（`approved | request_changes | commented`）、`reviewer`、`reviewed_at`、`open_blockers_count`、`threads[]`；
    - 若 Agent 在 `v1` 通过后再次登记生成 `v2`，则 `v1` 的审核交付件**自动标记失效（`stale`）**，`zf node finish` 检查不通过并打回要求针对 `v2` 重新发起 `zf_review_request`。
 4. **消除“静默退出误判完成”**：
-   - 移除宿主在节点进程退出时自动包装 `auto_completion` 的逻辑；
-   - 对支持原生 `Stop` Hook 的 Runtime（如 Claude Code），未通过 `zf node finish` 的退出会被 `zf hook stop` 当场阻断（存在挂起审批单时放行，单会话最大阻断 2 次）；
-   - 对不支持原生 `Stop` Hook 的 Runtime（Codex / OpenCode / Cursor），引擎最多自动发 1 次续跑提醒；仍未调用 `zf node finish` 时，以明确 `incomplete_exit` 状态回报上级编排 Agent，**严禁视为节点完成**。
+   - 移除宿主在节点进程退出时自动包装 `auto_completion` 的逻辑，ZeroFlow 不再使用原生 Stop Hook 约束 AI；
+   - 节点 Agent 回合结束后，普通节点仅通过 CLI 检查是否已调用 `zf node finish` 生成完成标记（交付件校验由 `zf node finish` 负责，`rework` 时清除完成标记）；
+   - 工作流节点在 Agent 结束时先额外检查是否有子节点正处于运行状态，若有则视为正常等待（`waiting_children`）；否则按普通节点逻辑检查完成标记；
+   - 未调用 `zf node finish` 时，引擎最多自动发 3 次续跑提醒；仍未收口时以明确 `incomplete_exit` 状态回报上级编排 Agent，**严禁视为节点完成**。
 
 ### 4.3 标准「节点完成交付件」格式（由 `zf node finish` 直接生成）
 

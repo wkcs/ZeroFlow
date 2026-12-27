@@ -82,7 +82,6 @@ pub fn opencode_capabilities(
             post_tool_use: true,
             session_start: true,
             pre_compact: false,
-            stop: true,
         },
     }
 }
@@ -1685,7 +1684,6 @@ mod tests {
         assert!(v2_14_acp.hooks.post_tool_use);
         assert!(v2_14_acp.hooks.session_start);
         assert!(!v2_14_acp.hooks.pre_compact);
-        assert!(v2_14_acp.hooks.stop);
 
         let v2_13_acp = opencode_capabilities(
             Some(SemVer {

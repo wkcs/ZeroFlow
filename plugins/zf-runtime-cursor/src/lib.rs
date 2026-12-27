@@ -67,7 +67,6 @@ pub fn cursor_capabilities(supports_acp: bool) -> RuntimeCapability {
             post_tool_use: true,
             session_start: true,
             pre_compact: false,
-            stop: true,
         },
     }
 }
@@ -1587,22 +1586,13 @@ mod tests {
                 env: vec![],
                 priority: true,
             }],
-            hooks: vec![
-                HookSpec {
-                    event: HookEventKind::PreToolUse,
-                    matcher: None,
-                    command: "/bin/zf".into(),
-                    args: vec!["hook".into(), "pre-tool".into()],
-                    timeout_secs: 5,
-                },
-                HookSpec {
-                    event: HookEventKind::Stop,
-                    matcher: None,
-                    command: "/bin/zf".into(),
-                    args: vec!["hook".into(), "stop".into()],
-                    timeout_secs: 5,
-                },
-            ],
+            hooks: vec![HookSpec {
+                event: HookEventKind::PreToolUse,
+                matcher: None,
+                command: "/bin/zf".into(),
+                args: vec!["hook".into(), "pre-tool".into()],
+                timeout_secs: 5,
+            }],
             skill_roots: vec![],
             tool_policy: ToolPolicySpec {
                 allow_shell: true,
@@ -1643,7 +1633,7 @@ mod tests {
             assert_eq!(hooks_v["version"], 1);
             assert!(hooks_v["hooks"]["beforeShellExecution"].is_array());
             assert!(hooks_v["hooks"]["beforeMCPExecution"].is_array());
-            assert!(hooks_v["hooks"]["stop"].is_array());
+            assert!(hooks_v["hooks"].get("stop").is_none());
             assert!(prep
                 .env
                 .iter()
@@ -1885,7 +1875,6 @@ mod tests {
         assert!(acp.hooks.post_tool_use);
         assert!(acp.hooks.session_start);
         assert!(!acp.hooks.pre_compact);
-        assert!(acp.hooks.stop);
 
         let cli = cursor_capabilities(false);
         assert_eq!(cli.transport, TransportMode::OneShotCli);
@@ -1898,7 +1887,6 @@ mod tests {
         assert!(cli.hooks.post_tool_use);
         assert!(cli.hooks.session_start);
         assert!(!cli.hooks.pre_compact);
-        assert!(cli.hooks.stop);
     }
 
     #[tokio::test]

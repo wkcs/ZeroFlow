@@ -235,7 +235,7 @@ tools_policy:
 | --- | --- | --- | --- |
 | **`zf hook pre-tool`** | `PreToolUse` (`*`) | 1. 硬拦截原生交互提问工具（`AskUserQuestion`、`ask_user`、`question` 等），引导走 `zf_ask` / `zf ask`；<br>2. 若 `security_floor.disallow_native_subagent == true`，拦截原生子代理工具；<br>3. 精准拦截对 `.zeroflow/` 的直接写入/删除/重命名，引导走 `zf artifact register`；<br>4. **`allow_shell == false` 时启用 `zf-only` 词法白名单**：仅放行唯一可执行程序为 `zf`（或 `$ZF_BIN`）及带单引号定界符安全 heredoc（`<< 'EOF'`），严禁 `; \| \|\| & ` $() > >>` 链式或重定向绕过；<br>5. 若挂载第三方 ZPF `zeroflow:hook` 扩展插件，通过本地 IPC 同步转发裁决。 | 文件写/编辑工具**仅检查路径字段**，绝不扫描 `content`/`new_string` 正文；`ZF_ALLOW_SHELL` 经宿主 IPC 复核节点真实 `ToolsPolicy`，防子进程伪造环境变量。 |
 | **`zf hook session-start`** | `SessionStart` (`startup\|resume\|compact`) | 在会话启动、恢复或上下文压缩后，从宿主 IPC 动态读取当前节点目标、缺失交付件、待通过人工审核交付件及未关闭 Gerrit 批注，注入 ≤200 词轻量状态提醒、`zf-core` 铁律与关键 `zf` 命令速查。 | 根除长会话压缩后遗忘 ZeroFlow 收口协议与人工审核要求的问题。 |
-| **`zf hook stop`** | `Stop` (`*`) | 当执行节点或子工作流编排准备结束回合时：<br>- 若存在活跃 `Pending` 审批挂起（`WaitingForApproval` / `WaitingReview`），立即放行允许优雅挂起；<br>- 否则检查本轮是否已通过 **`zf node finish`** 生成标准完成交付件；未通过则返回阻断提示（附精确缺失交付件/未过审核项/子节点未完成清单），要求模型当场补齐；<br>- 单会话最大阻断次数默认 2 次，防止故障场景死循环。 | 与宿主「无原生 Stop Hook 时最多提醒 1 次、否则标 `incomplete_exit`」协同，彻底消除静默退出误判完成。 |
+| **`zf hook pre-compact`** | `PreCompact` (`*`) | 在上下文压缩前从宿主 IPC 读取锚点状态并注入压缩保留提示（当前节点目标、已完成节点、已登记交付件 Key、未关闭评审批注），压缩完成后引导执行 `zf resume`。 | IPC 不可达时回退本地轻量锚点提示。 |
 | **`zf hook post-tool`** | `PostToolUse` | 将 `zf` CLI 及工具调用错误摘要脱敏异步上报 Core 审计追踪流。 | 旁路非阻断，执行超时上限 2s。 |
 
 ### Hook 决策封闭语义（对齐 ZeroPluginFW ADR-015）

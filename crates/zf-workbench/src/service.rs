@@ -330,7 +330,6 @@ pub struct HookCapabilitiesDto {
     pub post_tool_use: bool,
     pub session_start: bool,
     pub pre_compact: bool,
-    pub stop: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -378,7 +377,6 @@ impl From<RuntimeCapability> for RuntimeCapabilityDto {
                 post_tool_use: c.hooks.post_tool_use,
                 session_start: c.hooks.session_start,
                 pre_compact: c.hooks.pre_compact,
-                stop: c.hooks.stop,
             },
         }
     }
@@ -421,8 +419,6 @@ pub struct RuntimeViewDto {
     pub default_reasoning_effort: Option<String>,
     pub env: BTreeMap<String, String>,
     pub extra_args: Vec<String>,
-    #[serde(default)]
-    pub disable_native_stop_hook: bool,
     pub last_scanned_at: Option<String>,
     pub scan: Option<RuntimeInfoDto>,
 }
@@ -437,8 +433,6 @@ pub struct RuntimeConfigInput {
     pub default_reasoning_effort: Option<String>,
     pub env: BTreeMap<String, String>,
     pub extra_args: Vec<String>,
-    #[serde(default)]
-    pub disable_native_stop_hook: bool,
     #[serde(default)]
     pub rescan: bool,
 }
@@ -4595,7 +4589,6 @@ impl WorkbenchBackend {
             .into_iter()
             .filter(|a| !a.trim().is_empty())
             .collect();
-        cfg.disable_native_stop_hook = input.disable_native_stop_hook;
         cfg.updated_at = Utc::now().to_rfc3339();
         self.store
             .upsert_runtime_config(&cfg)
@@ -5009,7 +5002,6 @@ impl WorkbenchBackend {
         let hooks = vec![
             "zf-hook-pre-tool".to_string(),
             "zf-hook-session-start".to_string(),
-            "zf-hook-stop".to_string(),
         ];
         provenance.push(ConfigProvenanceItemDto {
             field: "hooks".into(),
@@ -6116,7 +6108,6 @@ fn runtime_record_to_view(cfg: RuntimeConfigRecord) -> RuntimeViewDto {
         default_reasoning_effort: cfg.default_reasoning_effort,
         env: cfg.env,
         extra_args: cfg.extra_args,
-        disable_native_stop_hook: cfg.disable_native_stop_hook,
         last_scanned_at: cfg.last_scanned_at,
         scan,
     }

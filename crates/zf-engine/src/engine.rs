@@ -2495,6 +2495,8 @@ impl WorkflowEngine {
         node.rework_count += 1;
         node.finished_at = None;
         self.store.upsert_node(&node)?;
+        // rework 后旧完成标记失效，必须清除，避免节点结束时误判已完成
+        let _ = self.store.clear_node_report(flow_id, target_node_key);
         self.store.increment_flow_counters(flow_id, 1, 0)?;
 
         // 若返工对象拥有父级工作流/动态容器，恢复父节点为 Running 并将同级依赖下游复位为 Pending
@@ -2506,6 +2508,7 @@ impl WorkflowEngine {
                     parent.status = node_status_str(NodeStatus::Running).to_string();
                     parent.finished_at = None;
                     self.store.upsert_node(&parent)?;
+                    let _ = self.store.clear_node_report(flow_id, parent_key);
                 }
                 for mut sibling in all_nodes.iter().cloned() {
                     if sibling.parent_node_key.as_deref() == Some(parent_key.as_str())
@@ -2518,6 +2521,7 @@ impl WorkflowEngine {
                         sibling.status = node_status_str(NodeStatus::Pending).to_string();
                         sibling.finished_at = None;
                         self.store.upsert_node(&sibling)?;
+                        let _ = self.store.clear_node_report(flow_id, &sibling.node_key);
                     }
                 }
                 for mut other in all_nodes.iter().cloned() {
@@ -2533,6 +2537,7 @@ impl WorkflowEngine {
                         other.status = node_status_str(NodeStatus::Pending).to_string();
                         other.finished_at = None;
                         self.store.upsert_node(&other)?;
+                        let _ = self.store.clear_node_report(flow_id, &other.node_key);
                     }
                 }
             }
@@ -2555,6 +2560,7 @@ impl WorkflowEngine {
                         child.status = node_status_str(NodeStatus::Pending).to_string();
                         child.finished_at = None;
                         self.store.upsert_node(&child)?;
+                        let _ = self.store.clear_node_report(flow_id, &child.node_key);
                     }
                     continue;
                 }
@@ -2568,6 +2574,7 @@ impl WorkflowEngine {
                 }
                 child.finished_at = None;
                 self.store.upsert_node(&child)?;
+                let _ = self.store.clear_node_report(flow_id, &child.node_key);
             }
         }
 

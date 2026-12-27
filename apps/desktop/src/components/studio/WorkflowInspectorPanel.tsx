@@ -68,7 +68,6 @@ const HOOK_EVENTS = [
   "PostToolUse",
   "SessionStart",
   "PreCompact",
-  "Stop",
 ] as const;
 
 const REMINDER_WHEN_OPTIONS: Array<{ value: StudioReminderTrigger; label: string }> = [

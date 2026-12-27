@@ -126,7 +126,7 @@ interface adapter {
 ### 2.2 `zeroflow:hook@1.0.0`（实时同步拦截扩展契约）
 
 > **v3 调用路径纠正**：`zeroflow:hook` 插件**严禁在外部子进程退出后再做“事后审计”**！正确实时调用链为：
-> `Runtime 原生 PreToolUse/PostToolUse/Stop 钩子` → `zf hook <event>` → **本地 IPC 同步请求 ZeroFlow Core** → **顺序执行内置精准规则 + 所有已启用 `zeroflow:hook` ZPF 插件** → 返回封闭决策 `hook-decision` 当场放行或阻断！
+> `Runtime 原生 PreToolUse/PostToolUse/SessionStart/PreCompact 钩子` → `zf hook <event>` → **本地 IPC 同步请求 ZeroFlow Core** → **顺序执行内置精准规则 + 所有已启用 `zeroflow:hook` ZPF 插件** → 返回封闭决策 `hook-decision` 当场放行或阻断！
 
 ```wit
 package zeroflow:hook@1.0.0;
@@ -163,8 +163,6 @@ interface interceptor {
   before-tool: func(ctx: hook-context, call: tool-invocation) -> hook-decision;
 
   after-tool: func(ctx: hook-context, call: tool-invocation, is-error: bool, output: string);
-
-  before-stop: func(ctx: hook-context, pending-artifacts: list<string>, has-open-approval: bool) -> hook-decision;
 }
 ```
 
