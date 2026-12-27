@@ -16,6 +16,7 @@ import {
   Link2,
   Loader2,
   Pencil,
+  ScrollText,
   Search,
   Terminal,
   Undo2,
@@ -27,6 +28,7 @@ import { Card, EmptyState } from "../ui";
 import { HumanMessageAttachments } from "./ChatAttachmentChips";
 import { ChatAttachmentPreviewModal } from "./ChatAttachmentPreviewModal";
 import { MarkdownContent } from "./MarkdownContent";
+import { DispatchPromptCardBody, PromptTracePanel } from "./PromptTracePanel";
 import {
   buildTimelineTurns,
   extractThinkingPreview,
@@ -37,7 +39,13 @@ import {
   type ActionIconKind,
   type TimelineTurn,
 } from "./timelineLogic";
-import type { ChatAttachment, LiveStreamingTurn, ToolCallItem, WorkEntryItem } from "./chatTypes";
+import type {
+  ChatAttachment,
+  LiveStreamingTurn,
+  PromptTrace,
+  ToolCallItem,
+  WorkEntryItem,
+} from "./chatTypes";
 
 export interface UndoAssistantPayload {
   assistantTurnId: number;
@@ -280,6 +288,7 @@ function HumanMessageCard({
   const [editing, setEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(turn.content);
   const [savingEdit, setSavingEdit] = useState(false);
+  const [promptOpen, setPromptOpen] = useState(false);
   const editRef = useRef<HTMLTextAreaElement | null>(null);
   const hasText = turn.content.trim().length > 0;
 
@@ -398,6 +407,19 @@ function HumanMessageCard({
 
         {!editing && (
           <div className="zf-msg-footer is-human">
+            {turn.prompt_trace && (
+              <button
+                type="button"
+                className={`zf-msg-footer-btn zf-msg-prompt-toggle ${promptOpen ? "is-active" : ""}`.trim()}
+                title={promptOpen ? "收起完整提示词" : "查看发送给模型的完整提示词（含自动注入上下文）"}
+                aria-label="查看完整提示词"
+                aria-expanded={promptOpen}
+                onClick={() => setPromptOpen((v) => !v)}
+              >
+                <ScrollText size={13} strokeWidth={1.5} />
+                <span>完整提示词</span>
+              </button>
+            )}
             <MessageTimestamp iso={turn.created_at} align="right" />
             {!readOnly && turn.id > 0 && onEdit && (
               <button
@@ -432,6 +454,12 @@ function HumanMessageCard({
             )}
           </div>
         )}
+
+        {!editing && promptOpen && turn.prompt_trace && (
+          <div className="zf-msg-prompt-drawer is-human">
+            <PromptTracePanel trace={turn.prompt_trace} />
+          </div>
+        )}
       </div>
     </div>
   );
@@ -440,23 +468,44 @@ function HumanMessageCard({
 function SystemTimelineRow({
   content,
   isError = false,
+  isDispatchBrief = false,
+  dispatchHeader,
+  promptTrace,
 }: {
   content: string;
   isError?: boolean;
+  isDispatchBrief?: boolean;
+  dispatchHeader?: string;
+  promptTrace?: PromptTrace;
 }) {
+  const showDispatchCard = !isError && (isDispatchBrief || Boolean(promptTrace));
   return (
     <Card
       variant="subtle"
       tone={isError ? "err" : "neutral"}
       padding="xs"
       radius="md"
-      className={`zf-tl-system-entry ${isError ? "is-error" : ""}`.trim()}
+      className={`zf-tl-system-entry ${isError ? "is-error" : ""} ${showDispatchCard ? "is-dispatch" : ""}`.trim()}
     >
       <span className="zf-tl-system-icon">
-        {isError ? <AlertTriangle size={13} /> : <Bell size={13} />}
+        {isError ? (
+          <AlertTriangle size={13} strokeWidth={1.5} />
+        ) : showDispatchCard ? (
+          <ScrollText size={13} strokeWidth={1.5} />
+        ) : (
+          <Bell size={13} strokeWidth={1.5} />
+        )}
       </span>
       <div className="zf-tl-system-body">
-        <MarkdownContent content={content} compact />
+        {showDispatchCard ? (
+          <DispatchPromptCardBody
+            content={content}
+            dispatchHeader={dispatchHeader}
+            promptTrace={promptTrace}
+          />
+        ) : (
+          <MarkdownContent content={content} compact />
+        )}
       </div>
     </Card>
   );
@@ -469,6 +518,7 @@ function ToolMessageCard({
   turn: TimelineTurn;
   highlighted?: boolean;
 }) {
+  const [promptOpen, setPromptOpen] = useState(false);
   const toolEntries = turn.work.entries.filter(
     (e): e is Extract<WorkEntryItem, { kind: "tool" }> => e.kind === "tool"
   );
@@ -486,9 +536,27 @@ function ToolMessageCard({
           ))}
         </div>
       </div>
-      {turn.created_at && (
+      {(turn.created_at || turn.prompt_trace) && (
         <div className="zf-msg-footer is-assistant">
-          <MessageTimestamp iso={turn.created_at} align="left" />
+          {turn.prompt_trace && (
+            <button
+              type="button"
+              className={`zf-msg-footer-btn zf-msg-prompt-toggle ${promptOpen ? "is-active" : ""}`.trim()}
+              title={promptOpen ? "收起完整提示词" : "查看此次唤醒发送给模型的完整提示词"}
+              aria-label="查看完整唤醒提示词"
+              aria-expanded={promptOpen}
+              onClick={() => setPromptOpen((v) => !v)}
+            >
+              <ScrollText size={13} strokeWidth={1.5} />
+              <span>完整唤醒提示词</span>
+            </button>
+          )}
+          {turn.created_at && <MessageTimestamp iso={turn.created_at} align="left" />}
+        </div>
+      )}
+      {promptOpen && turn.prompt_trace && (
+        <div className="zf-msg-prompt-drawer">
+          <PromptTracePanel trace={turn.prompt_trace} />
         </div>
       )}
     </div>
@@ -677,6 +745,7 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
   const [copied, setCopied] = useState(false);
   const [forking, setForking] = useState(false);
   const [undoing, setUndoing] = useState(false);
+  const [promptOpen, setPromptOpen] = useState(false);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
 
   useEffect(() => {
@@ -769,6 +838,9 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
                 key={seg.key}
                 content={seg.entry.content}
                 isError={seg.entry.isError}
+                isDispatchBrief={seg.entry.isDispatchBrief}
+                dispatchHeader={seg.entry.dispatchHeader}
+                promptTrace={seg.entry.promptTrace}
               />
             );
           }
@@ -798,7 +870,7 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
         )}
       </div>
 
-      {!turn.streaming && (turn.content.trim().length > 0 || turn.interrupted || turn.work.hasWork) && (
+      {!turn.streaming && (turn.content.trim().length > 0 || turn.interrupted || turn.work.hasWork || turn.prompt_trace) && (
         <div className="zf-msg-footer is-assistant">
           {turn.content.trim().length > 0 && (
             <button
@@ -809,6 +881,19 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
               onClick={handleCopy}
             >
               {copied ? <Check size={13} /> : <Copy size={13} />}
+            </button>
+          )}
+          {turn.prompt_trace && (
+            <button
+              type="button"
+              className={`zf-msg-footer-btn zf-msg-prompt-toggle ${promptOpen ? "is-active" : ""}`.trim()}
+              title={promptOpen ? "收起完整提示词" : "查看本轮发送给模型的完整提示词"}
+              aria-label="查看完整提示词"
+              aria-expanded={promptOpen}
+              onClick={() => setPromptOpen((v) => !v)}
+            >
+              <ScrollText size={13} strokeWidth={1.5} />
+              <span>完整提示词</span>
             </button>
           )}
           {!readOnly && turn.id > 0 && onFork && (
@@ -841,6 +926,11 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
           )}
           <MessageTimestamp iso={turn.created_at} align="left" />
           {turn.interrupted && <span className="zf-tl-interrupted-pill">已打断</span>}
+        </div>
+      )}
+      {!turn.streaming && promptOpen && turn.prompt_trace && (
+        <div className="zf-msg-prompt-drawer">
+          <PromptTracePanel trace={turn.prompt_trace} />
         </div>
       )}
     </div>

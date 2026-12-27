@@ -548,6 +548,7 @@ export function StudioCopilotDrawer({
                 duration_s: res.thinking_duration_s ?? undefined,
               }
             : undefined,
+          prompt_trace: res.prompt_trace ?? undefined,
         };
         appendMessage(
           "assistant",

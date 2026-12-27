@@ -4925,8 +4925,365 @@
   color: var(--zf-text-secondary);
   white-space: pre-wrap;
   word-break: break-word;
-  max-height: 180px;
+  max-height: 560px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* 完整提示词透明展示（PromptTrace & 派发卡片） */
+.zf-msg-prompt-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: auto;
+  padding: 0 6px;
+  font-size: var(--zf-text-2xs);
+  white-space: nowrap;
+}
+
+.zf-msg-prompt-toggle.is-active {
+  background: var(--zf-bg-selected);
+  color: var(--zf-text-primary);
+}
+
+.zf-msg-prompt-drawer {
+  margin-top: 8px;
+  width: 100%;
+}
+
+.zf-msg-prompt-drawer.is-human {
+  width: 100%;
+  max-width: 100%;
+  align-self: stretch;
+}
+
+.zf-tl-system-entry.is-dispatch {
+  padding: 12px;
+  gap: 10px;
+}
+
+.zf-dispatch-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.zf-dispatch-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.zf-dispatch-card-title {
+  font-size: var(--zf-text-xs);
+  font-weight: 600;
+  color: var(--zf-text-primary);
+  min-width: 0;
+  word-break: break-word;
+}
+
+.zf-dispatch-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.zf-dispatch-card-size {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-muted);
+}
+
+.zf-dispatch-card-body {
+  padding-top: 8px;
+  border-top: 1px solid var(--zf-border-subtle);
+  color: var(--zf-text-primary);
+  font-size: var(--zf-text-xs);
+  line-height: 1.55;
+  word-break: break-word;
+}
+
+.zf-dispatch-card-extras {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--zf-border-subtle);
+}
+
+.zf-dispatch-extra-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-canvas);
+  padding: 6px 8px;
+}
+
+.zf-dispatch-extra-bar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.zf-dispatch-extra-toggle {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-dispatch-extra-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.zf-dispatch-extra-title-row svg {
+  flex-shrink: 0;
+}
+
+.zf-dispatch-extra-toggle:hover {
+  color: var(--zf-text-primary);
+}
+
+.zf-dispatch-extra-toggle:focus-visible {
+  outline: 2px solid var(--zf-focus-ring);
+  outline-offset: 2px;
+  border-radius: var(--zf-radius-xs);
+}
+
+.zf-dispatch-extra-meta {
+  padding-left: 19px;
+  font-size: var(--zf-text-2xs);
+  font-weight: 400;
+  line-height: 1.4;
+  color: var(--zf-text-muted);
+  white-space: normal;
+  word-break: break-word;
+}
+
+.zf-prompt-panel {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--zf-border-default);
+  border-radius: var(--zf-radius-md);
+  background: var(--zf-bg-surface);
+  overflow: hidden;
+  text-align: left;
+}
+
+.zf-prompt-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-canvas);
+  flex-wrap: wrap;
+}
+
+.zf-prompt-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.zf-prompt-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--zf-radius-sm);
+  background: transparent;
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-prompt-tab svg,
+.zf-prompt-copy-btn svg {
+  flex-shrink: 0;
+}
+
+.zf-prompt-tab:hover {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
+}
+
+.zf-prompt-tab.is-active {
+  background: var(--zf-bg-selected);
+  border-color: var(--zf-border-default);
+  color: var(--zf-text-primary);
+}
+
+.zf-prompt-tab:focus-visible,
+.zf-prompt-copy-btn:focus-visible {
+  outline: 2px solid var(--zf-focus-ring);
+  outline-offset: 1px;
+}
+
+.zf-prompt-tab-size {
+  color: var(--zf-text-muted);
+  font-weight: 400;
+}
+
+.zf-prompt-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.zf-prompt-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--zf-border-subtle);
+  border-radius: var(--zf-radius-xs);
+  background: var(--zf-bg-surface);
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  touch-action: manipulation;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    border-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-prompt-copy-btn:hover {
+  background: var(--zf-bg-hover);
+  border-color: var(--zf-border-default);
+  color: var(--zf-text-primary);
+}
+
+.zf-prompt-system-wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.zf-prompt-layer-bar {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--zf-border-subtle);
+  background: var(--zf-bg-inset);
+  color: var(--zf-text-muted);
+  font-size: var(--zf-text-2xs);
+}
+
+.zf-prompt-pre {
+  margin: 0;
+  padding: 10px 12px;
+  background: var(--zf-bg-inset);
+  color: var(--zf-text-primary);
+  font-size: var(--zf-text-2xs);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 520px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.zf-dispatch-extra-block .zf-prompt-pre {
+  border-radius: var(--zf-radius-sm);
+  border: 1px solid var(--zf-border-subtle);
+}
+
+.zf-prompt-manifest {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--zf-bg-inset);
+  font-size: var(--zf-text-2xs);
+}
+
+.zf-prompt-manifest-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.zf-prompt-manifest-key {
+  width: 72px;
+  flex-shrink: 0;
+  color: var(--zf-text-muted);
+  font-weight: 500;
+}
+
+.zf-prompt-manifest-val {
+  flex: 1;
+  min-width: 0;
+  color: var(--zf-text-primary);
+  word-break: break-all;
+}
+
+.zf-prompt-manifest-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+
+.zf-prompt-manifest-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.zf-prompt-manifest-path {
+  color: var(--zf-text-secondary);
+  word-break: break-all;
+}
+
+.zf-prompt-tag {
+  padding: 0 4px;
+  border-radius: var(--zf-radius-xs);
+  background: var(--zf-accent-soft);
+  color: var(--zf-accent);
+  font-size: var(--zf-text-2xs);
+  font-weight: 500;
+}
+
+.zf-prompt-manifest-warn {
+  color: var(--zf-warn);
 }
 
 .zf-tl-warnings {

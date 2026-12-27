@@ -2995,6 +2995,43 @@ impl Store {
         .ok_or_else(|| StoreError::NotFound(format!("transcript_item {id}")))
     }
 
+    /// 合并更新指定对话记录的 `metadata_json`（及可选 `content`），用于在运行时装配完成后回写完整 `prompt_trace`。
+    pub fn patch_transcript_item_metadata(
+        &self,
+        id: i64,
+        patch: &serde_json::Value,
+        new_content: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let existing_meta: String = conn.query_row(
+            "SELECT metadata_json FROM transcript_items WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        let mut base = serde_json::from_str::<serde_json::Value>(&existing_meta)
+            .unwrap_or_else(|_| serde_json::json!({}));
+        if let (Some(base_obj), Some(patch_obj)) = (base.as_object_mut(), patch.as_object()) {
+            for (k, v) in patch_obj {
+                base_obj.insert(k.clone(), v.clone());
+            }
+        } else {
+            base = patch.clone();
+        }
+        let next_meta = serde_json::to_string(&base)?;
+        if let Some(content) = new_content {
+            conn.execute(
+                "UPDATE transcript_items SET content = ?1, metadata_json = ?2 WHERE id = ?3",
+                params![content, next_meta, id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE transcript_items SET metadata_json = ?1 WHERE id = ?2",
+                params![next_meta, id],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn delete_transcript_items_from(
         &self,
         flow_id: &str,

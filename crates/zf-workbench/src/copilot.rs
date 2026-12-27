@@ -94,7 +94,7 @@ pub async fn try_llm_copilot_generate(
         return Err(format!(
             "Runtime CLI 非零退出（{}）: {}",
             output.status,
-            stderr.chars().take(180).collect::<String>()
+            stderr
         ));
     }
 
@@ -1023,6 +1023,8 @@ pub struct StudioCopilotChatResponse {
     #[serde(default)]
     pub warnings: Vec<String>,
     pub engine_used: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_trace: Option<serde_json::Value>,
 }
 
 /// 单个编排助手会话的运行时状态（支持真正多轮上下文续接与实时中断）。
@@ -1297,12 +1299,12 @@ fn parse_copilot_tool_spec(spec: &str) -> (String, String, Option<String>) {
                     "url",
                 ] {
                     if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
-                        return Some(s.chars().take(1000).collect());
+                        return Some(s.to_string());
                     }
                 }
             }
         }
-        Some(rest.chars().take(1000).collect())
+        Some(rest.to_string())
     });
     (kind.to_string(), raw_title.to_string(), target)
 }
@@ -1523,6 +1525,22 @@ pub async fn run_studio_copilot_chat(
         }
     };
 
+    let prompt_trace_val = serde_json::json!({
+        "user_prompt": prompt_text,
+        "user_prompt_bytes": prompt_text.len(),
+        "system_prompt": ws.system_prompt,
+        "system_prompt_bytes": ws.system_prompt.len(),
+        "is_resume": prev_resume_id.is_some(),
+        "resume_session_id": prev_resume_id,
+        "agent_source_path": "builtins/agents/studio-copilot.md",
+        "skills": [{
+            "id": "zf-workflow-studio",
+            "mandatory": true,
+            "path": ws.skills_root.join("zf-workflow-studio").join("SKILL.md").display().to_string(),
+        }],
+        "delivery_mode": "studio_copilot",
+    });
+
     let exec_req = ExecRequest {
         cwd: ws.session_dir.display().to_string(),
         stage_dir: stage_dir.display().to_string(),
@@ -1732,13 +1750,13 @@ pub async fn run_studio_copilot_chat(
                 let dur_ms = tool_start_times
                     .remove(cid.as_str())
                     .map(|t| t.elapsed().as_millis() as u64);
-                let clipped: String = out.chars().take(4000).collect();
+                let full_out = out.clone();
                 let status = if *is_err { "error" } else { "done" }.to_string();
                 if let Some(tc) = recorded_tools.iter_mut().rev().find(|t| t.id == *cid) {
                     tc.status = status.clone();
                     tc.duration_ms = dur_ms;
-                    if !clipped.trim().is_empty() {
-                        tc.output = Some(clipped.clone());
+                    if !full_out.trim().is_empty() {
+                        tc.output = Some(full_out.clone());
                     }
                 }
                 if let Some(RecordedWorkEntry::Tool { tool: tc }) = recorded_work
@@ -1748,8 +1766,8 @@ pub async fn run_studio_copilot_chat(
                 {
                     tc.status = status;
                     tc.duration_ms = dur_ms;
-                    if !clipped.trim().is_empty() {
-                        tc.output = Some(clipped.clone());
+                    if !full_out.trim().is_empty() {
+                        tc.output = Some(full_out.clone());
                     }
                 }
                 emit_copilot_delta(
@@ -1762,7 +1780,7 @@ pub async fn run_studio_copilot_chat(
                         call_id: Some(cid.clone()),
                         tool_name: None,
                         is_error: Some(*is_err),
-                        content: clipped,
+                        content: full_out,
                     },
                 );
             }
@@ -1897,6 +1915,7 @@ pub async fn run_studio_copilot_chat(
         changes,
         warnings,
         engine_used: format!("runtime:{}", cfg.runtime_id),
+        prompt_trace: Some(prompt_trace_val),
     })
 }
 
@@ -1961,6 +1980,15 @@ async fn fallback_deterministic_chat(
         changes: det.changes,
         warnings: det.warnings,
         engine_used: det.engine_used,
+        prompt_trace: Some(serde_json::json!({
+            "user_prompt": req.message,
+            "user_prompt_bytes": req.message.len(),
+            "system_prompt": ws.system_prompt,
+            "system_prompt_bytes": ws.system_prompt.len(),
+            "is_resume": false,
+            "agent_source_path": "deterministic",
+            "delivery_mode": "deterministic_fallback",
+        })),
     })
 }
 

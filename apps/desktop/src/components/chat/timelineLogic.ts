@@ -3,6 +3,7 @@ import {
   type ChatAttachment,
   type LiveStreamingTurn,
   type ParsedTurn,
+  type PromptTrace,
   type ToolCallItem,
   type WorkEntryItem,
 } from "./chatTypes";
@@ -31,6 +32,7 @@ export interface TimelineTurn {
   startedAt?: number;
   statusText?: string | null;
   attachments: ChatAttachment[];
+  prompt_trace?: PromptTrace;
   work: WorkSummary;
 }
 
@@ -605,6 +607,7 @@ function parsedToTimelineTurn(turn: ParsedTurn): TimelineTurn {
     session_boundary: Boolean(turn.session_boundary),
     duration_ms: turn.duration_ms,
     attachments: turn.attachments,
+    prompt_trace: turn.prompt_trace,
     work: summarizeWork(entries, []),
   };
 }

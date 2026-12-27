@@ -47,6 +47,37 @@ export interface AgentStreamDeltaPayload {
   content: string;
 }
 
+export interface PromptTraceLayerBytes {
+  l1_agent_bytes: number;
+  l2_contract_bytes: number;
+  l3_skills_bytes: number;
+  l4_dynamic_bytes: number;
+}
+
+export interface PromptTraceSkill {
+  id: string;
+  mandatory?: boolean;
+  path?: string | null;
+  bundled_resources?: string[];
+}
+
+export interface PromptTrace {
+  user_prompt: string;
+  user_prompt_bytes?: number;
+  system_prompt?: string;
+  system_prompt_bytes?: number;
+  is_resume?: boolean;
+  resume_session_id?: string | null;
+  agent_source_path?: string;
+  skill_delivery?: string;
+  delivery_mode?: string;
+  layers?: PromptTraceLayerBytes;
+  skills?: PromptTraceSkill[];
+  mcp_servers?: string[];
+  hooks?: string[];
+  degradations?: string[];
+}
+
 export type WorkEntryItem =
   | {
       kind: "thinking";
@@ -72,6 +103,9 @@ export type WorkEntryItem =
       id: string;
       content: string;
       isError?: boolean;
+      isDispatchBrief?: boolean;
+      dispatchHeader?: string;
+      promptTrace?: PromptTrace;
     }
   | {
       kind: "child_node";
@@ -282,6 +316,7 @@ export interface ParsedTurn {
   work_entries: WorkEntryItem[];
   attachments: ChatAttachment[];
   slash_command?: string;
+  prompt_trace?: PromptTrace;
 }
 
 export const SLASH_COMMANDS: SlashCommandDef[] = [
@@ -317,7 +352,10 @@ interface RawMetadata {
   woken_by_approval?: string;
   agent_message_id?: string;
   is_dispatch_brief?: boolean;
+  dispatch_header?: string;
+  raw_brief?: string;
   dispatch_run_id?: string;
+  prompt_trace?: PromptTrace;
   approval_result?: boolean;
   approval_id?: string;
   approval_kind?: string;
@@ -588,12 +626,15 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
       workEntries.push({ kind: "tool", id: fallbackTool.id, tool: fallbackTool });
     }
   } else if (item.role === "system") {
-    if (body.trim()) {
+    if (body.trim() || meta.prompt_trace) {
       workEntries.push({
         kind: "system",
         id: `sys-${item.id}`,
         content: body.trim(),
         isError: Boolean(meta.is_error),
+        isDispatchBrief: Boolean(meta.is_dispatch_brief),
+        dispatchHeader: meta.dispatch_header,
+        promptTrace: meta.prompt_trace,
       });
     }
   } else {
@@ -665,6 +706,7 @@ export function parseTranscriptItem(item: TranscriptItemRecord): ParsedTurn {
     work_entries: workEntries,
     attachments: parsedAttachments,
     slash_command: meta.slash_command,
+    prompt_trace: meta.prompt_trace,
   };
 }
 
@@ -727,7 +769,8 @@ function hasStructuredTurnMetadata(item: TranscriptItemRecord): boolean {
         meta.is_dispatch_brief ||
         Boolean(meta.approval_result) ||
         Boolean(meta.agent_message_id) ||
-        Boolean(meta.is_error)
+        Boolean(meta.is_error) ||
+        Boolean(meta.prompt_trace)
     );
   } catch {
     return false;

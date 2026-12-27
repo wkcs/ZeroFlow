@@ -289,6 +289,8 @@ struct ExecutionTarget<'a> {
     required_artifacts: Vec<ArtifactSpec>,
     resume_session_id: Option<String>,
     pre_registered: Option<(u64, watch::Receiver<bool>)>,
+    /// 需要回写完整 `prompt_trace`（User Prompt / System Prompt / Context Manifest）的对话记录 ID。
+    trace_transcript_id: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -1668,13 +1670,25 @@ impl OrchestratorService {
         } else {
             format!("{clean_msg}\n\n{att_prompt_block}")
         };
-        match session
+                let effective_followup_for_trace = effective_followup.clone();
+                match session
             .send_followup(effective_followup, runtime_atts, InvokeOpts::default())
             .await
         {
             Ok(WitResult::Ok(())) => {
                 let mut meta = serde_json::Map::new();
                 meta.insert("steered".into(), serde_json::json!(true));
+                meta.insert(
+                    "prompt_trace".into(),
+                    serde_json::json!({
+                        "user_prompt": effective_followup_for_trace,
+                        "user_prompt_bytes": effective_followup_for_trace.len(),
+                        "system_prompt": "",
+                        "system_prompt_bytes": 0,
+                        "is_resume": true,
+                        "delivery_mode": "live_followup",
+                    }),
+                );
                 if !stored_atts.is_empty() {
                     meta.insert("attachments".into(), serde_json::json!(stored_atts));
                 }
@@ -1850,7 +1864,7 @@ impl OrchestratorService {
             human_meta.insert("slash_command".into(), serde_json::json!(cmd));
         }
 
-        store.append_transcript_item(&NewTranscriptItem {
+        let human_rec = store.append_transcript_item(&NewTranscriptItem {
             flow_id,
             channel: "orchestrator",
             node_key: None,
@@ -2093,14 +2107,13 @@ impl OrchestratorService {
                 if !recent_history.is_empty() && existing_session_id.is_none() {
                     history_block.push_str("\n\n近期对话上下文：\n");
                     for h in &recent_history {
-                        let snippet: String = h.content.chars().take(600).collect();
                         let att_note = extract_history_attachment_note(&h.metadata_json);
                         if att_note.is_empty() {
-                            history_block.push_str(&format!("[{}] {}\n", h.role, snippet));
-                        } else if snippet.trim().is_empty() {
+                            history_block.push_str(&format!("[{}] {}\n", h.role, h.content));
+                        } else if h.content.trim().is_empty() {
                             history_block.push_str(&format!("[{}] {}\n", h.role, att_note));
                         } else {
-                            history_block.push_str(&format!("[{}] {} {}\n", h.role, snippet, att_note));
+                            history_block.push_str(&format!("[{}] {} {}\n", h.role, h.content, att_note));
                         }
                     }
                 }
@@ -2208,6 +2221,7 @@ impl OrchestratorService {
                             required_artifacts: Vec::new(),
                             resume_session_id: existing_session_id,
                             pre_registered: None,
+                            trace_transcript_id: Some(human_rec.id),
                         },
                         on_delta.clone(),
                     )
@@ -2661,6 +2675,7 @@ impl OrchestratorService {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -2679,6 +2694,7 @@ impl OrchestratorService {
         agent_run_id: Option<&str>,
         parent_run_id: Option<&str>,
         pre_registered: Option<(u64, watch::Receiver<bool>)>,
+        trace_transcript_id: Option<i64>,
     ) -> Result<(RunOutcome, SupervisedRunOutcome), OrchestratorError> {
         let node_key = node_rec.node_key.clone();
         let parent_orchestrator = node_rec
@@ -2973,6 +2989,7 @@ impl OrchestratorService {
                         required_artifacts: required_artifacts.clone(),
                         resume_session_id: cur_resume_session_id.clone(),
                         pre_registered: pending_pre_registered.take(),
+                        trace_transcript_id,
                     },
                     on_delta.clone(),
                 )
@@ -3349,7 +3366,17 @@ impl OrchestratorService {
                     runtime_id: Some(&runtime_id),
                     model_id: None,
                     content: message,
-                    metadata: serde_json::json!({ "steered": true }),
+                    metadata: serde_json::json!({
+                        "steered": true,
+                        "prompt_trace": {
+                            "user_prompt": message,
+                            "user_prompt_bytes": message.len(),
+                            "system_prompt": "",
+                            "system_prompt_bytes": 0,
+                            "is_resume": true,
+                            "delivery_mode": "live_followup",
+                        },
+                    }),
                 })?;
                 let rec = self.engine.store().get_node(flow_id, node_key)?;
                 let check = self
@@ -3554,23 +3581,28 @@ impl OrchestratorService {
         } else {
             format!("节点任务派发（来自 `{dispatcher_label}` · 会话 `{run_id}`）")
         };
-        let _ = store.append_transcript_item(&NewTranscriptItem {
-            flow_id,
-            channel: "subagent",
-            node_key: Some(&node_rec.node_key),
-            attempt: node_rec.attempts.max(1),
-            role: "system",
-            runtime_id: Some(&session_rec.runtime_id),
-            model_id: session_rec.model_id.as_deref(),
-            content: &format!("**{dispatch_header}**\n\n{exec_brief}"),
-            metadata: serde_json::json!({
-                "is_dispatch_brief": true,
-                "dispatch_run_id": run_id,
-                "role": role_str,
-                "dispatched_by_run_id": dispatched_by_run_id,
-                "dispatched_by_node_key": dispatcher_node_key,
-            }),
-        });
+        let dispatch_item_id = store
+            .append_transcript_item(&NewTranscriptItem {
+                flow_id,
+                channel: "subagent",
+                node_key: Some(&node_rec.node_key),
+                attempt: node_rec.attempts.max(1),
+                role: "system",
+                runtime_id: Some(&session_rec.runtime_id),
+                model_id: session_rec.model_id.as_deref(),
+                content: &format!("**{dispatch_header}**\n\n{exec_brief}"),
+                metadata: serde_json::json!({
+                    "is_dispatch_brief": true,
+                    "dispatch_header": dispatch_header,
+                    "raw_brief": exec_brief,
+                    "dispatch_run_id": run_id,
+                    "role": role_str,
+                    "dispatched_by_run_id": dispatched_by_run_id,
+                    "dispatched_by_node_key": dispatcher_node_key,
+                }),
+            })
+            .ok()
+            .map(|r| r.id);
         let _ = self.engine.vault().append_event_and_refresh(
             flow_id,
             "agent_dispatched",
@@ -3598,6 +3630,7 @@ impl OrchestratorService {
             on_delta,
             pre_registered,
             Some(epoch_at_dispatch),
+            dispatch_item_id,
         );
 
         Ok(AsyncDispatchReceipt {
@@ -3793,22 +3826,27 @@ impl OrchestratorService {
                 session_rec.run_id
             )
         };
-        let _ = store.append_transcript_item(&NewTranscriptItem {
-            flow_id,
-            channel: "subagent",
-            node_key: Some(&node_rec.node_key),
-            attempt: session_rec.attempt,
-            role: "system",
-            runtime_id: Some(&session_rec.runtime_id),
-            model_id: session_rec.model_id.as_deref(),
-            content: &format!("**{resume_header}**\n\n{brief}"),
-            metadata: serde_json::json!({
-                "is_dispatch_brief": true,
-                "dispatch_run_id": session_rec.run_id,
-                "role": session_rec.role,
-                "dispatched_by_node_key": dispatcher_node_key,
-            }),
-        });
+        let resume_item_id = store
+            .append_transcript_item(&NewTranscriptItem {
+                flow_id,
+                channel: "subagent",
+                node_key: Some(&node_rec.node_key),
+                attempt: session_rec.attempt,
+                role: "system",
+                runtime_id: Some(&session_rec.runtime_id),
+                model_id: session_rec.model_id.as_deref(),
+                content: &format!("**{resume_header}**\n\n{brief}"),
+                metadata: serde_json::json!({
+                    "is_dispatch_brief": true,
+                    "dispatch_header": resume_header,
+                    "raw_brief": brief,
+                    "dispatch_run_id": session_rec.run_id,
+                    "role": session_rec.role,
+                    "dispatched_by_node_key": dispatcher_node_key,
+                }),
+            })
+            .ok()
+            .map(|r| r.id);
 
         let pre_registered = self.active_runs.register_pending(
             flow_id,
@@ -3829,6 +3867,7 @@ impl OrchestratorService {
             on_delta,
             pre_registered,
             Some(epoch_at_dispatch),
+            resume_item_id,
         );
 
         Ok(AsyncDispatchReceipt {
@@ -3972,9 +4011,8 @@ impl OrchestratorService {
                             if !recent.is_empty() {
                                 let mut history_block = String::from("\n\n近期对话上下文：\n");
                                 for h in &recent {
-                                    let snippet: String = h.content.chars().take(600).collect();
                                     history_block
-                                        .push_str(&format!("[{}] {}\n", h.role, snippet));
+                                        .push_str(&format!("[{}] {}\n", h.role, h.content));
                                 }
                                 final_prompt.push_str(&history_block);
                             }
@@ -4019,6 +4057,7 @@ impl OrchestratorService {
                                 required_artifacts: Vec::new(),
                                 resume_session_id: resume_sid,
                                 pre_registered: None,
+                                trace_transcript_id: Some(tool_item.id),
                             },
                             on_delta.clone(),
                         )
@@ -4254,6 +4293,7 @@ impl OrchestratorService {
             on_delta,
             pre_registered,
             Some(epoch_at_wake),
+            Some(tool_item.id),
         );
 
         Ok(tool_item)
@@ -4446,6 +4486,7 @@ impl OrchestratorService {
         on_delta: Option<AgentDeltaCallback>,
         pre_registered: (ActiveRunGuard, watch::Receiver<bool>),
         epoch_at_enqueue: Option<u64>,
+        trace_transcript_id: Option<i64>,
     ) {
         let orch = self.clone();
         let (active_guard, mut cancel_rx) = pre_registered;
@@ -4488,6 +4529,7 @@ impl OrchestratorService {
                 on_delta.clone(),
                 Some((token, cancel_rx)),
                 epoch_at_enqueue,
+                trace_transcript_id,
                 None,
             )
             .await;
@@ -4609,6 +4651,7 @@ impl OrchestratorService {
         on_delta: Option<AgentDeltaCallback>,
         pre_registered: Option<(u64, watch::Receiver<bool>)>,
         epoch_at_enqueue: Option<u64>,
+        trace_transcript_id: Option<i64>,
         delivery_msg_id: Option<&str>,
     ) {
         let store = self.engine.store();
@@ -4706,6 +4749,7 @@ impl OrchestratorService {
                 Some(&run_id),
                 session_rec.dispatched_by_run_id.as_deref(),
                 Some((active_token, cancel_rx)),
+                trace_transcript_id,
             )
             .await;
 
@@ -5391,13 +5435,22 @@ impl OrchestratorService {
                             role: "system",
                             runtime_id: Some(&rt_id),
                             model_id: target_sess.model_id.as_deref(),
-                            content: &msg.content,
+                            content: &formatted,
                             metadata: serde_json::json!({
                                 "agent_message_id": msg.message_id,
                                 "from_run_id": msg.from_run_id,
                                 "from_node_key": msg.from_node_key,
                                 "kind": msg.kind,
                                 "delivered": "live",
+                                "raw_message": msg.content,
+                                "prompt_trace": {
+                                    "user_prompt": formatted,
+                                    "user_prompt_bytes": formatted.len(),
+                                    "system_prompt": "",
+                                    "system_prompt_bytes": 0,
+                                    "is_resume": true,
+                                    "delivery_mode": "live_followup",
+                                },
                             }),
                         });
                         drop(wakeup_guard);
@@ -5544,22 +5597,28 @@ impl OrchestratorService {
                 } else {
                     "system"
                 };
-                let _ = orch.engine.store().append_transcript_item(&NewTranscriptItem {
-                    flow_id: &flow_id,
-                    channel: "subagent",
-                    node_key: Some(&latest_target.node_key),
-                    attempt: latest_target.attempt,
-                    role: incoming_role,
-                    runtime_id: Some(&latest_target.runtime_id),
-                    model_id: latest_target.model_id.as_deref(),
-                    content: &msg.content,
-                    metadata: serde_json::json!({
-                        "agent_message_id": msg.message_id,
-                        "from_run_id": msg.from_run_id,
-                        "from_node_key": msg.from_node_key,
-                        "kind": msg.kind,
-                    }),
-                });
+                let incoming_item_id = orch
+                    .engine
+                    .store()
+                    .append_transcript_item(&NewTranscriptItem {
+                        flow_id: &flow_id,
+                        channel: "subagent",
+                        node_key: Some(&latest_target.node_key),
+                        attempt: latest_target.attempt,
+                        role: incoming_role,
+                        runtime_id: Some(&latest_target.runtime_id),
+                        model_id: latest_target.model_id.as_deref(),
+                        content: &msg.content,
+                        metadata: serde_json::json!({
+                            "agent_message_id": msg.message_id,
+                            "from_run_id": msg.from_run_id,
+                            "from_node_key": msg.from_node_key,
+                            "kind": msg.kind,
+                            "raw_message": msg.content,
+                        }),
+                    })
+                    .ok()
+                    .map(|r| r.id);
                 if let Some(cb) = &on_delta {
                     cb(AgentStreamDelta {
                         flow_id: flow_id.clone(),
@@ -5607,6 +5666,7 @@ impl OrchestratorService {
                     } else {
                         Some(epoch_at_enqueue)
                     },
+                    incoming_item_id,
                     Some(&msg.message_id),
                 )
                 .await;
@@ -5650,23 +5710,27 @@ impl OrchestratorService {
         };
 
         let _ = store.update_agent_session_status(&orch_sess.run_id, "running", None, None);
-        let _ = store.append_transcript_item(&NewTranscriptItem {
-            flow_id,
-            channel: "orchestrator",
-            node_key: None,
-            attempt: 1,
-            role: "system",
-            runtime_id: Some(&orch_eff.runtime),
-            model_id: orch_eff.model.as_deref(),
-            content: &msg.content,
-            metadata: serde_json::json!({
-                "agent_message_id": msg.message_id,
-                "from_run_id": msg.from_run_id,
-                "from_node_key": msg.from_node_key,
-                "kind": msg.kind,
-                "output": msg.output,
-            }),
-        });
+        let incoming_orch_item_id = store
+            .append_transcript_item(&NewTranscriptItem {
+                flow_id,
+                channel: "orchestrator",
+                node_key: None,
+                attempt: 1,
+                role: "system",
+                runtime_id: Some(&orch_eff.runtime),
+                model_id: orch_eff.model.as_deref(),
+                content: &msg.content,
+                metadata: serde_json::json!({
+                    "agent_message_id": msg.message_id,
+                    "from_run_id": msg.from_run_id,
+                    "from_node_key": msg.from_node_key,
+                    "kind": msg.kind,
+                    "output": msg.output,
+                    "raw_message": msg.content,
+                }),
+            })
+            .ok()
+            .map(|r| r.id);
         if let Some(cb) = &on_delta {
             cb(AgentStreamDelta {
                 flow_id: flow_id.to_string(),
@@ -5709,6 +5773,7 @@ impl OrchestratorService {
                     required_artifacts: Vec::new(),
                     resume_session_id: resume_sid,
                     pre_registered: None,
+                    trace_transcript_id: incoming_orch_item_id,
                 },
                 on_delta,
             )
@@ -5842,7 +5907,17 @@ impl OrchestratorService {
                     runtime_id: Some(&runtime_id),
                     model_id: None,
                     content: message,
-                    metadata: serde_json::json!({ "steered": true }),
+                    metadata: serde_json::json!({
+                        "steered": true,
+                        "prompt_trace": {
+                            "user_prompt": message,
+                            "user_prompt_bytes": message.len(),
+                            "system_prompt": "",
+                            "system_prompt_bytes": 0,
+                            "is_resume": true,
+                            "delivery_mode": "live_followup",
+                        },
+                    }),
                 })?;
                 let rec = self.engine.store().get_node(flow_id, node_key)?;
                 self.notify_flow_updated(flow_id);
@@ -6706,6 +6781,17 @@ impl OrchestratorService {
             resume_session_id: target.resume_session_id,
         })?;
 
+        // 立即将实际发送给模型的完整 prompt 与 system_prompt 透明写入对应对话卡片与 dev_trace
+        let prompt_trace_val = build_prompt_trace_json(&prepared);
+        if let Some(tid) = target.trace_transcript_id {
+            let _ = store.patch_transcript_item_metadata(
+                tid,
+                &serde_json::json!({ "prompt_trace": prompt_trace_val }),
+                None,
+            );
+            self.notify_flow_updated(target.flow_id);
+        }
+
         // 记录同源 dev_trace Span（context_manifest_prepared），与 <stage_dir>/context-manifest.json 保持一致
         {
             let manifest_now_iso = Utc::now().to_rfc3339();
@@ -6734,8 +6820,9 @@ impl OrchestratorService {
                     output_tokens: 0,
                     estimated_cost_usd: 0.0,
                     input_summary: Some(format!(
-                        "agent={} prompt_bytes={} skill_delivery={}",
+                        "agent={} prompt_bytes={} system_prompt_bytes={} skill_delivery={}",
                         prepared.manifest.agent_source_path,
+                        prepared.request.prompt.len(),
                         prepared.manifest.system_prompt_bytes,
                         prepared.manifest.skill_delivery,
                     )),
@@ -6744,10 +6831,13 @@ impl OrchestratorService {
                     evidence_json: serde_json::json!({
                         "agent_source_path": prepared.manifest.agent_source_path,
                         "system_prompt_bytes": prepared.manifest.system_prompt_bytes,
+                        "user_prompt_bytes": prepared.request.prompt.len(),
                         "skill_delivery": prepared.manifest.skill_delivery,
                         "layers": prepared.manifest.layers,
                         "manifest_path": prepared.manifest_path.display().to_string(),
                         "manifest": serde_json::to_value(&prepared.manifest).unwrap_or_default(),
+                        "user_prompt": prepared.request.prompt,
+                        "system_prompt": prepared.request.system_prompt,
                     }),
                     started_at: manifest_now_iso.clone(),
                     ended_at: manifest_now_iso,
@@ -6947,13 +7037,13 @@ impl OrchestratorService {
                     let dur_ms = tool_start_times
                         .remove(cid.as_str())
                         .map(|t| t.elapsed().as_millis() as u64);
-                    let truncated_out: String = out.chars().take(4000).collect();
+                    let full_out = out.clone();
                     let next_status = if *is_err { "error" } else { "done" }.to_string();
                     if let Some(tc) = recorded_tools.iter_mut().rev().find(|t| t.id == *cid) {
                         tc.status = next_status.clone();
                         tc.duration_ms = dur_ms;
-                        if !truncated_out.trim().is_empty() {
-                            tc.output = Some(truncated_out.clone());
+                        if !full_out.trim().is_empty() {
+                            tc.output = Some(full_out.clone());
                         }
                     }
                     if let Some(RecordedWorkEntry::Tool { tool: tc }) = recorded_work
@@ -6963,8 +7053,8 @@ impl OrchestratorService {
                     {
                         tc.status = next_status;
                         tc.duration_ms = dur_ms;
-                        if !truncated_out.trim().is_empty() {
-                            tc.output = Some(truncated_out.clone());
+                        if !full_out.trim().is_empty() {
+                            tc.output = Some(full_out.clone());
                         }
                     }
                     emit_delta(
@@ -6972,7 +7062,7 @@ impl OrchestratorService {
                         Some(cid.clone()),
                         None,
                         Some(*is_err),
-                        truncated_out,
+                        full_out,
                     );
                     let msg = format!("{cid} (err={is_err}): {out}");
                     recorded_events.push(("tool_result".into(), msg));
@@ -7158,6 +7248,9 @@ impl OrchestratorService {
                 evidence_json: serde_json::json!({
                     "session_id": outcome.session_id,
                     "tool_calls_count": outcome.tool_calls.len(),
+                    "user_prompt": prepared.request.prompt,
+                    "system_prompt": prepared.request.system_prompt,
+                    "final_summary": outcome.final_summary,
                 }),
                 started_at: span_start_iso.clone(),
                 ended_at: span_end_iso.clone(),
@@ -8504,17 +8597,65 @@ fn parse_tool_spec(spec: &str) -> (String, String, Option<String>) {
                     "artifact_name",
                 ] {
                     if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
-                        let clipped: String = s.chars().take(1000).collect();
-                        return Some(clipped);
+                        return Some(s.to_string());
                     }
                 }
             }
         }
-        let clipped: String = rest.chars().take(1000).collect();
-        Some(clipped)
+        Some(rest.to_string())
     });
 
     (kind.to_string(), raw_title.to_string(), target)
+}
+
+/// 构造完整的提示词透明追踪快照（零截断），供前端对话卡片直接展示。
+fn build_prompt_trace_json(prepared: &crate::execenv::PreparedExecEnv) -> serde_json::Value {
+    let skills: Vec<serde_json::Value> = prepared
+        .manifest
+        .skills
+        .iter()
+        .map(|sk| {
+            serde_json::json!({
+                "id": sk.id,
+                "mandatory": sk.mandatory,
+                "path": sk.skill_md_path,
+                "bundled_resources": sk.bundled_resources,
+            })
+        })
+        .collect();
+    let hooks: Vec<String> = prepared
+        .manifest
+        .hooks
+        .iter()
+        .map(|h| {
+            let matcher = h
+                .matcher
+                .as_deref()
+                .map(|m| format!(" [{m}]"))
+                .unwrap_or_default();
+            let args = if h.args.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", h.args.join(" "))
+            };
+            format!("{}{matcher}: {}{args}", h.event, h.command)
+        })
+        .collect();
+    serde_json::json!({
+        "user_prompt": prepared.request.prompt,
+        "user_prompt_bytes": prepared.request.prompt.len(),
+        "system_prompt": prepared.request.system_prompt,
+        "system_prompt_bytes": prepared.request.system_prompt.len(),
+        "is_resume": prepared.manifest.is_resume,
+        "resume_session_id": prepared.request.resume_session_id,
+        "agent_source_path": prepared.manifest.agent_source_path,
+        "skill_delivery": prepared.manifest.skill_delivery,
+        "layers": prepared.manifest.layers,
+        "skills": skills,
+        "mcp_servers": prepared.manifest.mcp_servers,
+        "hooks": hooks,
+        "degradations": prepared.manifest.degradations,
+    })
 }
 
 fn resolve_worktree_scope_key(
