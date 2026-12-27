@@ -5,6 +5,7 @@
   "windows": ["*"],
   "permissions": [
     "core:default",
+    "core:app:allow-exit",
     "core:window:allow-start-dragging",
     "core:window:allow-minimize",
     "core:window:allow-maximize",
@@ -15,6 +16,7 @@
     "core:window:allow-destroy",
     "core:window:allow-is-maximized",
     "core:window:allow-is-fullscreen",
+    "core:window:allow-set-fullscreen",
     "dialog:default"
   ]
 }

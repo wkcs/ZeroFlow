@@ -405,6 +405,53 @@ pub fn set_app_locale(app: AppHandle, locale: String) -> Result<(), String> {
     crate::menu::apply_app_menu(&app, &locale).map_err(|e| e.to_string())
 }
 
+/// 校验外部浏览器链接：仅允许 http/https，且不得包含空白或控制字符（防止协议注入）。
+fn validate_external_url(url: &str) -> Result<&str, String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("仅支持打开 http/https 链接".into());
+    }
+    if trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("链接包含非法字符".into());
+    }
+    Ok(trimmed)
+}
+
+#[cfg(target_os = "macos")]
+fn launch_system_browser(url: &str) -> std::io::Result<()> {
+    std::process::Command::new("open")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(target_os = "windows")]
+fn launch_system_browser(url: &str) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    // CREATE_NO_WINDOW：避免拉起系统 URL 处理器时闪现控制台窗口
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn launch_system_browser(url: &str) -> std::io::Result<()> {
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+}
+
+/// 使用系统默认浏览器打开外部链接（供关于弹窗等项目主页链接调用）。
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let target = validate_external_url(&url)?;
+    launch_system_browser(target).map_err(|e| format!("无法启动系统浏览器: {e}"))
+}
+
 #[tauri::command]
 pub async fn remote_reconnect(
     window: Window,
@@ -2711,7 +2758,7 @@ pub async fn import_template_from_path(
 
 #[cfg(test)]
 mod tests {
-    use super::save_export_image;
+    use super::{save_export_image, validate_external_url};
 
     #[test]
     fn save_export_image_writes_png_bytes_to_target_path() {
@@ -2732,5 +2779,25 @@ mod tests {
         assert!(save_export_image("   ".to_string(), "00".to_string()).is_err());
         assert!(save_export_image("/tmp/zeroflow-invalid.png".to_string(), "zz".to_string()).is_err());
         assert!(save_export_image("/tmp/zeroflow-empty.png".to_string(), "".to_string()).is_err());
+    }
+
+    #[test]
+    fn external_url_validation_accepts_http_and_https() {
+        assert_eq!(
+            validate_external_url(" https://github.com/wkcs/ZeroFlow ").unwrap(),
+            "https://github.com/wkcs/ZeroFlow"
+        );
+        assert_eq!(
+            validate_external_url("http://localhost:1420").unwrap(),
+            "http://localhost:1420"
+        );
+    }
+
+    #[test]
+    fn external_url_validation_rejects_unsafe_input() {
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("file:///etc/passwd").is_err());
+        assert!(validate_external_url("https://example.com/a b").is_err());
+        assert!(validate_external_url("https://example.com/\n@evil").is_err());
     }
 }

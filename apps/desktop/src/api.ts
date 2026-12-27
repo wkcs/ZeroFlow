@@ -109,6 +109,14 @@ export const api = {
     isTauriEnv()
       ? call<void>("set_app_locale", { locale }).catch(() => {})
       : Promise.resolve(),
+  /** 使用系统默认浏览器打开外部链接（仅允许 http/https） */
+  openExternalUrl: (url: string) => {
+    if (isTauriEnv()) {
+      return call<void>("open_external_url", { url });
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
+    return Promise.resolve();
+  },
   fsListDir: (path?: string, includeFiles = false, showHidden = false) =>
     isTauriEnv()
       ? call<FsDirListing>("fs_list_dir", { path, includeFiles, showHidden })

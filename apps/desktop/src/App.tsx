@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { exit } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -28,6 +29,7 @@ import {
 } from "lucide-react";
 import { api, isTauriEnv, subscribeTauriEvent } from "./api";
 import { getSessionDisplayTitle } from "./utils/sessionTitle";
+import { AboutModal } from "./components/AboutModal";
 import { CommandPalette } from "./components/CommandPalette";
 import { OnboardingWizardModal } from "./components/OnboardingWizardModal";
 import { WindowTitleBar } from "./components/WindowTitleBar";
@@ -44,6 +46,7 @@ import { RemoteConnectModal } from "./components/remote/RemoteConnectModal";
 import { RemoteConnectionOverlay } from "./components/remote/RemoteConnectionOverlay";
 import { RemotePathPickerModal } from "./components/remote/RemotePathPickerModal";
 import {
+  BrandMark,
   Button,
   Card,
   Checkbox,
@@ -105,6 +108,56 @@ const DEFAULT_VISIBLE_SESSIONS = 6;
 // 工作流会话已进入终态、不再存在运行中任务的状态集合
 const FLOW_ENDED_STATUSES = new Set(["completed", "archived", "failed", "cancelled"]);
 
+/**
+ * 执行顶栏「编辑」菜单命令：
+ * 菜单点击会暂时移走焦点，因此先恢复最近一次聚焦的可编辑控件再触发命令；
+ * 粘贴优先走剪贴板 API 插入文本，不可用时回退到浏览器原生 paste 命令。
+ */
+function runDocumentEditCommand(actionId: string, editable: HTMLElement | null): void {
+  const commandMap: Record<string, string> = {
+    "menu:undo": "undo",
+    "menu:redo": "redo",
+    "menu:cut": "cut",
+    "menu:copy": "copy",
+    "menu:paste": "paste",
+    "menu:select-all": "selectAll",
+  };
+  const command = commandMap[actionId];
+  if (!command) return;
+
+  if (editable && document.contains(editable) && document.activeElement !== editable) {
+    try {
+      editable.focus({ preventScroll: true });
+    } catch {
+      // 忽略不可聚焦元素的恢复失败
+    }
+  }
+
+  try {
+    if (command === "paste") {
+      if (navigator.clipboard?.readText) {
+        void navigator.clipboard
+          .readText()
+          .then((text) => {
+            if (!text) return;
+            if (!document.execCommand("insertText", false, text)) {
+              document.execCommand("paste");
+            }
+          })
+          .catch(() => {
+            document.execCommand("paste");
+          });
+      } else {
+        document.execCommand("paste");
+      }
+      return;
+    }
+    document.execCommand(command);
+  } catch {
+    // 某些 WebView 不支持旧版 execCommand，静默降级
+  }
+}
+
 function compareSemverDesc(a: string, b: string): number {
   const pa = a.split(".").map((x) => Number.parseInt(x, 10) || 0);
   const pb = b.split(".").map((x) => Number.parseInt(x, 10) || 0);
@@ -158,6 +211,7 @@ export function App() {
   const [focusNodeKey, setFocusNodeKey] = useState<string | null>(null);
   const [cmdPaletteOpen, setCmdPaletteOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => typeof window !== "undefined" && window.innerWidth < 1120
   );
@@ -189,8 +243,25 @@ export function App() {
   const studioDirtyRef = useRef(false);
   const bypassCloseGuardRef = useRef(false);
   const wasBackendReadyRef = useRef(false);
+  const lastEditableRef = useRef<HTMLElement | null>(null);
   tabRef.current = tab;
   studioDirtyRef.current = studioDirty;
+
+  // 记录最近一次聚焦的可编辑控件，保障非 macOS 顶栏「编辑」菜单命令作用于正确目标
+  useEffect(() => {
+    const onFocusIn = (e: FocusEvent) => {
+      const target = e.target;
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        (target instanceof HTMLElement && target.isContentEditable)
+      ) {
+        lastEditableRef.current = target;
+      }
+    };
+    document.addEventListener("focusin", onFocusIn);
+    return () => document.removeEventListener("focusin", onFocusIn);
+  }, []);
 
   const isRemote = windowContext?.mode === "remote";
   const remoteKind = isRemote ? windowContext?.target?.kind ?? null : null;
@@ -257,6 +328,103 @@ export function App() {
   } | null>(null);
   // 删除运行中/未结束工作流会话时的二次确认勾选状态
   const [deleteFlowAcknowledged, setDeleteFlowAcknowledged] = useState(false);
+
+  // 统一菜单动作分发：macOS 原生全局菜单事件与 Windows/Linux 顶栏菜单栏共用同一入口
+  const runMenuAction = useCallback(
+    (actionId: string) => {
+      switch (actionId) {
+        case "menu:command-palette":
+          setCmdPaletteOpen((prev) => !prev);
+          break;
+        case "menu:open-settings":
+          runWithStudioGuard(() => setTab((prev) => (prev === "settings" ? "tower" : "settings")));
+          break;
+        case "menu:about":
+          setAboutOpen(true);
+          break;
+        case "menu:toggle-sidebar":
+          toggleSidebar();
+          break;
+        case "menu:remote-connect":
+          setRemoteModalOpen((prev) => !prev);
+          break;
+        case "menu:toggle-theme":
+          setMode(resolvedModeRef.current === "dark" ? "light" : "dark");
+          break;
+        case "menu:add-workspace":
+          setWsModalOpen(true);
+          break;
+        case "menu:nav-tower":
+          runWithStudioGuard(() => setTab("tower"));
+          break;
+        case "menu:nav-approvals":
+          runWithStudioGuard(() => setTab("approvals"));
+          break;
+        case "menu:nav-ops":
+          runWithStudioGuard(() => setTab("ops"));
+          break;
+        case "menu:nav-studio":
+          setTab("studio");
+          break;
+        case "menu:nav-market":
+          runWithStudioGuard(() => setTab("market"));
+          break;
+        case "menu:new-local-window":
+          if (isTauriEnv()) {
+            void api.remoteOpenLocalWindow().catch(() => {});
+          }
+          break;
+        case "menu:quit":
+          if (isTauriEnv()) {
+            // 退出前尊重编排工坊未发布草稿的离开护栏，避免直接退出丢失修改
+            if (tabRef.current === "studio" && studioDirtyRef.current && studioRef.current) {
+              studioRef.current.requestLeave(() => {
+                void exit(0).catch(() => {});
+              }, "close");
+            } else {
+              void exit(0).catch(() => {});
+            }
+          }
+          break;
+        case "menu:minimize":
+          if (isTauriEnv()) {
+            void getCurrentWindow().minimize().catch(() => {});
+          }
+          break;
+        case "menu:toggle-maximize":
+          if (isTauriEnv()) {
+            void getCurrentWindow().toggleMaximize().catch(() => {});
+          }
+          break;
+        case "menu:close-window":
+          if (isTauriEnv()) {
+            const win = getCurrentWindow();
+            void win.close().catch(() => {
+              void win.destroy().catch(() => {});
+            });
+          }
+          break;
+        case "menu:toggle-fullscreen":
+          if (isTauriEnv()) {
+            const win = getCurrentWindow();
+            void win
+              .isFullscreen()
+              .then((fs) => win.setFullscreen(!fs))
+              .catch(() => {});
+          }
+          break;
+        case "menu:undo":
+        case "menu:redo":
+        case "menu:cut":
+        case "menu:copy":
+        case "menu:paste":
+        case "menu:select-all":
+          runDocumentEditCommand(actionId, lastEditableRef.current);
+          break;
+      }
+    },
+    [runWithStudioGuard, setMode, toggleSidebar]
+  );
 
   const overviewByFlowId = useMemo(() => {
     const map = new Map<string, FlowOverview>();
@@ -549,47 +717,9 @@ export function App() {
       }
     })();
 
-    const runActionById = (actionId: string) => {
-      switch (actionId) {
-        case "menu:command-palette":
-          setCmdPaletteOpen((prev) => !prev);
-          break;
-        case "menu:open-settings":
-          runWithStudioGuard(() => setTab((prev) => (prev === "settings" ? "tower" : "settings")));
-          break;
-        case "menu:toggle-sidebar":
-          toggleSidebar();
-          break;
-        case "menu:remote-connect":
-          setRemoteModalOpen((prev) => !prev);
-          break;
-        case "menu:toggle-theme":
-          setMode(resolvedModeRef.current === "dark" ? "light" : "dark");
-          break;
-        case "menu:add-workspace":
-          setWsModalOpen(true);
-          break;
-        case "menu:nav-tower":
-          runWithStudioGuard(() => setTab("tower"));
-          break;
-        case "menu:nav-approvals":
-          runWithStudioGuard(() => setTab("approvals"));
-          break;
-        case "menu:nav-ops":
-          runWithStudioGuard(() => setTab("ops"));
-          break;
-        case "menu:nav-studio":
-          setTab("studio");
-          break;
-        case "menu:nav-market":
-          runWithStudioGuard(() => setTab("market"));
-          break;
-      }
-    };
-
     if (isTauriEnv()) {
       void subscribeTauriEvent<string>("zeroflow://menu-action", (actionId) => {
-        if (active) runActionById(actionId);
+        if (active) runMenuAction(actionId);
       })
         .then((unlisten) => {
           if (active) cleanups.push(unlisten);
@@ -605,6 +735,8 @@ export function App() {
       ["remoteConnect", "menu:remote-connect"],
       ["toggleTheme", "menu:toggle-theme"],
       ["addWorkspace", "menu:add-workspace"],
+      ["newWindow", "menu:new-local-window"],
+      ["toggleFullscreen", "menu:toggle-fullscreen"],
       ["navTower", "menu:nav-tower"],
       ["navApprovals", "menu:nav-approvals"],
       ["navOps", "menu:nav-ops"],
@@ -621,7 +753,7 @@ export function App() {
         }
         if (matchesShortcut(e, shortcutId)) {
           e.preventDefault();
-          runActionById(menuActionId);
+          runMenuAction(menuActionId);
           return;
         }
       }
@@ -653,7 +785,7 @@ export function App() {
       window.removeEventListener("keydown", onKeyDown);
       for (const fn of cleanups) fn();
     };
-  }, [runWithStudioGuard, setMode, toggleSidebar]);
+  }, [runMenuAction]);
 
   // 仅当当前窗口绑定的后端（本地或对应远端机器）就绪后，才拉取工作台资源与订阅业务事件
   useEffect(() => {
@@ -882,6 +1014,7 @@ export function App() {
         contextSub={titlebarContext.sub}
         contextTitle={titlebarContext.title}
         onMaximizedChange={setWindowMaximized}
+        onMenuAction={runMenuAction}
       />
 
       <ToastHost />
@@ -912,7 +1045,13 @@ export function App() {
         />
       ) : (
       <div className={`zf-app-shell ${sidebarCollapsed ? "is-collapsed" : ""}`.trim()}>
-        <aside className="zf-sidebar">
+        <aside className={`zf-sidebar ${sidebarCollapsed ? "is-collapsed" : ""}`.trim()}>
+          {/* 收起态在侧栏轨道顶部保留品牌标识，避免顶栏隐去品牌名后丢失品牌识别 */}
+          {sidebarCollapsed && (
+            <div className="zf-sidebar-rail-brand" role="img" aria-label="ZeroFlow" title="ZeroFlow">
+              <BrandMark size={20} />
+            </div>
+          )}
           <div className="zf-sidebar-scroll">
           {/* 工作台核心顶层导航 + Cmd+K 命令面板入口 */}
           <div className="zf-nav-group">
@@ -1809,6 +1948,9 @@ export function App() {
         onClose={() => setRemoteModalOpen(false)}
         windowContext={windowContext}
       />
+
+      {/* 关于 ZeroFlow 弹窗（macOS 应用菜单与 Windows/Linux 帮助菜单共用入口） */}
+      <AboutModal open={aboutOpen} onClose={() => setAboutOpen(false)} />
 
       {/* 全局命令面板 (Ctrl+K / Cmd+K) */}
       <CommandPalette

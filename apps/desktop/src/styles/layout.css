@@ -20,7 +20,36 @@
   border: none;
 }
 
+/* Windows / Linux 顶层菜单与窗口控制条：
+   独立于下方融合顶栏，菜单与窗口控制按钮均不占用三栏分栏标题区的宽度，
+   保证顶栏与主体分栏线逐像素对齐 */
+.zf-window-menubar-row {
+  height: var(--zf-menubar-h);
+  flex-shrink: 0;
+  display: flex;
+  align-items: stretch;
+  user-select: none;
+  background: var(--zf-bg-app);
+  border-bottom: 1px solid var(--zf-border-subtle);
+}
+
+.zf-window-menubar-row .zf-menubar {
+  height: 100%;
+  padding: 0 4px 0 8px;
+}
+
+.zf-window-menubar-row .zf-menubar-trigger {
+  height: 24px;
+}
+
+.zf-window-menubar-spacer {
+  flex: 1;
+  min-width: 24px;
+  height: 100%;
+}
+
 .zf-titlebar {
+  position: relative;
   height: var(--zf-titlebar-h);
   flex-shrink: 0;
   display: flex;
@@ -45,17 +74,12 @@
   transition: width 180ms var(--zf-ease);
 }
 
-/* macOS 原生 Overlay 红绿灯安全区：红绿灯(16..68pt) + 22pt 呼吸间距 */
-.zf-titlebar.is-mac-overlay:not(.is-fullscreen) .zf-titlebar-brand-slot {
+/* macOS 原生 Overlay 红绿灯安全区：展开态红绿灯(16..68pt) + 22pt 呼吸间距 */
+.zf-titlebar.is-mac-overlay:not(.is-sidebar-collapsed) .zf-titlebar-brand-slot {
   padding-left: 90px;
 }
 
-/* macOS Tauri 收起侧栏时，窄轨需同时容纳红绿灯(16..68pt)与展开按钮，并保持顶栏槽位与侧栏列等宽 */
-[data-os="macos"] .zf-window-frame.is-tauri {
-  --zf-sidebar-collapsed-w: 108px;
-}
-
-/* 侧栏收起态：品牌槽收窄为与侧栏同宽的图标轨，隐藏品牌只保留抽屉展开按钮 */
+/* 侧栏收起态：品牌槽收窄为与侧栏同宽的图标轨（各平台统一 60px），隐藏品牌只保留抽屉展开按钮 */
 .zf-titlebar.is-sidebar-collapsed .zf-titlebar-brand-slot {
   width: var(--zf-sidebar-collapsed-w);
   padding: 0;
@@ -66,10 +90,24 @@
   display: none;
 }
 
-/* macOS Overlay 收起态：红绿灯占据窄轨左侧，展开按钮靠右停放在安全区内 */
-.zf-titlebar.is-mac-overlay:not(.is-fullscreen).is-sidebar-collapsed .zf-titlebar-brand-slot {
-  padding: 0 8px 0 0;
-  justify-content: flex-end;
+/* macOS Overlay 收起态：
+   红绿灯留在顶栏左端，展开按钮绝对定位停靠在红绿灯右侧安全间隙，
+   不再把侧栏窄轨撑宽到与红绿灯等宽；品牌标识由侧栏轨道顶部承载 */
+.zf-titlebar.is-mac-overlay.is-sidebar-collapsed .zf-titlebar-brand-slot {
+  padding: 0;
+  border-right-color: transparent;
+}
+
+.zf-titlebar.is-mac-overlay.is-sidebar-collapsed .zf-titlebar-sidebar-toggle {
+  position: absolute;
+  left: 78px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+}
+
+.zf-titlebar.is-mac-overlay.is-sidebar-collapsed .zf-titlebar-main {
+  padding-left: 50px;
 }
 
 .zf-titlebar-brand {
@@ -91,7 +129,8 @@
 
 .zf-titlebar.is-unfocused .zf-titlebar-brand,
 .zf-titlebar.is-unfocused .zf-titlebar-context,
-.zf-titlebar.is-unfocused .zf-win-btn {
+.zf-window-menubar-row.is-unfocused .zf-menubar-trigger,
+.zf-window-menubar-row.is-unfocused .zf-win-btn {
   opacity: 0.65;
 }
 
@@ -100,6 +139,40 @@
   width: 28px !important;
   height: 28px !important;
   color: var(--zf-text-muted);
+}
+
+/* Windows / Linux 顶栏应用菜单栏（macOS 使用系统原生全局菜单） */
+.zf-menubar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 100%;
+  flex-shrink: 0;
+}
+
+.zf-menubar-trigger {
+  height: 28px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--zf-radius-sm);
+  background: transparent;
+  color: var(--zf-text-secondary);
+  font-size: var(--zf-text-xs);
+  font-weight: 500;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color var(--zf-duration-fast) var(--zf-ease),
+    color var(--zf-duration-fast) var(--zf-ease);
+}
+
+.zf-menubar-trigger:hover,
+.zf-menubar-trigger.is-open {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-primary);
 }
 
 .zf-titlebar-divider {
@@ -347,6 +420,7 @@
 }
 
 .zf-win-controls {
+  width: var(--zf-win-controls-w);
   display: inline-flex;
   align-items: stretch;
   height: 100%;
@@ -354,7 +428,7 @@
 }
 
 .zf-win-btn {
-  width: 44px;
+  width: var(--zf-win-btn-w);
   height: 100%;
   border: none;
   background: transparent;
@@ -417,6 +491,19 @@
   padding: 8px 12px 12px;
   gap: 16px;
   user-select: none;
+}
+
+.zf-sidebar.is-collapsed {
+  gap: 8px;
+}
+
+/* 收起态侧栏轨道顶部品牌标识：顶栏隐去品牌名后仍保留 ZeroFlow 识别 */
+.zf-sidebar-rail-brand {
+  height: 24px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .zf-sidebar-scroll {

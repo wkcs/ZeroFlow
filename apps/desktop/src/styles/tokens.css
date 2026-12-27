@@ -36,9 +36,15 @@
   --zf-space-5: 20px;
   --zf-space-6: 24px;
   --zf-titlebar-h: 44px;
+  --zf-menubar-h: 32px;
+  /* 顶层窗口装饰总高度：macOS 仅标题栏，Windows/Linux 叠加独立菜单条 */
+  --zf-titlebar-chrome-h: var(--zf-titlebar-h);
   --zf-topbar-h: 48px;
   --zf-sidebar-w: 256px;
   --zf-sidebar-collapsed-w: 60px;
+  /* Windows / Linux 自绘窗口控制区：三个按钮等宽，覆盖在顶栏右上角 */
+  --zf-win-btn-w: 44px;
+  --zf-win-controls-w: calc(var(--zf-win-btn-w) * 3);
   --zf-card-pad: 16px;
   --zf-panel-pad-x: 16px;
   --zf-panel-pad-y: 12px;
@@ -59,12 +65,18 @@
 
 [data-density="compact"] {
   --zf-titlebar-h: 40px;
+  --zf-menubar-h: 28px;
   --zf-topbar-h: 44px;
   --zf-card-pad: 12px;
   --zf-panel-pad-x: 12px;
   --zf-panel-pad-y: 8px;
   --zf-content-pad: 6px;
   --zf-gap: 6px;
+}
+
+[data-os="windows"],
+[data-os="linux"] {
+  --zf-titlebar-chrome-h: calc(var(--zf-titlebar-h) + var(--zf-menubar-h));
 }
 
 [data-os="macos"][data-density="compact"] {

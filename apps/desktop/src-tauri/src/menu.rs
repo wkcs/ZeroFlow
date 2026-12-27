@@ -11,6 +11,9 @@ pub fn apply_app_menu(app: &AppHandle, locale: &str) -> tauri::Result<()> {
     let t = |zh: &'static str, en: &'static str| if is_en { en } else { zh };
 
     // 1. 应用主菜单 (ZeroFlow)
+    // 「关于 ZeroFlow」使用自定义菜单项打开应用内关于弹窗，展示完整版本/许可证/项目主页信息
+    let about_item = MenuItemBuilder::with_id("menu:about", t("关于 ZeroFlow", "About ZeroFlow"))
+        .build(app)?;
     let settings_item = MenuItemBuilder::with_id("menu:open-settings", t("设置…", "Settings…"))
         .accelerator("CmdOrCtrl+,")
         .build(app)?;
@@ -20,7 +23,7 @@ pub fn apply_app_menu(app: &AppHandle, locale: &str) -> tauri::Result<()> {
             .build(app)?;
 
     let app_submenu = SubmenuBuilder::new(app, "ZeroFlow")
-        .item(&PredefinedMenuItem::about(app, Some(t("关于 ZeroFlow", "About ZeroFlow")), None)?)
+        .item(&about_item)
         .separator()
         .item(&settings_item)
         .item(&cmd_palette_item)

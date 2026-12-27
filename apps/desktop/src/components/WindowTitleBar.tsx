@@ -4,6 +4,7 @@ import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { isTauriEnv } from "../api";
 import { useI18n } from "../i18n";
 import { formatShortcut, isMacOS } from "../platform";
+import { TitlebarMenuBar } from "./TitlebarMenuBar";
 import { BrandMark, Button, useTitlebarSlot } from "./ui";
 
 interface Props {
@@ -12,6 +13,8 @@ interface Props {
   contextTitle?: string | null;
   contextSub?: string | null;
   onMaximizedChange?: (maximized: boolean) => void;
+  /** Windows / Linux 顶栏菜单栏动作分发（与 macOS 原生菜单共用 actionId） */
+  onMenuAction: (actionId: string) => void;
 }
 
 export function WindowTitleBar({
@@ -20,6 +23,7 @@ export function WindowTitleBar({
   contextTitle,
   contextSub,
   onMaximizedChange,
+  onMenuAction,
 }: Props) {
   const inTauri = isTauriEnv();
   const isMac = isMacOS();
@@ -135,22 +139,115 @@ export function WindowTitleBar({
   // macOS 非全屏 Tauri 窗口预留左侧原生红绿灯安全区
   const reserveMacTrafficLights = inTauri && isMac && !fullscreen;
   const hasCustom = Boolean(titlebarSlot?.hasCustomContent);
+  // Windows / Linux 桌面外壳：顶栏应用菜单栏 + 右上角自绘窗口控制按钮
+  const showWinChrome = !isMac;
 
   return (
-    <header
-      className={[
-        "zf-titlebar",
-        focused ? "" : "is-unfocused",
-        reserveMacTrafficLights ? "is-mac-overlay" : "",
-        fullscreen ? "is-fullscreen" : "",
-        sidebarCollapsed ? "is-sidebar-collapsed" : "",
-        hasCustom ? "has-custom-slot" : "",
-      ]
-        .filter(Boolean)
-        .join(" ")}
-      data-tauri-drag-region
-      onMouseDown={handleTitlebarMouseDown}
-    >
+    <>
+      {/* Windows / Linux 顶层菜单与窗口控制条：
+          独立于下方融合顶栏，菜单与窗口控制按钮均不占用三栏分栏标题区的宽度，
+          保证顶栏与主体分栏线逐像素对齐 */}
+      {showWinChrome && (
+        <div
+          className={`zf-window-menubar-row ${focused ? "" : "is-unfocused"}`.trim()}
+          onMouseDown={handleTitlebarMouseDown}
+        >
+          <TitlebarMenuBar onAction={onMenuAction} maximized={maximized} />
+          <div className="zf-window-menubar-spacer" />
+          <div className="zf-win-controls" role="group" aria-label="Window controls">
+            <button
+              type="button"
+              className="zf-win-btn"
+              title={t("menu.minimize")}
+              aria-label={t("menu.minimize")}
+              onClick={handleMinimize}
+            >
+              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                <line
+                  x1="0.5"
+                  y1="5"
+                  x2="9.5"
+                  y2="5"
+                  stroke="currentColor"
+                  strokeWidth="1.1"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </button>
+
+            <button
+              type="button"
+              className="zf-win-btn"
+              title={maximized ? t("menu.restore") : t("menu.maximize")}
+              aria-label={maximized ? t("menu.restore") : t("menu.maximize")}
+              onClick={handleToggleMaximize}
+            >
+              {maximized ? (
+                <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+                  <path
+                    d="M3 2.5V1.25h5.75V7H7.5"
+                    stroke="currentColor"
+                    strokeWidth="1.1"
+                  />
+                  <rect
+                    x="1.25"
+                    y="2.75"
+                    width="6"
+                    height="6"
+                    rx="0.6"
+                    stroke="currentColor"
+                    strokeWidth="1.1"
+                  />
+                </svg>
+              ) : (
+                <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+                  <rect
+                    x="1.25"
+                    y="1.25"
+                    width="7.5"
+                    height="7.5"
+                    rx="0.7"
+                    stroke="currentColor"
+                    strokeWidth="1.1"
+                  />
+                </svg>
+              )}
+            </button>
+
+            <button
+              type="button"
+              className="zf-win-btn is-close"
+              title={t("menu.closeWindow")}
+              aria-label={t("menu.closeWindow")}
+              onClick={handleClose}
+            >
+              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                <path
+                  d="M1.25 1.25L8.75 8.75M8.75 1.25L1.25 8.75"
+                  stroke="currentColor"
+                  strokeWidth="1.15"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </button>
+          </div>
+        </div>
+      )}
+
+      <header
+        className={[
+          "zf-titlebar",
+          focused ? "" : "is-unfocused",
+          reserveMacTrafficLights ? "is-mac-overlay" : "",
+          fullscreen ? "is-fullscreen" : "",
+          sidebarCollapsed ? "is-sidebar-collapsed" : "",
+          hasCustom ? "has-custom-slot" : "",
+        ]
+          .filter(Boolean)
+          .join(" ")}
+        data-tauri-drag-region
+        onMouseDown={handleTitlebarMouseDown}
+      >
       {/* 与侧栏等宽的固定品牌与抽屉控制槽位（不随下方抽屉收起而变化） */}
       <div className="zf-titlebar-brand-slot" data-tauri-drag-region>
         <div className="zf-titlebar-brand">
@@ -200,86 +297,7 @@ export function WindowTitleBar({
         )}
       </div>
 
-      {/* 仅 Windows / Linux Tauri 渲染自绘窗口控制按钮 */}
-      {inTauri && !isMac && (
-        <div className="zf-win-controls" role="group" aria-label="Window controls">
-          <button
-            type="button"
-            className="zf-win-btn"
-            title="Minimize"
-            aria-label="Minimize window"
-            onClick={handleMinimize}
-          >
-            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-              <line
-                x1="0.5"
-                y1="5"
-                x2="9.5"
-                y2="5"
-                stroke="currentColor"
-                strokeWidth="1.1"
-                strokeLinecap="round"
-              />
-            </svg>
-          </button>
-
-          <button
-            type="button"
-            className="zf-win-btn"
-            title={maximized ? "Restore" : "Maximize"}
-            aria-label={maximized ? "Restore window" : "Maximize window"}
-            onClick={handleToggleMaximize}
-          >
-            {maximized ? (
-              <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
-                <path
-                  d="M3 2.5V1.25h5.75V7H7.5"
-                  stroke="currentColor"
-                  strokeWidth="1.1"
-                />
-                <rect
-                  x="1.25"
-                  y="2.75"
-                  width="6"
-                  height="6"
-                  rx="0.6"
-                  stroke="currentColor"
-                  strokeWidth="1.1"
-                />
-              </svg>
-            ) : (
-              <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
-                <rect
-                  x="1.25"
-                  y="1.25"
-                  width="7.5"
-                  height="7.5"
-                  rx="0.7"
-                  stroke="currentColor"
-                  strokeWidth="1.1"
-                />
-              </svg>
-            )}
-          </button>
-
-          <button
-            type="button"
-            className="zf-win-btn is-close"
-            title="Close"
-            aria-label="Close window"
-            onClick={handleClose}
-          >
-            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-              <path
-                d="M1.25 1.25L8.75 8.75M8.75 1.25L1.25 8.75"
-                stroke="currentColor"
-                strokeWidth="1.15"
-                strokeLinecap="round"
-              />
-            </svg>
-          </button>
-        </div>
-      )}
-    </header>
+      </header>
+    </>
   );
 }

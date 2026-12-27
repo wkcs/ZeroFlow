@@ -30,6 +30,8 @@ export const SHORTCUTS = {
   remoteConnect: { key: "r", label: "R", mod: true, shift: true, menuOwnedOnMac: true },
   toggleTheme: { key: "l", label: "L", mod: true, shift: true, menuOwnedOnMac: true },
   addWorkspace: { key: "o", label: "O", mod: true, menuOwnedOnMac: true },
+  newWindow: { key: "n", label: "N", mod: true, shift: true, menuOwnedOnMac: true },
+  toggleFullscreen: { key: "f11", label: "F11", menuOwnedOnMac: true },
   navTower: { key: "1", label: "1", mod: true, menuOwnedOnMac: true },
   navApprovals: { key: "2", label: "2", mod: true, menuOwnedOnMac: true },
   navOps: { key: "3", label: "3", mod: true, menuOwnedOnMac: true },

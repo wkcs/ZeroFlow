@@ -172,6 +172,7 @@ pub fn run() {
             commands::get_window_context,
             commands::host_info,
             commands::set_app_locale,
+            commands::open_external_url,
             commands::fs_list_dir,
             commands::fs_read_file,
             commands::fs_search_files,
