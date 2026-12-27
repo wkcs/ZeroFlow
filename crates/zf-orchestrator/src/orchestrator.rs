@@ -4488,6 +4488,7 @@ impl OrchestratorService {
                 on_delta.clone(),
                 Some((token, cancel_rx)),
                 epoch_at_enqueue,
+                None,
             )
             .await;
             drop(active_guard);
@@ -4503,6 +4504,104 @@ impl OrchestratorService {
         });
     }
 
+    /// 判断指定会话或其绑定节点是否处于 `interrupted` / `cancelled` 停止状态，并返回停止状态名。
+    pub(crate) fn session_or_node_stopped_status(
+        &self,
+        flow_id: &str,
+        sess: &AgentSessionRecord,
+    ) -> Option<String> {
+        if matches!(sess.status.as_str(), "interrupted" | "cancelled") {
+            return Some(sess.status.clone());
+        }
+        if sess.node_key != "_orchestrator" {
+            if let Ok(node) = self.engine.store().get_node(flow_id, &sess.node_key) {
+                if matches!(node.status.as_str(), "interrupted" | "cancelled") {
+                    return Some(node.status);
+                }
+            }
+        }
+        None
+    }
+
+    /// 解析节点完成上报的目标编排会话：若直接父级会话或节点处于 `interrupted` / `cancelled` 状态，
+    /// 则沿 `parent_node_key` 向上查找最近的未停止祖先编排会话（直至 `_orchestrator`）。
+    /// 返回 `(target_run_id, Option<(orig_parent_node_key, orig_parent_run_id, orig_status)>)`。
+    pub(crate) fn resolve_report_target_session(
+        &self,
+        flow_id: &str,
+        direct_parent_run_id: Option<&str>,
+        direct_parent_node_key: &str,
+    ) -> Option<(String, Option<(String, Option<String>, String)>)> {
+        let store = self.engine.store();
+        let direct_sess = direct_parent_run_id
+            .and_then(|rid| store.get_agent_session(rid).ok())
+            .or_else(|| {
+                store
+                    .latest_agent_session_for_node(flow_id, direct_parent_node_key)
+                    .ok()
+                    .flatten()
+            });
+
+        let orig_status = if let Some(sess) = &direct_sess {
+            match self.session_or_node_stopped_status(flow_id, sess) {
+                None => return Some((sess.run_id.clone(), None)),
+                Some(st) => st,
+            }
+        } else if direct_parent_node_key != "_orchestrator" {
+            store
+                .get_node(flow_id, direct_parent_node_key)
+                .ok()
+                .map(|n| n.status)
+                .unwrap_or_else(|| "missing".to_string())
+        } else {
+            return None;
+        };
+
+        let mut visited = HashSet::new();
+        visited.insert(direct_parent_node_key.to_string());
+        let mut cursor = if direct_parent_node_key == "_orchestrator" {
+            None
+        } else {
+            store
+                .get_node(flow_id, direct_parent_node_key)
+                .ok()
+                .and_then(|n| n.parent_node_key)
+                .or_else(|| Some("_orchestrator".to_string()))
+        };
+
+        while let Some(anc_key) = cursor {
+            if !visited.insert(anc_key.clone()) {
+                break;
+            }
+            if let Ok(Some(anc_sess)) = store.latest_agent_session_for_node(flow_id, &anc_key) {
+                if self.session_or_node_stopped_status(flow_id, &anc_sess).is_none() {
+                    return Some((
+                        anc_sess.run_id,
+                        Some((
+                            direct_parent_node_key.to_string(),
+                            direct_sess
+                                .as_ref()
+                                .map(|s| s.run_id.clone())
+                                .or_else(|| direct_parent_run_id.map(ToString::to_string)),
+                            orig_status,
+                        )),
+                    ));
+                }
+            }
+            cursor = if anc_key == "_orchestrator" {
+                None
+            } else {
+                store
+                    .get_node(flow_id, &anc_key)
+                    .ok()
+                    .and_then(|n| n.parent_node_key)
+                    .or_else(|| Some("_orchestrator".to_string()))
+            };
+        }
+
+        None
+    }
+
     async fn execute_agent_session_turn_locked(
         &self,
         session_rec: AgentSessionRecord,
@@ -4510,6 +4609,7 @@ impl OrchestratorService {
         on_delta: Option<AgentDeltaCallback>,
         pre_registered: Option<(u64, watch::Receiver<bool>)>,
         epoch_at_enqueue: Option<u64>,
+        delivery_msg_id: Option<&str>,
     ) {
         let store = self.engine.store();
         let flow_id = session_rec.flow_id.clone();
@@ -4532,13 +4632,16 @@ impl OrchestratorService {
 
         let epoch_aborted =
             epoch_at_enqueue.is_some_and(|ep| self.active_runs.interrupt_epoch(&flow_id) != ep);
-        let db_already_stopped = store
-            .get_agent_session(&run_id)
-            .is_ok_and(|s| matches!(s.status.as_str(), "interrupted" | "cancelled"))
+        let db_already_stopped = self
+            .session_or_node_stopped_status(&flow_id, &session_rec)
+            .is_some()
             || store
-                .get_node(&flow_id, &node_key)
-                .is_ok_and(|n| matches!(n.status.as_str(), "interrupted" | "cancelled"));
+                .get_agent_session(&run_id)
+                .is_ok_and(|s| self.session_or_node_stopped_status(&flow_id, &s).is_some());
         if *cancel_rx.borrow() || epoch_aborted || db_already_stopped {
+            if let Some(mid) = delivery_msg_id {
+                let _ = store.update_agent_message_delivery(mid, "skipped_interrupted", None);
+            }
             let now = Utc::now().to_rfc3339();
             let _ = store.mark_agent_session_parent_notified(&run_id, true);
             if store
@@ -4555,6 +4658,12 @@ impl OrchestratorService {
             let _ = self.engine.interrupt_node(&flow_id, &node_key);
             self.notify_flow_updated(&flow_id);
             return;
+        }
+
+        // 通过停止检查、确认即将真正启动本轮执行后再将唤醒消息标记为 delivered_resumed
+        if let Some(mid) = delivery_msg_id {
+            let now = Utc::now().to_rfc3339();
+            let _ = store.update_agent_message_delivery(mid, "delivered_resumed", Some(&now));
         }
 
         // 若节点此前因 blocked 而暂停，本次被重新唤醒/恢复执行时先恢复节点为 running 并解除阻断标记
@@ -5368,8 +5477,9 @@ impl OrchestratorService {
                                 .is_ok_and(|n| {
                                     matches!(n.status.as_str(), "interrupted" | "cancelled")
                                 })));
-                let target_stopped =
-                    matches!(latest_target.status.as_str(), "interrupted" | "cancelled");
+                let target_stopped = orch
+                    .session_or_node_stopped_status(&flow_id, &latest_target)
+                    .is_some();
                 if sender_stopped || target_stopped {
                     let _ = orch.engine.store().update_agent_message_delivery(
                         &msg.message_id,
@@ -5487,12 +5597,6 @@ impl OrchestratorService {
                 }
                 // 先完成 active_guard 接棒再释放 wakeup_guard，确保 is_flow_busy 无闪烁且 pending_wakeups 不误把本回合自身当成未消费排队消息
                 drop(wakeup_guard);
-                let now = Utc::now().to_rfc3339();
-                let _ = orch.engine.store().update_agent_message_delivery(
-                    &msg.message_id,
-                    "delivered_resumed",
-                    Some(&now),
-                );
                 orch.execute_agent_session_turn_locked(
                     latest_target,
                     &formatted,
@@ -5503,6 +5607,7 @@ impl OrchestratorService {
                     } else {
                         Some(epoch_at_enqueue)
                     },
+                    Some(&msg.message_id),
                 )
                 .await;
                 drop(active_guard);

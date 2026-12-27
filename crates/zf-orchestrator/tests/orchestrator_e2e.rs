@@ -4287,3 +4287,219 @@ edges:
         host.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn node_report_escalates_and_send_skips_when_parent_node_is_interrupted() {
+    use chrono::Utc;
+    use zf_contracts::ipc::{IpcCommand, IpcEnvelope, IpcResponse};
+    use zf_contracts::model::{RunRole, RunTokenClaims};
+    use zf_host::send_ipc_request;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = repo_root();
+    let store = Store::open(&dir.path().join("interrupted_parent_report.db")).unwrap();
+    let engine =
+        WorkflowEngine::new("ws-esc", "Escalate", dir.path(), &root, store.clone()).unwrap();
+    let flow_id = "flow-interrupted-parent-report";
+    engine
+        .start_flow(flow_id, subworkflow_stop_test_yaml(), serde_json::json!({}))
+        .unwrap();
+    engine.begin_flow(flow_id).unwrap();
+
+    let zpf_dir = dir.path().join("zpf_esc");
+    fs::create_dir_all(&zpf_dir).unwrap();
+    let zpf_host = boot_test_host(&zpf_dir, dir.path()).await;
+    let signer = RunTokenSigner::random();
+    let endpoint = default_socket_endpoint("interrupted-parent-report-e2e");
+    let orch = OrchestratorService::new(
+        engine.clone(),
+        Arc::clone(&zpf_host),
+        signer.clone(),
+        &endpoint,
+        "ws-esc",
+    );
+    let mut ipc_srv = start_ipc_server(
+        endpoint.clone(),
+        signer.clone(),
+        Arc::new(zf_orchestrator::OrchestratorIpcHandler::new(orch.clone())),
+    )
+    .await
+    .unwrap();
+
+    let root_sess = orch
+        .ensure_root_orchestrator_session(flow_id, "stub", Some("stub/v1"), None)
+        .unwrap();
+
+    // 模拟生产事故状态：
+    // 1. 子编排 `dev` 曾完成上一轮对话（agent_sessions.status = "completed"）
+    // 2. 随后流程中断将 `dev` 节点标为 interrupted（node_instances.status = "interrupted"），但会话状态仍为 completed
+    // 3. 子节点 `dev/impl` 之后被恢复运行，并在完成时调用 zf node finish
+    let mut dev_node = store.get_node(flow_id, "dev").unwrap();
+    dev_node.status = "interrupted".into();
+    store.upsert_node(&dev_node).unwrap();
+
+    let now = Utc::now().to_rfc3339();
+    let dev_sess = zf_store::AgentSessionRecord {
+        run_id: "zfa-dev-parent".into(),
+        flow_id: flow_id.into(),
+        node_key: "dev".into(),
+        role: "sub_orchestrator".into(),
+        title: "开发子流".into(),
+        agent_id: Some("zf.core/orchestrator".into()),
+        runtime_id: "stub".into(),
+        model_id: Some("stub/v1".into()),
+        dispatched_by_run_id: Some(root_sess.run_id.clone()),
+        dispatched_by_node_key: Some("_orchestrator".into()),
+        dispatched_by_session_id: root_sess.vendor_session_id.clone(),
+        vendor_session_id: Some("stub-dev-sid".into()),
+        status: "completed".into(),
+        brief: "sub workflow".into(),
+        last_summary: Some("等待重试".into()),
+        parent_notified: true,
+        attempt: 1,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        finished_at: Some(now.clone()),
+    };
+    store.upsert_agent_session(&dev_sess).unwrap();
+
+    let mut impl_node = store.get_node(flow_id, "dev/impl").unwrap();
+    impl_node.status = "running".into();
+    impl_node.attempts = 1;
+    store.upsert_node(&impl_node).unwrap();
+
+    let impl_sess = zf_store::AgentSessionRecord {
+        run_id: "zfa-dev-impl".into(),
+        flow_id: flow_id.into(),
+        node_key: "dev/impl".into(),
+        role: "executor".into(),
+        title: "实现".into(),
+        agent_id: Some("zf.core/worker".into()),
+        runtime_id: "stub".into(),
+        model_id: Some("stub/v1".into()),
+        dispatched_by_run_id: Some(dev_sess.run_id.clone()),
+        dispatched_by_node_key: Some("dev".into()),
+        dispatched_by_session_id: dev_sess.vendor_session_id.clone(),
+        vendor_session_id: Some("stub-impl-sid".into()),
+        status: "running".into(),
+        brief: "impl task".into(),
+        last_summary: None,
+        parent_notified: false,
+        attempt: 1,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        finished_at: None,
+    };
+    store.upsert_agent_session(&impl_sess).unwrap();
+
+    let dev_items_before = store
+        .list_transcript_items(flow_id, Some("subagent"), Some("dev"))
+        .unwrap()
+        .len();
+
+    // 1. 直接向节点状态为 interrupted 的 `dev` 发普通消息：必须诚实标为 skipped_interrupted，不得写虚假通知或标 delivered_resumed
+    let direct_sent = orch
+        .send_agent_message(
+            flow_id,
+            Some(&impl_sess.run_id),
+            "dev/impl",
+            &dev_sess.run_id,
+            "直接消息测试",
+            None,
+            Vec::new(),
+            serde_json::json!({}),
+            None,
+        )
+        .await
+        .unwrap();
+
+    wait_until("direct message marked skipped_interrupted", || {
+        store
+            .list_agent_messages(flow_id, Some(&dev_sess.run_id))
+            .unwrap_or_default()
+            .iter()
+            .any(|m| {
+                m.message_id == direct_sent.message_id
+                    && m.delivery_status == "skipped_interrupted"
+                    && m.delivered_at.is_none()
+            })
+    })
+    .await;
+    assert_eq!(
+        store
+            .list_transcript_items(flow_id, Some("subagent"), Some("dev"))
+            .unwrap()
+            .len(),
+        dev_items_before,
+        "目标节点已 interrupted 时不应写入虚假送达通知"
+    );
+
+    // 2. 子节点 `dev/impl` 通过 zf node finish 上报完成：应自动向上转报给未停止的 `_orchestrator` 并成功唤醒
+    let impl_tok = signer
+        .sign(&RunTokenClaims {
+            token_id: "tok-impl-finish".into(),
+            role: RunRole::Executor,
+            workspace_id: "ws-esc".into(),
+            flow_id: flow_id.into(),
+            node_key: Some("dev/impl".into()),
+            agent_run_id: Some(impl_sess.run_id.clone()),
+            parent_run_id: Some(dev_sess.run_id.clone()),
+            allowed_artifacts: Vec::new(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        })
+        .unwrap();
+    let rep_resp = send_ipc_request(
+        &endpoint,
+        &IpcEnvelope {
+            token: impl_tok,
+            command: IpcCommand::NodeReport {
+                output: "next".into(),
+                summary: "实现已完成并通过验证".into(),
+                artifacts: Vec::new(),
+                metadata: serde_json::json!({}),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let IpcResponse::Ok { data } = rep_resp else {
+        panic!("NodeReport 应成功: {rep_resp:?}");
+    };
+    assert_eq!(
+        data.get("parent_run_id").and_then(|v| v.as_str()),
+        Some(root_sess.run_id.as_str()),
+        "直接父级节点已 interrupted 时应自动转报给未停止的上级编排"
+    );
+
+    wait_until("escalated node_report delivered to root orchestrator", || {
+        let escalated = store
+            .list_agent_messages(flow_id, Some(&root_sess.run_id))
+            .unwrap_or_default()
+            .iter()
+            .any(|m| {
+                m.from_node_key == "dev/impl"
+                    && m.to_run_id == root_sess.run_id
+                    && m.delivery_status == "delivered_resumed"
+                    && m.content.contains("原直接父级 `dev` 当前处于 `interrupted` 状态")
+            });
+        let notified = store
+            .get_agent_session(&impl_sess.run_id)
+            .is_ok_and(|s| s.parent_notified);
+        escalated && notified
+    })
+    .await;
+
+    assert_eq!(
+        store
+            .list_transcript_items(flow_id, Some("subagent"), Some("dev"))
+            .unwrap()
+            .len(),
+        dev_items_before,
+        "已停止的直接父级不应收到未执行的虚假完成通知"
+    );
+
+    ipc_srv.shutdown();
+    if let Ok(host) = Arc::try_unwrap(zpf_host) {
+        host.shutdown().await;
+    }
+}

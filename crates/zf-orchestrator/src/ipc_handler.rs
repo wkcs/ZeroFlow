@@ -371,7 +371,9 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                     metadata.clone(),
                 ) {
                     Ok(rep_out) => {
-                        // 查找派发本节点的上级会话 ID，主动发送消息并置 parent_notified = true
+                        // 查找派发本节点的上级会话 ID，主动发送消息并置 parent_notified = true；
+                        // 若直接父级节点或会话当前处于 interrupted/cancelled 状态，自动向上查找最近的未停止祖先编排会话转报，
+                        // 避免子级被祖父级直接恢复并在完成后通知被静默吞没。
                         let store = self.orchestrator.engine().store();
                         let sender_sess = claims
                             .agent_run_id
@@ -383,7 +385,7 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                                     .ok()
                                     .flatten()
                             });
-                        let parent_target_id = sender_sess
+                        let direct_parent_target_id = sender_sess
                             .as_ref()
                             .and_then(|s| s.dispatched_by_run_id.clone())
                             .or_else(|| claims.parent_run_id.clone())
@@ -397,6 +399,13 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                                     .flatten()
                                     .map(|s| s.run_id)
                             });
+                        let resolved_parent = self.orchestrator.resolve_report_target_session(
+                            &claims.flow_id,
+                            direct_parent_target_id.as_deref(),
+                            &rep_out.report.parent_orchestrator,
+                        );
+                        let parent_target_id = resolved_parent.as_ref().map(|(rid, _)| rid.clone());
+                        let escalated_from = resolved_parent.and_then(|(_, esc)| esc);
 
                         let mut message_id = None;
                         if let Some(target_run_id) = &parent_target_id {
@@ -412,6 +421,14 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                                 .unwrap_or_default();
                             let acceptance_sec =
                                 format_deliverable_acceptance_section(&rep_out.deliverable_check);
+                            let escalation_note = escalated_from
+                                .as_ref()
+                                .map(|(orig_node, _, orig_status)| {
+                                    format!(
+                                        "- **上级转报说明**：原直接父级 `{orig_node}` 当前处于 `{orig_status}` 状态，无法唤醒，本完成通知已自动转报给当前上级编排。\n"
+                                    )
+                                })
+                                .unwrap_or_default();
                             let guidance = if !rep_out.deliverable_check.passed {
                                 format!(
                                     "- **工具客观提示（不替代编排决策）**：该节点通过 `{}` 出口上报，检查结果存在未通过项；请审阅完成交付件后自主决定 `zf node accept --target {node_key} --output {}`、`zf node rework --target {node_key} --reason \"...\"` 或 `zf dispatch resume --target {node_key} --message \"...\"`。\n",
@@ -424,14 +441,46 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                                 )
                             };
                             let body = format!(
-                                "节点 `{}` 已通过 `zf node finish` 提交完成交付件（出口：`{}`）：{}\n\n{}{}{}",
+                                "节点 `{}` 已通过 `zf node finish` 提交完成交付件（出口：`{}`）：{}\n\n{}{}{}{}",
                                 node_key,
                                 rep_out.report.output,
                                 rep_out.report.summary,
+                                escalation_note,
                                 completion_line,
                                 acceptance_sec,
                                 guidance,
                             );
+                            let mut report_meta = serde_json::json!({
+                                "source": "node_report",
+                                "exit_status": "completed",
+                                "exit_status_label": "正常结束",
+                                "output": rep_out.report.output,
+                                "deliverables_complete": rep_out.deliverable_check.complete,
+                                "deliverables_passed": rep_out.deliverable_check.passed,
+                                "missing_artifacts": rep_out.deliverable_check.missing,
+                                "missing_reviews": rep_out.deliverable_check.missing_reviews,
+                                "stale_reviews": rep_out.deliverable_check.stale_reviews,
+                                "incomplete_children": rep_out.deliverable_check.incomplete_children,
+                                "completion_md_path": rep_out.completion.as_ref().map(|c| &c.completion_md_path),
+                                "completion_json_path": rep_out.completion.as_ref().map(|c| &c.completion_json_path),
+                                "deliverable_check": rep_out.deliverable_check,
+                            });
+                            if let Some((orig_node, orig_run_id, orig_status)) = &escalated_from {
+                                if let Some(obj) = report_meta.as_object_mut() {
+                                    obj.insert(
+                                        "escalated_from_node_key".into(),
+                                        serde_json::json!(orig_node),
+                                    );
+                                    obj.insert(
+                                        "escalated_from_run_id".into(),
+                                        serde_json::json!(orig_run_id),
+                                    );
+                                    obj.insert(
+                                        "escalated_from_status".into(),
+                                        serde_json::json!(orig_status),
+                                    );
+                                }
+                            }
                             if let Ok(sent) = self
                                 .orchestrator
                                 .send_agent_message(
@@ -442,25 +491,20 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                                     &body,
                                     None,
                                     Vec::new(),
-                                    serde_json::json!({
-                                        "source": "node_report",
-                                        "exit_status": "completed",
-                                        "exit_status_label": "正常结束",
-                                        "output": rep_out.report.output,
-                                        "deliverables_complete": rep_out.deliverable_check.complete,
-                                        "deliverables_passed": rep_out.deliverable_check.passed,
-                                        "missing_artifacts": rep_out.deliverable_check.missing,
-                                        "missing_reviews": rep_out.deliverable_check.missing_reviews,
-                                        "stale_reviews": rep_out.deliverable_check.stale_reviews,
-                                        "incomplete_children": rep_out.deliverable_check.incomplete_children,
-                                        "completion_md_path": rep_out.completion.as_ref().map(|c| &c.completion_md_path),
-                                        "completion_json_path": rep_out.completion.as_ref().map(|c| &c.completion_json_path),
-                                        "deliverable_check": rep_out.deliverable_check,
-                                    }),
+                                    report_meta,
                                     self.on_delta.clone(),
                                 )
                                 .await
                             {
+                                if escalated_from.is_some() {
+                                    if let Some(rid) = claims
+                                        .agent_run_id
+                                        .as_deref()
+                                        .or_else(|| sender_sess.as_ref().map(|s| s.run_id.as_str()))
+                                    {
+                                        let _ = store.mark_agent_session_parent_notified(rid, true);
+                                    }
+                                }
                                 message_id = Some(sent.message_id);
                             }
                         }
