@@ -181,7 +181,11 @@ interface ComposerTarget {
 interface SelectionCtaState {
   lineStart: number;
   lineEnd: number;
+  /** 批注归属的版本侧（Diff 划选时按选区终点所在行判定） */
+  side: "old" | "new";
   text: string;
+  /** 多文件 Patch 划选批注时记录具体文件路径 */
+  filePath?: string;
   top: number;
   left: number;
 }
@@ -236,6 +240,7 @@ function severityLabel(sev: "blocker" | "suggestion" | "info"): string {
  * Gerrit 风格产物评审工作台：
  * - Markdown 产物支持「渲染 / 源码 / 版本 Diff」三视图，且在渲染态直接按块级原文行区间原位批注；
  * - 代码/Patch 产物支持 `highlight.js` 语法高亮、单栏/双栏 Diff、Shift 多行框选与原位批注；
+ * - 三个视图均支持鼠标划选原文片段后一键添加批注，选区自动换算为行区间与引用片段；
  * - 已有线程与待提交草稿直接锚定渲染在原文下方，支持 N / P 快捷键在批注间跳转。
  */
 export function GerritArtifactReviewer({
@@ -435,6 +440,81 @@ export function GerritArtifactReviewer({
       lastClickedLineRef.current = { line: lineNo, side };
     },
     [annotatable, openComposer]
+  );
+
+  // 计算划选批注浮标相对评审根容器的定位（顶部空间不足时落到选区下方）
+  const computeSelectionCtaPosition = useCallback((range: Range) => {
+    const rootRect = rootRef.current?.getBoundingClientRect();
+    const rangeRect = range.getBoundingClientRect();
+    if (!rootRect || (rangeRect.width === 0 && rangeRect.height === 0)) return null;
+    const spaceAbove = rangeRect.top - rootRect.top;
+    const top =
+      spaceAbove >= 44
+        ? Math.round(spaceAbove - 34)
+        : Math.round(rangeRect.bottom - rootRect.top + 8);
+    const rawLeft = Math.round(rangeRect.left - rootRect.left + rangeRect.width / 2 - 58);
+    const left = Math.max(8, Math.min(Math.max(8, rootRect.width - 132), rawLeft));
+    return { top, left };
+  }, []);
+
+  // 源码态与 Diff 态：鼠标划选原文片段后弹出批注浮标（选区按行换算，双侧 Diff 以选区终点行定侧）
+  const handleCodeSurfaceMouseUp = useCallback(
+    (e: React.MouseEvent<HTMLElement>) => {
+      if (!annotatable) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(".zf-gerrit-line-attachments") || target?.closest("button")) return;
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+        setSelectionCta(null);
+        return;
+      }
+      const text = sel.toString().trim();
+      if (text.length < 2 || text.length > 300) {
+        setSelectionCta(null);
+        return;
+      }
+      const range = sel.getRangeAt(0);
+      const surface = e.currentTarget;
+      if (!surface.contains(range.commonAncestorContainer)) {
+        setSelectionCta(null);
+        return;
+      }
+      const hitRows: HTMLElement[] = [];
+      for (const row of Array.from(surface.querySelectorAll<HTMLElement>("[data-line]"))) {
+        if (range.intersectsNode(row)) hitRows.push(row);
+      }
+      const endRow = hitRows[hitRows.length - 1];
+      if (!endRow) {
+        setSelectionCta(null);
+        return;
+      }
+      const side: "old" | "new" = endRow.dataset.side === "old" ? "old" : "new";
+      let lineStart = Number.POSITIVE_INFINITY;
+      let lineEnd = 0;
+      for (const row of hitRows) {
+        if ((row.dataset.side === "old" ? "old" : "new") !== side) continue;
+        const ln = Number(row.dataset.line);
+        if (!Number.isFinite(ln)) continue;
+        lineStart = Math.min(lineStart, ln);
+        lineEnd = Math.max(lineEnd, ln);
+      }
+      if (!Number.isFinite(lineStart) || lineEnd <= 0) {
+        setSelectionCta(null);
+        return;
+      }
+      const pos = computeSelectionCtaPosition(range);
+      if (!pos) return;
+      setSelectionCta({
+        lineStart,
+        lineEnd,
+        side,
+        text,
+        filePath: endRow.dataset.filePath || undefined,
+        top: pos.top,
+        left: pos.left,
+      });
+    },
+    [annotatable, computeSelectionCtaPosition]
   );
 
   const submitDraft = useCallback(() => {
@@ -830,18 +910,15 @@ export function GerritArtifactReviewer({
             const range = sel.getRangeAt(0);
             const blockEl = e.currentTarget;
             if (!blockEl.contains(range.commonAncestorContainer)) return;
-            const rootRect = rootRef.current?.getBoundingClientRect();
-            const rangeRect = range.getBoundingClientRect();
-            if (!rootRect || (rangeRect.width === 0 && rangeRect.height === 0)) return;
-            const top = Math.max(4, Math.round(rangeRect.top - rootRect.top - 34));
-            const rawLeft = Math.round(rangeRect.left - rootRect.left + rangeRect.width / 2 - 58);
-            const left = Math.max(8, Math.min(Math.max(8, rootRect.width - 132), rawLeft));
+            const pos = computeSelectionCtaPosition(range);
+            if (!pos) return;
             setSelectionCta({
               lineStart: meta.lineStart,
               lineEnd: meta.lineEnd,
+              side: "new",
               text,
-              top,
-              left,
+              top: pos.top,
+              left: pos.left,
             });
           }}
         >
@@ -880,6 +957,7 @@ export function GerritArtifactReviewer({
     [
       annotatable,
       composer,
+      computeSelectionCtaPosition,
       drafts,
       openComposer,
       threads,
@@ -1041,7 +1119,7 @@ export function GerritArtifactReviewer({
       </div>
 
       {/* 主体评审画布 */}
-      {selectionCta && annotatable && viewMode === "rendered" && (
+      {selectionCta && annotatable && (
         <button
           type="button"
           className="zf-gerrit-selection-cta"
@@ -1050,8 +1128,9 @@ export function GerritArtifactReviewer({
             openComposer(
               selectionCta.lineStart,
               selectionCta.lineEnd,
-              "new",
-              selectionCta.text
+              selectionCta.side,
+              selectionCta.text,
+              selectionCta.filePath
             );
             window.getSelection()?.removeAllRanges();
           }}
@@ -1082,7 +1161,7 @@ export function GerritArtifactReviewer({
           )}
         </div>
       ) : viewMode === "source" ? (
-        <div className="zf-gerrit-code-surface">
+        <div className="zf-gerrit-code-surface" onMouseUp={handleCodeSurfaceMouseUp}>
           {sourceLines.map((line, idx) => {
             const lineNo = idx + 1;
             const matchedThreads = threads.filter((t) => t.line_end === lineNo && t.side !== "old");
@@ -1101,6 +1180,8 @@ export function GerritArtifactReviewer({
             return (
               <Fragment key={lineNo}>
                 <div
+                  data-line={lineNo}
+                  data-side="new"
                   className={`zf-gerrit-code-line ${inSelectedRange ? "is-selected-range" : ""} ${matchedThreads.length + matchedDrafts.length > 0 ? "has-annotations" : ""}`}
                 >
                   <button
@@ -1134,7 +1215,7 @@ export function GerritArtifactReviewer({
           <EmptyState icon={<Code2 size={18} strokeWidth={1.5} />} title="所选版本之间无文本差异" />
         </div>
       ) : (
-        <div className="zf-gerrit-code-surface is-diff">
+        <div className="zf-gerrit-code-surface is-diff" onMouseUp={handleCodeSurfaceMouseUp}>
           {diffRows.map((row, idx) => {
             const canAnnotateRow = annotatable && row.anchorLine !== null;
             const matchedThreads =
@@ -1169,6 +1250,9 @@ export function GerritArtifactReviewer({
             return (
               <Fragment key={idx}>
                 <div
+                  data-line={row.anchorLine ?? undefined}
+                  data-side={row.side}
+                  data-file-path={row.filePath ?? undefined}
                   className={`zf-gerrit-code-line is-diff-${row.kind} ${inSelectedRange ? "is-selected-range" : ""}`}
                 >
                   <button
