@@ -1199,7 +1199,7 @@ fn run_offline_validate(path: &Path) -> Result<()> {
 
 fn probe_cli_version(candidates: &[&str]) -> Option<(String, String)> {
     for bin in candidates {
-        let out = std::process::Command::new(bin).arg("--version").output();
+        let out = zf_vault::proc::hidden_command(bin).arg("--version").output();
         if let Ok(o) = out {
             if o.status.success() {
                 let text = String::from_utf8_lossy(&o.stdout);

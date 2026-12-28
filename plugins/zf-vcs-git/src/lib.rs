@@ -2,14 +2,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use zf_contracts::zeroflow_vcs::vcs::{
     self, CheckpointResult, Vcs, VcsServer, WorktreeLease, WorktreeLeaseResource, WorktreeSpec,
 };
-use zf_vault::git_checkpoint::capture_git_checkpoint;
+use zf_vault::{git_checkpoint::capture_git_checkpoint, proc::hidden_command};
 use zpf_codec::WitResult;
 use zpf_sdk::prelude::*;
 
@@ -31,7 +31,7 @@ fn canonical_or_self(path: &Path) -> PathBuf {
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> std::io::Result<Output> {
-    Command::new("git").arg("-C").arg(cwd).args(args).output()
+    hidden_command("git").arg("-C").arg(cwd).args(args).output()
 }
 
 fn git_stdout(out: &Output) -> String {
@@ -180,7 +180,7 @@ impl WorktreeLeaseResource for GitWorktreeLease {
 
     async fn merge_into(&self, target_branch: String) -> Result<WitResult<bool, String>> {
         // 仅在存在工作区变更时创建任务提交，避免无改动或无全局 git user 配置导致失败
-        let status_out = Command::new("git")
+        let status_out = hidden_command("git")
             .arg("-C")
             .arg(&self.worktree_dir)
             .args(["status", "--porcelain"])
@@ -190,12 +190,12 @@ impl WorktreeLeaseResource for GitWorktreeLease {
             .lines()
             .any(|l| !l.trim().is_empty() && !l.contains(".zeroflow"));
         if has_changes {
-            let _ = Command::new("git")
+            let _ = hidden_command("git")
                 .arg("-C")
                 .arg(&self.worktree_dir)
                 .args(["add", "-A", "--", ".", ":!.zeroflow"])
                 .output();
-            let _ = Command::new("git")
+            let _ = hidden_command("git")
                 .arg("-C")
                 .arg(&self.worktree_dir)
                 .args([
@@ -211,7 +211,7 @@ impl WorktreeLeaseResource for GitWorktreeLease {
                 .output();
         }
 
-        let checkout = Command::new("git")
+        let checkout = hidden_command("git")
             .arg("-C")
             .arg(&self.repo_root)
             .args(["checkout", &target_branch])
@@ -223,7 +223,7 @@ impl WorktreeLeaseResource for GitWorktreeLease {
             ));
         }
 
-        let merge = Command::new("git")
+        let merge = hidden_command("git")
             .arg("-C")
             .arg(&self.repo_root)
             .args([
@@ -241,7 +241,7 @@ impl WorktreeLeaseResource for GitWorktreeLease {
             .output()
             .map_err(|e| Error::internal(e.to_string()))?;
         if !merge.status.success() {
-            let _ = Command::new("git")
+            let _ = hidden_command("git")
                 .arg("-C")
                 .arg(&self.repo_root)
                 .args(["merge", "--abort"])

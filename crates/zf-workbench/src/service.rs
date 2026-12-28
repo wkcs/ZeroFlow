@@ -33,6 +33,7 @@ use zf_store::{
     FlowRecord, NewTranscriptItem, NodeRecord, RuntimeConfigRecord, SharedMcpRecord,
     SharedSkillRecord, TranscriptItemRecord, WorkspaceRecord,
 };
+use zf_vault::proc::hidden_command;
 use zf_vault::{ArtifactVault, WorkspaceToml};
 
 use crate::state::{
@@ -737,7 +738,7 @@ fn detect_hostname() -> String {
             }
         }
     }
-    if let Ok(out) = std::process::Command::new("hostname").output() {
+    if let Ok(out) = hidden_command("hostname").output() {
         if out.status.success() {
             let h = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !h.is_empty() {
@@ -1755,7 +1756,7 @@ impl WorkbenchBackend {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("未找到项目 `{workspace_id}`"))?;
         let root = PathBuf::from(&ws.root_path);
-        let out = std::process::Command::new("git")
+        let out = hidden_command("git")
             .arg("-C")
             .arg(&root)
             .args(["worktree", "list", "--porcelain"])
@@ -1813,7 +1814,7 @@ impl WorkbenchBackend {
                 (false, None, None)
             };
 
-            let status_out = std::process::Command::new("git")
+            let status_out = hidden_command("git")
                 .arg("-C")
                 .arg(&wt_path)
                 .args(["status", "--porcelain"])
@@ -1842,7 +1843,7 @@ impl WorkbenchBackend {
             }
 
             let ahead_commits = if !is_main && !branch.is_empty() && branch != "(detached)" {
-                std::process::Command::new("git")
+                hidden_command("git")
                     .arg("-C")
                     .arg(&root)
                     .args(["rev-list", "--count", &format!("{main_branch}..{branch}")])
@@ -1903,12 +1904,12 @@ impl WorkbenchBackend {
 
         // 若有未提交改动（不含 .zeroflow），先自动生成快照提交
         if wt.dirty_files_count > 0 {
-            let _ = std::process::Command::new("git")
+            let _ = hidden_command("git")
                 .arg("-C")
                 .arg(&wt.path)
                 .args(["add", "-A", "--", ".", ":!.zeroflow"])
                 .output();
-            let _ = std::process::Command::new("git")
+            let _ = hidden_command("git")
                 .arg("-C")
                 .arg(&wt.path)
                 .args([
@@ -1925,7 +1926,7 @@ impl WorkbenchBackend {
         }
 
         let target = target_branch.trim();
-        let checkout = std::process::Command::new("git")
+        let checkout = hidden_command("git")
             .arg("-C")
             .arg(&ws.root_path)
             .args(["checkout", target])
@@ -1938,7 +1939,7 @@ impl WorkbenchBackend {
             ));
         }
 
-        let merge = std::process::Command::new("git")
+        let merge = hidden_command("git")
             .arg("-C")
             .arg(&ws.root_path)
             .args([
@@ -1957,7 +1958,7 @@ impl WorkbenchBackend {
             .map_err(|e| format!("git merge 失败: {e}"))?;
 
         if !merge.status.success() {
-            let diff_unmerged = std::process::Command::new("git")
+            let diff_unmerged = hidden_command("git")
                 .arg("-C")
                 .arg(&ws.root_path)
                 .args(["diff", "--name-only", "--diff-filter=U"])
@@ -1973,7 +1974,7 @@ impl WorkbenchBackend {
                         .collect()
                 })
                 .unwrap_or_default();
-            let _ = std::process::Command::new("git")
+            let _ = hidden_command("git")
                 .arg("-C")
                 .arg(&ws.root_path)
                 .args(["merge", "--abort"])
@@ -2018,7 +2019,7 @@ impl WorkbenchBackend {
         if wt.is_main {
             return Err("严禁删除主仓库根目录 Worktree".into());
         }
-        let mut cmd = std::process::Command::new("git");
+        let mut cmd = hidden_command("git");
         cmd.arg("-C").arg(&ws.root_path).args(["worktree", "remove"]);
         if force {
             cmd.arg("--force");
@@ -2033,7 +2034,7 @@ impl WorkbenchBackend {
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
-        let _ = std::process::Command::new("git")
+        let _ = hidden_command("git")
             .arg("-C")
             .arg(&ws.root_path)
             .args(["worktree", "prune"])
@@ -7043,6 +7044,9 @@ async fn probe_stdio_mcp(
         c.args(args);
         c
     };
+    // Windows 下隐藏控制台窗口，避免 GUI 宿主拉起 `cmd / C npx …` 时停留黑色命令行窗口
+    #[cfg(windows)]
+    cmd.creation_flags(zf_vault::proc::CREATE_NO_WINDOW);
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
@@ -8110,6 +8114,7 @@ nodes:
             model_id: None,
             resume_session_id: None,
             last_summary: None,
+            task_inputs_json: None,
             attempts: 1,
             rework_count: 0,
             human_turns: 0,

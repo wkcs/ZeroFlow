@@ -1,9 +1,10 @@
 //! 基于临时 `GIT_INDEX_FILE` 的隐藏 Checkpoint Ref 捕获，绝不污染用户 `.git/index`。
 
 use std::path::Path;
-use std::process::Command;
 
 use thiserror::Error;
+
+use crate::proc::hidden_command;
 
 #[derive(Debug, Error)]
 pub enum GitCaptureError {
@@ -20,7 +21,7 @@ pub struct CapturedCodePatch {
 }
 
 pub fn is_git_repo(dir: &Path) -> bool {
-    Command::new("git")
+    hidden_command("git")
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "--is-inside-work-tree"])
@@ -53,7 +54,7 @@ pub fn capture_git_checkpoint(
     };
 
     // 2. 在临时索引中写入工作树快照
-    let mut add_cmd = Command::new("git");
+    let mut add_cmd = hidden_command("git");
     add_cmd
         .arg("-C")
         .arg(repo_root)
@@ -71,7 +72,7 @@ pub fn capture_git_checkpoint(
         });
     }
 
-    let mut tree_cmd = Command::new("git");
+    let mut tree_cmd = hidden_command("git");
     tree_cmd
         .arg("-C")
         .arg(repo_root)
@@ -124,7 +125,7 @@ pub fn capture_git_checkpoint(
 }
 
 fn git_ok(repo_root: &Path, args: &[&str]) -> Result<String, GitCaptureError> {
-    let out = Command::new("git")
+    let out = hidden_command("git")
         .arg("-C")
         .arg(repo_root)
         .args(args)
