@@ -1641,6 +1641,8 @@ export function FlowTopologyGraph({
         )}
         <div className="zf-topo-canvas">
           <ReactFlow
+            // 唯一 id 避免与本窗内其它 ReactFlow 实例的 SVG marker id 冲突
+            id="zf-topology-flow"
             colorMode={resolvedMode}
             nodes={rfNodes}
             edges={rfEdges}

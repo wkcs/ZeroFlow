@@ -1906,6 +1906,9 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               )}
 
               <ReactFlow
+                // 每个 ReactFlow 实例必须使用唯一 id：xyflow 会用它给 SVG marker 生成 id，
+                // 多实例默认 id="1" 会导致隐藏视图的 marker 先占同名 id，Windows WebView2 下箭头消失
+                id="zf-studio-flow"
                 colorMode={resolvedMode}
                 nodes={nodes}
                 edges={edges}
