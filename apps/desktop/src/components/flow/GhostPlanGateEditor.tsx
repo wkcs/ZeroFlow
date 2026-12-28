@@ -520,6 +520,7 @@ function GhostPlanGateEditorInner({
       <div className="zf-ghost-split">
         <div className="zf-ghost-canvas-wrap">
           <ReactFlow
+            id="zf-ghost-plan-gate-flow"
             nodes={rfNodes}
             edges={rfEdges}
             nodeTypes={GHOST_NODE_TYPES}

@@ -463,6 +463,7 @@ function WorkflowPreviewCanvasInner({
       )}
 
       <ReactFlow
+        id="zf-market-preview-flow"
         colorMode={resolvedMode}
         nodes={rfNodes}
         edges={rfEdges}

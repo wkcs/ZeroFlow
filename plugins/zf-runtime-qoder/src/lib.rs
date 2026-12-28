@@ -18,10 +18,23 @@ use zf_runtime_kit::materialize::merge_settings_json_with_command_hooks;
 use zf_runtime_kit::overlay::{OverlayGuard, OverlayOptions};
 use zf_runtime_kit::proc::{find_binary_with_extra_dirs, read_cli_version_raw};
 
+/// 基于用户主目录生成 Qoder CLI 的额外搜索目录。
+/// Windows 官方安装器采用嵌套布局：`~/.qoder/bin/qodercli/qodercli.exe`（`qodercli` 是目录），
+/// 因此除父目录外还需把 `qodercli` / `qoderclicn` 子目录一并纳入搜索。
+fn qoder_extra_bin_dirs_from_home(home: &std::path::Path) -> Vec<PathBuf> {
+    let base = home.to_path_buf();
+    vec![
+        base.join(".qoder/bin/qodercli"),
+        base.join(".qoder-cn/bin/qoderclicn"),
+        base.join(".qoder/bin"),
+        base.join(".qoder-cn/bin"),
+    ]
+}
+
 fn qoder_extra_bin_dirs() -> Vec<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|h| vec![PathBuf::from(h).join(".qoder/bin")])
+        .map(|h| qoder_extra_bin_dirs_from_home(&PathBuf::from(h)))
         .unwrap_or_default()
 }
 use zpf_codec::WitResult;
@@ -659,6 +672,14 @@ mod tests {
             "--verbose".into(),
         ]);
         assert_eq!(args, vec!["--yolo", "--acp", "--verbose"]);
+    }
+
+    #[test]
+    fn qoder_extra_bin_dirs_include_nested_install_layout() {
+        let dirs = qoder_extra_bin_dirs_from_home(std::path::Path::new("/home/demo"));
+        assert!(dirs.contains(&PathBuf::from("/home/demo/.qoder/bin/qodercli")));
+        assert!(dirs.contains(&PathBuf::from("/home/demo/.qoder/bin")));
+        assert!(dirs.contains(&PathBuf::from("/home/demo/.qoder-cn/bin/qoderclicn")));
     }
 
     #[test]

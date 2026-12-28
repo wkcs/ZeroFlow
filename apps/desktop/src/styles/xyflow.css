@@ -127,6 +127,13 @@
   background: var(--zf-bg-inset);
 }
 
+/* 卡片防溢出规则 .zf-card svg { max-width: 100% } 会命中 ReactFlow 内部的连线/箭头 SVG：
+   这些 SVG 位于宽度收缩为 0 的 .react-flow__edges 容器中，max-width: 100% 会解析为 0，
+   导致资产中心预览等卡片内的画布连线与箭头整体无法绘制，这里恢复 ReactFlow SVG 默认尺寸语义 */
+.zf-card .react-flow svg {
+  max-width: none;
+}
+
 .zf-studio-canvas .react-flow__edge-path {
   stroke: var(--zf-border-strong);
   stroke-width: 1.6;
