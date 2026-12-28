@@ -53,6 +53,7 @@ export const en = {
   "nav.archiveSession": "Archive session",
   "nav.unarchiveSession": "Unarchive",
   "nav.deleteSession": "Delete session",
+  "nav.deleteProject": "Delete project",
   "nav.projectName": "Project name",
   "nav.localPath": "Local path",
   "nav.remotePath": "Remote path",

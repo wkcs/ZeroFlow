@@ -173,7 +173,10 @@ export function OpsConsoleView({
   }, [initialSection]);
 
   useEffect(() => {
-    if (!wtWsId && workspaces[0]) setWtWsId(workspaces[0].id);
+    // 项目被删除后自动切换到剩余的首个项目，避免继续查询已失效的 workspace
+    if (wtWsId && workspaces.some((w) => w.id === wtWsId)) return;
+    if (workspaces[0]) setWtWsId(workspaces[0].id);
+    else if (wtWsId) setWtWsId("");
   }, [workspaces, wtWsId]);
 
   const loadHealth = useCallback(async () => {

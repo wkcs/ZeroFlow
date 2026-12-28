@@ -205,6 +205,10 @@ export const api = {
     isTauriEnv()
       ? call<WorkspaceRecord>("register_workspace", { name, rootPath })
       : mockBackend.registerWorkspace(name, rootPath),
+  deleteWorkspace: (workspaceId: string) =>
+    isTauriEnv()
+      ? call<void>("delete_workspace", { workspaceId })
+      : mockBackend.deleteWorkspace(workspaceId),
 
   listFlows: (workspaceId: string) =>
     isTauriEnv()

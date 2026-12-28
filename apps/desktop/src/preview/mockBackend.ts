@@ -2710,6 +2710,22 @@ export const mockBackend = {
     return ws;
   },
 
+  deleteWorkspace: async (workspaceId: string): Promise<void> => {
+    const removedFlowIds = state.flows
+      .filter((f) => f.workspace_id === workspaceId)
+      .map((f) => f.flow_id);
+    const removedSet = new Set(removedFlowIds);
+    state.workspaces = state.workspaces.filter((w) => w.id !== workspaceId);
+    state.flows = state.flows.filter((f) => f.workspace_id !== workspaceId);
+    for (const fid of removedFlowIds) {
+      delete state.nodesByFlow[fid];
+      delete state.edgesByFlow[fid];
+      delete state.artifactsByFlow[fid];
+    }
+    state.approvals = state.approvals.filter((a) => !removedSet.has(a.flow_id));
+    state.transcripts = state.transcripts.filter((t) => !removedSet.has(t.flow_id));
+  },
+
   listFlows: async (workspaceId: string): Promise<FlowRecord[]> =>
     state.flows.filter((f) => f.workspace_id === workspaceId || workspaceId === "ws-zeroflow"),
 

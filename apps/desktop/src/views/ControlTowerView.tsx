@@ -119,8 +119,14 @@ export function ControlTowerView({
   const [launching, setLaunching] = useState(false);
 
   useEffect(() => {
-    if (!launchWsId && workspaces[0]) setLaunchWsId(workspaces[0].id);
-  }, [workspaces, launchWsId]);
+    // 项目被删除后，回退失效的项目筛选与快速启动默认项目
+    if (wsFilter !== "all" && !workspaces.some((w) => w.id === wsFilter)) {
+      setWsFilter("all");
+    }
+    if (launchWsId && workspaces.some((w) => w.id === launchWsId)) return;
+    if (workspaces[0]) setLaunchWsId(workspaces[0].id);
+    else if (launchWsId) setLaunchWsId("");
+  }, [workspaces, launchWsId, wsFilter]);
 
   useEffect(() => {
     if (!launchMarketKey && marketEntries[0]) {

@@ -172,6 +172,15 @@ pub async fn dispatch_rpc(
             let p: P = parse_params(params)?;
             to_json(backend.svc_register_workspace(&p.name, &p.root_path)?)
         }
+        "delete_workspace" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+            }
+            let p: P = parse_params(params)?;
+            backend.svc_delete_workspace(&p.workspace_id).await?;
+            Ok(serde_json::Value::Null)
+        }
         "list_flows" => {
             #[derive(Deserialize)]
             struct P {

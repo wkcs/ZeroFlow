@@ -54,6 +54,7 @@ export const zhHans = {
   "nav.archiveSession": "归档会话",
   "nav.unarchiveSession": "取消归档",
   "nav.deleteSession": "删除会话",
+  "nav.deleteProject": "删除项目",
   "nav.projectName": "项目名称",
   "nav.localPath": "本地路径",
   "nav.remotePath": "远端路径",

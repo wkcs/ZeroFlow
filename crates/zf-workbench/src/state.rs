@@ -323,6 +323,28 @@ impl WorkbenchBackend {
         }
     }
 
+    /// 仅当工作空间引擎与编排服务已加载到缓存时返回克隆，不触发懒加载。
+    pub async fn cached_workspace_services(
+        &self,
+        workspace_id: &str,
+    ) -> Option<(WorkflowEngine, OrchestratorService)> {
+        let guard = self.engines.lock().await;
+        guard
+            .get(workspace_id)
+            .map(|cached| (cached.engine.clone(), cached.orchestrator.clone()))
+    }
+
+    /// 移除指定工作空间的缓存引擎与编排服务，并关闭其本地 IPC 服务。
+    pub async fn evict_workspace_services(&self, workspace_id: &str) {
+        let cached = {
+            let mut guard = self.engines.lock().await;
+            guard.remove(workspace_id)
+        };
+        if let Some(item) = cached {
+            item._ipc_guard.lock().await.shutdown();
+        }
+    }
+
     pub async fn get_workspace_services(
         &self,
         workspace_id: &str,

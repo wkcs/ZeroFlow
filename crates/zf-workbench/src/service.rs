@@ -1170,6 +1170,50 @@ impl WorkbenchBackend {
             .map_err(|e| e.to_string())
     }
 
+    /// 删除项目（工作空间）及其全部会话、交付记录与受管磁盘数据。
+    ///
+    /// 若工作空间已加载运行时服务，先中止活跃工作流并释放 Worktree 租约，再关闭 IPC 服务；
+    /// 仅清除 ZeroFlow 的绑定记录、宿主真相金库与项目目录下的 `.zeroflow/` 受管镜像，
+    /// 不删除项目目录中的源代码与其他用户文件。
+    pub async fn svc_delete_workspace(&self, workspace_id: &str) -> Result<(), String> {
+        let ws = self
+            .store
+            .get_workspace(workspace_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("工作空间 `{workspace_id}` 不存在"))?;
+        let flows = self
+            .store
+            .list_flows_by_workspace(workspace_id)
+            .map_err(|e| e.to_string())?;
+
+        // 先中止活跃工作流并释放 Worktree 租约，再驱逐缓存与本地 IPC 服务
+        if let Some((_, orch)) = self.cached_workspace_services(workspace_id).await {
+            for flow in &flows {
+                if orch.is_flow_busy(&flow.flow_id) || orch.is_orchestrator_running(&flow.flow_id) {
+                    let _ = orch.interrupt_flow(&flow.flow_id).await;
+                }
+                orch.release_flow_worktrees(&flow.flow_id);
+            }
+        }
+        self.evict_workspace_services(workspace_id).await;
+        self.runtime_commands_cache
+            .lock()
+            .await
+            .retain(|(ws_id, _), _| ws_id != workspace_id);
+
+        // 删除数据库记录：workspace、flows 及其级联子表与无外键派生表
+        self.store
+            .delete_workspace(workspace_id)
+            .map_err(|e| e.to_string())?;
+
+        // 清理宿主真相金库与项目内 .zeroflow 只读镜像（源码和其他文件保持不变）
+        remove_managed_dir(&self.data_dir.join("vaults").join(workspace_id));
+        remove_managed_dir(&PathBuf::from(&ws.root_path).join(".zeroflow"));
+
+        self.emit_event("zeroflow://workspace-updated", workspace_id.to_string());
+        Ok(())
+    }
+
     pub fn svc_list_flows(&self, workspace_id: &str) -> Result<Vec<FlowRecord>, String> {
         self.store
             .list_flows_by_workspace(workspace_id)
@@ -6546,6 +6590,38 @@ fn strip_windows_verbatim_prefix(path: &Path) -> String {
     s
 }
 
+/// 删除受管目录（如 `.zeroflow/`、宿主真相金库），Windows 下先清除只读文件属性避免删除失败。
+fn remove_managed_dir(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    #[cfg(windows)]
+    clear_readonly_recursive(path);
+    let _ = fs::remove_dir_all(path);
+}
+
+#[cfg(windows)]
+fn clear_readonly_recursive(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            clear_readonly_recursive(&p);
+        }
+        if meta.permissions().readonly() {
+            let mut perms = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(&p, perms);
+        }
+    }
+}
+
 fn is_runtime_supported_on_machine(view: &RuntimeViewDto) -> bool {
     match &view.scan {
         Some(scan) => scan.online || scan.binary_path.is_some(),
@@ -7645,6 +7721,63 @@ nodes:
             &serde_json::json!({ "user_request": "实现登录" })
         )
         .is_ok());
+    }
+
+    #[tokio::test]
+    async fn delete_workspace_stops_flows_and_cleans_managed_dirs() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("repo root")
+            .to_path_buf();
+        let tmp_base = std::env::temp_dir().join(format!(
+            "zf-delete-ws-test-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let data_dir = tmp_base.join("home");
+        let ws_dir = tmp_base.join("ws");
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::write(ws_dir.join("README.md"), "用户源码").unwrap();
+
+        let backend = WorkbenchBackend::boot(data_dir.clone(), root).await.unwrap();
+        let ws = backend
+            .svc_register_workspace("待删除项目", &ws_dir.display().to_string())
+            .unwrap();
+        let yaml = r#"
+schema: zeroflow/v1
+id: delete-ws-demo
+name: 删除项目测试流
+version: 1.0.0
+nodes:
+  - id: clarify
+    order: 1
+    name: 需求确认
+"#;
+        let flow = backend
+            .svc_start_flow(&ws.id, yaml, serde_json::json!({}), Some("flow-del-ws".into()))
+            .await
+            .unwrap();
+        let truth_root = data_dir.join("vaults").join(&ws.id);
+        assert!(ws_dir.join(".zeroflow/workspace.toml").is_file());
+        assert!(ws_dir.join(".zeroflow/flows/flow-del-ws").is_dir());
+        assert!(truth_root.is_dir());
+
+        backend.svc_delete_workspace(&ws.id).await.unwrap();
+
+        assert!(backend
+            .svc_list_workspaces()
+            .unwrap()
+            .iter()
+            .all(|w| w.id != ws.id));
+        assert!(backend.svc_list_flows(&ws.id).unwrap().is_empty());
+        assert!(backend.store.get_flow(&flow.flow_id).is_err());
+        assert!(!ws_dir.join(".zeroflow").exists());
+        assert!(ws_dir.join("README.md").is_file());
+        assert!(!truth_root.exists());
+        assert!(backend.cached_workspace_services(&ws.id).await.is_none());
+        assert!(backend.svc_delete_workspace(&ws.id).await.is_err());
+
+        let _ = fs::remove_dir_all(&tmp_base);
     }
 
     #[tokio::test]

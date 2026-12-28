@@ -193,6 +193,13 @@ export function ApprovalCenterView({
     });
   }, [approvals, filter, kindFilter, wsFilter, flowToWorkspace]);
 
+  useEffect(() => {
+    // 项目被删除后清空指向已失效项目的筛选条件
+    if (wsFilter !== "all" && !workspaces.some((w) => w.id === wsFilter)) {
+      setWsFilter("all");
+    }
+  }, [workspaces, wsFilter]);
+
   const selected =
     filteredApprovals.find((a) => a.approval_id === selectedId) ??
     filteredApprovals[0] ??

@@ -337,6 +337,11 @@ export function App() {
           setCmdPaletteOpen((prev) => !prev);
           break;
         case "menu:open-settings":
+  // Delete Project Confirmation Modal
+  const [deleteWsTarget, setDeleteWsTarget] = useState<WorkspaceRecord | null>(null);
+  const [deleteWsAcknowledged, setDeleteWsAcknowledged] = useState(false);
+  const [deletingWorkspace, setDeletingWorkspace] = useState(false);
+
           runWithStudioGuard(() => setTab((prev) => (prev === "settings" ? "tower" : "settings")));
           break;
         case "menu:about":
@@ -477,6 +482,28 @@ export function App() {
       return compareSemverDesc(a.version, b.version);
     });
   }, [marketEntries]);
+
+  const closeDeleteWsModal = useCallback(() => {
+    setDeleteWsTarget(null);
+    setDeleteWsAcknowledged(false);
+  }, []);
+
+  // 删除项目弹窗的会话统计与运行态判定
+  const deleteWsFlows = deleteWsTarget ? flowsByWorkspace[deleteWsTarget.id] ?? [] : [];
+  const deleteWsRunningCount = deleteWsFlows.filter((f) => {
+    const ov = overviewByFlowId.get(f.flow_id);
+    return (
+      f.status === "running" ||
+      f.status === "waiting_approval" ||
+      Boolean(ov?.orchestrator_busy) ||
+      (ov?.active_nodes.length ?? 0) > 0 ||
+      (ov?.running_nodes ?? 0) > 0 ||
+      (ov?.pending_approvals ?? 0) > 0
+    );
+  }).length;
+  const deleteWsUnfinishedCount = deleteWsFlows.filter(
+    (f) => !FLOW_ENDED_STATUSES.has(f.status)
+  ).length;
 
   useEffect(() => {
     if (sortedMarketEntries.length === 0) {
@@ -837,6 +864,37 @@ export function App() {
 
   const handleBindProject = async () => {
     if (!newWsName.trim() || !newWsPath.trim()) return;
+    // 其他窗口删除项目后同步刷新项目/会话列表与当前选中项
+    void subscribeTauriEvent<string>("zeroflow://workspace-updated", () => {
+      if (!active) return;
+      void (async () => {
+        try {
+          const wsList = await api.listWorkspaces();
+          if (!active) return;
+          setWorkspaces(wsList);
+          const flowsMap = await refreshAllProjectFlows(wsList);
+          if (!active) return;
+          setActiveWsId((prev) =>
+            prev && wsList.some((w) => w.id === prev) ? prev : wsList[0]?.id ?? null
+          );
+          setActiveFlowId((prev) => {
+            if (
+              prev &&
+              Object.values(flowsMap).some((list) => list.some((f) => f.flow_id === prev))
+            ) {
+              return prev;
+            }
+            return null;
+          });
+          void refreshFlowOverviews();
+          const aprs = await api.listApprovals();
+          if (active) setApprovals(aprs);
+        } catch {
+          // 忽略事件驱动的刷新失败，避免打断当前界面
+        }
+      })();
+    }).then((fn) => cleanups.push(fn));
+
     try {
       const ws = await api.registerWorkspace(newWsName.trim(), newWsPath.trim());
       setWorkspaces((prev) => [ws, ...prev.filter((w) => w.id !== ws.id)]);
@@ -971,6 +1029,73 @@ export function App() {
     activeWsId && activeFlowId
       ? (flowsByWorkspace[activeWsId] ?? []).find((f) => f.flow_id === activeFlowId) ?? null
       : null;
+
+  const handleConfirmDeleteWorkspace = async () => {
+    if (!deleteWsTarget || !deleteWsAcknowledged || deletingWorkspace) return;
+    const target = deleteWsTarget;
+    setDeletingWorkspace(true);
+    try {
+      await api.deleteWorkspace(target.id);
+      const removedFlowIds = new Set((flowsByWorkspace[target.id] ?? []).map((f) => f.flow_id));
+      const remaining = workspaces.filter((w) => w.id !== target.id);
+      setWorkspaces(remaining);
+      setFlowsByWorkspace((prev) => {
+        const next = { ...prev };
+        delete next[target.id];
+        return next;
+      });
+      setFlowOverviews((prev) => prev.filter((o) => o.workspace_id !== target.id));
+      setApprovals((prev) => prev.filter((a) => !removedFlowIds.has(a.flow_id)));
+      setCollapsedProjects((prev) => {
+        const next = { ...prev };
+        delete next[target.id];
+        return next;
+      });
+      setExpandedMoreProjects((prev) => {
+        const next = { ...prev };
+        delete next[target.id];
+        return next;
+      });
+      if (newSessionWsId === target.id) setNewSessionWsId(null);
+      if (configWsTarget?.id === target.id) setConfigWsTarget(null);
+
+      if (activeWsId === target.id) {
+        const nextWs = remaining[0] ?? null;
+        if (nextWs) {
+          let nextFlowId: string | null = null;
+          try {
+            const list = await api.listFlows(nextWs.id);
+            const sorted = sortFlowsByUpdatedDesc(list);
+            setFlowsByWorkspace((prev) => ({ ...prev, [nextWs.id]: sorted }));
+            const firstActive = sorted.find((f) => f.status !== "archived") ?? sorted[0] ?? null;
+            nextFlowId = firstActive?.flow_id ?? null;
+          } catch {
+            nextFlowId = null;
+          }
+          setActiveWsId(nextWs.id);
+          setActiveFlowId(nextFlowId);
+        } else {
+          setActiveWsId(null);
+          setActiveFlowId(null);
+        }
+      } else if (activeFlowId && removedFlowIds.has(activeFlowId)) {
+        setActiveFlowId(null);
+      }
+
+      closeDeleteWsModal();
+      toast.ok(`已删除项目「${target.name}」`);
+      void refreshFlowOverviews();
+      void api
+        .listApprovals()
+        .then(setApprovals)
+        .catch(() => {});
+    } catch (e) {
+      toast.err(String(e));
+      closeDeleteWsModal();
+    } finally {
+      setDeletingWorkspace(false);
+    }
+  };
 
   const titlebarContext = (() => {
     switch (tab) {
@@ -1511,6 +1636,19 @@ export function App() {
             tab === "flow" || tab === "studio" ? "is-flow-viewport" : ""
           }`.trim()}
         >
+                          <button
+                            type="button"
+                            className="zf-sidebar-icon-btn is-danger"
+                            title={`${t("nav.deleteProject")}「${ws.name}」`}
+                            aria-label={`${t("nav.deleteProject")} ${ws.name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setDeleteWsAcknowledged(false);
+                              setDeleteWsTarget(ws);
+                            }}
+                          >
+                            <Trash2 size={12} />
+                          </button>
           {tab === "tower" && (
             <div key="tower" className="zf-view-enter">
             <ControlTowerView
@@ -2001,3 +2139,75 @@ export function App() {
     </TitlebarSlotProvider>
   );
 }
+      {/* 删除项目确认 Modal（含运行中会话风险提示与强制二次确认） */}
+      <Modal
+        open={deleteWsTarget !== null}
+        onClose={() => {
+          if (deletingWorkspace) return;
+          closeDeleteWsModal();
+        }}
+        title={deleteWsRunningCount > 0 ? "删除运行中的项目" : t("nav.deleteProject")}
+        size="md"
+        footer={
+          <>
+            <Button variant="ghost" disabled={deletingWorkspace} onClick={closeDeleteWsModal}>
+              取消
+            </Button>
+            <Button
+              variant="danger"
+              disabled={!deleteWsAcknowledged || deletingWorkspace}
+              onClick={() => void handleConfirmDeleteWorkspace()}
+            >
+              {deletingWorkspace
+                ? "删除中…"
+                : deleteWsRunningCount > 0
+                  ? "终止运行并删除项目"
+                  : "确认删除项目"}
+            </Button>
+          </>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
+            删除项目 <strong>{deleteWsTarget?.name ?? ""}</strong>
+            {deleteWsFlows.length > 0
+              ? ` 及其全部 ${deleteWsFlows.length} 个会话与关联交付记录`
+              : " 及其关联配置"}
+            ？此操作不可撤销。
+          </div>
+          {deleteWsTarget && (
+            <div
+              className="zf-mono"
+              style={{
+                fontSize: "var(--zf-text-2xs)",
+                color: "var(--zf-text-muted)",
+                overflowWrap: "anywhere",
+              }}
+            >
+              {deleteWsTarget.root_path}
+            </div>
+          )}
+          {deleteWsRunningCount > 0 ? (
+            <NoticeBanner tone="warn" icon={<AlertTriangle size={14} strokeWidth={1.5} />}>
+              该项目下有 {deleteWsRunningCount} 个正在运行的工作流会话。删除将立即终止正在运行的任务，并永久清除项目下全部节点任务、对话记录、交付物与审批记录。
+            </NoticeBanner>
+          ) : deleteWsUnfinishedCount > 0 ? (
+            <NoticeBanner tone="warn" icon={<AlertTriangle size={14} strokeWidth={1.5} />}>
+              该项目下有 {deleteWsUnfinishedCount} 个尚未结束的工作流会话。删除后全部节点任务、对话记录、交付物与审批记录将被永久清除。
+            </NoticeBanner>
+          ) : null}
+          <NoticeBanner tone="info">
+            仅解除 ZeroFlow 的项目绑定，并清除受管数据与项目目录下的 .zeroflow 镜像，不会删除项目目录中的源代码文件。
+          </NoticeBanner>
+          <Checkbox
+            checked={deleteWsAcknowledged}
+            onChange={setDeleteWsAcknowledged}
+            label={
+              deleteWsRunningCount > 0
+                ? "我已知晓：删除将立即终止正在运行的任务并永久清除项目下全部记录"
+                : "我已知晓：删除后该项目及其全部会话不可恢复"
+            }
+          />
+        </div>
+      </Modal>
+

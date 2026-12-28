@@ -638,6 +638,29 @@ impl Store {
         Ok(out)
     }
 
+    /// 删除工作空间及其全部工作流与派生记录。
+    ///
+    /// `flows` 及其带外键的子表由 `ON DELETE CASCADE` 级联清理；
+    /// `node_metrics` 与 `rsi_proposals` 未声明外键，需要在同一事务中显式删除。
+    pub fn delete_workspace(&self, id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM node_metrics WHERE flow_id IN (SELECT flow_id FROM flows WHERE workspace_id = ?1)",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM rsi_proposals WHERE workspace_id = ?1 OR flow_id IN (SELECT flow_id FROM flows WHERE workspace_id = ?1)",
+            params![id],
+        )?;
+        let affected = tx.execute("DELETE FROM workspaces WHERE id = ?1", params![id])?;
+        if affected == 0 {
+            return Err(StoreError::NotFound(format!("workspace {id}")));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     // ---- Runtime Configs CRUD ----
 
     pub fn upsert_runtime_config(&self, cfg: &RuntimeConfigRecord) -> Result<(), StoreError> {
@@ -4646,6 +4669,102 @@ mod tests {
         assert_eq!(chs[0].kind, NotificationChannelKind::Feishu);
         store.delete_notification_channel("ch-feishu-1").unwrap();
         assert!(store.list_notification_channels().unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_workspace_cascades_flows_and_cleans_non_fk_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("workspace-delete.db")).unwrap();
+        let now = Utc::now().to_rfc3339();
+        store
+            .upsert_workspace(&WorkspaceRecord {
+                id: "ws-del".into(),
+                name: "待删除项目".into(),
+                root_path: "/tmp/ws-del".into(),
+                default_runtime: "claude-code".into(),
+                default_model: None,
+                default_reasoning_effort: None,
+                max_concurrency: 1,
+                skills: Vec::new(),
+                mcps: Vec::new(),
+                hooks: Vec::new(),
+                cli_tools: Vec::new(),
+                env: Default::default(),
+                created_at: now.clone(),
+            })
+            .unwrap();
+        store
+            .insert_flow(&FlowRecord {
+                flow_id: "flow-del".into(),
+                workspace_id: "ws-del".into(),
+                workflow_id: "wf".into(),
+                workflow_name: "WF".into(),
+                workflow_version: "1.0.0".into(),
+                status: "completed".into(),
+                workflow_yaml: String::new(),
+                inputs_json: "{}".into(),
+                session_title: None,
+                orchestrator_session_id: None,
+                active_node_key: None,
+                total_reworks: 0,
+                total_human_turns: 0,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+        store
+            .record_node_metric(&NodeMetricRecord {
+                id: 0,
+                flow_id: "flow-del".into(),
+                node_key: "design".into(),
+                attempt: 1,
+                runtime_id: "claude-code".into(),
+                model_id: None,
+                status: "completed".into(),
+                duration_ms: 10,
+                input_tokens: 1,
+                output_tokens: 1,
+                estimated_cost_usd: 0.0,
+                retry_count: 0,
+                fallback_used: false,
+                created_at: now.clone(),
+            })
+            .unwrap();
+        store
+            .upsert_rsi_proposal(&RsiProposalRecord {
+                proposal_id: "rsi-del".into(),
+                flow_id: "flow-del".into(),
+                workspace_id: "ws-del".into(),
+                dimension: "skill_adherence".into(),
+                patch_target: "skill".into(),
+                target_ref: "zf-core".into(),
+                root_cause: "test".into(),
+                title: "测试提案".into(),
+                diagnosis: "d".into(),
+                proposed_patch: "p".into(),
+                expected_gain: "g".into(),
+                regression_risk: String::new(),
+                evidence_citations: Vec::new(),
+                critic_verdict: "pending".into(),
+                critic_notes: None,
+                eval_status: "pending".into(),
+                status: "proposed".into(),
+                parent_proposal_id: None,
+                rollback_snapshot: None,
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .unwrap();
+
+        store.delete_workspace("ws-del").unwrap();
+        assert!(store.get_workspace("ws-del").unwrap().is_none());
+        assert!(store.list_flows_by_workspace("ws-del").unwrap().is_empty());
+        assert!(store.list_node_metrics(Some("flow-del"), 20).unwrap().is_empty());
+        assert!(store.list_rsi_proposals(Some("flow-del"), None, None, 20).unwrap().is_empty());
+        assert!(matches!(
+            store.delete_workspace("ws-del"),
+            Err(StoreError::NotFound(_))
+        ));
     }
 
     #[test]

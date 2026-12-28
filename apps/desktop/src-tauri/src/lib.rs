@@ -192,6 +192,7 @@ pub fn run() {
             commands::remote_test_connection,
             commands::list_workspaces,
             commands::register_workspace,
+            commands::delete_workspace,
             commands::list_flows,
             commands::start_flow,
             commands::get_flow_detail,

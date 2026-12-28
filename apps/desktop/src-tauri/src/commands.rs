@@ -605,6 +605,25 @@ pub async fn register_workspace(
 }
 
 #[tauri::command]
+pub async fn delete_workspace(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+) -> Result<(), String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_delete_workspace(&workspace_id).await,
+        WindowBackend::Remote(sess) => {
+            sess.call(
+                "delete_workspace",
+                serde_json::json!({ "workspace_id": workspace_id }),
+            )
+            .await?;
+            Ok(())
+        }
+    }
+}
+
+#[tauri::command]
 pub async fn list_flows(
     window: Window,
     router: State<'_, AppRouter>,

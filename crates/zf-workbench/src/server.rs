@@ -295,14 +295,15 @@ mod tests {
         line.clear();
         reader.read_line(&mut line).await.unwrap();
         let reg_res = decode_wire_frame(&line).unwrap().unwrap();
-        assert!(matches!(
-            reg_res,
+        let ws_id = match reg_res {
             WireMessage::Response {
                 id: 2,
                 ok: true,
+                result: Some(val),
                 ..
-            }
-        ));
+            } => val["id"].as_str().expect("workspace id").to_string(),
+            other => panic!("unexpected register_workspace response: {other:?}"),
+        };
 
         // 5. 事件流推送验证
         backend.emit_event("zeroflow://flow-updated", "remote-flow-1");
@@ -317,9 +318,41 @@ mod tests {
             other => panic!("expected Event, got {other:?}"),
         }
 
-        // 6. 优雅关闭
+        // 6. 删除远端项目并确认事件与响应正常
+        let del_req = encode_wire_frame(&WireMessage::Request {
+            id: 4,
+            method: "delete_workspace".into(),
+            params: serde_json::json!({ "workspace_id": ws_id }),
+        })
+        .unwrap();
+        client_write.write_all(&del_req).await.unwrap();
+        client_write.flush().await.unwrap();
+        // 响应与 workspace-updated 事件由不同异步任务写回，顺序不固定，两类帧均需收到
+        let mut got_resp = false;
+        let mut got_event = false;
+        for _ in 0..2 {
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            match decode_wire_frame(&line).unwrap().unwrap() {
+                WireMessage::Response {
+                    id: 4,
+                    ok: true,
+                    ..
+                } => got_resp = true,
+                WireMessage::Event { event, payload }
+                    if event == "zeroflow://workspace-updated" =>
+                {
+                    assert_eq!(payload, serde_json::json!(ws_id));
+                    got_event = true;
+                }
+                other => panic!("unexpected delete_workspace frame: {other:?}"),
+            }
+        }
+        assert!(got_resp && got_event);
+
+        // 7. 优雅关闭
         let shutdown_req = encode_wire_frame(&WireMessage::Request {
-            id: 3,
+            id: 5,
             method: "shutdown".into(),
             params: serde_json::json!({}),
         })
@@ -332,7 +365,7 @@ mod tests {
         assert!(matches!(
             sd_res,
             WireMessage::Response {
-                id: 3,
+                id: 5,
                 ok: true,
                 ..
             }
