@@ -1,4 +1,4 @@
-//! 严格零污染配置目录 Overlay：符号链接继承用户认证态，隔离覆写会话级配置，Drop 绝不跟随符号链接。
+//! 严格零污染配置目录 Overlay：符号链接（Windows 无权限时目录回退 NTFS junction）继承用户认证态，隔离覆写会话级配置，Drop 绝不跟随链接。
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -154,7 +154,7 @@ impl OverlayGuard {
                 Component::Normal(c) => {
                     cur.push(c);
                     if let Ok(meta) = fs::symlink_metadata(&cur) {
-                        if meta.file_type().is_symlink() {
+                        if is_link_like(&meta) {
                             return Err(OverlayError::InvalidPath(format!(
                                 "路径组件为符号链接，拒绝穿透写入: {}",
                                 cur.display()
@@ -190,7 +190,7 @@ impl OverlayGuard {
 
         // 目标文件若已存在且为符号链接，严格拒绝穿透覆写
         if let Ok(meta) = fs::symlink_metadata(&target) {
-            if meta.file_type().is_symlink() {
+            if is_link_like(&meta) {
                 return Err(OverlayError::InvalidPath(format!(
                     "目标路径已存在符号链接，拒绝穿透写入: {}",
                     target.display()
@@ -329,6 +329,12 @@ fn link_or_windows_fallback(
             return Ok(());
         }
 
+        // Windows 无符号链接权限（如未开开发者模式）时：目录回退为 NTFS junction（无需管理员权限），
+        // 确保 `.qoder/.auth` 这类认证目录能继承到 Overlay
+        if is_dir && create_windows_dir_junction(src_path, dst_path).is_ok() {
+            return Ok(());
+        }
+
         // Windows 无开发者模式/符号链接权限时：仅拷贝白名单凭据文件（0600）
         if sym_meta.is_file() && windows_allowlist.iter().any(|w| w == name) {
             let bytes = fs::read(src_path)?;
@@ -340,13 +346,55 @@ fn link_or_windows_fallback(
     }
 }
 
+/// 以 NTFS junction 暴露目录（创建 junction 无需管理员权限）。
+/// `mklink /J` 为 cmd 内建命令，std 逐个参数引号转义；CREATE_NO_WINDOW 避免桌面宿主弹出控制台窗口。
+#[cfg(windows)]
+fn create_windows_dir_junction(target: &Path, link: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("mklink /J 创建 junction 失败"))
+    }
+}
+
+/// 判断条目是否为“链接类”（Unix 符号链接，或 Windows 符号链接 / NTFS junction 等重解析点）。
+/// Rust 标准库不会把 junction 识别为 symlink，因此清理与写入穿透检查必须统一用本函数识别，
+/// 避免跟随 junction 递归删除或写入用户真实目录。
+fn is_link_like(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+        return meta.file_attributes() & 0x400 != 0;
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// 严格不跟随符号链接的目录清理（尽力清理）：遇到 symlink 仅删除链接本体，绝不触碰目标源目录。
 /// 记录首个错误但继续清理其余条目，确保不因单条目失败漏删其余符号链接或敏感凭据文件。
 fn remove_overlay_tree_no_follow(dir: &Path) -> std::io::Result<()> {
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return Ok(());
     };
-    if meta.file_type().is_symlink() {
+    if is_link_like(&meta) {
         return remove_symlink_entry(dir);
     }
     if !meta.is_dir() {
@@ -378,7 +426,7 @@ fn remove_overlay_tree_no_follow(dir: &Path) -> std::io::Result<()> {
             }
         };
 
-        let res = if entry_meta.file_type().is_symlink() {
+        let res = if is_link_like(&entry_meta) {
             remove_symlink_entry(&path)
         } else if entry_meta.is_dir() {
             remove_overlay_tree_no_follow(&path)
@@ -502,6 +550,40 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(src.join("config.toml")).unwrap(),
             "model = \"o3\"\n"
+        );
+    }
+
+    #[test]
+    fn directory_entries_are_exposed_and_safe_on_drop_across_platforms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("user-qoder");
+        std::fs::create_dir_all(src.join(".auth")).unwrap();
+        std::fs::write(src.join(".auth/user"), "credential").unwrap();
+
+        let overlay_path = tmp.path().join("stage/overlay-qoder");
+        {
+            let guard = OverlayGuard::prepare(&OverlayOptions {
+                source_dir: Some(src.clone()),
+                overlay_dir: overlay_path.clone(),
+                exclude_entries: vec!["settings.json".into()],
+                windows_copy_allowlist: vec!["mcp.json".into()],
+            })
+            .unwrap();
+
+            // 认证目录在 Overlay 中可见（Unix 为符号链接，Windows 无符号链接权限时回退为 junction）
+            assert_eq!(
+                std::fs::read_to_string(guard.root().join(".auth/user")).unwrap(),
+                "credential"
+            );
+            // 不允许穿透链接目录写入
+            assert!(guard.write_atomic_0600(".auth/escape.json", b"x").is_err());
+        }
+
+        // Drop 后 Overlay 被清理，但用户真实认证目录 100% 完好（绝不跟随 junction/symlink 删除）
+        assert!(!overlay_path.exists());
+        assert_eq!(
+            std::fs::read_to_string(src.join(".auth/user")).unwrap(),
+            "credential"
         );
     }
 
