@@ -1763,24 +1763,21 @@ fn role_aware_help_banner() -> Option<String> {
         .filter(|s| !s.is_empty())?;
     let claims = RunTokenSigner::decode_claims_unverified(&tok)?;
     let banner = match claims.role {
-        RunRole::Executor => {
-            let node = claims.node_key.as_deref().unwrap_or("<node>");
-            format!(
-                "当前角色：执行节点（executor · {node}）常用命令速查：\n  zf context / zf resume                      获取节点契约、模板与跨会话恢复包\n  zf artifact register --name <n> --from <p>  登记交付件至真相金库\n  zf artifact read --mode list|summary|full   只读渐进查阅上游交付件\n  zf ledger add --kind ruling|deferred_minor  记录裁决或延后次要项\n  zf checkpoint create --trigger <t>          保存跨会话上下文检查点\n  zf review status / request                  查询或主动发起人工审核\n  zf node check / finish --output <exit>      预检或主动完成节点并生成完成交付件\n  zf node block --reason <text>               任务被阻断时上报阻断原因（停止误判完成与重试）\n  zf ask / zf permission request              向人类提问或申请权限（阻塞等待人类裁决）"
-            )
-        }
+        RunRole::Executor => zf_contracts::prompts::Vars::new()
+            .set("node", claims.node_key.as_deref().unwrap_or("<node>"))
+            .section(zf_contracts::prompts::TemplateFile::Cli, "role_banner_executor"),
         RunRole::Orchestrator => {
             if let Some(scope) = claims.orchestrator_scope() {
-                format!(
-                    "当前角色：子工作流编排（sub-orchestrator · {scope}）常用命令速查：\n  zf resume / zf flow status --scope {scope}  一键恢复或查看子工作流状态\n  zf dispatch run|resume|cancel --target <n>  异步调度作用域内子节点（resume 可加 --session <run_id> --message \"<唤醒提示词>\"）\n  zf dynamic expand --target <n>              展开 dynamic 节点\n  zf node accept|rework --target <n>          验收或打回子节点\n  zf ledger add / checkpoint create           记录裁决与跨会话检查点\n  zf node finish --output <exit>              递归检查子节点并向直接上级提交完成交付件\n  zf node block --reason <text>               任务被阻断时上报阻断原因（停止误判完成与重试）"
-                )
+                zf_contracts::prompts::Vars::new()
+                    .set("scope", scope)
+                    .section(zf_contracts::prompts::TemplateFile::Cli, "role_banner_sub_orchestrator")
             } else {
-                "当前角色：顶层总编排（root orchestrator）常用命令速查：\n  zf resume / zf flow status / note / archive 恢复接管、状态查询、备注或终态归档\n  zf dispatch run|resume|cancel --target <n>  异步调度节点或子工作流（resume 可加 --session <run_id> --message \"<唤醒提示词>\"）\n  zf dynamic expand --target <n>              展开 dynamic 节点\n  zf node accept|rework --target <n>          审阅完成交付件后推进或返工\n  zf ledger / checkpoint / journal / rsi      账本、检查点、全过程日志与 7 维 RSI 分析\n  zf graph patch / zf ask                     受控运行期改图或向人类提问".to_string()
+                zf_contracts::prompts::Vars::new()
+                    .section(zf_contracts::prompts::TemplateFile::Cli, "role_banner_root")
             }
         }
-        RunRole::Human => {
-            "当前角色：人类运维/全权模式（human）— 可调用全部离线 `zf wf *` 与运行期命令（含 `zf rsi approve/apply/rollback`）。".to_string()
-        }
+        RunRole::Human => zf_contracts::prompts::Vars::new()
+            .section(zf_contracts::prompts::TemplateFile::Cli, "role_banner_human"),
     };
     Some(banner)
 }

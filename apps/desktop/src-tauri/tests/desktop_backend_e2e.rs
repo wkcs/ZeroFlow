@@ -1229,6 +1229,7 @@ nodes:
         rework_context: None,
         resume_session_id: None,
         node_contract: None,
+        session_reminders: &[],
         handoff: None,
     })
     .unwrap();

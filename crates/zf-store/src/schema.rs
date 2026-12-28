@@ -160,6 +160,7 @@ CREATE TABLE IF NOT EXISTS node_instances (
     model_id TEXT,
     resume_session_id TEXT,
     last_summary TEXT,
+    task_inputs_json TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
     rework_count INTEGER NOT NULL DEFAULT 0,
     human_turns INTEGER NOT NULL DEFAULT 0,

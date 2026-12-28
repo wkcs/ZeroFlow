@@ -160,6 +160,64 @@ pub struct SessionReminderSpec {
     pub nodes: Vec<String>,
 }
 
+/// 会话提醒的角色过滤键（与 `RunRole` 对齐的简化二分：非编排即执行）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReminderRole {
+    Executor,
+    Orchestrator,
+}
+
+impl SessionReminderSpec {
+    /// 判断本条提醒是否应在当前会话注入（系统提示词首轮注入与 SessionStart Hook 共用同一规则）。
+    ///
+    /// - `when: recovery_only` 的提醒仅在 `is_recovery` 时注入；
+    /// - `roles` 非空时要求包含当前角色（`executor` / `orchestrator`，忽略大小写）；
+    /// - `nodes` 非空时要求 `node_key` 存在且精确匹配或末段 `node_id` 匹配；
+    ///   顶层编排哨兵 `_orchestrator` 与空值不匹配任何节点限定提醒。
+    pub fn applies(&self, role: ReminderRole, node_key: Option<&str>, is_recovery: bool) -> bool {
+        if self.when == ReminderTrigger::RecoveryOnly && !is_recovery {
+            return false;
+        }
+        let role_key = match role {
+            ReminderRole::Executor => "executor",
+            ReminderRole::Orchestrator => "orchestrator",
+        };
+        if !self.roles.is_empty()
+            && !self
+                .roles
+                .iter()
+                .any(|r| r.trim().eq_ignore_ascii_case(role_key))
+        {
+            return false;
+        }
+        if !self.nodes.is_empty() {
+            let Some(actual) = node_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "_orchestrator")
+            else {
+                return false;
+            };
+            let tail = actual.rsplit('/').next().unwrap_or(actual);
+            if !self.nodes.iter().any(|n| {
+                let clean = n.trim();
+                !clean.is_empty() && (clean == actual || clean == tail)
+            }) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 返回提醒标题（缺省回退为通用标题）。
+    pub fn title_or_default(&self) -> &str {
+        self.title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("工作流纪律提醒")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowSpec {
     pub schema: String,

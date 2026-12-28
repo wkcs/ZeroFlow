@@ -413,10 +413,13 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                                 .completion
                                 .as_ref()
                                 .map(|c| {
-                                    format!(
-                                        "- **标准节点完成交付件**：`{}`（结构化 JSON：`{}`）\n",
-                                        c.completion_md_path, c.completion_json_path
-                                    )
+                                    zf_contracts::prompts::Vars::new()
+                                        .set("completion_md_path", c.completion_md_path.as_str())
+                                        .set("completion_json_path", c.completion_json_path.as_str())
+                                        .section_line(
+                                            zf_contracts::prompts::TemplateFile::Notify,
+                                            "node_report_completion_line",
+                                        )
                                 })
                                 .unwrap_or_default();
                             let acceptance_sec =
@@ -424,32 +427,44 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                             let escalation_note = escalated_from
                                 .as_ref()
                                 .map(|(orig_node, _, orig_status)| {
-                                    format!(
-                                        "- **上级转报说明**：原直接父级 `{orig_node}` 当前处于 `{orig_status}` 状态，无法唤醒，本完成通知已自动转报给当前上级编排（如需恢复，请先恢复直接父级 `{orig_node}`，禁止跨层直接恢复子节点 `{node_key}`）。\n"
-                                    )
+                                    zf_contracts::prompts::Vars::new()
+                                        .set("orig_node", orig_node.as_str())
+                                        .set("orig_status", orig_status.as_str())
+                                        .set("node_key", node_key)
+                                        .section_line(
+                                            zf_contracts::prompts::TemplateFile::Notify,
+                                            "node_report_escalation_note",
+                                        )
                                 })
                                 .unwrap_or_default();
                             let guidance = if !rep_out.deliverable_check.passed {
-                                format!(
-                                    "- **工具客观提示（不替代编排决策）**：该节点通过 `{}` 出口上报并已置为 `{}`（存在未通过检查项）；请审阅完成交付件后决定继续推进已激活下游，或执行 `zf node rework --target {node_key} --reason \"...\"` / `zf dispatch resume --target {node_key} --message \"...\"`。\n",
-                                    rep_out.report.output, rep_out.node_status
-                                )
+                                zf_contracts::prompts::Vars::new()
+                                    .set("output", rep_out.report.output.as_str())
+                                    .set("node_status", rep_out.node_status.as_str())
+                                    .set("node_key", node_key)
+                                    .section_line(
+                                        zf_contracts::prompts::TemplateFile::Notify,
+                                        "node_report_guidance_unpassed",
+                                    )
                             } else {
-                                format!(
-                                    "- **工具客观提示（不替代编排决策）**：全部客观检查项已通过，该节点已自动置为 `{}` 并激活 `{}` 出口路由；请先执行 `zf flow status` 查看新就绪下游节点并继续推进，若审阅后不满意可随时执行 `zf node rework --target {node_key} --reason \"...\"` 要求返工。\n",
-                                    rep_out.node_status, rep_out.report.output
-                                )
+                                zf_contracts::prompts::Vars::new()
+                                    .set("node_status", rep_out.node_status.as_str())
+                                    .set("output", rep_out.report.output.as_str())
+                                    .set("node_key", node_key)
+                                    .section_line(
+                                        zf_contracts::prompts::TemplateFile::Notify,
+                                        "node_report_guidance_passed",
+                                    )
                             };
-                            let body = format!(
-                                "节点 `{}` 已通过 `zf node finish` 提交完成交付件（出口：`{}`）：{}\n\n{}{}{}{}",
-                                node_key,
-                                rep_out.report.output,
-                                rep_out.report.summary,
-                                escalation_note,
-                                completion_line,
-                                acceptance_sec,
-                                guidance,
-                            );
+                            let body = zf_contracts::prompts::Vars::new()
+                                .set("node_key", node_key)
+                                .set("output", rep_out.report.output.as_str())
+                                .set("summary", rep_out.report.summary.as_str())
+                                .set("escalation_note", escalation_note)
+                                .set("completion_line", completion_line)
+                                .set("acceptance_section", acceptance_sec)
+                                .set("guidance", guidance)
+                                .section(zf_contracts::prompts::TemplateFile::Notify, "node_report");
                             let mut report_meta = serde_json::json!({
                                 "source": "node_report",
                                 "exit_status": "completed",

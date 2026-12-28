@@ -103,6 +103,7 @@ nodes:
             model_id: None,
             resume_session_id: None,
             last_summary: None,
+            task_inputs_json: None,
             attempts: 1,
             rework_count: 0,
             human_turns: 0,

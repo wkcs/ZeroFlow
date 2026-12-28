@@ -105,6 +105,7 @@ pub fn prepare_exec_env(spec: ExecEnvSpec<'_>) -> Result<PreparedExecEnv, ExecEn
         rework_context: spec.rework_context,
         playbook_lessons: spec.playbook_lessons,
         is_resume,
+        session_reminders: spec.session_reminders,
     });
 
     // 4. 按 RuntimeCapability.supports_mcp 构造纯结构化 MCP Servers（zeroflow-ui 标 priority=true，第三方去重清洗）
