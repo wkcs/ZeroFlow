@@ -75,7 +75,12 @@ export function ListItem({
       onKeyDown={(e) => {
         if (disabled) return;
         onKeyDown?.(e as unknown as KeyboardEvent<HTMLDivElement>);
-        if (interactive && (e.key === "Enter" || e.key === " ")) {
+        // 仅当焦点在卡片自身时才把 Enter/Space 转为选中，避免拦截嵌套控件（开关、按钮）的键盘激活
+        if (
+          interactive &&
+          (e.key === "Enter" || e.key === " ") &&
+          e.target === e.currentTarget
+        ) {
           e.preventDefault();
           e.currentTarget.click();
         }
