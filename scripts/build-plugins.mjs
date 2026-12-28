@@ -7,11 +7,15 @@
  * 编译为共享库，按 ZPF 标准目录结构（`<plugin-name>/zpf.toml` + `lib/<cdylib>`）
  * 输出到 `target/zf-plugins/`（默认），并可选同步到 `$ZEROFLOW_HOME/plugins/`。
  *
+ * 本模块同时被 `scripts/package/package.mjs` 复用：打包安装包时按目标三元组构建全部普通插件
+ * （macOS Universal 会分别编译 arm64 / x64 并经 `lipo` 合并为同一动态库），再作为 Tauri 资源随安装包分发。
+ *
  * 用法示例：
  *   node scripts/build-plugins.mjs
  *   node scripts/build-plugins.mjs --release --sync-home
  *   node scripts/build-plugins.mjs --plugins zf-runtime-claude,zf-runtime-codex
  *   node scripts/build-plugins.mjs --target aarch64-apple-darwin --out-dir dist/zf-plugins
+ *   node scripts/build-plugins.mjs --release --target universal-apple-darwin
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
@@ -28,6 +32,9 @@ const CORE_CRATES = new Set([
   "zf-vcs-git",
   "zf-checker-builtin",
 ]);
+
+const UNIVERSAL_MACOS_TRIPLE = "universal-apple-darwin";
+const UNIVERSAL_MACOS_ARCHES = ["aarch64-apple-darwin", "x86_64-apple-darwin"];
 
 function parseArgs(argv) {
   const opts = {
@@ -56,7 +63,7 @@ function parseArgs(argv) {
       );
     } else if (arg === "-h" || arg === "--help") {
       console.log(
-        "用法: node scripts/build-plugins.mjs [--release] [--target <triple>] [--out-dir <dir>] [--plugins <a,b>] [--sync-home]"
+        "用法: node scripts/build-plugins.mjs [--release] [--target <triple|universal-apple-darwin>] [--out-dir <dir>] [--plugins <a,b>] [--sync-home]"
       );
       process.exit(0);
     }
@@ -154,73 +161,124 @@ function resolveUserPluginsDir() {
   return path.join(os.homedir(), ".zeroflow", "plugins");
 }
 
-function main() {
-  const opts = parseArgs(process.argv.slice(2));
-  const triple = opts.target || detectHostTriple();
-  const profileDir = opts.release ? "release" : "debug";
-  const plugins = discoverNormalPluginCrates(opts.onlyPlugins);
+/**
+ * 把用户传入的 target 解析为实际需要编译的架构三元组：
+ * 未指定时使用宿主三元组；macOS Universal 展开为 arm64 + x64 两个架构。
+ */
+export function resolveBuildTriples(target) {
+  if (!target) {
+    return [detectHostTriple()];
+  }
+  if (target === UNIVERSAL_MACOS_TRIPLE) {
+    return [...UNIVERSAL_MACOS_ARCHES];
+  }
+  return [target];
+}
+
+/**
+ * 构建全部普通插件并按 ZPF 标准目录结构暂存到 `outDir`。
+ *
+ * - `target` 为空时按宿主架构直接编译（不传 `--target`，产物位于 `target/<profile>/`）；
+ * - `universal-apple-darwin` 会逐架构编译并经 `lipo` 合并为同一动态库，清单中同时登记两个架构映射；
+ * - 返回每个插件的 `{ crateName, pluginName, pluginDir, libFile, libPath }`，供打包脚本做签名与归集。
+ */
+export function buildPlugins({ target = null, release = false, outDir, onlyPlugins = null } = {}) {
+  const triples = resolveBuildTriples(target);
+  const isUniversal = target === UNIVERSAL_MACOS_TRIPLE;
+  const profileDir = release ? "release" : "debug";
+  const plugins = discoverNormalPluginCrates(onlyPlugins);
 
   if (plugins.length === 0) {
-    console.error("未找到任何待构建的普通插件 crate");
-    process.exit(1);
+    throw new Error("未找到任何待构建的普通插件 crate");
   }
 
   console.log(
-    `[ZeroFlow Plugins] 开始构建 ${plugins.length} 个普通动态插件 (target=${triple}, profile=${profileDir})…`
+    `[ZeroFlow Plugins] 开始构建 ${plugins.length} 个普通动态插件 (target=${target || triples[0]}, profile=${profileDir})…`
   );
 
-  // 逐个构建动态库（单包开启 --features zpf_export，避免工作区多插件同时编译时导出符号冲突）
-  const targetBinDir = opts.target
-    ? path.join(repoRoot, "target", opts.target, profileDir)
-    : path.join(repoRoot, "target", profileDir);
+  fs.mkdirSync(outDir, { recursive: true });
 
-  fs.mkdirSync(opts.outDir, { recursive: true });
-
+  const results = [];
   for (const p of plugins) {
-    const cargoArgs = ["build", "-p", p.crateName, "--features", "zpf_export"];
-    if (opts.release) cargoArgs.push("--release");
-    if (opts.target) cargoArgs.push("--target", opts.target);
+    // 逐个构建动态库（单包开启 --features zpf_export，避免工作区多插件同时编译时导出符号冲突）
+    const builtLibs = triples.map((triple) => {
+      const cargoArgs = ["build", "-p", p.crateName, "--features", "zpf_export"];
+      if (release) cargoArgs.push("--release");
+      if (target) cargoArgs.push("--target", triple);
 
-    console.log(`  -> 编译 ${p.crateName} (${p.pluginName})`);
-    const res = spawnSync("cargo", cargoArgs, {
-      cwd: repoRoot,
-      stdio: "inherit",
+      console.log(`  -> 编译 ${p.crateName} (${p.pluginName}) [${triple}]`);
+      const res = spawnSync("cargo", cargoArgs, {
+        cwd: repoRoot,
+        stdio: "inherit",
+      });
+      if (res.status !== 0) {
+        throw new Error(`构建插件 ${p.crateName} 失败（退出码 ${res.status}）`);
+      }
+
+      const targetBinDir = target
+        ? path.join(repoRoot, "target", triple, profileDir)
+        : path.join(repoRoot, "target", profileDir);
+      const libFile = sharedLibFilename(p.crateName, triple);
+      const libPath = path.join(targetBinDir, libFile);
+      if (!fs.existsSync(libPath)) {
+        throw new Error(`未找到编译产物动态库: ${libPath}`);
+      }
+      return { triple, libPath };
     });
-    if (res.status !== 0) {
-      throw new Error(`构建插件 ${p.crateName} 失败（退出码 ${res.status}）`);
-    }
 
-    const libFile = sharedLibFilename(p.crateName, triple);
-    const builtLibPath = path.join(targetBinDir, libFile);
-    if (!fs.existsSync(builtLibPath)) {
-      throw new Error(`未找到编译产物动态库: ${builtLibPath}`);
-    }
-
-    const pluginOutDir = path.join(opts.outDir, p.pluginName);
+    // 两个架构的动态库文件名一致，Universal 产物沿用同一命名
+    const libFile = sharedLibFilename(p.crateName, triples[0]);
+    const pluginOutDir = path.join(outDir, p.pluginName);
     const libOutDir = path.join(pluginOutDir, "lib");
     fs.mkdirSync(libOutDir, { recursive: true });
-    fs.copyFileSync(builtLibPath, path.join(libOutDir, libFile));
+    const libOutPath = path.join(libOutDir, libFile);
+    if (isUniversal) {
+      execFileSync("lipo", ["-create", ...builtLibs.map((b) => b.libPath), "-output", libOutPath], {
+        stdio: "inherit",
+      });
+    } else {
+      fs.copyFileSync(builtLibs[0].libPath, libOutPath);
+    }
 
-    const manifestWithTarget = injectNativeTargetIntoZpfToml(
-      p.zpfContent,
-      triple,
-      `lib/${libFile}`
-    );
-    fs.writeFileSync(path.join(pluginOutDir, "zpf.toml"), manifestWithTarget, "utf8");
+    let manifest = p.zpfContent;
+    for (const { triple } of builtLibs) {
+      manifest = injectNativeTargetIntoZpfToml(manifest, triple, `lib/${libFile}`);
+    }
+    fs.writeFileSync(path.join(pluginOutDir, "zpf.toml"), manifest, "utf8");
+
+    results.push({
+      crateName: p.crateName,
+      pluginName: p.pluginName,
+      pluginDir: pluginOutDir,
+      libFile,
+      libPath: libOutPath,
+    });
   }
 
-  console.log(`[ZeroFlow Plugins] 已输出至 ${opts.outDir}`);
+  console.log(`[ZeroFlow Plugins] 已输出至 ${outDir}`);
+  return results;
+}
+
+function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  const results = buildPlugins({
+    target: opts.target,
+    release: opts.release,
+    outDir: opts.outDir,
+    onlyPlugins: opts.onlyPlugins,
+  });
 
   if (opts.syncHome) {
     const userDir = resolveUserPluginsDir();
     fs.mkdirSync(userDir, { recursive: true });
-    for (const p of plugins) {
-      const src = path.join(opts.outDir, p.pluginName);
-      const dst = path.join(userDir, p.pluginName);
-      copyDirRecursive(src, dst);
+    for (const r of results) {
+      copyDirRecursive(r.pluginDir, path.join(userDir, r.pluginName));
     }
-    console.log(`[ZeroFlow Plugins] 已同步 ${plugins.length} 个普通插件至 ${userDir}`);
+    console.log(`[ZeroFlow Plugins] 已同步 ${results.length} 个普通插件至 ${userDir}`);
   }
 }
 
-main();
+// 仅作为 CLI 直接执行时运行；被 package.mjs 导入时仅暴露构建函数
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
+}

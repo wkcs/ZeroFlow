@@ -6,8 +6,10 @@
  * 1. 校验本地工具链（rustc / cargo / yarn / cargo-tauri）与目标平台一致性；
  * 2. 编译对应目标架构的 `zf` CLI，并作为 Tauri externalBin sidecar 注入安装包；
  *    （macOS `universal-apple-darwin` 会自动编译 arm64 + x64 并通过 `lipo` 合并）
- * 3. 调用 `cargo tauri build` 构建前端、内嵌资产与三平台原生安装包；
- * 4. 归集所有安装包与独立 `zf` CLI 产物至输出目录，并生成 `SHA256SUMS.txt`。
+ * 3. 编译同一目标架构的全部普通动态插件（`plugins/` 下的运行时 / 市场 / 通知等 cdylib），
+ *    按 ZPF 目录结构作为 Tauri 资源注入安装包的 `zf-plugins/`，首次启动时由宿主自动同步到 `$ZEROFLOW_HOME/plugins/`；
+ * 4. 调用 `cargo tauri build` 构建前端、内嵌资产与三平台原生安装包；
+ * 5. 归集所有安装包与独立 `zf` CLI 产物至输出目录，并生成 `SHA256SUMS.txt`。
  */
 
 import { spawnSync } from "node:child_process";
@@ -17,14 +19,22 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
+import { buildPlugins } from "../build-plugins.mjs";
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const DESKTOP_DIR = path.join(REPO_ROOT, "apps", "desktop");
 const TAURI_DIR = path.join(DESKTOP_DIR, "src-tauri");
 const BINARIES_DIR = path.join(TAURI_DIR, "binaries");
+const RESOURCES_DIR = path.join(TAURI_DIR, "resources");
 const TAURI_CONF_PATH = path.join(TAURI_DIR, "tauri.conf.json");
 const BUNDLE_OVERLAY_PATH = path.join(TAURI_DIR, "tauri.bundle.conf.json");
+// 普通插件暂存目录与随附的 Tauri 资源叠加配置（均为打包期生成产物，已加入 .gitignore）
+const PLUGINS_STAGE_DIR = path.join(RESOURCES_DIR, "zf-plugins");
+const PLUGINS_OVERLAY_PATH = path.join(RESOURCES_DIR, "tauri.plugins.conf.json");
+// 安装包内插件目录名：与 zf-host `detect_bundled_plugins_dir` 的探测路径保持一致
+const BUNDLED_PLUGINS_DIR_NAME = "zf-plugins";
 
 const HOST_PLATFORM_MAP = {
   darwin: "macos",
@@ -63,6 +73,7 @@ function printHelp() {
   --out-dir <dir>                   产物归集目录（默认: release-artifacts）
   --version <semver>                临时覆盖安装包版本号（例如 CI 按 tag 构建）
   --no-sidecar                      不内嵌 zf CLI sidecar（仅打包桌面端本体）
+  --no-plugins                      不内嵌普通动态插件（运行时 / 市场 / 通知等 cdylib）
   --no-sign                         跳过代码签名（本地测试未配置证书时使用）
   --debug                           使用 debug 配置打包（默认 release）
   --ci                              启用 CI 非交互模式
@@ -84,6 +95,7 @@ function parseArgs(argv) {
     outDir: path.join(REPO_ROOT, "release-artifacts"),
     version: null,
     includeSidecar: true,
+    includePlugins: true,
     noSign: false,
     debug: false,
     ci: Boolean(process.env.CI),
@@ -122,6 +134,9 @@ function parseArgs(argv) {
         break;
       case "--no-sidecar":
         opts.includeSidecar = false;
+        break;
+      case "--no-plugins":
+        opts.includePlugins = false;
         break;
       case "--no-sign":
         opts.noSign = true;
@@ -268,6 +283,77 @@ function buildAndStageSidecar({ target, explicitTarget, hostTriple, profile, pla
   return builtPath;
 }
 
+/**
+ * 按目标架构编译全部普通动态插件，并以 ZPF 目录结构暂存到 `src-tauri/resources/zf-plugins/`。
+ * 每次打包前清空旧产物，避免已删除或改名插件残留进安装包。
+ */
+function buildAndStagePlugins({ target, explicitTarget, profile }) {
+  fs.rmSync(PLUGINS_STAGE_DIR, { recursive: true, force: true });
+  fs.mkdirSync(PLUGINS_STAGE_DIR, { recursive: true });
+  const results = buildPlugins({
+    // 未显式指定 target 时按宿主架构直接编译，与 sidecar 的处理方式保持一致
+    target: explicitTarget ? target : null,
+    release: profile === "release",
+    outDir: PLUGINS_STAGE_DIR,
+  });
+  console.log(`已暂存 ${results.length} 个普通插件: ${path.relative(REPO_ROOT, PLUGINS_STAGE_DIR)}`);
+  return results;
+}
+
+/**
+ * macOS 启用代码签名时预先签名插件动态库。
+ *
+ * Tauri 只签名可执行文件与 `Contents/Frameworks/`，不会单独签名 `Contents/Resources/` 下的动态库；
+ * 若仅保留链接器生成的 ad-hoc 签名，Developer ID 签名安装包在公证阶段会因动态库缺少有效签名而失败。
+ * 仅当签名身份已存在于当前可用钥匙串时执行；证书导入流程（`APPLE_CERTIFICATE`）在 `cargo tauri build` 内部才建立临时钥匙串，此处无法提前签名。
+ */
+function preSignPluginDylibs(pluginResults) {
+  if (process.platform !== "darwin" || pluginResults.length === 0) {
+    return;
+  }
+  const identity = (process.env.APPLE_SIGNING_IDENTITY || "").trim();
+  const hasCertificate = Boolean((process.env.APPLE_CERTIFICATE || "").trim());
+  if (!identity && !hasCertificate) {
+    // 未配置任何签名凭据：产物为未签名安装包，动态库保留 ad-hoc 签名即可
+    return;
+  }
+  if (!identity) {
+    console.warn(
+      "警告: 检测到 APPLE_CERTIFICATE 但未配置 APPLE_SIGNING_IDENTITY，无法预签名插件动态库；启用公证时请同时配置签名身份"
+    );
+    return;
+  }
+  const listed = spawnSync("security", ["find-identity", "-v", "-p", "codesigning"], {
+    encoding: "utf8",
+  });
+  if (listed.status !== 0 || !listed.stdout.includes(identity)) {
+    console.warn(
+      `警告: 当前可用钥匙串中未找到签名身份 \"${identity}\"，已跳过插件动态库预签名；公证可能因动态库缺少 Developer ID 签名而失败`
+    );
+    return;
+  }
+  for (const plugin of pluginResults) {
+    console.log(`  -> 签名 ${path.relative(PLUGINS_STAGE_DIR, plugin.libPath)}`);
+    runCommand("codesign", ["--force", "--sign", identity, plugin.libPath]);
+  }
+}
+
+/**
+ * 生成把暂存插件映射进安装包 `zf-plugins/` 的 Tauri 资源叠加配置。
+ * 源路径使用绝对路径，避免依赖 cargo-tauri 解析相对资源路径时的工作目录。
+ */
+function writePluginsOverlay() {
+  const overlay = {
+    bundle: {
+      resources: {
+        [`${PLUGINS_STAGE_DIR}${path.sep}`]: `${BUNDLED_PLUGINS_DIR_NAME}/`,
+      },
+    },
+  };
+  fs.writeFileSync(PLUGINS_OVERLAY_PATH, `${JSON.stringify(overlay, null, 2)}\n`, "utf8");
+  return PLUGINS_OVERLAY_PATH;
+}
+
 function sha256File(filePath) {
   const hash = createHash("sha256");
   hash.update(fs.readFileSync(filePath));
@@ -389,6 +475,7 @@ function main() {
   console.log(`目标架构: ${resolvedTarget}`);
   console.log(`构建模式: ${profile}`);
   console.log(`内嵌 zf:  ${opts.includeSidecar ? "是" : "否"}`);
+  console.log(`内嵌插件: ${opts.includePlugins ? "是" : "否"}`);
   console.log(`输出目录: ${path.relative(REPO_ROOT, opts.outDir)}`);
 
   let cliBinaryPath = null;
@@ -403,10 +490,27 @@ function main() {
     });
   }
 
-  console.log("\n=== 3. 构建前端与原生安装包 (cargo tauri build) ===");
+  let pluginsOverlayPath = null;
+  if (opts.includePlugins) {
+    console.log("\n=== 3. 编译并注入普通动态插件 (zf-plugins) ===");
+    const pluginResults = buildAndStagePlugins({
+      target: resolvedTarget,
+      explicitTarget,
+      profile,
+    });
+    if (!opts.noSign) {
+      preSignPluginDylibs(pluginResults);
+    }
+    pluginsOverlayPath = writePluginsOverlay();
+  }
+
+  console.log("\n=== 4. 构建前端与原生安装包 (cargo tauri build) ===");
   const tauriArgs = ["tauri", "build"];
   if (opts.includeSidecar) {
     tauriArgs.push("--config", BUNDLE_OVERLAY_PATH);
+  }
+  if (pluginsOverlayPath) {
+    tauriArgs.push("--config", pluginsOverlayPath);
   }
   if (opts.version) {
     tauriArgs.push("--config", JSON.stringify({ version: opts.version }));
@@ -434,7 +538,7 @@ function main() {
 
   runCommand("cargo", tauriArgs, { cwd: DESKTOP_DIR, env: buildEnv });
 
-  console.log("\n=== 4. 归集安装包与生成 SHA-256 校验文件 ===");
+  console.log("\n=== 5. 归集安装包与生成 SHA-256 校验文件 ===");
   const bundleDir = explicitTarget
     ? path.join(REPO_ROOT, "target", resolvedTarget, profile, "bundle")
     : path.join(REPO_ROOT, "target", profile, "bundle");

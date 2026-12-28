@@ -9,4 +9,6 @@ dist/
 Thumbs.db
 apps/desktop/src-tauri/target
 apps/desktop/src-tauri/binaries/
+# 打包脚本生成的普通插件暂存目录与 Tauri 资源叠加配置
+apps/desktop/src-tauri/resources/
 release-artifacts/
