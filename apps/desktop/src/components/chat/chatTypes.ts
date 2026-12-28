@@ -126,6 +126,27 @@ export function inferToolKind(name: string): ToolKind {
   return "command";
 }
 
+/**
+ * 合并本地乐观用户消息与已落盘记录：发送后端会在回合进行期间先落盘用户消息并触发刷新，
+ * 一旦真实记录（ID 大于发送时刻的锚点）到达，就不再渲染乐观消息，避免同一条消息重复显示。
+ */
+export function mergeOptimisticHumanMessage(
+  persisted: TranscriptItemRecord[],
+  optimistic: TranscriptItemRecord | null,
+  anchorId: number
+): TranscriptItemRecord[] {
+  if (!optimistic) return persisted;
+  const persistedHumanArrived = persisted.some(
+    (m) => m.role === "human" && m.id > anchorId
+  );
+  return persistedHumanArrived ? persisted : [...persisted, optimistic];
+}
+
+/** 计算发送时刻已有记录的最大 ID，作为乐观消息去重锚点。 */
+export function latestTranscriptId(items: TranscriptItemRecord[]): number {
+  return items.reduce((maxId, m) => (m.id > maxId ? m.id : maxId), 0);
+}
+
 export interface ChatAttachment {
   id: string;
   name: string;

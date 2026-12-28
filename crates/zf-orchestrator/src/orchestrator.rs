@@ -49,8 +49,9 @@ use crate::session_binding::{
     SessionLaunchDecision,
 };
 use crate::session_handoff::{
-    build_handoff_payload, normalize_orchestrator_transcript, normalize_subagent_transcript,
-    BuildHandoffInput, PreparedHandoffPayload,
+    build_handoff_payload, build_plain_chat_handoff_block, normalize_orchestrator_transcript,
+    normalize_subagent_transcript, BuildHandoffInput, ManifestHandoffInfo, PreparedHandoffPayload,
+    PLAIN_CHAT_HANDOFF_MAX_BYTES,
 };
 use crate::watchdog::{drain_events_with_watchdog_cancelable, WatchdogError};
 
@@ -327,6 +328,17 @@ struct PreparedScopeLaunch {
     decision: SessionLaunchDecision,
     resume_session_id: Option<String>,
     handoff: Option<PreparedHandoffPayload>,
+}
+
+/// 会话启动时跨运行时交接内容的装配模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopeHandoffMode {
+    /// 不携带任何历史上下文（如原生 `/compact` 等必须原样透传的指令）
+    None,
+    /// 工作流编排交接：状态头 + 配对工具证据 + 对话正文 + 快照文件（ZeroFlow 安全外壳）
+    Orchestrator,
+    /// 普通对话交接：仅携带此前对话的用户/助手正文，不注入任何 ZeroFlow 协议文本
+    PlainChat,
 }
 
 /// `run_runtime_target_once` 失败时的内部结构，携带零副作用判定标记以决定是否触发单次降级重试。
@@ -1468,12 +1480,15 @@ impl OrchestratorService {
         to_runtime: &str,
         to_model: Option<&str>,
         reason: HandoffReason,
+        carried_context: bool,
     ) -> Result<TranscriptItemRecord, OrchestratorError> {
         let store = self.engine.store();
         let from_label = from_runtime.unwrap_or("上一运行时");
-        let content = format!(
-            "已从 `{from_label}` 切换至 `{to_runtime}`（已自动承接历史上下文）"
-        );
+        let content = if carried_context {
+            format!("已从 `{from_label}` 切换至 `{to_runtime}`（已自动承接历史上下文）")
+        } else {
+            format!("已从 `{from_label}` 切换至 `{to_runtime}`（未携带历史上下文，将以全新上下文开始）")
+        };
         let rec = store.append_transcript_item(&NewTranscriptItem {
             flow_id,
             channel,
@@ -1490,7 +1505,7 @@ impl OrchestratorService {
                     "to_runtime": to_runtime,
                     "to_model": to_model,
                     "reason": reason.as_str(),
-                    "carried_context": true,
+                    "carried_context": carried_context,
                 }
             }),
         })?;
@@ -1552,7 +1567,7 @@ impl OrchestratorService {
         default_reason: HandoffReason,
         state_header: Option<&str>,
         allow_divider: bool,
-        allow_handoff: bool,
+        handoff_mode: ScopeHandoffMode,
         exclude_from_transcript_id: Option<i64>,
     ) -> Result<PreparedScopeLaunch, OrchestratorError> {
         let store = self.engine.store();
@@ -1608,6 +1623,38 @@ impl OrchestratorService {
                 reason,
                 should_write_divider,
             } => {
+                let handoff = match handoff_mode {
+                    ScopeHandoffMode::None => None,
+                    ScopeHandoffMode::Orchestrator => build_handoff_payload(&BuildHandoffInput {
+                        mode: "cross_runtime_handoff",
+                        from_runtime: from_runtime.as_deref(),
+                        to_runtime: target_runtime,
+                        reason,
+                        state_header,
+                        turns: &turns,
+                        allow_snapshot_file: true,
+                    }),
+                    ScopeHandoffMode::PlainChat => build_plain_chat_handoff_block(
+                        &turns,
+                        from_runtime.as_deref(),
+                        PLAIN_CHAT_HANDOFF_MAX_BYTES,
+                    )
+                    .map(|inline_template| PreparedHandoffPayload {
+                        inline_template,
+                        snapshot_markdown: None,
+                        manifest_info: ManifestHandoffInfo {
+                            mode: "plain_chat_handoff".into(),
+                            from_runtime: from_runtime.clone(),
+                            reason: reason.as_str().into(),
+                            inline_bytes: 0,
+                            tool_evidence_count: 0,
+                            truncated: false,
+                            snapshot_path: None,
+                        },
+                    }),
+                };
+
+                // 分割线如实反映本轮是否真正携带了历史上下文
                 if allow_divider && should_write_divider {
                     let _ = self.append_runtime_switch_divider(
                         flow_id,
@@ -1619,6 +1666,7 @@ impl OrchestratorService {
                         target_runtime,
                         target_model,
                         reason,
+                        handoff.is_some(),
                     );
                     let marked = apply_mark_divider_written(
                         binding,
@@ -1632,20 +1680,6 @@ impl OrchestratorService {
                     );
                     let _ = store.upsert_session_runtime_binding(&marked);
                 }
-
-                let handoff = if allow_handoff {
-                    build_handoff_payload(&BuildHandoffInput {
-                        mode: "cross_runtime_handoff",
-                        from_runtime: from_runtime.as_deref(),
-                        to_runtime: target_runtime,
-                        reason,
-                        state_header,
-                        turns: &turns,
-                        allow_snapshot_file: true,
-                    })
-                } else {
-                    None
-                };
 
                 Ok(PreparedScopeLaunch {
                     decision,
@@ -2107,6 +2141,8 @@ impl OrchestratorService {
     /// 复用主编排通道的 transcript、会话绑定（原生 resume / 跨运行时切换分割线）、
     /// 活跃会话注册（停止、回合内追加消息）与流式 delta 事件，前端无需区分渲染管线；
     /// 除 `/clear`（ZeroFlow 本地新会话）外，所有斜杠指令均原样透传给底层 Runtime。
+    /// 同一运行时内通过原生会话续接上下文；仅在跨运行时切换或原生会话失效降级冷启动时，
+    /// 才把此前对话的用户/助手正文作为上下文一并携带（不注入任何 ZeroFlow 协议文本）。
     #[allow(clippy::too_many_arguments)]
     pub async fn chat_with_plain_runtime(
         &self,
@@ -2186,9 +2222,20 @@ impl OrchestratorService {
             HandoffReason::ManualSwitch,
             None,
             true,
-            false,
+            ScopeHandoffMode::PlainChat,
             None,
         )?;
+        // 跨运行时切换：仅携带此前对话正文作为上下文（不注入任何 ZeroFlow 协议文本）
+        let cross_runtime_handoff = launch.handoff.as_ref().map(|h| h.inline_template.clone());
+        // 原生会话失效降级为冷启动时同样需要携带此前对话正文，按本轮消息之前的历史预先计算
+        let (prior_turns, _) = normalize_orchestrator_transcript(
+            &store.list_transcript_items(flow_id, Some("orchestrator"), None)?,
+        );
+        let fallback_handoff = build_plain_chat_handoff_block(
+            &prior_turns,
+            Some(rt_id.as_str()),
+            PLAIN_CHAT_HANDOFF_MAX_BYTES,
+        );
 
         let slash_cmd = trimmed_msg
             .starts_with('/')
@@ -2252,29 +2299,36 @@ impl OrchestratorService {
                 value: value.clone(),
             })
             .collect();
-        let build_exec_req = |resume_sid: Option<String>| ExecRequest {
-            cwd: self.engine.workspace_root().display().to_string(),
-            stage_dir: stage_dir.display().to_string(),
-            model: model.clone().unwrap_or_default(),
-            reasoning_effort: effort.clone(),
-            binary_path: rt_cfg.binary_path.clone(),
-            extra_args: rt_cfg.extra_args.clone(),
-            // 纯原生：不注入任何系统提示词、Skill、Hook 或 MCP，工具策略不附加任何限制
-            system_prompt: String::new(),
-            prompt: prompt_text.clone(),
-            attachments: runtime_atts.clone(),
-            env: env.clone(),
-            mcp_servers: Vec::new(),
-            hooks: Vec::new(),
-            skill_roots: Vec::new(),
-            tool_policy: ToolPolicySpec {
-                allow_shell: true,
-                allow_file_write: true,
-                allowed_tools: Vec::new(),
-                disallowed_tools: Vec::new(),
-                zf_bin_path: String::new(),
-            },
-            resume_session_id: resume_sid,
+        let build_exec_req = |resume_sid: Option<String>, handoff: Option<&str>| {
+            // 交接块（如有）置于用户消息之前，其余内容均为用户原文与中性附件清单
+            let prompt = match handoff {
+                Some(block) if !block.trim().is_empty() => format!("{block}\n\n{prompt_text}"),
+                _ => prompt_text.clone(),
+            };
+            ExecRequest {
+                cwd: self.engine.workspace_root().display().to_string(),
+                stage_dir: stage_dir.display().to_string(),
+                model: model.clone().unwrap_or_default(),
+                reasoning_effort: effort.clone(),
+                binary_path: rt_cfg.binary_path.clone(),
+                extra_args: rt_cfg.extra_args.clone(),
+                // 纯原生：不注入任何系统提示词、Skill、Hook 或 MCP，工具策略不附加任何限制
+                system_prompt: String::new(),
+                prompt,
+                attachments: runtime_atts.clone(),
+                env: env.clone(),
+                mcp_servers: Vec::new(),
+                hooks: Vec::new(),
+                skill_roots: Vec::new(),
+                tool_policy: ToolPolicySpec {
+                    allow_shell: true,
+                    allow_file_write: true,
+                    allowed_tools: Vec::new(),
+                    disallowed_tools: Vec::new(),
+                    zf_bin_path: String::new(),
+                },
+                resume_session_id: resume_sid,
+            }
         };
 
         let turn_lock = self.session_turn_lock(&format!("_plain_chat:{flow_id}"));
@@ -2304,8 +2358,9 @@ impl OrchestratorService {
             });
         }
 
-        // 最多尝试 2 次：原生 resume 失败且零副作用时，作废失效句柄并冷启动重试
+        // 最多尝试 2 次：原生 resume 失败且零副作用时，作废失效句柄并携带此前对话正文冷启动重试
         let mut used_resume_sid = launch.resume_session_id.clone();
+        let mut active_handoff = cross_runtime_handoff.clone();
         let mut attempt_idx = 0usize;
         let mut outcome: Option<Result<PlainChatRunOutcome, String>> = None;
         while attempt_idx < 2 {
@@ -2316,7 +2371,7 @@ impl OrchestratorService {
                     flow_id,
                     &rt_id,
                     model.as_deref(),
-                    build_exec_req(used_resume_sid.clone()),
+                    build_exec_req(used_resume_sid.clone(), active_handoff.as_deref()),
                     on_delta.clone(),
                 )
                 .await;
@@ -2336,14 +2391,27 @@ impl OrchestratorService {
                 }
             };
             if is_retryable_failure && attempt_idx < 2 {
-                // 作废失效的原生会话句柄后冷启动重试
+                // 作废失效的原生会话句柄后冷启动重试；分割线如实说明是否携带了历史上下文
                 if let Ok(Some(mut binding)) = store.get_session_runtime_binding(flow_id, "_orchestrator") {
                     if apply_invalidate_runtime_handle(&mut binding, &rt_id) {
                         let _ = store.upsert_session_runtime_binding(&binding);
                     }
                 }
                 let _ = store.update_flow_orchestrator_session(flow_id, None);
+                let _ = self.append_runtime_switch_divider(
+                    flow_id,
+                    "orchestrator",
+                    None,
+                    1,
+                    Some(rt_id.as_str()),
+                    model.as_deref(),
+                    &rt_id,
+                    model.as_deref(),
+                    HandoffReason::NativeResumeFailed,
+                    fallback_handoff.is_some(),
+                );
                 used_resume_sid = None;
+                active_handoff = fallback_handoff.clone();
                 outcome = Some(attempt);
                 continue;
             }
@@ -3144,7 +3212,11 @@ impl OrchestratorService {
                 HandoffReason::ManualSwitch,
                 state_header.as_deref(),
                 !is_provider_cmd && !is_compact_cmd,
-                !is_provider_cmd && !is_compact_cmd,
+                if !is_provider_cmd && !is_compact_cmd {
+                    ScopeHandoffMode::Orchestrator
+                } else {
+                    ScopeHandoffMode::None
+                },
                 None,
             )?)
         } else {
@@ -4255,7 +4327,7 @@ impl OrchestratorService {
                 default_reason,
                 node_state_header.as_deref(),
                 true,
-                true,
+                ScopeHandoffMode::Orchestrator,
                 trace_transcript_id,
             )?;
             match self
@@ -5362,7 +5434,7 @@ impl OrchestratorService {
                         HandoffReason::ManualSwitch,
                         state_header.as_deref(),
                         true,
-                        true,
+                        ScopeHandoffMode::Orchestrator,
                         Some(tool_item.id),
                     ) {
                         Ok(l) => l,
@@ -7159,7 +7231,7 @@ impl OrchestratorService {
                 HandoffReason::ManualSwitch,
                 state_header.as_deref(),
                 true,
-                true,
+                ScopeHandoffMode::Orchestrator,
                 incoming_orch_item_id,
             )
             .unwrap_or(PreparedScopeLaunch {
@@ -8029,6 +8101,7 @@ impl OrchestratorService {
                     &target.eff.runtime,
                     target.eff.model.as_deref(),
                     HandoffReason::NativeResumeFailed,
+                    target.handoff.is_some(),
                 );
 
                 // 5. 重建双轨交接包，清零 resume_session_id 后单次重试

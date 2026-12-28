@@ -50,6 +50,8 @@ import {
   type UndoAssistantPayload,
 } from "../components/chat/MessagesTimeline";
 import {
+  latestTranscriptId,
+  mergeOptimisticHumanMessage,
   type AgentStreamDeltaPayload,
   type ChatAttachment,
   type LiveStreamingTurn,
@@ -1044,10 +1046,7 @@ export function FlowDetailView({
       interruptedByUserRef.current = false;
       const cleanMessage = (text || (slashCommand ?? "")).trim();
       const uploads = toAttachmentUploads(attachments);
-      optimisticAnchorIdRef.current = orchMessages.reduce(
-        (maxId, m) => (m.id > maxId ? m.id : maxId),
-        0
-      );
+      optimisticAnchorIdRef.current = latestTranscriptId(orchMessages);
 
       setOptimisticHuman({
         id: -Date.now(),
@@ -1732,17 +1731,10 @@ export function FlowDetailView({
     [openNodeTraceTab]
   );
 
-  const displayedOrchMessages = useMemo(() => {
-    const persistedHumanArrived = Boolean(
-      optimisticHuman &&
-        orchMessages.some(
-          (m) => m.role === "human" && m.id > optimisticAnchorIdRef.current
-        )
-    );
-    return optimisticHuman && !persistedHumanArrived
-      ? [...orchMessages, optimisticHuman]
-      : orchMessages;
-  }, [orchMessages, optimisticHuman]);
+  const displayedOrchMessages = useMemo(
+    () => mergeOptimisticHumanMessage(orchMessages, optimisticHuman, optimisticAnchorIdRef.current),
+    [orchMessages, optimisticHuman]
+  );
 
   const flowResilienceState = useMemo<{
     autonomy: AutonomyProfile;

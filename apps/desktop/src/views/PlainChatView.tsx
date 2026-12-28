@@ -11,6 +11,8 @@ import {
   isOrchestratorDelta,
 } from "../components/chat/liveTurnDelta";
 import {
+  latestTranscriptId,
+  mergeOptimisticHumanMessage,
   type AgentStreamDeltaPayload,
   type ChatAttachment,
   type LiveStreamingTurn,
@@ -85,6 +87,8 @@ export function PlainChatView({
   const sendingChatRef = useRef(false);
   const stoppingRef = useRef(false);
   const runtimeChoiceInitedRef = useRef(false);
+  // 发送时已有记录的最大 ID：用于识别真实落盘的用户消息是否已到达，避免与乐观消息重复渲染
+  const optimisticAnchorIdRef = useRef(0);
 
   const cancelPendingDeltaFrame = useCallback(() => {
     if (rafIdRef.current !== null) {
@@ -307,6 +311,7 @@ export function PlainChatView({
       interruptedByUserRef.current = false;
       const cleanMessage = (text || (slashCommand ?? "")).trim();
       const uploads = toAttachmentUploads(attachments);
+      optimisticAnchorIdRef.current = latestTranscriptId(messages);
       setOptimisticHuman({
         id: -Date.now(),
         flow_id: flowId,
@@ -380,7 +385,7 @@ export function PlainChatView({
         }
       }
     },
-    [workspaceId, flowId, runtimeChoice, modelChoice, effortChoice, loadAll, loadRuntimeCommands, clearLiveState]
+    [workspaceId, flowId, runtimeChoice, modelChoice, effortChoice, loadAll, loadRuntimeCommands, clearLiveState, messages]
   );
 
   // 回合结束后自动发送排队消息
@@ -585,8 +590,9 @@ export function PlainChatView({
     return rt?.scan?.models.find((m) => m.id === modelChoice)?.display_name ?? modelChoice;
   }, [modelChoice, runtimeChoice, runtimeConfigs]);
 
+  // 真实落盘的用户消息一旦到达（ID 大于发送时锚点），即不再渲染本地乐观消息，避免同一消息重复显示
   const displayedMessages = useMemo(
-    () => (optimisticHuman ? [...messages, optimisticHuman] : messages),
+    () => mergeOptimisticHumanMessage(messages, optimisticHuman, optimisticAnchorIdRef.current),
     [messages, optimisticHuman]
   );
 
