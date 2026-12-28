@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { MessageSquare } from "lucide-react";
+import { MessageSquare, PanelRightOpen } from "lucide-react";
 import { api, subscribeTauriEvent } from "../api";
+import { BrowserNewTabPane } from "../components/browser/BrowserNewTabPane";
+import {
+  ContentBrowserPane,
+  ContentBrowserTabBar,
+} from "../components/browser/ContentBrowserPane";
+import { useContentBrowserTabs, useSplitPaneWidth } from "../components/browser/useContentBrowserTabs";
+import { WorkspaceFileTreePane } from "../components/browser/WorkspaceFileTreePane";
+import { WorkspaceFileViewerPane } from "../components/browser/WorkspaceFileViewerPane";
+import { WorkspaceTerminalPane } from "../components/browser/WorkspaceTerminalPane";
 import { ChatComposer } from "../components/chat/ChatComposer";
 import {
   MessagesTimeline,
@@ -22,6 +31,7 @@ import {
 import { isSkillReloadCommand } from "../components/chat/composerSlashSearch";
 import {
   Badge,
+  Button,
   HorizontalScrollStrip,
   StatusBadge,
   TitlebarPortal,
@@ -36,6 +46,7 @@ import type {
   TranscriptItemRecord,
   WorkspaceRecord,
 } from "../types";
+import type { ContentBrowserTab } from "../components/browser/browserTypes";
 import { getSessionDisplayTitle } from "../utils/sessionTitle";
 import { resolveRuntimeDisplayName } from "../utils/runtimeDisplay";
 
@@ -49,9 +60,20 @@ interface Props {
   onOpenSettings?: () => void;
 }
 
+const RIGHT_PANE_WIDTH_STORAGE_KEY = "zeroflow.plainChat.browserWidth.v1";
+const DEFAULT_RIGHT_PANE_WIDTH = 480;
+const MIN_CENTER_PANE_WIDTH = 360;
+const MIN_RIGHT_PANE_WIDTH = 320;
+
+/** 普通对话默认打开的内容浏览器标签：仅工作区文件（画布、交付件等工作流特有面板不开放） */
+function createPlainChatBrowserTabs(): ContentBrowserTab[] {
+  return [{ id: "core:files", kind: "files", title: "文件" }];
+}
+
 /**
- * 非工作流模式「普通对话」页：单栏对话视图，直接把用户消息透传给所选运行时的原生能力，
+ * 非工作流模式「普通对话」页：直接把用户消息透传给所选运行时的原生能力，
  * 不附加任何 Agent、Skill、Hook 或 MCP；复用主编排通道的 transcript、流式 delta 与会话事件。
+ * 右侧内容浏览器仅开放工作区文件与终端（不含画布、交付件、节点轨迹等工作流特有面板）。
  */
 export function PlainChatView({
   workspaceId,
@@ -64,6 +86,25 @@ export function PlainChatView({
 }: Props) {
   const [detail, setDetail] = useState<FlowDetail | null>(null);
   const [messages, setMessages] = useState<TranscriptItemRecord[]>([]);
+  // 右侧内容浏览器（仅工作区文件 / 终端），宽度与标签状态均按会话独立
+  const browser = useContentBrowserTabs({
+    namespace: flowId,
+    initialTabs: createPlainChatBrowserTabs(),
+    initialActiveId: "core:files",
+  });
+  const {
+    splitContainerRef,
+    effectiveRightPaneWidth,
+    isResizing,
+    startResize,
+    handleResizerKeyDown,
+    resetWidth,
+  } = useSplitPaneWidth({
+      storageKey: RIGHT_PANE_WIDTH_STORAGE_KEY,
+      defaultWidth: DEFAULT_RIGHT_PANE_WIDTH,
+      minWidth: MIN_RIGHT_PANE_WIDTH,
+      minCenterWidth: MIN_CENTER_PANE_WIDTH,
+    });
   const [optimisticHuman, setOptimisticHuman] = useState<TranscriptItemRecord | null>(null);
   const [liveTurn, setLiveTurn] = useState<LiveStreamingTurn | null>(null);
   const [queuedMessages, setQueuedMessages] = useState<QueuedFollowupItem[]>([]);
@@ -596,97 +637,242 @@ export function PlainChatView({
     [messages, optimisticHuman]
   );
 
+  const showChatPane = !browser.browserOpen || !browser.browserMaximized;
+
+  const renderBrowserTabContent = (tabItem: ContentBrowserTab, tabActive: boolean) => {
+    switch (tabItem.kind) {
+      case "files":
+        return (
+          <WorkspaceFileTreePane
+            key={activeWorkspace?.root_path ?? "empty"}
+            rootPath={activeWorkspace?.root_path ?? ""}
+            workspaceName={activeWorkspace?.name ?? "workspace"}
+            activeFilePath={
+              browser.browserTabs.find((t) => t.id === browser.activeBrowserTabId)?.filePath ?? null
+            }
+            onOpenFile={browser.openFileTab}
+          />
+        );
+      case "file":
+        return (
+          <WorkspaceFileViewerPane
+            filePath={tabItem.filePath ?? ""}
+            relPath={tabItem.relPath ?? tabItem.title}
+            workspaceName={activeWorkspace?.name ?? "workspace"}
+          />
+        );
+      case "terminal":
+        return (
+          <WorkspaceTerminalPane
+            sessionId={tabItem.sessionId ?? `term:${flowId}:1`}
+            initialCwd={activeWorkspace?.root_path ?? ""}
+            isActive={isVisible && browser.browserOpen && tabActive}
+            onNewTerminal={browser.addTerminalTab}
+          />
+        );
+      case "newtab":
+        return (
+          <BrowserNewTabPane
+            rootPath={activeWorkspace?.root_path ?? ""}
+            artifactCount={0}
+            coreTabKinds={["files", "terminal"]}
+            onOpenCoreTab={(kind) => browser.replaceNewTabOrOpen(tabItem.id, { mode: "core", kind })}
+            onOpenTraceNode={() => {}}
+            onOpenFile={(filePath, relPath) =>
+              browser.replaceNewTabOrOpen(tabItem.id, { mode: "file", filePath, relPath })
+            }
+          />
+        );
+      default:
+        return null;
+    }
+  };
+
   return (
-    <div className="zf-flow-shell zf-plain-chat-shell">
-      {/* 顶栏：会话类型、标题与生成状态（融入原生窗口顶栏） */}
+    <div
+      ref={splitContainerRef}
+      className={`zf-flow-shell zf-plain-chat-shell ${isResizing ? "is-resizing" : ""}`.trim()}
+    >
+      {/* 顶栏：会话类型、标题与生成状态（左）+ 内容浏览器标签栏（右），融入原生窗口顶栏 */}
       <TitlebarPortal active={isVisible}>
         <div className="zf-titlebar-flow-bar" data-tauri-drag-region>
-          <div className="zf-titlebar-flow-chat zf-plain-chat-titlebar" data-tauri-drag-region>
-            <HorizontalScrollStrip
-              className="zf-titlebar-flow-chat-strip"
-              trackClassName="zf-titlebar-flow-chat-track"
-              ariaLabel="普通对话顶栏状态栏"
-            >
-              <div className="zf-flow-chat-header-left" data-tauri-drag-region>
-                <MessageSquare
-                  size={15}
-                  strokeWidth={1.5}
-                  style={{ flexShrink: 0, color: "var(--zf-text-secondary)" }}
-                />
-                <strong className="zf-truncate zf-flow-chat-title" title={title}>
-                  {title}
-                </strong>
-                <Badge variant="neutral">普通对话</Badge>
-                {isBusy ? (
-                  <StatusBadge status="running" />
-                ) : (
-                  <span className="zf-mono zf-text-xs zf-text-muted zf-truncate">
-                    {runtimeLabel}
-                    {modelLabel ? ` · ${modelLabel}` : ""}
+          {showChatPane && (
+            <div className="zf-titlebar-flow-chat" data-tauri-drag-region>
+              <HorizontalScrollStrip
+                className="zf-titlebar-flow-chat-strip"
+                trackClassName="zf-titlebar-flow-chat-track"
+                ariaLabel="普通对话顶栏状态栏"
+              >
+                <div className="zf-flow-chat-header-left" data-tauri-drag-region>
+                  <MessageSquare
+                    size={15}
+                    strokeWidth={1.5}
+                    style={{ flexShrink: 0, color: "var(--zf-text-secondary)" }}
+                  />
+                  <strong className="zf-truncate zf-flow-chat-title" title={title}>
+                    {title}
+                  </strong>
+                  <Badge variant="neutral">普通对话</Badge>
+                  {isBusy ? (
+                    <StatusBadge status="running" />
+                  ) : (
+                    <span className="zf-mono zf-text-xs zf-text-muted zf-truncate">
+                      {runtimeLabel}
+                      {modelLabel ? ` · ${modelLabel}` : ""}
+                    </span>
+                  )}
+                </div>
+              </HorizontalScrollStrip>
+
+              <div className="zf-flow-chat-header-right" data-tauri-drag-region>
+                {activeWorkspace?.name ? (
+                  <span
+                    className="zf-text-xs zf-text-muted zf-truncate"
+                    title={`工作目录：${activeWorkspace.root_path}`}
+                    data-tauri-drag-region
+                  >
+                    {activeWorkspace.name}
                   </span>
+                ) : null}
+                {!browser.browserOpen && (
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    title="打开文件浏览器"
+                    aria-label="打开文件浏览器"
+                    onClick={() => browser.setBrowserOpen(true)}
+                  >
+                    <PanelRightOpen size={14} strokeWidth={1.6} />
+                  </Button>
                 )}
               </div>
-            </HorizontalScrollStrip>
-            <div className="zf-flow-chat-header-right" data-tauri-drag-region>
-              {activeWorkspace?.name ? (
-                <span
-                  className="zf-text-xs zf-text-muted zf-truncate"
-                  title={`工作目录：${activeWorkspace.root_path}`}
-                  data-tauri-drag-region
-                >
-                  {activeWorkspace.name}
-                </span>
-              ) : null}
             </div>
-          </div>
+          )}
+
+          {browser.browserOpen && (
+            <div
+              className="zf-titlebar-flow-browser"
+              data-tauri-drag-region
+              style={
+                browser.browserMaximized
+                  ? { flex: "1 1 0", minWidth: 0 }
+                  : { flex: `0 0 ${effectiveRightPaneWidth}px`, width: effectiveRightPaneWidth }
+              }
+            >
+              <ContentBrowserTabBar
+                tabs={browser.browserTabs}
+                activeTabId={browser.activeBrowserTabId}
+                maximized={browser.browserMaximized}
+                onActivateTab={browser.activateTab}
+                onCloseTab={browser.closeTab}
+                onCloseOtherTabs={browser.closeOtherTabs}
+                onCloseRightTabs={browser.closeRightTabs}
+                onAddNewTab={browser.addNewTab}
+                onToggleMaximize={() => browser.setBrowserMaximized((prev) => !prev)}
+                onCollapse={() => {
+                  browser.setBrowserMaximized(false);
+                  browser.setBrowserOpen(false);
+                }}
+              />
+            </div>
+          )}
         </div>
       </TitlebarPortal>
 
-      {/* 单栏对话主区域 */}
-      <section className="zf-flow-chat-pane zf-plain-chat-pane" aria-label="普通对话">
-        <div className="zf-flow-chat-body">
-          <MessagesTimeline
-            items={displayedMessages}
-            liveTurn={liveTurn}
-            emptyTitle="直接输入消息，开始与运行时原生能力对话"
-            workspaceId={workspaceId}
-            flowId={flowId}
-            runtimeConfigs={runtimeConfigs}
-            onEditHumanTurn={handleEditHumanTurn}
-            onUndoAssistantTurn={handleUndoAssistantTurn}
-          />
-          <ChatComposer
-            runtimeConfigs={runtimeConfigs}
-            selectedRuntimeId={runtimeChoice}
-            selectedModelId={modelChoice}
-            selectedEffort={effortChoice}
-            providerCommands={providerCommands}
-            providerCommandsLoading={providerCommandsLoading}
-            onRefreshProviderCommands={() => {
-              if (runtimeChoice) void loadRuntimeCommands(runtimeChoice, true);
+      {/* 左栏：对话主区域 */}
+      {showChatPane && (
+        <section className="zf-flow-chat-pane zf-plain-chat-pane" aria-label="普通对话">
+          <div className="zf-flow-chat-body">
+            <MessagesTimeline
+              items={displayedMessages}
+              liveTurn={liveTurn}
+              emptyTitle="直接输入消息，开始与运行时原生能力对话"
+              workspaceId={workspaceId}
+              flowId={flowId}
+              runtimeConfigs={runtimeConfigs}
+              onEditHumanTurn={handleEditHumanTurn}
+              onUndoAssistantTurn={handleUndoAssistantTurn}
+            />
+            <ChatComposer
+              runtimeConfigs={runtimeConfigs}
+              selectedRuntimeId={runtimeChoice}
+              selectedModelId={modelChoice}
+              selectedEffort={effortChoice}
+              providerCommands={providerCommands}
+              providerCommandsLoading={providerCommandsLoading}
+              onRefreshProviderCommands={() => {
+                if (runtimeChoice) void loadRuntimeCommands(runtimeChoice, true);
+              }}
+              onSelectModel={(rtId, mId, defEffort) => {
+                setRuntimeChoice(rtId);
+                setModelChoice(mId);
+                setEffortChoice(defEffort ?? "");
+              }}
+              onSelectEffort={setEffortChoice}
+              onSend={handleSendChat}
+              onExecuteSlash={handleExecuteSlash}
+              onClearSession={handleClearSession}
+              onAttachmentError={(msg) => toast.warn(msg)}
+              onOpenRuntimeSettings={onOpenSettings}
+              restoredDraft={restoredDraft}
+              isBusy={isBusy}
+              queuedMessages={queuedMessages}
+              onInterrupt={() => void handleInterrupt()}
+              onQueueMessage={handleQueueMessage}
+              onSteerMessage={handleSteerMessage}
+              onRemoveQueued={(id) => setQueuedMessages((prev) => prev.filter((q) => q.id !== id))}
+              onPromoteQueuedToSteer={handlePromoteQueuedToSteer}
+            />
+          </div>
+        </section>
+      )}
+
+      {/* 极细发丝线拖拽分隔条（0px 净布局宽，与顶栏标签栏的 border-left 逐像素重合） */}
+      {browser.browserOpen && !browser.browserMaximized && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整对话区与文件浏览器宽度"
+          aria-valuenow={effectiveRightPaneWidth}
+          aria-valuemin={MIN_RIGHT_PANE_WIDTH}
+          tabIndex={0}
+          title="拖拽调整宽度（双击重置）"
+          className={`zf-split-resizer ${isResizing ? "is-dragging" : ""}`.trim()}
+          onPointerDown={startResize}
+          onDoubleClick={resetWidth}
+          onKeyDown={handleResizerKeyDown}
+        />
+      )}
+
+      {/* 右栏：文件浏览器（工作区文件 / 终端 / 文件预览） */}
+      {browser.browserOpen && (
+        <div
+          className="zf-flow-browser-wrap"
+          style={
+            browser.browserMaximized
+              ? { flex: "1 1 0", width: "100%" }
+              : { flex: `0 0 ${effectiveRightPaneWidth}px`, width: effectiveRightPaneWidth }
+          }
+        >
+          <ContentBrowserPane
+            hideTabBar
+            tabs={browser.browserTabs}
+            activeTabId={browser.activeBrowserTabId}
+            maximized={browser.browserMaximized}
+            onActivateTab={browser.activateTab}
+            onCloseTab={browser.closeTab}
+            onCloseOtherTabs={browser.closeOtherTabs}
+            onCloseRightTabs={browser.closeRightTabs}
+            onAddNewTab={browser.addNewTab}
+            onToggleMaximize={() => browser.setBrowserMaximized((prev) => !prev)}
+            onCollapse={() => {
+              browser.setBrowserMaximized(false);
+              browser.setBrowserOpen(false);
             }}
-            onSelectModel={(rtId, mId, defEffort) => {
-              setRuntimeChoice(rtId);
-              setModelChoice(mId);
-              setEffortChoice(defEffort ?? "");
-            }}
-            onSelectEffort={setEffortChoice}
-            onSend={handleSendChat}
-            onExecuteSlash={handleExecuteSlash}
-            onClearSession={handleClearSession}
-            onAttachmentError={(msg) => toast.warn(msg)}
-            onOpenRuntimeSettings={onOpenSettings}
-            restoredDraft={restoredDraft}
-            isBusy={isBusy}
-            queuedMessages={queuedMessages}
-            onInterrupt={() => void handleInterrupt()}
-            onQueueMessage={handleQueueMessage}
-            onSteerMessage={handleSteerMessage}
-            onRemoveQueued={(id) => setQueuedMessages((prev) => prev.filter((q) => q.id !== id))}
-            onPromoteQueuedToSteer={handlePromoteQueuedToSteer}
+            renderTabContent={renderBrowserTabContent}
           />
         </div>
-      </section>
+      )}
     </div>
   );
 }

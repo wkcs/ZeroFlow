@@ -33,7 +33,6 @@ import {
 } from "lucide-react";
 import { api, isTauriEnv, subscribeTauriEvent } from "./api";
 import { isPlainChatFlow } from "./utils/plainChat";
-import { resolveRuntimeDisplayName } from "./utils/runtimeDisplay";
 import { getSessionDisplayTitle } from "./utils/sessionTitle";
 import { AboutModal } from "./components/AboutModal";
 import { CommandPalette } from "./components/CommandPalette";
@@ -335,8 +334,6 @@ export function App() {
   const [creatingSession, setCreatingSession] = useState(false);
   // 新建会话模式：`workflow` 选择市场工作流资产；`chat` 为非工作流模式的普通对话（直接透传原生 Runtime）
   const [newSessionMode, setNewSessionMode] = useState<"workflow" | "chat">("workflow");
-  const [newChatRuntimeId, setNewChatRuntimeId] = useState("");
-  const [newChatModelId, setNewChatModelId] = useState("");
 
   // Delete Session Confirmation Modal
   const [deleteFlowTarget, setDeleteFlowTarget] = useState<{
@@ -970,23 +967,6 @@ export function App() {
       }
       setNewSessionInvalidKeys([]);
       setNewSessionMode(mode);
-      // 普通对话默认选中首个就绪且带模型列表的运行时（其次任一就绪运行时）
-      if (mode === "chat" && !newChatRuntimeId) {
-        const enabled = runtimeConfigs.filter((r) => r.enabled);
-        const preferred =
-          enabled.find((r) => r.status === "ready" && (r.scan?.models.length ?? 0) > 0) ??
-          enabled.find((r) => r.status === "ready") ??
-          enabled[0];
-        if (preferred) {
-          setNewChatRuntimeId(preferred.runtime_id);
-          setNewChatModelId(
-            preferred.default_model ??
-              preferred.scan?.models.find((m) => m.is_default)?.id ??
-              preferred.scan?.models[0]?.id ??
-              ""
-          );
-        }
-      }
       setNewSessionWsId(wsId);
     });
   };
@@ -1030,21 +1010,12 @@ export function App() {
     }
   };
 
-  // 创建非工作流模式的普通对话会话：不选择工作流资产，直接以所选运行时发起纯原生对话
-  const handleCreatePlainChat = async () => {
-    const wsId = newSessionWsId;
+  // 创建非工作流模式的普通对话会话：不选择工作流资产，也不预选运行时/模型（由对话输入框按需选择），直接进入空会话
+  const handleCreatePlainChat = async (wsId: string) => {
     if (!wsId) return;
-    if (!newChatRuntimeId) {
-      toast.warn("请先选择一个可用运行时");
-      return;
-    }
     setCreatingSession(true);
     try {
-      const created = await api.startPlainChat(
-        wsId,
-        newChatRuntimeId || undefined,
-        newChatModelId || undefined
-      );
+      const created = await api.startPlainChat(wsId);
       await refreshProjectFlows(wsId);
       void refreshFlowOverviews();
       setActiveWsId(wsId);
@@ -1242,7 +1213,8 @@ export function App() {
               icon: <MessageSquare size={13} strokeWidth={1.5} />,
               onSelect: () => {
                 setActiveWsId(ws.id);
-                openNewSessionModal(ws.id, "chat");
+                // 普通对话无需预选任何配置，直接创建空会话并进入
+                runWithStudioGuard(() => void handleCreatePlainChat(ws.id));
               },
             },
             {
@@ -2091,7 +2063,7 @@ export function App() {
                         <Button
                           variant="secondary"
                           size="md"
-                          onClick={() => openNewSessionModal(activeWs.id, "chat")}
+                          onClick={() => runWithStudioGuard(() => void handleCreatePlainChat(activeWs.id))}
                         >
                           <MessageSquare size={14} strokeWidth={1.5} /> 新建普通对话
                         </Button>
@@ -2295,10 +2267,12 @@ export function App() {
               size="md"
               disabled={
                 creatingSession ||
-                (newSessionMode === "workflow" ? sortedMarketEntries.length === 0 : !newChatRuntimeId)
+                (newSessionMode === "workflow" && sortedMarketEntries.length === 0)
               }
               onClick={() =>
-                void (newSessionMode === "chat" ? handleCreatePlainChat() : handleCreateSession())
+                void (newSessionMode === "chat"
+                  ? newSessionWsId && handleCreatePlainChat(newSessionWsId)
+                  : handleCreateSession())
               }
             >
               <Play size={14} strokeWidth={1.5} /> {creatingSession ? "创建中..." : "创建"}
@@ -2316,48 +2290,9 @@ export function App() {
           ]}
         />
         {newSessionMode === "chat" ? (
-          <>
-            <NoticeBanner tone="info" icon={<MessageSquare size={14} strokeWidth={1.5} />}>
-              普通对话不编排工作流，不附加任何 Agent、Skill、Hook 或 MCP，直接使用所选运行时的原生能力在当前项目目录中工作。
-            </NoticeBanner>
-            <Field label="运行时">
-              <Select
-                value={newChatRuntimeId}
-                onChange={(e) => {
-                  const rtId = e.target.value;
-                  setNewChatRuntimeId(rtId);
-                  const rt = runtimeConfigs.find((r) => r.runtime_id === rtId);
-                  setNewChatModelId(
-                    rt?.default_model ??
-                      rt?.scan?.models.find((m) => m.is_default)?.id ??
-                      rt?.scan?.models[0]?.id ??
-                      ""
-                  );
-                }}
-              >
-                {runtimeConfigs
-                  .filter((r) => r.enabled)
-                  .map((r) => (
-                    <option key={r.runtime_id} value={r.runtime_id}>
-                      {resolveRuntimeDisplayName(runtimeConfigs, r.runtime_id)}
-                      {r.status === "ready" ? "" : `（${r.status === "need_login" ? "需登录" : "离线"}）`}
-                    </option>
-                  ))}
-              </Select>
-            </Field>
-            <Field label="模型">
-              <Select value={newChatModelId} onChange={(e) => setNewChatModelId(e.target.value)}>
-                <option value="">跟随运行时默认</option>
-                {(
-                  runtimeConfigs.find((r) => r.runtime_id === newChatRuntimeId)?.scan?.models ?? []
-                ).map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.display_name || m.id}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-          </>
+          <NoticeBanner tone="info" icon={<MessageSquare size={14} strokeWidth={1.5} />}>
+            普通对话不编排工作流，不附加任何 Agent、Skill、Hook 或 MCP，直接使用运行时的原生能力在当前项目目录中工作；运行时与模型在对话输入框中按需选择，创建后即可直接开始对话。
+          </NoticeBanner>
         ) : (
           <>
             <Field label="工作流资产">

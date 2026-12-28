@@ -10651,16 +10651,6 @@ button.zf-telemetry-cell:hover {
   overflow: hidden;
 }
 
-/* 非工作流模式「普通对话」：仅保留单栏对话，无右侧内容浏览器与分栏拖拽条 */
-.zf-plain-chat-shell .zf-plain-chat-pane {
-  flex: 1 1 auto;
-  width: 100%;
-}
-
-.zf-plain-chat-titlebar {
-  flex: 1 1 auto;
-}
-
 .zf-flow-chat-header {
   height: 44px;
   padding: 0 12px 0 16px;
