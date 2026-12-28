@@ -212,6 +212,8 @@ pub struct NodeRecord {
     pub model_id: Option<String>,
     pub resume_session_id: Option<String>,
     pub last_summary: Option<String>,
+    /// 动态裂化子任务的任务规格快照（`{"id","title","inputs"}`），用于渲染子节点 `{{task.*}}` 模板
+    pub task_inputs_json: Option<String>,
     pub attempts: u32,
     pub rework_count: u32,
     pub human_turns: u32,
@@ -1841,8 +1843,8 @@ impl Store {
         let outputs_json = serde_json::to_string(&node.outputs)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO node_instances (flow_id, node_key, parent_node_key, node_id, title, dir_rel_path, kind, is_dynamic, mode, status, depends_on_json, outputs_json, active_output, agent_id, runtime_id, model_id, resume_session_id, last_summary, attempts, rework_count, human_turns, started_at, finished_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+            "INSERT INTO node_instances (flow_id, node_key, parent_node_key, node_id, title, dir_rel_path, kind, is_dynamic, mode, status, depends_on_json, outputs_json, active_output, agent_id, runtime_id, model_id, resume_session_id, last_summary, task_inputs_json, attempts, rework_count, human_turns, started_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
              ON CONFLICT(flow_id, node_key) DO UPDATE SET
                title = excluded.title,
                kind = excluded.kind,
@@ -1857,6 +1859,7 @@ impl Store {
                model_id = excluded.model_id,
                resume_session_id = excluded.resume_session_id,
                last_summary = excluded.last_summary,
+               task_inputs_json = excluded.task_inputs_json,
                attempts = excluded.attempts,
                rework_count = excluded.rework_count,
                human_turns = excluded.human_turns,
@@ -1881,6 +1884,7 @@ impl Store {
                 node.model_id,
                 node.resume_session_id,
                 node.last_summary,
+                node.task_inputs_json,
                 node.attempts,
                 node.rework_count,
                 node.human_turns,
@@ -1894,7 +1898,7 @@ impl Store {
     pub fn list_nodes(&self, flow_id: &str) -> Result<Vec<NodeRecord>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT flow_id, node_key, parent_node_key, node_id, title, dir_rel_path, kind, is_dynamic, mode, status, depends_on_json, outputs_json, active_output, agent_id, runtime_id, model_id, resume_session_id, last_summary, attempts, rework_count, human_turns, started_at, finished_at
+            "SELECT flow_id, node_key, parent_node_key, node_id, title, dir_rel_path, kind, is_dynamic, mode, status, depends_on_json, outputs_json, active_output, agent_id, runtime_id, model_id, resume_session_id, last_summary, task_inputs_json, attempts, rework_count, human_turns, started_at, finished_at
              FROM node_instances WHERE flow_id = ?1 ORDER BY dir_rel_path ASC",
         )?;
         let rows = stmt.query_map(params![flow_id], |row| {
@@ -1920,11 +1924,12 @@ impl Store {
                     model_id: row.get(15)?,
                     resume_session_id: row.get(16)?,
                     last_summary: row.get(17)?,
-                    attempts: row.get(18)?,
-                    rework_count: row.get(19)?,
-                    human_turns: row.get(20)?,
-                    started_at: row.get(21)?,
-                    finished_at: row.get(22)?,
+                    task_inputs_json: row.get(18)?,
+                    attempts: row.get(19)?,
+                    rework_count: row.get(20)?,
+                    human_turns: row.get(21)?,
+                    started_at: row.get(22)?,
+                    finished_at: row.get(23)?,
                 },
                 deps_str,
                 outputs_str,
@@ -4174,6 +4179,7 @@ fn ensure_node_columns(conn: &Connection) -> Result<(), StoreError> {
         ("active_output", "ALTER TABLE node_instances ADD COLUMN active_output TEXT"),
         ("resume_session_id", "ALTER TABLE node_instances ADD COLUMN resume_session_id TEXT"),
         ("last_summary", "ALTER TABLE node_instances ADD COLUMN last_summary TEXT"),
+        ("task_inputs_json", "ALTER TABLE node_instances ADD COLUMN task_inputs_json TEXT"),
     ];
     for (col_name, sql) in migrations {
         if !cols.iter().any(|c| c == col_name) {
@@ -4341,6 +4347,7 @@ mod tests {
                 model_id: Some("claude-sonnet-4-6".into()),
                 resume_session_id: None,
                 last_summary: None,
+                task_inputs_json: None,
                 attempts: 1,
                 rework_count: 0,
                 human_turns: 1,
@@ -4555,6 +4562,7 @@ mod tests {
             model_id: None,
             resume_session_id: None,
             last_summary: None,
+            task_inputs_json: None,
             attempts: 1,
             rework_count: 0,
             human_turns: 0,

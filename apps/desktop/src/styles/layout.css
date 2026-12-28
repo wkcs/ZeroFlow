@@ -826,6 +826,12 @@
   flex-shrink: 0;
 }
 
+/* 普通对话会话空闲态的类型图标（代替工作流状态点） */
+.zf-session-kind-icon {
+  flex-shrink: 0;
+  color: var(--zf-text-muted);
+}
+
 .zf-session-dot.is-running {
   background: var(--zf-info);
   box-shadow: 0 0 0 2px var(--zf-info-soft);
@@ -1556,37 +1562,80 @@
   margin: 4px 0;
 }
 
+/* 文档 YAML 元数据折叠块：默认收起，不参与正文渲染，展开后查看原始内容 */
 .zf-md-frontmatter {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 8px 10px;
+  border: 1px solid var(--zf-border-subtle);
   border-radius: var(--zf-radius-md);
-  border: 1px solid var(--zf-border-subtle);
   background: var(--zf-bg-subtle);
-  margin-bottom: 2px;
+  overflow: hidden;
 }
 
-.zf-md-fm-chip {
-  display: inline-flex;
+.zf-md-fm-summary {
+  display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 7px;
-  border-radius: var(--zf-radius-sm);
-  border: 1px solid var(--zf-border-subtle);
-  background: var(--zf-bg-surface);
-  font-size: 11px;
-  line-height: 1.4;
-}
-
-.zf-md-fm-key {
-  font-family: var(--zf-font-mono);
+  gap: 4px;
+  padding: 5px 8px;
+  font-size: var(--zf-text-xs);
   color: var(--zf-text-muted);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  touch-action: manipulation;
+  transition: background-color 120ms var(--zf-ease), color 120ms var(--zf-ease);
 }
 
-.zf-md-fm-val {
-  color: var(--zf-text-primary);
-  font-weight: 500;
+.zf-md-fm-summary::-webkit-details-marker {
+  display: none;
+}
+
+.zf-md-fm-summary:hover {
+  background: var(--zf-bg-hover);
+  color: var(--zf-text-secondary);
+}
+
+.zf-md-fm-summary:focus-visible {
+  outline: 2px solid var(--zf-focus-ring);
+  outline-offset: -2px;
+}
+
+.zf-md-fm-chevron {
+  flex: none;
+  transition: transform 120ms var(--zf-ease);
+}
+
+.zf-md-frontmatter[open] .zf-md-fm-chevron {
+  transform: rotate(90deg);
+}
+
+.zf-md-fm-count {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-faint);
+}
+
+.zf-md-fm-code {
+  margin: 0;
+  padding: 8px 10px;
+  border-top: 1px solid var(--zf-border-subtle);
+  font-family: var(--zf-font-mono);
+  font-size: var(--zf-text-xs);
+  line-height: 1.6;
+  color: var(--zf-text-secondary);
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 320px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.zf-md.is-compact .zf-md-fm-summary {
+  padding: 3px 6px;
+  font-size: var(--zf-text-2xs);
+}
+
+.zf-md.is-compact .zf-md-fm-code {
+  padding: 6px 8px;
+  font-size: var(--zf-text-2xs);
+  max-height: 220px;
 }
 
 .zf-md.is-document {

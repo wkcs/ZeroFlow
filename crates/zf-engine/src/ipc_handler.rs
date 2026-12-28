@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use zf_contracts::dsl::{find_node_spec, parse_workflow_yaml, NodeSpec};
 use zf_contracts::ipc::{IpcCommand, IpcResponse};
 use zf_contracts::model::{ApprovalKind, ApprovalPayload, ApprovalStatus, RunTokenClaims};
+use zf_contracts::prompts::{TemplateFile, Vars};
 use zf_host::IpcCommandHandler;
 
 use crate::approval::WaitOutcome;
@@ -1716,24 +1717,37 @@ impl EngineIpcHandler {
             ended_at: now,
         });
 
-        let mut lines = vec![format!(
-            "[ZeroFlow PreCompact 锚点保留提示] flow=`{flow_id}` node=`{}` trigger=`{trig}`",
-            node_key.unwrap_or("_orchestrator")
-        )];
+        let mut lines = vec![Vars::new()
+            .set("flow_id", flow_id)
+            .set("node_key", node_key.unwrap_or("_orchestrator"))
+            .set("trigger", trig)
+            .section(TemplateFile::Session, "pre_compact_head")];
         if let Some(cp_id) = &cp_id_opt {
-            lines.push(format!("已自动保存压缩前无损检查点: `{cp_id}`（压缩后务必保留该 ID 并执行 `zf resume`）"));
+            lines.push(
+                Vars::new()
+                    .set("checkpoint_id", cp_id.as_str())
+                    .section(TemplateFile::Session, "pre_compact_checkpoint"),
+            );
         }
         if let Ok(bundle) = self.engine.build_resume_bundle(flow_id, node_key) {
             if let Some(done) = bundle["completed_nodes_do_not_rerun"].as_array() {
                 if !done.is_empty() {
                     let list: Vec<&str> = done.iter().filter_map(|v| v.as_str()).collect();
-                    lines.push(format!("必须保留的已完成禁重跑节点: {}", list.join(", ")));
+                    lines.push(
+                        Vars::new()
+                            .set("nodes", list.join(", "))
+                            .section(TemplateFile::Session, "pre_compact_completed"),
+                    );
                 }
             }
             if let Some(rulings) = bundle["recent_rulings"].as_array() {
                 for r in rulings.iter().take(5) {
                     if let Some(sum) = r["summary"].as_str() {
-                        lines.push(format!("必须保留的裁决: {sum}"));
+                        lines.push(
+                            Vars::new()
+                                .set("summary", sum)
+                                .section(TemplateFile::Session, "pre_compact_ruling"),
+                        );
                     }
                 }
             }
@@ -1741,11 +1755,15 @@ impl EngineIpcHandler {
         if let Some(nk) = node_key {
             if let Ok(check) = self.engine.check_node_deliverables(flow_id, Some(nk), false) {
                 if !check.missing.is_empty() {
-                    lines.push(format!("未登记必填交付件: {}", check.missing.join(", ")));
+                    lines.push(
+                        Vars::new()
+                            .set("missing", check.missing.join(", "))
+                            .section(TemplateFile::Session, "pre_compact_missing"),
+                    );
                 }
             }
         }
-        lines.push("压缩摘要请完整保留当前节点进展、分支状态、已登记产物 Key、未关闭评审问题、检查点 ID 与下一步命令。".into());
+        lines.push(Vars::new().section(TemplateFile::Session, "pre_compact_summary_rule"));
         let additional_context: String = lines.join("\n").chars().take(2400).collect();
 
         IpcResponse::Ok {
@@ -1778,34 +1796,49 @@ impl EngineIpcHandler {
             .and_then(|f| parse_workflow_yaml(&f.workflow_yaml).ok());
 
         let mut lines = Vec::new();
-        lines.push("<EXTREMELY_IMPORTANT>".to_string());
+        lines.push(Vars::new().section(TemplateFile::Session, "open"));
         if is_recovery {
-            lines.push(format!(
-                "[ZeroFlow SessionStart/{src_label} · 强恢复重注入] flow=`{flow_id}` node=`{node_key}`"
-            ));
             lines.push(
-                "你刚经历上下文压缩 / 清空 / 跨会话恢复。**压缩摘要不是真相源——相信 ZeroFlow 状态机、账本（LEDGER.md）、检查点与 `git log` 胜过你自己的记忆！**"
-                    .into(),
+                Vars::new()
+                    .set("source", src_label)
+                    .set("flow_id", flow_id)
+                    .set("node_key", node_key)
+                    .section(TemplateFile::Session, "head_recovery"),
             );
+            lines.push(Vars::new().section(TemplateFile::Session, "recovery_truth"));
         } else {
-            lines.push(format!(
-                "[ZeroFlow SessionStart/{src_label}] flow=`{flow_id}` node=`{node_key}`"
-            ));
+            lines.push(
+                Vars::new()
+                    .set("source", src_label)
+                    .set("flow_id", flow_id)
+                    .set("node_key", node_key)
+                    .section(TemplateFile::Session, "head_normal"),
+            );
         }
 
         // 1. 角色元技能核心铁律强重注入
-        match claims.role {
+        let reminder_role = match claims.role {
             zf_contracts::model::RunRole::Orchestrator => {
                 let scope_desc = claims
                     .orchestrator_scope()
                     .map(|s| format!("子工作流编排 (scope=`{s}`)"))
                     .unwrap_or_else(|| "顶层总编排 (root)".to_string());
-                lines.push(format!("\n## 角色铁律（{scope_desc}）"));
-                lines.push("1. 启动/恢复第一步执行 `zf resume` 与 `zf flow status`；严禁重跑已完成节点。".into());
-                lines.push("2. 瘦编排异步派发：`zf dispatch run --target <node> --brief \"<目标+产物Key+验收标准>\"`（禁贴长文历史）。".into());
-                lines.push("3. **先核 `exit_status`**：子节点返回 `failed` / `interrupted` / `blocked` / `stalled` / `incomplete_exit` 时**绝对禁止调用 `zf node accept`**；收到阻断通知（`blocked`）时严禁反复重试或重派，先向人类汇报阻断原因。".into());
-                lines.push("4. **Rulings, not stalls**：遇冲突/歧义先依 spec 自主裁决并 `zf ledger add --kind ruling` 记账推进；仅在不可逆破坏、安全敏感、跨工作树副作用或计划彻底失效时向人类 `zf_ask` 拍板。".into());
-                lines.push("5. 子编排 `<scope>/end` 收敛后严禁调用 `zf flow archive`，必须执行 `zf node finish` 向上级汇报；顶层 `end` 完成后执行 `zf flow archive`。".into());
+                lines.push(format!(
+                    "\n{}",
+                    Vars::new()
+                        .set("scope_desc", scope_desc)
+                        .section(TemplateFile::Session, "orchestrator_rules_head"),
+                    ));
+
+                for rule in [
+                    "orchestrator_rule_1",
+                    "orchestrator_rule_2",
+                    "orchestrator_rule_3",
+                    "orchestrator_rule_4",
+                    "orchestrator_rule_5",
+                ] {
+                    lines.push(Vars::new().section(TemplateFile::Session, rule));
+                }
                 if let Ok(nodes) = self.engine.store().list_nodes(flow_id) {
                     let ready: Vec<String> = nodes
                         .iter()
@@ -1816,94 +1849,101 @@ impl EngineIpcHandler {
                         .map(|n| n.node_key.clone())
                         .collect();
                     if !ready.is_empty() {
-                        lines.push(format!("待派发 ready_nodes: {}", ready.join(", ")));
+                        lines.push(
+                            Vars::new()
+                                .set("nodes", ready.join(", "))
+                                .section(TemplateFile::Session, "orchestrator_ready_nodes"),
+                        );
                     }
                 }
+                zf_contracts::dsl::ReminderRole::Orchestrator
             }
             _ => {
-                lines.push("\n## 角色铁律（Executor）".into());
-                lines.push("1. 启动/恢复先运行 `zf context`（恢复模式先运行 `zf resume`）；按需用 `zf artifact read --mode summary|section` 渐进读取上游产物。".into());
-                lines.push("2. **只读金库与密钥护栏**：严禁直写 `.zeroflow/`（统一走 `zf artifact register`）；严禁读取 `.env` / 私钥 / 证书 / `credentials.json`（仅允许查 `.env.example`）。".into());
-                lines.push("3. **人工交互硬收口**：严禁纯文本提问或调用原生 `AskUserQuestion`，统一走 `zf_ask` / `zf_review_request` / `zf_permission_request`（或同源 CLI）；工具会阻塞等待人类裁决并直接返回结果，无需提前结束回合。".into());
-                lines.push("4. **证据先行**：宣称通过/完成前必须亲自运行新鲜验证命令并读全输出；重要裁决与延后次要项用 `zf ledger add` 记账。".into());
-                lines.push("5. **主动审核与完成收口**：需人工审核的交付件须由你主动发起 `zf_review_request` 获得匹配最新版本的 `approved` 审核件；完成后务必执行 `zf node finish --output <exit> --summary \"<总结>\"` 收口（退出码 `3` 当场按缺失清单补齐）；若任务因环境问题、外部依赖或人工打断而阻断，执行 `zf node block --reason \"<原因>\"` 上报阻断并结束回合。".into());
+                lines.push(format!(
+                    "\n{}",
+                    Vars::new().section(TemplateFile::Session, "executor_rules_head")
+                ));
+                for rule in [
+                    "executor_rule_1",
+                    "executor_rule_2",
+                    "executor_rule_3",
+                    "executor_rule_4",
+                    "executor_rule_5",
+                ] {
+                    lines.push(Vars::new().section(TemplateFile::Session, rule));
+                }
+                zf_contracts::dsl::ReminderRole::Executor
             }
-        }
+        };
 
-        // 2. 工作流声明式会话提醒（由 workflow.zf.yaml 的 session_reminders 通用驱动）
+        // 2. 工作流声明式会话提醒（由 workflow.zf.yaml 的 session_reminders 通用驱动；过滤规则与系统提示词首轮注入共用）
         if let Some(wf) = wf_opt.as_ref() {
-            let current_role = match claims.role {
-                zf_contracts::model::RunRole::Orchestrator => "orchestrator",
-                _ => "executor",
-            };
             for rem in &wf.session_reminders {
-                if rem.when == zf_contracts::dsl::ReminderTrigger::RecoveryOnly && !is_recovery {
+                if !rem.applies(reminder_role, bound_node_key, is_recovery) {
                     continue;
                 }
-                if !rem.roles.is_empty()
-                    && !rem
-                        .roles
-                        .iter()
-                        .any(|r| r.trim().eq_ignore_ascii_case(current_role))
-                {
-                    continue;
-                }
-                if !rem.nodes.is_empty() {
-                    // 未绑定具体执行节点（None / 空串 / _orchestrator 哨兵）时不匹配节点限定提醒
-                    let Some(actual_node_key) = bound_node_key else {
-                        continue;
-                    };
-                    let node_tail = actual_node_key.rsplit('/').next().unwrap_or(actual_node_key);
-                    if !rem.nodes.iter().any(|n| {
-                        let clean = n.trim();
-                        !clean.is_empty() && (clean == actual_node_key || clean == node_tail)
-                    }) {
-                        continue;
-                    }
-                }
-                let heading = rem
-                    .title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("工作流纪律提醒");
-                lines.push(format!("\n## {heading}"));
-                lines.push(rem.content.trim().to_string());
+                lines.push(format!(
+                    "\n{}",
+                    Vars::new()
+                        .set("heading", rem.title_or_default())
+                        .set("content", rem.content.trim())
+                        .section(TemplateFile::Session, "reminder_item")
+                ));
             }
         }
 
         // 3. 当前节点契约锚点（交付件 / 审核 / 评审批注 / 合法出口）
         if let (Some(wf), true) = (wf_opt.as_ref(), node_key != "_orchestrator") {
             if let Some(nspec) = find_node_spec(wf, node_key) {
-                lines.push(format!("\n## 当前节点契约锚点（`{node_key}`）"));
+                lines.push(format!(
+                    "\n{}",
+                    Vars::new()
+                        .set("node_key", node_key)
+                        .section(TemplateFile::Session, "node_anchor_head"),
+                    ));
+
                 if !nspec.outputs.is_empty() {
                     let outs: Vec<String> = nspec
                         .outputs
                         .iter()
                         .map(|o| format!("`{}`({})", o.id, o.label))
                         .collect();
-                    lines.push(format!("- 合法出口：{}", outs.join(" / ")));
+                    lines.push(
+                        Vars::new()
+                            .set("outputs", outs.join(" / "))
+                            .section(TemplateFile::Session, "node_anchor_outputs"),
+                    );
                 }
             }
         }
         if node_key != "_orchestrator" {
             if let Ok(check) = self.engine.check_node_deliverables(flow_id, Some(node_key), false) {
                 if !check.missing.is_empty() {
-                    lines.push(format!("- 当前未登记必填交付件: {}", check.missing.join(", ")));
+                    lines.push(
+                        Vars::new()
+                            .set("missing", check.missing.join(", "))
+                            .section(TemplateFile::Session, "deliverable_missing"),
+                    );
                 } else if !check.required.is_empty() {
-                    lines.push(format!("- 必填交付件已齐全 ({} 项)", check.required.len()));
+                    lines.push(
+                        Vars::new()
+                            .set("count", check.required.len().to_string())
+                            .section(TemplateFile::Session, "deliverable_complete"),
+                    );
                 }
                 if !check.stale_reviews.is_empty() {
-                    lines.push(format!(
-                        "- 已失效人工审核（需重新发起审核）: {}",
-                        check.stale_reviews.join(", ")
-                    ));
+                    lines.push(
+                        Vars::new()
+                            .set("reviews", check.stale_reviews.join(", "))
+                            .section(TemplateFile::Session, "deliverable_stale_reviews"),
+                    );
                 }
                 if !check.missing_reviews.is_empty() {
-                    lines.push(format!(
-                        "- 待主动发起人工审核: {}",
-                        check.missing_reviews.join(", ")
-                    ));
+                    lines.push(
+                        Vars::new()
+                            .set("reviews", check.missing_reviews.join(", "))
+                            .section(TemplateFile::Session, "deliverable_missing_reviews"),
+                    );
                 }
             }
             if let Ok(threads) = self.engine.store().list_review_threads(flow_id, None) {
@@ -1915,9 +1955,11 @@ impl EngineIpcHandler {
                     })
                     .count();
                 if open_cnt > 0 {
-                    lines.push(format!(
-                        "- 存在 {open_cnt} 条未关闭的返工评审批注，请优先通过 `zf context` 查看并核销。"
-                    ));
+                    lines.push(
+                        Vars::new()
+                            .set("count", open_cnt.to_string())
+                            .section(TemplateFile::Session, "deliverable_open_threads"),
+                    );
                 }
             }
         }
@@ -1927,21 +1969,29 @@ impl EngineIpcHandler {
             .engine
             .build_resume_bundle(flow_id, (node_key != "_orchestrator").then_some(node_key))
         {
-            lines.push("\n## 跨会话恢复真相包".into());
+            lines.push(format!(
+                    "\n{}",
+                    Vars::new().section(TemplateFile::Session, "resume_pack_head")
+                ));
             if let Some(done) = bundle["completed_nodes_do_not_rerun"].as_array() {
                 if !done.is_empty() {
                     let list: Vec<&str> = done.iter().filter_map(|v| v.as_str()).collect();
-                    lines.push(format!(
-                        "- 禁重跑已完成节点（以状态机与 git log 为准）: {}",
-                        list.join(", ")
-                    ));
+                    lines.push(
+                        Vars::new()
+                            .set("nodes", list.join(", "))
+                            .section(TemplateFile::Session, "resume_pack_completed"),
+                    );
                 }
             }
             let ruling_limit = if is_recovery { 5 } else { 3 };
             if let Some(rulings) = bundle["recent_rulings"].as_array() {
                 for r in rulings.iter().take(ruling_limit) {
                     if let Some(sum) = r["summary"].as_str() {
-                        lines.push(format!("- 最近裁决: {sum}"));
+                        lines.push(
+                            Vars::new()
+                                .set("summary", sum)
+                                .section(TemplateFile::Session, "resume_pack_ruling"),
+                        );
                     }
                 }
             }
@@ -1949,7 +1999,11 @@ impl EngineIpcHandler {
                 if let Some(minors) = bundle["deferred_minors"].as_array() {
                     for m in minors.iter().take(5) {
                         if let Some(sum) = m["summary"].as_str() {
-                            lines.push(format!("- 未处理延后次要项: {sum}"));
+                            lines.push(
+                                Vars::new()
+                                    .set("summary", sum)
+                                    .section(TemplateFile::Session, "resume_pack_deferred"),
+                            );
                         }
                     }
                 }
@@ -1957,14 +2011,23 @@ impl EngineIpcHandler {
             if let Some(cp) = bundle.get("latest_checkpoint").filter(|v| !v.is_null()) {
                 if let (Some(id), Some(sum)) = (cp["checkpoint_id"].as_str(), cp["summary"].as_str())
                 {
-                    lines.push(format!("- 最新检查点 `{id}`: {sum}"));
+                    lines.push(
+                        Vars::new()
+                            .set("checkpoint_id", id)
+                            .set("summary", sum)
+                            .section(TemplateFile::Session, "resume_pack_checkpoint"),
+                    );
                 }
             }
             if let Some(cmd) = bundle["next_recommended_action"]["command"].as_str() {
-                lines.push(format!("- 推荐下一步: `{cmd}`"));
+                lines.push(
+                    Vars::new()
+                        .set("command", cmd)
+                        .section(TemplateFile::Session, "resume_pack_next_action"),
+                );
             }
         }
-        lines.push("</EXTREMELY_IMPORTANT>".to_string());
+        lines.push(Vars::new().section(TemplateFile::Session, "close"));
 
         let joined = lines.join("\n");
         let capped: String = if joined.chars().count() > char_budget {
@@ -2386,13 +2449,17 @@ impl EngineIpcHandler {
 
         let inputs_val: serde_json::Value =
             serde_json::from_str(&flow.inputs_json).unwrap_or_else(|_| serde_json::json!({}));
-        let user_request = inputs_val
-            .get("requirement")
-            .or_else(|| inputs_val.get("bug_report"))
-            .or_else(|| inputs_val.get("request"))
-            .or_else(|| inputs_val.get("prompt"))
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
+        // 与派发路径 `extract_user_request` 保持同一组键名，避免工作流以 `user_request` 声明输入时 `zf context` 丢失原始需求
+        let user_request = ["user_request", "requirement", "bug_report", "request", "prompt"]
+            .iter()
+            .find_map(|key| {
+                inputs_val
+                    .get(*key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            });
 
         let all_artifacts = self
             .engine

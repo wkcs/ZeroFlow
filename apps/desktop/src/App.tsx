@@ -17,6 +17,7 @@ import {
   FolderOpen,
   FolderPlus,
   HeartPulse,
+  MessageSquare,
   MessageSquarePlus,
   Play,
   Plug,
@@ -31,6 +32,7 @@ import {
   Workflow,
 } from "lucide-react";
 import { api, isTauriEnv, subscribeTauriEvent } from "./api";
+import { isPlainChatFlow } from "./utils/plainChat";
 import { getSessionDisplayTitle } from "./utils/sessionTitle";
 import { AboutModal } from "./components/AboutModal";
 import { CommandPalette } from "./components/CommandPalette";
@@ -64,6 +66,7 @@ import {
   Kbd,
   Modal,
   NoticeBanner,
+  SegmentedControl,
   Select,
   TitlebarSlotProvider,
   ToastHost,
@@ -100,6 +103,7 @@ import type {
 import { ApprovalCenterView } from "./views/ApprovalCenterView";
 import { ControlTowerView } from "./views/ControlTowerView";
 import { FlowDetailView } from "./views/FlowDetailView";
+import { PlainChatView } from "./views/PlainChatView";
 import { MarketView, type AssetsSection } from "./views/MarketView";
 import { OpsConsoleView } from "./views/OpsConsoleView";
 import { SettingsView } from "./views/SettingsView";
@@ -328,6 +332,8 @@ export function App() {
   const [newSessionInvalidKeys, setNewSessionInvalidKeys] = useState<string[]>([]);
   const [customFlowId, setCustomFlowId] = useState("");
   const [creatingSession, setCreatingSession] = useState(false);
+  // 新建会话模式：`workflow` 选择市场工作流资产；`chat` 为非工作流模式的普通对话（直接透传原生 Runtime）
+  const [newSessionMode, setNewSessionMode] = useState<"workflow" | "chat">("workflow");
 
   // Delete Session Confirmation Modal
   const [deleteFlowTarget, setDeleteFlowTarget] = useState<{
@@ -452,21 +458,27 @@ export function App() {
     setDeleteFlowAcknowledged(false);
   }, []);
 
-  // 删除会话弹窗的运行态判定：存在活跃节点、编排繁忙或待审批即视为运行中
+  // 删除会话弹窗的运行态判定：存在活跃节点、编排繁忙或待审批即视为运行中；
+  // 普通对话会话的 `running` 仅表示会话活跃，只有编排会话正在生成时才算运行中
   const deleteFlowOverview = deleteFlowTarget
     ? overviewByFlowId.get(deleteFlowTarget.flow.flow_id) ?? null
     : null;
+  const deleteFlowIsPlainChat = Boolean(deleteFlowTarget && isPlainChatFlow(deleteFlowTarget.flow));
   const deleteFlowRunning = Boolean(
     deleteFlowTarget &&
-      (deleteFlowTarget.flow.status === "running" ||
-        deleteFlowTarget.flow.status === "waiting_approval" ||
-        deleteFlowOverview?.orchestrator_busy ||
-        (deleteFlowOverview?.active_nodes.length ?? 0) > 0 ||
-        (deleteFlowOverview?.running_nodes ?? 0) > 0 ||
-        (deleteFlowOverview?.pending_approvals ?? 0) > 0)
+      (deleteFlowOverview?.orchestrator_busy ||
+        (!deleteFlowIsPlainChat &&
+          (deleteFlowTarget.flow.status === "running" ||
+            deleteFlowTarget.flow.status === "waiting_approval" ||
+            (deleteFlowOverview?.active_nodes.length ?? 0) > 0 ||
+            (deleteFlowOverview?.running_nodes ?? 0) > 0 ||
+            (deleteFlowOverview?.pending_approvals ?? 0) > 0)))
   );
+  // 普通对话会话没有工作流终态语义，删除时无需二次确认
   const deleteFlowUnfinished = Boolean(
-    deleteFlowTarget && !FLOW_ENDED_STATUSES.has(deleteFlowTarget.flow.status)
+    deleteFlowTarget &&
+      !deleteFlowIsPlainChat &&
+      !FLOW_ENDED_STATUSES.has(deleteFlowTarget.flow.status)
   );
   const deleteFlowNeedsAck = deleteFlowRunning || deleteFlowUnfinished;
   const deleteFlowActiveSummary = (() => {
@@ -490,8 +502,10 @@ export function App() {
 
   // 删除项目弹窗的会话统计与运行态判定
   const deleteWsFlows = deleteWsTarget ? flowsByWorkspace[deleteWsTarget.id] ?? [] : [];
+  // 普通对话会话仅在编排会话正在生成时计入运行中，且不计入未完成工作流统计
   const deleteWsRunningCount = deleteWsFlows.filter((f) => {
     const ov = overviewByFlowId.get(f.flow_id);
+    if (isPlainChatFlow(f)) return Boolean(ov?.orchestrator_busy);
     return (
       f.status === "running" ||
       f.status === "waiting_approval" ||
@@ -502,7 +516,7 @@ export function App() {
     );
   }).length;
   const deleteWsUnfinishedCount = deleteWsFlows.filter(
-    (f) => !FLOW_ENDED_STATUSES.has(f.status)
+    (f) => !isPlainChatFlow(f) && !FLOW_ENDED_STATUSES.has(f.status)
   ).length;
 
   const sortedMarketEntries = useMemo(() => {
@@ -943,7 +957,7 @@ export function App() {
     await handleStartFromYaml(targetWsId, yamlStr, inputs, flowId);
   };
 
-  const openNewSessionModal = (wsId: string) => {
+  const openNewSessionModal = (wsId: string, mode: "workflow" | "chat" = "workflow") => {
     runWithStudioGuard(() => {
       if (
         sortedMarketEntries.length > 0 &&
@@ -952,6 +966,7 @@ export function App() {
         setSelectedMarketKey(marketOptionKey(sortedMarketEntries[0]));
       }
       setNewSessionInvalidKeys([]);
+      setNewSessionMode(mode);
       setNewSessionWsId(wsId);
     });
   };
@@ -988,6 +1003,27 @@ export function App() {
       setNewSessionInvalidKeys([]);
       setCustomFlowId("");
       toast.ok("已启动工程工作流");
+    } catch (e) {
+      toast.err(String(e));
+    } finally {
+      setCreatingSession(false);
+    }
+  };
+
+  // 创建非工作流模式的普通对话会话：不选择工作流资产，也不预选运行时/模型（由对话输入框按需选择），直接进入空会话
+  const handleCreatePlainChat = async (wsId: string) => {
+    if (!wsId) return;
+    setCreatingSession(true);
+    try {
+      const created = await api.startPlainChat(wsId);
+      await refreshProjectFlows(wsId);
+      void refreshFlowOverviews();
+      setActiveWsId(wsId);
+      setActiveFlowId(created.flow_id);
+      setCollapsedProjects((prev) => ({ ...prev, [wsId]: false }));
+      setTab("flow");
+      setNewSessionWsId(null);
+      toast.ok("已创建普通对话");
     } catch (e) {
       toast.err(String(e));
     } finally {
@@ -1169,6 +1205,16 @@ export function App() {
               onSelect: () => {
                 setActiveWsId(ws.id);
                 openNewSessionModal(ws.id);
+              },
+            },
+            {
+              id: "project:new-plain-chat",
+              label: "新建普通对话",
+              icon: <MessageSquare size={13} strokeWidth={1.5} />,
+              onSelect: () => {
+                setActiveWsId(ws.id);
+                // 普通对话无需预选任何配置，直接创建空会话并进入
+                runWithStudioGuard(() => void handleCreatePlainChat(ws.id));
               },
             },
             {
@@ -1687,6 +1733,9 @@ export function App() {
                                   flow.updated_at || flow.created_at
                                 );
                                 const isArchived = flow.status === "archived";
+                                // 普通对话会话：空闲时用对话图标代替工作流状态点，正在生成时仍展示运行中状态点
+                                const plainChatIdle =
+                                  isPlainChatFlow(flow) && displayStatus !== "running";
 
                                 return (
                                   <div
@@ -1706,7 +1755,11 @@ export function App() {
                                     <button
                                       type="button"
                                       className="zf-session-row-main"
-                                      title={`${title}\n${flow.workflow_name} (${flow.flow_id}) · ${displayStatus}`}
+                                      title={
+                                        isPlainChatFlow(flow)
+                                          ? `${title} · 普通对话 (${flow.flow_id})${plainChatIdle ? "" : ` · ${displayStatus}`}`
+                                          : `${title}\n${flow.workflow_name} (${flow.flow_id}) · ${displayStatus}`
+                                      }
                                       onClick={() => {
                                         runWithStudioGuard(() => {
                                           setActiveWsId(ws.id);
@@ -1715,11 +1768,20 @@ export function App() {
                                         });
                                       }}
                                     >
-                                      {dotCls && (
-                                        <span
-                                          className={`zf-session-dot ${dotCls}`}
+                                      {plainChatIdle ? (
+                                        <MessageSquare
+                                          size={12}
+                                          strokeWidth={1.5}
+                                          className="zf-session-kind-icon"
                                           aria-hidden="true"
                                         />
+                                      ) : (
+                                        dotCls && (
+                                          <span
+                                            className={`zf-session-dot ${dotCls}`}
+                                            aria-hidden="true"
+                                          />
+                                        )
                                       )}
                                       <span className="zf-session-title">{title}</span>
                                     </button>
@@ -1887,7 +1949,7 @@ export function App() {
             </div>
           )}
 
-          {activeWsId && activeFlowId && (
+          {activeWsId && activeFlowId && !isPlainChatFlow(activeFlow) && (
             <div
               className={tab === "flow" ? "zf-view-enter" : ""}
               style={{
@@ -1941,6 +2003,29 @@ export function App() {
             </div>
           )}
 
+          {activeWsId && activeFlowId && activeFlow && isPlainChatFlow(activeFlow) && (
+            <div
+              className={tab === "flow" ? "zf-view-enter" : ""}
+              style={{
+                display: tab === "flow" ? "flex" : "none",
+                flexDirection: "column",
+                flex: 1,
+                minHeight: 0,
+              }}
+            >
+              <PlainChatView
+                key={activeFlowId}
+                workspaceId={activeWsId}
+                flowId={activeFlowId}
+                flow={activeFlow}
+                runtimeConfigs={runtimeConfigs}
+                activeWorkspace={activeWs}
+                isVisible={tab === "flow"}
+                onOpenSettings={() => runWithStudioGuard(() => setTab("settings"))}
+              />
+            </div>
+          )}
+
           {tab === "flow" && !(activeWsId && activeFlowId) && (
             workspaces.length === 0 ? (
               <Card style={{ maxWidth: 440, margin: "64px auto" }} padding="lg">
@@ -1964,16 +2049,25 @@ export function App() {
                 <EmptyState
                   icon={<MessageSquarePlus size={20} strokeWidth={1.5} />}
                   title={activeWs ? `「${activeWs.name}」暂无会话` : "选择或新建会话"}
-                  description="选择左侧已有会话，或新建工作流会话。"
+                  description="选择左侧已有会话，新建工作流会话，或直接与运行时发起普通对话。"
                   action={
                     activeWs ? (
-                      <Button
-                        variant="primary"
-                        size="md"
-                        onClick={() => openNewSessionModal(activeWs.id)}
-                      >
-                        <Plus size={14} strokeWidth={1.5} /> 新建会话
-                      </Button>
+                      <div style={{ display: "flex", gap: 8, justifyContent: "center" }}>
+                        <Button
+                          variant="primary"
+                          size="md"
+                          onClick={() => openNewSessionModal(activeWs.id)}
+                        >
+                          <Plus size={14} strokeWidth={1.5} /> 新建会话
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="md"
+                          onClick={() => runWithStudioGuard(() => void handleCreatePlainChat(activeWs.id))}
+                        >
+                          <MessageSquare size={14} strokeWidth={1.5} /> 新建普通对话
+                        </Button>
+                      </div>
                     ) : undefined
                   }
                 />
@@ -2154,11 +2248,15 @@ export function App() {
         </Field>
       </Modal>
 
-      {/* 新建会话 Modal */}
+      {/* 新建会话 Modal：工作流会话（选择市场工作流资产）或普通对话（直接透传原生 Runtime） */}
       <Modal
         open={newSessionWsId !== null}
         onClose={() => setNewSessionWsId(null)}
-        title={newSessionWs ? `新建会话 · ${newSessionWs.name}` : "新建会话"}
+        title={
+          newSessionWs
+            ? `${newSessionMode === "chat" ? "新建普通对话" : "新建会话"} · ${newSessionWs.name}`
+            : "新建会话"
+        }
         footer={
           <>
             <Button variant="ghost" onClick={() => setNewSessionWsId(null)}>
@@ -2167,43 +2265,67 @@ export function App() {
             <Button
               variant="primary"
               size="md"
-              disabled={creatingSession || sortedMarketEntries.length === 0}
-              onClick={() => void handleCreateSession()}
+              disabled={
+                creatingSession ||
+                (newSessionMode === "workflow" && sortedMarketEntries.length === 0)
+              }
+              onClick={() =>
+                void (newSessionMode === "chat"
+                  ? newSessionWsId && handleCreatePlainChat(newSessionWsId)
+                  : handleCreateSession())
+              }
             >
               <Play size={14} strokeWidth={1.5} /> {creatingSession ? "创建中..." : "创建"}
             </Button>
           </>
         }
       >
-        <Field label="工作流资产">
-          <Select
-            value={selectedMarketKey}
-            onChange={(e) => setSelectedMarketKey(e.target.value)}
-          >
-            {sortedMarketEntries.map((m) => {
-              const matchedWf = assetCatalog.workflows.find(
-                (w) => w.entry_key === marketOptionKey(m) || (w.plugin_id === m.id && w.version === m.version)
-              );
-              const labelId = matchedWf?.id ?? m.id;
-              return (
-                <option key={marketOptionKey(m)} value={marketOptionKey(m)}>
-                  {m.name} ({labelId}@{m.version})
-                </option>
-              );
-            })}
-          </Select>
-        </Field>
-        <FlowLaunchForm
-          workflowYaml={newSessionYaml}
-          values={newSessionInputs}
-          onChangeValues={(next) => {
-            setNewSessionInputs(next);
-            if (newSessionInvalidKeys.length > 0) setNewSessionInvalidKeys([]);
-          }}
-          invalidKeys={newSessionInvalidKeys}
-          customFlowId={customFlowId}
-          onChangeCustomFlowId={setCustomFlowId}
+        <SegmentedControl
+          size="sm"
+          value={newSessionMode}
+          onChange={setNewSessionMode}
+          options={[
+            { value: "workflow", label: "工作流会话" },
+            { value: "chat", label: "普通对话" },
+          ]}
         />
+        {newSessionMode === "chat" ? (
+          <NoticeBanner tone="info" icon={<MessageSquare size={14} strokeWidth={1.5} />}>
+            普通对话不编排工作流，不附加任何 Agent、Skill、Hook 或 MCP，直接使用运行时的原生能力在当前项目目录中工作；运行时与模型在对话输入框中按需选择，创建后即可直接开始对话。
+          </NoticeBanner>
+        ) : (
+          <>
+            <Field label="工作流资产">
+              <Select
+                value={selectedMarketKey}
+                onChange={(e) => setSelectedMarketKey(e.target.value)}
+              >
+                {sortedMarketEntries.map((m) => {
+                  const matchedWf = assetCatalog.workflows.find(
+                    (w) => w.entry_key === marketOptionKey(m) || (w.plugin_id === m.id && w.version === m.version)
+                  );
+                  const labelId = matchedWf?.id ?? m.id;
+                  return (
+                    <option key={marketOptionKey(m)} value={marketOptionKey(m)}>
+                      {m.name} ({labelId}@{m.version})
+                    </option>
+                  );
+                })}
+              </Select>
+            </Field>
+            <FlowLaunchForm
+              workflowYaml={newSessionYaml}
+              values={newSessionInputs}
+              onChangeValues={(next) => {
+                setNewSessionInputs(next);
+                if (newSessionInvalidKeys.length > 0) setNewSessionInvalidKeys([]);
+              }}
+              invalidKeys={newSessionInvalidKeys}
+              customFlowId={customFlowId}
+              onChangeCustomFlowId={setCustomFlowId}
+            />
+          </>
+        )}
       </Modal>
 
       {/* 删除会话确认 Modal（运行中的工作流需二次确认） */}

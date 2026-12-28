@@ -615,7 +615,7 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 0 12px 12px 92px;
+  padding: 0 12px 12px 52px;
 }
 
 .zf-gerrit-md-block {
@@ -633,7 +633,7 @@
 
 .zf-gerrit-md-row {
   display: grid;
-  grid-template-columns: 84px minmax(0, 1fr);
+  grid-template-columns: 44px minmax(0, 1fr);
   align-items: start;
   gap: 8px;
   padding: 3px 8px 3px 4px;
@@ -647,13 +647,6 @@
   padding-top: 3px;
   min-height: 22px;
   user-select: none;
-}
-
-.zf-gerrit-md-lineno {
-  font-family: var(--zf-font-mono);
-  font-size: var(--zf-text-2xs);
-  color: var(--zf-text-faint);
-  white-space: nowrap;
 }
 
 .zf-gerrit-add-btn {
@@ -710,7 +703,7 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 6px 12px 10px 92px;
+  padding: 6px 12px 10px 52px;
 }
 
 /* 源码态与高亮 Diff 态 */
@@ -849,6 +842,28 @@
 
 .zf-gerrit-split-cell.is-add {
   background: var(--zf-diff-add-bg);
+}
+
+/* 双栏布局收口：行宽锁定为容器宽度，两栏 50% 均分，保证分界线逐行对齐 */
+.zf-gerrit-code-surface.is-split .zf-gerrit-code-line {
+  min-width: 0;
+  width: 100%;
+}
+
+/* 双栏下增删底色仅染内容格，空白对侧不再整行染色 */
+.zf-gerrit-code-surface.is-split .zf-gerrit-code-line.is-diff-add,
+.zf-gerrit-code-surface.is-split .zf-gerrit-code-line.is-diff-del {
+  background: transparent;
+}
+
+.zf-gerrit-code-surface.is-split .zf-gerrit-diff-split {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.zf-gerrit-code-surface.is-split .zf-gerrit-split-cell {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .zf-gerrit-line-attachments {

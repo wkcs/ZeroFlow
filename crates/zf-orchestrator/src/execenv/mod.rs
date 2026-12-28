@@ -87,6 +87,8 @@ pub struct NodeContractContext {
     pub node_kind: String,
     pub role_label: String,
     pub prompt_brief: Option<String>,
+    /// 工作流 / 子工作流 `orchestrator.extra_prompt`（仅编排角色注入）
+    pub extra_prompt: Option<String>,
     pub artifacts: Vec<NodeContractArtifact>,
     pub human_review_required: bool,
     pub human_review_artifacts: Vec<String>,
@@ -119,6 +121,8 @@ pub struct ExecEnvSpec<'a> {
     pub playbook_lessons: &'a [zf_contracts::model::PlaybookLesson],
     pub node_contract: Option<&'a NodeContractContext>,
     pub resume_session_id: Option<String>,
+    /// 工作流 `session_reminders`（由装配器按 role / node / when 过滤后注入系统提示词）
+    pub session_reminders: &'a [zf_contracts::dsl::SessionReminderSpec],
     /// 可选的双轨跨运行时交接载荷（在 `prepare_exec_env` 中统一落盘快照并前置拼入 prompt）。
     pub handoff: Option<crate::session_handoff::PreparedHandoffPayload>,
 }
@@ -479,6 +483,7 @@ mod tests {
                 rework_context: Some("必须优先保留此返工要求: 补充安全边界"),
                 playbook_lessons: &long_lessons,
                 is_resume: false,
+                session_reminders: &[],
             });
 
         assert!(
@@ -516,6 +521,7 @@ mod tests {
                 rework_context: None,
                 playbook_lessons: &[],
                 is_resume: false,
+                session_reminders: &[],
             });
         assert!(assembled_index_only
             .system_prompt
@@ -560,6 +566,7 @@ mod tests {
             node_kind: "task".into(),
             role_label: "架构师".into(),
             prompt_brief: None,
+            extra_prompt: None,
             artifacts: many_artifacts,
             human_review_required: true,
             human_review_artifacts: vec!["design-spec-00".into()],
@@ -586,6 +593,7 @@ mod tests {
                 rework_context: None,
                 playbook_lessons: &[],
                 is_resume: false,
+                session_reminders: &[],
             });
         assert!(no_mcp.system_prompt.contains("zf ask"));
         assert!(!no_mcp.system_prompt.contains("zeroflow-ui MCP"));
@@ -608,6 +616,7 @@ mod tests {
                 rework_context: Some("最高优先级返工指令：补齐安全测试"),
                 playbook_lessons: &[],
                 is_resume: true,
+                session_reminders: &[],
             });
         assert!(!resumed
             .system_prompt
@@ -660,6 +669,7 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
+            session_reminders: &[],
             handoff: None,
         })
         .unwrap();
@@ -759,6 +769,7 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
+            session_reminders: &[],
             handoff: None,
         })
         .unwrap();
@@ -874,6 +885,7 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
+            session_reminders: &[],
             handoff: None,
         })
         .unwrap();
@@ -929,6 +941,7 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
+            session_reminders: &[],
             handoff: None,
         })
         .unwrap();
@@ -966,6 +979,7 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
+            session_reminders: &[],
             handoff: None,
         })
         .unwrap();
@@ -1089,6 +1103,7 @@ mod tests {
                 rework_context: Some(&huge_rework),
                 playbook_lessons: &[make_playbook_lesson(0, "经验".repeat(60))],
                 is_resume: false,
+                session_reminders: &[],
             });
         assert!(
             assembled.layer_bytes.l3_skills_bytes <= context_assembler::SKILLS_SECTION_MAX_BYTES,
@@ -1170,6 +1185,7 @@ mod tests {
             playbook_lessons: &[],
             node_contract: None,
             resume_session_id: None,
+            session_reminders: &[],
             handoff: Some(payload),
         })
         .unwrap();

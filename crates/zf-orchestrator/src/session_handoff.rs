@@ -760,6 +760,102 @@ fn build_snapshot_markdown(input: &BuildHandoffInput<'_>) -> String {
     md
 }
 
+/// 普通对话（非工作流模式）跨运行时交接的内联字节预算：仅携带用户/助手正文，不注入任何 ZeroFlow 协议文本。
+pub const PLAIN_CHAT_HANDOFF_MAX_BYTES: usize = 16 * 1024;
+
+/// 构建普通对话跨运行时交接块：按时间顺序渲染此前的用户/助手正文与附件路径，
+/// 优先保留最近轮次，超出预算时省略更早轮次并标注省略数量。
+///
+/// 与 `build_handoff_payload` 不同，此处不包含状态头、工具证据、快照文件与 ZeroFlow 安全外壳，
+/// 仅以一句中性说明 + 对话正文的形式作为新运行时的上下文。
+pub fn build_plain_chat_handoff_block(
+    turns: &[HandoffTurn],
+    from_runtime: Option<&str>,
+    budget_bytes: usize,
+) -> Option<String> {
+    let mut blocks: Vec<String> = Vec::new();
+    for turn in turns {
+        let text = turn.text.trim();
+        let mut body = String::new();
+        if !text.is_empty() {
+            body.push_str(text);
+        }
+        if !turn.attachments.is_empty() {
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            for att in &turn.attachments {
+                body.push_str(&format!("- 附件：{att}\n"));
+            }
+            body = body.trim_end().to_string();
+        }
+        if body.is_empty() {
+            continue;
+        }
+        let role_label = if turn.role == HANDOFF_ROLE_HUMAN {
+            "用户"
+        } else {
+            "助手"
+        };
+        blocks.push(format!("【{role_label}】\n{body}"));
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+
+    let from_label = from_runtime.unwrap_or("上一运行时");
+    let header = format!(
+        "以下为本对话在切换运行时前（来自 `{from_label}`）的历史记录，请将其作为当前对话的上下文参考：\n\n"
+    );
+    let separator = "\n\n";
+
+    // 从最新轮次向前装入预算，保证最近上下文优先
+    let mut kept_latest_first: Vec<&str> = Vec::new();
+    let mut used = header.len();
+    for block in blocks.iter().rev() {
+        let cost = block.len() + if kept_latest_first.is_empty() { 0 } else { separator.len() };
+        if used + cost > budget_bytes {
+            break;
+        }
+        used += cost;
+        kept_latest_first.push(block.as_str());
+    }
+
+    // 按时间顺序渲染保留轮次，并在前面标注被省略的更早轮次数量
+    let render = |kept: &[&str]| -> String {
+        let omitted = blocks.len() - kept.len();
+        let mut out = header.clone();
+        if omitted > 0 {
+            out.push_str(&format!("（更早的 {omitted} 轮已省略）\n\n"));
+        }
+        out.push_str(&kept.join(separator));
+        out
+    };
+
+    let mut kept: Vec<&str> = kept_latest_first;
+    kept.reverse();
+    let mut out = render(&kept);
+    // 省略标注与分隔符也占用预算：若整体超限，从最早保留轮次起逐轮丢弃
+    while out.len() > budget_bytes && kept.len() > 1 {
+        kept.remove(0);
+        out = render(&kept);
+    }
+    if out.len() > budget_bytes || kept.is_empty() {
+        // 仅剩最新一轮（或无任何完整轮次）仍超预算：对最新一轮做首尾摘录，保证至少携带部分上下文
+        let omitted_earlier = blocks.len() - 1;
+        let mut head = header.clone();
+        if omitted_earlier > 0 {
+            head.push_str(&format!("（更早的 {omitted_earlier} 轮已省略）\n\n"));
+        }
+        let latest = kept.last().copied().unwrap_or_else(|| blocks[blocks.len() - 1].as_str());
+        let avail = budget_bytes.saturating_sub(head.len());
+        let (excerpt, _) = excerpt_head_tail_utf8(latest, avail);
+        head.push_str(&excerpt);
+        out = head;
+    }
+    Some(out)
+}
+
 /// 基于预算约束构建双轨交接载荷。
 pub fn build_handoff_payload(input: &BuildHandoffInput<'_>) -> Option<PreparedHandoffPayload> {
     let trimmed_header = input.state_header.map(str::trim).filter(|s| !s.is_empty());
@@ -1057,6 +1153,82 @@ mod tests {
         let (out, truncated) = excerpt_head_tail_utf8(short, 64);
         assert_eq!(out, short);
         assert!(!truncated);
+    }
+
+    fn plain_turn(seq: i64, role: &str, text: &str) -> HandoffTurn {
+        HandoffTurn {
+            seq,
+            role: role.into(),
+            text: text.into(),
+            attachments: Vec::new(),
+            tools: Vec::new(),
+            runtime_id: None,
+        }
+    }
+
+    #[test]
+    fn plain_chat_handoff_block_renders_turns_in_order_without_zeroflow_wording() {
+        let mut att = plain_turn(1, HANDOFF_ROLE_HUMAN, "你好");
+        att.attachments.push("/tmp/a.png".into());
+        let turns = vec![
+            att,
+            plain_turn(2, HANDOFF_ROLE_ASSISTANT, "你好，有什么可以帮你？"),
+            plain_turn(3, "thinking", ""),
+            plain_turn(4, HANDOFF_ROLE_HUMAN, "继续"),
+        ];
+        let block = build_plain_chat_handoff_block(&turns, Some("qoder"), PLAIN_CHAT_HANDOFF_MAX_BYTES)
+            .expect("存在正文时必须生成交接块");
+        assert!(block.contains("来自 `qoder`"));
+        assert!(block.contains("【用户】\n你好\n- 附件：/tmp/a.png"));
+        assert!(block.contains("【助手】\n你好，有什么可以帮你？"));
+        assert!(block.contains("【用户】\n继续"));
+        let first = block.find("你好\n").unwrap();
+        let second = block.find("继续").unwrap();
+        assert!(first < second, "轮次必须按时间顺序排列");
+        assert!(!block.contains("ZeroFlow"));
+        assert!(!block.contains("安全说明"));
+    }
+
+    #[test]
+    fn plain_chat_handoff_block_keeps_latest_turns_and_marks_omitted_ones() {
+        let text = "内容".repeat(40);
+        let turns: Vec<HandoffTurn> = (1..=6)
+            .map(|i| plain_turn(i, HANDOFF_ROLE_HUMAN, &format!("第 {i} 轮 {text}")))
+            .collect();
+        let block_len = format!("【用户】\n第 1 轮 {text}").len();
+        let header_len = build_plain_chat_handoff_block(&turns[..1], None, usize::MAX)
+            .unwrap()
+            .find("\n\n")
+            .unwrap()
+            + 2;
+        // 预算刚好装下「省略标注 + 最后两轮」，验证标注与分隔符的预算占用也被正确计入
+        let marker_len = "（更早的 4 轮已省略）\n\n".len();
+        let budget = header_len + marker_len + block_len * 2 + 2;
+        let block = build_plain_chat_handoff_block(&turns, None, budget).unwrap();
+        assert!(block.len() <= budget, "输出必须不超过预算（实际 {} / 预算 {}）", block.len(), budget);
+        assert!(block.contains("已省略"));
+        assert!(!block.contains("第 4 轮"), "预算不足时必须省略更早轮次");
+        assert!(block.contains("第 5 轮"));
+        assert!(block.contains("第 6 轮"));
+        assert!(block.ends_with(&format!("第 6 轮 {text}")));
+    }
+
+    #[test]
+    fn plain_chat_handoff_block_excerpts_oversized_latest_turn_and_skips_empty_turns() {
+        assert!(build_plain_chat_handoff_block(&[], Some("codex"), 1024).is_none());
+        let blanks = vec![plain_turn(1, HANDOFF_ROLE_HUMAN, "   "), plain_turn(2, HANDOFF_ROLE_ASSISTANT, "")];
+        assert!(build_plain_chat_handoff_block(&blanks, None, 1024).is_none());
+
+        let huge = "很长".repeat(4000);
+        let turns = vec![
+            plain_turn(1, HANDOFF_ROLE_HUMAN, "早期问题"),
+            plain_turn(2, HANDOFF_ROLE_ASSISTANT, &huge),
+        ];
+        let budget = 512usize;
+        let block = build_plain_chat_handoff_block(&turns, None, budget).unwrap();
+        assert!(block.len() <= budget, "摘录后必须不超过预算");
+        assert!(block.contains("已省略"));
+        assert!(block.ends_with("很长") || block.contains("…[已省略"));
     }
 
     #[test]

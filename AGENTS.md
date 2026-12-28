@@ -12,6 +12,11 @@
   2. 新增或修改的代码注释统一使用**中文**。
 - **React Hooks 铁律**：严禁在任何提前 `return` 语句之后调用 `useState`、`useMemo`、`useCallback`、`useEffect` 等 Hook，避免条件渲染导致白屏崩溃。
 - **Git 约定**：未经用户明确要求，不要主动执行 `git push`。提交前先确认 `git status`，避免把无关草稿或临时文件混入同一笔提交。
+- **Windows 子进程拉起红线（杜绝黑色命令行弹窗）**：release 版桌面端是无控制台的 GUI 进程，在 Windows 上用 `Command` 拉起 `git` / `cmd` / 运行时 CLI 等控制台程序时，若不带 `CREATE_NO_WINDOW`，系统会为每个子进程弹出黑色命令行窗口（长驻子进程期间一直停留）；该标志**不会向孙进程传递**，所以每个拉起点都必须单独设置。
+  1. 同步拉起（`std::process::Command`）统一通过 `zf_vault::proc::hidden_command(program)` 构造，禁止直接 `Command::new`；
+  2. 异步拉起（`tokio::process::Command`）统一在构造后调用 `zf_runtime_kit::proc::configure_isolated_command`，或在 `#[cfg(windows)]` 块内设置 `cmd.creation_flags(zf_vault::proc::CREATE_NO_WINDOW)`；
+  3. 每个拉起点（含 `.output()` / `.spawn()` / `.status()`）都要设置，仅测试代码（`#[cfg(test)]`）可豁免；
+  4. 该问题只在 release 安装包下可见（debug 版桌面端自带控制台，子进程会继承），macOS / Linux 开发期无法复现，新增子进程调用后必须按本条自查。
 
 ---
 
@@ -122,7 +127,7 @@ ZeroFlow 是一款面向工程师的**沉静精密的工程工作流调度台**�
 每次完成前端或样式调整后，必须按顺序验证：
 
 1. **类型检查与构建**：`cd apps/desktop && npx tsc --noEmit && npm run build`（0 errors）。
-2. **Rust 侧同步校验**（若涉及命令/协议/后端）：`cargo check -p zf-workbench -p zeroflow-desktop`（0 errors, 0 warnings）。
+2. **Rust 侧同步校验**（若涉及命令/协议/后端）：`cargo check -p zf-workbench -p zeroflow-desktop`（0 errors, 0 warnings）；若新增了任何子进程拉起点，核查其已按「Windows 子进程拉起红线」设置 `CREATE_NO_WINDOW`。
 3. **浏览器实景核查（`http://localhost:1420`）**：
    - 核查暗色与亮色双模式下的对比度（尤其强调按钮、悬浮气泡、选中态与边框）。
    - 核查卡片页 `8px` 外留白与 `8px` 间距、以及会话页/编排工坊 3 处顶栏十字交界点 **`0px` 偏移**。

@@ -1629,6 +1629,7 @@ async fn workflow_node_auto_inherits_child_deliverables_without_copy_and_auto_ve
                     runtime: None,
                     model: None,
                     depends_on: Vec::new(),
+                    inputs: Default::default(),
                 },
                 DynamicSplitItem {
                     id: "mod-b".into(),
@@ -1638,6 +1639,7 @@ async fn workflow_node_auto_inherits_child_deliverables_without_copy_and_auto_ve
                     runtime: None,
                     model: None,
                     depends_on: Vec::new(),
+                    inputs: Default::default(),
                 },
             ],
             Vec::new(),
@@ -3275,6 +3277,7 @@ async fn sub_orchestrator_waits_for_children_without_notifying_parent_and_suppor
                 runtime: Some("stub".into()),
                 model: Some("stub/v1".into()),
                 depends_on: Vec::new(),
+                inputs: Default::default(),
             }],
             Vec::new(),
         )

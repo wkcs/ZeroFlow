@@ -6,7 +6,7 @@
 
 ## 一、三平台产物矩阵
 
-打包流程会自动内嵌已构建前端（`apps/desktop/dist`）、官方内置资产（`builtins/` 与 `official-plugins/`，运行时自动释放至 `$ZEROFLOW_HOME/bundled_assets/`）以及同版本 `zf` CLI sidecar（随安装包释放到应用可执行文件同级目录，无需额外配置即可供 MCP、Hook 与远端连接调用）。
+打包流程会自动内嵌已构建前端（`apps/desktop/dist`）、官方内置资产（`builtins/` 与 `official-plugins/`，运行时自动释放至 `$ZEROFLOW_HOME/bundled_assets/`）、同版本 `zf` CLI sidecar（随安装包释放到应用可执行文件同级目录，无需额外配置即可供 MCP、Hook 与远端连接调用），以及同目标架构的全部普通动态插件（`plugins/` 下的运行时适配器、市场源、通知器等 cdylib，随安装包释放到 `zf-plugins/` 目录，首次启动时由宿主自动同步到 `$ZEROFLOW_HOME/plugins/`，无需再手工执行 `build-plugins.mjs --sync-home`）。
 
 | 平台 | 支持架构 | 默认安装包格式 | 独立 CLI 产物 |
 | --- | --- | --- | --- |
@@ -25,7 +25,8 @@
 - `apps/desktop/src-tauri/tauri.windows.conf.json`：Windows 默认打包目标 `["nsis", "msi"]`。
 - `apps/desktop/src-tauri/tauri.linux.conf.json`：Linux 默认打包目标 `["deb", "rpm", "appimage"]`。
 - `apps/desktop/src-tauri/tauri.bundle.conf.json`：打包阶段附加的 `externalBin`（`binaries/zf`）叠加配置。与主配置分离后，日常开发执行 `cargo check` / `cargo test --workspace` 不会因未预编译 sidecar 而报错。
-- `scripts/package/package.mjs`：跨平台统一打包入口脚本（Node.js ESM，Win/macOS/Linux 通用）。
+- `apps/desktop/src-tauri/resources/`：打包脚本按目标架构编译并暂存的普通插件目录 `zf-plugins/`（`<plugin-name>/zpf.toml` + `lib/<cdylib>`）及自动生成的 Tauri 资源叠加配置 `tauri.plugins.conf.json`，用于把插件映射进安装包的 `zf-plugins/`。两者均为生成产物，已加入 `.gitignore`。
+- `scripts/package/package.mjs`：跨平台统一打包入口脚本（Node.js ESM，Win/macOS/Linux 通用），内部复用 `scripts/build-plugins.mjs` 编译插件。
 
 ---
 
@@ -104,9 +105,24 @@ node scripts/package/package.mjs --bundles deb,appimage
 # 指定版本号覆盖与自定义输出目录
 node scripts/package/package.mjs --version 0.2.0 --out-dir dist-release
 
+# 仅打包桌面端本体，不内嵌 zf CLI 与普通动态插件
+node scripts/package/package.mjs --no-sidecar --no-plugins
+
 # 查看全部参数说明
 node scripts/package/package.mjs --help
 ```
+
+### 安装包内的普通动态插件
+
+安装包随附的 `zf-plugins/` 目录在各平台的位置如下，宿主启动时按此顺序探测并同步缺失的插件到 `$ZEROFLOW_HOME/plugins/`：
+
+| 平台 | 安装包内位置 |
+| --- | --- |
+| **macOS** | `ZeroFlow.app/Contents/Resources/zf-plugins/` |
+| **Windows** | 安装目录下的 `zf-plugins/`（与 `zeroflow-desktop.exe`、`zf.exe` 同级） |
+| **Linux** | `/usr/lib/ZeroFlow/zf-plugins/`（deb / rpm / AppImage 均适用） |
+
+macOS Universal 包（`--target universal-apple-darwin`）会分别编译 arm64 与 x64 插件并经 `lipo` 合并为同一动态库，清单中同时登记两个架构。启用代码签名时，若当前钥匙串中存在 `APPLE_SIGNING_IDENTITY` 对应的签名身份，脚本会在打包前预先签名插件动态库（Tauri 本身不会签名 `Resources/` 下的动态库，缺少签名的动态库会导致公证失败）；使用 `APPLE_CERTIFICATE` 证书导入流程时，身份在 `cargo tauri build` 内部才建立，脚本无法提前签名并会输出警告。
 
 ---
 
@@ -125,7 +141,7 @@ node scripts/package/package.mjs --help
    git tag v0.1.0
    git push origin v0.1.0
    ```
-   流水线自动完成三平台构建、合并全局 `SHA256SUMS.txt` 并创建草稿 GitHub Release。
+   流水线自动完成三平台构建（含各平台普通动态插件）、合并全局 `SHA256SUMS.txt` 并创建草稿 GitHub Release。
 2. **手动试构建（`workflow_dispatch`）**：
    在 GitHub Actions 页面手动触发 `Build & Release Desktop Installers`，默认仅上传可下载的 Workflow Artifacts；如需同步创建 Release，填写 `version` 并勾选 `create_release`。
 

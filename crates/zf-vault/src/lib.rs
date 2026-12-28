@@ -1,6 +1,7 @@
 //! ZeroFlow `.zeroflow` 只读交付金库。
 
 pub mod git_checkpoint;
+pub mod proc;
 pub mod template;
 pub mod vault;
 

@@ -71,6 +71,9 @@ pub fn default_plugins_dir() -> PathBuf {
 }
 
 /// 尝试发现随应用分发或开发期构建生成的预置普通插件目录（`zf-plugins/`）。
+///
+/// 解析顺序：`ZEROFLOW_BUNDLED_PLUGINS_DIR` -> 安装包随附目录（见 [`detect_bundled_plugins_dir_from_exe`]）
+/// -> 开发期工作区 `target/zf-plugins` 兜底。
 pub fn detect_bundled_plugins_dir() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("ZEROFLOW_BUNDLED_PLUGINS_DIR") {
         let trimmed = explicit.trim();
@@ -82,21 +85,8 @@ pub fn detect_bundled_plugins_dir() -> Option<PathBuf> {
         }
     }
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            let candidates = [
-                parent.join("zf-plugins"),
-                parent.join("resources").join("zf-plugins"),
-                parent
-                    .parent()
-                    .map(|p| p.join("Resources").join("zf-plugins"))
-                    .unwrap_or_default(),
-                parent.join("..").join("zf-plugins"),
-            ];
-            for c in candidates {
-                if !c.as_os_str().is_empty() && c.is_dir() {
-                    return Some(c);
-                }
-            }
+        if let Some(dir) = detect_bundled_plugins_dir_from_exe(&exe) {
+            return Some(dir);
         }
     }
     // 开发期工作区 `target/zf-plugins` 兜底发现
@@ -107,6 +97,37 @@ pub fn detect_bundled_plugins_dir() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// 按可执行文件所在位置探测安装包随附的 `zf-plugins/` 目录，与 Tauri 资源在各平台的落盘位置一致：
+/// - Windows：资源与可执行文件同级（`<exe_dir>/zf-plugins`、`<exe_dir>/resources/zf-plugins`）；
+/// - macOS：`.app` 包内 `Contents/Resources/zf-plugins`；
+/// - Linux：deb / rpm / AppImage 将资源置于 `usr/lib/<产品名>/zf-plugins`，可执行文件位于同级 `usr/bin`，
+///   产品名由打包配置决定，因此按 `../lib/*/zf-plugins` 扫描并取排序后的首个命中。
+pub fn detect_bundled_plugins_dir_from_exe(exe: &Path) -> Option<PathBuf> {
+    let exe_dir = exe.parent()?;
+    let candidates = [
+        exe_dir.join("zf-plugins"),
+        exe_dir.join("resources").join("zf-plugins"),
+        exe_dir
+            .parent()
+            .map(|p| p.join("Resources").join("zf-plugins"))
+            .unwrap_or_default(),
+        exe_dir.join("..").join("zf-plugins"),
+    ];
+    for c in candidates {
+        if !c.as_os_str().is_empty() && c.is_dir() {
+            return Some(c);
+        }
+    }
+    let mut lib_candidates: Vec<PathBuf> = fs::read_dir(exe_dir.join("..").join("lib"))
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path().join("zf-plugins"))
+        .filter(|candidate| candidate.is_dir())
+        .collect();
+    lib_candidates.sort();
+    lib_candidates.into_iter().next()
 }
 
 const HOST_DRIVER_STATIC_MANIFEST: &str = r#"
@@ -1200,6 +1221,49 @@ mod tests {
     use super::*;
     use zf_contracts::zeroflow_hook::types::{HookContext, HookDecision, ToolInvocation};
     use zf_contracts::zeroflow_notifier::notifier::NotifyKind;
+
+    #[test]
+    fn bundled_plugins_dir_follows_installer_resource_layouts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // 模拟真实安装布局：可执行文件所在目录必须真实存在（Linux 需经 `../lib` 回溯到同级目录）
+        let touch_exe = |rel: &str| {
+            let exe = root.join(rel);
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(&exe, b"").unwrap();
+            exe
+        };
+        // 探测结果允许保留 `..` 分量，统一经 canonicalize 比较真实目录
+        let assert_detected = |exe: &Path, expected: Option<&Path>| {
+            let detected = detect_bundled_plugins_dir_from_exe(exe)
+                .as_deref()
+                .and_then(|p| fs::canonicalize(p).ok());
+            let expected = expected.and_then(|p| fs::canonicalize(p).ok());
+            assert_eq!(detected, expected, "exe: {}", exe.display());
+        };
+
+        // Windows：Tauri 资源与可执行文件同级，`resources/` 前缀形式同样可识别
+        let win_exe = touch_exe("win/ZeroFlow.exe");
+        let win_plugins = root.join("win").join("resources").join("zf-plugins");
+        fs::create_dir_all(&win_plugins).unwrap();
+        assert_detected(&win_exe, Some(&win_plugins));
+
+        // macOS：.app 包内 Contents/Resources/zf-plugins，可执行文件位于 Contents/MacOS
+        let mac_exe = touch_exe("ZeroFlow.app/Contents/MacOS/ZeroFlow");
+        let mac_plugins = root.join("ZeroFlow.app/Contents/Resources/zf-plugins");
+        fs::create_dir_all(&mac_plugins).unwrap();
+        assert_detected(&mac_exe, Some(&mac_plugins));
+
+        // Linux deb/rpm/AppImage：usr/lib/<产品名>/zf-plugins，可执行文件位于 usr/bin
+        let linux_exe = touch_exe("linux/usr/bin/zeroflow-desktop");
+        let linux_plugins = root.join("linux").join("usr/lib/ZeroFlow/zf-plugins");
+        fs::create_dir_all(&linux_plugins).unwrap();
+        assert_detected(&linux_exe, Some(&linux_plugins));
+
+        // 既无同级目录也无 lib 目录时不应误报
+        let bare_exe = touch_exe("bare/zeroflow-desktop");
+        assert_detected(&bare_exe, None);
+    }
 
     #[tokio::test]
     async fn zpf_host_boots_minimal_three_core_plugins_and_protects_from_unload() {

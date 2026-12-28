@@ -25,16 +25,21 @@ interface Props {
   rootPath: string;
   artifactCount: number;
   traceNodes?: BrowserNewTabTraceNode[];
+  /** 允许打开的核心面板（默认全部；普通对话仅开放 files / terminal） */
+  coreTabKinds?: ReadonlyArray<"canvas" | "artifacts" | "files" | "terminal">;
   onOpenCoreTab: (kind: "canvas" | "artifacts" | "files" | "terminal") => void;
   onOpenTraceNode: (nodeKey: string) => void;
   onOpenFile: (filePath: string, relPath: string) => void;
 }
+
+const ALL_CORE_TAB_KINDS: NonNullable<Props["coreTabKinds"]> = ["canvas", "artifacts", "files", "terminal"];
 
 /** 内容浏览器新标签页启动器：居中文件搜索 + 快捷入口卡片 + 节点轨迹入口 */
 export function BrowserNewTabPane({
   rootPath,
   artifactCount,
   traceNodes = [],
+  coreTabKinds = ALL_CORE_TAB_KINDS,
   onOpenCoreTab,
   onOpenTraceNode,
   onOpenFile,
@@ -114,29 +119,37 @@ export function BrowserNewTabPane({
             <div className="zf-nt-section">
               <div className="zf-nt-section-title">打开面板</div>
               <div className="zf-nt-grid">
-                <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("canvas")}>
-                  <Layers size={16} strokeWidth={1.5} />
-                  <span>运行画布</span>
-                </Card>
-                <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("artifacts")}>
-                  <div className="zf-nt-card-top">
-                    <FileCode2 size={16} strokeWidth={1.5} />
-                    {artifactCount > 0 && (
-                      <Badge variant="neutral" mono>
-                        {artifactCount}
-                      </Badge>
-                    )}
-                  </div>
-                  <span>交付件</span>
-                </Card>
-                <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("files")}>
-                  <FolderTree size={16} strokeWidth={1.5} />
-                  <span>工作区文件</span>
-                </Card>
-                <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("terminal")}>
-                  <Terminal size={16} strokeWidth={1.5} />
-                  <span>终端</span>
-                </Card>
+                {coreTabKinds.includes("canvas") && (
+                  <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("canvas")}>
+                    <Layers size={16} strokeWidth={1.5} />
+                    <span>运行画布</span>
+                  </Card>
+                )}
+                {coreTabKinds.includes("artifacts") && (
+                  <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("artifacts")}>
+                    <div className="zf-nt-card-top">
+                      <FileCode2 size={16} strokeWidth={1.5} />
+                      {artifactCount > 0 && (
+                        <Badge variant="neutral" mono>
+                          {artifactCount}
+                        </Badge>
+                      )}
+                    </div>
+                    <span>交付件</span>
+                  </Card>
+                )}
+                {coreTabKinds.includes("files") && (
+                  <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("files")}>
+                    <FolderTree size={16} strokeWidth={1.5} />
+                    <span>工作区文件</span>
+                  </Card>
+                )}
+                {coreTabKinds.includes("terminal") && (
+                  <Card as="button" variant="subtle" padding="sm" interactive className="zf-nt-card" onClick={() => onOpenCoreTab("terminal")}>
+                    <Terminal size={16} strokeWidth={1.5} />
+                    <span>终端</span>
+                  </Card>
+                )}
               </div>
             </div>
 

@@ -165,6 +165,28 @@ pub fn validate_plan(plan: &DynamicPlan, constraints: &DynamicConstraints) -> Re
     Ok(topo_order)
 }
 
+/// 从节点上持久化的 `task_inputs_json`（`{"id","title","inputs"}`）恢复任务规格；非法或空值返回 `None`。
+pub fn parse_persisted_task_spec(inputs_json: Option<&str>) -> Option<DynamicTaskSpec> {
+    let raw = inputs_json.map(str::trim).filter(|s| !s.is_empty())?;
+    let mut spec: DynamicTaskSpec = serde_json::from_str(raw).ok()?;
+    spec.id = spec.id.trim().to_string();
+    spec.title = spec.title.trim().to_string();
+    if spec.id.is_empty() {
+        return None;
+    }
+    Some(spec)
+}
+
+/// 若模板包含 `{{task.` 占位符则用任务规格渲染，否则原样返回。
+pub fn render_prompt_brief_if_templated(template: &str, task: Option<&DynamicTaskSpec>) -> String {
+    if template.contains("{{task.") {
+        if let Some(t) = task {
+            return render_task_template(template, t);
+        }
+    }
+    template.to_string()
+}
+
 pub fn render_task_template(template: &str, task: &DynamicTaskSpec) -> String {
     let mut out = template
         .replace("{{task.id}}", &task.id)

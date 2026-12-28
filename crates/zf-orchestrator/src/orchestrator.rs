@@ -13,24 +13,27 @@ use thiserror::Error;
 use tokio::sync::watch;
 use zf_contracts::agent::{normalize_agent_id, parse_agent_markdown, AgentHookConfig, AgentHookKind};
 use zf_contracts::dsl::{
-    default_outputs_for_kind, find_node_spec, parse_workflow_yaml, resolve_merged_execution_config,
-    AgentConfigLayer, ArtifactSpec, EffectiveNodeConfig, NodeKind, NodeSpec, OutputPortSpec,
-    RuntimeDefaultsLayer, WorkflowSpec, WorkspaceMergeLayer,
+    default_outputs_for_kind, find_node_spec, is_plain_chat_workflow_id, parse_workflow_yaml,
+    resolve_merged_execution_config, AgentConfigLayer, ArtifactSpec, EffectiveNodeConfig, NodeKind,
+    NodeSpec, OutputPortSpec, RuntimeDefaultsLayer, WorkflowSpec, WorkspaceMergeLayer,
 };
 use zf_contracts::model::{
     ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict, ArtifactType, RunRole,
     RunTokenClaims, ThreadStatus,
 };
+use zf_contracts::prompts::{TemplateFile, Vars};
 use zf_contracts::zeroflow_checker::checker::{ArtifactKind, CheckRequest, Severity};
 use zf_contracts::zeroflow_notifier::notifier::{Notification, NotifyKind};
 use zf_contracts::zeroflow_runtime::adapter::AgentSession;
-use zf_contracts::zeroflow_runtime::types::{AgentEvent, AttachmentItem};
+use zf_contracts::zeroflow_runtime::types::{
+    AgentEvent, AttachmentItem, EnvPair, ExecRequest, ToolPolicySpec,
+};
 use zf_contracts::zeroflow_vcs::vcs::{WorktreeLease, WorktreeSpec};
 use zf_engine::{render_review_feedback, EngineError, WorkflowEngine};
 use zf_host::{RunTokenSigner, ZeroFlowZpfHost};
 use zf_store::{
     AgentMessageRecord, AgentSessionRecord, ApprovalRecord, HandoffReason, NewTranscriptItem,
-    NodeRecord, NodeReportRecord, Store, StoreError, TranscriptItemRecord,
+    NodeRecord, NodeReportRecord, RuntimeConfigRecord, Store, StoreError, TranscriptItemRecord,
 };
 use zf_vault::DeliverableCompleteness;
 use zpf_codec::WitResult;
@@ -47,8 +50,9 @@ use crate::session_binding::{
     SessionLaunchDecision,
 };
 use crate::session_handoff::{
-    build_handoff_payload, normalize_orchestrator_transcript, normalize_subagent_transcript,
-    BuildHandoffInput, PreparedHandoffPayload,
+    build_handoff_payload, build_plain_chat_handoff_block, normalize_orchestrator_transcript,
+    normalize_subagent_transcript, BuildHandoffInput, ManifestHandoffInfo, PreparedHandoffPayload,
+    PLAIN_CHAT_HANDOFF_MAX_BYTES,
 };
 use crate::watchdog::{drain_events_with_watchdog_cancelable, WatchdogError};
 
@@ -156,6 +160,22 @@ pub struct RunOutcome {
     pub error_message: Option<String>,
     pub tool_calls: Vec<RecordedToolCall>,
     pub work_entries: Vec<RecordedWorkEntry>,
+}
+
+/// 普通对话单次 Runtime 调用结果（字段语义与 `RunOutcome` 对齐，但不包含编排相关副作用）。
+struct PlainChatRunOutcome {
+    session_id: Option<String>,
+    final_summary: Option<String>,
+    thinking: Option<String>,
+    thinking_duration_s: Option<f64>,
+    duration_ms: u64,
+    interrupted: bool,
+    exit_status: AgentExitStatus,
+    reply: String,
+    runtime_failure: Option<String>,
+    drain_error: Option<String>,
+    recorded_tools: Vec<RecordedToolCall>,
+    recorded_work: Vec<RecordedWorkEntry>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -309,6 +329,17 @@ struct PreparedScopeLaunch {
     decision: SessionLaunchDecision,
     resume_session_id: Option<String>,
     handoff: Option<PreparedHandoffPayload>,
+}
+
+/// 会话启动时跨运行时交接内容的装配模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopeHandoffMode {
+    /// 不携带任何历史上下文（如原生 `/compact` 等必须原样透传的指令）
+    None,
+    /// 工作流编排交接：状态头 + 配对工具证据 + 对话正文 + 快照文件（ZeroFlow 安全外壳）
+    Orchestrator,
+    /// 普通对话交接：仅携带此前对话的用户/助手正文，不注入任何 ZeroFlow 协议文本
+    PlainChat,
 }
 
 /// `run_runtime_target_once` 失败时的内部结构，携带零副作用判定标记以决定是否触发单次降级重试。
@@ -901,6 +932,23 @@ impl Drop for PendingWakeupGuard {
     }
 }
 
+/// 普通对话附件提示：不注入任何 ZeroFlow 说明，仅在用户消息后追加中性的附件路径清单。
+/// 图片附件已随消息原生注入，这里仅列出路径供运行时按需读取。
+fn build_plain_chat_attachment_prompt(message: &str, runtime_atts: &[AttachmentItem]) -> String {
+    if runtime_atts.is_empty() {
+        return message.trim().to_string();
+    }
+    let mut out = String::from(message.trim());
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str("附件：\n");
+    for att in runtime_atts {
+        out.push_str(&format!("- {}: {}\n", att.name, att.path));
+    }
+    out.trim_end().to_string()
+}
+
 fn emit_turn_end_delta(
     on_delta: &Option<AgentDeltaCallback>,
     flow_id: &str,
@@ -1367,7 +1415,11 @@ impl OrchestratorService {
         if let Some(done) = bundle["completed_nodes_do_not_rerun"].as_array() {
             let list: Vec<&str> = done.iter().filter_map(|v| v.as_str()).collect();
             if !list.is_empty() {
-                lines.push(format!("- 严禁重跑已完成节点：{}", list.join(", ")));
+                lines.push(
+                    Vars::new()
+                        .set("nodes", list.join(", "))
+                        .section(TemplateFile::Dispatch, "state_header_completed"),
+                );
             }
         }
         if let Some(cp) = bundle.get("latest_checkpoint").filter(|v| !v.is_null()) {
@@ -1375,18 +1427,31 @@ impl OrchestratorService {
                 cp["checkpoint_id"].as_str(),
                 cp["summary"].as_str(),
             ) {
-                lines.push(format!("- 最新检查点 `{id}`：{sum}"));
+                lines.push(
+                    Vars::new()
+                        .set("checkpoint_id", id)
+                        .set("summary", sum)
+                        .section(TemplateFile::Dispatch, "state_header_checkpoint"),
+                );
             }
         }
         if let Some(rulings) = bundle["recent_rulings"].as_array() {
             for r in rulings.iter().take(3) {
                 if let Some(s) = r["summary"].as_str() {
-                    lines.push(format!("- 既有裁决：{s}"));
+                    lines.push(
+                        Vars::new()
+                            .set("summary", s)
+                            .section(TemplateFile::Dispatch, "state_header_ruling"),
+                    );
                 }
             }
         }
         if let Some(cmd) = bundle["next_recommended_action"]["command"].as_str() {
-            lines.push(format!("- 推荐下一步：`{cmd}`"));
+            lines.push(
+                Vars::new()
+                    .set("command", cmd)
+                    .section(TemplateFile::Dispatch, "state_header_next_action"),
+            );
         }
         if lines.is_empty() {
             None
@@ -1405,13 +1470,21 @@ impl OrchestratorService {
         let store = self.engine.store();
         let mut lines: Vec<String> = Vec::new();
         if let Ok(node) = store.get_node(flow_id, node_key) {
-            lines.push(format!(
-                "- 节点：`{}`（{}），当前尝试第 {} 次，返工 {} 次",
-                node.node_key, node.title, node.attempts, node.rework_count
-            ));
+            lines.push(
+                Vars::new()
+                    .set("node_key", node.node_key.as_str())
+                    .set("title", node.title.as_str())
+                    .set("attempts", node.attempts.to_string())
+                    .set("rework_count", node.rework_count.to_string())
+                    .section(TemplateFile::Dispatch, "state_header_node"),
+            );
         }
         if let Some(err) = last_error.map(str::trim).filter(|s| !s.is_empty()) {
-            lines.push(format!("- 上一轮执行失败原因（请规避并继续推进）：{err}"));
+            lines.push(
+                Vars::new()
+                    .set("error", err)
+                    .section(TemplateFile::Dispatch, "state_header_node_error"),
+            );
         }
         if lines.is_empty() {
             None
@@ -1433,12 +1506,15 @@ impl OrchestratorService {
         to_runtime: &str,
         to_model: Option<&str>,
         reason: HandoffReason,
+        carried_context: bool,
     ) -> Result<TranscriptItemRecord, OrchestratorError> {
         let store = self.engine.store();
         let from_label = from_runtime.unwrap_or("上一运行时");
-        let content = format!(
-            "已从 `{from_label}` 切换至 `{to_runtime}`（已自动承接历史上下文）"
-        );
+        let content = if carried_context {
+            format!("已从 `{from_label}` 切换至 `{to_runtime}`（已自动承接历史上下文）")
+        } else {
+            format!("已从 `{from_label}` 切换至 `{to_runtime}`（未携带历史上下文，将以全新上下文开始）")
+        };
         let rec = store.append_transcript_item(&NewTranscriptItem {
             flow_id,
             channel,
@@ -1455,7 +1531,7 @@ impl OrchestratorService {
                     "to_runtime": to_runtime,
                     "to_model": to_model,
                     "reason": reason.as_str(),
-                    "carried_context": true,
+                    "carried_context": carried_context,
                 }
             }),
         })?;
@@ -1517,7 +1593,7 @@ impl OrchestratorService {
         default_reason: HandoffReason,
         state_header: Option<&str>,
         allow_divider: bool,
-        allow_handoff: bool,
+        handoff_mode: ScopeHandoffMode,
         exclude_from_transcript_id: Option<i64>,
     ) -> Result<PreparedScopeLaunch, OrchestratorError> {
         let store = self.engine.store();
@@ -1573,6 +1649,38 @@ impl OrchestratorService {
                 reason,
                 should_write_divider,
             } => {
+                let handoff = match handoff_mode {
+                    ScopeHandoffMode::None => None,
+                    ScopeHandoffMode::Orchestrator => build_handoff_payload(&BuildHandoffInput {
+                        mode: "cross_runtime_handoff",
+                        from_runtime: from_runtime.as_deref(),
+                        to_runtime: target_runtime,
+                        reason,
+                        state_header,
+                        turns: &turns,
+                        allow_snapshot_file: true,
+                    }),
+                    ScopeHandoffMode::PlainChat => build_plain_chat_handoff_block(
+                        &turns,
+                        from_runtime.as_deref(),
+                        PLAIN_CHAT_HANDOFF_MAX_BYTES,
+                    )
+                    .map(|inline_template| PreparedHandoffPayload {
+                        inline_template,
+                        snapshot_markdown: None,
+                        manifest_info: ManifestHandoffInfo {
+                            mode: "plain_chat_handoff".into(),
+                            from_runtime: from_runtime.clone(),
+                            reason: reason.as_str().into(),
+                            inline_bytes: 0,
+                            tool_evidence_count: 0,
+                            truncated: false,
+                            snapshot_path: None,
+                        },
+                    }),
+                };
+
+                // 分割线如实反映本轮是否真正携带了历史上下文
                 if allow_divider && should_write_divider {
                     let _ = self.append_runtime_switch_divider(
                         flow_id,
@@ -1584,6 +1692,7 @@ impl OrchestratorService {
                         target_runtime,
                         target_model,
                         reason,
+                        handoff.is_some(),
                     );
                     let marked = apply_mark_divider_written(
                         binding,
@@ -1597,20 +1706,6 @@ impl OrchestratorService {
                     );
                     let _ = store.upsert_session_runtime_binding(&marked);
                 }
-
-                let handoff = if allow_handoff {
-                    build_handoff_payload(&BuildHandoffInput {
-                        mode: "cross_runtime_handoff",
-                        from_runtime: from_runtime.as_deref(),
-                        to_runtime: target_runtime,
-                        reason,
-                        state_header,
-                        turns: &turns,
-                        allow_snapshot_file: true,
-                    })
-                } else {
-                    None
-                };
 
                 Ok(PreparedScopeLaunch {
                     decision,
@@ -1967,26 +2062,22 @@ impl OrchestratorService {
         };
 
         let source_label = match source {
-            "human" => "人工打断（用户主动停止）",
-            "agent" => "节点 Agent 主动上报（zf node block）",
-            other => other,
+            "human" => Vars::new().section(TemplateFile::Notify, "node_blocked_source_human"),
+            "agent" => Vars::new().section(TemplateFile::Notify, "node_blocked_source_agent"),
+            other => other.to_string(),
         };
         let sender_run_ref = sender_sess
             .as_ref()
             .map(|s| s.run_id.clone())
             .unwrap_or_else(|| "<run_id>".to_string());
-        let body = format!(
-            "[ZeroFlow 节点阻断通知] 节点 `{node_key}`（{node_title}）已阻断，任务无法继续推进！\n\
-             - **节点**：`{node_key}`\n\
-             - **阻断原因**：{reason}\n\
-             - **阻断来源**：{source_label}\n\
-             - **会话 ID (`run_id`)**：`{sender_run_ref}`\n\
-             - **节点状态**：`blocked`（任务阻断，**严禁视为节点完成**）\n\
-             - **处理要求（严禁误判完成）**：\n\
-               - 该节点因阻断而停止，**不是任务完成**，严禁调用 `zf node accept` 将节点 `{node_key}` 标记为完成；\n\
-               - 阻断原因（环境问题、外部依赖、人工打断等）未解除前，**不要反复重试或重新派发**该节点，避免无效消耗；\n\
-               - 请通过 `zf_ask` 向人类汇报阻断原因并等待处理；待阻断解除后，再调用 `zf dispatch resume --target {node_key} --session {sender_run_ref} --message \"<自定义唤醒提示词>\"` 恢复执行（`--message` 可指定该节点续跑时收到的唤醒提示词）。\n"
-        );
+        let mut body = Vars::new()
+            .set("node_key", node_key)
+            .set("node_title", node_title.as_str())
+            .set("reason", reason)
+            .set("source_label", source_label)
+            .set("sender_run_ref", sender_run_ref.as_str())
+            .section(TemplateFile::Notify, "node_blocked");
+        body.push('\n');
         let metadata = serde_json::json!({
             "source": "node_blocked",
             "exit_status": "blocked",
@@ -2009,6 +2100,764 @@ impl OrchestratorService {
             )
             .await?;
         Ok(Some(sent))
+    }
+
+    /// 解析普通对话所用运行时：显式覆写优先（必须已注册且启用），否则回退到首个已启用且适配器可用的运行时。
+    fn resolve_plain_chat_runtime(
+        &self,
+        runtime_override: Option<&str>,
+    ) -> Result<RuntimeConfigRecord, OrchestratorError> {
+        let store = self.engine.store();
+        let cfg = match runtime_override.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(rt) => store.get_runtime_config(rt)?.ok_or_else(|| {
+                OrchestratorError::Runtime(format!(
+                    "运行时 `{rt}` 未注册，请在「设置 -> 运行时」中添加或切换其他运行时"
+                ))
+            })?,
+            None => store
+                .list_runtime_configs()?
+                .into_iter()
+                .find(|c| c.enabled && self.is_registered_runtime(&c.runtime_id))
+                .ok_or_else(|| {
+                    OrchestratorError::Runtime(
+                        "未检测到已启用且可用的本地运行时，请先在「设置 -> 运行时」中启用至少一个运行时"
+                            .into(),
+                    )
+                })?,
+        };
+        if !cfg.enabled {
+            return Err(OrchestratorError::Runtime(format!(
+                "运行时 `{}` 已被禁用，请在「设置 -> 运行时」中重新启用或切换其他运行时",
+                cfg.runtime_id
+            )));
+        }
+        if !self.is_registered_runtime(&cfg.runtime_id) {
+            return Err(OrchestratorError::Runtime(format!(
+                "运行时 `{}` 的适配器插件未加载，请在「设置 -> 插件」中启用对应运行时插件",
+                cfg.runtime_id
+            )));
+        }
+        Ok(cfg)
+    }
+
+    /// 校验普通对话显式指定的运行时是否可用（已注册、已启用且适配器已加载），返回其配置。
+    pub fn resolve_plain_chat_runtime_config(
+        &self,
+        runtime_id: &str,
+    ) -> Result<RuntimeConfigRecord, OrchestratorError> {
+        self.resolve_plain_chat_runtime(Some(runtime_id))
+    }
+
+    /// 判断给定会话是否为非工作流模式「普通对话」会话。
+    pub fn is_plain_chat_flow(&self, flow_id: &str) -> bool {
+        self.engine
+            .store()
+            .get_flow(flow_id)
+            .map(|f| is_plain_chat_workflow_id(&f.workflow_id))
+            .unwrap_or(false)
+    }
+
+    /// 非工作流模式「普通对话」回合：不注入任何 Agent 人设、Skill、Hook 或 MCP，
+    /// 以空系统提示词将用户消息原样透传给所选 Runtime 的原生能力（`cwd` 为项目根目录）。
+    ///
+    /// 复用主编排通道的 transcript、会话绑定（原生 resume / 跨运行时切换分割线）、
+    /// 活跃会话注册（停止、回合内追加消息）与流式 delta 事件，前端无需区分渲染管线；
+    /// 除 `/clear`（ZeroFlow 本地新会话）外，所有斜杠指令均原样透传给底层 Runtime。
+    /// 同一运行时内通过原生会话续接上下文；仅在跨运行时切换或原生会话失效降级冷启动时，
+    /// 才把此前对话的用户/助手正文作为上下文一并携带（不注入任何 ZeroFlow 协议文本）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_with_plain_runtime(
+        &self,
+        flow_id: &str,
+        user_message: &str,
+        attachments: &[ChatAttachmentInput],
+        runtime_override: Option<&str>,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
+        on_delta: Option<AgentDeltaCallback>,
+    ) -> Result<TranscriptItemRecord, OrchestratorError> {
+        let store = self.engine.store();
+        let trimmed_msg = user_message.trim();
+        let first_token = trimmed_msg
+            .to_ascii_lowercase()
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if first_token == "/clear"
+            && attachments.is_empty()
+            && trimmed_msg.split_whitespace().count() == 1
+        {
+            return self.clear_orchestrator_session(flow_id).await;
+        }
+
+        let flow = store.get_flow(flow_id)?;
+        if !is_plain_chat_workflow_id(&flow.workflow_id) {
+            return Err(OrchestratorError::Runtime(format!(
+                "会话 `{flow_id}` 不是普通对话会话，请使用工作流编排对话通道"
+            )));
+        }
+
+        let rt_cfg = self.resolve_plain_chat_runtime(runtime_override)?;
+        let rt_id = rt_cfg.runtime_id.clone();
+        let adapter = self
+            .zpf_host
+            .runtime_adapter(&rt_id)
+            .map_err(|e| OrchestratorError::Runtime(e.to_string()))?;
+        let target_caps = resolve_runtime_capability(
+            &rt_cfg.adapter_id,
+            rt_cfg.cached_scan_json.as_deref(),
+        );
+        // 若上一轮活跃运行时与本次不同，视为跨运行时切换：丢弃旧运行时模型，回退目标运行时默认模型
+        let switched_runtime = store
+            .get_session_runtime_binding(flow_id, "_orchestrator")
+            .ok()
+            .flatten()
+            .and_then(|b| b.active_runtime_id)
+            .is_some_and(|active_rt| active_rt != rt_id);
+        let (model, effort) = sanitize_cross_runtime_options(
+            switched_runtime,
+            model_override,
+            rt_cfg.default_model.as_deref(),
+            None,
+            effort_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| rt_cfg.default_reasoning_effort.clone()),
+            &target_caps,
+        );
+
+        let (stored_atts, runtime_atts, _) = self.persist_chat_attachments(flow_id, attachments)?;
+        // 纯原生对话不注入 ZeroFlow 附件说明块；仅以中性的文件路径清单告知运行时附件位置
+        let prompt_text = build_plain_chat_attachment_prompt(trimmed_msg, &runtime_atts);
+
+        // 必须在追加 human 记录之前完成启动决策与分割线写入，保证 latest_prior_transcript_id 不含本轮消息
+        let launch = self.prepare_scope_launch(
+            flow_id,
+            "_orchestrator",
+            "orchestrator",
+            1,
+            &rt_id,
+            model.as_deref(),
+            flow.orchestrator_session_id.as_deref(),
+            HandoffReason::ManualSwitch,
+            None,
+            true,
+            ScopeHandoffMode::PlainChat,
+            None,
+        )?;
+        // 跨运行时切换：仅携带此前对话正文作为上下文（不注入任何 ZeroFlow 协议文本）
+        let cross_runtime_handoff = launch.handoff.as_ref().map(|h| h.inline_template.clone());
+        // 原生会话失效降级为冷启动时同样需要携带此前对话正文，按本轮消息之前的历史预先计算
+        let (prior_turns, _) = normalize_orchestrator_transcript(
+            &store.list_transcript_items(flow_id, Some("orchestrator"), None)?,
+        );
+        let fallback_handoff = build_plain_chat_handoff_block(
+            &prior_turns,
+            Some(rt_id.as_str()),
+            PLAIN_CHAT_HANDOFF_MAX_BYTES,
+        );
+
+        let slash_cmd = trimmed_msg
+            .starts_with('/')
+            .then(|| trimmed_msg.split_whitespace().next().unwrap_or("").to_string())
+            .filter(|s| s.len() > 1 && !s[1..].contains(['/', '\\']));
+        let mut human_meta = serde_json::Map::new();
+        if !stored_atts.is_empty() {
+            human_meta.insert("attachments".into(), serde_json::json!(stored_atts));
+        }
+        if let Some(cmd) = slash_cmd {
+            human_meta.insert("slash_command".into(), serde_json::json!(cmd));
+        }
+        let human_rec = store.append_transcript_item(&NewTranscriptItem {
+            flow_id,
+            channel: "orchestrator",
+            node_key: None,
+            attempt: 1,
+            role: "human",
+            runtime_id: Some(&rt_id),
+            model_id: model.as_deref(),
+            content: trimmed_msg,
+            metadata: serde_json::Value::Object(human_meta),
+        })?;
+
+        // 与工作流会话一致：首条有效用户消息写入 inputs_json，供会话标题回退推导使用
+        if !trimmed_msg.is_empty()
+            && !trimmed_msg.starts_with('/')
+            && extract_user_request(&flow.inputs_json).is_none()
+        {
+            let mut inputs_val: serde_json::Value =
+                serde_json::from_str(&flow.inputs_json).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(obj) = inputs_val.as_object_mut() {
+                obj.insert("user_request".into(), serde_json::json!(trimmed_msg));
+            } else {
+                inputs_val = serde_json::json!({ "user_request": trimmed_msg });
+            }
+            if let Ok(serialized) = serde_json::to_string(&inputs_val) {
+                let _ = store.update_flow_inputs(flow_id, &serialized);
+            }
+        }
+
+        let stage_dir = std::env::temp_dir().join(format!(
+            "zf-plain-chat-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        std::fs::create_dir_all(&stage_dir).map_err(|e| {
+            OrchestratorError::Runtime(format!("创建普通对话暂存目录失败: {e}"))
+        })?;
+        struct StageDirGuard(PathBuf);
+        impl Drop for StageDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _stage_guard = StageDirGuard(stage_dir.clone());
+        let env: Vec<EnvPair> = rt_cfg
+            .env
+            .iter()
+            .map(|(key, value)| EnvPair {
+                key: key.clone(),
+                value: value.clone(),
+            })
+            .collect();
+        let build_exec_req = |resume_sid: Option<String>, handoff: Option<&str>| {
+            // 交接块（如有）置于用户消息之前，其余内容均为用户原文与中性附件清单
+            let prompt = match handoff {
+                Some(block) if !block.trim().is_empty() => format!("{block}\n\n{prompt_text}"),
+                _ => prompt_text.clone(),
+            };
+            ExecRequest {
+                cwd: self.engine.workspace_root().display().to_string(),
+                stage_dir: stage_dir.display().to_string(),
+                model: model.clone().unwrap_or_default(),
+                reasoning_effort: effort.clone(),
+                binary_path: rt_cfg.binary_path.clone(),
+                extra_args: rt_cfg.extra_args.clone(),
+                // 纯原生：不注入任何系统提示词、Skill、Hook 或 MCP，工具策略不附加任何限制
+                system_prompt: String::new(),
+                prompt,
+                attachments: runtime_atts.clone(),
+                env: env.clone(),
+                mcp_servers: Vec::new(),
+                hooks: Vec::new(),
+                skill_roots: Vec::new(),
+                tool_policy: ToolPolicySpec {
+                    allow_shell: true,
+                    allow_file_write: true,
+                    allowed_tools: Vec::new(),
+                    disallowed_tools: Vec::new(),
+                    zf_bin_path: String::new(),
+                },
+                resume_session_id: resume_sid,
+            }
+        };
+
+        let turn_lock = self.session_turn_lock(&format!("_plain_chat:{flow_id}"));
+        let _turn_guard = turn_lock.lock_owned().await;
+        let turn_end = TurnEndGuard::new(
+            self.clone(),
+            flow_id,
+            "orchestrator",
+            "_orchestrator",
+            rt_id.clone(),
+            model.clone(),
+            on_delta.clone(),
+            true,
+        );
+        if let Some(cb) = &on_delta {
+            cb(AgentStreamDelta {
+                flow_id: flow_id.to_string(),
+                channel: "orchestrator".into(),
+                node_key: "_orchestrator".into(),
+                role: "status".into(),
+                runtime_id: rt_id.clone(),
+                model_id: model.clone(),
+                call_id: None,
+                tool_name: None,
+                is_error: None,
+                content: "正在连接运行时…".to_string(),
+            });
+        }
+
+        // 最多尝试 2 次：原生 resume 失败且零副作用时，作废失效句柄并携带此前对话正文冷启动重试
+        let mut used_resume_sid = launch.resume_session_id.clone();
+        let mut active_handoff = cross_runtime_handoff.clone();
+        let mut attempt_idx = 0usize;
+        let mut outcome: Option<Result<PlainChatRunOutcome, String>> = None;
+        while attempt_idx < 2 {
+            attempt_idx += 1;
+            let attempt = self
+                .run_plain_runtime_once(
+                    &adapter,
+                    flow_id,
+                    &rt_id,
+                    model.as_deref(),
+                    build_exec_req(used_resume_sid.clone(), active_handoff.as_deref()),
+                    on_delta.clone(),
+                )
+                .await;
+            let is_retryable_failure = match &attempt {
+                Err(_) => used_resume_sid.is_some(),
+                Ok(out) => {
+                    !out.interrupted
+                        && out.runtime_failure.is_some()
+                        && out.recorded_tools.is_empty()
+                        && out.recorded_work.iter().all(|w| {
+                            matches!(
+                                w,
+                                RecordedWorkEntry::System { is_error: true, .. }
+                                    | RecordedWorkEntry::Thinking { .. }
+                            )
+                        })
+                }
+            };
+            if is_retryable_failure && attempt_idx < 2 {
+                // 作废失效的原生会话句柄后冷启动重试；分割线如实说明是否携带了历史上下文
+                if let Ok(Some(mut binding)) = store.get_session_runtime_binding(flow_id, "_orchestrator") {
+                    if apply_invalidate_runtime_handle(&mut binding, &rt_id) {
+                        let _ = store.upsert_session_runtime_binding(&binding);
+                    }
+                }
+                let _ = store.update_flow_orchestrator_session(flow_id, None);
+                let _ = self.append_runtime_switch_divider(
+                    flow_id,
+                    "orchestrator",
+                    None,
+                    1,
+                    Some(rt_id.as_str()),
+                    model.as_deref(),
+                    &rt_id,
+                    model.as_deref(),
+                    HandoffReason::NativeResumeFailed,
+                    fallback_handoff.is_some(),
+                );
+                used_resume_sid = None;
+                active_handoff = fallback_handoff.clone();
+                outcome = Some(attempt);
+                continue;
+            }
+            outcome = Some(attempt);
+            break;
+        }
+        let (reply_role, reply_text, metadata_out, commit_sid) = match outcome {
+            Some(Ok(out)) => {
+                let mut meta_map = serde_json::Map::new();
+                meta_map.insert("session_id".into(), serde_json::json!(out.session_id));
+                meta_map.insert("model_id".into(), serde_json::json!(model));
+                meta_map.insert("duration_ms".into(), serde_json::json!(out.duration_ms));
+                meta_map.insert("exit_status".into(), serde_json::json!(out.exit_status.as_str()));
+                if out.interrupted {
+                    meta_map.insert("interrupted".into(), serde_json::json!(true));
+                }
+                if let Some(thinking_txt) = &out.thinking {
+                    if !thinking_txt.trim().is_empty() {
+                        meta_map.insert(
+                            "thinking".into(),
+                            serde_json::json!({
+                                "content": thinking_txt,
+                                "duration_s": out.thinking_duration_s,
+                            }),
+                        );
+                    }
+                }
+                if !out.recorded_tools.is_empty() {
+                    meta_map.insert("tool_calls".into(), serde_json::json!(out.recorded_tools));
+                }
+                if !out.recorded_work.is_empty() {
+                    meta_map.insert("work_entries".into(), serde_json::json!(out.recorded_work));
+                }
+                if out.runtime_failure.is_some() || out.drain_error.is_some() {
+                    meta_map.insert("is_error".into(), serde_json::json!(true));
+                    if let Some(f) = &out.runtime_failure {
+                        meta_map.insert("error_message".into(), serde_json::json!(f));
+                    }
+                    if let Some(e) = &out.drain_error {
+                        meta_map.insert("error_message".into(), serde_json::json!(e));
+                    }
+                }
+                let text = if !out.reply.trim().is_empty() {
+                    out.reply.clone()
+                } else if let Some(sum) = out
+                    .final_summary
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    sum.to_string()
+                } else if out.interrupted {
+                    "已中止当前回复。".to_string()
+                } else if let Some(f) = &out.runtime_failure {
+                    format!("运行时返回错误: {f}")
+                } else {
+                    String::new()
+                };
+                let role = if out.runtime_failure.is_some() || out.drain_error.is_some() {
+                    "system"
+                } else {
+                    "assistant"
+                };
+                let commit = if out.interrupted || out.runtime_failure.is_some() {
+                    None
+                } else {
+                    Some(out.session_id.clone())
+                };
+                (role, text, serde_json::Value::Object(meta_map), commit)
+            }
+            Some(Err(err)) => {
+                let meta = serde_json::json!({
+                    "is_error": true,
+                    "exit_status": "failed",
+                    "error_message": err,
+                });
+                (
+                    "system",
+                    format!("调用 Runtime `{rt_id}` 失败：{err}"),
+                    meta,
+                    None,
+                )
+            }
+            None => (
+                "system",
+                "调用 Runtime 失败：未产生任何结果".to_string(),
+                serde_json::json!({ "is_error": true, "exit_status": "failed" }),
+                None,
+            ),
+        };
+
+        let assistant_rec = store.append_transcript_item(&NewTranscriptItem {
+            flow_id,
+            channel: "orchestrator",
+            node_key: None,
+            attempt: 1,
+            role: reply_role,
+            runtime_id: Some(&rt_id),
+            model_id: model.as_deref(),
+            content: &reply_text,
+            metadata: metadata_out,
+        })?;
+        // 立即将实际发送给 Runtime 的用户消息全文回写到对应用话卡片（纯原生：无系统提示词）
+        let _ = store.patch_transcript_item_metadata(
+            human_rec.id,
+            &serde_json::json!({
+                "prompt_trace": {
+                    "user_prompt": prompt_text,
+                    "user_prompt_bytes": prompt_text.len(),
+                }
+            }),
+            None,
+        );
+        if let Some(sid_opt) = commit_sid {
+            self.commit_scope_turn(
+                flow_id,
+                "_orchestrator",
+                &rt_id,
+                model.as_deref(),
+                sid_opt.as_deref(),
+                assistant_rec.id,
+            );
+            let _ = store.update_flow_orchestrator_session(flow_id, sid_opt.as_deref());
+        }
+        turn_end.finish();
+        Ok(assistant_rec)
+    }
+
+    /// 执行单次普通对话 Runtime 调用并消费流式事件（注册为活跃总编排会话以支持停止与回合内追加消息）。
+    async fn run_plain_runtime_once(
+        &self,
+        adapter: &zf_contracts::zeroflow_runtime::adapter::AdapterClient,
+        flow_id: &str,
+        runtime_id: &str,
+        model_id: Option<&str>,
+        exec_req: ExecRequest,
+        on_delta: Option<AgentDeltaCallback>,
+    ) -> Result<PlainChatRunOutcome, String> {
+        let t0 = Instant::now();
+        let (active_guard, cancel_rx) = self.active_runs.register_pending(
+            flow_id,
+            None,
+            None,
+            runtime_id.to_string(),
+        );
+        let active_token = active_guard.token;
+        let session = match adapter.execute(exec_req, InvokeOpts::default()).await {
+            Ok(WitResult::Ok(s)) => Arc::new(s),
+            Ok(WitResult::Err(err)) => return Err(err),
+            Err(err) => return Err(err.to_string()),
+        };
+        if self.active_runs.attach_session(
+            flow_id,
+            None,
+            None,
+            active_token,
+            Arc::clone(&session),
+        ) || *cancel_rx.borrow()
+        {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                session.interrupt(InvokeOpts::default()),
+            )
+            .await;
+            return Ok(PlainChatRunOutcome {
+                session_id: None,
+                final_summary: None,
+                thinking: None,
+                thinking_duration_s: None,
+                duration_ms: t0.elapsed().as_millis() as u64,
+                interrupted: true,
+                exit_status: AgentExitStatus::Interrupted,
+                reply: String::new(),
+                runtime_failure: None,
+                drain_error: None,
+                recorded_tools: Vec::new(),
+                recorded_work: Vec::new(),
+            });
+        }
+        let rx = match session.events(InvokeOpts::default()).await {
+            Ok(r) => r,
+            Err(err) => return Err(format!("订阅运行时事件流失败: {err}")),
+        };
+
+        let mut reply = String::new();
+        let mut final_summary: Option<String> = None;
+        let mut thinking_buf = String::new();
+        let mut thinking_started_at: Option<Instant> = None;
+        let mut thinking_ended_at: Option<Instant> = None;
+        let mut active_work_thinking_started: Option<Instant> = None;
+        let mut recorded_tools: Vec<RecordedToolCall> = Vec::new();
+        let mut recorded_work: Vec<RecordedWorkEntry> = Vec::new();
+        let mut tool_start_times: HashMap<String, Instant> = HashMap::new();
+        let mut new_vendor_sid: Option<String> = None;
+        let mut runtime_failure: Option<String> = None;
+
+        let flow_id_owned = flow_id.to_string();
+        let runtime_id_owned = runtime_id.to_string();
+        let model_id_owned = model_id.map(ToString::to_string);
+        let emit_delta = |role: &str,
+                          call_id: Option<String>,
+                          tool_name: Option<String>,
+                          is_error: Option<bool>,
+                          content: String| {
+            if let Some(cb) = &on_delta {
+                cb(AgentStreamDelta {
+                    flow_id: flow_id_owned.clone(),
+                    channel: "orchestrator".into(),
+                    node_key: "_orchestrator".into(),
+                    role: role.to_string(),
+                    runtime_id: runtime_id_owned.clone(),
+                    model_id: model_id_owned.clone(),
+                    call_id,
+                    tool_name,
+                    is_error,
+                    content,
+                });
+            }
+        };
+
+        let cancel_rx_check = cancel_rx.clone();
+        let drain_res = drain_events_with_watchdog_cancelable(
+            &session,
+            rx,
+            cancel_rx,
+            |ev| match ev {
+                AgentEvent::SessionBound(sid) => {
+                    new_vendor_sid = Some(sid.clone());
+                }
+                AgentEvent::ThinkingDelta(t) => {
+                    if thinking_started_at.is_none() {
+                        thinking_started_at = Some(Instant::now());
+                    }
+                    thinking_buf.push_str(t);
+                    if let Some(RecordedWorkEntry::Thinking { content, .. }) =
+                        recorded_work.last_mut()
+                    {
+                        content.push_str(t);
+                    } else {
+                        active_work_thinking_started = Some(Instant::now());
+                        recorded_work.push(RecordedWorkEntry::Thinking {
+                            id: format!("th-{}", recorded_work.len() + 1),
+                            content: t.clone(),
+                            duration_s: None,
+                        });
+                    }
+                    emit_delta("thinking", None, None, None, t.clone());
+                }
+                AgentEvent::TextDelta(t) => {
+                    if thinking_started_at.is_some() && thinking_ended_at.is_none() {
+                        thinking_ended_at = Some(Instant::now());
+                    }
+                    if let Some(RecordedWorkEntry::Thinking { duration_s, .. }) =
+                        recorded_work.last_mut()
+                    {
+                        if duration_s.is_none() {
+                            if let Some(st) = active_work_thinking_started.take() {
+                                *duration_s = Some(st.elapsed().as_secs_f64());
+                            }
+                        }
+                    }
+                    reply.push_str(t);
+                    if let Some(RecordedWorkEntry::Text { content, .. }) = recorded_work.last_mut() {
+                        content.push_str(t);
+                    } else {
+                        recorded_work.push(RecordedWorkEntry::Text {
+                            id: format!("txt-{}", recorded_work.len() + 1),
+                            content: t.clone(),
+                        });
+                    }
+                    emit_delta("assistant", None, None, None, t.clone());
+                }
+                AgentEvent::ToolStarted((cid, spec)) => {
+                    if let Some(RecordedWorkEntry::Thinking { duration_s, .. }) =
+                        recorded_work.last_mut()
+                    {
+                        if duration_s.is_none() {
+                            if let Some(st) = active_work_thinking_started.take() {
+                                *duration_s = Some(st.elapsed().as_secs_f64());
+                            }
+                        }
+                    }
+                    let (kind, title, target_str) = parse_tool_spec(spec);
+                    tool_start_times.insert(cid.clone(), Instant::now());
+                    let tc = RecordedToolCall {
+                        id: cid.clone(),
+                        kind,
+                        title: title.clone(),
+                        target: target_str.clone(),
+                        status: "running".into(),
+                        duration_ms: None,
+                        output: None,
+                    };
+                    recorded_tools.push(tc.clone());
+                    recorded_work.push(RecordedWorkEntry::Tool { tool: tc });
+                    emit_delta(
+                        "tool_call",
+                        Some(cid.clone()),
+                        Some(title),
+                        None,
+                        target_str.unwrap_or_else(|| spec.clone()),
+                    );
+                }
+                AgentEvent::ToolFinished((cid, is_err, out)) => {
+                    let dur_ms = tool_start_times
+                        .remove(cid.as_str())
+                        .map(|t| t.elapsed().as_millis() as u64);
+                    let full_out = out.clone();
+                    let status = if *is_err { "error" } else { "done" }.to_string();
+                    if let Some(tc) = recorded_tools.iter_mut().rev().find(|t| t.id == *cid) {
+                        tc.status = status.clone();
+                        tc.duration_ms = dur_ms;
+                        if !full_out.trim().is_empty() {
+                            tc.output = Some(full_out.clone());
+                        }
+                    }
+                    if let Some(RecordedWorkEntry::Tool { tool: tc }) = recorded_work
+                        .iter_mut()
+                        .rev()
+                        .find(|w| matches!(w, RecordedWorkEntry::Tool { tool } if tool.id == *cid))
+                    {
+                        tc.status = status;
+                        tc.duration_ms = dur_ms;
+                        if !full_out.trim().is_empty() {
+                            tc.output = Some(full_out.clone());
+                        }
+                    }
+                    emit_delta(
+                        "tool_result",
+                        Some(cid.clone()),
+                        None,
+                        Some(*is_err),
+                        full_out,
+                    );
+                }
+                AgentEvent::Usage(_) => {}
+                AgentEvent::Warning(w) => {
+                    let msg = format!("[WARN] {w}");
+                    recorded_work.push(RecordedWorkEntry::System {
+                        id: format!("sys-{}", recorded_work.len() + 1),
+                        content: msg.clone(),
+                        is_error: false,
+                    });
+                    emit_delta("system", None, None, Some(false), msg);
+                }
+                AgentEvent::CapabilityDegraded(reason) => {
+                    let msg = format!("[能力降级] {reason}");
+                    recorded_work.push(RecordedWorkEntry::System {
+                        id: format!("sys-{}", recorded_work.len() + 1),
+                        content: msg.clone(),
+                        is_error: false,
+                    });
+                    emit_delta("system", None, None, Some(false), msg);
+                }
+                AgentEvent::Completed(sum) => {
+                    final_summary = sum.clone();
+                }
+                AgentEvent::Failed(f) => {
+                    runtime_failure = Some(f.clone());
+                    let msg = format!("[FAILED] {f}");
+                    recorded_work.push(RecordedWorkEntry::System {
+                        id: format!("sys-{}", recorded_work.len() + 1),
+                        content: msg.clone(),
+                        is_error: true,
+                    });
+                    emit_delta("system", None, None, Some(true), msg);
+                }
+                _ => {}
+            },
+        )
+        .await;
+
+        let (interrupted, drain_error) = match drain_res {
+            Ok(()) => (*cancel_rx_check.borrow(), None),
+            Err(WatchdogError::Cancelled) => (true, None),
+            Err(e) if *cancel_rx_check.borrow() => {
+                drop(e);
+                (true, None)
+            }
+            Err(e) => (false, Some(e.to_string())),
+        };
+
+        // 若 Runtime 仅在 Completed 携带最终正文而未流式发送 TextDelta，则补入时间轴末尾
+        if let Some(final_txt) = final_summary.as_deref().filter(|s| !s.trim().is_empty()) {
+            let has_text_entry = recorded_work.iter().any(|w| {
+                matches!(w, RecordedWorkEntry::Text { content, .. } if !content.trim().is_empty())
+            });
+            if !has_text_entry {
+                recorded_work.push(RecordedWorkEntry::Text {
+                    id: format!("txt-{}", recorded_work.len() + 1),
+                    content: final_txt.to_string(),
+                });
+            }
+        }
+
+        let thinking = if thinking_buf.trim().is_empty() {
+            None
+        } else {
+            Some(thinking_buf)
+        };
+        let thinking_duration_s = thinking_started_at.map(|st| {
+            let end = thinking_ended_at.unwrap_or_else(Instant::now);
+            end.saturating_duration_since(st).as_secs_f64()
+        });
+        let exit_status = if interrupted {
+            AgentExitStatus::Interrupted
+        } else if runtime_failure.is_some() || drain_error.is_some() {
+            AgentExitStatus::Failed
+        } else {
+            AgentExitStatus::Completed
+        };
+        Ok(PlainChatRunOutcome {
+            session_id: new_vendor_sid,
+            final_summary,
+            thinking,
+            thinking_duration_s,
+            duration_ms: t0.elapsed().as_millis() as u64,
+            interrupted,
+            exit_status,
+            reply,
+            runtime_failure,
+            drain_error,
+            recorded_tools,
+            recorded_work,
+        })
     }
 
     /// 若总编排 Agent 正在运行且底层 Runtime 支持在线追加（`send_followup`），实时插入消息。
@@ -2034,10 +2883,22 @@ impl OrchestratorService {
         let (stored_atts, runtime_atts, att_prompt_block) =
             self.persist_chat_attachments(flow_id, attachments)?;
         let clean_msg = message.trim();
-        let effective_followup = if att_prompt_block.is_empty() {
+        // 普通对话会话不注入 ZeroFlow 附件说明块，仅以中性文件路径清单告知附件位置
+        let is_plain_chat = self
+            .engine
+            .store()
+            .get_flow(flow_id)
+            .map(|f| is_plain_chat_workflow_id(&f.workflow_id))
+            .unwrap_or(false);
+        let effective_followup = if is_plain_chat {
+            build_plain_chat_attachment_prompt(clean_msg, &runtime_atts)
+        } else if att_prompt_block.is_empty() {
             clean_msg.to_string()
         } else if clean_msg.is_empty() {
-            format!("请查看并处理用户追加上传的附件。\n\n{att_prompt_block}")
+            format!(
+                "{}\n\n{att_prompt_block}",
+                Vars::new().section(TemplateFile::Dispatch, "orchestrator_followup_attachments_only")
+            )
         } else {
             format!("{clean_msg}\n\n{att_prompt_block}")
         };
@@ -2376,7 +3237,11 @@ impl OrchestratorService {
                 HandoffReason::ManualSwitch,
                 state_header.as_deref(),
                 !is_provider_cmd && !is_compact_cmd,
-                !is_provider_cmd && !is_compact_cmd,
+                if !is_provider_cmd && !is_compact_cmd {
+                    ScopeHandoffMode::Orchestrator
+                } else {
+                    ScopeHandoffMode::None
+                },
                 None,
             )?)
         } else {
@@ -2542,20 +3407,21 @@ impl OrchestratorService {
                             "is_error": true,
                             "error_message": e.to_string(),
                         });
-                        format!(
-                            "派发节点 `{}` 执行未完成：{e}。\n提示：若本机未登录对应外部 CLI，可在「运行时」页面扫描或切换为可用 Runtime。",
-                            target_node.node_key
-                        )
+                        Vars::new()
+                            .set("node_key", target_node.node_key.as_str())
+                            .set("error", e.to_string())
+                            .section(TemplateFile::Dispatch, "dispatch_failed_unregistered_runtime")
                     }
                 }
             } else if !pending_aprs.is_empty() {
-                format!(
-                    "当前无就绪节点，工作流正等待人类处理 {} 个审批项（{:?}）。",
-                    pending_aprs.len(),
-                    pending_aprs
-                )
+                Vars::new()
+                    .set("count", pending_aprs.len().to_string())
+                    .set("approvals", format!("{pending_aprs:?}"))
+                    .section(TemplateFile::Dispatch, "no_ready_nodes_pending_approvals")
             } else {
-                format!("当前没有就绪待执行节点（工作流状态：`{}`）。", flow.status)
+                Vars::new()
+                    .set("flow_status", flow.status.as_str())
+                    .section(TemplateFile::Dispatch, "no_ready_nodes")
             }
         } else if is_status_cmd {
             let ready_keys: Vec<&str> = ready_nodes.iter().map(|n| n.node_key.as_str()).collect();
@@ -2568,18 +3434,17 @@ impl OrchestratorService {
                 .as_deref()
                 .map(|m| format!(" / {m}"))
                 .unwrap_or_default();
-            format!(
-                "工作流 `{}` ({}) 当前状态：`{}`；当前运行时：`{}`{}（会话：`{}`）；就绪/返工待派发节点：{:?}；待人类审批：{:?}；累计返工次数：{}。",
-                flow.workflow_name,
-                flow_id,
-                flow.status,
-                orch_rt,
-                model_suffix,
-                sess_label,
-                ready_keys,
-                pending_aprs,
-                rework_total
-            )
+            Vars::new()
+                .set("workflow_name", flow.workflow_name.as_str())
+                .set("flow_id", flow_id)
+                .set("flow_status", flow.status.as_str())
+                .set("runtime_id", orch_rt.as_str())
+                .set("model_suffix", model_suffix)
+                .set("session_label", sess_label)
+                .set("ready_nodes", format!("{ready_keys:?}"))
+                .set("pending_approvals", format!("{pending_aprs:?}"))
+                .set("rework_total", rework_total.to_string())
+                .section(TemplateFile::Dispatch, "flow_status_line")
         } else {
             let orch_sess = self.ensure_root_orchestrator_session(
                 flow_id,
@@ -2637,14 +3502,20 @@ impl OrchestratorService {
                 let mut history_block = String::new();
                 if launch.resume_session_id.is_none() && launch.handoff.is_none() {
                     if let Some(header) = self.build_orchestrator_state_header(flow_id) {
-                        history_block.push_str("\n\n[跨会话恢复包]\n");
-                        history_block.push_str(&header);
-                        history_block.push('\n');
+                        history_block = format!(
+                            "\n\n{}\n",
+                            Vars::new()
+                                .set("state_header", header)
+                                .section(TemplateFile::Dispatch, "orchestrator_turn_history")
+                        );
                     }
                 }
                 let user_section = match (trimmed_msg.is_empty(), att_prompt_block.is_empty()) {
                     (false, true) => trimmed_msg.to_string(),
-                    (true, false) => format!("请查看并分析用户上传的附件。\n\n{att_prompt_block}"),
+                    (true, false) => format!(
+                        "{}\n\n{att_prompt_block}",
+                        Vars::new().section(TemplateFile::Dispatch, "orchestrator_turn_attachments_only")
+                    ),
                     (false, false) => format!("{trimmed_msg}\n\n{att_prompt_block}"),
                     (true, true) => String::new(),
                 };
@@ -2659,24 +3530,23 @@ impl OrchestratorService {
                         format!("{trimmed_msg}\n\n{att_prompt_block}")
                     }
                 } else if trimmed_msg.contains("[SIM:") {
-                    format!(
-                        "{user_section}\n\n---\n[ZeroFlow 编排上下文] flow={flow_id}, run_id={}, ready={ready_keys:?}",
-                        orch_sess.run_id
-                    )
+                    Vars::new()
+                        .set("user_section", user_section)
+                        .set("flow_id", flow_id)
+                        .set("run_id", orch_sess.run_id.as_str())
+                        .set("ready_nodes", format!("{ready_keys:?}"))
+                        .section(TemplateFile::Dispatch, "orchestrator_turn_sim")
                 } else {
-                    format!(
-                        "工作流 `{}` ({}) 状态：`{}`；本编排会话：`{}`；就绪节点：{:?}；待审批：{:?}。{}\n\
-                         请先在终端执行 `zf flow status` 核对状态，按 `zf-orchestrator` 规范通过 `zf dispatch run` / `zf node accept` / `zf node rework` / `zf flow archive` 推进；需向人类提问时调用 `zf_ask`（或 `zf ask`）。\n\n\
-                         用户消息：\n{}",
-                        flow.workflow_name,
-                        flow_id,
-                        flow.status,
-                        orch_sess.run_id,
-                        ready_keys,
-                        pending_aprs,
-                        history_block,
-                        user_section
-                    )
+                    Vars::new()
+                        .set("workflow_name", flow.workflow_name.as_str())
+                        .set("flow_id", flow_id)
+                        .set("flow_status", flow.status.as_str())
+                        .set("run_id", orch_sess.run_id.as_str())
+                        .set("ready_nodes", format!("{ready_keys:?}"))
+                        .set("pending_approvals", format!("{pending_aprs:?}"))
+                        .set("history_block", history_block)
+                        .set("user_section", user_section)
+                        .section(TemplateFile::Dispatch, "orchestrator_turn")
                 };
                 let run_res = self
                     .run_runtime_target(
@@ -3362,7 +4232,7 @@ impl OrchestratorService {
                 eff.agent = Some(a.clone());
             }
             let raw_brief = if brief.trim().is_empty() {
-                nspec.prompt_brief.clone().unwrap_or_else(|| {
+                resolve_node_prompt_brief(store, flow_id, &node_rec.node_key, nspec).unwrap_or_else(|| {
                     format!("执行节点 `{}` ({})", node_rec.node_key, node_rec.title)
                 })
             } else {
@@ -3487,7 +4357,7 @@ impl OrchestratorService {
                 default_reason,
                 node_state_header.as_deref(),
                 true,
-                true,
+                ScopeHandoffMode::Orchestrator,
                 trace_transcript_id,
             )?;
             match self
@@ -4143,9 +5013,15 @@ impl OrchestratorService {
             dispatcher_node_key
         };
         let dispatch_header = if node_rec.kind == "workflow" {
-            format!("子工作流编排派发（来自 `{dispatcher_label}` · 会话 `{run_id}`）")
+            Vars::new()
+                .set("dispatcher_label", dispatcher_label)
+                .set("run_id", run_id.as_str())
+                .section(TemplateFile::Dispatch, "transcript_dispatch_header_workflow")
         } else {
-            format!("节点任务派发（来自 `{dispatcher_label}` · 会话 `{run_id}`）")
+            Vars::new()
+                .set("dispatcher_label", dispatcher_label)
+                .set("run_id", run_id.as_str())
+                .section(TemplateFile::Dispatch, "transcript_dispatch_header_task")
         };
         let dispatch_item_id = store
             .append_transcript_item(&NewTranscriptItem {
@@ -4214,10 +5090,9 @@ impl OrchestratorService {
             dispatched_by_run_id,
             dispatched_by_node_key: Some(dispatcher_node_key.to_string()),
             dispatched_by_session_id,
-            message: format!(
-                "已异步派发节点 `{}`，任务完成后将由 ZeroFlow 自动回传结果（或由节点主动通过 `zf agent send` 发送消息）并唤醒你。",
-                node_rec.node_key
-            ),
+            message: Vars::new()
+                .set("node_key", node_rec.node_key.as_str())
+                .section(TemplateFile::Dispatch, "dispatch_receipt"),
         })
     }
 
@@ -4284,8 +5159,8 @@ impl OrchestratorService {
         let now = Utc::now().to_rfc3339();
         let brief = message
             .filter(|m| !m.trim().is_empty())
-            .unwrap_or("请基于既有进度与上下文继续完成当前节点任务，补齐缺失交付件并回报结果。")
-            .to_string();
+            .map(ToString::to_string)
+            .unwrap_or_else(|| Vars::new().section(TemplateFile::Dispatch, "resume_default_message"));
 
         let dispatcher_sess = dispatcher_run_id
             .and_then(|rid| store.get_agent_session(rid).ok())
@@ -4396,15 +5271,15 @@ impl OrchestratorService {
             dispatcher_node_key
         };
         let resume_header = if node_rec.kind == "workflow" {
-            format!(
-                "唤醒子工作流编排（来自 `{dispatcher_label}` · 会话 `{}`）",
-                session_rec.run_id
-            )
+            Vars::new()
+                .set("dispatcher_label", dispatcher_label)
+                .set("run_id", session_rec.run_id.as_str())
+                .section(TemplateFile::Dispatch, "transcript_resume_header_workflow")
         } else {
-            format!(
-                "唤醒节点续跑（来自 `{dispatcher_label}` · 会话 `{}`）",
-                session_rec.run_id
-            )
+            Vars::new()
+                .set("dispatcher_label", dispatcher_label)
+                .set("run_id", session_rec.run_id.as_str())
+                .section(TemplateFile::Dispatch, "transcript_resume_header_task")
         };
         let resume_item_id = store
             .append_transcript_item(&NewTranscriptItem {
@@ -4594,7 +5469,7 @@ impl OrchestratorService {
                         HandoffReason::ManualSwitch,
                         state_header.as_deref(),
                         true,
-                        true,
+                        ScopeHandoffMode::Orchestrator,
                         Some(tool_item.id),
                     ) {
                         Ok(l) => l,
@@ -4998,20 +5873,24 @@ impl OrchestratorService {
                 final_content.push_str("\n\n");
                 final_content.push_str(&format_deliverable_acceptance_section(chk));
                 if !chk.integrity_ok {
-                    final_content.push_str(&format!(
-                        "- **自动验收建议**：检测到受管交付件完整性异常（tampered={:?}），禁止推进，请先核查。\n",
-                        chk.tampered_files
-                    ));
+                    final_content.push_str(
+                        &Vars::new()
+                            .set("files", format!("{:?}", chk.tampered_files))
+                            .section_line(TemplateFile::Notify, "acceptance_suggest_tampered"),
+                    );
                 } else if !chk.complete {
                     let from_rid = sender_sess
                         .as_ref()
                         .map(|s| s.run_id.as_str())
                         .or(from_run_id)
                         .unwrap_or("<child_run_id>");
-                    final_content.push_str(&format!(
-                        "- **自动验收建议**：仍有缺失必填交付产物 `{:?}`，请勿标记节点完成，使用 `zf agent send --to {from_rid}` 或 `zf dispatch resume --target {from_node_key} --session {from_rid} --message \"...\"` 唤醒该节点补齐。\n",
-                        chk.missing
-                    ));
+                    final_content.push_str(
+                        &Vars::new()
+                            .set("missing", format!("{:?}", chk.missing))
+                            .set("from_run_id", from_rid)
+                            .set("from_node_key", from_node_key)
+                            .section_line(TemplateFile::Notify, "acceptance_suggest_missing"),
+                    );
                 } else {
                     let out_port = output.filter(|s| !s.trim().is_empty()).unwrap_or("next");
                     let already_completed = self
@@ -5019,15 +5898,17 @@ impl OrchestratorService {
                         .store()
                         .get_node(flow_id, from_node_key)
                         .is_ok_and(|n| n.status == "completed");
-                    if already_completed {
-                        final_content.push_str(&format!(
-                            "- **自动检查提示**：客观检查已全部通过，节点 `{from_node_key}` 已自动标记为 `completed` 并按出口 `{out_port}` 激活下游路由；请审阅交付件后通过 `zf flow status` 派发已就绪下游节点，若质量或目标不符可调用 `zf node rework --target {from_node_key} --reason \"...\"` 触发返工。\n"
-                        ));
+                    let hint_section = if already_completed {
+                        "acceptance_hint_completed"
                     } else {
-                        final_content.push_str(&format!(
-                            "- **自动检查提示**：交付件与检查结果已附带，编排 Agent 可独立决策调用 `zf node accept --target {from_node_key} --output {out_port}` 或 `zf node rework --target {from_node_key} --reason \"...\"`。\n"
-                        ));
-                    }
+                        "acceptance_hint_pending"
+                    };
+                    final_content.push_str(
+                        &Vars::new()
+                            .set("from_node_key", from_node_key)
+                            .set("output", out_port)
+                            .section_line(TemplateFile::Notify, hint_section),
+                    );
                 }
             }
         }
@@ -5794,16 +6675,12 @@ impl OrchestratorService {
             // 非错误退出但未通过 `zf node finish` 收口：最多向当前节点发 3 次续跑提醒；仍未收口则以 `incomplete_exit` 上报上级（绝不误判为完成）
             let nudge_count = self.increment_finish_nudges(run_id);
             if nudge_count <= MAX_NODE_FINISH_NUDGES {
-                let mut nudge_body = format!(
-                    "[ZeroFlow 收口提醒 {nudge_count}/{MAX_NODE_FINISH_NUDGES}] 节点 `{}` 本回合已结束，但尚未执行 `zf node finish` 生成标准节点完成交付件并汇报上级编排。\n",
-                    sess.node_key
-                );
-                nudge_body.push_str(
-                    "- **请立即行动**：执行 `zf node finish --output <exit> --summary \"...\"` 完成收口（交付件校验与汇报由 `zf node finish` 负责）；否则本会话将被标记为 `incomplete_exit`（未收口退出）上报上级。\n",
-                );
-                nudge_body.push_str(
-                    "- **若任务确实被阻断**（环境问题、外部依赖或人工打断而无法继续）：不要伪装完成，请执行 `zf node block --reason \"<具体阻断原因>\"` 上报阻断并结束回合。\n",
-                );
+                let mut nudge_body = Vars::new()
+                    .set("nudge_count", nudge_count.to_string())
+                    .set("max_nudges", MAX_NODE_FINISH_NUDGES.to_string())
+                    .set("node_key", sess.node_key.as_str())
+                    .section(TemplateFile::Notify, "finish_nudge");
+                nudge_body.push('\n');
                 let now = Utc::now().to_rfc3339();
                 let _ = store.update_agent_session_status(
                     run_id,
@@ -5861,24 +6738,31 @@ impl OrchestratorService {
             );
             self.notify_flow_updated(&sess.flow_id);
 
-            let mut body = format!(
-                "[ZeroFlow 节点未收口退出通知] 节点 `{}` ({}) 进程已结束，但经提醒后仍未执行 `zf node finish` 生成完成交付件！\n\
-                 - **会话 ID (`run_id`)**：`{}`\n\
-                 - **Runtime 会话 ID**：`{}`\n\
-                 - **结束状态 (`exit_status`)**：`incomplete_exit`（未收口退出，**严禁视为节点完成**）\n",
-                sess.node_key,
-                sess.title,
-                sess.run_id,
-                sess.vendor_session_id.as_deref().unwrap_or("-"),
-            );
-            if let Some(sum) = final_summary.filter(|s| !s.trim().is_empty()) {
-                body.push_str(&format!("- **最后输出摘要**：{sum}\n"));
-            }
-            body.push_str(&format!(
-                "- **处理要求（严禁误判完成）**：该节点尚未通过 `zf node finish` 主动收口，**绝对不可视为节点完成**。\
-                 请调用 `zf dispatch resume --target {} --session {} --message \"请执行 zf node finish 完成收口\"` 唤醒其收口，或调用 `zf_ask` 向人类汇报并请求介入。\n",
-                sess.node_key, sess.run_id
-            ));
+            let summary_line = final_summary
+                .filter(|s| !s.trim().is_empty())
+                .map(|sum| {
+                    Vars::new()
+                        .set("summary", sum)
+                        .section_line(TemplateFile::Notify, "node_incomplete_exit_summary")
+                })
+                .unwrap_or_default();
+            let body = Vars::new()
+                .set("node_key", sess.node_key.as_str())
+                .set("node_title", sess.title.as_str())
+                .set("run_id", sess.run_id.as_str())
+                .set(
+                    "vendor_session_id",
+                    sess.vendor_session_id.as_deref().unwrap_or("-"),
+                )
+                .set("summary_line", summary_line)
+                .set(
+                    "handling",
+                    Vars::new()
+                        .set("node_key", sess.node_key.as_str())
+                        .set("run_id", sess.run_id.as_str())
+                        .section_line(TemplateFile::Notify, "node_incomplete_exit_handling"),
+                )
+                .section(TemplateFile::Notify, "node_incomplete_exit");
 
             let _ = store.mark_agent_session_parent_notified(run_id, true);
             let msg = AgentMessageRecord {
@@ -5920,36 +6804,51 @@ impl OrchestratorService {
         }
 
         // 运行时异常中止：立即通知直接上级编排（auto_failure）
-        let mut body = format!(
-            "[ZeroFlow 节点异常中止通知] 节点 `{}` ({}) 因错误中止，未正常完成！\n\
-             - **会话 ID (`run_id`)**：`{}`\n\
-             - **Runtime 会话 ID**：`{}`\n\
-             - **结束状态 (`exit_status`)**：`failed`（发生错误导致的暂停/异常中止，非正常结束）\n",
-            sess.node_key,
-            sess.title,
-            sess.run_id,
-            sess.vendor_session_id.as_deref().unwrap_or("-"),
-        );
-        if let Some(err) = err_msg.filter(|s| !s.trim().is_empty()) {
-            body.push_str(&format!("- **错误原因**：{err}\n"));
-        }
-        if let Some(sum) = final_summary.filter(|s| !s.trim().is_empty()) {
-            if err_msg != Some(sum) {
-                body.push_str(&format!("- **输出摘要**：{sum}\n"));
-            }
-        }
-        if let Some(rep) = &report {
-            body.push_str(&format!(
-                "- **节点选择出口**：`{}`（摘要：{}）\n",
-                rep.output, rep.summary
-            ));
-        }
-        body.push_str(&format!(
-            "- **处理要求（严禁误判完成）**：该节点是因为运行错误而中止（例如模型不可用、CLI 报错、配额受限或超时），**绝对不是任务完成**！\
-             **严禁**调用 `zf node accept` 将节点 `{}` 标记为完成（即使该节点无必填交付产物也绝不可视为完成）。\
-             请先根据上述错误原因排查，必要时调用 `zf_ask` 向人类汇报故障并确认后续方案，待故障解决后再调用 `zf dispatch resume --target {} --session {} --message \"...\"` 或 `zf agent send --to {}` 恢复重试。\n",
-            sess.node_key, sess.node_key, sess.run_id, sess.run_id
-        ));
+        let error_line = err_msg
+            .filter(|s| !s.trim().is_empty())
+            .map(|err| {
+                Vars::new()
+                    .set("error", err)
+                    .section_line(TemplateFile::Notify, "node_failed_error")
+            })
+            .unwrap_or_default();
+        let summary_line = final_summary
+            .filter(|s| !s.trim().is_empty())
+            .filter(|s| err_msg != Some(*s))
+            .map(|sum| {
+                Vars::new()
+                    .set("summary", sum)
+                    .section_line(TemplateFile::Notify, "node_failed_summary")
+            })
+            .unwrap_or_default();
+        let output_line = report
+            .as_ref()
+            .map(|rep| {
+                Vars::new()
+                    .set("output", rep.output.as_str())
+                    .set("summary", rep.summary.as_str())
+                    .section_line(TemplateFile::Notify, "node_failed_output")
+            })
+            .unwrap_or_default();
+        let body = Vars::new()
+            .set("node_key", sess.node_key.as_str())
+            .set("node_title", sess.title.as_str())
+            .set("run_id", sess.run_id.as_str())
+            .set(
+                "vendor_session_id",
+                sess.vendor_session_id.as_deref().unwrap_or("-"),
+            )
+            .set("error_line", error_line)
+            .set("summary_line", summary_line)
+            .set("output_line", output_line)
+            .set(
+                "handling",
+                Vars::new()
+                    .set("node_key", sess.node_key.as_str())
+                    .set("run_id", sess.run_id.as_str())
+                    .section_line(TemplateFile::Notify, "node_failed_handling"),
+            )
+            .section(TemplateFile::Notify, "node_failed");
 
         let _ = store.mark_agent_session_parent_notified(run_id, true);
         let now = Utc::now().to_rfc3339();
@@ -6391,7 +7290,7 @@ impl OrchestratorService {
                 HandoffReason::ManualSwitch,
                 state_header.as_deref(),
                 true,
-                true,
+                ScopeHandoffMode::Orchestrator,
                 incoming_orch_item_id,
             )
             .unwrap_or(PreparedScopeLaunch {
@@ -7261,6 +8160,7 @@ impl OrchestratorService {
                     &target.eff.runtime,
                     target.eff.model.as_deref(),
                     HandoffReason::NativeResumeFailed,
+                    target.handoff.is_some(),
                 );
 
                 // 5. 重建双轨交接包，清零 resume_session_id 后单次重试
@@ -7529,7 +8429,19 @@ impl OrchestratorService {
                 node_title,
                 node_kind,
                 role_label: role_label.to_string(),
-                prompt_brief: nspec.and_then(|ns| ns.prompt_brief.clone()),
+                prompt_brief: nspec.and_then(|ns| {
+                    resolve_node_prompt_brief(store, target.flow_id, &target.node_key, ns)
+                }),
+                extra_prompt: if target.role == RunRole::Orchestrator {
+                    nspec
+                        .and_then(|ns| ns.workflow.as_ref())
+                        .and_then(|w| w.orchestrator.as_ref())
+                        .and_then(|o| o.extra_prompt.clone())
+                        .or_else(|| wf.orchestrator.extra_prompt.clone())
+                        .filter(|s| !s.trim().is_empty())
+                } else {
+                    None
+                },
                 artifacts,
                 human_review_required,
                 human_review_artifacts,
@@ -7601,6 +8513,7 @@ impl OrchestratorService {
             playbook_lessons: &playbook_lessons,
             node_contract: node_contract.as_ref(),
             resume_session_id: target.resume_session_id.clone(),
+            session_reminders: flow_spec.as_ref().map(|wf| wf.session_reminders.as_slice()).unwrap_or(&[]),
             handoff: target.handoff.clone(),
         })?;
 
@@ -8370,49 +9283,62 @@ impl OrchestratorService {
 }
 
 pub fn format_deliverable_acceptance_section(chk: &DeliverableCompleteness) -> String {
-    let mut out = String::new();
-    let verdict_label = if !chk.integrity_ok {
-        "未通过（受管文件完整性校验异常）"
+    let notify = TemplateFile::Notify;
+    let verdict_section = if !chk.integrity_ok {
+        "acceptance_verdict_integrity"
     } else if !chk.complete {
-        "未通过（缺少必填交付产物）"
+        "acceptance_verdict_incomplete"
     } else if !chk.review_ok {
-        "未通过（人工审核交付件缺失或已随新版本失效）"
+        "acceptance_verdict_review"
     } else if !chk.children_ok {
-        "未通过（子工作流存在未完成子节点）"
+        "acceptance_verdict_children"
     } else if chk.required.is_empty()
         && chk.optional_registered.is_empty()
         && chk.review_checks.is_empty()
     {
-        "通过（本节点无声明交付产物）"
+        "acceptance_verdict_empty"
     } else {
-        "通过（全部交付产物、审核交付件与子节点均核验通过）"
+        "acceptance_verdict_passed"
     };
 
-    out.push_str(&format!(
-        "- **工具自动验收结论**：`passed={}`（{}）\n",
-        chk.passed, verdict_label
-    ));
+    let mut out = Vars::new()
+        .set("passed", chk.passed.to_string())
+        .set("verdict", Vars::new().section(notify, verdict_section))
+        .section_line(notify, "acceptance_verdict_line");
     if !chk.inherited_from_nodes.is_empty() {
-        out.push_str(&format!(
-            "- **自动继承子产物来源（零拷贝引用）**：`{}`\n",
-            chk.inherited_from_nodes.join("`, `")
-        ));
+        out.push_str(
+            &Vars::new()
+                .set(
+                    "nodes",
+                    chk.inherited_from_nodes
+                        .iter()
+                        .map(|n| format!("`{n}`"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                )
+                .section_line(notify, "acceptance_inherited"),
+        );
     }
     if chk.items.is_empty() {
-        out.push_str(&format!(
-            "- **交付产物清单**：必填 `{}` 项，已交付 `{}` 项，缺失 `{}` 项\n",
-            chk.required.len(),
-            chk.registered.len(),
-            chk.missing.len()
-        ));
+        out.push_str(
+            &Vars::new()
+                .set("required", chk.required.len().to_string())
+                .set("registered", chk.registered.len().to_string())
+                .set("missing", chk.missing.len().to_string())
+                .section_line(notify, "acceptance_summary"),
+        );
     } else {
-        out.push_str(&format!(
-            "- **交付产物明细**（必填 `{}/{}` 已交付，缺失 `{}`，可选已交付 `{}`）：\n",
-            chk.registered.len(),
-            chk.required.len(),
-            chk.missing.len(),
-            chk.optional_registered.len()
-        ));
+        out.push_str(
+            &Vars::new()
+                .set("registered", chk.registered.len().to_string())
+                .set("required", chk.required.len().to_string())
+                .set("missing", chk.missing.len().to_string())
+                .set(
+                    "optional",
+                    chk.optional_registered.len().to_string(),
+                )
+                .section_line(notify, "acceptance_items_head"),
+        );
         for item in &chk.items {
             let status_tag = match item.status.as_str() {
                 "delivered" => "已交付",
@@ -8422,52 +9348,68 @@ pub fn format_deliverable_acceptance_section(chk: &DeliverableCompleteness) -> S
                 other => other,
             };
             let req_tag = if item.required { "必填" } else { "可选" };
-            let inherit_tag = if item.inherited {
+            let inherit_suffix = if item.inherited {
                 format!("，继承自 `{}`", item.source_node_key)
             } else {
                 String::new()
             };
-            let ver_path = match (item.version, item.relative_path.as_deref()) {
+            let version_suffix = match (item.version, item.relative_path.as_deref()) {
                 (Some(v), Some(p)) => format!(" -> `v{v}` (`{p}`)"),
                 (Some(v), None) => format!(" -> `v{v}`"),
                 _ => String::new(),
             };
-            out.push_str(&format!(
-                "  - `{}` ({}{})：{}{}\n",
-                item.artifact_key, req_tag, inherit_tag, status_tag, ver_path
-            ));
+            out.push_str(
+                &Vars::new()
+                    .set("artifact_key", item.artifact_key.as_str())
+                    .set("required_tag", req_tag)
+                    .set("inherit_suffix", inherit_suffix)
+                    .set("status_tag", status_tag)
+                    .set("version_suffix", version_suffix)
+                    .section_line(notify, "acceptance_item"),
+            );
         }
     }
     if !chk.tampered_files.is_empty() {
-        out.push_str(&format!(
-            "- **完整性异常文件**：`{:?}`\n",
-            chk.tampered_files
-        ));
+        out.push_str(
+            &Vars::new()
+                .set("files", format!("{:?}", chk.tampered_files))
+                .section_line(notify, "acceptance_tampered"),
+        );
     }
     if !chk.review_checks.is_empty() {
-        out.push_str("- **人工审核交付件核验**：\n");
+        out.push_str(&Vars::new().section_line(notify, "acceptance_reviews_head"));
         for rc in &chk.review_checks {
-            let path_part = rc
+            let path_suffix = rc
                 .review_deliverable_path
                 .as_deref()
                 .map(|p| format!(" -> `{p}`"))
                 .unwrap_or_default();
-            out.push_str(&format!(
-                "  - `{}`：`{}`{}（未解决 Blocker: {}）\n",
-                rc.artifact_key, rc.status, path_part, rc.open_blockers_count
-            ));
+            out.push_str(
+                &Vars::new()
+                    .set("artifact_key", rc.artifact_key.as_str())
+                    .set("status", rc.status.as_str())
+                    .set("path_suffix", path_suffix)
+                    .set("open_blockers_count", rc.open_blockers_count.to_string())
+                    .section_line(notify, "acceptance_review_item"),
+            );
         }
     }
     if !chk.child_node_checks.is_empty() {
         let done = chk.child_node_checks.iter().filter(|c| c.passed).count();
-        out.push_str(&format!(
-            "- **子工作流子节点递归核验**：`{done}/{}` 完成",
-            chk.child_node_checks.len()
-        ));
-        if !chk.incomplete_children.is_empty() {
-            out.push_str(&format!("（未完成：`{:?}`）", chk.incomplete_children));
-        }
-        out.push('\n');
+        let incomplete_suffix = if chk.incomplete_children.is_empty() {
+            String::new()
+        } else {
+            Vars::new()
+                .set("nodes", format!("{:?}", chk.incomplete_children))
+                .section(notify, "acceptance_children_incomplete")
+        };
+        out.push_str(
+            &Vars::new()
+                .set("done", done.to_string())
+                .set("total", chk.child_node_checks.len().to_string())
+                .set("incomplete_suffix", incomplete_suffix)
+                .section_line(notify, "acceptance_children"),
+        );
     }
     out
 }
@@ -8479,23 +9421,37 @@ fn format_incoming_agent_message(msg: &AgentMessageRecord) -> String {
     let mut out = String::new();
     // 原始内容置顶（保持对 ZeroRuntime `[SIM:...]` 指令的直接兼容）
     out.push_str(&msg.content);
-    out.push_str("\n\n---\n### ZeroFlow Agent 消息通知\n");
-    out.push_str(&format!(
-        "- **消息 ID**：`{}`（类型：`{}`）\n- **发送者节点**：`{}`（会话 ID：`{}`）\n",
-        msg.message_id,
-        msg.kind,
-        msg.from_node_key,
-        msg.from_run_id.as_deref().unwrap_or("-")
-    ));
-    if let Some(port) = &msg.output {
-        out.push_str(&format!("- **选择出口**：`{port}`\n"));
-    }
-    if let Some(from_rid) = &msg.from_run_id {
-        out.push_str(&format!(
-            "- **回复/追问方式**：如需唤醒该节点原会话补齐或追问，请执行 `zf dispatch resume --target {} --session {from_rid} --message \"...\"`。\n",
-            msg.from_node_key
-        ));
-    }
+    let output_line = msg
+        .output
+        .as_deref()
+        .map(|port| {
+            Vars::new()
+                .set("output", port)
+                .section_line(TemplateFile::Notify, "incoming_message_output")
+        })
+        .unwrap_or_default();
+    let reply_line = msg
+        .from_run_id
+        .as_deref()
+        .map(|from_rid| {
+            Vars::new()
+                .set("from_node_key", msg.from_node_key.as_str())
+                .set("from_run_id", from_rid)
+                .section_line(TemplateFile::Notify, "incoming_message_reply")
+        })
+        .unwrap_or_default();
+    out.push_str("\n\n");
+    out.push_str(
+        &Vars::new()
+            .set("message_id", msg.message_id.as_str())
+            .set("kind", msg.kind.as_str())
+            .set("from_node_key", msg.from_node_key.as_str())
+            .set("from_run_id", msg.from_run_id.as_deref().unwrap_or("-"))
+            .set("output_line", output_line)
+            .set("reply_line", reply_line)
+            .section(TemplateFile::Notify, "incoming_message_footer"),
+    );
+    out.push('\n');
     out
 }
 
@@ -8635,10 +9591,11 @@ fn build_approval_tool_message(
         ],
     });
 
-    let wake_prompt = format!(
-        "人类已完成审批单 `{}`（`{}`）的回复，工具返回裁决结果如下：\n```json\n{}\n```\n请基于以上审批结果继续完成当前任务。",
-        record.approval_id, tool_short_name, output_json
-    );
+    let wake_prompt = Vars::new()
+        .set("approval_id", record.approval_id.as_str())
+        .set("tool_short_name", tool_short_name)
+        .set("output_json", output_json.as_str())
+        .section(TemplateFile::Notify, "approval_wake");
 
     ApprovalToolMessage {
         output_json,
@@ -8660,6 +9617,35 @@ fn extract_user_request(inputs_json: &str) -> Option<String> {
     None
 }
 
+/// 解析节点 `prompt_brief`：若含 `{{task.*}}` 模板，则沿 `parent_node_key` 向上找到最近的动态子任务规格快照并渲染，
+/// 避免把未渲染的占位符原样下发给 Agent。
+fn resolve_node_prompt_brief(
+    store: &Store,
+    flow_id: &str,
+    node_key: &str,
+    nspec: &NodeSpec,
+) -> Option<String> {
+    let raw = nspec.prompt_brief.as_deref()?;
+    if !raw.contains("{{task.") {
+        return Some(raw.to_string());
+    }
+    let mut cursor = Some(node_key.to_string());
+    while let Some(key) = cursor {
+        let Ok(node) = store.get_node(flow_id, &key) else {
+            break;
+        };
+        if let Some(spec) =
+            zf_contracts::plan::parse_persisted_task_spec(node.task_inputs_json.as_deref())
+        {
+            return Some(zf_contracts::plan::render_prompt_brief_if_templated(
+                raw, Some(&spec),
+            ));
+        }
+        cursor = node.parent_node_key.clone();
+    }
+    Some(raw.to_string())
+}
+
 fn build_task_node_prompt(
     node_rec: &NodeRecord,
     nspec: &NodeSpec,
@@ -8669,46 +9655,67 @@ fn build_task_node_prompt(
     brief: &str,
     user_request: Option<&str>,
 ) -> String {
-    let mut out = String::new();
-    out.push_str(brief);
-    out.push_str("\n\n---\n### ZeroFlow 节点执行上下文\n");
-    out.push_str(&format!(
-        "- **当前节点**：`{}` ({})\n- **本 Agent 会话 ID (`run_id`)**：`{}`\n- **派发者（上一级编排 Agent）**：`{}`（会话 ID：`{}`）\n",
-        node_rec.node_key,
-        node_rec.title,
-        agent_run_id.unwrap_or("-"),
-        parent_orchestrator,
-        parent_run_id.unwrap_or("-")
-    ));
-    if let Some(req) = user_request {
-        out.push_str(&format!("- **用户原始任务要求**：\n  {}\n", req.replace('\n', "\n  ")));
-    }
-    if !nspec.artifacts.is_empty() {
-        out.push_str("- **节点要求交付件**：\n");
+    let vars = Vars::new()
+        .set("brief", brief)
+        .set("node_key", node_rec.node_key.as_str())
+        .set("node_title", node_rec.title.as_str())
+        .set("run_id", agent_run_id.unwrap_or("-"))
+        .set("parent_orchestrator", parent_orchestrator)
+        .set("parent_run_id", parent_run_id.unwrap_or("-"));
+
+    let user_request_block = match user_request {
+        Some(req) => vars
+            .clone()
+            .set("user_request", req.replace('\n', "\n  "))
+            .section_line(TemplateFile::Dispatch, "task_node_user_request"),
+        None => String::new(),
+    };
+
+    let artifacts_block = if nspec.artifacts.is_empty() {
+        String::new()
+    } else {
+        let mut block = vars.section_line(TemplateFile::Dispatch, "task_node_artifacts_head");
         for a in &nspec.artifacts {
-            let req_tag = if a.required { "必填" } else { "可选" };
-            let tpl = a
+            let template_suffix = a
                 .template
                 .as_deref()
                 .map(|t| format!(", template={t}"))
                 .unwrap_or_default();
-            out.push_str(&format!(
-                "  - `{}` ({:?}, {}, path=`{}`{})\n",
-                a.name, a.artifact_type, req_tag, a.path, tpl
-            ));
+            block.push_str(
+                &vars
+                    .clone()
+                    .set("name", a.name.as_str())
+                    .set("artifact_type", format!("{:?}", a.artifact_type))
+                    .set("required_tag", if a.required { "必填" } else { "可选" })
+                    .set("path", a.path.as_str())
+                    .set("template_suffix", template_suffix)
+                    .section_line(TemplateFile::Dispatch, "task_node_artifact_item"),
+            );
         }
-    }
-    if !node_rec.outputs.is_empty() {
+        block
+    };
+
+    let outputs_block = if node_rec.outputs.is_empty() {
+        String::new()
+    } else {
         let ports: Vec<String> = node_rec
             .outputs
             .iter()
             .map(|o| format!("`{}` ({})", o.id, o.label))
             .collect();
-        out.push_str(&format!("- **可选完成出口**：{}\n", ports.join(" / ")));
-    }
-    out.push_str(
-        "- **执行与收口提示**：启动后先执行 `zf context` 核对目标与模板；全部必填交付件通过 `zf artifact register` 登记（如需人工审核，先主动调用 `zf_review_request` 或 `zf review request` 取得 `approved` 审核件）后，执行 `zf node finish --output <exit> --summary \"...\"` 向上级汇报所选出口。若因环境问题、外部依赖或人工打断确实无法继续，请执行 `zf node block --reason \"<阻断原因>\"` 上报阻断（不要伪装完成或反复重试）。\n",
-    );
+        vars.clone()
+            .set("ports", ports.join(" / "))
+            .section_line(TemplateFile::Dispatch, "task_node_outputs")
+    };
+
+    let finish_hint = Vars::new().section(TemplateFile::Dispatch, "task_node_finish_hint");
+    let mut out = vars
+        .set("user_request_block", user_request_block)
+        .set("artifacts_block", artifacts_block)
+        .set("outputs_block", outputs_block)
+        .set("finish_hint", finish_hint)
+        .section(TemplateFile::Dispatch, "task_node");
+    out.push('\n');
     out
 }
 
@@ -8725,72 +9732,112 @@ fn build_sub_workflow_prompt(
     all_edges: &[zf_store::EdgeRecord],
     inherited_check: Option<&DeliverableCompleteness>,
 ) -> String {
-    let mut out = String::new();
-    out.push_str(brief);
-    out.push_str("\n\n---\n### ZeroFlow 子工作流编排上下文\n");
-    out.push_str(&format!(
-        "- **负责工作流节点**：`{}` ({})\n- **本子编排会话 ID (`run_id`)**：`{}`\n- **上一级编排 Agent（唯一回报对象）**：`{}`（会话 ID：`{}`）\n- **动态拆分模式**：`{}`{}\n",
-        node_rec.node_key,
-        node_rec.title,
-        agent_run_id.unwrap_or("-"),
-        parent_orchestrator,
-        parent_run_id.unwrap_or("-"),
-        node_rec.is_dynamic,
-        nspec
-            .plan_source
-            .as_deref()
-            .map(|p| format!("（上游计划来源：`{p}`）"))
-            .unwrap_or_default()
-    ));
-    if let Some(req) = user_request {
-        out.push_str(&format!("- **用户原始任务要求**：\n  {}\n", req.replace('\n', "\n  ")));
-    }
+    let vars = Vars::new()
+        .set("brief", brief)
+        .set("node_key", node_rec.node_key.as_str())
+        .set("node_title", node_rec.title.as_str())
+        .set("run_id", agent_run_id.unwrap_or("-"))
+        .set("parent_orchestrator", parent_orchestrator)
+        .set("parent_run_id", parent_run_id.unwrap_or("-"))
+        .set("is_dynamic", node_rec.is_dynamic.to_string());
+
+    let plan_source_suffix = nspec
+        .plan_source
+        .as_deref()
+        .map(|p| {
+            Vars::new()
+                .set("plan_source", p)
+                .section(TemplateFile::Dispatch, "sub_workflow_plan_source")
+        })
+        .unwrap_or_default();
+    let user_request_block = match user_request {
+        Some(req) => vars
+            .clone()
+            .set("user_request", req.replace('\n', "\n  "))
+            .section_line(TemplateFile::Dispatch, "task_node_user_request"),
+        None => String::new(),
+    };
+
     let children: Vec<&NodeRecord> = all_nodes
         .iter()
         .filter(|n| n.parent_node_key.as_deref() == Some(node_rec.node_key.as_str()))
         .collect();
-    if !children.is_empty() {
-        out.push_str("- **内部子节点列表**：\n");
+    let children_block = if children.is_empty() {
+        String::new()
+    } else {
+        let mut block = vars.section_line(TemplateFile::Dispatch, "sub_workflow_children_head");
         for c in &children {
-            out.push_str(&format!(
-                "  - `{}` ({}, kind=`{}`, status=`{}`)\n",
-                c.node_key, c.title, c.kind, c.status
-            ));
+            block.push_str(
+                &vars
+                    .clone()
+                    .set("node_key", c.node_key.as_str())
+                    .set("title", c.title.as_str())
+                    .set("kind", c.kind.as_str())
+                    .set("status", c.status.as_str())
+                    .section_line(TemplateFile::Dispatch, "sub_workflow_child_item"),
+            );
         }
-    }
+        block
+    };
+
     let scoped_edges: Vec<_> = all_edges
         .iter()
         .filter(|e| e.scope_node_key.as_deref() == Some(node_rec.node_key.as_str()))
         .collect();
-    if !scoped_edges.is_empty() {
-        out.push_str("- **内部路由边**：\n");
+    let edges_block = if scoped_edges.is_empty() {
+        String::new()
+    } else {
+        let mut block = vars.section_line(TemplateFile::Dispatch, "sub_workflow_edges_head");
         for e in &scoped_edges {
-            out.push_str(&format!(
-                "  - `{}`:[{}] -> `{}`\n",
-                e.source_key, e.source_output, e.target_key
-            ));
+            block.push_str(
+                &vars
+                    .clone()
+                    .set("source", e.source_key.as_str())
+                    .set("output", e.source_output.as_str())
+                    .set("target", e.target_key.as_str())
+                    .section_line(TemplateFile::Dispatch, "sub_workflow_edge_item"),
+            );
         }
-    }
-    if !node_rec.outputs.is_empty() {
+        block
+    };
+
+    let outputs_block = if node_rec.outputs.is_empty() {
+        String::new()
+    } else {
         let ports: Vec<String> = node_rec
             .outputs
             .iter()
             .map(|o| format!("`{}` ({})", o.id, o.label))
             .collect();
-        out.push_str(&format!("- **本子工作流出口**：{}\n", ports.join(" / ")));
-    }
-    if let Some(chk) = inherited_check {
-        if !chk.required.is_empty() {
-            out.push_str(&format!(
-                "- **自动继承的子交付产物（无需重复拷贝，返回时工具自动验收汇报）**：`{}`\n",
-                chk.required.join("`, `")
-            ));
-        }
-    }
-    out.push_str(&format!(
-        "- **子工作流作用域与收口提示**：仅编排 `{}` 内部子节点（使用 `zf flow status` / `zf dynamic expand` / `zf dispatch run` / `zf node accept`）；派发子节点后可直接结束本回合等待子节点自动唤醒（期间不会误报给上级）；仅当内部 `{}/end` 全部完成时，执行 `zf node finish --output <exit> --summary \"...\"` 向直接上级 `{}` 回报（切勿执行 `zf flow archive`）；遇到无法自行解决的阻断（环境问题、外部依赖等）时先用 `zf node block --reason \"<阻断原因>\"` 上报阻断并等待处理。\n",
-        node_rec.node_key, node_rec.node_key, parent_orchestrator
-    ));
+        vars.clone()
+            .set("ports", ports.join(" / "))
+            .section_line(TemplateFile::Dispatch, "sub_workflow_outputs")
+    };
+
+    let inherited_block = inherited_check
+        .filter(|chk| !chk.required.is_empty())
+        .map(|chk| {
+            vars.clone()
+                .set("artifacts", chk.required.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>().join(", "))
+                .section_line(TemplateFile::Dispatch, "sub_workflow_inherited")
+        })
+        .unwrap_or_default();
+
+    let scope_hint = vars
+        .clone()
+        .set("node_key", node_rec.node_key.as_str())
+        .set("parent_orchestrator", parent_orchestrator)
+        .section(TemplateFile::Dispatch, "sub_workflow_scope_hint");
+    let mut out = vars
+        .set("plan_source_suffix", plan_source_suffix)
+        .set("user_request_block", user_request_block)
+        .set("children_block", children_block)
+        .set("edges_block", edges_block)
+        .set("outputs_block", outputs_block)
+        .set("inherited_block", inherited_block)
+        .set("scope_hint", scope_hint)
+        .section(TemplateFile::Dispatch, "sub_workflow");
+    out.push('\n');
     out
 }
 
@@ -8836,28 +9883,33 @@ fn build_rework_context(
             .and_then(|s| s.on_failure.as_ref())
             .map(|f| f.max_reworks)
             .unwrap_or(5);
-        sections.push(format!(
-            "注意：目标 `{node_key}` 当前处于第 {rework_count}/{max_reworks} 次定向返工，请务必修复以下问题后重新登记新版本交付件。"
-        ));
+        sections.push(
+            Vars::new()
+                .set("node_key", node_key)
+                .set("rework_count", rework_count.to_string())
+                .set("max_reworks", max_reworks.to_string())
+                .section(TemplateFile::Notify, "rework_notice"),
+        );
         if rework_count >= escalation_after {
-            sections.push(format!(
-                "**[连续返工升级警示]** 已连续返工达到升级阈值（{escalation_after} 轮），严禁继续在原假设上打补丁！请从第一性原理重新核查根因与架构/接口契约，并记录 `zf ledger add --kind escalation --summary \"...\"`。"
-            ));
+            sections.push(
+                Vars::new()
+                    .set("escalation_after", escalation_after.to_string())
+                    .section(TemplateFile::Notify, "rework_escalation"),
+            );
         }
         if rework_count.saturating_add(1) >= max_reworks {
-            sections.push(
-                "**[熔断预警]** 下一轮将触达返工上限；若仍无法根治，严禁强行宣称通过，请通过 `error` 出口或 `zf_ask` 上报裁决。".into(),
-            );
+            sections.push(Vars::new().section(TemplateFile::Notify, "rework_circuit_break"));
         }
     }
     if !open_threads.is_empty() {
         let art_key = open_threads[0].artifact_key.clone();
         let ver = open_threads[0].patchset_version;
+        let intro = Vars::new().section(TemplateFile::Notify, "rework_open_threads_intro");
         sections.push(render_review_feedback(
             "active-open-threads",
             &art_key,
             ver,
-            "请逐条处理以下尚未关闭（Open）的 Gerrit 行级评审批注",
+            &intro,
             &open_threads,
         ));
     }

@@ -12,7 +12,8 @@ use zf_contracts::agent::{
 };
 use zf_contracts::dsl::{
     default_outputs_for_kind, parse_workflow_yaml, serialize_workflow_yaml, validate_workflow,
-    EdgeSpec, InputSpec, NodeKind, NodeSpec,
+    EdgeSpec, InputSpec, NodeKind, NodeSpec, PLAIN_CHAT_WORKFLOW_ID, PLAIN_CHAT_WORKFLOW_NAME,
+    PLAIN_CHAT_WORKFLOW_YAML,
 };
 use zf_contracts::model::{
     ApprovalVerdict, InlineCommentThread, PackageFileContent, PackageFileEntry,
@@ -33,6 +34,7 @@ use zf_store::{
     FlowRecord, NewTranscriptItem, NodeRecord, RuntimeConfigRecord, SharedMcpRecord,
     SharedSkillRecord, TranscriptItemRecord, WorkspaceRecord,
 };
+use zf_vault::proc::hidden_command;
 use zf_vault::{ArtifactVault, WorkspaceToml};
 
 use crate::state::{
@@ -737,7 +739,7 @@ fn detect_hostname() -> String {
             }
         }
     }
-    if let Ok(out) = std::process::Command::new("hostname").output() {
+    if let Ok(out) = hidden_command("hostname").output() {
         if out.status.success() {
             let h = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !h.is_empty() {
@@ -1301,6 +1303,63 @@ impl WorkbenchBackend {
         Ok(flow)
     }
 
+    /// 创建非工作流模式「普通对话」会话：仅落盘 `flows` 行（不实例化节点、不初始化金库空间），
+    /// 后续消息由 `chat_with_plain_runtime` 原样透传给所选 Runtime 的原生能力，不注入任何 Agent / Skill / Hook / MCP。
+    pub async fn svc_start_plain_chat(
+        &self,
+        workspace_id: &str,
+        runtime_id: Option<&str>,
+        model_id: Option<&str>,
+    ) -> Result<FlowRecord, String> {
+        let (engine, orch) = self
+            .get_workspace_services(workspace_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        // 显式指定运行时时提前校验可用性，避免创建出无法发起对话的空会话
+        if let Some(rt) = runtime_id.map(str::trim).filter(|s| !s.is_empty()) {
+            orch.resolve_plain_chat_runtime_config(rt)
+                .map_err(|e| e.to_string())?;
+        }
+        let flow_id = format!(
+            "{}-{}",
+            Utc::now().format("%Y%m%d"),
+            &uuid::Uuid::new_v4().simple().to_string()[..4]
+        );
+        let mut inputs = serde_json::Map::new();
+        if let Some(rt) = runtime_id.map(str::trim).filter(|s| !s.is_empty()) {
+            inputs.insert("runtime_id".into(), serde_json::json!(rt));
+        }
+        if let Some(m) = model_id.map(str::trim).filter(|s| !s.is_empty()) {
+            inputs.insert("model_id".into(), serde_json::json!(m));
+        }
+        let now = Utc::now().to_rfc3339();
+        let flow = FlowRecord {
+            flow_id,
+            workspace_id: workspace_id.to_string(),
+            workflow_id: PLAIN_CHAT_WORKFLOW_ID.to_string(),
+            workflow_name: PLAIN_CHAT_WORKFLOW_NAME.to_string(),
+            workflow_version: "0.0.1".into(),
+            // 普通对话会话始终处于活跃态；是否正在生成由编排会话活跃注册（orchestrator_busy）表达
+            status: "running".into(),
+            workflow_yaml: PLAIN_CHAT_WORKFLOW_YAML.to_string(),
+            inputs_json: serde_json::Value::Object(inputs).to_string(),
+            session_title: None,
+            orchestrator_session_id: None,
+            active_node_key: None,
+            total_reworks: 0,
+            total_human_turns: 0,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        engine.store().insert_flow(&flow).map_err(|e| e.to_string())?;
+        let created = engine
+            .store()
+            .get_flow(&flow.flow_id)
+            .map_err(|e| e.to_string())?;
+        self.emit_event("zeroflow://flow-updated", created.flow_id.clone());
+        Ok(created)
+    }
+
     pub async fn svc_get_flow_detail(
         &self,
         workspace_id: &str,
@@ -1755,7 +1814,7 @@ impl WorkbenchBackend {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("未找到项目 `{workspace_id}`"))?;
         let root = PathBuf::from(&ws.root_path);
-        let out = std::process::Command::new("git")
+        let out = hidden_command("git")
             .arg("-C")
             .arg(&root)
             .args(["worktree", "list", "--porcelain"])
@@ -1813,7 +1872,7 @@ impl WorkbenchBackend {
                 (false, None, None)
             };
 
-            let status_out = std::process::Command::new("git")
+            let status_out = hidden_command("git")
                 .arg("-C")
                 .arg(&wt_path)
                 .args(["status", "--porcelain"])
@@ -1842,7 +1901,7 @@ impl WorkbenchBackend {
             }
 
             let ahead_commits = if !is_main && !branch.is_empty() && branch != "(detached)" {
-                std::process::Command::new("git")
+                hidden_command("git")
                     .arg("-C")
                     .arg(&root)
                     .args(["rev-list", "--count", &format!("{main_branch}..{branch}")])
@@ -1903,12 +1962,12 @@ impl WorkbenchBackend {
 
         // 若有未提交改动（不含 .zeroflow），先自动生成快照提交
         if wt.dirty_files_count > 0 {
-            let _ = std::process::Command::new("git")
+            let _ = hidden_command("git")
                 .arg("-C")
                 .arg(&wt.path)
                 .args(["add", "-A", "--", ".", ":!.zeroflow"])
                 .output();
-            let _ = std::process::Command::new("git")
+            let _ = hidden_command("git")
                 .arg("-C")
                 .arg(&wt.path)
                 .args([
@@ -1925,7 +1984,7 @@ impl WorkbenchBackend {
         }
 
         let target = target_branch.trim();
-        let checkout = std::process::Command::new("git")
+        let checkout = hidden_command("git")
             .arg("-C")
             .arg(&ws.root_path)
             .args(["checkout", target])
@@ -1938,7 +1997,7 @@ impl WorkbenchBackend {
             ));
         }
 
-        let merge = std::process::Command::new("git")
+        let merge = hidden_command("git")
             .arg("-C")
             .arg(&ws.root_path)
             .args([
@@ -1957,7 +2016,7 @@ impl WorkbenchBackend {
             .map_err(|e| format!("git merge 失败: {e}"))?;
 
         if !merge.status.success() {
-            let diff_unmerged = std::process::Command::new("git")
+            let diff_unmerged = hidden_command("git")
                 .arg("-C")
                 .arg(&ws.root_path)
                 .args(["diff", "--name-only", "--diff-filter=U"])
@@ -1973,7 +2032,7 @@ impl WorkbenchBackend {
                         .collect()
                 })
                 .unwrap_or_default();
-            let _ = std::process::Command::new("git")
+            let _ = hidden_command("git")
                 .arg("-C")
                 .arg(&ws.root_path)
                 .args(["merge", "--abort"])
@@ -2018,7 +2077,7 @@ impl WorkbenchBackend {
         if wt.is_main {
             return Err("严禁删除主仓库根目录 Worktree".into());
         }
-        let mut cmd = std::process::Command::new("git");
+        let mut cmd = hidden_command("git");
         cmd.arg("-C").arg(&ws.root_path).args(["worktree", "remove"]);
         if force {
             cmd.arg("--force");
@@ -2033,7 +2092,7 @@ impl WorkbenchBackend {
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
-        let _ = std::process::Command::new("git")
+        let _ = hidden_command("git")
             .arg("-C")
             .arg(&ws.root_path)
             .args(["worktree", "prune"])
@@ -2588,6 +2647,39 @@ impl WorkbenchBackend {
             .get_workspace_services(workspace_id)
             .await
             .map_err(|e| e.to_string())?;
+        // 非工作流模式「普通对话」：原样透传给原生 Runtime，不注入任何 Agent / Skill / Hook / MCP
+        let is_plain_chat = engine
+            .store()
+            .get_flow(flow_id)
+            .map(|f| zf_contracts::dsl::is_plain_chat_workflow_id(&f.workflow_id))
+            .unwrap_or(false);
+        // 首条消息的会话标题总结（后台单次轻量调用，不写入对话时间线）与工作流会话共用
+        self.schedule_session_title_summary(
+            &engine,
+            &orch,
+            flow_id,
+            message,
+            attachments,
+            runtime_override,
+            model_override,
+        );
+        if is_plain_chat {
+            let cb = self.make_delta_callback();
+            let res = orch
+                .chat_with_plain_runtime(
+                    flow_id,
+                    message,
+                    attachments,
+                    runtime_override,
+                    model_override,
+                    effort_override,
+                    Some(cb),
+                )
+                .await
+                .map_err(|e| e.to_string());
+            self.emit_event("zeroflow://flow-updated", flow_id.to_string());
+            return res;
+        }
         self.schedule_session_title_summary(
             &engine,
             &orch,
@@ -7043,6 +7135,9 @@ async fn probe_stdio_mcp(
         c.args(args);
         c
     };
+    // Windows 下隐藏控制台窗口，避免 GUI 宿主拉起 `cmd / C npx …` 时停留黑色命令行窗口
+    #[cfg(windows)]
+    cmd.creation_flags(zf_vault::proc::CREATE_NO_WINDOW);
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
@@ -8110,6 +8205,7 @@ nodes:
             model_id: None,
             resume_session_id: None,
             last_summary: None,
+            task_inputs_json: None,
             attempts: 1,
             rework_count: 0,
             human_turns: 0,

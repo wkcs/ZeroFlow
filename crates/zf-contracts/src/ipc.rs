@@ -32,6 +32,9 @@ pub struct DynamicSplitItem {
     pub model: Option<String>,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// 动态子任务的全部输入（用于渲染子节点 `{{task.*}}` 模板）
+    #[serde(default)]
+    pub inputs: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

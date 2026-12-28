@@ -223,6 +223,15 @@ export const api = {
     isTauriEnv()
       ? call<FlowRecord>("start_flow", { workspaceId, workflowYaml, inputs, flowId })
       : mockBackend.startFlow(workspaceId, workflowYaml, inputs, flowId),
+  /** 创建非工作流模式「普通对话」会话（直接透传给原生 Runtime，不注入 Agent / Skill / Hook / MCP） */
+  startPlainChat: (workspaceId: string, runtimeId?: string, modelId?: string) =>
+    isTauriEnv()
+      ? call<FlowRecord>("start_plain_chat", {
+          workspaceId,
+          runtimeId: runtimeId ?? null,
+          modelId: modelId ?? null,
+        })
+      : mockBackend.startPlainChat(workspaceId, runtimeId, modelId),
   getFlowDetail: (workspaceId: string, flowId: string) =>
     isTauriEnv()
       ? call<FlowDetail>("get_flow_detail", { workspaceId, flowId })

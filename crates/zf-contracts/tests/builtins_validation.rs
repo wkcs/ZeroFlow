@@ -219,7 +219,8 @@ fn validate_minimal_core_builtins_and_self_contained_official_plugins() {
     let wf = parse_workflow_yaml(&wf_yaml).unwrap();
     assert_eq!(wf.id, pkg_name);
     assert_eq!(wf.orchestrator.agent, "zf.core/orchestrator");
-    assert!(!wf.security_floor.disallow_native_subagent);
+    // Superpowers 必须禁用运行时原生子智能体：子任务一律经 ZeroFlow 节点派发，避免双派发协议冲突与脱离托管的交接丢失
+    assert!(wf.security_floor.disallow_native_subagent);
     assert!(wf.security_floor.readonly_zeroflow);
     assert!(wf.security_floor.disallow_native_ask);
     assert!(wf.security_floor.protect_secrets);
