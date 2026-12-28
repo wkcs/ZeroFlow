@@ -83,6 +83,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
     runtimeConfigs[0]?.runtime_id ?? ""
   );
   const [scanningAll, setScanningAll] = useState(false);
+  const [scanningId, setScanningId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [remoteBinPickerOpen, setRemoteBinPickerOpen] = useState(false);
@@ -153,11 +154,32 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
     }
   };
 
+  // 单卡片刷新：只重扫指定运行时，更新其模型列表与就绪状态
+  const handleScanOne = async (rt: RuntimeView) => {
+    setScanningId(rt.runtime_id);
+    try {
+      const updated = await api.scanRuntime(rt.runtime_id);
+      onUpdated(runtimeConfigs.map((r) => (r.runtime_id === updated.runtime_id ? updated : r)));
+      toast.ok(`已刷新 ${updated.display_name}，发现 ${updated.scan?.models.length ?? 0} 个模型`);
+    } catch (e) {
+      toast.err(String(e));
+    } finally {
+      setScanningId(null);
+    }
+  };
+
   const handleToggleRuntime = async (rt: RuntimeView) => {
     const nextEnabled = !rt.enabled;
     setTogglingId(rt.runtime_id);
+    // 乐观更新：开关立即翻转到目标状态，扫描期间由刷新按钮转圈提示
+    onUpdated(
+      runtimeConfigs.map((r) =>
+        r.runtime_id === rt.runtime_id ? { ...r, enabled: nextEnabled } : r
+      )
+    );
+    if (nextEnabled) setScanningId(rt.runtime_id);
     try {
-      const updated = await api.saveRuntimeConfig({
+      let updated = await api.saveRuntimeConfig({
         runtime_id: rt.runtime_id,
         display_name: rt.display_name,
         enabled: nextEnabled,
@@ -168,19 +190,37 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
         extra_args: rt.extra_args,
         rescan: false,
       });
+      // 重新启用时立即重扫该运行时以刷新模型与状态；扫描失败不回滚已持久化的启用状态
+      let scanError: string | null = null;
+      if (nextEnabled) {
+        try {
+          updated = await api.scanRuntime(updated.runtime_id);
+        } catch (e) {
+          scanError = String(e);
+        }
+      }
       onUpdated(runtimeConfigs.map((r) => (r.runtime_id === updated.runtime_id ? updated : r)));
       if (selected?.runtime_id === updated.runtime_id) {
         setEnabled(updated.enabled);
       }
-      toast.ok(
-        updated.enabled
-          ? `已启用运行时 ${updated.display_name}`
-          : `已禁用运行时 ${updated.display_name}`
-      );
+      if (scanError) {
+        toast.warn(`已启用 ${updated.display_name}，但刷新失败：${scanError}`);
+      } else if (updated.enabled) {
+        toast.ok(`已启用并刷新 ${updated.display_name}，发现 ${updated.scan?.models.length ?? 0} 个模型`);
+      } else {
+        toast.ok(`已禁用运行时 ${updated.display_name}`);
+      }
     } catch (e) {
+      // 保存失败时回滚乐观更新，恢复开关原状态
+      onUpdated(
+        runtimeConfigs.map((r) =>
+          r.runtime_id === rt.runtime_id ? { ...r, enabled: rt.enabled } : r
+        )
+      );
       toast.err(String(e));
     } finally {
       setTogglingId(null);
+      setScanningId(null);
     }
   };
 
@@ -215,7 +255,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
               <Button
                 variant="secondary"
                 size="sm"
-                disabled={scanningAll}
+                disabled={scanningAll || scanningId !== null}
                 onClick={() => void handleScanAll()}
               >
                 <RefreshCw size={13} strokeWidth={1.5} className={scanningAll ? "zf-spin" : ""} />
@@ -233,7 +273,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
                   <Button
                     variant="primary"
                     size="md"
-                    disabled={scanningAll}
+                    disabled={scanningAll || scanningId !== null}
                     onClick={() => void handleScanAll()}
                   >
                     <RefreshCw size={14} strokeWidth={1.5} className={scanningAll ? "zf-spin" : ""} />{" "}
@@ -247,6 +287,7 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
                 const isSelected = selected?.runtime_id === rt.runtime_id;
                 const modelCount = rt.scan?.models.length ?? 0;
                 const isToggling = togglingId === rt.runtime_id;
+                const isScanning = scanningId === rt.runtime_id;
                 // 从扫描模型列表反查默认模型的友好展示名，找不到时回退原始 ID
                 const defaultModelInfo = rt.default_model
                   ? rt.scan?.models.find((m) => m.id === rt.default_model)
@@ -271,9 +312,31 @@ export function RuntimesView({ runtimeConfigs, onUpdated, isRemote = false, remo
                         <Badge variant={meta.variant} dot>
                           {meta.label}
                         </Badge>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          title={
+                            isScanning
+                              ? `正在刷新 ${rt.display_name}…`
+                              : `刷新 ${rt.display_name}`
+                          }
+                          aria-label={
+                            isScanning
+                              ? `正在刷新 ${rt.display_name}…`
+                              : `刷新 ${rt.display_name}`
+                          }
+                          disabled={isScanning || isToggling || scanningAll || scanningId !== null}
+                          onClick={() => void handleScanOne(rt)}
+                        >
+                          <RefreshCw
+                            size={13}
+                            strokeWidth={1.5}
+                            className={isScanning ? "zf-spin" : ""}
+                          />
+                        </Button>
                         <Switch
                           checked={rt.enabled}
-                          disabled={isToggling}
+                          disabled={isToggling || scanningAll || scanningId !== null}
                           tone="ok"
                           title={rt.enabled ? `禁用 ${rt.display_name}` : `启用 ${rt.display_name}`}
                           ariaLabel={rt.enabled ? `禁用 ${rt.display_name}` : `启用 ${rt.display_name}`}
