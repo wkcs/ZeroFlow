@@ -208,6 +208,7 @@ interface adapter {
   probe-commands: func(cwd: option<string>, binary-path: option<string>, env: list<env-pair>) -> list<slash-command-descriptor>;
 
   resource agent-session {
+    /// @timeout(none)
     events: func() -> stream<agent-event>;
     send-followup: func(message: string, attachments: list<attachment-item>) -> result<_, string>;
     interrupt: func() -> result<_, string>;
