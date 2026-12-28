@@ -8402,14 +8402,13 @@ button.zf-telemetry-cell:hover {
   color: var(--zf-text-muted);
 }
 
-/* Horizontal Mini Pipeline Stepper (Shared by Control Tower & Chat Focus Mode) */
+/* 迷你管线进度条（控制塔卡片使用）：空间不足时自动换行完整展示，禁止横向滚动截断 */
 .zf-tower-stepper {
   display: flex;
   align-items: center;
-  gap: 0;
-  overflow-x: auto;
+  flex-wrap: wrap;
+  gap: 4px 0;
   padding: 2px 0;
-  scrollbar-width: thin;
 }
 
 .zf-tower-stage-wrap {
