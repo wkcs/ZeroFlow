@@ -206,6 +206,22 @@ pub async fn dispatch_rpc(
                     .await?,
             )
         }
+        "start_plain_chat" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                #[serde(default)]
+                runtime_id: Option<String>,
+                #[serde(default)]
+                model_id: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_start_plain_chat(&p.workspace_id, p.runtime_id.as_deref(), p.model_id.as_deref())
+                    .await?,
+            )
+        }
         "get_flow_detail" => {
             #[derive(Deserialize)]
             struct P {

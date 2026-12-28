@@ -61,6 +61,25 @@ pub const MANDATORY_CORE_SKILLS: &[&str] = &["zf-core"];
 /// ZeroFlow Core 编排角色默认自动启用的核心 Skill（不可移除）。
 pub const MANDATORY_ORCHESTRATOR_SKILLS: &[&str] = &["zf-orchestrator"];
 
+/// 非工作流模式「普通对话」会话的哨兵工作流 ID。
+///
+/// 普通对话不实例化任何节点，也不注入 Agent / Skill / Hook / MCP，
+/// 仅复用 `flows` 行承载对话记录、会话标题与运行时绑定；
+/// 该哨兵 ID 同时用于前端区分会话类型，禁止被当作真实工作流资产解析或派发。
+pub const PLAIN_CHAT_WORKFLOW_ID: &str = "zeroflow:plain-chat";
+/// 普通对话会话在工作流记录中展示的默认名称。
+pub const PLAIN_CHAT_WORKFLOW_NAME: &str = "普通对话";
+/// 普通对话会话占位用最小合法 `zeroflow/v1` 工作流：仅含 start → end，不含任何任务节点。
+///
+/// 该 YAML 只为兼容会读取 `workflow_yaml` 的通用代码路径（标题总结、详情渲染等），
+/// 永远不会被引擎实例化为节点，也不会被派发执行。
+pub const PLAIN_CHAT_WORKFLOW_YAML: &str = "schema: zeroflow/v1\nid: zeroflow:plain-chat\nname: 普通对话\nversion: 0.0.1\ndescription: 非工作流模式的纯原生运行时对话\nnodes:\n  - id: start\n    name: 开始\n    kind: start\n  - id: end\n    name: 结束\n    kind: end\nedges:\n  - id: start:next->end\n    source: start\n    target: end\n";
+
+/// 判断给定工作流 ID 是否为「普通对话」哨兵。
+pub fn is_plain_chat_workflow_id(workflow_id: &str) -> bool {
+    workflow_id.trim() == PLAIN_CHAT_WORKFLOW_ID
+}
+
 fn default_orchestrator_agent() -> String {
     DEFAULT_CORE_ORCHESTRATOR_AGENT.to_string()
 }
@@ -1478,6 +1497,23 @@ fn push_unique(dest: &mut Vec<String>, items: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_chat_placeholder_yaml_is_valid_and_has_no_task_nodes() {
+        let wf = parse_workflow_yaml(PLAIN_CHAT_WORKFLOW_YAML).expect("普通对话占位 YAML 必须可解析");
+        assert!(is_plain_chat_workflow_id(&wf.id));
+        assert_eq!(wf.name, PLAIN_CHAT_WORKFLOW_NAME);
+        // 仅允许 start / end 两个占位节点，绝不包含可派发的任务或子工作流节点
+        assert!(
+            wf.nodes
+                .iter()
+                .all(|n| matches!(n.kind, NodeKind::Start | NodeKind::End))
+        );
+        assert_eq!(wf.nodes.len(), 2);
+        assert_eq!(wf.edges.len(), 1);
+        assert!(!is_plain_chat_workflow_id("feature-delivery"));
+        assert!(!is_plain_chat_workflow_id(""));
+    }
 
     #[test]
     fn reject_template_on_code_artifact() {

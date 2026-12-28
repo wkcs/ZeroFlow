@@ -672,6 +672,36 @@ pub async fn start_flow(
     }
 }
 
+/// 创建非工作流模式「普通对话」会话（直接透传给原生 Runtime，不注入 Agent / Skill / Hook / MCP）。
+#[tauri::command]
+pub async fn start_plain_chat(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    runtime_id: Option<String>,
+    model_id: Option<String>,
+) -> Result<FlowRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_start_plain_chat(&workspace_id, runtime_id.as_deref(), model_id.as_deref())
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "start_plain_chat",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "runtime_id": runtime_id,
+                    "model_id": model_id,
+                }),
+            )
+            .await
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn get_flow_detail(
     window: Window,

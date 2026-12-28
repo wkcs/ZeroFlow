@@ -5,6 +5,7 @@ import {
   getSampleProjectsRoot,
   isMacOS,
 } from "../platform";
+import { isPlainChatFlow, PLAIN_CHAT_WORKFLOW_ID } from "../utils/plainChat";
 import type {
   AgentProfile,
   AgentProfileInput,
@@ -2757,6 +2758,37 @@ export const mockBackend = {
     return created;
   },
 
+  startPlainChat: async (
+    workspaceId: string,
+    runtimeId?: string,
+    modelId?: string
+  ): Promise<FlowRecord> => {
+    const newId = `20261205-${String(state.flows.length + 10).padStart(3, "0")}`;
+    const now = new Date().toISOString();
+    const inputs: Record<string, unknown> = {};
+    if (runtimeId) inputs.runtime_id = runtimeId;
+    if (modelId) inputs.model_id = modelId;
+    const created: FlowRecord = {
+      flow_id: newId,
+      workspace_id: workspaceId,
+      workflow_id: PLAIN_CHAT_WORKFLOW_ID,
+      workflow_name: "普通对话",
+      workflow_version: "0.0.1",
+      status: "running",
+      workflow_yaml: "schema: zeroflow/v1\nid: zeroflow:plain-chat\nname: 普通对话\nversion: 0.0.1\nnodes:\n  - id: start\n    name: 开始\n    kind: start\n  - id: end\n    name: 结束\n    kind: end\nedges:\n  - id: start:next->end\n    source: start\n    target: end\n",
+      inputs_json: JSON.stringify(inputs),
+      session_title: null,
+      orchestrator_session_id: null,
+      active_node_key: null,
+      total_reworks: 0,
+      total_human_turns: 0,
+      created_at: now,
+      updated_at: now,
+    };
+    state.flows = [created, ...state.flows];
+    return created;
+  },
+
   getFlowDetail: async (_workspaceId: string, flowId: string): Promise<FlowDetail> => {
     const flow = state.flows.find((f) => f.flow_id === flowId) ?? state.flows[0];
     const nodes = ensureNodesForFlow(flow.flow_id);
@@ -3400,8 +3432,9 @@ export const mockBackend = {
       role: "assistant",
       runtime_id: "codex",
       model_id: modelId,
-      content:
-        slashCommand === "/status"
+      content: isPlainChatFlow(flowRec)
+        ? `已使用 \`${modelId}\` 以纯原生模式回复${attachments.length > 0 ? `（附带 ${attachments.map((a) => `\`${a.name}\``).join("、")}）` : ""}。\n\n这是浏览器预览模式下的模拟回复；在桌面端，消息会直接发送给所选运行时，不附加任何 Agent、Skill、Hook 或 MCP。`
+        : slashCommand === "/status"
           ? `**工作流状态快照 (${flowId})**\n\n- 总节点数：\`${flowNodes.length}\`\n- 运行中：${activeNodes.map((k) => `\`${k}\``).join("、") || "无"}\n- 就绪待派发：${readyNodes.map((k) => `\`${k}\``).join("、") || "无"}`
           : `已使用 \`${modelId}\` 处理你的指令${attachments.length > 0 ? `（附带 ${attachments.map((a) => `\`${a.name}\``).join("、")}）` : ""}。\n\n当前活跃节点：${activeNodes.map((k) => `\`${k}\``).join("、") || "无"}。`,
       metadata_json: JSON.stringify({

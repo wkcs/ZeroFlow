@@ -195,6 +195,7 @@ pub fn run() {
             commands::delete_workspace,
             commands::list_flows,
             commands::start_flow,
+            commands::start_plain_chat,
             commands::get_flow_detail,
             commands::update_node_agent,
             commands::dispatch_node,
