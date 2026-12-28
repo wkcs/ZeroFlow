@@ -847,7 +847,6 @@ export function GerritArtifactReviewer({
         >
           <div className="zf-gerrit-md-row">
             <div className="zf-gerrit-md-gutter">
-              <span className="zf-gerrit-md-lineno zf-tabular">{lineTitle}</span>
               {annotatable && (
                 <button
                   type="button"

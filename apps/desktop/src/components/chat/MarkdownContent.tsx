@@ -1,4 +1,5 @@
 import { Fragment, memo, type ReactNode } from "react";
+import { ChevronRight } from "lucide-react";
 import { CodeBlock } from "../ui";
 
 type Align = "left" | "center" | "right" | undefined;
@@ -412,11 +413,12 @@ interface FrontmatterEntry {
 
 function extractFrontmatter(rawLines: string[]): {
   frontmatter: FrontmatterEntry[];
+  frontmatterRaw: string;
   bodyLines: string[];
   bodyLineOffset: number;
 } {
   if (rawLines.length < 3 || rawLines[0].trim() !== "---") {
-    return { frontmatter: [], bodyLines: rawLines, bodyLineOffset: 0 };
+    return { frontmatter: [], frontmatterRaw: "", bodyLines: rawLines, bodyLineOffset: 0 };
   }
   const maxScan = Math.min(rawLines.length, 48);
   let closeIdx = -1;
@@ -428,7 +430,7 @@ function extractFrontmatter(rawLines: string[]): {
     }
   }
   if (closeIdx < 1) {
-    return { frontmatter: [], bodyLines: rawLines, bodyLineOffset: 0 };
+    return { frontmatter: [], frontmatterRaw: "", bodyLines: rawLines, bodyLineOffset: 0 };
   }
 
   const block = rawLines.slice(1, closeIdx);
@@ -448,14 +450,15 @@ function extractFrontmatter(rawLines: string[]): {
       continue;
     } else {
       // Not valid YAML frontmatter; treat original document as normal markdown
-      return { frontmatter: [], bodyLines: rawLines, bodyLineOffset: 0 };
+      return { frontmatter: [], frontmatterRaw: "", bodyLines: rawLines, bodyLineOffset: 0 };
     }
   }
   if (!hasKeyValue) {
-    return { frontmatter: [], bodyLines: rawLines, bodyLineOffset: 0 };
+    return { frontmatter: [], frontmatterRaw: "", bodyLines: rawLines, bodyLineOffset: 0 };
   }
   return {
     frontmatter: entries,
+    frontmatterRaw: rawLines.slice(1, closeIdx).join("\n"),
     bodyLines: rawLines.slice(closeIdx + 1),
     bodyLineOffset: closeIdx + 1,
   };
@@ -774,10 +777,7 @@ export const MarkdownContent = memo(function MarkdownContent({
 }) {
   if (!content.trim()) return null;
   const rawLines = content.replace(/\r\n/g, "\n").split("\n");
-  const { frontmatter, bodyLines, bodyLineOffset } =
-    variant === "document"
-      ? extractFrontmatter(rawLines)
-      : { frontmatter: [], bodyLines: rawLines, bodyLineOffset: 0 };
+  const { frontmatter, frontmatterRaw, bodyLines, bodyLineOffset } = extractFrontmatter(rawLines);
   const cleanedLines = stripHtmlCommentsOutsideFences(bodyLines, Boolean(renderBlockWrapper));
   const codeMaxHeight = compact ? 180 : variant === "document" ? 520 : 320;
   const cls = [
@@ -792,14 +792,14 @@ export const MarkdownContent = memo(function MarkdownContent({
   return (
     <div className={cls}>
       {frontmatter.length > 0 && (
-        <div className="zf-md-frontmatter" aria-label="文档元信息">
-          {frontmatter.map((entry) => (
-            <span key={entry.key} className="zf-md-fm-chip">
-              <span className="zf-md-fm-key">{entry.key}</span>
-              <span className="zf-md-fm-val">{entry.value}</span>
-            </span>
-          ))}
-        </div>
+        <details className="zf-md-frontmatter" aria-label="文档元数据">
+          <summary className="zf-md-fm-summary">
+            <ChevronRight className="zf-md-fm-chevron" size={12} strokeWidth={1.5} aria-hidden="true" />
+            <span>元数据</span>
+            <span className="zf-md-fm-count zf-tabular">{frontmatter.length} 项</span>
+          </summary>
+          <pre className="zf-md-fm-code">{frontmatterRaw}</pre>
+        </details>
       )}
       {parseBlocks(
         cleanedLines,
