@@ -598,7 +598,6 @@ export function ChatComposer({
                 entry.runtime.default_reasoning_effort ??
                 "";
             onSelectModel(entry.runtime.runtime_id, entry.model.id, nextEffort);
-            closeModelPicker();
           }
         }
       }
@@ -978,6 +977,7 @@ export function ChatComposer({
       inspectedEntry.model.id === selectedModelId
   );
 
+  // 选择思考等级后浮层保持打开，由用户通过触发按钮 / Esc / 点击外部主动关闭
   const handlePickReasoning = (effortValue: string) => {
     if (!inspectedEntry) return;
     if (isInspectedSelected) {
@@ -985,7 +985,6 @@ export function ChatComposer({
     } else {
       onSelectModel(inspectedEntry.runtime.runtime_id, inspectedEntry.model.id, effortValue);
     }
-    closeModelPicker();
   };
 
   const normalizedActiveNodes = useMemo<ActiveRunningNodeItem[]>(
@@ -1539,7 +1538,7 @@ export function ChatComposer({
                                     entry.model.id,
                                     nextEffort
                                   );
-                                  closeModelPicker();
+                                  // 选择模型后浮层保持打开，便于继续调整思考等级或对比其他模型，由用户主动关闭
                                 }}
                               >
                                 <span className="zf-mp3-model-left">
