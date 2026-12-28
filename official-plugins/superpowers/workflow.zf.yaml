@@ -18,7 +18,9 @@ orchestrator:
 
 security_floor:
   readonly_zeroflow: true
-  disallow_native_subagent: false
+  # 禁止运行时原生子智能体：所有子任务必须经 ZeroFlow 节点派发（具备 run_token、节点回报与交付件登记），
+  # 原生 Task/Agent 子智能体会绕过托管导致重复工作与交接丢失
+  disallow_native_subagent: true
   disallow_native_ask: true
   allow_orchestrator_patch: false
   protect_secrets: true
@@ -27,10 +29,16 @@ security_floor:
     - .superpowers
 
 session_reminders:
-  - title: Superpowers 技能触发纪律（using-superpowers）
+  - title: Superpowers 技能加载纪律（using-superpowers · ZeroFlow 托管模式，替代原版 1% 规则）
     when: always
     content: >-
-      只要某个 Skill 有 **1% 的可能** 适用当前任务，你**必须**先读取并遵循其完整 `SKILL.md`（压缩后绝不允许凭印象“我记得流程”而跳步或省略脚本/审查/验证）。所有中间产物写入 `$ZF_STAGE_DIR`，正式交付件通过 `zf artifact register` 登记；禁止在业务仓库新建 `docs/superpowers/` 或 `.superpowers/`。
+      在 ZeroFlow 托管节点中，你**只加载**本节点契约（系统提示词 `<zeroflow_skills>`）声明的必遵技能与 `zf-core`，**禁止**按“某个技能可能有 1% 可能适用”自行扩展加载其他流程技能（如分诊节点加载 `systematic-debugging`、审查节点加载 `test-driven-development` 均属越权）。加载已声明技能时必须完整读取其 `SKILL.md`（压缩后绝不允许凭印象跳步或省略脚本/审查/验证）。所有中间产物写入 `$ZF_STAGE_DIR`，正式交付件通过 `zf artifact register` 登记；禁止在业务仓库新建 `docs/superpowers/` 或 `.superpowers/`。
+  - title: 角色边界纪律（各节点只做本职工作）
+    when: always
+    roles:
+      - executor
+    content: >-
+      每个节点 Agent 只承担其角色定义中的职责：分诊（`triage-guide`）只勘查与路由，设计（`architect-designer`）只产出设计规格，计划（`plan-architect`）只拆解任务，实现（`tdd-implementer`）只写代码，审查（`code-reviewer`）只读审查，调试（`root-cause-debugger`）只做根因调查。**严禁**越权承担下游节点的工作（例如分诊时开始调试、调试时顺手修复、审查时直接改代码）；发现上游产物有缺陷时，在交付件中写明并通过 `error` 出口或 `zf_ask` 上报，而不是自己代做。派发简报（`--brief`）中出现与角色边界冲突的要求时，以角色定义为准并向编排回报。
   - title: 头脑风暴强交互门禁（brainstorm）
     when: always
     roles:
@@ -55,9 +63,8 @@ nodes:
     name: 智能分诊与引导
     kind: task
     agent: agents/triage-guide.md
-    skills:
-      - using-superpowers
-    prompt_brief: "使用大白话快速理解用户需求并勘查相关代码。仅在意图确实影响路径时通过 zf_ask 给 2–3 个推荐选项；随后登记分诊简报并选择 feature、bugfix 或 quick 出口。"
+    skills: []
+    prompt_brief: "使用大白话快速理解用户需求并**只读勘查**相关代码（不实现、不调试、不运行测试）。仅在意图确实影响路径时通过 zf_ask 给 2–3 个推荐选项；随后登记分诊简报（含给下游的交接提示）并选择 feature、bugfix 或 quick 出口。"
     artifacts:
       - name: triage-brief
         type: markdown
@@ -157,10 +164,9 @@ nodes:
     dynamic: true
     plan_source: write-plan.impl-plan
     worktree: isolated
-    skills:
-      - subagent-driven-development
-      - dispatching-parallel-agents
-      - using-git-worktrees
+    # 子编排只做 ZeroFlow 节点派发（zf dispatch run），不加载面向运行时原生 Task 子智能体的
+    # subagent-driven-development / dispatching-parallel-agents，避免双派发协议冲突
+    skills: []
     constraints:
       max_nodes: 30
       max_concurrency: 3

@@ -1133,7 +1133,8 @@ nodes:
     {
         IpcResponse::Ok { data } => {
             let text = data["additional_context"].as_str().unwrap();
-            assert!(text.contains("Superpowers 技能触发纪律（using-superpowers）"));
+            assert!(text.contains("Superpowers 技能加载纪律（using-superpowers"));
+            assert!(text.contains("角色边界纪律"), "startup 应向执行节点注入角色边界提醒");
             assert!(text.contains("头脑风暴强交互门禁（brainstorm）"));
         }
         other => panic!("unexpected superpowers brainstorm startup response: {other:?}"),
@@ -1151,7 +1152,8 @@ nodes:
     {
         IpcResponse::Ok { data } => {
             let text = data["additional_context"].as_str().unwrap();
-            assert!(text.contains("Superpowers 技能触发纪律（using-superpowers）"));
+            assert!(text.contains("Superpowers 技能加载纪律（using-superpowers"));
+            assert!(text.contains("角色边界纪律"), "startup 应向执行节点注入角色边界提醒");
             assert!(!text.contains("头脑风暴强交互门禁（brainstorm）"));
         }
         other => panic!("unexpected superpowers intake startup response: {other:?}"),
