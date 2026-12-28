@@ -844,6 +844,28 @@
   background: var(--zf-diff-add-bg);
 }
 
+/* 双栏布局收口：行宽锁定为容器宽度，两栏 50% 均分，保证分界线逐行对齐 */
+.zf-gerrit-code-surface.is-split .zf-gerrit-code-line {
+  min-width: 0;
+  width: 100%;
+}
+
+/* 双栏下增删底色仅染内容格，空白对侧不再整行染色 */
+.zf-gerrit-code-surface.is-split .zf-gerrit-code-line.is-diff-add,
+.zf-gerrit-code-surface.is-split .zf-gerrit-code-line.is-diff-del {
+  background: transparent;
+}
+
+.zf-gerrit-code-surface.is-split .zf-gerrit-diff-split {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.zf-gerrit-code-surface.is-split .zf-gerrit-split-cell {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .zf-gerrit-line-attachments {
   display: flex;
   flex-direction: column;

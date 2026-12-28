@@ -1215,7 +1215,10 @@ export function GerritArtifactReviewer({
           <EmptyState icon={<Code2 size={18} strokeWidth={1.5} />} title="所选版本之间无文本差异" />
         </div>
       ) : (
-        <div className="zf-gerrit-code-surface is-diff" onMouseUp={handleCodeSurfaceMouseUp}>
+        <div
+          className={`zf-gerrit-code-surface is-diff ${diffLayout === "split" ? "is-split" : ""}`}
+          onMouseUp={handleCodeSurfaceMouseUp}
+        >
           {diffRows.map((row, idx) => {
             const canAnnotateRow = annotatable && row.anchorLine !== null;
             const matchedThreads =
