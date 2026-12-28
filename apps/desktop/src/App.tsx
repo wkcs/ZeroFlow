@@ -9,7 +9,10 @@ import {
   ArchiveRestore,
   Blocks,
   CheckSquare,
+  ChevronDown,
+  ChevronRight,
   Command,
+  Copy,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -31,6 +34,11 @@ import { api, isTauriEnv, subscribeTauriEvent } from "./api";
 import { getSessionDisplayTitle } from "./utils/sessionTitle";
 import { AboutModal } from "./components/AboutModal";
 import { CommandPalette } from "./components/CommandPalette";
+import {
+  ContextMenuProvider,
+  attachContextMenu,
+  copyTextWithFeedback,
+} from "./components/context-menu";
 import { OnboardingWizardModal } from "./components/OnboardingWizardModal";
 import { WindowTitleBar } from "./components/WindowTitleBar";
 import { WorkspaceConfigModal } from "./components/WorkspaceConfigModal";
@@ -329,6 +337,11 @@ export function App() {
   // 删除运行中/未结束工作流会话时的二次确认勾选状态
   const [deleteFlowAcknowledged, setDeleteFlowAcknowledged] = useState(false);
 
+  // Delete Project Confirmation Modal
+  const [deleteWsTarget, setDeleteWsTarget] = useState<WorkspaceRecord | null>(null);
+  const [deleteWsAcknowledged, setDeleteWsAcknowledged] = useState(false);
+  const [deletingWorkspace, setDeletingWorkspace] = useState(false);
+
   // 统一菜单动作分发：macOS 原生全局菜单事件与 Windows/Linux 顶栏菜单栏共用同一入口
   const runMenuAction = useCallback(
     (actionId: string) => {
@@ -337,11 +350,6 @@ export function App() {
           setCmdPaletteOpen((prev) => !prev);
           break;
         case "menu:open-settings":
-  // Delete Project Confirmation Modal
-  const [deleteWsTarget, setDeleteWsTarget] = useState<WorkspaceRecord | null>(null);
-  const [deleteWsAcknowledged, setDeleteWsAcknowledged] = useState(false);
-  const [deletingWorkspace, setDeletingWorkspace] = useState(false);
-
           runWithStudioGuard(() => setTab((prev) => (prev === "settings" ? "tower" : "settings")));
           break;
         case "menu:about":
@@ -475,14 +483,6 @@ export function App() {
     return parts.length > 0 ? `（${parts.join(" · ")}）` : "";
   })();
 
-  const sortedMarketEntries = useMemo(() => {
-    return [...marketEntries].sort((a, b) => {
-      const idCmp = a.id.localeCompare(b.id);
-      if (idCmp !== 0) return idCmp;
-      return compareSemverDesc(a.version, b.version);
-    });
-  }, [marketEntries]);
-
   const closeDeleteWsModal = useCallback(() => {
     setDeleteWsTarget(null);
     setDeleteWsAcknowledged(false);
@@ -504,6 +504,14 @@ export function App() {
   const deleteWsUnfinishedCount = deleteWsFlows.filter(
     (f) => !FLOW_ENDED_STATUSES.has(f.status)
   ).length;
+
+  const sortedMarketEntries = useMemo(() => {
+    return [...marketEntries].sort((a, b) => {
+      const idCmp = a.id.localeCompare(b.id);
+      if (idCmp !== 0) return idCmp;
+      return compareSemverDesc(a.version, b.version);
+    });
+  }, [marketEntries]);
 
   useEffect(() => {
     if (sortedMarketEntries.length === 0) {
@@ -856,14 +864,6 @@ export function App() {
       void refreshFlowOverviews();
     }).then((fn) => cleanups.push(fn));
 
-    return () => {
-      active = false;
-      for (const fn of cleanups) fn();
-    };
-  }, [isBackendReady, loadBootstrap, refreshAllProjectFlows, refreshFlowOverviews]);
-
-  const handleBindProject = async () => {
-    if (!newWsName.trim() || !newWsPath.trim()) return;
     // 其他窗口删除项目后同步刷新项目/会话列表与当前选中项
     void subscribeTauriEvent<string>("zeroflow://workspace-updated", () => {
       if (!active) return;
@@ -895,6 +895,14 @@ export function App() {
       })();
     }).then((fn) => cleanups.push(fn));
 
+    return () => {
+      active = false;
+      for (const fn of cleanups) fn();
+    };
+  }, [isBackendReady, loadBootstrap, refreshAllProjectFlows, refreshFlowOverviews]);
+
+  const handleBindProject = async () => {
+    if (!newWsName.trim() || !newWsPath.trim()) return;
     try {
       const ws = await api.registerWorkspace(newWsName.trim(), newWsPath.trim());
       setWorkspaces((prev) => [ws, ...prev.filter((w) => w.id !== ws.id)]);
@@ -1022,14 +1030,6 @@ export function App() {
     }
   };
 
-  const pendingCount = approvals.filter((a) => a.status === "pending").length;
-  const activeWs = workspaces.find((w) => w.id === activeWsId) ?? null;
-  const newSessionWs = workspaces.find((w) => w.id === newSessionWsId) ?? null;
-  const activeFlow =
-    activeWsId && activeFlowId
-      ? (flowsByWorkspace[activeWsId] ?? []).find((f) => f.flow_id === activeFlowId) ?? null
-      : null;
-
   const handleConfirmDeleteWorkspace = async () => {
     if (!deleteWsTarget || !deleteWsAcknowledged || deletingWorkspace) return;
     const target = deleteWsTarget;
@@ -1097,6 +1097,14 @@ export function App() {
     }
   };
 
+  const pendingCount = approvals.filter((a) => a.status === "pending").length;
+  const activeWs = workspaces.find((w) => w.id === activeWsId) ?? null;
+  const newSessionWs = workspaces.find((w) => w.id === newSessionWsId) ?? null;
+  const activeFlow =
+    activeWsId && activeFlowId
+      ? (flowsByWorkspace[activeWsId] ?? []).find((f) => f.flow_id === activeFlowId) ?? null
+      : null;
+
   const titlebarContext = (() => {
     switch (tab) {
       case "tower":
@@ -1124,7 +1132,198 @@ export function App() {
 
   const filterNeedle = sessionFilter.trim().toLowerCase();
 
+  const handleRefreshCurrentView = useCallback(() => {
+    void (async () => {
+      try {
+        await Promise.all([
+          refreshFlowOverviews(),
+          api.listApprovals().then(setApprovals).catch(() => {}),
+          activeWsId ? refreshProjectFlows(activeWsId).catch(() => []) : Promise.resolve([]),
+        ]);
+        toast.ok(t("ctx.refreshView"));
+      } catch (e) {
+        toast.err(String(e));
+      }
+    })();
+  }, [activeWsId, refreshFlowOverviews, refreshProjectFlows, t]);
+
+  const handleToggleThemeFromContext = useCallback(() => {
+    setMode(resolvedModeRef.current === "dark" ? "light" : "dark");
+  }, [setMode]);
+
+  const attachProjectContextMenu = (
+    e: React.MouseEvent,
+    ws: WorkspaceRecord,
+    isCollapsed: boolean,
+    inCollapsedSidebar: boolean
+  ) => {
+    attachContextMenu(e, {
+      sections: [
+        {
+          id: "sidebar:project-primary",
+          items: [
+            {
+              id: "project:new-session",
+              label: t("ctx.newSession"),
+              icon: <MessageSquarePlus size={13} strokeWidth={1.5} />,
+              onSelect: () => {
+                setActiveWsId(ws.id);
+                openNewSessionModal(ws.id);
+              },
+            },
+            {
+              id: "project:toggle-collapse",
+              label: isCollapsed ? t("ctx.expandSessions") : t("ctx.collapseSessions"),
+              icon: isCollapsed ? (
+                <ChevronRight size={13} strokeWidth={1.5} />
+              ) : (
+                <ChevronDown size={13} strokeWidth={1.5} />
+              ),
+              hidden: inCollapsedSidebar,
+              onSelect: () => {
+                setCollapsedProjects((prev) => ({
+                  ...prev,
+                  [ws.id]: !prev[ws.id],
+                }));
+              },
+            },
+          ],
+        },
+        {
+          id: "sidebar:project-meta",
+          items: [
+            {
+              id: "project:config",
+              label: t("ctx.projectConfig"),
+              icon: <Settings2 size={13} strokeWidth={1.5} />,
+              onSelect: () => setConfigWsTarget(ws),
+            },
+            {
+              id: "project:copy-path",
+              label: t("ctx.copyProjectPath"),
+              icon: <Copy size={13} strokeWidth={1.5} />,
+              onSelect: () => {
+                void copyTextWithFeedback(ws.root_path, t("ctx.copiedPath"), t("ctx.copyFailed"));
+              },
+            },
+            {
+              id: "project:copy-id",
+              label: t("ctx.copyProjectId"),
+              icon: <Copy size={13} strokeWidth={1.5} />,
+              onSelect: () => {
+                void copyTextWithFeedback(ws.id, t("ctx.copiedId"), t("ctx.copyFailed"));
+              },
+            },
+          ],
+        },
+        {
+          id: "sidebar:project-danger",
+          items: [
+            {
+              id: "project:delete",
+              label: `${t("nav.deleteProject")}…`,
+              icon: <Trash2 size={13} strokeWidth={1.5} />,
+              danger: true,
+              onSelect: () => {
+                setDeleteWsAcknowledged(false);
+                setDeleteWsTarget(ws);
+              },
+            },
+          ],
+        },
+      ],
+    });
+  };
+
+  const attachSessionContextMenu = (
+    e: React.MouseEvent,
+    ws: WorkspaceRecord,
+    flow: FlowRecord,
+    title: string,
+    isSelected: boolean,
+    isArchived: boolean
+  ) => {
+    attachContextMenu(e, {
+      sections: [
+        {
+          id: "sidebar:session-primary",
+          items: [
+            {
+              id: "session:open",
+              label: t("ctx.openSession"),
+              icon: <FolderOpen size={13} strokeWidth={1.5} />,
+              disabled: isSelected,
+              onSelect: () => {
+                runWithStudioGuard(() => {
+                  setActiveWsId(ws.id);
+                  setActiveFlowId(flow.flow_id);
+                  setTab("flow");
+                });
+              },
+            },
+            {
+              id: "session:archive",
+              label: isArchived ? t("nav.unarchiveSession") : t("nav.archiveSession"),
+              icon: isArchived ? (
+                <ArchiveRestore size={13} strokeWidth={1.5} />
+              ) : (
+                <Archive size={13} strokeWidth={1.5} />
+              ),
+              onSelect: () => {
+                void handleToggleArchiveSession(ws.id, flow);
+              },
+            },
+          ],
+        },
+        {
+          id: "sidebar:session-copy",
+          items: [
+            {
+              id: "session:copy-title",
+              label: t("ctx.copySessionTitle"),
+              icon: <Copy size={13} strokeWidth={1.5} />,
+              onSelect: () => {
+                void copyTextWithFeedback(title, t("ctx.copiedTitle"), t("ctx.copyFailed"));
+              },
+            },
+            {
+              id: "session:copy-id",
+              label: t("ctx.copySessionId"),
+              icon: <Copy size={13} strokeWidth={1.5} />,
+              onSelect: () => {
+                void copyTextWithFeedback(flow.flow_id, t("ctx.copiedId"), t("ctx.copyFailed"));
+              },
+            },
+          ],
+        },
+        {
+          id: "sidebar:session-danger",
+          items: [
+            {
+              id: "session:delete",
+              label: `${t("nav.deleteSession")}…`,
+              icon: <Trash2 size={13} strokeWidth={1.5} />,
+              danger: true,
+              onSelect: () => {
+                setDeleteFlowAcknowledged(false);
+                setDeleteFlowTarget({ workspaceId: ws.id, flow });
+              },
+            },
+          ],
+        },
+      ],
+    });
+  };
+
   return (
+    <ContextMenuProvider
+      onOpenCommandPalette={() => setCmdPaletteOpen(true)}
+      onRefreshView={handleRefreshCurrentView}
+      onToggleSidebar={toggleSidebar}
+      onToggleTheme={handleToggleThemeFromContext}
+      onOpenSettings={() => runWithStudioGuard(() => setTab("settings"))}
+      onRunEditCommand={runDocumentEditCommand}
+    >
     <TitlebarSlotProvider>
       <div
         className={`zf-window-frame ${isTauriEnv() ? "is-tauri" : ""} ${
@@ -1365,6 +1564,7 @@ export function App() {
                         type="button"
                         title={`${ws.name}\n${ws.root_path}`}
                         className={`zf-nav-item ${isProjectActive ? "is-active" : ""}`.trim()}
+                        onContextMenu={(e) => attachProjectContextMenu(e, ws, isCollapsed, true)}
                         onClick={() => {
                           runWithStudioGuard(() => {
                             setActiveWsId(ws.id);
@@ -1388,6 +1588,7 @@ export function App() {
                     <div key={ws.id} className="zf-project-block">
                       <div
                         className={`zf-project-row ${isProjectActive ? "is-active" : ""}`.trim()}
+                        onContextMenu={(e) => attachProjectContextMenu(e, ws, isCollapsed, false)}
                       >
                         <button
                           type="button"
@@ -1435,6 +1636,19 @@ export function App() {
                           >
                             <Settings2 size={12} />
                           </button>
+                          <button
+                            type="button"
+                            className="zf-sidebar-icon-btn is-danger"
+                            title={`${t("nav.deleteProject")}「${ws.name}」`}
+                            aria-label={`${t("nav.deleteProject")} ${ws.name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setDeleteWsAcknowledged(false);
+                              setDeleteWsTarget(ws);
+                            }}
+                          >
+                            <Trash2 size={12} />
+                          </button>
                         </div>
                       </div>
 
@@ -1478,6 +1692,16 @@ export function App() {
                                   <div
                                     key={flow.flow_id}
                                     className={`zf-session-row ${isSelected ? "is-active" : ""} ${isArchived ? "is-archived" : ""}`.trim()}
+                                    onContextMenu={(e) =>
+                                      attachSessionContextMenu(
+                                        e,
+                                        ws,
+                                        flow,
+                                        title,
+                                        isSelected,
+                                        isArchived
+                                      )
+                                    }
                                   >
                                     <button
                                       type="button"
@@ -1636,19 +1860,6 @@ export function App() {
             tab === "flow" || tab === "studio" ? "is-flow-viewport" : ""
           }`.trim()}
         >
-                          <button
-                            type="button"
-                            className="zf-sidebar-icon-btn is-danger"
-                            title={`${t("nav.deleteProject")}「${ws.name}」`}
-                            aria-label={`${t("nav.deleteProject")} ${ws.name}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setDeleteWsAcknowledged(false);
-                              setDeleteWsTarget(ws);
-                            }}
-                          >
-                            <Trash2 size={12} />
-                          </button>
           {tab === "tower" && (
             <div key="tower" className="zf-view-enter">
             <ControlTowerView
@@ -2046,6 +2257,78 @@ export function App() {
         </div>
       </Modal>
 
+      {/* 删除项目确认 Modal（含运行中会话风险提示与强制二次确认） */}
+      <Modal
+        open={deleteWsTarget !== null}
+        onClose={() => {
+          if (deletingWorkspace) return;
+          closeDeleteWsModal();
+        }}
+        title={deleteWsRunningCount > 0 ? "删除运行中的项目" : t("nav.deleteProject")}
+        size="md"
+        footer={
+          <>
+            <Button variant="ghost" disabled={deletingWorkspace} onClick={closeDeleteWsModal}>
+              取消
+            </Button>
+            <Button
+              variant="danger"
+              disabled={!deleteWsAcknowledged || deletingWorkspace}
+              onClick={() => void handleConfirmDeleteWorkspace()}
+            >
+              {deletingWorkspace
+                ? "删除中…"
+                : deleteWsRunningCount > 0
+                  ? "终止运行并删除项目"
+                  : "确认删除项目"}
+            </Button>
+          </>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
+            删除项目 <strong>{deleteWsTarget?.name ?? ""}</strong>
+            {deleteWsFlows.length > 0
+              ? ` 及其全部 ${deleteWsFlows.length} 个会话与关联交付记录`
+              : " 及其关联配置"}
+            ？此操作不可撤销。
+          </div>
+          {deleteWsTarget && (
+            <div
+              className="zf-mono"
+              style={{
+                fontSize: "var(--zf-text-2xs)",
+                color: "var(--zf-text-muted)",
+                overflowWrap: "anywhere",
+              }}
+            >
+              {deleteWsTarget.root_path}
+            </div>
+          )}
+          {deleteWsRunningCount > 0 ? (
+            <NoticeBanner tone="warn" icon={<AlertTriangle size={14} strokeWidth={1.5} />}>
+              该项目下有 {deleteWsRunningCount} 个正在运行的工作流会话。删除将立即终止正在运行的任务，并永久清除项目下全部节点任务、对话记录、交付物与审批记录。
+            </NoticeBanner>
+          ) : deleteWsUnfinishedCount > 0 ? (
+            <NoticeBanner tone="warn" icon={<AlertTriangle size={14} strokeWidth={1.5} />}>
+              该项目下有 {deleteWsUnfinishedCount} 个尚未结束的工作流会话。删除后全部节点任务、对话记录、交付物与审批记录将被永久清除。
+            </NoticeBanner>
+          ) : null}
+          <NoticeBanner tone="info">
+            仅解除 ZeroFlow 的项目绑定，并清除受管数据与项目目录下的 .zeroflow 镜像，不会删除项目目录中的源代码文件。
+          </NoticeBanner>
+          <Checkbox
+            checked={deleteWsAcknowledged}
+            onChange={setDeleteWsAcknowledged}
+            label={
+              deleteWsRunningCount > 0
+                ? "我已知晓：删除将立即终止正在运行的任务并永久清除项目下全部记录"
+                : "我已知晓：删除后该项目及其全部会话不可恢复"
+            }
+          />
+        </div>
+      </Modal>
+
       {/* 项目配置 Modal */}
       <WorkspaceConfigModal
         open={configWsTarget !== null}
@@ -2137,77 +2420,6 @@ export function App() {
       />
       </div>
     </TitlebarSlotProvider>
+    </ContextMenuProvider>
   );
 }
-      {/* 删除项目确认 Modal（含运行中会话风险提示与强制二次确认） */}
-      <Modal
-        open={deleteWsTarget !== null}
-        onClose={() => {
-          if (deletingWorkspace) return;
-          closeDeleteWsModal();
-        }}
-        title={deleteWsRunningCount > 0 ? "删除运行中的项目" : t("nav.deleteProject")}
-        size="md"
-        footer={
-          <>
-            <Button variant="ghost" disabled={deletingWorkspace} onClick={closeDeleteWsModal}>
-              取消
-            </Button>
-            <Button
-              variant="danger"
-              disabled={!deleteWsAcknowledged || deletingWorkspace}
-              onClick={() => void handleConfirmDeleteWorkspace()}
-            >
-              {deletingWorkspace
-                ? "删除中…"
-                : deleteWsRunningCount > 0
-                  ? "终止运行并删除项目"
-                  : "确认删除项目"}
-            </Button>
-          </>
-        }
-      >
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div style={{ fontSize: "var(--zf-text-sm)", color: "var(--zf-text-secondary)" }}>
-            删除项目 <strong>{deleteWsTarget?.name ?? ""}</strong>
-            {deleteWsFlows.length > 0
-              ? ` 及其全部 ${deleteWsFlows.length} 个会话与关联交付记录`
-              : " 及其关联配置"}
-            ？此操作不可撤销。
-          </div>
-          {deleteWsTarget && (
-            <div
-              className="zf-mono"
-              style={{
-                fontSize: "var(--zf-text-2xs)",
-                color: "var(--zf-text-muted)",
-                overflowWrap: "anywhere",
-              }}
-            >
-              {deleteWsTarget.root_path}
-            </div>
-          )}
-          {deleteWsRunningCount > 0 ? (
-            <NoticeBanner tone="warn" icon={<AlertTriangle size={14} strokeWidth={1.5} />}>
-              该项目下有 {deleteWsRunningCount} 个正在运行的工作流会话。删除将立即终止正在运行的任务，并永久清除项目下全部节点任务、对话记录、交付物与审批记录。
-            </NoticeBanner>
-          ) : deleteWsUnfinishedCount > 0 ? (
-            <NoticeBanner tone="warn" icon={<AlertTriangle size={14} strokeWidth={1.5} />}>
-              该项目下有 {deleteWsUnfinishedCount} 个尚未结束的工作流会话。删除后全部节点任务、对话记录、交付物与审批记录将被永久清除。
-            </NoticeBanner>
-          ) : null}
-          <NoticeBanner tone="info">
-            仅解除 ZeroFlow 的项目绑定，并清除受管数据与项目目录下的 .zeroflow 镜像，不会删除项目目录中的源代码文件。
-          </NoticeBanner>
-          <Checkbox
-            checked={deleteWsAcknowledged}
-            onChange={setDeleteWsAcknowledged}
-            label={
-              deleteWsRunningCount > 0
-                ? "我已知晓：删除将立即终止正在运行的任务并永久清除项目下全部记录"
-                : "我已知晓：删除后该项目及其全部会话不可恢复"
-            }
-          />
-        </div>
-      </Modal>
-

@@ -3,11 +3,22 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { Plus, RotateCcw, Terminal as TerminalIcon, Trash2 } from "lucide-react";
+import {
+  CheckSquare,
+  ClipboardPaste,
+  Copy,
+  Plus,
+  RotateCcw,
+  Terminal as TerminalIcon,
+  Trash2,
+} from "lucide-react";
 import { api, isTauriEnv, subscribeTauriEvent } from "../../api";
+import { useI18n } from "../../i18n";
+import { formatModCombo } from "../../platform";
 import { useTheme } from "../../theme/ThemeProvider";
 import type { PtyOutputEvent } from "../../types";
-import { Badge, Button } from "../ui";
+import { attachContextMenu, copyTextWithFeedback } from "../context-menu";
+import { Badge, Button, toast } from "../ui";
 
 interface Props {
   sessionId: string;
@@ -98,6 +109,7 @@ export function WorkspaceTerminalPane({
   isActive = true,
   onNewTerminal,
 }: Props) {
+  const { t } = useI18n();
   const { theme, resolvedMode } = useTheme();
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -385,6 +397,95 @@ export function WorkspaceTerminalPane({
         ref={hostRef}
         className="zf-xterm-canvas"
         onMouseDown={() => termRef.current?.focus()}
+        onContextMenu={(e) => {
+          const term = termRef.current;
+          const selection = term?.hasSelection() ? term.getSelection() : "";
+          attachContextMenu(e, {
+            replaceEditSection: true,
+            sections: [
+              {
+                id: "terminal:clipboard",
+                items: [
+                  {
+                    id: "terminal:copy",
+                    label: t("menu.copy"),
+                    icon: <Copy size={13} strokeWidth={1.5} />,
+                    shortcut: formatModCombo("C"),
+                    disabled: !selection,
+                    onSelect: () => {
+                      if (!selection) return;
+                      void copyTextWithFeedback(selection, t("ctx.copied"), t("ctx.copyFailed"));
+                    },
+                  },
+                  {
+                    id: "terminal:paste",
+                    label: t("menu.paste"),
+                    icon: <ClipboardPaste size={13} strokeWidth={1.5} />,
+                    shortcut: formatModCombo("V"),
+                    onSelect: () => {
+                      if (!navigator.clipboard?.readText) {
+                        toast.warn(t("ctx.pasteFailed"));
+                        return;
+                      }
+                      void navigator.clipboard
+                        .readText()
+                        .then((text) => {
+                          if (!text) return;
+                          if (isTauriEnv()) {
+                            void api.ptyWrite(sessionId, text).catch(() => {});
+                          } else {
+                            termRef.current?.paste(text);
+                          }
+                          termRef.current?.focus();
+                        })
+                        .catch(() => {
+                          toast.warn(t("ctx.pasteFailed"));
+                        });
+                    },
+                  },
+                  {
+                    id: "terminal:select-all",
+                    label: t("menu.selectAll"),
+                    icon: <CheckSquare size={13} strokeWidth={1.5} />,
+                    onSelect: () => {
+                      termRef.current?.selectAll();
+                    },
+                  },
+                ],
+              },
+              {
+                id: "terminal:actions",
+                items: [
+                  {
+                    id: "terminal:clear",
+                    label: t("ctx.clearTerminal"),
+                    icon: <Trash2 size={13} strokeWidth={1.5} />,
+                    shortcut: formatModCombo("K"),
+                    onSelect: () => {
+                      termRef.current?.clear();
+                      termRef.current?.focus();
+                    },
+                  },
+                  {
+                    id: "terminal:new",
+                    label: t("ctx.newTerminal"),
+                    icon: <Plus size={13} strokeWidth={1.5} />,
+                    hidden: !onNewTerminal,
+                    onSelect: () => onNewTerminal?.(),
+                  },
+                  {
+                    id: "terminal:restart",
+                    label: t("ctx.restartShell"),
+                    icon: <RotateCcw size={13} strokeWidth={1.5} />,
+                    onSelect: () => {
+                      void handleRestart();
+                    },
+                  },
+                ],
+              },
+            ],
+          });
+        }}
       />
     </div>
   );

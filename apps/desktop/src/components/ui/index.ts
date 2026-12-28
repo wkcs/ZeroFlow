@@ -35,7 +35,7 @@ export { Modal } from "./Modal";
 export { NoticeBanner, type NoticeBannerProps, type NoticeTone } from "./NoticeBanner";
 export { PageHeader, type PageHeaderProps } from "./PageHeader";
 export { Panel, PanelBody, PanelFooter, PanelHeader } from "./Panel";
-export { Popover, type PopoverProps } from "./Popover";
+export { Popover, closeAllPopovers, type PopoverProps } from "./Popover";
 export { RuntimeBrandIcon, type RuntimeBrandIconProps } from "./RuntimeBrandIcon";
 export {
   Select,

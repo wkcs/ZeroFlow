@@ -42,7 +42,8 @@ import {
   type ContentBrowserTab,
 } from "../components/browser/browserTypes";
 import { InlineAgentDrawer } from "../components/config/InlineAgentDrawer";
-import { ChatComposer } from "../components/chat/ChatComposer";
+import { useRegisterQuoteToChatHandler } from "../components/context-menu";
+import { ChatComposer, type QuotedInsertionPayload } from "../components/chat/ChatComposer";
 import { InlineApprovalDock } from "../components/chat/InlineApprovalDock";
 import {
   MessagesTimeline,
@@ -518,6 +519,7 @@ export function FlowDetailView({
     text: string;
     attachments: ChatAttachment[];
   } | null>(null);
+  const [quotedInsertion, setQuotedInsertion] = useState<QuotedInsertionPayload | null>(null);
   const [runtimeChoice, setRuntimeChoice] = useState<string>("");
   const [modelChoice, setModelChoice] = useState<string>("");
   const [effortChoice, setEffortChoice] = useState<string>("");
@@ -730,6 +732,16 @@ export function FlowDetailView({
     []
   );
 
+  const handleQuoteSelectionToChat = useCallback((quotedText: string) => {
+    setCenterOrchKey(null);
+    setQuotedInsertion({
+      id: Date.now() + Math.random(),
+      text: quotedText,
+    });
+  }, []);
+
+  useRegisterQuoteToChatHandler(handleQuoteSelectionToChat, isVisible);
+
   const handleCloseBrowserTab = useCallback(
     (tabId: string) => {
       setBrowserTabs((prev) => {
@@ -742,6 +754,41 @@ export function FlowDetailView({
         if (activeBrowserTabId === tabId) {
           const fallback = next[Math.min(idx, next.length - 1)] ?? null;
           setActiveBrowserTabId(fallback?.id ?? "");
+        }
+        return next;
+      });
+    },
+    [activeBrowserTabId]
+  );
+
+  const handleCloseOtherBrowserTabs = useCallback((keepTabId: string) => {
+    setBrowserTabs((prev) => {
+      const target = prev.find((t) => t.id === keepTabId);
+      if (!target) return prev;
+      for (const tab of prev) {
+        if (tab.id !== keepTabId && tab.kind === "terminal" && tab.sessionId) {
+          void api.ptyClose(tab.sessionId).catch(() => {});
+        }
+      }
+      return [target];
+    });
+    setActiveBrowserTabId(keepTabId);
+  }, []);
+
+  const handleCloseRightBrowserTabs = useCallback(
+    (anchorTabId: string) => {
+      setBrowserTabs((prev) => {
+        const idx = prev.findIndex((t) => t.id === anchorTabId);
+        if (idx < 0 || idx >= prev.length - 1) return prev;
+        const removed = prev.slice(idx + 1);
+        for (const tab of removed) {
+          if (tab.kind === "terminal" && tab.sessionId) {
+            void api.ptyClose(tab.sessionId).catch(() => {});
+          }
+        }
+        const next = prev.slice(0, idx + 1);
+        if (removed.some((t) => t.id === activeBrowserTabId)) {
+          setActiveBrowserTabId(anchorTabId);
         }
         return next;
       });
@@ -2195,6 +2242,7 @@ export function FlowDetailView({
             onAttachmentError={(msg) => toast.warn(msg)}
             onOpenRuntimeSettings={onOpenSettings}
             restoredDraft={restoredDraft}
+            quotedInsertion={quotedInsertion}
             isBusy={isOrchestratorBusy}
             activeNodes={runningChildNodeItems}
             onClickActiveNode={openNodeTraceTab}
@@ -2725,6 +2773,8 @@ export function FlowDetailView({
                 maximized={browserMaximized}
                 onActivateTab={handleActivateBrowserTab}
                 onCloseTab={handleCloseBrowserTab}
+                onCloseOtherTabs={handleCloseOtherBrowserTabs}
+                onCloseRightTabs={handleCloseRightBrowserTabs}
                 onAddNewTab={handleAddBrowserNewTab}
                 onToggleMaximize={() => setBrowserMaximized((prev) => !prev)}
                 onCollapse={() => {
@@ -2778,6 +2828,8 @@ export function FlowDetailView({
             maximized={browserMaximized}
             onActivateTab={handleActivateBrowserTab}
             onCloseTab={handleCloseBrowserTab}
+            onCloseOtherTabs={handleCloseOtherBrowserTabs}
+            onCloseRightTabs={handleCloseRightBrowserTabs}
             onAddNewTab={handleAddBrowserNewTab}
             onToggleMaximize={() => setBrowserMaximized((prev) => !prev)}
             onCollapse={() => {

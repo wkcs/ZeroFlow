@@ -47,6 +47,14 @@ interface PopoverStackEntry {
 const openPopoverStack: PopoverStackEntry[] = [];
 let nextPopoverId = 1;
 
+/** 关闭所有已打开的 Portal Popover（如弹出全局右键菜单前做互斥清理） */
+export function closeAllPopovers(): void {
+  const snapshot = [...openPopoverStack];
+  for (const entry of snapshot) {
+    entry.close();
+  }
+}
+
 interface ComputedPosition {
   placement: "bottom" | "top";
   top?: number;

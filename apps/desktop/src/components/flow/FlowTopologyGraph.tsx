@@ -14,8 +14,11 @@ import {
   type ReactFlowInstance,
 } from "@xyflow/react";
 import {
+  Activity,
   Bot,
+  Copy,
   CornerUpLeft,
+  Crosshair,
   FastForward,
   FoldVertical,
   FolderTree,
@@ -31,11 +34,14 @@ import {
   Plus,
   RotateCcw,
   Save,
+  Square,
   UnfoldVertical,
   X,
 } from "lucide-react";
+import { useI18n } from "../../i18n";
 import { useTheme } from "../../theme/ThemeProvider";
 import { exportFlowCanvasImage } from "../../utils/canvasImageExport";
+import { attachContextMenu, copyTextWithFeedback } from "../context-menu";
 import type {
   AgentProfile,
   AgentSessionRecord,
@@ -479,6 +485,7 @@ export function FlowTopologyGraph({
   onForkFromNode,
   onEditAgent,
 }: Props) {
+  const { t } = useI18n();
   const { resolvedMode } = useTheme();
   const rfRef = useRef<ReactFlowInstance<TopoRfNode, Edge<StudioFlowEdgeData>> | null>(
     null
@@ -1679,6 +1686,111 @@ export function FlowTopologyGraph({
               if (n.type === "compoundGroup" || (n.data as FlowTopologyNodeData).canEnter) {
                 enterSubworkflow(n.id);
               }
+            }}
+            onNodeContextMenu={(e, n) => {
+              const isControl =
+                n.data.node.kind === "start" || n.data.node.kind === "end";
+              const isGroup = n.type === "compoundGroup";
+              const canEnterNode = isGroup
+                ? true
+                : Boolean((n.data as FlowTopologyNodeData).canEnter);
+              const isLiveRunning =
+                !n.data.isTemplatePreview &&
+                (activeKeySet.has(n.id) ||
+                  runningContainerSet.has(n.id) ||
+                  LIVE_BUSY_NODE_STATUSES.has(n.data.node.status));
+
+              attachContextMenu(e, {
+                sections: [
+                  {
+                    id: "topo:node-primary",
+                    items: [
+                      {
+                        id: "topo:node-enter-subflow",
+                        label: t("ctx.enterSubworkflow"),
+                        icon: <FolderTree size={13} strokeWidth={1.5} />,
+                        hidden: !canEnterNode,
+                        onSelect: () => enterSubworkflow(n.id),
+                      },
+                      {
+                        id: "topo:node-trace",
+                        label: t("ctx.viewNodeTrace"),
+                        icon: <Activity size={13} strokeWidth={1.5} />,
+                        hidden: isControl || canEnterNode || Boolean(n.data.isTemplatePreview),
+                        onSelect: () => onSelectNode(n.id),
+                      },
+                      {
+                        id: "topo:node-focus",
+                        label: t("ctx.focusNode"),
+                        icon: <Crosshair size={13} strokeWidth={1.5} />,
+                        onSelect: () => {
+                          if (onHighlightNode) {
+                            onHighlightNode(n.id);
+                          } else {
+                            onSelectNode(n.id);
+                          }
+                        },
+                      },
+                      {
+                        id: "topo:node-copy-id",
+                        label: t("ctx.copyNodeId"),
+                        icon: <Copy size={13} strokeWidth={1.5} />,
+                        onSelect: () => {
+                          void copyTextWithFeedback(n.id, t("ctx.copiedId"), t("ctx.copyFailed"));
+                        },
+                      },
+                    ],
+                  },
+                  {
+                    id: "topo:node-danger",
+                    items: [
+                      {
+                        id: "topo:node-interrupt",
+                        label: t("ctx.interruptNode"),
+                        icon: <Square size={12} strokeWidth={1.5} />,
+                        danger: true,
+                        hidden: !isLiveRunning || !onInterruptNode,
+                        onSelect: () => onInterruptNode?.(n.id),
+                      },
+                    ],
+                  },
+                ],
+              });
+            }}
+            onPaneContextMenu={(e) => {
+              attachContextMenu(e, {
+                sections: [
+                  {
+                    id: "topo:pane-actions",
+                    items: [
+                      {
+                        id: "topo:pane-back-parent",
+                        label: t("ctx.backToParent"),
+                        icon: <CornerUpLeft size={13} strokeWidth={1.5} />,
+                        hidden: scopeKey === null,
+                        onSelect: () => setScopeKey(parentScopeKey),
+                      },
+                      {
+                        id: "topo:pane-fit-view",
+                        label: t("ctx.fitView"),
+                        icon: <Maximize2 size={13} strokeWidth={1.5} />,
+                        onSelect: () => {
+                          rfRef.current?.fitView({ padding: 0.18, duration: 220 });
+                        },
+                      },
+                      {
+                        id: "topo:pane-export-png",
+                        label: t("ctx.exportPng"),
+                        icon: <ImageDown size={13} strokeWidth={1.5} />,
+                        disabled: exportingImage,
+                        onSelect: () => {
+                          void handleExportCanvasImage();
+                        },
+                      },
+                    ],
+                  },
+                ],
+              });
             }}
             onInit={(inst) => {
               rfRef.current = inst;

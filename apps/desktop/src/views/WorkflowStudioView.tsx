@@ -34,6 +34,7 @@ import {
   ChevronRight,
   ChevronUp,
   Code2,
+  Copy,
   CornerUpLeft,
   FilePlus2,
   FolderTree,
@@ -43,17 +44,22 @@ import {
   LayoutGrid,
   Loader2,
   Lock,
+  Maximize2,
   Package,
+  Pencil,
   Play,
   Plus,
   Redo2,
   RotateCcw,
   SlidersHorizontal,
+  Trash2,
   Undo2,
   Upload,
 } from "lucide-react";
 import { api } from "../api";
+import { useI18n } from "../i18n";
 import { formatShortcut, matchesShortcut } from "../platform";
+import { attachContextMenu, copyTextWithFeedback } from "../components/context-menu";
 import { InlineAgentDrawer } from "../components/config/InlineAgentDrawer";
 import {
   FlowLaunchForm,
@@ -232,6 +238,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     },
     ref
   ) {
+    const { t } = useI18n();
     const { resolvedMode } = useTheme();
     const initialStarterYaml = useMemo(() => createStarterCanvasYaml(), []);
 
@@ -1928,6 +1935,182 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   if (n.data.kind === "workflow") {
                     enterSubworkflow(n.id);
                   }
+                }}
+                onNodeContextMenu={(e, n) => {
+                  selectNode(n.id);
+                  const isControl = n.data.kind === "start" || n.data.kind === "end";
+                  const isSubflow = n.data.kind === "workflow";
+                  attachContextMenu(e, {
+                    sections: [
+                      {
+                        id: "studio:node-primary",
+                        items: [
+                          {
+                            id: "studio:node-enter-subflow",
+                            label: t("ctx.enterSubworkflow"),
+                            icon: <FolderTree size={13} strokeWidth={1.5} />,
+                            hidden: !isSubflow,
+                            onSelect: () => enterSubworkflow(n.id),
+                          },
+                          {
+                            id: "studio:node-edit",
+                            label: t("ctx.editNode"),
+                            icon: <Pencil size={13} strokeWidth={1.5} />,
+                            onSelect: () => {
+                              selectNode(n.id);
+                              setInspectorTab("props");
+                            },
+                          },
+                          {
+                            id: "studio:node-copy-id",
+                            label: t("ctx.copyNodeId"),
+                            icon: <Copy size={13} strokeWidth={1.5} />,
+                            onSelect: () => {
+                              void copyTextWithFeedback(
+                                n.id,
+                                t("ctx.copiedId"),
+                                t("ctx.copyFailed")
+                              );
+                            },
+                          },
+                        ],
+                      },
+                      {
+                        id: "studio:node-danger",
+                        items: [
+                          {
+                            id: "studio:node-delete",
+                            label: t("ctx.deleteNode"),
+                            icon: <Trash2 size={13} strokeWidth={1.5} />,
+                            danger: true,
+                            disabled: isCurrentBuiltin || isControl,
+                            onSelect: () => deleteNode(n.id),
+                          },
+                        ],
+                      },
+                    ],
+                  });
+                }}
+                onEdgeContextMenu={(e, edge) => {
+                  selectEdge(edge.id);
+                  attachContextMenu(e, {
+                    sections: [
+                      {
+                        id: "studio:edge-primary",
+                        items: [
+                          {
+                            id: "studio:edge-edit",
+                            label: t("ctx.editEdge"),
+                            icon: <Pencil size={13} strokeWidth={1.5} />,
+                            onSelect: () => {
+                              selectEdge(edge.id);
+                              setInspectorTab("props");
+                            },
+                          },
+                        ],
+                      },
+                      {
+                        id: "studio:edge-danger",
+                        items: [
+                          {
+                            id: "studio:edge-delete",
+                            label: t("ctx.deleteEdge"),
+                            icon: <Trash2 size={13} strokeWidth={1.5} />,
+                            danger: true,
+                            disabled: isCurrentBuiltin,
+                            onSelect: () => deleteEdge(edge.id),
+                          },
+                        ],
+                      },
+                    ],
+                  });
+                }}
+                onPaneContextMenu={(e) => {
+                  attachContextMenu(e, {
+                    sections: [
+                      {
+                        id: "studio:pane-create",
+                        items: [
+                          {
+                            id: "studio:pane-back-parent",
+                            label: t("ctx.backToParent"),
+                            icon: <CornerUpLeft size={13} strokeWidth={1.5} />,
+                            hidden: scopePath.length === 0,
+                            onSelect: handleBackToParentScope,
+                          },
+                          {
+                            id: "studio:pane-add-task",
+                            label: t("ctx.addTaskNode"),
+                            icon: <Plus size={13} strokeWidth={1.5} />,
+                            disabled: isCurrentBuiltin,
+                            onSelect: () => addNode("task"),
+                          },
+                          {
+                            id: "studio:pane-add-subflow",
+                            label: t("ctx.addSubworkflow"),
+                            icon: <FolderTree size={13} strokeWidth={1.5} />,
+                            disabled: isCurrentBuiltin,
+                            onSelect: () => addNode("workflow"),
+                          },
+                        ],
+                      },
+                      {
+                        id: "studio:pane-layout",
+                        items: [
+                          {
+                            id: "studio:pane-auto-layout",
+                            label: t("ctx.autoLayout"),
+                            icon: <LayoutGrid size={13} strokeWidth={1.5} />,
+                            disabled: isCurrentBuiltin,
+                            onSelect: autoTopologicalLayout,
+                          },
+                          {
+                            id: "studio:pane-fit-view",
+                            label: t("ctx.fitView"),
+                            icon: <Maximize2 size={13} strokeWidth={1.5} />,
+                            onSelect: () => {
+                              rfInstanceRef.current?.fitView({ padding: 0.2, duration: 220 });
+                            },
+                          },
+                        ],
+                      },
+                      {
+                        id: "studio:pane-history",
+                        items: [
+                          {
+                            id: "studio:pane-undo",
+                            label: t("studio.undo"),
+                            icon: <Undo2 size={13} strokeWidth={1.5} />,
+                            shortcut: formatShortcut("studioUndo"),
+                            disabled: isCurrentBuiltin || undoStack.length === 0,
+                            onSelect: handleUndo,
+                          },
+                          {
+                            id: "studio:pane-redo",
+                            label: t("studio.redo"),
+                            icon: <Redo2 size={13} strokeWidth={1.5} />,
+                            shortcut: formatShortcut("studioRedo"),
+                            disabled: isCurrentBuiltin || redoStack.length === 0,
+                            onSelect: handleRedo,
+                          },
+                        ],
+                      },
+                      {
+                        id: "studio:pane-export",
+                        items: [
+                          {
+                            id: "studio:pane-export-png",
+                            label: t("ctx.exportPng"),
+                            icon: <ImageDown size={13} strokeWidth={1.5} />,
+                            disabled: exportingImage,
+                            onSelect: () => {
+                              void handleExportCanvasImage();
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  });
                 }}
                 onPaneClick={clearSelection}
                 onInit={(instance) => {

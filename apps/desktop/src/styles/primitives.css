@@ -1093,6 +1093,40 @@ a.zf-card:focus-visible {
   text-overflow: ellipsis;
 }
 
+/* Global Context Menu */
+.zf-context-menu {
+  z-index: calc(var(--zf-z-popover) + 20);
+  min-width: 196px;
+  max-width: 280px;
+  user-select: none;
+}
+
+.zf-context-menu .zf-dropdown-menu-item {
+  min-height: 28px;
+  padding: 4px 8px;
+  gap: 16px;
+  touch-action: manipulation;
+}
+
+.zf-context-menu .zf-dropdown-menu-item-icon {
+  color: var(--zf-text-muted);
+}
+
+.zf-context-menu .zf-dropdown-menu-item:hover:not(:disabled) .zf-dropdown-menu-item-icon,
+.zf-context-menu .zf-dropdown-menu-item:focus-visible .zf-dropdown-menu-item-icon {
+  color: var(--zf-text-primary);
+}
+
+.zf-context-menu .zf-dropdown-menu-item.is-danger .zf-dropdown-menu-item-icon {
+  color: var(--zf-err-fg);
+}
+
+.zf-context-menu .zf-dropdown-menu-item-meta {
+  font-size: var(--zf-text-2xs);
+  color: var(--zf-text-faint);
+  flex-shrink: 0;
+}
+
 .zf-dropdown-menu-item-meta {
   font-size: var(--zf-text-2xs);
   color: var(--zf-text-faint);

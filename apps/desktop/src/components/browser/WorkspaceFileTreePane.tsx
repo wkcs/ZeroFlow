@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
+  Copy,
   Eye,
   EyeOff,
   File,
@@ -16,7 +17,9 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../../api";
+import { useI18n } from "../../i18n";
 import type { FsEntry, FsSearchHit } from "../../types";
+import { attachContextMenu, copyTextWithFeedback } from "../context-menu";
 import { Button, EmptyState } from "../ui";
 
 interface Props {
@@ -126,6 +129,7 @@ export function WorkspaceFileTreePane({
   activeFilePath,
   onOpenFile,
 }: Props) {
+  const { t } = useI18n();
   const initialPersisted = loadPersistedTreeState(rootPath);
   const [showHidden, setShowHidden] = useState<boolean>(initialPersisted.showHidden);
   const [childrenByDir, setChildrenByDir] = useState<Record<string, FsEntry[]>>({});
@@ -291,6 +295,66 @@ export function WorkspaceFileTreePane({
               style={{ paddingLeft: 8 + depth * 14 }}
               title={entry.path}
               onClick={() => toggleDir(entry.path)}
+              onContextMenu={(e) => {
+                const rel = toRelPath(entry.path, rootPath);
+                attachContextMenu(e, {
+                  priority: 1,
+                  sections: [
+                    {
+                      id: "filetree:dir-primary",
+                      items: [
+                        {
+                          id: "filetree:toggle-dir",
+                          label: isOpen ? t("ctx.collapseDir") : t("ctx.expandDir"),
+                          icon: isOpen ? (
+                            <ChevronDown size={13} strokeWidth={1.5} />
+                          ) : (
+                            <ChevronRight size={13} strokeWidth={1.5} />
+                          ),
+                          onSelect: () => toggleDir(entry.path),
+                        },
+                        {
+                          id: "filetree:refresh-dir",
+                          label: t("ctx.refreshDir"),
+                          icon: <RefreshCw size={13} strokeWidth={1.5} />,
+                          onSelect: () => {
+                            void loadDir(entry.path, showHidden);
+                          },
+                        },
+                      ],
+                    },
+                    {
+                      id: "filetree:dir-copy",
+                      items: [
+                        {
+                          id: "filetree:copy-rel",
+                          label: t("ctx.copyRelPath"),
+                          icon: <Copy size={13} strokeWidth={1.5} />,
+                          onSelect: () => {
+                            void copyTextWithFeedback(
+                              rel,
+                              t("ctx.copiedRelPath"),
+                              t("ctx.copyFailed")
+                            );
+                          },
+                        },
+                        {
+                          id: "filetree:copy-abs",
+                          label: t("ctx.copyAbsPath"),
+                          icon: <Copy size={13} strokeWidth={1.5} />,
+                          onSelect: () => {
+                            void copyTextWithFeedback(
+                              entry.path,
+                              t("ctx.copiedPath"),
+                              t("ctx.copyFailed")
+                            );
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                });
+              }}
             >
               <span className="zf-ft-chevron">
                 {isOpen ? <ChevronDown size={12} strokeWidth={1.5} /> : <ChevronRight size={12} strokeWidth={1.5} />}
@@ -308,6 +372,7 @@ export function WorkspaceFileTreePane({
       }
 
       const isActive = activeFilePath === entry.path;
+      const rel = toRelPath(entry.path, rootPath);
       return (
         <button
           key={entry.path}
@@ -315,7 +380,54 @@ export function WorkspaceFileTreePane({
           className={`zf-ft-row is-file ${isActive ? "is-active" : ""}`.trim()}
           style={{ paddingLeft: 24 + depth * 14 }}
           title={entry.path}
-          onClick={() => onOpenFile(entry.path, toRelPath(entry.path, rootPath))}
+          onClick={() => onOpenFile(entry.path, rel)}
+          onContextMenu={(e) => {
+            attachContextMenu(e, {
+              priority: 1,
+              sections: [
+                {
+                  id: "filetree:file-primary",
+                  items: [
+                    {
+                      id: "filetree:open-file",
+                      label: t("ctx.openFile"),
+                      icon: <FileText size={13} strokeWidth={1.5} />,
+                      onSelect: () => onOpenFile(entry.path, rel),
+                    },
+                  ],
+                },
+                {
+                  id: "filetree:file-copy",
+                  items: [
+                    {
+                      id: "filetree:copy-rel",
+                      label: t("ctx.copyRelPath"),
+                      icon: <Copy size={13} strokeWidth={1.5} />,
+                      onSelect: () => {
+                        void copyTextWithFeedback(
+                          rel,
+                          t("ctx.copiedRelPath"),
+                          t("ctx.copyFailed")
+                        );
+                      },
+                    },
+                    {
+                      id: "filetree:copy-abs",
+                      label: t("ctx.copyAbsPath"),
+                      icon: <Copy size={13} strokeWidth={1.5} />,
+                      onSelect: () => {
+                        void copyTextWithFeedback(
+                          entry.path,
+                          t("ctx.copiedPath"),
+                          t("ctx.copyFailed")
+                        );
+                      },
+                    },
+                  ],
+                },
+              ],
+            });
+          }}
         >
           <FileTypeIcon name={entry.name} />
           <span className="zf-ft-name">{entry.name}</span>
@@ -336,7 +448,40 @@ export function WorkspaceFileTreePane({
   const trimmedQuery = searchOpen ? query.trim() : "";
 
   return (
-    <div className="zf-ft-root">
+    <div
+      className="zf-ft-root"
+      onContextMenu={(e) => {
+        attachContextMenu(e, {
+          priority: -1,
+          sections: [
+            {
+              id: "filetree:panel",
+              items: [
+                {
+                  id: "filetree:toggle-hidden",
+                  label: showHidden ? t("ctx.hideHiddenFiles") : t("ctx.showHiddenFiles"),
+                  icon: showHidden ? (
+                    <EyeOff size={13} strokeWidth={1.5} />
+                  ) : (
+                    <Eye size={13} strokeWidth={1.5} />
+                  ),
+                  onSelect: () => setShowHidden((prev) => !prev),
+                },
+                {
+                  id: "filetree:refresh-tree",
+                  label: t("ctx.refreshFileTree"),
+                  icon: <RefreshCw size={13} strokeWidth={1.5} />,
+                  onSelect: () => {
+                    setChildrenByDir({});
+                    void loadExpandedDirs(expandedDirsRef.current, showHidden);
+                  },
+                },
+              ],
+            },
+          ],
+        });
+      }}
+    >
       <div className="zf-ft-toolbar">
         <div className="zf-ft-ws-row">
           <span className="zf-ft-ws-name" title={rootPath}>
@@ -450,6 +595,53 @@ export function WorkspaceFileTreePane({
                   className={`zf-ft-hit ${isActive ? "is-active" : ""}`.trim()}
                   title={hit.path}
                   onClick={() => onOpenFile(hit.path, hit.rel_path)}
+                  onContextMenu={(e) => {
+                    attachContextMenu(e, {
+                      priority: 1,
+                      sections: [
+                        {
+                          id: "filetree:hit-primary",
+                          items: [
+                            {
+                              id: "filetree:open-file",
+                              label: t("ctx.openFile"),
+                              icon: <FileText size={13} strokeWidth={1.5} />,
+                              onSelect: () => onOpenFile(hit.path, hit.rel_path),
+                            },
+                          ],
+                        },
+                        {
+                          id: "filetree:hit-copy",
+                          items: [
+                            {
+                              id: "filetree:copy-rel",
+                              label: t("ctx.copyRelPath"),
+                              icon: <Copy size={13} strokeWidth={1.5} />,
+                              onSelect: () => {
+                                void copyTextWithFeedback(
+                                  hit.rel_path,
+                                  t("ctx.copiedRelPath"),
+                                  t("ctx.copyFailed")
+                                );
+                              },
+                            },
+                            {
+                              id: "filetree:copy-abs",
+                              label: t("ctx.copyAbsPath"),
+                              icon: <Copy size={13} strokeWidth={1.5} />,
+                              onSelect: () => {
+                                void copyTextWithFeedback(
+                                  hit.path,
+                                  t("ctx.copiedPath"),
+                                  t("ctx.copyFailed")
+                                );
+                              },
+                            },
+                          ],
+                        },
+                      ],
+                    });
+                  }}
                 >
                   <FileTypeIcon name={hit.name} />
                   <span className="zf-ft-hit-main">

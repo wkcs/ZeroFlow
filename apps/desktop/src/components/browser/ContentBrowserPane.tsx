@@ -14,6 +14,8 @@ import {
   Terminal,
   X,
 } from "lucide-react";
+import { useI18n } from "../../i18n";
+import { attachContextMenu } from "../context-menu";
 import { Button } from "../ui";
 import type { ContentBrowserTab } from "./browserTypes";
 
@@ -23,6 +25,8 @@ interface TabBarProps {
   maximized: boolean;
   onActivateTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
+  onCloseOtherTabs?: (tabId: string) => void;
+  onCloseRightTabs?: (tabId: string) => void;
   onAddNewTab: () => void;
   onToggleMaximize: () => void;
   onCollapse: () => void;
@@ -34,6 +38,8 @@ interface PaneProps {
   maximized: boolean;
   onActivateTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
+  onCloseOtherTabs?: (tabId: string) => void;
+  onCloseRightTabs?: (tabId: string) => void;
   onAddNewTab: () => void;
   onToggleMaximize: () => void;
   onCollapse: () => void;
@@ -74,10 +80,13 @@ export function ContentBrowserTabBar({
   maximized,
   onActivateTab,
   onCloseTab,
+  onCloseOtherTabs,
+  onCloseRightTabs,
   onAddNewTab,
   onToggleMaximize,
   onCollapse,
 }: TabBarProps) {
+  const { t } = useI18n();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(false);
@@ -167,6 +176,61 @@ export function ContentBrowserTabBar({
                 prevActive ? "is-after-active" : ""
               }`.trim()}
               onClick={() => onActivateTab(tab.id)}
+              onContextMenu={(e) => {
+                const hasOthers = tabs.length > 1;
+                const hasRight = idx < tabs.length - 1;
+                attachContextMenu(e, {
+                  sections: [
+                    {
+                      id: "browser-tab:close",
+                      items: [
+                        {
+                          id: "browser-tab:close-self",
+                          label: t("ctx.closeTab"),
+                          icon: <X size={13} strokeWidth={1.5} />,
+                          disabled: tabs.length <= 1,
+                          onSelect: () => onCloseTab(tab.id),
+                        },
+                        {
+                          id: "browser-tab:close-others",
+                          label: t("ctx.closeOtherTabs"),
+                          disabled: !hasOthers || !onCloseOtherTabs,
+                          onSelect: () => onCloseOtherTabs?.(tab.id),
+                        },
+                        {
+                          id: "browser-tab:close-right",
+                          label: t("ctx.closeRightTabs"),
+                          disabled: !hasRight || !onCloseRightTabs,
+                          onSelect: () => onCloseRightTabs?.(tab.id),
+                        },
+                      ],
+                    },
+                    {
+                      id: "browser-tab:view",
+                      items: [
+                        {
+                          id: "browser-tab:maximize",
+                          label: maximized
+                            ? t("ctx.restoreBrowser")
+                            : t("ctx.maximizeBrowser"),
+                          icon: maximized ? (
+                            <Minimize2 size={13} strokeWidth={1.5} />
+                          ) : (
+                            <Maximize2 size={13} strokeWidth={1.5} />
+                          ),
+                          onSelect: onToggleMaximize,
+                        },
+                        {
+                          id: "browser-tab:new",
+                          label: t("ctx.newTab"),
+                          icon: <Plus size={13} strokeWidth={1.5} />,
+                          onSelect: onAddNewTab,
+                        },
+                      ],
+                    },
+                  ],
+                });
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
@@ -259,6 +323,8 @@ export function ContentBrowserPane({
   maximized,
   onActivateTab,
   onCloseTab,
+  onCloseOtherTabs,
+  onCloseRightTabs,
   onAddNewTab,
   onToggleMaximize,
   onCollapse,
@@ -277,6 +343,8 @@ export function ContentBrowserPane({
           maximized={maximized}
           onActivateTab={onActivateTab}
           onCloseTab={onCloseTab}
+          onCloseOtherTabs={onCloseOtherTabs}
+          onCloseRightTabs={onCloseRightTabs}
           onAddNewTab={onAddNewTab}
           onToggleMaximize={onToggleMaximize}
           onCollapse={onCollapse}

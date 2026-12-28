@@ -63,6 +63,11 @@ interface RestoredDraftPayload {
   attachments: ChatAttachment[];
 }
 
+export interface QuotedInsertionPayload {
+  id: number;
+  text: string;
+}
+
 export interface ActiveRunningNodeItem {
   nodeKey: string;
   label?: string;
@@ -90,6 +95,7 @@ interface Props {
   onAttachmentError?: (message: string) => void;
   onOpenRuntimeSettings?: () => void;
   restoredDraft?: RestoredDraftPayload | null;
+  quotedInsertion?: QuotedInsertionPayload | null;
   isBusy?: boolean;
   activeNodes?: Array<string | ActiveRunningNodeItem>;
   onClickActiveNode?: (nodeKey: string) => void;
@@ -302,6 +308,7 @@ export function ChatComposer({
   onAttachmentError,
   onOpenRuntimeSettings,
   restoredDraft = null,
+  quotedInsertion = null,
   isBusy = false,
   activeNodes = [],
   onClickActiveNode,
@@ -337,6 +344,7 @@ export function ChatComposer({
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
   const lastRestoredIdRef = useRef<number>(0);
+  const lastQuotedIdRef = useRef<number>(0);
 
   const enabledRuntimes = useMemo(
     () => runtimeConfigs.filter((r) => r.enabled),
@@ -497,6 +505,28 @@ export function ChatComposer({
       }
     });
   }, [restoredDraft]);
+
+  // 响应全局右键菜单「引用到当前对话」：以 Markdown 引用块追加到草稿末尾并聚焦
+  useEffect(() => {
+    if (!quotedInsertion || quotedInsertion.id === lastQuotedIdRef.current) return;
+    lastQuotedIdRef.current = quotedInsertion.id;
+    const block = quotedInsertion.text
+      .split(/\r?\n/)
+      .map((line) => `> ${line}`)
+      .join("\n");
+    setText((prev) => {
+      const trimmed = prev.trimEnd();
+      return trimmed ? `${trimmed}\n\n${block}\n\n` : `${block}\n\n`;
+    });
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.selectionStart = el.value.length;
+        el.selectionEnd = el.value.length;
+      }
+    });
+  }, [quotedInsertion]);
 
   // Auto-grow textarea height smoothly with content
   useEffect(() => {
