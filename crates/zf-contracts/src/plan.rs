@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::dsl::DynamicConstraints;
+use crate::verifier::VerifierSpec;
 use crate::yaml::from_yaml_str;
 
 #[derive(Debug, Error)]
@@ -40,7 +41,7 @@ pub struct DynamicPlan {
     pub tasks: Vec<DynamicTaskSpec>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DynamicTaskSpec {
     pub id: String,
     pub title: String,
@@ -54,6 +55,12 @@ pub struct DynamicTaskSpec {
     pub model: Option<String>,
     #[serde(default)]
     pub inputs: BTreeMap<String, serde_json::Value>,
+    /// 可选的动态任务写入范围前缀（自动透传至 `write_scope: scoped_paths`）。
+    #[serde(default)]
+    pub scope: Vec<String>,
+    /// 可选的 L3 任务级动态验证门禁（展开后随节点绑定并在 finish 时执行）。
+    #[serde(default)]
+    pub verify: Vec<VerifierSpec>,
 }
 
 pub fn extract_plan_from_markdown(markdown: &str) -> Result<DynamicPlan, PlanError> {
@@ -288,6 +295,7 @@ tasks:
                     runtime: None,
                     model: None,
                     inputs: BTreeMap::new(),
+                    ..Default::default()
                 },
                 DynamicTaskSpec {
                     id: "b".into(),
@@ -297,6 +305,7 @@ tasks:
                     runtime: None,
                     model: None,
                     inputs: BTreeMap::new(),
+                    ..Default::default()
                 },
             ],
         };

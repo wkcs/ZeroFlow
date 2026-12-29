@@ -35,7 +35,20 @@
 - `{{ o.id }}` ({{ o.label }}, kind=`{{ o.kind }}`)
 {% endfor %}
 {% endif %}
-{% if not allow_shell or not allow_file_write %}
+{% if role_mission or role_forbidden %}
+
+## 角色契约与边界
+{% if role_mission %}
+- 唯一职责：{{ role_mission }}
+{% endif %}
+{% if role_forbidden %}
+- 显式禁区：
+{% for item in role_forbidden %}
+  - {{ item }}
+{% endfor %}
+{% endif %}
+{% endif %}
+{% if not allow_shell or not allow_file_write or shell_mode or write_scope or read_budget_summary %}
 
 ## 工具访问策略
 {% if not allow_shell %}
@@ -44,6 +57,23 @@
 {% if not allow_file_write %}
 - 当前 Agent 策略禁止直接修改受管工作区业务文件。
 {% endif %}
+{% if shell_mode %}
+- Shell 模式：`{{ shell_mode }}`
+{% endif %}
+{% if write_scope %}
+- 写入范围：`{{ write_scope }}`{% if write_paths %}（允许前缀：{{ write_paths | join(", ") }}）{% endif %}
+
+{% endif %}
+{% if read_budget_summary %}
+- 探索预算：{{ read_budget_summary }}
+{% endif %}
+{% endif %}
+{% if verifiers %}
+
+## 晚绑定验证门禁（finish 时自动执行，改版即重新核验）
+{% for v in verifiers %}
+- {{ v }}
+{% endfor %}
 {% endif %}
 
 {% if supports_mcp %}

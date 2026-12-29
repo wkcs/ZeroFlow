@@ -81,7 +81,7 @@ pub struct NodeContractOutput {
 }
 
 /// 运行期注入的节点契约上下文。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NodeContractContext {
     pub node_title: String,
     pub node_kind: String,
@@ -94,6 +94,12 @@ pub struct NodeContractContext {
     pub human_review_artifacts: Vec<String>,
     pub human_review_checklist: Vec<String>,
     pub outputs: Vec<NodeContractOutput>,
+    /// 领域无关的角色契约（唯一职责 + 显式禁区）。
+    pub role_contract: Option<zf_contracts::agent::RoleContractSpec>,
+    /// 已解析的正交能力矩阵（用于向节点如实告知物理边界）。
+    pub capabilities: Option<zf_contracts::agent::ResolvedCapabilityProfile>,
+    /// 当前节点绑定的晚绑定验证门禁摘要行。
+    pub verifiers: Vec<String>,
 }
 
 /// 执行环境装配输入规格。
@@ -580,6 +586,7 @@ mod tests {
                 label: "完成".into(),
                 kind: "normal".into(),
             }],
+            ..Default::default()
         };
 
         let no_mcp =

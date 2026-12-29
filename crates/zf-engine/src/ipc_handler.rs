@@ -924,12 +924,62 @@ impl EngineIpcHandler {
                 trigger.as_deref(),
                 custom_instructions.as_deref(),
             ),
+            IpcCommand::NodeVerifyAttach {
+                node_key,
+                verifiers,
+                replace,
+            } => match self
+                .engine
+                .attach_runtime_verifiers(flow_id, &node_key, &verifiers, replace)
+            {
+                Ok(saved) => IpcResponse::Ok {
+                    data: serde_json::json!({
+                        "node_key": node_key,
+                        "count": saved.len(),
+                        "verifiers": saved,
+                    }),
+                },
+                Err(e) => IpcResponse::Err {
+                    code: "VERIFY_ATTACH_FAILED".into(),
+                    message: e.to_string(),
+                },
+            },
+            IpcCommand::NodeVerifyRun { node_key } => {
+                let target = node_key.as_deref().or(claims.node_key.as_deref());
+                let Some(nk) = target else {
+                    return IpcResponse::Err {
+                        code: "MISSING_NODE".into(),
+                        message: "请通过 --node 指定要验证的目标节点".into(),
+                    };
+                };
+                let stale = self.engine.check_node_verification_staleness(flow_id, nk);
+                match self.engine.run_node_verifiers_preview(flow_id, nk) {
+                    Ok(report) => IpcResponse::Ok {
+                        data: serde_json::json!({
+                            "node_key": nk,
+                            "stale_before_run": stale,
+                            "report": report,
+                        }),
+                    },
+                    Err(e) => IpcResponse::Err {
+                        code: "VERIFY_RUN_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
             IpcCommand::HookPostTool {
                 tool_name,
                 is_error,
                 output_preview,
+                input_preview,
                 ..
-            } => self.handle_hook_post_tool(claims, &tool_name, is_error, &output_preview),
+            } => self.handle_hook_post_tool(
+                claims,
+                &tool_name,
+                is_error,
+                &output_preview,
+                input_preview.as_deref(),
+            ),
             IpcCommand::FlowResume { node_key } => {
                 let target = node_key.as_deref().or(claims.node_key.as_deref());
                 match self.engine.build_resume_bundle(flow_id, target) {
@@ -1003,22 +1053,54 @@ impl EngineIpcHandler {
                 summary,
                 next_steps,
                 node_key,
+                reset_context,
             } => {
                 let eff_node = node_key.as_deref().or(claims.node_key.as_deref());
-                match self.engine.create_context_checkpoint(
-                    flow_id,
-                    eff_node,
-                    &trigger,
-                    summary.as_deref(),
-                    next_steps.as_deref(),
-                ) {
-                    Ok(cp) => IpcResponse::Ok {
-                        data: serde_json::to_value(cp).unwrap_or_default(),
-                    },
-                    Err(e) => IpcResponse::Err {
-                        code: "CHECKPOINT_FAILED".into(),
-                        message: e.to_string(),
-                    },
+                if reset_context {
+                    match self.engine.reset_node_context_with_checkpoint(
+                        flow_id,
+                        eff_node,
+                        &trigger,
+                        summary.as_deref(),
+                        next_steps.as_deref(),
+                    ) {
+                        Ok(outcome) => {
+                            let mut data =
+                                serde_json::to_value(outcome.checkpoint).unwrap_or_default();
+                            if let Some(obj) = data.as_object_mut() {
+                                obj.insert("context_reset".into(), serde_json::json!(true));
+                                obj.insert(
+                                    "cleared_sessions".into(),
+                                    serde_json::json!(outcome.cleared_sessions),
+                                );
+                                obj.insert(
+                                    "node_resume_cleared".into(),
+                                    serde_json::json!(outcome.node_resume_cleared),
+                                );
+                            }
+                            IpcResponse::Ok { data }
+                        }
+                        Err(e) => IpcResponse::Err {
+                            code: "CHECKPOINT_RESET_FAILED".into(),
+                            message: e.to_string(),
+                        },
+                    }
+                } else {
+                    match self.engine.create_context_checkpoint(
+                        flow_id,
+                        eff_node,
+                        &trigger,
+                        summary.as_deref(),
+                        next_steps.as_deref(),
+                    ) {
+                        Ok(cp) => IpcResponse::Ok {
+                            data: serde_json::to_value(cp).unwrap_or_default(),
+                        },
+                        Err(e) => IpcResponse::Err {
+                            code: "CHECKPOINT_FAILED".into(),
+                            message: e.to_string(),
+                        },
+                    }
                 }
             }
             IpcCommand::CheckpointList { limit, latest_only } => {
@@ -1523,17 +1605,28 @@ impl EngineIpcHandler {
         }
     }
 
-    fn resolve_caller_allow_shell(&self, claims: &RunTokenClaims) -> bool {
+    fn resolve_caller_capabilities(
+        &self,
+        claims: &RunTokenClaims,
+    ) -> (bool, zf_contracts::agent::ResolvedCapabilityProfile) {
         if matches!(claims.role, zf_contracts::model::RunRole::Human) {
-            return true;
+            return (
+                true,
+                zf_contracts::agent::ResolvedCapabilityProfile::default(),
+            );
         }
         let store = self.engine.store();
         let flow = store.get_flow(&claims.flow_id).ok();
         let wf = flow
             .as_ref()
             .and_then(|f| parse_workflow_yaml(&f.workflow_yaml).ok());
+        let node_spec = wf.as_ref().and_then(|w| {
+            claims
+                .node_key
+                .as_deref()
+                .and_then(|nk| find_node_spec(w, nk))
+        });
 
-        // 优先查询本次会话记录的 Agent ID，其次从节点定义推断
         let sess_agent_id = claims
             .agent_run_id
             .as_deref()
@@ -1551,32 +1644,42 @@ impl EngineIpcHandler {
                     if claims.role == zf_contracts::model::RunRole::Orchestrator {
                         Some(w.orchestrator.agent.clone())
                     } else {
-                        claims
-                            .node_key
-                            .as_deref()
-                            .and_then(|nk| find_node_spec(w, nk))
-                            .and_then(|ns| ns.agent.clone())
+                        node_spec.and_then(|ns| ns.agent.clone())
                     }
                 })
             });
 
+        let mut tools_policy = zf_contracts::agent::ToolsPolicy::default();
         if let Some(ref aid) = sess_agent_id {
             let norm = zf_contracts::agent::normalize_agent_id(aid);
-            // 先查数据库用户/插件覆写配置
-            if let Ok(Some(rec)) = store.get_agent(&norm) {
-                return rec.tools_policy.allow_shell;
-            }
-            if let Ok(Some(rec)) = store.get_agent(aid) {
-                return rec.tools_policy.allow_shell;
-            }
-            // 内置核心编排与工坊助手默认为受限 zf-only 模式（allow_shell = false）
-            if matches!(norm.as_str(), "orchestrator" | "sub-orchestrator" | "studio-copilot") {
-                return false;
+            if let Ok(Some(rec)) = store.get_agent(&norm).or_else(|_| store.get_agent(aid)) {
+                tools_policy = rec.tools_policy;
+            } else if matches!(norm.as_str(), "orchestrator" | "sub-orchestrator" | "studio-copilot")
+            {
+                tools_policy.allow_shell = false;
             }
         } else if claims.role == zf_contracts::model::RunRole::Orchestrator {
-            return false;
+            tools_policy.allow_shell = false;
         }
-        true
+
+        let worktree_isolated = node_spec
+            .is_some_and(|ns| ns.worktree == zf_contracts::dsl::WorktreeMode::Isolated);
+        let node_cap = node_spec.and_then(|ns| ns.capabilities.as_ref());
+        let node_iso = node_spec.and_then(|ns| ns.isolation);
+        let resolved = zf_contracts::agent::ResolvedCapabilityProfile::resolve(
+            &tools_policy,
+            worktree_isolated,
+            None,
+            node_cap,
+            node_iso,
+        );
+        let allow_shell = if node_cap.is_some_and(zf_contracts::agent::CapabilityProfile::has_shell_override)
+        {
+            resolved.to_legacy_allow_shell()
+        } else {
+            tools_policy.allow_shell
+        };
+        (allow_shell, resolved)
     }
 
     fn handle_hook_pre_tool(
@@ -1593,7 +1696,11 @@ impl EngineIpcHandler {
             .and_then(|f| parse_workflow_yaml(&f.workflow_yaml).ok())
             .map(|wf| wf.security_floor)
             .unwrap_or_default();
-        let allow_shell = self.resolve_caller_allow_shell(claims);
+        let (allow_shell, caps) = self.resolve_caller_capabilities(claims);
+        let stage_dir = claims
+            .node_key
+            .as_deref()
+            .and_then(|nk| self.engine.get_node_stage_dir(&claims.flow_id, nk));
         let opts = zf_contracts::hook_rules::PreToolRuleOptions {
             workspace_root: Some(self.engine.workspace_root().to_path_buf()),
             disallow_native_ask: floor.disallow_native_ask,
@@ -1606,6 +1713,10 @@ impl EngineIpcHandler {
                 .filter(|s| !s.is_empty()),
             protect_secrets: floor.protect_secrets,
             forbidden_write_paths: floor.forbidden_write_paths,
+            shell_mode: Some(caps.shell_mode),
+            write_scope: Some(caps.write_scope),
+            stage_dir,
+            allowed_write_paths: caps.write_paths,
         };
         let mut verdict =
             zf_contracts::hook_rules::evaluate_pre_tool(tool_name, arguments_json, &opts);
@@ -1632,6 +1743,7 @@ impl EngineIpcHandler {
                     zf_bin: opts.zf_bin.clone(),
                     protect_secrets: false,
                     forbidden_write_paths: opts.forbidden_write_paths.clone(),
+                    ..Default::default()
                 };
                 verdict =
                     zf_contracts::hook_rules::evaluate_pre_tool(tool_name, arguments_json, &wt_opts);
@@ -2200,19 +2312,88 @@ impl EngineIpcHandler {
         tool_name: &str,
         is_error: bool,
         output_preview: &str,
+        input_preview: Option<&str>,
     ) -> IpcResponse {
-        if is_error {
+        let is_mutation = zf_contracts::hook_rules::is_file_mutation_tool(tool_name);
+        let is_shell = zf_contracts::hook_rules::is_shell_tool(tool_name);
+        let is_zf_only = is_shell
+            && input_preview.is_some_and(|cmd| {
+                zf_contracts::hook_rules::shell_is_zf_only_command(cmd, None)
+            });
+
+        let logged = is_error || is_mutation || is_shell;
+        if logged {
             let preview: String = output_preview.chars().take(400).collect();
-            let _ = self.engine.record_hook_tool_event(
+            let _ = self.engine.record_hook_tool_event_detailed(
                 &claims.flow_id,
                 claims.node_key.as_deref(),
                 tool_name,
-                true,
+                is_error,
                 &preview,
+                input_preview,
+                is_mutation,
+                is_shell,
+                is_zf_only,
             );
         }
+
+        let mut doom_loop_action: Option<&str> = None;
+        let mut doom_loop_reason: Option<String> = None;
+        if let Some(nk) = claims.node_key.as_deref().filter(|k| !k.trim().is_empty() && *k != "_orchestrator") {
+            if is_error {
+                let verdict = self.engine.doom_loop().record_error(
+                    &claims.flow_id,
+                    nk,
+                    tool_name,
+                    output_preview,
+                    &crate::doom_loop::DoomLoopConfig::default(),
+                );
+                match verdict {
+                    crate::doom_loop::DoomLoopVerdict::Ok => {}
+                    crate::doom_loop::DoomLoopVerdict::Warn { reason, .. } => {
+                        doom_loop_action = Some("warn");
+                        doom_loop_reason = Some(reason);
+                    }
+                    crate::doom_loop::DoomLoopVerdict::TriggerReset { reason, .. } => {
+                        let _ = self.engine.reset_node_context_with_checkpoint(
+                            &claims.flow_id,
+                            Some(nk),
+                            "doom_loop_reset",
+                            Some(&reason),
+                            Some("请在新上下文窗口中重新审视问题根因与前提"),
+                        );
+                        doom_loop_action = Some("reset");
+                        doom_loop_reason = Some(reason);
+                    }
+                    crate::doom_loop::DoomLoopVerdict::CircuitBreak { reason, .. } => {
+                        let _ = self.engine.store().append_event(
+                            &claims.flow_id,
+                            "doom_loop_circuit_break",
+                            "engine",
+                            Some(nk),
+                            &serde_json::json!({ "reason": reason, "tool_name": tool_name }),
+                        );
+                        let _ = self.engine.report_node_block(
+                            &claims.flow_id,
+                            nk,
+                            &reason,
+                            serde_json::json!({ "source": "doom_loop" }),
+                        );
+                        doom_loop_action = Some("circuit_break");
+                        doom_loop_reason = Some(reason);
+                    }
+                }
+            } else if is_mutation {
+                self.engine.doom_loop().record_progress(&claims.flow_id, nk);
+            }
+        }
+
         IpcResponse::Ok {
-            data: serde_json::json!({ "logged": is_error }),
+            data: serde_json::json!({
+                "logged": logged,
+                "doom_loop_action": doom_loop_action,
+                "doom_loop_reason": doom_loop_reason,
+            }),
         }
     }
 

@@ -341,6 +341,18 @@ pub enum IpcCommand {
         #[serde(default)]
         custom_instructions: Option<String>,
     },
+    /// 为节点附加 L3 运行期动态验证门禁（仅编排/人类可用）。
+    NodeVerifyAttach {
+        node_key: String,
+        verifiers: Vec<crate::verifier::VerifierSpec>,
+        #[serde(default)]
+        replace: bool,
+    },
+    /// 运行节点验证门禁并检测既有验证结果是否过期（stale）。
+    NodeVerifyRun {
+        #[serde(default)]
+        node_key: Option<String>,
+    },
     /// 原生实时钩子：工具执行后旁路审计上报
     HookPostTool {
         tool_name: String,
@@ -350,6 +362,9 @@ pub enum IpcCommand {
         is_error: bool,
         #[serde(default)]
         output_preview: String,
+        /// 工具输入摘要（Shell 命令或目标文件路径，用于被动客观证据捕获）。
+        #[serde(default)]
+        input_preview: Option<String>,
     },
     /// 跨会话一键恢复：返回推荐下一步、禁重跑已完成节点清单、最近裁决与最新检查点
     FlowResume {
@@ -385,6 +400,9 @@ pub enum IpcCommand {
         next_steps: Option<String>,
         #[serde(default)]
         node_key: Option<String>,
+        /// 为 `true` 时在持久化检查点后清空目标节点会话 ID，下一轮以全新干净上下文启动。
+        #[serde(default)]
+        reset_context: bool,
     },
     /// 查询跨会话上下文检查点列表
     CheckpointList {
@@ -647,6 +665,7 @@ pub fn check_rbac(claims: &RunTokenClaims, cmd: &IpcCommand) -> Result<(), Strin
             | IpcCommand::DynamicSplit { .. }
             | IpcCommand::DynamicExpand { .. }
             | IpcCommand::NodeComplete { .. }
+            | IpcCommand::NodeVerifyAttach { .. }
             | IpcCommand::DispatchCancel { .. }
             | IpcCommand::GraphPatch { .. }
             | IpcCommand::RsiTransition { .. } => Err(format!(
@@ -766,6 +785,8 @@ pub fn cmd_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::NodeInfo { .. } => "node.info",
         IpcCommand::NodeReport { .. } => "node.report",
         IpcCommand::NodeBlock { .. } => "node.block",
+        IpcCommand::NodeVerifyAttach { .. } => "node.verify_attach",
+        IpcCommand::NodeVerifyRun { .. } => "node.verify_run",
         IpcCommand::Ask { .. } => "approval.ask",
         IpcCommand::PermissionRequest { .. } => "approval.permission",
         IpcCommand::ReviewSubmit { .. } => "approval.review_submit",

@@ -434,6 +434,8 @@ mod tests {
             env: BTreeMap::from([("FOO".into(), "bar".into())]),
             disallowed_tools: vec!["Bash".into()],
             tools_policy: Default::default(),
+            capabilities: Default::default(),
+            role_contract: None,
             binary_path: Some("/usr/bin/stub".into()),
             extra_args: vec!["--flag".into()],
             system_prompt_override: None,

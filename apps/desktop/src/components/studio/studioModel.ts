@@ -815,7 +815,7 @@ export function sanitizeWorkflowDoc(doc: StudioWorkflowDoc): {
     const protectSecrets = doc.security_floor.protect_secrets ?? true;
     const sf: StudioSecurityFloor = {
       readonly_zeroflow: true,
-      disallow_native_subagent: Boolean(doc.security_floor.disallow_native_subagent),
+      disallow_native_subagent: doc.security_floor.disallow_native_subagent ?? true,
       disallow_native_ask: true,
       allow_orchestrator_patch: Boolean(doc.security_floor.allow_orchestrator_patch),
       require_approval_for_patch: doc.security_floor.require_approval_for_patch ?? true,
@@ -825,7 +825,7 @@ export function sanitizeWorkflowDoc(doc: StudioWorkflowDoc): {
       sf.forbidden_write_paths = forbiddenWritePaths;
     }
     const isDefault =
-      !sf.disallow_native_subagent &&
+      sf.disallow_native_subagent === true &&
       !sf.allow_orchestrator_patch &&
       sf.require_approval_for_patch === true &&
       sf.protect_secrets === true &&

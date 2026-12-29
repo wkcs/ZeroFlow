@@ -26,12 +26,13 @@ impl Interceptor for BuiltinHookImpl {
         let opts = PreToolRuleOptions {
             workspace_root: ws,
             disallow_native_ask: true,
-            disallow_native_subagent: false,
+            disallow_native_subagent: true,
             readonly_zeroflow: true,
             protect_secrets: true,
             allow_shell: true,
             zf_bin: None,
             forbidden_write_paths: Vec::new(),
+            ..Default::default()
         };
         match evaluate_pre_tool(&call.tool_name, &call.arguments_json, &opts) {
             PreToolVerdict::Allow => Ok(HookDecision::Allow),

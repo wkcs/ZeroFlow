@@ -307,6 +307,13 @@ pub struct NodeContractVm {
     pub allow_file_write: bool,
     pub supports_mcp: bool,
     pub session_reminders: Vec<ReminderVm>,
+    pub role_mission: Option<String>,
+    pub role_forbidden: Vec<String>,
+    pub shell_mode: Option<String>,
+    pub write_scope: Option<String>,
+    pub write_paths: Vec<String>,
+    pub read_budget_summary: Option<String>,
+    pub verifiers: Vec<String>,
 }
 
 /// 对应 `system/orchestrator_contract.md.j2`。
@@ -647,6 +654,13 @@ mod tests {
                             title: "纪律".into(),
                             content: "仅做本职".into(),
                         }],
+                        role_mission: Some("输出结构化分析结论".into()),
+                        role_forbidden: vec!["禁止直接修改业务文件".into()],
+                        shell_mode: Some("readonly".into()),
+                        write_scope: Some("stage_only".into()),
+                        write_paths: vec![],
+                        read_budget_summary: Some("警告 12 次 / 上限 20 次".into()),
+                        verifiers: vec!["non_empty (必填, non_empty): `report`".into()],
                     },
                 ),
             ),

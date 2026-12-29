@@ -334,6 +334,34 @@ fn render_l2_contract(
                 allow_file_write,
                 supports_mcp,
                 session_reminders,
+                role_mission: contract
+                    .and_then(|c| c.role_contract.as_ref())
+                    .map(|rc| rc.mission.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                role_forbidden: contract
+                    .and_then(|c| c.role_contract.as_ref())
+                    .map(|rc| rc.forbidden.clone())
+                    .unwrap_or_default(),
+                shell_mode: contract
+                    .and_then(|c| c.capabilities.as_ref())
+                    .map(|cap| cap.shell_mode.as_str().to_string()),
+                write_scope: contract
+                    .and_then(|c| c.capabilities.as_ref())
+                    .map(|cap| cap.write_scope.as_str().to_string()),
+                write_paths: contract
+                    .and_then(|c| c.capabilities.as_ref())
+                    .map(|cap| cap.write_paths.clone())
+                    .unwrap_or_default(),
+                read_budget_summary: contract
+                    .and_then(|c| c.capabilities.as_ref())
+                    .and_then(|cap| cap.read_budget.as_ref())
+                    .and_then(|rb| match (rb.warn_at, rb.max_tool_calls) {
+                        (Some(w), Some(m)) => Some(format!("提醒 {w} 次 / 硬上限 {m} 次")),
+                        (Some(w), None) => Some(format!("提醒 {w} 次")),
+                        (None, Some(m)) => Some(format!("硬上限 {m} 次")),
+                        (None, None) => None,
+                    }),
+                verifiers: contract.map(|c| c.verifiers.clone()).unwrap_or_default(),
             },
         )
     };
@@ -568,6 +596,7 @@ mod tests {
                 label: "特性开发".into(),
                 kind: "branch".into(),
             }],
+            ..Default::default()
         };
         let (out, ver) = render_l2_contract(
             "f1",
@@ -603,6 +632,7 @@ mod tests {
             human_review_artifacts: vec![],
             human_review_checklist: vec![],
             outputs: vec![],
+            ..Default::default()
         };
         let (sub_out, _) = render_l2_contract(
             "f1",

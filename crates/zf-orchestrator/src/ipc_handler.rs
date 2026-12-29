@@ -760,6 +760,7 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                 call_id,
                 is_error,
                 output_preview,
+                input_preview,
             } => {
                 if let Ok(hook) = self.orchestrator.zpf_host().hook_client() {
                     let hctx = zf_contracts::zeroflow_hook::types::HookContext {
@@ -804,6 +805,7 @@ impl IpcCommandHandler for OrchestratorIpcHandler {
                             call_id: None,
                             is_error,
                             output_preview,
+                            input_preview,
                         },
                         None,
                     )

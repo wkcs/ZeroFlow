@@ -7828,6 +7828,7 @@ impl OrchestratorService {
             constraints: None,
             join_policy: zf_contracts::dsl::JoinPolicy::AllSuccess,
             prompt_brief: None,
+            ..Default::default()
         };
         let valid_rt_override = runtime_override
             .map(str::trim)
@@ -8092,6 +8093,10 @@ impl OrchestratorService {
             constraints: nspec.constraints.clone(),
             join_policy: nspec.join_policy,
             prompt_brief: nspec.prompt_brief.clone(),
+            capabilities: nspec.capabilities.clone(),
+            isolation: nspec.isolation,
+            role_contract: nspec.role_contract.clone(),
+            verify: nspec.verify.clone(),
         };
 
         let inherited_session = self.resolve_inherited_session_runtime_model(
@@ -8528,6 +8533,47 @@ impl OrchestratorService {
                     kind: format!("{:?}", o.kind).to_lowercase(),
                 })
                 .collect();
+            let verifiers = {
+                let mut v_lines = Vec::new();
+                if let Some(ns) = nspec {
+                    for v in &ns.verify {
+                        v_lines.push(v.summary_line());
+                    }
+                }
+                if let Some(nr) = node_rec.as_ref() {
+                    if let Some(task) = zf_contracts::plan::parse_persisted_task_spec(
+                        nr.task_inputs_json.as_deref(),
+                    ) {
+                        for v in &task.verify {
+                            v_lines.push(v.summary_line());
+                        }
+                    }
+                    for v in self
+                        .engine
+                        .vault()
+                        .load_runtime_verifiers(target.flow_id, &nr.dir_rel_path)
+                    {
+                        v_lines.push(v.summary_line());
+                    }
+                }
+                v_lines
+            };
+            let mut caps = target.eff.capabilities.clone();
+            if let Some(nr) = node_rec.as_ref() {
+                if let Some(task) =
+                    zf_contracts::plan::parse_persisted_task_spec(nr.task_inputs_json.as_deref())
+                {
+                    if !caps.write_paths.is_empty() {
+                        caps.write_paths = caps
+                            .write_paths
+                            .into_iter()
+                            .map(|p| zf_contracts::plan::render_task_template(&p, &task))
+                            .collect();
+                    } else if !task.scope.is_empty() {
+                        caps.write_paths = task.scope;
+                    }
+                }
+            }
             NodeContractContext {
                 node_title,
                 node_kind,
@@ -8551,6 +8597,9 @@ impl OrchestratorService {
                 human_review_artifacts,
                 human_review_checklist,
                 outputs,
+                role_contract: target.eff.role_contract.clone(),
+                capabilities: Some(caps),
+                verifiers,
             }
         });
 
@@ -8618,6 +8667,12 @@ impl OrchestratorService {
             } else {
                 &[]
             };
+        let mut eff_for_exec = target.eff.clone();
+        if let Some(ref nc) = node_contract {
+            if let Some(ref caps) = nc.capabilities {
+                eff_for_exec.capabilities = caps.clone();
+            }
+        }
         let prepared = prepare_exec_env(ExecEnvSpec {
             workspace_root: &effective_ws_dir,
             templates_and_builtins_root: self.engine.template_root(),
@@ -8628,7 +8683,7 @@ impl OrchestratorService {
             node_key: target.node_key,
             agent_run_id: target.agent_run_id,
             parent_run_id: target.parent_run_id,
-            eff: &target.eff,
+            eff: &eff_for_exec,
             security_floor: &security_floor,
             runtime_capabilities,
             resolved_skills: &shared_assets.skills,
@@ -8649,6 +8704,9 @@ impl OrchestratorService {
             session_reminders: flow_spec.as_ref().map(|wf| wf.session_reminders.as_slice()).unwrap_or(&[]),
             handoff: target.handoff.clone(),
         })?;
+        // 登记宿主可信的节点 stage_dir，供服务端 PreToolUse 精确放行 stage_only 写入
+        self.engine
+            .set_node_stage_dir(target.flow_id, target.node_key, prepared.stage_dir.clone());
 
         // 若本轮装配了跨运行时或降级交接包，记录同源 dev_trace `session_handoff` Span
         if let Some(ref handoff_info) = prepared.manifest.handoff {
@@ -10296,6 +10354,8 @@ fn load_agent_layer(
                 env: rec.env,
                 tools_policy: rec.tools_policy,
                 system_prompt: Some(rec.system_prompt),
+                capabilities: None,
+                role_contract: None,
             }),
             rec_pkg_root,
         );
@@ -10648,6 +10708,7 @@ pub fn preview_merged_agent_config(
         constraints: None,
         join_policy: zf_contracts::dsl::JoinPolicy::AllSuccess,
         prompt_brief: None,
+        ..Default::default()
     };
 
     Ok(resolve_merged_execution_config(

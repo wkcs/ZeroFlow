@@ -546,6 +546,9 @@ enum CheckpointCmd {
         next_steps: Option<String>,
         #[arg(long)]
         node: Option<String>,
+        /// 保存检查点后清空目标节点会话 ID，下一轮以全新干净上下文启动
+        #[arg(long)]
+        reset: bool,
     },
     /// 列出全部检查点
     List {
@@ -910,6 +913,20 @@ enum NodeCmd {
         reason: String,
         #[arg(long)]
         max_reworks: Option<u32>,
+    },
+    /// 试跑节点晚绑定验证门禁（检查 stale），或由编排/人类挂载 L3 动态命令验证器
+    Verify {
+        #[arg(long)]
+        node: Option<String>,
+        /// 附加一条 L3 运行期命令验证器（需配合 --node 与可选 --id）
+        #[arg(long)]
+        attach_cmd: Option<String>,
+        /// 附加验证器的唯一 ID（缺省自动生成）
+        #[arg(long)]
+        id: Option<String>,
+        /// 是否替换既有运行期动态验证器列表
+        #[arg(long)]
+        replace: bool,
     },
 }
 
@@ -2202,6 +2219,41 @@ async fn main() -> Result<()> {
                 reason,
                 max_reworks,
             },
+            NodeCmd::Verify {
+                node,
+                attach_cmd,
+                id,
+                replace,
+            } => {
+                if let Some(cmd_str) = attach_cmd {
+                    let target_node = node
+                        .ok_or_else(|| anyhow::anyhow!("使用 --attach-cmd 时必须指定 --node"))?;
+                    let vid = id.unwrap_or_else(|| {
+                        let nanos = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        format!("rt-{:x}", nanos & 0xffff_ffff)
+                    });
+                    IpcCommand::NodeVerifyAttach {
+                        node_key: target_node,
+                        verifiers: vec![zf_contracts::verifier::VerifierSpec {
+                            id: vid,
+                            name: None,
+                            kind: zf_contracts::verifier::VerifierKind::Command {
+                                command: cmd_str,
+                                timeout_secs: None,
+                                cwd: None,
+                                expect_exit_code: None,
+                            },
+                            required: true,
+                        }],
+                        replace,
+                    }
+                } else {
+                    IpcCommand::NodeVerifyRun { node_key: node }
+                }
+            }
         },
         TopCmd::Dynamic { sub } => match sub {
             DynamicCmd::Expand {
@@ -2549,11 +2601,13 @@ async fn main() -> Result<()> {
                 summary,
                 next_steps,
                 node,
+                reset,
             } => IpcCommand::CheckpointCreate {
                 trigger,
                 summary,
                 next_steps,
                 node_key: node,
+                reset_context: reset,
             },
             CheckpointCmd::List { limit } => IpcCommand::CheckpointList {
                 limit,

@@ -104,6 +104,14 @@ pub struct NodeBlockOutcome {
     pub node: NodeRecord,
 }
 
+/// 主动或自动上下文重置执行结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextResetOutcome {
+    pub checkpoint: zf_contracts::model::ContextCheckpointRecord,
+    pub cleared_sessions: Vec<String>,
+    pub node_resume_cleared: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchiveFlowOutcome {
     pub flow: FlowRecord,
@@ -150,6 +158,10 @@ pub struct WorkflowEngine {
     vault: ArtifactVault,
     approvals: ApprovalHub,
     node_worktree_dirs: Arc<StdMutex<HashMap<(String, String), PathBuf>>>,
+    /// 宿主可信的节点 `$ZF_STAGE_DIR` 登记表（用于服务端 PreToolUse 精确放行 `stage_only`）。
+    node_stage_dirs: Arc<StdMutex<HashMap<(String, String), PathBuf>>>,
+    /// 节点级确定性 Doom-Loop 熔断追踪器。
+    doom_loop: Arc<crate::doom_loop::DoomLoopTracker>,
 }
 
 impl WorkflowEngine {
@@ -235,6 +247,8 @@ impl WorkflowEngine {
             vault,
             approvals,
             node_worktree_dirs: Arc::new(StdMutex::new(HashMap::new())),
+            node_stage_dirs: Arc::new(StdMutex::new(HashMap::new())),
+            doom_loop: Arc::new(crate::doom_loop::DoomLoopTracker::new()),
         })
     }
 
@@ -306,6 +320,25 @@ impl WorkflowEngine {
             .lock()
             .unwrap()
             .remove(&(flow_id.to_string(), node_key.to_string()));
+    }
+
+    pub fn set_node_stage_dir(&self, flow_id: &str, node_key: &str, path: PathBuf) {
+        self.node_stage_dirs
+            .lock()
+            .unwrap()
+            .insert((flow_id.to_string(), node_key.to_string()), path);
+    }
+
+    pub fn get_node_stage_dir(&self, flow_id: &str, node_key: &str) -> Option<PathBuf> {
+        self.node_stage_dirs
+            .lock()
+            .unwrap()
+            .get(&(flow_id.to_string(), node_key.to_string()))
+            .cloned()
+    }
+
+    pub fn doom_loop(&self) -> &crate::doom_loop::DoomLoopTracker {
+        &self.doom_loop
     }
 
     /// 清理指定 Flow 下所有指向给定 Worktree 路径的节点映射（owner 合入/释放后统一收口）。
@@ -2142,6 +2175,7 @@ impl WorkflowEngine {
                     runtime: item.runtime.clone(),
                     model: item.model.clone(),
                     inputs: item.inputs.clone(),
+                    ..Default::default()
                 })
                 .ok(),
                 attempts: 0,
@@ -2408,6 +2442,7 @@ impl WorkflowEngine {
                                         .filter(|s| !s.is_empty())
                                         .map(ToString::to_string),
                                     inputs: BTreeMap::new(),
+                                    ..Default::default()
                                 })
                                 .collect(),
                         };
@@ -2488,6 +2523,7 @@ impl WorkflowEngine {
                                         .filter(|s| !s.is_empty())
                                         .map(ToString::to_string),
                                     inputs,
+                                    ..Default::default()
                                 }
                             })
                             .collect(),
@@ -4076,7 +4112,7 @@ impl WorkflowEngine {
         Ok(())
     }
 
-    /// 供 `zf hook post-tool` 旁路记录工具错误审计事件。
+    /// 供 `zf hook post-tool` 旁路记录工具调用与错误审计事件（支撑被动证据与 Doom-Loop 检测）。
     pub fn record_hook_tool_event(
         &self,
         flow_id: &str,
@@ -4085,19 +4121,55 @@ impl WorkflowEngine {
         is_error: bool,
         preview: &str,
     ) -> Result<(), EngineError> {
+        self.record_hook_tool_event_detailed(
+            flow_id,
+            node_key,
+            tool_name,
+            is_error,
+            preview,
+            None,
+            false,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_hook_tool_event_detailed(
+        &self,
+        flow_id: &str,
+        node_key: Option<&str>,
+        tool_name: &str,
+        is_error: bool,
+        preview: &str,
+        input_preview: Option<&str>,
+        is_mutation: bool,
+        is_shell: bool,
+        is_zf_only: bool,
+    ) -> Result<(), EngineError> {
         let ev_kind = if is_error {
             "hook_tool_error"
         } else {
             "hook_tool_call"
         };
+        let clean_input = input_preview
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(300).collect::<String>());
         let payload = serde_json::json!({
             "tool_name": tool_name,
             "is_error": is_error,
             "preview": preview,
+            "is_mutation": is_mutation,
+            "is_shell": is_shell,
+            "is_zf_only": is_zf_only,
+            "command_or_path": clean_input,
         });
-        let _ = self
-            .store
-            .append_event(flow_id, ev_kind, "hook", node_key, &payload);
+        if is_error {
+            let _ = self
+                .store
+                .append_event(flow_id, ev_kind, "hook", node_key, &payload);
+        }
         let now = Utc::now().to_rfc3339();
         let _ = self.record_dev_trace_span(&zf_contracts::model::DevTraceSpan {
             span_id: format!("sp-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
@@ -4105,7 +4177,12 @@ impl WorkflowEngine {
             node_key: node_key.map(ToString::to_string),
             agent_run_id: None,
             attempt: 1,
-            span_kind: if is_error { "tool_call" } else { "hook_decision" }.into(),
+            span_kind: if is_error || is_mutation || is_shell {
+                "tool_call"
+            } else {
+                "hook_decision"
+            }
+            .into(),
             name: tool_name.to_string(),
             status: if is_error { "error" } else { "ok" }.into(),
             runtime_id: None,
@@ -4116,7 +4193,7 @@ impl WorkflowEngine {
             input_tokens: 0,
             output_tokens: 0,
             estimated_cost_usd: 0.0,
-            input_summary: None,
+            input_summary: clean_input,
             output_summary: Some(preview.chars().take(1000).collect()),
             error_message: if is_error {
                 Some(preview.chars().take(1000).collect())
@@ -4128,6 +4205,258 @@ impl WorkflowEngine {
             ended_at: now,
         });
         Ok(())
+    }
+
+    /// 零配置被动客观证据提取：扫描本节点真实工具轨迹，识别业务文件修改之后是否执行过校验命令。
+    pub fn collect_passive_evidence(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        has_passed_command_verifier: bool,
+    ) -> zf_contracts::verifier::PassiveEvidenceSummary {
+        let mut spans = self
+            .store
+            .list_dev_trace_spans(flow_id, Some(node_key), Some("tool_call"), false, 0, 2000)
+            .unwrap_or_default();
+        spans.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+
+        let stage_dir = self.get_node_stage_dir(flow_id, node_key);
+        let ws_root = self
+            .get_node_worktree_dir(flow_id, node_key)
+            .unwrap_or_else(|| self.workspace_root.clone());
+
+        let mut mutation_tool_calls = 0usize;
+        let mut last_mutation_at: Option<String> = None;
+
+        for sp in &spans {
+            let is_mut = sp
+                .evidence_json
+                .get("is_mutation")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| zf_contracts::hook_rules::is_file_mutation_tool(&sp.name));
+            if !is_mut {
+                continue;
+            }
+            let target_path = sp
+                .evidence_json
+                .get("command_or_path")
+                .and_then(|v| v.as_str())
+                .or(sp.input_summary.as_deref())
+                .unwrap_or("");
+            // 暂存区草稿写入不计入业务工作区变更，避免纯文档任务误报
+            if !target_path.is_empty() {
+                if let Some(ref sd) = stage_dir {
+                    if zf_contracts::hook_rules::path_str_is_within_dir(
+                        target_path,
+                        Some(&ws_root),
+                        sd,
+                    ) {
+                        continue;
+                    }
+                }
+                if target_path.contains("/.zf-stage/") || target_path.contains("\\.zf-stage\\") {
+                    continue;
+                }
+            }
+            mutation_tool_calls += 1;
+            last_mutation_at = Some(sp.started_at.clone());
+        }
+
+        let mut post_mutation_commands = Vec::new();
+        if let Some(ref mut_ts) = last_mutation_at {
+            for sp in &spans {
+                if sp.started_at < *mut_ts {
+                    continue;
+                }
+                let is_shell = sp
+                    .evidence_json
+                    .get("is_shell")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or_else(|| zf_contracts::hook_rules::is_shell_tool(&sp.name));
+                let is_zf_only = sp
+                    .evidence_json
+                    .get("is_zf_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !is_shell || is_zf_only {
+                    continue;
+                }
+                let cmd_text = sp
+                    .evidence_json
+                    .get("command_or_path")
+                    .and_then(|v| v.as_str())
+                    .or(sp.input_summary.as_deref())
+                    .unwrap_or("")
+                    .trim();
+                if cmd_text.is_empty() {
+                    continue;
+                }
+                post_mutation_commands.push(zf_contracts::verifier::ExecutedCommandEvidence {
+                    tool_name: sp.name.clone(),
+                    command: cmd_text.to_string(),
+                    is_error: sp.status == "error",
+                    executed_at: sp.started_at.clone(),
+                });
+            }
+            if post_mutation_commands.len() > 20 {
+                let drop_n = post_mutation_commands.len() - 20;
+                post_mutation_commands.drain(0..drop_n);
+            }
+        }
+
+        let post_mutation_checks_run = mutation_tool_calls == 0
+            || !post_mutation_commands.is_empty()
+            || has_passed_command_verifier;
+        let unverified_mutation_warning = !post_mutation_checks_run;
+
+        if unverified_mutation_warning {
+            let _ = self.store.append_event(
+                flow_id,
+                "unverified_mutation",
+                "engine",
+                Some(node_key),
+                &serde_json::json!({
+                    "node_key": node_key,
+                    "mutation_tool_calls": mutation_tool_calls,
+                    "last_mutation_at": last_mutation_at,
+                }),
+            );
+        }
+
+        zf_contracts::verifier::PassiveEvidenceSummary {
+            mutation_tool_calls,
+            last_mutation_at,
+            post_mutation_commands,
+            post_mutation_checks_run,
+            unverified_mutation_warning,
+        }
+    }
+
+    /// 检查节点既有验证报告是否因交付件版本或哈希变更而过期（stale）。
+    pub fn check_node_verification_staleness(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+    ) -> Vec<String> {
+        let Ok(node) = self.store.get_node(flow_id, node_key) else {
+            return Vec::new();
+        };
+        let Some(report) = self
+            .vault
+            .read_latest_node_verification(flow_id, &node.dir_rel_path)
+        else {
+            return Vec::new();
+        };
+        let current = crate::verifier::collect_node_artifact_digests(self, flow_id, node_key);
+        self.vault.is_verification_stale(&report, &current)
+    }
+
+    /// 为节点附加 L3 运行期动态验证门禁（持久化于 `.zf-verify/runtime-verifiers.json`）。
+    pub fn attach_runtime_verifiers(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+        verifiers: &[zf_contracts::verifier::VerifierSpec],
+        replace: bool,
+    ) -> Result<Vec<zf_contracts::verifier::VerifierSpec>, EngineError> {
+        let node = self.store.get_node(flow_id, node_key)?;
+        let saved = self
+            .vault
+            .save_runtime_verifiers(flow_id, &node.dir_rel_path, verifiers, replace)?;
+        let _ = self.store.append_event(
+            flow_id,
+            "runtime_verifiers_attached",
+            "orchestrator",
+            Some(node_key),
+            &serde_json::json!({
+                "replace": replace,
+                "count": saved.len(),
+                "ids": saved.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
+            }),
+        );
+        Ok(saved)
+    }
+
+    /// 试跑节点当前全部已绑定验证门禁并落盘最新报告（供 `zf node verify` 与调试调用）。
+    pub fn run_node_verifiers_preview(
+        &self,
+        flow_id: &str,
+        node_key: &str,
+    ) -> Result<Option<zf_contracts::verifier::NodeVerificationDeliverable>, EngineError> {
+        let flow = self.store.get_flow(flow_id)?;
+        let wf = parse_workflow_yaml(&flow.workflow_yaml)?;
+        crate::verifier::run_node_verifiers(self, flow_id, &wf, node_key)
+    }
+
+    /// 执行 Checkpoint + Fresh Context Reset：
+    /// 保存检查点、记录 handoff 账本与 `context_reset` 事件，并清空目标节点会话句柄。
+    pub fn reset_node_context_with_checkpoint(
+        &self,
+        flow_id: &str,
+        node_key: Option<&str>,
+        trigger: &str,
+        summary: Option<&str>,
+        next_steps: Option<&str>,
+    ) -> Result<ContextResetOutcome, EngineError> {
+        let cp = self.create_context_checkpoint(flow_id, node_key, trigger, summary, next_steps)?;
+        let actor = node_key.unwrap_or("_orchestrator");
+        let handoff_sum = summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("已保存 WIP 检查点并重置会话上下文，下一轮将以干净窗口继续");
+        let _ = self.add_ledger_entry(
+            flow_id,
+            node_key,
+            zf_contracts::model::LedgerEntryKind::Handoff,
+            actor,
+            handoff_sum,
+            next_steps,
+            Some(&cp.checkpoint_id),
+        );
+
+        let mut cleared_sessions = Vec::new();
+        let target_key = node_key.unwrap_or("_orchestrator");
+        if let Ok(sessions) = self.store.list_agent_sessions(flow_id) {
+            for s in sessions {
+                let matches_node = s.node_key == target_key
+                    || (target_key == "_orchestrator" && s.node_key.is_empty());
+                if matches_node && s.vendor_session_id.is_some() {
+                    if self.store.clear_agent_session_vendor_id(&s.run_id).is_ok() {
+                        cleared_sessions.push(s.run_id);
+                    }
+                }
+            }
+        }
+        let mut node_resume_cleared = false;
+        if let Some(nk) = node_key.filter(|k| !k.trim().is_empty() && *k != "_orchestrator") {
+            if let Ok(mut node) = self.store.get_node(flow_id, nk) {
+                if node.resume_session_id.is_some() {
+                    node.resume_session_id = None;
+                    let _ = self.store.upsert_node(&node);
+                    node_resume_cleared = true;
+                }
+            }
+            self.doom_loop.clear_node(flow_id, nk);
+        }
+
+        let _ = self.store.append_event(
+            flow_id,
+            "context_reset",
+            actor,
+            node_key,
+            &serde_json::json!({
+                "trigger": trigger,
+                "checkpoint_id": cp.checkpoint_id,
+                "cleared_sessions": cleared_sessions,
+                "node_resume_cleared": node_resume_cleared,
+            }),
+        );
+
+        Ok(ContextResetOutcome {
+            checkpoint: cp,
+            cleared_sessions,
+            node_resume_cleared,
+        })
     }
 
     /// 编排 Agent 进入 `start` 节点时调用：初始化工作流（或子工作流）状态，
@@ -4486,6 +4815,40 @@ impl WorkflowEngine {
             self.verify_node_required_artifacts(&wf, &node)?;
         }
 
+        // L1~L3 晚绑定验证门禁（默认空，无门禁时零开销返回 None）
+        let verification = if !is_error_exit {
+            let report_opt = crate::verifier::run_node_verifiers(self, flow_id, &wf, node_key)?;
+            if let Some(ref rep) = report_opt {
+                if !rep.passed {
+                    let msg = crate::verifier::format_verifier_failure_message(node_key, rep);
+                    let _ = self.doom_loop.record_error(
+                        flow_id,
+                        node_key,
+                        "node_finish_verifier",
+                        &msg,
+                        &crate::doom_loop::DoomLoopConfig::default(),
+                    );
+                    return Err(EngineError::CheckFailed {
+                        message: msg,
+                        check: Box::new(deliverable_check),
+                    });
+                }
+            }
+            report_opt
+        } else {
+            None
+        };
+
+        let has_passed_cmd_verifier = verification.as_ref().is_some_and(|v| {
+            v.passed
+                && v.results.iter().any(|r| {
+                    matches!(r.kind_label.as_str(), "command" | "slot")
+                        && r.status == zf_contracts::verifier::VerifierRunStatus::Passed
+                })
+        });
+        let passive_evidence =
+            self.collect_passive_evidence(flow_id, node_key, has_passed_cmd_verifier);
+
         let parent_orchestrator = node
             .parent_node_key
             .clone()
@@ -4552,6 +4915,8 @@ impl WorkflowEngine {
                 routed_targets,
                 check: deliverable_check.clone(),
                 handoff: Some(effective_handoff),
+                verification,
+                passive_evidence: Some(passive_evidence),
             })?;
 
         let mut enriched_meta = metadata;
@@ -4624,6 +4989,8 @@ impl WorkflowEngine {
             }),
         )?;
 
+        self.doom_loop.clear_node(flow_id, node_key);
+
         Ok(NodeReportOutcome {
             report,
             deliverable_check,
@@ -4641,12 +5008,16 @@ impl WorkflowEngine {
     ) -> Result<DeliverableCompleteness, EngineError> {
         let flow = self.store.get_flow(flow_id)?;
         let wf = parse_workflow_yaml(&flow.workflow_yaml)?;
-        Ok(self.vault.check_deliverable_completeness(
+        let mut chk = self.vault.check_deliverable_completeness(
             flow_id,
             &wf,
             target_node,
             check_integrity,
-        )?)
+        )?;
+        if let Some(nk) = target_node {
+            chk.stale_verifications = self.check_node_verification_staleness(flow_id, nk);
+        }
+        Ok(chk)
     }
 
     /// 编排 Agent 更新工作流状态并刷新 `README.md` / `RESUME.md`。

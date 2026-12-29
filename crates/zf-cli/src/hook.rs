@@ -10,8 +10,11 @@ use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{json, Value};
+use zf_contracts::agent::{ShellMode, WriteScope};
 use zf_contracts::hook_rules::{
-    evaluate_pre_tool, scan_prompt_injection, PreToolRuleOptions, PreToolVerdict,
+    evaluate_pre_tool, file_tool_all_targets_within_scope, is_file_mutation_tool, is_shell_tool,
+    is_zeroflow_ui_mcp_tool, scan_prompt_injection, shell_is_zf_only_command, PreToolRuleOptions,
+    PreToolVerdict,
 };
 use zf_contracts::ipc::{IpcCommand, IpcEnvelope, IpcResponse};
 use zf_contracts::prompts::{render_prompt, HookAdvisoryVm, PromptTemplate};
@@ -72,6 +75,8 @@ pub struct HookEnvContext {
     pub flow_id: Option<String>,
     pub node_id: Option<String>,
     pub forbidden_write_paths: Vec<String>,
+    pub read_budget_warn: Option<u32>,
+    pub read_budget_max: Option<u32>,
     pub rule_opts: PreToolRuleOptions,
     pub output_format: HookOutputFormat,
 }
@@ -87,7 +92,7 @@ impl HookEnvContext {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from);
         let disallow_native_ask = env_bool("ZF_DISALLOW_NATIVE_ASK", true);
-        let disallow_native_subagent = env_bool("ZF_DISALLOW_NATIVE_SUBAGENT", false);
+        let disallow_native_subagent = env_bool("ZF_DISALLOW_NATIVE_SUBAGENT", true);
         let readonly_zeroflow = env_bool("ZF_READONLY_ZEROFLOW", true);
         let allow_shell = env_bool("ZF_ALLOW_SHELL", true);
         let protect_secrets = env_bool("ZF_PROTECT_SECRETS", true);
@@ -98,16 +103,35 @@ impl HookEnvContext {
         let forbidden_write_paths = parse_forbidden_write_paths_env(
             std::env::var("ZF_FORBIDDEN_WRITE_PATHS").ok().as_deref(),
         );
+        let shell_mode = std::env::var("ZF_SHELL_MODE")
+            .ok()
+            .as_deref()
+            .and_then(ShellMode::from_env_str);
+        let write_scope = std::env::var("ZF_WRITE_SCOPE")
+            .ok()
+            .as_deref()
+            .and_then(WriteScope::from_env_str);
+        let allowed_write_paths = parse_forbidden_write_paths_env(
+            std::env::var("ZF_WRITE_PATHS").ok().as_deref(),
+        );
+        let read_budget_warn = std::env::var("ZF_READ_BUDGET_WARN")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let read_budget_max = std::env::var("ZF_READ_BUDGET_MAX")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
         let output_format = HookOutputFormat::from_env();
 
         Self {
             socket: socket_override.or_else(|| std::env::var("ZF_SOCKET").ok()),
             token: token_override.or_else(|| std::env::var("ZF_RUN_TOKEN").ok()),
             workspace_root: workspace_root.clone(),
-            stage_dir,
+            stage_dir: stage_dir.clone(),
             flow_id: std::env::var("ZF_FLOW_ID").ok(),
             node_id: std::env::var("ZF_NODE_ID").ok(),
             forbidden_write_paths: forbidden_write_paths.clone(),
+            read_budget_warn,
+            read_budget_max,
             rule_opts: PreToolRuleOptions {
                 workspace_root,
                 disallow_native_ask,
@@ -117,6 +141,10 @@ impl HookEnvContext {
                 zf_bin,
                 protect_secrets,
                 forbidden_write_paths,
+                shell_mode,
+                write_scope,
+                stage_dir,
+                allowed_write_paths,
             },
             output_format,
         }
@@ -243,6 +271,29 @@ async fn handle_pre_tool(payload: &Value, env: &HookEnvContext) -> Value {
         evaluate_pre_tool(tool_name, &arguments_json, &env.rule_opts)
     {
         return format_pre_tool_deny(env.output_format, &reason);
+    }
+
+    // 1b. 探索/读取预算硬上限（始终豁免 zeroflow-ui MCP、zf CLI 与写入 $ZF_STAGE_DIR 草稿）
+    if let Some(max_calls) = env.read_budget_max {
+        if let Some(stage_dir) = env.stage_dir.as_deref() {
+            if !is_budget_exempt_tool(
+                tool_name,
+                &arguments_json,
+                env.workspace_root.as_deref(),
+                Some(stage_dir),
+                env.rule_opts.zf_bin.as_deref(),
+            ) {
+                let count = read_explore_counter(stage_dir);
+                if count >= max_calls {
+                    return format_pre_tool_deny(
+                        env.output_format,
+                        &format!(
+                            "当前节点已达到探索预算上限（{count}/{max_calls}），禁止继续非收口探索工具调用。请立即汇总已有证据写入 `$ZF_STAGE_DIR` 并执行 `zf node finish` 收口。"
+                        ),
+                    );
+                }
+            }
+        }
     }
 
     // 2. 可选同步咨询宿主 IPC（执行 ZPF `zeroflow:hook` 扩展插件策略与 flow security_floor）
@@ -517,6 +568,53 @@ async fn handle_post_tool(payload: &Value, env: &HookEnvContext) -> Value {
         advisories.push(msg);
     }
 
+    // 提取简要输入（Shell 命令或目标文件路径，供被动客观证据捕获）
+    let input_val = first_non_null_value(
+        payload,
+        &["tool_input", "toolInput", "args", "arguments", "input"],
+    );
+    let input_preview = extract_input_preview(tool_name, input_val, file_path);
+
+    // 2b. 探索预算计数与预警（始终豁免 zeroflow-ui MCP、zf CLI 与写 $ZF_STAGE_DIR）
+    if env.read_budget_warn.is_some() || env.read_budget_max.is_some() {
+        if let Some(stage_dir) = env.stage_dir.as_deref() {
+            let args_str = input_val
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_else(|| payload.to_string());
+            if !is_budget_exempt_tool(
+                tool_name,
+                &args_str,
+                env.workspace_root.as_deref(),
+                Some(stage_dir),
+                env.rule_opts.zf_bin.as_deref(),
+            ) {
+                let next = bump_explore_counter(stage_dir);
+                if let Some(warn_at) = env.read_budget_warn {
+                    if next == warn_at || (next > warn_at && (next - warn_at) % 5 == 0) {
+                        let detail = match env.read_budget_max {
+                            Some(max_c) => format!("当前已执行 {next} 次探索调用（提醒 {warn_at} / 上限 {max_c}）"),
+                            None => format!("当前已执行 {next} 次探索调用（提醒阈值 {warn_at}）"),
+                        };
+                        advisories.push(
+                            render_prompt(
+                                PromptTemplate::HookAdvisories,
+                                &HookAdvisoryVm {
+                                    kind: "hook_read_budget_warning".into(),
+                                    detail,
+                                    ..Default::default()
+                                },
+                            )
+                            .text,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     if let (Some(sock), Some(tok)) = (&env.socket, &env.token) {
         let req = IpcEnvelope {
             token: tok.clone(),
@@ -529,10 +627,38 @@ async fn handle_post_tool(payload: &Value, env: &HookEnvContext) -> Value {
                 } else {
                     output_preview
                 },
+                input_preview,
             },
         };
-        let _ =
-            tokio::time::timeout(Duration::from_millis(1200), send_ipc_request(sock, &req)).await;
+        if let Ok(Ok(IpcResponse::Ok { data })) =
+            tokio::time::timeout(Duration::from_millis(1200), send_ipc_request(sock, &req)).await
+        {
+            if let Some(action) = data.get("doom_loop_action").and_then(|v| v.as_str()) {
+                let reason = data
+                    .get("doom_loop_reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("检测到循环异常");
+                let kind = match action {
+                    "warn" => Some("hook_doom_loop_warn"),
+                    "reset" => Some("hook_doom_loop_reset"),
+                    "circuit_break" => Some("hook_doom_loop_circuit_break"),
+                    _ => None,
+                };
+                if let Some(k) = kind {
+                    advisories.push(
+                        render_prompt(
+                            PromptTemplate::HookAdvisories,
+                            &HookAdvisoryVm {
+                                kind: k.into(),
+                                detail: reason.to_string(),
+                                ..Default::default()
+                            },
+                        )
+                        .text,
+                    );
+                }
+            }
+        }
     }
 
     if !advisories.is_empty() {
@@ -555,6 +681,89 @@ pub fn format_post_tool_alert(format: HookOutputFormat, alert: &str) -> Value {
             }
         }),
     }
+}
+
+fn is_budget_exempt_tool(
+    tool_name: &str,
+    arguments_json: &str,
+    workspace_root: Option<&Path>,
+    stage_dir: Option<&Path>,
+    zf_bin: Option<&str>,
+) -> bool {
+    if is_zeroflow_ui_mcp_tool(tool_name) {
+        return true;
+    }
+    if is_shell_tool(tool_name) {
+        let cmd_opt = serde_json::from_str::<Value>(arguments_json)
+            .ok()
+            .and_then(|v| {
+                v.get("command")
+                    .or_else(|| v.get("cmd"))
+                    .and_then(|s| s.as_str())
+                    .map(ToString::to_string)
+            });
+        if cmd_opt.is_some_and(|c| shell_is_zf_only_command(&c, zf_bin)) {
+            return true;
+        }
+    }
+    if is_file_mutation_tool(tool_name) {
+        if let Some(stage) = stage_dir {
+            if file_tool_all_targets_within_scope(
+                arguments_json,
+                workspace_root,
+                Some(stage),
+                &[],
+                true,
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn read_explore_counter(stage_dir: &Path) -> u32 {
+    std::fs::read_to_string(stage_dir.join(".zf-explore-calls"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+fn bump_explore_counter(stage_dir: &Path) -> u32 {
+    let next = read_explore_counter(stage_dir).saturating_add(1);
+    let _ = std::fs::write(stage_dir.join(".zf-explore-calls"), next.to_string());
+    next
+}
+
+fn extract_input_preview(
+    tool_name: &str,
+    input_val: Option<&Value>,
+    file_path_hint: Option<&str>,
+) -> Option<String> {
+    if is_shell_tool(tool_name) {
+        if let Some(v) = input_val {
+            if let Some(cmd) = v
+                .get("command")
+                .or_else(|| v.get("cmd"))
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(cmd.chars().take(300).collect());
+            }
+        }
+    }
+    if let Some(fp) = file_path_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(fp.chars().take(300).collect());
+    }
+    if let Some(v) = input_val {
+        for key in ["file_path", "path", "target_file", "target_path", "TargetFile", "Path"] {
+            if let Some(s) = v.get(key).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(s.chars().take(300).collect());
+            }
+        }
+    }
+    None
 }
 
 fn check_context_pressure(payload: &Value, stage_dir: Option<&Path>) -> Option<String> {
@@ -646,6 +855,8 @@ mod tests {
             flow_id: Some("f1".into()),
             node_id: Some("n1".into()),
             forbidden_write_paths: Vec::new(),
+            read_budget_warn: None,
+            read_budget_max: None,
             rule_opts: PreToolRuleOptions {
                 workspace_root: Some(PathBuf::from("/ws")),
                 disallow_native_ask: true,
@@ -655,6 +866,7 @@ mod tests {
                 zf_bin: None,
                 protect_secrets: true,
                 forbidden_write_paths: Vec::new(),
+                ..Default::default()
             },
             output_format: HookOutputFormat::Nested,
         }
@@ -1075,5 +1287,93 @@ mod tests {
         )
         .await;
         assert_eq!(allow_src, json!({}));
+    }
+
+    #[tokio::test]
+    async fn read_budget_warns_blocks_explore_and_exempts_zf_and_stage_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stage = tmp.path().join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+
+        let env = HookEnvContext {
+            socket: None,
+            token: None,
+            workspace_root: Some(tmp.path().to_path_buf()),
+            stage_dir: Some(stage.clone()),
+            flow_id: Some("f1".into()),
+            node_id: Some("intake".into()),
+            forbidden_write_paths: Vec::new(),
+            read_budget_warn: Some(2),
+            read_budget_max: Some(3),
+            rule_opts: PreToolRuleOptions {
+                workspace_root: Some(tmp.path().to_path_buf()),
+                stage_dir: Some(stage.clone()),
+                write_scope: Some(WriteScope::StageOnly),
+                shell_mode: Some(ShellMode::Readonly),
+                ..Default::default()
+            },
+            output_format: HookOutputFormat::Nested,
+        };
+
+        // 第 1 次探索：无预警
+        let p1 = execute_hook_event(
+            HookEventKind::PostTool,
+            r#"{"tool_name":"Read","tool_input":{"file_path":"a.md"},"output":"ok"}"#,
+            &env,
+        )
+        .await;
+        assert!(p1.get("hookSpecificOutput").is_none());
+
+        // 第 2 次探索：命中 warn_at=2
+        let p2 = execute_hook_event(
+            HookEventKind::PostTool,
+            r#"{"tool_name":"Read","tool_input":{"file_path":"b.md"},"output":"ok"}"#,
+            &env,
+        )
+        .await;
+        assert!(p2["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("")
+            .contains("探索预算"));
+
+        // 第 3 次探索：达到上限 3
+        let _ = execute_hook_event(
+            HookEventKind::PostTool,
+            r#"{"tool_name":"Read","tool_input":{"file_path":"c.md"},"output":"ok"}"#,
+            &env,
+        )
+        .await;
+
+        // 达到上限后继续探索工具必须被拦截
+        let deny_read = execute_hook_event(
+            HookEventKind::PreTool,
+            r#"{"tool_name":"Read","tool_input":{"file_path":"d.md"}}"#,
+            &env,
+        )
+        .await;
+        assert_eq!(
+            deny_read["hookSpecificOutput"]["permissionDecision"].as_str(),
+            Some("deny")
+        );
+
+        // zf CLI 与写入 $ZF_STAGE_DIR 始终豁免，确保可以正常收口
+        let allow_zf = execute_hook_event(
+            HookEventKind::PreTool,
+            r#"{"tool_name":"Bash","tool_input":{"command":"zf node finish --output next --summary done"}}"#,
+            &env,
+        )
+        .await;
+        assert_eq!(allow_zf, json!({}));
+
+        let allow_stage = execute_hook_event(
+            HookEventKind::PreTool,
+            &format!(
+                r#"{{"tool_name":"Write","tool_input":{{"file_path":"{}/draft.md","content":"done"}}}}"#,
+                stage.display()
+            ),
+            &env,
+        )
+        .await;
+        assert_eq!(allow_stage, json!({}));
     }
 }

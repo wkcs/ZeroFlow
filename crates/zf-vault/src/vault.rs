@@ -14,6 +14,10 @@ use zf_contracts::model::{
     ArtifactType, CommentSeverity, DevTraceSpan, HandoffPacket, HandoffSignalKind,
     InlineCommentThread, ThreadStatus,
 };
+use zf_contracts::verifier::{
+    detect_stale_verification_artifacts, ArtifactDigestRef, NodeVerificationDeliverable,
+    PassiveEvidenceSummary, VerifierRunStatus, VerifierSpec,
+};
 use zf_contracts::plan::extract_plan_from_markdown;
 use zf_store::{ArtifactVersionRecord, Store, StoreError};
 
@@ -161,6 +165,12 @@ pub struct NodeCompletionDeliverable {
     /// 领域无关的跨节点结构化交接包（随完成件持久化，供下游直连注入）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<HandoffPacket>,
+    /// 本次收口执行的 L1~L3 晚绑定验证门禁结果快照（无门禁时为空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<NodeVerificationDeliverable>,
+    /// 零配置被动客观证据摘要（即使未配置主动 Verifier 也记录修改后是否跑过校验命令）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passive_evidence: Option<PassiveEvidenceSummary>,
 }
 
 /// 写入人工审核交付件的输入参数。
@@ -197,6 +207,10 @@ pub struct WriteCompletionDeliverableInput {
     pub check: DeliverableCompleteness,
     /// 可选的结构化跨节点交接包。
     pub handoff: Option<HandoffPacket>,
+    /// 可选的晚绑定验证门禁执行报告。
+    pub verification: Option<NodeVerificationDeliverable>,
+    /// 可选的被动客观证据摘要。
+    pub passive_evidence: Option<PassiveEvidenceSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,6 +261,9 @@ pub struct DeliverableCompleteness {
     pub child_node_checks: Vec<ChildNodeCheckItem>,
     #[serde(default)]
     pub inherited_from_nodes: Vec<String>,
+    /// 已落盘验证报告因交付件版本或哈希变更而过期的 `artifact_key` 列表。
+    #[serde(default)]
+    pub stale_verifications: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1289,6 +1306,7 @@ impl ArtifactVault {
             review_checks,
             child_node_checks,
             inherited_from_nodes,
+            stale_verifications: Vec::new(),
         })
     }
 
@@ -1471,6 +1489,8 @@ impl ArtifactVault {
             generated_by: "zf-cli".into(),
             generated_at: generated_at.clone(),
             handoff: input.handoff.clone(),
+            verification: input.verification.clone(),
+            passive_evidence: input.passive_evidence.clone(),
         };
 
         let mut md = String::new();
@@ -1688,6 +1708,52 @@ impl ArtifactVault {
             }
         }
 
+        if let Some(ver) = &deliverable.verification {
+            md.push_str("\n## 7. 晚绑定验证门禁结果\n");
+            md.push_str(&format!(
+                "- 综合结论：{}\n",
+                if ver.passed { "通过" } else { "未通过" }
+            ));
+            for r in &ver.results {
+                let status = match r.status {
+                    VerifierRunStatus::Passed => "passed",
+                    VerifierRunStatus::Failed => "failed",
+                    VerifierRunStatus::Skipped => "skipped",
+                    VerifierRunStatus::Rejected => "rejected",
+                };
+                md.push_str(&format!(
+                    "- `{}` (`{}`, {}ms): `{}` — {}\n",
+                    r.id, r.kind_label, r.duration_ms, status, r.message
+                ));
+            }
+        }
+
+        if let Some(pe) = &deliverable.passive_evidence {
+            md.push_str("\n## 8. 被动客观证据摘要\n");
+            md.push_str(&format!(
+                "- 业务修改类工具调用次数：{}\n",
+                pe.mutation_tool_calls
+            ));
+            md.push_str(&format!(
+                "- 修改后是否执行过校验命令：{}\n",
+                if pe.post_mutation_checks_run {
+                    "是"
+                } else {
+                    "否（未验证变更告警）"
+                }
+            ));
+            if !pe.post_mutation_commands.is_empty() {
+                md.push_str("- 修改后执行命令：\n");
+                for cmd in &pe.post_mutation_commands {
+                    md.push_str(&format!(
+                        "  - `{}`（{}）\n",
+                        cmd.command,
+                        if cmd.is_error { "error" } else { "ok" }
+                    ));
+                }
+            }
+        }
+
         let json_bytes = serde_json::to_vec_pretty(&deliverable)
             .map_err(|e| VaultError::Validation(format!("序列化完成交付件失败: {e}")))?;
         self.write_managed_file(&input.flow_id, &md_rel, md.as_bytes())?;
@@ -1708,6 +1774,89 @@ impl ArtifactVault {
             .or_else(|_| fs::read_to_string(self.flow_dir(flow_id).join(&json_rel)))
             .ok()?;
         serde_json::from_str(&raw).ok()
+    }
+
+    /// 持久化运行期 L3 动态挂载的验证门禁至 `<node_dir>/.zf-verify/runtime-verifiers.json`。
+    pub fn save_runtime_verifiers(
+        &self,
+        flow_id: &str,
+        dir_rel_path: &str,
+        verifiers: &[VerifierSpec],
+        replace: bool,
+    ) -> Result<Vec<VerifierSpec>, VaultError> {
+        let dir_rel = dir_rel_path.trim_end_matches('/');
+        let rel = format!("{dir_rel}/.zf-verify/runtime-verifiers.json");
+        let mut merged = if replace {
+            Vec::new()
+        } else {
+            self.load_runtime_verifiers(flow_id, dir_rel_path)
+        };
+        for v in verifiers {
+            if let Some(pos) = merged.iter().position(|e| e.id == v.id) {
+                merged[pos] = v.clone();
+            } else {
+                merged.push(v.clone());
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(&merged)
+            .map_err(|e| VaultError::Validation(format!("序列化运行期验证门禁失败: {e}")))?;
+        self.write_managed_file(flow_id, &rel, &bytes)?;
+        Ok(merged)
+    }
+
+    /// 读取指定节点通过运行期挂载的 L3 验证门禁清单。
+    pub fn load_runtime_verifiers(&self, flow_id: &str, dir_rel_path: &str) -> Vec<VerifierSpec> {
+        let dir_rel = dir_rel_path.trim_end_matches('/');
+        let rel = format!("{dir_rel}/.zf-verify/runtime-verifiers.json");
+        let raw = fs::read_to_string(self.truth_flow_dir(flow_id).join(&rel))
+            .or_else(|_| fs::read_to_string(self.flow_dir(flow_id).join(&rel)))
+            .ok();
+        raw.and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// 持久化节点验证报告至 `<node_dir>/.zf-verify/verification.latest.json` 与按 attempt 归档的快照。
+    pub fn write_node_verification_deliverable(
+        &self,
+        flow_id: &str,
+        dir_rel_path: &str,
+        report: &mut NodeVerificationDeliverable,
+    ) -> Result<String, VaultError> {
+        let dir_rel = dir_rel_path.trim_end_matches('/');
+        let latest_rel = format!("{dir_rel}/.zf-verify/verification.latest.json");
+        let attempt_rel = format!(
+            "{dir_rel}/.zf-verify/verification.a{}.json",
+            report.attempt.max(1)
+        );
+        report.relative_path = latest_rel.clone();
+        let bytes = serde_json::to_vec_pretty(report)
+            .map_err(|e| VaultError::Validation(format!("序列化验证报告失败: {e}")))?;
+        self.write_managed_file(flow_id, &attempt_rel, &bytes)?;
+        self.write_managed_file(flow_id, &latest_rel, &bytes)?;
+        Ok(latest_rel)
+    }
+
+    /// 读取节点最近一次落盘的验证报告。
+    pub fn read_latest_node_verification(
+        &self,
+        flow_id: &str,
+        dir_rel_path: &str,
+    ) -> Option<NodeVerificationDeliverable> {
+        let dir_rel = dir_rel_path.trim_end_matches('/');
+        let rel = format!("{dir_rel}/.zf-verify/verification.latest.json");
+        let raw = fs::read_to_string(self.truth_flow_dir(flow_id).join(&rel))
+            .or_else(|_| fs::read_to_string(self.flow_dir(flow_id).join(&rel)))
+            .ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    /// 对比已落盘验证报告与当前交付件集合，返回版本/哈希已变化（stale）的 `artifact_key`。
+    pub fn is_verification_stale(
+        &self,
+        report: &NodeVerificationDeliverable,
+        current_digests: &BTreeMap<String, ArtifactDigestRef>,
+    ) -> Vec<String> {
+        detect_stale_verification_artifacts(report, current_digests)
     }
 
     /// 打包并归档指定工作流目录（含 `flow.yaml`、`README.md`、`RESUME.md`、`events.jsonl` 与全部交付件/版本快照）
@@ -3019,6 +3168,8 @@ edges:
                 routed_targets: vec!["end".into()],
                 check: chk,
                 handoff: Some(pkt.clone()),
+                verification: None,
+                passive_evidence: None,
             })
             .unwrap();
         let loaded = vault

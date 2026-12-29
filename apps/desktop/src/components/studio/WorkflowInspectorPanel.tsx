@@ -952,7 +952,7 @@ export function WorkflowInspectorPanel({
   const securityFloor = {
     readonly_zeroflow: true,
     disallow_native_ask: true,
-    disallow_native_subagent: Boolean(rawSecurityFloor?.disallow_native_subagent),
+    disallow_native_subagent: rawSecurityFloor?.disallow_native_subagent ?? true,
     allow_orchestrator_patch: Boolean(rawSecurityFloor?.allow_orchestrator_patch),
     require_approval_for_patch: rawSecurityFloor?.require_approval_for_patch ?? true,
     protect_secrets: rawSecurityFloor?.protect_secrets ?? true,
@@ -1044,7 +1044,7 @@ export function WorkflowInspectorPanel({
         ...cur,
         readonly_zeroflow: true,
         disallow_native_ask: true,
-        disallow_native_subagent: Boolean(cur.disallow_native_subagent),
+        disallow_native_subagent: cur.disallow_native_subagent ?? true,
         allow_orchestrator_patch: Boolean(cur.allow_orchestrator_patch),
         require_approval_for_patch: cur.require_approval_for_patch ?? true,
         protect_secrets: cur.protect_secrets ?? true,

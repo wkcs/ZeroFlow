@@ -172,13 +172,14 @@ nodes:
             .unwrap();
         assert!(matches!(dec, HookDecision::Deny(_)), "{banned} 必须被禁止");
     }
-    for allowed_subagent in ["Agent", "Task", "spawn_agent", "create_subagent"] {
+    // v7.0 起默认开启 disallow_native_subagent=true，原生子代理工具必须被拦截
+    for banned_subagent in ["Agent", "Task", "spawn_agent", "create_subagent"] {
         let dec = hook
             .before_tool(
                 hctx.clone(),
                 ToolInvocation {
-                    call_id: format!("allow-{allowed_subagent}"),
-                    tool_name: allowed_subagent.into(),
+                    call_id: format!("ban-{banned_subagent}"),
+                    tool_name: banned_subagent.into(),
                     arguments_json: "{}".into(),
                 },
                 InvokeOpts::default(),
@@ -186,8 +187,8 @@ nodes:
             .await
             .unwrap();
         assert!(
-            matches!(dec, HookDecision::Allow),
-            "{allowed_subagent} 已取消子代理限制，应放行"
+            matches!(dec, HookDecision::Deny(_)),
+            "{banned_subagent} 在 v7.0 默认策略下应被拦截"
         );
     }
 

@@ -458,7 +458,24 @@ fn build_tool_policy(
     if !spec.eff.tools_policy.allow_shell {
         disallowed_tools.retain(|t| !matches!(t.as_str(), "Bash" | "PowerShell" | "shell"));
     }
-    if !spec.eff.tools_policy.allow_file_write {
+    let shell_mode = if !spec.eff.tools_policy.allow_shell
+        && spec.eff.capabilities.shell_mode == zf_contracts::agent::ShellMode::Full
+    {
+        zf_contracts::agent::ShellMode::ZfOnly
+    } else {
+        spec.eff.capabilities.shell_mode
+    };
+    let write_scope = spec.eff.capabilities.write_scope;
+    // ShellMode::None 彻底禁用 Shell；ZfOnly 保留 Bash(zf *) 白名单；Readonly/Isolated/Full 放行并由 Hook 约束
+    if shell_mode == zf_contracts::agent::ShellMode::None {
+        for sh in ["Bash", "PowerShell", "shell"] {
+            if !disallowed_tools.iter().any(|t| t == sh) {
+                disallowed_tools.push(sh.to_string());
+            }
+        }
+    }
+    // 仅 WriteScope::None 禁用写工具；StageOnly / ScopedPaths 保持可用，由 PreToolUse Hook 执行路径边界锁（根治 D-08）
+    if write_scope == zf_contracts::agent::WriteScope::None || !spec.eff.tools_policy.allow_file_write {
         for wr in ["Write", "Edit", "NotebookEdit"] {
             if !disallowed_tools.iter().any(|t| t == wr) {
                 disallowed_tools.push(wr.to_string());
@@ -503,7 +520,7 @@ fn build_tool_policy(
                 allowed_tools.push(tool.to_string());
             }
         }
-    } else {
+    } else if shell_mode == zf_contracts::agent::ShellMode::ZfOnly {
         allowed_tools.push("Bash(zf *)".to_string());
         if Path::new(zf_bin).is_absolute() {
             let norm_bin = zf_bin.replace('\\', "/");
@@ -643,6 +660,40 @@ fn build_merged_env(
         }
         .into(),
     );
+    let effective_shell_mode = if !spec.eff.tools_policy.allow_shell
+        && spec.eff.capabilities.shell_mode == zf_contracts::agent::ShellMode::Full
+    {
+        zf_contracts::agent::ShellMode::ZfOnly
+    } else {
+        spec.eff.capabilities.shell_mode
+    };
+    merged_env.insert("ZF_SHELL_MODE".into(), effective_shell_mode.as_str().into());
+    merged_env.insert(
+        "ZF_WRITE_SCOPE".into(),
+        spec.eff.capabilities.write_scope.as_str().into(),
+    );
+    if !spec.eff.capabilities.write_paths.is_empty() {
+        if let Ok(encoded) = serde_json::to_string(&spec.eff.capabilities.write_paths) {
+            merged_env.insert("ZF_WRITE_PATHS".into(), encoded);
+        }
+    } else {
+        merged_env.remove("ZF_WRITE_PATHS");
+    }
+    if let Some(ref rb) = spec.eff.capabilities.read_budget {
+        if let Some(w) = rb.warn_at {
+            merged_env.insert("ZF_READ_BUDGET_WARN".into(), w.to_string());
+        } else {
+            merged_env.remove("ZF_READ_BUDGET_WARN");
+        }
+        if let Some(m) = rb.max_tool_calls {
+            merged_env.insert("ZF_READ_BUDGET_MAX".into(), m.to_string());
+        } else {
+            merged_env.remove("ZF_READ_BUDGET_MAX");
+        }
+    } else {
+        merged_env.remove("ZF_READ_BUDGET_WARN");
+        merged_env.remove("ZF_READ_BUDGET_MAX");
+    }
     if let Some(rid) = spec.agent_run_id {
         merged_env.insert("ZF_AGENT_RUN_ID".into(), rid.to_string());
     }

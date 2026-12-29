@@ -11,6 +11,8 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent::{ShellMode, WriteScope};
+
 /// 被强制禁用的 Runtime 原生交互提问工具（大小写不敏感）。
 pub const NATIVE_ASK_TOOLS: &[&str] = &[
     "AskUserQuestion",
@@ -20,11 +22,12 @@ pub const NATIVE_ASK_TOOLS: &[&str] = &[
     "ask_human",
 ];
 
-/// Runtime 原生子代理工具（仅当 `disallow_native_subagent == true` 时拦截）。
+/// Runtime 原生子代理工具（v7.0 起默认 `disallow_native_subagent == true` 时拦截）。
 pub const NATIVE_SUBAGENT_TOOLS: &[&str] = &[
     "Agent",
     "Task",
     "spawn_agent",
+    "create_subagent",
     "invoke_subagent",
     "subagent",
 ];
@@ -73,6 +76,8 @@ const FILE_PATH_KEYS: &[&str] = &[
 pub struct PreToolRuleOptions {
     pub workspace_root: Option<PathBuf>,
     pub disallow_native_ask: bool,
+    /// 是否拦截 Runtime 原生子代理工具（v7.0 起默认 `true`）。
+    #[serde(default = "default_true")]
     pub disallow_native_subagent: bool,
     pub readonly_zeroflow: bool,
     /// 为 `false` 时启用细粒度 `zf-only` 词法白名单：仅允许调用 `zf` CLI，拦截任意其他 Shell 命令。
@@ -87,6 +92,18 @@ pub struct PreToolRuleOptions {
     /// 工作流声明的业务工作区内禁止写入/修改/删除的相对路径前缀清单。
     #[serde(default)]
     pub forbidden_write_paths: Vec<String>,
+    /// 正交 Shell 执行模式（未显式设置时按 `allow_shell` 回退为 `Full` / `ZfOnly`）。
+    #[serde(default)]
+    pub shell_mode: Option<ShellMode>,
+    /// 正交文件写入作用域（未显式设置时按 `Workspace` 处理）。
+    #[serde(default)]
+    pub write_scope: Option<WriteScope>,
+    /// 当前节点 `$ZF_STAGE_DIR` 暂存目录（用于 `StageOnly` / `ScopedPaths` 放行）。
+    #[serde(default)]
+    pub stage_dir: Option<PathBuf>,
+    /// `WriteScope::ScopedPaths` 下允许修改的相对路径前缀列表。
+    #[serde(default)]
+    pub allowed_write_paths: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -98,12 +115,16 @@ impl Default for PreToolRuleOptions {
         Self {
             workspace_root: None,
             disallow_native_ask: true,
-            disallow_native_subagent: false,
+            disallow_native_subagent: true,
             readonly_zeroflow: true,
             allow_shell: true,
             zf_bin: None,
             protect_secrets: true,
             forbidden_write_paths: Vec::new(),
+            shell_mode: None,
+            write_scope: None,
+            stage_dir: None,
+            allowed_write_paths: Vec::new(),
         }
     }
 }
@@ -144,17 +165,85 @@ pub fn evaluate_pre_tool(
         ));
     }
 
-    // 3. `allow_shell: false` 细粒度 `zf-only` 白名单：允许安全调用 zf CLI，拦截其余所有 Shell 命令
-    if !opts.allow_shell && is_shell_tool(trimmed_tool) {
-        match extract_shell_command(arguments_json) {
-            Some(cmd) if shell_is_zf_only_command(&cmd, opts.zf_bin.as_deref()) => {
-                // 允许执行，继续走后续 `.zeroflow/` 只读保护校验
-            }
-            _ => {
+    // 3. 正交 Shell 物理能力锁（none / zf_only / readonly）
+    let effective_shell_mode = opts.shell_mode.unwrap_or(if opts.allow_shell {
+        ShellMode::Full
+    } else {
+        ShellMode::ZfOnly
+    });
+    if is_shell_tool(trimmed_tool) {
+        match effective_shell_mode {
+            ShellMode::None => {
                 return PreToolVerdict::Deny(
-                    "当前 Agent 处于受限 zf-only 模式（allow_shell=false），仅允许调用单条 `zf` CLI 命令（支持单引号 heredoc `<< 'EOF'` 传入 --stdin，禁止管道/链式/命令替换/重定向）。".into(),
+                    "当前节点能力策略为 `shell_mode=none`，禁止调用任何 Shell 工具。".into(),
                 );
             }
+            ShellMode::ZfOnly => {
+                match extract_shell_command(arguments_json) {
+                    Some(cmd) if shell_is_zf_only_command(&cmd, opts.zf_bin.as_deref()) => {
+                        // 允许执行，继续走后续 `.zeroflow/` 只读保护校验
+                    }
+                    _ => {
+                        return PreToolVerdict::Deny(
+                            "当前 Agent 处于受限 zf-only 模式（allow_shell=false），仅允许调用单条 `zf` CLI 命令（支持单引号 heredoc `<< 'EOF'` 传入 --stdin，禁止管道/链式/命令替换/重定向）。".into(),
+                        );
+                    }
+                }
+            }
+            ShellMode::Readonly => match extract_shell_command(arguments_json) {
+                Some(cmd) if shell_is_readonly_command(&cmd, opts.zf_bin.as_deref()) => {
+                    // 允许执行，继续走后续保护校验
+                }
+                _ => {
+                    return PreToolVerdict::Deny(
+                        "当前节点处于只读 Shell 模式（`shell_mode=readonly`），仅允许 `zf` CLI 与只读查看命令（如 ls/cat/head/tail/rg/grep/find/git status|log|diff），禁止写入重定向、修改文件或执行构建/脚本命令。".into(),
+                    );
+                }
+            },
+            ShellMode::Isolated | ShellMode::Full => {}
+        }
+    }
+
+    // 3b. 正交文件写入作用域物理锁（none / stage_only / scoped_paths）
+    if !is_shell_tool(trimmed_tool) && is_file_mutation_tool(trimmed_tool) {
+        match opts.write_scope.unwrap_or(WriteScope::Workspace) {
+            WriteScope::None => {
+                return PreToolVerdict::Deny(
+                    "当前节点能力策略为 `write_scope=none`，禁止直接调用任何文件写入或编辑工具。".into(),
+                );
+            }
+            WriteScope::StageOnly => {
+                if !file_tool_all_targets_within_scope(
+                    arguments_json,
+                    opts.workspace_root.as_deref(),
+                    opts.stage_dir.as_deref(),
+                    &[],
+                    true,
+                ) {
+                    return PreToolVerdict::Deny(
+                        "当前节点处于 `write_scope=stage_only` 模式，仅允许写入 `$ZF_STAGE_DIR` 暂存目录！请将中间产物写入 `$ZF_STAGE_DIR` 并通过 `zf artifact register` 正式登记。".into(),
+                    );
+                }
+            }
+            WriteScope::ScopedPaths => {
+                if !file_tool_all_targets_within_scope(
+                    arguments_json,
+                    opts.workspace_root.as_deref(),
+                    opts.stage_dir.as_deref(),
+                    &opts.allowed_write_paths,
+                    false,
+                ) {
+                    let scope_desc = if opts.allowed_write_paths.is_empty() {
+                        "（未配置任何业务允许前缀，当前仅可写 $ZF_STAGE_DIR）".to_string()
+                    } else {
+                        format!("{:?}", opts.allowed_write_paths)
+                    };
+                    return PreToolVerdict::Deny(format!(
+                        "当前节点处于 `write_scope=scoped_paths` 模式，目标路径超出允许写入范围 {scope_desc}（亦允许写入 `$ZF_STAGE_DIR`）。"
+                    ));
+                }
+            }
+            WriteScope::Isolated | WriteScope::Workspace => {}
         }
     }
 
@@ -171,9 +260,21 @@ pub fn evaluate_pre_tool(
         } else if is_file_mutation_tool(trimmed_tool)
             && file_tool_targets_zeroflow(arguments_json, opts.workspace_root.as_deref())
         {
-            return PreToolVerdict::Deny(
-                "`.zeroflow` 对所有 AI 严格只读，禁止直接写入或编辑其中文件！请改用 `zf artifact register`（传 `--content`、`--stdin` 或先写入 `$ZF_STAGE_DIR`）。".into(),
-            );
+            // 若所有目标路径均精确落在宿主分配的 stage_dir 内，豁免 readonly_zeroflow 拦截
+            let inside_stage = opts.stage_dir.as_deref().is_some_and(|stage| {
+                file_tool_all_targets_within_scope(
+                    arguments_json,
+                    opts.workspace_root.as_deref(),
+                    Some(stage),
+                    &[],
+                    true,
+                )
+            });
+            if !inside_stage {
+                return PreToolVerdict::Deny(
+                    "`.zeroflow` 对所有 AI 严格只读，禁止直接写入或编辑其中文件！请改用 `zf artifact register`（传 `--content`、`--stdin` 或先写入 `$ZF_STAGE_DIR`）。".into(),
+                );
+            }
         }
     }
 
@@ -384,6 +485,356 @@ pub fn shell_is_zf_only_command(command: &str, zf_bin: Option<&str>) -> bool {
         }
     }
     false
+}
+
+/// 严格只读 Shell 词法白名单（供 `shell_mode=readonly` 与 L3 动态命令安全检查复用）。
+///
+/// 规则：
+/// 1. 单条合法 `zf` 命令（含单引号 heredoc）直接放行；
+/// 2. 拒绝换行、命令替换 `$(...)`、反引号、输出重定向 `>`/`>>`、子 shell `(...)`、未闭合引号；
+/// 3. 按引号外 `|`、`&&`、`||` 拆分每个子段，跳过安全 `KEY=VAL` 前缀后，首命令必须属于只读白名单；
+/// 4. 对 `find`、`sed`、`git` 施加参数级防写入校验。
+pub fn shell_is_readonly_command(command: &str, zf_bin: Option<&str>) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if shell_is_zf_only_command(trimmed, zf_bin) {
+        return true;
+    }
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
+    }
+
+    // 拆分引号外管道/逻辑连接符并拦截危险元字符
+    let bytes = trimmed.as_bytes();
+    let mut segments: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && !in_single {
+            if i + 1 >= bytes.len() {
+                return false;
+            }
+            let rest = &trimmed[i + 1..];
+            let ch = rest.chars().next().unwrap();
+            cur.push('\\');
+            cur.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            cur.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            cur.push('"');
+            i += 1;
+            continue;
+        }
+        if !in_single && (b == b'`' || (b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(')) {
+            return false;
+        }
+        if !in_single && !in_double {
+            // 禁止重定向、子 shell 与后台执行/分号拼接
+            if matches!(b, b'>' | b'<' | b';' | b'(' | b')') {
+                return false;
+            }
+            if b == b'|' {
+                segments.push(cur.trim().to_string());
+                cur.clear();
+                if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'&' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                    segments.push(cur.trim().to_string());
+                    cur.clear();
+                    i += 2;
+                    continue;
+                }
+                return false;
+            }
+        }
+        let ch = trimmed[i..].chars().next().unwrap();
+        cur.push(ch);
+        i += ch.len_utf8();
+    }
+    if in_single || in_double {
+        return false;
+    }
+    if !cur.trim().is_empty() {
+        segments.push(cur.trim().to_string());
+    }
+    if segments.is_empty() {
+        return false;
+    }
+
+    for seg in &segments {
+        if seg.is_empty() || !readonly_segment_allowed(seg, zf_bin) {
+            return false;
+        }
+    }
+    true
+}
+
+fn readonly_segment_allowed(seg: &str, zf_bin: Option<&str>) -> bool {
+    let tokens = tokenize_shell_segment(seg);
+    let mut start_idx = 0usize;
+    while start_idx < tokens.len() {
+        let tok = &tokens[start_idx];
+        if let Some((k, _)) = tok.split_once('=') {
+            if !k.is_empty()
+                && !tok.starts_with('-')
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !k.starts_with(|c: char| c.is_ascii_digit())
+            {
+                start_idx += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    let Some(raw_cmd) = tokens.get(start_idx) else {
+        return false;
+    };
+    let args = &tokens[start_idx + 1..];
+    let norm_cmd = raw_cmd.trim().replace('\\', "/");
+    if norm_cmd == "zf" || norm_cmd.eq_ignore_ascii_case("zf.exe") {
+        return true;
+    }
+    if let Some(bin) = zf_bin.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm_bin = bin.replace('\\', "/");
+        if norm_cmd == norm_bin {
+            return true;
+        }
+        #[cfg(windows)]
+        if norm_cmd.eq_ignore_ascii_case(&norm_bin) {
+            return true;
+        }
+    }
+
+    let base = norm_cmd
+        .rsplit('/')
+        .next()
+        .unwrap_or(&norm_cmd)
+        .to_ascii_lowercase();
+    let base = base.strip_suffix(".exe").unwrap_or(&base);
+
+    const SAFE_READONLY_CMDS: &[&str] = &[
+        "ls", "dir", "pwd", "which", "where", "type", "cat", "head", "tail", "wc", "stat", "file",
+        "tree", "rg", "grep", "egrep", "fgrep", "fd", "du", "df", "realpath", "readlink",
+        "dirname", "basename", "echo", "printf", "tr", "cut", "sort", "uniq", "jq", "yq", "nl",
+        "less", "more", "diff", "cmp", "md5sum", "sha256sum", "shasum", "test", "[", "true",
+        "false",
+    ];
+    if SAFE_READONLY_CMDS.contains(&base) {
+        return true;
+    }
+    if base == "find" {
+        return !args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fprint" | "-fprintf" | "-fls"
+            )
+        });
+    }
+    if base == "sed" {
+        return !args.iter().any(|a| {
+            a == "-i"
+                || a == "-I"
+                || a == "--in-place"
+                || a.starts_with("-i")
+                || a.starts_with("-I")
+                || a.starts_with("--in-place=")
+                || a.contains("w ")
+                || a.ends_with('w')
+        });
+    }
+    if base == "git" {
+        return git_readonly_args_allowed(args);
+    }
+    false
+}
+
+fn git_readonly_args_allowed(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(
+            a,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path"
+        ) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--git-dir=")
+            || a.starts_with("--work-tree=")
+            || a.starts_with("--namespace=")
+            || a.starts_with("--no-pager")
+            || a == "--bare"
+            || a == "-P"
+            || a == "-p"
+        {
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') {
+            return false;
+        }
+        let sub = a.to_ascii_lowercase();
+        let rest = &args[i + 1..];
+        return match sub.as_str() {
+            "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree"
+            | "blame" | "describe" | "shortlog" | "grep" | "merge-base" | "cat-file" => true,
+            "branch" => !rest.iter().any(|r| {
+                matches!(
+                    r.as_str(),
+                    "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "--delete" | "--move" | "--copy"
+                        | "--set-upstream-to" | "-u" | "--unset-upstream" | "--edit-description"
+                )
+            }),
+            "tag" => {
+                rest.is_empty()
+                    || rest.iter().all(|r| {
+                        r == "-l"
+                            || r == "--list"
+                            || r == "-n"
+                            || r == "--sort"
+                            || r.starts_with("--sort=")
+                    })
+            }
+            _ => false,
+        };
+    }
+    false
+}
+
+/// 校验文件写/编辑工具提取出的**所有**目标路径是否全部落在允许作用域内（防越界与 `..` 穿越）。
+/// - `stage_only = true`：仅允许落在 `stage_dir` 内；
+/// - `stage_only = false`：允许落在 `stage_dir` 内，或 `workspace_root` 下任一 `allowed_prefixes` 相对前缀内。
+pub fn file_tool_all_targets_within_scope(
+    args_json: &str,
+    workspace_root: Option<&Path>,
+    stage_dir: Option<&Path>,
+    allowed_prefixes: &[String],
+    stage_only: bool,
+) -> bool {
+    let mut targets = Vec::new();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(args_json) {
+        collect_target_paths(&v, &mut targets);
+    } else if !args_json.trim().is_empty() {
+        targets.push(args_json.trim().to_string());
+    }
+    // 找不到任何目标路径字段时 Fail-Closed，防止未知参数结构绕过
+    if targets.is_empty() {
+        return false;
+    }
+    targets.iter().all(|raw| {
+        if let Some(stage) = stage_dir {
+            if path_str_is_within_dir(raw, workspace_root, stage) {
+                return true;
+            }
+        }
+        if stage_only {
+            return false;
+        }
+        allowed_prefixes
+            .iter()
+            .filter(|p| !p.trim().is_empty())
+            .any(|prefix| path_str_targets_rel_prefix(raw, workspace_root, prefix.trim()))
+    })
+}
+
+/// 判断单个路径字符串规范化后是否严格落在指定目录 `target_dir` 内（防止 `..` 逃逸）。
+pub fn path_str_is_within_dir(
+    raw: &str,
+    workspace_root: Option<&Path>,
+    target_dir: &Path,
+) -> bool {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let norm_raw = trimmed.replace('\\', "/");
+    let win_abs = is_windows_abs_path(&norm_raw);
+    let candidate_path = PathBuf::from(&norm_raw);
+    let full = if candidate_path.is_absolute() || win_abs {
+        lexical_normalize(&candidate_path)
+    } else if let Some(ws) = workspace_root {
+        let ws_norm = lexical_normalize(&PathBuf::from(ws.to_string_lossy().replace('\\', "/")));
+        lexical_normalize(&ws_norm.join(&candidate_path))
+    } else {
+        lexical_normalize(&candidate_path)
+    };
+    let dir_norm = lexical_normalize(&PathBuf::from(
+        target_dir.to_string_lossy().replace('\\', "/"),
+    ));
+    let case_insensitive = win_abs || cfg!(windows);
+    strip_workspace_prefix(&full, &dir_norm, case_insensitive).is_some()
+}
+
+fn collect_target_paths(val: &serde_json::Value, out: &mut Vec<String>) {
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    for key in FILE_PATH_KEYS {
+        if let Some(s) = obj.get(*key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    if let Some(arr) = obj.get("paths").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    if let Some(arr) = obj.get("edits").and_then(|v| v.as_array()) {
+        for item in arr {
+            collect_target_paths(item, out);
+        }
+    }
+    for patch_key in ["patch", "diff", "input"] {
+        if let Some(patch_str) = obj.get(patch_key).and_then(|v| v.as_str()) {
+            for line in patch_str.lines() {
+                let trimmed = line.trim();
+                let target = trimmed
+                    .strip_prefix("*** Update File:")
+                    .or_else(|| trimmed.strip_prefix("*** Add File:"))
+                    .or_else(|| trimmed.strip_prefix("*** Delete File:"))
+                    .or_else(|| trimmed.strip_prefix("*** Move to:"))
+                    .or_else(|| trimmed.strip_prefix("+++ "))
+                    .or_else(|| trimmed.strip_prefix("--- "));
+                if let Some(raw_path) = target {
+                    let clean = raw_path
+                        .trim()
+                        .strip_prefix("a/")
+                        .or_else(|| raw_path.trim().strip_prefix("b/"))
+                        .unwrap_or(raw_path.trim());
+                    if !clean.is_empty() && clean != "/dev/null" {
+                        out.push(clean.to_string());
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// 严格剥离单引号定界符 heredoc 正文；若检测到未加单引号的 heredoc 或未闭合则直接返回 `None`。
@@ -2035,17 +2486,153 @@ mod tests {
             evaluate_pre_tool("mcp__zeroflow-ui__zf_review_request", "{}", &default_opts),
             PreToolVerdict::Allow
         );
-        assert_eq!(
+        // v7.0 起 default 默认禁用原生子代理工具
+        assert!(matches!(
             evaluate_pre_tool("Agent", "{}", &default_opts),
+            PreToolVerdict::Deny(_)
+        ));
+
+        let relaxed_opts = PreToolRuleOptions {
+            disallow_native_subagent: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_pre_tool("Agent", "{}", &relaxed_opts),
             PreToolVerdict::Allow
         );
+    }
 
-        let strict_opts = PreToolRuleOptions {
-            disallow_native_subagent: true,
+    #[test]
+    fn capability_profile_hook_matrix() {
+        let ws = PathBuf::from("/repo");
+        let stage = PathBuf::from("/repo/.zeroflow/flows/f1/nodes/n1/.zf-stage");
+
+        // 1. ShellMode::None 拦截所有 Shell
+        let none_shell = PreToolRuleOptions {
+            shell_mode: Some(ShellMode::None),
             ..Default::default()
         };
         assert!(matches!(
-            evaluate_pre_tool("Agent", "{}", &strict_opts),
+            evaluate_pre_tool("Bash", r#"{"command":"zf context"}"#, &none_shell),
+            PreToolVerdict::Deny(_)
+        ));
+
+        // 2. ShellMode::Readonly 放行只读命令与 zf，拒绝写重定向/破坏命令/构建/脚本
+        let ro_shell = PreToolRuleOptions {
+            shell_mode: Some(ShellMode::Readonly),
+            zf_bin: Some("/opt/zf/zf".into()),
+            ..Default::default()
+        };
+        for ok_cmd in [
+            r#"{"command":"zf context"}"#,
+            r#"{"command":"ls -la"}"#,
+            r#"{"command":"rg foo src/"}"#,
+            r#"{"command":"git status"}"#,
+            r#"{"command":"git diff HEAD~1"}"#,
+            r#"{"command":"git -C src log -n 5"}"#,
+            r#"{"command":"cat a.rs | head -n 20"}"#,
+        ] {
+            assert_eq!(
+                evaluate_pre_tool("Bash", ok_cmd, &ro_shell),
+                PreToolVerdict::Allow,
+                "readonly should allow {ok_cmd}"
+            );
+        }
+        for bad_cmd in [
+            r#"{"command":"echo x > a.txt"}"#,
+            r#"{"command":"rm -rf x"}"#,
+            r#"{"command":"cargo test"}"#,
+            r#"{"command":"python -c 'print(1)'"}"#,
+            r#"{"command":"sed -i 's/a/b/' a.txt"}"#,
+            r#"{"command":"find . -delete"}"#,
+            r#"{"command":"git commit -m x"}"#,
+            r#"{"command":"git branch -D old"}"#,
+            r#"{"command":"echo $(whoami)"}"#,
+        ] {
+            assert!(
+                matches!(evaluate_pre_tool("Bash", bad_cmd, &ro_shell), PreToolVerdict::Deny(_)),
+                "readonly should deny {bad_cmd}"
+            );
+        }
+
+        // 3. WriteScope::StageOnly（解决 D-08）：放行 $ZF_STAGE_DIR，拦截工作区与路径穿越
+        let stage_only = PreToolRuleOptions {
+            workspace_root: Some(ws.clone()),
+            stage_dir: Some(stage.clone()),
+            write_scope: Some(WriteScope::StageOnly),
+            readonly_zeroflow: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_pre_tool(
+                "Write",
+                &format!(r#"{{"file_path":"{}/draft.md","content":"ok"}}"#, stage.display()),
+                &stage_only
+            ),
+            PreToolVerdict::Allow
+        );
+        for bad_write in [
+            r#"{"file_path":"src/lib.rs","content":"bad"}"#.to_string(),
+            format!(
+                r#"{{"file_path":"{}/../../../../../src/lib.rs","content":"bad"}}"#,
+                stage.display()
+            ),
+        ] {
+            assert!(
+                matches!(evaluate_pre_tool("Write", &bad_write, &stage_only), PreToolVerdict::Deny(_)),
+                "stage_only should deny {bad_write}"
+            );
+        }
+
+        // 4. WriteScope::ScopedPaths：放行允许前缀与 $ZF_STAGE_DIR，防 src/a 误放行 src/ab
+        let scoped = PreToolRuleOptions {
+            workspace_root: Some(ws),
+            stage_dir: Some(stage.clone()),
+            write_scope: Some(WriteScope::ScopedPaths),
+            allowed_write_paths: vec!["src/a".into()],
+            readonly_zeroflow: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_pre_tool(
+                "Write",
+                r#"{"file_path":"src/a/mod.rs","content":"ok"}"#,
+                &scoped
+            ),
+            PreToolVerdict::Allow
+        );
+        assert_eq!(
+            evaluate_pre_tool(
+                "Write",
+                &format!(r#"{{"file_path":"{}/note.md","content":"ok"}}"#, stage.display()),
+                &scoped
+            ),
+            PreToolVerdict::Allow
+        );
+        assert!(matches!(
+            evaluate_pre_tool(
+                "Write",
+                r#"{"file_path":"src/ab/mod.rs","content":"no"}"#,
+                &scoped
+            ),
+            PreToolVerdict::Deny(_)
+        ));
+        assert!(matches!(
+            evaluate_pre_tool(
+                "Write",
+                r#"{"file_path":"crates/other/lib.rs","content":"no"}"#,
+                &scoped
+            ),
+            PreToolVerdict::Deny(_)
+        ));
+
+        // 5. WriteScope::None 拦截所有写工具
+        let none_write = PreToolRuleOptions {
+            write_scope: Some(WriteScope::None),
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_pre_tool("Write", r#"{"file_path":"a.md","content":"x"}"#, &none_write),
             PreToolVerdict::Deny(_)
         ));
     }

@@ -1,0 +1,1149 @@
+//! 领域无关的四层晚绑定验证门禁执行器（L1 工作流 / L2 项目槽位 / L3 运行期动态）。
+//!
+//! 安全红线：
+//! 1. Windows 子进程拉起必须统一使用 `zf_vault::proc::hidden_command`（杜绝黑色命令行弹窗）；
+//! 2. 所有命令型 Verifier 先通过 `shell_mutates_zeroflow` 校验，命中直接 `Rejected`；
+//! 3. 对 `shell_mode: None | Readonly` 节点，严禁 L3 动态挂载具有写副作用的命令型 Verifier。
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use zf_contracts::agent::ShellMode;
+use zf_contracts::dsl::{find_node_spec, WorkflowSpec};
+use zf_contracts::hook_rules::{
+    path_str_is_within_dir, path_str_targets_rel_prefix, shell_is_readonly_command,
+    shell_mutates_zeroflow,
+};
+use zf_contracts::plan::parse_persisted_task_spec;
+use zf_contracts::verifier::{
+    parse_project_harness_yaml, ArtifactDigestRef, NodeVerificationDeliverable,
+    ProjectHarnessConfig, VerifierKind, VerifierLayer, VerifierRunResult, VerifierRunStatus,
+    VerifierSpec,
+};
+use zf_store::ArtifactVersionRecord;
+use zf_vault::proc::hidden_command;
+
+use crate::engine::{EngineError, WorkflowEngine};
+
+const DEFAULT_TIMEOUT_SECS: u64 = 120;
+const MAX_TIMEOUT_SECS: u64 = 600;
+const MAX_OUTPUT_TAIL_BYTES: usize = 4096;
+
+/// 读取工作空间可选的 `.zeroflow/project.yaml` 验证槽位配置。
+pub fn load_project_harness_config(workspace_root: &Path) -> Result<ProjectHarnessConfig, String> {
+    let path = workspace_root.join(".zeroflow").join("project.yaml");
+    if !path.is_file() {
+        return Ok(ProjectHarnessConfig::default());
+    }
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("读取 .zeroflow/project.yaml 失败: {e}"))?;
+    parse_project_harness_yaml(&raw)
+}
+
+/// 收集指定节点的最新交付件 `(version, blake3)` 摘要表（用于防过期 `stale` 绑定）。
+pub fn collect_node_artifact_digests(
+    engine: &WorkflowEngine,
+    flow_id: &str,
+    node_key: &str,
+) -> BTreeMap<String, ArtifactDigestRef> {
+    let mut latest: BTreeMap<String, ArtifactVersionRecord> = BTreeMap::new();
+    for rec in engine
+        .store()
+        .list_artifact_versions(flow_id)
+        .unwrap_or_default()
+    {
+        if rec.node_key != node_key {
+            continue;
+        }
+        latest
+            .entry(rec.artifact_key.clone())
+            .and_modify(|cur| {
+                if rec.version > cur.version {
+                    *cur = rec.clone();
+                }
+            })
+            .or_insert(rec);
+    }
+    latest
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k,
+                ArtifactDigestRef {
+                    version: v.version,
+                    blake3: v.blake3,
+                },
+            )
+        })
+        .collect()
+}
+
+/// 聚合节点在 L1（工作流）、L2（槽位标记）与 L3（动态任务 + 运行期挂载）的全部晚绑定验证门禁。
+pub fn collect_node_verifiers(
+    engine: &WorkflowEngine,
+    flow_id: &str,
+    wf: &WorkflowSpec,
+    node_key: &str,
+    dir_rel_path: &str,
+) -> Vec<(VerifierLayer, VerifierSpec)> {
+    let mut items = Vec::new();
+    let nspec = find_node_spec(wf, node_key);
+    if let Some(ns) = nspec {
+        for v in &ns.verify {
+            let layer = if matches!(v.kind, VerifierKind::Slot { .. }) {
+                VerifierLayer::Project
+            } else {
+                VerifierLayer::Workflow
+            };
+            items.push((layer, v.clone()));
+        }
+    }
+    if let Ok(node) = engine.store().get_node(flow_id, node_key) {
+        if let Some(task) = parse_persisted_task_spec(node.task_inputs_json.as_deref()) {
+            for v in task.verify {
+                items.push((VerifierLayer::Runtime, v));
+            }
+        }
+    }
+    for v in engine.vault().load_runtime_verifiers(flow_id, dir_rel_path) {
+        items.push((VerifierLayer::Runtime, v));
+    }
+    items
+}
+
+/// 执行节点全部已绑定的晚绑定验证门禁并落盘 `.zf-verify/verification.latest.json`。
+/// 若节点未绑定任何 L1~L3 门禁，直接返回 `Ok(None)`（零额外开销）。
+pub fn run_node_verifiers(
+    engine: &WorkflowEngine,
+    flow_id: &str,
+    wf: &WorkflowSpec,
+    node_key: &str,
+) -> Result<Option<NodeVerificationDeliverable>, EngineError> {
+    let node = engine.store().get_node(flow_id, node_key)?;
+    let specs = collect_node_verifiers(engine, flow_id, wf, node_key, &node.dir_rel_path);
+    if specs.is_empty() {
+        return Ok(None);
+    }
+
+    let project_cfg = load_project_harness_config(engine.workspace_root()).unwrap_or_default();
+    let exec_root = engine
+        .get_node_worktree_dir(flow_id, node_key)
+        .unwrap_or_else(|| engine.workspace_root().to_path_buf());
+    let stage_dir = engine.get_node_stage_dir(flow_id, node_key);
+    let nspec = find_node_spec(wf, node_key);
+    let shell_mode = resolve_node_shell_mode(engine, node.agent_id.as_deref(), nspec);
+    let fallback_write_paths = nspec
+        .and_then(|ns| ns.capabilities.as_ref())
+        .map(|c| c.write_paths.clone())
+        .unwrap_or_default();
+
+    let artifact_digests = collect_node_artifact_digests(engine, flow_id, node_key);
+    let mut results = Vec::with_capacity(specs.len());
+
+    for (layer, spec) in specs {
+        let res = match &spec.kind {
+            VerifierKind::Command {
+                command,
+                timeout_secs,
+                cwd,
+                expect_exit_code,
+            } => run_command_verifier(
+                &spec,
+                layer,
+                command,
+                *timeout_secs,
+                cwd.as_deref(),
+                *expect_exit_code,
+                &exec_root,
+                shell_mode,
+            ),
+            VerifierKind::Slot {
+                slot,
+                required_if_missing,
+            } => match project_cfg.checks.get(slot) {
+                Some(entry) => run_command_verifier(
+                    &spec,
+                    VerifierLayer::Project,
+                    entry.command(),
+                    entry.timeout_secs(),
+                    entry.cwd(),
+                    entry.expect_exit_code(),
+                    &exec_root,
+                    shell_mode,
+                ),
+                None => {
+                    let status = if *required_if_missing {
+                        VerifierRunStatus::Failed
+                    } else {
+                        VerifierRunStatus::Skipped
+                    };
+                    let msg = if *required_if_missing {
+                        format!("`.zeroflow/project.yaml` 未定义必填验证槽位 `{slot}`")
+                    } else {
+                        format!("`.zeroflow/project.yaml` 未配置可选槽位 `{slot}`，已自动跳过")
+                    };
+                    VerifierRunResult {
+                        id: spec.id.clone(),
+                        name: spec.name.clone(),
+                        layer: VerifierLayer::Project,
+                        kind_label: spec.kind_label().into(),
+                        required: spec.required,
+                        status,
+                        exit_code: None,
+                        duration_ms: 0,
+                        message: msg,
+                        output_tail: None,
+                    }
+                }
+            },
+            VerifierKind::ArtifactSchema {
+                artifact,
+                required_headings,
+                required_fields,
+            } => run_artifact_schema_verifier(
+                engine,
+                flow_id,
+                node_key,
+                &spec,
+                layer,
+                artifact,
+                required_headings,
+                required_fields,
+            ),
+            VerifierKind::NonEmpty {
+                artifact,
+                min_bytes,
+            } => run_non_empty_verifier(
+                engine,
+                flow_id,
+                node_key,
+                &spec,
+                layer,
+                artifact,
+                *min_bytes,
+            ),
+            VerifierKind::PathScope { allowed_paths } => {
+                let effective_paths = if allowed_paths.is_empty() {
+                    &fallback_write_paths
+                } else {
+                    allowed_paths
+                };
+                run_path_scope_verifier(
+                    engine,
+                    flow_id,
+                    node_key,
+                    &spec,
+                    layer,
+                    effective_paths,
+                    &exec_root,
+                    stage_dir.as_deref(),
+                )
+            }
+        };
+        results.push(res);
+    }
+
+    let passed = results
+        .iter()
+        .filter(|r| r.required)
+        .all(|r| matches!(r.status, VerifierRunStatus::Passed | VerifierRunStatus::Skipped));
+
+    let mut report = NodeVerificationDeliverable {
+        schema: NodeVerificationDeliverable::SCHEMA.into(),
+        flow_id: flow_id.to_string(),
+        node_key: node_key.to_string(),
+        attempt: node.attempts.max(1),
+        verified_at: Utc::now().to_rfc3339(),
+        passed,
+        artifact_digests,
+        results,
+        relative_path: String::new(),
+    };
+    engine
+        .vault()
+        .write_node_verification_deliverable(flow_id, &node.dir_rel_path, &mut report)?;
+    Ok(Some(report))
+}
+
+fn resolve_node_shell_mode(
+    engine: &WorkflowEngine,
+    agent_id: Option<&str>,
+    nspec: Option<&zf_contracts::dsl::NodeSpec>,
+) -> ShellMode {
+    if let Some(m) = nspec
+        .and_then(|ns| ns.capabilities.as_ref())
+        .and_then(|c| c.shell_mode)
+    {
+        return m;
+    }
+    if let Some(aid) = agent_id {
+        let norm = zf_contracts::agent::normalize_agent_id(aid);
+        if let Ok(Some(rec)) = engine
+            .store()
+            .get_agent(&norm)
+            .or_else(|_| engine.store().get_agent(aid))
+        {
+            if !rec.tools_policy.allow_shell {
+                return ShellMode::ZfOnly;
+            }
+        }
+    }
+    ShellMode::Full
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_command_verifier(
+    spec: &VerifierSpec,
+    layer: VerifierLayer,
+    command: &str,
+    timeout_secs: Option<u64>,
+    cwd_override: Option<&str>,
+    expect_exit_code: Option<i32>,
+    exec_root: &Path,
+    shell_mode: ShellMode,
+) -> VerifierRunResult {
+    let start = Instant::now();
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return VerifierRunResult {
+            id: spec.id.clone(),
+            name: spec.name.clone(),
+            layer,
+            kind_label: spec.kind_label().into(),
+            required: spec.required,
+            status: VerifierRunStatus::Rejected,
+            exit_code: None,
+            duration_ms: 0,
+            message: "验证命令为空".into(),
+            output_tail: None,
+        };
+    }
+
+    // 安全红线 1：禁止篡改 .zeroflow
+    if shell_mutates_zeroflow(trimmed) {
+        return VerifierRunResult {
+            id: spec.id.clone(),
+            name: spec.name.clone(),
+            layer,
+            kind_label: spec.kind_label().into(),
+            required: spec.required,
+            status: VerifierRunStatus::Rejected,
+            exit_code: None,
+            duration_ms: 0,
+            message: "安全红线拦截：验证命令试图修改 `.zeroflow` 受管目录".into(),
+            output_tail: None,
+        };
+    }
+
+    // 安全红线 2：对 shell_mode=None|Readonly 节点，拒绝具有写副作用的 L3 动态命令验证器
+    if layer == VerifierLayer::Runtime
+        && matches!(shell_mode, ShellMode::None | ShellMode::Readonly)
+        && !shell_is_readonly_command(trimmed, None)
+    {
+        return VerifierRunResult {
+            id: spec.id.clone(),
+            name: spec.name.clone(),
+            layer,
+            kind_label: spec.kind_label().into(),
+            required: spec.required,
+            status: VerifierRunStatus::Rejected,
+            exit_code: None,
+            duration_ms: 0,
+            message: format!(
+                "安全红线拦截：当前节点 `shell_mode={}`，禁止挂载具有写副作用的 L3 动态命令 `{trimmed}`",
+                shell_mode.as_str()
+            ),
+            output_tail: None,
+        };
+    }
+
+    let workdir = match cwd_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sub) => {
+            let p = Path::new(sub);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                exec_root.join(p)
+            }
+        }
+        None => exec_root.to_path_buf(),
+    };
+
+    // Windows 子进程红线：统一通过 zf_vault::proc::hidden_command 构造
+    let mut cmd = if cfg!(windows) {
+        let mut c = hidden_command("cmd");
+        c.args(["/C", trimmed]);
+        c
+    } else {
+        let mut c = hidden_command("sh");
+        c.args(["-c", trimmed]);
+        c
+    };
+    cmd.current_dir(&workdir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return VerifierRunResult {
+                id: spec.id.clone(),
+                name: spec.name.clone(),
+                layer,
+                kind_label: spec.kind_label().into(),
+                required: spec.required,
+                status: VerifierRunStatus::Failed,
+                exit_code: None,
+                duration_ms: start.elapsed().as_millis() as u64,
+                message: format!("启动验证命令失败: {e}"),
+                output_tail: None,
+            };
+        }
+    };
+
+    let timeout = Duration::from_secs(
+        timeout_secs
+            .unwrap_or(DEFAULT_TIMEOUT_SECS)
+            .clamp(1, MAX_TIMEOUT_SECS),
+    );
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe.take() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe.take() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let mut combined = String::new();
+    if let Ok(b) = out_handle.join() {
+        combined.push_str(&String::from_utf8_lossy(&b));
+    }
+    if let Ok(b) = err_handle.join() {
+        if !combined.is_empty() && !b.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&String::from_utf8_lossy(&b));
+    }
+    let tail = take_tail_utf8(&combined, MAX_OUTPUT_TAIL_BYTES);
+    let duration_ms = start.elapsed().as_millis() as u64;
+
+    if timed_out {
+        return VerifierRunResult {
+            id: spec.id.clone(),
+            name: spec.name.clone(),
+            layer,
+            kind_label: spec.kind_label().into(),
+            required: spec.required,
+            status: VerifierRunStatus::Failed,
+            exit_code: None,
+            duration_ms,
+            message: format!("验证命令超时（>{}s）已终止", timeout.as_secs()),
+            output_tail: tail,
+        };
+    }
+
+    let exit_code = status.and_then(|s| s.code());
+    let expected = expect_exit_code.unwrap_or(0);
+    let ok = exit_code == Some(expected);
+    VerifierRunResult {
+        id: spec.id.clone(),
+        name: spec.name.clone(),
+        layer,
+        kind_label: spec.kind_label().into(),
+        required: spec.required,
+        status: if ok {
+            VerifierRunStatus::Passed
+        } else {
+            VerifierRunStatus::Failed
+        },
+        exit_code,
+        duration_ms,
+        message: if ok {
+            format!("命令退出码符合预期（{expected}）")
+        } else {
+            format!(
+                "命令退出码 {:?} 与预期 {expected} 不符",
+                exit_code
+            )
+        },
+        output_tail: tail,
+    }
+}
+
+fn resolve_artifact_key(node_key: &str, artifact: &str) -> String {
+    let clean = artifact.trim();
+    if clean.contains('.') {
+        clean.to_string()
+    } else {
+        format!("{node_key}.{clean}")
+    }
+}
+
+fn read_latest_artifact_text(
+    engine: &WorkflowEngine,
+    flow_id: &str,
+    node_key: &str,
+    artifact: &str,
+) -> Result<(String, String), String> {
+    let key = resolve_artifact_key(node_key, artifact);
+    let out = engine
+        .vault()
+        .recall_artifact(
+            flow_id,
+            &key,
+            zf_contracts::ipc::RecallLevel::Full,
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| format!("读取交付件 `{key}` 失败: {e}"))?;
+    Ok((key, out.content))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_artifact_schema_verifier(
+    engine: &WorkflowEngine,
+    flow_id: &str,
+    node_key: &str,
+    spec: &VerifierSpec,
+    layer: VerifierLayer,
+    artifact: &str,
+    required_headings: &[String],
+    required_fields: &[String],
+) -> VerifierRunResult {
+    let start = Instant::now();
+    let (key, content) = match read_latest_artifact_text(engine, flow_id, node_key, artifact) {
+        Ok(v) => v,
+        Err(msg) => {
+            return VerifierRunResult {
+                id: spec.id.clone(),
+                name: spec.name.clone(),
+                layer,
+                kind_label: spec.kind_label().into(),
+                required: spec.required,
+                status: VerifierRunStatus::Failed,
+                exit_code: None,
+                duration_ms: start.elapsed().as_millis() as u64,
+                message: msg,
+                output_tail: None,
+            };
+        }
+    };
+
+    let mut missing = Vec::new();
+    for h in required_headings {
+        let needle = h.trim();
+        if needle.is_empty() {
+            continue;
+        }
+        let found = content.lines().any(|line| {
+            let t = line.trim();
+            t.starts_with('#') && t.trim_start_matches('#').trim().contains(needle)
+        });
+        if !found {
+            missing.push(format!("标题 `{needle}`"));
+        }
+    }
+
+    if !required_fields.is_empty() {
+        let trimmed = content.trim();
+        let parsed_obj: Option<serde_json::Value> = serde_json::from_str(trimmed)
+            .ok()
+            .or_else(|| zf_contracts::yaml::from_yaml_str::<serde_json::Value>(trimmed).ok());
+        if let Some(serde_json::Value::Object(map)) = parsed_obj {
+            for f in required_fields {
+                let fk = f.trim();
+                if !fk.is_empty() && !map.contains_key(fk) {
+                    missing.push(format!("字段 `{fk}`"));
+                }
+            }
+        } else if let Some(first_line) = trimmed.lines().next() {
+            // 回退按 CSV 表头检查列名
+            let headers: Vec<&str> = first_line
+                .split(',')
+                .map(|c| c.trim().trim_matches('"'))
+                .collect();
+            for f in required_fields {
+                let fk = f.trim();
+                if !fk.is_empty() && !headers.contains(&fk) {
+                    missing.push(format!("列 `{fk}`"));
+                }
+            }
+        } else {
+            for f in required_fields {
+                missing.push(format!("字段 `{f}`"));
+            }
+        }
+    }
+
+    let ok = missing.is_empty();
+    VerifierRunResult {
+        id: spec.id.clone(),
+        name: spec.name.clone(),
+        layer,
+        kind_label: spec.kind_label().into(),
+        required: spec.required,
+        status: if ok {
+            VerifierRunStatus::Passed
+        } else {
+            VerifierRunStatus::Failed
+        },
+        exit_code: None,
+        duration_ms: start.elapsed().as_millis() as u64,
+        message: if ok {
+            format!("交付件 `{key}` 结构校验通过")
+        } else {
+            format!("交付件 `{key}` 缺少必填结构：{}", missing.join("、"))
+        },
+        output_tail: None,
+    }
+}
+
+fn run_non_empty_verifier(
+    engine: &WorkflowEngine,
+    flow_id: &str,
+    node_key: &str,
+    spec: &VerifierSpec,
+    layer: VerifierLayer,
+    artifact: &str,
+    min_bytes: Option<usize>,
+) -> VerifierRunResult {
+    let start = Instant::now();
+    let (key, content) = match read_latest_artifact_text(engine, flow_id, node_key, artifact) {
+        Ok(v) => v,
+        Err(msg) => {
+            return VerifierRunResult {
+                id: spec.id.clone(),
+                name: spec.name.clone(),
+                layer,
+                kind_label: spec.kind_label().into(),
+                required: spec.required,
+                status: VerifierRunStatus::Failed,
+                exit_code: None,
+                duration_ms: start.elapsed().as_millis() as u64,
+                message: msg,
+                output_tail: None,
+            };
+        }
+    };
+    let min_len = min_bytes.unwrap_or(1).max(1);
+    let actual_len = content.trim().len();
+    let ok = actual_len >= min_len;
+    VerifierRunResult {
+        id: spec.id.clone(),
+        name: spec.name.clone(),
+        layer,
+        kind_label: spec.kind_label().into(),
+        required: spec.required,
+        status: if ok {
+            VerifierRunStatus::Passed
+        } else {
+            VerifierRunStatus::Failed
+        },
+        exit_code: None,
+        duration_ms: start.elapsed().as_millis() as u64,
+        message: if ok {
+            format!("交付件 `{key}` 非空校验通过（{actual_len} bytes）")
+        } else {
+            format!("交付件 `{key}` 内容过短（{actual_len} < {min_len} bytes）")
+        },
+        output_tail: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_path_scope_verifier(
+    engine: &WorkflowEngine,
+    flow_id: &str,
+    node_key: &str,
+    spec: &VerifierSpec,
+    layer: VerifierLayer,
+    allowed_paths: &[String],
+    exec_root: &Path,
+    stage_dir: Option<&Path>,
+) -> VerifierRunResult {
+    let start = Instant::now();
+    let spans = engine
+        .store()
+        .list_dev_trace_spans(flow_id, Some(node_key), Some("tool_call"), false, 0, 2000)
+        .unwrap_or_default();
+    let mut violations = Vec::new();
+    for sp in spans {
+        let is_mut = sp
+            .evidence_json
+            .get("is_mutation")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !is_mut {
+            continue;
+        }
+        let target = sp
+            .evidence_json
+            .get("command_or_path")
+            .and_then(|v| v.as_str())
+            .or(sp.input_summary.as_deref())
+            .unwrap_or("")
+            .trim();
+        if target.is_empty() {
+            continue;
+        }
+        if let Some(stage) = stage_dir {
+            if path_str_is_within_dir(target, Some(exec_root), stage) {
+                continue;
+            }
+        }
+        let allowed = allowed_paths
+            .iter()
+            .filter(|p| !p.trim().is_empty())
+            .any(|prefix| path_str_targets_rel_prefix(target, Some(exec_root), prefix.trim()));
+        if !allowed {
+            violations.push(target.to_string());
+        }
+    }
+    violations.sort();
+    violations.dedup();
+    let ok = violations.is_empty();
+    VerifierRunResult {
+        id: spec.id.clone(),
+        name: spec.name.clone(),
+        layer,
+        kind_label: spec.kind_label().into(),
+        required: spec.required,
+        status: if ok {
+            VerifierRunStatus::Passed
+        } else {
+            VerifierRunStatus::Failed
+        },
+        exit_code: None,
+        duration_ms: start.elapsed().as_millis() as u64,
+        message: if ok {
+            "写入路径范围核查通过".into()
+        } else {
+            format!(
+                "检测到越界写入路径：{}（允许范围：{:?}）",
+                violations.join("、"),
+                allowed_paths
+            )
+        },
+        output_tail: None,
+    }
+}
+
+fn take_tail_utf8(raw: &str, max_bytes: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= max_bytes {
+        return Some(trimmed.to_string());
+    }
+    let mut start = trimmed.len().saturating_sub(max_bytes);
+    while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    Some(format!("…{}", &trimmed[start..]))
+}
+
+/// 格式化 Verifier 失败原因，返回给 Agent 的 `CheckFailed` 提示。
+pub fn format_verifier_failure_message(
+    node_key: &str,
+    report: &NodeVerificationDeliverable,
+) -> String {
+    let mut lines = vec![format!("节点 `{node_key}` 晚绑定验证门禁未通过：")];
+    for r in &report.results {
+        if r.required
+            && !matches!(
+                r.status,
+                VerifierRunStatus::Passed | VerifierRunStatus::Skipped
+            )
+        {
+            lines.push(format!("- `{}` ({:?}): {}", r.id, r.status, r.message));
+            if let Some(ref tail) = r.output_tail {
+                let clipped: String = tail.chars().take(1200).collect();
+                lines.push(format!("  输出尾部:\n{clipped}"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::RegisterArtifactParams;
+    use zf_store::{AgentSessionRecord, Store};
+
+    fn set_node_status(engine: &WorkflowEngine, flow_id: &str, node_key: &str, status: &str) {
+        let mut node = engine.store().get_node(flow_id, node_key).unwrap();
+        node.status = status.to_string();
+        engine.store().upsert_node(&node).unwrap();
+    }
+
+    fn setup_engine_with_workflow(wf_yaml: &str) -> (tempfile::TempDir, WorkflowEngine, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let tpl = tmp.path().join("tpl");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&tpl).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let engine = WorkflowEngine::new("ws-v7p2", "TestWS", &ws, &tpl, store).unwrap();
+        let flow = engine
+            .create_flow("flow-v7p2", wf_yaml, serde_json::json!({}))
+            .unwrap();
+        let _ = engine.init_flow_by_orchestrator(
+            &flow.flow_id,
+            None,
+            "测试任务",
+            None,
+            Some("init"),
+        );
+        (tmp, engine, flow.flow_id)
+    }
+
+    #[test]
+    fn verifiers_l1_l2_l3_stale_and_security_rejection() {
+        let wf_yaml = r#"
+schema: zeroflow/v1
+id: test-verify-flow
+name: 验证门禁测试流
+version: 1.0.0
+nodes:
+  - id: start
+    kind: start
+    name: 开始
+  - id: analyze
+    kind: task
+    name: 分析
+    capabilities:
+      shell_mode: readonly
+      write_scope: stage_only
+    artifacts:
+      - name: report
+        type: markdown
+        path: report.md
+        required: true
+    verify:
+      - id: schema_check
+        kind: artifact_schema
+        artifact: report
+        required_headings: ["结论"]
+      - id: nonempty_check
+        kind: non_empty
+        artifact: report
+        min_bytes: 10
+      - id: project_slot_missing
+        kind: slot
+        slot: optional_check
+        required_if_missing: false
+      - id: project_slot_present
+        kind: slot
+        slot: echo_check
+        required_if_missing: true
+  - id: end
+    kind: end
+    name: 结束
+edges:
+  - id: e1
+    source: start
+    source_output: next
+    target: analyze
+  - id: e2
+    source: analyze
+    source_output: next
+    target: end
+"#;
+        let (_tmp, engine, flow_id) = setup_engine_with_workflow(wf_yaml);
+
+        // 配置 L2 .zeroflow/project.yaml（仅提供 echo_check，optional_check 缺失应 skip）
+        let zf_dir = engine.workspace_root().join(".zeroflow");
+        std::fs::create_dir_all(&zf_dir).unwrap();
+        std::fs::write(
+            zf_dir.join("project.yaml"),
+            "checks:\n  echo_check: \"echo verified\"\n",
+        )
+        .unwrap();
+
+        // 启动 analyze 节点
+        set_node_status(&engine, &flow_id, "analyze", "running");
+
+        // 1. 登记缺少「## 结论」标题的 v1 -> finish 必须返回 CheckFailed
+        let draft_v1 = engine.workspace_root().join("draft_v1.md");
+        std::fs::write(&draft_v1, "# 概览\n内容不足以通过标题校验。\n").unwrap();
+        engine
+            .register_artifact(RegisterArtifactParams {
+                flow_id: &flow_id,
+                node_key: "analyze",
+                artifact_name: "report",
+                from_path: Some(draft_v1),
+                from_git: false,
+                registered_by: "tester",
+            })
+            .unwrap();
+        let err = engine
+            .report_node_completion(&flow_id, "analyze", "next", "try1", vec![], serde_json::json!({}))
+            .unwrap_err();
+        assert!(matches!(err, EngineError::CheckFailed { .. }), "应打回: {err:?}");
+
+        // 2. 挂载一个带写副作用的 L3 动态命令 -> 因 analyze 为 readonly 必须被 Rejected
+        engine
+            .attach_runtime_verifiers(
+                &flow_id,
+                "analyze",
+                &[VerifierSpec {
+                    id: "bad_write_cmd".into(),
+                    name: None,
+                    kind: VerifierKind::Command {
+                        command: "echo hacked > pwned.txt".into(),
+                        timeout_secs: Some(5),
+                        cwd: None,
+                        expect_exit_code: Some(0),
+                    },
+                    required: true,
+                }],
+                false,
+            )
+            .unwrap();
+        let rep_rej = engine
+            .run_node_verifiers_preview(&flow_id, "analyze")
+            .unwrap()
+            .expect("应产出验证报告");
+        assert!(!rep_rej.passed);
+        assert_eq!(
+            rep_rej.results.iter().find(|r| r.id == "bad_write_cmd").unwrap().status,
+            VerifierRunStatus::Rejected
+        );
+
+        // 3. 替换为合法只读 L3 命令，并补齐「## 结论」登记 v2 -> 验证通过
+        engine
+            .attach_runtime_verifiers(
+                &flow_id,
+                "analyze",
+                &[VerifierSpec {
+                    id: "ro_check".into(),
+                    name: None,
+                    kind: VerifierKind::Command {
+                        command: "echo readonly-ok".into(),
+                        timeout_secs: Some(5),
+                        cwd: None,
+                        expect_exit_code: Some(0),
+                    },
+                    required: true,
+                }],
+                true,
+            )
+            .unwrap();
+        let draft_v2 = engine.workspace_root().join("draft_v2.md");
+        std::fs::write(&draft_v2, "# 报告\n## 结论\n验证门禁全链条通过。\n").unwrap();
+        engine
+            .register_artifact(RegisterArtifactParams {
+                flow_id: &flow_id,
+                node_key: "analyze",
+                artifact_name: "report",
+                from_path: Some(draft_v2),
+                from_git: false,
+                registered_by: "tester",
+            })
+            .unwrap();
+
+        let preview = engine
+            .run_node_verifiers_preview(&flow_id, "analyze")
+            .unwrap()
+            .unwrap();
+        assert!(preview.passed, "报告应通过: {preview:?}");
+        assert_eq!(
+            preview
+                .results
+                .iter()
+                .find(|r| r.id == "project_slot_missing")
+                .unwrap()
+                .status,
+            VerifierRunStatus::Skipped
+        );
+        assert!(engine
+            .check_node_verification_staleness(&flow_id, "analyze")
+            .is_empty());
+
+        // 4. 改版登记 v3 后，旧验证报告必须立刻被判定为 stale
+        let draft_v3 = engine.workspace_root().join("draft_v3.md");
+        std::fs::write(&draft_v3, "# 报告\n## 结论\n新版结论 v3。\n").unwrap();
+        engine
+            .register_artifact(RegisterArtifactParams {
+                flow_id: &flow_id,
+                node_key: "analyze",
+                artifact_name: "report",
+                from_path: Some(draft_v3),
+                from_git: false,
+                registered_by: "tester",
+            })
+            .unwrap();
+        let stale = engine.check_node_verification_staleness(&flow_id, "analyze");
+        assert!(stale.contains(&"analyze.report".to_string()), "stale={stale:?}");
+
+        // 5. 执行 finish 后应重跑验证并绑定 v3 blake3
+        let out = engine
+            .report_node_completion(&flow_id, "analyze", "next", "done", vec![], serde_json::json!({}))
+            .unwrap();
+        let comp = out.completion.expect("应产出完成件");
+        let ver = comp.verification.expect("完成件应包含验证报告");
+        assert!(ver.passed);
+        assert_eq!(ver.artifact_digests.get("analyze.report").unwrap().version, 3);
+        assert!(engine
+            .check_node_verification_staleness(&flow_id, "analyze")
+            .is_empty());
+    }
+
+    #[test]
+    fn passive_evidence_and_context_reset() {
+        let wf_yaml = r#"
+schema: zeroflow/v1
+id: test-passive-flow
+name: 被动证据与重置测试流
+version: 1.0.0
+nodes:
+  - id: start
+    kind: start
+    name: 开始
+  - id: work
+    kind: task
+    name: 执行
+  - id: end
+    kind: end
+    name: 结束
+edges:
+  - id: e1
+    source: start
+    source_output: next
+    target: work
+  - id: e2
+    source: work
+    source_output: next
+    target: end
+"#;
+        let (_tmp, engine, flow_id) = setup_engine_with_workflow(wf_yaml);
+        set_node_status(&engine, &flow_id, "work", "running");
+
+        // 1. 发生文件修改但未跑任何非 zf 校验命令
+        engine
+            .record_hook_tool_event_detailed(
+                &flow_id,
+                Some("work"),
+                "Edit",
+                false,
+                "edited",
+                Some("src/lib.rs"),
+                true,
+                false,
+                false,
+            )
+            .unwrap();
+        let pe_unverified = engine.collect_passive_evidence(&flow_id, "work", false);
+        assert_eq!(pe_unverified.mutation_tool_calls, 1);
+        assert!(!pe_unverified.post_mutation_checks_run);
+        assert!(pe_unverified.unverified_mutation_warning);
+
+        // 2. 在修改之后运行了一条校验命令
+        engine
+            .record_hook_tool_event_detailed(
+                &flow_id,
+                Some("work"),
+                "Bash",
+                false,
+                "ok",
+                Some("cargo test --offline"),
+                false,
+                true,
+                false,
+            )
+            .unwrap();
+        let pe_verified = engine.collect_passive_evidence(&flow_id, "work", false);
+        assert!(pe_verified.post_mutation_checks_run);
+        assert!(!pe_verified.unverified_mutation_warning);
+        assert_eq!(pe_verified.post_mutation_commands.len(), 1);
+
+        // 3. 验证 reset_node_context_with_checkpoint 清空会话句柄并写入事件与检查点
+        let mut node = engine.store().get_node(&flow_id, "work").unwrap();
+        node.resume_session_id = Some("old-resume-id".into());
+        engine.store().upsert_node(&node).unwrap();
+        engine
+            .store()
+            .upsert_agent_session(&AgentSessionRecord {
+                run_id: "run-w1".into(),
+                flow_id: flow_id.clone(),
+                node_key: "work".into(),
+                role: "executor".into(),
+                title: "work".into(),
+                agent_id: None,
+                runtime_id: "stub".into(),
+                model_id: None,
+                dispatched_by_run_id: None,
+                dispatched_by_node_key: Some("_orchestrator".into()),
+                dispatched_by_session_id: None,
+                vendor_session_id: Some("vendor-abc".into()),
+                status: "running".into(),
+                brief: String::new(),
+                last_summary: None,
+                parent_notified: false,
+                attempt: 1,
+                created_at: Utc::now().to_rfc3339(),
+                updated_at: Utc::now().to_rfc3339(),
+                finished_at: None,
+            })
+            .unwrap();
+
+        let reset = engine
+            .reset_node_context_with_checkpoint(
+                &flow_id,
+                Some("work"),
+                "wip_reset",
+                Some("准备切换干净窗口"),
+                Some("继续执行步骤 2"),
+            )
+            .unwrap();
+        assert!(reset.node_resume_cleared);
+        assert_eq!(reset.cleared_sessions, vec!["run-w1".to_string()]);
+        assert!(engine
+            .store()
+            .get_node(&flow_id, "work")
+            .unwrap()
+            .resume_session_id
+            .is_none());
+        assert!(engine
+            .store()
+            .get_agent_session("run-w1")
+            .unwrap()
+            .vendor_session_id
+            .is_none());
+        let events = engine.store().list_events(&flow_id).unwrap();
+        assert!(events.iter().any(|e| e.event_type == "context_reset"));
+    }
+}

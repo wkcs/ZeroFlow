@@ -9,6 +9,7 @@ pub mod model;
 pub mod namespace;
 pub mod plan;
 pub mod prompts;
+pub mod verifier;
 pub mod yaml;
 
 pub use namespace::*;

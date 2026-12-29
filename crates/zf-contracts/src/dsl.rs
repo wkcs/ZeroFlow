@@ -9,7 +9,11 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::agent::{AgentHookConfig, AgentHookKind, AgentManifest, ToolsPolicy};
+use crate::agent::{
+    AgentHookConfig, AgentHookKind, AgentManifest, CapabilityProfile, IsolationMode,
+    ResolvedCapabilityProfile, RoleContractSpec, ToolsPolicy,
+};
+use crate::verifier::VerifierSpec;
 use crate::expr::validate_expr;
 use crate::model::ArtifactType;
 use crate::plan::is_valid_slug;
@@ -309,7 +313,8 @@ pub struct SharedConfig {
 pub struct SecurityFloor {
     #[serde(default = "default_true")]
     pub readonly_zeroflow: bool,
-    #[serde(default)]
+    /// 是否禁用 Runtime 原生子代理工具（v7.0 起默认开启，防止幽灵子代理脱离状态机）。
+    #[serde(default = "default_true")]
     pub disallow_native_subagent: bool,
     #[serde(default = "default_true")]
     pub disallow_native_ask: bool,
@@ -329,7 +334,7 @@ impl Default for SecurityFloor {
     fn default() -> Self {
         Self {
             readonly_zeroflow: true,
-            disallow_native_subagent: false,
+            disallow_native_subagent: true,
             disallow_native_ask: true,
             allow_orchestrator_patch: false,
             require_approval_for_patch: true,
@@ -531,6 +536,18 @@ pub struct NodeSpec {
     pub join_policy: JoinPolicy,
     #[serde(default)]
     pub prompt_brief: Option<String>,
+    /// 节点级可选正交能力矩阵覆写（`shell_mode` / `write_scope` / `write_paths` / `read_budget` / `isolation`）。
+    #[serde(default)]
+    pub capabilities: Option<CapabilityProfile>,
+    /// 节点级可选环境隔离模式快捷覆写。
+    #[serde(default)]
+    pub isolation: Option<IsolationMode>,
+    /// 节点级可选角色契约声明（唯一职责 + 显式禁区）。
+    #[serde(default)]
+    pub role_contract: Option<RoleContractSpec>,
+    /// 节点级 L1/L2 可选验证门禁列表（默认为空，不强制提前绑定）。
+    #[serde(default)]
+    pub verify: Vec<VerifierSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -620,6 +637,10 @@ pub struct AgentConfigLayer {
     pub env: BTreeMap<String, String>,
     pub tools_policy: ToolsPolicy,
     pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub capabilities: Option<CapabilityProfile>,
+    #[serde(default)]
+    pub role_contract: Option<RoleContractSpec>,
 }
 
 impl From<&AgentManifest> for AgentConfigLayer {
@@ -637,6 +658,8 @@ impl From<&AgentManifest> for AgentConfigLayer {
             env: m.env.clone(),
             tools_policy: m.tools_policy.clone(),
             system_prompt: None,
+            capabilities: m.capabilities.clone(),
+            role_contract: m.role_contract.clone(),
         }
     }
 }
@@ -656,6 +679,10 @@ pub struct EffectiveNodeConfig {
     pub env: BTreeMap<String, String>,
     pub disallowed_tools: Vec<String>,
     pub tools_policy: ToolsPolicy,
+    #[serde(default)]
+    pub capabilities: ResolvedCapabilityProfile,
+    #[serde(default)]
+    pub role_contract: Option<RoleContractSpec>,
     pub binary_path: Option<String>,
     pub extra_args: Vec<String>,
     pub system_prompt_override: Option<String>,
@@ -721,6 +748,10 @@ pub fn make_control_node(kind: NodeKind, order: u32) -> NodeSpec {
         constraints: None,
         join_policy: JoinPolicy::AllSuccess,
         prompt_brief: None,
+        capabilities: None,
+        isolation: None,
+        role_contract: None,
+        verify: Vec::new(),
     }
 }
 
@@ -1512,9 +1543,40 @@ pub fn resolve_merged_execution_config(
         }
     }
 
-    let tools_policy = agent_layer
+    let mut tools_policy = agent_layer
         .map(|a| a.tools_policy.clone())
         .unwrap_or_default();
+
+    let worktree_isolated = node.worktree == WorktreeMode::Isolated
+        || tools_policy
+            .worktree_isolation
+            .as_deref()
+            .is_some_and(|w| w.eq_ignore_ascii_case("isolated"));
+    let agent_cap = agent_layer.and_then(|a| a.capabilities.as_ref());
+    let node_cap = node.capabilities.as_ref();
+    let capabilities = ResolvedCapabilityProfile::resolve(
+        &tools_policy,
+        worktree_isolated,
+        agent_cap,
+        node_cap,
+        node.isolation,
+    );
+    // 若节点或 Agent 显式声明了正交能力锁，则反向同步旧版布尔位，
+    // 确保 StageOnly / ScopedPaths 保持 Write/Edit 工具可用（避免 D-08 死结）。
+    if node_cap.is_some_and(CapabilityProfile::has_shell_override)
+        || agent_cap.is_some_and(CapabilityProfile::has_shell_override)
+    {
+        tools_policy.allow_shell = capabilities.to_legacy_allow_shell();
+    }
+    if node_cap.is_some_and(CapabilityProfile::has_write_override)
+        || agent_cap.is_some_and(CapabilityProfile::has_write_override)
+    {
+        tools_policy.allow_file_write = capabilities.to_legacy_allow_file_write();
+    }
+    let role_contract = node
+        .role_contract
+        .clone()
+        .or_else(|| agent_layer.and_then(|a| a.role_contract.clone()));
 
     let mut disallowed_tools = vec!["AskUserQuestion".to_string(), "ask_user".to_string()];
     if wf.security_floor.disallow_native_subagent {
@@ -1543,6 +1605,8 @@ pub fn resolve_merged_execution_config(
         env,
         disallowed_tools,
         tools_policy,
+        capabilities,
+        role_contract,
         binary_path: runtime_defaults.and_then(|r| r.binary_path.clone()),
         extra_args: runtime_defaults
             .map(|r| r.extra_args.clone())
@@ -1835,6 +1899,8 @@ nodes:
             env: BTreeMap::from([("OVERRIDE_ME".into(), "from_agent".into())]),
             tools_policy: crate::agent::ToolsPolicy::default(),
             system_prompt: Some("custom prompt".into()),
+            capabilities: None,
+            role_contract: None,
         };
 
         let eff = resolve_merged_execution_config(
@@ -1864,8 +1930,9 @@ nodes:
             assert!(eff.hooks.contains(&h.to_string()), "missing hook {h}");
         }
         assert!(eff.disallowed_tools.contains(&"AskUserQuestion".to_string()));
-        assert!(!eff.disallowed_tools.contains(&"Agent".to_string()));
-        assert!(!eff.disallowed_tools.contains(&"Task".to_string()));
+        // v7.0 起 SecurityFloor 默认禁用原生子代理工具
+        assert!(eff.disallowed_tools.contains(&"Agent".to_string()));
+        assert!(eff.disallowed_tools.contains(&"Task".to_string()));
         for c in ["zf", "rg", "git", "rustc", "cargo"] {
             assert!(eff.cli.contains(&c.to_string()), "missing cli {c}");
         }

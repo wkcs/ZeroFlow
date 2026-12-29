@@ -34,4 +34,12 @@
 [上下文压力·紧急] {{ detail }}。请立即停止开启新的复杂探索，马上执行 `zf checkpoint create --trigger context_pressure --summary "<当前进度与下一步>"` 保存无损交接快照，随后尽快收口或交接。
 {% elif kind == "hook_context_warning" %}
 [上下文压力·预警] {{ detail }}。请收拢当前子步骤，避免全文读取大文件，并在合适停顿点执行 `zf checkpoint create --trigger context_pressure --summary "<进度>"`。
+{% elif kind == "hook_read_budget_warning" %}
+[探索预算·提醒] {{ detail }}。请收敛读取动作，基于已有证据尽快整理结果并执行 `zf node finish` 收口。
+{% elif kind == "hook_doom_loop_warn" %}
+[循环异常·预警] {{ detail }}。严禁继续沿原假设微调重试，请停下来核查根因或检查环境前提。
+{% elif kind == "hook_doom_loop_reset" %}
+[循环异常·已触发上下文重置] {{ detail }}。系统已保存 WIP 检查点并清空旧会话上下文，下一轮将从干净窗口重新审视。
+{% elif kind == "hook_doom_loop_circuit_break" %}
+[循环异常·硬熔断] {{ detail }}。当前节点已被自动置为 `blocked`，等待上级编排或人类介入。
 {% endif %}
