@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  ArrowLeft,
   ArrowUpRight,
   CheckCircle2,
   FastForward,
@@ -24,6 +25,7 @@ import {
   EmptyState,
   Input,
   ListItem,
+  PageHeader,
   Panel,
   PanelBody,
   PanelFooter,
@@ -31,6 +33,7 @@ import {
   SegmentedControl,
   Select,
   StatusBadge,
+  TitlebarPortal,
   toast,
 } from "../components/ui";
 import type {
@@ -53,6 +56,9 @@ interface Props {
   approvals: ApprovalRecord[];
   onRefresh: () => Promise<void>;
   onJumpToFlowNode?: (workspaceId: string, flowId: string, nodeKey: string) => void;
+  /** 从其他页面（如运行态势）跳转进入时显示返回按钮 */
+  onBack?: () => void;
+  backLabel?: string;
 }
 
 const KIND_LABELS: Record<ApprovalKind, string> = {
@@ -147,6 +153,8 @@ export function ApprovalCenterView({
   approvals,
   onRefresh,
   onJumpToFlowNode,
+  onBack,
+  backLabel = "返回运行态势",
 }: Props) {
   const [filter, setFilter] = useState<"all" | "pending" | "resolved">("pending");
   const [kindFilter, setKindFilter] = useState<string>("all");
@@ -330,6 +338,19 @@ export function ApprovalCenterView({
 
   return (
     <div className="zf-approval-grid">
+      {onBack && (
+        <TitlebarPortal>
+          <div className="zf-titlebar-page-bar" data-tauri-drag-region>
+            <PageHeader
+              left={
+                <Button variant="ghost" size="sm" onClick={onBack}>
+                  <ArrowLeft size={14} strokeWidth={1.5} /> {backLabel}
+                </Button>
+              }
+            />
+          </div>
+        </TitlebarPortal>
+      )}
       <Panel>
         <div
           style={{

@@ -3589,8 +3589,12 @@ impl OrchestratorService {
             Ok(Err(err)) => return Err(OrchestratorError::Runtime(err.to_string())),
             Err(_) => return Ok(None),
         };
-        let rx = match tokio::time::timeout(
-            Duration::from_secs(5),
+        // ZPF 流协议下，未显式调用 `out.accept()` 的运行时插件会等到首条 `AgentEvent`
+        // （即完成 Overlay 准备、CLI 冷启动、鉴权与会话建立后）才完成 `events()` 握手。
+        // 因此这里让打开事件流与排空事件共享同一个总预算，避免 Windows 下冷启动超过 5s 被误杀。
+        let summary_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let rx = match tokio::time::timeout_at(
+            summary_deadline,
             session.events(InvokeOpts::default()),
         )
         .await
@@ -3623,7 +3627,7 @@ impl OrchestratorService {
             }
             _ => {}
         });
-        let drained = tokio::time::timeout(Duration::from_secs(30), drain).await;
+        let drained = tokio::time::timeout_at(summary_deadline, drain).await;
         match drained {
             Ok(Ok(())) => {}
             _ => {

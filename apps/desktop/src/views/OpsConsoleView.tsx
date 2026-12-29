@@ -500,7 +500,7 @@ export function OpsConsoleView({
       {section === "health" && (
         <div className="zf-ops-list-stream">
           {healthItems.length === 0 ? (
-            <Card padding="lg" style={{ maxWidth: 420, margin: "32px auto" }}>
+            <Card padding="md" style={{ maxWidth: 420, margin: "24px auto" }}>
               <EmptyState
                 icon={<CheckCircle2 size={20} strokeWidth={1.5} />}
                 title="暂无异常节点"
@@ -511,7 +511,7 @@ export function OpsConsoleView({
             healthItems.map((item) => {
               const prof = AUTONOMY_LABELS[item.autonomy_profile] ?? AUTONOMY_LABELS.standard;
               return (
-                <Card key={`${item.flow_id}::${item.node_key}`} padding="md" className="zf-ops-health-card">
+                <Card key={`${item.flow_id}::${item.node_key}`} padding="none" className="zf-ops-health-card">
                   <div className="zf-ops-health-head">
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
                       <StatusBadge status={item.status} />
@@ -597,7 +597,7 @@ export function OpsConsoleView({
       {section === "worktrees" && (
         <div className="zf-ops-list-stream">
           {worktrees.length === 0 ? (
-            <Card padding="lg" style={{ maxWidth: 420, margin: "32px auto" }}>
+            <Card padding="md" style={{ maxWidth: 420, margin: "24px auto" }}>
               <EmptyState
                 icon={<GitBranch size={20} strokeWidth={1.5} />}
                 title="暂无隔离 Worktree"
@@ -606,7 +606,7 @@ export function OpsConsoleView({
             </Card>
           ) : (
             worktrees.map((wt) => (
-              <Card key={wt.path} padding="md" className="zf-ops-wt-card">
+              <Card key={wt.path} padding="none" className="zf-ops-wt-card">
                 <div className="zf-ops-health-head">
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
                     <Badge variant={wt.is_main ? "accent" : wt.is_zeroflow ? "dynamic" : "neutral"}>
@@ -681,49 +681,57 @@ export function OpsConsoleView({
               <Card padding="none" radius="lg" className="zf-telemetry-strip">
                 <div className="zf-telemetry-cell">
                   <span className="zf-tower-kpi-label">一次通过率</span>
-                  <strong className="zf-tower-kpi-val zf-tabular" style={{ color: "var(--zf-ok-fg)" }}>
-                    {metrics.first_pass_rate.toFixed(1)}%
-                  </strong>
-                  <span className="zf-tower-kpi-sub zf-tabular">
-                    {metrics.total_runs} 次执行 · {metrics.failed_runs} 失败
-                  </span>
+                  <div className="zf-tower-kpi-row">
+                    <strong className="zf-tower-kpi-val zf-tabular" style={{ color: "var(--zf-ok-fg)" }}>
+                      {metrics.first_pass_rate.toFixed(1)}%
+                    </strong>
+                    <span className="zf-tower-kpi-sub zf-tabular">
+                      {metrics.total_runs} 次执行 · {metrics.failed_runs} 失败
+                    </span>
+                  </div>
                 </div>
 
                 <div className="zf-telemetry-cell">
                   <span className="zf-tower-kpi-label">平均节点耗时</span>
-                  <strong className="zf-tower-kpi-val zf-tabular">
-                    {formatDurationMs(metrics.avg_node_duration_ms)}
-                  </strong>
-                  <span className="zf-tower-kpi-sub zf-tabular">
-                    总耗时 {formatDurationMs(metrics.total_duration_ms)}
-                  </span>
+                  <div className="zf-tower-kpi-row">
+                    <strong className="zf-tower-kpi-val zf-tabular">
+                      {formatDurationMs(metrics.avg_node_duration_ms)}
+                    </strong>
+                    <span className="zf-tower-kpi-sub zf-tabular">
+                      总耗时 {formatDurationMs(metrics.total_duration_ms)}
+                    </span>
+                  </div>
                 </div>
 
                 <div className="zf-telemetry-cell">
                   <span className="zf-tower-kpi-label">重试 / 返工</span>
-                  <strong className="zf-tower-kpi-val zf-tabular">
-                    {metrics.total_retries} / {metrics.total_reworks}
-                  </strong>
-                  <span className="zf-tower-kpi-sub zf-tabular">
-                    降级 {metrics.total_fallbacks} 次
-                  </span>
+                  <div className="zf-tower-kpi-row">
+                    <strong className="zf-tower-kpi-val zf-tabular">
+                      {metrics.total_retries} / {metrics.total_reworks}
+                    </strong>
+                    <span className="zf-tower-kpi-sub zf-tabular">
+                      降级 {metrics.total_fallbacks} 次
+                    </span>
+                  </div>
                 </div>
 
                 <div className="zf-telemetry-cell">
                   <span className="zf-tower-kpi-label">估算成本</span>
-                  <strong className="zf-tower-kpi-val zf-tabular">
-                    ${metrics.total_estimated_cost_usd.toFixed(3)}
-                  </strong>
-                  <span className="zf-tower-kpi-sub zf-tabular">
-                    输入 {formatTokens(metrics.total_input_tokens)} · 输出 {formatTokens(metrics.total_output_tokens)}
-                  </span>
+                  <div className="zf-tower-kpi-row">
+                    <strong className="zf-tower-kpi-val zf-tabular">
+                      ${metrics.total_estimated_cost_usd.toFixed(3)}
+                    </strong>
+                    <span className="zf-tower-kpi-sub zf-tabular">
+                      输入 {formatTokens(metrics.total_input_tokens)} · 输出 {formatTokens(metrics.total_output_tokens)}
+                    </span>
+                  </div>
                 </div>
               </Card>
 
               <div className="zf-ops-metrics-grid">
                 <Panel>
                   <PanelHeader title="运行时与模型分布" icon={<BarChart3 size={14} strokeWidth={1.5} />} />
-                  <PanelBody style={{ gap: 12 }}>
+                  <PanelBody style={{ gap: 8 }}>
                     {metrics.by_runtime.length === 0 ? (
                       <div className="zf-text-xs zf-text-muted">暂无记录</div>
                     ) : (

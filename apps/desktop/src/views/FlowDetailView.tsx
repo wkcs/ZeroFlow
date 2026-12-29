@@ -6,6 +6,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
 } from "react";
 import yaml from "js-yaml";
 import {
@@ -2063,41 +2064,91 @@ export function FlowDetailView({
         const traceMessages = traceNodeKey ? subMessagesByNode[traceNodeKey] ?? [] : [];
         const traceLiveTurn = traceNodeKey ? liveSubTurns[`node:${traceNodeKey}`] ?? null : null;
 
+        const traceShowTopologyBtn = Boolean(
+          traceNodeRec &&
+            (traceNodeRec.kind === "workflow" || traceNodeRec.is_dynamic) &&
+            (traceHasChildren || traceNodeRec.is_dynamic)
+        );
+        const hasTraceActions = Boolean(
+          traceParentWorkflow ||
+            traceNodeRec?.kind === "workflow" ||
+            traceShowTopologyBtn ||
+            (canStopTraceNode && traceNodeKey)
+        );
+        const traceShowNodeKey = Boolean(
+          traceNodeKey && traceNodeRec?.title && traceNodeRec.title !== traceNodeKey
+        );
+        const traceMetaItems: ReactNode[] = [];
+        if (traceShowNodeKey && traceNodeKey) {
+          traceMetaItems.push(
+            <span
+              key="node-key"
+              className="zf-trace-meta-code"
+              title={`节点 ID：${traceNodeKey}`}
+            >
+              {traceNodeKey}
+            </span>
+          );
+        }
+        if (traceLatestSession) {
+          traceMetaItems.push(
+            <span
+              key="run-id"
+              className="zf-trace-meta-code zf-tabular"
+              title={`运行 ID：${traceLatestSession.run_id}`}
+            >
+              {traceLatestSession.run_id}
+            </span>
+          );
+        }
+        traceMetaItems.push(
+          <span key="readonly" className="zf-trace-meta-text">
+            只读
+          </span>
+        );
+
         return (
-          <div className="zf-trace-pane zf-browser-pad">
+          <div className="zf-trace-pane">
             <div className="zf-trace-toolbar">
-              <div className="zf-trace-header-row">
-                <div className="zf-trace-title-group">
+              <div className="zf-trace-identity">
+                <div className="zf-trace-title-row">
                   {traceNodeRec?.kind === "workflow" && (
-                    <Badge variant="info">
-                      <Bot size={10} /> 编排 Agent
+                    <Badge variant="info" className="zf-trace-kind-badge">
+                      <Bot size={11} strokeWidth={1.5} /> 编排
                     </Badge>
                   )}
-                  <strong className="zf-trace-title zf-truncate" title={traceNodeRec?.title || traceNodeKey || ""}>
+                  <strong
+                    className="zf-trace-title zf-truncate"
+                    title={traceNodeRec?.title || traceNodeKey || ""}
+                  >
                     {traceNodeRec?.title || traceNodeKey || "未选择节点"}
                   </strong>
-                  {traceNodeKey && traceNodeRec?.title && traceNodeRec.title !== traceNodeKey && (
-                    <code className="zf-inline-code">{traceNodeKey}</code>
-                  )}
                 </div>
-                {traceNodeRec && (
-                  <StatusBadge
-                    status={traceDisplayStatus ?? traceNodeRec.status}
-                  />
-                )}
+
+                <div className="zf-trace-meta-line">
+                  {traceMetaItems.map((item, idx) => (
+                    <span key={idx} className="zf-trace-meta-item">
+                      {idx > 0 && (
+                        <span className="zf-trace-meta-sep" aria-hidden="true">
+                          ·
+                        </span>
+                      )}
+                      {item}
+                    </span>
+                  ))}
+                </div>
               </div>
 
-              <div className="zf-trace-meta-row">
-                <div className="zf-trace-meta-left">
-                  {traceLatestSession && (
-                    <Badge variant="neutral" mono>
-                      {traceLatestSession.run_id}
-                    </Badge>
+              {(traceNodeRec || hasTraceActions) && (
+                <div className="zf-trace-actions">
+                  {traceNodeRec && (
+                    <StatusBadge
+                      status={traceDisplayStatus ?? traceNodeRec.status}
+                    />
                   )}
-                  <Badge variant="neutral">Read-Only</Badge>
-                </div>
-
-                <div className="zf-trace-meta-right">
+                  {traceNodeRec && hasTraceActions && (
+                    <span className="zf-trace-actions-sep" aria-hidden="true" />
+                  )}
                   {traceParentWorkflow && (
                     <Button
                       variant="ghost"
@@ -2105,7 +2156,7 @@ export function FlowDetailView({
                       title={`打开所属工作流「${traceParentWorkflow.title}」的编排 Agent 轨迹`}
                       onClick={() => openNodeTraceTab(traceParentWorkflow.node_key)}
                     >
-                      <Bot size={11} /> 所属编排
+                      <Bot size={12} strokeWidth={1.5} /> 所属编排
                     </Button>
                   )}
                   {traceNodeRec?.kind === "workflow" && (
@@ -2115,24 +2166,22 @@ export function FlowDetailView({
                       title="在主对话栏展开查看该工作流编排 Agent 会话轨迹"
                       onClick={() => setCenterOrchKey(traceNodeRec.node_key)}
                     >
-                      <Maximize2 size={11} /> 主栏查看
+                      <Maximize2 size={12} strokeWidth={1.5} /> 主栏查看
                     </Button>
                   )}
-                  {traceNodeRec &&
-                    (traceNodeRec.kind === "workflow" || traceNodeRec.is_dynamic) &&
-                    (traceHasChildren || traceNodeRec.is_dynamic) && (
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        title="在运行画布中定位该节点内部拓扑"
-                        onClick={() => {
-                          setTopoScopeKey(traceNodeRec.node_key);
-                          openCoreBrowserTab("canvas");
-                        }}
-                      >
-                        <FolderTree size={11} /> 定位内部拓扑
-                      </Button>
-                    )}
+                  {traceShowTopologyBtn && traceNodeRec && (
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      title="在运行画布中定位该节点内部拓扑"
+                      onClick={() => {
+                        setTopoScopeKey(traceNodeRec.node_key);
+                        openCoreBrowserTab("canvas");
+                      }}
+                    >
+                      <FolderTree size={12} strokeWidth={1.5} /> 定位拓扑
+                    </Button>
+                  )}
                   {canStopTraceNode && traceNodeKey && (
                     <Button
                       variant="danger"
@@ -2143,7 +2192,7 @@ export function FlowDetailView({
                     </Button>
                   )}
                 </div>
-              </div>
+              )}
             </div>
 
             <MessagesTimeline

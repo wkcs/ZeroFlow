@@ -274,8 +274,8 @@ export function OpsAuditEvolutionPane({
             flexWrap: "wrap",
             alignItems: "center",
             justifyContent: "space-between",
-            gap: 12,
-            padding: "12px 16px",
+            gap: 8,
+            padding: "8px 12px",
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -333,8 +333,8 @@ export function OpsAuditEvolutionPane({
               flexWrap: "wrap",
               alignItems: "center",
               justifyContent: "space-between",
-              gap: 10,
-              padding: "10px 16px",
+              gap: 8,
+              padding: "6px 12px",
             }}
           >
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -357,108 +357,54 @@ export function OpsAuditEvolutionPane({
         </Panel>
       )}
 
-      {/* 4 项核心 KPI */}
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
-          gap: "var(--zf-gap)",
-        }}
-      >
-        <Card>
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)" }}>
-              审计工作流数
-            </span>
-            <span
-              className="zf-tabular"
-              style={{
-                fontSize: "var(--zf-text-xl)",
-                fontWeight: 600,
-                color: "var(--zf-text-primary)",
-              }}
-            >
+      {/* 4 项核心 KPI（复用紧凑一体式遥测指标带） */}
+      <Card padding="none" radius="lg" className="zf-telemetry-strip">
+        <div className="zf-telemetry-cell">
+          <span className="zf-tower-kpi-label">审计工作流数</span>
+          <div className="zf-tower-kpi-row">
+            <strong className="zf-tower-kpi-val zf-tabular">
               {report?.flows_count ?? 0}
-            </span>
-            <span
-              className="zf-tabular"
-              style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
-            >
+            </strong>
+            <span className="zf-tower-kpi-sub zf-tabular">
               已完成节点 {report?.nodes_total ?? 0}
             </span>
           </div>
-        </Card>
-        <Card>
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)" }}>
-              交付件首次通过率
-            </span>
-            <span
-              className="zf-tabular"
-              style={{
-                fontSize: "var(--zf-text-xl)",
-                fontWeight: 600,
-                color: "var(--zf-text-primary)",
-              }}
-            >
+        </div>
+        <div className="zf-telemetry-cell">
+          <span className="zf-tower-kpi-label">交付件首次通过率</span>
+          <div className="zf-tower-kpi-row">
+            <strong className="zf-tower-kpi-val zf-tabular">
               {fmtPct(report?.artifact_first_pass_rate ?? 1)}
-            </span>
-            <span
-              className="zf-tabular"
-              style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
-            >
+            </strong>
+            <span className="zf-tower-kpi-sub zf-tabular">
               节点直过率 {fmtPct(report?.node_first_pass_rate ?? 1)}
             </span>
           </div>
-        </Card>
-        <Card>
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)" }}>
-              平均修订版本数
-            </span>
-            <span
-              className="zf-tabular"
-              style={{
-                fontSize: "var(--zf-text-xl)",
-                fontWeight: 600,
-                color: "var(--zf-text-primary)",
-              }}
-            >
+        </div>
+        <div className="zf-telemetry-cell">
+          <span className="zf-tower-kpi-label">平均修订版本数</span>
+          <div className="zf-tower-kpi-row">
+            <strong className="zf-tower-kpi-val zf-tabular">
               {(report?.avg_artifact_versions ?? 0).toFixed(2)}
-            </span>
-            <span
-              className="zf-tabular"
-              style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
-            >
+            </strong>
+            <span className="zf-tower-kpi-sub zf-tabular">
               交付件键总数 {report?.artifacts_total ?? 0}
             </span>
           </div>
-        </Card>
-        <Card>
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)" }}>
-              累计 Incidents
-            </span>
-            <span
-              className="zf-tabular"
-              style={{
-                fontSize: "var(--zf-text-xl)",
-                fontWeight: 600,
-                color: "var(--zf-text-primary)",
-              }}
-            >
+        </div>
+        <div className="zf-telemetry-cell">
+          <span className="zf-tower-kpi-label">累计 Incidents</span>
+          <div className="zf-tower-kpi-row">
+            <strong className="zf-tower-kpi-val zf-tabular">
               {report?.total_incidents ?? 0}
-            </span>
-            <span
-              className="zf-tabular"
-              style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
-            >
+            </strong>
+            <span className="zf-tower-kpi-sub zf-tabular">
               生效覆写 {report?.active_overlays_count ?? 0} · 待淘汰{" "}
               {report?.ineffective_overlays_count ?? 0}
             </span>
           </div>
-        </Card>
-      </div>
+        </div>
+      </Card>
 
       {/* 主体双栏 */}
       <div
@@ -478,7 +424,7 @@ export function OpsAuditEvolutionPane({
               </Badge>
             }
           />
-          <PanelBody style={{ gap: 12 }}>
+          <PanelBody style={{ gap: 8 }}>
             {(report?.top_incidents?.length ?? 0) > 0 && (
               <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                 {report!.top_incidents.map((item) => (
@@ -587,7 +533,7 @@ export function OpsAuditEvolutionPane({
                 </Badge>
               }
             />
-            <PanelBody style={{ gap: 12 }}>
+            <PanelBody style={{ gap: 8 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <div style={{ flex: 1, minWidth: 200 }}>
                   <Select

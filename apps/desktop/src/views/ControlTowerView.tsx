@@ -364,38 +364,79 @@ export function ControlTowerView({
         </div>
       </TitlebarPortal>
 
-      {/* 一体式遥测指标带 */}
+      {/* 一体式遥测指标带：四张卡片均可点击，筛选类支持再次点击恢复全部 */}
       <Card padding="none" radius="lg" className="zf-telemetry-strip">
-        <div className="zf-telemetry-cell">
+        <button
+          type="button"
+          className={`zf-telemetry-cell${filter === "active" ? " is-active" : ""}`}
+          aria-pressed={filter === "active"}
+          title={filter === "active" ? "再次点击显示全部工作流" : "筛选进行中的工作流"}
+          onClick={() => setFilter((prev) => (prev === "active" ? "all" : "active"))}
+        >
           <span className="zf-tower-kpi-label">运行中</span>
-          <strong className="zf-tower-kpi-val zf-tabular">{stats.runningFlows}</strong>
-          <span className="zf-tower-kpi-sub zf-tabular">{stats.activeAgents} 个活跃节点</span>
-        </div>
-        <button type="button" className="zf-telemetry-cell" onClick={onOpenApprovals}>
+          <div className="zf-tower-kpi-row">
+            <strong className="zf-tower-kpi-val zf-tabular">{stats.runningFlows}</strong>
+            <span className="zf-tower-kpi-sub zf-tabular">
+              {filter === "active" ? "点击显示全部" : `${stats.activeAgents} 个活跃节点`}
+            </span>
+          </div>
+        </button>
+        <button
+          type="button"
+          className="zf-telemetry-cell"
+          title="打开决策收件箱查看待审批事项"
+          onClick={onOpenApprovals}
+        >
           <span className="zf-tower-kpi-label">待审批</span>
-          <strong
-            className="zf-tower-kpi-val zf-tabular"
-            style={{ color: stats.pendingApprovals > 0 ? "var(--zf-warn-fg)" : undefined }}
-          >
-            {stats.pendingApprovals}
-          </strong>
-          <span className="zf-tower-kpi-sub">前往收件箱</span>
+          <div className="zf-tower-kpi-row">
+            <strong
+              className="zf-tower-kpi-val zf-tabular"
+              style={{ color: stats.pendingApprovals > 0 ? "var(--zf-warn-fg)" : undefined }}
+            >
+              {stats.pendingApprovals}
+            </strong>
+            <span className="zf-tower-kpi-sub">前往收件箱</span>
+          </div>
         </button>
-        <button type="button" className="zf-telemetry-cell" onClick={() => setFilter("attention")}>
+        <button
+          type="button"
+          className={`zf-telemetry-cell${filter === "attention" ? " is-active" : ""}`}
+          aria-pressed={filter === "attention"}
+          title={filter === "attention" ? "再次点击显示全部工作流" : "筛选待处理与异常中断的工作流"}
+          onClick={() => setFilter((prev) => (prev === "attention" ? "all" : "attention"))}
+        >
           <span className="zf-tower-kpi-label">异常中断</span>
-          <strong
-            className="zf-tower-kpi-val zf-tabular"
-            style={{ color: stats.interruptedFlows > 0 ? "var(--zf-err-fg)" : undefined }}
-          >
-            {stats.interruptedFlows}
-          </strong>
-          <span className="zf-tower-kpi-sub">点击筛选</span>
+          <div className="zf-tower-kpi-row">
+            <strong
+              className="zf-tower-kpi-val zf-tabular"
+              style={{ color: stats.interruptedFlows > 0 ? "var(--zf-err-fg)" : undefined }}
+            >
+              {stats.interruptedFlows}
+            </strong>
+            <span className="zf-tower-kpi-sub">
+              {filter === "attention" ? "点击显示全部" : "点击筛选"}
+            </span>
+          </div>
         </button>
-        <div className="zf-telemetry-cell">
+        <button
+          type="button"
+          className="zf-telemetry-cell"
+          title="重置筛选并显示全部项目的活跃流程"
+          onClick={() => {
+            setFilter("all");
+            setWsFilter("all");
+          }}
+        >
           <span className="zf-tower-kpi-label">托管项目</span>
-          <strong className="zf-tower-kpi-val zf-tabular">{workspaces.length}</strong>
-          <span className="zf-tower-kpi-sub zf-tabular">{nonArchived.length} 条活跃流程</span>
-        </div>
+          <div className="zf-tower-kpi-row">
+            <strong className="zf-tower-kpi-val zf-tabular">{workspaces.length}</strong>
+            <span className="zf-tower-kpi-sub zf-tabular">
+              {filter !== "all" || wsFilter !== "all"
+                ? "点击重置筛选"
+                : `${nonArchived.length} 条活跃流程`}
+            </span>
+          </div>
+        </button>
       </Card>
 
       {/* 快捷发起面板 */}
@@ -470,7 +511,7 @@ export function ControlTowerView({
       {/* 工作流列表（待审批/异常已自动置顶） */}
       <div className="zf-tower-list">
         {workspaces.length === 0 ? (
-          <Card padding="lg" style={{ maxWidth: 420, margin: "32px auto" }}>
+          <Card padding="md" style={{ maxWidth: 420, margin: "24px auto" }}>
             <EmptyState
               icon={<FolderPlus size={20} strokeWidth={1.5} />}
               title="暂无项目"
@@ -483,7 +524,7 @@ export function ControlTowerView({
             />
           </Card>
         ) : filteredFlows.length === 0 ? (
-          <Card padding="lg" style={{ maxWidth: 420, margin: "24px auto" }}>
+          <Card padding="md" style={{ maxWidth: 420, margin: "24px auto" }}>
             <EmptyState
               icon={<CheckCircle2 size={20} strokeWidth={1.5} />}
               title="暂无匹配工作流"
@@ -505,81 +546,38 @@ export function ControlTowerView({
               <Card
                 key={o.flow.flow_id}
                 variant="interactive"
-                padding="md"
+                padding="none"
                 className={`zf-tower-flow-card${needsAttention ? " is-attention" : ""}`}
                 onClick={() => onOpenFlow(o.workspace_id, o.flow.flow_id)}
               >
                 <div className="zf-tower-flow-head">
                   <div className="zf-tower-flow-title-wrap">
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                      <strong className="zf-tower-flow-title" title={title}>
-                        {title}
-                      </strong>
-                      <StatusBadge status={getOverviewDisplayStatus(o)} />
-                      {o.pending_approvals > 0 && (
-                        <Badge variant="warn" className="zf-tabular">
-                          <AlertTriangle size={11} /> {o.pending_approvals} 待审
-                        </Badge>
-                      )}
-                    </div>
+                    <strong className="zf-tower-flow-title" title={title}>
+                      {title}
+                    </strong>
+                    <StatusBadge status={getOverviewDisplayStatus(o)} />
+                    {o.pending_approvals > 0 && (
+                      <Badge variant="warn" className="zf-tabular">
+                        <AlertTriangle size={11} /> {o.pending_approvals} 待审
+                      </Badge>
+                    )}
                     <div className="zf-tower-flow-meta">
                       <span>{o.workspace_name}</span>
                       <span>·</span>
                       <span className="zf-mono">{o.flow.workflow_name}</span>
                     </div>
                   </div>
-                  <span
-                    className="zf-tabular zf-text-2xs zf-text-faint"
-                    style={{ flexShrink: 0, display: "inline-flex", alignItems: "center", gap: 4 }}
+                  <div
+                    className="zf-tower-flow-head-right"
+                    onClick={(e) => e.stopPropagation()}
                   >
-                    <Clock size={12} strokeWidth={1.5} />
-                    {formatDuration(o.flow.created_at)}
-                  </span>
-                </div>
-
-                {/* 横向迷你管线进度条 */}
-                {o.stages.length > 0 && (
-                  <div className="zf-tower-stepper" aria-label="阶段进度">
-                    {o.stages.map((st, idx) => (
-                      <div key={st.node_key} className="zf-tower-stage-wrap">
-                        {idx > 0 && <span className="zf-tower-stage-link" />}
-                        <span
-                          className={`zf-tower-stage-pill ${stageTone(st.status)} ${
-                            st.is_dynamic ? "is-dynamic-node" : ""
-                          }`.trim()}
-                          title={`${st.title} (${st.status})`}
-                        >
-                          {st.is_dynamic && <Layers size={10} />}
-                          <span className="zf-truncate">{st.title}</span>
-                          {st.child_total > 0 && (
-                            <span className="zf-tabular zf-tower-stage-count">
-                              {st.child_done}/{st.child_total}
-                            </span>
-                          )}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                <div className="zf-tower-flow-foot" onClick={(e) => e.stopPropagation()}>
-                  <div className="zf-tower-flow-stats">
-                    <span className="zf-tabular zf-mono">
-                      进度 {o.completed_nodes}/{o.total_nodes} ({pct}%)
+                    <span
+                      className="zf-tabular zf-text-2xs zf-text-faint"
+                      style={{ flexShrink: 0, display: "inline-flex", alignItems: "center", gap: 4 }}
+                    >
+                      <Clock size={12} strokeWidth={1.5} />
+                      {formatDuration(o.flow.created_at)}
                     </span>
-                    {o.flow.total_reworks > 0 && (
-                      <span className="zf-tabular" style={{ color: "var(--zf-warn-fg)" }}>
-                        返工 {o.flow.total_reworks}
-                      </span>
-                    )}
-                    {o.active_nodes.length > 0 && (
-                      <span className="zf-tabular" style={{ color: "var(--zf-info-fg)" }}>
-                        {o.active_nodes.length} 运行中
-                      </span>
-                    )}
-                  </div>
-
-                  <div style={{ display: "inline-flex", gap: 6 }}>
                     {o.interrupted_nodes > 0 && (
                       <Button
                         variant="secondary"
@@ -597,6 +595,51 @@ export function ControlTowerView({
                     >
                       进入 <ArrowRight size={13} strokeWidth={1.5} />
                     </Button>
+                  </div>
+                </div>
+
+                {/* 阶段进度条与精简统计同行展示 */}
+                <div className="zf-tower-flow-foot">
+                  {o.stages.length > 0 ? (
+                    <div className="zf-tower-stepper" aria-label="阶段进度">
+                      {o.stages.map((st, idx) => (
+                        <div key={st.node_key} className="zf-tower-stage-wrap">
+                          {idx > 0 && <span className="zf-tower-stage-link" />}
+                          <span
+                            className={`zf-tower-stage-pill ${stageTone(st.status)} ${
+                              st.is_dynamic ? "is-dynamic-node" : ""
+                            }`.trim()}
+                            title={`${st.title} (${st.status})`}
+                          >
+                            {st.is_dynamic && <Layers size={10} />}
+                            <span className="zf-truncate">{st.title}</span>
+                            {st.child_total > 0 && (
+                              <span className="zf-tabular zf-tower-stage-count">
+                                {st.child_done}/{st.child_total}
+                              </span>
+                            )}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div />
+                  )}
+
+                  <div className="zf-tower-flow-stats">
+                    <span className="zf-tabular zf-mono">
+                      进度 {o.completed_nodes}/{o.total_nodes} ({pct}%)
+                    </span>
+                    {o.flow.total_reworks > 0 && (
+                      <span className="zf-tabular" style={{ color: "var(--zf-warn-fg)" }}>
+                        返工 {o.flow.total_reworks}
+                      </span>
+                    )}
+                    {o.active_nodes.length > 0 && (
+                      <span className="zf-tabular" style={{ color: "var(--zf-info-fg)" }}>
+                        {o.active_nodes.length} 运行中
+                      </span>
+                    )}
                   </div>
                 </div>
               </Card>
