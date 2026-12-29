@@ -1087,11 +1087,14 @@ export function FlowTopologyGraph({
     return `${flowId}::${scopeKey ?? "root"}::${isTemplateScope ? "tpl" : "live"}::dir=${layoutDirection}::${nSig}::${eSig}::exp[${expandedSig}]::pg[${planGateSig}]`;
   }, [flowId, scopeKey, isTemplateScope, layoutDirection, scopeNodes, scopeEdges, expandedSig, planGateSig]);
 
-  // 两阶段异步 ELK 复合子图布局（先排已展开容器内部得精确包围盒，再排外层作用域；含请求号防竞态）
+  // 两阶段异步 ELK 复合子图布局（先排已展开容器内部得精确包围盒，再排外层作用域；含请求号防竞态与卸载取消）
   useEffect(() => {
-    if (scopeNodes.length === 0) return;
-    if (elkCacheRef.current.has(structureSig)) return;
-    const reqId = ++layoutReqIdRef.current;
+    const reqId = (layoutReqIdRef.current += 1);
+    const cleanup = () => {
+      layoutReqIdRef.current += 1;
+    };
+    if (scopeNodes.length === 0) return cleanup;
+    if (elkCacheRef.current.has(structureSig)) return cleanup;
 
     const run = async () => {
       const inlineChildPositions: Record<string, Record<string, Point>> = {};
@@ -1220,6 +1223,8 @@ export function FlowTopologyGraph({
     void run().catch(() => {
       // ELK 计算失败时保留同步占位布局
     });
+
+    return cleanup;
   }, [
     structureSig,
     scopeNodes,

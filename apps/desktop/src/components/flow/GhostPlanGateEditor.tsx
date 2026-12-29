@@ -271,6 +271,7 @@ function GhostPlanGateEditorInner({
       payload?.max_concurrency && payload.max_concurrency >= 1 ? payload.max_concurrency : 4
     );
     elkPosCacheRef.current.clear();
+    layoutReqIdRef.current += 1;
   }, [approval.approval_id, initialTasks, payload?.max_concurrency]);
 
   const analysis = useMemo(() => computeWavesAndCycle(tasks), [tasks]);
@@ -412,11 +413,14 @@ function GhostPlanGateEditorInner({
     setRfEdges,
   ]);
 
-  // 拓扑结构变化时异步调用 ELK 计算无重叠坐标，丢弃过期请求结果
+  // 拓扑结构变化或切换审批单时异步调用 ELK 计算无重叠坐标，丢弃过期请求结果并在卸载/重跑时取消在途请求
   useEffect(() => {
-    if (tasks.length === 0) return;
-    if (elkPosCacheRef.current.has(tasksTopoSig)) return;
-    const reqId = ++layoutReqIdRef.current;
+    const reqId = (layoutReqIdRef.current += 1);
+    const cleanup = () => {
+      layoutReqIdRef.current += 1;
+    };
+    if (tasks.length === 0) return cleanup;
+    if (elkPosCacheRef.current.has(tasksTopoSig)) return cleanup;
     const layoutNodes = tasks.map((t, idx) => ({
       id: t.id,
       order: idx + 1,
@@ -451,7 +455,8 @@ function GhostPlanGateEditorInner({
       .catch(() => {
         // 异步 ELK 失败时保持同步占位布局
       });
-  }, [tasksTopoSig, setRfNodes]);
+    return cleanup;
+  }, [approval.approval_id, tasksTopoSig, setRfNodes]);
 
   const handleConnect = useCallback(
     (conn: Connection) => {

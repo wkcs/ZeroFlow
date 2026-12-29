@@ -247,10 +247,14 @@ function WorkflowPreviewCanvasInner({
     setSelectedNodeId(null);
     setHoveredNodeId(null);
     setHoveredEdgeId(null);
-    setDirection(layoutDirection ?? "TB");
     elkCacheRef.current.clear();
+    layoutReqIdRef.current += 1;
     fittedSigRef.current = "";
-  }, [entryKey, layoutDirection]);
+  }, [entryKey]);
+
+  useEffect(() => {
+    setDirection(layoutDirection ?? "TB");
+  }, [layoutDirection]);
 
   const enterSubworkflow = useCallback((nodeId: string) => {
     setScopePath((prev) => [...prev, nodeId]);
@@ -300,11 +304,14 @@ function WorkflowPreviewCanvasInner({
     return `${entryKey}::${scopePath.join("/")}::dir=${direction}::${nSig}::${eSig}`;
   }, [entryKey, scopePath, direction, scopeNodes, scopeEdges]);
 
-  // 缺少已保存坐标或用户切换 TB/LR 方向时，异步运行 ELK 正交布局（带请求号防竞态）
+  // 缺少已保存坐标或用户切换 TB/LR 方向时，异步运行 ELK 正交布局（带请求号防竞态与卸载取消）
   useEffect(() => {
-    if (useSavedLayout || scopeNodes.length === 0) return;
-    if (elkCacheRef.current.has(elkSig)) return;
-    const reqId = ++layoutReqIdRef.current;
+    const reqId = (layoutReqIdRef.current += 1);
+    const cleanup = () => {
+      layoutReqIdRef.current += 1;
+    };
+    if (useSavedLayout || scopeNodes.length === 0) return cleanup;
+    if (elkCacheRef.current.has(elkSig)) return cleanup;
     void computeElkLayout(toLayoutInputs(scopeNodes), scopeEdges, {
       direction,
     })
@@ -320,6 +327,7 @@ function WorkflowPreviewCanvasInner({
       .catch(() => {
         // ELK 失败时保留同步占位布局
       });
+    return cleanup;
   }, [useSavedLayout, scopeNodes, scopeEdges, direction, elkSig]);
 
   const { computedNodes, computedEdges, graphSig } = useMemo(() => {
