@@ -731,6 +731,11 @@ electron-to-chromium@^1.5.486:
   resolved "https://registry.npmmirror.com/electron-to-chromium/-/electron-to-chromium-1.5.501.tgz#2560702fa9b4df469e33393821dfe72d703f0571"
   integrity sha512-UVcdnFm1UW3UZBBL/Nsi7mLqdxGqUbzW0rO0WsdEqwJr4vnFWrs93MBig2neS0TnQ5MUCwg3y91FhM/+oZE4hg==
 
+elkjs@^0.12.2:
+  version "0.12.2"
+  resolved "https://registry.yarnpkg.com/elkjs/-/elkjs-0.12.2.tgz#24552b630295075e71ab7f64d2a50537e8b41cd3"
+  integrity sha512-YC42gyUwsOeKWB/EVTr1abEnNhDEoz+qeLshCBufNW0qrJPcxk+/s1lih4Sbke4BOgjficJGvJ2D9jL/QTC/ew==
+
 esbuild@^0.25.0:
   version "0.25.12"
   resolved "https://registry.npmmirror.com/esbuild/-/esbuild-0.25.12.tgz#97a1d041f4ab00c2fce2f838d2b9969a2d2a97a5"

@@ -2,60 +2,54 @@ import { memo } from "react";
 import {
   BaseEdge,
   EdgeLabelRenderer,
-  getSmoothStepPath,
+  Position,
   useInternalNode,
   type Edge,
   type EdgeProps,
 } from "@xyflow/react";
 import { Plus } from "lucide-react";
+import {
+  buildFallbackEdgeRoute,
+  buildRoundedOrthogonalPath,
+  midpointOfPolyline,
+  snapOrthogonalRouteEndpoints,
+} from "./canvas/edgeRouter";
+import type { LayoutDirection, NodeRect, Point } from "./canvas/types";
 
 export interface StudioFlowEdgeData extends Record<string, unknown> {
   tone?: string;
   label?: string;
+  direction?: LayoutDirection;
+  routePoints?: Point[];
+  labelPos?: Point;
+  laneIndex?: number;
+  selfLoopIndex?: number;
+  dimmed?: boolean;
+  focused?: boolean;
+  obstacles?: NodeRect[];
   onSelectEdge?: (edgeId: string) => void;
   onInsertNodeOnEdge?: (edgeId: string) => void;
 }
 
 export type StudioFlowEdgeType = Edge<StudioFlowEdgeData, "studioEdge">;
 
-function buildBackEdgePath(
-  sourceX: number,
-  sourceY: number,
-  targetX: number,
-  targetY: number,
-  sideX: number
-): { path: string; labelX: number; labelY: number } {
-  const drop = 24;
-  const rise = 26;
-  const r = 10;
-
-  const y1 = sourceY + drop;
-  const y2 = targetY - rise;
-  const goingRight = sideX >= sourceX;
-  const dir1 = goingRight ? 1 : -1;
-  const dir2 = targetX <= sideX ? -1 : 1;
-
-  const sx1 = sideX - dir1 * r;
-  const sx2 = sideX + dir2 * r;
-
-  const path = [
-    `M ${sourceX} ${sourceY}`,
-    `L ${sourceX} ${y1 - r}`,
-    `Q ${sourceX} ${y1} ${sourceX + dir1 * r} ${y1}`,
-    `L ${sx1} ${y1}`,
-    `Q ${sideX} ${y1} ${sideX} ${y1 - r}`,
-    `L ${sideX} ${y2 + r}`,
-    `Q ${sideX} ${y2} ${sx2} ${y2}`,
-    `L ${targetX - dir2 * r} ${y2}`,
-    `Q ${targetX} ${y2} ${targetX} ${y2 + r}`,
-    `L ${targetX} ${targetY}`,
-  ].join(" ");
-
-  return {
-    path,
-    labelX: sideX,
-    labelY: (y1 + y2) / 2,
-  };
+/** 计算点到折线的最短距离，用于判定预计算标签/加号是否仍贴合当前路径。 */
+function distanceToPolyline(p: Point, points: Point[]): number {
+  let min = Infinity;
+  for (let i = 0; i < points.length - 1; i++) {
+    const a = points[i];
+    const b = points[i + 1];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const lenSq = dx * dx + dy * dy;
+    let t = 0;
+    if (lenSq > 0) {
+      t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+    }
+    const d = Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+    if (d < min) min = d;
+  }
+  return min;
 }
 
 export const StudioFlowEdge = memo(function StudioFlowEdge({
@@ -67,7 +61,6 @@ export const StudioFlowEdge = memo(function StudioFlowEdge({
   targetX,
   targetY,
   sourcePosition,
-  targetPosition,
   markerEnd,
   style,
   selected,
@@ -76,48 +69,102 @@ export const StudioFlowEdge = memo(function StudioFlowEdge({
   const srcNode = useInternalNode(source);
   const tgtNode = useInternalNode(target);
 
-  const isBackEdge = targetY <= sourceY + 12;
+  const direction: LayoutDirection =
+    data?.direction ??
+    (sourcePosition === Position.Left || sourcePosition === Position.Right ? "LR" : "TB");
 
+  const isSelfLoop = source === target;
   let edgePath: string;
   let labelX: number;
   let labelY: number;
 
-  if (isBackEdge) {
-    const srcRight = srcNode
-      ? srcNode.internals.positionAbsolute.x + (srcNode.measured.width ?? 228)
-      : sourceX + 120;
-    const tgtRight = tgtNode
-      ? tgtNode.internals.positionAbsolute.x + (tgtNode.measured.width ?? 228)
-      : targetX + 120;
-    const sideX = Math.max(srcRight, tgtRight, sourceX + 40, targetX + 40) + 42;
-    const built = buildBackEdgePath(sourceX, sourceY, targetX, targetY, sideX);
-    edgePath = built.path;
-    labelX = built.labelX;
-    labelY = built.labelY;
-  } else if (Math.abs(sourceX - targetX) <= 3) {
-    const midX = (sourceX + targetX) / 2;
-    edgePath = `M ${sourceX} ${sourceY} L ${targetX} ${targetY}`;
-    labelX = midX;
-    labelY = (sourceY + targetY) / 2;
+  const hasValidPrecomputed = (() => {
+    if (isSelfLoop || !Array.isArray(data?.routePoints) || data.routePoints.length < 2) {
+      return false;
+    }
+    const first = data.routePoints[0];
+    const last = data.routePoints[data.routePoints.length - 1];
+    // 偏差过大（如旧版 layout.json 与实际节点尺寸不匹配）时自动回退至实时避障路由
+    return (
+      Math.hypot(first.x - sourceX, first.y - sourceY) <= 48 &&
+      Math.hypot(last.x - targetX, last.y - targetY) <= 48
+    );
+  })();
+
+  if (hasValidPrecomputed && data?.routePoints) {
+    // 第一级：复用预计算正交折线，并将首末点精准吸附到 React Flow 真实 Handle 圆心
+    const snapped = snapOrthogonalRouteEndpoints(
+      data.routePoints,
+      { x: sourceX, y: sourceY },
+      { x: targetX, y: targetY },
+      direction
+    );
+    edgePath = buildRoundedOrthogonalPath(snapped, 10);
+    // 仅当有文字标签且预计算锚点贴合当前折线（<= 52px）时才复用 labelPos；
+    // 无标签边的 "+" 按钮始终严格居中落在当前实际折线路径上
+    const hasLabelText = typeof data?.label === "string" && data.label.trim().length > 0;
+    const polyMid = midpointOfPolyline(snapped);
+    const labelPoint =
+      hasLabelText && data.labelPos && distanceToPolyline(data.labelPos, snapped) <= 52
+        ? data.labelPos
+        : polyMid;
+    labelX = labelPoint.x;
+    labelY = labelPoint.y;
   } else {
-    const [path, lx, ly] = getSmoothStepPath({
-      sourceX,
-      sourceY,
-      sourcePosition,
-      targetX,
-      targetY,
-      targetPosition,
-      borderRadius: 12,
-      offset: 20,
+    // 第二级：自环、拖动后、偏差过大或缺少预计算路由时，使用实时避障多轨正交路由器
+    const liveRects: NodeRect[] = [
+      ...(srcNode
+        ? [
+            {
+              id: source,
+              x: srcNode.internals.positionAbsolute.x,
+              y: srcNode.internals.positionAbsolute.y,
+              width: srcNode.measured.width ?? 228,
+              height: srcNode.measured.height ?? 134,
+            },
+          ]
+        : []),
+      ...(tgtNode && target !== source
+        ? [
+            {
+              id: target,
+              x: tgtNode.internals.positionAbsolute.x,
+              y: tgtNode.internals.positionAbsolute.y,
+              width: tgtNode.measured.width ?? 228,
+              height: tgtNode.measured.height ?? 134,
+            },
+          ]
+        : []),
+    ];
+    const liveIds = new Set(liveRects.map((r) => r.id));
+    const obstacles: NodeRect[] =
+      Array.isArray(data?.obstacles) && data.obstacles.length > 0
+        ? [...data.obstacles.filter((r) => !liveIds.has(r.id)), ...liveRects]
+        : liveRects;
+
+    const route = buildFallbackEdgeRoute({
+      edgeId: id,
+      source,
+      target,
+      sourcePos: { x: sourceX, y: sourceY },
+      targetPos: { x: targetX, y: targetY },
+      direction,
+      obstacles,
+      laneIndex: data?.laneIndex ?? 0,
+      selfLoopIndex: data?.selfLoopIndex ?? 0,
     });
-    edgePath = path;
-    labelX = lx;
-    labelY = ly;
+
+    edgePath = buildRoundedOrthogonalPath(route.points, 10);
+    // 回退至实时路由时必须使用当前新路径自身的锚点，绝不能复用旧 ELK 路由的 labelPos，否则标签与加号会与线条分离
+    const labelPoint = route.labelPos ?? midpointOfPolyline(route.points);
+    labelX = labelPoint.x;
+    labelY = labelPoint.y;
   }
 
   const labelText = typeof data?.label === "string" ? data.label.trim() : "";
   const tone = data?.tone ?? "next";
-  const canInsert = Boolean(data?.onInsertNodeOnEdge) && tone !== "error" && !isBackEdge;
+  // 非 error 边（含长边、跨层边与回边）均允许在 hover 或选中时插入节点，仅排除自环
+  const canInsert = Boolean(data?.onInsertNodeOnEdge) && tone !== "error" && !isSelfLoop;
 
   return (
     <>
@@ -131,7 +178,7 @@ export const StudioFlowEdge = memo(function StudioFlowEdge({
       {(labelText || canInsert) && (
         <EdgeLabelRenderer>
           <div
-            className="zf-studio-edge-overlay nodrag nopan"
+            className={`zf-studio-edge-overlay nodrag nopan ${data?.dimmed ? "is-dimmed" : ""}`.trim()}
             style={{
               transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
             }}

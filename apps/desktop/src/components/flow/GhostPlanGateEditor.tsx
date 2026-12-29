@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
   BackgroundVariant,
@@ -35,6 +35,8 @@ import type {
   PlanGateTaskSummary,
   RuntimeView,
 } from "../../types";
+import { computeElkLayout } from "../studio/canvas/elkLayout";
+import type { Point } from "../studio/canvas/types";
 import { computeStudioLayout } from "../studio/studioLayout";
 import {
   Badge,
@@ -258,6 +260,9 @@ function GhostPlanGateEditorInner({
 
   const [rfNodes, setRfNodes, onNodesChange] = useNodesState<Node<GhostTaskNodeData>>([]);
   const [rfEdges, setRfEdges, onEdgesChange] = useEdgesState<Edge>([]);
+  // 异步 ELK 布局防竞态请求号与拓扑结构缓存
+  const layoutReqIdRef = useRef<number>(0);
+  const elkPosCacheRef = useRef<Map<string, Record<string, Point>>>(new Map());
 
   useEffect(() => {
     setTasks(initialTasks);
@@ -265,12 +270,24 @@ function GhostPlanGateEditorInner({
     setMaxConcurrency(
       payload?.max_concurrency && payload.max_concurrency >= 1 ? payload.max_concurrency : 4
     );
+    elkPosCacheRef.current.clear();
+    layoutReqIdRef.current += 1;
   }, [approval.approval_id, initialTasks, payload?.max_concurrency]);
 
   const analysis = useMemo(() => computeWavesAndCycle(tasks), [tasks]);
   const selectedTask = useMemo(
     () => tasks.find((t) => t.id === selectedTaskId) ?? null,
     [tasks, selectedTaskId]
+  );
+
+  // 仅基于任务 ID 与依赖关系计算拓扑签名，避免编辑标题/模型时反复重排
+  const tasksTopoSig = useMemo(
+    () =>
+      tasks
+        .map((t) => `${t.id}:${[...t.depends_on].sort().join(",")}`)
+        .sort()
+        .join("|"),
+    [tasks]
   );
 
   const handleDeleteTask = useCallback((taskId: string) => {
@@ -309,7 +326,7 @@ function GhostPlanGateEditorInner({
     setSelectedTaskId(id);
   };
 
-  // Sync React Flow ghost graph
+  // 同步 React Flow 幽灵计划图：先用同步布局瞬时占位，再按拓扑签名异步升级为 ELK 无重叠坐标
   useEffect(() => {
     const layoutNodes = tasks.map((t, idx) => ({
       id: t.id,
@@ -325,32 +342,44 @@ function GhostPlanGateEditorInner({
         target: t.id,
       }))
     );
-    const positions = computeStudioLayout(layoutNodes, layoutEdges, {
-      centerX: 240,
-      topY: 20,
-      hGap: 36,
-      vGap: 52,
-      cardWidth: 224,
-      cardHeight: 92,
-    });
+    const cachedElkPos = elkPosCacheRef.current.get(tasksTopoSig);
+    const positions =
+      cachedElkPos ??
+      computeStudioLayout(layoutNodes, layoutEdges, {
+        centerX: 240,
+        topY: 20,
+        hGap: 36,
+        vGap: 52,
+        cardWidth: 224,
+        cardHeight: 92,
+      });
 
-    setRfNodes(
-      tasks.map((t, idx) => ({
-        id: t.id,
-        type: "ghostTask",
-        position: positions[t.id] ?? { x: 40 + (idx % 3) * 250, y: 24 + Math.floor(idx / 3) * 140 },
-        selected: t.id === selectedTaskId,
-        data: {
-          task: t,
-          index: idx,
-          wave: analysis.waves.get(t.id) ?? 0,
+    setRfNodes((prev) => {
+      const prevById = new Map(prev.map((n) => [n.id, n]));
+      return tasks.map((t, idx) => {
+        const old = prevById.get(t.id);
+        return {
+          id: t.id,
+          type: "ghostTask",
+          position:
+            positions[t.id] ?? {
+              x: 40 + (idx % 3) * 250,
+              y: 24 + Math.floor(idx / 3) * 140,
+            },
           selected: t.id === selectedTaskId,
-          readOnly,
-          onSelect: setSelectedTaskId,
-          onDelete: handleDeleteTask,
-        },
-      }))
-    );
+          ...(old?.measured ? { measured: old.measured } : {}),
+          data: {
+            task: t,
+            index: idx,
+            wave: analysis.waves.get(t.id) ?? 0,
+            selected: t.id === selectedTaskId,
+            readOnly,
+            onSelect: setSelectedTaskId,
+            onDelete: handleDeleteTask,
+          },
+        };
+      });
+    });
 
     setRfEdges(
       layoutEdges.map((e) => ({
@@ -373,7 +402,61 @@ function GhostPlanGateEditorInner({
         },
       }))
     );
-  }, [tasks, selectedTaskId, analysis.waves, readOnly, handleDeleteTask, setRfNodes, setRfEdges]);
+  }, [
+    tasks,
+    tasksTopoSig,
+    selectedTaskId,
+    analysis.waves,
+    readOnly,
+    handleDeleteTask,
+    setRfNodes,
+    setRfEdges,
+  ]);
+
+  // 拓扑结构变化或切换审批单时异步调用 ELK 计算无重叠坐标，丢弃过期请求结果并在卸载/重跑时取消在途请求
+  useEffect(() => {
+    const reqId = (layoutReqIdRef.current += 1);
+    const cleanup = () => {
+      layoutReqIdRef.current += 1;
+    };
+    if (tasks.length === 0) return cleanup;
+    if (elkPosCacheRef.current.has(tasksTopoSig)) return cleanup;
+    const layoutNodes = tasks.map((t, idx) => ({
+      id: t.id,
+      order: idx + 1,
+      kind: "task" as const,
+      outputs: [{ id: "next", kind: "next" as const, label: "下一步" }],
+    }));
+    const layoutEdges = tasks.flatMap((t) =>
+      t.depends_on.map((dep) => ({
+        id: `${dep}->${t.id}`,
+        source: dep,
+        source_output: "next",
+        target: t.id,
+      }))
+    );
+    void computeElkLayout(layoutNodes, layoutEdges, {
+      direction: "TB",
+      cardWidth: 224,
+      cardHeight: 92,
+      nodeSpacing: 36,
+      layerSpacing: 52,
+    })
+      .then((res) => {
+        if (layoutReqIdRef.current !== reqId) return;
+        elkPosCacheRef.current.set(tasksTopoSig, res.positions);
+        setRfNodes((prev) =>
+          prev.map((n) => {
+            const nextPos = res.positions[n.id];
+            return nextPos ? { ...n, position: nextPos } : n;
+          })
+        );
+      })
+      .catch(() => {
+        // 异步 ELK 失败时保持同步占位布局
+      });
+    return cleanup;
+  }, [approval.approval_id, tasksTopoSig, setRfNodes]);
 
   const handleConnect = useCallback(
     (conn: Connection) => {

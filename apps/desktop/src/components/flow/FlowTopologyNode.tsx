@@ -19,6 +19,7 @@ import {
   UnfoldVertical,
 } from "lucide-react";
 import type { NodeRecord, OutputPortSpec } from "../../types";
+import type { LayoutDirection } from "../studio/canvas/types";
 import { computeNodeCardWidth } from "../studio/studioLayout";
 import { Badge, Card, StatusBadge, resolveNodeDisplayStatus } from "../ui";
 
@@ -45,6 +46,7 @@ export interface FlowTopologyNodeData extends Record<string, unknown> {
   isAgentConfigOpen?: boolean;
   canInlineExpand?: boolean;
   hasPendingPlanGate?: boolean;
+  layoutDirection?: LayoutDirection;
   onToggleInlineExpand?: (nodeKey: string) => void;
   onOpenGhostPlanGate?: (nodeKey: string) => void;
   onEnterSubworkflow?: (nodeKey: string) => void;
@@ -95,6 +97,7 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
     isAgentConfigOpen,
     canInlineExpand,
     hasPendingPlanGate,
+    layoutDirection,
     onToggleInlineExpand,
     onOpenGhostPlanGate,
     onEnterSubworkflow,
@@ -107,6 +110,9 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
   const isEnd = node.kind === "end";
   const isControl = isStart || isEnd;
   const isWorkflow = node.kind === "workflow";
+  const dir: LayoutDirection = layoutDirection ?? "TB";
+  const inPos = dir === "LR" ? Position.Left : Position.Top;
+  const outPos = dir === "LR" ? Position.Right : Position.Bottom;
   const controlDisplayStatus =
     isStart && node.status === "running" && flowStatus === "paused"
       ? "paused"
@@ -147,9 +153,10 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
 
   const outputsSignature = outputs.map((p) => `${p.id}:${p.label}`).join("|");
 
+  // 方向切换或端口变化后立即通知 React Flow 重算 Handle 边界
   useEffect(() => {
     updateNodeInternals(id);
-  }, [id, node.kind, outputsSignature, updateNodeInternals]);
+  }, [id, node.kind, outputsSignature, dir, updateNodeInternals]);
 
   if (isControl) {
     return (
@@ -161,6 +168,7 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
         className={[
           "zf-topo-control-node",
           `is-${node.kind}`,
+          dir === "LR" ? "is-dir-lr" : "",
           controlDisplayStatus === "running" ? "is-running" : "",
           isCompleted ? "is-completed" : "",
           selected ? "is-selected" : "",
@@ -169,7 +177,7 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
           .join(" ")}
       >
         {!isStart && (
-          <Handle id="in" type="target" position={Position.Top} className="zf-port-handle is-in" />
+          <Handle id="in" type="target" position={inPos} className="zf-port-handle is-in" />
         )}
         <div className="zf-topo-control-inner">
           {controlDisplayStatus === "running" ? (
@@ -186,7 +194,7 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
           <Handle
             id="next"
             type="source"
-            position={Position.Bottom}
+            position={outPos}
             className="zf-port-handle is-next"
           />
         )}
@@ -228,7 +236,7 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
     : `${node.model_id || effectiveRuntime}${elapsedLabel ? ` · ${elapsedLabel}` : ""}${
         node.rework_count > 0 ? ` · R${node.rework_count}` : ""
       }`;
-  const cardWidth = computeNodeCardWidth(outputs.length, TOPO_NODE_BASE_WIDTH);
+  const cardWidth = computeNodeCardWidth(outputs.length, TOPO_NODE_BASE_WIDTH, dir);
   const cardTooltip = node.last_summary
     ? `${node.title}\n${node.last_summary}`
     : node.title;
@@ -251,12 +259,13 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
         isCompleted ? "is-completed" : "",
         isFailed ? "is-failed" : "",
         isInterrupted ? "is-interrupted" : "",
+        dir === "LR" ? "is-dir-lr" : "",
         selected ? "is-selected" : "",
       ]
         .filter(Boolean)
         .join(" ")}
     >
-      <Handle id="in" type="target" position={Position.Top} className="zf-port-handle is-in" />
+      <Handle id="in" type="target" position={inPos} className="zf-port-handle is-in" />
 
       <div className="zf-flow-node-body">
         <div className="zf-flow-node-top">
@@ -423,7 +432,7 @@ export const FlowTopologyNode = memo(function FlowTopologyNode({
               <Handle
                 id={port.id}
                 type="source"
-                position={Position.Bottom}
+                position={outPos}
                 className={`zf-port-handle ${tone}`}
               />
             </div>

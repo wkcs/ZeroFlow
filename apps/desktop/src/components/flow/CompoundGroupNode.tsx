@@ -16,6 +16,7 @@ import {
   Square,
 } from "lucide-react";
 import type { NodeRecord, OutputPortSpec } from "../../types";
+import type { LayoutDirection } from "../studio/canvas/types";
 import { Badge, Card, StatusBadge, resolveNodeDisplayStatus } from "../ui";
 
 export const COMPOUND_HEADER_HEIGHT = 44;
@@ -34,6 +35,7 @@ export interface CompoundGroupNodeData extends Record<string, unknown> {
   isLiveActive?: boolean;
   latestSessionStatus?: string | null;
   hasPendingPlanGate?: boolean;
+  layoutDirection?: LayoutDirection;
   onToggleInlineExpand?: (nodeKey: string) => void;
   onEnterSubworkflow?: (nodeKey: string) => void;
   onViewOrchestratorTrace?: (nodeKey: string) => void;
@@ -66,6 +68,7 @@ export const CompoundGroupNode = memo(function CompoundGroupNode({
     isLiveActive,
     latestSessionStatus,
     hasPendingPlanGate,
+    layoutDirection,
     onToggleInlineExpand,
     onEnterSubworkflow,
     onViewOrchestratorTrace,
@@ -74,6 +77,9 @@ export const CompoundGroupNode = memo(function CompoundGroupNode({
   } = data;
 
   const isWorkflow = node.kind === "workflow";
+  const dir: LayoutDirection = layoutDirection ?? "TB";
+  const inPos = dir === "LR" ? Position.Left : Position.Top;
+  const outPos = dir === "LR" ? Position.Right : Position.Bottom;
   const displayStatus = resolveNodeDisplayStatus(
     node.status,
     node.kind,
@@ -107,9 +113,10 @@ export const CompoundGroupNode = memo(function CompoundGroupNode({
       : [{ id: "next", kind: "next", label: "下一步" }];
   const outputsSig = outputs.map((p) => `${p.id}:${p.label}`).join("|");
 
+  // 方向切换或端口变化后立即通知 React Flow 重算 Handle 边界
   useEffect(() => {
     updateNodeInternals(id);
-  }, [id, outputsSig, updateNodeInternals]);
+  }, [id, outputsSig, dir, updateNodeInternals]);
 
   return (
     <Card
@@ -127,12 +134,13 @@ export const CompoundGroupNode = memo(function CompoundGroupNode({
         isWaiting ? "is-waiting" : "",
         isCompleted ? "is-completed" : "",
         isFailed ? "is-failed" : "",
+        dir === "LR" ? "is-dir-lr" : "",
         selected ? "is-selected" : "",
       ]
         .filter(Boolean)
         .join(" ")}
     >
-      <Handle id="in" type="target" position={Position.Top} className="zf-port-handle is-in" />
+      <Handle id="in" type="target" position={inPos} className="zf-port-handle is-in" />
 
       <div className="zf-compound-header">
         <div className="zf-compound-header-left">
@@ -238,7 +246,7 @@ export const CompoundGroupNode = memo(function CompoundGroupNode({
               <Handle
                 id={port.id}
                 type="source"
-                position={Position.Bottom}
+                position={outPos}
                 className={`zf-port-handle ${tone}`}
               />
             </div>

@@ -15,14 +15,18 @@ import {
   MarkerType,
   MiniMap,
   ReactFlow,
+  SelectionMode,
   useEdgesState,
   useNodesState,
   type Connection,
   type Edge,
   type EdgeChange,
+  type FinalConnectionState,
   type Node,
   type NodeChange,
+  type OnConnectStartParams,
   type ReactFlowInstance,
+  type Viewport,
 } from "@xyflow/react";
 import yaml from "js-yaml";
 import {
@@ -84,9 +88,40 @@ import {
 } from "../components/studio/StudioFlowNode";
 import {
   computeStudioLayout,
+  estimateStudioNodeSize,
   type LayoutNodeInput,
   type NodeDimensions,
 } from "../components/studio/studioLayout";
+import { CanvasFloatingControls } from "../components/studio/canvas/CanvasFloatingControls";
+import {
+  assignBackEdgeLanes,
+  buildFallbackEdgeRoute,
+  computeFocusSets,
+  midpointOfPolyline,
+  resolveEdgeLabelPositions,
+} from "../components/studio/canvas/edgeRouter";
+import { computeElkLayout } from "../components/studio/canvas/elkLayout";
+import {
+  alignNodeRects,
+  cloneNodeSelection,
+  distributeNodeRects,
+  findOpenNodePosition,
+  pushDownstreamPositions,
+} from "../components/studio/canvas/layoutOps";
+import { QuickConnectMenu } from "../components/studio/canvas/QuickConnectMenu";
+import { computeSnapPosition } from "../components/studio/canvas/snapGuides";
+import { SnapGuidesOverlay } from "../components/studio/canvas/SnapGuidesOverlay";
+import type {
+  AlignMode,
+  CanvasHistorySnapshot,
+  DistributeAxis,
+  EdgeRoute,
+  LayoutDirection,
+  NodeRect,
+  Point,
+  SnapGuide,
+} from "../components/studio/canvas/types";
+import { useCanvasHistory } from "../components/studio/canvas/useCanvasHistory";
 import {
   applyScopeGraph,
   buildNewWorkflowYaml,
@@ -106,11 +141,13 @@ import {
   isValidSlug,
   lintWorkflowDoc,
   normalizeAgentId,
+  parseLayoutJson,
   posKey,
   resolveAgentProfile,
   rewritePlanSourceRefsRecursive,
   sanitizeWorkflowDoc,
   sanitizeWorkflowYaml,
+  serializeLayoutJson,
   serializeLayoutSignature,
   splitNamespacedId,
   suggestForkWorkflowIdentity,
@@ -254,15 +291,45 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     const [publishing, setPublishing] = useState(false);
 
     const [scopePath, setScopePath] = useState<string[]>([]);
+    const [direction, setDirection] = useState<LayoutDirection>("TB");
     const [nodes, setNodes, onNodesChange] = useNodesState<Node<StudioFlowNodeData>>([]);
     const [edges, setEdges, onEdgesChange] = useEdgesState<Edge<StudioFlowEdgeData>>([]);
     const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+    const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
     const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+    const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+    const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
+    const [snapGuides, setSnapGuides] = useState<SnapGuide[]>([]);
+    const [gridSnap, setGridSnap] = useState<boolean>(() => {
+      try {
+        return window.localStorage.getItem("zf.studio.gridSnap") === "1";
+      } catch {
+        return false;
+      }
+    });
+    const [interactMode, setInteractMode] = useState<"pan" | "select">("pan");
+    const [zoomPercent, setZoomPercent] = useState<number>(100);
+    const [quickConnect, setQuickConnect] = useState<{
+      open: boolean;
+      screenX: number;
+      screenY: number;
+      flowPos: Point;
+      sourceId: string;
+      sourceHandle: string;
+    } | null>(null);
     const [inspectorTab, setInspectorTab] = useState<"props" | "workflow" | "yaml" | "package">(
       "workflow"
     );
     const [copilotOpen, setCopilotOpen] = useState(false);
     const [exportingImage, setExportingImage] = useState(false);
+
+    useEffect(() => {
+      try {
+        window.localStorage.setItem("zf.studio.gridSnap", gridSnap ? "1" : "0");
+      } catch {
+        // 忽略本地存储异常
+      }
+    }, [gridSnap]);
 
     // 属性看板宽度（持久化 + 拖拽调整 + 视口自适应钳制）
     const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
@@ -354,9 +421,15 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       kind: "navigate" | "close";
     } | null>(null);
 
-    // v4.0 Undo/Redo history, Problems drawer, Quick Run modal, Inline Agent drawer
-    const [undoStack, setUndoStack] = useState<string[]>([]);
-    const [redoStack, setRedoStack] = useState<string[]>([]);
+    // 统一画布 Undo/Redo 历史（YAML + 坐标 + 方向 + 边路由）
+    const {
+      canUndo,
+      canRedo,
+      record: historyRecord,
+      undo: historyUndo,
+      redo: historyRedo,
+      reset: historyReset,
+    } = useCanvasHistory(50);
     const [problemsOpen, setProblemsOpen] = useState(false);
     const [runModalOpen, setRunModalOpen] = useState(false);
     const [runWorkspaceId, setRunWorkspaceId] = useState<string>(
@@ -378,57 +451,131 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     const yamlTextRef = useRef(yamlText);
     yamlTextRef.current = yamlText;
 
-    const commitYamlWithHistory = useCallback((nextYaml: string) => {
-      const prev = yamlTextRef.current;
-      if (nextYaml === prev) return;
-      setUndoStack((s) => [...s.slice(-49), prev]);
-      setRedoStack([]);
-      setYamlText(nextYaml);
-    }, []);
+    const directionRef = useRef<LayoutDirection>(direction);
+    directionRef.current = direction;
 
-    const handleUndo = useCallback(() => {
-      setUndoStack((prev) => {
-        if (prev.length === 0) return prev;
-        const target = prev[prev.length - 1];
-        setRedoStack((r) => [...r.slice(-49), yamlTextRef.current]);
-        setYamlText(target);
-        return prev.slice(0, -1);
-      });
-    }, []);
+    const scopePathRef = useRef<string[]>(scopePath);
+    scopePathRef.current = scopePath;
 
-    const handleRedo = useCallback(() => {
-      setRedoStack((prev) => {
-        if (prev.length === 0) return prev;
-        const target = prev[prev.length - 1];
-        setUndoStack((u) => [...u.slice(-49), yamlTextRef.current]);
-        setYamlText(target);
-        return prev.slice(0, -1);
-      });
-    }, []);
-
-    const positionsRef = useRef<Record<string, { x: number; y: number }>>({});
+    const positionsRef = useRef<Record<string, Point>>({});
+    const edgeRoutesRef = useRef<Record<string, EdgeRoute>>({});
     const rfInstanceRef = useRef<ReactFlowInstance<
       Node<StudioFlowNodeData>,
       Edge<StudioFlowEdgeData>
     > | null>(null);
     const selectedNodeIdRef = useRef<string | null>(null);
+    const selectedNodeIdsRef = useRef<string[]>([]);
     const selectedEdgeIdRef = useRef<string | null>(null);
     const nodesRef = useRef<Node<StudioFlowNodeData>[]>([]);
+    const edgesRef = useRef<Edge<StudioFlowEdgeData>[]>([]);
     const autoLoadedInitialRef = useRef(false);
     const isDirtyRef = useRef(false);
     const isReadonlyRef = useRef(false);
+    const isDraggingRef = useRef(false);
+    const dragStartSnapshotRef = useRef<CanvasHistorySnapshot | null>(null);
+    const dragStartPositionsRef = useRef<Record<string, Point>>({});
+    const dragMovedRef = useRef(false);
+    const dragEdgeIdsRef = useRef<Set<string>>(new Set());
+    const dragRoutesClearedRef = useRef(false);
+    const layoutReqIdRef = useRef(0);
+    const pendingElkRef = useRef<{
+      scopePath: string[];
+      direction: LayoutDirection;
+      markAsBaseline: boolean;
+    } | null>(null);
+    const connectStartRef = useRef<{ nodeId: string; handleId: string | null } | null>(null);
+    const clipboardRef = useRef<{
+      nodes: StudioNodeData[];
+      edges: StudioEdgeData[];
+      positions: Record<string, Point>;
+    } | null>(null);
     const insertNodeOnEdgeRef = useRef<((edgeId: string) => void) | null>(null);
+    const hoveredNodeIdRef = useRef<string | null>(null);
+    const hoveredEdgeIdRef = useRef<string | null>(null);
 
     selectedNodeIdRef.current = selectedNodeId;
+    selectedNodeIdsRef.current = selectedNodeIds;
     selectedEdgeIdRef.current = selectedEdgeId;
     nodesRef.current = nodes;
+    edgesRef.current = edges;
+    hoveredNodeIdRef.current = hoveredNodeId;
+    hoveredEdgeIdRef.current = hoveredEdgeId;
+
+    // 提前解析当前文档与只读状态，确保 isDirty 与后续回调都能准确感知
+    const parsedDocMemo = useMemo((): StudioWorkflowDoc | null => {
+      try {
+        const parsed = yaml.load(yamlText) as StudioWorkflowDoc | null;
+        if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.nodes)) {
+          return null;
+        }
+        return parsed;
+      } catch {
+        return null;
+      }
+    }, [yamlText]);
+
+    const pluginIdSet = useMemo(
+      () => new Set(assetPlugins.map((p) => p.plugin_id)),
+      [assetPlugins]
+    );
+    const activeEntryNs = useMemo(
+      () => splitNamespacedId(activeEntryKey?.split("@")[0]).namespace,
+      [activeEntryKey]
+    );
+    const activeEntryIdOnly = activeEntryKey?.split("@")[0] ?? null;
+    const isCurrentBuiltin = useMemo(
+      () =>
+        Boolean(
+          activeEntryNs ||
+            isReadonlyPluginWorkflowId(activeEntryIdOnly, marketEntries, pluginIdSet) ||
+            isReadonlyPluginWorkflowId(parsedDocMemo?.id, marketEntries, pluginIdSet)
+        ),
+      [activeEntryNs, activeEntryIdOnly, parsedDocMemo?.id, marketEntries, pluginIdSet]
+    );
+    const currentPluginLabel =
+      activeEntryNs ??
+      (parsedDocMemo?.id ? splitNamespacedId(parsedDocMemo.id).namespace || parsedDocMemo.id : null);
+    isReadonlyRef.current = isCurrentBuiltin;
+
+    /** 深拷贝当前画布快照（YAML + 坐标 + 方向 + 边路由）。 */
+    const captureSnapshot = useCallback((): CanvasHistorySnapshot => {
+      const posCopy: Record<string, Point> = {};
+      for (const [k, p] of Object.entries(positionsRef.current)) {
+        posCopy[k] = { x: p.x, y: p.y };
+      }
+      const routeCopy: Record<string, EdgeRoute> = {};
+      for (const [k, r] of Object.entries(edgeRoutesRef.current)) {
+        routeCopy[k] = {
+          points: r.points.map((pt) => ({ x: pt.x, y: pt.y })),
+          ...(r.labelPos ? { labelPos: { x: r.labelPos.x, y: r.labelPos.y } } : {}),
+        };
+      }
+      return {
+        yaml: yamlTextRef.current,
+        positions: posCopy,
+        direction: directionRef.current,
+        edgeRoutes: routeCopy,
+      };
+    }, []);
+
+    const commitYamlWithHistory = useCallback(
+      (nextYaml: string, mergeWindowMs = 0) => {
+        const prev = yamlTextRef.current;
+        if (nextYaml === prev) return;
+        historyRecord(captureSnapshot(), mergeWindowMs);
+        yamlTextRef.current = nextYaml;
+        setYamlText(nextYaml);
+      },
+      [captureSnapshot, historyRecord]
+    );
 
     const isDirty = useMemo(() => {
       if (isNewDraft) return true;
+      if (isCurrentBuiltin) return false;
       if (yamlText !== baselineYaml) return true;
       if (baselineLayoutSig && layoutSig && layoutSig !== baselineLayoutSig) return true;
       return false;
-    }, [isNewDraft, yamlText, baselineYaml, baselineLayoutSig, layoutSig]);
+    }, [isNewDraft, isCurrentBuiltin, yamlText, baselineYaml, baselineLayoutSig, layoutSig]);
 
     isDirtyRef.current = isDirty;
 
@@ -461,8 +608,9 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
 
     const parseDoc = useCallback(
       (raw?: string): StudioWorkflowDoc | null => {
+        if (raw === undefined) return parsedDocMemo;
         try {
-          const parsed = yaml.load(raw ?? yamlText) as StudioWorkflowDoc | null;
+          const parsed = yaml.load(raw) as StudioWorkflowDoc | null;
           if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.nodes)) {
             return null;
           }
@@ -471,42 +619,128 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           return null;
         }
       },
-      [yamlText]
+      [parsedDocMemo]
     );
 
-    const selectNode = useCallback((nodeId: string) => {
+    /** 仅更新右侧属性看板焦点（不强制清空 React Flow 多选集合）。 */
+    const focusNodeInspector = useCallback((nodeId: string) => {
       setSelectedNodeId(nodeId);
       setSelectedEdgeId(null);
       setInspectorTab("props");
     }, []);
 
-    const selectEdge = useCallback((edgeId: string) => {
-      setSelectedEdgeId(edgeId);
-      setSelectedNodeId(null);
-      setInspectorTab("props");
-    }, []);
+    /** 程序化选中单个节点（同步更新多选集合与属性面板）。 */
+    const selectSingleNode = useCallback(
+      (nodeId: string) => {
+        selectedNodeIdRef.current = nodeId;
+        selectedNodeIdsRef.current = [nodeId];
+        setSelectedNodeId(nodeId);
+        setSelectedNodeIds([nodeId]);
+        setSelectedEdgeId(null);
+        setInspectorTab("props");
+        setNodes((prev) =>
+          prev.map((n) => (n.selected === (n.id === nodeId) ? n : { ...n, selected: n.id === nodeId }))
+        );
+      },
+      [setNodes]
+    );
+
+    const selectEdge = useCallback(
+      (edgeId: string) => {
+        setSelectedEdgeId(edgeId);
+        setSelectedNodeId(null);
+        setSelectedNodeIds([]);
+        setInspectorTab("props");
+        setNodes((prev) => (prev.some((n) => n.selected) ? prev.map((n) => ({ ...n, selected: false })) : prev));
+      },
+      [setNodes]
+    );
 
     const clearSelection = useCallback(() => {
       setSelectedNodeId(null);
+      setSelectedNodeIds([]);
       setSelectedEdgeId(null);
       setInspectorTab((prev) => (prev === "props" ? "workflow" : prev));
-    }, []);
+      setNodes((prev) => (prev.some((n) => n.selected) ? prev.map((n) => ({ ...n, selected: false })) : prev));
+    }, [setNodes]);
 
     const enterSubworkflow = useCallback(
       (nodeId: string) => {
+        layoutReqIdRef.current += 1;
         setScopePath((prev) => [...prev, nodeId]);
         setSelectedNodeId(null);
+        setSelectedNodeIds([]);
         setSelectedEdgeId(null);
+        setHoveredNodeId(null);
+        setHoveredEdgeId(null);
         scheduleFitView();
       },
       [scheduleFitView]
+    );
+
+    /** 删除指定节点所关联的预计算边路由（拖动/对齐/插入推开后退回实时避障路由）。 */
+    const dropEdgeRoutesForNodes = useCallback(
+      (nodeIds: Set<string>, scope: string[], scopeEdges?: StudioEdgeData[]) => {
+        let edgesToCheck = scopeEdges;
+        if (!edgesToCheck) {
+          const docNow = parseDoc(yamlTextRef.current);
+          const container = docNow ? getScopeContainer(docNow, scope) : null;
+          edgesToCheck = container
+            ? ensureScopeControlNodes(container.nodes, container.edges).edges
+            : [];
+        }
+        for (const e of edgesToCheck) {
+          if (nodeIds.has(e.source) || nodeIds.has(e.target)) {
+            delete edgeRoutesRef.current[posKey(scope, e.id)];
+            if (scope.length === 0) delete edgeRoutesRef.current[e.id];
+          }
+        }
+      },
+      [parseDoc]
+    );
+
+    /** 计算边端口近似锚点（用于回边分轨与标签避让）。 */
+    const computeApproxEdgeEndpoints = useCallback(
+      (
+        edge: StudioEdgeData,
+        srcNode: StudioNodeData,
+        rectMap: Map<string, NodeRect>,
+        activeDir: LayoutDirection
+      ): { sourcePos: Point; targetPos: Point } | null => {
+        const srcRect = rectMap.get(edge.source);
+        const tgtRect = rectMap.get(edge.target);
+        if (!srcRect || !tgtRect) return null;
+        const outputs =
+          inferNodeKind(srcNode) === "end"
+            ? []
+            : srcNode.outputs && srcNode.outputs.length > 0
+            ? srcNode.outputs
+            : defaultOutputsForKind(inferNodeKind(srcNode));
+        const outIdx = Math.max(
+          0,
+          outputs.findIndex((p) => p.id === (edge.source_output || "next"))
+        );
+        const ratio = outputs.length > 1 ? (outIdx + 0.5) / outputs.length : 0.5;
+        if (activeDir === "LR") {
+          return {
+            sourcePos: { x: srcRect.x + srcRect.width, y: srcRect.y + srcRect.height * ratio },
+            targetPos: { x: tgtRect.x, y: tgtRect.y + tgtRect.height / 2 },
+          };
+        }
+        return {
+          sourcePos: { x: srcRect.x + srcRect.width * ratio, y: srcRect.y + srcRect.height },
+          targetPos: { x: tgtRect.x + tgtRect.width / 2, y: tgtRect.y },
+        };
+      },
+      []
     );
 
     const syncGraphFromYaml = useCallback(
       (
         sourceYaml: string,
         activeScope: string[],
-        explicitPositions?: Record<string, { x: number; y: number }>
+        explicitPositions?: Record<string, Point>,
+        explicitDirection?: LayoutDirection
       ) => {
         try {
           const doc = yaml.load(sourceYaml) as StudioWorkflowDoc | null;
@@ -516,11 +750,14 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             setScopePath([]);
             return;
           }
+          const activeDir = explicitDirection ?? directionRef.current;
           const { nodes: scopeNodes, edges: scopeEdges } = ensureScopeControlNodes(
             container.nodes,
             container.edges
           );
           const byId = new Map(scopeNodes.map((n) => [n.id, n]));
+          const layoutInputs = toLayoutInputs(scopeNodes);
+          const layoutInputMap = new Map(layoutInputs.map((li) => [li.id, li]));
 
           const needsFallback = scopeNodes.some((n) => {
             const pk = posKey(activeScope, n.id);
@@ -531,8 +768,18 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             );
           });
           const fallbackPos = needsFallback
-            ? computeStudioLayout(toLayoutInputs(scopeNodes), scopeEdges)
+            ? computeStudioLayout(layoutInputs, scopeEdges)
             : {};
+
+          const prevMeasuredMap = new Map<string, NodeDimensions>();
+          for (const existing of nodesRef.current) {
+            if (existing.measured?.width && existing.measured?.height) {
+              prevMeasuredMap.set(existing.id, {
+                width: existing.measured.width,
+                height: existing.measured.height,
+              });
+            }
+          }
 
           const nextNodesData = scopeNodes.map((n, idx) => {
             const pk = posKey(activeScope, n.id);
@@ -569,6 +816,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               kind,
               dynamic: Boolean(n.dynamic),
               outputs,
+              layoutDirection: activeDir,
               agentLabel,
               agentRuntime,
               subNodeCount: n.workflow?.nodes?.length ?? 0,
@@ -580,24 +828,48 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               hasFailurePolicy: Boolean(n.on_failure),
               gate: n.gate,
               verifyCount: n.verify?.length ?? 0,
-              onSelectNode: selectNode,
+              onSelectNode: focusNodeInspector,
               onEnterSubworkflow: kind === "workflow" ? enterSubworkflow : undefined,
             };
 
             return { id: n.id, pos, data };
           });
 
-          // Preserve existing React Flow node measurements & drag state so edits never drop clicks
+          const obstacles: NodeRect[] = nextNodesData.map(({ id, pos }) => {
+            const measured = prevMeasuredMap.get(id);
+            const size =
+              measured ??
+              estimateStudioNodeSize(layoutInputMap.get(id)!, { direction: activeDir });
+            return { id, x: pos.x, y: pos.y, width: size.width, height: size.height };
+          });
+          const rectMap = new Map(obstacles.map((o) => [o.id, o]));
+
+          const validScopeEdges = scopeEdges.filter((e) => byId.has(e.source) && byId.has(e.target));
+
+          // 计算悬停 1 跳焦点高亮集合
+          const focusSets = computeFocusSets(
+            nextNodesData.map((n) => n.id),
+            validScopeEdges,
+            isDraggingRef.current
+              ? {}
+              : { nodeId: hoveredNodeIdRef.current, edgeId: hoveredEdgeIdRef.current }
+          );
+
+          // 保留现有 React Flow 节点 measured 字段与拖拽状态，避免 v12 节点卡在 visibility: hidden
           setNodes((prev) => {
             const prevMap = new Map(prev.map((p) => [p.id, p]));
+            const selSet = new Set(selectedNodeIdsRef.current);
             return nextNodesData.map(({ id, pos, data }) => {
               const existing = prevMap.get(id);
-              const isSelected = id === selectedNodeIdRef.current;
+              const isSelected = selSet.has(id) || id === selectedNodeIdRef.current;
+              const dimmed = focusSets.hasFocus && !focusSets.activeNodes.has(id);
+              const cls = dimmed ? "is-dimmed" : undefined;
               if (existing) {
                 return {
                   ...existing,
                   position: pos,
                   selected: isSelected,
+                  className: cls,
                   data,
                 };
               }
@@ -606,77 +878,502 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 type: "studioNode",
                 position: pos,
                 selected: isSelected,
+                className: cls,
                 data,
               };
             });
           });
 
-          const rfEdges: Edge<StudioFlowEdgeData>[] = scopeEdges
-            .filter((e) => byId.has(e.source) && byId.has(e.target))
+          // 回边分轨与自环编号
+          const routableEdges = validScopeEdges
             .map((e) => {
-              const srcNode = byId.get(e.source)!;
-              const outPort = (
-                srcNode.outputs ?? defaultOutputsForKind(inferNodeKind(srcNode))
-              ).find((p) => p.id === (e.source_output || "next"));
-              const tone = outPort?.kind ?? (e.source_output === "error" ? "error" : "next");
-              const toneClass = edgeToneClass(tone);
-              const isSel = e.id === selectedEdgeIdRef.current;
-              const markerColor = isSel
-                ? "var(--zf-accent)"
-                : tone === "error"
-                ? "var(--zf-err)"
-                : tone === "end"
-                ? "var(--zf-ok)"
-                : tone === "branch"
-                ? "var(--zf-warn)"
-                : "var(--zf-border-strong)";
-
+              const endpoints = computeApproxEdgeEndpoints(e, byId.get(e.source)!, rectMap, activeDir);
+              if (!endpoints) return null;
               return {
                 id: e.id,
-                type: "studioEdge",
                 source: e.source,
-                sourceHandle: e.source_output || "next",
                 target: e.target,
-                targetHandle: "in",
-                selected: isSel,
-                className: toneClass,
-                data: {
-                  tone,
-                  label: e.label?.trim() ? e.label : undefined,
-                  onSelectEdge: selectEdge,
-                  onInsertNodeOnEdge: insertNodeOnEdgeRef.current ?? undefined,
-                },
-                markerEnd: {
-                  type: MarkerType.ArrowClosed,
-                  color: markerColor,
-                  width: 16,
-                  height: 16,
-                },
+                sx: endpoints.sourcePos.x,
+                sy: endpoints.sourcePos.y,
+                tx: endpoints.targetPos.x,
+                ty: endpoints.targetPos.y,
               };
-            });
+            })
+            .filter((item): item is NonNullable<typeof item> => Boolean(item));
+          const backEdgeLanes = assignBackEdgeLanes(routableEdges, activeDir);
+
+          const selfLoopCounter = new Map<string, number>();
+          const selfLoopIndices: Record<string, number> = {};
+          const savedRoutesById: Record<string, EdgeRoute | undefined> = {};
+          const labelBoxes: Array<{ id: string; x: number; y: number; text: string }> = [];
+
+          for (const e of validScopeEdges) {
+            if (e.source === e.target) {
+              const idx = selfLoopCounter.get(e.source) ?? 0;
+              selfLoopIndices[e.id] = idx;
+              selfLoopCounter.set(e.source, idx + 1);
+            }
+            const scopedKey = posKey(activeScope, e.id);
+            const savedRoute =
+              edgeRoutesRef.current[scopedKey] ??
+              (activeScope.length === 0 ? edgeRoutesRef.current[e.id] : undefined);
+            savedRoutesById[e.id] = savedRoute;
+
+            if (e.label?.trim()) {
+              let baseLabelPos = savedRoute?.labelPos;
+              if (!baseLabelPos && savedRoute?.points?.length) {
+                baseLabelPos = midpointOfPolyline(savedRoute.points);
+              }
+              if (!baseLabelPos) {
+                const endpoints = computeApproxEdgeEndpoints(e, byId.get(e.source)!, rectMap, activeDir);
+                if (endpoints) {
+                  const fallback = buildFallbackEdgeRoute({
+                    edgeId: e.id,
+                    source: e.source,
+                    target: e.target,
+                    sourcePos: endpoints.sourcePos,
+                    targetPos: endpoints.targetPos,
+                    direction: activeDir,
+                    obstacles,
+                    laneIndex: backEdgeLanes[e.id] ?? 0,
+                    selfLoopIndex: selfLoopIndices[e.id] ?? 0,
+                  });
+                  baseLabelPos = fallback.labelPos ?? midpointOfPolyline(fallback.points);
+                }
+              }
+              if (baseLabelPos) {
+                labelBoxes.push({
+                  id: e.id,
+                  x: baseLabelPos.x,
+                  y: baseLabelPos.y,
+                  text: e.label.trim(),
+                });
+              }
+            }
+          }
+
+          const resolvedLabelPos = resolveEdgeLabelPositions(labelBoxes, obstacles);
+
+          const rfEdges: Edge<StudioFlowEdgeData>[] = validScopeEdges.map((e) => {
+            const srcNode = byId.get(e.source)!;
+            const outPort = (
+              srcNode.outputs ?? defaultOutputsForKind(inferNodeKind(srcNode))
+            ).find((p) => p.id === (e.source_output || "next"));
+            const tone = outPort?.kind ?? (e.source_output === "error" ? "error" : "next");
+            const toneClass = edgeToneClass(tone);
+            const isSel = e.id === selectedEdgeIdRef.current;
+            const isFocused = focusSets.hasFocus && focusSets.activeEdges.has(e.id);
+            const isDimmed = focusSets.hasFocus && !focusSets.activeEdges.has(e.id);
+            const savedRoute = savedRoutesById[e.id];
+            const markerColor = isSel
+              ? "var(--zf-accent)"
+              : tone === "error"
+              ? "var(--zf-err)"
+              : tone === "end"
+              ? "var(--zf-ok)"
+              : tone === "branch"
+              ? "var(--zf-warn)"
+              : "var(--zf-border-strong)";
+
+            return {
+              id: e.id,
+              type: "studioEdge",
+              source: e.source,
+              sourceHandle: e.source_output || "next",
+              target: e.target,
+              targetHandle: "in",
+              selected: isSel,
+              className: [
+                toneClass,
+                isFocused ? "is-focused" : "",
+                isDimmed ? "is-dimmed" : "",
+              ]
+                .filter(Boolean)
+                .join(" "),
+              data: {
+                tone,
+                label: e.label?.trim() ? e.label : undefined,
+                direction: activeDir,
+                routePoints: savedRoute?.points,
+                labelPos:
+                  e.label?.trim() && savedRoute?.points
+                    ? resolvedLabelPos[e.id] ?? savedRoute.labelPos
+                    : undefined,
+                laneIndex: backEdgeLanes[e.id] ?? 0,
+                selfLoopIndex: selfLoopIndices[e.id] ?? 0,
+                dimmed: isDimmed,
+                focused: isFocused,
+                obstacles,
+                onSelectEdge: selectEdge,
+                onInsertNodeOnEdge: isReadonlyRef.current
+                  ? undefined
+                  : insertNodeOnEdgeRef.current ?? undefined,
+              },
+              markerEnd: {
+                type: MarkerType.ArrowClosed,
+                color: markerColor,
+                width: 16,
+                height: 16,
+              },
+            };
+          });
 
           setEdges(rfEdges);
         } catch {
-          // Ignore syntax errors while user is actively typing raw YAML
+          // 用户直接编辑原始 YAML 时忽略临时语法错误
         }
       },
-      [agents, enterSubworkflow, selectEdge, selectNode, setEdges, setNodes]
+      [
+        agents,
+        computeApproxEdgeEndpoints,
+        enterSubworkflow,
+        focusNodeInspector,
+        selectEdge,
+        setEdges,
+        setNodes,
+      ]
+    );
+
+    /** 应用撤销/重做快照并立即刷新画布。 */
+    const applySnapshot = useCallback(
+      (snap: CanvasHistorySnapshot) => {
+        layoutReqIdRef.current += 1;
+        pendingElkRef.current = null;
+        const nextPos: Record<string, Point> = {};
+        for (const [k, p] of Object.entries(snap.positions)) {
+          nextPos[k] = { x: p.x, y: p.y };
+        }
+        const nextRoutes: Record<string, EdgeRoute> = {};
+        for (const [k, r] of Object.entries(snap.edgeRoutes)) {
+          nextRoutes[k] = {
+            points: r.points.map((pt) => ({ x: pt.x, y: pt.y })),
+            ...(r.labelPos ? { labelPos: { x: r.labelPos.x, y: r.labelPos.y } } : {}),
+          };
+        }
+        positionsRef.current = nextPos;
+        edgeRoutesRef.current = nextRoutes;
+        directionRef.current = snap.direction;
+        setDirection(snap.direction);
+        yamlTextRef.current = snap.yaml;
+        setYamlText(snap.yaml);
+        setLayoutSig(serializeLayoutSignature(nextPos, snap.direction));
+        syncGraphFromYaml(snap.yaml, scopePathRef.current, nextPos, snap.direction);
+      },
+      [syncGraphFromYaml]
+    );
+
+    const handleUndo = useCallback(() => {
+      if (isReadonlyRef.current) return;
+      const target = historyUndo(captureSnapshot());
+      if (target) applySnapshot(target);
+    }, [applySnapshot, captureSnapshot, historyUndo]);
+
+    const handleRedo = useCallback(() => {
+      if (isReadonlyRef.current) return;
+      const target = historyRedo(captureSnapshot());
+      if (target) applySnapshot(target);
+    }, [applySnapshot, captureSnapshot, historyRedo]);
+
+    /** 原地更新悬停 1 跳焦点高亮样式，避免重建节点丢失 measured。 */
+    useEffect(() => {
+      const hasHover = !isDraggingRef.current && (hoveredNodeId !== null || hoveredEdgeId !== null);
+      if (!hasHover) {
+        setNodes((prev) =>
+          prev.some((n) => n.className?.includes("is-dimmed"))
+            ? prev.map((n) => (n.className ? { ...n, className: undefined } : n))
+            : prev
+        );
+        setEdges((prev) =>
+          prev.some((e) => e.data?.dimmed || e.data?.focused || e.className?.includes("is-dimmed") || e.className?.includes("is-focused"))
+            ? prev.map((e) => {
+                const toneClass = edgeToneClass(e.data?.tone);
+                return {
+                  ...e,
+                  className: toneClass,
+                  data: { ...e.data, dimmed: false, focused: false },
+                };
+              })
+            : prev
+        );
+        return;
+      }
+
+      const focusSets = computeFocusSets(
+        nodesRef.current.map((n) => n.id),
+        edgesRef.current.map((e) => ({ id: e.id, source: e.source, target: e.target })),
+        { nodeId: hoveredNodeId, edgeId: hoveredEdgeId }
+      );
+      setNodes((prev) =>
+        prev.map((n) => {
+          const dimmed = focusSets.hasFocus && !focusSets.activeNodes.has(n.id);
+          const nextCls = dimmed ? "is-dimmed" : undefined;
+          return n.className === nextCls ? n : { ...n, className: nextCls };
+        })
+      );
+      setEdges((prev) =>
+        prev.map((e) => {
+          const isFocused = focusSets.hasFocus && focusSets.activeEdges.has(e.id);
+          const isDimmed = focusSets.hasFocus && !focusSets.activeEdges.has(e.id);
+          const toneClass = edgeToneClass(e.data?.tone);
+          const nextCls = [
+            toneClass,
+            isFocused ? "is-focused" : "",
+            isDimmed ? "is-dimmed" : "",
+          ]
+            .filter(Boolean)
+            .join(" ");
+          if (e.className === nextCls && Boolean(e.data?.dimmed) === isDimmed && Boolean(e.data?.focused) === isFocused) {
+            return e;
+          }
+          return {
+            ...e,
+            className: nextCls,
+            data: { ...e.data, dimmed: isDimmed, focused: isFocused },
+          };
+        })
+      );
+    }, [hoveredNodeId, hoveredEdgeId, setNodes, setEdges]);
+
+    /** 基于节点实时位置重算回边分轨与标签防碰撞坐标（用于拖动/对齐/微调结束）。 */
+    const refreshLiveEdgeMeta = useCallback(
+      (scope: string[], sourceYaml = yamlTextRef.current) => {
+        const docNow = parseDoc(sourceYaml);
+        const container = docNow ? getScopeContainer(docNow, scope) : null;
+        if (!container) return;
+        const activeDir = directionRef.current;
+        const { nodes: scopeNodes, edges: scopeEdges } = ensureScopeControlNodes(
+          container.nodes,
+          container.edges
+        );
+        const byId = new Map(scopeNodes.map((n) => [n.id, n]));
+        const layoutInputs = toLayoutInputs(scopeNodes);
+        const layoutInputMap = new Map(layoutInputs.map((li) => [li.id, li]));
+
+        const measuredMap = new Map<string, NodeDimensions>();
+        for (const n of nodesRef.current) {
+          if (n.measured?.width && n.measured?.height) {
+            measuredMap.set(n.id, { width: n.measured.width, height: n.measured.height });
+          }
+        }
+        const obstacles: NodeRect[] = scopeNodes.map((n) => {
+          const pos = positionsRef.current[posKey(scope, n.id)] ?? { x: 0, y: 0 };
+          const size =
+            measuredMap.get(n.id) ??
+            estimateStudioNodeSize(layoutInputMap.get(n.id)!, { direction: activeDir });
+          return { id: n.id, x: pos.x, y: pos.y, width: size.width, height: size.height };
+        });
+        const rectMap = new Map(obstacles.map((o) => [o.id, o]));
+        const validEdges = scopeEdges.filter((e) => byId.has(e.source) && byId.has(e.target));
+
+        const routableEdges = validEdges
+          .map((e) => {
+            const ep = computeApproxEdgeEndpoints(e, byId.get(e.source)!, rectMap, activeDir);
+            if (!ep) return null;
+            return {
+              id: e.id,
+              source: e.source,
+              target: e.target,
+              sx: ep.sourcePos.x,
+              sy: ep.sourcePos.y,
+              tx: ep.targetPos.x,
+              ty: ep.targetPos.y,
+            };
+          })
+          .filter((item): item is NonNullable<typeof item> => Boolean(item));
+        const backEdgeLanes = assignBackEdgeLanes(routableEdges, activeDir);
+
+        const selfLoopCounter = new Map<string, number>();
+        const selfLoopIndices: Record<string, number> = {};
+        const labelBoxes: Array<{ id: string; x: number; y: number; text: string }> = [];
+        for (const e of validEdges) {
+          if (e.source === e.target) {
+            const idx = selfLoopCounter.get(e.source) ?? 0;
+            selfLoopIndices[e.id] = idx;
+            selfLoopCounter.set(e.source, idx + 1);
+          }
+          const savedRoute =
+            edgeRoutesRef.current[posKey(scope, e.id)] ??
+            (scope.length === 0 ? edgeRoutesRef.current[e.id] : undefined);
+          if (e.label?.trim()) {
+            let baseLabelPos = savedRoute?.labelPos;
+            if (!baseLabelPos && savedRoute?.points?.length) {
+              baseLabelPos = midpointOfPolyline(savedRoute.points);
+            }
+            if (!baseLabelPos) {
+              const ep = computeApproxEdgeEndpoints(e, byId.get(e.source)!, rectMap, activeDir);
+              if (ep) {
+                const fb = buildFallbackEdgeRoute({
+                  edgeId: e.id,
+                  source: e.source,
+                  target: e.target,
+                  sourcePos: ep.sourcePos,
+                  targetPos: ep.targetPos,
+                  direction: activeDir,
+                  obstacles,
+                  laneIndex: backEdgeLanes[e.id] ?? 0,
+                  selfLoopIndex: selfLoopIndices[e.id] ?? 0,
+                });
+                baseLabelPos = fb.labelPos ?? midpointOfPolyline(fb.points);
+              }
+            }
+            if (baseLabelPos) {
+              labelBoxes.push({
+                id: e.id,
+                x: baseLabelPos.x,
+                y: baseLabelPos.y,
+                text: e.label.trim(),
+              });
+            }
+          }
+        }
+        const resolvedLabelPos = resolveEdgeLabelPositions(labelBoxes, obstacles);
+
+        setEdges((prev) =>
+          prev.map((edge) => {
+            const savedRoute =
+              edgeRoutesRef.current[posKey(scope, edge.id)] ??
+              (scope.length === 0 ? edgeRoutesRef.current[edge.id] : undefined);
+            return {
+              ...edge,
+              data: {
+                ...edge.data,
+                direction: activeDir,
+                routePoints: savedRoute?.points,
+                labelPos:
+                  edge.data?.label && savedRoute?.points
+                    ? resolvedLabelPos[edge.id] ?? savedRoute.labelPos
+                    : undefined,
+                laneIndex: backEdgeLanes[edge.id] ?? 0,
+                selfLoopIndex: selfLoopIndices[edge.id] ?? 0,
+                obstacles,
+              },
+            };
+          })
+        );
+      },
+      [computeApproxEdgeEndpoints, parseDoc, setEdges]
+    );
+
+    /** 执行异步 ELK 分层正交自动布局（支持过期请求号丢弃与真实 measured 尺寸）。 */
+    const runElkAutoLayout = useCallback(
+      async (
+        nextDir?: LayoutDirection,
+        options?: {
+          targetYaml?: string;
+          targetScope?: string[];
+          recordUndo?: boolean;
+          markAsBaseline?: boolean;
+          fitDuration?: number;
+        }
+      ) => {
+        const dir = nextDir ?? directionRef.current;
+        const targetYaml = options?.targetYaml ?? yamlTextRef.current;
+        const targetScope = options?.targetScope ?? scopePathRef.current;
+        const docNow = parseDoc(targetYaml);
+        if (!docNow) return;
+        const container = getScopeContainer(docNow, targetScope);
+        if (!container) return;
+
+        const { nodes: scopeNodes, edges: scopeEdges } = ensureScopeControlNodes(
+          container.nodes,
+          container.edges
+        );
+        const sameScope =
+          targetScope.length === scopePathRef.current.length &&
+          targetScope.every((seg, i) => seg === scopePathRef.current[i]);
+
+        const measuredSizes: Record<string, NodeDimensions> = {};
+        if (sameScope) {
+          for (const rfNode of nodesRef.current) {
+            if (rfNode.measured?.width && rfNode.measured?.height) {
+              measuredSizes[rfNode.id] = {
+                width: rfNode.measured.width,
+                height: rfNode.measured.height,
+              };
+            }
+          }
+        }
+
+        const prevSnap =
+          options?.recordUndo && !isReadonlyRef.current ? captureSnapshot() : null;
+        const reqId = ++layoutReqIdRef.current;
+        try {
+          const result = await computeElkLayout(toLayoutInputs(scopeNodes), scopeEdges, {
+            direction: dir,
+            measuredSizes,
+          });
+          // 若异步布局期间请求已过期或用户切换了子工作流作用域，丢弃结果以免覆盖当前画布
+          const stillSameScope =
+            targetScope.length === scopePathRef.current.length &&
+            targetScope.every((seg, i) => seg === scopePathRef.current[i]);
+          if (reqId !== layoutReqIdRef.current || !stillSameScope) return;
+
+          if (prevSnap) {
+            historyRecord(prevSnap);
+          }
+
+          const nextPositions: Record<string, Point> = { ...positionsRef.current };
+          for (const n of scopeNodes) {
+            if (result.positions[n.id]) {
+              nextPositions[posKey(targetScope, n.id)] = result.positions[n.id];
+            }
+          }
+
+          // 更新当前作用域的边路由（保留其他作用域路由，避免跨层 ID 冲突）
+          const nextRoutes: Record<string, EdgeRoute> = { ...edgeRoutesRef.current };
+          for (const e of scopeEdges) {
+            const sk = posKey(targetScope, e.id);
+            delete nextRoutes[sk];
+            if (targetScope.length === 0) delete nextRoutes[e.id];
+          }
+          for (const [eid, route] of Object.entries(result.edgeRoutes)) {
+            nextRoutes[posKey(targetScope, eid)] = route;
+          }
+
+          positionsRef.current = nextPositions;
+          edgeRoutesRef.current = nextRoutes;
+          directionRef.current = dir;
+          setDirection(dir);
+          const nextSig = serializeLayoutSignature(nextPositions, dir);
+          setLayoutSig(nextSig);
+          if (options?.markAsBaseline) {
+            setBaselineLayoutSig(nextSig);
+          }
+          syncGraphFromYaml(targetYaml, targetScope, nextPositions, dir);
+          scheduleFitView(options?.fitDuration ?? 220);
+        } catch (err) {
+          const stillSameScope =
+            targetScope.length === scopePathRef.current.length &&
+            targetScope.every((seg, i) => seg === scopePathRef.current[i]);
+          if (reqId === layoutReqIdRef.current && stillSameScope) {
+            toast.err(`自动布局失败：${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+      },
+      [captureSnapshot, historyRecord, parseDoc, scheduleFitView, syncGraphFromYaml]
     );
 
     useEffect(() => {
       syncGraphFromYaml(yamlText, scopePath);
     }, [yamlText, scopePath, syncGraphFromYaml]);
 
-    // Synchronize React Flow visual selection cleanly
+    // 首次无布局载入或 Copilot 替换后，拿到真实节点 measured 尺寸立即触发一次 ELK 自动布局
     useEffect(() => {
-      setNodes((prev) =>
-        prev.map((n) =>
-          n.selected === (n.id === selectedNodeId)
-            ? n
-            : { ...n, selected: n.id === selectedNodeId }
-        )
+      const pending = pendingElkRef.current;
+      if (!pending || nodes.length === 0) return;
+      const allMeasured = nodes.every(
+        (n) => (n.measured?.width ?? 0) > 0 && (n.measured?.height ?? 0) > 0
       );
-    }, [selectedNodeId, setNodes]);
+      if (!allMeasured) return;
+      pendingElkRef.current = null;
+      void runElkAutoLayout(pending.direction, {
+        targetYaml: yamlTextRef.current,
+        targetScope: pending.scopePath,
+        recordUndo: false,
+        markAsBaseline: pending.markAsBaseline,
+        fitDuration: 220,
+      });
+    }, [nodes, runElkAutoLayout]);
 
     useEffect(() => {
       setEdges((prev) =>
@@ -712,39 +1409,48 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         if (!entryVal) return;
         const [id, version] = entryVal.split("@");
         try {
+          layoutReqIdRef.current += 1;
+          pendingElkRef.current = null;
           const [loadedYaml, layoutJson] = await Promise.all([
             api.marketGetYaml(id, version),
             api.marketGetLayout(id, version).catch(() => null),
           ]);
-          let parsedPos: Record<string, { x: number; y: number }> = {};
-          if (layoutJson) {
-            try {
-              const parsed = JSON.parse(layoutJson) as {
-                nodes?: Record<string, { x: number; y: number }>;
-              };
-              if (parsed.nodes) {
-                parsedPos = parsed.nodes;
-              }
-            } catch {
-              // ignore invalid layout json
-            }
-          }
-          positionsRef.current = { ...parsedPos };
-          const sig = serializeLayoutSignature(positionsRef.current);
+          const parsedLayout = parseLayoutJson(layoutJson);
+          const hasSavedPositions = Object.keys(parsedLayout.positions).length > 0;
+          positionsRef.current = { ...parsedLayout.positions };
+          edgeRoutesRef.current = { ...parsedLayout.edgeRoutes };
+          directionRef.current = parsedLayout.direction;
+          setDirection(parsedLayout.direction);
+
+          const sig = hasSavedPositions
+            ? serializeLayoutSignature(positionsRef.current, parsedLayout.direction)
+            : "";
           setActiveEntryKey(entryVal);
           setIsNewDraft(false);
           setDocSessionKey((n) => n + 1);
           setScopePath([]);
           setSelectedNodeId(null);
+          setSelectedNodeIds([]);
           setSelectedEdgeId(null);
+          setHoveredNodeId(null);
+          setHoveredEdgeId(null);
+          setSnapGuides([]);
           setInspectorTab("workflow");
+          yamlTextRef.current = loadedYaml;
           setYamlText(loadedYaml);
           setBaselineYaml(loadedYaml);
-          setUndoStack([]);
-          setRedoStack([]);
+          historyReset();
           setBaselineLayoutSig(sig);
           setLayoutSig(sig);
-          syncGraphFromYaml(loadedYaml, [], parsedPos);
+          syncGraphFromYaml(loadedYaml, [], parsedLayout.positions, parsedLayout.direction);
+          if (!hasSavedPositions) {
+            // 无保存坐标时先同步瞬时落位，拿到 measured 尺寸后自动升级为 ELK 正交布局
+            pendingElkRef.current = {
+              scopePath: [],
+              direction: parsedLayout.direction,
+              markAsBaseline: true,
+            };
+          }
           if (!silent) {
             toast.ok(`已载入 ${id}@${version}`);
           }
@@ -753,7 +1459,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           toast.err(`载入失败：${String(e)}`);
         }
       },
-      [scheduleFitView, syncGraphFromYaml]
+      [historyReset, scheduleFitView, syncGraphFromYaml]
     );
 
     // Support opening a specific workflow directly from Market
@@ -768,24 +1474,37 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     useEffect(() => {
       if (!initialDraftYaml) return;
       autoLoadedInitialRef.current = true;
+      layoutReqIdRef.current += 1;
       positionsRef.current = {};
+      edgeRoutesRef.current = {};
+      directionRef.current = "TB";
+      setDirection("TB");
       setScopePath([]);
       setSelectedNodeId(null);
+      setSelectedNodeIds([]);
       setSelectedEdgeId(null);
+      setHoveredNodeId(null);
+      setHoveredEdgeId(null);
+      setSnapGuides([]);
       setInspectorTab("workflow");
       setActiveEntryKey(null);
       setIsNewDraft(true);
       setDocSessionKey((n) => n + 1);
       setBaselineLayoutSig("");
       setLayoutSig("");
+      yamlTextRef.current = initialDraftYaml;
       setYamlText(initialDraftYaml);
       setBaselineYaml("");
-      setUndoStack([]);
-      setRedoStack([]);
-      syncGraphFromYaml(initialDraftYaml, []);
+      historyReset();
+      syncGraphFromYaml(initialDraftYaml, [], {}, "TB");
+      pendingElkRef.current = {
+        scopePath: [],
+        direction: "TB",
+        markAsBaseline: false,
+      };
       scheduleFitView(120);
       onInitialDraftConsumed?.();
-    }, [initialDraftYaml, onInitialDraftConsumed, scheduleFitView, syncGraphFromYaml]);
+    }, [historyReset, initialDraftYaml, onInitialDraftConsumed, scheduleFitView, syncGraphFromYaml]);
 
     // On initial mount, load the first user-published workflow, or fall back to the first built-in workflow
     useEffect(() => {
@@ -846,77 +1565,122 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       [updateDoc, scopePath]
     );
 
+    const updateScopeWithoutHistory = useCallback(
+      (
+        mutator: (
+          nodes: StudioNodeData[],
+          edges: StudioEdgeData[]
+        ) => { nodes: StudioNodeData[]; edges: StudioEdgeData[] }
+      ) => {
+        if (isReadonlyRef.current) return;
+        const docNow = parseDoc(yamlTextRef.current);
+        if (!docNow) return;
+        applyScopeGraph(docNow, scopePathRef.current, mutator);
+        const { doc: sanitized } = sanitizeWorkflowDoc(docNow);
+        const nextYaml = dumpWorkflowYaml(sanitized);
+        yamlTextRef.current = nextYaml;
+        setYamlText(nextYaml);
+      },
+      [parseDoc]
+    );
+
     const deleteNode = useCallback(
       (nodeId: string) => {
-        updateScope((sn, se) => {
-          const target = sn.find((n) => n.id === nodeId);
-          if (!target) return { nodes: sn, edges: se };
-          const kind = inferNodeKind(target);
-          if (kind === "start" || kind === "end") return { nodes: sn, edges: se };
-          return {
-            nodes: sn
-              .filter((n) => n.id !== nodeId)
-              .map((n) => ({
-                ...n,
-                depends_on: n.depends_on?.filter((d) => d !== nodeId),
-                on_failure:
-                  n.on_failure?.rework_to === nodeId
-                    ? { ...n.on_failure, rework_to: undefined }
-                    : n.on_failure,
-              })),
-            edges: se.filter((e) => e.source !== nodeId && e.target !== nodeId),
-          };
-        });
-        delete positionsRef.current[posKey(scopePath, nodeId)];
-        setSelectedNodeId(null);
+        if (isReadonlyRef.current) return;
+        const docNow = parseDoc(yamlTextRef.current);
+        const container = docNow ? getScopeContainer(docNow, scopePathRef.current) : null;
+        const target = container?.nodes.find((n) => n.id === nodeId);
+        if (!target) return;
+        const kind = inferNodeKind(target);
+        if (kind === "start" || kind === "end") return;
+
+        const snap = captureSnapshot();
+        dropEdgeRoutesForNodes(new Set([nodeId]), scopePathRef.current);
+        delete positionsRef.current[posKey(scopePathRef.current, nodeId)];
+
+        updateScopeWithoutHistory((sn, se) => ({
+          nodes: sn
+            .filter((n) => n.id !== nodeId)
+            .map((n) => ({
+              ...n,
+              depends_on: n.depends_on?.filter((d) => d !== nodeId),
+              on_failure:
+                n.on_failure?.rework_to === nodeId
+                  ? { ...n.on_failure, rework_to: undefined }
+                  : n.on_failure,
+            })),
+          edges: se.filter((e) => e.source !== nodeId && e.target !== nodeId),
+        }));
+        historyRecord(snap);
+        setSelectedNodeId((prev) => (prev === nodeId ? null : prev));
+        setSelectedNodeIds((prev) => prev.filter((id) => id !== nodeId));
         setInspectorTab("workflow");
       },
-      [scopePath, updateScope]
+      [captureSnapshot, dropEdgeRoutesForNodes, historyRecord, parseDoc, updateScopeWithoutHistory]
     );
 
     const renameNode = useCallback(
       (oldId: string, newId: string) => {
+        if (isReadonlyRef.current) return;
         const cleanNew = newId.trim();
         if (!cleanNew || cleanNew === oldId || !isValidSlug(cleanNew)) return;
-        updateDoc((doc) => {
-          applyScopeGraph(doc, scopePath, (sn, se) => {
-            if (sn.some((n) => n.id === cleanNew)) return { nodes: sn, edges: se };
-            const nextNodes = sn.map((n) => {
-              const updated: StudioNodeData = {
-                ...n,
-                id: n.id === oldId ? cleanNew : n.id,
-                depends_on: n.depends_on?.map((d) => (d === oldId ? cleanNew : d)),
-                on_failure:
-                  n.on_failure?.rework_to === oldId
-                    ? { ...n.on_failure, rework_to: cleanNew }
-                    : n.on_failure,
-              };
-              return updated;
-            });
-            const nextEdges = se.map((e) => ({
-              ...e,
-              source: e.source === oldId ? cleanNew : e.source,
-              target: e.target === oldId ? cleanNew : e.target,
-            }));
-            return { nodes: nextNodes, edges: nextEdges };
-          });
-          rewritePlanSourceRefsRecursive(doc.nodes, oldId, cleanNew);
-        });
-        const oldPk = posKey(scopePath, oldId);
-        const newPk = posKey(scopePath, cleanNew);
+
+        const scope = scopePathRef.current;
+        const docNow = parseDoc(yamlTextRef.current);
+        if (!docNow) return;
+        const container = getScopeContainer(docNow, scope);
+        if (!container) return;
+        const { nodes: currentScopeNodes, edges: currentScopeEdges } = ensureScopeControlNodes(
+          container.nodes,
+          container.edges
+        );
+        if (!currentScopeNodes.some((n) => n.id === oldId)) return;
+        if (currentScopeNodes.some((n) => n.id === cleanNew)) return;
+
+        const snap = captureSnapshot();
+        const oldPk = posKey(scope, oldId);
+        const newPk = posKey(scope, cleanNew);
         if (positionsRef.current[oldPk]) {
           positionsRef.current[newPk] = positionsRef.current[oldPk];
           delete positionsRef.current[oldPk];
         }
-        setSelectedNodeId(cleanNew);
+        dropEdgeRoutesForNodes(new Set([oldId]), scope, currentScopeEdges);
+
+        applyScopeGraph(docNow, scope, (sn, se) => {
+          const nextNodes = sn.map((n) => ({
+            ...n,
+            id: n.id === oldId ? cleanNew : n.id,
+            depends_on: n.depends_on?.map((d) => (d === oldId ? cleanNew : d)),
+            on_failure:
+              n.on_failure?.rework_to === oldId
+                ? { ...n.on_failure, rework_to: cleanNew }
+                : n.on_failure,
+          }));
+          const nextEdges = se.map((e) => ({
+            ...e,
+            source: e.source === oldId ? cleanNew : e.source,
+            target: e.target === oldId ? cleanNew : e.target,
+          }));
+          return { nodes: nextNodes, edges: nextEdges };
+        });
+        rewritePlanSourceRefsRecursive(docNow.nodes, oldId, cleanNew);
+        const { doc: sanitized } = sanitizeWorkflowDoc(docNow);
+        const nextYaml = dumpWorkflowYaml(sanitized);
+        historyRecord(snap);
+        yamlTextRef.current = nextYaml;
+        setYamlText(nextYaml);
+        setSelectedNodeId((prev) => (prev === oldId ? cleanNew : prev));
+        setSelectedNodeIds((prev) => prev.map((id) => (id === oldId ? cleanNew : id)));
       },
-      [scopePath, updateDoc]
+      [captureSnapshot, dropEdgeRoutesForNodes, historyRecord, parseDoc]
     );
 
     const handleNodesChange = useCallback(
       (changes: NodeChange<Node<StudioFlowNodeData>>[]) => {
-        let newlySelectedId: string | null = null;
         const removedIds: string[] = [];
+        let hasSelectChange = false;
+        const selectSet = new Set(selectedNodeIdsRef.current);
+        let newlySelectedId: string | null = null;
 
         for (const ch of changes) {
           if (ch.type === "position" && ch.position) {
@@ -924,15 +1688,34 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               x: ch.position.x,
               y: ch.position.y,
             };
-          } else if (ch.type === "select" && ch.selected) {
-            newlySelectedId = ch.id;
+          } else if (ch.type === "select") {
+            hasSelectChange = true;
+            if (ch.selected) {
+              selectSet.add(ch.id);
+              newlySelectedId = ch.id;
+            } else {
+              selectSet.delete(ch.id);
+            }
           } else if (ch.type === "remove") {
             removedIds.push(ch.id);
           }
         }
 
-        if (newlySelectedId) {
-          selectNode(newlySelectedId);
+        if (hasSelectChange) {
+          const nextIds = Array.from(selectSet);
+          selectedNodeIdsRef.current = nextIds;
+          setSelectedNodeIds(nextIds);
+          if (nextIds.length === 1) {
+            setSelectedNodeId(nextIds[0]);
+            setSelectedEdgeId(null);
+            setInspectorTab("props");
+          } else if (newlySelectedId) {
+            setSelectedNodeId(newlySelectedId);
+            setSelectedEdgeId(null);
+            setInspectorTab("props");
+          } else if (nextIds.length === 0) {
+            setSelectedNodeId(null);
+          }
         }
 
         const currentNodes = nodesRef.current;
@@ -954,7 +1737,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
 
         onNodesChange(safeChanges);
       },
-      [deleteNode, onNodesChange, scopePath, selectNode]
+      [deleteNode, onNodesChange, scopePath]
     );
 
     const handleEdgesChange = useCallback(
@@ -975,55 +1758,274 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         }
 
         if (removedIds.length > 0 && !isReadonlyRef.current) {
+          const snap = captureSnapshot();
           if (selectedEdgeId && removedIds.includes(selectedEdgeId)) {
             setSelectedEdgeId(null);
           }
-          updateScope((sn, se) => ({
+          const scope = scopePathRef.current;
+          for (const eid of removedIds) {
+            delete edgeRoutesRef.current[posKey(scope, eid)];
+            if (scope.length === 0) delete edgeRoutesRef.current[eid];
+          }
+          const prevYaml = yamlTextRef.current;
+          updateScopeWithoutHistory((sn, se) => ({
             nodes: sn,
             edges: se.filter((e) => !removedIds.includes(e.id)),
           }));
+          if (yamlTextRef.current !== prevYaml) {
+            historyRecord(snap);
+          }
         }
         onEdgesChange(isReadonlyRef.current ? changes.filter((ch) => ch.type !== "remove") : changes);
       },
-      [onEdgesChange, selectEdge, selectedEdgeId, updateScope]
+      [captureSnapshot, historyRecord, onEdgesChange, selectEdge, selectedEdgeId, updateScopeWithoutHistory]
     );
 
-    const autoTopologicalLayout = () => {
-      const doc = parseDoc();
-      if (!doc) return;
-      const container = getScopeContainer(doc, scopePath);
-      if (!container) return;
+    const autoTopologicalLayout = useCallback(() => {
+      void runElkAutoLayout(directionRef.current, { recordUndo: true, fitDuration: 240 });
+    }, [runElkAutoLayout]);
+
+    const handleChangeDirection = useCallback(
+      (nextDir: LayoutDirection) => {
+        if (nextDir === directionRef.current) return;
+        if (isReadonlyRef.current) {
+          // 只读工作流仅切换本地视图方向并重算 ELK，不记录撤销历史也不标脏
+          directionRef.current = nextDir;
+          setDirection(nextDir);
+          void runElkAutoLayout(nextDir, { recordUndo: false, fitDuration: 240 });
+          return;
+        }
+        void runElkAutoLayout(nextDir, { recordUndo: true, fitDuration: 240 });
+      },
+      [runElkAutoLayout]
+    );
+
+    /** 获取当前作用域节点的实时包围矩形（优先使用 React Flow measured）。 */
+    const getNodeRectsForIds = useCallback(
+      (ids: string[]): NodeRect[] => {
+        const docNow = parseDoc(yamlTextRef.current);
+        const container = docNow ? getScopeContainer(docNow, scopePathRef.current) : null;
+        if (!container) return [];
+        const { nodes: scopeNodes } = ensureScopeControlNodes(container.nodes, container.edges);
+        const layoutInputs = new Map(toLayoutInputs(scopeNodes).map((li) => [li.id, li]));
+        const nodeMap = new Map(nodesRef.current.map((n) => [n.id, n]));
+        const rects: NodeRect[] = [];
+        for (const id of ids) {
+          const li = layoutInputs.get(id);
+          if (!li) continue;
+          const rfNode = nodeMap.get(id);
+          const pos = positionsRef.current[posKey(scopePathRef.current, id)] ?? rfNode?.position;
+          if (!pos) continue;
+          const size =
+            rfNode?.measured?.width && rfNode?.measured?.height
+              ? { width: rfNode.measured.width, height: rfNode.measured.height }
+              : estimateStudioNodeSize(li, { direction: directionRef.current });
+          rects.push({ id, x: pos.x, y: pos.y, width: size.width, height: size.height });
+        }
+        return rects;
+      },
+      [parseDoc]
+    );
+
+    /** 应用一批节点坐标变更（清空受影响边路由、更新节点位置并刷新实时边元数据）。 */
+    const applyBatchPositions = useCallback(
+      (updates: Record<string, Point>, recordUndoBefore = true, mergeWindowMs = 0) => {
+        const ids = Object.keys(updates);
+        if (ids.length === 0 || isReadonlyRef.current) return;
+        if (recordUndoBefore) {
+          historyRecord(captureSnapshot(), mergeWindowMs);
+        }
+        const scope = scopePathRef.current;
+        for (const [id, pt] of Object.entries(updates)) {
+          positionsRef.current[posKey(scope, id)] = { x: Math.round(pt.x), y: Math.round(pt.y) };
+        }
+        dropEdgeRoutesForNodes(new Set(ids), scope);
+        setNodes((prev) =>
+          prev.map((n) => {
+            const next = updates[n.id];
+            if (!next) return n;
+            return { ...n, position: { x: Math.round(next.x), y: Math.round(next.y) } };
+          })
+        );
+        refreshLiveEdgeMeta(scope);
+        setLayoutSig(serializeLayoutSignature(positionsRef.current, directionRef.current));
+      },
+      [captureSnapshot, dropEdgeRoutesForNodes, historyRecord, refreshLiveEdgeMeta, setNodes]
+    );
+
+    const handleAlign = useCallback(
+      (mode: AlignMode) => {
+        const rects = getNodeRectsForIds(selectedNodeIdsRef.current);
+        if (rects.length < 2) return;
+        const nextPos = alignNodeRects(rects, mode);
+        applyBatchPositions(nextPos, true);
+      },
+      [applyBatchPositions, getNodeRectsForIds]
+    );
+
+    const handleDistribute = useCallback(
+      (axis: DistributeAxis) => {
+        const rects = getNodeRectsForIds(selectedNodeIdsRef.current);
+        if (rects.length < 3) return;
+        const nextPos = distributeNodeRects(rects, axis);
+        applyBatchPositions(nextPos, true);
+      },
+      [applyBatchPositions, getNodeRectsForIds]
+    );
+
+    const pasteSelectionData = useCallback(
+      (source: {
+        nodes: StudioNodeData[];
+        edges: StudioEdgeData[];
+        positions: Record<string, Point>;
+      }) => {
+        if (isReadonlyRef.current || source.nodes.length === 0) return;
+        const docNow = parseDoc(yamlTextRef.current);
+        const container = docNow ? getScopeContainer(docNow, scopePathRef.current) : null;
+        if (!container) return;
+        const { nodes: scopeNodes, edges: scopeEdges } = ensureScopeControlNodes(
+          container.nodes,
+          container.edges
+        );
+
+        const result = cloneNodeSelection({
+          selectedIds: source.nodes.map((n) => n.id),
+          nodes: [...source.nodes],
+          edges: [...source.edges],
+          positions: source.positions,
+          offset: { x: 32, y: 32 },
+          existingNodeIds: scopeNodes.map((n) => n.id),
+          existingEdgeIds: scopeEdges.map((e) => e.id),
+        });
+        if (result.nodes.length === 0) return;
+
+        // 同步重映射克隆子图内部的失败返工目标引用
+        for (const cloned of result.nodes) {
+          if (cloned.on_failure?.rework_to && result.idMap[cloned.on_failure.rework_to]) {
+            cloned.on_failure = {
+              ...cloned.on_failure,
+              rework_to: result.idMap[cloned.on_failure.rework_to],
+            };
+          }
+        }
+
+        const snap = captureSnapshot();
+        const scope = scopePathRef.current;
+        for (const [id, pt] of Object.entries(result.positions)) {
+          positionsRef.current[posKey(scope, id)] = pt;
+        }
+
+        applyScopeGraph(docNow!, scope, (sn, se) => {
+          const endIdx = sn.findIndex((n) => inferNodeKind(n) === "end");
+          const nextNodes = [...sn];
+          if (endIdx >= 0) {
+            nextNodes.splice(endIdx, 0, ...result.nodes);
+          } else {
+            nextNodes.push(...result.nodes);
+          }
+          return { nodes: nextNodes, edges: [...se, ...result.edges] };
+        });
+        const { doc: sanitized } = sanitizeWorkflowDoc(docNow!);
+        const nextYaml = dumpWorkflowYaml(sanitized);
+        historyRecord(snap);
+        yamlTextRef.current = nextYaml;
+        setYamlText(nextYaml);
+        const newIds = result.nodes.map((n) => n.id);
+        selectedNodeIdRef.current = newIds[0] ?? null;
+        selectedNodeIdsRef.current = newIds;
+        setSelectedNodeIds(newIds);
+        setSelectedNodeId(newIds[0] ?? null);
+        setSelectedEdgeId(null);
+        setInspectorTab("props");
+        setLayoutSig(serializeLayoutSignature(positionsRef.current, directionRef.current));
+        toast.ok(`已复制生成 ${result.nodes.length} 个节点`);
+      },
+      [captureSnapshot, historyRecord, parseDoc]
+    );
+
+    const handleCopyNodes = useCallback(() => {
+      if (isReadonlyRef.current) return false;
+      const selIds = selectedNodeIdsRef.current;
+      if (selIds.length === 0) return false;
+      const docNow = parseDoc(yamlTextRef.current);
+      const container = docNow ? getScopeContainer(docNow, scopePathRef.current) : null;
+      if (!container) return false;
       const { nodes: scopeNodes, edges: scopeEdges } = ensureScopeControlNodes(
         container.nodes,
         container.edges
       );
-
-      const measuredSizes: Record<string, NodeDimensions> = {};
-      for (const rfNode of nodes) {
-        if (rfNode.measured?.width && rfNode.measured?.height) {
-          measuredSizes[rfNode.id] = {
-            width: rfNode.measured.width,
-            height: rfNode.measured.height,
-          };
-        }
-      }
-
-      const computed = computeStudioLayout(toLayoutInputs(scopeNodes), scopeEdges, {
-        measuredSizes,
+      const selSet = new Set(selIds);
+      const pickedNodes = scopeNodes.filter((n) => {
+        if (!selSet.has(n.id)) return false;
+        const kind = inferNodeKind(n);
+        return kind !== "start" && kind !== "end";
       });
-      const nextPositions: Record<string, { x: number; y: number }> = {
-        ...positionsRef.current,
-      };
-      for (const n of scopeNodes) {
-        if (computed[n.id]) {
-          nextPositions[posKey(scopePath, n.id)] = computed[n.id];
-        }
+      if (pickedNodes.length === 0) return false;
+      const pickedIdSet = new Set(pickedNodes.map((n) => n.id));
+      const pickedEdges = scopeEdges.filter(
+        (e) => pickedIdSet.has(e.source) && pickedIdSet.has(e.target)
+      );
+      const pickedPositions: Record<string, Point> = {};
+      for (const n of pickedNodes) {
+        const p = positionsRef.current[posKey(scopePathRef.current, n.id)];
+        if (p) pickedPositions[n.id] = { x: p.x, y: p.y };
       }
-      positionsRef.current = nextPositions;
-      setLayoutSig(serializeLayoutSignature(nextPositions));
-      syncGraphFromYaml(yamlText, scopePath, nextPositions);
-      scheduleFitView(260);
-    };
+      clipboardRef.current = {
+        nodes: pickedNodes.map((n) => structuredClone(n)),
+        edges: pickedEdges.map((e) => structuredClone(e)),
+        positions: pickedPositions,
+      };
+      toast.info(`已复制 ${pickedNodes.length} 个节点`);
+      return true;
+    }, [parseDoc]);
+
+    const handlePasteNodes = useCallback(() => {
+      if (isReadonlyRef.current || !clipboardRef.current) return false;
+      const clip = clipboardRef.current;
+      pasteSelectionData(clip);
+      // 递增粘贴偏移，便于连续粘贴层叠展开
+      const nextPos: Record<string, Point> = {};
+      for (const [k, p] of Object.entries(clip.positions)) {
+        nextPos[k] = { x: p.x + 32, y: p.y + 32 };
+      }
+      clipboardRef.current = { ...clip, positions: nextPos };
+      return true;
+    }, [pasteSelectionData]);
+
+    const handleDuplicateNodes = useCallback(() => {
+      if (isReadonlyRef.current) return false;
+      const selIds = selectedNodeIdsRef.current;
+      if (selIds.length === 0) return false;
+      const docNow = parseDoc(yamlTextRef.current);
+      const container = docNow ? getScopeContainer(docNow, scopePathRef.current) : null;
+      if (!container) return false;
+      const { nodes: scopeNodes, edges: scopeEdges } = ensureScopeControlNodes(
+        container.nodes,
+        container.edges
+      );
+      const selSet = new Set(selIds);
+      const pickedNodes = scopeNodes.filter((n) => {
+        if (!selSet.has(n.id)) return false;
+        const kind = inferNodeKind(n);
+        return kind !== "start" && kind !== "end";
+      });
+      if (pickedNodes.length === 0) return false;
+      const pickedIdSet = new Set(pickedNodes.map((n) => n.id));
+      const pickedEdges = scopeEdges.filter(
+        (e) => pickedIdSet.has(e.source) && pickedIdSet.has(e.target)
+      );
+      const pickedPositions: Record<string, Point> = {};
+      for (const n of pickedNodes) {
+        const p = positionsRef.current[posKey(scopePathRef.current, n.id)];
+        if (p) pickedPositions[n.id] = { x: p.x, y: p.y };
+      }
+      pasteSelectionData({
+        nodes: pickedNodes,
+        edges: pickedEdges,
+        positions: pickedPositions,
+      });
+      return true;
+    }, [parseDoc, pasteSelectionData]);
 
     const openNewCanvasModalImmediate = () => {
       const existingIds = new Set(marketEntries.map((m) => m.id));
@@ -1060,18 +2062,33 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
         version: cleanVer,
         preset: newWfPreset,
       });
+      layoutReqIdRef.current += 1;
       positionsRef.current = {};
+      edgeRoutesRef.current = {};
+      directionRef.current = "TB";
+      setDirection("TB");
       setScopePath([]);
       setSelectedNodeId(null);
+      setSelectedNodeIds([]);
       setSelectedEdgeId(null);
+      setHoveredNodeId(null);
+      setHoveredEdgeId(null);
+      setSnapGuides([]);
       setInspectorTab("workflow");
       setActiveEntryKey(null);
       setIsNewDraft(true);
       setDocSessionKey((n) => n + 1);
       setBaselineLayoutSig("");
       setLayoutSig("");
+      yamlTextRef.current = freshYaml;
       setYamlText(freshYaml);
       setBaselineYaml("");
+      historyReset();
+      pendingElkRef.current = {
+        scopePath: [],
+        direction: "TB",
+        markAsBaseline: false,
+      };
       setNewCanvasOpen(false);
       toast.ok(`已新建「${cleanName}」，请编排完成后点击「发布」`);
       scheduleFitView(0);
@@ -1089,25 +2106,47 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           toast.info("已还原至上次发布版本");
         });
       } else if (baselineYaml) {
+        layoutReqIdRef.current += 1;
         positionsRef.current = {};
+        edgeRoutesRef.current = {};
+        directionRef.current = "TB";
+        setDirection("TB");
         setDocSessionKey((n) => n + 1);
         setScopePath([]);
         setSelectedNodeId(null);
+        setSelectedNodeIds([]);
         setSelectedEdgeId(null);
+        setHoveredNodeId(null);
+        setHoveredEdgeId(null);
+        setSnapGuides([]);
+        yamlTextRef.current = baselineYaml;
         setYamlText(baselineYaml);
         setLayoutSig(baselineLayoutSig);
+        historyReset();
         toast.info("已还原修改");
       }
     };
 
-    const deleteEdge = (edgeId: string) => {
-      updateScope((sn, se) => ({
-        nodes: sn,
-        edges: se.filter((e) => e.id !== edgeId),
-      }));
-      setSelectedEdgeId(null);
-      setInspectorTab("workflow");
-    };
+    const deleteEdge = useCallback(
+      (edgeId: string) => {
+        if (isReadonlyRef.current) return;
+        const snap = captureSnapshot();
+        const scope = scopePathRef.current;
+        delete edgeRoutesRef.current[posKey(scope, edgeId)];
+        if (scope.length === 0) delete edgeRoutesRef.current[edgeId];
+        const prevYaml = yamlTextRef.current;
+        updateScopeWithoutHistory((sn, se) => ({
+          nodes: sn,
+          edges: se.filter((e) => e.id !== edgeId),
+        }));
+        if (yamlTextRef.current !== prevYaml) {
+          historyRecord(snap);
+        }
+        setSelectedEdgeId(null);
+        setInspectorTab("workflow");
+      },
+      [captureSnapshot, historyRecord, updateScopeWithoutHistory]
+    );
 
     const mutateSelectedEdge = (fn: (edge: StudioEdgeData) => void) => {
       if (!selectedEdgeId) return;
@@ -1122,33 +2161,51 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       }));
     };
 
+    const validateEdgeConnection = useCallback(
+      (
+        source: string,
+        target: string,
+        sourceOutput: string,
+        ignoreEdgeId?: string,
+        allowSelfLoop = false
+      ): boolean => {
+        if (!allowSelfLoop && source === target) return false;
+        const docNow = parseDoc(yamlTextRef.current);
+        if (!docNow) return false;
+        const container = getScopeContainer(docNow, scopePathRef.current);
+        if (!container) return false;
+        const { nodes: scopeNodes, edges: scopeEdges } = ensureScopeControlNodes(
+          container.nodes,
+          container.edges
+        );
+        const srcNode = scopeNodes.find((n) => n.id === source);
+        const tgtNode = scopeNodes.find((n) => n.id === target);
+        if (!srcNode || !tgtNode) return false;
+        if (inferNodeKind(srcNode) === "end" || inferNodeKind(tgtNode) === "start") {
+          toast.warn("不能从结束节点连出，或连向开始节点");
+          return false;
+        }
+        const dup = scopeEdges.some(
+          (e) =>
+            e.id !== ignoreEdgeId &&
+            e.source === source &&
+            (e.source_output || "next") === sourceOutput &&
+            e.target === target
+        );
+        if (dup) return false;
+        return true;
+      },
+      [parseDoc]
+    );
+
     const onConnect = (conn: Connection) => {
       if (isReadonlyRef.current) return;
-      if (!conn.source || !conn.target || conn.source === conn.target) return;
-      const doc = parseDoc();
-      if (!doc) return;
-      const container = getScopeContainer(doc, scopePath);
-      if (!container) return;
-      const { nodes: scopeNodes } = ensureScopeControlNodes(
-        container.nodes,
-        container.edges
-      );
-      const srcNode = scopeNodes.find((n) => n.id === conn.source);
-      const tgtNode = scopeNodes.find((n) => n.id === conn.target);
-      if (!srcNode || !tgtNode) return;
-      if (inferNodeKind(srcNode) === "end" || inferNodeKind(tgtNode) === "start") {
-        toast.warn("不能从结束节点连出，或连向开始节点");
+      if (!conn.source || !conn.target) return;
+      const sourceOutput = conn.sourceHandle || "next";
+      if (!validateEdgeConnection(conn.source, conn.target, sourceOutput, undefined, false)) {
         return;
       }
-      const sourceOutput = conn.sourceHandle || "next";
       updateScope((sn, se) => {
-        const dup = se.some(
-          (e) =>
-            e.source === conn.source &&
-            (e.source_output || "next") === sourceOutput &&
-            e.target === conn.target
-        );
-        if (dup) return { nodes: sn, edges: se };
         const nextEdge: StudioEdgeData = {
           id: `e-${conn.source}-${sourceOutput}-${conn.target}-${Date.now()
             .toString(36)
@@ -1161,41 +2218,186 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       });
     };
 
+    const handleReconnect = useCallback(
+      (oldEdge: Edge<StudioFlowEdgeData>, newConn: Connection) => {
+        if (isReadonlyRef.current) return;
+        if (!newConn.source || !newConn.target) return;
+        const sourceOutput = newConn.sourceHandle || "next";
+        if (!validateEdgeConnection(newConn.source, newConn.target, sourceOutput, oldEdge.id, true)) {
+          return;
+        }
+        const snap = captureSnapshot();
+        const scope = scopePathRef.current;
+        delete edgeRoutesRef.current[posKey(scope, oldEdge.id)];
+        if (scope.length === 0) delete edgeRoutesRef.current[oldEdge.id];
+        const prevYaml = yamlTextRef.current;
+        updateScopeWithoutHistory((sn, se) => ({
+          nodes: sn,
+          edges: se.map((e) =>
+            e.id === oldEdge.id
+              ? {
+                  ...e,
+                  source: newConn.source!,
+                  source_output: sourceOutput,
+                  target: newConn.target!,
+                }
+              : e
+          ),
+        }));
+        if (yamlTextRef.current !== prevYaml) {
+          historyRecord(snap);
+        }
+      },
+      [captureSnapshot, historyRecord, updateScopeWithoutHistory, validateEdgeConnection]
+    );
+
+    const handleConnectStart = useCallback(
+      (_event: MouseEvent | TouchEvent, params: OnConnectStartParams) => {
+        connectStartRef.current = params.nodeId
+          ? { nodeId: params.nodeId, handleId: params.handleId ?? null }
+          : null;
+      },
+      []
+    );
+
+    const handleConnectEnd = useCallback(
+      (event: MouseEvent | TouchEvent, connectionState: FinalConnectionState) => {
+        const startInfo = connectStartRef.current;
+        connectStartRef.current = null;
+        if (isReadonlyRef.current || connectionState?.isValid) return;
+
+        const target = event.target as HTMLElement | null;
+        if (!target || !target.classList.contains("react-flow__pane")) return;
+
+        const sourceId = startInfo?.nodeId ?? connectionState?.fromNode?.id;
+        if (!sourceId) return;
+        const docNow = parseDoc(yamlTextRef.current);
+        const container = docNow ? getScopeContainer(docNow, scopePathRef.current) : null;
+        if (!container) return;
+        const { nodes: scopeNodes } = ensureScopeControlNodes(container.nodes, container.edges);
+        const srcNode = scopeNodes.find((n) => n.id === sourceId);
+        if (!srcNode || inferNodeKind(srcNode) === "end") return;
+
+        const point =
+          "changedTouches" in event && event.changedTouches[0]
+            ? { x: event.changedTouches[0].clientX, y: event.changedTouches[0].clientY }
+            : { x: (event as MouseEvent).clientX, y: (event as MouseEvent).clientY };
+        const flowPos = rfInstanceRef.current?.screenToFlowPosition(point) ?? { x: 240, y: 180 };
+        const screenX = Math.max(12, Math.min(point.x, window.innerWidth - 188));
+        const screenY = Math.max(12, Math.min(point.y, window.innerHeight - 116));
+
+        setQuickConnect({
+          open: true,
+          screenX,
+          screenY,
+          flowPos: { x: Math.round(flowPos.x), y: Math.round(flowPos.y) },
+          sourceId,
+          sourceHandle: startInfo?.handleId ?? connectionState?.fromHandle?.id ?? "next",
+        });
+      },
+      [parseDoc]
+    );
+
     const insertNodeOnEdge = useCallback(
       (edgeId: string) => {
-        updateScope((sn, se) => {
-          const targetEdge = se.find((e) => e.id === edgeId);
-          if (!targetEdge) return { nodes: sn, edges: se };
-          const workCount = sn.filter((n) => {
-            const k = inferNodeKind(n);
-            return k !== "start" && k !== "end";
-          }).length;
-          const order = workCount + 1;
-          let id = `node-${order}`;
-          let suffix = order;
-          while (sn.some((n) => n.id === id)) {
-            suffix += 1;
-            id = `node-${suffix}`;
-          }
-          const newNode: StudioNodeData = {
-            id,
-            order,
-            name: `新节点 ${order}`,
-            kind: "task",
-            outputs: defaultOutputsForKind("task"),
-            agent: DEFAULT_WORKER_AGENT,
-          };
+        if (isReadonlyRef.current) return;
+        const docNow = parseDoc(yamlTextRef.current);
+        if (!docNow) return;
+        const scope = scopePathRef.current;
+        const container = getScopeContainer(docNow, scope);
+        if (!container) return;
+        const { nodes: sn, edges: se } = ensureScopeControlNodes(container.nodes, container.edges);
+        const targetEdge = se.find((e) => e.id === edgeId);
+        if (!targetEdge) return;
 
-          const srcPos = positionsRef.current[posKey(scopePath, targetEdge.source)];
-          const tgtPos = positionsRef.current[posKey(scopePath, targetEdge.target)];
-          if (srcPos && tgtPos) {
-            positionsRef.current[posKey(scopePath, id)] = {
-              x: Math.round((srcPos.x + tgtPos.x) / 2),
-              y: Math.round((srcPos.y + tgtPos.y) / 2),
-            };
-          }
+        const snap = captureSnapshot();
+        const workCount = sn.filter((n) => {
+          const k = inferNodeKind(n);
+          return k !== "start" && k !== "end";
+        }).length;
+        const order = workCount + 1;
+        let id = `node-${order}`;
+        let suffix = order;
+        while (sn.some((n) => n.id === id)) {
+          suffix += 1;
+          id = `node-${suffix}`;
+        }
+        const newNode: StudioNodeData = {
+          id,
+          order,
+          name: `新节点 ${order}`,
+          kind: "task",
+          outputs: defaultOutputsForKind("task"),
+          agent: DEFAULT_WORKER_AGENT,
+        };
 
-          const nextNodes = [...sn];
+        const srcPos = positionsRef.current[posKey(scope, targetEdge.source)];
+        const tgtPos = positionsRef.current[posKey(scope, targetEdge.target)];
+        const activeDir = directionRef.current;
+        const newSize = estimateStudioNodeSize(
+          { id, order, kind: "task", outputs: defaultOutputsForKind("task") },
+          { direction: activeDir }
+        );
+        const insertPos: Point =
+          srcPos && tgtPos
+            ? {
+                x: Math.round((srcPos.x + tgtPos.x) / 2),
+                y: Math.round((srcPos.y + tgtPos.y) / 2),
+              }
+            : { x: 260, y: 180 };
+        positionsRef.current[posKey(scope, id)] = insertPos;
+
+        // 计算目标节点及其下游可达节点（BFS 排除 source 防止回边反推上游）
+        const downstreamSet = new Set<string>();
+        const queue: string[] = [targetEdge.target];
+        while (queue.length > 0) {
+          const cur = queue.shift()!;
+          if (cur === targetEdge.source || downstreamSet.has(cur)) continue;
+          downstreamSet.add(cur);
+          for (const e of se) {
+            if (e.source === cur && e.target !== targetEdge.source && !downstreamSet.has(e.target)) {
+              queue.push(e.target);
+            }
+          }
+        }
+        const downstreamIds = Array.from(downstreamSet);
+        const flatPositions: Record<string, Point> = {};
+        const sizes: Record<string, { width: number; height: number }> = {};
+        const layoutInputs = new Map(toLayoutInputs(sn).map((li) => [li.id, li]));
+        const rfNodeMap = new Map(nodesRef.current.map((n) => [n.id, n]));
+        for (const n of sn) {
+          const p = positionsRef.current[posKey(scope, n.id)];
+          if (p) flatPositions[n.id] = p;
+          const rfn = rfNodeMap.get(n.id);
+          sizes[n.id] =
+            rfn?.measured?.width && rfn?.measured?.height
+              ? { width: rfn.measured.width, height: rfn.measured.height }
+              : estimateStudioNodeSize(layoutInputs.get(n.id)!, { direction: activeDir });
+        }
+
+        const shifted = pushDownstreamPositions({
+          insertedRect: { id, x: insertPos.x, y: insertPos.y, width: newSize.width, height: newSize.height },
+          downstreamIds,
+          positions: flatPositions,
+          sizes,
+          direction: activeDir,
+          gap: 56,
+        });
+        for (const [sid, pt] of Object.entries(shifted)) {
+          positionsRef.current[posKey(scope, sid)] = pt;
+        }
+
+        // 清除受影响边的旧预计算路由
+        delete edgeRoutesRef.current[posKey(scope, edgeId)];
+        if (scope.length === 0) delete edgeRoutesRef.current[edgeId];
+        dropEdgeRoutesForNodes(
+          new Set([targetEdge.source, targetEdge.target, ...Object.keys(shifted)]),
+          scope,
+          se
+        );
+
+        applyScopeGraph(docNow, scope, (curNodes, curEdges) => {
+          const nextNodes = [...curNodes];
           const tgtIdx = nextNodes.findIndex((n) => n.id === targetEdge.target);
           if (tgtIdx >= 0) nextNodes.splice(tgtIdx, 0, newNode);
           else nextNodes.push(newNode);
@@ -1213,20 +2415,43 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             source_output: "next",
             target: targetEdge.target,
           };
-          const nextEdges = se.filter((e) => e.id !== edgeId).concat([e1, e2]);
-          setSelectedNodeId(id);
-          setSelectedEdgeId(null);
-          setInspectorTab("props");
-          return { nodes: nextNodes, edges: nextEdges };
+          return {
+            nodes: nextNodes,
+            edges: curEdges.filter((e) => e.id !== edgeId).concat([e1, e2]),
+          };
         });
+        const { doc: sanitized } = sanitizeWorkflowDoc(docNow);
+        const nextYaml = dumpWorkflowYaml(sanitized);
+        historyRecord(snap);
+        yamlTextRef.current = nextYaml;
+        setYamlText(nextYaml);
+        setLayoutSig(serializeLayoutSignature(positionsRef.current, activeDir));
+        selectedNodeIdRef.current = id;
+        selectedNodeIdsRef.current = [id];
+        setSelectedNodeId(id);
+        setSelectedNodeIds([id]);
+        setSelectedEdgeId(null);
+        setInspectorTab("props");
       },
-      [scopePath, updateScope]
+      [captureSnapshot, dropEdgeRoutesForNodes, historyRecord, parseDoc]
     );
 
     insertNodeOnEdgeRef.current = insertNodeOnEdge;
 
-    const addNode = (kind: "task" | "workflow") => {
-      updateScope((sn, se) => {
+    const addNode = useCallback(
+      (
+        kind: "task" | "workflow",
+        options?: { flowPos?: Point; connectFrom?: { sourceId: string; sourceHandle: string } }
+      ) => {
+        if (isReadonlyRef.current) return;
+        const docNow = parseDoc(yamlTextRef.current);
+        if (!docNow) return;
+        const scope = scopePathRef.current;
+        const container = getScopeContainer(docNow, scope);
+        if (!container) return;
+        const { nodes: sn, edges: se } = ensureScopeControlNodes(container.nodes, container.edges);
+
+        const snap = captureSnapshot();
         const workCount = sn.filter((n) => {
           const k = inferNodeKind(n);
           return k !== "start" && k !== "end";
@@ -1258,31 +2483,93 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 agent: DEFAULT_WORKER_AGENT,
               };
 
-        const existingCoords = sn
-          .map((n) => positionsRef.current[posKey(scopePath, n.id)])
-          .filter((p): p is { x: number; y: number } => Boolean(p));
-        if (existingCoords.length > 0) {
-          const maxX = Math.max(...existingCoords.map((p) => p.x));
-          const minY = Math.min(...existingCoords.map((p) => p.y));
-          positionsRef.current[posKey(scopePath, id)] = {
-            x: Math.round(maxX + 280),
-            y: Math.round(minY + 90),
+        const activeDir = directionRef.current;
+        const newSize = estimateStudioNodeSize(
+          { id, order, kind, outputs: defaultOutputsForKind(kind) },
+          { direction: activeDir }
+        );
+
+        let desiredPos: Point;
+        if (options?.flowPos) {
+          desiredPos = {
+            x: Math.round(options.flowPos.x - newSize.width / 2),
+            y: Math.round(options.flowPos.y - 24),
+          };
+        } else {
+          const hostRect = canvasHostRef.current?.getBoundingClientRect();
+          const centerFlow =
+            hostRect && rfInstanceRef.current
+              ? rfInstanceRef.current.screenToFlowPosition({
+                  x: hostRect.left + hostRect.width / 2,
+                  y: hostRect.top + hostRect.height / 2,
+                })
+              : { x: 360, y: 240 };
+          desiredPos = {
+            x: Math.round(centerFlow.x - newSize.width / 2),
+            y: Math.round(centerFlow.y - newSize.height / 2),
           };
         }
 
-        const endIdx = sn.findIndex((n) => inferNodeKind(n) === "end");
-        const nextNodes = [...sn];
-        if (endIdx >= 0) {
-          nextNodes.splice(endIdx, 0, newNode);
-        } else {
-          nextNodes.push(newNode);
-        }
+        const existingRects = getNodeRectsForIds(sn.map((n) => n.id));
+        const openPos = options?.flowPos
+          ? desiredPos
+          : findOpenNodePosition(desiredPos, newSize, existingRects, 40);
+        positionsRef.current[posKey(scope, id)] = openPos;
+
+        applyScopeGraph(docNow, scope, (curNodes, curEdges) => {
+          const endIdx = curNodes.findIndex((n) => inferNodeKind(n) === "end");
+          const nextNodes = [...curNodes];
+          if (endIdx >= 0) {
+            nextNodes.splice(endIdx, 0, newNode);
+          } else {
+            nextNodes.push(newNode);
+          }
+          const nextEdges = [...curEdges];
+          if (options?.connectFrom) {
+            const { sourceId, sourceHandle } = options.connectFrom;
+            const dup = se.some(
+              (e) =>
+                e.source === sourceId &&
+                (e.source_output || "next") === sourceHandle &&
+                e.target === id
+            );
+            if (!dup) {
+              nextEdges.push({
+                id: `e-${sourceId}-${sourceHandle}-${id}-${Date.now().toString(36).slice(-4)}`,
+                source: sourceId,
+                source_output: sourceHandle || "next",
+                target: id,
+              });
+            }
+          }
+          return { nodes: nextNodes, edges: nextEdges };
+        });
+
+        const { doc: sanitized } = sanitizeWorkflowDoc(docNow);
+        const nextYaml = dumpWorkflowYaml(sanitized);
+        historyRecord(snap);
+        yamlTextRef.current = nextYaml;
+        setYamlText(nextYaml);
+        setLayoutSig(serializeLayoutSignature(positionsRef.current, activeDir));
+        selectedNodeIdRef.current = id;
+        selectedNodeIdsRef.current = [id];
         setSelectedNodeId(id);
+        setSelectedNodeIds([id]);
         setSelectedEdgeId(null);
         setInspectorTab("props");
-        return { nodes: nextNodes, edges: se };
-      });
-    };
+      },
+      [captureSnapshot, getNodeRectsForIds, historyRecord, parseDoc]
+    );
+
+    const handleQuickConnectCreate = useCallback(
+      (kind: "task" | "workflow") => {
+        if (!quickConnect) return;
+        const { flowPos, sourceId, sourceHandle } = quickConnect;
+        setQuickConnect(null);
+        addNode(kind, { flowPos, connectFrom: { sourceId, sourceHandle } });
+      },
+      [addNode, quickConnect]
+    );
 
     const mutateSelectedNode = (
       fn: (node: StudioNodeData, edges: StudioEdgeData[]) => StudioEdgeData[] | void
@@ -1380,15 +2667,11 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             return false;
           }
 
-          const layoutObj = {
-            schema: "zeroflow-layout/v1",
-            nodes: Object.fromEntries(
-              Object.entries(positionsRef.current).map(([k, pos]) => [
-                k,
-                { x: Math.round(pos.x), y: Math.round(pos.y), collapsed: false },
-              ])
-            ),
-          };
+          const layoutPayload = serializeLayoutJson(
+            positionsRef.current,
+            directionRef.current,
+            edgeRoutesRef.current
+          );
           const entry = await api.marketPublishFromYaml(
             cleanedDoc.id,
             cleanedDoc.name || cleanedDoc.id,
@@ -1396,10 +2679,11 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             cleanedDoc.description ?? "",
             ["studio"],
             cleanedYaml,
-            JSON.stringify(layoutObj, null, 2)
+            layoutPayload
           );
           const publishedKey = `${entry.id}@${entry.version}`;
-          const curSig = serializeLayoutSignature(positionsRef.current);
+          const curSig = serializeLayoutSignature(positionsRef.current, directionRef.current);
+          yamlTextRef.current = cleanedYaml;
           setYamlText(cleanedYaml);
           setBaselineYaml(cleanedYaml);
           setBaselineLayoutSig(curSig);
@@ -1482,27 +2766,96 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       }
     };
 
-    // 跨平台快捷键：保存发布 / 撤销 / 重做
+    // 跨平台快捷键：保存发布 / 撤销 / 重做 / 复制 / 粘贴 / 克隆 / 适配视图 / 方向键微调
     useEffect(() => {
       const onKeyDown = (e: KeyboardEvent) => {
-        const tag = (e.target as HTMLElement | null)?.tagName;
-        const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+        const el = e.target as HTMLElement | null;
+        const tag = el?.tagName;
+        const isTyping =
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          Boolean(el?.isContentEditable);
+        const hasTextSelection = Boolean(window.getSelection()?.toString());
+
         if (matchesShortcut(e, "studioSave")) {
           e.preventDefault();
           void handlePublish();
-        } else if (!isTyping && matchesShortcut(e, "studioRedo")) {
+          return;
+        }
+        if (matchesShortcut(e, "studioFitView")) {
+          e.preventDefault();
+          rfInstanceRef.current?.fitView({ padding: 0.2, duration: 220 });
+          return;
+        }
+        if (isTyping) return;
+
+        if (matchesShortcut(e, "studioRedo")) {
           e.preventDefault();
           handleRedo();
-        } else if (!isTyping && matchesShortcut(e, "studioUndo")) {
+        } else if (matchesShortcut(e, "studioUndo")) {
           e.preventDefault();
           handleUndo();
+        } else if (matchesShortcut(e, "studioCopy") && !hasTextSelection) {
+          if (selectedNodeIdsRef.current.length > 0 && handleCopyNodes()) {
+            e.preventDefault();
+          }
+        } else if (matchesShortcut(e, "studioPaste") && !hasTextSelection) {
+          if (clipboardRef.current && handlePasteNodes()) {
+            e.preventDefault();
+          }
+        } else if (matchesShortcut(e, "studioDuplicate")) {
+          if (selectedNodeIdsRef.current.length > 0 && handleDuplicateNodes()) {
+            e.preventDefault();
+          }
+        } else if (
+          !e.metaKey &&
+          !e.ctrlKey &&
+          !e.altKey &&
+          !e.shiftKey &&
+          e.key.toLowerCase() === "f"
+        ) {
+          e.preventDefault();
+          rfInstanceRef.current?.fitView({ padding: 0.2, duration: 220 });
+        } else if (
+          !isReadonlyRef.current &&
+          !e.metaKey &&
+          !e.ctrlKey &&
+          !e.altKey &&
+          selectedNodeIdsRef.current.length > 0 &&
+          (e.key === "ArrowUp" ||
+            e.key === "ArrowDown" ||
+            e.key === "ArrowLeft" ||
+            e.key === "ArrowRight")
+        ) {
+          e.preventDefault();
+          const step = e.shiftKey ? 16 : 4;
+          const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+          const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+          const updates: Record<string, Point> = {};
+          const scope = scopePathRef.current;
+          for (const id of selectedNodeIdsRef.current) {
+            const p = positionsRef.current[posKey(scope, id)];
+            if (p) {
+              updates[id] = { x: p.x + dx, y: p.y + dy };
+            }
+          }
+          applyBatchPositions(updates, true, 400);
         }
       };
       window.addEventListener("keydown", onKeyDown);
       return () => window.removeEventListener("keydown", onKeyDown);
-    }, [handlePublish, handleUndo, handleRedo]);
+    }, [
+      applyBatchPositions,
+      handleCopyNodes,
+      handleDuplicateNodes,
+      handlePasteNodes,
+      handlePublish,
+      handleRedo,
+      handleUndo,
+    ]);
 
-    const doc = parseDoc();
+    const doc = parsedDocMemo;
     const diagnostics = useMemo(() => lintWorkflowDoc(doc, agents), [doc, agents]);
     const errorCount = diagnostics.filter((d) => d.severity === "error").length;
     const warnCount = diagnostics.filter((d) => d.severity === "warn").length;
@@ -1582,11 +2935,10 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     };
 
     const handleJumpToDiagnostic = (diag: StudioDiagnostic) => {
+      layoutReqIdRef.current += 1;
       setScopePath(diag.scopePath);
       if (diag.nodeId) {
-        setSelectedNodeId(diag.nodeId);
-        setSelectedEdgeId(null);
-        setInspectorTab("props");
+        selectSingleNode(diag.nodeId);
       } else {
         setInspectorTab("workflow");
       }
@@ -1599,27 +2951,6 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     const activeNode = activeScope?.nodes.find((n) => n.id === selectedNodeId) ?? null;
     const activeEdge = activeScope?.edges.find((e) => e.id === selectedEdgeId) ?? null;
     const allArtifactRefs = useMemo(() => collectAllArtifactRefs(doc), [doc]);
-
-    const pluginIdSet = useMemo(
-      () => new Set(assetPlugins.map((p) => p.plugin_id)),
-      [assetPlugins]
-    );
-    const activeEntryNs = useMemo(
-      () => splitNamespacedId(activeEntryKey?.split("@")[0]).namespace,
-      [activeEntryKey]
-    );
-    const activeEntryIdOnly = activeEntryKey?.split("@")[0] ?? null;
-    const isCurrentBuiltin = useMemo(
-      () =>
-        Boolean(
-          activeEntryNs ||
-            isReadonlyPluginWorkflowId(activeEntryIdOnly, marketEntries, pluginIdSet) ||
-            isReadonlyPluginWorkflowId(doc?.id, marketEntries, pluginIdSet)
-        ),
-      [activeEntryNs, activeEntryIdOnly, doc?.id, marketEntries, pluginIdSet]
-    );
-    const currentPluginLabel = activeEntryNs ?? (doc?.id ? splitNamespacedId(doc.id).namespace || doc.id : null);
-    isReadonlyRef.current = isCurrentBuiltin;
 
     const newWfIdTrimmed = newWfId.trim();
     const newWfIdBuiltin = isBuiltinWorkflowId(newWfIdTrimmed, marketEntries);
@@ -1644,9 +2975,13 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
           scopePath[scopePath.length - 2];
 
     const handleBackToParentScope = () => {
+      layoutReqIdRef.current += 1;
       setScopePath((prev) => prev.slice(0, -1));
       setSelectedNodeId(null);
+      setSelectedNodeIds([]);
       setSelectedEdgeId(null);
+      setHoveredNodeId(null);
+      setHoveredEdgeId(null);
       scheduleFitView();
     };
 
@@ -1710,7 +3045,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             <Button
               variant="ghost"
               size="icon"
-              disabled={isCurrentBuiltin || undoStack.length === 0}
+              disabled={isCurrentBuiltin || !canUndo}
               title={`撤销 (${formatShortcut("studioUndo")})`}
               aria-label="撤销"
               onClick={handleUndo}
@@ -1720,7 +3055,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             <Button
               variant="ghost"
               size="icon"
-              disabled={isCurrentBuiltin || redoStack.length === 0}
+              disabled={isCurrentBuiltin || !canRedo}
               title={`重做 (${formatShortcut("studioRedo")})`}
               aria-label="重做"
               onClick={handleRedo}
@@ -1922,20 +3257,191 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 edgeTypes={EDGE_TYPES}
                 nodesDraggable={!isCurrentBuiltin}
                 nodesConnectable={!isCurrentBuiltin}
+                edgesReconnectable={!isCurrentBuiltin}
                 nodeDragThreshold={8}
                 nodeClickDistance={8}
                 selectNodesOnDrag={!isCurrentBuiltin}
+                panOnDrag={interactMode === "pan"}
+                selectionOnDrag={interactMode === "select"}
+                selectionMode={SelectionMode.Partial}
+                multiSelectionKeyCode={["Shift", "Meta", "Control"]}
+                snapToGrid={gridSnap}
+                snapGrid={[16, 16]}
                 onNodesChange={handleNodesChange}
                 onEdgesChange={handleEdgesChange}
                 onConnect={onConnect}
+                onReconnect={handleReconnect}
+                onConnectStart={handleConnectStart}
+                onConnectEnd={handleConnectEnd}
                 onNodeClick={(_, n) => {
-                  selectNode(n.id);
+                  focusNodeInspector(n.id);
                 }}
-                onNodeDragStart={(_, n) => {
-                  selectNode(n.id);
+                onNodeDragStart={(_, n, draggedNodes) => {
+                  isDraggingRef.current = true;
+                  dragMovedRef.current = false;
+                  setHoveredNodeId(null);
+                  setHoveredEdgeId(null);
+                  setQuickConnect(null);
+                  if (!isReadonlyRef.current) {
+                    // 取消正在进行的异步 ELK 布局，避免覆盖用户的手动拖拽
+                    layoutReqIdRef.current += 1;
+                    pendingElkRef.current = null;
+                  }
+                  dragStartSnapshotRef.current = isReadonlyRef.current ? null : captureSnapshot();
+                  const startPos: Record<string, Point> = {};
+                  const draggedIdSet = new Set<string>();
+                  for (const dn of draggedNodes.length > 0 ? draggedNodes : [n]) {
+                    draggedIdSet.add(dn.id);
+                    const p = positionsRef.current[posKey(scopePathRef.current, dn.id)] ?? dn.position;
+                    startPos[dn.id] = { x: p.x, y: p.y };
+                  }
+                  dragStartPositionsRef.current = startPos;
+                  // 预计算与被拖拽节点相连的边 ID，避免在 mousemove 中调用 parseDoc / yaml.load
+                  const touchedEdgeIds = new Set<string>();
+                  for (const edge of edgesRef.current) {
+                    if (draggedIdSet.has(edge.source) || draggedIdSet.has(edge.target)) {
+                      touchedEdgeIds.add(edge.id);
+                    }
+                  }
+                  dragEdgeIdsRef.current = touchedEdgeIds;
+                  dragRoutesClearedRef.current = false;
+                  focusNodeInspector(n.id);
                 }}
-                onNodeDragStop={() => {
-                  setLayoutSig(serializeLayoutSignature(positionsRef.current));
+                onNodeDrag={(_, n, draggedNodes) => {
+                  if (isReadonlyRef.current) return;
+                  const scope = scopePathRef.current;
+
+                  // 首次拖动时立即移除受影响边的 ELK 预计算路由，切换为实时避障路由
+                  if (!dragRoutesClearedRef.current && dragEdgeIdsRef.current.size > 0) {
+                    dragRoutesClearedRef.current = true;
+                    const touched = dragEdgeIdsRef.current;
+                    for (const eid of touched) {
+                      delete edgeRoutesRef.current[posKey(scope, eid)];
+                      if (scope.length === 0) delete edgeRoutesRef.current[eid];
+                    }
+                    setEdges((prev) => {
+                      let changed = false;
+                      const next = prev.map((edge) => {
+                        if (!touched.has(edge.id)) return edge;
+                        if (!edge.data?.routePoints && !edge.data?.labelPos) return edge;
+                        changed = true;
+                        return {
+                          ...edge,
+                          data: {
+                            ...edge.data,
+                            routePoints: undefined,
+                            labelPos: undefined,
+                          },
+                        };
+                      });
+                      return changed ? next : prev;
+                    });
+                  }
+
+                  if (draggedNodes.length > 1) {
+                    setSnapGuides([]);
+                    for (const dn of draggedNodes) {
+                      positionsRef.current[posKey(scope, dn.id)] = {
+                        x: Math.round(dn.position.x),
+                        y: Math.round(dn.position.y),
+                      };
+                      const sp = dragStartPositionsRef.current[dn.id];
+                      if (sp && (Math.abs(sp.x - dn.position.x) > 0.5 || Math.abs(sp.y - dn.position.y) > 0.5)) {
+                        dragMovedRef.current = true;
+                      }
+                    }
+                    return;
+                  }
+
+                  const zoom = rfInstanceRef.current?.getZoom() ?? 1;
+                  // 直接从 nodesRef / positionsRef 构建矩形，绝不在拖拽帧内解析 YAML
+                  const allRects: NodeRect[] = nodesRef.current.map((item) => {
+                    const pos = positionsRef.current[posKey(scope, item.id)] ?? item.position;
+                    const size =
+                      item.measured?.width && item.measured?.height
+                        ? { width: item.measured.width, height: item.measured.height }
+                        : estimateStudioNodeSize(
+                            {
+                              id: item.id,
+                              order: item.data.order,
+                              kind: item.data.kind,
+                              outputs: item.data.outputs,
+                              dynamic: item.data.dynamic,
+                            },
+                            { direction: directionRef.current }
+                          );
+                    return { id: item.id, x: pos.x, y: pos.y, width: size.width, height: size.height };
+                  });
+                  const selfRect = allRects.find((r) => r.id === n.id);
+                  const baseRect: NodeRect = selfRect
+                    ? { ...selfRect, x: n.position.x, y: n.position.y }
+                    : { id: n.id, x: n.position.x, y: n.position.y, width: 228, height: 134 };
+                  const others = allRects.filter((r) => r.id !== n.id);
+                  const snapped = computeSnapPosition(baseRect, others, {
+                    zoom,
+                    gridEnabled: gridSnap,
+                    gridSize: 16,
+                  });
+
+                  setSnapGuides(snapped.guides);
+                  positionsRef.current[posKey(scope, n.id)] = { x: snapped.x, y: snapped.y };
+                  const sp = dragStartPositionsRef.current[n.id];
+                  if (sp && (Math.abs(sp.x - snapped.x) > 0.5 || Math.abs(sp.y - snapped.y) > 0.5)) {
+                    dragMovedRef.current = true;
+                  }
+                  setNodes((prev) =>
+                    prev.map((item) =>
+                      item.id === n.id
+                        ? { ...item, position: { x: snapped.x, y: snapped.y } }
+                        : item
+                    )
+                  );
+                }}
+                onNodeDragStop={(_, n, draggedNodes) => {
+                  isDraggingRef.current = false;
+                  setSnapGuides([]);
+                  const scope = scopePathRef.current;
+                  for (const dn of draggedNodes.length > 0 ? draggedNodes : [n]) {
+                    const p = positionsRef.current[posKey(scope, dn.id)] ?? dn.position;
+                    positionsRef.current[posKey(scope, dn.id)] = {
+                      x: Math.round(p.x),
+                      y: Math.round(p.y),
+                    };
+                  }
+                  const moved = dragMovedRef.current;
+                  if (moved && !dragRoutesClearedRef.current && dragEdgeIdsRef.current.size > 0) {
+                    for (const eid of dragEdgeIdsRef.current) {
+                      delete edgeRoutesRef.current[posKey(scope, eid)];
+                      if (scope.length === 0) delete edgeRoutesRef.current[eid];
+                    }
+                  }
+                  if (!isReadonlyRef.current && moved && dragStartSnapshotRef.current) {
+                    historyRecord(dragStartSnapshotRef.current);
+                    setLayoutSig(serializeLayoutSignature(positionsRef.current, directionRef.current));
+                  }
+                  dragStartSnapshotRef.current = null;
+                  dragMovedRef.current = false;
+                  dragEdgeIdsRef.current = new Set();
+                  dragRoutesClearedRef.current = false;
+                  refreshLiveEdgeMeta(scope);
+                }}
+                onNodeMouseEnter={(_, n) => {
+                  if (!isDraggingRef.current) setHoveredNodeId(n.id);
+                }}
+                onNodeMouseLeave={() => {
+                  setHoveredNodeId(null);
+                }}
+                onEdgeMouseEnter={(_, edge) => {
+                  if (!isDraggingRef.current) setHoveredEdgeId(edge.id);
+                }}
+                onEdgeMouseLeave={() => {
+                  setHoveredEdgeId(null);
+                }}
+                onMove={(_, viewport: Viewport) => {
+                  setZoomPercent(Math.round(viewport.zoom * 100));
+                }}
+                onMoveEnd={(_, viewport: Viewport) => {
+                  setZoomPercent(Math.round(viewport.zoom * 100));
                 }}
                 onEdgeClick={(_, edge) => {
                   selectEdge(edge.id);
@@ -1946,7 +3452,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                   }
                 }}
                 onNodeContextMenu={(e, n) => {
-                  selectNode(n.id);
+                  selectSingleNode(n.id);
                   const isControl = n.data.kind === "start" || n.data.kind === "end";
                   const isSubflow = n.data.kind === "workflow";
                   attachContextMenu(e, {
@@ -1966,7 +3472,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                             label: t("ctx.editNode"),
                             icon: <Pencil size={13} strokeWidth={1.5} />,
                             onSelect: () => {
-                              selectNode(n.id);
+                              selectSingleNode(n.id);
                               setInspectorTab("props");
                             },
                           },
@@ -2091,7 +3597,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                             label: t("studio.undo"),
                             icon: <Undo2 size={13} strokeWidth={1.5} />,
                             shortcut: formatShortcut("studioUndo"),
-                            disabled: isCurrentBuiltin || undoStack.length === 0,
+                            disabled: isCurrentBuiltin || !canUndo,
                             onSelect: handleUndo,
                           },
                           {
@@ -2099,7 +3605,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                             label: t("studio.redo"),
                             icon: <Redo2 size={13} strokeWidth={1.5} />,
                             shortcut: formatShortcut("studioRedo"),
-                            disabled: isCurrentBuiltin || redoStack.length === 0,
+                            disabled: isCurrentBuiltin || !canRedo,
                             onSelect: handleRedo,
                           },
                         ],
@@ -2121,9 +3627,13 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                     ],
                   });
                 }}
-                onPaneClick={clearSelection}
+                onPaneClick={() => {
+                  setQuickConnect(null);
+                  clearSelection();
+                }}
                 onInit={(instance) => {
                   rfInstanceRef.current = instance;
+                  setZoomPercent(Math.round(instance.getZoom() * 100));
                   scheduleFitView(0);
                 }}
                 fitView
@@ -2132,11 +3642,23 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 maxZoom={1.6}
               >
                 <Background
-                  variant={BackgroundVariant.Dots}
-                  gap={18}
+                  id="zf-studio-bg-minor"
+                  variant={gridSnap ? BackgroundVariant.Lines : BackgroundVariant.Dots}
+                  gap={gridSnap ? 16 : 18}
                   size={1.2}
-                  color="var(--zf-border-default)"
+                  lineWidth={gridSnap ? 0.8 : undefined}
+                  color={gridSnap ? "var(--zf-border-subtle)" : "var(--zf-border-default)"}
                 />
+                {gridSnap && (
+                  <Background
+                    id="zf-studio-bg-major"
+                    variant={BackgroundVariant.Lines}
+                    gap={80}
+                    lineWidth={1}
+                    color="var(--zf-border-default)"
+                  />
+                )}
+                <SnapGuidesOverlay guides={snapGuides} />
                 <Controls>
                   <ControlButton
                     className="zf-controls-export-btn"
@@ -2167,6 +3689,36 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 />
               </ReactFlow>
 
+              <CanvasFloatingControls
+                direction={direction}
+                onChangeDirection={handleChangeDirection}
+                interactMode={interactMode}
+                onChangeInteractMode={setInteractMode}
+                gridSnap={gridSnap}
+                onToggleGridSnap={() => setGridSnap((prev) => !prev)}
+                zoomPercent={zoomPercent}
+                onResetZoom={() => {
+                  void rfInstanceRef.current?.zoomTo(1, { duration: 180 });
+                }}
+                onFitView={() => {
+                  rfInstanceRef.current?.fitView({ padding: 0.2, duration: 220 });
+                }}
+                selectedCount={selectedNodeIds.length}
+                readOnly={isCurrentBuiltin}
+                onAlign={handleAlign}
+                onDistribute={handleDistribute}
+                showEditTools={!isCurrentBuiltin}
+              />
+
+              <QuickConnectMenu
+                open={Boolean(quickConnect?.open)}
+                screenX={quickConnect?.screenX ?? 0}
+                screenY={quickConnect?.screenY ?? 0}
+                onCreateTask={() => handleQuickConnectCreate("task")}
+                onCreateSubflow={() => handleQuickConnectCreate("workflow")}
+                onClose={() => setQuickConnect(null)}
+              />
+
               <StudioCopilotDrawer
                 open={copilotOpen}
                 currentYaml={yamlText}
@@ -2177,15 +3729,20 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 onClose={() => setCopilotOpen(false)}
                 onApplyYaml={(nextYaml, applyMode) => {
                   const nextScope = applyMode === "replace" ? [] : scopePath;
+                  const snap = captureSnapshot();
+                  layoutReqIdRef.current += 1;
                   if (applyMode === "replace") {
                     positionsRef.current = {};
+                    edgeRoutesRef.current = {};
                     setDocSessionKey((n) => n + 1);
                     setScopePath([]);
                     setActiveEntryKey(null);
                     setIsNewDraft(true);
                   }
-                  commitYamlWithHistory(nextYaml);
-                  // 直接基于 nextYaml 计算拓扑布局并立即同步画布，避免 setTimeout 读取旧闭包 yamlText 回写覆盖
+                  historyRecord(snap);
+                  yamlTextRef.current = nextYaml;
+                  setYamlText(nextYaml);
+                  // 先用同步拓扑布局瞬时落位，拿到 measured 尺寸后自动升级为 ELK 正交布局
                   let parsedNext: StudioWorkflowDoc | null = null;
                   try {
                     const loaded = yaml.load(nextYaml) as StudioWorkflowDoc | null;
@@ -2201,7 +3758,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                         container.edges
                       );
                       const computed = computeStudioLayout(toLayoutInputs(scopeNodes), scopeEdges, {});
-                      const nextPositions: Record<string, { x: number; y: number }> = {
+                      const nextPositions: Record<string, Point> = {
                         ...positionsRef.current,
                       };
                       for (const n of scopeNodes) {
@@ -2210,13 +3767,18 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                         }
                       }
                       positionsRef.current = nextPositions;
-                      setLayoutSig(serializeLayoutSignature(nextPositions));
-                      syncGraphFromYaml(nextYaml, nextScope, nextPositions);
+                      setLayoutSig(serializeLayoutSignature(nextPositions, directionRef.current));
+                      syncGraphFromYaml(nextYaml, nextScope, nextPositions, directionRef.current);
+                      pendingElkRef.current = {
+                        scopePath: nextScope,
+                        direction: directionRef.current,
+                        markAsBaseline: false,
+                      };
                       scheduleFitView(180);
                       return;
                     }
                   }
-                  syncGraphFromYaml(nextYaml, nextScope);
+                  syncGraphFromYaml(nextYaml, nextScope, undefined, directionRef.current);
                   scheduleFitView(180);
                 }}
               />
@@ -2404,7 +3966,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                     value={yamlText}
                     onChange={(e) => {
                       if (!isCurrentBuiltin) {
-                        setYamlText(e.target.value);
+                        commitYamlWithHistory(e.target.value, 600);
                       }
                     }}
                   />
