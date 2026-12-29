@@ -31,28 +31,45 @@ export interface LayoutOptions {
   controlSize?: NodeDimensions;
 }
 
+/** 节点卡片最大宽度上限，避免多端口时卡片无限横向膨胀。 */
+export const CARD_MAX_WIDTH = 420;
 const DEFAULT_CONTROL_SIZE: NodeDimensions = { width: 88, height: 34 };
 const DEFAULT_CARD_WIDTH = 228;
 const DEFAULT_CARD_HEIGHT = 122;
 
 export function computeNodeCardWidth(
   portCount: number,
-  baseWidth = DEFAULT_CARD_WIDTH
+  baseWidth = DEFAULT_CARD_WIDTH,
+  direction: "TB" | "LR" = "TB"
 ): number {
-  return Math.max(baseWidth, Math.max(1, portCount) * 92 + 20);
+  if (direction === "LR") {
+    return Math.min(CARD_MAX_WIDTH, Math.max(baseWidth, 240));
+  }
+  return Math.min(
+    CARD_MAX_WIDTH,
+    Math.max(baseWidth, Math.max(1, portCount) * 92 + 20)
+  );
 }
 
 export function estimateStudioNodeSize(
   node: LayoutNodeInput,
-  options?: Pick<LayoutOptions, "cardWidth" | "cardHeight" | "controlSize">
+  options?: Pick<LayoutOptions, "cardWidth" | "cardHeight" | "controlSize"> & {
+    direction?: "TB" | "LR";
+  }
 ): NodeDimensions {
   if (node.kind === "start" || node.kind === "end") {
     return options?.controlSize ?? DEFAULT_CONTROL_SIZE;
   }
+  const direction = options?.direction ?? "TB";
   const baseWidth = options?.cardWidth ?? DEFAULT_CARD_WIDTH;
-  const cardHeight = options?.cardHeight ?? DEFAULT_CARD_HEIGHT;
-  const width = computeNodeCardWidth(node.outputs.length, baseWidth);
-  return { width, height: cardHeight };
+  const baseHeight = options?.cardHeight ?? DEFAULT_CARD_HEIGHT;
+  const width = computeNodeCardWidth(node.outputs.length, baseWidth, direction);
+  // LR 模式下输出端口位于右侧竖排，按端口数动态预留高度避免重叠
+  const height =
+    direction === "LR"
+      ? Math.max(baseHeight, Math.max(1, node.outputs.length) * 30 + 36)
+      : Math.max(baseHeight, 134);
+  return { width, height };
 }
 
 function isErrorEdge(

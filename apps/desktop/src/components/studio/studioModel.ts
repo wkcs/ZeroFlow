@@ -7,6 +7,7 @@ import type {
   OutputKind,
   OutputPortSpec,
 } from "../../types";
+import type { EdgeRoute, LayoutDirection, LayoutJsonV1, Point } from "./canvas/types";
 
 export type WorktreeMode = "inherit" | "isolated" | "none";
 export type JoinPolicy = "all_success" | "fail_fast" | "allow_partial_success";
@@ -441,12 +442,88 @@ export function posKey(scopePath: string[], nodeId: string): string {
 }
 
 export function serializeLayoutSignature(
-  positions: Record<string, { x: number; y: number }>
+  positions: Record<string, { x: number; y: number }>,
+  direction: LayoutDirection = "TB"
 ): string {
   const keys = Object.keys(positions).sort();
-  return keys
+  const nodesSig = keys
     .map((k) => `${k}:${Math.round(positions[k].x)},${Math.round(positions[k].y)}`)
     .join("|");
+  return `dir=${direction}::${nodesSig}`;
+}
+
+/** 解析 `.zf.layout.json`（向后兼容仅包含 nodes 的旧文件）。 */
+export function parseLayoutJson(raw: string | null | undefined): {
+  positions: Record<string, Point>;
+  direction: LayoutDirection;
+  edgeRoutes: Record<string, EdgeRoute>;
+} {
+  if (!raw?.trim()) {
+    return { positions: {}, direction: "TB", edgeRoutes: {} };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<LayoutJsonV1> | null;
+    if (!parsed || typeof parsed !== "object") {
+      return { positions: {}, direction: "TB", edgeRoutes: {} };
+    }
+    const direction: LayoutDirection = parsed.direction === "LR" ? "LR" : "TB";
+    const positions: Record<string, Point> = {};
+    if (parsed.nodes && typeof parsed.nodes === "object") {
+      for (const [k, v] of Object.entries(parsed.nodes)) {
+        if (v && Number.isFinite(v.x) && Number.isFinite(v.y)) {
+          positions[k] = { x: v.x, y: v.y };
+        }
+      }
+    }
+    const edgeRoutes: Record<string, EdgeRoute> = {};
+    if (parsed.edgeRoutes && typeof parsed.edgeRoutes === "object") {
+      for (const [eid, r] of Object.entries(parsed.edgeRoutes)) {
+        if (!r || !Array.isArray(r.points) || r.points.length < 2) continue;
+        const pts = r.points.filter(
+          (p): p is Point => Boolean(p) && Number.isFinite(p.x) && Number.isFinite(p.y)
+        );
+        if (pts.length < 2) continue;
+        const labelPos =
+          r.labelPos && Number.isFinite(r.labelPos.x) && Number.isFinite(r.labelPos.y)
+            ? { x: r.labelPos.x, y: r.labelPos.y }
+            : undefined;
+        edgeRoutes[eid] = labelPos ? { points: pts, labelPos } : { points: pts };
+      }
+    }
+    return { positions, direction, edgeRoutes };
+  } catch {
+    return { positions: {}, direction: "TB", edgeRoutes: {} };
+  }
+}
+
+/** 序列化 `.zf.layout.json`（所有坐标统一四舍五入取整）。 */
+export function serializeLayoutJson(
+  positions: Record<string, Point>,
+  direction: LayoutDirection,
+  edgeRoutes: Record<string, EdgeRoute> = {}
+): string {
+  const nodes: LayoutJsonV1["nodes"] = {};
+  for (const [k, pos] of Object.entries(positions)) {
+    nodes[k] = { x: Math.round(pos.x), y: Math.round(pos.y), collapsed: false };
+  }
+  const routes: Record<string, EdgeRoute> = {};
+  for (const [eid, r] of Object.entries(edgeRoutes)) {
+    if (!r.points || r.points.length < 2) continue;
+    const pts = r.points.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }));
+    routes[eid] = r.labelPos
+      ? {
+          points: pts,
+          labelPos: { x: Math.round(r.labelPos.x), y: Math.round(r.labelPos.y) },
+        }
+      : { points: pts };
+  }
+  const payload: LayoutJsonV1 = {
+    schema: "zeroflow-layout/v1",
+    direction,
+    nodes,
+    ...(Object.keys(routes).length > 0 ? { edgeRoutes: routes } : {}),
+  };
+  return JSON.stringify(payload, null, 2);
 }
 
 function isNonEmptyObject(obj: unknown): obj is Record<string, unknown> {
