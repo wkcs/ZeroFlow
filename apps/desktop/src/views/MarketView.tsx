@@ -29,10 +29,12 @@ import {
   type AssetOriginLabels,
 } from "../components/config/assetOrigin";
 import { WorkflowPreviewCanvas } from "../components/studio/WorkflowPreviewCanvas";
+import type { EdgeRoute, LayoutDirection } from "../components/studio/canvas/types";
 import {
   DEFAULT_ORCHESTRATOR_AGENT,
   inferNodeKind,
   normalizeAgentId,
+  parseLayoutJson,
   resolveAgentProfile,
   type StudioNodeData,
   type StudioWorkflowDoc,
@@ -386,6 +388,8 @@ export function MarketView({
     entryKey: string;
     yaml: string;
     layout?: Record<string, { x: number; y: number }>;
+    layoutDirection?: LayoutDirection;
+    layoutEdgeRoutes?: Record<string, EdgeRoute>;
   } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [wfPreviewTab, setWfPreviewTab] = useState<WorkflowPreviewTab>("graph");
@@ -403,6 +407,8 @@ export function MarketView({
         yaml: string;
         layoutJson: string | null;
         layout?: Record<string, { x: number; y: number }>;
+        layoutDirection?: LayoutDirection;
+        layoutEdgeRoutes?: Record<string, EdgeRoute>;
       }
     >
   >(new Map());
@@ -455,7 +461,13 @@ export function MarketView({
     setPreviewWfKey(wf.entry_key);
     const cached = previewCacheRef.current.get(wf.entry_key);
     if (cached) {
-      setPreviewData({ entryKey: wf.entry_key, yaml: cached.yaml, layout: cached.layout });
+      setPreviewData({
+        entryKey: wf.entry_key,
+        yaml: cached.yaml,
+        layout: cached.layout,
+        layoutDirection: cached.layoutDirection,
+        layoutEdgeRoutes: cached.layoutEdgeRoutes,
+      });
       setPreviewLoading(false);
     } else {
       setPreviewData(null);
@@ -475,25 +487,30 @@ export function MarketView({
       ) {
         return;
       }
-      let parsedLayout: Record<string, { x: number; y: number }> | undefined;
-      if (normalizedLayoutJson) {
-        try {
-          const parsed = JSON.parse(normalizedLayoutJson) as {
-            nodes?: Record<string, { x: number; y: number }>;
-          };
-          if (parsed.nodes && Object.keys(parsed.nodes).length > 0) {
-            parsedLayout = parsed.nodes;
-          }
-        } catch {
-          // 忽略异常布局 JSON
-        }
-      }
+      const parsedLayoutMeta = parseLayoutJson(normalizedLayoutJson);
+      const parsedLayout =
+        Object.keys(parsedLayoutMeta.positions).length > 0
+          ? parsedLayoutMeta.positions
+          : undefined;
+      const parsedDirection = normalizedLayoutJson ? parsedLayoutMeta.direction : undefined;
+      const parsedEdgeRoutes =
+        Object.keys(parsedLayoutMeta.edgeRoutes).length > 0
+          ? parsedLayoutMeta.edgeRoutes
+          : undefined;
       previewCacheRef.current.set(wf.entry_key, {
         yaml: raw,
         layoutJson: normalizedLayoutJson,
         layout: parsedLayout,
+        layoutDirection: parsedDirection,
+        layoutEdgeRoutes: parsedEdgeRoutes,
       });
-      setPreviewData({ entryKey: wf.entry_key, yaml: raw, layout: parsedLayout });
+      setPreviewData({
+        entryKey: wf.entry_key,
+        yaml: raw,
+        layout: parsedLayout,
+        layoutDirection: parsedDirection,
+        layoutEdgeRoutes: parsedEdgeRoutes,
+      });
     } catch (e) {
       if (previewReqIdRef.current !== reqId) return;
       if (!cached) {
@@ -825,6 +842,8 @@ export function MarketView({
                           key={previewWf.entry_key}
                           doc={previewDoc}
                           layoutPositions={previewLayout}
+                          layoutDirection={activePreviewData?.layoutDirection}
+                          layoutEdgeRoutes={activePreviewData?.layoutEdgeRoutes}
                           agents={agents}
                           entryKey={previewWf.entry_key}
                         />

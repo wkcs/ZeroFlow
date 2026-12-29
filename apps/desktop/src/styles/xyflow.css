@@ -1950,6 +1950,43 @@
   top: 50%;
 }
 
+/* 复合子图 LR 横向模式：头部保持顶部全宽，出口端口栏竖排置于右侧边沿 */
+.zf-compound-group.is-dir-lr {
+  justify-content: flex-start;
+}
+
+.zf-compound-group.is-dir-lr .zf-compound-ports-bar {
+  position: absolute;
+  top: 44px;
+  right: 0;
+  bottom: 0;
+  width: auto;
+  height: auto;
+  flex-direction: column;
+  justify-content: center;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 8px 0;
+  border-left: 1px dashed var(--zf-border-subtle);
+}
+
+.zf-compound-group.is-dir-lr .zf-compound-ports-bar .zf-studio-port-item {
+  flex: 0 0 auto;
+  justify-content: flex-end;
+  padding: 4px 12px 4px 8px;
+}
+
+.zf-topo-canvas .zf-compound-group.is-dir-lr > .react-flow__handle-left {
+  left: -1px;
+  top: 50%;
+}
+
+.zf-topo-canvas .zf-compound-group.is-dir-lr .zf-compound-ports-bar .zf-studio-port-item > .react-flow__handle-right {
+  right: -1px;
+  left: auto;
+  top: 50%;
+}
+
 .zf-snap-guides-layer {
   position: absolute;
   inset: 0;

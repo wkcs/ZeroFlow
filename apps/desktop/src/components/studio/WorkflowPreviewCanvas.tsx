@@ -34,7 +34,22 @@ import { exportFlowCanvasImage } from "../../utils/canvasImageExport";
 import type { AgentProfile } from "../../types";
 import { Badge, Button, toast } from "../ui";
 import { StudioFlowEdge, type StudioFlowEdgeData } from "./StudioFlowEdge";
-import { computeStudioLayout, type LayoutNodeInput } from "./studioLayout";
+import { CanvasFloatingControls } from "./canvas/CanvasFloatingControls";
+import {
+  assignBackEdgeLanes,
+  buildFallbackEdgeRoute,
+  computeFocusSets,
+  midpointOfPolyline,
+  resolveEdgeLabelPositions,
+} from "./canvas/edgeRouter";
+import { computeElkLayout } from "./canvas/elkLayout";
+import type { EdgeRoute, LayoutDirection, NodeRect, Point } from "./canvas/types";
+import {
+  computeStudioLayout,
+  estimateStudioNodeSize,
+  type LayoutNodeInput,
+  type NodeDimensions,
+} from "./studioLayout";
 import {
   DEFAULT_ORCHESTRATOR_AGENT,
   defaultOutputsForKind,
@@ -44,6 +59,7 @@ import {
   normalizeAgentId,
   posKey,
   resolveAgentProfile,
+  type StudioEdgeData,
   type StudioNodeData,
   type StudioWorkflowDoc,
 } from "./studioModel";
@@ -89,9 +105,44 @@ function toLayoutInputs(scopeNodes: StudioNodeData[]): LayoutNodeInput[] {
   });
 }
 
+function computePreviewEdgeEndpoints(
+  edge: StudioEdgeData,
+  srcNode: StudioNodeData,
+  rectMap: Map<string, NodeRect>,
+  direction: LayoutDirection
+): { sourcePos: Point; targetPos: Point } | null {
+  const srcRect = rectMap.get(edge.source);
+  const tgtRect = rectMap.get(edge.target);
+  if (!srcRect || !tgtRect) return null;
+  const kind = inferNodeKind(srcNode);
+  const outputs =
+    kind === "end"
+      ? []
+      : srcNode.outputs && srcNode.outputs.length > 0
+      ? srcNode.outputs
+      : defaultOutputsForKind(kind);
+  const outIdx = Math.max(
+    0,
+    outputs.findIndex((p) => p.id === (edge.source_output || "next"))
+  );
+  const ratio = outputs.length > 1 ? (outIdx + 0.5) / outputs.length : 0.5;
+  if (direction === "LR") {
+    return {
+      sourcePos: { x: srcRect.x + srcRect.width, y: srcRect.y + srcRect.height * ratio },
+      targetPos: { x: tgtRect.x, y: tgtRect.y + tgtRect.height / 2 },
+    };
+  }
+  return {
+    sourcePos: { x: srcRect.x + srcRect.width * ratio, y: srcRect.y + srcRect.height },
+    targetPos: { x: tgtRect.x + tgtRect.width / 2, y: tgtRect.y },
+  };
+}
+
 interface Props {
   doc: StudioWorkflowDoc;
   layoutPositions?: Record<string, { x: number; y: number }>;
+  layoutDirection?: LayoutDirection;
+  layoutEdgeRoutes?: Record<string, EdgeRoute>;
   agents: AgentProfile[];
   entryKey: string;
 }
@@ -107,6 +158,8 @@ export function WorkflowPreviewCanvas(props: Props) {
 function WorkflowPreviewCanvasInner({
   doc,
   layoutPositions,
+  layoutDirection,
+  layoutEdgeRoutes,
   agents,
   entryKey,
 }: Props) {
@@ -114,12 +167,25 @@ function WorkflowPreviewCanvasInner({
   const [scopePath, setScopePath] = useState<string[]>([]);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [exportingImage, setExportingImage] = useState(false);
+  const [direction, setDirection] = useState<LayoutDirection>(layoutDirection ?? "TB");
+  const [zoomPercent, setZoomPercent] = useState<number>(100);
+  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
+  const [elkVersion, setElkVersion] = useState<number>(0);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [containerReady, setContainerReady] = useState(false);
-  const { fitView } = useReactFlow<Node<StudioFlowNodeData>, Edge<StudioFlowEdgeData>>();
+  const { fitView, zoomTo } = useReactFlow<Node<StudioFlowNodeData>, Edge<StudioFlowEdgeData>>();
   const nodesInitialized = useNodesInitialized({ includeHiddenNodes: false });
   const rafRef = useRef<number | null>(null);
   const fittedSigRef = useRef<string>("");
+  const layoutReqIdRef = useRef<number>(0);
+  const elkCacheRef = useRef<
+    Map<string, { positions: Record<string, Point>; edgeRoutes: Record<string, EdgeRoute> }>
+  >(new Map());
+  const hoveredNodeIdRef = useRef<string | null>(null);
+  const hoveredEdgeIdRef = useRef<string | null>(null);
+  hoveredNodeIdRef.current = hoveredNodeId;
+  hoveredEdgeIdRef.current = hoveredEdgeId;
 
   const scheduleFitView = useCallback(
     (duration = 0) => {
@@ -179,12 +245,18 @@ function WorkflowPreviewCanvasInner({
   useEffect(() => {
     setScopePath([]);
     setSelectedNodeId(null);
+    setHoveredNodeId(null);
+    setHoveredEdgeId(null);
+    setDirection(layoutDirection ?? "TB");
+    elkCacheRef.current.clear();
     fittedSigRef.current = "";
-  }, [entryKey]);
+  }, [entryKey, layoutDirection]);
 
   const enterSubworkflow = useCallback((nodeId: string) => {
     setScopePath((prev) => [...prev, nodeId]);
     setSelectedNodeId(null);
+    setHoveredNodeId(null);
+    setHoveredEdgeId(null);
     fittedSigRef.current = "";
   }, []);
 
@@ -204,22 +276,78 @@ function WorkflowPreviewCanvasInner({
     return { scopeNodes: ensured.nodes, scopeEdges: ensured.edges };
   }, [scopeContainer]);
 
+  const savedDirection: LayoutDirection = layoutDirection ?? "TB";
+  const hasAllSavedPositions = useMemo(
+    () =>
+      scopeNodes.length > 0 &&
+      scopeNodes.every((n) => {
+        const pk = posKey(scopePath, n.id);
+        return Boolean(layoutPositions?.[pk] ?? layoutPositions?.[n.id]);
+      }),
+    [layoutPositions, scopeNodes, scopePath]
+  );
+  const useSavedLayout = hasAllSavedPositions && direction === savedDirection;
+
+  const elkSig = useMemo(() => {
+    const nSig = scopeNodes
+      .map((n) => `${n.id}:${inferNodeKind(n)}:${(n.outputs ?? []).map((o) => o.id).join(",")}`)
+      .sort()
+      .join("|");
+    const eSig = scopeEdges
+      .map((e) => `${e.id}:${e.source}:${e.source_output || "next"}->${e.target}`)
+      .sort()
+      .join("|");
+    return `${entryKey}::${scopePath.join("/")}::dir=${direction}::${nSig}::${eSig}`;
+  }, [entryKey, scopePath, direction, scopeNodes, scopeEdges]);
+
+  // 缺少已保存坐标或用户切换 TB/LR 方向时，异步运行 ELK 正交布局（带请求号防竞态）
+  useEffect(() => {
+    if (useSavedLayout || scopeNodes.length === 0) return;
+    if (elkCacheRef.current.has(elkSig)) return;
+    const reqId = ++layoutReqIdRef.current;
+    void computeElkLayout(toLayoutInputs(scopeNodes), scopeEdges, {
+      direction,
+    })
+      .then((res) => {
+        if (layoutReqIdRef.current !== reqId) return;
+        elkCacheRef.current.set(elkSig, {
+          positions: res.positions,
+          edgeRoutes: res.edgeRoutes,
+        });
+        fittedSigRef.current = "";
+        setElkVersion((v) => v + 1);
+      })
+      .catch(() => {
+        // ELK 失败时保留同步占位布局
+      });
+  }, [useSavedLayout, scopeNodes, scopeEdges, direction, elkSig]);
+
   const { computedNodes, computedEdges, graphSig } = useMemo(() => {
     const byId = new Map(scopeNodes.map((n) => [n.id, n]));
-    const needsFallback = scopeNodes.some((n) => {
-      const pk = posKey(scopePath, n.id);
-      return !(layoutPositions?.[pk] ?? layoutPositions?.[n.id]);
-    });
-    const fallbackPos = needsFallback
-      ? computeStudioLayout(toLayoutInputs(scopeNodes), scopeEdges)
-      : {};
+    const layoutInputs = toLayoutInputs(scopeNodes);
+    const inputById = new Map(layoutInputs.map((li) => [li.id, li]));
+    const elkRes = !useSavedLayout ? elkCacheRef.current.get(elkSig) : undefined;
 
+    let fallbackPos: Record<string, Point> = {};
+    if (!useSavedLayout && !elkRes && scopeNodes.length > 0) {
+      const dirMeasuredSizes: Record<string, NodeDimensions> = {};
+      for (const li of layoutInputs) {
+        dirMeasuredSizes[li.id] = estimateStudioNodeSize(li, { direction });
+      }
+      fallbackPos = computeStudioLayout(layoutInputs, scopeEdges, {
+        measuredSizes: dirMeasuredSizes,
+      });
+    }
+
+    const posById = new Map<string, Point>();
     const nextNodes: Node<StudioFlowNodeData>[] = scopeNodes.map((n, idx) => {
       const pk = posKey(scopePath, n.id);
-      const pos =
-        layoutPositions?.[pk] ??
-        layoutPositions?.[n.id] ??
-        fallbackPos[n.id] ?? { x: 260, y: 40 + idx * 160 };
+      const pos = useSavedLayout
+        ? layoutPositions?.[pk] ??
+          layoutPositions?.[n.id] ?? { x: 260, y: 40 + idx * 160 }
+        : elkRes?.positions[n.id] ??
+          fallbackPos[n.id] ?? { x: 260, y: 40 + idx * 160 };
+      posById.set(n.id, pos);
 
       const kind = inferNodeKind(n);
       const outputs =
@@ -263,57 +391,177 @@ function WorkflowPreviewCanvasInner({
           hasWhen: Boolean(n.when?.trim()),
           worktreeMode: n.worktree,
           hasFailurePolicy: Boolean(n.on_failure),
+          layoutDirection: direction,
           onSelectNode: setSelectedNodeId,
           onEnterSubworkflow: kind === "workflow" ? enterSubworkflow : undefined,
         },
       };
     });
 
-    const nextEdges: Edge<StudioFlowEdgeData>[] = scopeEdges
-      .filter((e) => byId.has(e.source) && byId.has(e.target))
-      .map((e) => {
-        const srcNode = byId.get(e.source)!;
-        const outPort = (
-          srcNode.outputs ?? defaultOutputsForKind(inferNodeKind(srcNode))
-        ).find((p) => p.id === (e.source_output || "next"));
-        const tone =
-          outPort?.kind ?? (e.source_output === "error" ? "error" : "next");
-        const markerColor =
-          tone === "error"
-            ? "var(--zf-err)"
-            : tone === "end"
-            ? "var(--zf-ok)"
-            : tone === "branch"
-            ? "var(--zf-warn)"
-            : "var(--zf-border-strong)";
+    const obstacles: NodeRect[] = scopeNodes.map((n) => {
+      const pos = posById.get(n.id) ?? { x: 0, y: 0 };
+      const size = estimateStudioNodeSize(inputById.get(n.id)!, { direction });
+      return { id: n.id, x: pos.x, y: pos.y, width: size.width, height: size.height };
+    });
+    const rectMap = new Map(obstacles.map((o) => [o.id, o]));
+    const validScopeEdges = scopeEdges.filter((e) => byId.has(e.source) && byId.has(e.target));
 
+    const focusSets = computeFocusSets(
+      scopeNodes.map((n) => n.id),
+      validScopeEdges,
+      { nodeId: hoveredNodeIdRef.current, edgeId: hoveredEdgeIdRef.current }
+    );
+
+    // 应用当前悬停焦点弱化状态
+    for (const n of nextNodes) {
+      if (focusSets.hasFocus && !focusSets.activeNodes.has(n.id)) {
+        n.className = "is-dimmed";
+      }
+    }
+
+    const routableEdges = validScopeEdges
+      .map((e) => {
+        const ep = computePreviewEdgeEndpoints(e, byId.get(e.source)!, rectMap, direction);
+        if (!ep) return null;
         return {
           id: e.id,
-          type: "studioEdge",
           source: e.source,
-          sourceHandle: e.source_output || "next",
           target: e.target,
-          targetHandle: "in",
-          className: edgeToneClass(tone),
-          data: {
-            tone,
-            label: e.label?.trim() ? e.label : undefined,
-          },
-          markerEnd: {
-            type: MarkerType.ArrowClosed,
-            color: markerColor,
-            width: 16,
-            height: 16,
-          },
+          sx: ep.sourcePos.x,
+          sy: ep.sourcePos.y,
+          tx: ep.targetPos.x,
+          ty: ep.targetPos.y,
         };
-      });
+      })
+      .filter((item): item is NonNullable<typeof item> => Boolean(item));
+    const backEdgeLanes = assignBackEdgeLanes(routableEdges, direction);
 
-    const sig = `${entryKey}::${scopePath.join("/")}::${nextNodes
+    const selfLoopCounter = new Map<string, number>();
+    const selfLoopIndices: Record<string, number> = {};
+    const routeByEdgeId: Record<string, EdgeRoute | undefined> = {};
+    const labelBoxes: Array<{ id: string; x: number; y: number; text: string }> = [];
+
+    for (const e of validScopeEdges) {
+      if (e.source === e.target) {
+        const idx = selfLoopCounter.get(e.source) ?? 0;
+        selfLoopIndices[e.id] = idx;
+        selfLoopCounter.set(e.source, idx + 1);
+      }
+      const pk = posKey(scopePath, e.id);
+      const savedRoute = useSavedLayout
+        ? layoutEdgeRoutes?.[pk] ??
+          (scopePath.length === 0 ? layoutEdgeRoutes?.[e.id] : undefined)
+        : elkRes?.edgeRoutes[e.id];
+      routeByEdgeId[e.id] = savedRoute;
+
+      if (e.label?.trim()) {
+        let baseLabelPos = savedRoute?.labelPos;
+        if (!baseLabelPos && savedRoute?.points?.length) {
+          baseLabelPos = midpointOfPolyline(savedRoute.points);
+        }
+        if (!baseLabelPos) {
+          const ep = computePreviewEdgeEndpoints(e, byId.get(e.source)!, rectMap, direction);
+          if (ep) {
+            const fb = buildFallbackEdgeRoute({
+              edgeId: e.id,
+              source: e.source,
+              target: e.target,
+              sourcePos: ep.sourcePos,
+              targetPos: ep.targetPos,
+              direction,
+              obstacles,
+              laneIndex: backEdgeLanes[e.id] ?? 0,
+              selfLoopIndex: selfLoopIndices[e.id] ?? 0,
+            });
+            baseLabelPos = fb.labelPos ?? midpointOfPolyline(fb.points);
+          }
+        }
+        if (baseLabelPos) {
+          labelBoxes.push({
+            id: e.id,
+            x: baseLabelPos.x,
+            y: baseLabelPos.y,
+            text: e.label.trim(),
+          });
+        }
+      }
+    }
+
+    const resolvedLabelPos = resolveEdgeLabelPositions(labelBoxes);
+
+    const nextEdges: Edge<StudioFlowEdgeData>[] = validScopeEdges.map((e) => {
+      const srcNode = byId.get(e.source)!;
+      const outPort = (
+        srcNode.outputs ?? defaultOutputsForKind(inferNodeKind(srcNode))
+      ).find((p) => p.id === (e.source_output || "next"));
+      const tone =
+        outPort?.kind ?? (e.source_output === "error" ? "error" : "next");
+      const markerColor =
+        tone === "error"
+          ? "var(--zf-err)"
+          : tone === "end"
+          ? "var(--zf-ok)"
+          : tone === "branch"
+          ? "var(--zf-warn)"
+          : "var(--zf-border-strong)";
+      const isFocused = focusSets.hasFocus && focusSets.activeEdges.has(e.id);
+      const isDimmed = focusSets.hasFocus && !focusSets.activeEdges.has(e.id);
+      const route = routeByEdgeId[e.id];
+
+      return {
+        id: e.id,
+        type: "studioEdge",
+        source: e.source,
+        sourceHandle: e.source_output || "next",
+        target: e.target,
+        targetHandle: "in",
+        className: [
+          edgeToneClass(tone),
+          isFocused ? "is-focused" : "",
+          isDimmed ? "is-dimmed" : "",
+        ]
+          .filter(Boolean)
+          .join(" "),
+        data: {
+          tone,
+          label: e.label?.trim() ? e.label : undefined,
+          direction,
+          routePoints: route?.points,
+          labelPos: resolvedLabelPos[e.id] ?? route?.labelPos,
+          laneIndex: backEdgeLanes[e.id] ?? 0,
+          selfLoopIndex: selfLoopIndices[e.id] ?? 0,
+          dimmed: isDimmed,
+          focused: isFocused,
+          obstacles,
+        },
+        markerEnd: {
+          type: MarkerType.ArrowClosed,
+          color: markerColor,
+          width: 16,
+          height: 16,
+        },
+      };
+    });
+
+    const sig = `${entryKey}::${scopePath.join("/")}::dir=${direction}::elk=${elkRes ? 1 : 0}::${nextNodes
       .map((n) => `${n.id}@${Math.round(n.position.x)},${Math.round(n.position.y)}`)
       .join("|")}`;
 
     return { computedNodes: nextNodes, computedEdges: nextEdges, graphSig: sig };
-  }, [agents, enterSubworkflow, layoutPositions, scopeEdges, scopeNodes, scopePath, entryKey]);
+  }, [
+    agents,
+    enterSubworkflow,
+    layoutPositions,
+    layoutEdgeRoutes,
+    useSavedLayout,
+    direction,
+    elkSig,
+    elkVersion,
+    scopeEdges,
+    scopeNodes,
+    scopePath,
+    entryKey,
+  ]);
 
   const [rfNodes, setRfNodes, onNodesChange] =
     useNodesState<Node<StudioFlowNodeData>>(computedNodes);
@@ -360,6 +608,77 @@ function WorkflowPreviewCanvasInner({
       })
     );
   }, [selectedNodeId, setRfNodes]);
+
+  // 悬停 1 跳链路高亮：原位更新 className 与 dimmed/focused，避免重建节点丢失 measured
+  const rfNodesRef = useRef(rfNodes);
+  const rfEdgesRef = useRef(rfEdges);
+  rfNodesRef.current = rfNodes;
+  rfEdgesRef.current = rfEdges;
+
+  useEffect(() => {
+    const hasHover = hoveredNodeId !== null || hoveredEdgeId !== null;
+    if (!hasHover) {
+      setRfNodes((prev) =>
+        prev.some((n) => n.className?.includes("is-dimmed"))
+          ? prev.map((n) => (n.className ? { ...n, className: undefined } : n))
+          : prev
+      );
+      setRfEdges((prev) =>
+        prev.some(
+          (e) =>
+            e.data?.dimmed ||
+            e.data?.focused ||
+            e.className?.includes("is-dimmed") ||
+            e.className?.includes("is-focused")
+        )
+          ? prev.map((e) => ({
+              ...e,
+              className: edgeToneClass(e.data?.tone),
+              data: { ...e.data, dimmed: false, focused: false },
+            }))
+          : prev
+      );
+      return;
+    }
+
+    const focusSets = computeFocusSets(
+      rfNodesRef.current.map((n) => n.id),
+      rfEdgesRef.current.map((e) => ({ id: e.id, source: e.source, target: e.target })),
+      { nodeId: hoveredNodeId, edgeId: hoveredEdgeId }
+    );
+    setRfNodes((prev) =>
+      prev.map((n) => {
+        const dimmed = focusSets.hasFocus && !focusSets.activeNodes.has(n.id);
+        const nextCls = dimmed ? "is-dimmed" : undefined;
+        return n.className === nextCls ? n : { ...n, className: nextCls };
+      })
+    );
+    setRfEdges((prev) =>
+      prev.map((e) => {
+        const isFocused = focusSets.hasFocus && focusSets.activeEdges.has(e.id);
+        const isDimmed = focusSets.hasFocus && !focusSets.activeEdges.has(e.id);
+        const nextCls = [
+          edgeToneClass(e.data?.tone),
+          isFocused ? "is-focused" : "",
+          isDimmed ? "is-dimmed" : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+        if (
+          e.className === nextCls &&
+          Boolean(e.data?.dimmed) === isDimmed &&
+          Boolean(e.data?.focused) === isFocused
+        ) {
+          return e;
+        }
+        return {
+          ...e,
+          className: nextCls,
+          data: { ...e.data, dimmed: isDimmed, focused: isFocused },
+        };
+      })
+    );
+  }, [hoveredNodeId, hoveredEdgeId, setRfNodes, setRfEdges]);
 
   // 等待所有节点完成 DOM 尺寸测量且容器尺寸有效后再精确 fitView，彻底杜绝空白画布
   useEffect(() => {
@@ -481,7 +800,24 @@ function WorkflowPreviewCanvasInner({
             enterSubworkflow(n.id);
           }
         }}
-        onPaneClick={() => setSelectedNodeId(null)}
+        onPaneClick={() => {
+          setSelectedNodeId(null);
+          setHoveredNodeId(null);
+          setHoveredEdgeId(null);
+        }}
+        onNodeMouseEnter={(_, n) => setHoveredNodeId(n.id)}
+        onNodeMouseLeave={() => setHoveredNodeId(null)}
+        onEdgeMouseEnter={(_, e) => setHoveredEdgeId(e.id)}
+        onEdgeMouseLeave={() => setHoveredEdgeId(null)}
+        onInit={(inst) => {
+          setZoomPercent(Math.round(inst.getZoom() * 100));
+        }}
+        onMove={(_, viewport) => {
+          setZoomPercent(Math.round(viewport.zoom * 100));
+        }}
+        onMoveEnd={(_, viewport) => {
+          setZoomPercent(Math.round(viewport.zoom * 100));
+        }}
         fitView
         fitViewOptions={{ padding: 0.2 }}
         minZoom={0.22}
@@ -509,6 +845,24 @@ function WorkflowPreviewCanvasInner({
           </ControlButton>
         </Controls>
       </ReactFlow>
+
+      <CanvasFloatingControls
+        showEditTools={false}
+        direction={direction}
+        onChangeDirection={(nextDir) => {
+          setDirection(nextDir);
+          setHoveredNodeId(null);
+          setHoveredEdgeId(null);
+          fittedSigRef.current = "";
+        }}
+        zoomPercent={zoomPercent}
+        onResetZoom={() => {
+          void zoomTo(1, { duration: 180 });
+        }}
+        onFitView={() => {
+          void fitView({ padding: 0.2, duration: 220 });
+        }}
+      />
 
       {selectedNode && selectedKind && (
         <div className="zf-market-node-drawer">

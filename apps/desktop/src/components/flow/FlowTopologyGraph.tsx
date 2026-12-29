@@ -73,9 +73,25 @@ import {
   StudioFlowEdge,
   type StudioFlowEdgeData,
 } from "../studio/StudioFlowEdge";
+import { CanvasFloatingControls } from "../studio/canvas/CanvasFloatingControls";
+import {
+  assignBackEdgeLanes,
+  buildFallbackEdgeRoute,
+  computeFocusSets,
+  midpointOfPolyline,
+  resolveEdgeLabelPositions,
+} from "../studio/canvas/edgeRouter";
+import { computeElkLayout } from "../studio/canvas/elkLayout";
+import type {
+  EdgeRoute,
+  LayoutDirection,
+  NodeRect,
+  Point,
+} from "../studio/canvas/types";
 import {
   computeStudioLayout,
   computeNodeCardWidth,
+  estimateStudioNodeSize,
   type LayoutEdgeInput,
   type LayoutNodeInput,
   type NodeDimensions,
@@ -107,6 +123,130 @@ import {
   type FlowTopologyNodeData,
 } from "./FlowTopologyNode";
 import { GhostPlanGateEditor } from "./GhostPlanGateEditor";
+
+// 与 xyflow.css 中 .zf-topo-control-node 的实际渲染尺寸对齐（168x36），避免 TB/LR 端口偏移
+const TOPO_CONTROL_ACTUAL_SIZE: NodeDimensions = {
+  width: Math.max(TOPO_CONTROL_SIZE.width, 168),
+  height: Math.max(TOPO_CONTROL_SIZE.height, 36),
+};
+
+interface TopoElkLayoutBundle {
+  positions: Record<string, Point>;
+  edgeRoutes: Record<string, EdgeRoute>;
+  inlineChildPositions: Record<string, Record<string, Point>>;
+  inlineSizes: Record<string, NodeDimensions>;
+}
+
+/** 计算拓扑边端口近似锚点（用于回边分轨与标签防碰撞）。 */
+function computeTopoEdgeEndpoints(
+  edge: EdgeRecord,
+  srcNode: NodeRecord,
+  rectMap: Map<string, NodeRect>,
+  direction: LayoutDirection
+): { sourcePos: Point; targetPos: Point } | null {
+  const srcRect = rectMap.get(edge.source_key);
+  const tgtRect = rectMap.get(edge.target_key);
+  if (!srcRect || !tgtRect) return null;
+  const outputs = resolveOutputs(srcNode);
+  const outIdx = Math.max(
+    0,
+    outputs.findIndex((p) => p.id === (edge.source_output || "next"))
+  );
+  const ratio = outputs.length > 1 ? (outIdx + 0.5) / outputs.length : 0.5;
+  if (direction === "LR") {
+    return {
+      sourcePos: { x: srcRect.x + srcRect.width, y: srcRect.y + srcRect.height * ratio },
+      targetPos: { x: tgtRect.x, y: tgtRect.y + tgtRect.height / 2 },
+    };
+  }
+  return {
+    sourcePos: { x: srcRect.x + srcRect.width * ratio, y: srcRect.y + srcRect.height },
+    targetPos: { x: tgtRect.x + tgtRect.width / 2, y: tgtRect.y },
+  };
+}
+
+/** 原位切换边的焦点/弱化类名，保留原有状态类名（如 zf-edge-active is-active）。 */
+function applyEdgeFocusClasses(
+  baseClass: string,
+  focused: boolean,
+  dimmed: boolean
+): string {
+  const tokens = baseClass
+    .split(/\s+/)
+    .filter((t) => t && t !== "is-focused" && t !== "is-dimmed");
+  if (focused) tokens.push("is-focused");
+  if (dimmed) tokens.push("is-dimmed");
+  return tokens.join(" ");
+}
+
+/** 计算展开复合子图内部子节点相对坐标及容器包围盒尺寸。 */
+function normalizeInlineGroupLayout(
+  groupNode: NodeRecord,
+  children: NodeRecord[],
+  rawChildPos: Record<string, Point>,
+  direction: LayoutDirection
+): { childPositions: Record<string, Point>; size: NodeDimensions } {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const c of children) {
+    const p = rawChildPos[c.node_key] ?? { x: 0, y: 0 };
+    const est = estimateStudioNodeSize(
+      {
+        id: c.node_key,
+        order: 0,
+        kind: normalizeKind(c.kind),
+        outputs: resolveOutputs(c),
+        dynamic: c.is_dynamic,
+      },
+      {
+        cardWidth: TOPO_NODE_BASE_WIDTH,
+        cardHeight: TOPO_NODE_HEIGHT,
+        controlSize: TOPO_CONTROL_ACTUAL_SIZE,
+        direction,
+      }
+    );
+    minX = Math.min(minX, p.x);
+    minY = Math.min(minY, p.y);
+    maxX = Math.max(maxX, p.x + est.width);
+    maxY = Math.max(maxY, p.y + est.height);
+  }
+  if (!Number.isFinite(minX)) {
+    minX = 0;
+    minY = 0;
+    maxX = TOPO_NODE_BASE_WIDTH;
+    maxY = TOPO_NODE_HEIGHT;
+  }
+
+  const childPositions: Record<string, Point> = {};
+  for (const c of children) {
+    const p = rawChildPos[c.node_key] ?? { x: 0, y: 0 };
+    childPositions[c.node_key] = {
+      x: Math.round(p.x - minX + COMPOUND_PAD_X),
+      y: Math.round(p.y - minY + COMPOUND_HEADER_HEIGHT + COMPOUND_PAD_TOP),
+    };
+  }
+
+  // LR 模式下右侧为竖排出口端口栏，预留宽度与端口高度避免子节点压住出口句柄
+  const extraRightPad = direction === "LR" ? 96 : 0;
+  const minPortsHeight =
+    direction === "LR"
+      ? COMPOUND_HEADER_HEIGHT + Math.max(1, resolveOutputs(groupNode).length) * 32 + 16
+      : 0;
+  const groupW = Math.max(
+    360,
+    Math.round(maxX - minX + COMPOUND_PAD_X * 2 + extraRightPad)
+  );
+  const groupH = Math.max(
+    180,
+    minPortsHeight,
+    Math.round(
+      maxY - minY + COMPOUND_HEADER_HEIGHT + COMPOUND_PAD_TOP + COMPOUND_PAD_BOTTOM
+    )
+  );
+  return { childPositions, size: { width: groupW, height: groupH } };
+}
 
 type TopoRfNode =
   | Node<FlowTopologyNodeData, "flowNode">
@@ -495,6 +635,8 @@ export function FlowTopologyGraph({
   const scopeKey = isControlledScope ? controlledScopeKey : internalScopeKey;
   const setScopeKey = useCallback(
     (next: string | null) => {
+      setHoveredNodeId(null);
+      setHoveredEdgeId(null);
       if (!isControlledScope) {
         setInternalScopeKey(next);
       }
@@ -504,6 +646,11 @@ export function FlowTopologyGraph({
   );
   const [rfNodes, setRfNodes, onNodesChange] = useNodesState<TopoRfNode>([]);
   const [rfEdges, setRfEdges, onEdgesChange] = useEdgesState<Edge<StudioFlowEdgeData>>([]);
+  const [layoutDirection, setLayoutDirection] = useState<LayoutDirection>("TB");
+  const [zoomPercent, setZoomPercent] = useState<number>(100);
+  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
+  const [elkVersion, setElkVersion] = useState<number>(0);
   const [expandingKey, setExpandingKey] = useState<string | null>(null);
   const [configNodeKey, setConfigNodeKey] = useState<string | null>(null);
   const [savingAgent, setSavingAgent] = useState<boolean>(false);
@@ -534,8 +681,18 @@ export function FlowTopologyGraph({
   const [forkBrief, setForkBrief] = useState<string>("");
   const [forking, setForking] = useState<boolean>(false);
 
-  // 缓存每个作用域的布局坐标，避免实时对话刷新节点状态时抖动或丢失位置
+  // 缓存每个作用域的布局坐标与异步 ELK 布局结果，避免实时对话刷新节点状态时抖动或丢失位置
   const layoutCacheRef = useRef<Map<string, Record<string, { x: number; y: number }>>>(new Map());
+  const elkCacheRef = useRef<Map<string, TopoElkLayoutBundle>>(new Map());
+  const layoutReqIdRef = useRef<number>(0);
+  const hoveredNodeIdRef = useRef<string | null>(null);
+  const hoveredEdgeIdRef = useRef<string | null>(null);
+  hoveredNodeIdRef.current = hoveredNodeId;
+  hoveredEdgeIdRef.current = hoveredEdgeId;
+  const rfNodesRef = useRef(rfNodes);
+  const rfEdgesRef = useRef(rfEdges);
+  rfNodesRef.current = rfNodes;
+  rfEdgesRef.current = rfEdges;
   const lastFitSigRef = useRef<string>("");
   const pendingFitRef = useRef<boolean>(false);
   const fitRafRef = useRef<number | null>(null);
@@ -633,7 +790,11 @@ export function FlowTopologyGraph({
     setConfigNodeKey(null);
     setExpandedGroups({});
     setGhostApprovalId(null);
+    setHoveredNodeId(null);
+    setHoveredEdgeId(null);
     layoutCacheRef.current.clear();
+    elkCacheRef.current.clear();
+    layoutReqIdRef.current += 1;
     lastFitSigRef.current = "";
   }, [flowId, setScopeKey]);
 
@@ -923,19 +1084,162 @@ export function FlowTopologyGraph({
       .map((e) => `${e.source_key}:${e.source_output}->${e.target_key}`)
       .sort()
       .join("|");
-    return `${flowId}::${scopeKey ?? "root"}::${isTemplateScope ? "tpl" : "live"}::${nSig}::${eSig}::exp[${expandedSig}]::pg[${planGateSig}]`;
-  }, [flowId, scopeKey, isTemplateScope, scopeNodes, scopeEdges, expandedSig, planGateSig]);
+    return `${flowId}::${scopeKey ?? "root"}::${isTemplateScope ? "tpl" : "live"}::dir=${layoutDirection}::${nSig}::${eSig}::exp[${expandedSig}]::pg[${planGateSig}]`;
+  }, [flowId, scopeKey, isTemplateScope, layoutDirection, scopeNodes, scopeEdges, expandedSig, planGateSig]);
 
-  // 同步当前作用域的 React Flow 节点与边（支持原地可展开复合子图 + 动态包围盒排布）
+  // 两阶段异步 ELK 复合子图布局（先排已展开容器内部得精确包围盒，再排外层作用域；含请求号防竞态）
   useEffect(() => {
-    // 1. 先为所有已原地展开的复合容器计算内部布局与包围盒尺寸
+    if (scopeNodes.length === 0) return;
+    if (elkCacheRef.current.has(structureSig)) return;
+    const reqId = ++layoutReqIdRef.current;
+
+    const run = async () => {
+      const inlineChildPositions: Record<string, Record<string, Point>> = {};
+      const inlineSizes: Record<string, NodeDimensions> = {};
+      const measuredSizes: Record<string, NodeDimensions> = {};
+
+      const expandedTargets = scopeNodes.filter(
+        (n) =>
+          Boolean(expandedGroups[n.node_key]) &&
+          (n.kind === "workflow" || Boolean(n.is_dynamic))
+      );
+
+      await Promise.all(
+        expandedTargets.map(async (groupNode) => {
+          const sub = getInlineSubgraph(groupNode);
+          if (sub.children.length === 0) return;
+          const innerNodes: LayoutNodeInput[] = sub.children.map((c, cIdx) => ({
+            id: c.node_key,
+            order: inferOrder(c, cIdx),
+            kind: normalizeKind(c.kind),
+            outputs: resolveOutputs(c),
+            dynamic: c.is_dynamic,
+          }));
+          const innerEdges: LayoutEdgeInput[] = sub.childEdges.map((e) => ({
+            id: e.edge_id,
+            source: e.source_key,
+            source_output: e.source_output || "next",
+            target: e.target_key,
+          }));
+          const innerRes = await computeElkLayout(innerNodes, innerEdges, {
+            direction: layoutDirection,
+            cardWidth: TOPO_NODE_BASE_WIDTH,
+            cardHeight: TOPO_NODE_HEIGHT,
+            controlSize: TOPO_CONTROL_ACTUAL_SIZE,
+            nodeSpacing: 32,
+            layerSpacing: 46,
+          });
+          const normalized = normalizeInlineGroupLayout(
+            groupNode,
+            sub.children,
+            innerRes.positions,
+            layoutDirection
+          );
+          inlineChildPositions[groupNode.node_key] = normalized.childPositions;
+          inlineSizes[groupNode.node_key] = normalized.size;
+          measuredSizes[groupNode.node_key] = normalized.size;
+        })
+      );
+
+      if (layoutReqIdRef.current !== reqId) return;
+
+      // 为未展开容器与含待确认展开计划的节点补充方向感知包围尺寸
+      for (const n of scopeNodes) {
+        if (measuredSizes[n.node_key]) continue;
+        if (n.kind === "start" || n.kind === "end") continue;
+        const est = estimateStudioNodeSize(
+          {
+            id: n.node_key,
+            order: 0,
+            kind: normalizeKind(n.kind),
+            outputs: resolveOutputs(n),
+            dynamic: n.is_dynamic,
+          },
+          {
+            cardWidth: TOPO_NODE_BASE_WIDTH,
+            cardHeight: TOPO_NODE_HEIGHT,
+            controlSize: TOPO_CONTROL_ACTUAL_SIZE,
+            direction: layoutDirection,
+          }
+        );
+        if (planGateByNodeKey.has(n.node_key)) {
+          measuredSizes[n.node_key] = {
+            width: est.width,
+            height: Math.max(est.height, 204),
+          };
+        } else if (n.kind === "workflow" && n.is_dynamic) {
+          measuredSizes[n.node_key] = {
+            width: est.width,
+            height: Math.max(est.height, 176),
+          };
+        } else if (n.kind === "workflow" || n.is_dynamic) {
+          measuredSizes[n.node_key] = {
+            width: est.width,
+            height: Math.max(est.height, 156),
+          };
+        } else {
+          measuredSizes[n.node_key] = est;
+        }
+      }
+
+      const outerNodes: LayoutNodeInput[] = scopeNodes.map((n, idx) => ({
+        id: n.node_key,
+        order: inferOrder(n, idx),
+        kind: normalizeKind(n.kind),
+        outputs: resolveOutputs(n),
+        dynamic: n.is_dynamic,
+      }));
+      const outerEdges: LayoutEdgeInput[] = scopeEdges.map((e) => ({
+        id: e.edge_id,
+        source: e.source_key,
+        source_output: e.source_output || "next",
+        target: e.target_key,
+      }));
+
+      const outerRes = await computeElkLayout(outerNodes, outerEdges, {
+        direction: layoutDirection,
+        cardWidth: TOPO_NODE_BASE_WIDTH,
+        cardHeight: TOPO_NODE_HEIGHT,
+        controlSize: TOPO_CONTROL_ACTUAL_SIZE,
+        measuredSizes,
+        nodeSpacing: 52,
+        layerSpacing: 72,
+      });
+
+      if (layoutReqIdRef.current !== reqId) return;
+
+      elkCacheRef.current.set(structureSig, {
+        positions: outerRes.positions,
+        edgeRoutes: outerRes.edgeRoutes,
+        inlineChildPositions,
+        inlineSizes,
+      });
+      setElkVersion((v) => v + 1);
+    };
+
+    void run().catch(() => {
+      // ELK 计算失败时保留同步占位布局
+    });
+  }, [
+    structureSig,
+    scopeNodes,
+    scopeEdges,
+    expandedGroups,
+    getInlineSubgraph,
+    layoutDirection,
+    planGateByNodeKey,
+  ]);
+
+  // 同步当前作用域的 React Flow 节点与边（瞬时同步占位 + 两阶段 ELK 正交复合子图升级 + 回边分轨与标签避让）
+  useEffect(() => {
+    const elkBundle = elkCacheRef.current.get(structureSig);
     const inlineLayouts = new Map<
       string,
       {
         children: NodeRecord[];
         childEdges: EdgeRecord[];
         isTemplate: boolean;
-        childPositions: Record<string, { x: number; y: number }>;
+        childPositions: Record<string, Point>;
         size: NodeDimensions;
       }
     >();
@@ -946,6 +1250,19 @@ export function FlowTopologyGraph({
       if (n.kind !== "workflow" && !n.is_dynamic) continue;
       const sub = getInlineSubgraph(n);
       if (sub.children.length === 0) continue;
+
+      const elkChildPos = elkBundle?.inlineChildPositions[n.node_key];
+      const elkSize = elkBundle?.inlineSizes[n.node_key];
+
+      if (elkChildPos && elkSize) {
+        measuredSizes[n.node_key] = elkSize;
+        inlineLayouts.set(n.node_key, {
+          ...sub,
+          childPositions: elkChildPos,
+          size: elkSize,
+        });
+        continue;
+      }
 
       const innerLayoutNodes: LayoutNodeInput[] = sub.children.map((c, cIdx) => ({
         id: c.node_key,
@@ -960,6 +1277,15 @@ export function FlowTopologyGraph({
         source_output: e.source_output || "next",
         target: e.target_key,
       }));
+      const innerDirSizes: Record<string, NodeDimensions> = {};
+      for (const li of innerLayoutNodes) {
+        innerDirSizes[li.id] = estimateStudioNodeSize(li, {
+          cardWidth: TOPO_NODE_BASE_WIDTH,
+          cardHeight: TOPO_NODE_HEIGHT,
+          controlSize: TOPO_CONTROL_ACTUAL_SIZE,
+          direction: layoutDirection,
+        });
+      }
       const rawChildPos = computeStudioLayout(innerLayoutNodes, innerLayoutEdges, {
         centerX: 0,
         topY: 0,
@@ -967,67 +1293,60 @@ export function FlowTopologyGraph({
         vGap: 42,
         cardWidth: TOPO_NODE_BASE_WIDTH,
         cardHeight: TOPO_NODE_HEIGHT,
-        controlSize: { ...TOPO_CONTROL_SIZE },
+        controlSize: TOPO_CONTROL_ACTUAL_SIZE,
+        measuredSizes: innerDirSizes,
       });
-
-      let minX = Infinity;
-      let minY = Infinity;
-      let maxX = -Infinity;
-      let maxY = -Infinity;
-      for (const c of sub.children) {
-        const p = rawChildPos[c.node_key] ?? { x: 0, y: 0 };
-        const cw = computeNodeCardWidth(resolveOutputs(c).length, TOPO_NODE_BASE_WIDTH);
-        minX = Math.min(minX, p.x);
-        minY = Math.min(minY, p.y);
-        maxX = Math.max(maxX, p.x + cw);
-        maxY = Math.max(maxY, p.y + TOPO_NODE_HEIGHT);
-      }
-      if (!Number.isFinite(minX)) {
-        minX = 0;
-        minY = 0;
-        maxX = TOPO_NODE_BASE_WIDTH;
-        maxY = TOPO_NODE_HEIGHT;
-      }
-
-      const normalizedChildPos: Record<string, { x: number; y: number }> = {};
-      for (const c of sub.children) {
-        const p = rawChildPos[c.node_key] ?? { x: 0, y: 0 };
-        normalizedChildPos[c.node_key] = {
-          x: Math.round(p.x - minX + COMPOUND_PAD_X),
-          y: Math.round(p.y - minY + COMPOUND_HEADER_HEIGHT + COMPOUND_PAD_TOP),
-        };
-      }
-
-      const groupW = Math.max(360, Math.round(maxX - minX + COMPOUND_PAD_X * 2));
-      const groupH = Math.max(
-        180,
-        Math.round(maxY - minY + COMPOUND_HEADER_HEIGHT + COMPOUND_PAD_TOP + COMPOUND_PAD_BOTTOM)
+      const normalized = normalizeInlineGroupLayout(
+        n,
+        sub.children,
+        rawChildPos,
+        layoutDirection
       );
-      const size = { width: groupW, height: groupH };
-      measuredSizes[n.node_key] = size;
+      measuredSizes[n.node_key] = normalized.size;
       inlineLayouts.set(n.node_key, {
         ...sub,
-        childPositions: normalizedChildPos,
-        size,
+        childPositions: normalized.childPositions,
+        size: normalized.size,
       });
     }
 
-    // 为未展开的复合容器与含待确认展开计划的节点补充精确高度估算，防止纵向重叠
+    // 为未展开的复合容器与含待确认展开计划的节点补充精确尺寸估算，防止重叠
     for (const n of scopeNodes) {
       if (measuredSizes[n.node_key]) continue;
       if (n.kind === "start" || n.kind === "end") continue;
-      const width = computeNodeCardWidth(resolveOutputs(n).length, TOPO_NODE_BASE_WIDTH);
+      const width = computeNodeCardWidth(
+        resolveOutputs(n).length,
+        TOPO_NODE_BASE_WIDTH,
+        layoutDirection
+      );
+      const est = estimateStudioNodeSize(
+        {
+          id: n.node_key,
+          order: 0,
+          kind: normalizeKind(n.kind),
+          outputs: resolveOutputs(n),
+          dynamic: n.is_dynamic,
+        },
+        {
+          cardWidth: TOPO_NODE_BASE_WIDTH,
+          cardHeight: TOPO_NODE_HEIGHT,
+          controlSize: TOPO_CONTROL_ACTUAL_SIZE,
+          direction: layoutDirection,
+        }
+      );
       if (planGateByNodeKey.has(n.node_key)) {
-        measuredSizes[n.node_key] = { width, height: 204 };
+        measuredSizes[n.node_key] = { width, height: Math.max(est.height, 204) };
       } else if (n.kind === "workflow" && n.is_dynamic) {
-        measuredSizes[n.node_key] = { width, height: 176 };
+        measuredSizes[n.node_key] = { width, height: Math.max(est.height, 176) };
       } else if (n.kind === "workflow" || n.is_dynamic) {
-        measuredSizes[n.node_key] = { width, height: 156 };
+        measuredSizes[n.node_key] = { width, height: Math.max(est.height, 156) };
+      } else {
+        measuredSizes[n.node_key] = est;
       }
     }
 
-    // 2. 使用精确 measuredSizes 排布外层作用域节点（确保展开后的复合子图不与兄弟节点重叠）
-    let positions = layoutCacheRef.current.get(structureSig);
+    // 2. 优先使用 ELK 外层坐标，未就绪时回退同步占位坐标
+    let positions = elkBundle?.positions ?? layoutCacheRef.current.get(structureSig);
     if (!positions) {
       const layoutNodes: LayoutNodeInput[] = scopeNodes.map((n, idx) => ({
         id: n.node_key,
@@ -1049,7 +1368,7 @@ export function FlowTopologyGraph({
         vGap: 64,
         cardWidth: TOPO_NODE_BASE_WIDTH,
         cardHeight: TOPO_NODE_HEIGHT,
-        controlSize: { ...TOPO_CONTROL_SIZE },
+        controlSize: TOPO_CONTROL_ACTUAL_SIZE,
         measuredSizes,
       });
       layoutCacheRef.current.set(structureSig, positions);
@@ -1117,6 +1436,7 @@ export function FlowTopologyGraph({
         agentDisplayName,
         runtimeDisplay,
         isAgentConfigOpen: configNodeKey === n.node_key,
+        layoutDirection,
         onToggleInlineExpand: canInline ? toggleInlineExpand : undefined,
         onOpenGhostPlanGate: planGateByNodeKey.has(n.node_key)
           ? handleOpenGhostPlanGate
@@ -1135,6 +1455,34 @@ export function FlowTopologyGraph({
     const posMap = positions;
     const builtNodes: TopoRfNode[] = [];
     const allEdgesToRender: EdgeRecord[] = [...scopeEdges];
+    const outerEdgeIdSet = new Set(scopeEdges.map((e) => e.edge_id));
+
+    // 预计算外层与每个展开复合子图的绝对坐标障碍矩形（供避障路由器、回边分轨与标签防碰撞使用）
+    const outerObstacles: NodeRect[] = scopeNodes.map((n, idx) => {
+      const p = posMap[n.node_key] ?? { x: 160, y: 28 + idx * 140 };
+      const size =
+        measuredSizes[n.node_key] ??
+        estimateStudioNodeSize(
+          {
+            id: n.node_key,
+            order: inferOrder(n, idx),
+            kind: normalizeKind(n.kind),
+            outputs: resolveOutputs(n),
+            dynamic: n.is_dynamic,
+          },
+          {
+            cardWidth: TOPO_NODE_BASE_WIDTH,
+            cardHeight: TOPO_NODE_HEIGHT,
+            controlSize: TOPO_CONTROL_ACTUAL_SIZE,
+            direction: layoutDirection,
+          }
+        );
+      return { id: n.node_key, x: p.x, y: p.y, width: size.width, height: size.height };
+    });
+    const outerRectMap = new Map(outerObstacles.map((o) => [o.id, o]));
+    const childObstaclesByGroup = new Map<string, NodeRect[]>();
+    const edgeObstaclesById = new Map<string, NodeRect[]>();
+    const edgeRectMapById = new Map<string, Map<string, NodeRect>>();
 
     scopeNodes.forEach((n, idx) => {
       const pos = posMap[n.node_key] ?? { x: 160, y: 28 + idx * 140 };
@@ -1155,6 +1503,7 @@ export function FlowTopologyGraph({
             ? null
             : latestSessionStatusByNode.get(n.node_key) ?? null,
           hasPendingPlanGate: planGateByNodeKey.has(n.node_key),
+          layoutDirection,
           onToggleInlineExpand: toggleInlineExpand,
           onEnterSubworkflow: enterSubworkflow,
           onViewOrchestratorTrace:
@@ -1180,11 +1529,35 @@ export function FlowTopologyGraph({
           data: groupData,
         });
 
+        const groupChildObstacles: NodeRect[] = [];
         inline.children.forEach((child, cIdx) => {
           const cPos = inline.childPositions[child.node_key] ?? {
             x: COMPOUND_PAD_X,
             y: COMPOUND_HEADER_HEIGHT + COMPOUND_PAD_TOP + cIdx * 130,
           };
+          const cSize = estimateStudioNodeSize(
+            {
+              id: child.node_key,
+              order: inferOrder(child, cIdx),
+              kind: normalizeKind(child.kind),
+              outputs: resolveOutputs(child),
+              dynamic: child.is_dynamic,
+            },
+            {
+              cardWidth: TOPO_NODE_BASE_WIDTH,
+              cardHeight: TOPO_NODE_HEIGHT,
+              controlSize: TOPO_CONTROL_ACTUAL_SIZE,
+              direction: layoutDirection,
+            }
+          );
+          // React Flow 子边以画布绝对坐标绘制，这里将子节点障碍矩形偏移到绝对坐标系
+          groupChildObstacles.push({
+            id: child.node_key,
+            x: pos.x + cPos.x,
+            y: pos.y + cPos.y,
+            width: cSize.width,
+            height: cSize.height,
+          });
           builtNodes.push({
             id: child.node_key,
             type: "flowNode",
@@ -1196,6 +1569,13 @@ export function FlowTopologyGraph({
             data: buildFlowNodeData(child, cIdx, inline.isTemplate),
           });
         });
+
+        childObstaclesByGroup.set(n.node_key, groupChildObstacles);
+        const groupRectMap = new Map(groupChildObstacles.map((o) => [o.id, o]));
+        for (const ce of inline.childEdges) {
+          edgeObstaclesById.set(ce.edge_id, groupChildObstacles);
+          edgeRectMapById.set(ce.edge_id, groupRectMap);
+        }
 
         allEdgesToRender.push(...inline.childEdges);
       } else {
@@ -1210,7 +1590,131 @@ export function FlowTopologyGraph({
       }
     });
 
-    setRfNodes(builtNodes);
+    // 为外层边与各个复合子图内部分别执行回边分轨与自环编号
+    const backEdgeLanes: Record<string, number> = {};
+    const computeLanesForGroup = (
+      groupEdges: EdgeRecord[],
+      rectMap: Map<string, NodeRect>
+    ) => {
+      const routable = groupEdges
+        .map((e) => {
+          const src = byKey.get(e.source_key);
+          if (!src) return null;
+          const ep = computeTopoEdgeEndpoints(e, src, rectMap, layoutDirection);
+          if (!ep) return null;
+          return {
+            id: e.edge_id,
+            source: e.source_key,
+            target: e.target_key,
+            sx: ep.sourcePos.x,
+            sy: ep.sourcePos.y,
+            tx: ep.targetPos.x,
+            ty: ep.targetPos.y,
+          };
+        })
+        .filter((item): item is NonNullable<typeof item> => Boolean(item));
+      Object.assign(backEdgeLanes, assignBackEdgeLanes(routable, layoutDirection));
+    };
+
+    computeLanesForGroup(scopeEdges, outerRectMap);
+    for (const [groupKey, inline] of inlineLayouts.entries()) {
+      const gObs = childObstaclesByGroup.get(groupKey) ?? [];
+      computeLanesForGroup(
+        inline.childEdges,
+        new Map(gObs.map((o) => [o.id, o]))
+      );
+    }
+
+    const selfLoopCounter = new Map<string, number>();
+    const selfLoopIndices: Record<string, number> = {};
+    const labelBoxes: Array<{ id: string; x: number; y: number; text: string }> = [];
+    const labelByEdgeId: Record<string, string | undefined> = {};
+    const routePointsByEdgeId: Record<string, Point[] | undefined> = {};
+
+    for (const e of allEdgesToRender) {
+      if (e.source_key === e.target_key) {
+        const idx = selfLoopCounter.get(e.source_key) ?? 0;
+        selfLoopIndices[e.edge_id] = idx;
+        selfLoopCounter.set(e.source_key, idx + 1);
+      }
+
+      const src = byKey.get(e.source_key);
+      const outPort = src?.outputs?.find((p) => p.id === (e.source_output || "next"));
+      const edgeLabel =
+        e.label?.trim() ||
+        (e.source_output && e.source_output !== "next"
+          ? outPort?.label || e.source_output
+          : undefined);
+      labelByEdgeId[e.edge_id] = edgeLabel;
+
+      const isOuter = outerEdgeIdSet.has(e.edge_id);
+      // 复合子图内部边不复用 ELK 相对路由点，交由 StudioFlowEdge 基于实时 Handle 绝对坐标避障绘制，确保端口像素级对齐
+      const outerRoute = isOuter ? elkBundle?.edgeRoutes[e.edge_id] : undefined;
+      if (outerRoute?.points?.length && outerRoute.points.length >= 2) {
+        routePointsByEdgeId[e.edge_id] = outerRoute.points;
+      }
+
+      if (edgeLabel) {
+        let baseLabelPos: Point | undefined = outerRoute?.labelPos;
+        if (!baseLabelPos && outerRoute?.points?.length) {
+          baseLabelPos = midpointOfPolyline(outerRoute.points);
+        }
+        if (!baseLabelPos && src) {
+          const obs = isOuter ? outerObstacles : edgeObstaclesById.get(e.edge_id) ?? outerObstacles;
+          const rMap = isOuter ? outerRectMap : edgeRectMapById.get(e.edge_id) ?? outerRectMap;
+          const ep = computeTopoEdgeEndpoints(e, src, rMap, layoutDirection);
+          if (ep) {
+            const fb = buildFallbackEdgeRoute({
+              edgeId: e.edge_id,
+              source: e.source_key,
+              target: e.target_key,
+              sourcePos: ep.sourcePos,
+              targetPos: ep.targetPos,
+              direction: layoutDirection,
+              obstacles: obs,
+              laneIndex: backEdgeLanes[e.edge_id] ?? 0,
+              selfLoopIndex: selfLoopIndices[e.edge_id] ?? 0,
+            });
+            baseLabelPos = fb.labelPos ?? midpointOfPolyline(fb.points);
+          }
+        }
+        if (baseLabelPos) {
+          labelBoxes.push({
+            id: e.edge_id,
+            x: baseLabelPos.x,
+            y: baseLabelPos.y,
+            text: edgeLabel,
+          });
+        }
+      }
+    }
+
+    const resolvedLabelPos = resolveEdgeLabelPositions(labelBoxes);
+
+    // 计算当前悬停 1 跳焦点高亮状态
+    const focusSets = computeFocusSets(
+      builtNodes.map((n) => n.id),
+      allEdgesToRender.map((e) => ({
+        id: e.edge_id,
+        source: e.source_key,
+        target: e.target_key,
+      })),
+      { nodeId: hoveredNodeIdRef.current, edgeId: hoveredEdgeIdRef.current }
+    );
+
+    // 原位保留已有节点 measured 尺寸，防止 React Flow v12 节点卡在 visibility: hidden
+    setRfNodes((prev) => {
+      const prevById = new Map(prev.map((p) => [p.id, p]));
+      return builtNodes.map((n) => {
+        const old = prevById.get(n.id);
+        const dimmed = focusSets.hasFocus && !focusSets.activeNodes.has(n.id);
+        return {
+          ...n,
+          className: dimmed ? "is-dimmed" : undefined,
+          ...(old?.measured ? { measured: old.measured } : {}),
+        };
+      });
+    });
 
     const nextEdges: Edge<StudioFlowEdgeData>[] = allEdgesToRender.map((e) => {
       const src = byKey.get(e.source_key);
@@ -1224,12 +1728,11 @@ export function FlowTopologyGraph({
         activeKeySet,
         runningContainerSet
       );
-      const outPort = src?.outputs?.find((p) => p.id === (e.source_output || "next"));
-      const edgeLabel =
-        e.label?.trim() ||
-        (e.source_output && e.source_output !== "next"
-          ? outPort?.label || e.source_output
-          : undefined);
+      const isOuter = outerEdgeIdSet.has(e.edge_id);
+      const obs = isOuter ? outerObstacles : edgeObstaclesById.get(e.edge_id) ?? outerObstacles;
+      const isFocused = focusSets.hasFocus && focusSets.activeEdges.has(e.edge_id);
+      const isDimmed = focusSets.hasFocus && !focusSets.activeEdges.has(e.edge_id);
+      const outerRoute = isOuter ? elkBundle?.edgeRoutes[e.edge_id] : undefined;
 
       return {
         id: e.edge_id,
@@ -1239,10 +1742,18 @@ export function FlowTopologyGraph({
         target: e.target_key,
         targetHandle: "in",
         zIndex: 4,
-        className: cls,
+        className: applyEdgeFocusClasses(cls, isFocused, isDimmed),
         data: {
           tone,
-          label: edgeLabel,
+          label: labelByEdgeId[e.edge_id],
+          direction: layoutDirection,
+          routePoints: routePointsByEdgeId[e.edge_id],
+          labelPos: resolvedLabelPos[e.edge_id] ?? outerRoute?.labelPos,
+          laneIndex: backEdgeLanes[e.edge_id] ?? 0,
+          selfLoopIndex: selfLoopIndices[e.edge_id] ?? 0,
+          dimmed: isDimmed,
+          focused: isFocused,
+          obstacles: obs,
         },
         markerEnd: {
           type: MarkerType.ArrowClosed,
@@ -1255,12 +1766,15 @@ export function FlowTopologyGraph({
 
     setRfEdges(nextEdges);
 
-    if (lastFitSigRef.current !== structureSig && scopeNodes.length > 0) {
-      lastFitSigRef.current = structureSig;
-      scheduleFitView(0);
+    const fitSig = `${structureSig}::elk=${elkBundle ? 1 : 0}`;
+    if (lastFitSigRef.current !== fitSig && scopeNodes.length > 0) {
+      lastFitSigRef.current = fitSig;
+      scheduleFitView(elkBundle ? 160 : 0);
     }
   }, [
     structureSig,
+    elkVersion,
+    layoutDirection,
     scopeNodes,
     scopeEdges,
     byKey,
@@ -1292,6 +1806,66 @@ export function FlowTopologyGraph({
     toggleInlineExpand,
     handleOpenGhostPlanGate,
   ]);
+
+  // 悬停 1 跳链路高亮：原位更新 className 与 dimmed/focused，避免重建节点丢失 measured
+  useEffect(() => {
+    const hasHover = hoveredNodeId !== null || hoveredEdgeId !== null;
+    if (!hasHover) {
+      setRfNodes((prev) =>
+        prev.some((n) => n.className?.includes("is-dimmed"))
+          ? prev.map((n) => (n.className ? { ...n, className: undefined } : n))
+          : prev
+      );
+      setRfEdges((prev) =>
+        prev.some(
+          (e) =>
+            e.data?.dimmed ||
+            e.data?.focused ||
+            e.className?.includes("is-dimmed") ||
+            e.className?.includes("is-focused")
+        )
+          ? prev.map((e) => ({
+              ...e,
+              className: applyEdgeFocusClasses(e.className ?? "", false, false),
+              data: { ...e.data, dimmed: false, focused: false },
+            }))
+          : prev
+      );
+      return;
+    }
+
+    const focusSets = computeFocusSets(
+      rfNodesRef.current.map((n) => n.id),
+      rfEdgesRef.current.map((e) => ({ id: e.id, source: e.source, target: e.target })),
+      { nodeId: hoveredNodeId, edgeId: hoveredEdgeId }
+    );
+    setRfNodes((prev) =>
+      prev.map((n) => {
+        const dimmed = focusSets.hasFocus && !focusSets.activeNodes.has(n.id);
+        const nextCls = dimmed ? "is-dimmed" : undefined;
+        return n.className === nextCls ? n : { ...n, className: nextCls };
+      })
+    );
+    setRfEdges((prev) =>
+      prev.map((e) => {
+        const isFocused = focusSets.hasFocus && focusSets.activeEdges.has(e.id);
+        const isDimmed = focusSets.hasFocus && !focusSets.activeEdges.has(e.id);
+        const nextCls = applyEdgeFocusClasses(e.className ?? "", isFocused, isDimmed);
+        if (
+          e.className === nextCls &&
+          Boolean(e.data?.dimmed) === isDimmed &&
+          Boolean(e.data?.focused) === isFocused
+        ) {
+          return e;
+        }
+        return {
+          ...e,
+          className: nextCls,
+          data: { ...e.data, dimmed: isDimmed, focused: isFocused },
+        };
+      })
+    );
+  }, [hoveredNodeId, hoveredEdgeId, setRfNodes, setRfEdges]);
 
   const configNode = useMemo(() => {
     if (!configNodeKey) return null;
@@ -1683,7 +2257,13 @@ export function FlowTopologyGraph({
             }}
             onPaneClick={() => {
               if (configNodeKey !== null) setConfigNodeKey(null);
+              setHoveredNodeId(null);
+              setHoveredEdgeId(null);
             }}
+            onNodeMouseEnter={(_, n) => setHoveredNodeId(n.id)}
+            onNodeMouseLeave={() => setHoveredNodeId(null)}
+            onEdgeMouseEnter={(_, e) => setHoveredEdgeId(e.id)}
+            onEdgeMouseLeave={() => setHoveredEdgeId(null)}
             onNodeDoubleClick={(_, n) => {
               if (n.type === "compoundGroup" || (n.data as FlowTopologyNodeData).canEnter) {
                 enterSubworkflow(n.id);
@@ -1796,7 +2376,14 @@ export function FlowTopologyGraph({
             }}
             onInit={(inst) => {
               rfRef.current = inst;
+              setZoomPercent(Math.round(inst.getZoom() * 100));
               scheduleDebouncedFitView(120);
+            }}
+            onMove={(_, viewport) => {
+              setZoomPercent(Math.round(viewport.zoom * 100));
+            }}
+            onMoveEnd={(_, viewport) => {
+              setZoomPercent(Math.round(viewport.zoom * 100));
             }}
             fitView
             fitViewOptions={{ padding: 0.18 }}
@@ -1825,6 +2412,24 @@ export function FlowTopologyGraph({
               </ControlButton>
             </Controls>
           </ReactFlow>
+
+          <CanvasFloatingControls
+            showEditTools={false}
+            direction={layoutDirection}
+            onChangeDirection={(nextDir) => {
+              setLayoutDirection(nextDir);
+              setHoveredNodeId(null);
+              setHoveredEdgeId(null);
+              lastFitSigRef.current = "";
+            }}
+            zoomPercent={zoomPercent}
+            onResetZoom={() => {
+              void rfRef.current?.zoomTo(1, { duration: 180 });
+            }}
+            onFitView={() => {
+              void rfRef.current?.fitView({ padding: 0.16, duration: 220 });
+            }}
+          />
         </div>
       </div>
 
