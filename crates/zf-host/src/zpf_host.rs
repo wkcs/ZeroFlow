@@ -291,6 +291,9 @@ struct DynamicPluginStateFile {
     /// 用户彻底移除的普通插件名称集合（阻止重启时从预置目录重新自动同步）。
     #[serde(default)]
     uninstalled: BTreeSet<String>,
+    /// 用户通过 `install_plugin_from_dir` 手工安装覆盖的外部插件名称集合（阻止启动时被预置目录回退覆盖）。
+    #[serde(default)]
+    user_managed: BTreeSet<String>,
 }
 
 /// 启动 `ZeroFlowZpfHost` 的可选配置。
@@ -877,6 +880,7 @@ catalogs = ["dir:./plugins"]
         let mut st = self.load_state_file();
         st.disabled.remove(&discovered.name);
         st.uninstalled.remove(&discovered.name);
+        st.user_managed.insert(discovered.name.clone());
         self.save_state_file(&st)?;
 
         self.load_plugin(&discovered.name).await
@@ -914,6 +918,7 @@ catalogs = ["dir:./plugins"]
         let mut st = self.load_state_file();
         st.disabled.remove(trimmed);
         st.uninstalled.insert(trimmed.to_string());
+        st.user_managed.remove(trimmed);
         self.save_state_file(&st)?;
         if let Ok(mut guard) = self.dynamic_errors.lock() {
             guard.remove(trimmed);
@@ -1187,7 +1192,122 @@ fn load_state_file_from(path: &Path) -> DynamicPluginStateFile {
         .unwrap_or_default()
 }
 
-/// 将预置目录中存在且尚未被用户移除的普通动态插件同步到用户插件目录。
+/// 判断文件名是否为原地替换过程中遗留的临时旧文件（`<name>.old.<pid>`）。
+fn is_stale_old_artifact_name(file_name: &str) -> bool {
+    if let Some((_, suffix)) = file_name.rsplit_once(".old.") {
+        !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        false
+    }
+}
+
+/// 递归清理插件目录中不再被占用的历史 `*.old.<pid>` 临时文件。
+fn cleanup_stale_old_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ty) = entry.file_type() else {
+            continue;
+        };
+        if ty.is_dir() {
+            cleanup_stale_old_files(&path);
+        } else if ty.is_file() {
+            let name = entry.file_name();
+            if is_stale_old_artifact_name(&name.to_string_lossy()) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+fn collect_plugin_files_sorted(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            collect_plugin_files_sorted(root, &path, out)?;
+        } else if ty.is_file() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == ".bundled-fingerprint" || is_stale_old_artifact_name(&name_str) {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+/// 计算插件目录的内容 BLAKE3 指纹（忽略 `.bundled-fingerprint` 与 `*.old.<pid>` 临时文件）。
+pub fn compute_plugin_dir_fingerprint(dir: &Path) -> Result<String> {
+    let mut files = Vec::new();
+    collect_plugin_files_sorted(dir, dir, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = blake3::Hasher::new();
+    for (rel, path) in files {
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        let bytes = fs::read(&path)?;
+        hasher.update(&bytes);
+        hasher.update(b"\0");
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// 逐文件原地替换（Windows 下其他进程仍占用旧 `.dll` 句柄时先重命名为 `*.old.<pid>` 再写入新文件）。
+fn copy_dir_replace_in_place(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    let pid = std::process::id();
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_replace_in_place(&src_path, &dst_path)?;
+        } else if ty.is_file() {
+            if dst_path.exists() {
+                if fs::copy(&src_path, &dst_path).is_ok() {
+                    continue;
+                }
+                // 目标文件可能正被其他进程加载占用，尝试同目录重命名释放路径后写入新文件
+                let file_name = entry.file_name();
+                let mut backup = dst.join(format!("{}.old.{pid}", file_name.to_string_lossy()));
+                let mut seq = 1u32;
+                while backup.exists() {
+                    backup = dst.join(format!("{}.old.{pid}{seq}", file_name.to_string_lossy()));
+                    seq += 1;
+                }
+                fs::rename(&dst_path, &backup)?;
+            }
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// 安全替换已安装的预置插件目录：优先整目录清理后拷贝，失败时回退为逐文件原地替换。
+fn replace_plugin_dir(src: &Path, dst: &Path) -> Result<()> {
+    if !dst.exists() {
+        return copy_dir_recursive(src, dst);
+    }
+    if fs::remove_dir_all(dst).is_ok() {
+        copy_dir_recursive(src, dst)
+    } else {
+        copy_dir_replace_in_place(src, dst)
+    }
+}
+
+/// 将预置目录中存在且尚未被用户移除或手工接管的普通动态插件按内容指纹增量同步到用户插件目录。
 pub fn sync_bundled_dynamic_plugins(bundled_dir: &Path, plugins_dir: &Path) -> Result<usize> {
     if !bundled_dir.is_dir() {
         return Ok(0);
@@ -1196,21 +1316,43 @@ pub fn sync_bundled_dynamic_plugins(bundled_dir: &Path, plugins_dir: &Path) -> R
     let state = load_state_file_from(&plugins_dir.join("plugins-state.json"));
     let mut synced = 0usize;
     for item in discover_dynamic_plugins(bundled_dir)? {
-        if is_core_plugin(&item.name) || state.uninstalled.contains(&item.name) {
+        if is_core_plugin(&item.name)
+            || state.uninstalled.contains(&item.name)
+            || state.user_managed.contains(&item.name)
+        {
+            continue;
+        }
+        // 预置包缺少当前平台动态库时跳过，避免覆盖用户目录中已有正常插件
+        if item.artifact_path.is_none() {
             continue;
         }
         let target = plugins_dir.join(&item.name);
-        // 仅在缺失或目标平台动态库尚未到位时同步，避免覆盖用户手工升级的插件
-        let needs_sync = !target.is_dir()
-            || parse_dynamic_plugin_dir(&target)
-                .map(|cur| cur.artifact_path.is_none() && item.artifact_path.is_some())
-                .unwrap_or(true);
+        if target.is_dir() {
+            cleanup_stale_old_files(&target);
+        }
+        let needs_sync = if !target.is_dir() {
+            true
+        } else if parse_dynamic_plugin_dir(&target)
+            .map(|cur| cur.artifact_path.is_none())
+            .unwrap_or(true)
+        {
+            true
+        } else {
+            let src_fp = compute_plugin_dir_fingerprint(&item.dir)?;
+            let dst_fp = compute_plugin_dir_fingerprint(&target)?;
+            src_fp != dst_fp
+        };
         if needs_sync {
-            if target.exists() {
-                let _ = fs::remove_dir_all(&target);
+            match replace_plugin_dir(&item.dir, &target) {
+                Ok(()) => synced += 1,
+                Err(err) => {
+                    eprintln!(
+                        "[ZeroFlow] 同步预置动态插件 `{}` 至 `{}` 失败: {err}",
+                        item.name,
+                        target.display()
+                    );
+                }
             }
-            copy_dir_recursive(&item.dir, &target)?;
-            synced += 1;
         }
     }
     Ok(synced)
@@ -1378,5 +1520,121 @@ mod tests {
         assert!(matches!(d3, HookDecision::Allow));
 
         host.shutdown().await;
+    }
+
+    /// 构造包含合法 `zpf.toml` 与当前平台占位动态库的测试插件目录。
+    fn write_test_dynamic_plugin(
+        root: &Path,
+        plugin_name: &str,
+        lib_bytes: Option<&[u8]>,
+    ) -> PathBuf {
+        let dir = root.join(plugin_name);
+        fs::create_dir_all(&dir).unwrap();
+        let lib_rel = format!("lib/{}.bin", plugin_name.replace('.', "_"));
+        let manifest = format!(
+            r#"schema = 1
+
+[plugin]
+name = "{plugin_name}"
+version = "0.1.0"
+publisher = "{ZF_PUBLISHER}"
+description = "测试动态插件"
+
+[runtime]
+loader = "native"
+
+[runtime.native.targets]
+"{HOST_TARGET}" = "{lib_rel}"
+"#
+        );
+        fs::write(dir.join("zpf.toml"), manifest).unwrap();
+        if let Some(bytes) = lib_bytes {
+            let lib_path = dir.join(&lib_rel);
+            fs::create_dir_all(lib_path.parent().unwrap()).unwrap();
+            fs::write(lib_path, bytes).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn sync_bundled_dynamic_plugins_upgrades_changed_artifact_and_is_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundled = tmp.path().join("bundled");
+        let user_plugins = tmp.path().join("user_plugins");
+        let plugin_name = "zf.runtime.test-claude";
+        let bundled_pkg = write_test_dynamic_plugin(&bundled, plugin_name, Some(b"old-dll-v1"));
+
+        // 首次同步：应写入 1 个插件
+        let synced1 = sync_bundled_dynamic_plugins(&bundled, &user_plugins).unwrap();
+        assert_eq!(synced1, 1);
+        let dst_lib = user_plugins
+            .join(plugin_name)
+            .join("lib/zf_runtime_test-claude.bin");
+        assert_eq!(fs::read(&dst_lib).unwrap(), b"old-dll-v1");
+
+        // 再次同步且内容未变：幂等返回 0
+        let synced2 = sync_bundled_dynamic_plugins(&bundled, &user_plugins).unwrap();
+        assert_eq!(synced2, 0);
+
+        // 预置目录更新动态库字节并模拟残留历史 .old.<pid> 文件
+        fs::write(
+            bundled_pkg.join("lib/zf_runtime_test-claude.bin"),
+            b"new-dll-v2-fixed-skill",
+        )
+        .unwrap();
+        let stale_old = user_plugins
+            .join(plugin_name)
+            .join("lib/zf_runtime_test-claude.bin.old.12345");
+        fs::write(&stale_old, b"stale").unwrap();
+
+        let synced3 = sync_bundled_dynamic_plugins(&bundled, &user_plugins).unwrap();
+        assert_eq!(synced3, 1);
+        assert_eq!(fs::read(&dst_lib).unwrap(), b"new-dll-v2-fixed-skill");
+        assert!(!stale_old.exists(), "历史 .old.<pid> 文件应在同步时被清理");
+    }
+
+    #[test]
+    fn sync_bundled_dynamic_plugins_respects_user_managed_uninstalled_and_missing_artifact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundled = tmp.path().join("bundled");
+        let user_plugins = tmp.path().join("user_plugins");
+        fs::create_dir_all(&user_plugins).unwrap();
+
+        // 1. user_managed 插件不被预置更新覆盖
+        let managed = "zf.runtime.managed";
+        write_test_dynamic_plugin(&bundled, managed, Some(b"bundled-v2"));
+        let managed_dst = write_test_dynamic_plugin(&user_plugins, managed, Some(b"user-custom-v9"));
+
+        // 2. uninstalled 插件不被重新同步
+        let removed = "zf.runtime.removed";
+        write_test_dynamic_plugin(&bundled, removed, Some(b"bundled-v1"));
+
+        // 3. 预置包缺少动态库时不破坏用户目录已有正常插件
+        let broken = "zf.runtime.broken";
+        write_test_dynamic_plugin(&bundled, broken, None);
+        let broken_dst = write_test_dynamic_plugin(&user_plugins, broken, Some(b"existing-good"));
+
+        let state = DynamicPluginStateFile {
+            disabled: BTreeSet::new(),
+            uninstalled: BTreeSet::from([removed.to_string()]),
+            user_managed: BTreeSet::from([managed.to_string()]),
+        };
+        fs::write(
+            user_plugins.join("plugins-state.json"),
+            serde_json::to_string_pretty(&state).unwrap(),
+        )
+        .unwrap();
+
+        let synced = sync_bundled_dynamic_plugins(&bundled, &user_plugins).unwrap();
+        assert_eq!(synced, 0);
+        assert_eq!(
+            fs::read(managed_dst.join("lib/zf_runtime_managed.bin")).unwrap(),
+            b"user-custom-v9"
+        );
+        assert!(!user_plugins.join(removed).exists());
+        assert_eq!(
+            fs::read(broken_dst.join("lib/zf_runtime_broken.bin")).unwrap(),
+            b"existing-good"
+        );
     }
 }
