@@ -222,6 +222,8 @@ export function App() {
   const [remoteDirPickerOpen, setRemoteDirPickerOpen] = useState(false);
 
   const [tab, setTab] = useState<Tab>("tower");
+  // 记录是否从运行态势卡片跳转至决策收件箱，用于展示返回入口
+  const [approvalsReturnToTower, setApprovalsReturnToTower] = useState(false);
   const [marketSection, setMarketSection] = useState<AssetsSection>("workflows");
   const [studioDirty, setStudioDirty] = useState(false);
   const [studioTargetEntryKey, setStudioTargetEntryKey] = useState<string | null>(null);
@@ -264,6 +266,13 @@ export function App() {
   const lastEditableRef = useRef<HTMLElement | null>(null);
   tabRef.current = tab;
   studioDirtyRef.current = studioDirty;
+
+  // 离开决策收件箱时自动清除返回标记，避免从侧栏重新进入后仍残留返回按钮
+  useEffect(() => {
+    if (tab !== "approvals" && approvalsReturnToTower) {
+      setApprovalsReturnToTower(false);
+    }
+  }, [tab, approvalsReturnToTower]);
 
   // 记录最近一次聚焦的可编辑控件，保障非 macOS 顶栏「编辑」菜单命令作用于正确目标
   useEffect(() => {
@@ -2006,7 +2015,10 @@ export function App() {
                 if (nodeKey) setFocusNodeKey(nodeKey);
                 setTab("flow");
               }}
-              onOpenApprovals={() => setTab("approvals")}
+              onOpenApprovals={() => {
+                setApprovalsReturnToTower(true);
+                setTab("approvals");
+              }}
               onOpenStudio={() => setTab("studio")}
               onAddWorkspace={() => setWsModalOpen(true)}
               onStartFlow={handleStartFromMarket}
@@ -2036,7 +2048,10 @@ export function App() {
                 focusNodeKey={focusNodeKey}
                 onFocusNodeConsumed={() => setFocusNodeKey(null)}
                 isVisible={tab === "flow"}
-                onOpenApprovals={() => setTab("approvals")}
+                onOpenApprovals={() => {
+                setApprovalsReturnToTower(true);
+                setTab("approvals");
+              }}
                 onOpenSettings={() => runWithStudioGuard(() => setTab("settings"))}
                 onAgentsUpdated={setAgents}
                 onFlowForked={(forkedFlow) => {
@@ -2165,6 +2180,15 @@ export function App() {
                 setFocusNodeKey(nodeKey);
                 setTab("flow");
               }}
+              onBack={
+                approvalsReturnToTower
+                  ? () => {
+                      setApprovalsReturnToTower(false);
+                      setTab("tower");
+                    }
+                  : undefined
+              }
+              backLabel="返回运行态势"
             />
             </div>
           )}
