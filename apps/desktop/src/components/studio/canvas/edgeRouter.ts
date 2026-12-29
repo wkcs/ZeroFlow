@@ -455,7 +455,7 @@ export function resolveEdgeLabelPositions(
     Math.abs(a.y - b.y) < (a.h + b.h) / 2 + 4;
 
   const hitsObstacle = (box: { x: number; y: number; w: number; h: number }): boolean => {
-    const pad = 8;
+    const pad = 6;
     const bx1 = box.x - box.w / 2;
     const by1 = box.y - box.h / 2;
     const bx2 = box.x + box.w / 2;
@@ -484,25 +484,38 @@ export function resolveEdgeLabelPositions(
       continue;
     }
 
-    // 优先沿垂直方向错开；若仍撞节点，则尝试左右外侧偏移
-    const offsets: Point[] = [];
-    for (let ring = 1; ring <= 4; ring++) {
-      const dy = ring * 26;
-      const dx = ring * Math.max(36, Math.round(w / 2));
-      offsets.push(
-        { x: 0, y: dy },
-        { x: 0, y: -dy },
-        { x: -dx, y: 0 },
-        { x: dx, y: 0 },
-        { x: -dx, y: dy },
-        { x: dx, y: dy },
-        { x: -dx, y: -dy },
-        { x: dx, y: -dy }
+    // 计算相对命中节点外边缘的最小退出候选点（优先小幅避让，避免标签飞离所属连线）
+    const pad = 6;
+    const edgeCandidates: Point[] = [];
+    for (const r of obstacles) {
+      const hit =
+        lb.x - w / 2 < r.x + r.width + pad &&
+        lb.x + w / 2 > r.x - pad &&
+        lb.y - h / 2 < r.y + r.height + pad &&
+        lb.y + h / 2 > r.y - pad;
+      if (!hit) continue;
+      edgeCandidates.push(
+        { x: r.x - pad - w / 2, y: lb.y },
+        { x: r.x + r.width + pad + w / 2, y: lb.y },
+        { x: lb.x, y: r.y - pad - h / 2 },
+        { x: lb.x, y: r.y + r.height + pad + h / 2 }
       );
     }
+    const localCandidates: Point[] = [
+      { x: lb.x, y: lb.y + 24 },
+      { x: lb.x, y: lb.y - 24 },
+      { x: lb.x, y: lb.y + 48 },
+      { x: lb.x, y: lb.y - 48 },
+      ...edgeCandidates,
+    ]
+      .filter((pt) => Math.hypot(pt.x - lb.x, pt.y - lb.y) <= 96)
+      .sort(
+        (a, b) =>
+          Math.hypot(a.x - lb.x, a.y - lb.y) - Math.hypot(b.x - lb.x, b.y - lb.y)
+      );
 
-    for (const off of offsets) {
-      const cand = { x: lb.x + off.x, y: lb.y + off.y, w, h };
+    for (const pt of localCandidates) {
+      const cand = { x: pt.x, y: pt.y, w, h };
       if (!placed.some((p) => overlapsBox(cand, p)) && !hitsObstacle(cand)) {
         bestX = cand.x;
         bestY = cand.y;

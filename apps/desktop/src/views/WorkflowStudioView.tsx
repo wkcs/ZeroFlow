@@ -995,7 +995,10 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 label: e.label?.trim() ? e.label : undefined,
                 direction: activeDir,
                 routePoints: savedRoute?.points,
-                labelPos: resolvedLabelPos[e.id] ?? savedRoute?.labelPos,
+                labelPos:
+                  e.label?.trim() && savedRoute?.points
+                    ? resolvedLabelPos[e.id] ?? savedRoute.labelPos
+                    : undefined,
                 laneIndex: backEdgeLanes[e.id] ?? 0,
                 selfLoopIndex: selfLoopIndices[e.id] ?? 0,
                 dimmed: isDimmed,
@@ -1236,7 +1239,10 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
                 ...edge.data,
                 direction: activeDir,
                 routePoints: savedRoute?.points,
-                labelPos: resolvedLabelPos[edge.id] ?? savedRoute?.labelPos,
+                labelPos:
+                  edge.data?.label && savedRoute?.points
+                    ? resolvedLabelPos[edge.id] ?? savedRoute.labelPos
+                    : undefined,
                 laneIndex: backEdgeLanes[edge.id] ?? 0,
                 selfLoopIndex: selfLoopIndices[edge.id] ?? 0,
                 obstacles,
