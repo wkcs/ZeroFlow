@@ -8717,6 +8717,7 @@ impl OrchestratorService {
                         }),
                         started_at: now_iso.clone(),
                         ended_at: now_iso,
+                        ..Default::default()
                     });
                 let _ = self.engine.store().append_event(
                     target.flow_id,
@@ -9239,6 +9240,7 @@ impl OrchestratorService {
                     evidence_json: serde_json::to_value(handoff_info).unwrap_or_default(),
                     started_at: handoff_now_iso.clone(),
                     ended_at: handoff_now_iso,
+                    ..Default::default()
                 });
         }
 
@@ -9253,16 +9255,36 @@ impl OrchestratorService {
             self.notify_flow_updated(target.flow_id);
         }
 
-        // 记录同源 dev_trace Span（context_manifest_prepared），与 <stage_dir>/context-manifest.json 保持一致
+        // 记录同源 dev_trace Span（context_manifest_prepared），并归档内容寻址黑匣子 Blob 与追踪 Overlay 注入次数
+        let active_overlay_ids: Vec<String> = store
+            .list_evolution_overlays(Some("active"), None)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|o| o.overlay_id)
+            .collect();
+        let sys_prompt_blob_hash = self
+            .engine
+            .vault()
+            .put_blob(prepared.request.system_prompt.as_bytes())
+            .ok();
+        let user_prompt_blob_hash = self
+            .engine
+            .vault()
+            .put_blob(prepared.request.prompt.as_bytes())
+            .ok();
+        if !active_overlay_ids.is_empty() {
+            let _ = store.increment_overlay_injected_counts(&active_overlay_ids);
+        }
         {
             let manifest_now_iso = Utc::now().to_rfc3339();
             let prompt_hash_hex = blake3::hash(prepared.request.system_prompt.as_bytes())
                 .to_hex()
                 .to_string();
+            let manifest_span_id = format!("sp-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
             let _ = self
                 .engine
                 .record_dev_trace_span(&zf_contracts::model::DevTraceSpan {
-                    span_id: format!("sp-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+                    span_id: manifest_span_id.clone(),
                     flow_id: target.flow_id.to_string(),
                     node_key: Some(target.node_key.to_string()),
                     agent_run_id: target.agent_run_id.map(ToString::to_string),
@@ -9296,9 +9318,27 @@ impl OrchestratorService {
                         "manifest_path": prepared.manifest_path.display().to_string(),
                         "manifest": serde_json::to_value(&prepared.manifest).unwrap_or_default(),
                     }),
+                    template_version: prepared.manifest.template_version.clone(),
+                    active_lesson_ids: active_overlay_ids.clone(),
+                    prompt_blob_hash: sys_prompt_blob_hash.clone(),
+                    user_prompt_blob_hash: user_prompt_blob_hash.clone(),
+                    error_fingerprint: None,
                     started_at: manifest_now_iso.clone(),
-                    ended_at: manifest_now_iso,
+                    ended_at: manifest_now_iso.clone(),
                 });
+            let _ = self.engine.vault().append_audit_manifest_line(
+                target.flow_id,
+                &serde_json::json!({
+                    "span_id": manifest_span_id,
+                    "node_key": target.node_key,
+                    "model_id": target.eff.model,
+                    "template_version": prepared.manifest.template_version,
+                    "prompt_blob_hash": sys_prompt_blob_hash,
+                    "user_prompt_blob_hash": user_prompt_blob_hash,
+                    "active_overlay_ids": active_overlay_ids,
+                    "recorded_at": manifest_now_iso,
+                }),
+            );
         }
 
         let adapter = self
@@ -9578,6 +9618,7 @@ impl OrchestratorService {
                             }),
                             started_at: deg_now_iso.clone(),
                             ended_at: deg_now_iso,
+                            ..Default::default()
                         });
                     let msg = format!("[能力降级] {reason}");
                     recorded_work.push(RecordedWorkEntry::System {
@@ -9706,12 +9747,19 @@ impl OrchestratorService {
                     .final_summary
                     .as_deref()
                     .map(|s| s.chars().take(500).collect()),
-                error_message: turn_err,
+                error_message: turn_err.clone(),
                 evidence_json: serde_json::json!({
                     "session_id": outcome.session_id,
                     "tool_calls_count": outcome.tool_calls.len(),
                     "user_prompt": prepared.request.prompt,
                 }),
+                template_version: prepared.manifest.template_version.clone(),
+                active_lesson_ids: active_overlay_ids.clone(),
+                prompt_blob_hash: sys_prompt_blob_hash.clone(),
+                user_prompt_blob_hash: user_prompt_blob_hash.clone(),
+                error_fingerprint: turn_err
+                    .as_deref()
+                    .map(|e| zf_engine::normalize_error_fingerprint("agent_turn", e)),
                 started_at: span_start_iso.clone(),
                 ended_at: span_end_iso.clone(),
             });
@@ -9744,6 +9792,7 @@ impl OrchestratorService {
                     evidence_json: serde_json::json!({ "tool_id": tc.id, "kind": tc.kind }),
                     started_at: span_start_iso.clone(),
                     ended_at: span_end_iso.clone(),
+                    ..Default::default()
                 });
             }
         }

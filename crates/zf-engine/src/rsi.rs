@@ -13,9 +13,10 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use zf_contracts::dsl::parse_workflow_yaml;
+use zf_contracts::hook_rules::{HookRuleOverlayEntry, HookRuleOverlayFile, HookRuleOverlaySpec};
 use zf_contracts::model::{
-    ContextCheckpointRecord, DevTraceSpan, FlowLedgerEntry, LedgerEntryKind, PlaybookLesson,
-    RsiProposalRecord,
+    ContextCheckpointRecord, DevTraceSpan, EvolutionOverlayRecord, FlowLedgerEntry,
+    LedgerEntryKind, OverlayStatus, PlaybookLesson, RsiProposalRecord,
 };
 use zf_store::render::compute_next_recommended_action;
 use zf_vault::ArtifactVault;
@@ -33,13 +34,15 @@ pub const VALID_RSI_DIMENSIONS: &[&str] = &[
     "cost_and_latency",
 ];
 
-/// RSI 改进靶点受控集合。
+/// RSI 改进靶点受控集合（v7.0 全靶点覆盖）。
 pub const VALID_RSI_PATCH_TARGETS: &[&str] = &[
     "prompt",
     "skill",
     "workflow_dsl",
     "hook_rule",
     "memory_playbook",
+    "capability",
+    "artifact_template",
     "tool_cli",
 ];
 
@@ -91,6 +94,65 @@ pub fn resolve_rsi_home_dir(vault: &ArtifactVault) -> PathBuf {
         return truth_root.join("rsi");
     }
     vault.workspace_root().join(".zeroflow_rsi")
+}
+
+/// 解析全靶点演化覆写根目录（与 Phase 1 `prompts.rs` 的 `$ZEROFLOW_HOME/evolution/prompts/` 严格一致）。
+pub fn resolve_evolution_home_dir(vault: &ArtifactVault) -> PathBuf {
+    if let Ok(env_home) = std::env::var("ZEROFLOW_HOME") {
+        let trimmed = env_home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("evolution");
+        }
+    }
+    let rsi_dir = resolve_rsi_home_dir(vault);
+    rsi_dir
+        .parent()
+        .map(|p| p.join("evolution"))
+        .unwrap_or_else(|| vault.workspace_root().join(".zeroflow_evolution"))
+}
+
+fn sanitize_overlay_rel_path(raw: &str) -> Result<PathBuf, EngineError> {
+    let clean = raw.trim().replace('\\', "/");
+    if clean.is_empty() || clean.starts_with('/') || clean.contains(':') {
+        return Err(EngineError::Rejected(format!("非法演化覆写路径 `{raw}`")));
+    }
+    let mut out = PathBuf::new();
+    for comp in Path::new(&clean).components() {
+        match comp {
+            std::path::Component::Normal(s) => out.push(s),
+            std::path::Component::CurDir => {}
+            _ => {
+                return Err(EngineError::Rejected(format!(
+                    "演化覆写路径禁止包含越界段：`{raw}`"
+                )));
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err(EngineError::Rejected(format!("非法演化覆写路径 `{raw}`")));
+    }
+    Ok(out)
+}
+
+fn parse_hook_rule_overlay_spec(raw: &str) -> Result<HookRuleOverlaySpec, String> {
+    serde_json::from_str::<HookRuleOverlaySpec>(raw)
+        .or_else(|_| zf_contracts::yaml::from_yaml_str::<HookRuleOverlaySpec>(raw))
+        .map_err(|e| format!("解析 hook_rule 覆写规格失败: {e}"))
+}
+
+fn target_overlay_file_path(evo_dir: &Path, target_kind: &str, target_ref: &str) -> Result<PathBuf, EngineError> {
+    let rel = sanitize_overlay_rel_path(target_ref)?;
+    let subdir = match target_kind {
+        "prompt" => "prompts",
+        "hook_rule" => "hook_rules",
+        "capability" => "capabilities",
+        "skill" => "skills",
+        "workflow_dsl" => "workflows",
+        "artifact_template" => "templates",
+        "tool_cli" => "tool_cli",
+        other => other,
+    };
+    Ok(evo_dir.join(subdir).join(rel))
 }
 
 /// 按相关标签与预算上限筛选生效的 Playbook 经验（供 `execenv` 注入 `<zeroflow_node_contract>`）。
@@ -332,6 +394,7 @@ impl WorkflowEngine {
             evidence_json: serde_json::json!({ "trigger": trigger }),
             started_at: now.clone(),
             ended_at: now,
+            ..Default::default()
         });
         Ok(cp)
     }
@@ -857,12 +920,18 @@ impl WorkflowEngine {
             .store()
             .list_artifact_versions(&p.flow_id)
             .unwrap_or_default();
+        let incidents = self
+            .store()
+            .list_incidents(None, Some(&p.flow_id), None, None, None)
+            .unwrap_or_default();
 
         // 1. 证据真实性核验
         let mut missing_cites = Vec::new();
         for cite in &p.evidence_citations {
             let valid = if let Some(id) = cite.strip_prefix("span:") {
                 spans.iter().any(|s| s.span_id == id)
+            } else if let Some(iid) = cite.strip_prefix("incident:") {
+                incidents.iter().any(|i| i.incident_id == iid)
             } else if let Some(seq_s) = cite.strip_prefix("event:") {
                 seq_s
                     .parse::<i64>()
@@ -954,6 +1023,31 @@ impl WorkflowEngine {
                 return Ok(p);
             }
         }
+        // 5b. 若为 `prompt` 提案，执行 minijinja 预编译语法校验
+        if p.patch_target == "prompt" {
+            if let Err(e) = zf_contracts::prompts::validate_prompt_template_syntax(
+                &p.target_ref,
+                &p.proposed_patch,
+            ) {
+                p.critic_verdict = "pass".into();
+                p.critic_notes = Some(format!("prompt 模板语法校验失败：{e}"));
+                p.eval_status = "failed".into();
+                p.updated_at = Utc::now().to_rfc3339();
+                self.store().upsert_rsi_proposal(&p)?;
+                return Ok(p);
+            }
+        }
+        // 5c. 若为 `hook_rule` 提案，校验可解析为合法 HookRuleOverlaySpec
+        if p.patch_target == "hook_rule" {
+            if let Err(e) = parse_hook_rule_overlay_spec(&p.proposed_patch) {
+                p.critic_verdict = "pass".into();
+                p.critic_notes = Some(e);
+                p.eval_status = "failed".into();
+                p.updated_at = Utc::now().to_rfc3339();
+                self.store().upsert_rsi_proposal(&p)?;
+                return Ok(p);
+            }
+        }
 
         p.critic_verdict = "pass".into();
         p.critic_notes = Some("已通过证据真实性、正则化编辑预算、防过拟合与防重复门禁".into());
@@ -1000,11 +1094,20 @@ impl WorkflowEngine {
                     )));
                 }
                 let rsi_dir = self.rsi_dir();
+                let evo_dir = resolve_evolution_home_dir(self.vault());
                 fs::create_dir_all(&rsi_dir).map_err(zf_vault::VaultError::from)?;
+                fs::create_dir_all(&evo_dir).map_err(zf_vault::VaultError::from)?;
+
+                let content_blob_hash = self
+                    .vault()
+                    .put_blob(p.proposed_patch.as_bytes())
+                    .map_err(EngineError::Vault)?;
+                let mut prev_blob_hash: Option<String> = None;
 
                 if p.patch_target == "memory_playbook" {
                     let pb_path = rsi_dir.join("playbook.json");
                     let prev_raw = fs::read_to_string(&pb_path).unwrap_or_else(|_| "[]".into());
+                    prev_blob_hash = self.vault().put_blob(prev_raw.as_bytes()).ok();
                     p.rollback_snapshot = Some(prev_raw.clone());
 
                     let mut lessons: Vec<PlaybookLesson> =
@@ -1042,12 +1145,58 @@ impl WorkflowEngine {
                         render_playbook_md(&lessons).as_bytes(),
                     )
                     .map_err(zf_vault::VaultError::from)?;
+                } else if p.patch_target == "hook_rule" {
+                    let spec = parse_hook_rule_overlay_spec(&p.proposed_patch)
+                        .map_err(EngineError::Rejected)?;
+                    let hr_dir = evo_dir.join("hook_rules");
+                    fs::create_dir_all(&hr_dir).map_err(zf_vault::VaultError::from)?;
+                    let active_path = hr_dir.join("active.json");
+                    let prev_raw = fs::read_to_string(&active_path).unwrap_or_default();
+                    if !prev_raw.is_empty() {
+                        prev_blob_hash = self.vault().put_blob(prev_raw.as_bytes()).ok();
+                    }
+                    let mut file_obj: HookRuleOverlayFile = if prev_raw.trim().is_empty() {
+                        HookRuleOverlayFile::default()
+                    } else {
+                        serde_json::from_str(&prev_raw).unwrap_or_default()
+                    };
+                    let ov_id_preview = format!(
+                        "ov-{}",
+                        &uuid::Uuid::new_v4().simple().to_string()[..10]
+                    );
+                    file_obj.entries.retain(|e| e.proposal_id != p.proposal_id);
+                    file_obj.entries.push(HookRuleOverlayEntry {
+                        overlay_id: ov_id_preview,
+                        proposal_id: p.proposal_id.clone(),
+                        spec,
+                    });
+                    let encoded = serde_json::to_string_pretty(&file_obj)
+                        .map_err(|e| EngineError::Rejected(e.to_string()))?;
+                    fs::write(&active_path, encoded.as_bytes())
+                        .map_err(zf_vault::VaultError::from)?;
+                    p.rollback_snapshot = Some(active_path.display().to_string());
                 } else {
+                    // prompt / capability / skill / workflow_dsl / artifact_template / tool_cli 真实落盘至 evolution/
+                    let dest = target_overlay_file_path(&evo_dir, &p.patch_target, &p.target_ref)?;
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent).map_err(zf_vault::VaultError::from)?;
+                    }
+                    if dest.is_file() {
+                        if let Ok(old_bytes) = fs::read(&dest) {
+                            prev_blob_hash = self.vault().put_blob(&old_bytes).ok();
+                        }
+                    }
+                    fs::write(&dest, p.proposed_patch.as_bytes())
+                        .map_err(zf_vault::VaultError::from)?;
+                    p.rollback_snapshot = Some(dest.display().to_string());
+                }
+
+                // 同步保留 applied/<proposal_id>.json / .patch.md 索引以兼容历史记录查询
+                if p.patch_target != "memory_playbook" {
                     let applied_dir = rsi_dir.join("applied");
                     fs::create_dir_all(&applied_dir).map_err(zf_vault::VaultError::from)?;
                     let meta_path = applied_dir.join(format!("{}.json", p.proposal_id));
                     let patch_path = applied_dir.join(format!("{}.patch.md", p.proposal_id));
-                    p.rollback_snapshot = Some(meta_path.display().to_string());
                     fs::write(
                         &patch_path,
                         format!(
@@ -1067,6 +1216,27 @@ impl WorkflowEngine {
                         .map_err(|e| EngineError::Rejected(e.to_string()))?;
                     fs::write(&meta_path, meta_json.as_bytes()).map_err(zf_vault::VaultError::from)?;
                 }
+
+                let next_ver = self
+                    .store()
+                    .next_overlay_version(&p.patch_target, &p.target_ref)
+                    .unwrap_or(1);
+                let overlay = EvolutionOverlayRecord {
+                    overlay_id: format!("ov-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+                    proposal_id: p.proposal_id.clone(),
+                    target_kind: p.patch_target.clone(),
+                    target_ref: p.target_ref.clone(),
+                    version: next_ver,
+                    content_blob_hash,
+                    prev_blob_hash,
+                    status: OverlayStatus::Active,
+                    injected_count: 0,
+                    target_metric_before: None,
+                    target_metric_after: None,
+                    activated_at: Some(now.clone()),
+                    updated_at: now.clone(),
+                };
+                let _ = self.store().upsert_evolution_overlay(&overlay);
                 p.status = "applied".into();
             }
             "rollback" => {
@@ -1077,6 +1247,13 @@ impl WorkflowEngine {
                     )));
                 }
                 let rsi_dir = self.rsi_dir();
+                let evo_dir = resolve_evolution_home_dir(self.vault());
+                let ov_opt = self
+                    .store()
+                    .get_evolution_overlay_by_proposal(&p.proposal_id)
+                    .ok()
+                    .flatten();
+
                 if p.patch_target == "memory_playbook" {
                     let pb_path = rsi_dir.join("playbook.json");
                     let restored_raw = p
@@ -1097,10 +1274,41 @@ impl WorkflowEngine {
                         render_playbook_md(&lessons).as_bytes(),
                     )
                     .map_err(zf_vault::VaultError::from)?;
-                } else {
+                } else if p.patch_target == "hook_rule" {
+                    let active_path = evo_dir.join("hook_rules").join("active.json");
+                    if active_path.is_file() {
+                        let raw = fs::read_to_string(&active_path).unwrap_or_default();
+                        let mut file_obj: HookRuleOverlayFile =
+                            serde_json::from_str(&raw).unwrap_or_default();
+                        file_obj.entries.retain(|e| e.proposal_id != p.proposal_id);
+                        let encoded = serde_json::to_string_pretty(&file_obj)
+                            .unwrap_or_else(|_| "{\"entries\":[]}".into());
+                        let _ = fs::write(&active_path, encoded.as_bytes());
+                    }
+                } else if let Ok(dest) =
+                    target_overlay_file_path(&evo_dir, &p.patch_target, &p.target_ref)
+                {
+                    if let Some(prev_hash) = ov_opt.as_ref().and_then(|o| o.prev_blob_hash.as_deref())
+                    {
+                        if let Ok(old_bytes) = self.vault().get_blob(prev_hash) {
+                            let _ = fs::write(&dest, &old_bytes);
+                        } else {
+                            let _ = fs::remove_file(&dest);
+                        }
+                    } else {
+                        let _ = fs::remove_file(&dest);
+                    }
+                }
+
+                if p.patch_target != "memory_playbook" {
                     let applied_dir = rsi_dir.join("applied");
                     let _ = fs::remove_file(applied_dir.join(format!("{}.json", p.proposal_id)));
                     let _ = fs::remove_file(applied_dir.join(format!("{}.patch.md", p.proposal_id)));
+                }
+                if let Some(mut ov) = ov_opt {
+                    ov.status = OverlayStatus::RolledBack;
+                    ov.updated_at = now.clone();
+                    let _ = self.store().upsert_evolution_overlay(&ov);
                 }
                 p.status = "rolled_back".into();
             }
@@ -1125,5 +1333,75 @@ impl WorkflowEngine {
             }),
         );
         Ok(p)
+    }
+
+    /// 自然选择与防腐烂淘汰：扫描注入次数已满观察窗口的 `active` 演化覆写，
+    /// 若激活后同工作空间 Incident 未改善或目标指标劣化，则自动标记为 `ineffective`。
+    pub fn evaluate_overlay_natural_selection(
+        &self,
+        min_injected_window: u64,
+    ) -> Result<Vec<EvolutionOverlayRecord>, EngineError> {
+        let active = self
+            .store()
+            .list_evolution_overlays(Some("active"), None)?;
+        let ws_id = self.workspace_id();
+        let all_incidents = self
+            .store()
+            .list_incidents(Some(ws_id), None, None, None, None)
+            .unwrap_or_default();
+        let now = Utc::now().to_rfc3339();
+        let mut marked = Vec::new();
+
+        for mut ov in active {
+            if ov.injected_count < min_injected_window {
+                continue;
+            }
+            let metric_worsened = match (
+                ov.target_metric_before
+                    .as_deref()
+                    .and_then(|s| s.parse::<f64>().ok()),
+                ov.target_metric_after
+                    .as_deref()
+                    .and_then(|s| s.parse::<f64>().ok()),
+            ) {
+                (Some(before), Some(after)) => after >= before,
+                _ => {
+                    if let Some(ref act_at) = ov.activated_at {
+                        let before_cnt = all_incidents
+                            .iter()
+                            .filter(|i| i.created_at < *act_at)
+                            .count();
+                        let after_cnt = all_incidents
+                            .iter()
+                            .filter(|i| i.created_at >= *act_at)
+                            .count();
+                        after_cnt > 0 && after_cnt >= before_cnt
+                    } else {
+                        false
+                    }
+                }
+            };
+            if metric_worsened {
+                ov.status = OverlayStatus::Ineffective;
+                ov.updated_at = now.clone();
+                self.store().upsert_evolution_overlay(&ov)?;
+                if let Ok(prop) = self.store().get_rsi_proposal(&ov.proposal_id) {
+                    let _ = self.store().append_event(
+                        &prop.flow_id,
+                        "evolution_overlay_ineffective",
+                        "engine",
+                        None,
+                        &serde_json::json!({
+                            "overlay_id": ov.overlay_id,
+                            "proposal_id": ov.proposal_id,
+                            "target_kind": ov.target_kind,
+                            "injected_count": ov.injected_count,
+                        }),
+                    );
+                }
+                marked.push(ov);
+            }
+        }
+        Ok(marked)
     }
 }

@@ -104,6 +104,9 @@ pub struct PreToolRuleOptions {
     /// `WriteScope::ScopedPaths` 下允许修改的相对路径前缀列表。
     #[serde(default)]
     pub allowed_write_paths: Vec<String>,
+    /// 由 RSI `hook_rule` 演化覆写动态注入的额外 Shell 拦截子串（大小写不敏感）。
+    #[serde(default)]
+    pub extra_denied_shell_patterns: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -125,6 +128,68 @@ impl Default for PreToolRuleOptions {
             write_scope: None,
             stage_dir: None,
             allowed_write_paths: Vec::new(),
+            extra_denied_shell_patterns: Vec::new(),
+        }
+    }
+}
+
+/// RSI `hook_rule` 动态演化覆写规格（持久化于 `$ZEROFLOW_HOME/evolution/hook_rules/active.json`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookRuleOverlaySpec {
+    #[serde(default)]
+    pub extra_forbidden_write_paths: Vec<String>,
+    #[serde(default)]
+    pub extra_denied_shell_substrings: Vec<String>,
+    #[serde(default)]
+    pub disallow_native_subagent: Option<bool>,
+}
+
+/// 单条已激活的 Hook 演化覆写条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookRuleOverlayEntry {
+    pub overlay_id: String,
+    pub proposal_id: String,
+    pub spec: HookRuleOverlaySpec,
+}
+
+/// `$ZEROFLOW_HOME/evolution/hook_rules/active.json` 文件结构。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HookRuleOverlayFile {
+    #[serde(default)]
+    pub entries: Vec<HookRuleOverlayEntry>,
+}
+
+/// 从 `<home>/evolution/hook_rules/active.json` 读取所有生效的 Hook 演化覆写条目。
+pub fn load_evolution_hook_overlays(home: Option<&Path>) -> Vec<HookRuleOverlayEntry> {
+    let Some(root) = home else {
+        return Vec::new();
+    };
+    let path = root.join("evolution").join("hook_rules").join("active.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<HookRuleOverlayFile>(&raw)
+        .map(|f| f.entries)
+        .unwrap_or_default()
+}
+
+/// 将 `<home>/evolution/hook_rules/active.json` 中的全部生效规则动态叠加到 `PreToolRuleOptions`。
+pub fn apply_evolution_hook_overlays(opts: &mut PreToolRuleOptions, home: Option<&Path>) {
+    for entry in load_evolution_hook_overlays(home) {
+        for p in entry.spec.extra_forbidden_write_paths {
+            let clean = p.trim();
+            if !clean.is_empty() && !opts.forbidden_write_paths.iter().any(|x| x == clean) {
+                opts.forbidden_write_paths.push(clean.to_string());
+            }
+        }
+        for pat in entry.spec.extra_denied_shell_substrings {
+            let clean = pat.trim();
+            if !clean.is_empty() && !opts.extra_denied_shell_patterns.iter().any(|x| x == clean) {
+                opts.extra_denied_shell_patterns.push(clean.to_string());
+            }
+        }
+        if let Some(flag) = entry.spec.disallow_native_subagent {
+            opts.disallow_native_subagent = opts.disallow_native_subagent || flag;
         }
     }
 }
@@ -201,6 +266,21 @@ pub fn evaluate_pre_tool(
                 }
             },
             ShellMode::Isolated | ShellMode::Full => {}
+        }
+    }
+
+    // 3a. RSI 动态演化注入的额外 Shell 拦截模式（hook_rule overlay 即刻生效）
+    if !opts.extra_denied_shell_patterns.is_empty() && is_shell_tool(trimmed_tool) {
+        if let Some(cmd) = extract_shell_command(arguments_json) {
+            let lower_cmd = cmd.to_ascii_lowercase();
+            for pat in &opts.extra_denied_shell_patterns {
+                let needle = pat.trim();
+                if !needle.is_empty() && lower_cmd.contains(&needle.to_ascii_lowercase()) {
+                    return PreToolVerdict::Deny(format!(
+                        "演化安全规则（hook_rule overlay）拦截了命中 `{needle}` 的 Shell 命令。"
+                    ));
+                }
+            }
         }
     }
 

@@ -1318,6 +1318,121 @@ impl EngineIpcHandler {
                     },
                 }
             }
+            IpcCommand::RsiOverlays { status } => {
+                match self
+                    .engine
+                    .store()
+                    .list_evolution_overlays(status.as_deref(), None)
+                {
+                    Ok(items) => IpcResponse::Ok {
+                        data: serde_json::json!({
+                            "count": items.len(),
+                            "overlays": items,
+                        }),
+                    },
+                    Err(e) => IpcResponse::Err {
+                        code: "STORE_ERROR".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcCommand::ReplayFlow { flow_id } => {
+                let target_flow = flow_id.as_deref().unwrap_or(claims.flow_id.as_str());
+                match crate::observability::replay_flow(&self.engine, target_flow) {
+                    Ok(report) => IpcResponse::Ok {
+                        data: serde_json::to_value(report).unwrap_or_default(),
+                    },
+                    Err(e) => IpcResponse::Err {
+                        code: "REPLAY_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcCommand::EvalExport {
+                incident_id,
+                artifact_key,
+            } => {
+                let res = match (incident_id.as_deref(), artifact_key.as_deref()) {
+                    (Some(iid), _) => {
+                        crate::observability::export_eval_from_incident(&self.engine, iid)
+                    }
+                    (None, Some(ak)) => crate::observability::export_eval_from_artifact(
+                        &self.engine,
+                        &claims.flow_id,
+                        ak,
+                    ),
+                    (None, None) => {
+                        return IpcResponse::Err {
+                            code: "INVALID_ARGS".into(),
+                            message: "必须指定 incident_id 或 artifact_key".into(),
+                        }
+                    }
+                };
+                match res {
+                    Ok(ec) => IpcResponse::Ok {
+                        data: serde_json::to_value(ec).unwrap_or_default(),
+                    },
+                    Err(e) => IpcResponse::Err {
+                        code: "EVAL_EXPORT_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcCommand::EvalRun {
+                workflow_id,
+                candidate_overlay_id,
+            } => match crate::observability::run_eval_suite(
+                &self.engine,
+                workflow_id.as_deref(),
+                candidate_overlay_id.as_deref(),
+            ) {
+                Ok(report) => IpcResponse::Ok {
+                    data: serde_json::to_value(report).unwrap_or_default(),
+                },
+                Err(e) => IpcResponse::Err {
+                    code: "EVAL_RUN_FAILED".into(),
+                    message: e.to_string(),
+                },
+            },
+            IpcCommand::EvalList { workflow_id } => match self
+                .engine
+                .store()
+                .list_eval_cases(workflow_id.as_deref(), false)
+            {
+                Ok(cases) => IpcResponse::Ok {
+                    data: serde_json::json!({
+                        "count": cases.len(),
+                        "cases": cases,
+                    }),
+                },
+                Err(e) => IpcResponse::Err {
+                    code: "STORE_ERROR".into(),
+                    message: e.to_string(),
+                },
+            },
+            IpcCommand::FleetAudit {
+                workflow_id,
+                model_id,
+                template_version,
+                category,
+            } => {
+                let filter = crate::observability::FleetAuditFilter {
+                    workspace_id: None,
+                    workflow_id,
+                    model_id,
+                    template_version,
+                    category,
+                };
+                match crate::observability::fleet_audit(&self.engine, &filter) {
+                    Ok(report) => IpcResponse::Ok {
+                        data: serde_json::to_value(report).unwrap_or_default(),
+                    },
+                    Err(e) => IpcResponse::Err {
+                        code: "AUDIT_FAILED".into(),
+                        message: e.to_string(),
+                    },
+                }
+            }
             other => IpcResponse::Err {
                 code: "UNSUPPORTED".into(),
                 message: format!("暂未实现的引擎命令: {other:?}"),
@@ -1752,7 +1867,7 @@ impl EngineIpcHandler {
             .node_key
             .as_deref()
             .and_then(|nk| self.engine.get_node_stage_dir(&claims.flow_id, nk));
-        let opts = zf_contracts::hook_rules::PreToolRuleOptions {
+        let mut opts = zf_contracts::hook_rules::PreToolRuleOptions {
             workspace_root: Some(self.engine.workspace_root().to_path_buf()),
             disallow_native_ask: floor.disallow_native_ask,
             disallow_native_subagent: floor.disallow_native_subagent,
@@ -1768,7 +1883,14 @@ impl EngineIpcHandler {
             write_scope: Some(caps.write_scope),
             stage_dir,
             allowed_write_paths: caps.write_paths,
+            extra_denied_shell_patterns: Vec::new(),
         };
+        let zf_home = std::env::var("ZEROFLOW_HOME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        zf_contracts::hook_rules::apply_evolution_hook_overlays(&mut opts, zf_home.as_deref());
         let mut verdict =
             zf_contracts::hook_rules::evaluate_pre_tool(tool_name, arguments_json, &opts);
         // 节点运行于独立隔离 Worktree 时，以 Worktree 根补充评估 forbidden_write_paths，
@@ -1806,6 +1928,23 @@ impl EngineIpcHandler {
             },
             zf_contracts::hook_rules::PreToolVerdict::Deny(reason) => {
                 let now = chrono::Utc::now().to_rfc3339();
+                let inc_code = if reason.contains("write_scope") || reason.contains("forbidden") || reason.contains("允许写入范围") {
+                    "write_scope_denied"
+                } else if reason.contains("敏感凭证") {
+                    "secret_read_denied"
+                } else if reason.contains("原生子代理") {
+                    "native_subagent_blocked"
+                } else if reason.contains("shell_mode") || reason.contains("zf-only") || reason.contains("只读 Shell") {
+                    "shell_mode_denied"
+                } else if reason.contains("探索预算") {
+                    "read_budget_exceeded"
+                } else if reason.contains(".zeroflow") {
+                    "readonly_zeroflow_denied"
+                } else if reason.contains("hook_rule overlay") {
+                    "overlay_hook_denied"
+                } else {
+                    "harness_guard_denied"
+                };
                 let _ = self.engine.record_dev_trace_span(&zf_contracts::model::DevTraceSpan {
                     span_id: format!("sp-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
                     flow_id: claims.flow_id.clone(),
@@ -1826,9 +1965,23 @@ impl EngineIpcHandler {
                     input_summary: Some(arguments_json.chars().take(300).collect()),
                     output_summary: Some(reason.chars().take(500).collect()),
                     error_message: Some(reason.chars().take(500).collect()),
-                    evidence_json: serde_json::json!({ "tool_name": tool_name, "event": "pre_tool" }),
+                    evidence_json: serde_json::json!({ "tool_name": tool_name, "event": "pre_tool", "code": inc_code }),
                     started_at: now.clone(),
                     ended_at: now,
+                    ..Default::default()
+                });
+                let _ = self.engine.record_incident(zf_contracts::model::IncidentRecord {
+                    flow_id: claims.flow_id.clone(),
+                    node_key: claims.node_key.clone(),
+                    category: zf_contracts::model::IncidentCategory::HarnessViolation,
+                    code: inc_code.into(),
+                    severity: zf_contracts::model::IncidentSeverity::Medium,
+                    summary: reason.chars().take(300).collect(),
+                    evidence_json: serde_json::json!({
+                        "tool_name": tool_name,
+                        "arguments_json": arguments_json.chars().take(500).collect::<String>(),
+                    }),
+                    ..Default::default()
                 });
                 IpcResponse::Ok {
                     data: serde_json::json!({
@@ -1890,6 +2043,7 @@ impl EngineIpcHandler {
             }),
             started_at: now.clone(),
             ended_at: now,
+            ..Default::default()
         });
 
         let mut completed_nodes = Vec::new();
@@ -2416,7 +2570,7 @@ impl EngineIpcHandler {
                         doom_loop_action = Some("reset");
                         doom_loop_reason = Some(reason);
                     }
-                    crate::doom_loop::DoomLoopVerdict::CircuitBreak { reason, .. } => {
+                    crate::doom_loop::DoomLoopVerdict::CircuitBreak { reason, fingerprint, .. } => {
                         let _ = self.engine.store().append_event(
                             &claims.flow_id,
                             "doom_loop_circuit_break",
@@ -2424,6 +2578,19 @@ impl EngineIpcHandler {
                             Some(nk),
                             &serde_json::json!({ "reason": reason, "tool_name": tool_name }),
                         );
+                        let _ = self.engine.record_incident(zf_contracts::model::IncidentRecord {
+                            flow_id: claims.flow_id.clone(),
+                            node_key: Some(nk.to_string()),
+                            category: zf_contracts::model::IncidentCategory::LoopPathology,
+                            code: "doom_loop_repeated_error".into(),
+                            severity: zf_contracts::model::IncidentSeverity::High,
+                            summary: reason.chars().take(300).collect(),
+                            evidence_json: serde_json::json!({
+                                "tool_name": tool_name,
+                                "fingerprint": fingerprint,
+                            }),
+                            ..Default::default()
+                        });
                         let _ = self.engine.report_node_block(
                             &claims.flow_id,
                             nk,

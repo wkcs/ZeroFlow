@@ -1025,7 +1025,7 @@ pub struct ContextCheckpointRecord {
 }
 
 /// 全过程开发追踪 Span（用于完整回放与 RSI 证据溯源）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DevTraceSpan {
     pub span_id: String,
     pub flow_id: String,
@@ -1066,6 +1066,21 @@ pub struct DevTraceSpan {
     pub evidence_json: serde_json::Value,
     pub started_at: String,
     pub ended_at: String,
+    /// 装配该回合所用的提示词模板短哈希（BLAKE3 前 12 位）。
+    #[serde(default)]
+    pub template_version: Option<String>,
+    /// 该回合生效的演化覆写/Playbook 规则 ID 列表。
+    #[serde(default)]
+    pub active_lesson_ids: Vec<String>,
+    /// 内容寻址黑匣子：System Prompt Blob 哈希。
+    #[serde(default)]
+    pub prompt_blob_hash: Option<String>,
+    /// 内容寻址黑匣子：User Turn Prompt Blob 哈希。
+    #[serde(default)]
+    pub user_prompt_blob_hash: Option<String>,
+    /// 归一化错误指纹。
+    #[serde(default)]
+    pub error_fingerprint: Option<String>,
 }
 
 /// RSI 自我改进提案记录（必须携带真实证据引用并通过 Critic/Pruner 与静态验证门禁）。
@@ -1121,4 +1136,199 @@ pub struct PlaybookLesson {
     #[serde(default = "default_true_m4")]
     pub active: bool,
     pub created_at: String,
+}
+
+/// 统一问题与 AI 犯错分类学（v7.0 Phase 4）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IncidentCategory {
+    /// 物理能力锁/安全护栏拦截。
+    HarnessViolation,
+    /// 协议违背、未验证变更或门禁失败。
+    #[default]
+    ProtocolMistake,
+    /// 重复错误循环、无进展打转或上下文重置。
+    LoopPathology,
+    /// 人类 Gerrit Blocker 批注、纠偏或中途插话（最高价值负样本）。
+    HumanCorrection,
+    /// 运行时、网络、合并冲突或模板加载故障。
+    EnvOrRuntime,
+}
+
+impl IncidentCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HarnessViolation => "harness_violation",
+            Self::ProtocolMistake => "protocol_mistake",
+            Self::LoopPathology => "loop_pathology",
+            Self::HumanCorrection => "human_correction",
+            Self::EnvOrRuntime => "env_or_runtime",
+        }
+    }
+
+    pub fn parse_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "harness_violation" => Self::HarnessViolation,
+            "protocol_mistake" => Self::ProtocolMistake,
+            "loop_pathology" => Self::LoopPathology,
+            "human_correction" => Self::HumanCorrection,
+            "env_or_runtime" => Self::EnvOrRuntime,
+            _ => Self::ProtocolMistake,
+        }
+    }
+}
+
+/// Incident 严重等级。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IncidentSeverity {
+    Low,
+    #[default]
+    Medium,
+    High,
+    Critical,
+}
+
+impl IncidentSeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+
+    pub fn parse_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" => Self::Low,
+            "medium" => Self::Medium,
+            "high" => Self::High,
+            "critical" => Self::Critical,
+            _ => Self::Medium,
+        }
+    }
+}
+
+/// 统一错因与问题账本记录（落库 `incidents` 表并镜像 `.zf-audit/incidents.jsonl`）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IncidentRecord {
+    pub incident_id: String,
+    pub flow_id: String,
+    pub workspace_id: String,
+    pub workflow_id: String,
+    #[serde(default)]
+    pub node_key: Option<String>,
+    #[serde(default)]
+    pub span_id: Option<String>,
+    #[serde(default)]
+    pub artifact_key: Option<String>,
+    #[serde(default)]
+    pub artifact_version: Option<u32>,
+    pub category: IncidentCategory,
+    pub code: String,
+    pub severity: IncidentSeverity,
+    pub summary: String,
+    #[serde(default)]
+    pub evidence_json: serde_json::Value,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub template_version: Option<String>,
+    #[serde(default)]
+    pub overlay_ids: Vec<String>,
+    pub created_at: String,
+}
+
+/// 故障或交付件导出的回归评估用例（落库 `eval_cases` 表）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalCaseRecord {
+    pub case_id: String,
+    #[serde(default)]
+    pub source_incident_id: Option<String>,
+    #[serde(default)]
+    pub source_artifact_key: Option<String>,
+    pub workflow_id: String,
+    pub node_id: String,
+    pub title: String,
+    pub input_blob_hash: String,
+    #[serde(default)]
+    pub expected_blob_hash: Option<String>,
+    #[serde(default)]
+    pub assertions: serde_json::Value,
+    #[serde(default = "default_true_m4")]
+    pub active: bool,
+    pub created_at: String,
+}
+
+/// 演化覆写生命周期状态（预留 `shadow` / `canary` 以支持未来渐进自治 RSI）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayStatus {
+    Shadow,
+    Canary,
+    #[default]
+    Active,
+    Ineffective,
+    RolledBack,
+}
+
+impl OverlayStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shadow => "shadow",
+            Self::Canary => "canary",
+            Self::Active => "active",
+            Self::Ineffective => "ineffective",
+            Self::RolledBack => "rolled_back",
+        }
+    }
+
+    pub fn parse_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "shadow" => Self::Shadow,
+            "canary" => Self::Canary,
+            "active" => Self::Active,
+            "ineffective" => Self::Ineffective,
+            "rolled_back" => Self::RolledBack,
+            _ => Self::Active,
+        }
+    }
+}
+
+/// 面向未来渐进自治 RSI 的灰度策略契约。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanaryPolicy {
+    pub traffic_ratio: f64,
+    pub min_samples: u32,
+}
+
+/// 面向未来渐进自治 RSI 的自动回滚触发契约。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoRollbackTrigger {
+    pub max_incident_rate_delta: f64,
+    pub min_first_pass_rate: f64,
+}
+
+/// 全靶点真生效演化覆写记录（落库 `evolution_overlays` 表）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvolutionOverlayRecord {
+    pub overlay_id: String,
+    pub proposal_id: String,
+    pub target_kind: String,
+    pub target_ref: String,
+    pub version: u32,
+    pub content_blob_hash: String,
+    #[serde(default)]
+    pub prev_blob_hash: Option<String>,
+    pub status: OverlayStatus,
+    #[serde(default)]
+    pub injected_count: u64,
+    #[serde(default)]
+    pub target_metric_before: Option<String>,
+    #[serde(default)]
+    pub target_metric_after: Option<String>,
+    #[serde(default)]
+    pub activated_at: Option<String>,
+    pub updated_at: String,
 }

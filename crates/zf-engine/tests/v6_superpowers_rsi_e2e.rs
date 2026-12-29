@@ -534,6 +534,7 @@ async fn development_journal_and_rsi_closed_loop_e2e() {
                 evidence_json: serde_json::json!({}),
                 started_at: now.clone(),
                 ended_at: now.clone(),
+                ..Default::default()
             })
             .unwrap();
     }

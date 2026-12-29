@@ -5,6 +5,7 @@ pub mod decider;
 pub mod doom_loop;
 pub mod engine;
 pub mod ipc_handler;
+pub mod observability;
 pub mod rsi;
 pub mod verifier;
 pub mod wave;
@@ -23,9 +24,15 @@ pub use engine::{
     TimeTravelForkOutcome, WorkflowEngine,
 };
 pub use ipc_handler::EngineIpcHandler;
+pub use observability::{
+    export_eval_from_artifact, export_eval_from_incident, fleet_audit, replay_flow, run_eval_suite,
+    EvalCaseOutcome, EvalSuiteReport, FleetAuditFilter, FleetAuditReport, FlowReplayReport,
+    GroupAuditMetric, IncidentTopItem,
+};
 pub use rsi::{
-    load_active_playbook_lessons, resolve_rsi_home_dir, RsiProposeParams, RSI_MAX_PATCH_BYTES,
-    VALID_RSI_DIMENSIONS, VALID_RSI_PATCH_TARGETS, VALID_RSI_ROOT_CAUSES,
+    load_active_playbook_lessons, resolve_evolution_home_dir, resolve_rsi_home_dir,
+    RsiProposeParams, RSI_MAX_PATCH_BYTES, VALID_RSI_DIMENSIONS, VALID_RSI_PATCH_TARGETS,
+    VALID_RSI_ROOT_CAUSES,
 };
 pub use verifier::{
     collect_node_artifact_digests, collect_node_verifiers, format_verifier_failure_message,

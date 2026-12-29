@@ -122,30 +122,40 @@ impl HookEnvContext {
             .and_then(|s| s.trim().parse::<u32>().ok());
         let output_format = HookOutputFormat::from_env();
 
+        let mut rule_opts = PreToolRuleOptions {
+            workspace_root,
+            disallow_native_ask,
+            disallow_native_subagent,
+            readonly_zeroflow,
+            allow_shell,
+            zf_bin,
+            protect_secrets,
+            forbidden_write_paths,
+            shell_mode,
+            write_scope,
+            stage_dir,
+            allowed_write_paths,
+            extra_denied_shell_patterns: Vec::new(),
+        };
+        let zf_home = std::env::var("ZEROFLOW_HOME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        zf_contracts::hook_rules::apply_evolution_hook_overlays(&mut rule_opts, zf_home.as_deref());
+        let forbidden_write_paths_copy = rule_opts.forbidden_write_paths.clone();
+
         Self {
             socket: socket_override.or_else(|| std::env::var("ZF_SOCKET").ok()),
             token: token_override.or_else(|| std::env::var("ZF_RUN_TOKEN").ok()),
-            workspace_root: workspace_root.clone(),
-            stage_dir: stage_dir.clone(),
+            workspace_root: rule_opts.workspace_root.clone(),
+            stage_dir: rule_opts.stage_dir.clone(),
             flow_id: std::env::var("ZF_FLOW_ID").ok(),
             node_id: std::env::var("ZF_NODE_ID").ok(),
-            forbidden_write_paths: forbidden_write_paths.clone(),
+            forbidden_write_paths: forbidden_write_paths_copy,
             read_budget_warn,
             read_budget_max,
-            rule_opts: PreToolRuleOptions {
-                workspace_root,
-                disallow_native_ask,
-                disallow_native_subagent,
-                readonly_zeroflow,
-                allow_shell,
-                zf_bin,
-                protect_secrets,
-                forbidden_write_paths,
-                shell_mode,
-                write_scope,
-                stage_dir,
-                allowed_write_paths,
-            },
+            rule_opts,
             output_format,
         }
     }

@@ -212,6 +212,27 @@ enum TopCmd {
         #[command(subcommand)]
         sub: RsiCmd,
     },
+    /// 零 Token 离线确定性重放工作流事件流与黑匣子 Blob 完整性
+    Replay {
+        /// 可选目标 flow_id（缺省取当前运行令牌所属工作流）
+        flow_id: Option<String>,
+    },
+    /// 回归评测集导出、Before/After 对比运行与清单查询
+    Eval {
+        #[command(subcommand)]
+        sub: EvalCmd,
+    },
+    /// 跨 Flow 统一审计聚合报告（首次通过率、Top Incident、模型/模板分组）
+    Audit {
+        #[arg(long)]
+        workflow: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        template_version: Option<String>,
+        #[arg(long)]
+        category: Option<String>,
+    },
     /// 管理 ZeroFlow 系统核心插件与可动态加载/卸载的普通插件（含运行时插件）
     Plugin {
         #[command(subcommand)]
@@ -672,6 +693,34 @@ enum RsiCmd {
         id: String,
         #[arg(long)]
         reason: Option<String>,
+    },
+    /// 列出全靶点演化覆写（Overlay）记录与自然选择状态
+    Overlays {
+        #[arg(long)]
+        status: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum EvalCmd {
+    /// 从故障 Incident 或交付件（v1 vs vN）导出回归评估用例
+    Export {
+        #[arg(long)]
+        incident: Option<String>,
+        #[arg(long)]
+        artifact: Option<String>,
+    },
+    /// 运行评估套件并对比 Baseline 与 Candidate Overlay
+    Run {
+        #[arg(long)]
+        workflow: Option<String>,
+        #[arg(long)]
+        candidate_overlay: Option<String>,
+    },
+    /// 列出已保存的评估用例
+    List {
+        #[arg(long)]
+        workflow: Option<String>,
     },
 }
 
@@ -2753,6 +2802,35 @@ async fn main() -> Result<()> {
                 action: "rollback".into(),
                 reason,
             },
+            RsiCmd::Overlays { status } => IpcCommand::RsiOverlays { status },
+        },
+        TopCmd::Replay { flow_id } => IpcCommand::ReplayFlow { flow_id },
+        TopCmd::Eval { sub } => match sub {
+            EvalCmd::Export { incident, artifact } => IpcCommand::EvalExport {
+                incident_id: incident,
+                artifact_key: artifact,
+            },
+            EvalCmd::Run {
+                workflow,
+                candidate_overlay,
+            } => IpcCommand::EvalRun {
+                workflow_id: workflow,
+                candidate_overlay_id: candidate_overlay,
+            },
+            EvalCmd::List { workflow } => IpcCommand::EvalList {
+                workflow_id: workflow,
+            },
+        },
+        TopCmd::Audit {
+            workflow,
+            model,
+            template_version,
+            category,
+        } => IpcCommand::FleetAudit {
+            workflow_id: workflow,
+            model_id: model,
+            template_version,
+            category,
         },
         TopCmd::Wf { .. }
         | TopCmd::Validate { .. }

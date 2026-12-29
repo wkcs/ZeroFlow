@@ -158,6 +158,30 @@ fn env_zeroflow_home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// 仅预编译校验 `minijinja` 模板语法合法性（供 RSI `prompt` 提案验证门禁复用）。
+pub fn validate_prompt_template_syntax(
+    name: &str,
+    source: &str,
+) -> Result<(), PromptRenderError> {
+    let mut env = Environment::new();
+    env.set_undefined_behavior(UndefinedBehavior::Strict);
+    env.set_auto_escape_callback(|_| AutoEscape::None);
+    if let Ok(syntax) = env
+        .syntax()
+        .to_builder()
+        .trim_blocks(true)
+        .lstrip_blocks(true)
+        .build()
+    {
+        env.set_syntax(syntax);
+    }
+    env.add_template(name, source)
+        .map_err(|e| PromptRenderError::Compile {
+            template: name.to_string(),
+            source: e,
+        })
+}
+
 /// 使用 `UndefinedBehavior::Strict` 渲染任意模板源码。
 pub fn render_source_strict<T: Serialize>(
     name: &str,

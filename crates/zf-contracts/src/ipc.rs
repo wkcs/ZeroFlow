@@ -492,6 +492,46 @@ pub enum IpcCommand {
         #[serde(default)]
         reason: Option<String>,
     },
+    /// 查询全靶点演化覆写列表（v7.0 Phase 4）。
+    RsiOverlays {
+        #[serde(default)]
+        status: Option<String>,
+    },
+    /// 基于黑匣子事件与 Blob 对象库执行零 Token 离线确定性重放。
+    ReplayFlow {
+        #[serde(default)]
+        flow_id: Option<String>,
+    },
+    /// 从 Incident 或交付件（v1 vs vN）导出回归评估用例。
+    EvalExport {
+        #[serde(default)]
+        incident_id: Option<String>,
+        #[serde(default)]
+        artifact_key: Option<String>,
+    },
+    /// 运行评估套件并对比 Baseline 与 Candidate Overlay。
+    EvalRun {
+        #[serde(default)]
+        workflow_id: Option<String>,
+        #[serde(default)]
+        candidate_overlay_id: Option<String>,
+    },
+    /// 查询评估用例清单。
+    EvalList {
+        #[serde(default)]
+        workflow_id: Option<String>,
+    },
+    /// 跨 Flow 统一审计聚合报告。
+    FleetAudit {
+        #[serde(default)]
+        workflow_id: Option<String>,
+        #[serde(default)]
+        model_id: Option<String>,
+        #[serde(default)]
+        template_version: Option<String>,
+        #[serde(default)]
+        category: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -682,7 +722,13 @@ pub fn check_rbac(claims: &RunTokenClaims, cmd: &IpcCommand) -> Result<(), Strin
             | IpcCommand::DispatchCancel { .. }
             | IpcCommand::WaveContinue { .. }
             | IpcCommand::GraphPatch { .. }
-            | IpcCommand::RsiTransition { .. } => Err(format!(
+            | IpcCommand::RsiTransition { .. }
+            | IpcCommand::RsiOverlays { .. }
+            | IpcCommand::ReplayFlow { .. }
+            | IpcCommand::EvalExport { .. }
+            | IpcCommand::EvalRun { .. }
+            | IpcCommand::EvalList { .. }
+            | IpcCommand::FleetAudit { .. } => Err(format!(
                 "权限拒绝: executor 角色无权调用 `{}`，仅编排 Agent 或人类可执行此操作",
                 cmd_name(cmd)
             )),
@@ -837,6 +883,12 @@ pub fn cmd_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::RsiInspect { .. } => "rsi.inspect",
         IpcCommand::RsiVerify { .. } => "rsi.verify",
         IpcCommand::RsiTransition { .. } => "rsi.transition",
+        IpcCommand::RsiOverlays { .. } => "rsi.overlays",
+        IpcCommand::ReplayFlow { .. } => "replay.flow",
+        IpcCommand::EvalExport { .. } => "eval.export",
+        IpcCommand::EvalRun { .. } => "eval.run",
+        IpcCommand::EvalList { .. } => "eval.list",
+        IpcCommand::FleetAudit { .. } => "fleet.audit",
     }
 }
 

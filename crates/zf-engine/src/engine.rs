@@ -350,6 +350,32 @@ impl WorkflowEngine {
         &self.doom_loop
     }
 
+    /// 统一记录一条错因/问题账本记录（自动补全 `workspace_id` / `workflow_id` / `created_at` 并镜像 `.zf-audit/incidents.jsonl`）。
+    pub fn record_incident(
+        &self,
+        mut inc: zf_contracts::model::IncidentRecord,
+    ) -> Result<zf_contracts::model::IncidentRecord, EngineError> {
+        if inc.incident_id.trim().is_empty() {
+            inc.incident_id = format!("inc-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        }
+        if inc.workspace_id.trim().is_empty() {
+            inc.workspace_id = self.workspace_id.clone();
+        }
+        if inc.workflow_id.trim().is_empty() {
+            inc.workflow_id = self
+                .store
+                .get_flow(&inc.flow_id)
+                .map(|f| f.workflow_id)
+                .unwrap_or_else(|_| "unknown".into());
+        }
+        if inc.created_at.trim().is_empty() {
+            inc.created_at = Utc::now().to_rfc3339();
+        }
+        self.store.insert_incident(&inc)?;
+        let _ = self.vault.append_audit_incident_line(&inc.flow_id, &inc);
+        Ok(inc)
+    }
+
     /// 清理指定 Flow 下所有指向给定 Worktree 路径的节点映射（owner 合入/释放后统一收口）。
     pub fn clear_node_worktree_dirs_for_path(&self, flow_id: &str, path: &Path) {
         let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -2898,7 +2924,7 @@ impl WorkflowEngine {
                                 reviewed_version: art_ver.version,
                                 reviewed_blake3: art_ver.blake3.clone(),
                                 verdict: verdict_tag.to_string(),
-                                summary: summary_text,
+                                summary: summary_text.clone(),
                                 reviewer: "human".into(),
                                 threads,
                             })
@@ -2918,6 +2944,63 @@ impl WorkflowEngine {
                                     "relative_path": rev_deliv.relative_path,
                                 }),
                             );
+                        }
+                        // 自动将人类 Gerrit 评审 Blocker / RequestChanges 入账 `incidents`（最高价值负样本）
+                        let mut blocker_count = 0usize;
+                        for thr in &outcome.created_threads {
+                            if thr.severity == zf_contracts::model::CommentSeverity::Blocker {
+                                blocker_count += 1;
+                                let body_text = thr
+                                    .comments
+                                    .first()
+                                    .map(|c| c.body.clone())
+                                    .unwrap_or_else(|| "人工评审 Blocker 批注".into());
+                                let _ = self.record_incident(zf_contracts::model::IncidentRecord {
+                                    flow_id: flow_id.to_string(),
+                                    node_key: Some(target_node_key.clone()),
+                                    artifact_key: Some(artifact_key.clone()),
+                                    artifact_version: Some(art_ver.version),
+                                    category: zf_contracts::model::IncidentCategory::HumanCorrection,
+                                    code: "review_blocker".into(),
+                                    severity: zf_contracts::model::IncidentSeverity::High,
+                                    summary: body_text.chars().take(300).collect(),
+                                    evidence_json: serde_json::json!({
+                                        "approval_id": approval_id,
+                                        "thread_id": thr.thread_id,
+                                        "file_path": thr.file_path,
+                                        "line_start": thr.line_start,
+                                        "line_end": thr.line_end,
+                                    }),
+                                    model_id: art_ver.model_id.clone(),
+                                    template_version: art_ver.template_version.clone(),
+                                    overlay_ids: art_ver.active_lesson_ids.clone(),
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                        if verdict_tag == "request_changes" && blocker_count == 0 {
+                            let _ = self.record_incident(zf_contracts::model::IncidentRecord {
+                                flow_id: flow_id.to_string(),
+                                node_key: Some(target_node_key.clone()),
+                                artifact_key: Some(artifact_key.clone()),
+                                artifact_version: Some(art_ver.version),
+                                category: zf_contracts::model::IncidentCategory::HumanCorrection,
+                                code: "review_request_changes".into(),
+                                severity: zf_contracts::model::IncidentSeverity::Medium,
+                                summary: if summary_text.trim().is_empty() {
+                                    format!("人工打回交付件 `{artifact_key}` v{}", art_ver.version)
+                                } else {
+                                    summary_text.chars().take(300).collect()
+                                },
+                                evidence_json: serde_json::json!({
+                                    "approval_id": approval_id,
+                                    "verdict": verdict_tag,
+                                }),
+                                model_id: art_ver.model_id.clone(),
+                                template_version: art_ver.template_version.clone(),
+                                overlay_ids: art_ver.active_lesson_ids.clone(),
+                                ..Default::default()
+                            });
                         }
                     }
                 }
@@ -4541,6 +4624,7 @@ impl WorkflowEngine {
             evidence_json: payload,
             started_at: now.clone(),
             ended_at: now,
+            ..Default::default()
         });
         Ok(())
     }
@@ -4659,6 +4743,21 @@ impl WorkflowEngine {
                     "last_mutation_at": last_mutation_at,
                 }),
             );
+            let _ = self.record_incident(zf_contracts::model::IncidentRecord {
+                flow_id: flow_id.to_string(),
+                node_key: Some(node_key.to_string()),
+                category: zf_contracts::model::IncidentCategory::ProtocolMistake,
+                code: "unverified_mutation".into(),
+                severity: zf_contracts::model::IncidentSeverity::Medium,
+                summary: format!(
+                    "节点 `{node_key}` 执行了 {mutation_tool_calls} 次业务修改后未执行任何校验命令即收口"
+                ),
+                evidence_json: serde_json::json!({
+                    "mutation_tool_calls": mutation_tool_calls,
+                    "last_mutation_at": last_mutation_at,
+                }),
+                ..Default::default()
+            });
         }
 
         zf_contracts::verifier::PassiveEvidenceSummary {
@@ -4774,7 +4873,11 @@ impl WorkflowEngine {
                     node_resume_cleared = true;
                 }
             }
-            self.doom_loop.clear_node(flow_id, nk);
+            // 由 Doom-Loop 自动触发的重置已自行将 streak 归零并保留 warn_issued / reset_count，
+            // 若在此处无条件 clear_node 会导致阶梯熔断永远无法推进至 CircuitBreak。
+            if trigger != "doom_loop_reset" {
+                self.doom_loop.clear_node(flow_id, nk);
+            }
         }
 
         let _ = self.store.append_event(
@@ -4789,6 +4892,20 @@ impl WorkflowEngine {
                 "node_resume_cleared": node_resume_cleared,
             }),
         );
+        let _ = self.record_incident(zf_contracts::model::IncidentRecord {
+            flow_id: flow_id.to_string(),
+            node_key: node_key.map(ToString::to_string),
+            category: zf_contracts::model::IncidentCategory::LoopPathology,
+            code: "context_reset".into(),
+            severity: zf_contracts::model::IncidentSeverity::Medium,
+            summary: format!("节点 `{actor}` 触发上下文重置（trigger={trigger}）"),
+            evidence_json: serde_json::json!({
+                "trigger": trigger,
+                "checkpoint_id": cp.checkpoint_id,
+                "cleared_sessions": cleared_sessions,
+            }),
+            ..Default::default()
+        });
 
         Ok(ContextResetOutcome {
             checkpoint: cp,
@@ -5166,6 +5283,18 @@ impl WorkflowEngine {
                         &msg,
                         &crate::doom_loop::DoomLoopConfig::default(),
                     );
+                    let _ = self.record_incident(zf_contracts::model::IncidentRecord {
+                        flow_id: flow_id.to_string(),
+                        node_key: Some(node_key.to_string()),
+                        category: zf_contracts::model::IncidentCategory::ProtocolMistake,
+                        code: "finish_gate_failed".into(),
+                        severity: zf_contracts::model::IncidentSeverity::Medium,
+                        summary: msg.chars().take(400).collect(),
+                        evidence_json: serde_json::json!({
+                            "verifier_report_path": rep.relative_path,
+                        }),
+                        ..Default::default()
+                    });
                     return Err(EngineError::CheckFailed {
                         message: msg,
                         check: Box::new(deliverable_check),
@@ -5885,6 +6014,10 @@ impl WorkflowEngine {
 
     pub fn workspace_root(&self) -> &PathBuf {
         &self.workspace_root
+    }
+
+    pub fn workspace_id(&self) -> &str {
+        &self.workspace_id
     }
 }
 

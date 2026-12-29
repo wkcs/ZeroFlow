@@ -434,6 +434,11 @@ CREATE TABLE IF NOT EXISTS dev_trace_spans (
     output_summary TEXT,
     error_message TEXT,
     evidence_json TEXT NOT NULL DEFAULT '{}',
+    template_version TEXT,
+    active_lesson_ids_json TEXT NOT NULL DEFAULT '[]',
+    prompt_blob_hash TEXT,
+    user_prompt_blob_hash TEXT,
+    error_fingerprint TEXT,
     started_at TEXT NOT NULL,
     ended_at TEXT NOT NULL,
     FOREIGN KEY(flow_id) REFERENCES flows(flow_id) ON DELETE CASCADE
@@ -441,6 +446,63 @@ CREATE TABLE IF NOT EXISTS dev_trace_spans (
 
 CREATE INDEX IF NOT EXISTS idx_dev_trace_spans_flow ON dev_trace_spans(flow_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_dev_trace_spans_node ON dev_trace_spans(flow_id, node_key, span_kind);
+
+CREATE TABLE IF NOT EXISTS incidents (
+    incident_id      TEXT PRIMARY KEY,
+    flow_id          TEXT NOT NULL,
+    workspace_id     TEXT NOT NULL,
+    workflow_id      TEXT NOT NULL,
+    node_key         TEXT,
+    span_id          TEXT,
+    artifact_key     TEXT,
+    artifact_version INTEGER,
+    category         TEXT NOT NULL,
+    code             TEXT NOT NULL,
+    severity         TEXT NOT NULL,
+    summary          TEXT NOT NULL,
+    evidence_json    TEXT NOT NULL DEFAULT '{}',
+    model_id         TEXT,
+    template_version TEXT,
+    overlay_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_at       TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_incidents_agg ON incidents(workspace_id, workflow_id, category, code, created_at);
+CREATE INDEX IF NOT EXISTS idx_incidents_flow ON incidents(flow_id, created_at);
+
+CREATE TABLE IF NOT EXISTS eval_cases (
+    case_id             TEXT PRIMARY KEY,
+    source_incident_id  TEXT,
+    source_artifact_key TEXT,
+    workflow_id         TEXT NOT NULL,
+    node_id             TEXT NOT NULL,
+    title               TEXT NOT NULL,
+    input_blob_hash     TEXT NOT NULL,
+    expected_blob_hash  TEXT,
+    assertions_json     TEXT NOT NULL DEFAULT '{}',
+    active              INTEGER NOT NULL DEFAULT 1,
+    created_at          TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_eval_cases_wf ON eval_cases(workflow_id, active);
+
+CREATE TABLE IF NOT EXISTS evolution_overlays (
+    overlay_id           TEXT PRIMARY KEY,
+    proposal_id          TEXT NOT NULL,
+    target_kind          TEXT NOT NULL,
+    target_ref           TEXT NOT NULL,
+    version              INTEGER NOT NULL,
+    content_blob_hash    TEXT NOT NULL,
+    prev_blob_hash       TEXT,
+    status               TEXT NOT NULL,
+    injected_count       INTEGER NOT NULL DEFAULT 0,
+    target_metric_before TEXT,
+    target_metric_after  TEXT,
+    activated_at         TEXT,
+    updated_at           TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_evolution_overlays_status ON evolution_overlays(status, target_kind);
 
 CREATE TABLE IF NOT EXISTS rsi_proposals (
     proposal_id TEXT PRIMARY KEY,

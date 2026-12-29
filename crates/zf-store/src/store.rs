@@ -13,9 +13,10 @@ use zf_contracts::dsl::OutputPortSpec;
 use zf_contracts::model::{
     ApprovalKind, ApprovalPayload, ApprovalStatus, ApprovalVerdict, ArtifactLineageRef,
     ArtifactType, ArtifactVersionMeta, CommentSeverity, ContextCheckpointRecord, DevTraceSpan,
-    DiffSide, FlowEvent, FlowLedgerEntry, InlineComment, InlineCommentThread, LedgerEntryKind,
-    NextRecommendedAction, NodeMetricRecord, NotificationChannelKind, NotificationChannelRecord,
-    RsiProposalRecord, ThreadStatus,
+    DiffSide, EvalCaseRecord, EvolutionOverlayRecord, FlowEvent, FlowLedgerEntry,
+    IncidentCategory, IncidentRecord, IncidentSeverity, InlineComment, InlineCommentThread,
+    LedgerEntryKind, NextRecommendedAction, NodeMetricRecord, NotificationChannelKind,
+    NotificationChannelRecord, OverlayStatus, RsiProposalRecord, ThreadStatus,
 };
 
 use crate::render::{
@@ -484,6 +485,7 @@ impl Store {
         ensure_node_columns(&conn)?;
         ensure_flow_columns(&conn)?;
         ensure_artifact_version_columns(&conn)?;
+        ensure_dev_trace_span_columns(&conn)?;
         ensure_asset_plugin_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -497,6 +499,7 @@ impl Store {
         ensure_node_columns(&conn)?;
         ensure_flow_columns(&conn)?;
         ensure_artifact_version_columns(&conn)?;
+        ensure_dev_trace_span_columns(&conn)?;
         ensure_asset_plugin_columns(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -3759,8 +3762,10 @@ impl Store {
             "INSERT OR REPLACE INTO dev_trace_spans (
                 span_id, flow_id, node_key, agent_run_id, attempt, span_kind, name, status,
                 runtime_id, model_id, prompt_hash, skills_json, duration_ms, input_tokens, output_tokens,
-                estimated_cost_usd, input_summary, output_summary, error_message, evidence_json, started_at, ended_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                estimated_cost_usd, input_summary, output_summary, error_message, evidence_json,
+                template_version, active_lesson_ids_json, prompt_blob_hash, user_prompt_blob_hash,
+                error_fingerprint, started_at, ended_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
             params![
                 span.span_id,
                 span.flow_id,
@@ -3782,6 +3787,11 @@ impl Store {
                 span.output_summary,
                 span.error_message,
                 serde_json::to_string(&span.evidence_json)?,
+                span.template_version,
+                serde_json::to_string(&span.active_lesson_ids)?,
+                span.prompt_blob_hash,
+                span.user_prompt_blob_hash,
+                span.error_fingerprint,
                 span.started_at,
                 span.ended_at,
             ],
@@ -3802,12 +3812,17 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT span_id, flow_id, node_key, agent_run_id, attempt, span_kind, name, status,
                     runtime_id, model_id, prompt_hash, skills_json, duration_ms, input_tokens, output_tokens,
-                    estimated_cost_usd, input_summary, output_summary, error_message, evidence_json, started_at, ended_at
+                    estimated_cost_usd, input_summary, output_summary, error_message, evidence_json,
+                    template_version, active_lesson_ids_json, prompt_blob_hash, user_prompt_blob_hash,
+                    error_fingerprint, started_at, ended_at
              FROM dev_trace_spans WHERE flow_id = ?1 ORDER BY started_at ASC, rowid ASC",
         )?;
         let rows = stmt.query_map(params![flow_id], |row| {
             let skills_s: String = row.get(11)?;
             let ev_s: String = row.get(19)?;
+            let lessons_s: String = row
+                .get::<_, Option<String>>(21)?
+                .unwrap_or_else(|| "[]".into());
             Ok((
                 DevTraceSpan {
                     span_id: row.get(0)?,
@@ -3830,8 +3845,13 @@ impl Store {
                     output_summary: row.get(17)?,
                     error_message: row.get(18)?,
                     evidence_json: serde_json::Value::Null,
-                    started_at: row.get(20)?,
-                    ended_at: row.get(21)?,
+                    template_version: row.get(20)?,
+                    active_lesson_ids: serde_json::from_str(&lessons_s).unwrap_or_default(),
+                    prompt_blob_hash: row.get(22)?,
+                    user_prompt_blob_hash: row.get(23)?,
+                    error_fingerprint: row.get(24)?,
+                    started_at: row.get(25)?,
+                    ended_at: row.get(26)?,
                 },
                 skills_s,
                 ev_s,
@@ -3862,6 +3882,349 @@ impl Store {
         let start = offset.min(filtered.len());
         let end = (start + limit.max(1)).min(filtered.len());
         Ok(filtered[start..end].to_vec())
+    }
+
+    /// 写入一条统一错因与问题账本记录。
+    pub fn insert_incident(&self, inc: &IncidentRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO incidents (
+                incident_id, flow_id, workspace_id, workflow_id, node_key, span_id, artifact_key,
+                artifact_version, category, code, severity, summary, evidence_json, model_id,
+                template_version, overlay_ids_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                inc.incident_id,
+                inc.flow_id,
+                inc.workspace_id,
+                inc.workflow_id,
+                inc.node_key,
+                inc.span_id,
+                inc.artifact_key,
+                inc.artifact_version.map(|v| v as i64),
+                inc.category.as_str(),
+                inc.code,
+                inc.severity.as_str(),
+                inc.summary,
+                serde_json::to_string(&inc.evidence_json)?,
+                inc.model_id,
+                inc.template_version,
+                serde_json::to_string(&inc.overlay_ids)?,
+                inc.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_incident(&self, incident_id: &str) -> Result<IncidentRecord, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT incident_id, flow_id, workspace_id, workflow_id, node_key, span_id, artifact_key,
+                    artifact_version, category, code, severity, summary, evidence_json, model_id,
+                    template_version, overlay_ids_json, created_at
+             FROM incidents WHERE incident_id = ?1",
+            params![incident_id],
+            Self::map_incident_row,
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("incident:{incident_id}")))
+    }
+
+    pub fn list_incidents(
+        &self,
+        workspace_id: Option<&str>,
+        flow_id: Option<&str>,
+        workflow_id: Option<&str>,
+        category: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<IncidentRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT incident_id, flow_id, workspace_id, workflow_id, node_key, span_id, artifact_key,
+                    artifact_version, category, code, severity, summary, evidence_json, model_id,
+                    template_version, overlay_ids_json, created_at
+             FROM incidents ORDER BY created_at DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map([], Self::map_incident_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let inc = r?;
+            if workspace_id.is_some_and(|w| inc.workspace_id != w) {
+                continue;
+            }
+            if flow_id.is_some_and(|f| inc.flow_id != f) {
+                continue;
+            }
+            if workflow_id.is_some_and(|wf| inc.workflow_id != wf) {
+                continue;
+            }
+            if category.is_some_and(|c| inc.category.as_str() != c) {
+                continue;
+            }
+            out.push(inc);
+            if limit.is_some_and(|lim| out.len() >= lim) {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn map_incident_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IncidentRecord> {
+        let cat_s: String = row.get(8)?;
+        let sev_s: String = row.get(10)?;
+        let ev_s: String = row.get(12)?;
+        let ov_s: String = row.get(15)?;
+        Ok(IncidentRecord {
+            incident_id: row.get(0)?,
+            flow_id: row.get(1)?,
+            workspace_id: row.get(2)?,
+            workflow_id: row.get(3)?,
+            node_key: row.get(4)?,
+            span_id: row.get(5)?,
+            artifact_key: row.get(6)?,
+            artifact_version: row.get::<_, Option<i64>>(7)?.map(|v| v as u32),
+            category: IncidentCategory::parse_lossy(&cat_s),
+            code: row.get(9)?,
+            severity: IncidentSeverity::parse_lossy(&sev_s),
+            summary: row.get(11)?,
+            evidence_json: serde_json::from_str(&ev_s).unwrap_or_else(|_| serde_json::json!({})),
+            model_id: row.get(13)?,
+            template_version: row.get(14)?,
+            overlay_ids: serde_json::from_str(&ov_s).unwrap_or_default(),
+            created_at: row.get(16)?,
+        })
+    }
+
+    /// 写入或更新一条回归评估用例。
+    pub fn upsert_eval_case(&self, ec: &EvalCaseRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO eval_cases (
+                case_id, source_incident_id, source_artifact_key, workflow_id, node_id, title,
+                input_blob_hash, expected_blob_hash, assertions_json, active, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                ec.case_id,
+                ec.source_incident_id,
+                ec.source_artifact_key,
+                ec.workflow_id,
+                ec.node_id,
+                ec.title,
+                ec.input_blob_hash,
+                ec.expected_blob_hash,
+                serde_json::to_string(&ec.assertions)?,
+                if ec.active { 1i64 } else { 0i64 },
+                ec.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_eval_case(&self, case_id: &str) -> Result<EvalCaseRecord, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT case_id, source_incident_id, source_artifact_key, workflow_id, node_id, title,
+                    input_blob_hash, expected_blob_hash, assertions_json, active, created_at
+             FROM eval_cases WHERE case_id = ?1",
+            params![case_id],
+            Self::map_eval_case_row,
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("eval_case:{case_id}")))
+    }
+
+    pub fn list_eval_cases(
+        &self,
+        workflow_id: Option<&str>,
+        active_only: bool,
+    ) -> Result<Vec<EvalCaseRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT case_id, source_incident_id, source_artifact_key, workflow_id, node_id, title,
+                    input_blob_hash, expected_blob_hash, assertions_json, active, created_at
+             FROM eval_cases ORDER BY created_at DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map([], Self::map_eval_case_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let ec = r?;
+            if workflow_id.is_some_and(|w| ec.workflow_id != w) {
+                continue;
+            }
+            if active_only && !ec.active {
+                continue;
+            }
+            out.push(ec);
+        }
+        Ok(out)
+    }
+
+    fn map_eval_case_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvalCaseRecord> {
+        let assertions_s: String = row.get(8)?;
+        let active_i: i64 = row.get(9)?;
+        Ok(EvalCaseRecord {
+            case_id: row.get(0)?,
+            source_incident_id: row.get(1)?,
+            source_artifact_key: row.get(2)?,
+            workflow_id: row.get(3)?,
+            node_id: row.get(4)?,
+            title: row.get(5)?,
+            input_blob_hash: row.get(6)?,
+            expected_blob_hash: row.get(7)?,
+            assertions: serde_json::from_str(&assertions_s)
+                .unwrap_or_else(|_| serde_json::json!({})),
+            active: active_i != 0,
+            created_at: row.get(10)?,
+        })
+    }
+
+    /// 写入或更新一条全靶点演化覆写记录。
+    pub fn upsert_evolution_overlay(&self, ov: &EvolutionOverlayRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO evolution_overlays (
+                overlay_id, proposal_id, target_kind, target_ref, version, content_blob_hash,
+                prev_blob_hash, status, injected_count, target_metric_before, target_metric_after,
+                activated_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(overlay_id) DO UPDATE SET
+               status = excluded.status,
+               injected_count = excluded.injected_count,
+               target_metric_before = excluded.target_metric_before,
+               target_metric_after = excluded.target_metric_after,
+               activated_at = excluded.activated_at,
+               updated_at = excluded.updated_at",
+            params![
+                ov.overlay_id,
+                ov.proposal_id,
+                ov.target_kind,
+                ov.target_ref,
+                ov.version as i64,
+                ov.content_blob_hash,
+                ov.prev_blob_hash,
+                ov.status.as_str(),
+                ov.injected_count as i64,
+                ov.target_metric_before,
+                ov.target_metric_after,
+                ov.activated_at,
+                ov.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_evolution_overlay(
+        &self,
+        overlay_id: &str,
+    ) -> Result<EvolutionOverlayRecord, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT overlay_id, proposal_id, target_kind, target_ref, version, content_blob_hash,
+                    prev_blob_hash, status, injected_count, target_metric_before, target_metric_after,
+                    activated_at, updated_at
+             FROM evolution_overlays WHERE overlay_id = ?1",
+            params![overlay_id],
+            Self::map_overlay_row,
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("evolution_overlay:{overlay_id}")))
+    }
+
+    pub fn get_evolution_overlay_by_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<EvolutionOverlayRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT overlay_id, proposal_id, target_kind, target_ref, version, content_blob_hash,
+                    prev_blob_hash, status, injected_count, target_metric_before, target_metric_after,
+                    activated_at, updated_at
+             FROM evolution_overlays WHERE proposal_id = ?1 ORDER BY version DESC LIMIT 1",
+            params![proposal_id],
+            Self::map_overlay_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_evolution_overlays(
+        &self,
+        status: Option<&str>,
+        target_kind: Option<&str>,
+    ) -> Result<Vec<EvolutionOverlayRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT overlay_id, proposal_id, target_kind, target_ref, version, content_blob_hash,
+                    prev_blob_hash, status, injected_count, target_metric_before, target_metric_after,
+                    activated_at, updated_at
+             FROM evolution_overlays ORDER BY updated_at DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map([], Self::map_overlay_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let ov = r?;
+            if status.is_some_and(|s| ov.status.as_str() != s) {
+                continue;
+            }
+            if target_kind.is_some_and(|k| ov.target_kind != k) {
+                continue;
+            }
+            out.push(ov);
+        }
+        Ok(out)
+    }
+
+    pub fn increment_overlay_injected_counts(
+        &self,
+        overlay_ids: &[String],
+    ) -> Result<usize, StoreError> {
+        if overlay_ids.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let mut updated = 0usize;
+        for oid in overlay_ids {
+            updated += conn.execute(
+                "UPDATE evolution_overlays SET injected_count = injected_count + 1, updated_at = ?2 WHERE overlay_id = ?1",
+                params![oid, now],
+            )?;
+        }
+        Ok(updated)
+    }
+
+    pub fn next_overlay_version(
+        &self,
+        target_kind: &str,
+        target_ref: &str,
+    ) -> Result<u32, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let max_v: Option<i64> = conn
+            .query_row(
+                "SELECT MAX(version) FROM evolution_overlays WHERE target_kind = ?1 AND target_ref = ?2",
+                params![target_kind, target_ref],
+                |row| row.get(0),
+            )?;
+        Ok(max_v.unwrap_or(0) as u32 + 1)
+    }
+
+    fn map_overlay_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvolutionOverlayRecord> {
+        let status_s: String = row.get(7)?;
+        Ok(EvolutionOverlayRecord {
+            overlay_id: row.get(0)?,
+            proposal_id: row.get(1)?,
+            target_kind: row.get(2)?,
+            target_ref: row.get(3)?,
+            version: row.get::<_, i64>(4)?.max(1) as u32,
+            content_blob_hash: row.get(5)?,
+            prev_blob_hash: row.get(6)?,
+            status: OverlayStatus::parse_lossy(&status_s),
+            injected_count: row.get::<_, i64>(8)?.max(0) as u64,
+            target_metric_before: row.get(9)?,
+            target_metric_after: row.get(10)?,
+            activated_at: row.get(11)?,
+            updated_at: row.get(12)?,
+        })
     }
 
     pub fn upsert_rsi_proposal(&self, p: &RsiProposalRecord) -> Result<(), StoreError> {
@@ -4267,6 +4630,26 @@ fn ensure_artifact_version_columns(conn: &Connection) -> Result<(), StoreError> 
         ("model_id", "ALTER TABLE artifact_versions ADD COLUMN model_id TEXT"),
         ("active_lesson_ids_json", "ALTER TABLE artifact_versions ADD COLUMN active_lesson_ids_json TEXT NOT NULL DEFAULT '[]'"),
         ("stale", "ALTER TABLE artifact_versions ADD COLUMN stale INTEGER NOT NULL DEFAULT 0"),
+    ];
+    for (col_name, sql) in migrations {
+        if !cols.iter().any(|c| c == col_name) {
+            conn.execute(sql, [])?;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_dev_trace_span_columns(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(dev_trace_spans)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let migrations = [
+        ("template_version", "ALTER TABLE dev_trace_spans ADD COLUMN template_version TEXT"),
+        ("active_lesson_ids_json", "ALTER TABLE dev_trace_spans ADD COLUMN active_lesson_ids_json TEXT NOT NULL DEFAULT '[]'"),
+        ("prompt_blob_hash", "ALTER TABLE dev_trace_spans ADD COLUMN prompt_blob_hash TEXT"),
+        ("user_prompt_blob_hash", "ALTER TABLE dev_trace_spans ADD COLUMN user_prompt_blob_hash TEXT"),
+        ("error_fingerprint", "ALTER TABLE dev_trace_spans ADD COLUMN error_fingerprint TEXT"),
     ];
     for (col_name, sql) in migrations {
         if !cols.iter().any(|c| c == col_name) {

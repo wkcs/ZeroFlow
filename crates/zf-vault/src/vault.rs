@@ -12,7 +12,7 @@ use zf_contracts::dsl::{find_node_spec, ArtifactSpec, NodeKind, NodeSpec, Workfl
 use zf_contracts::ipc::RecallLevel;
 use zf_contracts::model::{
     ArtifactLineageRef, ArtifactType, CommentSeverity, DevTraceSpan, HandoffPacket,
-    HandoffSignalKind, InlineCommentThread, ThreadStatus,
+    HandoffSignalKind, IncidentRecord, InlineCommentThread, ThreadStatus,
 };
 use zf_contracts::verifier::{
     detect_stale_verification_artifacts, ArtifactDigestRef, NodeVerificationDeliverable,
@@ -1900,6 +1900,119 @@ impl ArtifactVault {
         current_digests: &BTreeMap<String, ArtifactDigestRef>,
     ) -> Vec<String> {
         detect_stale_verification_artifacts(report, current_digests)
+    }
+
+    // ────────────── v7.0 Phase 4 内容寻址黑匣子（Blob Store）与审计镜像 ──────────────
+
+    /// 返回内容寻址去重对象库根目录（优先宿主真相目录 `truth_root/blobs`，回退 `.zeroflow/blobs`）。
+    pub fn blobs_dir(&self) -> PathBuf {
+        match &self.truth_root {
+            Some(tr) => tr.join("blobs"),
+            None => self.workspace_root.join(".zeroflow").join("blobs"),
+        }
+    }
+
+    fn validate_blob_hash(hash: &str) -> Result<&str, VaultError> {
+        let clean = hash.trim();
+        if clean.is_empty()
+            || clean.len() > 128
+            || !clean.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(VaultError::Validation(format!("非法 Blob 哈希 `{hash}`")));
+        }
+        Ok(clean)
+    }
+
+    /// 写入内容寻址去重对象（原子 `.tmp` + `rename`，已存在则直接返回哈希）。
+    pub fn put_blob(&self, data: &[u8]) -> Result<String, VaultError> {
+        let hash = blake3::hash(data).to_hex().to_string();
+        let dir = self.blobs_dir();
+        fs::create_dir_all(&dir)?;
+        let target = dir.join(&hash);
+        if target.is_file() {
+            return Ok(hash);
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = dir.join(format!("{hash}.{}.{nanos}.tmp", std::process::id()));
+        fs::write(&tmp, data)?;
+        fs::rename(&tmp, &target)?;
+        Ok(hash)
+    }
+
+    /// 读取指定哈希的原始字节内容。
+    pub fn get_blob(&self, hash: &str) -> Result<Vec<u8>, VaultError> {
+        let clean = Self::validate_blob_hash(hash)?;
+        let path = self.blobs_dir().join(clean);
+        Ok(fs::read(&path)?)
+    }
+
+    /// 读取指定哈希的 UTF-8 文本内容。
+    pub fn get_blob_utf8(&self, hash: &str) -> Result<String, VaultError> {
+        let bytes = self.get_blob(hash)?;
+        String::from_utf8(bytes).map_err(|e| VaultError::Validation(format!("Blob 非 UTF-8: {e}")))
+    }
+
+    /// 判断指定哈希对象是否已存在于黑匣子对象库。
+    pub fn has_blob(&self, hash: &str) -> bool {
+        Self::validate_blob_hash(hash)
+            .ok()
+            .is_some_and(|h| self.blobs_dir().join(h).is_file())
+    }
+
+    /// 追加一条黑匣子清单行至 `<flow_dir>/.zf-audit/manifest.jsonl`。
+    pub fn append_audit_manifest_line(
+        &self,
+        flow_id: &str,
+        entry: &serde_json::Value,
+    ) -> Result<(), VaultError> {
+        self.append_audit_jsonl(flow_id, "manifest.jsonl", entry)
+    }
+
+    /// 追加一条统一错因账本记录至 `<flow_dir>/.zf-audit/incidents.jsonl`。
+    pub fn append_audit_incident_line(
+        &self,
+        flow_id: &str,
+        inc: &IncidentRecord,
+    ) -> Result<(), VaultError> {
+        let val = serde_json::to_value(inc)
+            .map_err(|e| VaultError::Validation(format!("序列化 Incident 失败: {e}")))?;
+        self.append_audit_jsonl(flow_id, "incidents.jsonl", &val)
+    }
+
+    fn append_audit_jsonl(
+        &self,
+        flow_id: &str,
+        filename: &str,
+        val: &serde_json::Value,
+    ) -> Result<(), VaultError> {
+        use std::io::Write;
+        let line = format!(
+            "{}\n",
+            serde_json::to_string(val)
+                .map_err(|e| VaultError::Validation(format!("序列化审计 JSONL 失败: {e}")))?
+        );
+        let audit_dir = self.truth_flow_dir(flow_id).join(".zf-audit");
+        fs::create_dir_all(&audit_dir)?;
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(audit_dir.join(filename))?;
+        f.write_all(line.as_bytes())?;
+        if self.truth_root.is_some() {
+            let mirror_dir = self.flow_dir(flow_id).join(".zf-audit");
+            let _ = fs::create_dir_all(&mirror_dir);
+            if let Ok(mut mf) = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(mirror_dir.join(filename))
+            {
+                let _ = mf.write_all(line.as_bytes());
+            }
+        }
+        Ok(())
     }
 
     /// 打包并归档指定工作流目录（含 `flow.yaml`、`README.md`、`RESUME.md`、`events.jsonl` 与全部交付件/版本快照）
