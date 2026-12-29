@@ -11015,17 +11015,6 @@ fn format_bytes_human(bytes: u64) -> String {
 }
 
 #[cfg(test)]
-fn is_session_boundary_item(item: &TranscriptItemRecord) -> bool {
-    if item.metadata_json.is_empty() || item.metadata_json == "{}" {
-        return false;
-    }
-    serde_json::from_str::<serde_json::Value>(&item.metadata_json)
-        .ok()
-        .and_then(|v| v.get("session_boundary").and_then(|b| b.as_bool()))
-        == Some(true)
-}
-
-#[cfg(test)]
 fn slice_history_after_session_boundary(
     items: Vec<TranscriptItemRecord>,
     limit: usize,
