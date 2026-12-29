@@ -1694,7 +1694,7 @@ export function FlowTopologyGraph({
       }
     }
 
-    const resolvedLabelPos = resolveEdgeLabelPositions(labelBoxes);
+    const resolvedLabelPos = resolveEdgeLabelPositions(labelBoxes, outerObstacles);
 
     // 计算当前悬停 1 跳焦点高亮状态
     const focusSets = computeFocusSets(

@@ -952,7 +952,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             }
           }
 
-          const resolvedLabelPos = resolveEdgeLabelPositions(labelBoxes);
+          const resolvedLabelPos = resolveEdgeLabelPositions(labelBoxes, obstacles);
 
           const rfEdges: Edge<StudioFlowEdgeData>[] = validScopeEdges.map((e) => {
             const srcNode = byId.get(e.source)!;
@@ -1223,7 +1223,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
             }
           }
         }
-        const resolvedLabelPos = resolveEdgeLabelPositions(labelBoxes);
+        const resolvedLabelPos = resolveEdgeLabelPositions(labelBoxes, obstacles);
 
         setEdges((prev) =>
           prev.map((edge) => {

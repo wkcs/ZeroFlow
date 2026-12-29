@@ -364,41 +364,172 @@ export function buildFallbackEdgeRoute(params: FallbackRouteParams): EdgeRoute {
   return { points, labelPos: { x: detourX, y: (outY + inY) / 2 } };
 }
 
-/** 贪心检测并错开相互重叠的边标签胶囊。 */
+/** 将折线首末点吸附到真实 Handle 圆心，并保持首末正交段对齐。 */
+export function snapOrthogonalRouteEndpoints(
+  rawPoints: Point[],
+  sourcePos: Point,
+  targetPos: Point,
+  direction: LayoutDirection
+): Point[] {
+  const pts = rawPoints.map((p) => ({ x: p.x, y: p.y }));
+  if (pts.length === 0) return [sourcePos, targetPos];
+  if (pts.length === 1) return [sourcePos, targetPos];
+  if (pts.length === 2) {
+    if (direction === "LR") {
+      if (Math.abs(sourcePos.y - targetPos.y) <= 3) {
+        return [sourcePos, targetPos];
+      }
+      const midX = Math.round((sourcePos.x + targetPos.x) / 2);
+      return [
+        sourcePos,
+        { x: midX, y: sourcePos.y },
+        { x: midX, y: targetPos.y },
+        targetPos,
+      ];
+    }
+    if (Math.abs(sourcePos.x - targetPos.x) <= 3) {
+      return [sourcePos, targetPos];
+    }
+    const midY = Math.round((sourcePos.y + targetPos.y) / 2);
+    return [
+      sourcePos,
+      { x: sourcePos.x, y: midY },
+      { x: targetPos.x, y: midY },
+      targetPos,
+    ];
+  }
+
+  const origFirst = pts[0];
+  const origSecond = pts[1];
+  const firstIsVertical = Math.abs(origFirst.x - origSecond.x) <= Math.abs(origFirst.y - origSecond.y);
+  pts[0] = { x: sourcePos.x, y: sourcePos.y };
+  if (direction === "TB" ? firstIsVertical : !firstIsVertical) {
+    if (direction === "TB") {
+      pts[1] = { x: sourcePos.x, y: origSecond.y };
+    } else {
+      pts[1] = { x: origSecond.x, y: sourcePos.y };
+    }
+  } else {
+    if (direction === "TB") {
+      pts.splice(1, 0, { x: sourcePos.x, y: origFirst.y });
+    } else {
+      pts.splice(1, 0, { x: origFirst.x, y: sourcePos.y });
+    }
+  }
+
+  const lastIdx = pts.length - 1;
+  const origLast = pts[lastIdx];
+  const origPrev = pts[lastIdx - 1];
+  const lastIsVertical = Math.abs(origLast.x - origPrev.x) <= Math.abs(origLast.y - origPrev.y);
+  pts[lastIdx] = { x: targetPos.x, y: targetPos.y };
+  if (direction === "TB" ? lastIsVertical : !lastIsVertical) {
+    if (direction === "TB") {
+      pts[lastIdx - 1] = { x: targetPos.x, y: origPrev.y };
+    } else {
+      pts[lastIdx - 1] = { x: origPrev.x, y: targetPos.y };
+    }
+  } else {
+    if (direction === "TB") {
+      pts.splice(lastIdx, 0, { x: targetPos.x, y: origLast.y });
+    } else {
+      pts.splice(lastIdx, 0, { x: origLast.x, y: targetPos.y });
+    }
+  }
+
+  return dedupeAndSimplify(pts);
+}
+
+/** 贪心检测并错开相互重叠或压盖节点矩形的边标签胶囊。 */
 export function resolveEdgeLabelPositions(
-  labels: EdgeLabelBox[]
+  labels: EdgeLabelBox[],
+  obstacles: NodeRect[] = []
 ): Record<string, Point> {
   const placed: Array<{ x: number; y: number; w: number; h: number }> = [];
   const result: Record<string, Point> = {};
 
-  const overlaps = (
+  const overlapsBox = (
     a: { x: number; y: number; w: number; h: number },
     b: { x: number; y: number; w: number; h: number }
   ): boolean =>
     Math.abs(a.x - b.x) < (a.w + b.w) / 2 + 6 &&
     Math.abs(a.y - b.y) < (a.h + b.h) / 2 + 4;
 
+  const hitsObstacle = (box: { x: number; y: number; w: number; h: number }): boolean => {
+    const pad = 8;
+    const bx1 = box.x - box.w / 2;
+    const by1 = box.y - box.h / 2;
+    const bx2 = box.x + box.w / 2;
+    const by2 = box.y + box.h / 2;
+    return obstacles.some(
+      (r) =>
+        bx1 < r.x + r.width + pad &&
+        bx2 > r.x - pad &&
+        by1 < r.y + r.height + pad &&
+        by2 > r.y - pad
+    );
+  };
+
   const sorted = [...labels].sort((a, b) => a.y - b.y || a.x - b.x || a.id.localeCompare(b.id));
   for (const lb of sorted) {
     const w = Math.max(44, lb.text.length * 11 + 18);
     const h = 22;
-    const cx = lb.x;
-    let cy = lb.y;
+    let bestX = lb.x;
+    let bestY = lb.y;
+    let found = false;
 
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const box = { x: cx, y: cy, w, h };
-      if (!placed.some((p) => overlaps(box, p))) {
-        placed.push(box);
+    const initialBox = { x: lb.x, y: lb.y, w, h };
+    if (!placed.some((p) => overlapsBox(initialBox, p)) && !hitsObstacle(initialBox)) {
+      placed.push(initialBox);
+      result[lb.id] = { x: Math.round(lb.x), y: Math.round(lb.y) };
+      continue;
+    }
+
+    // 优先沿垂直方向错开；若仍撞节点，则尝试左右外侧偏移
+    const offsets: Point[] = [];
+    for (let ring = 1; ring <= 4; ring++) {
+      const dy = ring * 26;
+      const dx = ring * Math.max(36, Math.round(w / 2));
+      offsets.push(
+        { x: 0, y: dy },
+        { x: 0, y: -dy },
+        { x: -dx, y: 0 },
+        { x: dx, y: 0 },
+        { x: -dx, y: dy },
+        { x: dx, y: dy },
+        { x: -dx, y: -dy },
+        { x: dx, y: -dy }
+      );
+    }
+
+    for (const off of offsets) {
+      const cand = { x: lb.x + off.x, y: lb.y + off.y, w, h };
+      if (!placed.some((p) => overlapsBox(cand, p)) && !hitsObstacle(cand)) {
+        bestX = cand.x;
+        bestY = cand.y;
+        placed.push(cand);
+        found = true;
         break;
       }
-      const step = Math.ceil((attempt + 1) / 2) * 26;
-      const sign = attempt % 2 === 0 ? 1 : -1;
-      cy = lb.y + sign * step;
-      if (attempt === 7) {
-        placed.push({ x: cx, y: cy, w, h });
+    }
+
+    if (!found) {
+      // 兜底至少避开其他已放置标签
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const step = Math.ceil((attempt + 1) / 2) * 26;
+        const sign = attempt % 2 === 0 ? 1 : -1;
+        const cand = { x: lb.x, y: lb.y + sign * step, w, h };
+        if (!placed.some((p) => overlapsBox(cand, p))) {
+          bestX = cand.x;
+          bestY = cand.y;
+          placed.push(cand);
+          break;
+        }
+        if (attempt === 7) {
+          placed.push(cand);
+        }
       }
     }
-    result[lb.id] = { x: Math.round(cx), y: Math.round(cy) };
+    result[lb.id] = { x: Math.round(bestX), y: Math.round(bestY) };
   }
   return result;
 }

@@ -495,7 +495,7 @@ function WorkflowPreviewCanvasInner({
       }
     }
 
-    const resolvedLabelPos = resolveEdgeLabelPositions(labelBoxes);
+    const resolvedLabelPos = resolveEdgeLabelPositions(labelBoxes, obstacles);
 
     const nextEdges: Edge<StudioFlowEdgeData>[] = validScopeEdges.map((e) => {
       const srcNode = byId.get(e.source)!;

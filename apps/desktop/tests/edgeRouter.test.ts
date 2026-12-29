@@ -7,6 +7,7 @@ import {
   computeFocusSets,
   midpointOfPolyline,
   resolveEdgeLabelPositions,
+  snapOrthogonalRouteEndpoints,
 } from "../src/components/studio/canvas/edgeRouter";
 import type { NodeRect } from "../src/components/studio/canvas/types";
 
@@ -199,5 +200,43 @@ describe("edgeRouter", () => {
     expect(noFocus.hasFocus).toBe(false);
     expect(noFocus.activeNodes.size).toBe(0);
     expect(noFocus.activeEdges.size).toBe(0);
+  });
+
+  test("snapOrthogonalRouteEndpoints 将首末点精准吸附到真实 Handle 圆心并保持正交", () => {
+    const snapped = snapOrthogonalRouteEndpoints(
+      [
+        { x: 100, y: 120 },
+        { x: 100, y: 180 },
+        { x: 260, y: 180 },
+        { x: 260, y: 240 },
+      ],
+      { x: 108, y: 110 },
+      { x: 252, y: 248 },
+      "TB"
+    );
+    expect(snapped[0]).toEqual({ x: 108, y: 110 });
+    expect(snapped[snapped.length - 1]).toEqual({ x: 252, y: 248 });
+    for (let i = 0; i < snapped.length - 1; i++) {
+      const a = snapped[i];
+      const b = snapped[i + 1];
+      expect(Math.abs(a.x - b.x) < 0.5 || Math.abs(a.y - b.y) < 0.5).toBe(true);
+    }
+  });
+
+  test("resolveEdgeLabelPositions 自动将压在节点上的标签避让到节点外部", () => {
+    const node: NodeRect = { id: "brainstorm", x: 100, y: 100, width: 228, height: 134 };
+    const placed = resolveEdgeLabelPositions(
+      [{ id: "self", x: 120, y: 130, text: "自我澄清返工" }],
+      [node]
+    );
+    const p = placed.self;
+    const halfW = (6 * 11 + 18) / 2;
+    const halfH = 11;
+    const stillOverlaps =
+      p.x - halfW < node.x + node.width &&
+      p.x + halfW > node.x &&
+      p.y - halfH < node.y + node.height &&
+      p.y + halfH > node.y;
+    expect(stillOverlaps).toBe(false);
   });
 });

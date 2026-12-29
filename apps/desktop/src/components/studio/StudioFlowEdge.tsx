@@ -12,6 +12,7 @@ import {
   buildFallbackEdgeRoute,
   buildRoundedOrthogonalPath,
   midpointOfPolyline,
+  snapOrthogonalRouteEndpoints,
 } from "./canvas/edgeRouter";
 import type { LayoutDirection, NodeRect, Point } from "./canvas/types";
 
@@ -53,45 +54,67 @@ export const StudioFlowEdge = memo(function StudioFlowEdge({
     data?.direction ??
     (sourcePosition === Position.Left || sourcePosition === Position.Right ? "LR" : "TB");
 
+  const isSelfLoop = source === target;
   let edgePath: string;
   let labelX: number;
   let labelY: number;
 
-  if (Array.isArray(data?.routePoints) && data.routePoints.length >= 2) {
-    // 第一级：复用布局引擎预计算好的正交避障折线
-    edgePath = buildRoundedOrthogonalPath(data.routePoints, 10);
-    const labelPoint = data.labelPos ?? midpointOfPolyline(data.routePoints);
+  const hasValidPrecomputed = (() => {
+    if (isSelfLoop || !Array.isArray(data?.routePoints) || data.routePoints.length < 2) {
+      return false;
+    }
+    const first = data.routePoints[0];
+    const last = data.routePoints[data.routePoints.length - 1];
+    // 偏差过大（如旧版 layout.json 与实际节点尺寸不匹配）时自动回退至实时避障路由
+    return (
+      Math.hypot(first.x - sourceX, first.y - sourceY) <= 48 &&
+      Math.hypot(last.x - targetX, last.y - targetY) <= 48
+    );
+  })();
+
+  if (hasValidPrecomputed && data?.routePoints) {
+    // 第一级：复用预计算正交折线，并将首末点精准吸附到 React Flow 真实 Handle 圆心
+    const snapped = snapOrthogonalRouteEndpoints(
+      data.routePoints,
+      { x: sourceX, y: sourceY },
+      { x: targetX, y: targetY },
+      direction
+    );
+    edgePath = buildRoundedOrthogonalPath(snapped, 10);
+    const labelPoint = data.labelPos ?? midpointOfPolyline(snapped);
     labelX = labelPoint.x;
     labelY = labelPoint.y;
   } else {
-    // 第二级：拖动后或缺少预计算路由时，使用实时避障多轨正交路由器
+    // 第二级：自环、拖动后、偏差过大或缺少预计算路由时，使用实时避障多轨正交路由器
+    const liveRects: NodeRect[] = [
+      ...(srcNode
+        ? [
+            {
+              id: source,
+              x: srcNode.internals.positionAbsolute.x,
+              y: srcNode.internals.positionAbsolute.y,
+              width: srcNode.measured.width ?? 228,
+              height: srcNode.measured.height ?? 134,
+            },
+          ]
+        : []),
+      ...(tgtNode && target !== source
+        ? [
+            {
+              id: target,
+              x: tgtNode.internals.positionAbsolute.x,
+              y: tgtNode.internals.positionAbsolute.y,
+              width: tgtNode.measured.width ?? 228,
+              height: tgtNode.measured.height ?? 134,
+            },
+          ]
+        : []),
+    ];
+    const liveIds = new Set(liveRects.map((r) => r.id));
     const obstacles: NodeRect[] =
       Array.isArray(data?.obstacles) && data.obstacles.length > 0
-        ? data.obstacles
-        : [
-            ...(srcNode
-              ? [
-                  {
-                    id: source,
-                    x: srcNode.internals.positionAbsolute.x,
-                    y: srcNode.internals.positionAbsolute.y,
-                    width: srcNode.measured.width ?? 228,
-                    height: srcNode.measured.height ?? 134,
-                  },
-                ]
-              : []),
-            ...(tgtNode && target !== source
-              ? [
-                  {
-                    id: target,
-                    x: tgtNode.internals.positionAbsolute.x,
-                    y: tgtNode.internals.positionAbsolute.y,
-                    width: tgtNode.measured.width ?? 228,
-                    height: tgtNode.measured.height ?? 134,
-                  },
-                ]
-              : []),
-          ];
+        ? [...data.obstacles.filter((r) => !liveIds.has(r.id)), ...liveRects]
+        : liveRects;
 
     const route = buildFallbackEdgeRoute({
       edgeId: id,
@@ -113,7 +136,6 @@ export const StudioFlowEdge = memo(function StudioFlowEdge({
 
   const labelText = typeof data?.label === "string" ? data.label.trim() : "";
   const tone = data?.tone ?? "next";
-  const isSelfLoop = source === target;
   // 非 error 边（含长边、跨层边与回边）均允许在 hover 或选中时插入节点，仅排除自环
   const canInsert = Boolean(data?.onInsertNodeOnEdge) && tone !== "error" && !isSelfLoop;
 

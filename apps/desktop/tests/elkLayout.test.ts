@@ -150,6 +150,10 @@ describe("computeElkLayout", () => {
     expect(res.positions.start.y).toBeLessThan(res.positions.intake.y);
     expect(res.positions["verify-and-finish"].y).toBeLessThan(res.positions.end.y);
     for (const e of COMPLEX_EDGES) {
+      if (e.source === e.target) {
+        expect(res.edgeRoutes[e.id]).toBeUndefined();
+        continue;
+      }
       const route = res.edgeRoutes[e.id];
       expect(route).toBeDefined();
       assertOrthogonalPoints(route.points);
@@ -179,6 +183,10 @@ describe("computeElkLayout", () => {
     expect(res.positions.start.x).toBeLessThan(res.positions.intake.x);
     expect(res.positions["verify-and-finish"].x).toBeLessThan(res.positions.end.x);
     for (const e of COMPLEX_EDGES) {
+      if (e.source === e.target) {
+        expect(res.edgeRoutes[e.id]).toBeUndefined();
+        continue;
+      }
       const route = res.edgeRoutes[e.id];
       expect(route).toBeDefined();
       assertOrthogonalPoints(route.points);
@@ -188,5 +196,31 @@ describe("computeElkLayout", () => {
   test("空节点集合直接返回空结果", async () => {
     const res = await computeElkLayout([], [], { direction: "TB" });
     expect(res).toEqual({ positions: {}, edgeRoutes: {}, direction: "TB" });
+  });
+
+  test("TB 模式下多出口节点从左到右严格正序且零悬空", async () => {
+    const measured: Record<string, { width: number; height: number }> = {
+      start: { width: 88, height: 34 },
+      end: { width: 88, height: 34 },
+      intake: { width: 388, height: 140 },
+    };
+    const res = await computeElkLayout(COMPLEX_NODES, COMPLEX_EDGES, {
+      direction: "TB",
+      measuredSizes: measured,
+    });
+    const intakeBottom = res.positions.intake.y + 140;
+    const featureStart = res.edgeRoutes.e2.points[0];
+    const bugfixStart = res.edgeRoutes.e3.points[0];
+    const quickStart = res.edgeRoutes.e4.points[0];
+
+    // 出口顺序 feature -> bugfix -> quick 必须严格从左到右递增
+    expect(featureStart.x).toBeLessThan(bugfixStart.x);
+    expect(bugfixStart.x).toBeLessThan(quickStart.x);
+    // 起点 y 必须精准贴合节点底边（零悬空）
+    expect(featureStart.y).toBe(intakeBottom);
+    expect(bugfixStart.y).toBe(intakeBottom);
+    expect(quickStart.y).toBe(intakeBottom);
+    // 自环边不写入预计算 routePoints，交由专用外绕回路绘制
+    expect(res.edgeRoutes.e6).toBeUndefined();
   });
 });
