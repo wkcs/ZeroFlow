@@ -41,10 +41,17 @@ import {
   resolveAgentProfile,
   type ArtifactRefOption,
   type ArtifactType,
+  type IsolationMode,
   type JoinPolicy,
+  type NodeGate,
+  type OrchestrationMode,
+  type ShellMode,
+  type StudioConsumeSpec,
   type StudioEdgeData,
   type StudioNodeData,
+  type StudioVerifierSpec,
   type WorktreeMode,
+  type WriteScope,
 } from "./studioModel";
 import { StudioSection } from "./StudioSection";
 
@@ -296,7 +303,11 @@ export function NodeInspectorPanel({
     (node.worktree && node.worktree !== "inherit" ? 1 : 0) +
     (node.join_policy && node.join_policy !== "all_success" ? 1 : 0) +
     (onFailureEnabled ? 1 : 0) +
-    (outputs.length > 1 ? 1 : 0);
+    (outputs.length > 1 ? 1 : 0) +
+    (node.gate === "orchestrator" ? 1 : 0) +
+    (node.capabilities ? 1 : 0) +
+    (node.consumes?.length ? 1 : 0) +
+    (node.verify?.length ? 1 : 0);
 
   const toggleReviewArtifact = (name: string) => {
     if (readOnly) return;
@@ -535,6 +546,37 @@ export function NodeInspectorPanel({
               ) : undefined
             }
           >
+            {isWorkflow && (
+              <Field
+                label="子工作流执行模式"
+                hint="可独立覆写此子图的调度方式，默认为继承顶层"
+              >
+                <Select
+                  aria-label="子工作流执行模式"
+                  value={node.orchestration_mode ?? node.workflow?.orchestration_mode ?? ""}
+                  disabled={readOnly}
+                  onChange={(e) => {
+                    const val = e.target.value as OrchestrationMode | "";
+                    onMutateNode((t) => {
+                      if (val) {
+                        t.orchestration_mode = val;
+                        t.workflow = t.workflow ?? createDefaultSubWorkflow(t.order || 1);
+                        t.workflow.orchestration_mode = val;
+                      } else {
+                        delete t.orchestration_mode;
+                        if (t.workflow) delete t.workflow.orchestration_mode;
+                      }
+                    });
+                  }}
+                >
+                  <option value="">继承顶层工作流</option>
+                  <option value="deterministic">确定性直推（deterministic）</option>
+                  <option value="supervised">波次监督（supervised）</option>
+                  <option value="autonomous">全自主编排（autonomous）</option>
+                </Select>
+              </Field>
+            )}
+
             <Field label={isWorkflow ? "子流编排 Agent" : "Agent"}>
               <Select
                 value={selectAgentValue}
@@ -1393,6 +1435,758 @@ export function NodeInspectorPanel({
             </Field>
           </StudioSection>
 
+          {/* 策略页签 2b：推进闸门与正交能力锁（v7.0） */}
+          {!isWorkflow && (
+            <StudioSection title="推进闸门与能力锁" defaultOpen={Boolean(node.gate || node.capabilities || node.role_contract)}>
+              <div className="zf-form-grid-2">
+                <Field label="推进闸门">
+                  <Select
+                    aria-label="节点推进闸门"
+                    value={node.gate ?? "auto"}
+                    disabled={readOnly}
+                    onChange={(e) => {
+                      const val = e.target.value as NodeGate;
+                      onMutateNode((t) => {
+                        t.gate = val === "auto" ? undefined : val;
+                      });
+                    }}
+                  >
+                    <option value="auto">自动推进（auto）</option>
+                    <option value="orchestrator">唤醒编排（orchestrator）</option>
+                  </Select>
+                </Field>
+                <Field label="环境隔离">
+                  <Select
+                    aria-label="节点环境隔离策略"
+                    value={node.capabilities?.isolation ?? ""}
+                    disabled={readOnly}
+                    onChange={(e) => {
+                      const val = e.target.value as IsolationMode | "";
+                      onMutateNode((t) => {
+                        t.capabilities = { ...(t.capabilities ?? {}) };
+                        if (val) t.capabilities.isolation = val;
+                        else delete t.capabilities.isolation;
+                        if (Object.keys(t.capabilities).length === 0) delete t.capabilities;
+                      });
+                    }}
+                  >
+                    <option value="">默认</option>
+                    <option value="none">无隔离（none）</option>
+                    <option value="stage_dir">暂存目录（stage_dir）</option>
+                    <option value="git_worktree">Git 工作树（git_worktree）</option>
+                    <option value="sandbox">沙箱（sandbox）</option>
+                  </Select>
+                </Field>
+              </div>
+
+              <div className="zf-form-grid-2">
+                <Field label="Shell 权限">
+                  <Select
+                    aria-label="Shell 权限模式"
+                    value={node.capabilities?.shell_mode ?? ""}
+                    disabled={readOnly}
+                    onChange={(e) => {
+                      const val = e.target.value as ShellMode | "";
+                      onMutateNode((t) => {
+                        t.capabilities = { ...(t.capabilities ?? {}) };
+                        if (val) t.capabilities.shell_mode = val;
+                        else delete t.capabilities.shell_mode;
+                        if (Object.keys(t.capabilities).length === 0) delete t.capabilities;
+                      });
+                    }}
+                  >
+                    <option value="">默认（继承 Agent）</option>
+                    <option value="none">禁用（none）</option>
+                    <option value="zf_only">仅 zf CLI（zf_only）</option>
+                    <option value="readonly">只读命令（readonly）</option>
+                    <option value="isolated">隔离目录（isolated）</option>
+                    <option value="full">完整 Shell（full）</option>
+                  </Select>
+                </Field>
+                <Field label="写入作用域">
+                  <Select
+                    aria-label="文件写入作用域"
+                    value={node.capabilities?.write_scope ?? ""}
+                    disabled={readOnly}
+                    onChange={(e) => {
+                      const val = e.target.value as WriteScope | "";
+                      onMutateNode((t) => {
+                        t.capabilities = { ...(t.capabilities ?? {}) };
+                        if (val) t.capabilities.write_scope = val;
+                        else delete t.capabilities.write_scope;
+                        if (val !== "scoped_paths") delete t.capabilities.write_paths;
+                        if (Object.keys(t.capabilities).length === 0) delete t.capabilities;
+                      });
+                    }}
+                  >
+                    <option value="">默认（继承 Agent）</option>
+                    <option value="none">禁止写入（none）</option>
+                    <option value="stage_only">仅暂存区（stage_only）</option>
+                    <option value="scoped_paths">限定路径（scoped_paths）</option>
+                    <option value="isolated">隔离工作区（isolated）</option>
+                    <option value="workspace">全工作区（workspace）</option>
+                  </Select>
+                </Field>
+              </div>
+
+              {node.capabilities?.write_scope === "scoped_paths" && (
+                <Field label="允许写入路径前缀" hint="逗号或换行分隔，支持相对路径">
+                  <Textarea
+                    rows={2}
+                    className="zf-mono"
+                    disabled={readOnly}
+                    value={(node.capabilities?.write_paths ?? []).join("\n")}
+                    placeholder={"crates/zf-engine/src\napps/desktop/src"}
+                    onChange={(e) => {
+                      const list = e.target.value
+                        .split(/[\r\n,]+/)
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      onMutateNode((t) => {
+                        t.capabilities = { ...(t.capabilities ?? {}) };
+                        if (list.length > 0) t.capabilities.write_paths = list;
+                        else delete t.capabilities.write_paths;
+                      });
+                    }}
+                  />
+                </Field>
+              )}
+
+              <div className="zf-form-grid-2">
+                <Field label="探索预警阈值">
+                  <Input
+                    type="number"
+                    className="zf-mono"
+                    min={1}
+                    disabled={readOnly}
+                    placeholder="如 12"
+                    value={
+                      node.capabilities?.read_budget?.warn_at !== undefined
+                        ? String(node.capabilities.read_budget.warn_at)
+                        : ""
+                    }
+                    onChange={(e) => {
+                      const raw = e.target.value.trim();
+                      const num = Number.parseInt(raw, 10);
+                      onMutateNode((t) => {
+                        t.capabilities = { ...(t.capabilities ?? {}) };
+                        const rb = { ...(t.capabilities.read_budget ?? {}) };
+                        if (!raw || Number.isNaN(num)) delete rb.warn_at;
+                        else rb.warn_at = Math.max(1, num);
+                        if (Object.keys(rb).length > 0) t.capabilities.read_budget = rb;
+                        else delete t.capabilities.read_budget;
+                        if (Object.keys(t.capabilities).length === 0) delete t.capabilities;
+                      });
+                    }}
+                  />
+                </Field>
+                <Field label="探索硬上限">
+                  <Input
+                    type="number"
+                    className="zf-mono"
+                    min={1}
+                    disabled={readOnly}
+                    placeholder="如 20"
+                    value={
+                      node.capabilities?.read_budget?.max_tool_calls !== undefined
+                        ? String(node.capabilities.read_budget.max_tool_calls)
+                        : ""
+                    }
+                    onChange={(e) => {
+                      const raw = e.target.value.trim();
+                      const num = Number.parseInt(raw, 10);
+                      onMutateNode((t) => {
+                        t.capabilities = { ...(t.capabilities ?? {}) };
+                        const rb = { ...(t.capabilities.read_budget ?? {}) };
+                        if (!raw || Number.isNaN(num)) delete rb.max_tool_calls;
+                        else rb.max_tool_calls = Math.max(1, num);
+                        if (Object.keys(rb).length > 0) t.capabilities.read_budget = rb;
+                        else delete t.capabilities.read_budget;
+                        if (Object.keys(t.capabilities).length === 0) delete t.capabilities;
+                      });
+                    }}
+                  />
+                </Field>
+              </div>
+
+              <Field label="角色唯一职责（role_contract.mission）">
+                <Input
+                  disabled={readOnly}
+                  value={node.role_contract?.mission ?? ""}
+                  placeholder="一句话说明本节点的唯一产出边界"
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    onMutateNode((t) => {
+                      const rc = { ...(t.role_contract ?? {}) };
+                      if (val.trim()) rc.mission = val;
+                      else delete rc.mission;
+                      if (Object.keys(rc).length > 0) t.role_contract = rc;
+                      else delete t.role_contract;
+                    });
+                  }}
+                />
+              </Field>
+              <Field label="明确禁区（每行一条）">
+                <Textarea
+                  rows={2}
+                  disabled={readOnly}
+                  value={(node.role_contract?.forbidden ?? []).join("\n")}
+                  placeholder={"禁止直接修改下游业务代码\n禁止绕过人工审核"}
+                  onChange={(e) => {
+                    const list = e.target.value
+                      .split(/\r?\n/)
+                      .map((s) => s.trim())
+                      .filter(Boolean);
+                    onMutateNode((t) => {
+                      const rc = { ...(t.role_contract ?? {}) };
+                      if (list.length > 0) rc.forbidden = list;
+                      else delete rc.forbidden;
+                      if (Object.keys(rc).length > 0) t.role_contract = rc;
+                      else delete t.role_contract;
+                    });
+                  }}
+                />
+              </Field>
+            </StudioSection>
+          )}
+
+          {/* 策略页签 2c：上游消费契约（consumes，v7.0） */}
+          {!isWorkflow && (
+            <StudioSection
+              title="上游消费契约（consumes）"
+              badge={<span className="zf-subtab-count zf-tabular">{node.consumes?.length ?? 0}</span>}
+              defaultOpen={Boolean(node.consumes?.length)}
+              action={
+                !readOnly ? (
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() =>
+                      onMutateNode((t) => {
+                        const list = [...(t.consumes ?? [])];
+                        list.push({
+                          from: upstreamArtifactRefs[0]?.ref ?? "",
+                          inject: "handoff",
+                        });
+                        t.consumes = list;
+                      })
+                    }
+                  >
+                    <Plus size={14} strokeWidth={1.6} /> 添加
+                  </Button>
+                ) : undefined
+              }
+            >
+              {(node.consumes?.length ?? 0) === 0 ? (
+                <div className="zf-studio-empty-hint">默认按上游依赖边自动注入交接摘要</div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {(node.consumes ?? []).map((item, idx) => {
+                    const hasRefMatch = upstreamArtifactRefs.some((r) => r.ref === item.from);
+                    return (
+                      <div
+                        key={idx}
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 6,
+                          padding: 8,
+                          border: "1px solid var(--zf-border-subtle)",
+                          borderRadius: "var(--zf-radius-md)",
+                          background: "var(--zf-bg-surface)",
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                          <span className="zf-mono" style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
+                            #{idx + 1} 上游交付件
+                          </span>
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                            <Switch
+                              checked={Boolean(item.optional)}
+                              disabled={readOnly}
+                              ariaLabel={`消费项 ${idx + 1} 是否可选`}
+                              onChange={(opt) =>
+                                onMutateNode((t) => {
+                                  const list = [...(t.consumes ?? [])];
+                                  if (!list[idx]) return;
+                                  const next: StudioConsumeSpec = { ...list[idx] };
+                                  if (opt) next.optional = true;
+                                  else delete next.optional;
+                                  list[idx] = next;
+                                  t.consumes = list;
+                                })
+                              }
+                            />
+                            <span style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-secondary)" }}>
+                              可选
+                            </span>
+                            {!readOnly && (
+                              <button
+                                type="button"
+                                className="zf-compact-item-del"
+                                title="删除消费项"
+                                aria-label="删除消费项"
+                                onClick={() =>
+                                  onMutateNode((t) => {
+                                    const list = (t.consumes ?? []).filter((_, i) => i !== idx);
+                                    if (list.length > 0) t.consumes = list;
+                                    else delete t.consumes;
+                                  })
+                                }
+                              >
+                                <Trash2 size={14} strokeWidth={1.6} />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="zf-form-grid-2">
+                          <Field label="选择上游">
+                            <Select
+                              aria-label={`选择上游交付件 ${idx + 1}`}
+                              value={hasRefMatch ? item.from : ""}
+                              disabled={readOnly}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (!val) return;
+                                onMutateNode((t) => {
+                                  const list = [...(t.consumes ?? [])];
+                                  if (list[idx]) list[idx] = { ...list[idx], from: val };
+                                  t.consumes = list;
+                                });
+                              }}
+                            >
+                              <option value="">手动输入</option>
+                              {upstreamArtifactRefs.map((r) => (
+                                <option key={r.ref} value={r.ref}>
+                                  {r.nodeName} · {r.artifactName}
+                                </option>
+                              ))}
+                            </Select>
+                          </Field>
+                          <Field label="注入粒度">
+                            <Select
+                              aria-label={`注入粒度 ${idx + 1}`}
+                              value={item.inject ?? "handoff"}
+                              disabled={readOnly}
+                              onChange={(e) => {
+                                const val = e.target.value as NonNullable<StudioConsumeSpec["inject"]>;
+                                onMutateNode((t) => {
+                                  const list = [...(t.consumes ?? [])];
+                                  if (!list[idx]) return;
+                                  const next: StudioConsumeSpec = { ...list[idx], inject: val };
+                                  if (val !== "section") delete next.section;
+                                  list[idx] = next;
+                                  t.consumes = list;
+                                });
+                              }}
+                            >
+                              <option value="handoff">交接包（handoff）</option>
+                              <option value="summary">摘要（summary）</option>
+                              <option value="section">指定章节（section）</option>
+                              <option value="full">全文（full）</option>
+                            </Select>
+                          </Field>
+                        </div>
+
+                        <Input
+                          className="zf-mono"
+                          disabled={readOnly}
+                          value={item.from}
+                          placeholder="node_id.artifact_name"
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            onMutateNode((t) => {
+                              const list = [...(t.consumes ?? [])];
+                              if (list[idx]) list[idx] = { ...list[idx], from: val };
+                              t.consumes = list;
+                            });
+                          }}
+                        />
+
+                        {item.inject === "section" && (
+                          <Field label="章节名称（section）">
+                            <Input
+                              disabled={readOnly}
+                              value={item.section ?? ""}
+                              placeholder="例如：接口设计 / 验收标准"
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                onMutateNode((t) => {
+                                  const list = [...(t.consumes ?? [])];
+                                  if (!list[idx]) return;
+                                  const next: StudioConsumeSpec = { ...list[idx] };
+                                  if (val.trim()) next.section = val;
+                                  else delete next.section;
+                                  list[idx] = next;
+                                  t.consumes = list;
+                                });
+                              }}
+                            />
+                          </Field>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </StudioSection>
+          )}
+
+          {/* 策略页签 2d：晚绑定验证门禁（verify，v7.0） */}
+          {!isWorkflow && (
+            <StudioSection
+              title="验证门禁（verify）"
+              badge={<span className="zf-subtab-count zf-tabular">{node.verify?.length ?? 0}</span>}
+              defaultOpen={Boolean(node.verify?.length)}
+              action={
+                !readOnly ? (
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() =>
+                      onMutateNode((t) => {
+                        const list = [...(t.verify ?? [])];
+                        let n = list.length + 1;
+                        while (list.some((v) => v.id === `verify-${n}`)) n += 1;
+                        list.push({
+                          id: `verify-${n}`,
+                          kind: "artifact_schema",
+                          artifact: artifacts[0]?.name ?? "",
+                          required: true,
+                        });
+                        t.verify = list;
+                      })
+                    }
+                  >
+                    <Plus size={14} strokeWidth={1.6} /> 添加
+                  </Button>
+                ) : undefined
+              }
+            >
+              {(node.verify?.length ?? 0) === 0 ? (
+                <div className="zf-studio-empty-hint">未绑定验证门禁（默认可空，仅记录被动证据）</div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {(node.verify ?? []).map((ver, idx) => {
+                    const updateVerifier = (patch: (cur: StudioVerifierSpec) => StudioVerifierSpec) => {
+                      onMutateNode((t) => {
+                        const list = [...(t.verify ?? [])];
+                        if (!list[idx]) return;
+                        list[idx] = patch({ ...list[idx] });
+                        t.verify = list;
+                      });
+                    };
+                    const artifactName = typeof ver.artifact === "string" ? ver.artifact : "";
+                    const splitLinesOrComma = (raw: string) =>
+                      raw
+                        .split(/[\r\n,]+/)
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+
+                    return (
+                      <div
+                        key={idx}
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 6,
+                          padding: 8,
+                          border: "1px solid var(--zf-border-subtle)",
+                          borderRadius: "var(--zf-radius-md)",
+                          background: "var(--zf-bg-surface)",
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                          <Input
+                            className="zf-mono"
+                            disabled={readOnly}
+                            value={ver.id}
+                            aria-label={`门禁 ID ${idx + 1}`}
+                            placeholder="verify-id"
+                            onChange={(e) => updateVerifier((cur) => ({ ...cur, id: e.target.value }))}
+                          />
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                            <Switch
+                              checked={ver.required !== false}
+                              disabled={readOnly}
+                              ariaLabel={`门禁 ${ver.id} 是否必填`}
+                              onChange={(req) => updateVerifier((cur) => ({ ...cur, required: req }))}
+                            />
+                            <span style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-secondary)" }}>
+                              必填
+                            </span>
+                            {!readOnly && (
+                              <button
+                                type="button"
+                                className="zf-compact-item-del"
+                                title="删除验证门禁"
+                                aria-label="删除验证门禁"
+                                onClick={() =>
+                                  onMutateNode((t) => {
+                                    const list = (t.verify ?? []).filter((_, i) => i !== idx);
+                                    if (list.length > 0) t.verify = list;
+                                    else delete t.verify;
+                                  })
+                                }
+                              >
+                                <Trash2 size={14} strokeWidth={1.6} />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <Field label="校验类型">
+                          <Select
+                            aria-label={`校验类型 ${idx + 1}`}
+                            value={ver.kind}
+                            disabled={readOnly}
+                            onChange={(e) => {
+                              const nextKind = e.target.value;
+                              updateVerifier((cur) => {
+                                const base: StudioVerifierSpec = {
+                                  id: cur.id,
+                                  name: cur.name,
+                                  kind: nextKind,
+                                  required: cur.required !== false,
+                                };
+                                if (nextKind === "artifact_schema" || nextKind === "non_empty") {
+                                  base.artifact = artifacts[0]?.name ?? "";
+                                } else if (nextKind === "slot") {
+                                  base.slot = "test";
+                                  base.required_if_missing = false;
+                                } else if (nextKind === "command") {
+                                  base.command = "";
+                                } else if (nextKind === "plugin_checker") {
+                                  base.plugin = "zf.checker.builtin";
+                                } else if (nextKind === "path_scope") {
+                                  base.allowed_paths = [];
+                                }
+                                return base;
+                              });
+                            }}
+                          >
+                            <option value="artifact_schema">结构校验（artifact_schema）</option>
+                            <option value="slot">项目槽位（slot）</option>
+                            <option value="non_empty">非空校验（non_empty）</option>
+                            <option value="path_scope">写入范围（path_scope）</option>
+                            <option value="command">命令执行（command）</option>
+                            <option value="plugin_checker">插件检查器（plugin_checker）</option>
+                          </Select>
+                        </Field>
+
+                        {ver.kind === "artifact_schema" && (
+                          <>
+                            <Field label="目标交付件短名">
+                              <Input
+                                className="zf-mono"
+                                disabled={readOnly}
+                                value={artifactName}
+                                placeholder={artifacts[0]?.name || "spec"}
+                                onChange={(e) => updateVerifier((cur) => ({ ...cur, artifact: e.target.value }))}
+                              />
+                            </Field>
+                            <Field label="必填标题" hint="换行或逗号分隔">
+                              <Textarea
+                                rows={2}
+                                disabled={readOnly}
+                                value={(Array.isArray(ver.required_headings) ? ver.required_headings : []).join("\n")}
+                                placeholder={"背景\n方案\n验收标准"}
+                                onChange={(e) => {
+                                  const list = splitLinesOrComma(e.target.value);
+                                  updateVerifier((cur) => {
+                                    const next = { ...cur };
+                                    if (list.length > 0) next.required_headings = list;
+                                    else delete next.required_headings;
+                                    return next;
+                                  });
+                                }}
+                              />
+                            </Field>
+                            <Field label="必填字段 / 列名" hint="JSON/YAML/CSV 适用">
+                              <Input
+                                className="zf-mono"
+                                disabled={readOnly}
+                                value={(Array.isArray(ver.required_fields) ? ver.required_fields : []).join(", ")}
+                                placeholder="summary, items, conclusion"
+                                onChange={(e) => {
+                                  const list = splitLinesOrComma(e.target.value);
+                                  updateVerifier((cur) => {
+                                    const next = { ...cur };
+                                    if (list.length > 0) next.required_fields = list;
+                                    else delete next.required_fields;
+                                    return next;
+                                  });
+                                }}
+                              />
+                            </Field>
+                          </>
+                        )}
+
+                        {ver.kind === "slot" && (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                            <Field label="项目验证槽位名" hint="对应 .zeroflow/project.yaml">
+                              <Input
+                                className="zf-mono"
+                                disabled={readOnly}
+                                value={typeof ver.slot === "string" ? ver.slot : ""}
+                                placeholder="test / lint / typecheck"
+                                onChange={(e) => updateVerifier((cur) => ({ ...cur, slot: e.target.value }))}
+                              />
+                            </Field>
+                            <SwitchRow
+                              label="槽位缺失时判定失败"
+                              checked={Boolean(ver.required_if_missing)}
+                              disabled={readOnly}
+                              onChange={(val) =>
+                                updateVerifier((cur) => ({ ...cur, required_if_missing: val }))
+                              }
+                            />
+                          </div>
+                        )}
+
+                        {ver.kind === "non_empty" && (
+                          <div className="zf-form-grid-2">
+                            <Field label="目标交付件短名">
+                              <Input
+                                className="zf-mono"
+                                disabled={readOnly}
+                                value={artifactName}
+                                placeholder={artifacts[0]?.name || "spec"}
+                                onChange={(e) => updateVerifier((cur) => ({ ...cur, artifact: e.target.value }))}
+                              />
+                            </Field>
+                            <Field label="最小字节数">
+                              <Input
+                                type="number"
+                                className="zf-mono"
+                                min={1}
+                                disabled={readOnly}
+                                value={typeof ver.min_bytes === "number" ? String(ver.min_bytes) : ""}
+                                placeholder="1"
+                                onChange={(e) => {
+                                  const raw = e.target.value.trim();
+                                  const num = Number.parseInt(raw, 10);
+                                  updateVerifier((cur) => {
+                                    const next = { ...cur };
+                                    if (!raw || Number.isNaN(num)) delete next.min_bytes;
+                                    else next.min_bytes = Math.max(1, num);
+                                    return next;
+                                  });
+                                }}
+                              />
+                            </Field>
+                          </div>
+                        )}
+
+                        {ver.kind === "path_scope" && (
+                          <Field label="允许写入路径前缀" hint="留空则复用能力锁 write_paths">
+                            <Textarea
+                              rows={2}
+                              className="zf-mono"
+                              disabled={readOnly}
+                              value={(Array.isArray(ver.allowed_paths) ? ver.allowed_paths : []).join("\n")}
+                              placeholder={"src/\ntests/"}
+                              onChange={(e) => {
+                                const list = splitLinesOrComma(e.target.value);
+                                updateVerifier((cur) => ({ ...cur, allowed_paths: list }));
+                              }}
+                            />
+                          </Field>
+                        )}
+
+                        {ver.kind === "command" && (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                            <Field label="校验命令">
+                              <Input
+                                className="zf-mono"
+                                disabled={readOnly}
+                                value={typeof ver.command === "string" ? ver.command : ""}
+                                placeholder="cargo test --offline"
+                                onChange={(e) => updateVerifier((cur) => ({ ...cur, command: e.target.value }))}
+                              />
+                            </Field>
+                            <Field label="超时（秒）">
+                              <Input
+                                type="number"
+                                className="zf-mono"
+                                min={1}
+                                max={600}
+                                disabled={readOnly}
+                                value={typeof ver.timeout_secs === "number" ? String(ver.timeout_secs) : ""}
+                                placeholder="120"
+                                onChange={(e) => {
+                                  const raw = e.target.value.trim();
+                                  const num = Number.parseInt(raw, 10);
+                                  updateVerifier((cur) => {
+                                    const next = { ...cur };
+                                    if (!raw || Number.isNaN(num)) delete next.timeout_secs;
+                                    else next.timeout_secs = Math.max(1, Math.min(600, num));
+                                    return next;
+                                  });
+                                }}
+                              />
+                            </Field>
+                          </div>
+                        )}
+
+                        {ver.kind === "plugin_checker" && (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                            <Field label="Checker 插件名" hint="填 * 调用全部已装载检查器">
+                              <Input
+                                className="zf-mono"
+                                disabled={readOnly}
+                                value={typeof ver.plugin === "string" ? ver.plugin : ""}
+                                placeholder="zf.checker.builtin"
+                                onChange={(e) => updateVerifier((cur) => ({ ...cur, plugin: e.target.value }))}
+                              />
+                            </Field>
+                            <div className="zf-form-grid-2">
+                              <Field label="指定交付件">
+                                <Input
+                                  className="zf-mono"
+                                  disabled={readOnly}
+                                  value={artifactName}
+                                  placeholder="留空校验全部"
+                                  onChange={(e) => {
+                                    const val = e.target.value.trim();
+                                    updateVerifier((cur) => {
+                                      const next = { ...cur };
+                                      if (val) next.artifact = val;
+                                      else delete next.artifact;
+                                      return next;
+                                    });
+                                  }}
+                                />
+                              </Field>
+                              <Field label="规则名（可选）">
+                                <Input
+                                  className="zf-mono"
+                                  disabled={readOnly}
+                                  value={typeof ver.rule === "string" ? ver.rule : ""}
+                                  placeholder="如 no_secret"
+                                  onChange={(e) => {
+                                    const val = e.target.value.trim();
+                                    updateVerifier((cur) => {
+                                      const next = { ...cur };
+                                      if (val) next.rule = val;
+                                      else delete next.rule;
+                                      return next;
+                                    });
+                                  }}
+                                />
+                              </Field>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </StudioSection>
+          )}
+
           {/* 策略页签 3：失败返工 */}
           <StudioSection
             title="失败返工"
@@ -1469,6 +2263,22 @@ export function NodeInspectorPanel({
                       { value: "targeted_subtasks", label: "按子任务" },
                       { value: "full_retry", label: "整节点" },
                     ]}
+                  />
+                </Field>
+
+                <Field label="升级模型（escalation_model）" hint="可选：连续返工超限后切换的更强模型 ID">
+                  <Input
+                    className="zf-mono"
+                    disabled={readOnly}
+                    value={node.on_failure.escalation_model ?? ""}
+                    placeholder="留空则保持当前模型"
+                    onChange={(e) => {
+                      const val = e.target.value.trim();
+                      onMutateNode((t) => {
+                        t.on_failure = t.on_failure ?? { max_reworks: 3 };
+                        t.on_failure.escalation_model = val || undefined;
+                      });
+                    }}
                   />
                 </Field>
               </>

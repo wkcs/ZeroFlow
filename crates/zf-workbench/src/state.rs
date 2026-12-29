@@ -367,6 +367,42 @@ impl WorkbenchBackend {
             Some(truth_root),
             self.store.clone(),
         )?;
+        // 注入 ZPF Checker 插件调用桥接，使 VerifierKind::PluginChecker 可直接执行外部/内置 Checker 插件
+        let checker_host = Arc::clone(&self.zpf_host);
+        engine.set_plugin_checker(Arc::new(move |selector, req| {
+            let clients = checker_host
+                .checker_clients_matching(selector)
+                .map_err(|e| e.to_string())?;
+            if clients.is_empty() {
+                return Err(format!("未找到匹配的 Checker 插件 `{selector}`"));
+            }
+            let handle = tokio::runtime::Handle::try_current()
+                .map_err(|_| "当前线程未处于 Tokio 运行时，无法执行异步 Checker 插件".to_string())?;
+            let mut all_passed = true;
+            let mut all_findings = Vec::new();
+            for (plugin_name, client) in clients {
+                let req_cloned = req.clone();
+                let res = tokio::task::block_in_place(|| {
+                    handle.block_on(client.verify(req_cloned, zpf_sdk::InvokeOpts::default()))
+                })
+                .map_err(|e| format!("调用 Checker 插件 `{plugin_name}` 失败: {e}"))?;
+                match res {
+                    zpf_codec::WitResult::Ok(cr) => {
+                        if !cr.passed {
+                            all_passed = false;
+                        }
+                        all_findings.extend(cr.findings);
+                    }
+                    zpf_codec::WitResult::Err(err) => {
+                        return Err(format!("Checker 插件 `{plugin_name}` 返回错误: {err}"));
+                    }
+                }
+            }
+            Ok(zf_contracts::zeroflow_checker::checker::CheckResult {
+                passed: all_passed,
+                findings: all_findings,
+            })
+        }));
         // 自愈旧版本留下的“已通过 zf node finish 写完 node_reports 但状态仍停留在 running”的历史节点
         if let Ok(legacy_reported) = self
             .store

@@ -158,6 +158,16 @@ pub struct NodeOverridePatch {
     pub skills: Option<Vec<String>>,
 }
 
+/// 宿主注入的可插拔 Checker 插件调用回调（避免 `zf-engine` 直接耦合运行时异步宿主状态）。
+pub type PluginCheckerCallback = Arc<
+    dyn Fn(
+            &str,
+            zf_contracts::zeroflow_checker::checker::CheckRequest,
+        ) -> Result<zf_contracts::zeroflow_checker::checker::CheckResult, String>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 pub struct WorkflowEngine {
     workspace_id: String,
@@ -171,6 +181,8 @@ pub struct WorkflowEngine {
     node_stage_dirs: Arc<StdMutex<HashMap<(String, String), PathBuf>>>,
     /// 节点级确定性 Doom-Loop 熔断追踪器。
     doom_loop: Arc<crate::doom_loop::DoomLoopTracker>,
+    /// 宿主注入的可插拔 Checker 插件回调（供 `VerifierKind::PluginChecker` 执行）。
+    plugin_checker: Arc<StdMutex<Option<PluginCheckerCallback>>>,
 }
 
 impl WorkflowEngine {
@@ -258,6 +270,7 @@ impl WorkflowEngine {
             node_worktree_dirs: Arc::new(StdMutex::new(HashMap::new())),
             node_stage_dirs: Arc::new(StdMutex::new(HashMap::new())),
             doom_loop: Arc::new(crate::doom_loop::DoomLoopTracker::new()),
+            plugin_checker: Arc::new(StdMutex::new(None)),
         })
     }
 
@@ -348,6 +361,16 @@ impl WorkflowEngine {
 
     pub fn doom_loop(&self) -> &crate::doom_loop::DoomLoopTracker {
         &self.doom_loop
+    }
+
+    /// 注入宿主侧 ZPF Checker 插件调用回调。
+    pub fn set_plugin_checker(&self, cb: PluginCheckerCallback) {
+        *self.plugin_checker.lock().unwrap() = Some(cb);
+    }
+
+    /// 获取宿主侧注入的 ZPF Checker 插件调用回调。
+    pub fn plugin_checker(&self) -> Option<PluginCheckerCallback> {
+        self.plugin_checker.lock().unwrap().clone()
     }
 
     /// 统一记录一条错因/问题账本记录（自动补全 `workspace_id` / `workflow_id` / `created_at` 并镜像 `.zf-audit/incidents.jsonl`）。

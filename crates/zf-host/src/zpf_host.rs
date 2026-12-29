@@ -1171,6 +1171,72 @@ catalogs = ["dir:./plugins"]
             .collect())
     }
 
+    /// 按插件名或 `checker=<id>` 选择器查询匹配的 Checker 插件客户端（空或 `*` 返回全部）。
+    pub fn checker_clients_matching(&self, plugin_selector: &str) -> Result<Vec<(String, CheckerClient)>> {
+        let sel = plugin_selector.trim();
+        let entries: Vec<_> = self
+            .kernel
+            .registry()
+            .list()
+            .into_iter()
+            .filter(|e| e.interface.to_string().starts_with("zeroflow.checker/"))
+            .collect();
+
+        if sel.is_empty() || sel == "*" {
+            let svcs = self
+                .ctx
+                .lookup_all(checker::REQUIREMENT, "")
+                .map_err(|e| anyhow::anyhow!("查询检查器插件失败: {e}"))?;
+            let names: Vec<String> = entries.iter().map(|e| e.plugin.name.clone()).collect();
+            return Ok(svcs
+                .into_iter()
+                .enumerate()
+                .map(|(idx, svc)| {
+                    let name = names.get(idx).cloned().unwrap_or_else(|| "checker".into());
+                    (name, CheckerClient::with_service(&self.ctx, svc))
+                })
+                .collect());
+        }
+
+        // 先按精确插件名 `zpf.provider=<sel>` 查找
+        let by_provider = self
+            .ctx
+            .lookup_all(checker::REQUIREMENT, &format!("zpf.provider={sel}"))
+            .map_err(|e| anyhow::anyhow!("查询检查器插件 `{sel}` 失败: {e}"))?;
+        if !by_provider.is_empty() {
+            return Ok(by_provider
+                .into_iter()
+                .map(|svc| (sel.to_string(), CheckerClient::with_service(&self.ctx, svc)))
+                .collect());
+        }
+
+        // 再按 `checker=<sel>` 属性查找
+        let by_attr = self
+            .ctx
+            .lookup_all(checker::REQUIREMENT, &format!("checker={sel}"))
+            .map_err(|e| anyhow::anyhow!("查询检查器插件 `{sel}` 失败: {e}"))?;
+        if !by_attr.is_empty() {
+            let matched_names: Vec<String> = entries
+                .iter()
+                .filter(|e| e.attrs.get("checker").map(String::as_str) == Some(sel))
+                .map(|e| e.plugin.name.clone())
+                .collect();
+            return Ok(by_attr
+                .into_iter()
+                .enumerate()
+                .map(|(idx, svc)| {
+                    let name = matched_names
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| sel.to_string());
+                    (name, CheckerClient::with_service(&self.ctx, svc))
+                })
+                .collect());
+        }
+
+        Ok(Vec::new())
+    }
+
     pub fn notifier_clients(&self) -> Result<Vec<NotifierClient>> {
         let svcs = self
             .ctx

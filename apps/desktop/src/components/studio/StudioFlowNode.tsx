@@ -35,6 +35,8 @@ export interface StudioFlowNodeData extends Record<string, unknown> {
   hasWhen?: boolean;
   worktreeMode?: string;
   hasFailurePolicy?: boolean;
+  gate?: string;
+  verifyCount?: number;
   onSelectNode?: (nodeId: string) => void;
   onEnterSubworkflow?: (nodeId: string) => void;
 }
@@ -109,7 +111,9 @@ export const StudioFlowNode = memo(function StudioFlowNode({
     Boolean(data.hasReviewGate) ||
     Boolean(data.hasWhen) ||
     data.worktreeMode === "isolated" ||
-    Boolean(data.hasFailurePolicy);
+    Boolean(data.hasFailurePolicy) ||
+    data.gate === "orchestrator" ||
+    (data.verifyCount ?? 0) > 0;
 
   return (
     <Card
@@ -205,6 +209,19 @@ export const StudioFlowNode = memo(function StudioFlowNode({
             {data.hasFailurePolicy && (
               <span className="zf-studio-node-ind is-err" title="配置了失败返工策略">
                 <RotateCcw size={10} /> 返工
+              </span>
+            )}
+            {data.gate === "orchestrator" && (
+              <span className="zf-studio-node-ind is-info" title="完成后唤醒编排者过目">
+                编排闸门
+              </span>
+            )}
+            {(data.verifyCount ?? 0) > 0 && (
+              <span
+                className="zf-studio-node-ind zf-tabular"
+                title={`配置了 ${data.verifyCount} 条验证门禁`}
+              >
+                验证 {data.verifyCount}
               </span>
             )}
           </div>

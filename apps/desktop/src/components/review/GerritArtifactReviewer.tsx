@@ -192,7 +192,7 @@ interface SelectionCtaState {
 
 export interface GerritArtifactReviewerProps {
   artifactKey: string;
-  artifactType: "markdown" | "code" | "binary";
+  artifactType: "markdown" | "code" | "data" | "binary";
   filePath?: string;
   mime?: string;
   /** 当前版本原文（UTF-8） */

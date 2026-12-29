@@ -96,8 +96,21 @@ pub fn assemble_context(input: &ContextAssembleInput<'_>) -> AssembledContext {
         format!("{}\n", input.agent_persona_md.trim())
     };
 
-    // L2: 整页节点/编排静态契约 + 已过滤的工作流声明式会话纪律
-    let reminders = filter_session_reminders(input.role, input.node_key, input.session_reminders, false);
+    // L2: 整页节点/编排静态契约 + 已过滤的工作流声明式会话纪律 + tool_cli 演化补充规范
+    let mut reminders =
+        filter_session_reminders(input.role, input.node_key, input.session_reminders, false);
+    let cli_overlay = zf_contracts::hook_rules::load_evolution_tool_cli_overlays(None);
+    if !cli_overlay.cli_guidance.is_empty() {
+        reminders.push(ReminderVm {
+            title: "CLI 工具演化补充规范".into(),
+            content: cli_overlay
+                .cli_guidance
+                .iter()
+                .map(|g| format!("- {g}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        });
+    }
     let (l2, tpl_ver) = render_l2_contract(
         input.flow_id,
         input.node_key,
@@ -380,13 +393,26 @@ fn render_l3_skills(
         SkillDeliveryMode::NativeRoots => "native_roots",
         SkillDeliveryMode::PromptIndexOnly => "prompt_index_only",
     };
+    let evo_skills_root = std::env::var("ZEROFLOW_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| std::path::PathBuf::from(s).join("evolution").join("skills"));
     let mandatory_vms: Vec<MandatorySkillVm> = mandatory
         .iter()
-        .map(|sk| MandatorySkillVm {
-            id: sk.id.clone(),
-            description: sk.description.clone(),
-            skill_md_path: sk.skill_md_path.display().to_string(),
-            bundled_resources: sk.bundled_resources.clone(),
+        .map(|sk| {
+            // 优先使用 $ZEROFLOW_HOME/evolution/skills/<id>/SKILL.md 演化覆写
+            let resolved_md = evo_skills_root
+                .as_ref()
+                .map(|r| r.join(&sk.id).join("SKILL.md"))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| sk.skill_md_path.clone());
+            MandatorySkillVm {
+                id: sk.id.clone(),
+                description: sk.description.clone(),
+                skill_md_path: resolved_md.display().to_string(),
+                bundled_resources: sk.bundled_resources.clone(),
+            }
         })
         .collect();
 

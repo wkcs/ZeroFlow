@@ -51,6 +51,7 @@ import { WindowTitleBar } from "./components/WindowTitleBar";
 import { WorkspaceConfigModal } from "./components/WorkspaceConfigModal";
 import {
   FlowLaunchForm,
+  applyOrchestrationModeOverride,
   buildDefaultInputValues,
   extractWorkflowInputs,
   findMissingRequiredInputs,
@@ -336,6 +337,7 @@ export function App() {
   // 必填项校验未通过时高亮展示的字段 key 列表
   const [newSessionInvalidKeys, setNewSessionInvalidKeys] = useState<string[]>([]);
   const [customFlowId, setCustomFlowId] = useState("");
+  const [newSessionOrchMode, setNewSessionOrchMode] = useState("");
   const [creatingSession, setCreatingSession] = useState(false);
   // 新建会话模式：`workflow` 选择市场工作流资产；`chat` 为非工作流模式的普通对话（直接透传原生 Runtime）
   const [newSessionMode, setNewSessionMode] = useState<"workflow" | "chat">("workflow");
@@ -993,9 +995,11 @@ export function App() {
     marketId: string,
     version: string,
     inputs: Record<string, unknown>,
-    flowId?: string
+    flowId?: string,
+    orchestrationModeOverride?: string
   ) => {
-    const yamlStr = await api.marketGetYaml(marketId, version);
+    const rawYaml = await api.marketGetYaml(marketId, version);
+    const yamlStr = applyOrchestrationModeOverride(rawYaml, orchestrationModeOverride);
     await handleStartFromYaml(targetWsId, yamlStr, inputs, flowId);
   };
 
@@ -1038,12 +1042,14 @@ export function App() {
         chosenEntry.id,
         chosenEntry.version,
         inputs,
-        customFlowId.trim() || undefined
+        customFlowId.trim() || undefined,
+        newSessionOrchMode || undefined
       );
       setNewSessionWsId(null);
       setNewSessionInputs({});
       setNewSessionInvalidKeys([]);
       setCustomFlowId("");
+      setNewSessionOrchMode("");
       toast.ok("已启动工程工作流");
     } catch (e) {
       toast.err(String(e));
@@ -2386,6 +2392,8 @@ export function App() {
               invalidKeys={newSessionInvalidKeys}
               customFlowId={customFlowId}
               onChangeCustomFlowId={setCustomFlowId}
+              orchestrationMode={newSessionOrchMode}
+              onChangeOrchestrationMode={setNewSessionOrchMode}
             />
           </>
         )}

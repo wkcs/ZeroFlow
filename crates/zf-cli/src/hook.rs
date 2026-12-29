@@ -143,6 +143,10 @@ impl HookEnvContext {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
         zf_contracts::hook_rules::apply_evolution_hook_overlays(&mut rule_opts, zf_home.as_deref());
+        zf_contracts::hook_rules::apply_evolution_tool_cli_hook_overlays(
+            &mut rule_opts,
+            zf_home.as_deref(),
+        );
         let forbidden_write_paths_copy = rule_opts.forbidden_write_paths.clone();
 
         Self {

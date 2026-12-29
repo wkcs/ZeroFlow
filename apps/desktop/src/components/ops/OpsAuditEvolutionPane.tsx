@@ -4,10 +4,13 @@ import {
   AlertTriangle,
   CheckCircle2,
   FlaskConical,
+  History,
   Layers,
   Play,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
+  Sparkles,
 } from "lucide-react";
 import { api } from "../../api";
 import {
@@ -27,8 +30,11 @@ import type {
   EvalCaseRecord,
   EvalSuiteReport,
   FleetAuditBundle,
+  FlowOverview,
+  FlowReplayReport,
   IncidentCategory,
   OverlayStatus,
+  RsiProposalRecord,
   RuntimeView,
   WorkspaceRecord,
 } from "../../types";
@@ -36,6 +42,7 @@ import type {
 interface Props {
   workspaces: WorkspaceRecord[];
   activeWorkspaceId: string | null;
+  flowOverviews?: FlowOverview[];
   runtimeConfigs?: RuntimeView[];
 }
 
@@ -70,6 +77,18 @@ const OVERLAY_STATUS_META: Record<
   rolled_back: { label: "已回滚", variant: "neutral" },
 };
 
+const PROPOSAL_STATUS_META: Record<
+  string,
+  { label: string; variant: "ok" | "warn" | "info" | "err" | "neutral" }
+> = {
+  proposed: { label: "待校验", variant: "neutral" },
+  verified: { label: "已过门禁", variant: "info" },
+  approved: { label: "已批准", variant: "info" },
+  applied: { label: "已应用", variant: "ok" },
+  rejected: { label: "已拒绝", variant: "err" },
+  rolled_back: { label: "已回滚", variant: "warn" },
+};
+
 function fmtPct(ratio: number): string {
   return `${(ratio * 100).toFixed(1)}%`;
 }
@@ -77,16 +96,23 @@ function fmtPct(ratio: number): string {
 export function OpsAuditEvolutionPane({
   workspaces,
   activeWorkspaceId,
+  flowOverviews = [],
   runtimeConfigs = [],
 }: Props) {
   const [wsId, setWsId] = useState<string>(activeWorkspaceId ?? workspaces[0]?.id ?? "");
   const [category, setCategory] = useState<string>("");
   const [bundle, setBundle] = useState<FleetAuditBundle | null>(null);
   const [evalCases, setEvalCases] = useState<EvalCaseRecord[]>([]);
+  const [proposals, setProposals] = useState<RsiProposalRecord[]>([]);
   const [selectedOverlayId, setSelectedOverlayId] = useState<string>("");
   const [evalReport, setEvalReport] = useState<EvalSuiteReport | null>(null);
+  const [replayFlowId, setReplayFlowId] = useState<string>(flowOverviews[0]?.flow.flow_id ?? "");
+  const [replayReport, setReplayReport] = useState<FlowReplayReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [runningEval, setRunningEval] = useState(false);
+  const [runningReplay, setRunningReplay] = useState(false);
+  const [busyProposalId, setBusyProposalId] = useState<string | null>(null);
+  const [exportingIncidentId, setExportingIncidentId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!wsId && (activeWorkspaceId || workspaces[0]?.id)) {
@@ -94,18 +120,26 @@ export function OpsAuditEvolutionPane({
     }
   }, [activeWorkspaceId, workspaces, wsId]);
 
+  useEffect(() => {
+    if (!replayFlowId && flowOverviews[0]?.flow.flow_id) {
+      setReplayFlowId(flowOverviews[0].flow.flow_id);
+    }
+  }, [flowOverviews, replayFlowId]);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [auditRes, casesRes] = await Promise.all([
+      const [auditRes, casesRes, propRes] = await Promise.all([
         api.getFleetAudit({
           workspaceId: wsId || null,
           category: category || null,
         }),
         api.listEvalCases(null),
+        api.listRsiProposals({ limit: 50 }),
       ]);
       setBundle(auditRes);
       setEvalCases(casesRes);
+      setProposals(propRes);
     } catch (e) {
       toast.err(`加载审计与演化数据失败：${String(e)}`);
     } finally {
@@ -135,12 +169,84 @@ export function OpsAuditEvolutionPane({
     }
   }, [wsId, selectedOverlayId]);
 
+  const handleReplay = useCallback(async () => {
+    if (!replayFlowId) return;
+    setRunningReplay(true);
+    try {
+      const rep = await api.replayFlow({ workspaceId: wsId || null, flowId: replayFlowId });
+      setReplayReport(rep);
+      if (rep.passed) {
+        toast.ok(`离线重放通过：${rep.events_replayed} 条事件 · ${rep.verified_blobs} 个 Blob 完整`);
+      } else {
+        toast.warn(`离线重放发现 ${rep.divergences.length} 项偏差`);
+      }
+    } catch (e) {
+      toast.err(`离线重放失败：${String(e)}`);
+    } finally {
+      setRunningReplay(false);
+    }
+  }, [wsId, replayFlowId]);
+
+  const handleExportIncident = useCallback(
+    async (incidentId: string) => {
+      setExportingIncidentId(incidentId);
+      try {
+        const ec = await api.exportEvalFromIncident({
+          workspaceId: wsId || null,
+          incidentId,
+        });
+        toast.ok(`已导出评测用例：${ec.case_id}`);
+        const nextCases = await api.listEvalCases(null);
+        setEvalCases(nextCases);
+      } catch (e) {
+        toast.err(`导出评测用例失败：${String(e)}`);
+      } finally {
+        setExportingIncidentId(null);
+      }
+    },
+    [wsId]
+  );
+
+  const handleTransitionProposal = useCallback(
+    async (
+      proposalId: string,
+      action: "approve" | "reject" | "apply" | "rollback"
+    ) => {
+      setBusyProposalId(proposalId);
+      try {
+        await api.transitionRsiProposal({
+          workspaceId: wsId || null,
+          proposalId,
+          action,
+        });
+        toast.ok(`提案 ${proposalId} 已执行 ${action}`);
+        await loadAll();
+      } catch (e) {
+        toast.err(`提案流转失败：${String(e)}`);
+      } finally {
+        setBusyProposalId(null);
+      }
+    },
+    [wsId, loadAll]
+  );
+
   const workspaceOptions = useMemo(
     () => [
       { value: "", label: "默认工作空间" },
       ...workspaces.map((w) => ({ value: w.id, label: w.name })),
     ],
     [workspaces]
+  );
+
+  const flowOptions = useMemo(
+    () => [
+      { value: "", label: "选择工作流以离线重放…" },
+      ...flowOverviews.map((item) => ({
+        value: item.flow.flow_id,
+        label: `${item.flow.workflow_name} (${item.flow.flow_id})`,
+      })),
+    ],
+    [flowOverviews]
   );
 
   const overlayOptions = useMemo(() => {
@@ -160,7 +266,7 @@ export function OpsAuditEvolutionPane({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--zf-gap)" }}>
-      {/* 顶部筛选与刷新栏 */}
+      {/* 顶部筛选、离线重放与刷新栏 */}
       <Panel>
         <PanelBody
           style={{
@@ -173,7 +279,7 @@ export function OpsAuditEvolutionPane({
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <div style={{ width: 200 }}>
+            <div style={{ width: 180 }}>
               <Select
                 aria-label="筛选工作空间"
                 value={wsId}
@@ -181,7 +287,7 @@ export function OpsAuditEvolutionPane({
                 options={workspaceOptions}
               />
             </div>
-            <div style={{ width: 240 }}>
+            <div style={{ width: 220 }}>
               <Select
                 aria-label="筛选问题类别"
                 value={category}
@@ -189,6 +295,23 @@ export function OpsAuditEvolutionPane({
                 options={CATEGORY_OPTIONS}
               />
             </div>
+            <div style={{ width: 220 }}>
+              <Select
+                aria-label="选择离线重放工作流"
+                value={replayFlowId}
+                onValueChange={setReplayFlowId}
+                options={flowOptions}
+              />
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={!replayFlowId || runningReplay}
+              onClick={() => void handleReplay()}
+            >
+              <History size={13} strokeWidth={1.5} />
+              {runningReplay ? "重放中…" : "零 Token 重放"}
+            </Button>
           </div>
           <Button
             variant="ghost"
@@ -201,6 +324,38 @@ export function OpsAuditEvolutionPane({
           </Button>
         </PanelBody>
       </Panel>
+
+      {replayReport && (
+        <Panel>
+          <PanelBody
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              padding: "10px 16px",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <Badge variant={replayReport.passed ? "ok" : "err"}>
+                {replayReport.passed ? "重放一致" : "发现偏差"}
+              </Badge>
+              <span className="zf-tabular" style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-primary)" }}>
+                {replayReport.flow_id} · 事件 {replayReport.events_replayed} · Blob 完整 {replayReport.verified_blobs} · 缺失 {replayReport.missing_blobs.length} · Incidents {replayReport.incidents_count}
+              </span>
+              {replayReport.divergences.length > 0 && (
+                <span style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-err-fg)" }}>
+                  {replayReport.divergences.join("；")}
+                </span>
+              )}
+            </div>
+            <Button variant="ghost" size="xs" onClick={() => setReplayReport(null)}>
+              收起
+            </Button>
+          </PanelBody>
+        </Panel>
+      )}
 
       {/* 4 项核心 KPI */}
       <div
@@ -348,7 +503,7 @@ export function OpsAuditEvolutionPane({
                   display: "flex",
                   flexDirection: "column",
                   gap: 6,
-                  maxHeight: 420,
+                  maxHeight: 460,
                   overflowY: "auto",
                   overscrollBehavior: "contain",
                 }}
@@ -395,12 +550,23 @@ export function OpsAuditEvolutionPane({
                         </span>
                       }
                       trailing={
-                        <span
-                          className="zf-tabular"
-                          style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
-                        >
-                          {inc.node_key ?? "_orchestrator"}
-                        </span>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <span
+                            className="zf-tabular"
+                            style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}
+                          >
+                            {inc.node_key ?? "_orchestrator"}
+                          </span>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            disabled={exportingIncidentId === inc.incident_id}
+                            onClick={() => void handleExportIncident(inc.incident_id)}
+                            title="将此 Incident 导出为回归 Eval 用例"
+                          >
+                            {exportingIncidentId === inc.incident_id ? "导出中…" : "转 Eval"}
+                          </Button>
+                        </div>
                       }
                     />
                   );
@@ -490,7 +656,7 @@ export function OpsAuditEvolutionPane({
                 <EmptyState
                   icon={<Activity size={20} strokeWidth={1.5} />}
                   title="暂无评测用例"
-                  description="可通过 CLI 执行 zf eval export --incident <id> 或 --artifact <node.art> 沉淀用例"
+                  description="可在左侧 Incidents 点击「转 Eval」，或执行 zf eval export 沉淀用例"
                 />
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -557,6 +723,90 @@ export function OpsAuditEvolutionPane({
           </Panel>
         </div>
       </div>
+
+      {/* RSI 改进提案审阅闭环 */}
+      <Panel>
+        <PanelHeader
+          title="RSI 改进提案审阅（Human-Gated）"
+          icon={<Sparkles size={14} strokeWidth={1.5} />}
+          actions={
+            <Badge variant="neutral">
+              <span className="zf-tabular">{proposals.length} 条</span>
+            </Badge>
+          }
+        />
+        <PanelBody style={{ gap: 6 }}>
+          {proposals.length === 0 ? (
+            <EmptyState
+              icon={<Sparkles size={20} strokeWidth={1.5} />}
+              title="暂无改进提案"
+              description="运行复盘节点或 CLI `zf rsi propose` 生成的提案会在此等待人类批准、应用或一键回滚"
+            />
+          ) : (
+            proposals.map((prop) => {
+              const st = PROPOSAL_STATUS_META[prop.status] ?? {
+                label: prop.status,
+                variant: "neutral" as const,
+              };
+              const busy = busyProposalId === prop.proposal_id;
+              return (
+                <ListItem
+                  key={prop.proposal_id}
+                  bordered
+                  leading={<Badge variant={st.variant}>{st.label}</Badge>}
+                  title={prop.title}
+                  subtitle={`${prop.patch_target} · ${prop.target_ref} · 证据 ${prop.evidence_citations.length} 条`}
+                  trailing={
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      {(prop.status === "proposed" || prop.status === "verified") && (
+                        <>
+                          <Button
+                            variant="primary"
+                            size="xs"
+                            disabled={busy}
+                            onClick={() => void handleTransitionProposal(prop.proposal_id, "approve")}
+                          >
+                            批准
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            disabled={busy}
+                            onClick={() => void handleTransitionProposal(prop.proposal_id, "reject")}
+                          >
+                            拒绝
+                          </Button>
+                        </>
+                      )}
+                      {prop.status === "approved" && (
+                        <Button
+                          variant="primary"
+                          size="xs"
+                          disabled={busy}
+                          onClick={() => void handleTransitionProposal(prop.proposal_id, "apply")}
+                        >
+                          应用生效
+                        </Button>
+                      )}
+                      {prop.status === "applied" && (
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          disabled={busy}
+                          onClick={() => void handleTransitionProposal(prop.proposal_id, "rollback")}
+                        >
+                          <RotateCcw size={12} strokeWidth={1.5} />
+                          回滚
+                        </Button>
+                      )}
+                    </div>
+                  }
+                />
+              );
+            })
+          )}
+        </PanelBody>
+      </Panel>
     </div>
   );
 }

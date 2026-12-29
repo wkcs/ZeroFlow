@@ -1093,6 +1093,91 @@ pub async fn dispatch_rpc(
             let p: P = parse_params(params)?;
             to_json(backend.svc_reset_prompt_template_override(&p.rel_path)?)
         }
+        "list_rsi_proposals" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(default)]
+                flow_id: Option<String>,
+                #[serde(default)]
+                status: Option<String>,
+                #[serde(default)]
+                limit: Option<usize>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_list_rsi_proposals(
+                p.flow_id.as_deref(),
+                p.status.as_deref(),
+                p.limit,
+            )?)
+        }
+        "transition_rsi_proposal" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(default)]
+                workspace_id: Option<String>,
+                proposal_id: String,
+                action: String,
+                #[serde(default)]
+                reason: Option<String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_transition_rsi_proposal(
+                        p.workspace_id.as_deref(),
+                        &p.proposal_id,
+                        &p.action,
+                        p.reason.as_deref(),
+                    )
+                    .await?,
+            )
+        }
+        "export_eval_from_incident" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(default)]
+                workspace_id: Option<String>,
+                incident_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_export_eval_from_incident(p.workspace_id.as_deref(), &p.incident_id)
+                    .await?,
+            )
+        }
+        "replay_flow" => {
+            #[derive(Deserialize)]
+            struct P {
+                #[serde(default)]
+                workspace_id: Option<String>,
+                flow_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(
+                backend
+                    .svc_replay_flow(p.workspace_id.as_deref(), &p.flow_id)
+                    .await?,
+            )
+        }
+        "get_project_harness_config" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_get_project_harness_config(&p.workspace_id)?)
+        }
+        "save_project_harness_config" => {
+            #[derive(Deserialize)]
+            struct P {
+                workspace_id: String,
+                #[serde(default)]
+                checks: std::collections::BTreeMap<String, String>,
+            }
+            let p: P = parse_params(params)?;
+            to_json(backend.svc_save_project_harness_config(&p.workspace_id, p.checks)?)
+        }
         "list_workspace_worktrees" => {
             #[derive(Deserialize)]
             struct P {

@@ -2446,6 +2446,155 @@ pub async fn reset_prompt_template_override(
 }
 
 #[tauri::command]
+pub async fn list_rsi_proposals(
+    window: Window,
+    router: State<'_, AppRouter>,
+    flow_id: Option<String>,
+    status: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<zf_contracts::model::RsiProposalRecord>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_list_rsi_proposals(flow_id.as_deref(), status.as_deref(), limit)
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "list_rsi_proposals",
+                serde_json::json!({ "flow_id": flow_id, "status": status, "limit": limit }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn transition_rsi_proposal(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: Option<String>,
+    proposal_id: String,
+    action: String,
+    reason: Option<String>,
+) -> Result<zf_contracts::model::RsiProposalRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_transition_rsi_proposal(
+                    workspace_id.as_deref(),
+                    &proposal_id,
+                    &action,
+                    reason.as_deref(),
+                )
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "transition_rsi_proposal",
+                serde_json::json!({
+                    "workspace_id": workspace_id,
+                    "proposal_id": proposal_id,
+                    "action": action,
+                    "reason": reason,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn export_eval_from_incident(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: Option<String>,
+    incident_id: String,
+) -> Result<zf_contracts::model::EvalCaseRecord, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_export_eval_from_incident(workspace_id.as_deref(), &incident_id)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "export_eval_from_incident",
+                serde_json::json!({ "workspace_id": workspace_id, "incident_id": incident_id }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn replay_flow(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: Option<String>,
+    flow_id: String,
+) -> Result<zf_engine::observability::FlowReplayReport, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_replay_flow(workspace_id.as_deref(), &flow_id)
+                .await
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "replay_flow",
+                serde_json::json!({ "workspace_id": workspace_id, "flow_id": flow_id }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn get_project_harness_config(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => router.local.svc_get_project_harness_config(&workspace_id),
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "get_project_harness_config",
+                serde_json::json!({ "workspace_id": workspace_id }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn save_project_harness_config(
+    window: Window,
+    router: State<'_, AppRouter>,
+    workspace_id: String,
+    checks: std::collections::BTreeMap<String, String>,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    match router.resolve_backend(window.label())? {
+        WindowBackend::Local => {
+            router
+                .local
+                .svc_save_project_harness_config(&workspace_id, checks)
+        }
+        WindowBackend::Remote(sess) => {
+            sess.call_typed(
+                "save_project_harness_config",
+                serde_json::json!({ "workspace_id": workspace_id, "checks": checks }),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
 pub async fn list_workspace_worktrees(
     window: Window,
     router: State<'_, AppRouter>,

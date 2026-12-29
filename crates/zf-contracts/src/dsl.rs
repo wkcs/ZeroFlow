@@ -1637,7 +1637,29 @@ pub fn resolve_merged_execution_config(
     let role_contract = node
         .role_contract
         .clone()
-        .or_else(|| agent_layer.and_then(|a| a.role_contract.clone()));
+        .or_else(|| agent_layer.and_then(|a| a.role_contract.clone()))
+        .or_else(|| {
+            let mission = tools_policy
+                .role_mission
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let forbidden: Vec<String> = tools_policy
+                .role_forbidden
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if mission.is_some() || !forbidden.is_empty() {
+                Some(crate::agent::RoleContractSpec {
+                    mission: mission.unwrap_or_default(),
+                    forbidden,
+                })
+            } else {
+                None
+            }
+        });
 
     let mut disallowed_tools = vec!["AskUserQuestion".to_string(), "ask_user".to_string()];
     if wf.security_floor.disallow_native_subagent {

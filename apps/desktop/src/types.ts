@@ -92,17 +92,28 @@ export interface EdgeRecord {
   active: boolean;
 }
 
+export interface ArtifactLineageRef {
+  artifact_key: string;
+  version: number;
+  blake3: string;
+}
+
 export interface ArtifactVersionRecord {
   flow_id: string;
   artifact_key: string;
   version: number;
   node_key: string;
   name: string;
-  artifact_type: "markdown" | "code" | "binary";
+  artifact_type: "markdown" | "code" | "data" | "binary";
   relative_path: string;
   blake3: string;
   size_bytes: number;
   mime: string;
+  stale?: boolean;
+  derived_from?: ArtifactLineageRef[];
+  produced_by_span_id?: string | null;
+  model_id?: string | null;
+  template_version?: string | null;
   git_checkpoint_ref: string | null;
   changed_files: string[];
   registered_by: string;
@@ -477,6 +488,11 @@ export interface ToolsPolicy {
   allow_file_write: boolean;
   worktree_isolation?: string | null;
   disallowed_tools: string[];
+  shell_mode?: "none" | "zf_only" | "readonly" | "isolated" | "full" | null;
+  write_scope?: "none" | "stage_only" | "scoped_paths" | "isolated" | "workspace" | null;
+  isolation?: "none" | "stage_dir" | "git_worktree" | "sandbox" | null;
+  role_mission?: string | null;
+  role_forbidden?: string[];
 }
 
 export interface AgentProfile {
@@ -1466,4 +1482,39 @@ export interface PromptTemplateItem {
   builtin_content: string;
   has_user_override: boolean;
   has_evolution_override: boolean;
+}
+
+export interface RsiProposalRecord {
+  proposal_id: string;
+  flow_id: string;
+  workflow_id: string;
+  dimension: string;
+  patch_target: string;
+  target_ref: string;
+  root_cause: string;
+  title: string;
+  diagnosis: string;
+  proposed_patch: string;
+  expected_gain: string;
+  regression_risk?: string | null;
+  evidence_citations: string[];
+  critic_verdict: string;
+  critic_notes?: string | null;
+  eval_status: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FlowReplayReport {
+  flow_id: string;
+  workflow_id: string;
+  events_replayed: number;
+  verified_blobs: number;
+  missing_blobs: string[];
+  incidents_count: number;
+  final_status_expected: string;
+  final_status_replayed: string;
+  divergences: string[];
+  passed: boolean;
 }

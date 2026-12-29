@@ -28,6 +28,7 @@ export function WorkspaceConfigModal({
   const [maxConcurrency, setMaxConcurrency] = useState(3);
   const [mcps, setMcps] = useState<string[]>(["zeroflow-ui"]);
   const [envPairs, setEnvPairs] = useState<Array<{ key: string; value: string }>>([]);
+  const [checkPairs, setCheckPairs] = useState<Array<{ slot: string; command: string }>>([]);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -36,6 +37,22 @@ export function WorkspaceConfigModal({
     setMaxConcurrency(Math.max(1, workspace.max_concurrency || 3));
     setMcps(Array.from(new Set(["zeroflow-ui", ...workspace.mcps.filter((m) => m !== "zeroflow-core")])));
     setEnvPairs(Object.entries(workspace.env).map(([key, value]) => ({ key, value })));
+    setCheckPairs([]);
+    let cancelled = false;
+    void api
+      .getProjectHarnessConfig(workspace.id)
+      .then((checks) => {
+        if (cancelled) return;
+        setCheckPairs(
+          Object.entries(checks).map(([slot, command]) => ({ slot, command }))
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setCheckPairs([]);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [open, workspace]);
 
   if (!workspace) return null;
@@ -48,17 +65,26 @@ export function WorkspaceConfigModal({
         const k = row.key.trim();
         if (k) env[k] = row.value;
       }
-      const updated = await api.updateWorkspaceConfig({
-        workspace_id: workspace.id,
-        name: name.trim() || workspace.name,
-        max_concurrency: Math.max(1, Number(maxConcurrency) || 3),
-        // v4.0 三层配置分离：Skills 与 Hooks 归属 Agent 预设与工作流节点，运行时与模型统一在发起会话时选择
-        skills: workspace.skills,
-        mcps: Array.from(new Set(["zeroflow-ui", ...mcps.filter((m) => m !== "zeroflow-core")])),
-        hooks: workspace.hooks,
-        cli_tools: ["zf"],
-        env,
-      });
+      const checks: Record<string, string> = {};
+      for (const row of checkPairs) {
+        const s = row.slot.trim();
+        const c = row.command.trim();
+        if (s && c) checks[s] = c;
+      }
+      const [updated] = await Promise.all([
+        api.updateWorkspaceConfig({
+          workspace_id: workspace.id,
+          name: name.trim() || workspace.name,
+          max_concurrency: Math.max(1, Number(maxConcurrency) || 3),
+          // v4.0 三层配置分离：Skills 与 Hooks 归属 Agent 预设与工作流节点，运行时与模型统一在发起会话时选择
+          skills: workspace.skills,
+          mcps: Array.from(new Set(["zeroflow-ui", ...mcps.filter((m) => m !== "zeroflow-core")])),
+          hooks: workspace.hooks,
+          cli_tools: ["zf"],
+          env,
+        }),
+        api.saveProjectHarnessConfig(workspace.id, checks),
+      ]);
       onSaved(updated);
       onClose();
     } catch (e) {
@@ -197,13 +223,67 @@ export function WorkspaceConfigModal({
               <Button
                 variant="ghost"
                 size="icon"
-                aria-label="删除"
+                title="删除环境变量"
+                aria-label="删除环境变量"
                 onClick={() => setEnvPairs((prev) => prev.filter((_, i) => i !== idx))}
               >
                 <Trash2 size={13} />
               </Button>
             </div>
           ))}
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <strong style={{ fontSize: "var(--zf-text-xs)", color: "var(--zf-text-secondary)" }}>
+              项目验证槽位（.zeroflow/project.yaml）({checkPairs.length})
+            </strong>
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() => setCheckPairs((prev) => [...prev, { slot: "", command: "" }])}
+            >
+              <Plus size={12} /> 添加槽位
+            </Button>
+          </div>
+          {checkPairs.map((row, idx) => (
+            <div key={idx} className="zf-kv-row">
+              <Input
+                className="zf-mono"
+                placeholder="槽位名（如 test / lint）"
+                value={row.slot}
+                onChange={(e) =>
+                  setCheckPairs((prev) =>
+                    prev.map((r, i) => (i === idx ? { ...r, slot: e.target.value } : r))
+                  )
+                }
+              />
+              <Input
+                className="zf-mono"
+                placeholder="验证命令（如 cargo test）"
+                value={row.command}
+                onChange={(e) =>
+                  setCheckPairs((prev) =>
+                    prev.map((r, i) => (i === idx ? { ...r, command: e.target.value } : r))
+                  )
+                }
+              />
+              <Button
+                variant="ghost"
+                size="icon"
+                title="删除验证槽位"
+                aria-label="删除验证槽位"
+                onClick={() => setCheckPairs((prev) => prev.filter((_, i) => i !== idx))}
+              >
+                <Trash2 size={13} />
+              </Button>
+            </div>
+          ))}
+          {checkPairs.length === 0 && (
+            <span style={{ fontSize: "var(--zf-text-2xs)", color: "var(--zf-text-muted)" }}>
+              留空则工作流中的 `slot` 门禁默认自动跳过（可随时在此按需绑定）。
+            </span>
+          )}
         </div>
       </div>
     </Modal>

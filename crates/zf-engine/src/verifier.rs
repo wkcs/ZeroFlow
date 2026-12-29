@@ -243,6 +243,23 @@ pub fn run_node_verifiers(
                     stage_dir.as_deref(),
                 )
             }
+            VerifierKind::PluginChecker {
+                plugin,
+                artifact,
+                rule,
+                config,
+            } => run_plugin_checker_verifier(
+                engine,
+                flow_id,
+                wf,
+                node_key,
+                &spec,
+                layer,
+                plugin,
+                artifact.as_deref(),
+                rule.as_deref(),
+                config,
+            ),
         };
         results.push(res);
     }
@@ -759,6 +776,252 @@ fn run_path_scope_verifier(
     }
 }
 
+/// 调用宿主注入的 ZPF Checker 插件执行交付件合规校验。
+#[allow(clippy::too_many_arguments)]
+fn run_plugin_checker_verifier(
+    engine: &WorkflowEngine,
+    flow_id: &str,
+    wf: &WorkflowSpec,
+    node_key: &str,
+    spec: &VerifierSpec,
+    layer: VerifierLayer,
+    plugin: &str,
+    artifact: Option<&str>,
+    rule: Option<&str>,
+    config: &serde_json::Value,
+) -> VerifierRunResult {
+    use zf_contracts::model::ArtifactType;
+    use zf_contracts::zeroflow_checker::checker::{ArtifactKind, CheckRequest, Severity};
+
+    let start = Instant::now();
+    let Some(checker_cb) = engine.plugin_checker() else {
+        let status = if spec.required {
+            VerifierRunStatus::Failed
+        } else {
+            VerifierRunStatus::Skipped
+        };
+        let msg = if spec.required {
+            format!("未挂载 ZPF 插件宿主，无法执行必填 PluginChecker `{plugin}`")
+        } else {
+            format!("未挂载 ZPF 插件宿主，已跳过可选 PluginChecker `{plugin}`")
+        };
+        return VerifierRunResult {
+            id: spec.id.clone(),
+            name: spec.name.clone(),
+            layer,
+            kind_label: spec.kind_label().into(),
+            required: spec.required,
+            status,
+            exit_code: None,
+            duration_ms: start.elapsed().as_millis() as u64,
+            message: msg,
+            output_tail: None,
+        };
+    };
+
+    // 解析目标交付件集合：显式指定则仅核验该交付件，缺省遍历本节点全部最新交付件
+    let targets: Vec<ArtifactVersionRecord> = match artifact.map(str::trim).filter(|s| !s.is_empty())
+    {
+        Some(a) => {
+            let key = resolve_artifact_key(node_key, a);
+            match engine.store().latest_artifact_version(flow_id, &key) {
+                Ok(Some(rec)) => vec![rec],
+                Ok(None) => {
+                    return VerifierRunResult {
+                        id: spec.id.clone(),
+                        name: spec.name.clone(),
+                        layer,
+                        kind_label: spec.kind_label().into(),
+                        required: spec.required,
+                        status: VerifierRunStatus::Failed,
+                        exit_code: None,
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        message: format!("PluginChecker 目标交付件 `{key}` 尚无已登记版本"),
+                        output_tail: None,
+                    };
+                }
+                Err(e) => {
+                    return VerifierRunResult {
+                        id: spec.id.clone(),
+                        name: spec.name.clone(),
+                        layer,
+                        kind_label: spec.kind_label().into(),
+                        required: spec.required,
+                        status: VerifierRunStatus::Failed,
+                        exit_code: None,
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        message: format!("查询交付件 `{key}` 失败: {e}"),
+                        output_tail: None,
+                    };
+                }
+            }
+        }
+        None => {
+            let mut latest: BTreeMap<String, ArtifactVersionRecord> = BTreeMap::new();
+            for rec in engine
+                .store()
+                .list_artifact_versions(flow_id)
+                .unwrap_or_default()
+            {
+                if rec.node_key != node_key {
+                    continue;
+                }
+                latest
+                    .entry(rec.artifact_key.clone())
+                    .and_modify(|cur| {
+                        if rec.version > cur.version {
+                            *cur = rec.clone();
+                        }
+                    })
+                    .or_insert(rec);
+            }
+            latest.into_values().collect()
+        }
+    };
+
+    if targets.is_empty() {
+        let status = if spec.required {
+            VerifierRunStatus::Failed
+        } else {
+            VerifierRunStatus::Skipped
+        };
+        return VerifierRunResult {
+            id: spec.id.clone(),
+            name: spec.name.clone(),
+            layer,
+            kind_label: spec.kind_label().into(),
+            required: spec.required,
+            status,
+            exit_code: None,
+            duration_ms: start.elapsed().as_millis() as u64,
+            message: format!("节点 `{node_key}` 暂无可供 PluginChecker `{plugin}` 核验的交付件"),
+            output_tail: None,
+        };
+    }
+
+    // 合并 rule 与自定义 config 为 CheckRequest.config_json
+    let config_json = match config {
+        serde_json::Value::Object(map) => {
+            let mut merged = map.clone();
+            if let Some(r) = rule.map(str::trim).filter(|s| !s.is_empty()) {
+                merged.insert("rule".into(), serde_json::Value::String(r.to_string()));
+            }
+            serde_json::to_string(&serde_json::Value::Object(merged))
+                .unwrap_or_else(|_| "{}".into())
+        }
+        serde_json::Value::Null => {
+            if let Some(r) = rule.map(str::trim).filter(|s| !s.is_empty()) {
+                serde_json::json!({ "rule": r }).to_string()
+            } else {
+                "{}".into()
+            }
+        }
+        other => {
+            if let Some(r) = rule.map(str::trim).filter(|s| !s.is_empty()) {
+                serde_json::json!({ "rule": r, "config": other }).to_string()
+            } else {
+                serde_json::json!({ "config": other }).to_string()
+            }
+        }
+    };
+
+    let flow_dir = engine.vault().truth_flow_dir(flow_id);
+    let nspec = find_node_spec(wf, node_key);
+    let mut error_lines = Vec::new();
+    let mut all_passed = true;
+
+    for ver in &targets {
+        let (kind, payload_name) = match ver.artifact_type {
+            ArtifactType::Markdown => (ArtifactKind::Markdown, "payload.md"),
+            ArtifactType::Code => (ArtifactKind::Code, "payload.patch"),
+            // WIT ArtifactKind 目前涵盖 Markdown/Code/Binary，Data 文本以 UTF-8 内容按 Markdown 路径透传校验
+            ArtifactType::Data => (ArtifactKind::Markdown, "payload.data"),
+            ArtifactType::Binary => (ArtifactKind::Binary, "payload.bin"),
+        };
+        let versioned_file = flow_dir
+            .join(".versions")
+            .join(&ver.artifact_key)
+            .join(format!("v{}", ver.version))
+            .join(payload_name);
+        let tpl_path = nspec
+            .and_then(|ns| ns.artifacts.iter().find(|a| a.name == ver.name))
+            .and_then(|a| a.template.as_deref())
+            .map(|t| {
+                engine
+                    .resolve_template_path_for_flow(flow_id, t)
+                    .display()
+                    .to_string()
+            });
+
+        let req = CheckRequest {
+            flow_id: flow_id.to_string(),
+            node_id: node_key.to_string(),
+            artifact_name: ver.name.clone(),
+            kind,
+            file_path: versioned_file.display().to_string(),
+            template_path: tpl_path,
+            config_json: config_json.clone(),
+        };
+        match checker_cb(plugin, req) {
+            Ok(res) => {
+                if !res.passed {
+                    all_passed = false;
+                }
+                for f in res.findings {
+                    if f.severity == Severity::Error {
+                        let loc = match f.line {
+                            Some(ln) => format!("{}:L{ln}", ver.artifact_key),
+                            None => ver.artifact_key.clone(),
+                        };
+                        error_lines.push(format!("[{loc}] {}", f.message));
+                    }
+                }
+                if !res.passed && error_lines.is_empty() {
+                    error_lines.push(format!("[{}] Checker 插件判定未通过", ver.artifact_key));
+                }
+            }
+            Err(err) => {
+                all_passed = false;
+                error_lines.push(format!("[{}] {err}", ver.artifact_key));
+            }
+        }
+    }
+
+    let duration_ms = start.elapsed().as_millis() as u64;
+    let tail = if error_lines.is_empty() {
+        None
+    } else {
+        take_tail_utf8(&error_lines.join("\n"), MAX_OUTPUT_TAIL_BYTES)
+    };
+    VerifierRunResult {
+        id: spec.id.clone(),
+        name: spec.name.clone(),
+        layer,
+        kind_label: spec.kind_label().into(),
+        required: spec.required,
+        status: if all_passed {
+            VerifierRunStatus::Passed
+        } else {
+            VerifierRunStatus::Failed
+        },
+        exit_code: None,
+        duration_ms,
+        message: if all_passed {
+            format!(
+                "PluginChecker `{plugin}` 校验通过（{} 项交付件）",
+                targets.len()
+            )
+        } else {
+            format!(
+                "PluginChecker `{plugin}` 检出 {} 项错误：{}",
+                error_lines.len(),
+                error_lines.join("; ")
+            )
+        },
+        output_tail: tail,
+    }
+}
+
 fn take_tail_utf8(raw: &str, max_bytes: usize) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1145,5 +1408,211 @@ edges:
             .is_none());
         let events = engine.store().list_events(&flow_id).unwrap();
         assert!(events.iter().any(|e| e.event_type == "context_reset"));
+    }
+
+    #[test]
+    fn plugin_checker_verifier_handles_missing_host_and_mock_callback() {
+        let wf_yaml = r#"
+schema: zeroflow/v1
+id: wf-plugin-checker-mock
+name: PluginChecker Mock 测试
+version: 1.0.0
+nodes:
+  - id: n1
+    name: 编写产出
+    artifacts:
+      - name: spec
+        type: markdown
+        path: spec.md
+    verify:
+      - id: chk-req
+        kind: plugin_checker
+        plugin: zf.checker.builtin
+        artifact: spec
+        rule: no_secret
+        config:
+          strict: true
+        required: true
+      - id: chk-opt
+        kind: plugin_checker
+        plugin: zf.checker.optional
+        required: false
+"#;
+        let (_tmp, engine, flow_id) = setup_engine_with_workflow(wf_yaml);
+        set_node_status(&engine, &flow_id, "n1", "running");
+        engine
+            .register_artifact_with_content(
+                RegisterArtifactParams {
+                    flow_id: &flow_id,
+                    node_key: "n1",
+                    artifact_name: "spec",
+                    from_path: None,
+                    from_git: false,
+                    registered_by: "tester",
+                },
+                Some("# 规格文档\n正常内容。\n".into()),
+            )
+            .unwrap();
+        let wf = zf_contracts::dsl::parse_workflow_yaml(wf_yaml).unwrap();
+
+        // 1. 未挂载宿主回调时：必填 Failed、可选 Skipped
+        let rep_no_host = run_node_verifiers(&engine, &flow_id, &wf, "n1")
+            .unwrap()
+            .unwrap();
+        assert!(!rep_no_host.passed);
+        assert_eq!(rep_no_host.results[0].status, VerifierRunStatus::Failed);
+        assert_eq!(rep_no_host.results[1].status, VerifierRunStatus::Skipped);
+
+        // 2. 挂载 Mock 回调并校验 rule/config 透传
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let captured_clone = std::sync::Arc::clone(&captured);
+        engine.set_plugin_checker(std::sync::Arc::new(move |plugin, req| {
+            captured_clone
+                .lock()
+                .unwrap()
+                .push((plugin.to_string(), req.config_json.clone()));
+            let cfg: serde_json::Value = serde_json::from_str(&req.config_json).unwrap();
+            if plugin == "zf.checker.optional" {
+                return Ok(zf_contracts::zeroflow_checker::checker::CheckResult {
+                    passed: true,
+                    findings: Vec::new(),
+                });
+            }
+            assert_eq!(cfg["rule"].as_str(), Some("no_secret"));
+            assert_eq!(cfg["strict"].as_bool(), Some(true));
+            let text = std::fs::read_to_string(&req.file_path).unwrap_or_default();
+            if text.contains("FORBIDDEN_TOKEN") {
+                Ok(zf_contracts::zeroflow_checker::checker::CheckResult {
+                    passed: false,
+                    findings: vec![zf_contracts::zeroflow_checker::checker::CheckFinding {
+                        severity: zf_contracts::zeroflow_checker::checker::Severity::Error,
+                        path: req.file_path,
+                        line: Some(2),
+                        message: "检测到禁止标记".into(),
+                    }],
+                })
+            } else {
+                Ok(zf_contracts::zeroflow_checker::checker::CheckResult {
+                    passed: true,
+                    findings: Vec::new(),
+                })
+            }
+        }));
+
+        let rep_ok = run_node_verifiers(&engine, &flow_id, &wf, "n1")
+            .unwrap()
+            .unwrap();
+        assert!(rep_ok.passed);
+        assert_eq!(rep_ok.results[0].status, VerifierRunStatus::Passed);
+        assert_eq!(rep_ok.results[1].status, VerifierRunStatus::Passed);
+        assert_eq!(captured.lock().unwrap().len(), 2);
+
+        // 3. 写入违规标记后应被精准拦截
+        engine
+            .register_artifact_with_content(
+                RegisterArtifactParams {
+                    flow_id: &flow_id,
+                    node_key: "n1",
+                    artifact_name: "spec",
+                    from_path: None,
+                    from_git: false,
+                    registered_by: "tester",
+                },
+                Some("# 规格文档\nFORBIDDEN_TOKEN\n".into()),
+            )
+            .unwrap();
+        let rep_fail = run_node_verifiers(&engine, &flow_id, &wf, "n1")
+            .unwrap()
+            .unwrap();
+        assert!(!rep_fail.passed);
+        assert_eq!(rep_fail.results[0].status, VerifierRunStatus::Failed);
+        assert!(rep_fail.results[0].message.contains("检测到禁止标记"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plugin_checker_verifier_integrates_with_real_builtin_checker_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime_dir = tmp.path().join("zpf-rt");
+        let ws_dir = tmp.path().join("ws");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let host = std::sync::Arc::new(
+            zf_host::ZeroFlowZpfHost::boot_with_options(
+                &runtime_dir,
+                &ws_dir,
+                zf_host::HostBootOptions {
+                    market_dir: Some(tmp.path().join("market")),
+                    plugins_dir: Some(tmp.path().join("plugins")),
+                    bundled_plugins_dir: None,
+                    autoload_dynamic_plugins: false,
+                },
+                &[],
+            )
+            .await
+            .unwrap(),
+        );
+
+        let wf_yaml = r#"
+schema: zeroflow/v1
+id: wf-plugin-checker-real
+name: 真实 Checker 宿主测试
+version: 1.0.0
+nodes:
+  - id: n1
+    name: 编写规格
+    artifacts:
+      - name: spec
+        type: markdown
+        path: spec.md
+    verify:
+      - id: secret-scan
+        kind: plugin_checker
+        plugin: zf.checker.builtin
+        required: true
+"#;
+        let (_e_tmp, engine, flow_id) = setup_engine_with_workflow(wf_yaml);
+        set_node_status(&engine, &flow_id, "n1", "running");
+        let host_cb = std::sync::Arc::clone(&host);
+        engine.set_plugin_checker(std::sync::Arc::new(move |selector, req| {
+            let clients = host_cb
+                .checker_clients_matching(selector)
+                .map_err(|e| e.to_string())?;
+            assert_eq!(clients.len(), 1, "应精准匹配内置 zf.checker.builtin");
+            let handle = tokio::runtime::Handle::current();
+            let (_, client) = &clients[0];
+            let res = tokio::task::block_in_place(|| {
+                handle.block_on(client.verify(req, zpf_sdk::InvokeOpts::default()))
+            })
+            .map_err(|e| e.to_string())?;
+            match res {
+                zpf_codec::WitResult::Ok(cr) => Ok(cr),
+                zpf_codec::WitResult::Err(err) => Err(err),
+            }
+        }));
+
+        engine
+            .register_artifact_with_content(
+                RegisterArtifactParams {
+                    flow_id: &flow_id,
+                    node_key: "n1",
+                    artifact_name: "spec",
+                    from_path: None,
+                    from_git: false,
+                    registered_by: "tester",
+                },
+                Some("# 含密钥文档\nKEY=sk-1234567890abcdef\n".into()),
+            )
+            .unwrap();
+        let wf = zf_contracts::dsl::parse_workflow_yaml(wf_yaml).unwrap();
+        let rep = run_node_verifiers(&engine, &flow_id, &wf, "n1")
+            .unwrap()
+            .unwrap();
+        assert!(!rep.passed);
+        assert_eq!(rep.results[0].status, VerifierRunStatus::Failed);
+        assert!(rep.results[0].message.contains("sk-"));
+
+        if let Ok(h) = std::sync::Arc::try_unwrap(host) {
+            h.shutdown().await;
+        }
     }
 }

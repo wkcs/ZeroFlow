@@ -20,8 +20,8 @@ pub use doom_loop::{
 };
 pub use engine::{
     ArchiveFlowOutcome, ContextResetOutcome, EngineError, FlowInitOutcome, NodeOverridePatch,
-    NodeReportOutcome, RecoveryPlan, RegisterArtifactParams, StalePropagationReport,
-    TimeTravelForkOutcome, WorkflowEngine,
+    NodeReportOutcome, PluginCheckerCallback, RecoveryPlan, RegisterArtifactParams,
+    StalePropagationReport, TimeTravelForkOutcome, WorkflowEngine,
 };
 pub use ipc_handler::EngineIpcHandler;
 pub use observability::{
@@ -30,9 +30,9 @@ pub use observability::{
     GroupAuditMetric, IncidentTopItem,
 };
 pub use rsi::{
-    load_active_playbook_lessons, resolve_evolution_home_dir, resolve_rsi_home_dir,
-    RsiProposeParams, RSI_MAX_PATCH_BYTES, VALID_RSI_DIMENSIONS, VALID_RSI_PATCH_TARGETS,
-    VALID_RSI_ROOT_CAUSES,
+    load_active_playbook_lessons, resolve_evolution_home_dir, resolve_evolution_workflow_yaml,
+    resolve_rsi_home_dir, RsiProposeParams, RSI_MAX_PATCH_BYTES, VALID_RSI_DIMENSIONS,
+    VALID_RSI_PATCH_TARGETS, VALID_RSI_ROOT_CAUSES,
 };
 pub use verifier::{
     collect_node_artifact_digests, collect_node_verifiers, format_verifier_failure_message,

@@ -155,6 +155,65 @@ fn target_overlay_file_path(evo_dir: &Path, target_kind: &str, target_ref: &str)
     Ok(evo_dir.join(subdir).join(rel))
 }
 
+/// 优先从 `<home>/evolution/workflows/`（缺省读取 `ZEROFLOW_HOME`）解析合法的 `workflow_dsl` 演化覆写。
+pub fn resolve_evolution_workflow_yaml(
+    home_override: Option<&Path>,
+    workflow_id: &str,
+) -> Option<String> {
+    let clean = workflow_id.trim();
+    if clean.is_empty() || clean.contains("..") || clean.starts_with('/') || clean.starts_with('\\')
+    {
+        return None;
+    }
+    let owned_root = home_override.map(PathBuf::from).or_else(|| {
+        std::env::var("ZEROFLOW_HOME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    })?;
+    let wf_dir = owned_root.join("evolution").join("workflows");
+    if !wf_dir.is_dir() {
+        return None;
+    }
+
+    let mut candidates = Vec::new();
+    if let Some((ns, local)) = clean.split_once(':') {
+        let ns_clean = ns.trim();
+        let local_clean = local.trim();
+        if !ns_clean.is_empty()
+            && !local_clean.is_empty()
+            && !ns_clean.contains('/')
+            && !local_clean.contains('/')
+        {
+            candidates.push(format!("{ns_clean}/{local_clean}.zf.yaml"));
+            candidates.push(format!("{ns_clean}/{local_clean}.yaml"));
+            candidates.push(format!("{ns_clean}_{local_clean}.zf.yaml"));
+            candidates.push(format!("{ns_clean}_{local_clean}.yaml"));
+        }
+    }
+    candidates.push(format!("{clean}.zf.yaml"));
+    candidates.push(format!("{clean}.yaml"));
+    candidates.push(clean.to_string());
+
+    for rel in candidates {
+        let Ok(safe_rel) = sanitize_overlay_rel_path(&rel) else {
+            continue;
+        };
+        let path = wf_dir.join(safe_rel);
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if parse_workflow_yaml(&raw).is_ok() {
+            return Some(raw);
+        }
+    }
+    None
+}
+
 /// 按相关标签与预算上限筛选生效的 Playbook 经验（供 `execenv` 注入 `<zeroflow_node_contract>`）。
 pub fn load_active_playbook_lessons(
     rsi_dir: &Path,
@@ -240,6 +299,18 @@ impl WorkflowEngine {
     /// 返回当前工作空间绑定的 RSI 持久化目录。
     pub fn rsi_dir(&self) -> PathBuf {
         resolve_rsi_home_dir(self.vault())
+    }
+
+    /// 读取工作流 YAML 时优先命中演化覆写目录中的合法 `workflow_dsl` 版本，未命中则回退原文。
+    pub fn resolve_workflow_yaml_with_evolution(
+        &self,
+        workflow_id: &str,
+        fallback_yaml: &str,
+    ) -> String {
+        let evo_dir = resolve_evolution_home_dir(self.vault());
+        let home_opt = evo_dir.parent();
+        resolve_evolution_workflow_yaml(home_opt, workflow_id)
+            .unwrap_or_else(|| fallback_yaml.to_string())
     }
 
     /// 读取与当前节点/技能匹配的生效 Playbook 经验（供编排层注入执行提示词）。
@@ -1042,6 +1113,32 @@ impl WorkflowEngine {
             if let Err(e) = parse_hook_rule_overlay_spec(&p.proposed_patch) {
                 p.critic_verdict = "pass".into();
                 p.critic_notes = Some(e);
+                p.eval_status = "failed".into();
+                p.updated_at = Utc::now().to_rfc3339();
+                self.store().upsert_rsi_proposal(&p)?;
+                return Ok(p);
+            }
+        }
+        // 5d. 若为 `capability` 提案，校验 JSON 格式可解析为 CapabilityProfile
+        if p.patch_target == "capability" {
+            if let Err(e) = serde_json::from_str::<zf_contracts::agent::CapabilityProfile>(
+                &p.proposed_patch,
+            ) {
+                p.critic_verdict = "pass".into();
+                p.critic_notes = Some(format!("capability 演化规格 JSON 校验失败：{e}"));
+                p.eval_status = "failed".into();
+                p.updated_at = Utc::now().to_rfc3339();
+                self.store().upsert_rsi_proposal(&p)?;
+                return Ok(p);
+            }
+        }
+        // 5e. 若为 `tool_cli` 提案，校验 JSON 对象可解析为 ToolCliOverlaySpec
+        if p.patch_target == "tool_cli" && p.proposed_patch.trim_start().starts_with('{') {
+            if let Err(e) = serde_json::from_str::<zf_contracts::hook_rules::ToolCliOverlaySpec>(
+                &p.proposed_patch,
+            ) {
+                p.critic_verdict = "pass".into();
+                p.critic_notes = Some(format!("tool_cli 演化规格 JSON 校验失败：{e}"));
                 p.eval_status = "failed".into();
                 p.updated_at = Utc::now().to_rfc3339();
                 self.store().upsert_rsi_proposal(&p)?;

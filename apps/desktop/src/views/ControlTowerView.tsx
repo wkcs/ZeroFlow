@@ -60,7 +60,8 @@ interface Props {
     marketId: string,
     version: string,
     inputs: Record<string, unknown>,
-    flowId?: string
+    flowId?: string,
+    orchestrationModeOverride?: string
   ) => Promise<void>;
 }
 
@@ -116,6 +117,7 @@ export function ControlTowerView({
   // 必填项校验未通过时高亮展示的字段 key 列表
   const [launchInvalidKeys, setLaunchInvalidKeys] = useState<string[]>([]);
   const [launchCustomId, setLaunchCustomId] = useState("");
+  const [launchOrchMode, setLaunchOrchMode] = useState("");
   const [launching, setLaunching] = useState(false);
 
   useEffect(() => {
@@ -266,9 +268,17 @@ export function ControlTowerView({
     setLaunching(true);
     try {
       const inputs = serializeLaunchInputs(fields, launchInputs);
-      await onStartFlow(launchWsId, mid, ver, inputs, launchCustomId.trim() || undefined);
+      await onStartFlow(
+        launchWsId,
+        mid,
+        ver,
+        inputs,
+        launchCustomId.trim() || undefined,
+        launchOrchMode || undefined
+      );
       setLaunchOpen(false);
       setLaunchCustomId("");
+      setLaunchOrchMode("");
       setLaunchInvalidKeys([]);
       toast.ok("工作流已启动，正在打开运行画布");
     } catch (e) {
@@ -436,6 +446,8 @@ export function ControlTowerView({
               invalidKeys={launchInvalidKeys}
               customFlowId={launchCustomId}
               onChangeCustomFlowId={setLaunchCustomId}
+              orchestrationMode={launchOrchMode}
+              onChangeOrchestrationMode={setLaunchOrchMode}
             />
 
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>

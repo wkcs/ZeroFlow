@@ -63,6 +63,7 @@ import { attachContextMenu, copyTextWithFeedback } from "../components/context-m
 import { InlineAgentDrawer } from "../components/config/InlineAgentDrawer";
 import {
   FlowLaunchForm,
+  applyOrchestrationModeOverride,
   buildDefaultInputValues,
   extractWorkflowInputs,
   findMissingRequiredInputs,
@@ -365,6 +366,7 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
     // 必填项校验未通过时高亮展示的字段 key 列表
     const [runInvalidKeys, setRunInvalidKeys] = useState<string[]>([]);
     const [runCustomFlowId, setRunCustomFlowId] = useState("");
+    const [runOrchMode, setRunOrchMode] = useState("");
     const [runningDraft, setRunningDraft] = useState(false);
     const [agentDrawer, setAgentDrawer] = useState<{
       open: boolean;
@@ -576,6 +578,8 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               hasWhen: Boolean(n.when?.trim()),
               worktreeMode: n.worktree,
               hasFailurePolicy: Boolean(n.on_failure),
+              gate: n.gate,
+              verifyCount: n.verify?.length ?? 0,
               onSelectNode: selectNode,
               onEnterSubworkflow: kind === "workflow" ? enterSubworkflow : undefined,
             };
@@ -1559,13 +1563,15 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
       setRunningDraft(true);
       try {
         const payload = serializeLaunchInputs(fields, runInputs);
+        const finalYaml = applyOrchestrationModeOverride(cleaned.yaml, runOrchMode || undefined);
         await onRunWorkflowYaml(
           runWorkspaceId,
-          cleaned.yaml,
+          finalYaml,
           payload,
           runCustomFlowId.trim() || undefined
         );
         setRunModalOpen(false);
+        setRunOrchMode("");
         setRunInvalidKeys([]);
         toast.ok("已启动试跑并打开运行画布");
       } catch (e) {
@@ -2687,6 +2693,8 @@ export const WorkflowStudioView = forwardRef<WorkflowStudioHandle, Props>(
               invalidKeys={runInvalidKeys}
               customFlowId={runCustomFlowId}
               onChangeCustomFlowId={setRunCustomFlowId}
+              orchestrationMode={runOrchMode}
+              onChangeOrchestrationMode={setRunOrchMode}
             />
           </div>
         </Modal>

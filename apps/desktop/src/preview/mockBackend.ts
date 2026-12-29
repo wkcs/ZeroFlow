@@ -32,6 +32,7 @@ import type {
   FlowMetricsSummary,
   FlowOverview,
   FlowRecord,
+  FlowReplayReport,
   FsDirListing,
   FsFileContent,
   FsSearchHit,
@@ -61,6 +62,7 @@ import type {
   RemoteProfileInput,
   RemoteTarget,
   ResiliencePolicy,
+  RsiProposalRecord,
   RuntimeConfigInput,
   RuntimeCommandsResult,
   RuntimeInfo,
@@ -89,6 +91,7 @@ import type {
 } from "../types";
 
 let mockPromptTemplatesState: PromptTemplateItem[] | null = null;
+let mockRsiProposalsState: RsiProposalRecord[] | null = null;
 
 const SAMPLE_DIFF = `diff --git a/apps/desktop/src/runtime.ts b/apps/desktop/src/runtime.ts
 --- a/apps/desktop/src/runtime.ts
@@ -2781,6 +2784,13 @@ function getMockAssetTemplates(): AssetTemplate[] {
   return [...mockCustomTemplates, ...MOCK_PLUGIN_TEMPLATES];
 }
 
+const mockProjectHarnessChecks: Record<string, Record<string, string>> = {
+  "ws-zeroflow": {
+    test: "cargo test --offline",
+    lint: "cargo clippy --workspace --all-targets",
+  },
+};
+
 export const mockBackend = {
   listWorkspaces: async (): Promise<WorkspaceRecord[]> => [...state.workspaces],
 
@@ -4772,6 +4782,127 @@ export const mockBackend = {
     };
     mockPromptTemplatesState = list.map((t) => (t.rel_path === relPath ? next : t));
     return next;
+  },
+
+  listRsiProposals: async (_params?: {
+    flowId?: string | null;
+    status?: string | null;
+    limit?: number | null;
+  }): Promise<RsiProposalRecord[]> => {
+    if (!mockRsiProposalsState) {
+      mockRsiProposalsState = [
+        {
+          proposal_id: "rsi-demo-01",
+          flow_id: "flow-demo-01",
+          workflow_id: "superpowers",
+          dimension: "stumbles_and_hooks",
+          patch_target: "hook_rule",
+          target_ref: "active.json",
+          root_cause: "missing_guardrail",
+          title: "阻止只读分诊节点执行写入命令",
+          diagnosis: "intake 出现 shell_mode_denied 拦截",
+          proposed_patch: '{"extra_denied_shell_substrings":["rm -rf"]}',
+          expected_gain: "减少越权试探",
+          evidence_citations: ["incident:inc-demo-02"],
+          critic_verdict: "pass",
+          eval_status: "verified",
+          status: "verified",
+          created_at: new Date(Date.now() - 3600_000).toISOString(),
+          updated_at: new Date(Date.now() - 3600_000).toISOString(),
+        },
+        {
+          proposal_id: "rsi-demo-02",
+          flow_id: "flow-demo-01",
+          workflow_id: "superpowers",
+          dimension: "context_efficiency",
+          patch_target: "prompt",
+          target_ref: "notify/finish_nudge.md.j2",
+          root_cause: "under_specified_prompt",
+          title: "强化收口命令提醒",
+          diagnosis: "节点完成未及时调 zf finish",
+          proposed_patch: "[EVOLVED] 请执行 zf finish",
+          expected_gain: "降低未收口退出",
+          evidence_citations: ["event:1"],
+          critic_verdict: "pass",
+          eval_status: "verified",
+          status: "applied",
+          created_at: new Date(Date.now() - 7200_000).toISOString(),
+          updated_at: new Date(Date.now() - 1800_000).toISOString(),
+        },
+      ];
+    }
+    return mockRsiProposalsState.map((p) => ({ ...p }));
+  },
+
+  transitionRsiProposal: async (params: {
+    workspaceId?: string | null;
+    proposalId: string;
+    action: "approve" | "reject" | "apply" | "rollback";
+    reason?: string | null;
+  }): Promise<RsiProposalRecord> => {
+    const list = await mockBackend.listRsiProposals();
+    const target = list.find((p) => p.proposal_id === params.proposalId);
+    if (!target) throw new Error(`未找到提案 ${params.proposalId}`);
+    const nextStatus =
+      params.action === "approve"
+        ? "approved"
+        : params.action === "reject"
+        ? "rejected"
+        : params.action === "apply"
+        ? "applied"
+        : "rolled_back";
+    const updated = { ...target, status: nextStatus, updated_at: new Date().toISOString() };
+    mockRsiProposalsState = list.map((p) => (p.proposal_id === updated.proposal_id ? updated : p));
+    return updated;
+  },
+
+  exportEvalFromIncident: async (params: {
+    workspaceId?: string | null;
+    incidentId: string;
+  }): Promise<EvalCaseRecord> => ({
+    case_id: `eval-from-${params.incidentId}`,
+    source_incident_id: params.incidentId,
+    workflow_id: "superpowers",
+    node_id: "intake",
+    title: `源自 ${params.incidentId} 的防回归用例`,
+    input_blob_hash: "deadbeef1234",
+    assertions: { kind: "forbid_incident_code" },
+    active: true,
+    created_at: new Date().toISOString(),
+  }),
+
+  replayFlow: async (params: {
+    workspaceId?: string | null;
+    flowId: string;
+  }): Promise<FlowReplayReport> => ({
+    flow_id: params.flowId,
+    workflow_id: "superpowers",
+    events_replayed: 18,
+    verified_blobs: 6,
+    missing_blobs: [],
+    incidents_count: 1,
+    final_status_expected: "running",
+    final_status_replayed: "running",
+    divergences: [],
+    passed: true,
+  }),
+
+  getProjectHarnessConfig: async (workspaceId: string): Promise<Record<string, string>> => ({
+    ...(mockProjectHarnessChecks[workspaceId] ?? {}),
+  }),
+
+  saveProjectHarnessConfig: async (
+    workspaceId: string,
+    checks: Record<string, string>
+  ): Promise<Record<string, string>> => {
+    const cleaned: Record<string, string> = {};
+    for (const [k, v] of Object.entries(checks)) {
+      const kk = k.trim();
+      const vv = v.trim();
+      if (kk && vv) cleaned[kk] = vv;
+    }
+    mockProjectHarnessChecks[workspaceId] = cleaned;
+    return { ...cleaned };
   },
 
   listWorkspaceWorktrees: async (workspaceId: string): Promise<WorktreeInfo[]> => [

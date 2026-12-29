@@ -1891,6 +1891,16 @@ impl EngineIpcHandler {
             .filter(|s| !s.is_empty())
             .map(std::path::PathBuf::from);
         zf_contracts::hook_rules::apply_evolution_hook_overlays(&mut opts, zf_home.as_deref());
+        zf_contracts::hook_rules::apply_evolution_tool_cli_hook_overlays(
+            &mut opts,
+            zf_home.as_deref(),
+        );
+        let cap_target = claims.node_key.as_deref().unwrap_or("_orchestrator");
+        zf_contracts::hook_rules::apply_evolution_capability_overlays(
+            &mut opts,
+            zf_home.as_deref(),
+            &[cap_target, "global"],
+        );
         let mut verdict =
             zf_contracts::hook_rules::evaluate_pre_tool(tool_name, arguments_json, &opts);
         // 节点运行于独立隔离 Worktree 时，以 Worktree 根补充评估 forbidden_write_paths，

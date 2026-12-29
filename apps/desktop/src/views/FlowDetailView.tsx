@@ -74,6 +74,10 @@ import {
 } from "../components/chat/flowSessionStore";
 import { FlowTopologyGraph } from "../components/flow/FlowTopologyGraph";
 import {
+  extractWorkflowOrchestrationMode,
+  getOrchestrationModeLabel,
+} from "../components/flow/FlowLaunchForm";
+import {
   Badge,
   Button,
   Card,
@@ -2303,6 +2307,24 @@ export function FlowDetailView({
                     {detail.flow.workflow_name}
                   </strong>
                   <StatusBadge status={flowDisplayStatus} />
+                  {(() => {
+                    const orchMode = extractWorkflowOrchestrationMode(detail.flow.workflow_yaml);
+                    const label = getOrchestrationModeLabel(orchMode);
+                    const variant =
+                      orchMode === "deterministic"
+                        ? "ok"
+                        : orchMode === "supervised"
+                        ? "info"
+                        : "neutral";
+                    return (
+                      <Badge
+                        variant={variant}
+                        title={`当前执行模式：${label} (${orchMode ?? "autonomous"})`}
+                      >
+                        {label}
+                      </Badge>
+                    );
+                  })()}
                   {workflowNodes.length > 0 && (
                     <div className="zf-flow-orch-select">
                       <Select

@@ -55,6 +55,16 @@ pub struct ToolsPolicy {
     pub worktree_isolation: Option<String>,
     #[serde(default)]
     pub disallowed_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_mode: Option<ShellMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_scope: Option<WriteScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<IsolationMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_mission: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_forbidden: Vec<String>,
 }
 
 impl Default for ToolsPolicy {
@@ -64,6 +74,11 @@ impl Default for ToolsPolicy {
             allow_file_write: true,
             worktree_isolation: None,
             disallowed_tools: Vec::new(),
+            shell_mode: None,
+            write_scope: None,
+            isolation: None,
+            role_mission: None,
+            role_forbidden: Vec::new(),
         }
     }
 }
@@ -256,6 +271,7 @@ impl ResolvedCapabilityProfile {
         let shell_mode = node_cap
             .and_then(|c| c.shell_mode)
             .or_else(|| agent_cap.and_then(|c| c.shell_mode))
+            .or(tools_policy.shell_mode)
             .unwrap_or_else(|| {
                 if !tools_policy.allow_shell {
                     ShellMode::ZfOnly
@@ -269,6 +285,7 @@ impl ResolvedCapabilityProfile {
         let write_scope = node_cap
             .and_then(|c| c.write_scope)
             .or_else(|| agent_cap.and_then(|c| c.write_scope))
+            .or(tools_policy.write_scope)
             .unwrap_or_else(|| {
                 if !tools_policy.allow_file_write {
                     WriteScope::None
@@ -297,6 +314,7 @@ impl ResolvedCapabilityProfile {
         let isolation = node_isolation
             .or_else(|| node_cap.and_then(|c| c.isolation))
             .or_else(|| agent_cap.and_then(|c| c.isolation))
+            .or(tools_policy.isolation)
             .unwrap_or_else(|| {
                 if worktree_isolated {
                     IsolationMode::GitWorktree

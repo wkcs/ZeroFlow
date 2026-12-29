@@ -294,6 +294,11 @@ export function AgentsView({
   const [allowShell, setAllowShell] = useState(true);
   const [allowFileWrite, setAllowFileWrite] = useState(true);
   const [worktreeIsolation, setWorktreeIsolation] = useState("");
+  const [shellMode, setShellMode] = useState("");
+  const [writeScope, setWriteScope] = useState("");
+  const [isolationMode, setIsolationMode] = useState("");
+  const [roleMission, setRoleMission] = useState("");
+  const [roleForbiddenText, setRoleForbiddenText] = useState("");
   const [disallowedText, setDisallowedText] = useState("");
   const [skills, setSkills] = useState<string[]>([]);
   const [mcps, setMcps] = useState<string[]>(["zeroflow-ui"]);
@@ -315,6 +320,11 @@ export function AgentsView({
     allowShell: boolean;
     allowFileWrite: boolean;
     worktreeIsolation: string;
+    shellMode: string;
+    writeScope: string;
+    isolationMode: string;
+    roleMission: string;
+    roleForbiddenText: string;
     disallowedText: string;
     skills: string[];
     mcps: string[];
@@ -329,6 +339,11 @@ export function AgentsView({
     const nextAllowShell = selected.tools_policy.allow_shell;
     const nextAllowWrite = selected.tools_policy.allow_file_write;
     const nextWorktree = selected.tools_policy.worktree_isolation ?? "";
+    const nextShellMode = selected.tools_policy.shell_mode ?? "";
+    const nextWriteScope = selected.tools_policy.write_scope ?? "";
+    const nextIsolation = selected.tools_policy.isolation ?? "";
+    const nextMission = selected.tools_policy.role_mission ?? "";
+    const nextForbidden = (selected.tools_policy.role_forbidden ?? []).join("\n");
     const nextDisallowed = selected.tools_policy.disallowed_tools.join(", ");
     const nextSkills = [...selected.skills];
     const nextMcps = Array.from(new Set(["zeroflow-ui", ...selected.mcps.filter((m) => m !== "zeroflow-core")]));
@@ -356,6 +371,11 @@ export function AgentsView({
     setAllowShell(nextAllowShell);
     setAllowFileWrite(nextAllowWrite);
     setWorktreeIsolation(nextWorktree);
+    setShellMode(nextShellMode);
+    setWriteScope(nextWriteScope);
+    setIsolationMode(nextIsolation);
+    setRoleMission(nextMission);
+    setRoleForbiddenText(nextForbidden);
     setDisallowedText(nextDisallowed);
     setSkills(nextSkills);
     setMcps(nextMcps);
@@ -375,6 +395,11 @@ export function AgentsView({
         allowShell: nextAllowShell,
         allowFileWrite: nextAllowWrite,
         worktreeIsolation: nextWorktree,
+        shellMode: nextShellMode,
+        writeScope: nextWriteScope,
+        isolationMode: nextIsolation,
+        roleMission: nextMission,
+        roleForbiddenText: nextForbidden,
         disallowedText: nextDisallowed,
         skills: nextSkills,
         mcps: nextMcps,
@@ -397,6 +422,11 @@ export function AgentsView({
     allowShell,
     allowFileWrite,
     worktreeIsolation,
+    shellMode,
+    writeScope,
+    isolationMode,
+    roleMission,
+    roleForbiddenText,
     disallowedText,
     skills,
     mcps,
@@ -536,6 +566,11 @@ export function AgentsView({
     setAllowShell(selected.tools_policy.allow_shell);
     setAllowFileWrite(selected.tools_policy.allow_file_write);
     setWorktreeIsolation(selected.tools_policy.worktree_isolation ?? "");
+    setShellMode(selected.tools_policy.shell_mode ?? "");
+    setWriteScope(selected.tools_policy.write_scope ?? "");
+    setIsolationMode(selected.tools_policy.isolation ?? "");
+    setRoleMission(selected.tools_policy.role_mission ?? "");
+    setRoleForbiddenText((selected.tools_policy.role_forbidden ?? []).join("\n"));
     setDisallowedText(selected.tools_policy.disallowed_tools.join(", "));
     setSkills(selected.skills.filter((s) => !s.includes(":")));
     setMcps(
@@ -609,6 +644,14 @@ export function AgentsView({
           allow_file_write: allowFileWrite,
           worktree_isolation: worktreeIsolation || null,
           disallowed_tools: parseCommaList(disallowedText),
+          shell_mode: (shellMode || null) as AgentProfile["tools_policy"]["shell_mode"],
+          write_scope: (writeScope || null) as AgentProfile["tools_policy"]["write_scope"],
+          isolation: (isolationMode || null) as AgentProfile["tools_policy"]["isolation"],
+          role_mission: roleMission.trim() || null,
+          role_forbidden: roleForbiddenText
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter(Boolean),
         },
         env,
         system_prompt: systemPrompt,
@@ -1066,6 +1109,76 @@ export function AgentsView({
                             disabled={isReadonly}
                             placeholder="AskUserQuestion"
                             onChange={(e) => setDisallowedText(e.target.value)}
+                          />
+                        </Field>
+                      </div>
+
+                      <div className="zf-form-grid-2" style={{ marginTop: 8 }}>
+                        <Field label="Shell 正交模式">
+                          <Select
+                            aria-label="Agent Shell 正交模式"
+                            value={shellMode}
+                            disabled={isReadonly}
+                            onChange={(e) => setShellMode(e.target.value)}
+                          >
+                            <option value="">自动推导（兼容旧开关）</option>
+                            <option value="none">禁用（none）</option>
+                            <option value="zf_only">仅 zf CLI（zf_only）</option>
+                            <option value="readonly">只读命令（readonly）</option>
+                            <option value="isolated">隔离目录（isolated）</option>
+                            <option value="full">完整 Shell（full）</option>
+                          </Select>
+                        </Field>
+                        <Field label="写入作用域">
+                          <Select
+                            aria-label="Agent 写入作用域"
+                            value={writeScope}
+                            disabled={isReadonly}
+                            onChange={(e) => setWriteScope(e.target.value)}
+                          >
+                            <option value="">自动推导（兼容旧开关）</option>
+                            <option value="none">禁止写入（none）</option>
+                            <option value="stage_only">仅暂存区（stage_only）</option>
+                            <option value="scoped_paths">限定路径（scoped_paths）</option>
+                            <option value="isolated">隔离工作区（isolated）</option>
+                            <option value="workspace">全工作区（workspace）</option>
+                          </Select>
+                        </Field>
+                      </div>
+
+                      <div className="zf-form-grid-2" style={{ marginTop: 8 }}>
+                        <Field label="环境隔离">
+                          <Select
+                            aria-label="Agent 环境隔离策略"
+                            value={isolationMode}
+                            disabled={isReadonly}
+                            onChange={(e) => setIsolationMode(e.target.value)}
+                          >
+                            <option value="">自动推导</option>
+                            <option value="none">无隔离（none）</option>
+                            <option value="stage_dir">暂存目录（stage_dir）</option>
+                            <option value="git_worktree">Git 工作树（git_worktree）</option>
+                            <option value="sandbox">沙箱（sandbox）</option>
+                          </Select>
+                        </Field>
+                        <Field label="唯一职责（role_contract.mission）">
+                          <Input
+                            value={roleMission}
+                            disabled={isReadonly}
+                            placeholder="一句话定义本角色唯一产出边界"
+                            onChange={(e) => setRoleMission(e.target.value)}
+                          />
+                        </Field>
+                      </div>
+
+                      <div style={{ marginTop: 8 }}>
+                        <Field label="明确禁区（每行一条）">
+                          <Textarea
+                            rows={2}
+                            value={roleForbiddenText}
+                            disabled={isReadonly}
+                            placeholder={"禁止直接修改下游业务代码\n禁止绕过人工审核"}
+                            onChange={(e) => setRoleForbiddenText(e.target.value)}
                           />
                         </Field>
                       </div>

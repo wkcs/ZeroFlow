@@ -25,6 +25,7 @@ import {
   isValidForbiddenWritePath,
   isValidSlug,
   normalizeAgentId,
+  type OrchestrationMode,
   type StudioInputSpec,
   type StudioReminderTrigger,
   type StudioSecurityFloor,
@@ -1244,6 +1245,35 @@ export function WorkflowInspectorPanel({
       </StudioSection>
 
       <StudioSection title="总编排角色" collapsible={false}>
+        <Field
+          label="执行模式"
+          hint={
+            doc.orchestration_mode === "deterministic"
+              ? "常规流转由引擎自动直推，仅异常/刹车唤醒编排"
+              : doc.orchestration_mode === "supervised"
+              ? "常规步骤自动推进，波次屏障与关键节点唤醒编排审视"
+              : "由编排 Agent 自主调度每一步（兼容老工作流默认）"
+          }
+        >
+          <Select
+            aria-label="工作流执行模式"
+            value={doc.orchestration_mode ?? ""}
+            disabled={readOnly}
+            onChange={(e) => {
+              const val = e.target.value as OrchestrationMode | "";
+              applyDocUpdate((d) => {
+                if (val) d.orchestration_mode = val;
+                else delete d.orchestration_mode;
+              });
+            }}
+          >
+            <option value="">默认（全自主编排）</option>
+            <option value="supervised">波次监督（supervised · 推荐）</option>
+            <option value="deterministic">确定性直推（deterministic）</option>
+            <option value="autonomous">全自主编排（autonomous）</option>
+          </Select>
+        </Field>
+
         <Field label="编排 Agent">
           <Select
             value={orchAgentNorm}
@@ -1251,7 +1281,7 @@ export function WorkflowInspectorPanel({
             onChange={(e) => {
               const val = e.target.value;
               applyDocUpdate((d) => {
-                d.orchestrator = { agent: val || "orchestrator" };
+                d.orchestrator = { ...d.orchestrator, agent: val || "orchestrator" };
               });
             }}
           >
@@ -1486,6 +1516,21 @@ export function WorkflowInspectorPanel({
             disabled={readOnly}
             onChange={(checked) => {
               updateSecurityFloor({ disallow_native_subagent: checked });
+            }}
+          />
+
+          <SwitchRow
+            label="允许受控活图（仅限未执行节点）"
+            checked={Boolean(doc.orchestrator?.allow_live_patch)}
+            disabled={readOnly}
+            onChange={(checked) => {
+              applyDocUpdate((d) => {
+                d.orchestrator = {
+                  ...d.orchestrator,
+                  agent: d.orchestrator?.agent || "orchestrator",
+                  allow_live_patch: checked || undefined,
+                };
+              });
             }}
           />
 

@@ -194,6 +194,135 @@ pub fn apply_evolution_hook_overlays(opts: &mut PreToolRuleOptions, home: Option
     }
 }
 
+/// 将 `<home>/evolution/capabilities/<target>.json`（若存在）中的能力覆写叠加到 `PreToolRuleOptions`。
+pub fn apply_evolution_capability_overlays(
+    opts: &mut PreToolRuleOptions,
+    home: Option<&Path>,
+    target_keys: &[&str],
+) {
+    let Some(root) = home else {
+        return;
+    };
+    let cap_dir = root.join("evolution").join("capabilities");
+    if !cap_dir.is_dir() {
+        return;
+    }
+    for key in target_keys {
+        let clean = key.trim().replace('/', "_");
+        if clean.is_empty() {
+            continue;
+        }
+        let path = cap_dir.join(format!("{clean}.json"));
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(cap) = serde_json::from_str::<crate::agent::CapabilityProfile>(&raw) else {
+            continue;
+        };
+        if let Some(sm) = cap.shell_mode {
+            opts.shell_mode = Some(sm);
+            if matches!(sm, crate::agent::ShellMode::None | crate::agent::ShellMode::ZfOnly) {
+                opts.allow_shell = false;
+            }
+        }
+        if let Some(ws) = cap.write_scope {
+            opts.write_scope = Some(ws);
+        }
+        if !cap.write_paths.is_empty() {
+            for p in cap.write_paths {
+                if !opts.allowed_write_paths.iter().any(|x| x == &p) {
+                    opts.allowed_write_paths.push(p);
+                }
+            }
+        }
+    }
+}
+
+/// RSI `tool_cli` 动态演化覆写规格（持久化于 `$ZEROFLOW_HOME/evolution/tool_cli/`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCliOverlaySpec {
+    #[serde(default)]
+    pub cli_guidance: Vec<String>,
+    #[serde(default)]
+    pub denied_cli_substrings: Vec<String>,
+}
+
+/// 扫描 `<home>/evolution/tool_cli/`（缺省读取 `ZEROFLOW_HOME`）并稳定合并所有生效的 CLI 演化覆写。
+pub fn load_evolution_tool_cli_overlays(home: Option<&Path>) -> ToolCliOverlaySpec {
+    let owned_root = home.map(PathBuf::from).or_else(|| {
+        std::env::var("ZEROFLOW_HOME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    });
+    let Some(root) = owned_root else {
+        return ToolCliOverlaySpec::default();
+    };
+    let dir = root.join("evolution").join("tool_cli");
+    if !dir.is_dir() {
+        return ToolCliOverlaySpec::default();
+    }
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return ToolCliOverlaySpec::default();
+    };
+    let mut files: Vec<PathBuf> = rd
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+
+    let mut merged = ToolCliOverlaySpec::default();
+    for path in files {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "md" | "txt") {
+            if !merged.cli_guidance.iter().any(|x| x == trimmed) {
+                merged.cli_guidance.push(trimmed.to_string());
+            }
+            continue;
+        }
+        let parsed = serde_json::from_str::<ToolCliOverlaySpec>(trimmed)
+            .or_else(|_| crate::yaml::from_yaml_str::<ToolCliOverlaySpec>(trimmed));
+        if let Ok(spec) = parsed {
+            for g in spec.cli_guidance {
+                let clean = g.trim();
+                if !clean.is_empty() && !merged.cli_guidance.iter().any(|x| x == clean) {
+                    merged.cli_guidance.push(clean.to_string());
+                }
+            }
+            for pat in spec.denied_cli_substrings {
+                let clean = pat.trim();
+                if !clean.is_empty() && !merged.denied_cli_substrings.iter().any(|x| x == clean) {
+                    merged.denied_cli_substrings.push(clean.to_string());
+                }
+            }
+        }
+    }
+    merged
+}
+
+/// 将 `<home>/evolution/tool_cli/` 中的 `denied_cli_substrings` 叠加到 `PreToolRuleOptions`。
+pub fn apply_evolution_tool_cli_hook_overlays(opts: &mut PreToolRuleOptions, home: Option<&Path>) {
+    let spec = load_evolution_tool_cli_overlays(home);
+    for pat in spec.denied_cli_substrings {
+        if !opts.extra_denied_shell_patterns.iter().any(|x| x == &pat) {
+            opts.extra_denied_shell_patterns.push(pat);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreToolVerdict {
     Allow,

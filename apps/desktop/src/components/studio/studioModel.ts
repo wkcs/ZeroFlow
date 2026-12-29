@@ -12,6 +12,59 @@ export type WorktreeMode = "inherit" | "isolated" | "none";
 export type JoinPolicy = "all_success" | "fail_fast" | "allow_partial_success";
 export type WorkflowInputType = "markdown" | "string" | "number" | "boolean" | "json";
 export type ArtifactType = "markdown" | "code" | "data" | "binary";
+export type OrchestrationMode = "deterministic" | "supervised" | "autonomous";
+export type NodeGate = "auto" | "orchestrator";
+export type ShellMode = "none" | "zf_only" | "readonly" | "isolated" | "full";
+export type WriteScope = "none" | "stage_only" | "scoped_paths" | "isolated" | "workspace";
+export type IsolationMode = "none" | "stage_dir" | "git_worktree" | "sandbox";
+
+export interface StudioReadBudget {
+  warn_at?: number;
+  max_tool_calls?: number;
+}
+
+export interface StudioCapabilityProfile {
+  shell_mode?: ShellMode;
+  write_scope?: WriteScope;
+  write_paths?: string[];
+  read_budget?: StudioReadBudget;
+  disallow_native_subagent?: boolean;
+  isolation?: IsolationMode;
+}
+
+export interface StudioRoleContract {
+  mission?: string;
+  forbidden?: string[];
+}
+
+export interface StudioConsumeSpec {
+  from: string;
+  inject?: "handoff" | "summary" | "section" | "full";
+  section?: string;
+  optional?: boolean;
+}
+
+export interface StudioVerifierSpec {
+  id: string;
+  name?: string;
+  kind: string;
+  required?: boolean;
+  artifact?: string;
+  required_headings?: string[];
+  required_fields?: string[];
+  slot?: string;
+  required_if_missing?: boolean;
+  min_bytes?: number;
+  allowed_paths?: string[];
+  command?: string;
+  timeout_secs?: number;
+  cwd?: string;
+  expect_exit_code?: number;
+  plugin?: string;
+  rule?: string;
+  config?: Record<string, unknown>;
+  [key: string]: unknown;
+}
 
 export interface StudioInputSpec {
   type: WorkflowInputType | string;
@@ -55,6 +108,7 @@ export interface StudioSecurityFloor {
 
 export interface StudioOrchestratorSpec {
   agent: string;
+  allow_live_patch?: boolean;
   // Legacy / forbidden fields kept optional only for stripping on load/edit/publish
   runtime?: string;
   model?: string;
@@ -82,6 +136,8 @@ export interface StudioReviewGate {
 export interface StudioFailurePolicy {
   rework_to?: string;
   max_reworks?: number;
+  escalation_after?: number;
+  escalation_model?: string;
   strategy?: string;
 }
 
@@ -104,6 +160,7 @@ export interface StudioEdgeData {
 }
 
 export interface StudioSubWorkflowData {
+  orchestration_mode?: OrchestrationMode;
   orchestrator?: StudioOrchestratorSpec;
   nodes: StudioNodeData[];
   edges?: StudioEdgeData[];
@@ -114,6 +171,8 @@ export interface StudioNodeData {
   order: number;
   name: string;
   kind?: NodeKind;
+  orchestration_mode?: OrchestrationMode;
+  gate?: NodeGate;
   dynamic?: boolean;
   depends_on?: string[];
   outputs?: OutputPortSpec[];
@@ -121,6 +180,10 @@ export interface StudioNodeData {
   when?: string;
   agent?: string;
   worktree?: WorktreeMode;
+  capabilities?: StudioCapabilityProfile;
+  role_contract?: StudioRoleContract;
+  consumes?: StudioConsumeSpec[];
+  verify?: StudioVerifierSpec[];
   artifacts?: StudioArtifact[];
   review_gate?: StudioReviewGate;
   /** 兼容 v5.0 DSL 中的 human_review 别名，规范化时自动合并至 review_gate */
@@ -148,6 +211,7 @@ export interface StudioWorkflowDoc {
   name: string;
   version: string;
   description?: string;
+  orchestration_mode?: OrchestrationMode;
   inputs?: Record<string, StudioInputSpec>;
   orchestrator: StudioOrchestratorSpec;
   /** 工作流共享层配置（默认注入至全部执行节点） */
@@ -560,6 +624,71 @@ function sanitizeNodeRecursive(node: StudioNodeData): {
     if (node.worktree && node.worktree !== "inherit") {
       clean.worktree = node.worktree;
     }
+    if (node.orchestration_mode) {
+      clean.orchestration_mode = node.orchestration_mode;
+    }
+    if (node.gate && node.gate !== "auto") {
+      clean.gate = node.gate;
+    }
+    if (node.capabilities && typeof node.capabilities === "object" && !Array.isArray(node.capabilities)) {
+      const src = node.capabilities;
+      const cap: StudioCapabilityProfile = {};
+      if (src.shell_mode) cap.shell_mode = src.shell_mode;
+      if (src.write_scope) cap.write_scope = src.write_scope;
+      if (src.write_paths && src.write_paths.length > 0) {
+        const paths = Array.from(
+          new Set(src.write_paths.map((p) => p.trim()).filter(Boolean))
+        );
+        if (paths.length > 0) cap.write_paths = paths;
+      }
+      if (src.read_budget) {
+        const rb: StudioReadBudget = {};
+        if (
+          typeof src.read_budget.warn_at === "number" &&
+          !Number.isNaN(src.read_budget.warn_at)
+        ) {
+          rb.warn_at = src.read_budget.warn_at;
+        }
+        if (
+          typeof src.read_budget.max_tool_calls === "number" &&
+          !Number.isNaN(src.read_budget.max_tool_calls)
+        ) {
+          rb.max_tool_calls = src.read_budget.max_tool_calls;
+        }
+        if (Object.keys(rb).length > 0) cap.read_budget = rb;
+      }
+      if (src.disallow_native_subagent !== undefined) {
+        cap.disallow_native_subagent = src.disallow_native_subagent;
+      }
+      if (src.isolation) cap.isolation = src.isolation;
+      if (Object.keys(cap).length > 0) clean.capabilities = cap;
+    }
+    if (node.role_contract) {
+      const rc: StudioRoleContract = {};
+      if (node.role_contract.mission && node.role_contract.mission.trim()) {
+        rc.mission = node.role_contract.mission.trim();
+      }
+      if (node.role_contract.forbidden && node.role_contract.forbidden.length > 0) {
+        const list = node.role_contract.forbidden.map((s) => s.trim()).filter(Boolean);
+        if (list.length > 0) rc.forbidden = list;
+      }
+      if (Object.keys(rc).length > 0) clean.role_contract = rc;
+    }
+    if (node.consumes && node.consumes.length > 0) {
+      const list = node.consumes
+        .filter((c) => c && typeof c.from === "string" && c.from.trim())
+        .map((c) => {
+          const item: StudioConsumeSpec = { from: c.from.trim() };
+          if (c.inject) item.inject = c.inject;
+          if (c.section && c.section.trim()) item.section = c.section.trim();
+          if (c.optional) item.optional = true;
+          return item;
+        });
+      if (list.length > 0) clean.consumes = list;
+    }
+    if (node.verify && node.verify.length > 0) {
+      clean.verify = node.verify.map((v) => ({ ...v }));
+    }
     if (node.join_policy && node.join_policy !== "all_success") {
       clean.join_policy = node.join_policy;
     }
@@ -590,7 +719,11 @@ function sanitizeNodeRecursive(node: StudioNodeData): {
         if (art.description && art.description.trim()) {
           entry.description = art.description.trim();
         }
-        if (entry.type === "markdown" && art.template && art.template.trim()) {
+        if (
+          (entry.type === "markdown" || entry.type === "data") &&
+          art.template &&
+          art.template.trim()
+        ) {
           entry.template = art.template.trim();
         }
         if (art.required === false) {
@@ -637,6 +770,15 @@ function sanitizeNodeRecursive(node: StudioNodeData): {
         !Number.isNaN(node.on_failure.max_reworks)
       ) {
         fp.max_reworks = node.on_failure.max_reworks;
+      }
+      if (
+        typeof node.on_failure.escalation_after === "number" &&
+        !Number.isNaN(node.on_failure.escalation_after)
+      ) {
+        fp.escalation_after = node.on_failure.escalation_after;
+      }
+      if (node.on_failure.escalation_model && node.on_failure.escalation_model.trim()) {
+        fp.escalation_model = node.on_failure.escalation_model.trim();
       }
       if (node.on_failure.strategy && node.on_failure.strategy.trim()) {
         fp.strategy = node.on_failure.strategy.trim();
@@ -714,6 +856,9 @@ function sanitizeNodeRecursive(node: StudioNodeData): {
         orchestrator: cleanSubOrch,
         nodes: subNodes,
       };
+      if (sub.orchestration_mode) {
+        cleanSub.orchestration_mode = sub.orchestration_mode;
+      }
       if (sub.edges && sub.edges.length > 0) {
         cleanSub.edges = sub.edges.map((e) => sanitizeEdge(e));
       }
@@ -756,6 +901,9 @@ export function sanitizeWorkflowDoc(doc: StudioWorkflowDoc): {
   const cleanOrch: StudioOrchestratorSpec = {
     agent: preserveAgentRef(doc.orchestrator?.agent) || DEFAULT_ORCHESTRATOR_AGENT,
   };
+  if (doc.orchestrator?.allow_live_patch !== undefined) {
+    cleanOrch.allow_live_patch = doc.orchestrator.allow_live_patch;
+  }
   if (doc.orchestrator?.runtime?.trim()) cleanOrch.runtime = doc.orchestrator.runtime.trim();
   if (doc.orchestrator?.model?.trim()) cleanOrch.model = doc.orchestrator.model.trim();
   if (doc.orchestrator?.reasoning_effort?.trim()) {
@@ -773,6 +921,9 @@ export function sanitizeWorkflowDoc(doc: StudioWorkflowDoc): {
     orchestrator: cleanOrch,
     nodes: cleanNodes,
   };
+  if (doc.orchestration_mode) {
+    clean.orchestration_mode = doc.orchestration_mode;
+  }
   const sharedRes = sanitizeSharedConfig(doc.shared);
   stripped += sharedRes.strippedCount;
   if (sharedRes.shared) {

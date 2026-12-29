@@ -803,3 +803,167 @@ async fn evolution_overlays_prompt_hook_playbook_rollback_natural_selection_and_
     assert!(check_rbac(&exec, &IpcCommand::ReplayFlow { flow_id: None }).is_err());
     assert!(check_rbac(&exec, &IpcCommand::RsiOverlays { status: None }).is_err());
 }
+
+#[tokio::test]
+async fn remaining_five_evolution_overlays_apply_and_rollback_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, _handler) = setup_engine(&tmp, "ws-p4-8of8");
+    let flow_id = "flow-p4-8of8";
+    let base_wf = simple_wf_yaml("wf-8of8");
+    engine
+        .start_flow(flow_id, &base_wf, serde_json::json!({}))
+        .unwrap();
+    let evo_dir = resolve_evolution_home_dir(engine.vault());
+    let home_dir = evo_dir.parent().unwrap().to_path_buf();
+
+    // 1) artifact_template：apply 后落盘至 evolution/templates/，rollback 后删除
+    let tpl_prop = propose_verify_approve_apply(
+        &engine,
+        RsiProposeParams {
+            flow_id: flow_id.into(),
+            dimension: "quality_and_verification".into(),
+            patch_target: "artifact_template".into(),
+            target_ref: "custom/report.md".into(),
+            root_cause: "under_specified_prompt".into(),
+            title: "补充报告回滚模板小节".into(),
+            diagnosis: "报告模板缺少回滚小节".into(),
+            proposed_patch: "# 报告\n\n## 结论\n\n## 回滚策略\n".into(),
+            expected_gain: "减少遗漏回滚章节".into(),
+            regression_risk: Some("低".into()),
+            evidence_citations: vec!["node:n1".into()],
+            parent_proposal_id: None,
+        },
+    );
+    let tpl_dest = evo_dir.join("templates/custom/report.md");
+    assert!(tpl_dest.is_file());
+    assert!(fs::read_to_string(&tpl_dest).unwrap().contains("回滚策略"));
+    engine
+        .transition_rsi_proposal(&tpl_prop.proposal_id, "rollback", Some("回滚测试"), "human")
+        .unwrap();
+    assert!(!tpl_dest.is_file());
+
+    // 2) capability：apply 后 apply_evolution_capability_overlays 真生效，rollback 后恢复
+    let cap_prop = propose_verify_approve_apply(
+        &engine,
+        RsiProposeParams {
+            flow_id: flow_id.into(),
+            dimension: "stumbles_and_hooks".into(),
+            patch_target: "capability".into(),
+            target_ref: "n1.json".into(),
+            root_cause: "missing_guardrail".into(),
+            title: "收紧 n1 节点为只读 Shell".into(),
+            diagnosis: "n1 越权修改了工作区".into(),
+            proposed_patch: r#"{"shell_mode":"readonly","write_scope":"stage_only"}"#.into(),
+            expected_gain: "防止误写仓库".into(),
+            regression_risk: Some("低".into()),
+            evidence_citations: vec!["node:n1".into()],
+            parent_proposal_id: None,
+        },
+    );
+    let mut cap_opts = PreToolRuleOptions::default();
+    zf_contracts::hook_rules::apply_evolution_capability_overlays(
+        &mut cap_opts,
+        Some(&home_dir),
+        &["n1"],
+    );
+    assert_eq!(cap_opts.shell_mode, Some(zf_contracts::agent::ShellMode::Readonly));
+    assert_eq!(cap_opts.write_scope, Some(zf_contracts::agent::WriteScope::StageOnly));
+    engine
+        .transition_rsi_proposal(&cap_prop.proposal_id, "rollback", Some("回滚测试"), "human")
+        .unwrap();
+    let mut cap_opts_after = PreToolRuleOptions::default();
+    zf_contracts::hook_rules::apply_evolution_capability_overlays(
+        &mut cap_opts_after,
+        Some(&home_dir),
+        &["n1"],
+    );
+    assert!(cap_opts_after.shell_mode.is_none());
+
+    // 3) skill：apply 后落盘至 evolution/skills/<id>/SKILL.md，rollback 后删除
+    let skill_prop = propose_verify_approve_apply(
+        &engine,
+        RsiProposeParams {
+            flow_id: flow_id.into(),
+            dimension: "skill_adherence".into(),
+            patch_target: "skill".into(),
+            target_ref: "demo-skill/SKILL.md".into(),
+            root_cause: "under_specified_prompt".into(),
+            title: "增强技能核查清单".into(),
+            diagnosis: "技能缺少验收步骤".into(),
+            proposed_patch: "---\nname: demo-skill\n---\n# 步骤\n先检查再提交。\n".into(),
+            expected_gain: "提升执行一致性".into(),
+            regression_risk: Some("低".into()),
+            evidence_citations: vec!["node:n1".into()],
+            parent_proposal_id: None,
+        },
+    );
+    let skill_dest = evo_dir.join("skills/demo-skill/SKILL.md");
+    assert!(skill_dest.is_file());
+    engine
+        .transition_rsi_proposal(&skill_prop.proposal_id, "rollback", Some("回滚测试"), "human")
+        .unwrap();
+    assert!(!skill_dest.is_file());
+
+    // 4) workflow_dsl：apply 后 resolve_evolution_workflow_yaml 返回覆写版本，rollback 后恢复
+    let patched_wf = base_wf.replace("orchestration_mode: deterministic", "orchestration_mode: supervised");
+    let wf_prop = propose_verify_approve_apply(
+        &engine,
+        RsiProposeParams {
+            flow_id: flow_id.into(),
+            dimension: "plan_adherence".into(),
+            patch_target: "workflow_dsl".into(),
+            target_ref: "wf-8of8.zf.yaml".into(),
+            root_cause: "loop_bound_issue".into(),
+            title: "切换为监督波次模式".into(),
+            diagnosis: "需编排者把关波次合并".into(),
+            proposed_patch: patched_wf.clone(),
+            expected_gain: "降低跨节点返工".into(),
+            regression_risk: Some("低".into()),
+            evidence_citations: vec!["node:n1".into()],
+            parent_proposal_id: None,
+        },
+    );
+    let resolved_on = zf_engine::resolve_evolution_workflow_yaml(Some(&home_dir), "wf-8of8")
+        .expect("应命中 workflow_dsl 演化覆写");
+    assert!(resolved_on.contains("orchestration_mode: supervised"));
+    assert!(engine
+        .resolve_workflow_yaml_with_evolution("wf-8of8", &base_wf)
+        .contains("orchestration_mode: supervised"));
+    engine
+        .transition_rsi_proposal(&wf_prop.proposal_id, "rollback", Some("回滚测试"), "human")
+        .unwrap();
+    assert!(zf_engine::resolve_evolution_workflow_yaml(Some(&home_dir), "wf-8of8").is_none());
+
+    // 5) tool_cli：apply 后 CLI 引导与危险子串同时生效，rollback 后恢复
+    let cli_prop = propose_verify_approve_apply(
+        &engine,
+        RsiProposeParams {
+            flow_id: flow_id.into(),
+            dimension: "stumbles_and_hooks".into(),
+            patch_target: "tool_cli".into(),
+            target_ref: "zf-guard.json".into(),
+            root_cause: "tool_schema_mismatch".into(),
+            title: "补充 CLI 规范并拦截危险参数".into(),
+            diagnosis: "多次误用危险 CLI 选项".into(),
+            proposed_patch: r#"{"cli_guidance":["提交前先执行 zf status 确认当前节点"],"denied_cli_substrings":["--force-unsafe-wipe"]}"#.into(),
+            expected_gain: "降低 CLI 误调用".into(),
+            regression_risk: Some("低".into()),
+            evidence_citations: vec!["node:n1".into()],
+            parent_proposal_id: None,
+        },
+    );
+    let cli_spec = zf_contracts::hook_rules::load_evolution_tool_cli_overlays(Some(&home_dir));
+    assert!(cli_spec.cli_guidance.iter().any(|s| s.contains("zf status")));
+    let mut cli_opts = PreToolRuleOptions::default();
+    zf_contracts::hook_rules::apply_evolution_tool_cli_hook_overlays(&mut cli_opts, Some(&home_dir));
+    assert!(matches!(
+        evaluate_pre_tool("Bash", r#"{"command":"zf foo --force-unsafe-wipe"}"#, &cli_opts),
+        PreToolVerdict::Deny(_)
+    ));
+    engine
+        .transition_rsi_proposal(&cli_prop.proposal_id, "rollback", Some("回滚测试"), "human")
+        .unwrap();
+    let mut cli_opts_after = PreToolRuleOptions::default();
+    zf_contracts::hook_rules::apply_evolution_tool_cli_hook_overlays(&mut cli_opts_after, Some(&home_dir));
+    assert!(cli_opts_after.extra_denied_shell_patterns.is_empty());
+}

@@ -27,6 +27,7 @@ import type {
   FlowMetricsSummary,
   FlowOverview,
   FlowRecord,
+  FlowReplayReport,
   FsDirListing,
   FsFileContent,
   FsSearchHit,
@@ -56,6 +57,7 @@ import type {
   RemoteProfileInput,
   RemoteTarget,
   ResiliencePolicy,
+  RsiProposalRecord,
   RuntimeConfigInput,
   RuntimeCommandsResult,
   RuntimeInfo,
@@ -705,6 +707,56 @@ export const api = {
     isTauriEnv()
       ? call<PromptTemplateItem>("reset_prompt_template_override", { relPath })
       : mockBackend.resetPromptTemplateOverride(relPath),
+
+  listRsiProposals: (params?: { flowId?: string | null; status?: string | null; limit?: number | null }) =>
+    isTauriEnv()
+      ? call<RsiProposalRecord[]>("list_rsi_proposals", {
+          flowId: params?.flowId ?? null,
+          status: params?.status ?? null,
+          limit: params?.limit ?? null,
+        })
+      : mockBackend.listRsiProposals(params),
+
+  transitionRsiProposal: (params: {
+    workspaceId?: string | null;
+    proposalId: string;
+    action: "approve" | "reject" | "apply" | "rollback";
+    reason?: string | null;
+  }) =>
+    isTauriEnv()
+      ? call<RsiProposalRecord>("transition_rsi_proposal", {
+          workspaceId: params.workspaceId ?? null,
+          proposalId: params.proposalId,
+          action: params.action,
+          reason: params.reason ?? null,
+        })
+      : mockBackend.transitionRsiProposal(params),
+
+  exportEvalFromIncident: (params: { workspaceId?: string | null; incidentId: string }) =>
+    isTauriEnv()
+      ? call<EvalCaseRecord>("export_eval_from_incident", {
+          workspaceId: params.workspaceId ?? null,
+          incidentId: params.incidentId,
+        })
+      : mockBackend.exportEvalFromIncident(params),
+
+  replayFlow: (params: { workspaceId?: string | null; flowId: string }) =>
+    isTauriEnv()
+      ? call<FlowReplayReport>("replay_flow", {
+          workspaceId: params.workspaceId ?? null,
+          flowId: params.flowId,
+        })
+      : mockBackend.replayFlow(params),
+
+  getProjectHarnessConfig: (workspaceId: string) =>
+    isTauriEnv()
+      ? call<Record<string, string>>("get_project_harness_config", { workspaceId })
+      : mockBackend.getProjectHarnessConfig(workspaceId),
+
+  saveProjectHarnessConfig: (workspaceId: string, checks: Record<string, string>) =>
+    isTauriEnv()
+      ? call<Record<string, string>>("save_project_harness_config", { workspaceId, checks })
+      : mockBackend.saveProjectHarnessConfig(workspaceId, checks),
 
   listWorkspaceWorktrees: (workspaceId: string) =>
     isTauriEnv()

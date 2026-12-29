@@ -792,6 +792,7 @@ export function OpsConsoleView({
         <OpsAuditEvolutionPane
           workspaces={workspaces}
           activeWorkspaceId={activeWorkspaceId}
+          flowOverviews={flowOverviews}
           runtimeConfigs={runtimeConfigs}
         />
       )}

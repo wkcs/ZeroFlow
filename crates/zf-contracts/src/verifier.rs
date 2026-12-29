@@ -31,7 +31,7 @@ pub enum VerifierLayer {
 }
 
 /// 可插拔验证器类型（领域无关）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum VerifierKind {
     /// 命令型验证器（检查退出码与超时，保留输出尾部）。
@@ -69,10 +69,24 @@ pub enum VerifierKind {
         #[serde(default)]
         min_bytes: Option<usize>,
     },
+    /// 调用已装载的 ZPF Checker 插件执行外部/可插拔校验。
+    PluginChecker {
+        /// 目标插件名（如 `zf.checker.builtin`），或 `"*"` / 空串表示调用全部已装载 Checker 插件。
+        plugin: String,
+        /// 可选交付件短名或 `<node>.<name>`；缺省自动遍历当前节点全部最新交付件。
+        #[serde(default)]
+        artifact: Option<String>,
+        /// 可选规则名（透传至 `CheckRequest.config_json` 的 `rule` 字段）。
+        #[serde(default)]
+        rule: Option<String>,
+        /// 可选插件自定义配置对象（合并进 `CheckRequest.config_json`）。
+        #[serde(default)]
+        config: serde_json::Value,
+    },
 }
 
 /// 单条验证门禁定义。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VerifierSpec {
     pub id: String,
     #[serde(default)]
@@ -92,6 +106,7 @@ impl VerifierSpec {
             VerifierKind::ArtifactSchema { .. } => "artifact_schema",
             VerifierKind::PathScope { .. } => "path_scope",
             VerifierKind::NonEmpty { .. } => "non_empty",
+            VerifierKind::PluginChecker { .. } => "plugin_checker",
         }
     }
 
@@ -117,6 +132,9 @@ impl VerifierSpec {
             }
             VerifierKind::NonEmpty { artifact, .. } => {
                 format!("{title} ({req}, non_empty): `{artifact}`")
+            }
+            VerifierKind::PluginChecker { plugin, .. } => {
+                format!("{title} ({req}, plugin_checker): `{plugin}`")
             }
         }
     }

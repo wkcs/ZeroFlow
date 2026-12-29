@@ -783,15 +783,23 @@ impl ArtifactVault {
         };
         let new_text = self.read_version_payload(flow_id, to_rec)?;
 
+        let mut header_summary = String::new();
+        if to_rec.artifact_type == ArtifactType::Data {
+            if let Some(pointer_diff) = build_json_pointer_diff(&old_text, &new_text) {
+                header_summary.push_str(&pointer_diff);
+                header_summary.push_str("\n\n");
+            }
+        }
         let diff = TextDiff::from_lines(&old_text, &new_text);
-        Ok(diff
+        let unified = diff
             .unified_diff()
             .context_radius(3)
             .header(
                 &format!("{}@v{}", to_rec.relative_path, from_ver),
                 &format!("{}@v{}", to_rec.relative_path, to_ver),
             )
-            .to_string())
+            .to_string();
+        Ok(format!("{header_summary}{unified}"))
     }
 
     pub fn read_version_payload(
@@ -2491,11 +2499,80 @@ fn collect_files_recursive(
 }
 
 fn resolve_template_path(root: &Path, rel: &str) -> PathBuf {
+    // 优先检查 $ZEROFLOW_HOME/evolution/templates/<rel>（RSI 演化覆写真生效）
+    if let Ok(env_home) = std::env::var("ZEROFLOW_HOME") {
+        let trimmed = env_home.trim();
+        if !trimmed.is_empty() {
+            let evo = PathBuf::from(trimmed)
+                .join("evolution")
+                .join("templates")
+                .join(rel);
+            if evo.is_file() {
+                return evo;
+            }
+        }
+    }
     let direct = root.join(rel);
     if direct.exists() {
         return direct;
     }
     root.join("builtins").join("templates").join(rel)
+}
+
+/// 生成 `ArtifactType::Data` 结构化 JSON Pointer 字段级 Diff 摘要（兼容 JSON / YAML）。
+fn build_json_pointer_diff(old_raw: &str, new_raw: &str) -> Option<String> {
+    let parse = |s: &str| -> Option<serde_json::Value> {
+        let t = s.trim();
+        if t.is_empty() {
+            return Some(serde_json::json!({}));
+        }
+        serde_json::from_str::<serde_json::Value>(t)
+            .ok()
+            .or_else(|| zf_contracts::yaml::from_yaml_str::<serde_json::Value>(t).ok())
+    };
+    let old_val = parse(old_raw)?;
+    let new_val = parse(new_raw)?;
+    let mut lines = Vec::new();
+    collect_json_pointer_changes("", &old_val, &new_val, &mut lines);
+    if lines.is_empty() {
+        return Some("## 结构化字段变更（JSON Pointer）\n- 无结构化字段差异".to_string());
+    }
+    lines.truncate(100);
+    Some(format!(
+        "## 结构化字段变更（JSON Pointer）\n{}",
+        lines.join("\n")
+    ))
+}
+
+fn collect_json_pointer_changes(
+    ptr: &str,
+    old_v: &serde_json::Value,
+    new_v: &serde_json::Value,
+    out: &mut Vec<String>,
+) {
+    if old_v == new_v {
+        return;
+    }
+    match (old_v, new_v) {
+        (serde_json::Value::Object(om), serde_json::Value::Object(nm)) => {
+            let mut keys: std::collections::BTreeSet<&String> = om.keys().collect();
+            keys.extend(nm.keys());
+            for k in keys {
+                let esc = k.replace('~', "~0").replace('/', "~1");
+                let child_ptr = format!("{ptr}/{esc}");
+                match (om.get(k), nm.get(k)) {
+                    (None, Some(nv)) => out.push(format!("+ {child_ptr}: {nv}")),
+                    (Some(ov), None) => out.push(format!("- {child_ptr}: {ov}")),
+                    (Some(ov), Some(nv)) => collect_json_pointer_changes(&child_ptr, ov, nv, out),
+                    (None, None) => {}
+                }
+            }
+        }
+        _ => {
+            let label = if ptr.is_empty() { "/" } else { ptr };
+            out.push(format!("~ {label}: {old_v} -> {new_v}"));
+        }
+    }
 }
 
 fn write_readonly_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
@@ -3336,5 +3413,16 @@ edges:
             .unwrap();
         assert!(md.contains("## 6. 跨节点交接包（Handoff）"));
         assert!(md.contains("字段口径变化"));
+    }
+
+    #[test]
+    fn json_pointer_diff_reports_added_removed_and_changed_fields() {
+        let old_json = r#"{"topic":"AI","version":1,"drop":"old","nested":{"a":1}}"#;
+        let new_json = r#"{"topic":"AI","version":2,"added":true,"nested":{"a":2}}"#;
+        let diff = build_json_pointer_diff(old_json, new_json).expect("应生成字段级 Diff");
+        assert!(diff.contains("+ /added: true"), "{diff}");
+        assert!(diff.contains("- /drop: \"old\""), "{diff}");
+        assert!(diff.contains("~ /version: 1 -> 2"), "{diff}");
+        assert!(diff.contains("~ /nested/a: 1 -> 2"), "{diff}");
     }
 }

@@ -11774,32 +11774,6 @@ pub fn is_provider_slash_command(trimmed_msg: &str, has_attachments: bool) -> bo
     )
 }
 
-#[cfg(test)]
-fn extract_history_attachment_note(metadata_json: &str) -> String {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(metadata_json) else {
-        return String::new();
-    };
-    let Some(arr) = val.get("attachments").and_then(|v| v.as_array()) else {
-        return String::new();
-    };
-    let names: Vec<String> = arr
-        .iter()
-        .filter_map(|a| {
-            let name = a.get("name").and_then(|v| v.as_str())?;
-            let rel = a.get("relative_path").and_then(|v| v.as_str());
-            Some(match rel {
-                Some(r) => format!("{name} ({r})"),
-                None => name.to_string(),
-            })
-        })
-        .collect();
-    if names.is_empty() {
-        String::new()
-    } else {
-        format!("[附件: {}]", names.join(", "))
-    }
-}
-
 /// 按模型档位粗估单次节点调用费用（USD），用于工程成本看板趋势对比。
 fn estimate_run_cost_usd(model_id: Option<&str>, input_tokens: u64, output_tokens: u64) -> f64 {
     let m = model_id.unwrap_or("").to_ascii_lowercase();

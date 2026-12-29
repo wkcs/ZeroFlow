@@ -290,10 +290,21 @@ enum TopCmd {
         #[command(subcommand)]
         sub: PermissionCmd,
     },
-    /// 推送交付件至评审台（开发者/人工工具）
+    /// 推送交付件至评审台（支持扁平 `zf review <artifact>` 或 `request` / `status` 子命令）
+    #[command(args_conflicts_with_subcommands = true)]
     Review {
+        /// 扁平调用目标交付件名（如 `design-spec` 或 `brainstorm.design-spec`）
+        artifact: Option<String>,
+        #[arg(long)]
+        version: Option<u32>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        message: Option<String>,
+        #[arg(long)]
+        no_wait: bool,
         #[command(subcommand)]
-        sub: ReviewCmd,
+        sub: Option<ReviewCmd>,
     },
     /// 审批单状态与列表查询
     #[command(hide = true)]
@@ -350,7 +361,8 @@ enum TopCmd {
         #[command(subcommand)]
         sub: CheckpointCmd,
     },
-    /// 全过程开发档案与追踪 Span 查询导出
+    /// 全过程开发档案与追踪 Span 查询导出（别名：trace）
+    #[command(visible_alias = "trace")]
     Journal {
         #[command(subcommand)]
         sub: JournalCmd,
@@ -2707,16 +2719,17 @@ async fn main() -> Result<()> {
                     reason,
                 },
         } => build_permission_cmd(json, from_file, title, action, resource, reason)?,
-        TopCmd::Review { sub } => match sub {
-            ReviewCmd::Request {
-                artifact,
-                version,
-                title,
-                message,
-                no_wait,
-            } => {
-                let trimmed = artifact.trim();
-                let artifact_key = if trimmed.contains('.') {
+        TopCmd::Review {
+            artifact,
+            version,
+            title,
+            message,
+            no_wait,
+            sub,
+        } => {
+            let resolve_key = |raw: &str| {
+                let trimmed = raw.trim();
+                if trimmed.contains('.') {
                     trimmed.to_string()
                 } else if let Ok(node_id) = std::env::var("ZF_NODE_ID") {
                     let nid = node_id.trim();
@@ -2727,19 +2740,37 @@ async fn main() -> Result<()> {
                     }
                 } else {
                     trimmed.to_string()
-                };
-                IpcCommand::ReviewSubmit {
-                    artifact_key,
+                }
+            };
+            match sub {
+                Some(ReviewCmd::Request {
+                    artifact,
+                    version,
+                    title,
+                    message,
+                    no_wait,
+                }) => IpcCommand::ReviewSubmit {
+                    artifact_key: resolve_key(&artifact),
                     patchset_version: version,
                     title: title.or(message),
                     wait: !no_wait,
+                },
+                Some(ReviewCmd::Status { artifact, target }) => IpcCommand::ReviewStatus {
+                    artifact,
+                    target_node: target,
+                },
+                None => {
+                    let target = artifact
+                        .context("请提供交付件名称（如 `zf review design-spec`）或使用 `zf review request|status`")?;
+                    IpcCommand::ReviewSubmit {
+                        artifact_key: resolve_key(&target),
+                        patchset_version: version,
+                        title: title.or(message),
+                        wait: !no_wait,
+                    }
                 }
             }
-            ReviewCmd::Status { artifact, target } => IpcCommand::ReviewStatus {
-                artifact,
-                target_node: target,
-            },
-        },
+        }
         TopCmd::Approval { sub } => match sub {
             ApprovalCmd::Status { id } => IpcCommand::ApprovalStatus { approval_id: id },
             ApprovalCmd::List { pending_only } => IpcCommand::ApprovalList { pending_only },
@@ -3293,6 +3324,32 @@ mod v7_cli_tests {
                 .unwrap()
                 .cmd,
             TopCmd::Artifact { .. }
+        ));
+        // P2 扁平别名：zf review <artifact> / zf review request / zf trace summary
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "review", "design-spec"])
+                .unwrap()
+                .cmd,
+            TopCmd::Review {
+                artifact: Some(_),
+                sub: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "review", "request", "--artifact", "design-spec"])
+                .unwrap()
+                .cmd,
+            TopCmd::Review {
+                sub: Some(ReviewCmd::Request { .. }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["zf", "trace", "summary"]).unwrap().cmd,
+            TopCmd::Journal {
+                sub: JournalCmd::Summary { .. }
+            }
         ));
     }
 }

@@ -1939,6 +1939,179 @@ impl WorkbenchBackend {
         zf_engine::observability::run_eval_suite(&engine, wf, ov).map_err(|e| e.to_string())
     }
 
+    /// 列出 RSI 改进提案（供桌面端审阅/批准/应用/回滚）。
+    pub fn svc_list_rsi_proposals(
+        &self,
+        flow_id: Option<&str>,
+        status: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<zf_contracts::model::RsiProposalRecord>, String> {
+        self.store
+            .list_rsi_proposals(
+                flow_id.map(str::trim).filter(|s| !s.is_empty()),
+                status.map(str::trim).filter(|s| !s.is_empty()),
+                None,
+                limit.unwrap_or(50),
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// 以人类身份推进 RSI 提案状态（`approve` / `reject` / `apply` / `rollback`）。
+    pub async fn svc_transition_rsi_proposal(
+        &self,
+        workspace_id: Option<&str>,
+        proposal_id: &str,
+        action: &str,
+        reason: Option<&str>,
+    ) -> Result<zf_contracts::model::RsiProposalRecord, String> {
+        let prop = self
+            .store
+            .get_rsi_proposal(proposal_id)
+            .map_err(|e| e.to_string())?;
+        let flow_ws = self
+            .store
+            .get_flow(&prop.flow_id)
+            .ok()
+            .map(|f| f.workspace_id);
+        let ws_id = flow_ws
+            .or_else(|| self.resolve_audit_workspace_id(workspace_id))
+            .ok_or_else(|| "找不到提案所属工作空间".to_string())?;
+        let (engine, _) = self
+            .get_workspace_services(&ws_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        engine
+            .transition_rsi_proposal(proposal_id, action, reason, "human")
+            .map_err(|e| e.to_string())
+    }
+
+    /// 从指定 Incident 一键导出回归 Eval 用例。
+    pub async fn svc_export_eval_from_incident(
+        &self,
+        workspace_id: Option<&str>,
+        incident_id: &str,
+    ) -> Result<zf_contracts::model::EvalCaseRecord, String> {
+        let inc = self
+            .store
+            .get_incident(incident_id)
+            .map_err(|e| e.to_string())?;
+        let ws_id = if !inc.workspace_id.trim().is_empty() {
+            inc.workspace_id.clone()
+        } else {
+            self.resolve_audit_workspace_id(workspace_id)
+                .ok_or_else(|| "找不到 Incident 所属工作空间".to_string())?
+        };
+        let (engine, _) = self
+            .get_workspace_services(&ws_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        zf_engine::observability::export_eval_from_incident(&engine, incident_id)
+            .map_err(|e| e.to_string())
+    }
+
+    /// 对指定工作流执行零 Token 离线确定性重放。
+    pub async fn svc_replay_flow(
+        &self,
+        workspace_id: Option<&str>,
+        flow_id: &str,
+    ) -> Result<zf_engine::observability::FlowReplayReport, String> {
+        let flow = self
+            .store
+            .get_flow(flow_id)
+            .map_err(|e| e.to_string())?;
+        let ws_id = if !flow.workspace_id.trim().is_empty() {
+            flow.workspace_id.clone()
+        } else {
+            self.resolve_audit_workspace_id(workspace_id)
+                .ok_or_else(|| "找不到工作流所属工作空间".to_string())?
+        };
+        let (engine, _) = self
+            .get_workspace_services(&ws_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        zf_engine::observability::replay_flow(&engine, flow_id).map_err(|e| e.to_string())
+    }
+
+    /// 读取指定工作空间 `.zeroflow/project.yaml` 中的 L2 验证槽位映射。
+    pub fn svc_get_project_harness_config(
+        &self,
+        workspace_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        let ws = self
+            .store
+            .get_workspace(workspace_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("工作空间 `{workspace_id}` 不存在"))?;
+        let cfg = zf_engine::load_project_harness_config(Path::new(&ws.root_path))?;
+        Ok(cfg
+            .checks
+            .into_iter()
+            .map(|(k, v)| (k, v.command().to_string()))
+            .collect())
+    }
+
+    /// 保存指定工作空间 `.zeroflow/project.yaml` 中的 L2 验证槽位映射（保留既有详写槽位的超时/工作目录等元信息）。
+    pub fn svc_save_project_harness_config(
+        &self,
+        workspace_id: &str,
+        checks: std::collections::BTreeMap<String, String>,
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        let ws = self
+            .store
+            .get_workspace(workspace_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("工作空间 `{workspace_id}` 不存在"))?;
+        let ws_root = Path::new(&ws.root_path);
+        let cfg_path = ws_root.join(".zeroflow").join("project.yaml");
+        let existing = zf_engine::load_project_harness_config(ws_root).unwrap_or_default();
+
+        let mut next_checks = std::collections::BTreeMap::new();
+        for (raw_k, raw_cmd) in checks {
+            let k = raw_k.trim().to_string();
+            let cmd = raw_cmd.trim().to_string();
+            if k.is_empty() || cmd.is_empty() {
+                continue;
+            }
+            let slot = match existing.checks.get(&k) {
+                Some(zf_contracts::verifier::ProjectCheckSlot::Detailed {
+                    timeout_secs,
+                    cwd,
+                    expect_exit_code,
+                    description,
+                    ..
+                }) => zf_contracts::verifier::ProjectCheckSlot::Detailed {
+                    command: cmd,
+                    timeout_secs: *timeout_secs,
+                    cwd: cwd.clone(),
+                    expect_exit_code: *expect_exit_code,
+                    description: description.clone(),
+                },
+                _ => zf_contracts::verifier::ProjectCheckSlot::Command(cmd),
+            };
+            next_checks.insert(k, slot);
+        }
+
+        if next_checks.is_empty() && !cfg_path.is_file() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        let next_cfg = zf_contracts::verifier::ProjectHarnessConfig {
+            checks: next_checks,
+        };
+        if let Some(parent) = cfg_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建 .zeroflow 目录失败: {e}"))?;
+        }
+        let yaml_text = zf_contracts::yaml::to_yaml_string(&next_cfg)
+            .map_err(|e| format!("序列化 .zeroflow/project.yaml 失败: {e}"))?;
+        fs::write(&cfg_path, yaml_text.as_bytes())
+            .map_err(|e| format!("写入 .zeroflow/project.yaml 失败: {e}"))?;
+
+        Ok(next_cfg
+            .checks
+            .into_iter()
+            .map(|(k, v)| (k, v.command().to_string()))
+            .collect())
+    }
+
     fn build_prompt_template_item(
         &self,
         tpl: zf_contracts::prompts::PromptTemplate,
@@ -3619,6 +3792,12 @@ impl WorkbenchBackend {
     }
 
     pub fn svc_market_get_yaml(&self, id: &str, version: Option<&str>) -> Result<String, String> {
+        // 优先命中演化覆写目录中的合法 workflow_dsl 补丁
+        if let Some(ov_yaml) = zf_engine::resolve_evolution_workflow_yaml(Some(&self.data_dir), id)
+            .or_else(|| zf_engine::resolve_evolution_workflow_yaml(None, id))
+        {
+            return Ok(ov_yaml);
+        }
         let (_, wf_path, _) = self.locate_workflow_file(id, version)?;
         fs::read_to_string(&wf_path).map_err(|e| format!("读取工作流 `{id}` 失败: {e}"))
     }

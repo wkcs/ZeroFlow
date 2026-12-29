@@ -301,12 +301,31 @@ export function ArtifactsBrowserPane({
                             <span className="zf-ab-item-ver zf-mono">v{a.version}</span>
                           </span>
                           <div className="zf-ab-item-badges">
+                            {a.stale && (
+                              <Badge
+                                variant="warn"
+                                title="上游依赖交付件已更新，当前版本可能已过期"
+                              >
+                                已过期
+                              </Badge>
+                            )}
+                            {a.derived_from && a.derived_from.length > 0 && (
+                              <Badge
+                                variant="info"
+                                mono
+                                title={`上游血缘：${a.derived_from
+                                  .map((d) => `${d.artifact_key}@v${d.version}`)
+                                  .join(", ")}`}
+                              >
+                                源自 {a.derived_from.length} 项
+                              </Badge>
+                            )}
                             {versions.length > 1 && (
                               <Badge variant="neutral" mono>
                                 {versions.length} 版
                               </Badge>
                             )}
-                            <Badge variant={a.artifact_type === "code" ? "accent" : "neutral"}>
+                            <Badge variant={a.artifact_type === "code" ? "accent" : a.artifact_type === "data" ? "info" : "neutral"}>
                               {a.artifact_type}
                             </Badge>
                           </div>
